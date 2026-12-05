@@ -1851,6 +1851,18 @@ pub(crate) struct DispatchCapture {
 }
 
 impl DispatchCapture {
+    /// Every collector on, as a fully activated deployment configures them.
+    #[cfg(test)]
+    pub(crate) fn all(guild: u64) -> Self {
+        Self {
+            guild,
+            metadata: true,
+            polls: true,
+            typing: true,
+            voice_status: true,
+        }
+    }
+
     pub(crate) fn from_env(guild: u64) -> Self {
         if guild == 0
             || std::env::var(crate::retention_jobs::MODE_SETTING).as_deref() != Ok("execute")

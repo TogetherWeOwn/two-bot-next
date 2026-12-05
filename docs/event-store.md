@@ -93,6 +93,75 @@ Use the [one-shot IDENTIFY directive](gateway-recovery.md#force-fresh-identify-f
 
 Typing and poll votes flush together with the next ordinary checkpoint, after five seconds, or at 128 buffered dispatches. Numeric columns hold IDs, counts and enum values. Opt-out and deletion remove member-attributed rows. Raw dispatches and individual poll votes follow the retention windows below. Voice effects and status changes use the voice analytics switch.
 
+## Guild dispatch capture behavior
+
+Which analytics switch gates each raw guild family, how to read `action_type`
+and what a malformed frame does to the resume cursor. Every collector stays off
+until its `TWO_EVENT_STORE_*` flag is `1` and `TWO_RETENTION_MODE=execute`.
+
+### Switches by family
+
+A dispatch is stored only while the guild switch for its family is on. The
+checkpoint advances either way, so a switched-off family drops rows without
+holding the replay cursor. A suppressed member's rows are skipped too, and rows
+with no member identity are still stored.
+
+| Switch | Raw `event_type` values |
+| --- | --- |
+| Activity (`activity_enabled`) | `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`, `GUILD_SOUNDBOARD_SOUNDS_UPDATE`, `GUILD_SOUNDBOARD_SOUND_CREATE`, `GUILD_SOUNDBOARD_SOUND_UPDATE`, `GUILD_SOUNDBOARD_SOUND_DELETE`, `GUILD_INTEGRATIONS_UPDATE`, `INTEGRATION_CREATE`, `INTEGRATION_UPDATE`, `INTEGRATION_DELETE`, `WEBHOOKS_UPDATE`, `CHANNEL_PINS_UPDATE`, `AUTO_MODERATION_RULE_CREATE`, `AUTO_MODERATION_RULE_UPDATE`, `AUTO_MODERATION_RULE_DELETE`, `AUTO_MODERATION_ACTION_EXECUTION`, `GUILD_BAN_ADD`, `GUILD_BAN_REMOVE`, `MESSAGE_POLL_CREATE`, `MESSAGE_POLL_VOTE_ADD`, `MESSAGE_POLL_VOTE_REMOVE`, `MESSAGE_DELETE_BULK`, `MESSAGE_REACTION_REMOVE_ALL`, `MESSAGE_REACTION_REMOVE_EMOJI`, `TYPING_START_ROLLUP` |
+| Voice (`voice_enabled`) | `VOICE_CHANNEL_EFFECT_SEND`, `VOICE_CHANNEL_STATUS_UPDATE` |
+| Presence (`presence_enabled`) | None of these families |
+
+`MESSAGE_POLL_CREATE` is the stored name for a `MESSAGE_CREATE` that carries a
+poll, and `TYPING_START_ROLLUP` the name for `TYPING_START`. The lifecycle and
+channel-activity captures use the activity switch too. The cached audit-log
+capture is a separate path and ignores it.
+
+The [capture fixture](../crates/cutover/tests/guild_dispatch_capture.rs)
+turns each switch off against a disposable PostgreSQL database and checks the
+stored families and the cursor.
+
+### Reading `action_type`
+
+`event_store.action_type` is one numeric column shared by two meanings:
+
+- `AUTO_MODERATION_ACTION_EXECUTION` rows hold Discord's AutoMod action type
+  (1 block message, 2 send alert, 3 timeout, 4 block member interaction).
+- Cached audit entries (`GUILD_AUDIT_LOG_ENTRY_CREATE`, `SNAPSHOT_AUDIT_LOG`)
+  hold Discord's audit action type, which reuses the same small numbers with
+  different meanings.
+
+Every consumer must filter by `event_type` before it reads `action_type`:
+
+```sql
+SELECT action_type, count(*)
+FROM event_store
+WHERE guild_id = $1
+  AND event_type = 'AUTO_MODERATION_ACTION_EXECUTION'
+GROUP BY action_type;
+```
+
+### Malformed frames and the resume cursor
+
+The checkpoint commits after a dispatch is applied, so a frame that fails
+before that point holds the resume cursor. Discord replays from the held
+cursor after the restart.
+
+| Frame | Effect |
+| --- | --- |
+| Gateway header that is not JSON or lacks a valid `op`, a HELLO with a zero heartbeat, or an op-9 packet with a bad flag | Stops the runner. The cursor holds at the last committed dispatch. |
+| Dispatch Twilight types (`GUILD_BAN_*`, `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`, `GUILD_INTEGRATIONS_UPDATE`, `INTEGRATION_*`, `AUTO_MODERATION_RULE_*`, `CHANNEL_PINS_UPDATE`, `WEBHOOKS_UPDATE`, `MESSAGE_CREATE`, `MESSAGE_DELETE_BULK`, `MESSAGE_REACTION_REMOVE_*`) whose payload Twilight cannot parse | Stops the runner with `gateway dispatch parse failed` and holds the cursor. A frame that the automod, lifecycle or channel-activity capture already claimed is the one exception. |
+| Dispatch only the collector reads (`GUILD_SOUNDBOARD_*`, `VOICE_CHANNEL_EFFECT_SEND`, `VOICE_CHANNEL_STATUS_UPDATE`, `AUTO_MODERATION_ACTION_EXECUTION`) with a payload the projection refuses | Stores nothing. The frame is not parsed as an event, so the cursor advances with the next commit. |
+| Typed dispatch Twilight accepts that the projection refuses (a missing field, another guild, more than 256 KiB) | Stores nothing and the cursor advances. |
+| `TYPING_START` or poll vote that fails projection | Stores nothing. These never reach the typed parser, so they cannot stop the runner. |
+
+The [projection test](../crates/cutover/tests/guild_dispatch_capture.rs) feeds
+every supported dispatch a truncated frame, a missing or mistyped `d`, a wrong
+or mistyped guild and an oversize frame and expects no row. The
+[gateway fixture](../crates/bot/src/gateway_tests/guild_dispatch_capture.rs)
+runs real websocket frames through the runner and checks which ones advance or
+hold the stored cursor.
+
 ## Retention and erasure wiring
 
 The supervised retention job uses `event_time` for every family.
