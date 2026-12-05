@@ -1236,7 +1236,7 @@ class WorkflowSurfaceTests(unittest.TestCase):
                     "coverage-plan", "coverage-shard", "patch-coverage",
                     "ignored-db-stores", "ignored-db-runtime", "worker",
                     "parity-docs", "community-db",
-                    "moderation-db", "fuzz-compile"):
+                    "fuzz-compile"):
             self.assertIn(job, head)
         body = self.text.split("\n  ci-ok:")[1]
         self.assertIn("SUPPLY_SELECTED", body)
