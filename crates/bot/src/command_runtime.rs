@@ -1233,6 +1233,7 @@ impl CommandRuntime {
                 if self.voice_owns_interaction(&interaction)
                     || crate::onboarding::owns_welcome_preview(&interaction)
                     || crate::onboarding::is_preview_control(&interaction)
+                    || crate::onboarding::is_start_control(&interaction)
                     || matches!(
                         route_interaction(&self.interactions.router, &interaction, None),
                         RoutedInteraction::Slash {

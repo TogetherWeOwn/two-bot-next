@@ -112,6 +112,11 @@ can be used, or **unknown** when settings or Discord evidence cannot be
 verified. The result reflects access at the time of the check. Leaving the
 option off shows the configured destination without querying Discord access.
 
+## Reopen onboarding from #start-here
+
+- After deployment, check pins and search channel history for an older unpinned **Open onboarding** post. If a post exists, pin it. Otherwise run `two-bot commands onboarding-entry CHANNEL_ID --apply` with the [command CLI bindings](command-publish.md). Add `--allow-live-guild` in TWO. Pin the reported message. To roll back, delete the post.
+- For smoke, accept the rules, open the private picker as a regular member and complete a pick. Confirm both [onboarding counters](observability-event-catalog.md#gateway-metric-event-labels) increase in [`/ops/metrics`](runbook.md#logs-and-keepalive). Use scrape history across restarts.
+
 ## Prompt decisions
 
 `decide_prompt` (`crates/core/src/onboarding.rs:157`) runs in legacy check
