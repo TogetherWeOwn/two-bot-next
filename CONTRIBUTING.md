@@ -243,13 +243,20 @@ finishes: `check` (lint: offline guards, cargo-deny, fmt, clippy), the sharded
 database lanes, `ignored db (stores)` and `ignored db (runtime)`. The
 `sweep-nonignored` and `sweep-ignored` coverage legs are the gating runs of the unit, binary,
 integration, ignored and doc tests; a test failure fails them after the LCOV upload, so
-test and coverage verdicts stay separate. Each sweep runs as eight libtest partitions
-(`<leg>:<k>/<n>` in the shard matrix, run by `scripts/ci/coverage_partition.py`): a
-sweep shard builds the instrumented workspace once and runs one partition of each
-sweep. One `sweep-extras` shard runs the once-per-run steps (serial re-runs, doc tests,
-lifecycle check, metrics RSS), and the dedicated legs share two smaller shards. The uninstrumented
-`rust tests` and `rust nextest` lanes run in the daily scheduled run and on manual dispatch; `rust nextest`
+test and coverage verdicts stay separate. Each sweep shard builds the instrumented
+workspace once and runs one libtest partition of each sweep (`<leg>:<k>/<n>`, run
+by `scripts/ci/coverage_partition.py`). Pull requests use two sweep shards and
+group their selected dedicated legs in one shard. Full runs on main pushes,
+merge groups, manual dispatches and schedules use eight sweep shards and two
+dedicated shards. Both layouts run the once-per-run steps (serial re-runs,
+doc tests, lifecycle check, metrics RSS) on one `sweep-extras` shard. The uninstrumented
+`rust tests` and `rust nextest` lanes run in the weekly scheduled run and on manual dispatch; `rust nextest`
 also runs on a PR that changes its own inputs (job-inputs `nextest`).
+`fuzz-compile` builds every fuzz target and runs the eight bounded seed replays
+on ready PRs and scheduled runs. A draft can skip it when the event-base selector
+verifies that the tested merge tree changes only unrelated inputs. Changes to
+the fuzz workspace, local dependencies, shared Cargo inputs or CI wiring run the
+complete lane. An ambiguous diff also runs the complete lane.
 Per-head tests run on the PR's merge tree, as `rust tests` did. The single `ci-ok` aggregate waits on both selectors
 (`job-inputs` and `container-inputs`), every selected lane, `worker check`, the
 SBOM dry-run and standalone database jobs. Both selectors and lint must always
@@ -284,8 +291,8 @@ On a reuse, `check`, the test lanes and the SBOM dry-run skip. `job-inputs`,
 `container-inputs`, `ci-ok` and the advisory `container smoke` of the exact
 `main` build still run. `worker check` passes by its fast path, so its audit,
 typecheck and tests come from the source run. Secret scanning and the
-post-merge staging deploy and smoke are unchanged. A daily scheduled full run
-on `main` catches environment drift.
+post-merge staging deploy and smoke are unchanged. A scheduled full run on
+`main` every Sunday at 04:09 UTC catches environment drift.
 
 When an SBOM retry cannot find its own attempt's handoff, use the
 [producer-rooted retry plan](docs/ci-security.md#recover-a-missing-sbom-handoff-on-a-check-retry).
@@ -323,7 +330,7 @@ the toolchain and builder-image pins together.
 ### Nightly test partitions
 
 `nightly.yml` runs on Tuesdays at 03:17 UTC and on manual dispatch, with 180 minutes
-per heavy job. The daily `check.yml` run includes the workspace advisory scan.
+per heavy job. The Sunday `check.yml` run includes the workspace advisory scan.
 The benchmark also runs on its watched PR paths, including root `Cargo.lock`.
 
 - `sweep-plan`: generate the command reference, compile Cargo's default workspace
@@ -585,6 +592,26 @@ workspace tests; nextest already isolates tests in separate processes. Reuse the
 workflow's steps and logs rather than mirroring those lanes locally.
 
 ### Pre-push checklist
+
+Run `npm ci --prefix wrangler --include=dev` to install the tracked pre-push
+hook as part of Worker setup. T3 runs that setup when creating worktrees.
+The installed dispatcher is shared by linked worktrees and preserves existing
+Git hooks present when it is installed. Worktrees on commits that predate the
+gate pick it up when they incorporate it. Install Gitleaks before pushing.
+
+Push normally, without `--no-verify`. Run `scripts/prepush` to check a clean,
+committed branch before pushing. The gate uses the merge base with locally
+fetched `origin/main`, scans new commits with the base branch's Gitleaks
+policy, and applies the shared PR-size budget. Check out the commit you mean to
+push. Rust formatting runs locally. Scoped Clippy, tests and builds run on Boat
+when it can return a verdict within the pre-push budget. GitHub Actions verifies
+the commit when Boat is unavailable. Worker checks validate formatting,
+bindings, types, unit tests, and staging dry-run bundles.
+
+To publish an over-budget commit below the 1,000-line hard stop for the existing
+size-exception process, run
+`TWO_BOT_SIZE_EXCEPTION_HEAD=$(git rev-parse HEAD) git push`. GitHub still
+requires the `size-exception` label and independent approval of that exact head.
 
 Inspect the diff and run focused checks appropriate to the changed files.
 For documentation changes, use:

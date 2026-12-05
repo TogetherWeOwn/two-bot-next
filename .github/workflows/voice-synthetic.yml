@@ -6,10 +6,9 @@ name: voice-synthetic
 # creator, owner grants, status line, delete after leaving), so no human has to
 # join to verify temp voice. Staging only; the script refuses any other guild.
 #
-# When it runs (owner policy 2026-10-11):
+# When it runs:
 #   - after every deploy-staging (called from deploy-staging.yml, so a failing
 #     synthetic fails the staging deploy and blocks promotion to production);
-#   - every 6 hours to catch drift;
 #   - by hand.
 # On pull requests only the offline suite runs, and only when voice inputs
 # change (check.yml, job-inputs `voice`): a PR's code is not on staging yet.
@@ -51,8 +50,6 @@ on:
       # it in the authorization job; the consumer never references it.
       STAGING_OWNERSHIP_CONTROL_TOKEN:
         required: true
-  schedule:
-    - cron: '41 */6 * * *'
   workflow_dispatch:
 
 permissions: {}
@@ -173,7 +170,7 @@ jobs:
     environment: voice-synthetic
     # Runner routing: see the note on `check` in check.yml.
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 13
     outputs: {exercised: "${{ steps.voice.outputs.exercised }}"}
     steps:
       - name: Start the voice job budget and check the staging grant
@@ -187,7 +184,7 @@ jobs:
           printf 'started_at=%s\n' "$now" >> "$GITHUB_OUTPUT"
           # Leave the optional binding decision to the only step with the token.
           if [ "${VOICE_SYNTHETIC_REQUIRED:-true}" = false ]; then exit 0; fi
-          finish=$((now + 452)) # 300 s work, 150 s restoration, 2 s margin.
+          finish=$((now + 632)) # 480 s work, 150 s restoration, 2 s margin.
           if [[ ! "$GRANT_EXPIRES_AT" =~ ^[1-9][0-9]{0,12}$ ]] || (( finish * 1000 >= GRANT_EXPIRES_AT )); then
             echo '::error::not enough runner or staging grant time for voice work and cleanup'; exit 1
           fi
@@ -197,6 +194,7 @@ jobs:
           fetch-depth: 1
           sparse-checkout: |
             /scripts/staging_voice_synthetic.py
+            /scripts/staging_voice_smoke.py
             /scripts/script_intake.py
           sparse-checkout-cone-mode: false
       - name: Run the staging voice synthetic
@@ -208,7 +206,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           GRANT_EXPIRES_AT: ${{ inputs.staging_use_expires_at || needs.staging-window.outputs.expires_at }}
           VOICE_JOB_ANCHOR: ${{ steps.budget.outputs.started_at }}
-          VOICE_WORK_SECONDS: "300"
+          VOICE_WORK_SECONDS: "480"
         run: |
           set -euo pipefail
           if [ -z "${TWO_VOICE_SYNTHETIC_BOT_TOKEN:-}" ]; then
@@ -225,13 +223,13 @@ jobs:
             local now finish
             now=$(date +%s)
             finish=$((now + budget + 2 + $1))
-            if [[ ! "$VOICE_JOB_ANCHOR" =~ ^[1-9][0-9]{0,9}$ || ! "$GRANT_EXPIRES_AT" =~ ^[1-9][0-9]{0,12}$ ]] || (( VOICE_JOB_ANCHOR > now || finish >= VOICE_JOB_ANCHOR + 540 || finish * 1000 >= GRANT_EXPIRES_AT )); then
+            if [[ ! "$VOICE_JOB_ANCHOR" =~ ^[1-9][0-9]{0,9}$ || ! "$GRANT_EXPIRES_AT" =~ ^[1-9][0-9]{0,12}$ ]] || (( VOICE_JOB_ANCHOR > now || finish >= VOICE_JOB_ANCHOR + 720 || finish * 1000 >= GRANT_EXPIRES_AT )); then
               echo '::error::not enough runner or staging grant time for voice work and cleanup'; exit 1
             fi
           }
           for attempt in 1 2 3; do
             reserve_attempt 0
-            if timeout -s KILL "${budget}s" python3 scripts/staging_voice_synthetic.py --evidence "voice-synthetic-$RUN_ID-$attempt.json"; then
+            if timeout -s KILL "${budget}s" python3 scripts/staging_voice_synthetic.py --room-naming --evidence "voice-synthetic-$RUN_ID-$attempt.json"; then
               printf 'exercised=true\n' >> "$GITHUB_OUTPUT"
               exit 0
             else

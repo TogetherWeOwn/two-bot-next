@@ -39,7 +39,7 @@ only, not deployed-state evidence:
   Audit deduplication alone does not prevent a preceding save upsert.
 - `crates/core/src/event_reminder_store.rs:64-112`: admission has a separate
   `event_reminders:<guild>` lock. These paths do **not** share one ordering today.
-- [Reminder contract](event-reminders.md): final 15 minutes, channel-only,
+- [Reminder contract](event-reminders.md): configured lead time (15 minutes by default), channel-only,
   suppressed pings, bounded full-roster or count-only fallback; permanent
   guild/event attempt fence, including uncertain delivery. Withdrawal must not
   restore the older oversized-message no-send behavior in other proposed docs.

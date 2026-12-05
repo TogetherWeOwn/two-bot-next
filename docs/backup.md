@@ -191,7 +191,7 @@ upload command; argv and child output never echoed):
 ## The format
 
 Gzipped NDJSON, one object per line: `manifest` / `row` / `end`. New dumps
-write **v20** (including Steam and music erasure cutoffs, durable voice-create reservations, the retention
+write **v21** (including guild event templates and reminder rules, Steam and music erasure cutoffs, durable voice-create reservations, the retention
 queues, the seasonal XP projection, the event store: voice capture plus
 presence capture plus member-capture deltas plus message/reaction capture
 plus thread lifecycle plus stage/interaction-observe/audit-log capture plus
@@ -204,7 +204,7 @@ pre-stream-ledger **v7**, pre-guild-counters **v8**, pre-epoch-claim **v9**,
 pre-tombstone **v10**, pre-registry **v11**, pre-event-voice **v12** and
 pre-starboard **v13**, pre-giveaways **v14**, pre-instance-windows **v15** and
 pre-attendance **v16**, pre-Voice Seeding **v17**, pre-Steam-cutoff **v18** and
-pre-music-cutoff **v19**.
+pre-music-cutoff **v19** and pre-event-tools **v20**.
 
 **0480 rollback:** A pre-0480 binary refuses v17 archives and cannot run member
 erasure or drain guild purges on the migrated schema, even with empty attendance
@@ -316,6 +316,7 @@ versioned additions introduced later:
 | v18 | May omit Steam erasure cutoffs |
 | v19 | Full inventory. Restore clears derived Steam links and games and keeps the latest erasure cutoff from the archive or destination. |
 | v20 | Adds music erasure cutoffs. Restore keeps the latest cutoff for each guild and member digest. Favorites and naming preferences are excluded from logical archives and cleared on restore. |
+| v21 | Adds guild event templates and reminder rules. Restoring a v20 or earlier archive clears these guild settings and returns reminders to their default timing. |
 
 These are narrow waivers, not permission to omit arbitrary tables. An
 incomplete new archive refuses at inspection. The frozen 85-table v4 fixture

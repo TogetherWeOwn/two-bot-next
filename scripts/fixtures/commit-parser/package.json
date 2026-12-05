@@ -4,6 +4,6 @@
   "private": true,
   "description": "Pinned release-please parser used by the commit-parse guard CI steps.",
   "dependencies": {
-    "release-please": "17.6.0"
+    "release-please": "17.9.0"
   }
 }

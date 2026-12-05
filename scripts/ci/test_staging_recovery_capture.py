@@ -104,6 +104,16 @@ class StagingRecoveryCaptureTests(unittest.TestCase):
                     "cutover_ledger": [{"version": version}],
                 }), covered)
 
+    def test_guild_event_tools_is_required_after_0506(self):
+        table = "public.guild_event_tools"
+        for version, covered in ((505, True), (506, False)):
+            with self.subTest(version=version):
+                self.assertEqual(capture.expected_objects_covered({
+                    "missing_expected": [table],
+                    "absent_expected": [table],
+                    "cutover_ledger": [{"version": version}],
+                }), covered)
+
     def test_pinned_recipient_capture_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
             key = Path(directory) / "key.pem"

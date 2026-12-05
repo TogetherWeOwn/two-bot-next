@@ -647,8 +647,8 @@ branch protection. The existing advisory ownership policy is unchanged.
 
 Both commit-parser consumers stage the reviewed manifest and lockfile from
 `scripts/fixtures/commit-parser/` into their own `RUNNER_TEMP` directories and run
-`npm ci --ignore-scripts --no-audit --no-fund`. The exact `release-please` version
-remains 17.6.0; transitive registry tarballs carry integrity hashes. The fixture
+`npm ci --ignore-scripts --no-audit --no-fund`. The fixture pins `release-please`
+17.9.0, and transitive registry tarballs carry integrity hashes. The fixture
 has no lifecycle scripts or application dependencies, and the PR-lint sparse
 checkout includes both fixture files. The existing fixture-only `adhoc-packages`
 suppressions and read-only job grants are unchanged. This installation is not a
@@ -687,9 +687,9 @@ authorize them. GitHub retains the original actor on a rerun and may report a
 different triggering actor. Reruns, off-main refs, fork PRs and off-list actors
 use the existing fallback. Merge groups also use their existing fallback
 because the event cannot identify the head repository of each included PR.
-The `rust-tests` job keeps its same-repository PR guard and runs only on
-schedules and dispatches. A Boat limit can delay or refuse an assigned job
-even after the queue switch changes.
+The `rust-tests` job keeps its same-repository PR guard and runs only on the
+weekly schedule and manual dispatch. A Boat limit can delay or refuse an
+assigned job even after the queue switch changes.
 
 The `ignored-db-runtime` job (`ignored db (runtime)`) can use the 2 vCPU
 Blacksmith runner through `CI_BLACKSMITH_2VCPU` for same-repository PRs and
