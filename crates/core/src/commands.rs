@@ -683,6 +683,12 @@ pub fn core_commands() -> Vec<CommandDefinition> {
     ]
 }
 
+pub(crate) const NEXT_EVENT_COMMAND: &str = "next-event";
+
+pub(crate) fn next_event_command() -> CommandDefinition {
+    CommandDefinition::new(NEXT_EVENT_COMMAND, "Link the next event privately.")
+}
+
 pub(crate) fn home_stats_command() -> CommandDefinition {
     let choices = ["Day", "Week", "Month"].map(|name| CommandChoice {
         name: name.to_owned(),

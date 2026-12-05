@@ -460,7 +460,7 @@ fn write_option_rows(output: &mut String, prefix: &str, options: &[CommandOption
 
 fn render_commands() -> String {
     let mut commands = InteractionRouter::new(RouterGates {
-        configured_guild: None,
+        configured_guild: two_bot_core::TWO_GUILD_ID.parse().ok(),
         scorecard: true,
         automations: true,
         announcements: true,
