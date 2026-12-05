@@ -1432,7 +1432,7 @@ satisfy the staging-first check, so promotion still needs a `staging` action upl
 | Action | What it does |
 |---|---|
 | `staging` | Uploads the SHA to `two-music-staging`. Default to pool 0 with public routing disabled. Set `staging_interactions` to enable pool 2 and its signed Discord interactions on the staging Workers.dev hostname while production has never held the shared apps. |
-| `production` | Staging-first: staging must serve the SHA from a successful first-attempt `staging` run of this workflow. If the committed production `MUSIC_POOL_SIZE` is above 0, that same staging version must serve a pool of 0, because both deployments use the same three Discord apps. A pool of 0 does not prove that containers have exited, so confirm that first. Then uploads the SHA to `two-music-production`. |
+| `production` | Staging must serve the SHA from a successful first-attempt `staging` run of this workflow. Before arming a production pool, the guard requires that staging version to serve pool 0 and checks Cloudflare for a current stopped record for every known staging player. Then uploads the SHA to `two-music-production`. |
 | `drain` | Production must already serve the SHA, uploaded by a `production` or `drain` run of this workflow (even one that failed after uploading), so drain never ships new code. CI is not rechecked, so a later CI rerun cannot block rollback. Redeploys it with `MUSIC_POOL_SIZE` 0: renewals are refused and every identity's container exits. Confirm in Cloudflare that every music container has exited. |
 
 The initial active production pool has one player. Two-bot declares
@@ -1498,6 +1498,9 @@ Clear the Discord endpoint URLs when handing off the apps.
    plan; `two-bot db roles verify` must read 0.
 2. Qualify Discord playback and controls against production NNTune in staging
    while production has no Music Worker and the source pool remains zero.
+   Drain staging and verify current stopped records for every known player.
+   If Cloudflare has lost a player's record, repeat the protected rehearsal
+   and drain while staging can still arm.
 3. Keep the two-bot Music flag off while provisioning the dormant production
    Music Worker. With staging disarmed, use `deploy-music-production.yml`
    `staging` then `production` at the same reviewed pool-zero SHA.
@@ -1508,8 +1511,8 @@ Clear the Discord endpoint URLs when handing off the apps.
 5. Hand the apps over with staging `MUSIC_POOL_SIZE` 0 and staging routing
    disabled. Clear the staging Discord interaction endpoints. The promotion
    guard matches current stopped records to every known player in the serving
-   staging `MusicBot` namespace. Rehearse and drain while staging can still arm
-   the players. Keep production at pool 0 until the stopped records pass.
+   staging `MusicBot` namespace. Keep production at pool 0 until those
+   records pass on the exact staging upload used for promotion.
 6. Activate in two reviewed changes. First, deploy the production container and
    `MUSIC_POOL_SIZE = "1"` through `staging` then `production` using the same
    SHA. Point identity 1's Interactions Endpoint URL at the production route

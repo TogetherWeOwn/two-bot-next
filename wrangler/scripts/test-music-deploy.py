@@ -19,6 +19,15 @@ spec.loader.exec_module(music)
 
 SHA = "a" * 40
 REPO = "TogetherWeOwn/two-bot-next"
+VERSION = "11111111-2222-4333-8444-555555555555"
+APP = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+NS = "b" * 32
+S1, S2 = "1" * 64, "2" * 64
+APP_PATH = f"/containers/applications/{APP}"
+APPLICATIONS = "/containers/applications?per_page=100"
+OBJECTS = f"/workers/durable_objects/namespaces/{NS}/objects?limit=100"
+INSTANCES = f"{APP_PATH}/instances-v2?per_page=100"
+STOP = "2026-01-02T03:04:05Z"
 
 
 def version(tag=SHA, message="music staging run 42", bindings=()):
@@ -36,6 +45,34 @@ def run(**overrides):
             "head_repository": {"full_name": REPO}, "display_title": f"music staging {SHA}",
             "run_attempt": 1, "status": "completed", "conclusion": "success"}
     return base | overrides
+
+
+def stage_binding(**overrides):
+    return {"name": "MUSIC_BOT", "type": "durable_object_namespace", "class_name": "MusicBot",
+            "namespace_id": NS} | overrides
+
+
+def staging(*bindings):
+    return version(bindings=list(bindings) + [stage_binding()]) | {"id": VERSION}
+
+
+def player(actor, *, state="stopped", stopped=STOP, **overrides):
+    return {"id": actor, "application_id": APP, "status": {"state": state, "updated_at": stopped}} | overrides
+
+
+def envelope(result, **info):
+    return {"success": True, "errors": [], "result": result, "result_info": info}
+
+
+def player_evidence():
+    return {APPLICATIONS: envelope([
+                {"id": "production", "durable_objects": {"namespace_id": "c" * 32}},
+                {"id": APP, "durable_objects": {"namespace_id": NS}},
+            ]),
+            OBJECTS: envelope([{"id": S1, "hasStoredData": True}, {"id": S2, "hasStoredData": True}]),
+            INSTANCES: envelope([player(S1), player(S2)]),
+            f"{APP_PATH}/instances/{S1}": envelope(player(S1)),
+            f"{APP_PATH}/instances/{S2}": envelope(player(S2))}
 
 
 class MusicDeployTest(unittest.TestCase):
@@ -77,15 +114,141 @@ class MusicDeployTest(unittest.TestCase):
         self.assertEqual(music.live_pool(version(bindings=[pool("0")])), 0)
         self.assertEqual(music.live_pool(version(bindings=[pool("3")])), 3)
         self.assertIsNone(music.live_pool(version(bindings=[pool(None, "secret_text")])))
+        self.assertIsNone(music.live_pool(version(bindings=[pool("invalid")])))
+        self.assertIsNone(music.live_pool(version(bindings=[None])))
         self.assertIsNone(music.live_pool({}))
 
     def test_production_pool_needs_a_drained_staging(self):
-        music.require_handoff(0, None)
-        music.require_handoff(3, version(bindings=[pool("0")]))
-        music.require_handoff(3, version())
-        for staging in (None, version(bindings=[pool("1")]), version(bindings=[pool(None, "secret_text")])):
-            with self.subTest(staging=staging), self.assertRaises(music.Refused):
-                music.require_handoff(3, staging)
+        with mock.patch.object(music, "cloudflare_evidence") as read:
+            music.require_handoff(0, None)
+            for candidate in (None, staging(pool("1")), staging(pool(None, "secret_text")), staging(pool("invalid"))):
+                with self.subTest(candidate=candidate), self.assertRaisesRegex(music.Refused, "drain it"):
+                    music.require_handoff(3, candidate)
+            read.assert_not_called()
+
+    def test_promote_requires_the_protected_run_and_fresh_exits_for_all_staging_players(self):
+        evidence = player_evidence()
+        unrelated, app = evidence[APPLICATIONS]["result"]
+        evidence[APPLICATIONS] = envelope([unrelated], next_page_token="app-2")
+        evidence[f"{APPLICATIONS}&page_token=app-2"] = envelope([app], page_token="app-2")
+        evidence[INSTANCES] = envelope([player(S1)], next_page_token="next/+page")
+        evidence[f"{INSTANCES}&page_token=next%2F%2Bpage"] = envelope([player(S2)], page_token="next/+page")
+        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
+        root = f"https://api.cloudflare.com/client/v4/accounts/{env['CLOUDFLARE_ACCOUNT_ID']}"
+        fetched = []
+
+        def read(request):
+            self.assertTrue(request.full_url.startswith(root))
+            self.assertEqual(request.get_header("Cache-control"), "no-cache")
+            self.assertEqual(request.get_method(), "GET")
+            path = request.full_url.removeprefix(root)
+            fetched.append(path)
+            response = io.BytesIO(json.dumps(evidence[path]).encode())
+            response.status = 200
+            return response
+
+        candidate = staging(pool("0"))
+        with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", side_effect=read), \
+                mock.patch.object(music, "served", return_value=candidate) as served, \
+                mock.patch.object(music.subprocess, "run") as gh, mock.patch.object(music, "verify_followups"), \
+                mock.patch.object(music, "committed_pool", return_value=3), \
+                mock.patch.object(music, "CONFIG", str(HERE.parent / "music.wrangler.toml")):
+            args = ["promote", "--sha", SHA, "--repo", REPO]
+            gh.return_value.stdout = json.dumps(run(conclusion="failure"))
+            self.assertEqual(music.main(args), 1)
+            self.assertEqual(fetched, [])
+            served.reset_mock()
+            gh.return_value.stdout = json.dumps(run())
+            self.assertEqual(music.main(args), 0)
+            self.assertEqual(served.call_args_list, [mock.call("staging"), mock.call("staging")])
+            gh.assert_called_with(["gh", "api", f"repos/{REPO}/actions/runs/42/attempts/1"],
+                                  check=True, capture_output=True, text=True)
+            self.assertEqual(set(fetched), set(evidence))
+
+    def test_production_refuses_missing_active_stale_or_wrong_staging_exit_evidence(self):
+        candidate = staging()
+        cases = [
+            (APPLICATIONS, envelope([{"id": APP, "durable_objects": {"namespace_id": "c" * 32}}]),
+             "application is missing"),
+            (OBJECTS, envelope([], cursor="repeated"), "incomplete"),
+            (INSTANCES, envelope([], page_token="wrong-page"), "incomplete"),
+            (INSTANCES, envelope([player(S1), player(S2, state="running")]), "active"),
+            (INSTANCES, envelope([player(S1), player(S2, state="stopping")]), "active"),
+            (INSTANCES, envelope([player(S1), player(S2, state="inactive")]), "active"),
+            (INSTANCES, envelope([player(S1), player(S2, application_id="production")]), "active"),
+            (INSTANCES, envelope([player(S1), player(S2, started_at="2026-01-03T00:00:00Z")]), "current"),
+            (f"{APP_PATH}/instances/{S2}", envelope(None), "current"),
+            (f"{APP_PATH}/instances/{S2}", envelope(player(S1)), "current"),
+            (f"{APP_PATH}/instances/{S2}", envelope(player(S2, state="running")), "current"),
+            (f"{APP_PATH}/instances/{S2}", envelope(player(S2, stopped="2026-01-01T00:00:00Z")), "stale"),
+            (f"{APP_PATH}/instances/{S2}", envelope(player(S2, stopped="2999-01-01T00:00:00Z")), "current"),
+            (f"{APP_PATH}/instances/{S2}", envelope(player(S2, stopped="2026-01-02T03:04:05")), "timestamp"),
+        ]
+        for path, replacement, expected in cases:
+            evidence = player_evidence() | {path: replacement}
+            if path == OBJECTS:
+                evidence[f"{OBJECTS}&cursor=repeated"] = replacement
+            with self.subTest(path=path, expected=expected), \
+                    mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__), \
+                    self.assertRaisesRegex(music.Refused, expected):
+                music.require_handoff(3, candidate)
+
+    def test_persisted_player_missing_from_list_needs_a_direct_exit_record(self):
+        evidence = player_evidence() | {INSTANCES: envelope([player(S1)])}
+        with mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__):
+            music.verify_player_exits(NS, APP)
+            evidence[f"{APP_PATH}/instances/{S2}"] = envelope(None)
+            with self.assertRaisesRegex(music.Refused, "current exit evidence"):
+                music.verify_player_exits(NS, APP)
+            evidence[INSTANCES], evidence[OBJECTS] = envelope([]), envelope([])
+            with self.assertRaisesRegex(music.Refused, "missing exit evidence"):
+                music.verify_player_exits(NS, APP)
+
+    def test_served_version_must_match_the_deployment(self):
+        deployment = {"versions": [{"version_id": VERSION, "percentage": 100}]}
+        with mock.patch.object(music, "wrangler", side_effect=[deployment, version()]):
+            with self.assertRaisesRegex(music.Refused, "different staging music Worker version"):
+                music.served("staging")
+
+    def test_handoff_requires_the_same_serving_version_and_staging_namespace(self):
+        candidate = staging()
+        for binding in (stage_binding(script_name="two-music-production"), stage_binding(environment="production")):
+            wrong = version(bindings=[binding]) | {"id": VERSION}
+            with self.assertRaisesRegex(music.Refused, "staging version has no unambiguous"):
+                music.require_handoff(3, wrong)
+        evidence = player_evidence()
+        with mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__), \
+                mock.patch.object(music, "served", return_value=staging(pool("1")) | {"id": "replacement"}), \
+                self.assertRaisesRegex(music.Refused, "serving staging version changed"):
+            music.require_handoff(3, candidate)
+
+    def test_cloudflare_durable_object_roster_accepts_success_without_errors_array(self):
+        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
+        objects = [{"id": S1, "hasStoredData": True}]
+        path = f"/workers/durable_objects/namespaces/{NS}/objects"
+        response = {"success": True, "result": objects, "result_info": {"count": 1, "cursor": ""}}
+        with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open") as open_response:
+            for envelope_fields in (response, response | {"errors": None}):
+                with self.subTest(envelope_fields=envelope_fields):
+                    reply = io.BytesIO(json.dumps(envelope_fields).encode())
+                    reply.status = 200
+                    open_response.return_value = reply
+                    self.assertEqual(music.inventory(path, "cursor", "cursor", "limit"), objects)
+
+    def test_cloudflare_player_readback_refuses_unavailable_or_malformed_responses(self):
+        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
+        with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open") as open_response:
+            for body in (b"{", b'{"success":false,"errors":[]}', b'{"success":true,"errors":[{}]}',
+                         b'{"success":true,"errors":{}}', b'{"success":true,"errors":false}',
+                         b" " * ((2 << 20) + 1)):
+                reply = io.BytesIO(body)
+                reply.status = 200
+                open_response.return_value = reply
+                with self.assertRaisesRegex(music.Refused, "readback is unavailable or malformed"):
+                    music.cloudflare_evidence(INSTANCES)
+            open_response.side_effect = urllib.error.HTTPError("https://api.cloudflare.com", 404, "missing", {}, None)
+            with self.assertRaisesRegex(music.Refused, "readback is unavailable or malformed"):
+                music.cloudflare_evidence(INSTANCES)
 
     def test_cli_refuses_a_short_sha_before_reading_cloudflare(self):
         for check in ("live", "promote", "drain"):
