@@ -8,8 +8,9 @@
 # message "music qualify run <id>", which deploy-music-production's staging-first
 # check never accepts, so production promotion still needs that workflow's own
 # staging upload.
+# For the Phase 12 rehearsal, arm all three players for four fixture voice rooms.
 name: deploy-music-staging
-run-name: music qualify ${{ github.sha }} (${{ inputs.joins }} joins)
+run-name: music qualify ${{ github.sha }} (${{ inputs.saturation_channels != '' && 'saturation' || format('{0} joins', inputs.joins) }})
 
 on:
   workflow_dispatch:
@@ -20,9 +21,13 @@ on:
         default: "1"
         required: true
       channel_id:
-        description: TWO Staging voice channel ID for the synthetic joins
+        description: TWO Staging voice channel ID (the first room for saturation)
         type: string
         required: true
+      saturation_channels:
+        description: Three additional TWO Staging voice channel IDs, comma-separated, for the saturation rehearsal
+        type: string
+        required: false
 
 permissions: {}
 
@@ -61,8 +66,10 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           MUSIC_BOT_TOKEN_1: ${{ secrets.MUSIC_STAGING_S1_TOKEN }}
           MUSIC_BOT_TOKEN_2: ${{ secrets.MUSIC_STAGING_S2_TOKEN }}
+          MUSIC_BOT_TOKEN_3: ${{ inputs.saturation_channels != '' && secrets.MUSIC_STAGING_S3_TOKEN || 'disarmed' }}
           MUSIC_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
           MUSIC_SMOKE_CHANNEL_ID: ${{ inputs.channel_id }}
+          SATURATION_CHANNELS: ${{ inputs.saturation_channels }}
           JOINS: ${{ inputs.joins }}
           GH_TOKEN: ${{ github.token }}
           WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/two-music-wrangler.jsonl
@@ -74,8 +81,21 @@ jobs:
           if (( JOINS > 50 )); then echo "::error::joins must be 1 to 50"; exit 1; fi
           if ! [[ "$MUSIC_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ && "$MUSIC_SMOKE_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
           if [[ -z "$MUSIC_BOT_TOKEN_1" || -z "$MUSIC_BOT_TOKEN_2" ]]; then exit 1; fi
-          listener_token=$MUSIC_BOT_TOKEN_2
-          unset MUSIC_BOT_TOKEN_2
+          player_1=$MUSIC_BOT_TOKEN_1 player_2=$MUSIC_BOT_TOKEN_2 player_3=$MUSIC_BOT_TOKEN_3
+          unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2 MUSIC_BOT_TOKEN_3
+          pool=1
+          if [[ -n "$SATURATION_CHANNELS" ]]; then
+            if [[ "$JOINS" != 1 || -z "$player_3" || "$player_3" == disarmed ]] ||
+               ! [[ "$SATURATION_CHANNELS" =~ ^[1-9][0-9]{16,19}(,[1-9][0-9]{16,19}){2}$ ]]; then
+              echo "::error::saturation needs joins=1, S3 and three additional staging voice IDs"; exit 1
+            fi
+            MUSIC_SMOKE_CHANNEL_ID+=",$SATURATION_CHANNELS"
+            if [[ $(tr ',' '\n' <<< "$MUSIC_SMOKE_CHANNEL_ID" | sort -u | wc -l) != 4 ]]; then exit 1; fi
+            pool=3
+          else
+            listener_token=$player_2
+            player_2=disarmed
+          fi
           # The Discord apps are shared: never arm while production may hold them.
           # Durable evidence first: production music deploys only through
           # deploy-music-production, which has never run a production or drain action.
@@ -90,18 +110,22 @@ jobs:
           MUSIC_SMOKE_AUTH=$(openssl rand -hex 32)
           echo "::add-mask::$MUSIC_SMOKE_AUTH"
           export MUSIC_SMOKE_AUTH
-          # One deadline, inside the job's timeout, bounds the key and every join.
-          deadline=$(( $(date +%s) + 115 * 60 ))
-          # S2 never reaches Cloudflare: it is only the listener on this runner.
-          jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1, MUSIC_BOT_TOKEN_2: "disarmed", MUSIC_GUILD_ID, MUSIC_SMOKE_CHANNEL_ID}' > "$scratch/secrets.json"
-          # The listener counts only media from S1's own announced SSRC.
-          MUSIC_LISTEN_FOR=$(printf 'header = "Authorization: Bot %s"\n' "$MUSIC_BOT_TOKEN_1" | \
-            curl --config - --silent --fail --max-time 10 https://discord.com/api/v10/users/@me 2> /dev/null | jq -er '.id')
-          if ! [[ "$MUSIC_LISTEN_FOR" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
-          export MUSIC_LISTEN_FOR
-          unset MUSIC_BOT_TOKEN_1
-          # The listener runs the same worker image; this build also warms wrangler's.
-          docker build --quiet --file ../crates/music-worker/Dockerfile --tag two-music-listener .. > /dev/null
+          # Keep the key and qualification inside the job's timeout.
+          minutes=115
+          if [[ "$pool" == 3 ]]; then minutes=20; fi
+          deadline=$(( $(date +%s) + minutes * 60 ))
+          # A one-room join keeps S2 off Cloudflare and uses it as the runner's listener.
+          MUSIC_BOT_TOKEN_1=$player_1 MUSIC_BOT_TOKEN_2=$player_2 MUSIC_BOT_TOKEN_3=$player_3 \
+            jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1, MUSIC_BOT_TOKEN_2, MUSIC_BOT_TOKEN_3, MUSIC_GUILD_ID, MUSIC_SMOKE_CHANNEL_ID}' > "$scratch/secrets.json"
+          if [[ "$pool" == 1 ]]; then
+            # The listener counts only media from S1's own announced SSRC.
+            MUSIC_LISTEN_FOR=$(printf 'header = "Authorization: Bot %s"\n' "$player_1" | \
+              curl --config - --silent --fail --max-time 10 https://discord.com/api/v10/users/@me 2> /dev/null | jq -er '.id')
+            if ! [[ "$MUSIC_LISTEN_FOR" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
+            export MUSIC_LISTEN_FOR
+            docker build --quiet --file ../crates/music-worker/Dockerfile --tag two-music-listener .. > /dev/null
+          fi
+          unset player_1 player_2 player_3
           # workers.dev is on only for this armed upload; the disarm upload uses
           # the committed config, which turns it off again.
           python3 - <<'PY'
@@ -114,7 +138,7 @@ jobs:
           PY
           echo "uploaded=true" >> "$GITHUB_OUTPUT"
           npx --no-install wrangler deploy --config music.qualify.toml --env staging --keep-vars --containers-rollout=immediate \
-            --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:1 --var "MUSIC_SMOKE_EXPIRES_AT:$(( deadline * 1000 ))" \
+            --secrets-file "$scratch/secrets.json" --var "MUSIC_POOL_SIZE:$pool" --var "MUSIC_SMOKE_EXPIRES_AT:$(( deadline * 1000 ))" \
             --tag "$GITHUB_SHA" --message "music qualify run $GITHUB_RUN_ID"
           rm -- "$scratch/secrets.json"
           worker=$(jq -er 'select(.type == "deploy" and .worker_name == "two-music-staging") | .targets[0]' "$WRANGLER_OUTPUT_FILE_PATH")
@@ -131,6 +155,14 @@ jobs:
             sleep 5
           done
           sleep 15
+          if [[ "$pool" == 3 ]]; then
+            status=$(printf 'header = "Authorization: Bearer %s"\n' "$MUSIC_SMOKE_AUTH" | \
+              curl --config - --silent --max-time 420 --max-filesize 8192 --output "$scratch/receipt" \
+                --write-out '%{http_code}' --request POST "https://$worker/smoke" 2> /dev/null)
+            echo "saturation: HTTP $status"
+            python3 ../scripts/ci/music_gate.py saturation "$status" < "$scratch/receipt" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit
+          fi
           # Real playback always has a listener, and DAVE keys a group only once a second
           # member is in the call. S2 joins as a silent member and stays for every join.
           trap 'docker stop --time 15 music-listener > /dev/null 2>&1 || true; docker rm music-listener > /dev/null 2>&1 || true; rm -r -- "$scratch"' EXIT
@@ -192,9 +224,9 @@ jobs:
           echo "::add-mask::$MUSIC_SMOKE_AUTH"
           export MUSIC_SMOKE_AUTH
           # --keep-vars keeps operator-set staging vars; the pool and expiry are explicit.
-          # Secret bindings survive uploads, so overwrite the S1/S2 tokens too: later
+          # Secret bindings survive uploads, so overwrite all three tokens too: later
           # staging code never inherits them (launch then fails at Discord login).
-          jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed"}' > "$scratch/secrets.json"
+          jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed", MUSIC_BOT_TOKEN_3: "disarmed"}' > "$scratch/secrets.json"
           npx --no-install wrangler deploy --config music.wrangler.toml --env staging --keep-vars --containers-rollout=immediate \
             --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0 \
             --tag "$GITHUB_SHA" --message "music qualify run $GITHUB_RUN_ID disarmed"

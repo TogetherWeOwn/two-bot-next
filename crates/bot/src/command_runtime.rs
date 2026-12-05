@@ -646,10 +646,14 @@ impl CommandRuntime {
         );
         // No custom-command store exists on main yet: an empty slice is the
         // authoritative baseline (same as before LFG).
+        let mut router = router_with_commands(gates);
+        if let Some(application_id) = activation.application_id() {
+            router.enable_mod_preflight(application_id);
+        }
         let runtime = Self::build(
             pool,
             executor,
-            router_with_commands(gates),
+            router,
             self_roles,
             leveling,
             guild_id,
@@ -1238,6 +1242,7 @@ impl CommandRuntime {
                 if self.voice_owns_interaction(&interaction)
                     || crate::onboarding::owns_welcome_preview(&interaction)
                     || crate::onboarding::is_preview_control(&interaction)
+                    || crate::onboarding::is_start_control(&interaction)
                     || matches!(
                         route_interaction(&self.interactions.router, &interaction, None),
                         RoutedInteraction::Slash {
@@ -1950,6 +1955,12 @@ impl CommandRuntime {
             // The staff ledger read shares the member consumer's presence:
             // without it the immediate unavailable reply is kept.
             "moderation-recent" if self.member.is_some() => Some(HandlerId::ModerationRecent),
+            two_bot_core::router::MOD_PREFLIGHT_COMMAND
+                if self.interactions.router.mod_preflight_application()
+                    == Some(interaction.application_id.get()) =>
+            {
+                Some(HandlerId::ModPreflight)
+            }
             _ => None,
         };
         if owner != Some(handler) {
@@ -2116,6 +2127,14 @@ impl CommandRuntime {
                     interaction,
                 )
                 .await;
+            }
+            two_bot_core::router::MOD_PREFLIGHT_COMMAND => {
+                let reply = crate::member_runtime::mod_preflight_command::reply(
+                    &self.executor,
+                    interaction,
+                )
+                .await;
+                self.finish(interaction, reply).await;
             }
             _ => {}
         }

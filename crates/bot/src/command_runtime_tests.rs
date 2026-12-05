@@ -79,6 +79,8 @@ mod giveaway_create_entry_acceptance_tests;
 mod giveaway_list_facts_acceptance_tests;
 #[path = "home_stats_acceptance_tests.rs"]
 mod home_stats_acceptance_tests;
+#[path = "mod_preflight_acceptance.rs"]
+mod mod_preflight_acceptance;
 #[path = "privacy_action_scope_acceptance_tests.rs"]
 mod privacy_action_scope_acceptance_tests;
 #[path = "schedule_absolute_acceptance_tests.rs"]
@@ -785,6 +787,7 @@ async fn activation_boot_publishes_only_permitted_capabilities() {
             );
         }
         let prefixed = token.starts_with("Bot ");
+        assert_eq!(names.contains(&"mod-preflight"), self_roles);
         assert_eq!(
             names.contains(&"lfg-list"),
             staging,
@@ -981,7 +984,8 @@ async fn activation_boot_resumed_uses_current_clearance_and_checks_identity() {
                     "privacy",
                     "reopen",
                     "welcome-preview",
-                    "game-mix"
+                    "game-mix",
+                    "mod-preflight"
                 ],
                 "unrelated core commands remain; uncleared surfaces are replaced"
             );
@@ -1094,8 +1098,12 @@ async fn activation_boot_from_env_fixture() {
     }
     let runtime = runtime.expect("denied moderation must not disable unrelated commands");
     let defs = runtime.router().publish_set(&[]).unwrap();
-    let names: Vec<_> = defs.iter().map(|def| def.name.as_str()).collect();
+    let mut names: Vec<_> = defs.iter().map(|def| def.name.as_str()).collect();
     if expected == "narrowed" {
+        let preflight = two_bot_core::router::MOD_PREFLIGHT_COMMAND;
+        let paired = token == crate::activation::fixtures::LIVE_TOKEN;
+        assert_eq!(names.contains(&preflight), paired);
+        names.retain(|name| *name != preflight);
         assert_eq!(
             names,
             [
@@ -2797,6 +2805,9 @@ async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
     let metrics = ACKS.render(None);
     assert!(metrics.contains("two_bot_interaction_ack_seconds_count{kind=\"slash\"} 1\n"));
     assert!(metrics.contains("two_bot_interaction_ack_seconds_count{kind=\"component\"} 3\n"));
+    for sample in ACKS.interaction_ack_phases().samples {
+        assert_eq!(sample.count, if sample.kind == "slash" { 1 } else { 3 });
+    }
     for (outcome, count) in [("handled", 1), ("errored", 1), ("missed_3s_deadline", 1)] {
         assert!(metrics.contains(&format!(
             "two_bot_interaction_outcomes_total{{kind=\"slash\",command=\"help\",outcome=\"{outcome}\"}} {count}\n"
@@ -3773,9 +3784,13 @@ async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callba
         ],
     );
     let count = |n| {
-        assert!(ACKS.render(None).contains(&format!(
+        let metrics = ACKS.render(None);
+        assert!(metrics.contains(&format!(
             "two_bot_interaction_ack_seconds_count{{kind=\"slash\"}} {n}\n"
         )));
+        for sample in ACKS.interaction_ack_phases().samples {
+            assert_eq!(sample.count, if sample.kind == "slash" { n } else { 0 });
+        }
     };
     count(0);
     for member in [88, 89] {

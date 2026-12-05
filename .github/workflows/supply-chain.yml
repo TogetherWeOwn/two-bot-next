@@ -430,9 +430,8 @@ jobs:
       - name: Unit-test the lint
         run: python3 -m unittest discover -s .github/scripts -p 'test_pr_standards.py'
 
-      # release-please silently drops a commit its strict parser rejects, so the
-      # squash commit this PR becomes (title + body) must parse. Same library
-      # and version as the release action; see docs/releases.md.
+      # Use the pinned fixture to validate the PR's squash commit message
+      # (title and body) as a Conventional Commit. See docs/releases.md.
       - name: Check the squash commit parses for release notes
         if: steps.pr.outputs.event == 'pull_request'
         env:

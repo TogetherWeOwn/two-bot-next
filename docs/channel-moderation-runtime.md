@@ -57,6 +57,14 @@ retains durable uncertainty; cancellation never releases an ambiguous effect.
 
 ## Private inspection before acting
 
+`/mod-preflight` privately reports the bot's View Channel, Read Message History,
+Manage Messages, and Manage Channels permissions in the invoking text or
+announcement channel. The paired TWO home and staging bots use fresh Discord
+roles and overwrites to verify the caller's authority and evaluate permissions.
+If Discord withholds the channel, the command reports four denials only when
+the invocation confirms caller access and bot View Channel denial. Conflicting
+evidence gets a private retry message. The command performs no moderation writes.
+
 `/purge-preview count:1..100` uses the same Manage Messages gate, history page,
 canonical message IDs and pin/own-bot filtering as `/purge`. It lists up to
 `count` newest messages once; it does not refill past exclusions. The private
