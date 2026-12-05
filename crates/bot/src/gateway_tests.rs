@@ -36,6 +36,7 @@ mod custom_composition;
 mod dispatch_cause;
 mod duplicate_refusal;
 mod force_identify;
+mod guild_dispatch_capture;
 mod member_journey;
 mod onboarding;
 mod persistent;
