@@ -438,6 +438,7 @@ test("a cleanup 429 waits out a valid Retry-After across a reload, then deletes 
   const { make, calls, state, time, cards, ended } = setup(t, discord((call) => {
     if (call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}`) return Response.json(card(ID, BOT, MARKER));
     if (call.method === "DELETE" && limit !== null) {
+      time.now += 30_000; // Retry-After counts from the 429's arrival, not the alarm's start
       return Response.json({ retry_after: 600 }, { status: 429, headers: { "retry-after": limit } });
     }
     if (history(call)) return Response.json(page.splice(0));
@@ -448,13 +449,13 @@ test("a cleanup 429 waits out a valid Retry-After across a reload, then deletes 
   const fire = () => { state.alarm = null; return music.alarm(); };
   await fire();
   assert.deepEqual(deletes(calls), [ID]);
-  assert.deepEqual(cards().map((row) => [row.failures, row.due]), [[1, first + 10 * MINUTE]]);
+  assert.deepEqual(cards().map((row) => [row.failures, row.due]), [[1, first + 30_000 + 10 * MINUTE]]);
   music = make(); // a reload keeps the persisted retry
   time.now = state.alarm!; // the pre-claimed two-minute retry wakes once and rearms for Retry-After
   const count = calls.length;
   await fire();
   assert.equal(calls.length, count);
-  assert.equal(state.alarm, first + 10 * MINUTE);
+  assert.equal(state.alarm, first + 30_000 + 10 * MINUTE);
   limit = null;
   for (let wake = 0; wake < 8 && cards().length; wake++) {
     time.now = Math.max(time.now, state.alarm!);

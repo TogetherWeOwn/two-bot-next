@@ -834,8 +834,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     for (const card of cards) {
       const until = limited.get(card.identity);
       if (until === undefined) {
-        const wait = await this.#cleanCard(card, now);
-        if (wait !== undefined) limited.set(card.identity, now + wait);
+        const limit = await this.#cleanCard(card, now);
+        if (limit !== undefined) limited.set(card.identity, limit);
       } else this.sql.exec("UPDATE cards SET due = max(due, ?) WHERE marker = ?", until, card.marker);
     }
   }
@@ -845,6 +845,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
    * user in the channel carrying the exact marker, scanning history from the
    * create boundary to the scan's start.
    */
+  /** Returns when a rate-limited identity may next call Discord, or undefined if it was not rate limited. */
   async #cleanCard(card: Card, now: number): Promise<number | undefined> {
     const token = this.env[`MUSIC_BOT_TOKEN_${card.identity}`];
     try {
@@ -913,11 +914,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         console.error(JSON.stringify({ event: "music_card_cleanup_exhausted", failures, state: card.state,
           reason: error instanceof CleanupError ? error.message : "unexpected" }));
       }
-      // A valid Retry-After only ever extends the backoff; malformed timing keeps it.
+      // A valid Retry-After, counted from the 429's arrival, only ever extends the backoff; malformed timing keeps it.
       const wait = error instanceof CleanupError ? error.retryAfter : undefined;
+      const limit = wait === undefined ? undefined : Date.now() + wait;
       this.sql.exec("UPDATE cards SET failures = ?, alerted = ?, due = ? WHERE marker = ?",
-        failures, Number(exhausted || card.alerted === 1), now + Math.max(retryDelay(failures, now - card.ended), wait ?? 0), card.marker);
-      return wait;
+        failures, Number(exhausted || card.alerted === 1), Math.max(now + retryDelay(failures, now - card.ended), limit ?? 0), card.marker);
+      return limit;
     }
   }
 
@@ -943,9 +945,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const read = await this.#read(token, `/channels/${channel}`, "channel", UNKNOWN_CHANNEL);
     if (read === GONE) return null;
     const target = read as Record<string, unknown>;
-    const [server, member] = await Promise.all([
-      this.#read(token, `/guilds/${guild}`, "guild"), this.#read(token, `/guilds/${guild}/members/${self}`, "member"),
-    ]) as [Record<string, unknown>, Record<string, unknown>];
+    // One at a time, so a 429's Retry-After is never lost behind the other read's failure.
+    const server = await this.#read(token, `/guilds/${guild}`, "guild") as Record<string, unknown>;
+    const member = await this.#read(token, `/guilds/${guild}/members/${self}`, "member") as Record<string, unknown>;
     try {
       if (target.guild_id !== guild) return false;
       if (server.owner_id === self) return true;
