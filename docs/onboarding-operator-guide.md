@@ -114,6 +114,12 @@ option off shows the configured destination without querying Discord access.
 
 ## Reopen onboarding from #start-here
 
+Members can also run `/reopen` in the configured server away from the start
+panel. Leave `kind` blank to open Games in Legacy or Anchor mode and Session
+in Session mode. Members can still choose **Games** or **Session** explicitly.
+An unavailable choice returns private guidance. Opening the private picker
+makes no role or channel changes.
+
 - After deployment, check pins and search channel history for an older unpinned **Open onboarding** post. If a post exists, pin it. Otherwise run `two-bot commands onboarding-entry CHANNEL_ID --apply` with the [command CLI bindings](command-publish.md). Add `--allow-live-guild` in TWO. Pin the reported message. To roll back, delete the post.
 - For smoke, accept the rules, open the private picker as a regular member and complete a pick. Confirm both [onboarding counters](observability-event-catalog.md#gateway-metric-event-labels) increase in [`/ops/metrics`](runbook.md#logs-and-keepalive). Use scrape history across restarts.
 
