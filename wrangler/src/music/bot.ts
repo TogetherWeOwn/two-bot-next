@@ -311,7 +311,7 @@ export class MusicBot extends Container<MusicEnv> {
         void response.body?.cancel().catch(() => {});
         if (response.status === 412) return STALE;
         if (response.status === 410) return ENDED;
-        if (response.status === 409 && button.action === "previous") return "There is no previous track.";
+        if (response.status === 409 && button.action === "previous") return "The previous track is unavailable.";
         return response.status === 204 && !read ? null : UNAVAILABLE;
       }
       const body = await boundedBody(response, 1024, signal);

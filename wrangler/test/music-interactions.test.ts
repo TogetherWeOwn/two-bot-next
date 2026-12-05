@@ -273,6 +273,8 @@ test("MusicBot hands a press to its own epoch's running process and bounds the r
   }
   assert.equal(await bot(status(204)).instance.press(3, PRESS, Date.now()), ENDED); // the lease lapsed during the hand-off
   assert.equal(await bot(status(412)).instance.press(3, PRESS, LIVE), "This card is out of date. Use the newest one.");
+  const previous = { ...PRESS, customId: ID.replace("pause", "previous") };
+  assert.equal(await bot(status(409)).instance.press(3, previous, LIVE), "The previous track is unavailable.");
   assert.equal(await applied.instance.press(3, { ...PRESS, customId: ID.replace(MARKER, "0".repeat(20)) }, LIVE),
     "This card is out of date. Use the newest one.");
   // The container's own error text never reaches the clicker.
