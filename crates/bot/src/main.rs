@@ -432,17 +432,19 @@ async fn run(cli_args: &[String], row_staging: bool) {
         config.guild_id,
     );
 
+    let gateway_database_url = gateway_prerequisites(&config).ok().map(|(_, url, _)| url);
     let database_url = if row_staging {
         Some(row_staging_url(&config).unwrap_or_else(|| {
             tracing::error!("row staging requires a lane database and no Discord credentials");
             std::process::exit(1);
         }))
     } else {
-        gateway_prerequisites(&config).ok().map(|(_, url, _)| url)
+        gateway_database_url
     };
-    let store = match database_url {
-        Some(url) => match tokio::time::timeout(
-            std::time::Duration::from_secs(if row_staging { 120 } else { 30 }),
+    let open_feature_pool = async {
+        let url = database_url?;
+        let connect = tokio::time::timeout(
+            Duration::from_secs(if row_staging { 120 } else { 30 }),
             // Runtime is DML-only; the operator applies both store and gateway
             // migrations and the web contract before normal startup.
             async {
@@ -452,9 +454,8 @@ async fn run(cli_args: &[String], row_staging: bool) {
                 }
                 Ok::<_, two_bot_store::ConnectError>(store)
             },
-        )
-        .await
-        {
+        );
+        match logging::time_startup("feature_pool", connect).await {
             Ok(Ok(store)) => {
                 metrics_http::register_pool(store.pool().clone());
                 Some(store)
@@ -472,9 +473,29 @@ async fn run(cli_args: &[String], row_staging: bool) {
                 );
                 std::process::exit(1);
             }
-        },
-        None => None,
+        }
     };
+    // Warm the dedicated writer connection beside the other pools. Its
+    // gateway-task owner joins it, so HTTP serving can start while it connects.
+    let open_checkpoint_pool = gateway_database_url.map(|url| {
+        let url = url.to_owned();
+        tokio::spawn(
+            async move {
+                logging::time_startup(
+                    "checkpoint_pool",
+                    two_bot_cutover::connect(&url, gateway::GATEWAY_POOL_MAX, true),
+                )
+                .await
+            }
+            .in_current_span(),
+        )
+    });
+    // Normal runtime only opens connections here. Defer feature initialization
+    // and checkpoint reads until after the disable preflight.
+    let (store, voice_boot) = tokio::join!(
+        open_feature_pool,
+        gateway::connect_voice_runtime(&config, VoiceGates::from_env().enabled),
+    );
     let state = SharedState::new(
         Arc::clone(&gateway),
         store.as_ref().map(|s| s.pool().clone()),
@@ -714,11 +735,10 @@ async fn run(cli_args: &[String], row_staging: bool) {
             two_bot::event_capture::Capture::start(guild, db.pool().clone(), activity_drain.clone())
         })
         .unzip();
-    let (voice, flush_task) =
-        match build_voice_runtime(&config, VoiceGates::from_env().enabled, activity_drain).await {
-            Some((sink, flush)) => (Some(sink), Some(flush)),
-            None => (None, None),
-        };
+    let (voice, flush_task) = match build_voice_runtime(voice_boot, activity_drain).await {
+        Some((sink, flush)) => (Some(sink), Some(flush)),
+        None => (None, None),
+    };
     if let (Some(voice), Some(capture)) = (&voice, &capture) {
         voice.set_event_capture(capture.clone());
     }
@@ -754,9 +774,8 @@ async fn run(cli_args: &[String], row_staging: bool) {
 
     // Filled by the gateway task; read by the shared maintenance tick.
     let automod_slot: automod_gateway::Slot = Arc::default();
-    let gateway_task = if let Ok((token, url, guild_id)) = gateway_prerequisites(&config) {
+    let gateway_task = if let Ok((token, _, guild_id)) = gateway_prerequisites(&config) {
         let token = token.to_owned();
-        let url = url.to_owned();
         let failure_slot = state.failure.clone();
         let privileged_intent_grants = Arc::clone(&state.privileged_intent_grants);
         let state = Arc::clone(&gateway);
@@ -788,19 +807,21 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             ),
                         )
                     })?;
-                    // Feature work (onboarding, shared commands) holds connections
-                    // across Discord I/O: keep the ordered checkpoint writer on its
-                    // own single-connection pool so it can never be starved.
-                    let gateway_db =
-                        two_bot_cutover::connect(&url, gateway::GATEWAY_POOL_MAX, true)
-                            .await
-                            .map_err(|error| {
-                                step_failure(
-                                    FailureClass::GatewayPoolConnectFailed,
-                                    "gateway_pool_connect",
-                                    error,
-                                )
-                            })?;
+                    let gateway_db = open_checkpoint_pool
+                        .expect("configured gateway has a checkpoint pool result")
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(sqlx::Error::InvalidArgument(
+                                "checkpoint pool task failed".into(),
+                            ))
+                        })
+                        .map_err(|error| {
+                            step_failure(
+                                FailureClass::GatewayPoolConnectFailed,
+                                "gateway_pool_connect",
+                                error,
+                            )
+                        })?;
                     let pool = db.pool().clone();
                     let store = two_bot_cutover::gateway_session::GatewaySessionStore::new(
                         gateway_db.pool().clone(),
@@ -812,16 +833,32 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     ))
                     // Heartbeat refreshes never touch the writer's connection.
                     .with_refresh_pool(pool.clone());
-                    let saved = gateway::load_boot_session(&store).await.map_err(|error| {
-                        step_failure(FailureClass::CheckpointLoadFailed, "checkpoint_load", error)
-                    })?;
-                    let gates = two_bot_core::OnboardingGates::from_env().map_err(|_| {
-                        step_failure(
-                            FailureClass::OnboardingGatesInvalid,
-                            "onboarding_gates",
-                            sqlx::Error::InvalidArgument("invalid onboarding gates".into()),
+                    let load_checkpoint = async {
+                        logging::time_startup(
+                            "checkpoint_boot_state",
+                            gateway::load_boot_session(&store),
                         )
-                    })?;
+                        .await
+                        .map_err(|error| {
+                            step_failure(
+                                FailureClass::CheckpointLoadFailed,
+                                "checkpoint_load",
+                                error,
+                            )
+                        })
+                    };
+                    let gates = match two_bot_core::OnboardingGates::from_env() {
+                        Ok(gates) => gates,
+                        Err(_) => {
+                            // Inspect and discard an invalid checkpoint before refusing boot.
+                            let _ = load_checkpoint.await?;
+                            return Err(step_failure(
+                                FailureClass::OnboardingGatesInvalid,
+                                "onboarding_gates",
+                                sqlx::Error::InvalidArgument("invalid onboarding gates".into()),
+                            ));
+                        }
+                    };
                     // ONE router + REST executor + sqlx stores over the feature pool.
                     // Bad command env gates still park only the command surface.
                     // The ordered leveling path shares this runtime's
@@ -856,26 +893,54 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             &activation,
                         )
                     });
-                    if let Some(runtime) = &runtime {
-                        let vars: std::collections::HashMap<String, String> =
-                            std::env::vars().collect();
-                        let config =
-                            gateway_commands::GatewayCommandConfig::from_map_for_activation(
-                                guild_id,
-                                &vars,
-                                activation.permitted(
-                                    two_bot_core::activation::LiveCapability::Moderation,
+                    let load_state = async {
+                        let saved = load_checkpoint.await?;
+                        let leveling = runtime.as_ref().map(|runtime| runtime.leveling());
+                        let pipeline = Arc::new(
+                            logging::time_startup(
+                                "funnel_state",
+                                build_persistent_pipeline(
+                                    &store,
+                                    guild_id,
+                                    token.clone(),
+                                    leveling,
+                                    voice_cache,
                                 ),
                             )
+                            .await
                             .map_err(|error| {
                                 step_failure(
-                                    FailureClass::CustomCommandsInitFailed,
-                                    "custom_commands_config",
+                                    FailureClass::MilestonesLoadFailed,
+                                    "milestones_load",
                                     error,
                                 )
-                            })?;
-                        runtime
-                            .initialize_custom_commands(config)
+                            })?,
+                        );
+                        Ok::<_, gateway_failure::StepFailure>((saved, pipeline))
+                    };
+                    let initialize_commands = async {
+                        if let Some(runtime) = &runtime {
+                            let vars: std::collections::HashMap<String, String> =
+                                std::env::vars().collect();
+                            let config =
+                                gateway_commands::GatewayCommandConfig::from_map_for_activation(
+                                    guild_id,
+                                    &vars,
+                                    activation.permitted(
+                                        two_bot_core::activation::LiveCapability::Moderation,
+                                    ),
+                                )
+                                .map_err(|error| {
+                                    step_failure(
+                                        FailureClass::CustomCommandsInitFailed,
+                                        "custom_commands_config",
+                                        error,
+                                    )
+                                })?;
+                            logging::time_startup(
+                                "custom_command_context",
+                                runtime.initialize_custom_commands(config),
+                            )
                             .await
                             .map_err(|error| {
                                 step_failure(
@@ -884,53 +949,48 @@ async fn run(cli_args: &[String], row_staging: bool) {
                                     error,
                                 )
                             })?;
-                    }
-                    // Onboarding renders through that same executor: one shared
-                    // admission lane and pacing, never a private Discord client.
-                    // Its identity probe honors the mock REST seam through the
-                    // executor's `DISCORD_API_BASE` proxy. A parked command
-                    // runtime (bad env gates) parks onboarding too.
-                    let onboarding = match runtime.as_ref() {
-                        Some(runtime) => Some(Arc::new(
-                            onboarding::OnboardingRuntime::from_env(
-                                pool.clone(),
-                                runtime.executor(),
-                                guild_id,
-                            )
-                            .await
-                            .map_err(|_| {
-                                step_failure(
-                                    FailureClass::OnboardingInitFailed,
-                                    "onboarding_init",
-                                    sqlx::Error::InvalidArgument(
-                                        "onboarding initialization failed".into(),
+                        }
+                        // Onboarding renders through that same executor: one shared
+                        // admission lane and pacing, never a private Discord client.
+                        // Its identity probe honors the mock REST seam through the
+                        // executor's `DISCORD_API_BASE` proxy. A parked command
+                        // runtime (bad env gates) parks onboarding too.
+                        let onboarding = match runtime.as_ref() {
+                            Some(runtime) => Some(Arc::new(
+                                logging::time_startup(
+                                    "onboarding_identity",
+                                    onboarding::OnboardingRuntime::from_env(
+                                        pool.clone(),
+                                        runtime.executor(),
+                                        guild_id,
                                     ),
                                 )
-                            })?,
-                        )),
-                        None => {
-                            tracing::warn!("command runtime parked; onboarding runtime disabled");
-                            None
-                        }
+                                .await
+                                .map_err(|_| {
+                                    step_failure(
+                                        FailureClass::OnboardingInitFailed,
+                                        "onboarding_init",
+                                        sqlx::Error::InvalidArgument(
+                                            "onboarding initialization failed".into(),
+                                        ),
+                                    )
+                                })?,
+                            )),
+                            None => {
+                                tracing::warn!(
+                                    "command runtime parked; onboarding runtime disabled"
+                                );
+                                None
+                            }
+                        };
+                        Ok::<_, gateway_failure::StepFailure>(onboarding)
                     };
-                    let leveling = runtime.as_ref().map(|runtime| runtime.leveling());
-                    let pipeline = Arc::new(
-                        build_persistent_pipeline(
-                            &store,
-                            guild_id,
-                            token.clone(),
-                            leveling,
-                            voice_cache,
-                        )
-                        .await
-                        .map_err(|error| {
-                            step_failure(
-                                FailureClass::MilestonesLoadFailed,
-                                "milestones_load",
-                                error,
-                            )
-                        })?,
-                    );
+                    // The ordered checkpoint pool has a single connection, separate
+                    // from the feature pool used by Discord command setup. Finish
+                    // both before opening the shard or publishing its registry.
+                    let (loaded, onboarding) = tokio::join!(load_state, initialize_commands);
+                    let (saved, pipeline) = loaded?;
+                    let onboarding = onboarding?;
                     // Voice-session clock: register the pipeline's transition
                     // observer so witnessed joins stamp `voice.snapshot`
                     // `rooms[].occupied_since`. Always on and ungated like the

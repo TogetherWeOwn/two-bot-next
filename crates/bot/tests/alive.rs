@@ -24,7 +24,7 @@ use std::{
 
 use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use serde_json::{json, Value};
-use sqlx::{postgres::PgPoolOptions, ConnectOptions as _, PgPool};
+use sqlx::{postgres::PgPoolOptions, ConnectOptions as _, Executor as _, PgPool};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     net::{TcpListener, TcpStream},
@@ -753,10 +753,24 @@ async fn strict_boot_probes(db: &TestDb, api: &str, bots: &mut Vec<Bot>, logs: &
     let cases = [
         (saved, None, invalid_mode, invalid_gates),
         ("wss://remote.invalid", None, invalid_mode, invalid_gates),
+        (
+            saved,
+            Some(saved),
+            Some(("DISCORD_GUILD_ID", "1")),
+            ("checkpoint_load_failed", "checkpoint_load"),
+        ),
     ];
     for (url, gateway, env, (class, step)) in cases {
+        let both_fail = gateway.is_some();
         logs.lock().await.clear();
         seed_raw(db, url).await;
+        if both_fail {
+            // Hide the checkpoint table in this fixture's isolated schema.
+            db.pool
+                .execute("ALTER TABLE gateway_sessions RENAME TO gateway_sessions_probe")
+                .await
+                .unwrap();
+        }
         let addr = TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap()
@@ -780,8 +794,20 @@ async fn strict_boot_probes(db: &TestDb, api: &str, bots: &mut Vec<Bot>, logs: &
         wait_http(bot, addr, "/healthz", 200).await;
         let status = bot.terminate_with_status().await;
         assert_eq!(status.code(), Some(1), "unexpected exit: {status}");
-        assert!(db.store().load().await.unwrap().is_none());
-        assert_eq!(raw_url(db).await, None, "boot rejected raw checkpoint");
+        if both_fail {
+            assert!(logs
+                .lock()
+                .await
+                .contains("\"startup_phase\":\"onboarding_identity\""));
+            db.pool
+                .execute("ALTER TABLE gateway_sessions_probe RENAME TO gateway_sessions")
+                .await
+                .unwrap();
+            assert_eq!(raw_url(db).await.as_deref(), Some(url));
+        } else {
+            assert!(db.store().load().await.unwrap().is_none());
+            assert_eq!(raw_url(db).await, None, "boot rejected raw checkpoint");
+        }
         assert!(bot.cleanup().await, "probe teardown");
     }
 }

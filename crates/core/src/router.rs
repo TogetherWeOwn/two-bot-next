@@ -484,9 +484,8 @@ pub struct InteractionRouter {
     mod_preflight_application: Option<u64>,
     lobby_beacon: OnceLock<()>,
     music: OnceLock<bool>,
+    music_published: AtomicBool,
     home_stats: OnceLock<()>,
-    /// A saved custom `/music` keeps its name; the built-in waits for it.
-    music_taken: AtomicBool,
     game_price: OnceLock<()>,
     game_price_published: AtomicBool,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
@@ -516,8 +515,8 @@ impl InteractionRouter {
             mod_preflight_application: None,
             lobby_beacon: OnceLock::new(),
             music: OnceLock::new(),
+            music_published: AtomicBool::new(false),
             home_stats: OnceLock::new(),
-            music_taken: AtomicBool::new(false),
             game_price: OnceLock::new(),
             game_price_published: AtomicBool::new(false),
             handlers: HashMap::new(),
@@ -609,10 +608,20 @@ impl InteractionRouter {
         self.home_stats.get().is_some()
     }
 
+    /// A saved custom `/music` can share the name, so confirm the built-in
+    /// definition only after Discord accepts the complete registry.
+    pub fn confirm_music_publication(&self, defs: &[CommandDefinition]) {
+        let published = self.music.get().is_some_and(|&lyrics| {
+            crate::commands::music_commands_with_lyrics(lyrics)
+                .iter()
+                .any(|command| defs.contains(command))
+        });
+        self.music_published.store(published, Release);
+    }
+
     #[must_use]
     pub fn music_owns_command(&self, name: &str) -> bool {
-        let taken = self.music_taken.load(Acquire);
-        self.music.get().is_some() && !taken && MUSIC_COMMANDS.contains(&name)
+        MUSIC_COMMANDS.contains(&name) && self.music_published.load(Acquire)
     }
 
     /// Add /game-price to the optional guild registry.
@@ -1461,7 +1470,6 @@ impl InteractionRouter {
         let mut reserved = self.reserved_names();
         let music = |name: &String| MUSIC_COMMANDS.contains(&name.as_str());
         let music_taken = self.gates.automations && custom.iter().any(|cmd| music(&cmd.name));
-        self.music_taken.store(music_taken, Release);
         if music_taken {
             reserved.retain(|name| !music(name));
         }
@@ -2954,23 +2962,28 @@ mod tests {
     #[test]
     fn music_publishes_with_autocomplete_and_yields_only_once_enabled() {
         let router = InteractionRouter::new(all_on());
-        let music = |router: &InteractionRouter| {
-            let set = router.publish_set(&[]).expect("registry");
-            set.into_iter().find(|command| command.name == "music")
-        };
-        assert!(music(&router).is_none());
+        let disabled = router.publish_set(&[]).expect("registry");
+        assert!(disabled.iter().all(|command| command.name != "music"));
+        router.confirm_music_publication(&crate::commands::music_commands());
         assert!(!router.music_owns_command("music"));
         router.enable_music(true);
-        let options = music(&router).expect("published").options;
+        let published = router.publish_set(&[]).expect("registry");
+        let options = &published
+            .iter()
+            .find(|command| command.name == "music")
+            .expect("built-in music")
+            .options;
         let play = &options[0];
         assert!(play.options[0].autocomplete && play.options[0].max_length == Some(160));
         assert!(options.iter().any(|option| option.name == "lyrics"));
+        assert!(!router.music_owns_command("music"));
+        router.confirm_music_publication(&published);
         assert!(router.music_owns_command("music"));
         assert!(matches!(
             router.route_slash(&ctx("music", Some(GUILD), None)),
             SlashOutcome::Ignore
         ));
-        let builtins = router.publish_set(&[]).expect("registry").len() - 1;
+        let builtins = published.len() - 1;
         let rows = |count: usize| -> Vec<CustomCommand> {
             let row = |i| CustomCommand {
                 name: format!("c{i}"),
@@ -2983,22 +2996,30 @@ mod tests {
             .publish_set(&rows(GUILD_COMMAND_LIMIT - builtins))
             .expect("full");
         assert!(full.len() == GUILD_COMMAND_LIMIT && full.iter().all(|c| c.name != "music"));
+        assert!(router.music_owns_command("music"));
+        router.confirm_music_publication(&full);
+        assert!(!router.music_owns_command("music"));
         let spare = router
             .publish_set(&rows(GUILD_COMMAND_LIMIT - builtins - 1))
             .expect("spare");
         assert_eq!(spare.last().map(|c| c.name.as_str()), Some("music"));
+        router.confirm_music_publication(&spare);
         // A saved custom `/music` keeps its slot and dispatch, even when full.
         let mut saved = rows(GUILD_COMMAND_LIMIT - builtins);
         saved[0].name = "music".into();
         let kept = router.publish_set(&saved).expect("kept");
         let music_rows: Vec<_> = kept.iter().filter(|c| c.name == "music").collect();
         assert_eq!((kept.len(), music_rows.len()), (GUILD_COMMAND_LIMIT, 1));
+        assert!(router.music_owns_command("music"));
+        router.confirm_music_publication(&kept);
         assert!(music_rows[0].description == "c" && !router.music_owns_command("music"));
         assert!(!matches!(
             router.route_slash(&ctx("music", Some(GUILD), None)),
             SlashOutcome::Ignore
         ));
-        router.publish_set(&[]).expect("freed");
+        let freed = router.publish_set(&[]).expect("freed");
+        assert!(!router.music_owns_command("music"));
+        router.confirm_music_publication(&freed);
         assert!(router.music_owns_command("music"));
     }
 

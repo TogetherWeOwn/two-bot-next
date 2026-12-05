@@ -1634,6 +1634,7 @@ impl CommandRuntime {
             .publish_guild_commands(application_id, self.guild_id, &commands)
             .await
             .map_err(|_| RegistrySyncError::Publish)?;
+        self.interactions.router.confirm_music_publication(&defs);
         self.interactions
             .router
             .confirm_game_price_publication(&defs);
