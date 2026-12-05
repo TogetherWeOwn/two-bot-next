@@ -113,7 +113,14 @@ def python_311_syntax(paths):
 
     Dev hosts run 3.12, which accepts f-strings that reuse the outer quote or
     contain a backslash; CI runs the scripts on 3.11. Skipped without ruff."""
-    sources = [path for path in paths if path.suffix == ".py" and path.is_file()]
+    def is_python(path):
+        if not path.is_file():
+            return False
+        with path.open("rb") as stream:
+            first = stream.readline()
+        return path.suffix == ".py" or first.startswith(b"#!") and b"python" in first
+
+    sources = [path for path in paths if is_python(path)]
     if not sources:
         return
     ruff = shutil.which("ruff")
