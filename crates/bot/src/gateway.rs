@@ -2417,8 +2417,29 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             live.write().await.receive(&packet, at, |request| sender.command(request).is_ok()).await;
                         }
                         received = Some(checkpoint.clone());
-                        let mut dispatch = parsed.map(|parsed| {
-                            let event = Event::from(parsed);
+                        let event = parsed.map(Event::from).filter(|event| {
+                            let (dispatch_kind, guild) = match event {
+                                Event::MemberAdd(member) => ("GUILD_MEMBER_ADD", member.guild_id),
+                                Event::MemberRemove(member) => ("GUILD_MEMBER_REMOVE", member.guild_id),
+                                _ => return true,
+                            };
+                            if guild.get().to_string() == refresh_store.guild_id() {
+                                return true;
+                            }
+                            // Discord delivers every guild on the shard. Keep this
+                            // sequence in the ordered checkpoint stream without
+                            // running member effects against the configured guild.
+                            tracing::warn!(
+                                msg = "gateway_member_dispatch_skipped",
+                                dispatch_kind,
+                                source_guild_id = %guild,
+                                shard = ?shard.id(),
+                                sequence,
+                                "member dispatch outside the checkpoint guild"
+                            );
+                            false
+                        });
+                        let mut dispatch = event.map(|event| {
                             let voice_snapshot_generation = matches!(event, Event::GuildCreate(_))
                                 .then(|| pipeline.shared_cache().voice_generation());
                             Box::new(ReceivedDispatch { event, observed_at, received: received_at, completion: None, voice_snapshot_generation, capture_guild, lifecycle_guild })
