@@ -64,7 +64,7 @@ export async function boundedBody(
 }
 
 /** Verifies the envelope over the method, exact target, body hash, time and nonce. */
-export async function verifiedNonce(request: Request, secret: string, now: number) {
+export async function verifiedNonce(request: Request, secret: string, now: number, scope: "control" | "catalogue" = "control") {
   const nonce = request.headers.get("x-music-nonce");
   const nonceBytes = hex(nonce, 16);
   const mac = hex(request.headers.get("x-music-signature"), 32);
@@ -72,12 +72,23 @@ export async function verifiedNonce(request: Request, secret: string, now: numbe
   const rawTime = request.headers.get("x-music-timestamp") ?? "";
   const time = Number(rawTime);
   if (!nonceBytes || !mac || !keyBytes || !/^\d{1,12}$/.test(rawTime) || Math.abs(time - now) > 60) return;
-  const body = await boundedBody(request, MAX_CONTROL_BODY, AbortSignal.timeout(10_000));
+  const catalogue = scope === "catalogue";
+  const body = await boundedBody(request, catalogue ? 16 : MAX_CONTROL_BODY, AbortSignal.timeout(10_000));
   if (!body) return;
   const url = new URL(request.url);
-  const data = await envelope(1, request.method, url.pathname + url.search, body, time, nonceBytes);
+  const target = url.pathname + url.search;
+  const data = await envelope(catalogue ? 3 : 1, request.method, catalogue ? url.origin + target : target, body, time, nonceBytes);
   const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
   if (nonce && await crypto.subtle.verify("HMAC", key, mac, data)) return { nonce, time, body };
+}
+
+export async function catalogueReceiptMac(secret: string, nonce: string, version: string, body: string) {
+  const keyBytes = hex(secret, 32);
+  if (!keyBytes) throw Error("invalid catalogue release key");
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const data = utf8.encode(`two-music-catalogue-receipt-v1\n${nonce}\n${version}\n${body}`);
+  const mac = await crypto.subtle.sign("HMAC", key, data);
+  return Array.from(new Uint8Array(mac), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 export async function callbackRequest(

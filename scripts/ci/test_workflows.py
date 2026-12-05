@@ -258,7 +258,7 @@ DEPLOY_MARKERS = (
 # edit is a reviewed policy change; its invariants are asserted separately.
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
-    "deploy-music-production.yml": "0b0487b7e9e00f3a3ed0f87f7e4a1b99d49b6c491815cd1ee9694abbb206f2cb",
+    "deploy-music-production.yml": "21cee900138cb30ab71e96fb2dc52aeffe01adbc73a9d9c70b181100e2940de3",
     "deploy-music-staging.yml": "0c2981bd970569653f06679e895b925faa7a6109d6dc215aa77319be006c98d6",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
@@ -5151,6 +5151,7 @@ DISJOINT_PRE_REAPER_EXPRESSIONS.update({
                                      "${{ github.event.pull_request.number || github.ref }}",
     ("deploy-production.yml", None): PRODUCTION_RELEASE_GROUP,
     ("deploy-production.yml", "production"): PRODUCTION_GROUP,
+    ("deploy-music-production.yml", None): "${{ startsWith(inputs.action, 'catalogue-') && 'music-catalogue' || 'deploy-music' }}",
 })
 
 
@@ -10050,18 +10051,25 @@ for (const optIn of ["false", "true"]) {
         workflow, jobs = self.workflows[name], self.workflows[name]["jobs"]
         self.assertEqual(list(workflow["on"]), ["workflow_dispatch"])
         self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["action"]["options"],
-                         ["staging", "production", "drain"])
+                         ["staging", "production", "drain", "catalogue-staging", "catalogue-production"])
         self.assertEqual(workflow["permissions"], {})
+        self.assertEqual(workflow["concurrency"]["group"], DISJOINT_PRE_REAPER_EXPRESSIONS[(name, None)])
         # The raw input is read only by the run title and the guard; jobs use its verified output.
         self.assertEqual(str(workflow).count("inputs.sha"), 2)
         self.assertEqual(jobs["guard"]["steps"][0]["env"]["SHA"], "${{ inputs.sha }}")
         self.assertEqual({job_id: (job.get("environment"), job.get("needs"), job.get("if")) for job_id, job in jobs.items()}, {
             "guard": (None, None, None),
-            "staging": ("staging", "guard", "inputs.action == 'staging'"),
-            "production": ("production", "guard", "inputs.action == 'production' || inputs.action == 'drain'"),
+            "staging": ("staging", "guard", "inputs.action == 'staging' || inputs.action == 'catalogue-staging'"),
+            "production": ("production", "guard", "inputs.action == 'production' || inputs.action == 'drain' || inputs.action == 'catalogue-production'"),
         })
         for job_id in ("staging", "production"):
             steps = jobs[job_id]["steps"]
+            probe = next(step for step in steps if step.get("name") == "Verify the served catalogue")
+            self.assertEqual(probe["if"], "startsWith(inputs.action, 'catalogue-')")
+            self.assertIn('music-deploy.py catalogue --env "$TARGET" --sha "$SHA"', probe["run"])
+            for step in steps[steps.index(probe) + 1:]:
+                self.assertIn(step["if"], ("inputs.action == 'staging'", "inputs.action == 'production'",
+                                           "inputs.action == 'drain'", "inputs.action == 'production' || inputs.action == 'drain'"))
             self.assertEqual(steps[0]["with"], {"ref": "${{ needs.guard.outputs.sha }}", "persist-credentials": "false"})
             deploys = [step["run"] for step in steps if "wrangler deploy" in str(step.get("run"))]
             self.assertEqual(len(deploys), 1)

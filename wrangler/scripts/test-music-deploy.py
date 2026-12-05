@@ -2,6 +2,7 @@
 """Offline tests for music-deploy.py and the committed production music config."""
 
 import contextlib
+import hmac
 import importlib.util
 import io
 import json
@@ -76,6 +77,45 @@ def player_evidence():
 
 
 class MusicDeployTest(unittest.TestCase):
+    def test_catalogue_evidence_refuses_equal_count_mismatches_and_wrong_versions(self):
+        version_id = "00000000-0000-4000-8000-000000000001"
+        intended = {"count": 2, "sha256": "a" * 64}
+        different = {"count": 2, "sha256": "b" * 64}
+        env = {"EXPECTED_CATALOGUE": "2:" + "a" * 64, "MUSIC_CATALOGUE_HMAC": "a" * 64,
+               "MUSIC_CATALOGUE_ORIGIN": "https://music.example.com", "GITHUB_STEP_SUMMARY": ""}
+        for account, search, served_id, mode, error in (
+                (intended, intended, version_id, "valid", None),
+                (different, intended, version_id, "valid", "counts or digests differ"),
+                (intended, different, version_id, "valid", "counts or digests differ"),
+                (intended, intended, "other", "valid", "could not verify the serving Worker"),
+                (intended, intended, version_id, "unsigned", "receipt authentication failed"),
+                (intended, intended, version_id, "replayed", "receipt authentication failed"),
+                (intended, intended, version_id, "tampered", "receipt authentication failed"),
+                ({**intended, "private": "canary"}, intended, version_id, "valid", "malformed catalogue evidence")):
+            def open_probe(request):
+                raw = json.dumps({"account": account, "search": search}).encode()
+                nonce = request.get_header("X-music-nonce") if mode != "replayed" else "0" * 32
+                message = f"two-music-catalogue-receipt-v1\n{nonce}\n{served_id}\n".encode() + raw
+                response = io.BytesIO(raw + b" " if mode == "tampered" else raw)
+                response.status = 200
+                response.headers = {"x-music-version-id": served_id}
+                if mode != "unsigned":
+                    response.headers["x-music-receipt-mac"] = hmac.digest(
+                        bytes.fromhex(env["MUSIC_CATALOGUE_HMAC"]), message, "sha256").hex()
+                return response
+
+            live = {**version(), "id": version_id}
+            stdout = io.StringIO()
+            verdict = self.assertRaisesRegex(music.Refused, error) if error else contextlib.nullcontext()
+            with (mock.patch.dict("os.environ", env), mock.patch.object(music, "served", return_value=live),
+                  mock.patch.object(music, "proven"), mock.patch.object(music, "_open", side_effect=open_probe),
+                  contextlib.redirect_stdout(stdout)):
+                with verdict:
+                    music.verify_catalogue("staging", SHA, REPO)
+                if not error:
+                    self.assertEqual(json.loads(stdout.getvalue()), dict.fromkeys(("account", "search", "intended"), intended))
+                self.assertNotIn("canary", stdout.getvalue())
+
     def test_single_version_refuses_splits(self):
         self.assertEqual(music.single_version({"versions": [{"version_id": "v1", "percentage": 100}]}), "v1")
         for status in ({}, {"versions": []}, {"versions": [{"version_id": "v1", "percentage": 90}]},
