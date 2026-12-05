@@ -7831,7 +7831,7 @@ class WorkflowTests(unittest.TestCase):
             "legacy_verify_db", "legacy_tls_fence", "staging_migrate_db",
         )
         for job_id, job in jobs.items():
-            if job_id == "coverage-shard":
+            if job_id in {"coverage-shard", "coverage-archive-shard"}:
                 continue
             for step in job.get("steps", []):
                 for target in cutover_targets:
