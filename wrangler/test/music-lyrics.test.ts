@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  fetchLyrics, followLyrics, LYRICS_UNAVAILABLE, lyricPage, lyricPages, lyricPreview, lyricsEnabled, MAX_LYRICS_PAGES, NO_LYRICS, playbackPosition,
+  fetchLyrics, fetchLyricsForDisplay, followLyrics, LYRICS_UNAVAILABLE, lyricPage, lyricPages, lyricPreview, lyricsEnabled, MAX_LYRICS_PAGES, NO_LYRICS, playbackPosition,
 } from "../src/music/lyrics.ts";
 
 const track = (n: number) => `01234567-abcd-0000-0000-${String(n).padStart(12, "0")}`;
@@ -40,7 +40,7 @@ test("the timed view holds while paused, follows seeks and stops when the track 
   const reads = [1_000, 1_000, 3_400, 0].map((positionMs) => ({ track: ID, positionMs }));
   const edits: [string, boolean][] = [];
   await followLyrics({ track: ID, positionMs: 0 }, async () => ({
-    kind: "found", synced: [...fixture.synced].reverse(), plain: fixture.plain,
+    lyrics: { kind: "found", synced: [...fixture.synced].reverse(), plain: fixture.plain },
   }), async () => reads.shift() ?? { track: track(2), positionMs: 0 },
   async (text, initial) => (edits.push([text, initial]), true), Date.now() + 5_000, async () => {});
   assert.deepEqual(edits, [["**Now** First line\n**Next** Second line", true], ["**Now** Second line", false],
@@ -49,7 +49,7 @@ test("the timed view holds while paused, follows seeks and stops when the track 
 
 test("each display fetches fresh lyrics even when NNTune sends cache headers", async (t) => {
   const replies = [Response.json(fixture, { headers: { etag: '"fixture"', "cache-control": "max-age=600" } }),
-    new Response(null, { status: 404 })];
+    Response.json({ error: "lyrics_removed" }, { status: 404 })];
   const outbound = t.mock.method(globalThis, "fetch", async (_url: URL, _init: RequestInit) => replies.shift()!);
   assert.equal((await fetchLyrics(env, ID)).kind, "found");
   assert.equal((await fetchLyrics(env, ID)).kind, "none");
@@ -60,27 +60,88 @@ test("each display fetches fresh lyrics even when NNTune sends cache headers", a
   }
 });
 
+test("a timed preview revalidates its own stale lyrics and removes them on takedown", async (t) => {
+  let now = Date.parse("2026-12-05T00:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  const replies = [
+    Response.json(fixture, { headers: { etag: '"fixture"', "cache-control": "private, max-age=86400", age: "86398" } }),
+    new Response(null, { status: 304, headers: { "cache-control": "private, max-age=1" } }),
+    Response.json({ error: "lyrics_removed" }, { status: 404 }),
+  ];
+  const calls: [number, string | null][] = [];
+  t.mock.method(globalThis, "fetch", async (_url: URL, init: RequestInit) => {
+    calls.push([now, new Headers(init.headers).get("if-none-match")]);
+    return replies.shift()!;
+  });
+  const start = now;
+  const current = { track: ID, positionMs: 1_000 };
+  const edits: string[] = [];
+  await followLyrics(current, (id) => fetchLyricsForDisplay(env, id), async () => current, async (text) => {
+    edits.push(text);
+    return true;
+  }, start + 10_000, async (ms) => { now += ms; });
+  assert.deepEqual(calls, [[start, null], [start + 3_000, '"fixture"'], [start + 4_500, '"fixture"']]);
+  assert.deepEqual(edits, ["**Now** First line\n**Next** Second line", NO_LYRICS]);
+});
+
+test("no-store and weak validators disable conditional refresh", async (t) => {
+  const replies = [
+    Response.json(fixture, { headers: { etag: '"fixture"', "cache-control": "no-store" } }),
+    Response.json(fixture, { headers: { etag: 'W/"fixture"', "cache-control": "private, max-age=86400" } }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift()!);
+  for (let i = 0; i < 2; i++) {
+    const display = await fetchLyricsForDisplay(env, ID);
+    assert.equal(display.lyrics.kind, "found");
+    assert.equal(display.refresh, undefined);
+  }
+});
+
+test("429 delays further requests for the binding until Retry-After expires", async (t) => {
+  let now = Date.parse("2026-12-05T00:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  const outbound = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 429 }));
+  for (const header of ["12", new Date(now + 12_000).toUTCString()]) {
+    const binding = { ...env };
+    outbound.mock.mockImplementationOnce(async () => new Response(null, { status: 429, headers: { "retry-after": header } }));
+    const before = outbound.mock.callCount();
+    assert.equal(lyricPreview(await fetchLyrics(binding, ID), 0), LYRICS_UNAVAILABLE);
+    const start = now;
+    now += 11_999;
+    assert.equal((await fetchLyrics(binding, track(2))).kind, "unavailable");
+    assert.equal(outbound.mock.callCount(), before + 1);
+    now = start + 12_000;
+    assert.equal((await fetchLyrics(binding, track(2))).kind, "unavailable");
+    assert.equal(outbound.mock.callCount(), before + 2);
+    now = start;
+  }
+});
+
 test("missing and instrumental lyrics differ from HTTP and contract failures", async (t) => {
   const responses = [
-    new Response(null, { status: 404 }),
+    Response.json({ error: "lyrics_not_found" }, { status: 404 }),
+    Response.json({ error: "lyrics_removed" }, { status: 404 }),
     Response.json({ ...fixture, instrumental: true }),
     Response.json({ ...fixture, synced: [], plain: null }),
     new Response(null, { status: 429 }),
     new Response(null, { status: 503 }),
     new Response(null, { status: 304 }),
+    Response.json({ error: "unknown_route" }, { status: 404 }),
     Response.json({ ...fixture, track_id: track(999) }),
     Response.json({ ...fixture, source: "other" }),
+    Response.json({ ...fixture, source: undefined }),
+    Response.json({ ...fixture, fetched_at: "2026-12-04" }),
     Response.json({ ...fixture, synced: [{ t_ms: -1, text: "Invalid" }] }),
     Response.json({ ...fixture, plain: "x".repeat(65_536) }),
     new Response("{"),
   ];
   t.mock.method(globalThis, "fetch", async () => responses.shift() ?? Promise.reject(Error("transport")));
-  for (let i = 0; i < 3; i++) assert.deepEqual(lyricPages(await fetchLyrics(env, ID)), [NO_LYRICS]);
-  for (let i = 0; i < 9; i++) assert.deepEqual(lyricPages(await fetchLyrics(env, ID)), [LYRICS_UNAVAILABLE]);
+  for (let i = 0; i < 4; i++) assert.deepEqual(lyricPages(await fetchLyrics(env, ID)), [NO_LYRICS]);
+  for (let i = 0; i < 12; i++) assert.deepEqual(lyricPages(await fetchLyrics(env, ID)), [LYRICS_UNAVAILABLE]);
 });
 
 test("synced previews follow position, and full pages preserve plain or synced-only text", async (t) => {
-  const bodies = [fixture, { ...fixture, plain: null, source: undefined }, { ...fixture, synced: null },
+  const bodies = [fixture, { ...fixture, plain: null }, { ...fixture, synced: null },
     { ...fixture, synced: null, plain: "🎵".repeat(1_200) + "\n#<@123> *last*" }];
   t.mock.method(globalThis, "fetch", async () => Response.json(bodies.shift()));
   const synced = await fetchLyrics(env, ID);
