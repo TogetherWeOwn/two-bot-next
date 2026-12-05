@@ -26,7 +26,7 @@ pub enum LiveCapability {
 }
 
 impl LiveCapability {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::SelfRoles,
         Self::Announcements,
         Self::LfgPilot,
@@ -169,7 +169,10 @@ mod tests {
 
     #[test]
     fn activation_shipped_clearance_excludes_moderation_writes() {
-        assert_eq!(LIVE_CLEARED_CAPABILITIES, &[SelfRoles, ModPreflight, LfgPilot]);
+        assert_eq!(
+            LIVE_CLEARED_CAPABILITIES,
+            &[SelfRoles, ModPreflight, LfgPilot]
+        );
     }
 
     #[test]
