@@ -1152,9 +1152,8 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     // unless TWO_MUSIC=1; the tap refuses non-staging guilds.
                     let music = runtime.as_ref().and_then(|runtime| {
                         let dispatcher = Arc::clone(runtime);
-                        let owns = Arc::new(move |interaction: &_| {
-                            dispatcher.music_owns_interaction(interaction)
-                        });
+                        let owns =
+                            Arc::new(move |interaction: &_| dispatcher.music_yielded(interaction));
                         let music = two_bot::music_commands::from_env(
                             guild_id,
                             token.clone(),
