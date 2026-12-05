@@ -445,7 +445,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const token = this.env[`MUSIC_BOT_TOKEN_${press.identity}`];
     if (!slot) return ENDED;
     if (slot.card_message !== message) return queue ? ENDED : STALE;
-    const card = (epoch: number) => live(epoch)?.card_message === message;
+    const isLiveCard = (epoch: number) => live(epoch)?.card_message === message;
     if (!token) return UNAVAILABLE;
     // Fresh from Discord with this identity's own token, never a cache (plan §4.1).
     const voiceSignal = AbortSignal.timeout(Math.min(10_000, press.until - now));
@@ -473,18 +473,18 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         member_id: user, action: "queue", page: Number(action.slice(1)), expires_at_ms: expires })));
       if (!response.ok) return UNAVAILABLE;
       const { songs, page, pages } = await response.json<{ songs: { title: string }[]; page: number; pages: number }>();
-      if (!live(epoch) || !card(epoch)) return ENDED;
+      if (!isLiveCard(epoch)) return ENDED;
       return { message: songs.length ? [`Queue · ${page}/${pages}`, ...songs.map(({ title }, i) => `${(page - 1) * PAGE_SIZE + i + 1}. ${trackTitle(title)}`)].join("\n")
         : "The queue is empty.", components: queueComponents(queue.marker, queue.card, "q", page, pages) };
     }
     if (action.startsWith("h")) {
       const page = await historyPage(this.env, guild, queue, signal);
-      return live(epoch) && card(epoch) ? page ?? UNAVAILABLE : ENDED;
+      return isLiveCard(epoch) ? page ?? UNAVAILABLE : ENDED;
     }
     if (action !== "clear_history" && action !== "clear_queue" && action !== "reverse_queue") return UNAVAILABLE;
     const mutate = async () => {
       if (!await canManageQueue(this.env, press, signal)) return "Only a DJ, server manager, or sole listener can manage the queue.";
-      if (signal.aborted || !live(epoch) || !card(epoch)) return ENDED;
+      if (signal.aborted || !isLiveCard(epoch)) return ENDED;
       const cutoff = Date.now() * 1_000;
       const response = action === "clear_history" ? await historyRequest(this.env, guild, { action: "clear" }, signal)
         : await this.#bot(identity).command({ guild, channel, identity, epoch }, user, { action }, expires);
