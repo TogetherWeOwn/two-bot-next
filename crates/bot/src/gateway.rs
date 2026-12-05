@@ -2799,19 +2799,18 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     return apply(work, None);
                 };
                 let mut followups = Vec::new();
-                let mut previous = first.sequence;
-                for _ in 0..queued {
+                for offset in (1_u64..).take(queued) {
+                    let expected_sequence = first.sequence.checked_add(offset);
                     let Some(next) = worker.next_if(|next| {
                         next.groupable_checkpoint(group_messages, group_voice)
                             .is_some_and(|(cursor, generation)| {
                                 generation == work_generation
                                     && cursor.session_id == first.session_id
-                                    && previous.checked_add(1) == Some(cursor.sequence)
+                                    && Some(cursor.sequence) == expected_sequence
                             })
                     }) else {
                         break;
                     };
-                    previous += 1;
                     followups.push(next);
                 }
                 if followups.is_empty() {
