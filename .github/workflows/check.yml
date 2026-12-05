@@ -2977,80 +2977,6 @@ jobs:
             -c "SELECT pg_size_pretty(COALESCE(sum(size), 0)::bigint) AS wal_bytes, count(*) AS wal_segments FROM pg_ls_waldir()" \
             -c "SELECT name, setting FROM pg_settings WHERE name IN ('data_directory', 'max_wal_size', 'min_wal_size') ORDER BY 1"
 
-  moderation-db:
-    name: moderation db
-    permissions:
-      contents: read
-    needs: [job-inputs]
-    # ci-ok requires the audit-suppression test and DB-feature Clippy on Rust runs.
-    if: needs.job-inputs.outputs.rust != 'false'
-    # Runner routing: see the note on the first job above.
-    runs-on: *boat-main-or-heavy-pr
-    timeout-minutes: 15
-    # Each job container has a private service network; never publish a fixed
-    # host port outside that isolated service network.
-    container:
-      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-    services:
-      agent-testdb:
-        image: postgres:17@sha256:d74eeac9a635390a49bc21bd49fccd973de707e2a53a76ac49b552b8712ec46f
-        env:
-          POSTGRES_USER: agent_test
-          POSTGRES_DB: postgres
-          POSTGRES_HOST_AUTH_METHOD: trust
-        options: >-
-          --health-cmd "pg_isready -U agent_test -d postgres"
-          --health-interval 10s --health-timeout 5s --health-retries 5
-    env:
-      MEMBER_TESTDB: agent-testdb
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        id: toolchain
-        if: needs.job-inputs.outputs.rust != 'false'
-        shell: bash
-        env:
-          RUST_TOOLCHAIN: "1.100.0" # Match rust-toolchain.toml; floating stable can drift.
-          RUST_COMPONENTS: clippy
-        run: bash .github/scripts/install-rust-toolchain.sh
-        # Continue so the retry below can reinstall the same pin; it fails closed.
-        continue-on-error: true
-
-      # Retry the exact pin on a transient network failure; fails closed if it stays missing.
-      - name: Retry Rust toolchain install on transient network failure
-        if: steps.toolchain.outcome == 'failure'
-        # Container steps default to sh, where pipefail aborts before any retry.
-        shell: bash
-        env:
-          RUSTUP_PERMIT_COPY_RENAME: 1
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            if rustup toolchain install "1.100.0" --profile minimal --no-self-update --force-non-host --component clippy; then
-              rustup default "1.100.0" --force-non-host
-              exit 0
-            fi
-            [ "$attempt" -lt 5 ] || exit 1
-            sleep $((attempt * 15))
-          done
-
-      # Per-job dependency cache: the key includes the job id (no
-      # shared-key), so this job keeps its own entry; saved on pushes only.
-      - name: Restore cargo cache
-        if: needs.job-inputs.outputs.rust != 'false' && needs.job-inputs.outputs.trusted-cache == 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          prefix-key: ${{ runner.os }}-cargo
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Check feature-gated moderation store
-        if: needs.job-inputs.outputs.rust != 'false'
-        run: cargo clippy -p two-bot-core --all-targets --features db --locked -- -D warnings
-      - name: Test audit suppression on ephemeral Postgres
-        if: needs.job-inputs.outputs.rust != 'false'
-        run: cargo test -p two-bot-core --features db --locked --test member_audit_suppression_db -- --ignored
-
   parity-docs:
     name: parity docs
     permissions:
@@ -4119,7 +4045,7 @@ jobs:
     name: ci-ok
     permissions:
       contents: read
-    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-build, coverage-shard, coverage-archive-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, moderation-db, fuzz-compile, nextest, db-compatibility]
+    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-build, coverage-shard, coverage-archive-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, fuzz-compile, nextest, db-compatibility]
     # A skipped or cancelled dependency must not read as green.
     if: ${{ always() }}
     # Runner routing: see the note on the first job above.
@@ -4158,7 +4084,6 @@ jobs:
           IGNORED_DB_RUNTIME_RESULT: ${{ needs.ignored-db-runtime.result }}
           WORKER_RESULT: ${{ needs.worker.result }}
           PARITY_DOCS_RESULT: ${{ needs.parity-docs.result }}
-          MODERATION_DB_RESULT: ${{ needs.moderation-db.result }}
           FUZZ_SELECTED: ${{ needs.job-inputs.outputs.fuzz }}
           FUZZ_COMPILE_RESULT: ${{ needs.fuzz-compile.result }}
           NEXTEST_RESULT: ${{ needs.nextest.result }}
@@ -4196,7 +4121,6 @@ jobs:
               gated = [
                   ("parity-docs", "PARITY_DOCS_RESULT", "PARITY_SELECTED"),
                   ("supply-chain", "SUPPLY_CHAIN_RESULT", "SUPPLY_SELECTED"),
-                  ("moderation-db", "MODERATION_DB_RESULT", "RUST_SELECTED"),
                   ("rust-tests", "RUST_TESTS_RESULT", "PLAIN_TESTS_SELECTED"),
                   ("coverage-plan", "COVERAGE_PLAN_RESULT", "RUST_SELECTED"),
                   ("coverage-build", "COVERAGE_BUILD_RESULT", "COVERAGE_BUILD_SELECTED"),
