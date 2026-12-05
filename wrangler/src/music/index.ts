@@ -2,6 +2,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { catalogueReceiptMac, claimNonce, MAX_CONTROL_BODY, PLAY_ROUTE, SESSION_ROUTE, verifiedNonce } from "./control.ts";
 import { LEGACY_SETTINGS, SETTINGS_ROUTE, SNOWFLAKE, type GuildMusic } from "./guild.ts";
 import { interaction, type InteractionEnv } from "./interactions.ts";
+import { notifyOps } from "./ops-alert.ts";
 import { isSmoke, smoke, type SmokeEnv } from "./staging.ts";
 import { nntuneApi, type NntuneEnv } from "./nntune.ts";
 import { withRequestId } from "../worker-request-id.ts";
@@ -17,6 +18,7 @@ interface Env extends NntuneEnv {
   GUILD_MUSIC: DurableObjectNamespace<GuildMusic>;
   MUSIC_GUILD_ID?: string;
   MUSIC_CONTROL_HMAC: string;
+  TWO_BOT?: Fetcher;
   MUSIC_CATALOGUE_HMAC?: string;
   CF_VERSION_METADATA?: WorkerVersionMetadata;
 }
@@ -346,6 +348,7 @@ export class Catalogue extends DurableObject<Env> {
       if (now - synced >= 24 * HOUR && now - alerted >= 6 * HOUR) {
         this.sql.exec("UPDATE state SET alerted = ?", now);
         console.warn("Music catalogue has no successful refresh in 24 hours");
+        await notifyOps(this.env, "music_catalogue_stale");
       }
     }
   }

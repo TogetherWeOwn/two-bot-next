@@ -449,8 +449,12 @@ publishers refresh the guild accent on their next 30-second heartbeat.
   every create attempt for that marker has an outcome; while any attempt is
   ambiguous, leave the record unresolved.
 - Failures back off from 2 min to 4 h, then retry daily (the daily sweep).
-  After 24 h one `music_card_cleanup_exhausted` error is logged; the two-music
-  deploy config must route it to ops before music is enabled.
+  After 24 h one `music_card_cleanup_exhausted` error is logged and reported
+  to ops. A catalogue with no refresh for 24 h reports `music_catalogue_stale`
+  the same way (retried every 6 h). two-music sends a signed
+  `/internal/music/ops-alert` callback over its `TWO_BOT` binding carrying only
+  the event and guild ID. two-bot posts one fixed message per event and guild
+  per window (24 h and 6 h) when `OPS_ALERT_FORWARDING=on`.
 - Guild settings include `stay_247` (off), `pause_when_empty` (on),
   `autoplay_mode` (`off`, `similar` or `radio`, default `off`), and card accent
   (`state` or `cover`, default `state`). An existing enabled favorites switch
