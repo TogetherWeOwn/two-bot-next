@@ -662,6 +662,12 @@ jobs:
           python3 -m venv --without-pip "$scanner"
           PIP_CONFIG_FILE=/dev/null python3 -m pip --isolated --python "$scanner" install \
             --disable-pip-version-check --only-binary=:all: --require-hashes \
+            -r scripts/ci/semgrep-installer-requirements.txt
+          # Semgrep still caps wcmatch at 8.x. Override only that constraint,
+          # keeping the patched wheel's version and hash in the scanner lock.
+          sed -n '/^wcmatch==/p' scripts/ci/semgrep-requirements.txt > "$scanner/overrides.txt"
+          "$scanner/bin/uv" --no-config pip install --python "$scanner/bin/python" \
+            --only-binary=:all: --require-hashes --overrides "$scanner/overrides.txt" \
             -r scripts/ci/semgrep-requirements.txt
           PATH="$scanner/bin:$PATH" sh scripts/ci/semgrep-gate.sh
 
