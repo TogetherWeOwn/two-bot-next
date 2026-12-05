@@ -587,7 +587,7 @@ mod tests {
         let options: PgConnectOptions = url.parse()?;
         // No DATABASE_URL or inherited credentials: tests accept only the
         // approved agent container or the ephemeral Postgres service in
-        // GitHub Actions (see the `community-db` CI job).
+        // GitHub Actions (see the `agent-testdb` service).
         let host = options.get_host();
         assert!(
             host == "agent-testdb"

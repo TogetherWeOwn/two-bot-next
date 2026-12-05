@@ -59,7 +59,7 @@ JOB_INVENTORY = {
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
     "check.yml": {"check", "audio-receive", "moderation-db", "parity-docs", "job-inputs", "container-inputs", "container",
-                  "community-db", "worker", "supply-chain", "ci-ok", "ci-evidence",
+                  "worker", "supply-chain", "ci-ok", "ci-evidence",
                   # `check` is now the lint lane; the test steps it used to
                   # carry run in these parallel lanes, all gated by ci-ok.
                   # The HARD patch-coverage measurement is sharded: the plan
@@ -5435,8 +5435,7 @@ def workflow_policy_errors(workflows):
 # the policy's scope. The deployment schema gate has a separate trixie pin.
 BOOKWORM_JOBS = {
     "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
-                  "ignored-db-runtime", "moderation-db",
-                  "community-db", "fuzz-compile"),
+                  "ignored-db-runtime", "moderation-db", "fuzz-compile"),
     "reusable-rust-nextest.yml": ("nextest",),
     "pipeline-benchmark.yml": ("benchmark",),
 }
@@ -5937,7 +5936,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(BOOKWORM_JOBS, {
             "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
                           "ignored-db-runtime", "moderation-db",
-                          "community-db", "fuzz-compile"),
+                          "fuzz-compile",),
             "reusable-rust-nextest.yml": ("nextest",),
             "pipeline-benchmark.yml": ("benchmark",),
         })
@@ -6878,30 +6877,59 @@ class WorkflowTests(unittest.TestCase):
                     [],
                 )
 
-    def test_community_db_bootstrap_is_ready_before_cargo(self):
-        job = self.workflows["check.yml"]["jobs"]["community-db"]
-        service = job["services"]["agent-testdb"]
-        self.assertNotIn("ports", service)
-        self.assertEqual(service["env"], {
-            "POSTGRES_USER": "agent_test",
-            "POSTGRES_DB": "two_bot_test_ci",
-            "POSTGRES_HOST_AUTH_METHOD": "trust",
-        })
+
+    def test_community_store_tests_and_clippy_use_required_lanes(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        self.assertNotIn("community-db", jobs)
+        lint = next(step for step in jobs["check"]["steps"]
+                    if step.get("name") == "channel moderation store clippy")
+        self.assertEqual(lint["if"], "needs.job-inputs.outputs.rust != 'false'")
+        self.assertEqual(shlex.split(lint["run"]), [
+            "cargo", "clippy", "-p", "two-bot-core", "--features", "db",
+            "--all-targets", "--locked", "--", "-D", "warnings",
+        ])
+
+        coverage = next(step for step in jobs["coverage-shard"]["steps"]
+                        if step.get("id") == "legs")
         self.assertEqual(
-            job["env"]["TWO_TEST_DATABASE_URL"],
+            coverage["env"]["TWO_TEST_DATABASE_URL"],
             "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci",
         )
-        # TCP excludes the entrypoint's temporary socket-only server. A SQL
-        # connection also proves that the actual bootstrap database exists.
-        self.assertIn(
-            '--health-cmd "psql -X -w -h 127.0.0.1 -U agent_test '
-            '-d two_bot_test_ci -Atqc \'SELECT 1\'"',
-            service["options"],
-        )
-        self.assertNotRegex(
-            "\n".join(step.get("run", "") for step in job["steps"]),
-            r"\b(?:apt-get|createdb)\b",
-        )
+        self.assertIn("steps.verify_disposable_postgres.outcome == 'success'", coverage["if"])
+        sweep = coverage["run"].split("if selected sweep-nonignored; then\n", 1)[1].split("\nfi", 1)[0]
+        [sweep_command] = shell_logical_lines(sweep)
+        command, filters = sweep_command.split(" -- ", 1)
+        self.assertIn('test_run "$COV" llvm-cov --workspace --lib --bins --tests', command)
+        self.assertIn("--features two-bot-core/db --locked --no-fail-fast", command)
+        args = shlex.split(filters)
+        self.assertNotIn("--ignored", args)
+        skips = [
+            args[index + 1] if arg == "--skip" else arg.removeprefix("--skip=")
+            for index, arg in enumerate(args)
+            if arg == "--skip" or arg.startswith("--skip=")
+        ]
+
+        stores = "\n".join(step.get("run", "") for step in jobs["ignored-db-stores"]["steps"])
+        for suite in ("community_store", "presence_store", "game_activity_store", "inactivity_store"):
+            source = (ROOT / f"crates/core/src/{suite}.rs").read_text(encoding="utf-8")
+            ignored = {
+                _match_fn_name(source, _skip_trivia(source, mark.start()))
+                for mark in IGNORE_MARK.finditer(source)
+            }
+            self.assertNotIn(None, ignored, suite)
+            for name in sorted(ignored):
+                self.assertIn(f"--lib {suite}::tests::{name} -- --ignored", stores)
+
+            marks = list(re.finditer(r"^[ \t]*#\[(?:(?:::)?tokio::)?test\b", source, re.MULTILINE))
+            self.assertTrue(marks, f"no test attributes found in {suite}")
+            for mark in marks:
+                name = _match_fn_name(source, _skip_trivia(source, mark.start()))
+                self.assertIsNotNone(name, f"unrecognized test declaration in {suite}")
+                if name in ignored:
+                    continue
+                test_path = f"{suite}::tests::{name}"
+                for skip in skips:
+                    self.assertNotIn(skip, test_path, f"nonignored sweep excludes {test_path}")
 
     def test_runtime_postgres_wal_budget_is_bounded(self):
         # Keep the broader runtime-lane budget from main; the smaller target is
@@ -8421,7 +8449,7 @@ class WorkflowTests(unittest.TestCase):
             "check.yml": (TRUSTED_CACHE_SCOPE, (
                 "check", "rust-tests", "coverage-shard", "ignored-db-stores",
                 "coverage-build", "coverage-archive-shard",
-                "ignored-db-runtime", "moderation-db", "community-db", "fuzz-compile",
+                "ignored-db-runtime", "moderation-db", "fuzz-compile",
             )),
             "reusable-rust-nextest.yml": (
                 "!(github.ref == 'refs/heads/main' && (github.event_name == 'push' "
@@ -12671,7 +12699,7 @@ for (const optIn of ["false", "true"]) {
             "check", "rust-tests", "coverage-plan", "coverage-shard",
             "coverage-archive-shard",
             "ignored-db-stores", "ignored-db-runtime",
-            "moderation-db", "community-db",
+            "moderation-db",
             "fuzz-compile",
         })
         for job_id, steps in installers.items():
