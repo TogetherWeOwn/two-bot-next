@@ -1231,7 +1231,10 @@ jobs:
           nonempty = [(index, shard) for index, shard in enumerate(shards) if shard]
           tokens = [token for _, shard in nonempty for token in shard]
           # Each leg runs once: whole, or as one complete set of k/n partitions.
-          for leg in ("core-feeds_store", "core-stream_live_store", "core-member_moderation_db"):
+          for leg in (
+              "core-channel_moderation", "core-feeds_store", "core-stream_live_store",
+              "core-member_moderation_db",
+          ):
               assert legs.count(leg) == 1, f"{leg} must be planned exactly once"
           for sweep in ("sweep-nonignored", "sweep-ignored"):
               assert sweep in legs and sweep not in tokens, shards
@@ -1928,6 +1931,7 @@ jobs:
           if selected discord-mutation_429_proves_no_effect_channel; then
           cov_run "$COV" llvm-cov --no-report -p two-bot-discord --features db --locked --test mutation_429_proves_no_effect_channel -- --include-ignored --test-threads=1 --skip regenerate_reference_docs
           fi
+          # This required leg is the dedicated core channel-moderation gate.
           if selected core-channel_moderation; then
           cov_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked -- channel_moderation --include-ignored --test-threads=1 --skip regenerate_reference_docs
           fi
@@ -2504,12 +2508,6 @@ jobs:
 
       - name: sticky live store regressions (CI service container only)
         run: cargo test -p two-bot-core --features db --locked --test sticky_store_live -- --ignored
-
-      # Only this slice's tests activate their test-container guard here.
-      - name: channel moderation domain and store tests
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-core --features db --locked channel_moderation -- --include-ignored
 
       - name: channel moderation shared-router REST acceptance (CI service only)
         env:
