@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use crate::home_stats_command;
 use serde_json::{json, Value};
