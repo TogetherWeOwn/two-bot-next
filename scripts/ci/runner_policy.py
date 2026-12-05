@@ -27,10 +27,22 @@ def with_boat_main(fallback):
 
 
 BOAT_MAIN_RUNNER = with_boat_main(PUBLIC_RUNNER)
-RUST_TESTS_RUNNER = (
-    "${{ " + BOAT_TRUST + "&& (" + BOAT_MAIN.rstrip() + " || " + BOAT_PR.rstrip() + ") "
-    + BOAT_SELECT + "'ubuntu-latest' }}"
-)
+
+
+def heavy_boat_runner(events, fallback=PUBLIC_RUNNER):
+    tail = "'ubuntu-latest'"
+    if fallback != PUBLIC_RUNNER:
+        existing = fallback.removeprefix("${{ ").removesuffix(" }}")
+        tail = ("(github.event_name == 'merge_group' || github.event_name == 'push' "
+                "|| github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') "
+                f"&& ({existing}) || {tail}")
+    return "${{ " + BOAT_TRUST + "&& " + events + "&& vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || " + tail + " }}"
+
+
+BOAT_MAIN_OR_PR = "(" + BOAT_MAIN.rstrip() + " || " + BOAT_PR.rstrip() + ") "
+BOAT_MAIN_OR_PR_RUNNER = heavy_boat_runner(BOAT_MAIN_OR_PR)
+BOAT_PR_RUNNER = heavy_boat_runner(BOAT_PR)
+RUST_TESTS_RUNNER = BOAT_MAIN_OR_PR_RUNNER
 IGNORED_DB_RUNTIME_RUNNER = (
     "${{ (github.event_name != 'pull_request' || "
     "github.event.pull_request.head.repo.full_name == github.repository) "
@@ -79,24 +91,31 @@ CHECK_PR_GATES = {
     "worker", "ci-ok",
 }
 SUPPLY_CHAIN_PR_GATES = {"pr-lint", "gitleaks"}
+CHECK_HEAVY_PR_JOBS = {
+    "audio-receive", "check", "coverage-shard", "patch-coverage", "ignored-db-stores",
+    "moderation-db", "db-compatibility", "community-db", "feeds-db", "worker",
+}
 CHECK_RUNNERS = {
     **dict.fromkeys(CHECK_PR_GATES, with_boat_main(PR_GATE_RUNNER)),
-    "audio-receive": BOAT_MAIN_RUNNER,
-    "container": IMAGE_SMOKE_RUNNER,
-    "fuzz-compile": with_boat_main(HEAVY_BLACKSMITH_RUNNER),
+    **dict.fromkeys(CHECK_HEAVY_PR_JOBS, BOAT_MAIN_OR_PR_RUNNER),
+    "container": BOAT_PR_RUNNER,
+    "fuzz-compile": heavy_boat_runner(BOAT_MAIN_OR_PR, HEAVY_BLACKSMITH_RUNNER),
     "rust-tests": RUST_TESTS_RUNNER,
-    "ignored-db-runtime": with_boat_main(IGNORED_DB_RUNTIME_RUNNER),
+    "ignored-db-runtime": heavy_boat_runner(BOAT_MAIN_OR_PR, IGNORED_DB_RUNTIME_RUNNER),
 }
 RELEASE_READ_JOBS = {"sbom-target", "verify-sbom", "verdict"}
 
 
 def expected_runner(workflow, job_id):
     if workflow == "sbom.yml" and job_id in {"image", "verify"}:
-        return with_boat_main(SBOM_IMAGE_RUNNER)
+        events = "(" + BOAT_MAIN.rstrip() + " || inputs.allow_blacksmith && " + BOAT_PR.rstrip() + ") "
+        return heavy_boat_runner(events, SBOM_IMAGE_RUNNER)
     if workflow == "release.yml" and job_id in RELEASE_READ_JOBS:
         return BOAT_MAIN_RUNNER
     if (workflow, job_id) == ("pipeline-benchmark.yml", "benchmark"):
         return BENCHMARK_RUNNER
+    if (workflow, job_id) == ("reusable-rust-nextest.yml", "nextest"):
+        return BOAT_PR_RUNNER
     if workflow == "check.yml":
         return CHECK_RUNNERS.get(job_id, PUBLIC_RUNNER)
     if workflow == "supply-chain.yml" and job_id in SUPPLY_CHAIN_PR_GATES:

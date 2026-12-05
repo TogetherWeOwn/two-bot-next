@@ -20,10 +20,9 @@ from unittest.mock import Mock, patch
 import yaml
 
 from runner_policy import (
-    BENCHMARK_RUNNER, CHECK_PR_GATES, HEAVY_BLACKSMITH_RUNNER, IGNORED_DB_RUNTIME_RUNNER,
-    IMAGE_SMOKE_RUNNER, PR_GATE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT, PUBLIC_RUNNER,
-    RELEASE_READ_JOBS, RUST_TESTS_RUNNER, SBOM_IMAGE_RUNNER, SUPPLY_CHAIN_PR_GATES,
-    expected_runner, with_boat_main,
+    BENCHMARK_RUNNER, CHECK_HEAVY_PR_JOBS, CHECK_PR_GATES, IGNORED_DB_RUNTIME_RUNNER,
+    IMAGE_SMOKE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT, PUBLIC_RUNNER,
+    RELEASE_READ_JOBS, RUST_TESTS_RUNNER, SUPPLY_CHAIN_PR_GATES, expected_runner,
 )
 from staging_pre_reaper_policy import PRE_REAPER, PRE_REAPER_QUEUE, dormant_pre_reaper_errors
 from staging_soak_policy import (
@@ -12587,7 +12586,7 @@ for (const optIn of ["false", "true"]) {
             with self.subTest(runs_on=runs_on):
                 self.assertFalse(runner_allowed(job_id, runs_on))
 
-    def test_rust_tests_boat_is_scoped_to_rust_tests(self):
+    def test_shared_boat_selector_rejects_weakened_and_out_of_scope_routes(self):
         weakened_fork_guard = RUST_TESTS_RUNNER.replace(
             "github.event.pull_request.head.repo.full_name == github.repository", "true"
         )
@@ -12599,7 +12598,7 @@ for (const optIn of ["false", "true"]) {
             ("check.yml", "rust-tests", weakened_actor_guard),
             ("check.yml", "rust-tests", IGNORED_DB_RUNTIME_RUNNER),
             ("check.yml", "ignored-db-runtime", RUST_TESTS_RUNNER),
-            ("check.yml", "coverage-shard", RUST_TESTS_RUNNER),
+            ("check.yml", "coverage-plan", RUST_TESTS_RUNNER),
             ("nightly.yml", "rust-tests", RUST_TESTS_RUNNER),
         ):
             with self.subTest(workflow=workflow, job=job_id):
@@ -12653,7 +12652,7 @@ for (const optIn of ["false", "true"]) {
             ("missing attempt", {"github.run_attempt": ""}, PUBLIC_RUNNER),
             ("unset variable", {"vars.CI_HEAVY_RUNNER": ""}, PUBLIC_RUNNER),
             ("reserve closed", {"vars.CI_HEAVY_RUNNER": PUBLIC_RUNNER}, PUBLIC_RUNNER),
-            ("approved label in uppercase", {"vars.CI_HEAVY_RUNNER": "BOAT"}, "BOAT"),
+            ("approved label in uppercase", {"vars.CI_HEAVY_RUNNER": "BOAT"}, "boat"),
             ("other runner label", {"vars.CI_HEAVY_RUNNER": "blacksmith-2vcpu-ubuntu-2404"}, PUBLIC_RUNNER),
             *((event, {**push, "github.event_name": event}, "boat")
               for event in ("schedule", "workflow_dispatch")),
@@ -12674,19 +12673,19 @@ for (const optIn of ["false", "true"]) {
             "vars.CI_BLACKSMITH_2VCPU": label,
         }
         cases = (
-            ("same-repository PR", {}, label),
+            ("same-repository PR without Boat", {}, PUBLIC_RUNNER),
             ("fork PR", {"github.event.pull_request.head.repo.full_name": "contributor/two-bot-next"}, PUBLIC_RUNNER),
             ("missing PR head", {"github.event.pull_request.head.repo.full_name": ""}, PUBLIC_RUNNER),
             ("unset variable", {"vars.CI_BLACKSMITH_2VCPU": ""}, PUBLIC_RUNNER),
             ("reserve closed", {"vars.CI_BLACKSMITH_2VCPU": PUBLIC_RUNNER}, PUBLIC_RUNNER),
-            ("approved label in uppercase", {"vars.CI_BLACKSMITH_2VCPU": label.upper()}, label.upper()),
+            ("approved Blacksmith label on PR", {"vars.CI_BLACKSMITH_2VCPU": label.upper()}, PUBLIC_RUNNER),
             ("other size", {"vars.CI_BLACKSMITH_2VCPU": "blacksmith-4vcpu-ubuntu-2404"}, PUBLIC_RUNNER),
             ("other provider", {"vars.CI_BLACKSMITH_2VCPU": "boat"}, PUBLIC_RUNNER),
             *((event, {"github.event_name": event, "github.event.pull_request.head.repo.full_name": ""}, label)
               for event in ("merge_group", "push", "schedule", "workflow_dispatch")),
         )
         expression = self.workflows["check.yml"]["jobs"]["ignored-db-runtime"]["runs-on"]
-        self.assertEqual(expression, with_boat_main(IGNORED_DB_RUNTIME_RUNNER))
+        self.assertEqual(expression, expected_runner("check.yml", "ignored-db-runtime"))
         self.assert_runner_cases(expression, defaults, cases)
 
     def test_release_path_boat_requires_a_trusted_first_attempt_on_protected_main(self):
@@ -12694,6 +12693,7 @@ for (const optIn of ["false", "true"]) {
             "github.repository": "TogetherWeOwn/two-bot-next",
             "github.event_name": "push",
             "github.event.pull_request.head.repo.full_name": "",
+            "github.event.pull_request.base.ref": "",
             "github.base_ref": "",
             "vars.CI_HEAVY_RUNNER": "boat",
             "vars.CI_BLACKSMITH_2VCPU": "",
@@ -12753,7 +12753,8 @@ for (const optIn of ["false", "true"]) {
             *((event, {"github.event_name": event}, PUBLIC_RUNNER) for event in
               ("push", "merge_group", "schedule", "workflow_dispatch", "pull_request_target")),
         )
-        for workflow, jobs in (("check.yml", CHECK_PR_GATES), ("supply-chain.yml", SUPPLY_CHAIN_PR_GATES)):
+        for workflow, jobs in (("check.yml", CHECK_PR_GATES - CHECK_HEAVY_PR_JOBS),
+                               ("supply-chain.yml", SUPPLY_CHAIN_PR_GATES)):
             for job in sorted(jobs):
                 with self.subTest(workflow=workflow, job=job):
                     expression = self.workflows[workflow]["jobs"][job]["runs-on"]
@@ -12771,24 +12772,73 @@ for (const optIn of ["false", "true"]) {
         ))
         self.assertNotIn("runs-on", self.workflows["pr-size.yml"]["jobs"]["pr-size-weekly"].get("with", {}))
 
-    def test_heavy_blacksmith_routes_by_scope_and_budget(self):
-        label = "blacksmith-2vcpu-ubuntu-2404"
+    def test_heavy_pr_jobs_require_same_repo_trusted_actors_and_boat_switch(self):
         repository = "TogetherWeOwn/two-bot-next"
         defaults = {
             "github.repository": repository,
             "github.event_name": "pull_request",
             "github.event.pull_request.head.repo.full_name": repository,
-            "github.base_ref": "main",
+            "github.event.pull_request.base.ref": "main",
             "github.ref": "refs/pull/42/merge",
+            "vars.CI_HEAVY_RUNNER": "boat",
+            "vars.CI_BLACKSMITH_HEAVY": "true",
+            "vars.CI_BLACKSMITH_2VCPU": "blacksmith-2vcpu-ubuntu-2404",
+            "inputs.allow_blacksmith": True,
+        }
+        cases = (
+            ("trusted maintainer", {}, "boat"),
+            ("trusted org App", {"github.actor": "togetherweown[bot]",
+                                  "github.triggering_actor": "togetherweown[bot]"}, "boat"),
+            ("trusted project App", {"github.actor": "two-ops-two-bot-next[bot]",
+                                      "github.triggering_actor": "two-ops-two-bot-next[bot]"}, "boat"),
+            ("untrusted actor", {"github.actor": "contributor"}, PUBLIC_RUNNER),
+            ("untrusted triggering actor", {"github.triggering_actor": "contributor"}, PUBLIC_RUNNER),
+            ("missing actor", {"github.actor": ""}, PUBLIC_RUNNER),
+            ("fork", {"github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
+            ("missing head repo", {"github.event.pull_request.head.repo.full_name": ""}, PUBLIC_RUNNER),
+            ("stacked PR", {"github.event.pull_request.base.ref": "topic"}, PUBLIC_RUNNER),
+            ("PR target", {"github.event_name": "pull_request_target"}, PUBLIC_RUNNER),
+            ("rerun", {"github.run_attempt": "2"}, PUBLIC_RUNNER),
+            ("private repository", {"github.event.repository.private": True}, PUBLIC_RUNNER),
+            ("off switch", {"vars.CI_HEAVY_RUNNER": PUBLIC_RUNNER}, PUBLIC_RUNNER),
+            ("unexpected label", {"vars.CI_HEAVY_RUNNER": "boat-large"}, PUBLIC_RUNNER),
+        )
+        for workflow, jobs in (
+            ("check.yml", CHECK_HEAVY_PR_JOBS | {"container", "fuzz-compile", "ignored-db-runtime", "rust-tests"}),
+            ("reusable-rust-nextest.yml", {"nextest"}),
+            ("sbom.yml", {"image", "verify"}),
+        ):
+            for job in sorted(jobs):
+                with self.subTest(workflow=workflow, job=job):
+                    expression = self.workflows[workflow]["jobs"][job]["runs-on"]
+                    self.assert_runner_cases(expression, defaults, cases)
+
+        self.assert_runner_cases(self.workflows["sbom.yml"]["jobs"]["image"]["runs-on"], defaults, (
+            ("PR caller without opt-in", {"inputs.allow_blacksmith": False}, PUBLIC_RUNNER),
+        ))
+        for workflow, job in (("check.yml", "container"), ("reusable-rust-nextest.yml", "nextest")):
+            self.assert_runner_cases(self.workflows[workflow]["jobs"][job]["runs-on"], defaults, (
+                ("main artifact or credential job", {"github.event_name": "push",
+                                                     "github.ref": "refs/heads/main"}, PUBLIC_RUNNER),
+            ))
+
+    def test_heavy_blacksmith_fallback_requires_main_and_budget(self):
+        label = "blacksmith-2vcpu-ubuntu-2404"
+        repository = "TogetherWeOwn/two-bot-next"
+        defaults = {
+            "github.repository": repository,
+            "github.event_name": "push",
+            "github.event.pull_request.head.repo.full_name": repository,
+            "github.base_ref": "main",
+            "github.event.pull_request.base.ref": "main",
+            "github.ref": "refs/heads/main",
             "vars.CI_BLACKSMITH_HEAVY": "true",
             "vars.CI_BLACKSMITH_2VCPU": label,
             "inputs.allow_blacksmith": True,
         }
         cases = (
-            ("same-repository PR to main", {}, label),
-            ("fork PR", {"github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
-            ("missing PR source", {"github.event.pull_request.head.repo.full_name": ""}, PUBLIC_RUNNER),
-            ("stacked PR", {"github.base_ref": "topic"}, PUBLIC_RUNNER),
+            ("main fallback", {}, label),
+            ("same-repository PR to main", {"github.event_name": "pull_request"}, PUBLIC_RUNNER),
             ("other repository", {"github.repository": "fork/two-bot-next",
                                   "github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
             ("unset opt-in", {"vars.CI_BLACKSMITH_HEAVY": ""}, PUBLIC_RUNNER),
@@ -12801,17 +12851,12 @@ for (const optIn of ["false", "true"]) {
             ("merge queue", {"github.event_name": "merge_group", "github.ref": "refs/heads/main"}, PUBLIC_RUNNER),
             ("privileged PR trigger", {"github.event_name": "pull_request_target", "github.ref": "refs/heads/main"}, PUBLIC_RUNNER),
         )
-        for workflow, job in (("check.yml", "fuzz-compile"), ("sbom.yml", "image"),
-                              ("check.yml", "container")):
+        for workflow, job in (("check.yml", "fuzz-compile"), ("sbom.yml", "image")):
             with self.subTest(workflow=workflow, job=job):
                 expression = self.workflows[workflow]["jobs"][job]["runs-on"]
-                pr_only = job == "container"
-                expected = {"container": IMAGE_SMOKE_RUNNER, "image": SBOM_IMAGE_RUNNER}
-                fallback = expected.get(job, HEAVY_BLACKSMITH_RUNNER)
-                self.assertEqual(expression, fallback if pr_only else with_boat_main(fallback))
-                main_cases = tuple((event, {"github.event_name": event, "github.ref": "refs/heads/main"},
-                                    PUBLIC_RUNNER if pr_only else label)
-                                   for event in ("push", "schedule", "workflow_dispatch"))
+                self.assertEqual(expression, expected_runner(workflow, job))
+                main_cases = tuple((event, {"github.event_name": event}, label)
+                                   for event in ("schedule", "workflow_dispatch"))
                 self.assert_runner_cases(expression, defaults, cases + main_cases)
 
         sbom = self.workflows["sbom.yml"]
@@ -12858,6 +12903,8 @@ for (const optIn of ["false", "true"]) {
                     "github.run_attempt": "1",
                     "github.actor": "Rick7C2",
                     "github.triggering_actor": "Rick7C2",
+                    "github.base_ref": "",
+                    "github.event.pull_request.base.ref": "",
                     "github.ref": "refs/heads/main",
                     "github.ref_protected": True,
                     "vars.CI_HEAVY_RUNNER": "",

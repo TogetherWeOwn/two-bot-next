@@ -117,7 +117,7 @@ class RepositoryWorkflowTests(unittest.TestCase):
 
 class CheckerMutationTests(unittest.TestCase):
     def test_blacksmith_route_is_exact_and_scoped_to_ignored_db_runtime(self):
-        canonical = workflow("ignored-db-runtime", with_boat_main(IGNORED_DB_RUNTIME_RUNNER))
+        canonical = workflow("ignored-db-runtime", expected_runner("check.yml", "ignored-db-runtime"))
         self.assertEqual(violations(canonical, "check.yml"), [])
         self.assertTrue(violations(canonical, "nightly.yml"))
         self.assertTrue(violations(workflow("coverage-shard", IGNORED_DB_RUNTIME_RUNNER), "check.yml"))
@@ -147,7 +147,7 @@ class CheckerMutationTests(unittest.TestCase):
         self.assertEqual(violations(workflow("build", PUBLIC_RUNNER)), [])
 
     def test_runner_alias_must_resolve_to_the_job_specific_pin(self):
-        source = workflow("check", "&gate >-\n      " + with_boat_main(PR_GATE_RUNNER),
+        source = workflow("coverage-plan", "&gate >-\n      " + with_boat_main(PR_GATE_RUNNER),
                           "  ci-ok:\n    runs-on: *gate\n    steps:\n      - run: true\n")
         self.assertEqual(violations(source, "check.yml"), [])
         self.assertTrue(violations(source.replace("*gate", "*missing"), "check.yml"))
