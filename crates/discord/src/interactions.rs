@@ -1224,6 +1224,7 @@ pub fn command_to_twilight(def: &CommandDefinition) -> Command {
 fn option_to_twilight(opt: &two_bot_core::commands::CommandOption) -> CommandOption {
     let kind = match opt.kind {
         1 => CommandOptionType::SubCommand,
+        2 => CommandOptionType::SubCommandGroup,
         4 => CommandOptionType::Integer,
         5 => CommandOptionType::Boolean,
         6 => CommandOptionType::User,
@@ -1554,7 +1555,7 @@ mod help_response_tests {
     }
 
     #[test]
-    fn music_song_autocomplete_and_bounds_reach_the_publish_boundary() {
+    fn music_options_reach_the_publish_boundary() {
         let music = &two_bot_core::commands::music_commands()[0];
         let wire = serde_json::to_value(option_to_twilight(&music.options[0])).expect("serializes");
         let song = &wire["options"][0];
@@ -1564,5 +1565,15 @@ mod help_response_tests {
         );
         assert_eq!(song["max_length"], 160);
         assert!(wire["options"][0].get("choices").is_none());
+        for name in ["playlist", "add"] {
+            let group = music
+                .options
+                .iter()
+                .find(|opt| opt.name == name)
+                .expect("group");
+            let wire = serde_json::to_value(option_to_twilight(group)).expect("serializes");
+            assert_eq!(wire["type"], 2);
+            assert_eq!(wire["options"][0]["type"], 1);
+        }
     }
 }
