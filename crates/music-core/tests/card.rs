@@ -42,12 +42,14 @@ fn validate(body: &Value, revision: u64) {
                 chars += content.chars().count();
             }
             3 => {
-                assert_eq!(text("custom_id"), format!("{marker}options"));
+                let manage = text("custom_id") == format!("{marker}manage");
+                assert!(manage || text("custom_id") == format!("{marker}options"));
                 let values = node["options"].as_array().unwrap();
                 assert!((1..=25).contains(&values.len()));
-                assert!(values
-                    .iter()
-                    .all(|o| ACTIONS.contains(&o["value"].as_str().unwrap())));
+                assert!(values.iter().all(|o| {
+                    let value = o["value"].as_str().unwrap();
+                    ACTIONS.contains(&value) || (manage && MANAGE.contains(&value))
+                }));
             }
             11 | 14 | 17 => {}
             other => panic!("unexpected component {other}"),
@@ -75,6 +77,41 @@ fn parts(body: &Value) -> &Vec<Value> {
 
 fn toggle(body: &Value) -> &Value {
     &parts(body).iter().find(|part| part["type"] == 1).unwrap()["components"][1]
+}
+
+const MANAGE: [&str; 3] = ["reverse_queue", "clear_queue", "clear_history"];
+
+#[test]
+fn queue_view_pages_in_place_and_keeps_the_controls() {
+    let mut card = card(Status::Playing, track(Art::Returned(COVER), Source::Queue));
+    card.queue = Some(QueuePage { page: 1, pages: 3 });
+    let first = render(&card).body;
+    validate(&first, REVISION);
+    snapshot("card_queue_first", &first);
+    let text = first.to_string();
+    assert!(text.contains("Manage queue") && text.contains("page 1/3") && text.contains("▶"));
+    let disabled = |body: &Value, label: &str| {
+        let mut found = None;
+        walk(body, 0, &mut |n| {
+            if n["label"] == label {
+                found = Some(n["disabled"] == true);
+            }
+        });
+        found.unwrap()
+    };
+    assert!(disabled(&first, "Previous") && !disabled(&first, "Next"));
+    card.queue = Some(QueuePage { page: 3, pages: 3 });
+    let last = render(&card).body;
+    validate(&last, REVISION);
+    assert!(
+        !last.to_string().contains("▶"),
+        "the playing row is page one only"
+    );
+    assert!(!disabled(&last, "Previous") && disabled(&last, "Last page"));
+    assert!(disabled(
+        &render(&card(Status::Stopped, None)).body,
+        "Queue"
+    ));
 }
 
 #[test]
