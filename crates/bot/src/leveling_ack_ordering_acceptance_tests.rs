@@ -42,7 +42,8 @@ use two_bot_testsupport::TestDatabase;
 /// Controllable pending-read seam: a fake Postgres endpoint that counts
 /// accepted connections, stamps the first one, holds every connection open
 /// without speaking the wire protocol (so the first store read pends), and
-/// fails every held read on shutdown.
+/// fails every held read on shutdown. [`FakePg::start_closing`] instead drops
+/// each connection as it is counted, so a store read fails at once.
 pub(super) struct FakePg {
     port: u16,
     connects: Arc<AtomicU64>,
@@ -53,6 +54,18 @@ pub(super) struct FakePg {
 
 impl FakePg {
     pub(super) async fn start() -> Self {
+        Self::start_with(false).await
+    }
+
+    /// Counts every connection, then closes it. sqlx retries only a refused
+    /// connect until the acquire deadline; a closed startup is a hard error,
+    /// so each store read fails immediately and the count is the number of
+    /// reads that reached the store.
+    pub(super) async fn start_closing() -> Self {
+        Self::start_with(true).await
+    }
+
+    async fn start_with(close: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("fake pg listen");
@@ -74,6 +87,9 @@ impl FakePg {
                         .lock()
                         .expect("first connect stamp")
                         .get_or_insert_with(std::time::Instant::now);
+                    if close {
+                        continue;
+                    }
                     let release = release.clone();
                     tokio::spawn(async move {
                         let _held = socket;

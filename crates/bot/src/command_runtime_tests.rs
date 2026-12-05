@@ -591,8 +591,11 @@ fn option(name: &str, value: CommandOptionValue) -> CommandDataOption {
     }
 }
 
-/// Runtime over a never-used lazy pool and a mock executor — for the gate
-/// and routing paths that return before any DB or real-REST work.
+/// The 30 s refused-pool fixture, for tests with a reply deadline that prove
+/// no database read happens before the reply: a store read would outlast
+/// their watchdog. Several callers do reach the store and expect it to fail.
+/// Tests that count store reads use [`runtime_with_counted_store`] instead,
+/// and tests with no reply deadline use [`runtime_with_failing_store`].
 fn runtime_without_db(
     gates: RouterGates,
     automations: bool,
@@ -613,6 +616,22 @@ fn runtime_with_failing_store(
     runtime_with_refused_pool(gates, automations, origin, Duration::from_secs(1))
 }
 
+/// A store that fails every read at once and counts how many reached it. The
+/// count replaces a wall-clock watchdog: a test asserts "no read yet" by
+/// value, so it needs neither a 30 s pool nor a timing bound.
+fn runtime_with_counted_store(
+    gates: RouterGates,
+    automations: bool,
+    origin: String,
+    store: &leveling_ack_ordering_acceptance_tests::FakePg,
+) -> Arc<CommandRuntime> {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(1)) // bound only; a closed connect fails at once
+        .connect_lazy(&store.url())
+        .expect("lazy pool");
+    runtime_over_pool(pool, gates, automations, origin)
+}
+
 fn runtime_with_refused_pool(
     gates: RouterGates,
     automations: bool,
@@ -623,6 +642,15 @@ fn runtime_with_refused_pool(
         .acquire_timeout(acquire_timeout)
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
+    runtime_over_pool(pool, gates, automations, origin)
+}
+
+fn runtime_over_pool(
+    pool: PgPool,
+    gates: RouterGates,
+    automations: bool,
+    origin: String,
+) -> Arc<CommandRuntime> {
     let executor =
         ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).expect("mock executor");
     CommandRuntime::new(
@@ -6332,7 +6360,8 @@ async fn resumed_boot_synchronizes_current_gates_once_without_ready() {
             delay: Duration::from_millis(50),
         }])
         .await;
-        let runtime = runtime_without_db(gates(true, announcements), true, origin);
+        let store = leveling_ack_ordering_acceptance_tests::FakePg::start_closing().await;
+        let runtime = runtime_with_counted_store(gates(true, announcements), true, origin, &store);
         runtime.dispatch(&Event::Resumed);
         runtime.dispatch(&Event::Resumed);
         wait_for(
@@ -6340,6 +6369,15 @@ async fn resumed_boot_synchronizes_current_gates_once_without_ready() {
             "resumed boot registry publish",
         )
         .await;
+        // The first sync must publish without a store read. This test runs on
+        // one thread and nothing has yielded since the PUT was seen, so the
+        // second RESUMED (which reads the pending marker once the first sync
+        // finishes) cannot have run yet.
+        assert_eq!(
+            store.connects(),
+            0,
+            "no store read before the first registry PUT"
+        );
         // Wait behind the in-flight sync; this and the second RESUMED must
         // observe successful publication instead of issuing another lookup.
         runtime.publish_registry(None).await;
@@ -6387,6 +6425,11 @@ async fn resumed_boot_synchronizes_current_gates_once_without_ready() {
             .collect();
         assert_eq!(puts.len(), 2, "READY still republishes after RESUMED");
         assert_eq!(puts[0].body, puts[1].body, "identical complete set");
+        assert!(
+            store.connects() >= 1,
+            "an already-synced RESUMED reads the pending marker (proves the counter is wired)"
+        );
+        store.shutdown().await;
         mock.shutdown().await;
     }
 }
