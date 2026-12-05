@@ -966,7 +966,9 @@ impl MusicControl for Staffed {
     fn configure(&self, guild_id: u64, setting: Setting) -> Pending<'_, Settings> {
         self.0.lock().unwrap().push((guild_id, setting));
         let saved = Settings {
-            autoplay: true,
+            stay_247: true,
+            pause_when_empty: true,
+            autoplay_mode: AutoplayMode::Radio,
             accent: Accent::Cover,
         };
         Box::pin(async move { Ok(saved) })
@@ -992,56 +994,119 @@ async fn staff(permissions: Option<&str>, sub: Json) -> (Option<String>, Vec<(u6
 
 #[tokio::test]
 async fn only_manage_server_changes_guild_settings_and_needs_no_voice() {
-    let autoplay = json!({"name": "autoplay", "type": 1, "options": [{"name": "enabled", "type": 5, "value": true}]});
-    let accent = json!({"name": "accent", "type": 1, "options": [{"name": "style", "type": 3, "value": "cover"}]});
-    let saved = "Saved: favorites autoplay on, card accent cover color.";
-    for (permissions, sub, setting) in [
-        ("32", &autoplay, Setting::Autoplay(true)),
-        ("8", &accent, Setting::Accent(Accent::Cover)),
+    let command = |name, option, value| json!({"name": name, "type": 1, "options": [{"name": option, "type": 3, "value": value}]});
+    let radio = command("autoplay", "mode", "radio");
+    let stay = command("247", "mode", "on");
+    for (permissions, sub, setting, saved) in [
+        (
+            "32",
+            radio.clone(),
+            Setting::Autoplay(AutoplayMode::Radio),
+            "Autoplay is set to Community Radio.",
+        ),
+        (
+            "32",
+            command("autoplay", "mode", "similar"),
+            Setting::Autoplay(AutoplayMode::Similar),
+            "Autoplay is set to Similar.",
+        ),
+        (
+            "32",
+            command("autoplay", "mode", "off"),
+            Setting::Autoplay(AutoplayMode::Off),
+            "Autoplay is off.",
+        ),
+        (
+            "32",
+            stay.clone(),
+            Setting::Stay247(true),
+            "24/7 mode is on.",
+        ),
+        (
+            "32",
+            command("247", "mode", "off"),
+            Setting::Stay247(false),
+            "24/7 mode is off.",
+        ),
+        (
+            "8",
+            command("accent", "style", "cover"),
+            Setting::Accent(Accent::Cover),
+            "Card accent is set to cover color.",
+        ),
     ] {
-        let (text, calls) = staff(Some(permissions), sub.clone()).await;
+        let (text, calls) = staff(Some(permissions), sub).await;
         assert_eq!(text.as_deref(), Some(saved));
         assert_eq!(calls, [(10, setting)]);
     }
-    for permissions in [None, Some("0"), Some("16")] {
-        let (text, calls) = staff(permissions, autoplay.clone()).await;
-        assert_eq!(
-            text.as_deref(),
-            Some("Only members with Manage Server can change music settings.")
-        );
-        assert!(calls.is_empty());
+    for sub in [radio, stay] {
+        for permissions in [None, Some("0"), Some("16")] {
+            let (text, calls) = staff(permissions, sub.clone()).await;
+            assert_eq!(
+                text.as_deref(),
+                Some("Only members with Manage Server can change music settings.")
+            );
+            assert!(calls.is_empty());
+        }
     }
     let off_menu = json!({"name": "accent", "type": 1, "options": [{"name": "style", "type": 3, "value": "red"}]});
     let crossed = json!({"name": "np", "type": 1, "options": [{"name": "enabled", "type": 5, "value": true}]});
     let bare = json!({"name": "autoplay", "type": 1});
-    for sub in [off_menu, crossed, bare] {
+    for sub in [
+        off_menu,
+        crossed,
+        bare,
+        command("247", "mode", "radio"),
+        command("autoplay", "mode", "on"),
+    ] {
         assert_eq!(staff(Some("32"), sub).await, (None, Vec::new()));
     }
 }
 
 #[tokio::test]
 async fn settings_travel_signed_in_the_body_and_answers_decode_strictly() {
-    let (music, served) = serve("200 OK", r#"{"autoplay":false,"accent":"cover"}"#.into()).await;
-    let answer = music.configure(10, Setting::Accent(Accent::Cover)).await;
-    assert_eq!(answer.map(|saved| saved.accent), Ok(Accent::Cover));
-    let request = served.await.unwrap();
-    assert!(request.starts_with("POST /internal/settings HTTP/1.1\r\n"));
-    assert!(request.contains("x-music-signature: "));
-    let (_, body) = request.split_once("\r\n\r\n").unwrap();
-    // The Worker accepts only these exact bytes: guild first, then the one setting.
-    assert_eq!(body, r#"{"guild_id":"10","accent":"cover"}"#);
+    let saved =
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","accent":"cover"}"#;
+    for (setting, expected) in [
+        (
+            Setting::Accent(Accent::Cover),
+            r#"{"guild_id":"10","accent":"cover"}"#,
+        ),
+        (
+            Setting::Stay247(true),
+            r#"{"guild_id":"10","stay_247":true}"#,
+        ),
+        (
+            Setting::Autoplay(AutoplayMode::Radio),
+            r#"{"guild_id":"10","autoplay_mode":"radio"}"#,
+        ),
+    ] {
+        let (music, served) = serve("200 OK", saved.into()).await;
+        assert_eq!(
+            music.configure(10, setting).await,
+            serde_json::from_str(saved).map_err(|_| ControlError::Unavailable)
+        );
+        let request = served.await.unwrap();
+        assert!(request.starts_with("POST /internal/settings/v2 HTTP/1.1\r\n"));
+        assert!(request.contains("x-music-signature: "));
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        // The Worker accepts only these exact bytes: guild first, then the one setting.
+        assert_eq!(body, expected);
+    }
     // A positional, repeated, unknown, missing or out-of-range field fails
     // closed, and so does an answer that doesn't show the requested change.
     for body in [
-        r#"[true,"state"]"#,
-        r#"{"autoplay":false,"accent":"state"}"#,
-        r#"{"autoplay":true,"autoplay":true,"accent":"state"}"#,
-        r#"{"autoplay":true,"accent":"red"}"#,
-        r#"{"autoplay":true}"#,
-        r#"{"autoplay":true,"accent":"state","actor":"7"}"#,
+        r#"[true,true,"radio","state"]"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"off","accent":"state"}"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","autoplay_mode":"radio","accent":"state"}"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","accent":"red"}"#,
+        r#"{"autoplay_mode":"radio"}"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","accent":"state","actor":"7"}"#,
     ] {
         let (music, _served) = serve("200 OK", body.into()).await;
-        let answer = music.configure(10, Setting::Autoplay(true)).await;
+        let answer = music
+            .configure(10, Setting::Autoplay(AutoplayMode::Radio))
+            .await;
         assert_eq!(answer, Err(ControlError::Unavailable));
     }
 }

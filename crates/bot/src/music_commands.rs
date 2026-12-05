@@ -97,8 +97,17 @@ pub enum Reply {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
-    Autoplay(bool),
+    Stay247(bool),
+    Autoplay(AutoplayMode),
     Accent(Accent),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoplayMode {
+    Off,
+    Similar,
+    Radio,
 }
 
 pub enum FavoriteRemoval {
@@ -110,7 +119,9 @@ pub enum FavoriteRemoval {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    pub autoplay: bool,
+    pub stay_247: bool,
+    pub pause_when_empty: bool,
+    pub autoplay_mode: AutoplayMode,
     pub accent: Accent,
 }
 
@@ -332,8 +343,11 @@ impl MusicControl for SignedMusic {
         Box::pin(async move {
             let guild_id = guild_id.to_string();
             let request = match setting {
-                Setting::Autoplay(on) => {
-                    serde_json::json!({ "guild_id": guild_id, "autoplay": on })
+                Setting::Stay247(on) => {
+                    serde_json::json!({ "guild_id": guild_id, "stay_247": on })
+                }
+                Setting::Autoplay(mode) => {
+                    serde_json::json!({ "guild_id": guild_id, "autoplay_mode": mode })
                 }
                 Setting::Accent(accent) => {
                     serde_json::json!({ "guild_id": guild_id, "accent": accent })
@@ -341,7 +355,7 @@ impl MusicControl for SignedMusic {
             };
             let request = serde_json::to_vec(&request).map_err(|_| ControlError::Unavailable)?;
             let body =
-                tokio::time::timeout(TIMEOUT, self.post("/internal/settings", request)).await;
+                tokio::time::timeout(TIMEOUT, self.post("/internal/settings/v2", request)).await;
             let body = body.ok().flatten().ok_or(ControlError::Unavailable)?;
             // Only an object: a positional array would fill the fields unnamed.
             let object = body.first() == Some(&b'{');
@@ -351,7 +365,8 @@ impl MusicControl for SignedMusic {
                 .ok_or(ControlError::Unavailable)?;
             // An answer that doesn't show the change was not a save.
             let saved = match setting {
-                Setting::Autoplay(on) => settings.autoplay == on,
+                Setting::Stay247(on) => settings.stay_247 == on,
+                Setting::Autoplay(mode) => settings.autoplay_mode == mode,
                 Setting::Accent(accent) => settings.accent == accent,
             };
             saved.then_some(settings).ok_or(ControlError::Unavailable)
@@ -540,8 +555,7 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
             "queue" => &["page"],
             "remove" => &["from"],
             "move" => &["from", "to"],
-            "loop" => &["mode"],
-            "autoplay" => &["enabled"],
+            "loop" | "247" | "autoplay" => &["mode"],
             "accent" => &["style"],
             _ => &[],
         };
@@ -585,14 +599,19 @@ impl<R: InteractionReplies + 'static> MusicCommands<R> {
             let member = interaction.member.as_ref()?.user.as_ref()?;
             return Some(Job::RemoveFavorites(guild.get(), member.id.get(), removal));
         }
-        let setting = match (sub.name.as_str(), value("enabled"), value("style")) {
-            ("autoplay", Some(&Value::Boolean(on)), _) => Some(Setting::Autoplay(on)),
-            ("accent", _, Some(Value::String(style))) => match style.as_str() {
-                "state" => Some(Setting::Accent(Accent::State)),
-                "cover" => Some(Setting::Accent(Accent::Cover)),
-                _ => return None,
-            },
-            ("autoplay" | "accent", ..) => return None,
+        let selection = match value("mode").or_else(|| value("style")) {
+            Some(Value::String(value)) => value.as_str(),
+            _ => "",
+        };
+        let setting = match (sub.name.as_str(), selection) {
+            ("247", "on") => Some(Setting::Stay247(true)),
+            ("247", "off") => Some(Setting::Stay247(false)),
+            ("autoplay", "off") => Some(Setting::Autoplay(AutoplayMode::Off)),
+            ("autoplay", "similar") => Some(Setting::Autoplay(AutoplayMode::Similar)),
+            ("autoplay", "radio") => Some(Setting::Autoplay(AutoplayMode::Radio)),
+            ("accent", "state") => Some(Setting::Accent(Accent::State)),
+            ("accent", "cover") => Some(Setting::Accent(Accent::Cover)),
+            ("247" | "autoplay" | "accent", _) => return None,
             _ => None,
         };
         if let Some(setting) = setting {
@@ -764,17 +783,20 @@ async fn remove_favorites(
 }
 
 async fn configure(music: &dyn MusicControl, guild_id: u64, setting: Setting) -> String {
-    let Ok(Settings { autoplay, accent }) = music.configure(guild_id, setting).await else {
+    if music.configure(guild_id, setting).await.is_err() {
         // A late answer may still save it; repeating the change is harmless.
         return "Couldn't confirm the change. Try again.".to_owned();
-    };
-    let autoplay = if autoplay { "on" } else { "off" };
-    let accent = if accent == Accent::Cover {
-        "cover color"
-    } else {
-        "playback state"
-    };
-    format!("Saved: favorites autoplay {autoplay}, card accent {accent}.")
+    }
+    match setting {
+        Setting::Stay247(true) => "24/7 mode is on.",
+        Setting::Stay247(false) => "24/7 mode is off.",
+        Setting::Autoplay(AutoplayMode::Off) => "Autoplay is off.",
+        Setting::Autoplay(AutoplayMode::Similar) => "Autoplay is set to Similar.",
+        Setting::Autoplay(AutoplayMode::Radio) => "Autoplay is set to Community Radio.",
+        Setting::Accent(Accent::Cover) => "Card accent is set to cover color.",
+        Setting::Accent(Accent::State) => "Card accent is set to playback state.",
+    }
+    .to_owned()
 }
 
 async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control) -> String {
