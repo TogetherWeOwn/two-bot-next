@@ -6960,8 +6960,9 @@ class WorkflowTests(unittest.TestCase):
         # both cfg(feature = "db") Discord targets without a dedicated leg.
         bot = tomllib.loads((ROOT / "crates/bot/Cargo.toml").read_text())
         self.assertIn("db", bot["dependencies"]["two-bot-discord"]["features"])
-        test_fn = (r"(?m)^#\[(?:tokio::)?test(?:\([^\n]*\))?\]\n"
-                   r"((?:#\[[^\n]*\]\n)*)(?:async )?fn (\w+)\(")
+        # Attributes may sit on either side of the test attribute.
+        test_fn = (r"(?m)^((?:#\[[^\n]*\]\n)*#\[(?:tokio::)?test(?:\([^\n]*\))?\]\n"
+                   r"(?:#\[[^\n]*\]\n)*)(?:async )?fn (\w+)\(")
         for crate_dir, group in targets.values():
             manifest = tomllib.loads((ROOT / crate_dir / "Cargo.toml").read_text())
             registered = {target["name"]: target["path"] for target in manifest["test"]}
@@ -6970,7 +6971,7 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(registered[target], f"tests/{target}.rs")
                     source = (ROOT / crate_dir / registered[target]).read_text()
                     self.assertTrue(source.startswith('#![cfg(feature = "db")]'))
-                    tests = [(attrs, name) for attrs, name in re.findall(test_fn, source)]
+                    tests = re.findall(test_fn, source)
                     for path, module in re.findall(r'#\[path = "([^"]+)"\]\nmod (\w+);', source):
                         nested = (ROOT / crate_dir / "tests" / path).read_text()
                         tests += [(attrs, f"{module}::{name}")
