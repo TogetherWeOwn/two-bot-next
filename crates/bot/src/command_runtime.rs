@@ -640,18 +640,14 @@ impl CommandRuntime {
             guild_id,
             onboarding,
         );
-        let mut router = router_with_commands(gates);
-        if let (Some(app), Ok(channel)) = (
-            activation.application_id(),
-            std::env::var("TWO_LFG_PILOT_CHANNEL_ID"),
-        ) {
-            router.enable_lfg_pilot(app, &channel);
-        }
         // No custom-command store exists on main yet: an empty slice is the
         // authoritative baseline (same as before LFG).
         let mut router = router_with_commands(gates);
         if let Some(application_id) = activation.application_id() {
             router.enable_mod_preflight(application_id);
+            if let Ok(channel) = std::env::var("TWO_LFG_PILOT_CHANNEL_ID") {
+                router.enable_lfg_pilot(application_id, &channel);
+            }
         }
         let runtime = Self::build(
             pool,
