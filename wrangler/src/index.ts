@@ -1352,8 +1352,10 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
   }
 
   protected async recoverContainerAlarms(): Promise<void> {
-    // Bounded staging has its own persisted expiry and stop retries.
-    if (this.boundedStaging()) return;
+    if (this.boundedStaging()) {
+      if ((await this.listSchedules("stagingExpiry")).length === 0) await this.stagingExpiry();
+      return;
+    }
     await this.gated(async () => {
       try {
         await this.ownership.require(this.id());
@@ -1447,7 +1449,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
 
   override async onActivityExpired(): Promise<void> {
     if (!this.boundedStaging()) return super.onActivityExpired();
-    // Native inactivity is a second stop path, never a staging restart path.
+    // Startup failure must stop an unconfirmed staging process.
     await this.gated(async () => {
       if (!await this.confirmedTeardownHold()) await this.stopStagingUse();
     });

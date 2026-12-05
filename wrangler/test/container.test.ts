@@ -1498,6 +1498,11 @@ test("bounded staging: stop tears down the live process without spending its gra
   const grant = await acquired.json() as { running: boolean; use: unknown };
   await h.bot.fetch(probeRequest("https://worker.invalid/health")).then((r) => r.arrayBuffer());
   assert.equal(h.runtime.running, true);
+  h.bot.deleteSchedules("keepalive");
+  h.bot.deleteSchedules("stagingExpiry");
+  await h.bot.alarm();
+  assert.equal((await h.bot.listSchedules("stagingExpiry"))[0]?.time, Math.ceil(window.expiresAt / 1000));
+  assert.equal(h.runtime.running, true);
   const failure = t.mock.method(h.runtime, "destroy", async () => { throw new Error("stop failed"); });
   assert.equal((await action()).status, 503);
   assert.equal(h.runtime.running, true);

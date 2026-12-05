@@ -287,7 +287,11 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
       "SELECT * FROM container_schedules WHERE time <= ? ORDER BY callback = 'stagingExpiry' DESC, time, id",
       Math.floor(Date.now() / 1000),
     )];
-    if (due.length === 0 && this.ctx.container?.running) await this.recoverContainerAlarms();
+    if (due.length === 0 && this.ctx.container?.running) {
+      await this.recoverContainerAlarms().catch(() => {
+        throw new Error("container alarm recovery failed");
+      });
+    }
     for (const task of due) {
       // A prior callback can delete other rows in the same alarm snapshot.
       if (!this.hasTask(task.id)) continue;
