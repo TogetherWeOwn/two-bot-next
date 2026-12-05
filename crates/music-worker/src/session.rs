@@ -151,17 +151,9 @@ impl Session {
         match action {
             OccupancyAction::Hold => self.room_hold = true,
             OccupancyAction::Release => self.room_hold = false,
-            OccupancyAction::Park => self.suspend_stream(),
+            OccupancyAction::Park => self.discard_frames(),
             OccupancyAction::End(_) => self.stop(),
             OccupancyAction::Check(_) => {}
-        }
-    }
-
-    fn suspend_stream(&mut self) {
-        // Closing the reader ends the play lease. Frame waits for cleanup
-        // before it can open a new stream at this position.
-        if let Some(job) = &mut self.job {
-            job.frames = None;
         }
     }
 
@@ -414,6 +406,8 @@ impl Session {
     }
 
     fn discard_frames(&mut self) {
+        // Closing the reader ends the play lease. Frame waits for cleanup
+        // before it can open another stream at the queue position.
         if let Some(job) = &mut self.job {
             job.frames = None;
         }
@@ -427,7 +421,7 @@ impl Session {
         }
         let paused = self.is_paused();
         if paused && idle {
-            self.suspend_stream();
+            self.discard_frames();
         }
         if let Some(job) = &mut self.job {
             let packet = job
