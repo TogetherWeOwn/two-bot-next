@@ -91,6 +91,19 @@ test("unexpected Worker failures expose the request id and keep exception detail
   assert.deepEqual(logs.mock.calls.map((call) => call.arguments), [
     [JSON.stringify({ event: "worker_request_failed", request_id: FIXTURE, error_class: "type_error" })],
   ]);
+  const head = await withRequestId(new Request(request, { method: "HEAD" }), () => { throw new Error(); });
+  assert.equal(head.status, 500);
+  assert.equal(head.headers.get(REQUEST_ID_HEADER), FIXTURE);
+  assert.equal(head.body, null);
+});
+
+test("trace annotation failure does not change the HTTP response", async () => {
+  const tracing = { getActiveSpan() { throw new Error("trace unavailable"); } } as unknown as Tracing;
+  const request = new Request("https://worker.invalid", { headers: { [REQUEST_ID_HEADER]: FIXTURE } });
+  const response = await withRequestId(request, () => new Response("handled"), tracing);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get(REQUEST_ID_HEADER), FIXTURE);
+  assert.equal(await response.text(), "handled");
 });
 
 test("contract matches the Rust core (drift guard)", () => {

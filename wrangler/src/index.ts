@@ -3294,7 +3294,7 @@ const worker = {
     let body: string | null = result.body;
     if (result.status >= 400) {
       result.headers["cache-control"] = "no-store";
-      body = request.method === "HEAD" ? null : requestErrorText(result.body || "method not allowed", requestId);
+      body = request.method === "HEAD" ? null : requestErrorText(result.body || "request failed", requestId);
     }
     return new Response(body, {
       status: result.status,

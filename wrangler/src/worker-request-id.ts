@@ -16,9 +16,13 @@ export async function withRequestId(
   const id = inbound !== null && isRequestId(inbound)
     ? inbound
     : ray ? `RAY0000000${ray.toUpperCase()}` : newRequestId();
-  let response: Response;
   try {
     tracing?.getActiveSpan()?.setAttribute("request_id", id);
+  } catch {
+    // Trace annotation must never prevent an HTTP response.
+  }
+  let response: Response;
+  try {
     // Keep the original body and signal. Copying a Request can pull its
     // stream before the handler authenticates the request.
     response = await handle(request, id);
