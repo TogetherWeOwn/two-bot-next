@@ -349,8 +349,11 @@ def consolidated_layout(tests, targets):
         raise ValueError("missing or conditional shared integration target")
     if any(path != tests / "it/main.rs" for path in tests.glob("*/main.rs")):
         raise ValueError("unregistered folder-style integration target")
-    entry = (tests / harness["path"].removeprefix("tests/")).read_text()
-    if entry.strip() != '#[path = "../integration_tests.rs"]\nmod suites;':
+    entry = (tests / harness["path"].removeprefix("tests/")).read_text().strip()
+    common_fixture = '#[cfg(feature = "db")]\n#[path = "../common/mod.rs"]\npub mod common;\n\n'
+    if (tests / "common/mod.rs").is_file():
+        entry = entry.removeprefix(common_fixture)
+    if entry != '#[path = "../integration_tests.rs"]\nmod suites;':
         raise ValueError("shared integration target must load the suite registry")
     registry = tests / "integration_tests.rs"
     modules = set()

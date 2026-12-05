@@ -22,6 +22,7 @@ use two_bot_core::backup::dump_file::{
     finish_gzip, inspect, is_destination_owned, new_encoder, write_line, DumpContents,
     DumpTableInfo, SequenceMark, DESTINATION_OWNED_COLUMNS, DUMP_TABLES, DUMP_VERSION,
     EXCLUDED_TABLES, OPTIONAL_LEGACY_TABLES, V18_ADDED_TABLES, V19_ADDED_TABLES, V20_ADDED_TABLES,
+    V21_ADDED_TABLES,
 };
 use two_bot_core::realtime_wire::{watermark, Id};
 use two_bot_core::voice_access::{
@@ -237,11 +238,14 @@ async fn pre_attendance_archive(pool: &PgPool, directory: &ArchiveDirectory) -> 
     omit_populated_newer_tables(&mut contents, V18_ADDED_TABLES);
     omit_populated_newer_tables(&mut contents, V19_ADDED_TABLES);
     omit_populated_newer_tables(&mut contents, V20_ADDED_TABLES);
+    omit_populated_newer_tables(&mut contents, V21_ADDED_TABLES);
     contents
 }
 
 fn pre_attendance_missing_tables(contents: &DumpContents) -> Vec<&'static str> {
     let mut missing = contents.manifest.missing_tables();
+    assert!(missing.ends_with(V21_ADDED_TABLES));
+    missing.truncate(missing.len() - V21_ADDED_TABLES.len());
     assert!(missing.ends_with(V20_ADDED_TABLES));
     missing.truncate(missing.len() - V20_ADDED_TABLES.len());
     assert!(missing.ends_with(V19_ADDED_TABLES));
@@ -971,6 +975,8 @@ async fn music_restore_preserves_newer_fences_without_replaying_member_data() {
         "INSERT INTO music_favorites (guild_id, member_user_id, recording_mbid)
             VALUES ('1', '2', '5acdcf55-7a17-4ade-af91-5c0ef50511a2');
          INSERT INTO music_member_settings VALUES ('1', '2', true);
+         INSERT INTO music_play_history VALUES ('1', '5acdcf55-7a17-4ade-af91-5c0ef50511a2',
+            '2', now(), 'queue');
          INSERT INTO music_member_erasure_fences VALUES
             ('1', sha256('1:2'::bytea), '2026-01-01 00:00Z'),
             ('1', sha256('1:3'::bytea), '2026-01-01 00:00Z'),
@@ -1011,7 +1017,8 @@ async fn music_restore_preserves_newer_fences_without_replaying_member_data() {
             AND EXISTS (SELECT FROM music_member_erasure_fences
                         WHERE member_key = sha256('1:4'::bytea) AND fenced_at = '2026-01-01 00:00Z')
             AND NOT EXISTS (SELECT FROM music_favorites)
-            AND NOT EXISTS (SELECT FROM music_member_settings)",
+            AND NOT EXISTS (SELECT FROM music_member_settings)
+            AND NOT EXISTS (SELECT FROM music_play_history)",
     )
     .fetch_one(pool)
     .await
@@ -3387,7 +3394,13 @@ async fn v16_archive_restores_instance_windows_and_clears_attendance() {
     write_archive(&path, &old);
     let inspected = inspect(&path).unwrap();
     assert_eq!(inspected.manifest.version, 16);
-    let omissions = [attendance.as_slice(), V19_ADDED_TABLES, V20_ADDED_TABLES].concat();
+    let omissions = [
+        attendance.as_slice(),
+        V19_ADDED_TABLES,
+        V20_ADDED_TABLES,
+        V21_ADDED_TABLES,
+    ]
+    .concat();
     assert_eq!(inspected.manifest.missing_tables(), omissions);
     assert_archive_omits_recovery_boundary(&inspected);
 

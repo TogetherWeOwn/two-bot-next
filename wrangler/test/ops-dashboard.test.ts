@@ -29,6 +29,7 @@ const DEPLOYMENT = "synthetic-dashboard-deployment";
 const CLIENT_ID = "synthetic-dashboard-client-id-0123456789";
 const CLIENT_SECRET = "synthetic-dashboard-client-secret-0123456789abcdef";
 const SCRAPE_TOKEN = "synthetic-dual-scrape-token-0123456789abcdef";
+const SUMMARY_REQUEST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 
 function workerEnv(secrets?: { id?: string; secret?: string; scrape?: string }) {
   const calls: Request[] = [];
@@ -169,7 +170,7 @@ test(`${OPS_DASHBOARD_PATH}: serves the static read-only page with the right hea
   assert.equal(calls.length, 0, "serving the page must not touch the container");
 });
 
-test(`${OPS_DASHBOARD_PATH}: CSP authorizes only the unchanged page's inline blocks`, async () => {
+test(`${OPS_DASHBOARD_PATH}: CSP authorizes only the page's inline blocks`, async () => {
   const { env } = configured();
   const res = await get(env, OPS_DASHBOARD_PATH);
   const csp = res.headers.get("content-security-policy");
@@ -198,7 +199,7 @@ test(`${OPS_DASHBOARD_PATH}: CSP authorizes only the unchanged page's inline blo
   // CSP hashes are header-only, so they do not rewrite the body. Re-pin when the static page changes.
   assert.equal(
     createHash("sha256").update(html).digest("hex"),
-    "2651b00c52e19eba4acbd611a97f083a17f9ed836fe1b37b8d64d585179b33b7",
+    "5d6419cc68e9bc175dab7a5516efdc943f0afd4cbf5b94ea1c0d475b15e6bd21",
   );
   const headers = new Headers(res.headers);
   assert.ok(isRequestId(headers.get(REQUEST_ID_HEADER) ?? ""));
@@ -306,7 +307,7 @@ function readinessFetch(
 ): StubFetch {
   return async () => ({
     status,
-    headers: { get: (name: string) => name.toLowerCase() === "content-type" ? contentType : null },
+    headers: new Headers({ "content-type": contentType, [REQUEST_ID_HEADER]: SUMMARY_REQUEST_ID }),
     json: async () => {
       if (data === undefined) throw new Error("no json body");
       return data;
@@ -350,12 +351,13 @@ test(`${OPS_DASHBOARD_PATH}: page poll renders 200 ready, 503 report, 401 and 50
     assert.ok(elements["summary"]!.innerHTML!.includes("NOT READY"), "503 must show NOT READY");
     assert.ok(elements["summary"]!.innerHTML!.includes("gateway"), "503 must list the down component");
     assert.ok(elements["summary"]!.innerHTML!.includes("down"), "503 must show the down state");
+    assert.ok(elements["status"]!.textContent!.endsWith(`Ref: ${SUMMARY_REQUEST_ID}`));
   }
 
   for (const status of [401, 504]) {
     const { elements, hook } = runPageScript(script, readinessFetch(status, "text/plain"));
     await hook.poll();
-    assert.equal(elements["status"]!.textContent, `summary ${status}`);
+    assert.equal(elements["status"]!.textContent, `summary ${status} · Ref: ${SUMMARY_REQUEST_ID}`);
     assert.ok(
       elements["summary"]!.innerHTML!.includes(`summary request failed: ${status}`),
       `${status} must render the failure line`,
@@ -369,6 +371,8 @@ test(`${OPS_SUMMARY_PATH}: forwards to the DO with the stamped deployment id`, a
   assert.equal(res.status, 503);
   assert.equal(calls.length, 1);
   assert.equal(calls[0]!.headers.get(DEPLOYMENT_HEADER), DEPLOYMENT);
+  assert.ok(isRequestId(res.headers.get(REQUEST_ID_HEADER) ?? ""));
+  assert.equal(calls[0]!.headers.get(REQUEST_ID_HEADER), res.headers.get(REQUEST_ID_HEADER));
   assert.equal(new URL(calls[0]!.url).pathname, OPS_SUMMARY_PATH);
 });
 
@@ -476,6 +480,7 @@ async function summaryDoHarness(t: TestContext) {
 function summaryRequest(): Request {
   const request = new Request(`https://worker.invalid${OPS_SUMMARY_PATH}`);
   request.headers.set(DEPLOYMENT_HEADER, DO_ID);
+  request.headers.set(REQUEST_ID_HEADER, SUMMARY_REQUEST_ID);
   return request;
 }
 
@@ -491,10 +496,13 @@ test("DO /ops/summary: proxies readiness JSON with its status, hardened", async 
       build_revision: "synthetic",
       build_id: "synthetic",
     });
-    t.mock.method(bot, "containerFetch", async () => new Response(body, {
-      status,
-      headers: { "content-type": "application/json" },
-    }));
+    t.mock.method(bot, "containerFetch", async (_input: string, init?: RequestInit) => {
+      assert.equal(new Headers(init?.headers).get(REQUEST_ID_HEADER), SUMMARY_REQUEST_ID);
+      return new Response(body, {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    });
     const response = await bot.fetch(summaryRequest());
     assert.equal(response.status, status, "parked readiness must stay visible");
     assert.equal(response.headers.get("content-type"), "application/json");

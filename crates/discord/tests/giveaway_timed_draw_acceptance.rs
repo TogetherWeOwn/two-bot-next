@@ -98,8 +98,7 @@
 
 #![cfg(feature = "db")]
 
-#[allow(dead_code)]
-mod common;
+use crate::common;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -242,6 +242,7 @@ fn allowlisted_labels(name: &str) -> Vec<&'static str> {
         "two_bot_gateway_checkpoint_failures_total" => vec!["stage"],
         "two_bot_drop_poison_total" => vec!["guard"],
         "two_bot_presence_capture_total" => vec!["outcome"],
+        "two_bot_channel_activity_dropped_rows_total" => vec!["reason"],
         "two_bot_automod_decisions_total" => vec!["outcome"],
         PREVIEW_METRIC => vec!["result", "filter", "mode"],
         "two_bot_eventsub_classified_total" => vec!["kind"],
@@ -332,6 +333,9 @@ fn expected_values(name: &str) -> Vec<(&'static str, Vec<&'static str>)> {
         "two_bot_presence_capture_total" => {
             vec![("outcome", PRESENCE_CAPTURE_OUTCOMES.to_vec())]
         }
+        "two_bot_channel_activity_dropped_rows_total" => {
+            vec![("reason", vec!["queue_full", "queue_closed", "write_failed"])]
+        }
         "two_bot_automod_decisions_total" => {
             vec![("outcome", AUTOMOD_DECISION_OUTCOMES.to_vec())]
         }
@@ -379,6 +383,8 @@ const KNOWN_COUNTERS: &[&str] = &[
     "two_bot_gateway_disconnects_total",
     "two_bot_gateway_missed_events_total",
     "two_bot_gateway_rsvp_refused_total",
+    "two_bot_onboarding_start_opens_total",
+    "two_bot_onboarding_start_completions_total",
     "two_bot_rest_requests_total",
     "two_bot_rest_guard_invalid_requests_total",
     "two_bot_rest_guard_rejected_requests_total",
@@ -422,6 +428,7 @@ const KNOWN_COUNTERS: &[&str] = &[
     "two_bot_gateway_checkpoint_failures_total",
     "two_bot_drop_poison_total",
     "two_bot_presence_capture_total",
+    "two_bot_channel_activity_dropped_rows_total",
     "two_bot_automod_decisions_total",
     PREVIEW_METRIC,
     "two_bot_eventsub_received_total",

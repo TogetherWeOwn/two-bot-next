@@ -433,7 +433,7 @@ class ChangedCrateSelectionTests(unittest.TestCase):
                 hits = [lid for lid, cmd in cmds.items()
                         if matches_dedicated(cmd, epkg, target, flag)]
                 self.assertEqual(len(hits), 1)
-                if expect_selected:
+                if expect_selected or hits[0] in planner.ALWAYS_ON_LEGS:
                     self.assertIn(hits[0], selected)
                 else:
                     self.assertNotIn(hits[0], selected)
@@ -461,19 +461,23 @@ class ChangedCrateSelectionTests(unittest.TestCase):
         self.assertEqual(set(result["legs"]), set(full_leg_ids(planner)))
         self.assertFalse(result["widened"])
 
-    def test_leaf_crate_change_keeps_the_required_cutover_db_legs(self):
+    def test_leaf_crate_change_keeps_the_required_db_legs(self):
         planner = load_planner(self)
         result = make_plan(planner, ["crates/bot/src/main.rs"], shards=4)
         required = [
+            "core-feeds_store",
+            "core-stream_live_store",
             "cutover-raid_list_db", "cutover-reengagement_list_db",
             "cutover-game_activity_report_db", "cutover-legacy_verify_db",
             "cutover-legacy_tls_fence", "cutover-staging_migrate_db",
         ]
         self.assertFalse(result["widened"])
-        self.assertEqual(set(result["legs"]), {"sweep-nonignored", "sweep-ignored", *required})
+        self.assertEqual(set(result["legs"]), {
+            "sweep-nonignored", "sweep-ignored", "core-member_moderation_db", *required,
+        })
         dedicated = [leg for shard in planner.execution_shards(result) for leg in shard
                      if not leg.startswith("sweep-")]
-        self.assertCountEqual(dedicated, required)
+        self.assertCountEqual(dedicated, [*required, "core-member_moderation_db"])
 
     def test_docs_only_change_selects_exactly_the_always_on_set(self):
         planner = load_planner(self)

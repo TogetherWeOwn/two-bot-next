@@ -56,6 +56,10 @@ OBJECT_MIGRATIONS = {
     "public.music_favorites": ("cutover_ledger", 505),
     "public.music_member_settings": ("cutover_ledger", 505),
     "public.music_member_erasure_fences": ("cutover_ledger", 505),
+    "public.guild_event_tools": ("cutover_ledger", 506),
+    "public.music_play_history": ("cutover_ledger", 507),
+    "public.music_playlist_items": ("cutover_ledger", 508),
+    "public.music_playlists": ("cutover_ledger", 508),
 }
 
 

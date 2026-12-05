@@ -11,6 +11,8 @@ use symphonia::{
     default::{codecs::FlacDecoder, formats::FlacReader},
 };
 
+const MAX_COMMENT_BYTES: usize = 64 * 1024;
+
 /// A random-access source for one immutable, currently playing FLAC stream.
 pub trait RangeReader: Send + Sync {
     /// Length in bytes, stable for the lifetime of the reader.
@@ -29,7 +31,7 @@ struct RangeSource<R> {
 }
 
 impl<R: RangeReader> RangeSource<R> {
-    fn open(reader: R) -> io::Result<Self> {
+    fn open(reader: R) -> io::Result<(Self, Option<f32>)> {
         let length = reader.byte_len();
         let mut source = Self {
             reader,
@@ -48,6 +50,8 @@ impl<R: RangeReader> RangeSource<R> {
         // because they start at the first audio frame.
         let mut prefix = marker.to_vec();
         let mut last = None;
+        let mut seen_comments = false;
+        let mut replay_gain_db = None;
         for block in 0..256 {
             let mut header = [0; 4];
             source.read_exact(&mut header)?;
@@ -69,7 +73,20 @@ impl<R: RangeReader> RangeSource<R> {
                 prefix.resize(start + bytes, 0);
                 source.read_exact(&mut prefix[start..])?;
             } else {
-                source.offset += bytes as u64;
+                let next = source.offset + bytes as u64;
+                if kind == 4 {
+                    // FLAC allows one Vorbis comment block. Keep it out of the
+                    // demuxer so malformed tags cannot interfere with decoding or seek.
+                    replay_gain_db = if !seen_comments && bytes <= MAX_COMMENT_BYTES {
+                        let mut comments = vec![0; bytes];
+                        source.read_exact(&mut comments)?;
+                        track_gain_db(&comments)
+                    } else {
+                        None
+                    };
+                    seen_comments = true;
+                }
+                source.offset = next;
             }
             if header[0] & 0x80 != 0 {
                 prefix[last.ok_or(io::ErrorKind::InvalidData)?] |= 0x80;
@@ -77,11 +94,49 @@ impl<R: RangeReader> RangeSource<R> {
                 source.length = length - source.offset + prefix.len() as u64;
                 source.offset = 0;
                 source.prefix = prefix;
-                return Ok(source);
+                return Ok((source, replay_gain_db));
             }
         }
         Err(io::ErrorKind::InvalidData.into())
     }
+}
+
+fn track_gain_db(mut comments: &[u8]) -> Option<f32> {
+    fn integer(bytes: &mut &[u8]) -> Option<u32> {
+        let (value, rest) = bytes.split_first_chunk::<4>()?;
+        *bytes = rest;
+        Some(u32::from_le_bytes(*value))
+    }
+
+    fn field<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let len = integer(bytes)? as usize;
+        bytes.split_off(..len)
+    }
+
+    field(&mut comments)?; // Vendor string.
+    let count = integer(&mut comments)?;
+    let mut gain = None;
+    for _ in 0..count {
+        let comment = field(&mut comments)?;
+        let mut parts = comment.splitn(2, |byte| *byte == b'=');
+        if parts.next()?.eq_ignore_ascii_case(b"REPLAYGAIN_TRACK_GAIN") {
+            if gain.is_some() {
+                return None;
+            }
+            let value = std::str::from_utf8(parts.next()?).ok()?.trim_ascii();
+            let number = if value
+                .as_bytes()
+                .last_chunk::<2>()
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b"dB"))
+            {
+                value[..value.len() - 2].trim_ascii_end()
+            } else {
+                value
+            };
+            gain = Some(number.parse().ok()?);
+        }
+    }
+    comments.is_empty().then_some(gain).flatten()
 }
 
 impl<R: RangeReader> Read for RangeSource<R> {
@@ -137,6 +192,7 @@ pub(crate) struct Track {
     reader: Option<Box<FlacReader<'static>>>,
     decoder: FlacDecoder,
     pub(crate) rate: u32,
+    pub(crate) bits_per_sample: Option<u32>,
     pub(crate) end: Option<i64>,
     next: Option<i64>,
     pub(crate) gain: Gain,
@@ -145,8 +201,8 @@ pub(crate) struct Track {
 
 impl Track {
     pub(crate) fn open(reader: impl RangeReader + 'static) -> io::Result<Self> {
-        let source = Box::new(RangeSource::open(reader)?);
-        let stream = MediaSourceStream::new(source, Default::default());
+        let (source, replay_gain_db) = RangeSource::open(reader)?;
+        let stream = MediaSourceStream::new(Box::new(source), Default::default());
         let reader = FlacReader::try_new(stream, Default::default()).map_err(flac_error)?;
         let track = &reader.tracks()[0];
         let params = track
@@ -158,15 +214,22 @@ impl Track {
             return Err(io::ErrorKind::Unsupported.into());
         };
         let decoder = FlacDecoder::try_new(params, &Default::default()).map_err(flac_error)?;
+        let bits_per_sample = params.bits_per_sample;
+        let mut gain = Gain::new(rate);
+        if let Some(db) = replay_gain_db {
+            // The setter leaves the initial unity gain in place for unsafe values.
+            let _ = gain.set_replay_gain_db(db);
+        }
         // FLAC's STREAMINFO frame count is an unsigned 36-bit field.
         let end = track.num_frames.map(|frames| frames as i64);
         Ok(Self {
             reader: Some(Box::new(reader)),
             decoder,
             rate,
+            bits_per_sample,
             end,
             next: Some(0),
-            gain: Gain::new(rate),
+            gain,
             samples: Vec::new(),
         })
     }

@@ -56,9 +56,11 @@ would capture its credential even with query redaction. Delivery failures emit
 HTTP responses from both Worker entrypoints carry `x-request-id`. The edge
 forwards a valid inbound ID or uses `RAY0000000` followed by the uppercase
 Ray ID, with a generated ID as the fallback. To query native invocation
-logs, strip `RAY0000000` and lowercase the remainder. Unexpected HTTP
-exceptions return a 500 and emit `worker_request_failed` with the full ID
-and a bounded error class. For Music refusals, search for the full ID in
+logs, strip `RAY0000000` and lowercase the remainder. Sampled HTTP root spans
+carry the full `request_id` attribute. Browser GET errors on invite routes,
+unexpected HTTP exceptions and dashboard polling errors show `Ref:` with the response ID.
+Redirect failure logs and `worker_request_failed` include the full ID and a
+bounded error class. For Music refusals, search for the full ID in
 `music_interaction_refused`. Shared Discord router refusals carry a `Ref:`
 without incrementing the failed-command count.
 
@@ -77,6 +79,41 @@ unique synthetic token. Verify relay delivery was attempted and Discord's
 rejection appears as a bounded failure under the request ID. Require a positive
 correlation in Logs and Traces and zero sentinel matches in both sinks, including
 outbound URL span fields. Record the serving SHA, run, time window and counts.
+
+## Music start-to-audio
+
+The Music player starts a monotonic timer when a track becomes current. The
+timer includes voice setup when needed, NNTune stream startup and encoding.
+Queue wait and container boot before acceptance are outside this interval.
+Previous starts a new play. Seek keeps the current play and its original
+acceptance time. Time spent paused before the first send counts toward latency.
+The first successful encrypted Opus send records one latency. A skip, stop or
+other end before the first send records one startup failure. Ending silence
+and subsequent frames add no samples. These events work with scrobbling off
+and carry only the event name, outcome and, on success, milliseconds.
+
+For the first live Music release, collect the production Music container's
+JSON log lines for the serving build during the genuine NNTune playback
+window. Use the complete window so the failure count is meaningful. This
+query reports nearest-rank p50 and p95 from successful first sends.
+
+```sh
+jq -s '
+  def percentile($p):
+    if length == 0 then null else .[((length * $p / 100) | ceil) - 1] end;
+  map(.fields | select(.event == "music_start_to_audio")) as $events
+  | [$events[] | select(.outcome == "sent") | .start_to_audio_ms] | sort
+  | {samples: length, p50_ms: percentile(50), p95_ms: percentile(95),
+     failures: ([$events[] | select(.outcome == "failed")] | length)}
+' music-container.jsonl
+```
+
+The protected Music staging workflow qualifies this timing with its synthetic
+FLAC player. The existing epoch-checked receipt reports `start_to_audio_ms`
+and the workflow summary reports the same percentiles and failure count.
+The transport gate tracks missing or invalid receipt evidence as unmeasured.
+Synthetic results establish staging evidence. Record the production log
+aggregate from the live NNTune release window for launch evidence.
 
 ## Command counts
 

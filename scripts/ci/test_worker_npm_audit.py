@@ -13,6 +13,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 AUDIT_COMMAND = "npm audit --audit-level=high --include=dev --json"
 AUDIT_STEP = "Audit Worker dependencies (high/critical gate)"
+NPM_SUITE = "needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'"
 
 
 class WorkerNpmAuditTests(unittest.TestCase):
@@ -30,14 +31,45 @@ class WorkerNpmAuditTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", self.worker)
         self.assertEqual(self.audit, {
             "name": AUDIT_STEP,
-            "if": "needs.job-inputs.outputs.worker != 'false'",
+            "if": NPM_SUITE,
             "run": AUDIT_COMMAND,
         })
         steps = self.worker["steps"]
         for command in ("npm ci", "npm run typecheck", "npm test"):
             step = next(step for step in steps if step.get("run") == command)
             self.assertLess(steps.index(self.audit), steps.index(step))
+            self.assertEqual(step["if"], NPM_SUITE)
         self.assertIn("worker", self.workflow["jobs"]["ci-ok"]["needs"])
+
+    def test_selector_evidence_is_required_before_any_worker_test(self):
+        steps = self.worker["steps"]
+        guard = next(step for step in steps if step.get("name") == "require job inputs selection to pass")
+        drift = next(step for step in steps if step.get("name") == "Check Rust-to-Worker environment allowlist drift")
+        self.assertLess(steps.index(guard), steps.index(drift))
+        self.assertLess(steps.index(guard), steps.index(self.audit))
+        self.assertNotIn("if", guard)
+        self.assertNotIn("continue-on-error", guard)
+        self.assertEqual(drift["if"], "needs.job-inputs.outputs.worker-drift-only == 'true'")
+        self.assertEqual(drift["run"], "node --test test/container-env-drift.test.ts")
+        self.assertNotIn("continue-on-error", drift)
+        for result, worker, mode, event, expected in (
+            ("success", "true", "true", "pull_request", 0),
+            ("success", "true", "false", "schedule", 0),
+            ("success", "false", "false", "pull_request", 0),
+            ("success", "true", "", "pull_request", 1),
+            ("success", "", "false", "pull_request", 1),
+            ("success", "false", "true", "pull_request", 1),
+            ("success", "true", "True", "pull_request", 1),
+            ("success", "true", "true", "push", 1),
+            ("failure", "true", "true", "pull_request", 1),
+            ("skipped", "", "", "pull_request", 1),
+        ):
+            with self.subTest(result=result, worker=worker, mode=mode, event=event):
+                env = {"SELECTOR_RESULT": result, "WORKER": worker,
+                       "WORKER_DRIFT_ONLY": mode, "EVENT_NAME": event}
+                run = subprocess.run(["bash", "-e", "-c", guard["run"]], env=env,
+                                     capture_output=True, text=True, timeout=5)
+                self.assertEqual(run.returncode, expected, run.stderr)
 
     def run_audit_fixture(self, report, status):
         # Execute the actual workflow run block with Actions' bash error
