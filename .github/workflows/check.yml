@@ -1806,7 +1806,9 @@ jobs:
           selected store-invite_uses_saturation_acceptance || [[ " ${PLANNED_LEGS:-} " == *" store-invite_uses_saturation_acceptance "* ]] || test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
           fi
           # The ignored sweep gates database suites on every Rust run. The
-          # Cargo test runner reserves the member_moderation_db binary for its
+          # LFG router and nonce-history tests use this job's disposable
+          # loopback alias and bootstrap URL on their assigned partitions.
+          # The Cargo test runner reserves the member_moderation_db binary for its
           # dedicated leg, including future tests added to that binary.
           # Exact-URL suites refuse the two_bot_test_ci URL used in this sweep
           # and keep a fail-closed agent_test run. The 15 quarantined red
@@ -2443,12 +2445,6 @@ jobs:
       - name: LFG store regressions (CI service container only)
         run: >-
           cargo test -p two-bot-core --features db --locked lfg_store:: -- --ignored --test-threads=1
-
-      - name: LFG actual-router and mock-Discord regressions
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: >-
-          cargo test -p two-bot-discord --features db --locked --test lfg_interactions --test lfg_nonce_malformed_history_acceptance -- --ignored --test-threads=1
 
       - name: leveling gateway and interaction integration (CI service only)
         env:
