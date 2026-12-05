@@ -5151,6 +5151,7 @@ DISJOINT_PRE_REAPER_EXPRESSIONS.update({
                                      "${{ github.event.pull_request.number || github.ref }}",
     ("deploy-production.yml", None): PRODUCTION_RELEASE_GROUP,
     ("deploy-production.yml", "production"): PRODUCTION_GROUP,
+    ("deploy-music-production.yml", None): "${{ startsWith(inputs.action, 'catalogue-') && 'music-catalogue' || 'deploy-music' }}",
 })
 
 
@@ -10052,8 +10053,7 @@ for (const optIn of ["false", "true"]) {
         self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["action"]["options"],
                          ["staging", "production", "drain", "catalogue-staging", "catalogue-production"])
         self.assertEqual(workflow["permissions"], {})
-        self.assertEqual(workflow["concurrency"]["group"],
-                         "${{ startsWith(inputs.action, 'catalogue-') && 'music-catalogue' || 'deploy-music' }}")
+        self.assertEqual(workflow["concurrency"]["group"], DISJOINT_PRE_REAPER_EXPRESSIONS[(name, None)])
         # The raw input is read only by the run title and the guard; jobs use its verified output.
         self.assertEqual(str(workflow).count("inputs.sha"), 2)
         self.assertEqual(jobs["guard"]["steps"][0]["env"]["SHA"], "${{ inputs.sha }}")
