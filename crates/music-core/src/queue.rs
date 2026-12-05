@@ -44,7 +44,7 @@ struct Entry {
     requested_at_ms: Option<u64>,
 }
 
-/// Public views expose tracks without their requesters. Drop or stop on session teardown.
+/// Live queue. Drop or stop on session teardown.
 pub struct Queue {
     loop_mode: LoopMode,
     shuffle_enabled: bool,
@@ -174,6 +174,14 @@ impl Queue {
     pub fn current_request(&self) -> Option<(u64, Option<u64>)> {
         let entry = self.current.as_ref()?;
         Some((entry.requester?, entry.requested_at_ms))
+    }
+
+    pub fn current_requester(&self) -> Option<u64> {
+        self.current_request().map(|(requester, _)| requester)
+    }
+
+    pub fn upcoming_requesters(&self) -> impl ExactSizeIterator<Item = Option<u64>> + '_ {
+        self.upcoming.iter().map(|entry| entry.requester)
     }
 
     /// Queue positions are zero-based, excluding the playing track.

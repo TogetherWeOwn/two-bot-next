@@ -10,7 +10,7 @@
       "components": [
         {
           "type": 10,
-          "content": "<a:nt_playing:9001> Playing · ends <t:1800000245:R>"
+          "content": "<a:nt_playing:9001> Playing · ends <t:1800000245:R>\n-# Community Radio · from <@123456789012345678>'s favorites"
         },
         {
           "type": 9,
@@ -25,7 +25,7 @@
             },
             {
               "type": 10,
-              "content": "FLAC 24\\-bit/96 kHz → Opus 384 kbps\nFrom Ri\\_ck\\*'s favorites"
+              "content": "FLAC 24\\-bit/96 kHz → Opus 384 kbps"
             }
           ],
           "accessory": {
@@ -41,7 +41,7 @@
         },
         {
           "type": 10,
-          "content": "**Up next**\n1. Second Song\n2. Third \\*Song\\*\n3. Fourth Song"
+          "content": "**Up next**\n`01`・<@123456789012345678> Second Song\n`02` Third \\*Song\\*\n`03` Fourth Song"
         },
         {
           "type": 1,

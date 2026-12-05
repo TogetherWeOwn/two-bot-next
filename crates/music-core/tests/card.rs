@@ -71,9 +71,15 @@ fn toggle(body: &Value) -> &Value {
 
 #[test]
 fn layouts_match_fixtures_and_discord_limits() {
-    let named = track(Art::Returned(COVER), Source::NamedFavorites(NAME));
+    let named = track(Art::Returned(COVER), Source::NamedFavorites(MEMBER));
     let placeholder = track(Art::Absent, Source::Favorites);
-    let malformed = track(Art::Returned("http://x"), Source::Queue);
+    let malformed = track(
+        Art::Returned("http://x"),
+        Source::Request {
+            position: 3,
+            member: MEMBER,
+        },
+    );
     let cases = [
         ("card_playing", Status::Playing, named),
         ("card_paused_placeholder", Status::Paused, placeholder),
@@ -93,6 +99,11 @@ fn layouts_match_fixtures_and_discord_limits() {
         let text = rendered.body.to_string();
         assert!(UNESCAPED.iter().all(|raw| !text.contains(raw)), "{text}");
     }
+    let autoplay = render(&card(Status::Playing, track(Art::Absent, Source::Autoplay))).body;
+    assert_eq!(
+        parts(&autoplay)[0]["content"],
+        format!("{PLAYING_STATUS}\n-# Autoplay")
+    );
 }
 
 #[test]

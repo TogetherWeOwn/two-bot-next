@@ -16,7 +16,7 @@ const DAY = 24 * HOUR;
 type Call = { method: string; path: string; auth: string | null; body?: Record<string, unknown> };
 type Reply = (call: Call) => Response | Promise<Response>;
 
-function setup(t: TestContext, reply: Reply, db = new DatabaseSync(":memory:")) {
+function setup(t: TestContext, reply: Reply, db = new DatabaseSync(":memory:"), overrides: Partial<MusicEnv> = {}) {
   t.after(() => db.isOpen && db.close());
   const time = { now: 1_800_000_000_000 };
   t.mock.method(Date, "now", () => time.now);
@@ -42,6 +42,7 @@ function setup(t: TestContext, reply: Reply, db = new DatabaseSync(":memory:")) 
     MUSIC_POOL_SIZE: "2", MUSIC_GUILD_ID: GUILD, MUSIC_BOT_TOKEN_1: "token-one", MUSIC_BOT_APP_1: BOT,
     GUILD_MUSIC: { idFromName: (name: string) => ({ name }) },
     MUSIC_BOT: { getByName: () => ({ stopAndConfirm: async () => true }) },
+    ...overrides,
   } as unknown as MusicEnv;
   const id = { equals: (other: { name: string }) => other.name === GUILD };
   const make = () => new GuildMusic({ storage, id } as unknown as DurableObjectState, env);
@@ -90,6 +91,35 @@ const sf = (offset: number) => String(((BigInt(1_800_000_000_000) - 1_420_070_40
 const missing = (code: number) => Response.json({ code, message: "Unknown" }, { status: 404 });
 const history = (call: Call) => call.method === "GET" && call.path.startsWith(`/channels/${CHANNEL}/messages?`);
 const deletes = (calls: Call[]) => calls.filter((call) => call.method === "DELETE").map((call) => call.path.split("/").at(-1));
+
+test("the next card edit clears erased requester and radio tags without pinging", async (t) => {
+  let allowed = [ID, OTHER_BOT];
+  const { music, calls, time } = setup(t, ({ method }) => method === "POST"
+    ? Response.json(card(ID, BOT, MARKER)) : new Response(null, { status: 204 }), undefined, {
+    MUSIC_CONTROL_HMAC: "01".repeat(32),
+    TWO_BOT: { fetch: async (req: Request) => {
+      assert.equal(new URL(req.url).pathname, "/internal/music/requesters");
+      assert.deepEqual(await req.json(), { guild_id: GUILD, opened_ms: time.now, user_ids: [ID, OTHER_BOT] });
+      return Response.json(allowed);
+    } } as never,
+  });
+  const update = () => {
+    const components = card(ID, BOT, MARKER).components;
+    components[0]!.components.push(...[
+      `-# \`03\`・<@${ID}>`, `-# Community Radio · from <@${ID}>'s favorites`, `**Up next**\n\`01\`・<@${OTHER_BOT}> Track`,
+    ].map((content) => ({ type: 10, content })) as never[]);
+    return { marker: MARKER, create: true, opened_ms: time.now, body: { components }, fallback: null };
+  };
+  await music.lease(GUILD, CHANNEL);
+  assert.equal((await music.publishCard(1, 1, update())).status, 204);
+  assert.match(JSON.stringify(calls[0]?.body), new RegExp(`<@${ID}>`));
+  allowed = [OTHER_BOT];
+  assert.equal((await music.publishCard(1, 1, update())).status, 204);
+  const edit = JSON.stringify(calls[1]?.body);
+  assert.ok(!edit.includes(ID) && edit.includes(`<@${OTHER_BOT}>`));
+  assert.ok(edit.includes("Community Radio · from a member's favorites"));
+  assert.deepEqual(calls.map(({ body }) => body?.allowed_mentions), [{ parse: [] }, { parse: [] }]);
+});
 
 test("card publishing fences the lease, records the create and edits with one fallback", async (t) => {
   let patches = 0;

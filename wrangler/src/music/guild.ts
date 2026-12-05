@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
 import type { Catalogue } from "./index.ts";
-import { cardMessage, MARKER, sendCard, addLyricsButton, type CardResult, type CardUpdate } from "./card.ts";
+import { addLyricsButton, cardMessage, MARKER, scrubCard, sendCard, visibleRequesters, type CardResult, type CardUpdate } from "./card.ts";
 import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
 import { nntuneContainerEnv } from "./nntune.ts";
@@ -399,6 +399,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         return { status: 409 };
       }
       const live = () => !!lease() && (!!message || beforeCutoff());
+      await scrubCard(this.env, this.env.MUSIC_GUILD_ID!, update);
       if (!live()) return { status: 409 };
       if (lyricsEnabled(this.env)) {
         addLyricsButton(body, marker);
@@ -644,25 +645,37 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         const remaining = until - Date.now();
         const bytes = remaining > 0 ? await boundedBody(response, 8192, AbortSignal.timeout(remaining)) : undefined;
         if (!bytes) return reject(503);
-        const { current, upcoming } = JSON.parse(new TextDecoder().decode(bytes));
+        const { current, upcoming, requesters, opened_ms } = JSON.parse(new TextDecoder().decode(bytes));
         const isRecording = (value: unknown) => typeof value === "string" && RECORDING.test(value);
         if ((current !== null && !isRecording(current)) || !Array.isArray(upcoming) || upcoming.length > 100 || !upcoming.every(isRecording)) return reject(503);
-        return this.#sessionReply(action, page, current, upcoming, until);
+        const ids = Array.isArray(requesters) && requesters.length === upcoming.length
+          && requesters.every((id) => id === null || (typeof id === "string" && SNOWFLAKE.test(id))) ? requesters : [];
+        return this.#sessionReply(action, page, current, upcoming, until, guild, opened_ms, ids);
       }
       void response.body?.cancel().catch(() => {});
       return reject((response.status === 204 && !read) || [403, 408, 409, 410].includes(response.status) ? response.status : 503);
     } catch (error) { return reject(error instanceof RangeError ? 400 : 503); }
   }
 
-  async #sessionReply(action: "np" | "queue", requested: number, current: string | null, upcoming: string[], expires: number): Promise<Response> {
+  async #sessionReply(action: "np" | "queue", requested: number, current: string | null, upcoming: string[], expires: number,
+    guild = "", opened_ms?: number, requesters: (string | null)[] = []): Promise<Response> {
     const song = async (mbid: string) => {
       const metadata = await listenMetadata(this.env, mbid).catch(() => undefined);
       return { mbid, title: metadata?.track.track_name.slice(0, 256) || mbid, artist: metadata?.track.artist_name.slice(0, 256) || "Unknown artist" };
     };
     const pages = Math.max(1, Math.ceil(upcoming.length / PAGE_SIZE));
     const page = Math.min(pages, requested);
+    const start = (page - 1) * PAGE_SIZE, end = page * PAGE_SIZE;
     const result = action === "np" ? { kind: "now_playing", song: current ? await song(current) : null }
-      : { kind: "queue", page, pages, songs: await Promise.all(upcoming.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map(song)) };
+      : { kind: "queue", page, pages, songs: await Promise.all(upcoming.slice(start, end).map(song)) };
+    if (result.songs) {
+      const ids = requesters.slice(start, end);
+      const visible = await visibleRequesters(this.env, guild, opened_ms, ids.flatMap((id) => id ?? []), expires);
+      Object.assign(result, { songs: result.songs.map((row, i) => {
+        const requester = ids[i];
+        return requester && visible.has(requester) ? { ...row, requester } : row;
+      }) });
+    }
     const headers = { "cache-control": "no-store" };
     return Date.now() < expires ? Response.json(result, { headers }) : new Response(null, { status: 408, headers });
   }
