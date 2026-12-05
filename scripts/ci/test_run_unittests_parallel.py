@@ -153,6 +153,36 @@ class RunnerTests(unittest.TestCase):
         result = self.run_suites()
         self.assertEqual(result.returncode, 0, result.stdout)
 
+    def test_skips_at_import_and_in_fixtures_count_as_passed(self):
+        (self.suites / "test_importskip.py").write_text(
+            "import unittest\nraise unittest.SkipTest('optional dependency missing')\n")
+        (self.suites / "test_classskip.py").write_text(
+            "import unittest\nclass C(unittest.TestCase):\n"
+            " @classmethod\n def setUpClass(cls): raise unittest.SkipTest('no service')\n"
+            " def test_a(self): self.fail('ran behind a skipped fixture')\n"
+            " def test_b(self): self.fail('ran behind a skipped fixture')\n")
+        (self.suites / "test_modskip.py").write_text(
+            "import unittest\ndef setUpModule(): raise unittest.SkipTest('no service')\n"
+            "class C(unittest.TestCase):\n def test_c(self): self.fail('ran behind a skipped module')\n"
+            "class D(unittest.TestCase):\n def test_d(self): self.fail('ran behind a skipped module')\n")
+        self.write("test_ok", " def test_ok(self): pass")
+        result = self.run_suites("--verbose")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("all 6 tests passed", result.stdout)
+        self.assertNotIn("ran behind", result.stdout)
+
+    def test_a_skipped_fixture_in_a_single_worker_run_counts_its_tests(self):
+        # One worker (-j 1) runs the discovered suite as is, with the same accounting.
+        (self.suites / "test_classskip.py").write_text(
+            "import unittest\nclass C(unittest.TestCase):\n"
+            " @classmethod\n def setUpClass(cls): raise unittest.SkipTest('no service')\n"
+            " def test_a(self): pass\n")
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "-s", "suites", "-j", "1"], cwd=self.temp.name,
+            capture_output=True, text=True, timeout=60, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "all 1 tests passed\n")
+
     def test_worker_refuses_a_different_suite(self):
         self.write("test_a", " def test_ok(self): pass")
         result = subprocess.run([sys.executable, str(SCRIPT), "-s", "suites", "-j", "1", "--worker", "0",

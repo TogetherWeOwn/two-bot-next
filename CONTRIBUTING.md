@@ -609,8 +609,10 @@ fetched `origin/main`, scans new commits with the base branch's Gitleaks
 policy, and applies the shared PR-size budget. Check out the commit you mean to
 push. Rust formatting runs locally. Scoped Clippy, tests and builds run on Boat
 when it can return a verdict within the pre-push budget. GitHub Actions verifies
-the commit when Boat is unavailable. Worker checks validate formatting,
-bindings, types, unit tests, and staging dry-run bundles.
+the commit when Boat is unavailable. Changed Python files are parsed as Python
+3.11, the version in the check container, when `ruff` is installed. Worker
+checks validate formatting, bindings, types, unit tests, and staging dry-run
+bundles.
 
 To publish an over-budget commit below the 1,000-line hard stop for the existing
 size-exception process, run

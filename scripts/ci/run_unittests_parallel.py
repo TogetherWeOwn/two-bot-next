@@ -50,7 +50,10 @@ def discover(start, pattern, exclude):
     custom = []
     tests = list(flatten(kept, custom))
     # Import failures surface as synthetic _FailedTest cases; never drop them.
-    if any(test.id().startswith("unittest.loader.") for test in tests):
+    # A module that raises SkipTest at import becomes a ModuleSkipped case that
+    # reports one skip, so it is kept and counted like any other test.
+    if any(test.id().startswith("unittest.loader.") and not test.id().startswith("unittest.loader.ModuleSkipped.")
+           for test in tests):
         raise ValueError("test discovery produced failed imports")
     if not tests:
         raise ValueError("no tests discovered")
@@ -87,6 +90,17 @@ def deal(tests, jobs):
     return [[tests[position] for position in sorted(group)] for group in bins]
 
 
+def fixture_skipped(result, tests):
+    """Count dealt tests that a setUpClass or setUpModule SkipTest never started.
+
+    unittest reports that skip once, on a holder named after the fixture, and
+    never calls startTest for the tests behind it, so testsRun leaves them out."""
+    holders = {str(test) for test, _ in result.skipped if type(test).__name__ == "_ErrorHolder"}
+    return sum(1 for test in tests
+               if f"setUpClass ({type(test).__module__}.{type(test).__qualname__})" in holders
+               or f"setUpModule ({type(test).__module__})" in holders)
+
+
 def run_worker_tests(args):
     """Worker mode: rediscover, verify the suite, run this worker's share."""
     kept, tests, digest, _ = discover(args.start, args.pattern, set(args.exclude_module))
@@ -97,14 +111,15 @@ def run_worker_tests(args):
     mine = tests if args.jobs == 1 else deal(tests, args.jobs)[args.worker]
     suite = kept if args.jobs == 1 else unittest.TestSuite(mine)
     result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2 if args.verbose else 0).run(suite)
-    if result.testsRun != len(mine):
-        print(f"worker ran {result.testsRun} tests, expected {len(mine)}", flush=True)
+    accounted = result.testsRun + fixture_skipped(result, mine)
+    if accounted != len(mine):
+        print(f"worker ran {accounted} tests, expected {len(mine)}", flush=True)
         return 1
     if not result.wasSuccessful():
         return 1
     # Written only after the whole share ran and passed: an early exit with
     # status 0 leaves no receipt, so the parent fails the run.
-    Path(args.receipt).write_text(f"{result.testsRun}\n")
+    Path(args.receipt).write_text(f"{accounted}\n")
     return 0
 
 

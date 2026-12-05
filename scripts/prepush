@@ -108,6 +108,22 @@ fi
         run(*args, f"--log-opts=--text --diff-merges=first-parent --min-parents=3 {commits}", env=env, timeout=45)
 
 
+def python_311_syntax(paths):
+    """Refuse changed Python that the check container's Python 3.11 cannot parse.
+
+    Dev hosts run 3.12, which accepts f-strings that reuse the outer quote or
+    contain a backslash; CI runs the scripts on 3.11. Skipped without ruff."""
+    sources = [path for path in paths if path.suffix == ".py" and path.is_file()]
+    if not sources:
+        return
+    ruff = shutil.which("ruff")
+    if ruff is None:
+        print("Pre-push: ruff not found; skipping the Python 3.11 syntax check", flush=True)
+        return
+    run(ruff, "check", "--isolated", "--no-cache", "--target-version", "py311", "--select", "E9",
+        "--output-format", "concise", *sources, timeout=30)
+
+
 def worker(paths, scratch):
     directory = Path("wrangler")
     node = directory / "node_modules"
@@ -180,6 +196,7 @@ def main():
         scratch = Path(work)
         scan_diff(base, ancestor, head, scratch)
         size_gate(ancestor, head, scratch)
+        python_311_syntax(paths)
         if any(path.suffix == ".rs" or path.parts[0] in {"crates", "sql", ".cargo"}
                or path.name in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml"} for path in paths):
             run("python3", "scripts/check_affected_rust.py", "--prepush", "--base", base, timeout=2000)

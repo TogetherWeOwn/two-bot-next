@@ -29,6 +29,29 @@ class PrepushTests(unittest.TestCase):
         self.assertRegex((ROOT / ".github/workflows/supply-chain.yml").read_text(),
                          r"TogetherWeOwn/\.github/\.github/workflows/pr-size-gate\.yml@[0-9a-f]{40}")
 
+    def test_python_311_syntax_check_parses_only_changed_python_files(self):
+        check = runpy.run_path(str(ROOT / "scripts/prepush"))["python_311_syntax"]
+        with tempfile.TemporaryDirectory() as temporary:
+            python, rust = Path(temporary, "tool.py"), Path(temporary, "lib.rs")
+            python.write_text("print(1)\n")
+            rust.write_text("fn main() {}\n")
+            missing = Path(temporary, "deleted.py")
+            with mock.patch("shutil.which", return_value="/usr/bin/ruff"), \
+                    mock.patch("subprocess.run") as run:
+                check([python, rust, missing])
+                [call] = run.call_args_list
+                self.assertEqual(call.args[0], ("/usr/bin/ruff", "check", "--isolated", "--no-cache",
+                                                "--target-version", "py311", "--select", "E9",
+                                                "--output-format", "concise", python))
+                self.assertTrue(call.kwargs["check"])
+                run.reset_mock()
+                check([rust, missing])
+                run.assert_not_called()
+            # Without ruff the check is skipped, not an error.
+            with mock.patch("shutil.which", return_value=None), mock.patch("subprocess.run") as run:
+                check([python])
+                run.assert_not_called()
+
     def test_tracked_executable_entry_points(self):
         for name in (".githooks/pre-push", "scripts/prepush"):
             with self.subTest(name=name):
