@@ -10,18 +10,21 @@
       "components": [
         {
           "type": 10,
-          "content": "<:nt_playing_still:9002> Stopped"
+          "content": "<:nt_playing_still:9002> **Nothing playing**"
         },
         {
           "type": 10,
-          "content": "Nothing is playing. Queue something with `/music play`."
+          "content": "Queue something with `/music play`."
         },
         {
           "type": 14
         },
         {
           "type": 10,
-          "content": "**Up next**\n1. Second Song\n2. Third \\*Song\\*\n3. Fourth Song"
+          "content": "**UP NEXT**\n`04` Second Song\n`05` Third \\*Song\\*\n`06` Fourth Song\n+ 7 more · press Queue"
+        },
+        {
+          "type": 14
         },
         {
           "type": 1,
@@ -29,7 +32,7 @@
             {
               "type": 2,
               "style": 2,
-              "label": "Previous",
+              "label": "Back",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:previous",
               "disabled": false,
               "emoji": {
@@ -84,16 +87,14 @@
             {
               "type": 2,
               "style": 2,
-              "label": "Shuffle: off",
+              "label": "Shuffle",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:shuffle",
-              "disabled": false
-            },
-            {
-              "type": 2,
-              "style": 2,
-              "label": "Loop: off",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:loop",
-              "disabled": false
+              "disabled": false,
+              "emoji": {
+                "id": "9010",
+                "name": "nt_shuffle_off",
+                "animated": false
+              }
             },
             {
               "type": 2,
@@ -101,6 +102,20 @@
               "label": "Favorite",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:favorite",
               "disabled": true
+            },
+            {
+              "type": 2,
+              "style": 2,
+              "label": "Browse",
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:browse",
+              "disabled": false
+            },
+            {
+              "type": 2,
+              "style": 2,
+              "label": "Settings",
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:settings",
+              "disabled": false
             }
           ]
         }

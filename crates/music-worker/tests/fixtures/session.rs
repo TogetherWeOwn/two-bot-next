@@ -154,8 +154,12 @@ async fn card_controls_apply_only_to_the_displayed_playback() {
         assert_eq!(send("shuffle").await.unwrap().status(), 204);
         assert_eq!(shared.lock().unwrap().card_view().shuffle, enabled);
     }
-    for mode in [LoopMode::Track, LoopMode::Queue, LoopMode::Off] {
-        assert_eq!(send("loop").await.unwrap().status(), 204);
+    for (button, mode) in [
+        ("loop_track", LoopMode::Track),
+        ("loop_queue", LoopMode::Queue),
+        ("loop_off", LoopMode::Off),
+    ] {
+        assert_eq!(send(button).await.unwrap().status(), 204);
         assert_eq!(shared.lock().unwrap().queue.loop_mode(), mode);
     }
     assert_eq!(send("skip").await.unwrap().status(), 204);
@@ -1171,7 +1175,6 @@ async fn card_retries_track_and_release_metadata_during_the_same_playback() {
     assert_eq!(sent.len(), 3);
     assert!(sent[0].0.contains("Unknown track"));
     assert!(sent[1].0.contains("Recovered title"));
-    assert!(sent[1].0.contains("Track 7"));
     assert!(!sent[1].0.contains("2001"));
     assert!(sent[2].0.contains("2001"));
     let retry = Duration::from_secs(5);
@@ -1230,4 +1233,42 @@ async fn card_caches_permanent_track_and_release_failures() {
     )
     .await;
     assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn card_seek_buttons_move_inside_the_track_and_skip_past_its_end() {
+    let shared = Arc::new(shared(Session::new(), String::new()));
+    let router = app(shared.clone());
+    let mut enqueue: serde_json::Value = serde_json::from_str(&enqueue_body()).unwrap();
+    enqueue["duration_ms"] = json!(45_000);
+    post(&router, KEY, &enqueue.to_string()).await.unwrap();
+    post(&router, KEY, &enqueue.to_string()).await.unwrap();
+    {
+        let mut session = shared.lock().unwrap();
+        session.published_card = Some((9, session.play));
+    }
+    let press = |button| {
+        let body = json!({"action": "card", "button": button, "revision": "9"}).to_string();
+        post(&router, KEY, &body)
+    };
+    assert_eq!(shared.lock().unwrap().card_view().seeks, 0);
+    assert_eq!(press("seek_forward").await.unwrap().status(), 204);
+    assert_eq!(
+        shared.lock().unwrap().queue.position().unwrap().as_secs(),
+        30
+    );
+    assert_eq!(press("seek_back").await.unwrap().status(), 204);
+    assert_eq!(
+        shared.lock().unwrap().queue.position().unwrap().as_secs(),
+        20
+    );
+    assert_eq!(shared.lock().unwrap().card_view().seeks, 2);
+    // 20 s + 30 s passes the 45 s end, so the song is skipped.
+    let before = shared.lock().unwrap().play;
+    assert_eq!(press("seek_forward").await.unwrap().status(), 204);
+    assert_eq!(shared.lock().unwrap().play, before + 1);
+    assert_eq!(
+        shared.lock().unwrap().queue.position().unwrap().as_secs(),
+        0
+    );
 }
