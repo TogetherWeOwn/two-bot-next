@@ -490,6 +490,7 @@ pub struct InteractionRouter {
     music_published: AtomicBool,
     home_stats: OnceLock<()>,
     game_price: OnceLock<()>,
+    event_tools: OnceLock<()>,
     game_price_published: AtomicBool,
     event_tools_published: AtomicBool,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
@@ -522,6 +523,7 @@ impl InteractionRouter {
             music_published: AtomicBool::new(false),
             home_stats: OnceLock::new(),
             game_price: OnceLock::new(),
+            event_tools: OnceLock::new(),
             game_price_published: AtomicBool::new(false),
             event_tools_published: AtomicBool::new(false),
             handlers: HashMap::new(),
@@ -658,6 +660,10 @@ impl InteractionRouter {
         name == crate::guild_event_tools::COMMAND && self.event_tools_published.load(Acquire)
     }
 
+    pub fn enable_event_tools(&self) {
+        let _ = self.event_tools.set(());
+    }
+
     /// Register a feature slice's handler (test stubs here; real slices in
     /// their own cards).
     pub fn register(&mut self, handler: Box<dyn InteractionHandler>) {
@@ -742,6 +748,7 @@ impl InteractionRouter {
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
             HandlerId::HomeStats,
+            HandlerId::EventTools,
         ] {
             register(id);
         }
@@ -1556,7 +1563,8 @@ impl InteractionRouter {
                 .permissions(PERM_MODERATE_MEMBERS),
             );
         }
-        let event_tools_selected = self.gates.configured_guild.is_some()
+        let event_tools_selected = self.event_tools.get().is_some()
+            && self.gates.configured_guild.is_some()
             && self.handlers.contains_key(&HandlerId::EventTools)
             && merged.commands.len() < GUILD_COMMAND_LIMIT
             && !custom
@@ -1638,6 +1646,8 @@ mod tests {
         };
         assert!(!publishes(&router));
         router.register(Box::new(Stub(HandlerId::EventTools)));
+        assert!(!publishes(&router));
+        router.enable_event_tools();
         assert!(publishes(&router));
         for permission in [PERM_MANAGE_EVENTS, PERM_ADMINISTRATOR] {
             assert_eq!(
