@@ -381,6 +381,7 @@ pub fn music_commands_with_lyrics(enabled: bool) -> Vec<CommandDefinition> {
             sub("stop", "Stop playback and leave the channel"),
             sub("remove", "Remove an upcoming song")
                 .sub_options(vec![position("from", "Queue position")]),
+            sub("remove-mine", "Remove all your upcoming songs"),
             sub("move", "Move an upcoming song").sub_options(vec![
                 position("from", "Current queue position"),
                 position("to", "New queue position"),
@@ -660,6 +661,21 @@ pub(crate) const NEXT_EVENT_COMMAND: &str = "next-event";
 
 pub(crate) fn next_event_command() -> CommandDefinition {
     CommandDefinition::new(NEXT_EVENT_COMMAND, "Link the next event privately.")
+}
+
+pub(crate) fn home_stats_command() -> CommandDefinition {
+    let choices = ["Day", "Week", "Month"].map(|name| CommandChoice {
+        name: name.to_owned(),
+        value: name.to_ascii_lowercase(),
+    });
+    CommandDefinition::new("stats", "Show this server's recent activity privately.")
+        .permissions(PERM_MANAGE_GUILD)
+        .options(vec![CommandOption::new(
+            "range",
+            "Activity window (default: week).",
+            CommandOptionType::String,
+        )
+        .choices(choices.into())])
 }
 
 /// Discovery reply entry point, shared by the registry golden fixture.

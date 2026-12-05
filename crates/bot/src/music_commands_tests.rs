@@ -435,6 +435,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
         ("pause", "Paused."),
         ("resume", "Resumed."),
         ("stop", stopped),
+        ("remove-mine", "Your pending requests are cleared."),
     ] {
         assert_eq!(said(name, Json::Null, None).await, done);
     }
@@ -482,6 +483,7 @@ async fn music_controls_sign_the_discord_options() {
             vec![position("from", 6)],
             json!({"action":"remove","from":6}),
         ),
+        ("remove-mine", vec![], json!({"action":"remove_mine"})),
         (
             "move",
             vec![position("to", 1), position("from", 6)],
@@ -554,8 +556,21 @@ async fn music_controls_sign_the_discord_options() {
         assert!(headers.starts_with(&format!("POST /internal/session/{route} HTTP/1.1")));
         assert!(headers.contains("x-music-signature:"));
         let mut body: Json = serde_json::from_str(body).unwrap();
-        for field in ["guild_id", "channel_id", "member_id", "expires_at_ms"] {
-            assert!(body.as_object_mut().unwrap().remove(field).is_some());
+        let fields = body.as_object_mut().unwrap();
+        for (field, value) in [("guild_id", "10"), ("channel_id", "20"), ("member_id", "7")] {
+            assert_eq!(fields.remove(field), Some(json!(value)));
+        }
+        let expires_at_ms = fields
+            .remove("expires_at_ms")
+            .and_then(|expires| expires.as_u64())
+            .unwrap();
+        if name == "remove-mine" {
+            let invoked_at_ms = fields
+                .remove("invoked_at_ms")
+                .and_then(|invoked| invoked.as_u64())
+                .unwrap();
+            assert_eq!(invoked_at_ms, requested_at_ms);
+            assert!(invoked_at_ms < expires_at_ms);
         }
         assert_eq!(body, expected);
     }
@@ -686,6 +701,78 @@ async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueu
 }
 
 #[tokio::test]
+async fn full_pool_replies_privately_to_play_and_play_next() {
+    for (name, next) in [("play", false), ("play-next", true)] {
+        let (music, served) = serve("200 OK", r#"{"kind":"pool_busy"}"#.to_owned()).await;
+        let commands = commands(Arc::new(music));
+        let sub = json!({"name": name, "type": 1,
+            "options": [{"name": "song", "type": 3, "value": MBID}]});
+        let interaction = interaction(2, "10", "music", sub);
+        let job = commands.accept(&interaction, &cache(Some(20))).unwrap();
+        let discord = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = RoomHttp::for_loopback_test(discord.local_addr().unwrap().port()).unwrap();
+        let posted = tokio::spawn(async move {
+            let ack = "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n";
+            let (defer, _) = exchange_open(&discord, ack).await;
+            let (edit, _) = exchange_open(&discord, ack).await;
+            (defer, edit)
+        });
+        MusicCommands::run(commands.music, Arc::new(http), interaction, job).await;
+
+        let request = served.await.unwrap();
+        assert!(request.starts_with("POST /internal/session/play HTTP/1.1\r\n"));
+        let body: Json = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["play_next"].as_bool(), next.then_some(true));
+
+        let (defer, edit) = tokio::time::timeout(Duration::from_secs(5), posted)
+            .await
+            .expect("Discord received both the defer and original response edit")
+            .unwrap();
+        assert!(defer.starts_with("POST /api/v10/interactions/"));
+        let defer: Json = serde_json::from_str(defer.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(defer["type"], 5);
+        assert_eq!(defer["data"]["flags"], 64);
+        assert!(edit.starts_with("PATCH /api/v10/webhooks/2/token/messages/@original "));
+        let edit: Json = serde_json::from_str(edit.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            edit["content"],
+            "All music slots are busy. Try again in a moment."
+        );
+        assert_eq!(edit["allowed_mentions"]["parse"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn play_conflicts_and_upstream_failures_keep_their_existing_messages() {
+    let at = Invocation {
+        guild_id: 10,
+        channel_id: 20,
+        member_id: 7,
+        ..Invocation::default()
+    };
+    for (control, expected) in [
+        (Control::Play(MBID.into()), UNAVAILABLE),
+        (
+            Control::PlayNext(MBID.into()),
+            "Couldn't confirm the queue change. Check the queue before trying again.",
+        ),
+    ] {
+        for (status, body) in [
+            ("409 Conflict", ""),
+            ("409 Conflict", r#"{"kind":"pool_busy"}"#),
+            ("503 Service Unavailable", ""),
+            ("422 Unprocessable Content", ""),
+            ("200 OK", r#"{"kind":"unknown__"}"#),
+            ("200 OK", r#"{"kind":"pool_busy","channel":"20"}"#),
+        ] {
+            let (music, served) = serve(status, body.to_owned()).await;
+            assert_eq!(execute(&music, at.clone(), control.clone()).await, expected);
+            served.await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn signed_player_controls_require_acknowledgment_and_match_the_readback_kind() {
     let at = Invocation {
         guild_id: 1,
@@ -710,6 +797,13 @@ async fn signed_player_controls_require_acknowledgment_and_match_the_readback_ki
             Ok(Reply::Done),
         ),
         (Control::Skip, "skip", "204 No Content", "", Ok(Reply::Done)),
+        (
+            Control::Stop,
+            "stop",
+            "200 OK",
+            r#"{"kind":"pool_busy"}"#,
+            Err(ControlError::Unavailable),
+        ),
         (
             Control::Stop,
             "stop",
@@ -765,26 +859,33 @@ async fn serve_raw(
     reply: String,
     hold: Duration,
 ) -> (SignedMusic, tokio::task::JoinHandle<String>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = hex::encode(rand::random::<[u8; 32]>());
     let mut music = SignedMusic::new(&key).unwrap();
     music.origin = format!("http://{}", listener.local_addr().unwrap());
     let served = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        // Read the whole request: headers, then `content-length` body bytes.
-        let (mut request, mut chunk) = (Vec::new(), [0; 4096]);
-        while !complete(&request) {
-            match socket.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => request.extend_from_slice(&chunk[..read]),
-            }
-        }
-        let _ = socket.write_all(reply.as_bytes()).await;
+        let (request, _socket) = exchange_open(&listener, &reply).await;
         tokio::time::sleep(hold).await;
-        String::from_utf8_lossy(&request).into_owned()
+        request
     });
     (music, served)
+}
+
+async fn exchange_open(
+    listener: &tokio::net::TcpListener,
+    reply: &str,
+) -> (String, tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut request, mut chunk) = (Vec::new(), [0; 4096]);
+    while !complete(&request) {
+        match socket.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    }
+    let _ = socket.write_all(reply.as_bytes()).await;
+    (String::from_utf8_lossy(&request).into_owned(), socket)
 }
 
 #[tokio::test]

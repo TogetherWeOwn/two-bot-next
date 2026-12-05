@@ -177,6 +177,12 @@ const HELP_GROUPS: &[HelpGroup] = &[
         anchor: None,
     },
     HelpGroup {
+        title: "Server activity",
+        requires: Some("Manage Server"),
+        commands: &["stats"],
+        anchor: None,
+    },
+    HelpGroup {
         title: "Voice rooms",
         requires: None,
         commands: &[
@@ -1173,12 +1179,12 @@ mod tests {
             .iter()
             .flat_map(|g| g.commands.iter().copied())
             .collect();
-        // 48 non-voice names, including inspection, clone, edit, reopen, welcome-preview, pause/resume,
+        // 49 non-voice names, including stats, next-event, inspection, clone, edit, reopen, welcome-preview, pause/resume,
         // giveaway, lfg-edit, lfg-list, feed-inspect, tempban-list, purge-preview, channel-inspect
         // and moderation-recent, plus 23 additional voice names (voice `kick`
         // shares the Kick group) and one staging-only AutoMod preview.
         // `/templateassistant` stays out until its slice lands.
-        assert_eq!(grouped.len(), 72);
+        assert_eq!(grouped.len(), 73);
         assert!(grouped.contains("automod-preview"));
         for name in [
             "rank",
@@ -1188,6 +1194,7 @@ mod tests {
             "reopen",
             "welcome-preview",
             "game-mix",
+            "stats",
             "attendance",
             "command",
             "command-disable",

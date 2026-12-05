@@ -61,7 +61,10 @@ use std::sync::OnceLock;
 
 use super::activation::{assert_activation_permitted, LiveCapability};
 use super::automod_preview::automod_preview_definition;
-use super::automod_runtime::{AutomodRuntime, LIVE_GUILD_ID, STAGING_GUILD_ID};
+use super::automod_runtime::{AutomodRuntime, STAGING_GUILD_ID};
+use super::backup::guild_config::{
+    LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID, STAGING_BOT_APPLICATION_ID, TWO_STAGING_GUILD_ID,
+};
 use super::command_permissions::command_permission;
 use super::commands::{
     core_commands, merge_registry, next_event_command, CommandDefinition, CustomCommand,
@@ -163,6 +166,7 @@ pub enum HandlerId {
     WelcomePreview,
     GameMix,
     GamePrice,
+    HomeStats,
     ScorecardAttendance,
     AutomationAdmin,
     AutomationCustom,
@@ -482,8 +486,8 @@ pub struct InteractionRouter {
     mod_preflight_application: Option<u64>,
     lobby_beacon: OnceLock<()>,
     music: OnceLock<bool>,
-    /// A saved custom `/music` keeps its name; the built-in waits for it.
-    music_taken: AtomicBool,
+    music_published: AtomicBool,
+    home_stats: OnceLock<()>,
     game_price: OnceLock<()>,
     game_price_published: AtomicBool,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
@@ -513,7 +517,8 @@ impl InteractionRouter {
             mod_preflight_application: None,
             lobby_beacon: OnceLock::new(),
             music: OnceLock::new(),
-            music_taken: AtomicBool::new(false),
+            music_published: AtomicBool::new(false),
+            home_stats: OnceLock::new(),
             game_price: OnceLock::new(),
             game_price_published: AtomicBool::new(false),
             handlers: HashMap::new(),
@@ -587,10 +592,38 @@ impl InteractionRouter {
         let _ = self.music.set(lyrics);
     }
 
+    /// With capture running, publish the overview only for TWO's own bot identities.
+    pub fn enable_home_stats(&self, application_id: u64) {
+        let guild = self.gates.configured_guild.map(|id| id.to_string());
+        let application = application_id.to_string();
+        if matches!(
+            (guild.as_deref(), application.as_str()),
+            (Some(LIVE_GUILD_ID), LIVE_BOT_APPLICATION_ID)
+                | (Some(TWO_STAGING_GUILD_ID), STAGING_BOT_APPLICATION_ID)
+        ) {
+            let _ = self.home_stats.set(());
+        }
+    }
+
+    #[must_use]
+    pub fn home_stats_enabled(&self) -> bool {
+        self.home_stats.get().is_some()
+    }
+
+    /// A saved custom `/music` can share the name, so confirm the built-in
+    /// definition only after Discord accepts the complete registry.
+    pub fn confirm_music_publication(&self, defs: &[CommandDefinition]) {
+        let published = self.music.get().is_some_and(|&lyrics| {
+            crate::commands::music_commands_with_lyrics(lyrics)
+                .iter()
+                .any(|command| defs.contains(command))
+        });
+        self.music_published.store(published, Release);
+    }
+
     #[must_use]
     pub fn music_owns_command(&self, name: &str) -> bool {
-        let taken = self.music_taken.load(Acquire);
-        self.music.get().is_some() && !taken && MUSIC_COMMANDS.contains(&name)
+        MUSIC_COMMANDS.contains(&name) && self.music_published.load(Acquire)
     }
 
     /// Add /game-price to the optional guild registry.
@@ -698,6 +731,7 @@ impl InteractionRouter {
             HandlerId::Reopen,
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
+            HandlerId::HomeStats,
         ] {
             register(id);
         }
@@ -1025,6 +1059,11 @@ impl InteractionRouter {
                 gate: RowGate::Always,
                 permission_refusal: Some(RouterRefusal::ManageServerRequired),
             },
+            "stats" if self.home_stats_enabled() => Row {
+                handler: HandlerId::HomeStats,
+                gate: RowGate::Always,
+                permission_refusal: Some(RouterRefusal::ManageServerRequired),
+            },
             // Scorecard check-in gates `ManageEvents` both in the published
             // definition (`feature_commands.rs`) and at dispatch (`rsvp.rs`
             // `require_manage_events`): Discord picker hiding is not
@@ -1262,6 +1301,9 @@ impl InteractionRouter {
         if self.music.get().is_some() {
             reserved.extend(MUSIC_COMMANDS.iter().map(ToString::to_string));
         }
+        if self.home_stats_enabled() {
+            reserved.insert("stats".to_owned());
+        }
         if self.lobby_beacon.get().is_some() {
             reserved.extend(
                 crate::commands::LOBBY_BEACON_COMMANDS
@@ -1444,7 +1486,6 @@ impl InteractionRouter {
         let mut reserved = self.reserved_names();
         let music = |name: &String| MUSIC_COMMANDS.contains(&name.as_str());
         let music_taken = self.gates.automations && custom.iter().any(|cmd| music(&cmd.name));
-        self.music_taken.store(music_taken, Release);
         if music_taken {
             reserved.retain(|name| !music(name));
         }
@@ -1491,6 +1532,9 @@ impl InteractionRouter {
                 )
                 .permissions(PERM_MODERATE_MEMBERS),
             );
+        }
+        if self.home_stats_enabled() && merged.commands.len() < GUILD_COMMAND_LIMIT {
+            merged.commands.push(crate::commands::home_stats_command());
         }
         Ok(merged)
     }
@@ -2218,7 +2262,7 @@ mod tests {
     fn custom_commands_follow_the_automation_gate() {
         let r = router();
         let custom = |row| SlashContext {
-            name: "faq",
+            name: "stats",
             guild_id: Some(GUILD),
             actor_permissions: Some(0),
             custom_row: row,
@@ -2942,23 +2986,28 @@ mod tests {
     #[test]
     fn music_publishes_with_autocomplete_and_yields_only_once_enabled() {
         let router = InteractionRouter::new(all_on());
-        let music = |router: &InteractionRouter| {
-            let set = router.publish_set(&[]).expect("registry");
-            set.into_iter().find(|command| command.name == "music")
-        };
-        assert!(music(&router).is_none());
+        let disabled = router.publish_set(&[]).expect("registry");
+        assert!(disabled.iter().all(|command| command.name != "music"));
+        router.confirm_music_publication(&crate::commands::music_commands());
         assert!(!router.music_owns_command("music"));
         router.enable_music(true);
-        let options = music(&router).expect("published").options;
+        let published = router.publish_set(&[]).expect("registry");
+        let options = &published
+            .iter()
+            .find(|command| command.name == "music")
+            .expect("built-in music")
+            .options;
         let play = &options[0];
         assert!(play.options[0].autocomplete && play.options[0].max_length == Some(160));
         assert!(options.iter().any(|option| option.name == "lyrics"));
+        assert!(!router.music_owns_command("music"));
+        router.confirm_music_publication(&published);
         assert!(router.music_owns_command("music"));
         assert!(matches!(
             router.route_slash(&ctx("music", Some(GUILD), None)),
             SlashOutcome::Ignore
         ));
-        let builtins = router.publish_set(&[]).expect("registry").len() - 1;
+        let builtins = published.len() - 1;
         let rows = |count: usize| -> Vec<CustomCommand> {
             let row = |i| CustomCommand {
                 name: format!("c{i}"),
@@ -2971,22 +3020,30 @@ mod tests {
             .publish_set(&rows(GUILD_COMMAND_LIMIT - builtins))
             .expect("full");
         assert!(full.len() == GUILD_COMMAND_LIMIT && full.iter().all(|c| c.name != "music"));
+        assert!(router.music_owns_command("music"));
+        router.confirm_music_publication(&full);
+        assert!(!router.music_owns_command("music"));
         let spare = router
             .publish_set(&rows(GUILD_COMMAND_LIMIT - builtins - 1))
             .expect("spare");
         assert_eq!(spare.last().map(|c| c.name.as_str()), Some("music"));
+        router.confirm_music_publication(&spare);
         // A saved custom `/music` keeps its slot and dispatch, even when full.
         let mut saved = rows(GUILD_COMMAND_LIMIT - builtins);
         saved[0].name = "music".into();
         let kept = router.publish_set(&saved).expect("kept");
         let music_rows: Vec<_> = kept.iter().filter(|c| c.name == "music").collect();
         assert_eq!((kept.len(), music_rows.len()), (GUILD_COMMAND_LIMIT, 1));
+        assert!(router.music_owns_command("music"));
+        router.confirm_music_publication(&kept);
         assert!(music_rows[0].description == "c" && !router.music_owns_command("music"));
         assert!(!matches!(
             router.route_slash(&ctx("music", Some(GUILD), None)),
             SlashOutcome::Ignore
         ));
-        router.publish_set(&[]).expect("freed");
+        let freed = router.publish_set(&[]).expect("freed");
+        assert!(!router.music_owns_command("music"));
+        router.confirm_music_publication(&freed);
         assert!(router.music_owns_command("music"));
     }
 

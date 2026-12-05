@@ -10,7 +10,6 @@
 
 use super::*;
 use serde_json::json;
-use two_bot_core::JobGate;
 
 use crate::discord_test_common::{MockRest, ScriptedResponse};
 
@@ -39,16 +38,12 @@ fn offline_pool() -> PgPool {
 fn wired_context(mock: &MockRest) -> Context {
     // Pre-seed the pool cell so dispatch never dials: the skip path must not
     // need a database, and the direct path must fail fast on the refused one.
-    let pool = OnceCell::new();
-    pool.set(offline_pool()).expect("seed the pool cell");
-    Context {
-        url: "postgres://fixture:fixture-password@127.0.0.1:1/fixture?sslmode=disable".to_owned(),
-        pool,
-        rest: executor(mock),
-        guild: GUILD.to_owned(),
-        observation: Mutex::new(()),
-        events_gate: JobGate::default(),
-    }
+    Context::for_tests(
+        "postgres://fixture:fixture-password@127.0.0.1:1/fixture?sslmode=disable".to_owned(),
+        offline_pool(),
+        executor(mock),
+        GUILD.to_owned(),
+    )
 }
 
 fn idle_mock_response() -> ScriptedResponse {

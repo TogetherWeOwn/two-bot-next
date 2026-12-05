@@ -333,6 +333,16 @@ impl MockGateway {
     }
 
     async fn scripted(invalid: bool, resume: bool, close: Option<u16>, invalid_url: bool) -> Self {
+        Self::scripted_with_dispatches(invalid, resume, close, invalid_url, vec![]).await
+    }
+
+    async fn scripted_with_dispatches(
+        invalid: bool,
+        resume: bool,
+        close: Option<u16>,
+        invalid_url: bool,
+        dispatches: Vec<Value>,
+    ) -> Self {
         let invalid = invalid || close.is_some();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("mock listen");
         let url = format!("ws://{}", listener.local_addr().expect("address"));
@@ -401,6 +411,11 @@ impl MockGateway {
                                 ws.send(Message::text(leave(2).to_string()))
                                     .await
                                     .expect("leave");
+                                for dispatch in &dispatches {
+                                    ws.send(Message::text(dispatch.to_string()))
+                                        .await
+                                        .expect("scripted dispatch");
+                                }
                             }
                         }
                         _ => {}
@@ -755,6 +770,99 @@ async fn pending_readyz_request_observes_drain_after_database_acquisition() {
         .unwrap()
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the explicit agent-testdb/CI test URL"]
+async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members() {
+    let db = TestDb::new().await;
+    let add = |sequence, guild, id| {
+        json!({"op":0,"s":sequence,"t":"GUILD_MEMBER_ADD","d":{
+            "guild_id":guild,"user":{"id":id,"username":"fixture-bot","discriminator":"0","bot":true},
+            "roles":[],"joined_at":"2026-09-30T12:00:00+00:00","pending":false,
+            "deaf":false,"mute":false,"flags":0
+        }})
+    };
+    let remove = |sequence, guild, id| {
+        json!({"op":0,"s":sequence,"t":"GUILD_MEMBER_REMOVE","d":{
+            "guild_id":guild,"user":{"id":id,"username":"fixture-bot","discriminator":"0","bot":true}
+        }})
+    };
+    let update = |sequence, guild, id| {
+        json!({"op":0,"s":sequence,"t":"GUILD_MEMBER_UPDATE","d":{
+            "guild_id":guild,"user":{"id":id,"username":"fixture-member","discriminator":"0"},
+            "roles":[],"pending":false
+        }})
+    };
+    let mut mock = MockGateway::scripted_with_dispatches(
+        false,
+        false,
+        None,
+        false,
+        vec![
+            add(3, "3333", "81"),
+            remove(4, "3333", "82"),
+            update(5, "3333", "85"),
+            add(6, GUILD, "83"),
+            remove(7, GUILD, "84"),
+            update(8, GUILD, "86"),
+        ],
+    )
+    .await;
+    let capture = crate::logging::Capture::default();
+    let subscriber = tracing::Dispatch::new(crate::logging::capture_subscriber(capture.clone()));
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let (runner, state) = spawn_runner_until_shutdown(&db, &mock.url, None, async move {
+        let _ = shutdown.await;
+    })
+    .with_subscriber(subscriber)
+    .await;
+    assert_eq!(mock.authentication().await["op"], 2);
+    wait_sequence(&db.store, 8).await;
+    wait_connected(&state).await;
+    let bots: Vec<(String, String)> =
+        sqlx::query_as("SELECT guild_id, member_id FROM members WHERE is_bot ORDER BY member_id")
+            .fetch_all(&db.pool)
+            .await
+            .expect("persisted bot members");
+    assert_eq!(
+        bots,
+        [
+            (GUILD.to_owned(), "83".to_owned()),
+            (GUILD.to_owned(), "84".to_owned()),
+        ]
+    );
+    let gate_clears: Vec<(String, String)> =
+        sqlx::query_as("SELECT guild_id, member_id FROM events WHERE event_type = 'gate_cleared'")
+            .fetch_all(&db.pool)
+            .await
+            .expect("persisted gate clears");
+    assert_eq!(gate_clears, [(GUILD.to_owned(), "86".to_owned())]);
+    let lines = capture.lines();
+    let skipped: Vec<_> = lines
+        .iter()
+        .filter(|line| line["msg"] == "gateway_member_dispatch_skipped")
+        .collect();
+    assert_eq!(skipped.len(), 3);
+    for (line, sequence, kind) in [
+        (skipped[0], 3, "GUILD_MEMBER_ADD"),
+        (skipped[1], 4, "GUILD_MEMBER_REMOVE"),
+        (skipped[2], 5, "GUILD_MEMBER_UPDATE"),
+    ] {
+        assert_eq!(line["sequence"], sequence);
+        assert_eq!(line["dispatch_kind"], kind);
+        assert_eq!(line["source_guild_id"], "3333");
+        assert_eq!(line["shard"], "ShardId { number: 0, total: 1 }");
+        assert!(line.get("member_id").is_none());
+    }
+    stop.send(()).expect("stop gateway");
+    tokio::time::timeout(Duration::from_secs(2), runner)
+        .await
+        .expect("gateway shuts down")
+        .expect("gateway task joins")
+        .expect("gateway exits cleanly");
+    mock.task.abort();
     db.close().await;
 }
 

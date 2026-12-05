@@ -77,6 +77,8 @@ mod giveaway_countdown_edge_acceptance_tests;
 mod giveaway_create_entry_acceptance_tests;
 #[path = "giveaway_list_facts_acceptance_tests.rs"]
 mod giveaway_list_facts_acceptance_tests;
+#[path = "home_stats_acceptance_tests.rs"]
+mod home_stats_acceptance_tests;
 #[path = "mod_preflight_acceptance.rs"]
 mod mod_preflight_acceptance;
 #[path = "next_event_acceptance_tests.rs"]
@@ -6069,6 +6071,7 @@ fn production_router_matches_composed_production_wiring() {
             HandlerId::Reopen,
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
+            HandlerId::HomeStats,
             HandlerId::ScorecardAttendance,
             HandlerId::AutomationAdmin,
             HandlerId::AutomationCustom,
@@ -14341,17 +14344,44 @@ async fn cross_channel_replaced_self_role_gets_expired_reply() {
 }
 
 #[tokio::test]
-async fn music_slash_and_autocomplete_yield_to_the_music_handler_once_enabled() {
-    let (mock, origin) = MockRest::start(Vec::new()).await;
-    let runtime = runtime_without_db(gates(true, false), true, origin);
-    runtime.enable_music();
-    let mut published =
-        two_bot_discord::publish_commands(&two_bot_core::commands::music_commands());
-    published[0].id = Some(Id::new(9002));
+async fn music_slash_and_autocomplete_require_a_successful_registry_receipt() {
+    let gates = gates(true, false);
+    let router = router_with_commands(gates);
+    router.enable_music(false);
+    let defs = router.publish_set(&[]).expect("guild registry");
+    let mut published = two_bot_discord::publish_commands(&defs);
+    published
+        .iter_mut()
+        .find(|command| command.name == "music")
+        .expect("built-in music")
+        .id = Some(Id::new(9002));
+    let (mock, origin) = MockRest::start_script(vec![
+        RestResponse::status(403),
+        RestResponse {
+            body: Some(serde_json::to_string(&published).expect("registry receipt")),
+            ..RestResponse::status(200)
+        },
+    ])
+    .await;
+    let runtime = runtime_without_db(gates, true, origin);
+    runtime.router().enable_music(false);
     let identities = runtime.executor().command_identities();
+    let mut saved = two_bot_discord::publish_commands(&[two_bot_core::CommandDefinition::new(
+        "music",
+        "Saved command",
+    )]);
+    saved[0].id = Some(Id::new(9002));
+    identities.replace_guild(1111, GUILD, &saved).unwrap();
+    assert_eq!(
+        runtime.publish_registry_checked(Some(1111)).await,
+        Err(RegistrySyncError::Publish)
+    );
     for registered in [false, true] {
         if registered {
-            identities.replace_guild(1111, GUILD, &published).unwrap();
+            runtime
+                .publish_registry_checked(Some(1111))
+                .await
+                .expect("retry publishes the built-in");
         }
         let cases = [
             (9002, "stale", Some(GUILD), registered),
@@ -14378,5 +14408,8 @@ async fn music_slash_and_autocomplete_yield_to_the_music_handler_once_enabled() 
             assert_eq!(owns, (owned, owned), "{id} {suggest}");
         }
     }
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| request.method == "PUT"));
     mock.shutdown().await;
 }
