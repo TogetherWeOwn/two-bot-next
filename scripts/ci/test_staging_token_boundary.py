@@ -76,6 +76,67 @@ class BoundaryTest(unittest.TestCase):
             self.assertEqual(boundary.containers_read_status(ACCOUNT, TOKEN), 200)
         self.assertEqual(seen, [("GET", f"{boundary.API}/accounts/{ACCOUNT}/containers/applications")])
 
+    def test_every_other_listed_worker_must_be_refused_too(self):
+        failures = boundary.check(ACCOUNT, TOKEN, status=answers(overrides={("kofra-api", True): 400}),
+                                  others=["kofra-api", "kofra-site"])
+        self.assertEqual(failures, ["kofra-api: write probe answered 400, expected 403"])
+
+    def test_the_account_listing_is_read_with_the_probe_token_and_validated(self):
+        class Response:
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, limit=None):
+                return self.body
+
+        class Opener:
+            def __init__(self, body):
+                self.body = body
+                self.requests = []
+
+            def open(self, request, timeout=None):
+                self.requests.append(request)
+                return Response(self.body)
+
+        opener = Opener(b'{"result": [{"id": "b-worker"}, {"id": "a-worker"}]}')
+        with patch("script_intake.no_redirect_opener", return_value=opener):
+            self.assertEqual(boundary.listed_workers(ACCOUNT, TOKEN), ["a-worker", "b-worker"])
+        self.assertEqual(opener.requests[0].get_header("Authorization"), f"Bearer {TOKEN}")
+        for body in (b"{}", b'{"result": [{"id": "bad name"}]}', b"not json"):
+            with self.subTest(body=body), patch("script_intake.no_redirect_opener", return_value=Opener(body)), \
+                    self.assertRaises(boundary.Refused):
+                boundary.listed_workers(ACCOUNT, TOKEN)
+
+    def test_a_network_error_reading_containers_does_not_fail_the_check(self):
+        env = {"CLOUDFLARE_ACCOUNT_ID": ACCOUNT, "CLOUDFLARE_API_TOKEN": TOKEN}
+        with patch.dict("os.environ", env, clear=True), patch.object(boundary, "probe", answers()), \
+                patch.object(boundary, "containers_read_status", side_effect=boundary.Refused("down")), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(boundary.main(), 0)
+        self.assertIn('"residual_containers_applications_read": null', out.getvalue())
+
+    def test_a_malformed_probe_token_is_refused(self):
+        env = {"CLOUDFLARE_ACCOUNT_ID": ACCOUNT, "CLOUDFLARE_API_TOKEN": TOKEN,
+               "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "bad token\n"}
+        with patch.dict("os.environ", env, clear=True), redirect_stderr(io.StringIO()):
+            self.assertEqual(boundary.main(), 1)
+
+    def test_http_protocol_errors_are_a_refusal(self):
+        import http.client
+
+        class Opener:
+            def open(self, *args, **kwargs):
+                raise http.client.IncompleteRead(b"")
+
+        with patch("script_intake.no_redirect_opener", return_value=Opener()), self.assertRaises(boundary.Refused):
+            boundary.probe(ACCOUNT, TOKEN, "two-bot-next-production", False)
+
     def test_unreachable_cloudflare_is_a_refusal(self):
         class Opener:
             def open(self, *args, **kwargs):

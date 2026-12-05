@@ -362,7 +362,8 @@ environment-scoped with no repository-level fallback:
   repository-scope copies, so only jobs running in those Environments can
   read them. The offline regression rejects any job that references the pair
   without declaring one of those Environments.
-- The `staging` Environment does not hold the account-wide deploy token (#3051).
+- The `staging` Environment must not hold the account-wide deploy token (#3051;
+  the old secret is deleted from it once the release in flight at merge finishes).
   Staging jobs read `STAGING_CLOUDFLARE_API_TOKEN`, an account API token whose
   Worker permission is scoped per script (Individual Workers Editor) to
   `two-bot-next-staging`, `two-music-staging` and `two-music-followups-staging`,
@@ -378,7 +379,8 @@ environment-scoped with no repository-level fallback:
   `PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN`, an account token with Workers
   Metadata Read-Only and nothing else. `scripts/staging_token_boundary.py`
   is the live negative test (production Workers must answer 403, staging 200;
-  it also reports the container read status as the residual); run it
+  it also reports the container read status as the residual; with the probe
+  token set it also probes every other Worker the account lists); run it
   with the staging token after any re-scope. A new staging Worker script, including
   `two-bot-next-gradual-proof` for `gradual-promote-proof`, is not covered until
   the token's policy lists it, and a Worker's first workers.dev deploy needs the

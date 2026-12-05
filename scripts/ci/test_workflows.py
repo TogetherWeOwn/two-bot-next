@@ -5086,7 +5086,8 @@ def cloudflare_environment_errors(workflows):
                     and job.get("uses") == REUSABLE_CALLS[name, job_id]
                     and job.get("secrets") == PRODUCTION_RECOVERY_SECRET_BINDINGS):
                 references = {key: value for key, value in job.items() if key != "secrets"}
-            text = str(references)
+            # The workflow-level `env` reaches every job, so scan it with each job.
+            text = str((references, workflow.get("env")))
             environment = job.get("environment")
             if isinstance(environment, dict):
                 environment = environment.get("name")
@@ -5096,7 +5097,7 @@ def cloudflare_environment_errors(workflows):
             # GitHub resolves secret names case-insensitively, and `secrets[...]` or
             # `toJSON(secrets)` reach any secret without naming it, so match on the
             # lowered text and reject dynamic access outright.
-            text = text.lower()
+            text = re.sub(r"\s|\\n", "", text.lower())
             if "secrets[" in text or "tojson(secrets" in text:
                 errors.append(f"{name}:{job_id}: dynamic secret access hides which secret a job reads")
             if environment == "staging" and "secrets.cloudflare_api_token" in text:
@@ -9600,6 +9601,17 @@ for (const optIn of ["false", "true"]) {
             "staging dumps every secret": lambda w:
                 w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
                     "T", "${{ toJSON(secrets) }}"),
+            "staging reads the deploy token from the workflow env": lambda w:
+                w["deploy-staging.yml"].__setitem__("env", {"T": "${{ secrets.CLOUDFLARE_API_TOKEN }}"}),
+            "staging reads the deploy token through padded brackets": lambda w:
+                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
+                    "T", "${{ secrets ['CLOUDFLARE_API_TOKEN'] }}"),
+            "staging dumps every secret through padded toJSON": lambda w:
+                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
+                    "T", "${{ toJson (secrets) }}"),
+            "staging reads the deploy token through a spaced dot": lambda w:
+                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
+                    "T", "${{ secrets . CLOUDFLARE_API_TOKEN }}"),
             "production reads the staging-scoped token": lambda w:
                 w["deploy-production.yml"]["jobs"]["production"].setdefault("env", {}).__setitem__(
                     "T", "${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}"),

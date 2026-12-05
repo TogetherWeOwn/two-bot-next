@@ -10,11 +10,14 @@ does a staging script the token cannot reach (a revoked token would otherwise
 look "safe").
 
 Run with CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN (the staging token) in
-the environment. Prints Worker names and HTTP statuses only.
+the environment. With PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN also set, every other
+Worker the account lists is probed too, so a renamed or new Worker cannot hide
+behind a name that never existed. Prints Worker names and HTTP statuses only.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -47,7 +50,7 @@ def _status(request: urllib.request.Request) -> int:
     except urllib.error.HTTPError as error:
         error.close()
         return error.code
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         raise Refused("could not reach Cloudflare") from error
 
 
@@ -65,8 +68,8 @@ def probe(account: str, token: str, name: str, write: bool) -> int:
 def containers_read_status(account: str, token: str) -> int:
     """Known residual: Containers permissions are account-wide, not per application.
 
-    Reported for the record and never a failure, so a scoped-down future token
-    shows up as a 403 here.
+    Reported for the record and never a failure on its status code, so a
+    scoped-down future token shows up as a 403 here.
     """
     request = urllib.request.Request(
         f"{API}/accounts/{account}/containers/applications",
@@ -75,14 +78,40 @@ def containers_read_status(account: str, token: str) -> int:
     return _status(request)
 
 
-def check(account: str, token: str, status=None) -> list[str]:
-    """Failures, empty when the token is confined to the staging Workers."""
+def listed_workers(account: str, token: str) -> list[str]:
+    """Every Worker script the account hosts, read with the production probe token.
+
+    A scoped token answers 403 for a script that does not exist as well, so the
+    fixed production names alone cannot prove a name is real or that a new
+    production Worker is out of reach.
+    """
+    request = urllib.request.Request(
+        f"{API}/accounts/{account}/workers/scripts",
+        headers={"Authorization": f"Bearer {token}", "Cache-Control": "no-cache"},
+    )
+    opener = script_intake.no_redirect_opener(use_proxy=False)
+    try:
+        with opener.open(request, timeout=30) as response:
+            body = script_intake.decode_json(script_intake.read_with_overflow(response, 1 << 20).decode())
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise Refused("could not list the account's Workers") from error
+    names = [item.get("id") for item in body.get("result", []) if isinstance(item, dict)]
+    if not names or not all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,63}", name) for name in names):
+        raise Refused("the Worker listing was not usable")
+    return sorted(names)
+
+
+def check(account: str, token: str, status=None, others=()) -> list[str]:
+    """Failures, empty when the token is confined to the staging Workers.
+
+    `others` are the account's remaining listed Workers; each must be refused too.
+    """
     status = status or probe
     failures = []
     for name in STAGING_WORKERS:
         if status(account, token, name, False) != 200:
             failures.append(f"{name}: the token cannot read its own staging Worker")
-    for name in PRODUCTION_WORKERS:
+    for name in dict.fromkeys((*PRODUCTION_WORKERS, *others)):
         for write in (False, True):
             code = status(account, token, name, write)
             if code != 403:
@@ -97,15 +126,25 @@ def main() -> int:
     if not re.fullmatch(r"[0-9a-f]{32}", account) or not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", token):
         print("::error::Cloudflare account and staging token are required", file=sys.stderr)
         return 1
+    probe_token = os.environ.get("PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN", "")
+    if probe_token and not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", probe_token):
+        print("::error::the production probe token is malformed", file=sys.stderr)
+        return 1
     try:
-        failures = check(account, token)
-        containers = containers_read_status(account, token)
+        others = [name for name in listed_workers(account, probe_token) if name not in STAGING_WORKERS] \
+            if probe_token else []
+        failures = check(account, token, others=others)
+        try:
+            containers = containers_read_status(account, token)
+        except Refused:
+            containers = None
     except Refused as error:
         print(f"::error::{error}", file=sys.stderr)
         return 1
     report = {
         "staging": list(STAGING_WORKERS), "production_denied": list(PRODUCTION_WORKERS), "failures": failures,
         "residual_containers_applications_read": containers,
+        "listed_workers_probed": len(others),
     }
     print(json.dumps(report, sort_keys=True))
     for failure in failures:
