@@ -330,6 +330,8 @@ async fn play_start_refusal_is_distinct_from_busy_and_server_errors() {
         let definite = !matches!(expected, Error::Status(_));
         assert_eq!(play.stop().await.is_ok(), definite, "{status}");
         assert_eq!(calls.load(Ordering::Relaxed), 1, "{status}");
-        assert_eq!(client.refused(), matches!(expected, Error::Refused(_)));
+        let refused =
+            matches!(expected, Error::Refused(_)).then(|| StatusCode::from_u16(status).unwrap());
+        assert_eq!(client.refused(), refused);
     }
 }

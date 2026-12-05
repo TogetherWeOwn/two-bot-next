@@ -301,7 +301,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
     let mut retry_delivery = false;
     while let Some(mut current) = view() {
         // A refusal before the first card still posts its notice.
-        let refused = current.terminal && client.refused();
+        let refused = current.terminal && client.refused().is_some();
         if first.is_none() && current.track.is_none() && !refused {
             if current.terminal {
                 return;
