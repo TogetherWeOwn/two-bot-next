@@ -908,7 +908,7 @@ async fn card_retries_track_and_release_metadata_during_the_same_playback() {
             })
         },
     );
-    timeout(Duration::from_secs(15), publication).await.unwrap();
+    timeout(Duration::from_secs(20), publication).await.unwrap();
 
     let sent = sent.into_inner();
     assert_eq!(sent.len(), 3);
@@ -919,5 +919,58 @@ async fn card_retries_track_and_release_metadata_during_the_same_playback() {
     assert!(sent[2].0.contains("2001"));
     let retry = Duration::from_secs(5);
     assert!(sent[1].1 - sent[0].1 >= retry);
-    assert!(sent[2].1 - sent[1].1 >= retry);
+    assert!(sent[2].1 - sent[1].1 >= retry * 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn card_caches_permanent_track_and_release_failures() {
+    use std::{
+        future::ready,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    const NEXT: &str = "10000000-0000-4000-8000-000000000002";
+    const RELEASE: &str = "10000000-0000-4000-8000-000000000003";
+    let config = CardConfig::from_env(&|key| match key {
+        "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
+        "MUSIC_PLACEHOLDER_IMAGE_URL" => Some("https://media.example/placeholder".into()),
+        _ => None,
+    })
+    .unwrap();
+    let mut session = queued_session();
+    session
+        .apply(serde_json::from_str(&enqueue_body().replace(RECORDING, NEXT)).unwrap())
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let client = Client::new("https://api.nntune.com", "ntk_fixture")
+        .unwrap()
+        .with_fixture(move |request| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            if request.url().path() == format!("/v1/tracks/{RECORDING}") {
+                let body = json!({"title": "Current", "release_mbid": RELEASE});
+                return Ok(reqwest::Response::from(axum::http::Response::new(
+                    body.to_string(),
+                )));
+            }
+            if request.url().path() == format!("/v1/tracks/{NEXT}") {
+                return Err(music_nntune::Error::Contract);
+            }
+            assert_eq!(request.url().path(), format!("/v1/releases/{RELEASE}"));
+            Err(music_nntune::Error::Status(StatusCode::NOT_FOUND))
+        });
+    let started = tokio::time::Instant::now();
+    now_playing::publish(
+        config,
+        Arc::new(client),
+        || (started.elapsed() < Duration::from_secs(20)).then(|| session.card_view()),
+        |body, _, _| {
+            let text = body["body"].to_string();
+            assert!(text.contains("Current"));
+            assert!(text.contains("Unknown track"));
+            ready(Delivery::Delivered)
+        },
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
 }

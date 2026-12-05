@@ -16,7 +16,7 @@ use music_core::{
     card_message::retry_create,
     queue::{LoopMode, Track as Queued},
 };
-use music_nntune::Client;
+use music_nntune::{Client, Error};
 use music_worker::playback::AudioQuality;
 use serde_json::{json, Value};
 use tokio::time::{sleep, Instant};
@@ -98,17 +98,18 @@ impl View {
 fn payload(
     config: &CardConfig,
     view: &View,
-    metadata: &HashMap<String, Value>,
+    metadata: &HashMap<String, Result<Value, Error>>,
     year: Option<u16>,
     accent: Accent,
     rev: u64,
     create: bool,
 ) -> Value {
-    let data = view
-        .track
-        .as_ref()
-        .and_then(|track| metadata.get(&track.recording_mbid))
-        .unwrap_or(&Value::Null);
+    let lookup = |track: &Queued| {
+        metadata
+            .get(&track.recording_mbid)
+            .and_then(|row| row.as_ref().ok())
+    };
+    let data = view.track.as_ref().and_then(lookup).unwrap_or(&Value::Null);
     let text = |field: &str| data.get(field).and_then(Value::as_str);
     let art = data.get("art_url").map_or(Art::Absent, |value| {
         Art::Returned(value.as_str().unwrap_or(""))
@@ -136,8 +137,7 @@ fn payload(
         .upcoming
         .iter()
         .map(|track| {
-            metadata
-                .get(&track.recording_mbid)
+            lookup(track)
                 .and_then(|row| row["title"].as_str())
                 .unwrap_or("Unknown track")
         })
@@ -238,6 +238,15 @@ fn delivery_stops_on_permanent_refusal_and_bounds_retry_after() {
     assert_eq!(delivery(StatusCode::NO_CONTENT, None), Delivery::Delivered);
 }
 
+const CATALOG_RETRY: Duration = Duration::from_secs(5);
+
+fn retryable(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Busy | Error::Transport | Error::Status(StatusCode::REQUEST_TIMEOUT)
+    ) || matches!(error, Error::Status(status) if status.is_server_error())
+}
+
 /// One writer per session. Skip unchanged views, cache only visible track metadata,
 /// and use the latest playback state after delays rather than queueing Discord edits.
 pub async fn publish<F: Future<Output = Delivery>>(
@@ -250,6 +259,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
     let mut metadata = HashMap::new();
     let mut release = (None, None);
     let mut retry_at = Instant::now();
+    let mut retry_delay = CATALOG_RETRY;
     let mut metadata_changed = false;
     let mut first = None;
     let mut revision = 0u64;
@@ -261,44 +271,47 @@ pub async fn publish<F: Future<Output = Delivery>>(
         } else {
             let retry = Instant::now() >= retry_at;
             let visible = || current.track.iter().chain(&current.upcoming);
-            metadata.retain(|id, row: &mut Value| {
-                (!retry || !row.is_null()) && visible().any(|track| &track.recording_mbid == id)
+            metadata.retain(|id, row: &mut Result<Value, Error>| {
+                (!retry || !row.as_ref().is_err_and(retryable))
+                    && visible().any(|track| &track.recording_mbid == id)
             });
             let misses = visible().filter(|track| !metadata.contains_key(&track.recording_mbid));
             let fetched = join_all(misses.map(|track| {
                 let client = &client;
-                async move {
-                    (
-                        track.recording_mbid.clone(),
-                        client.track(track).await.unwrap_or(Value::Null),
-                    )
-                }
+                async move { (track.recording_mbid.clone(), client.track(track).await) }
             }))
             .await;
-            metadata_changed |= fetched.iter().any(|(_, row)| !row.is_null());
-            let mut failed = fetched.iter().any(|(_, row)| row.is_null());
+            metadata_changed |= fetched.iter().any(|(_, row)| row.is_ok());
+            let mut failed = fetched
+                .iter()
+                .any(|(_, row)| row.as_ref().is_err_and(retryable));
             metadata.extend(fetched);
             let release_id = current
                 .track
                 .as_ref()
                 .and_then(|track| metadata.get(&track.recording_mbid))
+                .and_then(|row| row.as_ref().ok())
                 .and_then(|row| row["release_mbid"].as_str());
             if release.0.as_deref() != release_id {
                 release = (None, None);
                 if let Some(id) = release_id.filter(|_| retry) {
-                    if let Ok(row) = client.release(id).await {
-                        release = (
-                            Some(id.to_owned()),
-                            positive_number(&row["release"]["year"]),
-                        );
-                        metadata_changed |= release.1.is_some();
-                    } else {
-                        failed = true;
+                    match client.release(id).await {
+                        Err(error) if retryable(&error) => failed = true,
+                        result => {
+                            let year = result
+                                .ok()
+                                .and_then(|row| positive_number(&row["release"]["year"]));
+                            release = (Some(id.to_owned()), year);
+                            metadata_changed |= year.is_some();
+                        }
                     }
                 }
             }
             if failed {
-                retry_at = Instant::now() + Duration::from_secs(5);
+                retry_at = Instant::now() + retry_delay;
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
+            } else if retry {
+                retry_delay = CATALOG_RETRY;
             }
             let Some(latest) = view() else { return };
             if latest.track != current.track || latest.upcoming != current.upcoming {
