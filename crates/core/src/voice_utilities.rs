@@ -14,11 +14,10 @@
 //!   as opaque tokens: only charset/length-validated codes are rendered, full
 //!   URLs and other malformed input are refused, and refused input is never
 //!   echoed back (a stale code may be a rotated secret).
-//! - [`myroom_render`] turns the caller's owned live rooms into one channel
-//!   mention per room, or into [`MYROOM_EMPTY`] and a link to an eligible
-//!   creator lobby. The caller supplies both from live worker state.
-//!   Channel references only: no public/private label, ACL classification or
-//!   privacy-confidence claim is part of this reply.
+//! - [`myroom_render`] lists the caller's owned live rooms with their
+//!   occupancy and configured seat limits, or renders [`MYROOM_EMPTY`] with
+//!   a link to an eligible creator lobby. The caller supplies these facts
+//!   from live worker state.
 
 use crate::Snowflake;
 
@@ -96,17 +95,27 @@ pub fn invite_render(guild_invite_code: Option<&str>) -> String {
 /// Reply when the `/myroom` caller owns no live room.
 pub const MYROOM_EMPTY: &str = "You own no live voice room right now.";
 
+/// A currently owned room's aggregate capacity facts from one live snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MyRoom {
+    pub channel_id: Snowflake,
+    /// All connected accounts, including bots.
+    pub connected: usize,
+    /// Discord's configured limit. Zero means unlimited; `None` means unknown.
+    pub user_limit: Option<u32>,
+}
+
 /// Owned-room listing for `/myroom`.
 ///
-/// `rooms` carries the caller's owned live channel references in channel
-/// order from live worker state. Each owned room renders one channel mention
-/// per line. An empty list renders [`MYROOM_EMPTY`], with a channel mention
-/// when the worker supplied a `creator_lobby` the caller can join.
+/// `rooms` carries the caller's owned live rooms in channel order. Each row
+/// shows the channel, its connected count and its seat limit. An empty list
+/// renders [`MYROOM_EMPTY`], with a channel mention when the worker supplied
+/// a `creator_lobby` the caller can join.
 /// Long lists omit whole rows and state the omitted count within 2000 scalars.
 /// The function performs no lookup of its own, so it can neither leak
 /// another member's rooms nor invent channels.
 #[must_use]
-pub fn myroom_render(rooms: &[Snowflake], creator_lobby: Option<Snowflake>) -> String {
+pub fn myroom_render(rooms: &[MyRoom], creator_lobby: Option<Snowflake>) -> String {
     if rooms.is_empty() {
         return match creator_lobby {
             Some(lobby) => {
@@ -121,14 +130,22 @@ pub fn myroom_render(rooms: &[Snowflake], creator_lobby: Option<Snowflake>) -> S
         format!("You own {} live voice rooms:\n", rooms.len())
     };
     // Reserve the largest possible omission footer before adding whole rows.
-    // The completion adapter's 2000-scalar clamp must never split a mention.
+    // The completion adapter's 2000-scalar clamp must never split a row.
     let footer_bound = format!("{} more rooms omitted.", rooms.len())
         .chars()
         .count();
     let mut shown = 0;
     let mut length = out.chars().count();
-    for channel in rooms {
-        let line = format!("<#{channel}>\n");
+    for room in rooms {
+        let limit = match room.user_limit {
+            Some(0) => "Unlimited seats".to_owned(),
+            Some(limit) => format!("{limit}-seat limit"),
+            None => "Seat limit unavailable".to_owned(),
+        };
+        let line = format!(
+            "<#{}> · {} connected · {limit}\n",
+            room.channel_id, room.connected
+        );
         let line_length = line.chars().count();
         if length + line_length + footer_bound > 2000 {
             break;
