@@ -1,4 +1,4 @@
-//! Outbound DAVE and UDP transport for the standalone music worker.
+//! Outbound DAVE and UDP transport for the music worker.
 
 pub mod e2ee;
 pub mod endpoint;
