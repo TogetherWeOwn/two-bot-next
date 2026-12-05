@@ -65,6 +65,16 @@ def invocation(env):
     return command, int(seconds)
 
 
+# The stored history cursor is a message ID and a fixed state word, never member data.
+CURSOR = r"(?:start \(unset\)|[1-9][0-9]{0,19} \((?:in progress|done)\))"
+RECEIPT = re.compile(
+    rf"(?:dry-run|apply): [0-9]{{1,3}} source rows, no history writes\. Stored cursor: {CURSOR}\.|"
+    r"Scoped backfill restore verified\.|"
+    rf"Scoped restore rehearsed\. Committed [0-9]{{1,3}} source rows\. New cursor: {CURSOR}\. Restore receipt: "
+    r"[0-9T:Z+.-]{20,35} [a-f0-9]{64} [0-9]{1,3} [0-9]{1,3}"
+)
+
+
 def main():
     try:
         require(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "protected dispatch rerun refused")
@@ -83,13 +93,7 @@ def main():
     except (Refused, KeyError, ValueError, OSError, subprocess.SubprocessError):
         raise SystemExit("Protected history step refused or timed out. Check the stored cursor before retrying.") from None
     summary = result.stdout.strip()
-    if not re.fullmatch(
-        r"(?:dry-run|apply): [0-9]{1,3} source rows, no history writes\.|"
-        r"Scoped backfill restore verified\.|"
-        r"Scoped restore rehearsed\. Committed [0-9]{1,3} source rows\. Restore receipt: "
-        r"[0-9T:Z+.-]{20,35} [a-f0-9]{64} [0-9]{1,3} [0-9]{1,3}",
-        summary,
-    ):
+    if not RECEIPT.fullmatch(summary):
         raise SystemExit("Protected history step returned no recognized receipt. Check the stored cursor.")
     print(summary)
 
