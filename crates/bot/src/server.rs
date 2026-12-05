@@ -9,15 +9,19 @@
 //! judging readiness.
 
 use std::io::Read;
-use std::sync::{atomic::AtomicBool, Arc, OnceLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock,
+};
 
 use axum::{http::StatusCode, routing::get, Json, Router};
 use tokio::{net::TcpListener, sync::RwLock};
 use tower_http::trace::{MakeSpan, TraceLayer};
 use tracing::{instrument::WithSubscriber, Instrument};
+use twilight_model::gateway::Intents;
 use two_bot_core::{ComponentStatus, HealthReport};
 
-use crate::gateway::GatewayState;
+use crate::gateway::{GatewayState, ShardState};
 use crate::gateway_failure::{FailureSlot, GatewayFailure};
 
 const BUILD_REVISION: &str = match option_env!("BOT_BUILD_REVISION") {
@@ -122,6 +126,7 @@ pub struct SharedState {
     /// the next edge. Shared by `/ops/summary` and `/ops/backfill` through
     /// the cloned state, so the two endpoints never double-log one outage.
     pub ops_snapshot_failed: Arc<AtomicBool>,
+    pub(crate) statbot_capture_active: Arc<AtomicBool>,
     pub(crate) privileged_intent_grants:
         Arc<std::sync::OnceLock<crate::preflight::PrivilegedIntentGrants>>,
 }
@@ -137,6 +142,7 @@ impl SharedState {
             music_callback: None,
             gateway_fail_injected: false,
             ops_snapshot_failed: Arc::new(AtomicBool::new(false)),
+            statbot_capture_active: Arc::default(),
             privileged_intent_grants: Arc::default(),
         }
     }
@@ -330,8 +336,21 @@ pub(crate) struct ReadinessReport {
     pub(crate) build_revision: &'static str,
     pub(crate) build_id: &'static str,
     pub(crate) deploy_id: &'static str,
+    pub(crate) statbot_capture_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) gateway_startup: Option<two_bot_core::metrics::GatewayStartup>,
+}
+
+pub(crate) fn update_statbot_capture_active(
+    active: &AtomicBool,
+    shard: &ShardState,
+    intents: Intents,
+) {
+    let required = Intents::GUILD_PRESENCES | Intents::GUILD_SCHEDULED_EVENTS;
+    let configured = shard.capture.is_some()
+        && shard.capture_guild.is_some()
+        && shard.channel_activity.is_some();
+    active.store(configured && intents.contains(required), Ordering::Relaxed);
 }
 
 /// Shared readiness computation for `/readyz` and the read-only `/ops`
@@ -367,6 +386,7 @@ pub(crate) async fn readiness(
             build_revision: BUILD_REVISION,
             build_id,
             deploy_id,
+            statbot_capture_active: state.statbot_capture_active.load(Ordering::Relaxed),
             gateway_startup: two_bot_core::metrics::global().gateway_startup(),
         },
     )
@@ -863,11 +883,31 @@ mod tests {
             two_bot_discord::ratelimit_guard::RateLimitGuard::new(Default::default()).unwrap(),
         );
         guard.observe_status(401, true);
-        let app = router_with_guard(
-            state(GatewayState::Connected),
-            crate::jobs::statuses(&[], true),
-            guard,
-        );
+        let state = state(GatewayState::Connected);
+        let required = Intents::GUILD_PRESENCES | Intents::GUILD_SCHEDULED_EVENTS;
+        let active = &state.statbot_capture_active;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
+            .unwrap();
+        let mut shard = ShardState::from(Arc::clone(&state.gateway));
+        let (_drain, drained) = tokio::sync::watch::channel(false);
+        let (writer, writer_task) =
+            two_bot::event_capture::Capture::start(1, pool.clone(), drained);
+        let (activity, activity_task) =
+            two_bot::channel_activity::Capture::start(pool, 1, Some("1")).unwrap();
+        writer_task.abort();
+        activity_task.abort();
+        shard.capture = Some(writer);
+        shard.channel_activity = Some(activity);
+        update_statbot_capture_active(active, &shard, required);
+        assert!(!active.load(Ordering::Relaxed));
+        shard.capture_guild = Some(twilight_model::id::Id::new(1));
+        for intents in [Intents::GUILD_PRESENCES, Intents::GUILD_SCHEDULED_EVENTS] {
+            update_statbot_capture_active(active, &shard, intents);
+            assert!(!active.load(Ordering::Relaxed));
+        }
+        update_statbot_capture_active(active, &shard, required);
+        let app = router_with_guard(state, crate::jobs::statuses(&[], true), guard);
         let response = app
             .clone()
             .oneshot(
@@ -883,6 +923,7 @@ mod tests {
             .await
             .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["statbot_capture_active"], true);
         assert!(value["components"]
             .as_array()
             .unwrap()

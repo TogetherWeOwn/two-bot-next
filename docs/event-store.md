@@ -68,8 +68,12 @@ bucket for `GUILD_ID` via `DATABASE_URL` and returns only aggregates.
 ## Live channel activity
 
 Capture needs `TWO_EVENT_STORE_CHANNEL_ACTIVITY=1` and guild activity enabled.
-Managed Containers keep this flag unbound until activation. The gateway queues
-up to 2,048 rows in memory. A batch flushes at 128 rows or one second after
+Keep capture off until the protected production deploy offers `enable_statbot_capture`. That input
+sets the managed Container's channel, member and voice/presence capture bindings.
+Use the exact main capture-budget run ID and arm the one-shot IDENTIFY directive
+before initial activation. A later promotion must explicitly retain capture or use
+the protected rollback with the previously pinned capture-off pair.
+The gateway queues up to 2,048 rows in memory. A batch flushes at 128 rows or one second after
 the writer starts collecting it. On shutdown the writer skips the wait and
 attempts to drain the queue within its three-second shutdown budget. Overflow
 and failed writes increment `two_bot_db_errors_total{op="other"}`.
@@ -114,7 +118,12 @@ Before capture activation, apply the [member identity index](../crates/cutover/m
 as a standalone operation under the protected release procedure. Use the
 [interrupted index recovery procedure](migrations.md#risky-statement-lint-required-with-one-advisory-rule)
 if the build fails. Keep capture disabled until `pg_index.indisvalid` is
-true for `public.idx_event_store_member_ids`.
+true for `public.idx_event_store_member_ids`. The protected capture dispatch
+requires that index through the read-only migration-plan login and a successful
+960-event capture replay on disposable PostgreSQL for the exact staged source revision.
+The capture-on profile must stay at or below
+16 logical SQL exchanges per event and within 20% of the capture-off profile.
+The replay covers the message, voice, presence and member-update writers.
 
 The backup restorer refuses archives whose analytics rows conflict with
 their own suppression entries. It rolls back the restore.
