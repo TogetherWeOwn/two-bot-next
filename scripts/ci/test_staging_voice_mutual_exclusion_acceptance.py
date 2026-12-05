@@ -1862,6 +1862,7 @@ class ExistingSafetyControls(unittest.TestCase):
         wfs = load_all()
         deploy, voice = wfs[DEPLOY], wfs[VOICE]
         self.assertEqual(set(voice["on"]), set(INVOCATIONS))
+        self.assertEqual(voice["on"]["workflow_dispatch"], "")
         # The staging trigger policy lives in test_workflows.py.
         self.assertIn("workflow_dispatch", events(deploy))
         job = voice["jobs"]["synthetic"]
