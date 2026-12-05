@@ -1,0 +1,46 @@
+name: flake-stress
+on:
+  push:
+    branches: [scratch-flake-stress]
+permissions:
+  contents: read
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: toolchain
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends cmake jq >/dev/null
+          rustup show active-toolchain || rustup toolchain install 1.100.0 --profile minimal
+      - name: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: build test binaries
+        run: |
+          bin() { cargo test -p "$1" --lib --locked --no-run --message-format=json 2>/dev/null | jq -r 'select(.executable!=null and .profile.test==true) | .executable' | tail -1; }
+          echo "BOT_BIN=$(bin two-bot)" >> "$GITHUB_ENV"
+          echo "CORE_BIN=$(bin two-bot-core)" >> "$GITHUB_ENV"
+      - name: repeat 50x under parallel load
+        run: |
+          echo "nproc=$(nproc)"
+          for n in $(seq "$(nproc)"); do (while :; do :; done) & done
+          vpass=0; vfail=0; mpass=0; mfail=0
+          VT=voice_rooms::tests::a_respace_429_holds_the_route_while_joins_flow
+          MT=member_moderation::tests::failed_release_after_rate_limit_names_the_rate_limit_cause
+          for i in $(seq 1 50); do
+            out=$(cd crates/bot && "$BOT_BIN" voice_rooms::tests:: --test-threads=32 2>&1 || true)
+            if echo "$out" | grep -q "^test $VT ... ok"; then vpass=$((vpass+1)); else vfail=$((vfail+1)); echo "$out" | grep -E "FAILED|panicked" | head -3; fi
+            out=$(cd crates/core && "$CORE_BIN" member_moderation::tests:: --test-threads=32 2>&1 || true)
+            if echo "$out" | grep -q "^test $MT ... ok"; then mpass=$((mpass+1)); else mfail=$((mfail+1)); echo "$out" | grep -E "FAILED|panicked" | head -3; fi
+          done
+          echo "VOICE a_respace_429_holds_the_route_while_joins_flow pass=$vpass fail=$vfail"
+          echo "MODERATION failed_release_after_rate_limit_names_the_rate_limit_cause pass=$mpass fail=$mfail"
+          [ "$vfail" = 0 ] && [ "$mfail" = 0 ]
+      - name: red proof, old clock source
+        if: always()
+        run: |
+          sed -i '/^fn elapsed_ms/s/tokio::time::Instant/Instant/' crates/bot/src/voice_rooms.rs
+          sed -i 's/let started = tokio::time::Instant::now();$/let started = Instant::now();/' crates/bot/src/voice_rooms.rs
+          sed -i 's/^\(        started: \)tokio::time::Instant,$/\1Instant,/' crates/bot/src/voice_rooms.rs
+          cargo test -p two-bot --lib --locked -- voice_rooms::tests::a_respace_429 2>&1 | grep -E "^test |test result|panicked|left:|right:" | head -20 || true
