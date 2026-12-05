@@ -131,11 +131,25 @@ fn cadence(kind: Kind) -> Duration {
 /// Share one startup phase so each rank deadline follows a counter deadline.
 /// The short lead lets the counter enter the publication lane first even when
 /// the supervisors are scheduled separately.
-fn roster_startup_offsets(counter: Duration, rank: Duration, sample: u64) -> (Duration, Duration) {
+fn website_tick_schedules(
+    roster_sample: u64,
+    events_sample: u64,
+) -> [(Kind, Duration, Duration); 3] {
+    let counter = cadence(Kind::Counter);
+    let rank = cadence(Kind::Rank);
+    let events = cadence(Kind::Events);
     let jitter_bound = counter.min(rank).min(Duration::from_secs(5));
     let counter_lead = Duration::from_secs(1).min(jitter_bound / 4);
-    let phase = jobs::startup_jitter(jitter_bound - counter_lead, sample);
-    (phase, phase + counter_lead)
+    let phase = jobs::startup_jitter(jitter_bound - counter_lead, roster_sample);
+    [
+        (Kind::Counter, counter, phase),
+        (Kind::Rank, rank, phase + counter_lead),
+        (
+            Kind::Events,
+            events,
+            jobs::startup_jitter(events, events_sample),
+        ),
+    ]
 }
 
 /// Maximum time from the first page request to rank's use of the roster. A
@@ -339,28 +353,18 @@ pub async fn serve(
                 // at runtime). A refused identity keeps the old non-nested
                 // refusal and never grants.
                 let rank_heal = activation.rank_heal_permitted();
-                let (counter_offset, rank_offset) = roster_startup_offsets(
-                    cadence(Kind::Counter),
-                    cadence(Kind::Rank),
-                    rand::random(),
-                );
-                for (name, kind) in NAMES
+                for (name, (kind, cadence, startup_jitter)) in NAMES
                     .into_iter()
-                    .zip([Kind::Counter, Kind::Rank, Kind::Events])
+                    .zip(website_tick_schedules(rand::random(), rand::random()))
                 {
                     let context = context.clone();
                     let shutdown = shutdown.subscribe();
-                    let cadence = cadence(kind);
                     let rank_heal = rank_heal && matches!(kind, Kind::Rank);
                     registered.push(Job {
                         name,
                         cadence,
                         cadence_source: None,
-                        startup_jitter: match kind {
-                            Kind::Counter => counter_offset,
-                            Kind::Rank => rank_offset,
-                            Kind::Events => jobs::startup_jitter(cadence, rand::random()),
-                        },
+                        startup_jitter,
                         timeout: Duration::from_secs(if matches!(kind, Kind::Counter) {
                             45
                         } else {
