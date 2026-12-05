@@ -1276,8 +1276,10 @@ async fn card_seek_buttons_move_inside_the_track_and_skip_past_its_end() {
 async fn card_queue_view_pages_in_place_and_closes() {
     let shared = Arc::new(shared(Session::new(), String::new()));
     let router = app(shared.clone());
-    for _ in 0..8 {
-        post(&router, KEY, &enqueue_body()).await.unwrap();
+    for n in 0..8 {
+        let id = format!("10000000-0000-4000-8000-{n:012x}");
+        let body = enqueue_body().replace(RECORDING, &id);
+        post(&router, KEY, &body).await.unwrap();
     }
     shared.lock().unwrap().published_card = Some((9, 1));
     let press = |button| {
