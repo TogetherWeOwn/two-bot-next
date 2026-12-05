@@ -768,11 +768,20 @@ The `rust-tests` job keeps its same-repository PR guard and runs only on the
 weekly schedule and manual dispatch. A Boat limit can delay or refuse an
 assigned job even after the queue switch changes.
 
-Heavy `check.yml` jobs, including the reusable Nextest and SBOM image jobs,
-also use Boat for first-attempt PRs from the same repository into `main` when
-both actors are trusted and the switch is on. Other PRs use `ubuntu-latest`
-for these heavy jobs. The lightweight planning, metadata and verdict jobs
-retain their existing PR routes.
+Every `check.yml` job, including the reusable Nextest and SBOM image jobs,
+and every job in `ci-speed.yml` and `mutation.yml` also
+uses Boat for first-attempt PRs from the same repository into `main` when both
+actors are trusted and the switch is on. Other PRs use each job's existing
+fallback. Every job in these workflows reads the switch, so the Boat overflow
+replay skips them. Merge-queue runs, reruns, stacked PRs and the main-push
+`container` and Nextest jobs still use their GitHub fallback by design. The
+org reusable calls in `review-rules.yml` and `test-guard.yml` keep the central
+workflow's runner, which the replay treats as neutral. `supply-chain.yml`, `codeql.yml`,
+`staging-migrate-reviewed.yml`, `pipeline-benchmark.yml` and the T0
+`pr-evidence.yml` stay on GitHub;
+`test_pr_ci_jobs_follow_the_boat_switch` pins both lists. Boat's
+[base image](https://docs.boat.dev/machines/tools.md) does not list PyYAML, so
+the SBOM image job installs it on non-GitHub runners before its fixtures.
 
 The `ignored-db-runtime` job (`ignored db (runtime)`) can use the 2 vCPU
 Blacksmith runner through `CI_BLACKSMITH_2VCPU` as an existing non-PR fallback.
