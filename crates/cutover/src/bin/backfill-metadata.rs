@@ -429,7 +429,7 @@ mod tests {
     fn argv(mode: &str, before: Id<MessageMarker>, cursor: Option<&str>) -> Args {
         let mut argv = vec![
             format!("--protected-history={mode}"),
-            "--guild=10".into(),
+            "--guild=100000000000000001".into(),
             "--channel=20".into(),
             "--max-rows=1".into(),
             format!("--before={before}"),
