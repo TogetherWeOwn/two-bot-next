@@ -7096,8 +7096,7 @@ class WorkflowTests(unittest.TestCase):
             step["run"],
         )
         self.assertIn("MEMBER_TESTDB=agent-testdb", step["run"])
-        # The member-moderation guard panics without MEMBER_TESTDB, so the
-        # export must precede the gating ignored sweep.
+        # Audit suppression needs MEMBER_TESTDB in the ignored sweep too.
         self.assertLess(
             step["run"].index("export MEMBER_TESTDB=agent-testdb"),
             step["run"].index("--no-report -- --ignored --test-threads=1"),
@@ -7217,10 +7216,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(
             logical_lines.index(parity_reruns[0]), logical_lines.index(later_export)
         )
-        # One MEMBER_TESTDB export serves both the ignored sweep and the
-        # fail-closed member_moderation_db re-run. Pin its count and logical
-        # command order so a redundant later export cannot mask a deleted or
-        # moved sweep export.
+        # One MEMBER_TESTDB export serves audit suppression in the ignored
+        # sweep and the dedicated member_moderation_db leg.
         member_exports = [
             index for index, line in enumerate(logical_lines)
             if line == "export MEMBER_TESTDB=agent-testdb"
@@ -7838,6 +7835,26 @@ class WorkflowTests(unittest.TestCase):
                         step.get("run", ""), rf"--test\s+{target}\b",
                         f"{job_id} duplicates the coverage leg for {target}",
                     )
+
+    def test_moderation_db_keeps_audit_suppression_and_clippy_without_duplicate(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        job = jobs["moderation-db"]
+        rust_selected = "needs.job-inputs.outputs.rust != 'false'"
+        self.assertEqual(job["if"], rust_selected)
+        self.assertEqual(job["env"]["MEMBER_TESTDB"], "agent-testdb")
+        self.assertIn("agent-testdb", job["services"])
+        clippy, audit = job["steps"][-2:]
+        self.assertEqual(clippy["if"], rust_selected)
+        self.assertEqual(audit["if"], rust_selected)
+        self.assertEqual(clippy["run"],
+                         "cargo clippy -p two-bot-core --all-targets --features db --locked -- -D warnings")
+        self.assertEqual(audit["run"],
+                         "cargo test -p two-bot-core --features db --locked "
+                         "--test member_audit_suppression_db -- --ignored")
+        for job_id, other_job in jobs.items():
+            if job_id != "coverage-shard":
+                for step in other_job.get("steps", []):
+                    self.assertNotRegex(step.get("run", ""), r"--test\s+member_moderation_db\b", job_id)
 
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]

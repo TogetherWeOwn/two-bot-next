@@ -1237,6 +1237,7 @@ jobs:
           assert [shard for _, shard in nonempty if "sweep-extras" in shard] == [["sweep-extras"]], shards
           assert not any(t.startswith("sweep-extras:") for t in tokens), shards
           assert sorted(t for t in tokens if ":" not in t and t != "sweep-extras") == sorted(l for l in legs if not l.startswith("sweep-")), shards
+          assert legs.count("core-member_moderation_db") == 1, legs
           include = [
               {"shard_index": index, "legs": " ".join(shard)}
               for index, shard in nonempty
@@ -1738,10 +1739,8 @@ jobs:
           export TWO_COV_INNER_RUNNER="${!runner_var:-}"
           export "$runner_var=python3 $PWD/scripts/ci/coverage_partition.py"
           export TWO_COV_PARTITION=
-          # The member-moderation suite's guard panics without MEMBER_TESTDB. It
-          # used to be exported just before the ignored sweep; every shard
-          # exports it up front now, since the shard running the dedicated
-          # member-moderation leg may skip that sweep.
+          # Both the dedicated member-moderation suite and the audit-suppression
+          # test in the ignored sweep require the disposable DB alias.
           export MEMBER_TESTDB=agent-testdb
           # Main sweep under the bootstrap URL: non-ignored tests first at
           # full parallelism, then ignored tests serially. The ignored stores
@@ -1817,13 +1816,12 @@ jobs:
           # (possibly on another shard of this plan).
           selected store-invite_uses_saturation_acceptance || [[ " ${PLANNED_LEGS:-} " == *" store-invite_uses_saturation_acceptance "* ]] || test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
           fi
-          # The ignored sweep gates the `--ignored` database suites on every
-          # Rust run (an always-on leg); MEMBER_TESTDB is exported above so the
-          # member-moderation suite runs green here.
-          # Skip every other ignored test that cannot pass in this sweep, for
-          # the same reason. Exact-URL suites refuse its two_bot_test_ci URL
-          # and keep a fail-closed agent_test run (a re-run below or their own
-          # lane). The 15 quarantined red backfill acceptance tests below run
+          # The ignored sweep gates database suites on every Rust run. The
+          # Cargo test runner reserves the member_moderation_db binary for its
+          # dedicated leg, including future tests added to that binary.
+          # Exact-URL suites refuse the two_bot_test_ci URL used in this sweep
+          # and keep a fail-closed agent_test run. The 15 quarantined red
+          # backfill acceptance tests below run
           # in NO lane — skipped here, in the store lane and in the nightly
           # sweep — until their builders land. Each carries its tracking ref
           # in its #[ignore] reason; test_workflows.py BACKFILL_QUARANTINE
@@ -1854,6 +1852,7 @@ jobs:
           # The slow self-role fixture runs on the sweep-extras shard instead.
           TWO_COV_PARTITION="$(partition_of sweep-ignored)"
           TWO_COV_INVENTORY="${RUNNER_TEMP:?}/coverage-inventory/sweep-ignored.tsv"
+          export TWO_COV_SKIP_MEMBER_MODERATION_DB=1
           if selected sweep-ignored; then
           test_run "$COV" llvm-cov --workspace --lib --bins --tests \
             --features two-bot-core/db --locked --no-fail-fast \
@@ -1907,6 +1906,7 @@ jobs:
             --skip resume_continues_from_persisted_cursors_per_family \
             --skip self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals
           fi
+          unset TWO_COV_SKIP_MEMBER_MODERATION_DB
           TWO_COV_PARTITION=
           # Guarded channel suites accept the exact agent_test URL and the
           # workspace bootstrap URL (they always connect to agent_test with
@@ -1953,8 +1953,7 @@ jobs:
           test_run "$COV" llvm-cov --no-report -p two-bot-store --features two-bot-core/db --locked --test invite_uses_saturation_acceptance -- --test-threads=1 --skip regenerate_reference_docs
           fi
           # Suites pinned to the agent_test database under the empty-password
-          # URL form. (MEMBER_TESTDB is exported before the ignored sweep
-          # above so the member-moderation suite runs green there too.)
+          # URL form. Member moderation uses the exported MEMBER_TESTDB alias.
           if selected_any discord-internal_events cutover-raid_list_db cutover-reengagement_list_db cutover-game_activity_report_db core-member_moderation_db; then
           export TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/agent_test
           fi
@@ -2953,7 +2952,7 @@ jobs:
     permissions:
       contents: read
     needs: [job-inputs]
-    # Skip when the selector sees no Rust inputs (not a required check).
+    # ci-ok requires the audit-suppression test and DB-feature Clippy on Rust runs.
     if: needs.job-inputs.outputs.rust != 'false'
     # Runner routing: see the note on the first job above.
     runs-on: >-
@@ -3022,9 +3021,9 @@ jobs:
       - name: Check feature-gated moderation store
         if: needs.job-inputs.outputs.rust != 'false'
         run: cargo clippy -p two-bot-core --all-targets --features db --locked -- -D warnings
-      - name: Test SQL ledger on ephemeral Postgres
+      - name: Test audit suppression on ephemeral Postgres
         if: needs.job-inputs.outputs.rust != 'false'
-        run: cargo test -p two-bot-core --features db --locked --test member_moderation_db --test member_audit_suppression_db -- --ignored
+        run: cargo test -p two-bot-core --features db --locked --test member_audit_suppression_db -- --ignored
 
   parity-docs:
     name: parity docs
