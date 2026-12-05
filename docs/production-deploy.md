@@ -1119,7 +1119,8 @@ The `/readyz` field `statbot_capture_active` requires a ready gateway and both
 configured capture writers to have committed a batch in this process and lost none
 since. Each writer commits an empty batch at startup, so a quiet guild is active
 without member traffic once the database accepts writes. A drained or aborted
-writer, or any dropped row, makes it inactive until the next restart.
+writer, a queue overflow, a closed queue or a failed write makes it inactive
+until the next restart.
 
 | `/readyz` answer | Result |
 |---|---|
