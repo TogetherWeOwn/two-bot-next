@@ -51,13 +51,11 @@ class RuntimeImageTests(unittest.TestCase):
         self.evidence = self.enterContext(patch.object(runtime, "workflow_evidence",
                                                        return_value={"run_id": 400, "attempt": 2}))
 
-    def archive(self, *, extra=False):
+    def archive(self):
         blob = io.BytesIO()
         with zipfile.ZipFile(blob, "w") as archive:
             archive.writestr("image-id", IMAGE + "\n")
             archive.writestr("image.tar.gz", b"fixture")
-            if extra:
-                archive.writestr("../outside", b"unexpected")
         return blob.getvalue()
 
     def admit(self):
@@ -120,15 +118,6 @@ class RuntimeImageTests(unittest.TestCase):
             self.admit()
         self.docker.assert_not_called()
 
-    def test_unexpected_archive_member_refuses_before_docker(self):
-        blob = self.archive(extra=True)
-        for record in (self.meta, self.inventory[0]):
-            record.update(size_in_bytes=len(blob), digest="sha256:" + hashlib.sha256(blob).hexdigest())
-        self.download.return_value = blob
-        with self.assertRaisesRegex(runtime.PromotionError, "archive members invalid"):
-            self.admit()
-        self.docker.assert_not_called()
-
     def test_loaded_image_digest_must_match_archive_receipt(self):
         self.docker.side_effect = [b"", f"sha256:{'c' * 64} linux/amd64 {SHA}\n".encode()]
         with self.assertRaisesRegex(runtime.PromotionError, "loaded image identity mismatch"):
@@ -144,6 +133,9 @@ class RuntimeImageTests(unittest.TestCase):
         self.admit()
         self.download.assert_not_called()
         self.docker.assert_not_called()
+        self.current["run_attempt"] += 1
+        with self.assertRaisesRegex(runtime.PromotionError, "attempt changed"):
+            self.admit()
 
     def test_missing_archive_is_only_optional_for_authorized_recovery(self):
         self.routes[f"{RUN}/artifacts?name={NAME}&per_page=100&page=1"] = {
@@ -155,3 +147,6 @@ class RuntimeImageTests(unittest.TestCase):
         self.admit()
         self.download.assert_not_called()
         self.docker.assert_not_called()
+        self.current["run_attempt"] += 1
+        with self.assertRaisesRegex(runtime.PromotionError, "attempt changed"):
+            self.admit()

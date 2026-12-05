@@ -28,6 +28,13 @@ def require(condition, reason):
         raise PromotionError(reason)
 
 
+def require_current_attempt(api, run_path, attempt, sha):
+    current = api(run_path)
+    require(current.get("run_attempt") == attempt and current.get("status") == "completed"
+            and current.get("conclusion") == "success" and current.get("head_sha") == sha,
+            "main CI attempt changed during archive admission")
+
+
 def select(args, api):
     evidence = workflow_evidence(
         args.sha, api, workflow="check.yml", path=CHECK_PATH, event="push",
@@ -38,6 +45,7 @@ def select(args, api):
     name = f"two-bot-runtime-{run_id}-{attempt}"
     records = collect(api, f"{run_path}/artifacts", "artifacts", name=name)
     if args.recovery and not records:
+        require_current_attempt(api, run_path, attempt, args.sha)
         return None
     require(len(records) == 1, "main CI image archive missing or ambiguous")
     entry = records[0]
@@ -54,6 +62,7 @@ def select(args, api):
             "main CI image archive metadata mismatch")
     validate_artifact_run(meta, run_id=run_id, repo_id=REPOSITORY_ID, head_sha=args.sha)
     if args.recovery and meta.get("expired") is True:
+        require_current_attempt(api, run_path, attempt, args.sha)
         return None
     require(meta.get("expired") is False, "main CI image archive expired")
     return run_path, name, attempt, route, meta
@@ -78,10 +87,7 @@ def load_archive(args, api, download, docker):
         image_id = archive.read("image-id").decode("ascii").removesuffix("\n")
         require(DIGEST.fullmatch(image_id), "main CI image config digest invalid")
         # A partial rerun may have changed the accepted attempt during download.
-        current = api(run_path)
-        require(current.get("run_attempt") == attempt and current.get("status") == "completed"
-                and current.get("conclusion") == "success" and current.get("head_sha") == args.sha,
-                "main CI attempt changed during download")
+        require_current_attempt(api, run_path, attempt, args.sha)
         args.context.mkdir()
         image_archive = args.context / "image.tar.gz"
         image_archive.write_bytes(archive.read("image.tar.gz"))

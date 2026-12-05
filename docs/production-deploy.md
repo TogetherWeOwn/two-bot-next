@@ -271,8 +271,8 @@ together, including their capture bindings.
 While Statbot capture is off, a green staging commit reaches production with
 nobody dispatching it. The workflow starts on every completed `deploy-staging`
 run on `main`, and once daily as a backstop for a missed trigger, expired hold
-or incident pause. Staging admits the completed exact-source CI image before
-deploying current source, so CI completions need no separate notification.
+or incident pause. Staging admits the tested CI image before deploying current
+source.
 An automatic run is exactly the empty-`sha` manual dispatch — the commit of
 the latest successful staging deploy — with takeover on, so the owned probes
 can certify it. Every guard still applies to it, including the exact-SHA staging
@@ -382,8 +382,7 @@ Non-expiring disable: the repository variable
 `PRODUCTION_AUTO_PROMOTE_DISABLED` is the durable replacement for an
 expiry-only hold. Only the exact value `true` disables automatic promotion;
 any other value (including unset/empty) is off. With it set, an automatic
-run that otherwise passes the guard after staging completion or on the
-daily schedule skips green
+run that otherwise passes the guard skips green
 before the soak with reason `auto-promote-disabled` (a guard refusal stays
 red and deploys nothing, as before), and the pre-deploy `recheck` re-reads
 it after the gates/soak so a disable set before that checkpoint still
@@ -1087,20 +1086,12 @@ accepted observation, the refusal names the last wait class in fixed vocabulary 
 rollout from an application-config lag. A different same-SHA build still refuses.
 The production event ID is not restamped into the image.
 
-Explicitly authorized live-SHA recovery uses the same verified main CI
-runtime archive as staging when available. It adds this production run's
-`build_id` (`<run id>-<run attempt>`) and `deploy_id` (`YYYY.MM.DD.N+sha7`)
-in a root-owned identity file and matching image labels. The binary reports
-these stamps alongside the compiled revision on `/readyz`. The guard's
-validated live SHA selects the archive and Worker source.
-
-Recovery can still build from the guarded source if it predates the archive
-producer or the authenticated attempt inventory shows the archive is
-absent or expired. This fallback compiles the three stamps into the binary
-through `image_vars`. An advertised archive that fails verification stops
-the deployment. If a partial rerun omitted `container smoke`, rerun all jobs
-on the same main push before dispatching recovery. Recovery requires
-successful `ci-ok` and `container smoke` jobs from the latest CI attempt.
+Live-SHA recovery uses the verified main CI runtime archive for the guarded
+SHA and stamps this run's `build_id` and `deploy_id` in the image. Recovery
+builds from source through `image_vars` if the SHA predates the archive
+producer or the verified attempt's archive is missing or expired. Any other
+archive verification failure stops recovery. If a partial rerun omitted
+`container smoke`, rerun all jobs on the same main push before dispatching.
 Rollback uses its existing production snapshot and digest.
 
 Production renders its own config instead of calling `staging_rollout.py
