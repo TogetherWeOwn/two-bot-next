@@ -337,6 +337,39 @@ excludes staff, ticket, log, age-restricted and role-restricted channels and dis
 Re-run with the same guild and channel to resume. Stop before restore or member erasure and
 confirm fresh authorization before restarting. [Retention and opt-outs](event-store.md#backfill-no-replay-rule)
 
+### Recover an interrupted protected apply
+
+If a protected apply stopped after recording a pending restore receipt in the
+job summary, confirm the apply has ended and pause other history or restore
+operations for that guild.
+Use the original guild, channel, row cap and provider backup copy. Pass the four
+space-separated fields from the pending receipt as one quoted argument.
+
+```sh
+backfill-metadata --protected-history=recovery-preflight \
+  --guild "$guild" --channel "$channel" --max-rows "$row_cap" \
+  --allow-live-guild --restore-receipt "$pending_receipt"
+```
+
+Set `TWO_ANALYTICS_BACKFILL_ENABLED=1`, point `TWO_DATABASE_URL` at the
+database to inspect and `STATBOT_COPY_DATABASE_URL` at the isolated provider
+copy. The command needs database permissions to exercise the inverse and rolls
+it back before printing a verdict. It makes no Discord requests.
+
+- `exact-match` means the cursor timestamp matched and the inverse recovered
+  the verified preimage with the exact receipt counts. Use the existing
+  protected restore procedure if recovery calls for undoing the page.
+- `unchanged-baseline` means the cursor and daily counts match the verified
+  preimage and no rows match the receipt's write fences. No restore is needed.
+- `investigate` exits nonzero. A mismatched backup, later write, or missing
+  receipt rows can yield this result. Stop and investigate before retrying or
+  restoring. A command error also leaves the apply unresolved.
+
+The verdict describes the database during the preflight transaction. The
+protected restore rechecks its fences when run.
+
+### Metadata snapshots
+
 Run `backfill-metadata --apply --guild ID --snapshot roles` or select `channels`.
 Set `TWO_DISCORD_SNAPSHOT_BACKFILL=1` and run both the CLI and retention worker with
 `TWO_RETENTION_MODE=execute`. Live guild runs require `--allow-live-guild`.
