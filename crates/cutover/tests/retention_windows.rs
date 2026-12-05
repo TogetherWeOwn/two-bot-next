@@ -1111,6 +1111,103 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
     db.close().await.unwrap();
 }
 
+/// Privacy Policy Version 11 promised 30 days for raw voice-state records, so
+/// voice join, leave and move audit rows collected before v12 expire on the
+/// raw voice window. Post-v12 voice rows, other kinds and moderation actions
+/// keep their own windows.
+#[tokio::test]
+async fn pre_v12_voice_boundary_audit_rows_expire_on_the_raw_voice_window() {
+    use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+    use two_bot_cutover::retention::run_retention_with_cutover;
+
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let now = OffsetDateTime::now_utc();
+    // (cutover days ago, rows as (entry, kind, age days), survivors)
+    type Rows = [(&'static str, &'static str, i32)];
+    let scenarios: [(Option<i64>, &Rows, &[&str]); 3] = [
+        (
+            Some(10),
+            &[
+                ("join-35", "voice_join", 35),
+                ("leave-29", "voice_leave", 29),
+                ("move-35", "voice_move", 35),
+                ("edit-35", "message_edit", 35),
+                ("edit-46", "message_edit", 46),
+                ("moderation-35", "moderation_action", 35),
+            ],
+            &["edit-35", "leave-29", "moderation-35"],
+        ),
+        (
+            Some(40),
+            &[
+                ("post-join-35", "voice_join", 35),
+                ("pre-join-41", "voice_join", 41),
+                ("pre-leave-41", "voice_leave", 41),
+                ("pre-move-41", "voice_move", 41),
+            ],
+            &["post-join-35"],
+        ),
+        // Inactive v12 keeps the v11 policy for every voice boundary.
+        (
+            None,
+            &[
+                ("join-35", "voice_join", 35),
+                ("leave-29", "voice_leave", 29),
+                ("edit-35", "message_edit", 35),
+            ],
+            &["edit-35", "leave-29"],
+        ),
+    ];
+    for (cutover_days, rows, survivors) in scenarios {
+        sqlx::query("DELETE FROM operational_audit_log")
+            .execute(pool)
+            .await
+            .unwrap();
+        for (entry, kind, age_days) in rows {
+            sqlx::query(
+                "INSERT INTO operational_audit_log
+                   (entry_id, event_kind, guild_id, occurred_at, actor_id, target_id, metadata_json, created_at)
+                 VALUES ($1, $2, $3, now() - make_interval(days => $4), $5, $5, '{}',
+                         now() - make_interval(days => $4))",
+            )
+            .bind(entry)
+            .bind(kind)
+            .bind(GUILD_A)
+            .bind(age_days)
+            .bind(MEMBER)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let setting =
+            cutover_days.map(|days| (now - Duration::days(days)).format(&Rfc3339).unwrap());
+        let cutover = V12Cutover::from_setting(setting.as_deref());
+        let expected_deleted = (rows.len() - survivors.len()) as u64;
+        let dry = run_retention_with_cutover(pool, RetentionMode::DryRun, cutover)
+            .await
+            .unwrap();
+        assert_eq!(
+            dry.audit_cache_deleted, expected_deleted,
+            "{cutover_days:?}"
+        );
+        let live = run_retention_with_cutover(pool, RetentionMode::Execute, cutover)
+            .await
+            .unwrap();
+        assert_eq!(
+            live.audit_cache_deleted, expected_deleted,
+            "{cutover_days:?}"
+        );
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT entry_id FROM operational_audit_log ORDER BY entry_id")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, survivors, "{cutover_days:?}");
+    }
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn v12_cutover_preserves_each_legacy_window_until_publication() {
     use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
