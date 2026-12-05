@@ -474,6 +474,7 @@ class RequiredChecksReportTests(unittest.TestCase):
 
     REUSE_SKIPPED = {job: "skipped" for job in (
         "rust-tests", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
+        "coverage-build", "coverage-archive-shard",
         "ignored-db-runtime", "self-role-store", "community-db", "tickets-postgres",
         "moderation-db", "parity-docs", "supply-chain", "fuzz-compile", "nextest",
         "db-compatibility", "check", "audio-receive")}
@@ -691,6 +692,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         # Docs-only PRs: selector-gated jobs skip, always-run selectors and
         # lint still pass. Docs changes continue to select the worker lane.
         gated = {"rust-tests", "coverage-plan", "coverage-shard", "patch-coverage",
+                 "coverage-build", "coverage-archive-shard",
                  "ignored-db-stores", "ignored-db-runtime",
                  "community-db", "moderation-db",
                  "parity-docs", "supply-chain", "fuzz-compile", "nextest", "db-compatibility"}

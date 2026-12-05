@@ -252,6 +252,7 @@ class PlannerExecutionTests(unittest.TestCase):
                 expected.extend(" ".join(group) for group in groups)
                 self.assertEqual(shards, [{"shard_index": i, "legs": legs}
                                           for i, legs in enumerate(expected)])
+                self.assertEqual(json.loads(outputs["archive-matrix"])["include"], [] if is_pr else shards[1:3])
                 self.assertEqual(outputs["widened"], "true")
                 self.assertEqual(outputs["legs"].split(), full_legs)
                 self.assertEqual(int(outputs["expected-shards"]), 4 if is_pr else 11)

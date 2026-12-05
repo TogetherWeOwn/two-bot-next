@@ -67,6 +67,7 @@ JOB_INVENTORY = {
                   # `patch-coverage` merges and gates, so the unit-test signal
                   # and the coverage verdict fail independently.
                   "rust-tests", "coverage-plan", "coverage-shard",
+                  "coverage-build", "coverage-archive-shard",
                   "patch-coverage", "ignored-db-stores", "ignored-db-runtime",
                   # Compile-only libFuzzer build, gated by ci-ok like the Rust lanes.
                   "fuzz-compile",
@@ -7791,6 +7792,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn(qualified, name)
         mutated = deepcopy(self.workflows)
         jobs = mutated["check.yml"]["jobs"]
+        jobs.pop("coverage-archive-shard")
         touched = 0
         for job in jobs.values():
             for candidate in job.get("steps", []):
@@ -7913,7 +7915,7 @@ class WorkflowTests(unittest.TestCase):
             "legacy_verify_db", "legacy_tls_fence", "staging_migrate_db",
         )
         for job_id, job in jobs.items():
-            if job_id == "coverage-shard":
+            if job_id in {"coverage-shard", "coverage-archive-shard"}:
                 continue
             for step in job.get("steps", []):
                 for target in cutover_targets:
@@ -7938,7 +7940,7 @@ class WorkflowTests(unittest.TestCase):
                          "cargo test -p two-bot-core --features db --locked "
                          "--test member_audit_suppression_db -- --ignored")
         for job_id, other_job in jobs.items():
-            if job_id != "coverage-shard":
+            if job_id not in {"coverage-shard", "coverage-archive-shard"}:
                 for step in other_job.get("steps", []):
                     self.assertNotRegex(step.get("run", ""), r"--test\s+member_moderation_db\b", job_id)
 
@@ -7957,7 +7959,7 @@ class WorkflowTests(unittest.TestCase):
                         if "--workspace" in command or "nightly_partition.py plan " in command:
                             skips = set(re.findall(r"--skip (\S+)", command))
                             self.assertLessEqual(set(names), skips, f"{workflow}/{job_id}")
-        self.assertEqual(targeted, [("check.yml", "coverage-shard")])
+        self.assertEqual(targeted, [("check.yml", "coverage-shard"), ("check.yml", "coverage-archive-shard")])
 
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
@@ -8045,6 +8047,14 @@ class WorkflowTests(unittest.TestCase):
 
     def test_coverage_shard_matrix_comes_from_the_plan(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
+        build = self.workflows["check.yml"]["jobs"]["coverage-build"]
+        replay = self.workflows["check.yml"]["jobs"]["coverage-archive-shard"]
+        self.assertEqual(build["container"], job["container"])
+        self.assertEqual(replay["container"], job["container"] | {"env": job["env"]})
+        self.assertEqual((replay["steps"], replay["needs"]), (job["steps"], [*job["needs"], "coverage-build"]))
+        download = next(step for step in replay["steps"] if step.get("uses", "").startswith("actions/download-artifact@"))
+        self.assertEqual((download["if"], download["with"]["name"]), ("github.job == 'coverage-archive-shard'", "${{ env.COVERAGE_BUILD_NAME }}"))
+        self.assertEqual(build["steps"][-1]["with"]["name"], build["outputs"]["archive-name"])
         self.assertEqual(job.get("name"), "coverage shard")
         self.assertEqual(job.get("permissions"), {"contents": "read"})
         self.assertIn("job-inputs", job.get("needs", []))
@@ -8055,6 +8065,8 @@ class WorkflowTests(unittest.TestCase):
         # every shard reports its own verdict and timing.
         self.assertEqual(strategy.get("fail-fast"), "false")
         self.assertIn("needs.coverage-plan.outputs.matrix", strategy.get("matrix", ""))
+        self.assertIn("needs.coverage-plan.outputs.local-matrix", strategy.get("matrix", ""))
+        self.assertIn("needs.coverage-plan.outputs.archive-matrix", replay["strategy"]["matrix"])
         self.assertEqual(job.get("runs-on"), expected_runner("check.yml", "coverage-shard"))
         upload = next(
             step for step in job["steps"]
@@ -8188,6 +8200,7 @@ class WorkflowTests(unittest.TestCase):
         expected = {
             "check.yml": (TRUSTED_CACHE_SCOPE, (
                 "check", "rust-tests", "coverage-shard", "ignored-db-stores",
+                "coverage-build", "coverage-archive-shard",
                 "ignored-db-runtime", "moderation-db", "community-db", "fuzz-compile",
             )),
             "reusable-rust-nextest.yml": (
@@ -12436,6 +12449,7 @@ for (const optIn of ["false", "true"]) {
         installers = {job: steps for job, steps in installers.items() if steps}
         self.assertEqual(set(installers), {
             "check", "rust-tests", "coverage-plan", "coverage-shard",
+            "coverage-archive-shard",
             "ignored-db-stores", "ignored-db-runtime",
             "moderation-db", "community-db",
             "fuzz-compile",
