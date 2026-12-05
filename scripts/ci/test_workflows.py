@@ -8131,20 +8131,25 @@ class WorkflowTests(unittest.TestCase):
         )
 
     def test_every_rust_cache_restore_requires_a_trusted_cache_scope(self):
-        restores = 0
-        expected = {"check.yml": TRUSTED_CACHE_SCOPE,
-                    "reusable-rust-nextest.yml": "inputs.trusted-cache == 'true'"}
-        for name, guard in expected.items():
+        expected = {
+            "check.yml": (TRUSTED_CACHE_SCOPE, (
+                "check", "rust-tests", "coverage-shard", "ignored-db-stores",
+                "ignored-db-runtime", "moderation-db", "community-db", "fuzz-compile",
+            )),
+            "reusable-rust-nextest.yml": ("inputs.trusted-cache == 'true'", ("nextest",)),
+        }
+        for name, (guard, expected_jobs) in expected.items():
+            restore_jobs = []
             for job_id, job in self.workflows[name]["jobs"].items():
                 for step in job.get("steps", []):
                     if not str(step.get("uses", "")).startswith("Swatinem/rust-cache@"):
                         continue
-                    restores += 1
+                    restore_jobs.append(job_id)
                     with self.subTest(workflow=name, job=job_id):
                         condition = str(step.get("if", ""))
                         self.assertTrue(condition == guard or condition.endswith(" && " + guard),
                                         condition)
-        self.assertGreaterEqual(restores, 10)
+            self.assertCountEqual(restore_jobs, expected_jobs, name)
         jobs = self.workflows["check.yml"]["jobs"]
         self.assertEqual(jobs["nextest"]["with"]["trusted-cache"],
                          "${{ needs.job-inputs.outputs.trusted-cache }}")
