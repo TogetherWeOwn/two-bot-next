@@ -461,10 +461,12 @@ class ChangedCrateSelectionTests(unittest.TestCase):
         self.assertEqual(set(result["legs"]), set(full_leg_ids(planner)))
         self.assertFalse(result["widened"])
 
-    def test_leaf_crate_change_keeps_the_required_cutover_db_legs(self):
+    def test_leaf_crate_change_keeps_the_required_db_legs(self):
         planner = load_planner(self)
         result = make_plan(planner, ["crates/bot/src/main.rs"], shards=4)
         required = [
+            "core-feeds_store",
+            "core-stream_live_store",
             "cutover-raid_list_db", "cutover-reengagement_list_db",
             "cutover-game_activity_report_db", "cutover-legacy_verify_db",
             "cutover-legacy_tls_fence", "cutover-staging_migrate_db",

@@ -75,7 +75,7 @@ BENCHMARK_RUNNER = (
 CHECK_PR_GATES = {
     "check", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
     "moderation-db", "parity-docs", "job-inputs", "db-compatibility",
-    "container-inputs", "community-db", "feeds-db",
+    "container-inputs", "community-db",
     "worker", "ci-ok",
 }
 SUPPLY_CHAIN_PR_GATES = {"pr-lint", "gitleaks"}
