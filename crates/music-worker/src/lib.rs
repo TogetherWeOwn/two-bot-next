@@ -8,7 +8,7 @@ pub mod stream;
 pub mod udp;
 pub mod voice;
 
-use std::io;
+use std::{io, time::Instant};
 
 use serde_json::{json, Value};
 use tokio_websockets::Message;
@@ -33,10 +33,16 @@ pub struct Stats {
     pub ssrc: Option<u32>,
     /// Audio frames successfully sent in this playback, excluding ending silence.
     pub sent_frames: usize,
+    /// Monotonic time of the first successful audio send, excluding ending silence.
+    pub first_audio_sent_at: Option<Instant>,
     /// Listener only: one clear SSRC per player join heard, in observation order.
     pub heard_ssrcs: Vec<u32>,
     /// A voice session ended before its own exit was observed, so the counts are incomplete.
     pub unobserved: bool,
+}
+
+pub fn start_to_audio_ms(accepted: Instant, sent: Instant) -> u64 {
+    u64::try_from(sent.duration_since(accepted).as_millis()).unwrap_or(u64::MAX)
 }
 
 #[derive(Clone, Copy, Debug)]
