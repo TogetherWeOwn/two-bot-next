@@ -269,7 +269,11 @@ jobs:
       # or GitHub cache; local disk everywhere else per the backend step
       # above).
       - name: Restore cargo registry cache
-        if: inputs.trusted-cache == 'true'
+        # Main pushes and dispatches may hold R2 credentials. Do not execute
+        # Cargo binaries or build outputs from the cross-run Actions cache there.
+        if: >-
+          !(github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
+          && inputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo

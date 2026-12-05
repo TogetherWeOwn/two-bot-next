@@ -748,9 +748,9 @@ and service containers, cache and artifact actions. The `boat` label selects
 images, service limits, disk guard and 45-minute timeout. `ci-ok` waits for the
 job and requires success whenever it is scheduled and the Rust selector selects
 it. Boat supports writing the GitHub Actions cache. GitHub still scopes caches
-written by PR jobs to their PR merge refs. The reusable `nextest` job remains on
-GitHub-hosted runners because eligible `main` runs receive shared R2 cache
-credentials.
+written by PR jobs to their PR merge refs. Main pushes and dispatches of the
+reusable `nextest` job stay on GitHub-hosted runners and skip the Cargo Actions
+cache restore because they can receive shared R2 cache credentials.
 
 [Blacksmith's 2 vCPU Ubuntu runner](https://docs.blacksmith.sh/blacksmith-runners/overview#x64-runners)
 provides an ephemeral VM with 8 GB of RAM and 80 GB of disk. The runtime database

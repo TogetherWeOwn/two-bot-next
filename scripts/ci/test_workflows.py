@@ -8046,7 +8046,9 @@ class WorkflowTests(unittest.TestCase):
     def test_every_rust_cache_restore_requires_a_trusted_cache_scope(self):
         restores = 0
         expected = {"check.yml": TRUSTED_CACHE_SCOPE,
-                    "reusable-rust-nextest.yml": "inputs.trusted-cache == 'true'"}
+                    "reusable-rust-nextest.yml": (
+                        "!(github.ref == 'refs/heads/main' && (github.event_name == 'push' "
+                        "|| github.event_name == 'workflow_dispatch')) && inputs.trusted-cache == 'true'")}
         for name, guard in expected.items():
             for job_id, job in self.workflows[name]["jobs"].items():
                 for step in job.get("steps", []):
