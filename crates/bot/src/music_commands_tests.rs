@@ -210,12 +210,15 @@ fn playlist_commands_require_exact_shapes_and_redact_names() {
     let accept = |kind, guild, sub| {
         commands.accept(&interaction(kind, guild, "music", sub), &cache(Some(20)))
     };
-    let Some(Job::Playlist(10, 7, command @ PlaylistCommand::AddSong(Some(_), _))) =
+    let Some(Job::Playlist(10, 7, Ok(command @ PlaylistCommand::AddSong(..)))) =
         accept(2, "10", add.clone())
     else {
         panic!("expected an authorized add");
     };
     assert!(!format!("{command:?} {command:#?}").contains("private name sentinel"));
+    let blank = json!([{"name":"name","type":3,"value":"   "}]);
+    let invalid = accept(2, "10", playlist_sub("add", "song", blank));
+    assert!(matches!(invalid, Some(Job::Playlist(10, 7, Err(_)))));
     assert!(accept(2, "11", add.clone()).is_none());
     assert!(accept(4, "10", add).is_none());
     let forged = json!([{"name":"owner","type":3,"value":"8"}]);

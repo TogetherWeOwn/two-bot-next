@@ -132,8 +132,7 @@ pub enum PlaylistCommand {
     List(usize),
     Rename(i64, Secret<String>),
     Delete(i64),
-    AddSong(Option<Invocation>, Secret<String>),
-    InvalidId,
+    AddSong(Invocation, Secret<String>),
 }
 
 impl PlaylistCommand {
@@ -141,7 +140,7 @@ impl PlaylistCommand {
         group: &str,
         sub: &CommandDataOption,
         invocation: impl FnOnce() -> Option<Invocation>,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, &'static str>> {
         let Value::SubCommand(options) = &sub.value else {
             return None;
         };
@@ -151,11 +150,14 @@ impl PlaylistCommand {
                 .find(|opt| opt.name == name)
                 .map(|opt| &opt.value)
         };
-        let name = || match value("name")? {
-            Value::String(name) if (1..=100).contains(&name.chars().take(101).count()) => {
-                Some(Secret::new(name.clone()))
-            }
-            _ => None,
+        let name = || {
+            let Value::String(name) = value("name")? else {
+                return None;
+            };
+            let valid = music_member::playlist_name(&Secret::new(name.as_str()))
+                .map(|name| Secret::new(name.to_owned()))
+                .map_err(|_| "Use a visible playlist name of up to 100 characters.");
+            Some(valid)
         };
         let id = || {
             let Value::String(id) = value("id")? else {
@@ -164,22 +166,25 @@ impl PlaylistCommand {
             let parsed = (id.len() <= 19 && id.bytes().all(|byte| byte.is_ascii_digit()))
                 .then(|| id.parse::<i64>().ok().filter(|id| *id > 0))
                 .flatten();
-            Some(parsed)
+            Some(parsed.ok_or("Use an ID from /music playlist list."))
         };
         match (group, sub.name.as_str(), options.len()) {
-            ("playlist", "list", 0) => Some(Self::List(1)),
+            ("playlist", "list", 0) => Some(Ok(Self::List(1))),
             ("playlist", "list", 1) => match value("page")? {
                 Value::Integer(page) if (1..=MUSIC_PLAYLIST_PAGES).contains(page) => {
-                    Some(Self::List(usize::try_from(*page).ok()?))
+                    Some(Ok(Self::List(usize::try_from(*page).ok()?)))
                 }
                 _ => None,
             },
             ("playlist", "rename", 2) => {
                 let name = name()?;
-                Some(id()?.map_or(Self::InvalidId, |id| Self::Rename(id, name)))
+                Some(id()?.and_then(|id| name.map(|name| Self::Rename(id, name))))
             }
-            ("playlist", "delete", 1) => Some(id()?.map_or(Self::InvalidId, Self::Delete)),
-            ("add", "song", 1) => Some(Self::AddSong(invocation(), name()?)),
+            ("playlist", "delete", 1) => Some(id()?.map(Self::Delete)),
+            ("add", "song", 1) => Some(name()?.and_then(|name| {
+                let at = invocation().ok_or("Join a voice channel first.")?;
+                Ok(Self::AddSong(at, name))
+            })),
             _ => None,
         }
     }
@@ -384,9 +389,6 @@ impl MusicControl for SignedMusic {
             let member = member.to_string();
             let recording;
             let (write, saved, refused) = match &command {
-                PlaylistCommand::InvalidId => {
-                    return Ok("Use an ID from /music playlist list.".into())
-                }
                 PlaylistCommand::List(page) => {
                     let rows = tokio::time::timeout(
                         TIMEOUT,
@@ -408,10 +410,7 @@ impl MusicControl for SignedMusic {
                     "Playlist deleted.",
                     "Playlist unavailable.",
                 ),
-                PlaylistCommand::AddSong(None, _) => {
-                    return Ok("Join a voice channel first.".into())
-                }
-                PlaylistCommand::AddSong(Some(at), name) => {
+                PlaylistCommand::AddSong(at, name) => {
                     recording = match self.control(at.clone(), Control::NowPlaying).await? {
                         Reply::NowPlaying(Some(song)) if is_mbid(&song.mbid) => [song.mbid],
                         Reply::NowPlaying(None) => return Ok("Nothing is playing.".into()),
@@ -641,7 +640,7 @@ enum Job {
     /// A staff change, or `None` when the member lacks Manage Server.
     Configure(Option<Setting>),
     RemoveFavorites(u64, u64, FavoriteRemoval),
-    Playlist(u64, u64, PlaylistCommand),
+    Playlist(u64, u64, Result<PlaylistCommand, &'static str>),
 }
 
 /// Owns `/music` and its autocomplete for the configured guild.
@@ -744,8 +743,7 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
         let invocation = || {
             let member = interaction.member.as_ref()?;
             let member_id = member.user.as_ref()?.id;
-            let state = cache.voice_state(member_id, guild)?;
-            Some(Invocation {
+            cache.voice_state(member_id, guild).map(|state| Invocation {
                 guild_id: guild.get(),
                 channel_id: state.channel_id().get(),
                 member_id: member_id.get(),
@@ -961,7 +959,8 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
                     .await
                     .to_owned()
             }
-            Job::Playlist(guild, member, command) => {
+            Job::Playlist(_, _, Err(message)) => message.into(),
+            Job::Playlist(guild, member, Ok(command)) => {
                 music.playlist(guild, member, interaction.id.get(), command)
                     .await
                     .unwrap_or_else(|_| "Couldn't confirm the playlist request. Check your playlists before trying again.".into())
@@ -989,7 +988,6 @@ fn lyrics_embed(result: Option<Result<Reply, ControlError>>) -> Embed {
 
 fn playlist_page(rows: &[music_member::Playlist], requested: usize) -> String {
     use std::fmt::Write as _;
-
     // Eight 100-character names fit even after escaping or UTF-16 expansion.
     const PER_PAGE: usize = 8;
     if rows.is_empty() {

@@ -538,7 +538,8 @@ pub async fn write_playlist(
     Ok(Ok(changed))
 }
 
-fn playlist_name<'a>(name: &Secret<&'a str>) -> Result<&'a str, sqlx::Error> {
+/// Validate a private playlist name before using it in a write.
+pub fn playlist_name<'a>(name: &Secret<&'a str>) -> Result<&'a str, sqlx::Error> {
     let value = *name.expose();
     if value.chars().take(101).count() > 100
         || !two_bot_core::message_safety::has_message_text(value)

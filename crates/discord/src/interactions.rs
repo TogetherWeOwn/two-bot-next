@@ -1565,12 +1565,9 @@ mod help_response_tests {
         );
         assert_eq!(song["max_length"], 160);
         assert!(wire["options"][0].get("choices").is_none());
+        let options = &music.options;
         for name in ["playlist", "add"] {
-            let group = music
-                .options
-                .iter()
-                .find(|opt| opt.name == name)
-                .expect("group");
+            let group = options.iter().find(|opt| opt.name == name).expect("group");
             let wire = serde_json::to_value(option_to_twilight(group)).expect("serializes");
             assert_eq!(wire["type"], 2);
             assert_eq!(wire["options"][0]["type"], 1);
