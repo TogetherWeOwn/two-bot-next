@@ -7,12 +7,6 @@ use twilight_model::application::interaction::{
 use two_bot::home_stats::{self, Overview, Range, TopChannel};
 use two_bot_core::InteractionRouter;
 
-const CAPTURE_SETTINGS: [&str; 3] = [
-    "TWO_EVENT_STORE_CHANNEL_ACTIVITY",
-    "TWO_EVENT_STORE_LIFECYCLE",
-    "TWO_VOICE_PRESENCE_CAPTURE",
-];
-
 pub(crate) fn enable(
     router: &InteractionRouter,
     application_id: Option<u64>,
@@ -25,9 +19,13 @@ pub(crate) fn enable(
 
 pub(crate) fn capture_enabled(setting: impl Fn(&str) -> Option<String>) -> bool {
     let retention = setting(crate::retention_jobs::MODE_SETTING);
-    CAPTURE_SETTINGS
-        .iter()
-        .all(|name| two_bot::event_capture::enabled(setting(name).as_deref(), retention.as_deref()))
+    [
+        "TWO_EVENT_STORE_CHANNEL_ACTIVITY",
+        "TWO_EVENT_STORE_LIFECYCLE",
+        "TWO_VOICE_PRESENCE_CAPTURE",
+    ]
+    .into_iter()
+    .all(|name| two_bot::event_capture::enabled(setting(name).as_deref(), retention.as_deref()))
 }
 
 fn range(interaction: &Interaction) -> Option<Range> {
@@ -57,8 +55,7 @@ pub(crate) async fn report(pool: &PgPool, guild: u64, interaction: &Interaction)
         Ok(report) => render(&report, range),
         Err(_) => {
             two_bot_core::interaction_scope::record_failure("stats_unavailable");
-            "Server activity is unavailable for this range. Try a shorter range or check again later."
-                .to_owned()
+            "Server activity is unavailable. Try a shorter range or check again later.".to_owned()
         }
     }
 }

@@ -8,16 +8,18 @@ use two_bot_core::backup::guild_config::{
 };
 use two_bot_core::InteractionRouter;
 
-fn enable(router: &InteractionRouter, application: &str, disabled_setting: Option<&str>) {
-    home_stats_command::enable(router, application.parse().ok(), |name| {
-        (Some(name) != disabled_setting).then(|| {
-            if name == crate::retention_jobs::MODE_SETTING {
-                "execute".to_owned()
-            } else {
-                "1".to_owned()
-            }
+fn stats_router(guild: &str, app_id: &str, disabled_setting: Option<&str>) -> InteractionRouter {
+    let router = router_with_commands(RouterGates {
+        configured_guild: guild.parse().ok(),
+        ..gates(false, false)
+    });
+    home_stats_command::enable(&router, app_id.parse().ok(), |name| {
+        (Some(name) != disabled_setting).then(|| match name {
+            crate::retention_jobs::MODE_SETTING => "execute".to_owned(),
+            _ => "1".to_owned(),
         })
     });
+    router
 }
 
 fn content(response: &Value) -> &str {
@@ -27,12 +29,7 @@ fn content(response: &Value) -> &str {
 #[test]
 fn publication_requires_capture_and_the_home_guild_identity() {
     let published = |guild: &str, app, setting| {
-        let router = router_with_commands(RouterGates {
-            configured_guild: guild.parse().ok(),
-            ..gates(false, false)
-        });
-        enable(&router, app, setting);
-        router
+        stats_router(guild, app, setting)
             .publish_set(&[])
             .expect("registry")
             .into_iter()
@@ -67,7 +64,7 @@ async fn stats_dispatch_returns_private_totals_and_fences_staff_and_guild() {
         two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
             .await
             .expect("disposable database");
-    let guild_id = LIVE_GUILD_ID.parse().expect("home guild");
+    let (guild_id, pool) = (LIVE_GUILD_ID.parse().expect("home guild"), fixture.pool());
     sqlx::query(
         "INSERT INTO event_store
          (guild_id, event_type, event_time, user_id, channel_id, message_id, dedup_key)
@@ -75,22 +72,12 @@ async fn stats_dispatch_returns_private_totals_and_fences_staff_and_guild() {
                  '300000000000000002', '400000000000000003', 'MESSAGE_CREATE:400000000000000003')",
     )
     .bind(LIVE_GUILD_ID)
-    .execute(fixture.pool())
+    .execute(pool)
     .await
     .expect("real-shaped captured message");
     let (mock, origin) = MockRest::start(Vec::new()).await;
-    let router = router_with_commands(RouterGates {
-        configured_guild: Some(guild_id),
-        ..gates(false, false)
-    });
-    enable(&router, LIVE_BOT_APPLICATION_ID, None);
-    let runtime = CommandRuntime::new(
-        fixture.pool().clone(),
-        executor_at(origin),
-        router,
-        guild_id,
-        false,
-    );
+    let router = stats_router(LIVE_GUILD_ID, LIVE_BOT_APPLICATION_ID, None);
+    let runtime = CommandRuntime::new(pool.clone(), executor_at(origin), router, guild_id, false);
     let staff = |permissions, options| {
         let command = slash("stats", Some(CHANNEL), options);
         let mut interaction = from_member(command, 200000000000000001, permissions);

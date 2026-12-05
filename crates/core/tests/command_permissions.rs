@@ -256,6 +256,7 @@ fn next_only_read_permission_rows_do_not_become_mutation_policy_hooks() {
 #[test]
 fn permission_table_equals_the_complete_published_registry() {
     let router = InteractionRouter::new(all_on());
+    router.enable_home_stats(APP);
     let custom = CustomCommand {
         name: "faq".to_owned(),
         description: "Custom command".to_owned(),
@@ -266,7 +267,7 @@ fn permission_table_equals_the_complete_published_registry() {
         .iter()
         .filter(|row| row.surface == CommandSurface::BuiltinSlash)
         .collect();
-    assert_eq!(builtins.len(), 50);
+    assert_eq!(builtins.len(), 51);
     // Routed-but-unpublished commands stay dark: adjudicated by the router
     // and permission table, absent from the publish set. The publication
     // slice removes the entry here when it ships the definition.
@@ -308,6 +309,7 @@ fn permission_table_equals_the_complete_published_registry() {
 fn every_retained_command_rechecks_resolved_permissions_before_returning_a_handler() {
     let mut router = InteractionRouter::new(all_on());
     router.enable_mod_preflight(APP);
+    router.enable_home_stats(APP);
     for row in COMMAND_PERMISSIONS
         .iter()
         .filter(|row| row.surface == CommandSurface::BuiltinSlash)
@@ -327,11 +329,9 @@ fn every_retained_command_rechecks_resolved_permissions_before_returning_a_handl
             Some(!(row.required_permissions | (1 << 3))),
         ] {
             let outcome = router.route_slash(&ctx(permissions));
-            // Only game-mix accepts Administrator without its advertised bit;
-            // every legacy command retains the same exact-bit runtime check.
-            let game_mix_admin =
-                row.command == "game-mix" && permissions.is_some_and(|bits| bits & (1 << 3) != 0);
-            if row.required_permissions == 0 || game_mix_admin {
+            let staff_admin = matches!(row.command, "game-mix" | "stats")
+                && permissions.is_some_and(|bits| bits & (1 << 3) != 0);
+            if row.required_permissions == 0 || staff_admin {
                 assert!(
                     matches!(outcome, SlashOutcome::Handled { .. }),
                     "{}: {outcome:?}",
@@ -366,6 +366,7 @@ fn every_retained_command_rechecks_resolved_permissions_before_returning_a_handl
 fn every_routed_builtin_name_has_a_permission_row() {
     let mut router = InteractionRouter::new(all_on());
     router.enable_mod_preflight(APP);
+    router.enable_home_stats(APP);
     let published = router.publish_set(&[]).unwrap();
     let mut universe: HashSet<&str> = published
         .iter()
@@ -409,7 +410,7 @@ fn every_routed_builtin_name_has_a_permission_row() {
             other => panic!("{name} is published or retained but does not route: {other:?}"),
         }
     }
-    assert_eq!(routed, 50, "every retained builtin routes");
+    assert_eq!(routed, 51, "every retained builtin routes");
 }
 
 #[test]

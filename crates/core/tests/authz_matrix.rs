@@ -34,9 +34,9 @@ fn guild(fixture: &Value) -> u64 {
     fixture["guild_id"].as_u64().expect("guild_id")
 }
 
-fn router(fixture: &Value) -> InteractionRouter {
+fn router(guild_id: u64) -> InteractionRouter {
     let mut router = InteractionRouter::new(RouterGates {
-        configured_guild: Some(guild(fixture)),
+        configured_guild: Some(guild_id),
         scorecard: true,
         automations: true,
         announcements: true,
@@ -48,7 +48,7 @@ fn router(fixture: &Value) -> InteractionRouter {
         onboarding_picker: true,
         session_picker: true,
     });
-    let application_id = fixture["application_id"].as_u64().expect("application_id");
+    let application_id = 1469137636663758888;
     router.enable_mod_preflight(application_id);
     router.enable_home_stats(application_id);
     router
@@ -117,7 +117,7 @@ fn fixture_routes_equal_the_retained_builtin_set() {
 fn role_x_route_matrix_matches_expected_status() {
     let fixture = fixture();
     let guild_id = guild(&fixture);
-    let router = router(&fixture);
+    let router = router(guild_id);
     let roles = roles(&fixture);
     let mut checked = 0_usize;
     for route_row in fixture["routes"].as_array().unwrap() {
@@ -150,14 +150,14 @@ fn role_x_route_matrix_matches_expected_status() {
             checked += 1;
         }
     }
-    // 51 routes x 10 roles: a silently emptied fixture must not pass.
-    assert_eq!(checked, 510, "matrix size drifted");
+    assert_eq!(checked, 510, "51 routes for each of 10 roles");
 }
 
 #[test]
 fn guild_fence_and_unresolved_permissions() {
     let fixture = fixture();
-    let router = router(&fixture);
+    let guild_id = guild(&fixture);
+    let router = router(guild_id);
     for case in fixture["context_cases"].as_array().unwrap() {
         let context = case["context"].as_str().unwrap();
         let ctx_guild = case["guild_id"].as_u64();
