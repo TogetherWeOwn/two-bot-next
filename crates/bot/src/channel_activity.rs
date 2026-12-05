@@ -437,7 +437,7 @@ mod tests {
     async fn capture_drops_count_rejected_and_failed_rows_by_reason() {
         static DROP_METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::default);
         let logs = tracing_capture::Capture::default();
-        let guard = tracing::subscriber::set_default(logs.clone());
+        let guard = tracing::subscriber::set_default(logs.subscriber());
         let (mut capture, receiver) = queue(2);
         capture.metrics = &DROP_METRICS;
         capture.health.committed();
@@ -470,7 +470,7 @@ mod tests {
             .await
             .unwrap();
         let logs = tracing_capture::Capture::default();
-        let guard = tracing::subscriber::set_default(logs.clone());
+        let guard = tracing::subscriber::set_default(logs.subscriber());
         let (capture, receiver) = queue(QUEUE);
         let health = capture.health();
         health.committed();

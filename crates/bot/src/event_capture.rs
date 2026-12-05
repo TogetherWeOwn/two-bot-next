@@ -493,8 +493,40 @@ async fn insert(pool: &PgPool, guild: &str, batch: &[Row]) -> Result<Option<f64>
 }
 
 #[cfg(test)]
-#[path = "../../core/tests/support/tracing_capture.rs"]
-pub(crate) mod tracing_capture;
+pub(crate) mod tracing_capture {
+    use std::sync::{Arc, Mutex};
+
+    /// Plain-text log sink for one test's subscriber.
+    #[derive(Clone, Default)]
+    pub(crate) struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    pub(crate) struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Capture {
+        pub(crate) fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
+            let sink = Arc::clone(&self.0);
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || Sink(Arc::clone(&sink)))
+                .finish()
+        }
+
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+}
 
 /// The single invalidation warning in `logs`, which must not name `member`.
 #[cfg(test)]
@@ -561,7 +593,7 @@ mod tests {
     #[test]
     fn health_is_active_only_between_first_commit_and_first_loss() {
         let logs = tracing_capture::Capture::default();
-        tracing::subscriber::with_default(logs.clone(), || {
+        tracing::subscriber::with_default(logs.subscriber(), || {
             let health = CaptureHealth::new("voice_presence");
             assert!(!health.healthy());
             health.committed();
@@ -580,7 +612,7 @@ mod tests {
     #[test]
     fn dropped_events_invalidate_capture() {
         let logs = tracing_capture::Capture::default();
-        tracing::subscriber::with_default(logs.clone(), || {
+        tracing::subscriber::with_default(logs.subscriber(), || {
             let (capture, receiver) = local(1);
             capture.gateway(&presence(), &cursor());
             assert!(capture.health().healthy());
@@ -593,7 +625,7 @@ mod tests {
         assert!(invalidation(&logs, MEMBER).contains(r#"reason="queue_full""#));
 
         let logs = tracing_capture::Capture::default();
-        tracing::subscriber::with_default(logs.clone(), || {
+        tracing::subscriber::with_default(logs.subscriber(), || {
             let (capture, receiver) = local(1);
             drop(receiver);
             let room = VoiceRoom {
@@ -614,7 +646,7 @@ mod tests {
     #[tokio::test]
     async fn failed_flush_and_writer_exit_invalidate_capture() {
         let logs = tracing_capture::Capture::default();
-        let _logs = tracing::subscriber::set_default(logs.clone());
+        let _logs = tracing::subscriber::set_default(logs.subscriber());
         // Nothing listens on port 1, so the insert fails without a database.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(Duration::from_secs(1))
@@ -630,7 +662,7 @@ mod tests {
         assert!(invalidation(&logs, MEMBER).contains(r#"reason="write_failed""#));
 
         let logs = tracing_capture::Capture::default();
-        let _logs = tracing::subscriber::set_default(logs.clone());
+        let _logs = tracing::subscriber::set_default(logs.subscriber());
         let (close, drained) = watch::channel(false);
         let (capture, worker) = Capture::start(GUILD, pool, drained);
         capture.health().committed();
