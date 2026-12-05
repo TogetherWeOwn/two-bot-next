@@ -410,11 +410,12 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
         .await
         .unwrap();
     assert_eq!(names, ["other owner", "other guild"]);
-    sqlx::raw_sql(&format!(
+    sqlx::query(
         "INSERT INTO music_play_history (guild_id, recording_mbid, requester_user_id, played_at, source)
-         VALUES ('10', '{MBID}', '8', now(), 'queue'),
-                ('11', '1b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0', NULL, now(), 'radio')"
-    ))
+         VALUES ('10', $1::uuid, '8', now(), 'queue'),
+                ('11', '1b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0', NULL, now(), 'radio')",
+    )
+    .bind(MBID)
     .execute(pool).await.unwrap();
     let history = playlist_sub("add", "history", json!([name("from history")]));
     assert_eq!(
