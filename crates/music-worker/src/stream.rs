@@ -22,6 +22,18 @@ struct Ranges {
     total: u64,
 }
 
+async fn read_range(
+    play: &mut Playback,
+    output: &Sender<Vec<u8>>,
+    offset: u64,
+) -> io::Result<(Vec<u8>, u64)> {
+    tokio::select! {
+        biased;
+        () = output.closed() => Err(io::ErrorKind::BrokenPipe.into()),
+        range = play.read(offset) => range.map_err(|_| io::ErrorKind::Other.into()),
+    }
+}
+
 impl RangeReader for Ranges {
     fn byte_len(&self) -> u64 {
         self.total
@@ -34,11 +46,7 @@ impl RangeReader for Ranges {
         if !(self.offset..self.offset + self.bytes.len() as u64).contains(&offset) {
             let (bytes, total) = Handle::current().block_on(async {
                 let mut play = self.playback.lock().await;
-                tokio::select! {
-                    biased;
-                    () = self.output.closed() => Err(io::ErrorKind::BrokenPipe),
-                    range = play.read(offset) => range.map_err(|_| io::ErrorKind::Other),
-                }
+                read_range(&mut play, &self.output, offset).await
             })?;
             if total != self.total {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -68,7 +76,9 @@ pub fn track(
         let (bytes, total) = runtime.block_on(async {
             let mut play = playback.lock().await;
             play.advance(track).await.map_err(|_| Failure::Audio)?;
-            play.read(0).await.map_err(|_| Failure::Audio)
+            read_range(&mut play, &output, 0)
+                .await
+                .map_err(|_| Failure::Audio)
         })?;
         let ranges = Ranges {
             playback: playback.clone(),
@@ -107,6 +117,52 @@ pub fn track(
 #[cfg(test)]
 #[path = "../tests/fixtures/nntune.rs"]
 mod fixture;
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelling_the_first_range_retry_releases_the_active_grant() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{sync::Notify, time::timeout};
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Notify::new());
+    let first_attempt = started.clone();
+    let count = attempts.clone();
+    let (client, _, ended) = fixture::playback_with_range(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+        first_attempt.notify_one();
+        axum::http::Response::builder()
+            .status(503)
+            .header("retry-after", "10")
+            .body(Vec::new())
+            .unwrap()
+    });
+    let (send, receive) = tokio::sync::mpsc::channel(1);
+    let opened = Arc::new(AtomicUsize::new(0));
+    let decoder = opened.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        track(client, &fixture::track(), Duration::ZERO, send, |_| {
+            decoder.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    assert_eq!(ended.load(Ordering::Relaxed), 0);
+    drop(receive);
+    timeout(Duration::from_secs(3), done)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(ended.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        opened.load(Ordering::Relaxed),
+        0,
+        "cancelled range opened the decoder"
+    );
+}
 
 #[cfg(test)]
 #[tokio::test]
