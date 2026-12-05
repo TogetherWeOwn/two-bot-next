@@ -61,6 +61,22 @@ def gh_output(value, *, status=None):
             f"sys.stderr.write('private-stderr'); sys.exit({int(status not in (None, 200))})")
 
 
+def gh_http_error(status, message=None):
+    """A failed gh call: no stdout, and gh's closing status line on stderr.
+
+    gh prints `gh: <message> (HTTP nnn)` for a JSON body with a message and a
+    bare `gh: HTTP nnn` otherwise; `message=""` selects the bare form."""
+    text = f"gh: HTTP {status}" if message == "" else f"gh: {message or 'Fixture'} (HTTP {status})"
+    return ("import sys; sys.stdin.buffer.read(); "
+            f"sys.stderr.write('private-stderr\\n' + {text!r}); sys.exit(1)")
+
+
+def gh_no_response():
+    """gh never reached GitHub, so stderr carries no HTTP status."""
+    return ("import sys; sys.stdin.buffer.read(); "
+            "sys.stderr.write('private-stderr: dial tcp: connect: connection refused'); sys.exit(1)")
+
+
 NOW = datetime(2026, 10, 23, 6, 23, tzinfo=timezone.utc)
 VERSION = "11111111-1111-1111-1111-111111111111"
 DIGEST = "sha256:" + "a" * 64
@@ -354,6 +370,91 @@ class RollbackProofTests(unittest.TestCase):
                 self.assertEqual((receipt["verdict"], receipt["code"], receipt["child_run_id"]), ("fail", code, 123))
                 self.assertIs(receipt["retryable"], False)
                 self.assertNotIn("private-", raw + output.getvalue() + errors.getvalue())
+
+    def prove_with_reads(self, reads):
+        """Dispatch, read the exact completed child, then answer later reads from `reads`."""
+        responses = [gh_output({"workflow_run_id": 123}), gh_output(run(), status=200), *reads]
+        pause = Mock()
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, ENV), \
+                local_gh(responses) as (gh, _), patch.object(proof, "prove", partial(proof.prove, sleep=pause)), \
+                patch.object(proof, "artifact_files", side_effect=[files(), stop_files()]) as artifacts, \
+                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            path = Path(directory) / "proof.json"
+            code = proof.main(["run", "--sha", "a" * 40, "--evidence", str(path)])
+            raw = path.read_text()
+        self.assertNotIn("private-", raw + output.getvalue() + errors.getvalue())
+        return code, json.loads(raw), [call.args[0] for call in gh.call_args_list], pause, artifacts
+
+    def test_transient_github_reads_after_the_first_child_read_are_repeated(self):
+        code, receipt, commands, pause, _ = self.prove_with_reads(
+            [gh_http_error(502), gh_http_error(504), gh_output(jobs())])
+        self.assertEqual((code, receipt["verdict"], receipt["child_run_id"]), (0, "pass", 123))
+        self.assertEqual([command[3] for command in commands], ["POST", "GET", "GET", "GET", "GET"])
+        self.assertEqual(commands[2:], [commands[2]] * 3)
+        self.assertEqual([call.args for call in pause.call_args_list], [(5,), (10,)])
+
+    def test_real_gh_error_shapes_are_classified_by_the_final_status_only(self):
+        # Bare `gh: HTTP 502` and an unanswered request are transient; a
+        # remote message that spells another status never decides the class.
+        for label, failure, retried in (("bare 502", gh_http_error(502, ""), True),
+                                        ("no response", gh_no_response(), True),
+                                        ("message-less 504 after a long body", gh_http_error(504, "x" * 9000), True),
+                                        ("spoofed 502 text on a 404", gh_http_error(404, "zzz (HTTP 502) yy"), False)):
+            with self.subTest(label):
+                code, receipt, commands, pause, _ = self.prove_with_reads([failure, gh_output(jobs())] if retried
+                                                                           else [failure])
+                self.assertEqual(code, 0 if retried else 1, receipt)
+                self.assertEqual(pause.call_count, 1 if retried else 0)
+                if not retried:
+                    self.assertEqual(receipt["code"], "github_request_failed_no_retry")
+
+    def test_persistent_transient_read_failure_is_bounded_and_keeps_the_child_id(self):
+        code, receipt, commands, pause, artifacts = self.prove_with_reads([gh_http_error(503)] * 3)
+        self.assertEqual(code, 1)
+        self.assertEqual((receipt["verdict"], receipt["code"], receipt["child_run_id"]),
+                         ("fail", "github_request_transient_failure", 123))
+        self.assertEqual([command[3] for command in commands], ["POST", "GET", "GET", "GET", "GET"])
+        self.assertEqual([call.args for call in pause.call_args_list], [(5,), (10,)])
+        artifacts.assert_not_called()
+
+    def test_non_transient_read_failure_is_never_repeated(self):
+        for status in (401, 403, 404, 429):
+            with self.subTest(status=status):
+                code, receipt, commands, pause, _ = self.prove_with_reads([gh_http_error(status)])
+                self.assertEqual((code, receipt["code"], receipt["child_run_id"]),
+                                 (1, "github_request_failed_no_retry", 123))
+                self.assertEqual(len(commands), 3)
+                pause.assert_not_called()
+
+    def test_dispatch_is_never_repeated_after_a_server_error(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, ENV), \
+                local_gh([gh_http_error(502)]) as (gh, _), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            path = Path(directory) / "proof.json"
+            self.assertEqual(proof.main(["run", "--sha", "a" * 40, "--evidence", str(path)]), 1)
+            receipt = json.loads(path.read_text())
+        self.assertEqual(gh.call_count, 1)
+        self.assertEqual(gh.call_args.args[0][3], "POST")
+        self.assertEqual(receipt["code"], "github_request_failed_no_retry")
+        self.assertNotIn("child_run_id", receipt)
+
+    def test_artifact_reads_repeat_a_transient_failure_then_stop(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("evidence.json", json.dumps({"revision": "a" * 40}))
+        listing = {"total_count": 1, "artifacts": [{"id": 1, "name": "staging-rollout-evidence",
+                    "size_in_bytes": len(data.getvalue()), "expired": False}]}
+        transient = proof.ProofError("github_request_transient_failure")
+        with patch.object(proof.time, "sleep") as pause, \
+                patch.object(proof, "gh", side_effect=[transient, listing, transient, transient, data.getvalue()]) as gh:
+            self.assertEqual(proof.artifact_files(123, "staging-rollout-evidence"),
+                             {"evidence.json": {"revision": "a" * 40}})
+        self.assertEqual([call.args for call in pause.call_args_list], [(5,), (5,), (10,)])
+        self.assertEqual(gh.call_count, 5)
+        with patch.object(proof.time, "sleep"), patch.object(proof, "gh", side_effect=[transient] * 3) as gh, \
+                self.assertRaisesRegex(proof.ProofError, "github_request_transient_failure"):
+            proof.artifact_files(123, "staging-rollout-evidence")
+        self.assertEqual(gh.call_count, 3)
 
     def test_completed_child_with_unproved_restore_or_shutdown_leaves_red_receipt(self):
         wrong_restore = files()
