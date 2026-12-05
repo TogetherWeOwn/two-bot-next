@@ -56,10 +56,11 @@ test("signed play admits one channel lease and passes only track metadata and th
   const recording_mbid = "10000000-0000-4000-8000-000000000001", expires_at_ms = NOW * 1000 + 50_000;
   const args = { guild_id: GUILD, channel_id, member_id, recording_mbid, expires_at_ms };
   const calls: unknown[] = [];
+  let outcome: number | "already_queued" = 204;
   const music = setup(t, {
     MUSIC_POOL_SIZE: "1", NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
     NNTUNE_API_KEY: "ntk_fixture", MUSIC_BOT: { getByName: (name: string) => ({
-      enqueue: (...args: unknown[]) => (calls.push([name, ...args]), 204),
+      enqueue: (...args: unknown[]) => (calls.push([name, ...args]), outcome),
     }) } as never,
   });
   t.mock.method(globalThis, "fetch", async (url: URL) => {
@@ -77,7 +78,18 @@ test("signed play admits one channel lease and passes only track metadata and th
   assert.equal((await music.fetch(replay)).status, 401);
   assert.equal((await music.fetch(play({ ...args, play_next: "yes" }))).status, 400);
   assert.equal((await music.fetch(play({ ...args, play_next: true }))).status, 204);
-  assert.deepEqual(calls, [false, true].map((next) => [`${GUILD}:1`, {
+  outcome = "already_queued";
+  for (const next of [false, true]) {
+    const response = await music.fetch(play({ ...args, play_next: next }));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(await response.text(), '{"kind":"already_queued"}');
+  }
+  outcome = 409;
+  const refused = await music.fetch(play(args));
+  assert.equal(refused.status, 409);
+  assert.equal(await refused.text(), "");
+  assert.deepEqual(calls, [false, true, false, true, false].map((next) => [`${GUILD}:1`, {
     guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next, undefined]));
 });
 

@@ -17,7 +17,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::FutureExt;
-use music_core::queue::{Limits, LoopMode, Queue, Track};
+use music_core::queue::{AddError, Limits, LoopMode, Queue, Track};
 use music_core::{
     card::Status,
     card_message::Action,
@@ -118,6 +118,12 @@ enum Control {
         mode: LoopMode,
     },
     Status,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Applied {
+    Done,
+    AlreadyQueued,
 }
 
 struct Job {
@@ -271,7 +277,7 @@ impl Session {
         Ok(())
     }
 
-    fn apply(&mut self, command: Control) -> Result<(), StatusCode> {
+    fn apply(&mut self, command: Control) -> Result<Applied, StatusCode> {
         let index = |position: u8| {
             position
                 .checked_sub(1)
@@ -294,12 +300,23 @@ impl Session {
                     duration: Duration::from_millis(duration_ms),
                 };
                 music_nntune::recording_id(&track).map_err(|_| StatusCode::BAD_REQUEST)?;
-                if self.queue.upcoming().len() >= MAX_UPCOMING {
+                if self.queue.upcoming().len() >= MAX_UPCOMING
+                    && !self
+                        .queue
+                        .has_pending_request(requester.get(), &track.recording_mbid)
+                {
                     return Err(StatusCode::CONFLICT);
                 }
-                self.queue
+                match self
+                    .queue
                     .add_requested(requester.get(), track, play_next, requested_at_ms)
-                    .map_err(|_| StatusCode::CONFLICT)?;
+                {
+                    Ok(()) => {}
+                    Err(AddError::AlreadyQueued) => return Ok(Applied::AlreadyQueued),
+                    Err(AddError::TrackLength | AddError::MemberCap) => {
+                        return Err(StatusCode::CONFLICT);
+                    }
+                }
                 if self.queue.start_next().is_some() {
                     self.accept_current();
                 }
@@ -361,7 +378,7 @@ impl Session {
             Control::ReverseQueue => self.queue.reverse(),
             Control::ClearQueue => self.queue.clear(),
             Control::Loop { mode } => self.queue.set_loop(mode),
-            Control::Status => return Ok(()),
+            Control::Status => return Ok(Applied::Done),
             Control::Card { .. } | Control::ReserveAutoplay { .. } => {
                 return Err(StatusCode::BAD_REQUEST)
             }
@@ -385,7 +402,7 @@ impl Session {
             }
         }
         self.activity = Instant::now();
-        Ok(())
+        Ok(Applied::Done)
     }
 
     fn card_command(&mut self, revision: &str, button: Action) -> Result<Response, StatusCode> {
@@ -949,7 +966,13 @@ async fn control(
     let response = if let Control::Card { revision, button } = command {
         session.card_command(&revision, button)?
     } else {
-        session.apply(command)?;
+        if session.apply(command)? == Applied::AlreadyQueued {
+            return Ok((
+                StatusCode::OK,
+                [("x-music-enqueue-result", "already_queued")],
+            )
+                .into_response());
+        }
         StatusCode::NO_CONTENT.into_response()
     };
     let after = session.autoplay_revision();

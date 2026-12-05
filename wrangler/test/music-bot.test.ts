@@ -112,25 +112,37 @@ test("concurrent enqueues share a launch and require the member to still be in v
   const room = { guild: GUILD, channel: A, identity: 1, epoch: 3 };
   const member = "500000000000000001";
   let channel = A;
+  let replacement = false;
+  let outcome = new Response(null, { status: 204 });
   const queued: unknown[] = [];
   Object.assign(runtime, { getTcpPort: () => ({ fetch: async (url: string, init: RequestInit) => {
     assert.equal(url, "http://music/control");
     assert.equal(new Headers(init.headers).get("x-music-session"), (values.get("session") as typeof SESSION).key);
     queued.push(JSON.parse(String(init.body)));
-    return new Response(null, { status: 204 });
+    return outcome.clone();
   } }) });
   t.mock.method(globalThis, "fetch", async (url: string) => {
     assert.equal(url, `https://discord.com/api/v10/guilds/${GUILD}/voice-states/${member}`);
+    if (replacement) values.set("session", { ...SESSION, epoch: 4 });
     return Response.json({ user_id: member, channel_id: channel });
   });
   const recording = "10000000-0000-4000-8000-000000000001";
-  const enqueue = () => instance.enqueue(room, member, recording, 1000, Date.now() + 40_000);
+  const enqueue = (next = false) => instance.enqueue(room, member, recording, 1000, Date.now() + 40_000, next);
   assert.deepEqual(await Promise.all([enqueue(), enqueue()]), [204, 204]);
   assert.equal(calls.length, 1, "one container start");
   assert.deepEqual(queued, Array(2).fill({ action: "enqueue", recording_mbid: recording, duration_ms: 1000, requester: member }));
+  outcome = new Response(null, { status: 200 });
+  assert.equal(await enqueue(), 503, "an unmarked success does not acknowledge a duplicate");
+  outcome = new Response(null, { status: 200, headers: { "x-music-enqueue-result": "already_queued" } });
+  assert.equal(await enqueue(true), "already_queued");
+  assert.deepEqual(queued[3], { action: "enqueue", recording_mbid: recording, duration_ms: 1000, requester: member, play_next: true });
+
   channel = "200000000000000002";
   assert.equal(await enqueue(), 403);
-  assert.equal(queued.length, 2);
+  channel = A;
+  replacement = true;
+  assert.equal(await enqueue(true), 409);
+  assert.equal(queued.length, 4, "neither a different channel nor a replaced lease reaches the queue");
 });
 
 test("player controls never start the container or cross a replacement epoch during voice readback", async (t) => {
