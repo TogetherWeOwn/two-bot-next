@@ -281,7 +281,7 @@ async fn session(
                     closed => {
                         let code = closed.as_ref().and_then(|result| result.as_ref().ok())
                             .and_then(Message::as_close).map(|(code, _)| u16::from(code));
-                        if code == Some(4017) { stats.close_4017 += 1; }
+                        if code == Some(4017) { stats.count_close_4017(); }
                         if draining.is_some() {
                             // Discord closes the socket after the leave; wait for the gateway to confirm it.
                             // A transport error instead of a close cuts the ingress count short.
@@ -330,7 +330,10 @@ async fn session(
                             // The send-only player asks the relay to suppress incoming streams.
                             // The qualification listener needs the relay's default delivery.
                             if !listening { send(&mut socket, json_message(15, json!({"any": 0}))).await?; }
-                            let (transport, address) = VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc, &mut stats.media_datagrams).await?;
+                            // Datagrams before discovery carry no attributed SSRC: only the player's broad count keeps them.
+                            let mut early = 0;
+                            let (transport, address) = VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc, &mut early).await?;
+                            if !listening { stats.add_media(early); }
                             if !listening { stats.ssrc = Some(ready.ssrc); }
                             udp = Some(transport);
                             send(&mut socket, json_message(1, json!({"protocol": "udp", "data": {
@@ -385,14 +388,17 @@ async fn session(
                 }
             }
             // Counter-only ingress: never decrypted, decoded or kept (plan §4.4).
+            // The listener credits only media read after the player's op 5 names its SSRC. The player
+            // announces before it sends, so earlier datagrams are a few frames of a continuing stream,
+            // not a join to wait on; the next frame after the announcement is credited.
             media = async {
                 match udp.as_ref() { Some(udp) => udp.ingress().await, None => std::future::pending().await }
             } => {
                 match (media?, speaker.as_mut()) {
-                    (Some(_), _) if !listening => stats.media_datagrams += 1,
+                    (Some(_), _) if !listening => stats.add_media(1),
                     // Credit only once this listener is itself an MLS member of the call.
                     (Some(ssrc), Some((known, heard))) if ssrc == *known && ssrc != 0 && dave.ready() => {
-                        stats.media_datagrams += 1;
+                        stats.add_media(1);
                         if !*heard {
                             if stats.heard_ssrcs.len() == 50 { return Err(Failure::Protocol); }
                             stats.heard_ssrcs.push(ssrc);
