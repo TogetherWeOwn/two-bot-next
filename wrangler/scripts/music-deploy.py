@@ -332,10 +332,11 @@ def served(env: str, config: str = CONFIG) -> dict:
     return version
 
 
-def require_private_telemetry(settings: object) -> None:
-    if not isinstance(settings, dict):
-        raise Refused("Discord delivery script settings are missing")
-    observability = settings.get("observability")
+def require_disabled_observability(observability: object) -> None:
+    # Cloudflare's script-settings endpoint returns an explicit null after
+    # disabling observability. The general settings endpoint omits that field.
+    if observability is None:
+        return
     if not isinstance(observability, dict) or observability.get("enabled") is not False:
         raise Refused("Discord delivery observability must be disabled")
     for sink in ("logs", "traces"):
@@ -345,22 +346,40 @@ def require_private_telemetry(settings: object) -> None:
                 raise Refused(f"Discord delivery {sink} must be disabled")
             if sink == "logs" and config.get("invocation_logs") not in (False, None):
                 raise Refused("Discord delivery invocation logs must be disabled")
-    if settings.get("logpush") or settings.get("tail_consumers") or settings.get("streaming_tail_consumers"):
+
+
+def followups_settings(path: str) -> dict:
+    try:
+        with _open(cloudflare_request(path)) as response:
+            body = response.read(65537)
+            if len(body) > 65536:
+                raise Refused("Discord delivery script settings exceed the readback limit")
+            payload = json.loads(body)
+    except (OSError, ValueError, RecursionError, HTTPException) as error:
+        raise Refused("could not read Discord delivery script settings") from error
+    if (not isinstance(payload, dict) or payload.get("success") is not True
+            or payload.get("errors") not in (None, []) or not isinstance(payload.get("result"), dict)):
+        raise Refused("could not verify Discord delivery script settings")
+    settings = payload["result"]
+    if (settings.get("logpush") is not False
+            or settings.get("tail_consumers") not in (None, [])
+            or settings.get("streaming_tail_consumers") not in (None, [])):
         raise Refused("Discord delivery telemetry exports must be disabled")
+    return settings
 
 
 def verify_followups(env: str, sha: str, message: str) -> None:
     live = served(env, FOLLOWUPS_CONFIG)
     if require_tag(live, sha) != message:
         raise Refused(f"{env} Discord delivery does not serve this run's upload")
-    try:
-        with _open(settings_request(f"two-music-followups-{env}")) as response:
-            payload = json.loads(response.read(65536))
-    except (OSError, ValueError) as error:
-        raise Refused("could not read Discord delivery script settings") from error
-    if not isinstance(payload, dict) or payload.get("success") is not True:
-        raise Refused("could not verify Discord delivery script settings")
-    require_private_telemetry(payload.get("result"))
+    path = f"/workers/scripts/two-music-followups-{env}"
+    script = followups_settings(path + "/script-settings")
+    if "observability" not in script:
+        raise Refused("Discord delivery observability readback is missing")
+    require_disabled_observability(script["observability"])
+    settings = followups_settings(path + "/settings")
+    if "observability" in settings:
+        require_disabled_observability(settings["observability"])
     print(f"{env} Discord delivery serves {live.get('id')} tagged {sha} with telemetry disabled")
 
 

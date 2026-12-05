@@ -115,6 +115,8 @@ SELECT schema_name, name, kind FROM (VALUES
     ('public', 'music_member_settings', 'table'),
     ('public', 'music_member_erasure_fences', 'table'),
     ('public', 'music_play_history', 'table'),
+    ('public', 'music_playlists', 'table'),
+    ('public', 'music_playlist_items', 'table'),
     ('public', 'rollback_journal', 'table'),
     ('public', 'rollback_watermarks', 'table'),
     ('public', 'backfill_history_messages', 'table'),

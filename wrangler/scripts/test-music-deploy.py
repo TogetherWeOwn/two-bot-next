@@ -310,27 +310,44 @@ class MusicDeployTest(unittest.TestCase):
         self.assertIsNone(music._NoRedirect().redirect_request(request, None, 302, "Found", {}, "https://elsewhere.invalid/"))
 
     def test_followups_requires_served_sha_and_disabled_telemetry(self):
-        safe = {"observability": {"enabled": False, "logs": {"enabled": False, "invocation_logs": False},
-                                  "traces": {"enabled": False}}}
+        general = {"logpush": False, "tail_consumers": []}
+        disabled = {"enabled": False, "logs": {"enabled": False, "invocation_logs": False},
+                    "traces": {"enabled": False}}
+        explicit_null = {"observability": None, "logpush": False, "tail_consumers": None}
         env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
 
-        def settings(result):
+        def settings(script, worker=general):
             def open_settings(request):
-                self.assertTrue(request.full_url.endswith("/workers/scripts/two-music-followups-staging/settings"))
-                return io.BytesIO(json.dumps({"success": True, "result": result}).encode())
+                path = "/workers/scripts/two-music-followups-staging/"
+                results = {path + "script-settings": script, path + "settings": worker}
+                suffix = request.full_url.split("/accounts/" + "a" * 32, 1)[-1]
+                return io.BytesIO(json.dumps({"success": True, "result": results[suffix]}).encode())
             return open_settings
 
         with mock.patch.dict("os.environ", env), mock.patch.object(music, "served", return_value=version()) as served:
-            with mock.patch.object(music, "_open", settings(safe)):
+            with mock.patch.object(music, "_open", settings(explicit_null)):
                 music.verify_followups("staging", SHA, "music staging run 42")
                 served.assert_called_once_with("staging", music.FOLLOWUPS_CONFIG)
                 with self.assertRaises(music.Refused):
                     music.verify_followups("staging", "b" * 40, "music staging run 42")
-            for unsafe in ({}, {"observability": {"enabled": True}},
-                           {"observability": {"enabled": False, "logs": {"enabled": True}}},
-                           {"observability": {"enabled": False, "traces": {"enabled": True}}},
-                           safe | {"logpush": True}, safe | {"tail_consumers": [{"service": "tail"}]}):
+            with mock.patch.object(music, "_open", settings(explicit_null | {"observability": disabled})):
+                music.verify_followups("staging", SHA, "music staging run 42")
+            for unsafe in (
+                None, general, explicit_null | {"observability": False},
+                explicit_null | {"observability": {"enabled": True}},
+                explicit_null | {"observability": {"enabled": False, "logs": {"enabled": True}}},
+                explicit_null | {"observability": {"enabled": False, "traces": {"enabled": True}}},
+                explicit_null | {"observability": {"enabled": False, "logs": {"enabled": False, "destinations": ["export"]}}},
+                explicit_null | {"logpush": True}, explicit_null | {"tail_consumers": [{"service": "tail"}]},
+            ):
                 with self.subTest(settings=unsafe), mock.patch.object(music, "_open", settings(unsafe)), self.assertRaises(music.Refused):
+                    music.verify_followups("staging", SHA, "music staging run 42")
+            for unsafe in (
+                None, {}, general | {"logpush": True}, general | {"tail_consumers": [{"service": "tail"}]},
+                general | {"streaming_tail_consumers": [{"service": "tail"}]},
+                general | {"observability": {"enabled": True}},
+            ):
+                with self.subTest(settings=unsafe), mock.patch.object(music, "_open", settings(explicit_null, unsafe)), self.assertRaises(music.Refused):
                     music.verify_followups("staging", SHA, "music staging run 42")
 
     def test_production_config_ships_dormant_against_production_two_bot(self):
