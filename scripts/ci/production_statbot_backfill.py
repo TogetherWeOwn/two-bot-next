@@ -12,6 +12,7 @@ from script_intake import decode_json
 
 GUILD = "326474832151838730"
 SNOWFLAKE = r"[1-9][0-9]{15,19}"
+PRODUCTION_ORIGIN = "https://two-bot-next-production.5150.workers.dev"
 
 
 def bounded(value, maximum):
@@ -27,7 +28,7 @@ def bind_copy(env, live, mode):
         backup_at = dt.datetime.fromisoformat(env["STATBOT_BACKUP_AT"])
         now = dt.datetime.now(dt.timezone.utc)
         require(backup_at.tzinfo is not None and backup_at.utcoffset() == dt.timedelta(0)
-                and backup_at.date() == now.date() and dt.timedelta(0) <= now - backup_at <= dt.timedelta(hours=2),
+                and dt.timedelta(0) <= now - backup_at <= dt.timedelta(hours=2),
                 "provider backup is stale")
     host, db, branch = pins_from_url(env["STATBOT_COPY_DATABASE_URL"])
     require(host.endswith(".psdb.cloud") and db == live[1] and branch == env["STATBOT_COPY_BRANCH"]
@@ -94,8 +95,7 @@ def main():
 
 
 def require_capture(origin, seconds):
-    require(re.fullmatch(r"https://two-bot-next-production\.[a-z0-9-]+\.workers\.dev", origin),
-            "capture probe requires the production Worker origin")
+    require(origin == PRODUCTION_ORIGIN, "capture probe requires the production Worker origin")
     timeout = min(5, seconds)
     reply = subprocess.run(
         ["curl", "-q", "-fsS", "--proto", "=https", "--max-filesize", "65536",

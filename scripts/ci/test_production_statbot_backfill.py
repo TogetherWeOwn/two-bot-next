@@ -36,15 +36,33 @@ class ProductionStatbotBackfillTests(unittest.TestCase):
             "STATBOT_COPY_BRANCH": "copy",
             "STATBOT_COPY_DATABASE_URL": "postgres://operator.copy:fixture@copy.pg.psdb.cloud/two_bot",
         }
-        self.assertIn("--protected-history=apply", invocation(env)[0])
+        command = invocation(env)[0]
+        self.assertIn("--protected-history=apply", command)
+        self.assertIn("--expected-cursor=start", command)
+        self.assertIn("--restore-receipt=", command)
         for invalid in ({"CURSOR": "resume"}, {"STATBOT_BACKUP_AT": "2000-01-01T00:00:00Z"},
                         {"STATBOT_COPY_DATABASE_URL": self.env["TWO_DATABASE_URL"]},
                         {"BACKUP": "other-backup"}):
             with self.subTest(fields=tuple(invalid)), self.assertRaises(Refused):
                 invocation(env | invalid)
 
+    def test_restore_requires_a_receipt_and_the_isolated_backup(self):
+        receipt = "2026-12-05T17:00:00.123456Z " + "a" * 64 + " 100 3"
+        env = self.env | {
+            "MODE": "restore", "BEFORE": "", "RESTORE_RECEIPT": receipt, "BACKUP": "fixture-backup",
+            "STATBOT_BACKUP_REF": "fixture-backup", "STATBOT_COPY_BRANCH": "copy",
+            "STATBOT_COPY_DATABASE_URL": "postgres://operator.copy:fixture@copy.pg.psdb.cloud/two_bot",
+        }
+        self.assertIn(f"--restore-receipt={receipt}", invocation(env)[0])
+        for invalid in ({"RESTORE_RECEIPT": "not-a-receipt"}, {"BACKUP": ""},
+                        {"STATBOT_COPY_DATABASE_URL": self.env["TWO_DATABASE_URL"]}):
+            with self.subTest(fields=tuple(invalid)), self.assertRaises(Refused):
+                invocation(env | invalid)
+        with self.assertRaises(Refused):
+            invocation(self.env | {"RESTORE_RECEIPT": receipt})
+
     def test_only_a_live_production_capture_readiness_reply_passes(self):
-        worker = "https://two-bot-next-production.example.workers.dev"
+        worker = "https://two-bot-next-production.5150.workers.dev"
         with patch("production_statbot_backfill.subprocess.run") as run:
             for body in (b'{"statbot_capture_active":false}\n200',
                          b'{"statbot_capture_active":true}\n302',
@@ -52,5 +70,9 @@ class ProductionStatbotBackfillTests(unittest.TestCase):
                 run.return_value = subprocess.CompletedProcess([], 0, stdout=body)
                 with self.assertRaises(Refused):
                     require_capture(worker, 5)
+            with self.assertRaises(Refused):
+                require_capture("https://two-bot-next-production.example.workers.dev", 5)
             run.return_value = subprocess.CompletedProcess([], 0, stdout=b'{"statbot_capture_active":true}\n200')
             require_capture(worker, 5)
+            with self.assertRaises(Refused):
+                require_capture("https://two-bot-next-production.example.workers.dev", 5)

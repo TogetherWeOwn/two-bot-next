@@ -131,7 +131,10 @@ Nine endpoint families share one vocabulary
   these are schema and route contracts, not usable live checkpoints. The history CLIs
   (`backfill`, `backfill-messages`) do not checkpoint cursors: resume today
   means re-running the relevant history scan with a deeper `--max-pages`
-  (see §4), which re-walks channel history.
+  (see §4), which re-walks channel history. The protected production history
+  page (`backfill-metadata --protected-history`) is the exception: it commits
+  its own per-channel cursor in family `history-metadata:<guild>:<channel>`
+  (see [Production](#production) below).
 - The member-catchup module defines a separate
   `member_catchup_cursors` resume table (`member_catchup.rs:156-199`); its
   database operations are exercised by tests, but no shipped binary or
