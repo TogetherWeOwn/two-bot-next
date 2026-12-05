@@ -957,20 +957,14 @@ for 30 minutes (`scripts/post_deploy_watch.py`):
   never is. A missing bearer records one `skip` window and starts no more:
   the token cannot appear mid-run, so respawning a window every poll only
   wastes processes;
-- until first confirmation, an authenticated `/ops/metrics` scrape on each
-  healthy poll checks the scheduled-events mirror. The scrape must carry the
-  admitted binary's stamped deploy ID. Any failure recorded before the watch
-  confirms a success is a breach, including a transient failure between scrapes.
-  The counters cover the lifetime of the running process and reset on restart. A
-  successful attempt needs a nonzero success count and a completion timestamp
-  after the production ownership cut began. The supervisor also counts an
-  intentional publication skip as a successful attempt. The watch records the
-  completion time in `watch.json`. Clock differences can delay confirmation
-  until the next attempt. The health watch still runs for its full window when
-  the scrape bearer is missing. A final sample checks any unconfirmed result.
-  Missing or stale evidence fails the watch. The watcher uses the production
-  `two-bot-next-production.5150.workers.dev` origin. The SHA guard refuses
-  staged takeovers whose source predates the stamped metrics;
+- until success, each healthy poll and the closing sample check authenticated
+  `/ops/metrics` at `two-bot-next-production.5150.workers.dev`. A scrape must
+  carry the admitted deploy ID. A failure recorded before confirmation is a
+  breach. Counters reset on restart. Success requires a positive count and a
+  completion time after the ownership cut began, recorded in `watch.json`.
+  Intentional publication skips count as successful attempts. Clock skew may
+  delay confirmation. Missing or stale evidence fails at close, including when
+  there is no bearer. The SHA guard refuses staged takeovers without stamped metrics;
 - every minute, and again before closing the watch or reporting a breach:
   the promoted Worker version still serves 100%. If an operator rollback, a manual
   Cloudflare change, or a traffic split moved traffic, the watch stops
