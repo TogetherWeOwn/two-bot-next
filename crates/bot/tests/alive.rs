@@ -647,6 +647,33 @@ async fn wait_http(bot: &mut Bot, addr: SocketAddr, path: &str, code: u16) -> St
     .unwrap_or_else(|_| panic!("{path} did not return {code} before deadline"))
 }
 
+/// Wait until the child's own Discord send lane is idle. SIGTERM cancels an
+/// in-flight website read, and a cancelled permit has no drop-release: the lane
+/// stays occupied until its 60 s lease lapses. The next boot's registry sync
+/// then waits on that lane and its gateway connect misses the `STEP` deadline.
+/// The fixture's only REST job (the scheduled-events mirror) fires once per
+/// boot and then idles for ten minutes, so claiming and releasing the lane
+/// after its request was observed proves nothing is in flight to cancel.
+async fn wait_send_lane_idle(db: &TestDb) {
+    let admission = PgSendAdmission::new(db.pool.clone(), &fixture_token(&db.schema))
+        .expect("child send admission configuration");
+    timeout(STEP, async {
+        loop {
+            if let Ok(permit) = admission.admit().await {
+                permit
+                    .complete(None)
+                    .await
+                    .expect("release the idle send lane");
+                return;
+            }
+            // Bounded 10 ms backoff under the outer STEP deadline.
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("child send lane never became idle before deadline");
+}
+
 async fn checkpoint(db: &TestDb, seq: u64) {
     timeout(STEP, async {
         loop {
@@ -1053,6 +1080,9 @@ async fn lifecycle(
                 ticked.is_ok(),
                 "events job never hit REST during first boot"
             );
+            // The request is only recorded on arrival. Let its exchange settle
+            // before SIGTERM so the restart does not inherit an occupied lane.
+            wait_send_lane_idle(db).await;
         }
         // Post-ready settle window: poll liveness for 200 ms so a crash
         // just after RESUMED fails as "bot exited early" instead of being
