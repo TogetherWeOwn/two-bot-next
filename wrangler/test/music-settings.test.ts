@@ -77,7 +77,7 @@ test("signed play admits one channel lease and passes only track metadata and th
   assert.equal((await music.fetch(play({ ...args, play_next: "yes" }))).status, 400);
   assert.equal((await music.fetch(play({ ...args, play_next: true }))).status, 204);
   assert.deepEqual(calls, [false, true].map((next) => [`${GUILD}:1`, {
-    guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next]));
+    guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next, undefined]));
 });
 
 test("a signed staff change is applied once; unsigned, stale and malformed ones never write", async (t) => {

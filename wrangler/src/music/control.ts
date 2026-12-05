@@ -7,7 +7,7 @@ export const SESSION_ROUTE = "/internal/session/control";
 export const SESSION_WINDOW_MS = 10_000;
 const SIMPLE_ACTIONS = ["pause", "resume", "skip", "stop", "shuffle", "previous"] as const;
 export type PlayerCommand =
-  | { action: typeof SIMPLE_ACTIONS[number] | "status" }
+  | { action: typeof SIMPLE_ACTIONS[number] | "status" | "reverse_queue" | "clear_queue" }
   | { action: "remove"; from: number }
   | { action: "remove_mine"; invoked_at_ms: number }
   | { action: "move"; from: number; to: number }
@@ -81,7 +81,7 @@ export async function verifiedNonce(request: Request, secret: string, now: numbe
 }
 
 export async function callbackRequest(
-  secret: string, route: "channel-members" | "favorites-for" | "confirm" | "favorite", payload: object,
+  secret: string, route: "channel-members" | "favorites-for" | "confirm" | "favorite" | "history", payload: object,
   signal: AbortSignal, attempt?: string,
 ) {
   const nonce = attempt === undefined ? crypto.getRandomValues(new Uint8Array(16)) : hex(attempt, 16);
