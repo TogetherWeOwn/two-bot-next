@@ -6805,7 +6805,7 @@ class WorkflowTests(unittest.TestCase):
         stores = jobs["ignored-db-stores"]
         coverage = jobs["coverage-shard"]
         targets = {f"event_store_s{slice_number}" for slice_number in range(1, 9)}
-        for job in (stores, coverage):
+        for job in (stores, coverage, jobs["coverage-archive-shard"]):
             with self.subTest(job=job["name"]):
                 for step in job["steps"]:
                     for target in targets:
