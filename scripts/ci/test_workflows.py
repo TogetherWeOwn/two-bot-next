@@ -75,7 +75,7 @@ JOB_INVENTORY = {
     STAGING_SOAK: {"begin", "voice", "finish"},
     "deploy-production.yml": {"guard", "schema-gate", "roles-gate", "soak", "staging-soak-evidence", "recheck",
                               "promotion-skipped", "production", "release-plan", "release-prepare", "release-apply", "release-recover",
-                              "release-reconcile"},
+                              "release-reconcile", "capture-index"},
     "deploy-music-production.yml": {"guard", "staging", "production"},
     "deploy-music-staging.yml": {"qualify"},
     "test-site-sweep.yml": {"sweep", "sweep-db"},
@@ -84,7 +84,7 @@ JOB_INVENTORY = {
                            "staging-use-release"},
     "nightly.yml": {"changes", "pipeline-benchmark", "advisories", "sweep-plan",
                     "sweep-partition", "sweep-guarded", "sweep-docs", "sweep"},
-    "pipeline-benchmark.yml": {"benchmark"},
+    "pipeline-benchmark.yml": {"benchmark", "capture-budget"},
     "mutation.yml": {"rust-mutation", "python-mutation", "worker-mutation"},
     "release.yml": {"sbom-target", "release-sbom", "verify-sbom", "attach-sbom", "verdict"},
     # Daily digest release (docs/releases.md): at most one vYYYY.MDD.P tag a day,
@@ -120,6 +120,7 @@ JOB_INVENTORY = {
     PRE_REAPER: {"sweep"},
     # Manual read-only staging ownership status read; pinned shape below.
     "staging-ownership-status.yml": {"status", "inventory"},
+    "staging-ownership-reconcile.yml": {"reconcile"},
     "production-ownership-status.yml": {"guard", "status"},
     # Manual gradual-promote proof caller (passive until the synthetic
     # fixture lands); pinned shape below.
@@ -258,7 +259,7 @@ DEPLOY_MARKERS = (
 # edit is a reviewed policy change; its invariants are asserted separately.
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
-    "deploy-music-production.yml": "4a6c35ef2af19ccd834f07630f0aa8f48a0d04bc6aba75b35fe8830f7fafbe77",
+    "deploy-music-production.yml": "97d01dfc345071d8a9e4ca9e742072285de2691aa8d5324e0f5d58a09cb91b39",
     "deploy-music-staging.yml": "f9ea9545d1cf1a6d99ef2b077083f0b649c4cc04fc800c56696b85641ec2ef55",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
@@ -756,7 +757,8 @@ def production_error_rate_gate_errors(workflow, name="deploy-production.yml"):
     errors = []
     inputs = (((workflow.get("on") or {}).get("workflow_dispatch") or {}).get("inputs") or {})
     if set(inputs) != {"sha", "rollback", "image", "allow_unstaged", "takeover", "cutover_hold",
-                       "release_plan_run_id", "release_pins", "release_recovery_run_id", "enable_event_social"}:
+                       "release_plan_run_id", "release_pins", "release_recovery_run_id", "enable_event_social",
+                       "enable_statbot_capture", "statbot_budget_run_id"}:
         errors.append(f"{name}: production inputs must contain only the reviewed deploy/restore controls")
     jobs = workflow.get("jobs", {}) or {}
     steps = ((jobs.get("production") or {}).get("steps") or [])
@@ -3358,11 +3360,12 @@ def production_errors(workflow):
         "(needs.recheck.result == 'success' && needs.recheck.outputs.skip == '')) && "
         "(needs.guard.outputs.mode == 'rollback' || needs.guard.outputs.allow_unstaged == 'true' || "
         "(needs.schema-gate.result == 'success' && needs.roles-gate.result == 'success' && "
-        "needs.staging-soak-evidence.result == 'success' && needs.staging-soak-evidence.outputs.skip == ''))"
+        "needs.staging-soak-evidence.result == 'success' && needs.staging-soak-evidence.outputs.skip == '')) && "
+        "(needs.guard.outputs.enable_statbot_capture != 'true' || needs.capture-index.result == 'success')"
     )
     if production.get("environment") != "production" \
             or set(needs) != {"guard", "soak", "recheck", "schema-gate", "roles-gate", "staging-soak-evidence",
-                                "release-plan", "release-prepare", "release-apply"}:
+                                "release-plan", "release-prepare", "release-apply", "capture-index"}:
         errors.append(f"{name}:production: must wait for the guard, the soak, the recheck, "
                       "the schema gate, the roles gate, the staging soak evidence and the protected Environment")
     if production.get("if") != expected_production_if:
@@ -5392,6 +5395,11 @@ def workflow_policy_errors(workflows):
             contract = Path(__file__).parent / "fixtures/production_ownership_status_workflow.json"
             if workflow != json.loads(contract.read_text()):
                 errors.append(f"{name}: expected the reviewed protected GET-only job graph")
+            continue
+        if name == "staging-ownership-reconcile.yml":
+            graph = hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest()
+            if graph != "2e90e9e11533c985b239820e91ffb2cfab50f6ec5b4dd1bce0e45835575877f8":
+                errors.append(f"{name}: protected staging handoff graph changed")
             continue
         for job_id, job in jobs.items():
             if name == "deploy-staging.yml" and job_id == "schema-gate":
@@ -7815,6 +7823,22 @@ class WorkflowTests(unittest.TestCase):
                             self.assertRegex(matches[0], r"-- --(?:include-)?ignored(?: |$)")
                             self.assertNotIn("--ignore-run-fail", matches[0])
 
+    def test_cutover_db_targets_have_no_duplicate_required_lane(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        cutover_targets = (
+            "raid_list_db", "reengagement_list_db", "game_activity_report_db",
+            "legacy_verify_db", "legacy_tls_fence", "staging_migrate_db",
+        )
+        for job_id, job in jobs.items():
+            if job_id == "coverage-shard":
+                continue
+            for step in job.get("steps", []):
+                for target in cutover_targets:
+                    self.assertNotRegex(
+                        step.get("run", ""), rf"--test\s+{target}\b",
+                        f"{job_id} duplicates the coverage leg for {target}",
+                    )
+
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
         step = next(
@@ -9955,7 +9979,7 @@ for (const optIn of ["false", "true"]) {
             self.assertEqual(steps[0]["with"], {"ref": "${{ needs.guard.outputs.sha }}", "persist-credentials": "false"})
             deploys = [step["run"] for step in steps if "wrangler deploy" in str(step.get("run"))]
             self.assertEqual(len(deploys), 1)
-            self.assertIn("--config music.wrangler.toml", deploys[0])
+            self.assertIn('--config "$config"' if job_id == "staging" else "--config music.wrangler.toml", deploys[0])
             self.assertIn('--tag "$SHA"', deploys[0])
             relay = f'music-deploy.py deploy-followups --env {job_id} --sha "$SHA"'
             self.assertLess(deploys[0].index(relay), deploys[0].index("wrangler deploy"))
@@ -9977,6 +10001,24 @@ for (const optIn of ["false", "true"]) {
         changed = deepcopy(self.workflows)
         del changed[name]["jobs"]["production"]["steps"][4]
         self.assertIn(f"{name}: reviewed music deploy graph changed", workflow_policy_errors(changed))
+
+    def test_music_staging_interactions_require_an_explicit_staging_dispatch(self):
+        workflow = self.workflows["deploy-music-production.yml"]
+        jobs = workflow["jobs"]
+        option = workflow["on"]["workflow_dispatch"]["inputs"]["staging_interactions"]
+        self.assertEqual((option["type"], option["default"]), ("boolean", "false"))
+        guard = jobs["guard"]["steps"][0]["run"]
+        self.assertIn('if os.environ["STAGING_INTERACTIONS"] == "true" and action != "staging":', guard)
+        self.assertNotIn("STAGING_INTERACTIONS", str(jobs["production"]))
+        steps = {step.get("name"): step["run"] for step in jobs["staging"]["steps"] if "run" in step}
+        deploy = steps["Deploy"]
+        self.assertIn("pool=0", deploy)
+        armed = deploy[deploy.index('if [ "$STAGING_INTERACTIONS" = true ]'):deploy.index("pool=2")]
+        self.assertIn("python3 scripts/music-deploy.py qualify", armed)
+        self.assertIn('Path("music.launch.toml").write_text', armed)
+        self.assertIn('--var "MUSIC_POOL_SIZE:$pool" --var MUSIC_SMOKE_EXPIRES_AT:0', deploy)
+        self.assertIn('--pool "$pool"', steps["Verify the served version"])
+        self.assertIn("Previous production music dispatch", steps["Recheck that the admitted CI attempt is still current and green"])
 
     def test_music_qualification_uploads_staging_only_and_always_disarms(self):
         name = "deploy-music-staging.yml"
@@ -10490,6 +10532,14 @@ for (const optIn of ["false", "true"]) {
         self.assertEqual(production["jobs"]["schema-gate"].get("environment"),
                          "production-migrate-plan")
         self.assertEqual(production["jobs"]["schema-gate"].get("if"), PRODUCTION_GATE_IF)
+
+    def test_statbot_capture_gates_have_separate_trust_boundaries(self):
+        jobs = self.workflows["deploy-production.yml"]["jobs"]
+        self.assertEqual(jobs["capture-index"]["environment"], "production-migrate-plan")
+        self.assertIn("needs.capture-index.result == 'success'", jobs["production"]["if"])
+        budget = self.workflows["pipeline-benchmark.yml"]["jobs"]["capture-budget"]
+        self.assertNotIn("environment", budget)
+        self.assertNotIn("ref", budget["steps"][0]["with"])
 
     def test_production_roles_gate_shape_is_pinned_and_mutations_fail(self):
         import copy
@@ -13264,8 +13314,9 @@ for (const optIn of ["false", "true"]) {
                     elif name == "deploy-music-production.yml" and job_id in ("staging", "production"):
                         # Pre-upload CI recheck; production also reads the run that uploaded staging.
                         expected = {"contents": "read", "actions": "read"}
-                    elif name == "production-ownership-status.yml" or (name, job_id) == (
-                        "staging-ownership-status.yml", "inventory"
+                    elif name == "production-ownership-status.yml" or (name, job_id) in (
+                        ("staging-ownership-status.yml", "inventory"),
+                        ("staging-ownership-reconcile.yml", "reconcile"),
                     ):
                         expected["actions"] = "read"
                     elif (name, job_id) == ("deploy-production.yml", "recheck"):

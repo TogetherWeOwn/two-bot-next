@@ -137,7 +137,7 @@ pub(crate) struct Track {
     reader: Option<Box<FlacReader<'static>>>,
     decoder: FlacDecoder,
     pub(crate) rate: u32,
-    end: Option<i64>,
+    pub(crate) end: Option<i64>,
     next: Option<i64>,
     pub(crate) gain: Gain,
     samples: Vec<f32>,

@@ -17,7 +17,19 @@
  * explicit line in `containerEnvVars`, like DISCORD_TOKEN and DATABASE_URL.
  */
 
+export const EVENT_STORE_CAPTURE_FLAGS = [
+  "TWO_EVENT_STORE_CAPTURE",
+  "TWO_EVENT_STORE_LIFECYCLE",
+  "TWO_EVENT_STORE_CHANNEL_ACTIVITY",
+  "TWO_EVENT_STORE_GUILD_METADATA",
+  "TWO_EVENT_STORE_POLLS",
+  "TWO_EVENT_STORE_TYPING",
+  "TWO_EVENT_STORE_VOICE_STATUS",
+  "TWO_VOICE_PRESENCE_CAPTURE",
+] as const;
+
 export const FORWARDED_FLAGS = [
+  ...EVENT_STORE_CAPTURE_FLAGS,
   // Feature gates read at gateway boot (FeatureGates, ModerationGates).
   "TWO_ANNOUNCEMENTS",
   "TWO_AUTOMATIONS",
@@ -82,7 +94,6 @@ export const FORWARDED_FLAGS = [
   // Privileged GUILD_PRESENCES for room-name game/stream facts
   // (docs/voice-presence.md); needs the app's Presence Intent grant first.
   "TWO_VOICE_PRESENCE",
-  "TWO_VOICE_PRESENCE_CAPTURE",
   "TWO_VOICE_LOBBY_BEACON_P0",
   "TWO_TEMP_VOICE",
   "TWO_TEMP_VOICE_CATEGORY_ID",
@@ -119,8 +130,6 @@ export const FORWARDED_FLAGS = [
   "TWO_BOT_STEAM_IMPORT_ENABLED",
   "TWO_BOT_STEAM_IMPORT_HOUR_UTC",
   "TWO_BOT_STEAM_SOURCE_GUILD_ID",
-  "TWO_EVENT_STORE_CAPTURE",
-  "TWO_EVENT_STORE_LIFECYCLE",
   "TWO_DISCORD_INTENT_PREFLIGHT",
   "TWO_HOME_RANK_ROLE_IDS",
   // Game-activity aggregate expiry horizon in days
@@ -284,14 +293,9 @@ const REDIRECT = "go.two.gg redirect is served by the Worker (REDIRECT_*), not t
 export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_GAME_PRICE: "game price gate forwarded explicitly only with the Game Data API Worker secret",
   TWO_MUSIC_ENABLED: "music gate forwarded explicitly only with a valid control key and binding",
-  TWO_EVENT_STORE_POLLS: "poll capture stays dormant until its separate activation",
-  TWO_EVENT_STORE_TYPING: "typing rollups stay dormant until separate activation",
-  TWO_EVENT_STORE_VOICE_STATUS: "voice status capture stays dormant until separate activation",
   TWO_DISCORD_SNAPSHOT_BACKFILL: "operator-only Discord snapshot backfill switch",
   TWO_DISCORD_SNAPSHOT_REACTION_USERS: "operator-only reaction-user switch requiring published policy wording",
   TWO_DISCORD_SNAPSHOT_POLL_VOTERS: "operator-only poll-voter switch requiring published policy wording",
-  TWO_EVENT_STORE_GUILD_METADATA: "guild metadata capture stays dormant until its separate activation",
-  TWO_EVENT_STORE_CHANNEL_ACTIVITY: "channel analytics capture stays dormant until its separate activation",
   TWO_GATEWAY_RESUME_DENIAL_EVIDENCE: "dormant gateway receipt switch requiring separate authorization for managed Container forwarding",
   TWO_GATEWAY_READINESS_FAIL_INJECTION: "staging rollback-drill switch; reaches the Container only through an explicit containerEnvVars line while TWO_DEPLOY_ENV is exactly \"staging\" (index.ts), never this flag allowlist, and never a committed wrangler.toml var (check-env-bindings.py)",
   TWO_VOICE_STALL_FAULT_INJECTION: "staging remediation-drill switch; Worker-only trigger input for the fault injector (staging-fault.ts), never forwarded to the Container, and never a committed wrangler.toml var (check-env-bindings.py)",

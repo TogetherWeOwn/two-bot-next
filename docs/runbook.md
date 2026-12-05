@@ -2485,6 +2485,23 @@ prove readiness, not accept the ownership receipt as a gateway-ready event.
 Production control uses B4's separately reviewed execution sheet/API contract;
 this client rejects production origins. Never roll back to an unfenced wrapper.
 
+### Reconcile ownership after a Worker-only rollout
+
+A Worker-only configuration rollout can leave staging traffic on a new
+version while the prior version still owns the stopped singleton. Confirm
+that the last staging window ended, record its stopped owner and epoch, and
+retain exclusive staging use. Verify the 100%-serving Worker version and
+Container digest through read-only provider inventory.
+
+Dispatch `staging-ownership-reconcile` from protected `main` with that
+serving Worker and digest, prior owner and epoch, and a successful staging plan run ID.
+The workflow checks the stopped owner and the pinned database binding before
+transferring ownership under the staging lifecycle lock. It reads back the new
+epoch and stopped state without starting the container. Run
+`staging-ownership-status` in inventory mode with the plan to refresh the
+full recovery tuple before exact staging qualification. If the handoff does
+not confirm, reconcile the live state before dispatching again.
+
 ## Redeploy and rollback
 
 ### Before changing anything

@@ -72,6 +72,72 @@ pub(super) fn post(
     app.clone().oneshot(request)
 }
 
+#[tokio::test]
+async fn card_controls_apply_only_to_the_displayed_playback() {
+    let shared = Arc::new(shared(queued_session(), String::new()));
+    let router = app(shared.clone());
+    let press = |button: &str, revision: &str| {
+        let body = json!({"action": "card", "button": button, "revision": revision}).to_string();
+        post(&router, KEY, &body)
+    };
+    let send = |button| press(button, "41");
+    let read = async |response: Response| {
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    assert_eq!(send("pause").await.unwrap().status(), 412);
+    {
+        let mut session = shared.lock().unwrap();
+        session.published_card = Some((41, session.play));
+    }
+    assert_eq!(press("pause", "40").await.unwrap().status(), 412);
+    assert_eq!(send("pause").await.unwrap().status(), 204);
+    assert!(shared.lock().unwrap().paused);
+    assert_eq!(send("pause").await.unwrap().status(), 412);
+    assert_eq!(send("play").await.unwrap().status(), 204);
+    assert!(!shared.lock().unwrap().paused);
+    assert_eq!(
+        read(send("favorite").await.unwrap()).await,
+        json!({"recording_mbid": RECORDING})
+    );
+    assert_eq!(send("previous").await.unwrap().status(), 409);
+
+    assert_eq!(
+        post(&router, KEY, &enqueue_body()).await.unwrap().status(),
+        204
+    );
+    assert_eq!(
+        read(send("queue").await.unwrap()).await,
+        json!({"count": 1, "upcoming": [RECORDING]})
+    );
+    assert_eq!(send("shuffle").await.unwrap().status(), 204);
+    for mode in [LoopMode::Track, LoopMode::Queue, LoopMode::Off] {
+        assert_eq!(send("loop").await.unwrap().status(), 204);
+        assert_eq!(shared.lock().unwrap().queue.loop_mode(), mode);
+    }
+    assert_eq!(send("skip").await.unwrap().status(), 204);
+    assert_eq!(send("favorite").await.unwrap().status(), 412);
+    assert_eq!(send("skip").await.unwrap().status(), 412);
+    {
+        let mut session = shared.lock().unwrap();
+        session.published_card = Some((42, session.play));
+        let track = session.queue.current().unwrap().clone();
+        for requester in 2..(MAX_UPCOMING as u64 + 2) {
+            session.queue.add(requester, track.clone(), false).unwrap();
+        }
+    }
+    assert_eq!(press("previous", "42").await.unwrap().status(), 409);
+    shared.lock().unwrap().queue.remove(0).unwrap();
+    assert_eq!(press("previous", "42").await.unwrap().status(), 204);
+    assert_eq!(press("stop", "42").await.unwrap().status(), 412);
+    {
+        let mut session = shared.lock().unwrap();
+        session.published_card = Some((43, session.play));
+    }
+    assert_eq!(press("stop", "43").await.unwrap().status(), 204);
+    assert_eq!(press("favorite", "43").await.unwrap().status(), 410);
+}
+
 fn env(name: &str) -> Option<String> {
     Some(
         match name {
@@ -140,6 +206,51 @@ async fn idle_queue_edits_wake_autoplay_for_the_new_revision() {
         assert!(shared.autoplay_ready.notified().now_or_never().is_some());
         assert!(shared.ready.notified().now_or_never().is_none());
     }
+}
+
+#[tokio::test]
+async fn private_seek_and_previous_use_the_player_control_protocol() {
+    let shared = Arc::new(shared(Session::new(), String::new()));
+    let router = app(shared.clone());
+    let seek = r#"{"action":"seek","seconds":10}"#;
+    assert_eq!(post(&router, KEY, seek).await.unwrap().status(), 409);
+
+    let mut enqueue: serde_json::Value = serde_json::from_str(&enqueue_body()).unwrap();
+    enqueue["duration_ms"] = json!(30_000);
+    assert_eq!(
+        post(&router, KEY, &enqueue.to_string())
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(post(&router, KEY, seek).await.unwrap().status(), 204);
+    assert_eq!(
+        shared.lock().unwrap().queue.position(),
+        Some(Duration::from_secs(10))
+    );
+    assert!(shared.ready.notified().now_or_never().is_some());
+
+    assert_eq!(
+        post(&router, KEY, r#"{"action":"skip"}"#)
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert!(shared.ready.notified().now_or_never().is_none());
+    assert_eq!(
+        post(&router, KEY, r#"{"action":"previous"}"#)
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert!(shared.ready.notified().now_or_never().is_some());
+    assert_eq!(
+        shared.lock().unwrap().queue.position(),
+        Some(Duration::ZERO)
+    );
 }
 
 #[tokio::test]
@@ -704,7 +815,7 @@ async fn card_retry_uses_the_latest_accent_and_stops_on_refusal() {
         config.clone(),
         Arc::new(client),
         || Some(session.card_view()),
-        |body| {
+        |body, _, _| {
             let mut sent = sent.borrow_mut();
             sent.push((body, now.elapsed()));
             let outcome = match sent.len() {

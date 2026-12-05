@@ -230,7 +230,8 @@ pub async fn rollup(
         .execute(&mut *tx)
         .await?;
     let rows = sqlx::query_as(
-        "WITH bucket_start AS (SELECT date_trunc($2, $3::timestamptz, 'UTC') AS bucket)
+        "WITH two_bot_event_store_rollup_bucket AS (
+             SELECT date_trunc($2, $3::timestamptz, 'UTC') AS bucket)
          SELECT extract(epoch FROM w.bucket)::bigint AS bucket_unix, e.event_type,
              e.presence_status, e.activity_type, e.application_id,
              count(*) AS updates, count(DISTINCT e.user_id) AS members,
@@ -238,7 +239,7 @@ pub async fn rollup(
              count(*) FILTER (WHERE e.deaf OR e.self_deaf) AS deafened,
              count(*) FILTER (WHERE e.self_stream) AS streaming,
              max(e.room_peak_size) AS room_peak
-         FROM bucket_start w JOIN event_store e ON e.guild_id = $1
+         FROM two_bot_event_store_rollup_bucket w JOIN event_store e ON e.guild_id = $1
          LEFT JOIN guild_analytics_settings s ON s.guild_id = $1
          WHERE e.event_type IN ('PRESENCE_UPDATE', 'VOICE_STATE_UPDATE',
                    'room_created', 'room_renamed', 'room_deleted', 'room_peak')
@@ -249,7 +250,8 @@ pub async fn rollup(
            AND NOT EXISTS (SELECT 1 FROM member_exclusions x
                WHERE x.guild_id = $1 AND x.member_id = e.user_id)
          GROUP BY w.bucket, e.event_type, e.presence_status, e.activity_type, e.application_id
-         ORDER BY e.event_type, e.presence_status, e.activity_type, e.application_id LIMIT 513",
+         ORDER BY e.event_type, e.presence_status, e.activity_type, e.application_id LIMIT 513
+         /*two_bot_query='event_store_rollup'*/",
     )
     .bind(guild.to_string())
     .bind(unit)

@@ -21,7 +21,7 @@
 #[allow(dead_code)]
 mod common;
 
-use common::{MockDiscord, APP_ID, GUILD_ID};
+use common::{MockDiscord, APP_ID};
 use twilight_model::{
     application::{
         command::CommandType,
@@ -52,6 +52,9 @@ use two_bot_discord::{
     command_to_twilight, publish_commands, refusal_response, response_for_slash, route_interaction,
     RoutedInteraction,
 };
+
+const GUILD_ID: u64 = 1545644954272137297;
+const PREFLIGHT_APP_ID: u64 = 1469137636663758888;
 
 fn all_on() -> RouterGates {
     RouterGates {
@@ -272,7 +275,8 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
     use two_bot_core::command_permissions::{CommandSurface, COMMAND_PERMISSIONS};
 
     let _permission_audit_guard = PERMISSION_AUDIT_LOCK.lock().unwrap();
-    let router = InteractionRouter::new(all_on());
+    let mut router = InteractionRouter::new(all_on());
+    router.enable_mod_preflight(PREFLIGHT_APP_ID);
     let audit = PermissionAudit::default();
     let restricted: Vec<_> = COMMAND_PERMISSIONS
         .iter()
@@ -282,12 +286,12 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
     // command-clone, command-disable, command-enable, command-edit, giveaway
     // and welcome-preview, plus purge-preview, channel-inspect, lockdown-preview,
     // automod-preview, lfg-edit, lfg-list, feed-inspect, game-mix, tempban-list
-    // and moderation-recent. Discord defaults never replace any runtime
+    // moderation-recent, and mod-preflight. Discord defaults never replace any runtime
     // permission gate.
     assert_eq!(
         restricted.len(),
-        42,
-        "23 legacy restricted rows plus nineteen Next-only management commands"
+        43,
+        "23 legacy restricted rows plus twenty Next-only management commands"
     );
     tracing::subscriber::with_default(audit.clone(), || {
         for row in &restricted {
@@ -383,11 +387,12 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
 fn twilight_publication_permissions_equal_the_runtime_matrix() {
     use two_bot_core::command_permissions::{command_permission, COMMAND_PERMISSIONS};
 
-    assert_eq!(COMMAND_PERMISSIONS.len(), 52);
-    let router = InteractionRouter::new(all_on());
+    assert_eq!(COMMAND_PERMISSIONS.len(), 53);
+    let mut router = InteractionRouter::new(all_on());
+    router.enable_mod_preflight(PREFLIGHT_APP_ID);
     let defs = router.publish_set(&[]).unwrap();
     let commands = publish_commands(&defs);
-    assert_eq!(commands.len(), 47);
+    assert_eq!(commands.len(), 48);
     for command in commands {
         let row = command_permission(&command.name).unwrap();
         assert_eq!(

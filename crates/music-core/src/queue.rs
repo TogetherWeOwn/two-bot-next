@@ -69,19 +69,12 @@ impl Queue {
     /// Place the track in the next slot when `play_next` is set.
     pub fn add(&mut self, requester: u64, track: Track, play_next: bool) -> Result<(), AddError> {
         self.check_length(&track)?;
-        let requester = Some(requester);
-        let count = self
-            .upcoming
-            .iter()
-            .chain(&self.current)
-            .filter(|entry| entry.requester == requester)
-            .count();
-        if count >= self.limits.per_member {
+        if self.request_count(requester) >= self.limits.per_member {
             return Err(AddError::MemberCap);
         }
         let entry = Entry {
             track: Arc::new(track),
-            requester,
+            requester: Some(requester),
         };
         if play_next {
             self.upcoming.push_front(entry);
@@ -96,6 +89,14 @@ impl Queue {
         (!track.duration.is_zero() && track.duration <= self.limits.max_track_length)
             .then_some(())
             .ok_or(AddError::TrackLength)
+    }
+
+    fn request_count(&self, requester: u64) -> usize {
+        self.upcoming
+            .iter()
+            .chain(&self.current)
+            .filter(|entry| entry.requester == Some(requester))
+            .count()
     }
 
     fn push(&mut self, entry: Entry) {
@@ -172,6 +173,10 @@ impl Queue {
         self.bump();
     }
 
+    pub fn loop_mode(&self) -> LoopMode {
+        self.loop_mode
+    }
+
     pub fn seek(&mut self, position: Duration) -> bool {
         if self.current().is_none_or(|track| position > track.duration) {
             return false;
@@ -218,6 +223,17 @@ impl Queue {
 
     /// Rewind one track. Resume the interrupted track next, from its start.
     pub fn previous(&mut self) -> Option<&Track> {
+        let previous = self.previous.as_ref()?;
+        if previous
+            .requester
+            .is_some_and(|requester| self.request_count(requester) >= self.limits.per_member)
+            && !self
+                .upcoming
+                .iter()
+                .any(|queued| Arc::ptr_eq(&queued.track, &previous.track))
+        {
+            return None;
+        }
         let entry = self.previous.take()?;
         // A queue loop may already have put this exact entry back in rotation.
         self.upcoming

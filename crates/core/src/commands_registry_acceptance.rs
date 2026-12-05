@@ -15,7 +15,7 @@ fn core_commands_match_legacy_names() {
     // Guild-only, DM off (legacy `setDMPermission(false)`).
     assert!(core.iter().all(|c| !c.dm_permission));
     // `rank` and `help` have optional selectors, `reopen` a required one;
-    // `leaderboard` has a board choice, `welcome-preview` takes no options and
+    // `leaderboard` has a board choice, `welcome-preview` has a delivery check and
     // `game-mix` takes the three optional browse selectors pinned below.
     // Help stays open to everyone and names are not frozen to builtin choices.
     assert_eq!(core[0].options.len(), 1);
@@ -87,9 +87,12 @@ fn core_commands_match_legacy_names() {
         .map(|choice| (choice.name.as_str(), choice.value.as_str()))
         .collect();
     assert_eq!(choices, [("Games", "games"), ("Session", "session")]);
-    // The Next-only `welcome-preview` admin rendering takes no options and
-    // is gated on Manage Server.
-    assert!(core[5].options.is_empty());
+    // The Next-only `welcome-preview` delivery check is optional.
+    assert_eq!(core[5].options.len(), 1);
+    let delivery_check = &core[5].options[0];
+    assert_eq!(delivery_check.name, "check-delivery");
+    assert_eq!(delivery_check.kind, CommandOptionType::Boolean.as_u8());
+    assert!(delivery_check.required.is_none());
     assert_eq!(
         core[5].default_member_permissions,
         Some(PERM_MANAGE_GUILD.to_string())
