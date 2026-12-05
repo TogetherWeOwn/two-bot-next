@@ -31,6 +31,7 @@ use crate::now_playing::{self, CardConfig, Delivery, View};
 
 const IDLE: Duration = Duration::from_secs(300);
 const MAX_TRACK_LENGTH: Duration = Duration::from_secs(20 * 60);
+const MAX_UPCOMING: usize = 100;
 const SESSION: &str = "x-music-session";
 
 #[path = "session_autoplay.rs"]
@@ -71,6 +72,10 @@ enum Control {
     Pause,
     Resume,
     Skip,
+    Seek {
+        seconds: u16,
+    },
+    Previous,
     Stop,
     Remove {
         from: u8,
@@ -198,7 +203,7 @@ impl Session {
                     duration: Duration::from_millis(duration_ms),
                 };
                 music_nntune::recording_id(&track).map_err(|_| StatusCode::BAD_REQUEST)?;
-                if self.queue.upcoming().len() >= 100 {
+                if self.queue.upcoming().len() >= MAX_UPCOMING {
                     return Err(StatusCode::CONFLICT);
                 }
                 self.queue
@@ -211,12 +216,26 @@ impl Session {
             Control::Pause => self.paused = true,
             Control::Resume => self.paused = false,
             Control::Skip => {
-                self.attribution = None;
-                if let Some(job) = &mut self.job {
-                    job.frames = None;
-                }
                 self.queue.skip();
-                self.play += 1;
+                self.changed_track();
+            }
+            Control::Seek { seconds } => {
+                let position = Duration::from_secs(u64::from(seconds));
+                if self
+                    .queue
+                    .current()
+                    .is_none_or(|track| position >= track.duration)
+                    || !self.queue.seek(position)
+                {
+                    return Err(StatusCode::CONFLICT);
+                }
+                self.discard_frames();
+            }
+            Control::Previous => {
+                if self.queue.upcoming().len() >= MAX_UPCOMING || self.queue.previous().is_none() {
+                    return Err(StatusCode::CONFLICT);
+                }
+                self.changed_track();
             }
             Control::Stop => self.stop(),
             Control::Remove { from } => {
@@ -243,6 +262,16 @@ impl Session {
         self.pick = None;
         self.attribution = None;
         self.queue.stop();
+        self.discard_frames();
+    }
+
+    fn changed_track(&mut self) {
+        self.attribution = None;
+        self.play += 1;
+        self.discard_frames();
+    }
+
+    fn discard_frames(&mut self) {
         if let Some(job) = &mut self.job {
             job.frames = None;
         }
@@ -288,7 +317,8 @@ impl Session {
         if let Some(track) = self.queue.current().cloned() {
             let (send, frames) = mpsc::channel(16);
             let client = client.clone();
-            let done = runtime.spawn_blocking(move || stream::track(client, &track, send));
+            let start = self.queue.position().unwrap_or_default();
+            let done = runtime.spawn_blocking(move || stream::track(client, &track, start, send));
             self.job = Some(Job {
                 frames: Some(frames),
                 done,
@@ -351,6 +381,52 @@ fn queue_controls_edit_upcoming_tracks_and_share_the_member_cap() {
         })
         .unwrap();
     assert_ne!(session.queue.finish().unwrap().recording_mbid, id(0));
+}
+
+#[tokio::test]
+async fn seek_drops_buffered_audio_without_changing_the_play_and_previous_requeues() {
+    let mut session = Session::new();
+    for recording_mbid in ["first", "second"] {
+        session
+            .queue
+            .add(
+                1,
+                Track {
+                    recording_mbid: recording_mbid.to_owned(),
+                    duration: Duration::from_secs(30),
+                },
+                false,
+            )
+            .unwrap();
+    }
+    session.queue.start_next();
+    assert_eq!(session.apply(Control::Previous), Err(StatusCode::CONFLICT));
+    session.apply(Control::Skip).unwrap();
+    let play = session.play;
+    let (sender, frames) = mpsc::channel(1);
+    sender.try_send(vec![1]).unwrap();
+    session.job = Some(Job {
+        frames: Some(frames),
+        done: tokio::spawn(async { Ok(()) }),
+    });
+    session.apply(Control::Pause).unwrap();
+    assert_eq!(
+        session.apply(Control::Seek { seconds: 30 }),
+        Err(StatusCode::CONFLICT)
+    );
+    assert!(!sender.is_closed());
+    session.apply(Control::Seek { seconds: 10 }).unwrap();
+    assert!(session.paused && sender.is_closed() && session.job.is_some());
+    assert_eq!(session.queue.position(), Some(Duration::from_secs(10)));
+    assert_eq!(session.play, play);
+    session.apply(Control::Previous).unwrap();
+    assert_eq!(session.queue.position(), Some(Duration::ZERO));
+    assert_eq!(session.queue.current().unwrap().recording_mbid, "first");
+    assert_eq!(
+        session.queue.upcoming().next().unwrap().recording_mbid,
+        "second"
+    );
+    assert_ne!(session.play, play);
 }
 
 #[derive(Clone, Serialize)]
