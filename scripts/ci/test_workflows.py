@@ -6742,18 +6742,39 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertIn("steps.verify_disposable_postgres.outcome == 'success'", coverage["if"])
         sweep = coverage["run"].split("if selected sweep-nonignored; then\n", 1)[1].split("\nfi", 1)[0]
-        command, filters = sweep.split(" -- ", 1)
+        [sweep_command] = shell_logical_lines(sweep)
+        command, filters = sweep_command.split(" -- ", 1)
         self.assertIn('test_run "$COV" llvm-cov --workspace --lib --bins --tests', command)
         self.assertIn("--features two-bot-core/db --locked --no-fail-fast", command)
-        self.assertNotIn("--ignored", filters)
-        for suite in ("community_store", "presence_store", "game_activity_store", "inactivity_store"):
-            self.assertNotIn(suite, filters)
+        args = shlex.split(filters)
+        self.assertNotIn("--ignored", args)
+        skips = [
+            args[index + 1] if arg == "--skip" else arg.removeprefix("--skip=")
+            for index, arg in enumerate(args)
+            if arg == "--skip" or arg.startswith("--skip=")
+        ]
 
-        # The retired job never ran these two ignored community tests.
         stores = "\n".join(step.get("run", "") for step in jobs["ignored-db-stores"]["steps"])
-        for test in ("voice_session_start_end_round_trip_is_idempotent",
-                     "message_created_fact_round_trip_is_idempotent"):
-            self.assertIn(f"--lib community_store::tests::{test} -- --ignored", stores)
+        for suite in ("community_store", "presence_store", "game_activity_store", "inactivity_store"):
+            source = (ROOT / f"crates/core/src/{suite}.rs").read_text(encoding="utf-8")
+            ignored = {
+                _match_fn_name(source, _skip_trivia(source, mark.start()))
+                for mark in IGNORE_MARK.finditer(source)
+            }
+            self.assertNotIn(None, ignored, suite)
+            for name in sorted(ignored):
+                self.assertIn(f"--lib {suite}::tests::{name} -- --ignored", stores)
+
+            marks = list(re.finditer(r"^[ \t]*#\[(?:(?:::)?tokio::)?test\b", source, re.MULTILINE))
+            self.assertTrue(marks, f"no test attributes found in {suite}")
+            for mark in marks:
+                name = _match_fn_name(source, _skip_trivia(source, mark.start()))
+                self.assertIsNotNone(name, f"unrecognized test declaration in {suite}")
+                if name in ignored:
+                    continue
+                test_path = f"{suite}::tests::{name}"
+                for skip in skips:
+                    self.assertNotIn(skip, test_path, f"nonignored sweep excludes {test_path}")
 
     def test_runtime_postgres_wal_budget_is_bounded(self):
         # Keep the broader runtime-lane budget from main; the smaller target is
