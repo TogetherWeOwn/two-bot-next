@@ -14438,6 +14438,17 @@ async fn music_stays_unowned_while_the_gate_is_off_even_with_a_confirmed_receipt
             unreachable!();
         };
         (command.id, command.guild_id) = (Id::new(9002), Some(Id::new(GUILD)));
+        // Pin the precondition: the receipt does confirm `/music`, so only
+        // the closed gate can explain the refusal below.
+        assert_eq!(
+            runtime
+                .executor()
+                .command_identities()
+                .confirmed_name(&invocation)
+                .as_deref(),
+            Some("music"),
+            "autocomplete {suggest}"
+        );
         assert_eq!(
             (
                 runtime.music_owns_interaction(&invocation),
