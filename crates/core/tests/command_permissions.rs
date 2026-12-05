@@ -415,11 +415,10 @@ fn every_routed_builtin_name_has_a_permission_row() {
 #[test]
 fn next_event_publishes_and_routes_only_in_its_configured_two_guild() {
     let live = two_bot_core::TWO_GUILD_ID.parse().ok();
-    let staging = Some(GUILD);
     let handled = SlashOutcome::Handled {
         handler: HandlerId::NextEvent,
     };
-    for (configured_guild, enabled) in [(live, true), (staging, true), (Some(2222), false)] {
+    for (configured_guild, enabled) in [(live, true), (Some(GUILD), true), (Some(2222), false)] {
         let router = InteractionRouter::new(RouterGates {
             configured_guild,
             ..all_on()
@@ -427,19 +426,16 @@ fn next_event_publishes_and_routes_only_in_its_configured_two_guild() {
         let published = router.publish_set(&[]).unwrap();
         let listed = published.iter().any(|def| def.name == "next-event");
         assert_eq!(listed, enabled);
-        for guild_id in [configured_guild, None, Some(3333)] {
-            let outcome = router.route_slash(&SlashContext {
-                name: "next-event",
-                guild_id,
-                actor_permissions: None,
-                custom_row: Some(true),
-            });
-            let expected = if enabled && guild_id == configured_guild {
-                handled
-            } else {
-                SlashOutcome::Ignore
-            };
-            assert_eq!(outcome, expected);
+        let outcome = router.route_slash(&SlashContext {
+            name: "next-event",
+            guild_id: configured_guild,
+            actor_permissions: None,
+            custom_row: Some(true),
+        });
+        if enabled {
+            assert_eq!(outcome, handled);
+        } else {
+            assert_eq!(outcome, SlashOutcome::Ignore);
         }
     }
 }

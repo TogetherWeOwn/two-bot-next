@@ -637,10 +637,7 @@ pub fn core_commands() -> Vec<CommandDefinition> {
 pub(crate) const NEXT_EVENT_COMMAND: &str = "next-event";
 
 pub(crate) fn next_event_command() -> CommandDefinition {
-    CommandDefinition::new(
-        NEXT_EVENT_COMMAND,
-        "Privately link the next event you can open.",
-    )
+    CommandDefinition::new(NEXT_EVENT_COMMAND, "Link the next event privately.")
 }
 
 /// Discovery reply entry point, shared by the registry golden fixture.

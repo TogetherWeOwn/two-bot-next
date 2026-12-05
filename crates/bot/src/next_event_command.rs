@@ -67,6 +67,9 @@ async fn next_event(
         .await
         .ok()??;
     for Candidate { id, start, channel } in candidates {
+        if start <= OffsetDateTime::now_utc() {
+            continue;
+        }
         let permitted = match channel {
             None => true, // A guild-only external event needs current guild membership.
             Some((channel_id, kind)) => access
