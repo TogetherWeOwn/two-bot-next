@@ -9,16 +9,19 @@ const SIMPLE_ACTIONS = ["pause", "resume", "skip", "stop", "shuffle", "previous"
 export type PlayerCommand =
   | { action: typeof SIMPLE_ACTIONS[number] | "status" | "reverse_queue" | "clear_queue" }
   | { action: "remove"; from: number }
+  | { action: "remove_mine"; invoked_at_ms: number }
   | { action: "move"; from: number; to: number }
   | { action: "seek"; seconds: number }
   | { action: "loop"; mode: "off" | "track" | "queue" };
 
 export function playerCommand(action: unknown, fields: Record<string, unknown>): PlayerCommand | undefined {
-  const { from, to, mode, seconds } = fields;
+  const { from, to, mode, seconds, invoked_at_ms } = fields;
   const count = Object.keys(fields).length;
   const position = (value: unknown): value is number =>
     typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 100;
   if (action === "remove" && count === 1 && position(from)) return { action, from };
+  if (action === "remove_mine" && count === 1 && typeof invoked_at_ms === "number"
+    && Number.isSafeInteger(invoked_at_ms) && invoked_at_ms > 0) return { action, invoked_at_ms };
   if (action === "move" && count === 2 && position(from) && position(to)) return { action, from, to };
   if (action === "seek" && count === 1 && typeof seconds === "number"
     && Number.isInteger(seconds) && seconds >= 0 && seconds <= 1200) return { action, seconds };

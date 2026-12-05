@@ -435,6 +435,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
         ("pause", "Paused."),
         ("resume", "Resumed."),
         ("stop", stopped),
+        ("remove-mine", "Your pending requests are cleared."),
     ] {
         assert_eq!(said(name, Json::Null, None).await, done);
     }
@@ -482,6 +483,7 @@ async fn music_controls_sign_the_discord_options() {
             vec![position("from", 6)],
             json!({"action":"remove","from":6}),
         ),
+        ("remove-mine", vec![], json!({"action":"remove_mine"})),
         (
             "move",
             vec![position("to", 1), position("from", 6)],
@@ -554,8 +556,21 @@ async fn music_controls_sign_the_discord_options() {
         assert!(headers.starts_with(&format!("POST /internal/session/{route} HTTP/1.1")));
         assert!(headers.contains("x-music-signature:"));
         let mut body: Json = serde_json::from_str(body).unwrap();
-        for field in ["guild_id", "channel_id", "member_id", "expires_at_ms"] {
-            assert!(body.as_object_mut().unwrap().remove(field).is_some());
+        let fields = body.as_object_mut().unwrap();
+        for (field, value) in [("guild_id", "10"), ("channel_id", "20"), ("member_id", "7")] {
+            assert_eq!(fields.remove(field), Some(json!(value)));
+        }
+        let expires_at_ms = fields
+            .remove("expires_at_ms")
+            .and_then(|expires| expires.as_u64())
+            .unwrap();
+        if name == "remove-mine" {
+            let invoked_at_ms = fields
+                .remove("invoked_at_ms")
+                .and_then(|invoked| invoked.as_u64())
+                .unwrap();
+            assert_eq!(invoked_at_ms, requested_at_ms);
+            assert!(invoked_at_ms < expires_at_ms);
         }
         assert_eq!(body, expected);
     }
