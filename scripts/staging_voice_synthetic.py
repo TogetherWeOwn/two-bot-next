@@ -1005,8 +1005,14 @@ def observe_room_names(obs, session, guild, room_id, mark, move, pump, read_room
                     updated_at = time.monotonic()
             return interrupted or (echoed and updated_at is not None)
 
-        move(destination)
-        pump(ready, deadline)
+        try:
+            move(destination)
+            pump(ready, deadline)
+        finally:
+            # The return echo bounds dispatches buffered during the empty GET.
+            if index == 2 and (interrupted or not echoed):
+                readbacks[1] = None
+                obs["rename_latency_ms"][0] = None
         if interrupted or not echoed or updated_at is None:
             return None
         observed = readback(index)
@@ -1025,9 +1031,6 @@ def observe_room_names(obs, session, guild, room_id, mark, move, pump, read_room
     left = transition(1, None, EMPTY_NAME, 0)
     if left is not None and readbacks[1] and readbacks[1]["name"] == EMPTY_NAME:
         transition(2, room_id, OCCUPIED_NAME, left + RENAME_COOLDOWN_SECONDS)
-        if interrupted:
-            readbacks[1] = None
-            obs["rename_latency_ms"][0] = None
 
 
 def _exercise(args, token, restore_read):

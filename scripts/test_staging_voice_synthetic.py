@@ -1326,7 +1326,8 @@ class RoomNamingTest(unittest.TestCase):
     def run_scenario(self, *, return_after=305, update_guild=owned.GUILD,
                      update_room=owned.OWN, empty_echo=True, empty_name=synth.EMPTY_NAME,
                      extra_occupant=False, empty_read_error=None,
-                     between_names_occupant=False, late_occupant=False, gateway_closed=False):
+                     between_names_occupant=False, late_occupant=False,
+                     gateway_close_at=None, return_echo=True):
         names = (synth.OCCUPIED_NAME, synth.EMPTY_NAME)
 
         def update(name, room=owned.OWN, guild=owned.GUILD):
@@ -1347,7 +1348,8 @@ class RoomNamingTest(unittest.TestCase):
         if not empty_read_error:
             batches.append([
                 *([owned.voice_update(owned.OWN, user_id="901")] if between_names_occupant else []),
-                owned.voice_update(owned.OWN), update(names[0], update_room, update_guild),
+                *([owned.voice_update(owned.OWN)] if return_echo else []),
+                update(names[0], update_room, update_guild),
             ])
         batches.extend([
             [*([owned.voice_update(owned.OWN, user_id="901")] if late_occupant else []),
@@ -1361,9 +1363,11 @@ class RoomNamingTest(unittest.TestCase):
         def timed_pump(until, deadline):
             def receive(event):
                 nonlocal now
+                if gateway_close_at == "before_echo" and event["d"].get("user_id") == "901":
+                    raise ConnectionError("gateway closed before the echo")
                 if event["t"] == "CHANNEL_UPDATE":
                     empty = event["d"]["name"] == names[1]
-                    if gateway_closed and not empty:
+                    if gateway_close_at == "after_echo" and not empty:
                         raise ConnectionError("gateway closed the session")
                     now = 100 + (0.5 if empty else return_after)
                     fake.rooms[owned.OWN]["name"] = empty_name if empty else names[0]
@@ -1407,11 +1411,18 @@ class RoomNamingTest(unittest.TestCase):
                 self.assertEqual(verdicts["delete"], "PASS")
 
     def test_unconfirmed_return_preserves_prior_readbacks(self):
-        for overrides in ({"late_occupant": True}, {"gateway_closed": True}):
+        for overrides, empty_verdict in (
+            ({"late_occupant": True}, "PASS"),
+            ({"gateway_close_at": "after_echo"}, "PASS"),
+            ({"gateway_close_at": "before_echo", "between_names_occupant": True}, "FAIL"),
+            ({"return_echo": False}, "FAIL"),
+        ):
             with self.subTest(**overrides):
                 code, evidence, _ = self.run_scenario(**overrides)
                 self.assertEqual(code, 1)
-                self.assertEqual(owned.verdicts(evidence)["empty-room-rename"], "PASS")
+                self.assertEqual(owned.verdicts(evidence)["empty-room-rename"], empty_verdict)
+                if empty_verdict == "FAIL":
+                    self.assertIsNone(evidence["room_naming"]["readbacks"][1])
                 self.assertEqual(owned.verdicts(evidence)["occupied-room-return"], "FAIL")
                 self.assertIsNone(evidence["room_naming"]["readbacks"][2])
 
