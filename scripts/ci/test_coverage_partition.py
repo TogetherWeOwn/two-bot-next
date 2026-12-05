@@ -170,6 +170,32 @@ class RunnerExecutionTests(unittest.TestCase):
         self.assertEqual(self.run_runner("0/2", fake_exit="101").returncode, 101)
         self.assertEqual(self.run_runner("", fake_exit="101").returncode, 101)
 
+    def test_only_ignored_sweep_defers_member_moderation_binary(self):
+        build = self.binary.parent / "build"
+        fixture_path = Path("b16cc71a11f8fffd/out/member_moderation_db-b16cc71a11f8fffd")
+        moderation = build / "two-bot-core" / fixture_path
+        moderation.parent.mkdir(parents=True)
+        self.binary.rename(moderation)
+        self.binary = moderation
+        with unittest.mock.patch.dict(os.environ, {"TWO_COV_SKIP_MEMBER_MODERATION_DB": "1"}):
+            for partition in ("", "0/2", "1/2"):
+                result = self.run_runner(partition, "--ignored")
+                self.assertEqual((result.returncode, self.ran()), (0, []), result.stderr)
+                self.assertIn("reserved for a dedicated coverage leg", result.stdout)
+            self.assertEqual(self.run_runner("0/1").returncode, 0)
+            self.assertIn("a::one", self.ran())
+            other_crate = build / "two-bot-store" / fixture_path
+            other_crate.parent.mkdir(parents=True)
+            audit = moderation.with_name("member_audit_suppression_db-b16cc71a11f8fffd")
+            for other in (other_crate, audit):
+                os.link(moderation, other)
+                self.binary = other
+                self.assertEqual(self.run_runner("0/1", "--ignored").returncode, 0)
+                self.assertEqual(self.ran(), ["db::slow", "db::slower"])
+        self.binary = moderation
+        self.assertEqual(self.run_runner("", "--ignored").returncode, 0)
+        self.assertEqual(self.ran(), ["db::slow", "db::slower"])
+
     def test_malformed_partition_or_missing_inventory_fails_closed_without_running(self):
         for partition, inventory in (("2/2", "inventory.tsv"), ("0/2", "")):
             result = self.run_runner(partition, inventory=inventory)
@@ -304,6 +330,7 @@ class LegsStepTests(unittest.TestCase):
                         'echo "${TWO_COV_PARTITION-unset}|'
                         '${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER-unset}|$*" >> "$CALLS"\n'
                         'printf "database=%s\\n" "$TWO_TEST_DATABASE_URL"\n'
+                        'if [ "${TWO_COV_SKIP_MEMBER_MODERATION_DB:-}" = 1 ]; then echo skip-moderation; fi\n'
                         '[[ " $* " != *" --test ${FAIL_TARGET:-} "* ]]'),
             }
             for name, body in stubs.items():
@@ -350,6 +377,26 @@ class LegsStepTests(unittest.TestCase):
                         f"database=postgres://agent_test{password}@agent-testdb:5432/agent_test",
                     ])
                     self.assertEqual(run.returncode, int(bool(failure)), run.stderr)
+
+    def test_member_moderation_leg_runs_once_and_fails_shard_on_error(self):
+        legs = "sweep-ignored:1/2 core-member_moderation_db"
+        command = (
+            "llvm-cov --no-report -p two-bot-core --features db --locked "
+            "--test member_moderation_db -- --ignored --test-threads=1 --skip regenerate_reference_docs"
+        )
+        for failure in ("", "member_moderation_db"):
+            with self.subTest(failure=failure):
+                run, calls = self.run_step(legs, FAIL_TARGET=failure)
+                self.assertEqual([(part, args) for part, _, args in calls if part == ""], [("", command)])
+                self.assertEqual(run.stdout.splitlines(), [
+                    f"database={self.bootstrap_url}",
+                    "skip-moderation",
+                    "database=postgres://agent_test:@agent-testdb:5432/agent_test",
+                ])
+                self.assertEqual(run.returncode, int(bool(failure)), run.stderr)
+                if failure:
+                    self.assertIn("tests failed in a gating coverage run", run.stderr)
+                    self.assertIn("gating coverage tests failed", run.stderr)
 
     def test_partitioned_shard_runs_only_its_sweep_partitions(self):
         run, calls = self.run_step("sweep-nonignored:1/6 sweep-ignored:4/6")
