@@ -1,4 +1,4 @@
-use std::{fs::OpenOptions, io::Write, path::Path};
+use std::{fs::OpenOptions, io::Write, path::Path, process::Command};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use twilight_model::id::{marker::MessageMarker, Id};
 use two_bot_cutover::{
@@ -26,6 +26,9 @@ async fn main() -> std::process::ExitCode {
 
 async fn run() -> Result<(), String> {
     let args = Args::parse(&std::env::args().skip(1).collect::<Vec<_>>());
+    if args.has("check-statbot-capture") {
+        return require_capture().map_err(|e| e.to_string());
+    }
     if let Some(mode) = args.get("protected-history") {
         return protected_history(&args, mode).await;
     }
@@ -187,6 +190,46 @@ async fn apply_history_page(
     ))
 }
 
+fn require_capture() -> Result<(), HistoryError> {
+    let response = Command::new("/usr/bin/curl")
+        .env_clear()
+        .args([
+            "-q",
+            "-fsS",
+            "--proto",
+            "=https",
+            "--max-time",
+            "5",
+            "--max-filesize",
+            "65536",
+            "--write-out",
+            "\n%{http_code}",
+            "https://two-bot-next-production.5150.workers.dev/readyz",
+        ])
+        .output()
+        .map_err(|_| HistoryError::CaptureUnavailable)?;
+    if response.status.success() && capture_ready(&response.stdout) {
+        Ok(())
+    } else {
+        Err(HistoryError::CaptureUnavailable)
+    }
+}
+
+fn capture_ready(output: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Readiness {
+        statbot_capture_active: bool,
+    }
+    output
+        .split_last_chunk::<4>()
+        .is_some_and(|(body, status)| {
+            status == b"\n200"
+                && body.len() <= 65_536
+                && serde_json::from_slice::<Readiness>(body)
+                    .is_ok_and(|ready| ready.statbot_capture_active)
+        })
+}
+
 fn write_history_summary(summary: std::fmt::Arguments<'_>) -> Result<(), String> {
     writeln!(std::io::stdout().lock(), "{summary}")
         .map_err(|_| "Cannot write history summary.".into())
@@ -304,6 +347,18 @@ mod tests {
         assert_eq!(scope.cursor(copy.pool()).await.unwrap(), None);
         live.close().await.unwrap();
         copy.close().await.unwrap();
+    }
+
+    #[test]
+    fn only_a_live_production_capture_readiness_reply_passes() {
+        for reply in [
+            b"{\"statbot_capture_active\":false}\n200".as_slice(),
+            b"{\"statbot_capture_active\":true}\n302",
+            b"{\"statbot_capture_active\":false,\"statbot_capture_active\":true}\n200",
+        ] {
+            assert!(!capture_ready(reply));
+        }
+        assert!(capture_ready(b"{\"statbot_capture_active\":true}\n200"));
     }
 
     #[test]

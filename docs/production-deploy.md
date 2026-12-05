@@ -258,8 +258,18 @@ production drill record.
 
 ## Automatic promotion
 
-A green staging commit reaches production with nobody dispatching it. The
-workflow starts on every completed `deploy-staging` run and every completed
+Keep `PRODUCTION_AUTO_PROMOTE_DISABLED=true` while Statbot capture is live.
+Dispatch `pipeline benchmark` with `statbot_capture=true` while the staged
+release commit is the head of protected `main`. After the run and its
+`capture-budget` job succeed on attempt 1, dispatch `deploy-production` from
+protected `main` with the full release `sha`, `enable_statbot_capture=true`,
+and the numeric benchmark run ID as `statbot_budget_run_id`. Keep the other
+inputs at their defaults, including `takeover=true` and `cutover_hold=false`.
+The protected rollback restores the pinned Worker version and container image
+together, including their capture bindings.
+
+While Statbot capture is off, a green staging commit can reach production
+automatically. The workflow starts on every completed `deploy-staging` and
 `check` run on `main`, and once daily as a backstop (a missed trigger, an
 expired hold, an incident pause). Staging and CI finish in either order on the
 same commit (on 10-20 staging went green ~23 minutes before CI, and 12 promotions
@@ -1121,6 +1131,8 @@ equals this run's `<run id>-<run attempt>`, **and** its `deploy_id` equals this
 run's deploy ID: the build ID and deploy ID prove the intended container serves,
 not a previous build of the same SHA still draining. Rollback mode checks the revision
 only, because the serving version was built by an older run.
+The `/readyz` field `statbot_capture_active` requires a ready gateway and both
+configured capture writers to be running with no known capture loss in this process.
 
 | `/readyz` answer | Result |
 |---|---|
