@@ -213,7 +213,7 @@ class PlannerExecutionTests(unittest.TestCase):
             with self.subTest(count=count):
                 shards = planner.execution_shards(result, count)
                 tokens = [token for shard in shards for token in shard]
-                for sweep in planner.ALWAYS_ON_LEGS:
+                for sweep in planner.SWEEP_LEGS:
                     parts = sorted(t for t in tokens if t.startswith(sweep + ":"))
                     self.assertEqual(parts, sorted(f"{sweep}:{k}/{count}" for k in range(count)))
                     self.assertNotIn(sweep, tokens)
@@ -250,6 +250,7 @@ class LegsStepTests(unittest.TestCase):
         [step] = [step for step in workflow["jobs"]["coverage-shard"]["steps"]
                   if step.get("id") == "legs"]
         cls.script = step["run"]
+        cls.bootstrap_url = step["env"]["TWO_TEST_DATABASE_URL"]
 
     def run_step(self, legs, planned="", **extra_env):
         with tempfile.TemporaryDirectory() as temp:
@@ -263,7 +264,9 @@ class LegsStepTests(unittest.TestCase):
                         '[[ "$*" == *" --exact "* && -z "${NO_RECEIPT:-}" ]] && echo "test '
                         'self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals ... ok"\n'
                         'echo "${TWO_COV_PARTITION-unset}|'
-                        '${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER-unset}|$*" >> "$CALLS"'),
+                        '${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER-unset}|$*" >> "$CALLS"\n'
+                        'printf "database=%s\\n" "$TWO_TEST_DATABASE_URL"\n'
+                        '[[ " $* " != *" --test ${FAIL_TARGET:-} "* ]]'),
             }
             for name, body in stubs.items():
                 Path(temp, name).write_text(f"#!/bin/bash\n{body}\n")
@@ -271,6 +274,7 @@ class LegsStepTests(unittest.TestCase):
             env = dict(os.environ, PATH=f"{temp}:{os.environ['PATH']}", COV_STUB=f"{temp}/cov",
                        RUNNER_TEMP=temp, GITHUB_WORKSPACE=temp, SHARD_LEGS=legs, SHARD_INDEX="0",
                        CALLS=str(calls), PAPERCLIP_RUN_SCRATCH_DIR=f"{temp}/scratch", PLANNED_LEGS=planned,
+                       TWO_TEST_DATABASE_URL=self.bootstrap_url,
                        **extra_env)
             env.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER", None)
             run = subprocess.run(["bash", "-c", self.script], env=env, capture_output=True,
@@ -283,6 +287,31 @@ class LegsStepTests(unittest.TestCase):
                 for part, runner, args in calls
                 if args.startswith("llvm-cov --workspace --lib --bins --tests")
                 and "-- property_" not in args}
+
+    def test_cutover_db_legs_preserve_runtime_settings_and_fail_closed(self):
+        # Pin the former runtime steps' default features, locked test targets
+        # and libtest modes. The game report is the only non-ignored inventory.
+        cases = {
+            "legacy_verify_db": ("", "--ignored "),
+            "legacy_tls_fence": ("", "--ignored "),
+            "staging_migrate_db": ("", "--ignored "),
+            "raid_list_db": (":", "--ignored "),
+            "reengagement_list_db": (":", "--ignored "),
+            "game_activity_report_db": (":", ""),
+        }
+        for target, (password, mode) in cases.items():
+            command = (
+                f"llvm-cov --no-report -p two-bot-cutover --test {target} --locked -- "
+                f"{mode}--test-threads=1 --skip regenerate_reference_docs"
+            )
+            for failure in ("", target):
+                with self.subTest(target=target, failure=bool(failure)):
+                    run, calls = self.run_step(f"cutover-{target}", FAIL_TARGET=failure)
+                    self.assertEqual([(part, args) for part, _, args in calls], [("", command)])
+                    self.assertEqual(run.stdout.splitlines(), [
+                        f"database=postgres://agent_test{password}@agent-testdb:5432/agent_test",
+                    ])
+                    self.assertEqual(run.returncode, int(bool(failure)), run.stderr)
 
     def test_partitioned_shard_runs_only_its_sweep_partitions(self):
         run, calls = self.run_step("sweep-nonignored:1/6 sweep-ignored:4/6")
