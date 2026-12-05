@@ -280,15 +280,24 @@ async fn retry_after_must_fit_the_remaining_range_and_play_budgets() {
 
 #[test]
 fn retry_after_accepts_http_dates_and_bounds_overflowing_delays() {
+    let response_date = UNIX_EPOCH + Duration::from_secs(784_111_777);
+    let delay = Duration::from_secs(2);
     let mut headers = header::HeaderMap::new();
     headers.insert(
         header::RETRY_AFTER,
         header::HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
     );
-    assert_eq!(retry_after(&headers), Some(Duration::ZERO));
+    assert_eq!(retry_after(&headers, response_date - delay), Some(delay));
+    assert_eq!(
+        retry_after(&headers, response_date + delay),
+        Some(Duration::ZERO)
+    );
     headers.insert(
         header::RETRY_AFTER,
         header::HeaderValue::from_static("18446744073709551616"),
     );
-    assert_eq!(retry_after(&headers), Some(Duration::from_secs(u64::MAX)));
+    assert_eq!(
+        retry_after(&headers, response_date),
+        Some(Duration::from_secs(u64::MAX))
+    );
 }

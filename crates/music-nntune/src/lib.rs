@@ -437,7 +437,7 @@ impl Playback {
                         | StatusCode::SERVICE_UNAVAILABLE
                         | StatusCode::GATEWAY_TIMEOUT
                 ) {
-                    after = retry_after(response.headers());
+                    after = retry_after(response.headers(), SystemTime::now());
                     return Err(Error::Status(status));
                 }
                 checked_range(response, offset, end).await
@@ -460,13 +460,13 @@ impl Playback {
     }
 }
 
-fn retry_after(headers: &header::HeaderMap) -> Option<Duration> {
+fn retry_after(headers: &header::HeaderMap, received_at: SystemTime) -> Option<Duration> {
     let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
     if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
         return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
     }
     let at = httpdate::parse_http_date(value).ok()?;
-    Some(at.duration_since(SystemTime::now()).unwrap_or_default())
+    Some(at.duration_since(received_at).unwrap_or_default())
 }
 
 async fn checked_range(response: Response, offset: u64, end: u64) -> Result<(Vec<u8>, u64), Error> {
