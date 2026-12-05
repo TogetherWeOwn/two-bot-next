@@ -1022,6 +1022,8 @@ pub async fn profile(
 
 /// Read the command's lifetime rank and seeding line under the same visibility
 /// snapshot. Hidden members also disappear from the visible rank denominator.
+/// A point lookup supplies the target XP while one pass counts visible members
+/// and the subset that ranks ahead of the target.
 pub async fn visible_rank(
     pool: &PgPool,
     guild_id: &str,
@@ -1029,30 +1031,31 @@ pub async fn visible_rank(
     at_ms: i64,
 ) -> Result<Option<(u64, Option<u64>, u64, VoiceSeedingRank)>, LevelingStoreError> {
     let row: Option<(i64, Option<i64>, i64, i32, i32, bool)> = sqlx::query_as(
-        "WITH hidden AS (
-             SELECT member_id FROM member_leaderboard_opt_outs WHERE guild_id = $1
-         ), visible_levels AS (
-             SELECT l.member_id, l.xp FROM member_levels l WHERE l.guild_id = $1
-               AND NOT EXISTS (SELECT FROM hidden h WHERE h.member_id = l.member_id)
-         ), visibility AS (
+        "WITH visibility AS (
              SELECT NOT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
                 AND NOT EXISTS (SELECT FROM member_exclusions WHERE guild_id = $1 AND member_id = $2)
                 AS show_seeding
          )
          SELECT COALESCE(m.xp, 0),
-                CASE WHEN m.member_id IS NOT NULL THEN
-                    (SELECT COUNT(*) + 1 FROM visible_levels
-                     WHERE xp > m.xp OR (xp = m.xp AND member_id < $2)) END,
-                (SELECT COUNT(*) FROM visible_levels),
+                CASE WHEN m.member_id IS NOT NULL THEN tally.ahead + 1 END,
+                tally.member_count,
                 COALESCE(s.rooms_sparked_lifetime, 0),
                 CASE WHEN s.last_qualified_day >= ($3::text::timestamptz AT TIME ZONE 'UTC')::date - 1
                      THEN s.current_streak_days ELSE 0 END,
                 show_seeding AND EXISTS (SELECT FROM member_badges
                         WHERE guild_id = $1 AND member_id = $2 AND badge_key = 'founding_regular')
          FROM visibility
-         LEFT JOIN visible_levels m ON m.member_id = $2
+         LEFT JOIN member_levels m ON m.guild_id = $1 AND m.member_id = $2
+         CROSS JOIN LATERAL (
+             SELECT COUNT(*) FILTER (WHERE l.xp > m.xp OR (l.xp = m.xp AND l.member_id < $2)) AS ahead,
+                    COUNT(*) AS member_count
+             FROM member_levels l WHERE l.guild_id = $1
+               AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs h
+                               WHERE h.guild_id = $1 AND h.member_id = l.member_id)
+         ) AS tally
          LEFT JOIN member_voice_seeding_stats s ON s.guild_id = $1 AND s.member_id = $2 AND show_seeding
-         WHERE NOT EXISTS (SELECT FROM hidden WHERE member_id = $2)",
+         WHERE NOT EXISTS (SELECT FROM member_leaderboard_opt_outs
+                           WHERE guild_id = $1 AND member_id = $2)",
     )
     .bind(guild_id)
     .bind(member_id)

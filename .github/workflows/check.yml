@@ -3504,6 +3504,7 @@ jobs:
           load: true
           push: false
           tags: ${{ env.IMAGE }}
+          build-args: BOT_BUILD_REVISION=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || 'unknown' }}
           cache-from: ${{ steps.cache_scope.outputs.trusted-cache == 'true' && 'type=gha,scope=two-bot-runtime-amd64' || '' }}
           cache-to: type=gha,mode=max,scope=two-bot-runtime-amd64
       - name: Runtime contract and size budgets
@@ -3534,6 +3535,33 @@ jobs:
             grep -F "exceeds size budget" "$log"
             printf 'PASS: deliberate %s budget violation rejected\n' "$budget"
           done
+      - name: Save tested main runtime image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: deploy-image
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # GitHub expression comparisons are case-insensitive.
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then exit 0; fi
+          out="$RUNNER_TEMP/two-bot-runtime"
+          mkdir "$out"
+          test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "$IMAGE_ID"
+          docker image save "$IMAGE" | gzip -1 > "$out/image.tar.gz"
+          printf '%s\n' "$IMAGE_ID" > "$out/image-id"
+          echo 'saved=true' >> "$GITHUB_OUTPUT"
+      - name: Publish tested main runtime image
+        if: steps.deploy-image.outputs.saved == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: two-bot-runtime-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/two-bot-runtime/image.tar.gz
+            ${{ runner.temp }}/two-bot-runtime/image-id
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
       - name: Remove only this run's smoke image
         if: ${{ always() }}
         run: |
