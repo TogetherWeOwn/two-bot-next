@@ -6925,30 +6925,41 @@ class WorkflowTests(unittest.TestCase):
                          "always() && !cancelled() && steps.bind.outcome == 'success'")
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-        plan_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store"]
+        moderation = "core-member_moderation_db"
+        other_legs = ["sweep-nonignored", "sweep-ignored", "core-feeds_store"]
+        plan_legs = other_legs + [moderation]
         paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
                   ["sweep-extras"]]
-        for shards, code in ((paired + [["core-feeds_store"]], 0), (paired, 1),
-                             (paired[:1] + paired[2:] + [["core-feeds_store"]], 1),
-                             (paired[:1] + [["sweep-nonignored:0/2", "sweep-ignored:1/2"]] + paired[2:]
-                              + [["core-feeds_store"]], 1),
-                             (paired + [["core-feeds_store"], ["core-feeds_store"]], 1),
-                             (paired[:2] + [["core-feeds_store"]], 1),
-                             (paired + [["sweep-extras"], ["core-feeds_store"]], 1),
-                             (paired[:2] + [["sweep-extras", "core-feeds_store"]], 1),
-                             (paired + [["sweep-extras:0/1"], ["core-feeds_store"]], 1),
-                             ([["sweep-nonignored:0/1", "sweep-ignored:0/1"], ["sweep-extras"],
-                               ["core-feeds_store"]], 1),
-                             # Each invalid sweep layout keeps a valid extras
-                             # shard, so only its own defect can fail it.
-                             ([["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:0/2"],
-                               ["sweep-ignored:0/2", "core-feeds_store"], ["sweep-extras"]], 1),
-                             ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"], ["sweep-extras"]], 1),
-                             ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"],
-                               ["sweep-extras"]], 1)):
-            with tempfile.TemporaryDirectory() as directory, self.subTest(shards=shards):
+        sweep_cases = (
+            (paired + [["core-feeds_store"]], 0),
+            (paired, 1),
+            (paired[:1] + paired[2:] + [["core-feeds_store"]], 1),
+            (paired[:1] + [["sweep-nonignored:0/2", "sweep-ignored:1/2"]] + paired[2:]
+             + [["core-feeds_store"]], 1),
+            (paired + [["core-feeds_store"], ["core-feeds_store"]], 1),
+            (paired[:2] + [["core-feeds_store"]], 1),
+            (paired + [["sweep-extras"], ["core-feeds_store"]], 1),
+            (paired[:2] + [["sweep-extras", "core-feeds_store"]], 1),
+            (paired + [["sweep-extras:0/1"], ["core-feeds_store"]], 1),
+            ([["sweep-nonignored:0/1", "sweep-ignored:0/1"], ["sweep-extras"], ["core-feeds_store"]], 1),
+            # Keep the extras shard valid so each malformed sweep fails on its own defect.
+            ([["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:0/2"],
+              ["sweep-ignored:0/2", "core-feeds_store"], ["sweep-extras"]], 1),
+            ([["sweep-nonignored", "sweep-ignored", "core-feeds_store"], ["sweep-extras"]], 1),
+            ([["sweep-nonignored:0/1000000000", "sweep-ignored:0/1", "core-feeds_store"],
+              ["sweep-extras"]], 1),
+        )
+        cases = [(plan_legs, shards + [[moderation]], code) for shards, code in sweep_cases]
+        # Keep the plan and matrix in agreement so only the moderation count can fail.
+        cases.extend([
+            (other_legs, paired + [["core-feeds_store"]], 1),
+            (plan_legs + [moderation], paired + [["core-feeds_store"], [moderation], [moderation]], 1),
+        ])
+        for expected_legs, shards, code in cases:
+            with tempfile.TemporaryDirectory() as directory, self.subTest(legs=expected_legs, shards=shards):
                 Path(directory, "plan.json").write_text(json.dumps(
-                    {"legs": plan_legs, "shards": [plan_legs], "execution": shards, "widened": True, "reason": "t"}))
+                    {"legs": expected_legs, "shards": [expected_legs], "execution": shards,
+                     "widened": True, "reason": "t"}))
                 result = subprocess.run([sys.executable, "-c", script], cwd=directory, capture_output=True,
                                         env=dict(os.environ, GITHUB_OUTPUT=f"{directory}/out",
                                                  SWEEP_PARTITIONS="2"), timeout=15)
