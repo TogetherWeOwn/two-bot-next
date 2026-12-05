@@ -8,7 +8,7 @@ import { fetchLyrics, fetchLyricsForDisplay, followLyrics, lyricPage, lyricsEnab
 import { listenMetadata, playbackUuid, type PlaybackReport } from "./listen.ts";
 import { hasListenBrainzToken, Scrobbler } from "./scrobbler.ts";
 import { SNOWFLAKE } from "./discord-ids.ts";
-import type { DiscordFollowups } from "./discord-followups.ts";
+import type { DiscordFollowups, FollowupOutcome } from "./discord-followups.ts";
 import { canManageQueue, historyPage, historyRequest, queueComponents, queueControl, trackTitle } from "./history.ts";
 
 export { SNOWFLAKE } from "./discord-ids.ts";
@@ -509,19 +509,36 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return now < press.until && this.#rows("INSERT INTO presses VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id", press.id, press.until).length === 1;
   }
 
-  /** Start an ephemeral view only for a live card and a member in its voice channel. */
-  async lyricView(press: Press, token: string): Promise<void> {
+  /** Report the initial ephemeral edit to the HTTP caller while the live view continues here. */
+  async lyricView(press: Press, token: string): Promise<FollowupOutcome | undefined> {
     const { guild, identity, channel, user, message } = press;
     const app = this.env[`MUSIC_BOT_APP_${identity}`];
     if (!app || !lyricsEnabled(this.env) || !this.#claimPress(press)) return;
-    const edit = (text: string, initial = true) => this.env.DISCORD_FOLLOWUPS.editLyrics(app, token, text, initial);
     const marker = press.customId.split(":")[1] ?? "";
     const [slot] = this.#rows<Slot>(`SELECT slots.* FROM slots JOIN cards USING (identity, epoch, channel)
       WHERE identity = ? AND channel = ? AND marker = ? AND message = ? AND ended IS NULL
       AND expires > ? AND stopping = 0 AND identity <= ?`, identity, channel, marker, message, Date.now(), poolSize(this.env));
-    if (!slot) { await edit(ENDED); return; }
     const key = `${identity}:${user}`;
-    if (this.#lyricViews.has(key) || this.#lyricViews.size >= 8) { await edit(LYRICS_UNAVAILABLE); return; }
+    let settleInitial: (outcome: FollowupOutcome | undefined) => void = () => {};
+    const first = new Promise<FollowupOutcome | undefined>((resolve) => { settleInitial = resolve; });
+    const edit = async (text: string, initial: boolean) => {
+      if (!initial) return this.env.DISCORD_FOLLOWUPS.editLyrics(app, token, text, false);
+      try {
+        const outcome = await this.env.DISCORD_FOLLOWUPS.editLyricsOutcome(app, token, text);
+        settleInitial(outcome);
+        return outcome === "success";
+      } catch {
+        settleInitial("rpc_failure");
+        throw new Error("lyrics follow-up RPC failed");
+      }
+    };
+    // A playback failure before the first edit makes the fallback the initial delivery.
+    // Later fallbacks preserve the first result already reported to the caller.
+    const fallback = () => edit(LYRICS_UNAVAILABLE, true).catch(() => false);
+    if (!slot || this.#lyricViews.has(key) || this.#lyricViews.size >= 8) {
+      await edit(slot ? LYRICS_UNAVAILABLE : ENDED, true).catch(fallback);
+      return first;
+    }
     this.#lyricViews.add(key);
     this.ctx.waitUntil((async () => {
       const bot = this.#bot(identity);
@@ -532,7 +549,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
           identity, room.epoch, Date.now(), poolSize(this.env));
         return live ? readPosition(await bot.lyricPosition(room, Math.min(live.expires!, Date.now() + 2_500))) : null;
       }, edit, press.until + 9 * MINUTE); // End one minute before Discord's 15-minute token expiry.
-    })().catch(() => edit(LYRICS_UNAVAILABLE).catch(() => false)).finally(() => this.#lyricViews.delete(key)));
+    })().catch(fallback).finally(() => {
+      settleInitial(undefined);
+      this.#lyricViews.delete(key);
+    }));
+    return first;
   }
 
   async #play(body: Uint8Array): Promise<Response> {
@@ -598,7 +619,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       if (typeof guild !== "string" || typeof channel !== "string" || !SNOWFLAKE.test(channel)
         || typeof member !== "string" || !SNOWFLAKE.test(member) || !command
         || (action === "queue" || lyrics ? !Number.isSafeInteger(page) || page < 1 || page > 100 : page !== undefined)
-        || !Number.isSafeInteger(expires) || expires > Date.now() + SESSION_WINDOW_MS) return reject(400);
+        || !Number.isSafeInteger(expires) || expires > Date.now() + SESSION_WINDOW_MS
+        || command.action === "remove_mine" && command.invoked_at_ms >= expires) return reject(400);
       if (expires <= Date.now()) return reject(408);
       this.#bind(guild);
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE channel = ?", channel);

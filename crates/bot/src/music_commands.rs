@@ -88,6 +88,7 @@ pub enum Control {
     Previous,
     Stop,
     Remove(u8),
+    RemoveMine { invoked_at_ms: u64 },
     Move { from: u8, to: u8 },
     Shuffle,
     Loop(LoopMode),
@@ -436,6 +437,10 @@ impl MusicControl for SignedMusic {
                     body["action"] = "remove".into();
                     body["from"] = (*from).into();
                 }
+                Control::RemoveMine { invoked_at_ms } => {
+                    body["action"] = "remove_mine".into();
+                    body["invoked_at_ms"] = (*invoked_at_ms).into();
+                }
                 Control::Move { from, to } => {
                     body["action"] = "move".into();
                     body["from"] = (*from).into();
@@ -727,6 +732,9 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             ("previous", ..) => Control::Previous,
             ("stop", ..) => Control::Stop,
             ("remove", ..) => Control::Remove(position("from")?),
+            ("remove-mine", ..) => Control::RemoveMine {
+                invoked_at_ms: interaction_timestamp_ms(interaction.id.get()),
+            },
             ("move", ..) => Control::Move {
                 from: position("from")?,
                 to: position("to")?,
@@ -930,6 +938,7 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
         Control::Previous => "Returning to the previous song.",
         Control::Stop => "Stopping playback and leaving the channel.",
         Control::Remove(_) => "Removed from the queue.",
+        Control::RemoveMine { .. } => "Your pending requests are cleared.",
         Control::Move { .. } => "Moved in the queue.",
         Control::Shuffle => "Shuffled the queue.",
         Control::Loop(_) => "Repeat mode updated.",
@@ -940,7 +949,11 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
         Control::Seek(_) | Control::Previous => {
             "Couldn't confirm the playback change. Check what's playing before trying again."
         }
-        Control::PlayNext(_) | Control::Remove(_) | Control::Move { .. } | Control::Shuffle => {
+        Control::PlayNext(_)
+        | Control::Remove(_)
+        | Control::RemoveMine { .. }
+        | Control::Move { .. }
+        | Control::Shuffle => {
             "Couldn't confirm the queue change. Check the queue before trying again."
         }
         _ => UNAVAILABLE,
@@ -1000,9 +1013,13 @@ const _: () = assert!(TIMEOUT.as_millis() < MAX_SEARCH_TTL.as_millis());
 /// Time left in Discord's three-second autocomplete window, timed from the
 /// interaction ID's creation so gateway delay counts.
 fn window_left(id: u64, now: SystemTime) -> Duration {
-    let created = UNIX_EPOCH + Duration::from_millis((id >> 22) + DISCORD_EPOCH_MS);
+    let created = UNIX_EPOCH + Duration::from_millis(interaction_timestamp_ms(id));
     let left = (created + Duration::from_secs(3)).duration_since(now);
     left.unwrap_or_default().min(Duration::from_secs(3))
+}
+
+fn interaction_timestamp_ms(id: u64) -> u64 {
+    (id >> 22) + DISCORD_EPOCH_MS
 }
 
 /// Autocomplete time kept for the reply after a search.
