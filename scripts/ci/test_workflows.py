@@ -7817,6 +7817,22 @@ class WorkflowTests(unittest.TestCase):
                             self.assertRegex(matches[0], r"-- --(?:include-)?ignored(?: |$)")
                             self.assertNotIn("--ignore-run-fail", matches[0])
 
+    def test_cutover_db_targets_have_no_duplicate_required_lane(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        cutover_targets = (
+            "raid_list_db", "reengagement_list_db", "game_activity_report_db",
+            "legacy_verify_db", "legacy_tls_fence", "staging_migrate_db",
+        )
+        for job_id, job in jobs.items():
+            if job_id == "coverage-shard":
+                continue
+            for step in job.get("steps", []):
+                for target in cutover_targets:
+                    self.assertNotRegex(
+                        step.get("run", ""), rf"--test\s+{target}\b",
+                        f"{job_id} duplicates the coverage leg for {target}",
+                    )
+
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
         step = next(
