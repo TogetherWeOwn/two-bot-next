@@ -14536,6 +14536,11 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
     unmirrored["name"] = serde_json::json!("Unmirrored");
     let (mock, origin) = MockRest::start_script(vec![
         RestResponse {
+            body: Some(r#"{"retry_after":0.001}"#.into()),
+            ..RestResponse::status(429)
+        },
+        RestResponse::status(403),
+        RestResponse {
             body: Some(response.to_string()),
             ..RestResponse::status(201)
         },
@@ -14582,29 +14587,35 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
     };
     let connect = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
     let now = 1_798_761_600_000; // 2027-01-01 UTC
-    assert!(execute(GUILD, &db.pool, &rest, &schedule(connect), now)
-        .await
-        .is_err());
+    let submit =
+        async |interaction: &Interaction| execute(GUILD, &db.pool, &rest, interaction, now).await;
+    assert!(submit(&schedule(connect)).await.is_err());
     assert!(mock.requests().is_empty());
     let allowed = schedule(connect | Permissions::CREATE_EVENTS);
-    let receipt = execute(GUILD, &db.pool, &rest, &allowed, now)
-        .await
-        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            submit(&allowed).await,
+            Err("Event creation was refused. Try again shortly.")
+        );
+    }
+    let receipt = submit(&allowed).await.unwrap();
     assert!(receipt.ends_with("/9001"));
     let mut retry = allowed.clone();
     retry.id = Id::new(7000);
-    assert_eq!(
-        execute(GUILD, &db.pool, &rest, &retry, now).await.unwrap(),
-        receipt
-    );
+    assert_eq!(submit(&retry).await.unwrap(), receipt);
     let requests = mock.requests();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 3);
     let path = format!("/api/v10/guilds/{GUILD}/scheduled-events");
-    assert_eq!(requests[0].path, path);
-    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-    assert_eq!(body["name"], "Games");
-    run("delete", vec![slot()]).await.unwrap();
-    assert!(run("show", vec![slot()]).await.is_err());
+    assert_eq!(requests[2].path, path);
+    let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "name": "Games", "entity_type": 2, "channel_id": CHANNEL_S, "privacy_level": 2,
+            "scheduled_start_time": "2027-01-30T20:00:00.000Z",
+            "scheduled_end_time": "2027-01-30T21:00:00.000Z",
+        })
+    );
     sqlx::query("ALTER TABLE scheduled_events ADD CHECK (name <> 'Unmirrored')")
         .execute(&db.pool)
         .await
@@ -14616,20 +14627,17 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
     .await
     .unwrap();
     for interaction in [&allowed, &retry] {
-        assert!(execute(GUILD, &db.pool, &rest, interaction, now)
-            .await
-            .unwrap()
-            .ends_with("/9002"));
+        assert!(submit(interaction).await.unwrap().ends_with("/9002"));
     }
     let save_options = || vec![slot(), option("title", Text("A new event".into()))];
     run("save", save_options()).await.unwrap();
     for interaction in [&allowed, &retry] {
-        assert!(execute(GUILD, &db.pool, &rest, interaction, now)
+        assert!(submit(interaction)
             .await
             .expect_err("unconfirmed event")
             .contains("Check Discord Events"));
     }
-    assert_eq!(mock.requests().len(), 3);
+    assert_eq!(mock.requests().len(), 5);
 
     mock.shutdown().await;
     db.close().await;

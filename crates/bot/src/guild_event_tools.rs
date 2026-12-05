@@ -21,7 +21,7 @@ use two_bot_core::{
     scheduled_events::{ScheduledEvent, ScheduledEventMirror},
     self_roles::DISCORD_EPOCH_MS,
 };
-use two_bot_discord::{internal_events::EventCall, ActionExecutor};
+use two_bot_discord::{ActionExecutor, EventActionError, EventCall};
 
 const INVALID: &str = "Check the command options and try again.";
 const EMPTY: &str = "There is no template in that slot.";
@@ -266,7 +266,7 @@ async fn schedule_event(
         .await
     {
         two_bot_core::interaction_scope::record_failure("guild_event_create");
-        if error.is_safe_pre_mutation()
+        if matches!(&error, EventActionError::Discord(cause) if cause.proves_no_effect())
             || error.is_admission_blocked()
             || error.is_admission_storage()
         {
@@ -276,6 +276,7 @@ async fn schedule_event(
                 .execute(pool)
                 .await
                 .map_err(store_error)?;
+            return Err("Event creation was refused. Try again shortly.");
         }
     }
     let event = mirror.accepted.get().ok_or(UNCONFIRMED)?;

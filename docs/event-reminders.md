@@ -37,18 +37,15 @@ not yet observed by the poller is not known locally.
 
 ## Event host tools
 
-The command is off by default. It requires `TWO_EVENT_TOOLS=1` at boot.
+`/event-tools` is off by default and requires `TWO_EVENT_TOOLS=1` at boot.
+Hosts with Manage Events can `save`, `show` and `delete` from 20 shared template
+slots. `schedule` creates a one-hour event in a voice channel where the host can
+create events. Use a time with an offset or `Z`.
+Repeating a confirmed request returns its event link. An uncertain request keeps
+its original attempt, so check Discord Events before trying again.
 
-Hosts with Manage Events can `save`, `show` and `delete` 20 shared template
-slots with `/event-tools`. `schedule` creates a one-hour event from a template
-in a voice channel where the host can create events. Use a time with an offset or `Z`.
-Repeating the same request returns the original event link when Discord confirmed it.
-If the create is uncertain, check Discord Events. Repeating the request keeps
-the original attempt.
-
-`/event-tools reminder` shows the current lead time. Supply 5–120 minutes to change it.
-Changes require a current server membership and pause while the server is queued
-for data deletion.
+`/event-tools reminder` shows the lead time. Supply 5–120 minutes to change it.
+Writes require current membership and pause while the server is queued for deletion.
 
 ## Failure and restart behavior
 
