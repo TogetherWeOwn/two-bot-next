@@ -40,8 +40,10 @@ pub fn config(token: &Secret<String>) -> ConfigBuilder {
 ///
 /// Every step is time-bounded and the call sends at most `JOIN_BUDGET` joins.
 /// If the future is dropped after the join, its shard moves to a task on the
-/// current runtime that still leaves; without a runtime the leave is lost, so
-/// let the future finish.
+/// current runtime that still leaves. A runtime that ends with the call, like
+/// the worker's `block_on`, cancels that task, so let the future finish. After
+/// an unconfirmed leave, wait about two seconds before the next call for the
+/// same bot and guild: the owner's late leave could pull the new session out.
 pub async fn play(
     token: &Secret<String>,
     guild: u64,
@@ -258,7 +260,9 @@ async fn run_with(
                 Err(_) => (Err(Failure::Timeout), false, false),
             };
         // Every exit after a join leaves; only a confirmed leave is evidence.
-        let confirmed = confirmed || leave(link, &target).await;
+        // An unconfirmed leave gets one more try here: the drop task cannot be relied on, because
+        // a caller's runtime that ends with this call cancels it.
+        let confirmed = confirmed || leave(link, &target).await || leave(link, &target).await;
         if confirmed {
             *joined = None;
         }
@@ -273,7 +277,11 @@ async fn run_with(
             continue;
         }
         // Without a confirmed leave the bot may still be in voice, which outranks any other
-        // outcome. The shard stays with `owner`, which keeps trying to leave on drop.
+        // outcome. On a runtime that keeps running, `owner` also tries again on drop.
+        if !confirmed {
+            // The receipt names only `Leave`, so keep the outcome it replaces.
+            tracing::warn!(outcome = ?result, "music leave unconfirmed");
+        }
         return if confirmed {
             result
         } else {

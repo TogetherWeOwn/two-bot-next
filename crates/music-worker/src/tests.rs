@@ -661,8 +661,8 @@ async fn gateway_retries_one_failed_voice_session_then_leaves() {
     let run = gateway_server::session(fail, After::SilentLeave, 1).await;
     assert_eq!(format!("{:?}", run.played), "Err(Leave)");
     assert!(run.stats.unobserved);
-    // The dropped call's shard owner repeats the leave once more.
-    assert_eq!(run.joins, [Some(7), None, None]);
+    // The leave is repeated once inline, and once more by the shard owner on this long-lived runtime.
+    assert_eq!(run.joins, [Some(7), None, None, None]);
 }
 
 #[tokio::test]
@@ -673,6 +673,41 @@ async fn gateway_reports_an_unconfirmed_leave_after_a_finished_play() {
     assert_eq!(format!("{:?}", run.played), "Err(Leave)");
     assert_eq!(run.seen.unwrap().frames, 6);
     assert!(run.stats.unobserved);
+}
+
+#[tokio::test]
+async fn gateway_repeats_an_unconfirmed_leave_before_a_call_scoped_runtime_ends() {
+    use gateway_server::{Gateway, CHANNEL, GUILD};
+    use std::time::Duration;
+    use voice_server::{Step::*, VoiceServer};
+
+    music_worker_dave::use_fixture().unwrap();
+    let voice = VoiceServer::bind().await;
+    let gateway = Gateway::bind().await;
+    let config = gateway::config(&two_bot_core::Secret::new("token".into()))
+        .proxy_url(gateway.url.clone())
+        .build();
+    let joins = tokio::spawn(gateway.run(voice.endpoint.clone(), After::SilentLeave));
+    let voice = tokio::spawn(voice.run(vec![Accept, Expect(0), Close(4017), Until]));
+    // Like the worker: a runtime that is dropped as soon as `block_on` returns.
+    let played = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut stats = Stats::default();
+        let opus = [vec![1]];
+        runtime.block_on(gateway::play_with(
+            config, GUILD, CHANNEL, &opus, &mut stats,
+        ))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(played, Err(Failure::Leave)), "{played:?}");
+    // The drop task dies with the runtime, so the second leave is the inline one.
+    let joins = tokio::time::timeout(Duration::from_secs(5), joins).await;
+    assert_eq!(joins.unwrap().unwrap(), [Some(CHANNEL), None, None]);
+    voice.abort();
 }
 
 #[tokio::test]
