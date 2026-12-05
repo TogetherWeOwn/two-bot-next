@@ -157,14 +157,16 @@ pub async fn begin_host_event_write<'guild>(
     interaction_ms: i64,
 ) -> Result<Option<HostEventWrite<'guild>>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // Admission must see membership and purge changes that committed before the locks.
     sqlx::raw_sql(
-        "SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '3s';
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+         SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '3s';
          SET LOCAL idle_in_transaction_session_timeout = '2s';",
     )
     .execute(&mut *tx)
     .await?;
     lock_guild(&mut tx, guild).await?;
-    // Match retention's sorted table order, including audit claims for scheduling.
+    // Retention takes the audit table before any of the later tables a host write uses.
     sqlx::query("LOCK TABLE automation_audit_log, guild_event_tools IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
