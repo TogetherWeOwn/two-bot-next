@@ -1423,6 +1423,8 @@ SHA. Its guard requires the SHA on `main` and main-only `staging` or
 and `worker check` in the latest `check.yml` attempt (drain does not). Every upload is tagged with the SHA, and each job verifies that
 Cloudflare serves exactly that version at 100%
 (`wrangler/scripts/music-deploy.py`). Reruns are refused; dispatch again.
+Uploads verify the private Discord relay before deploying Music. Keep the
+relay RPC compatible with the serving Music Worker through recovery.
 The one other upload path is staging-only: `deploy-music-staging.yml` runs the Phase 4c joins and
 leaves staging at pool 0 (docs/music-voice-node-spike.md). Its `music qualify run` uploads never
 satisfy the staging-first check, so promotion still needs a `staging` action upload.

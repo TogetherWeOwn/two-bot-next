@@ -128,7 +128,40 @@ listed thread once per delivery. Counts reflect member erasure and opt-out
 as soon as the raw deletes commit and age out with the 30-day raw window.
 The reader has a two-second deadline and does not run as a background job.
 
+## Home server overview rollup
+
+The overview reads captured activity for the past 24 hours, 7 days or 30
+days. It counts distinct message IDs, membership joins and leaves, and
+distinct accounts with a message or recorded time in voice. Captured
+activity can include bots and webhooks. Voice minutes come from consecutive
+state updates within the same gateway session, clipped at the reporting
+boundary. Voice gaps over 12 hours and spans with no recorded end are
+omitted. The top five text and voice channels are ranked separately.
+
+The query uses a read-only transaction and caps both its statement time and
+its input rows, failing the whole report if a bound is exceeded. The
+`two_bot_event_store_rollup_bucket` marker lets the sizing telemetry in
+[#3121](https://github.com/TogetherWeOwn/two-bot-next/pull/3121) identify
+the query. The read uses the shortest raw retention window for all cohorts
+and stores no derived rows. It excludes opted-out accounts and pending
+erasures, and filters older captures for completed erasures.
+
 ## Operations
+
+### Sizing telemetry
+
+Read `two_bot_event_store_` metrics from the authenticated `/ops/metrics?view=event-store` route (`/metrics?view=event-store` in the container).
+The sampler reads every 15 minutes with capture and retention execute enabled and serves zeros with capture off.
+
+| Metric suffix | Reading |
+| --- | --- |
+| `capture_enabled`, `sample_timestamp_seconds` | Configured capture and retention gates, and time of the last successful storage sample. |
+| `rows_estimate{kind}` | Table-wide live row estimate apportioned using PostgreSQL ANALYZE frequencies. `other` includes kinds outside the metric vocabulary and rows the catalog could not attribute. Rare kinds can appear as zero. |
+| `table_bytes`, `index_bytes` | Allocated table bytes including TOAST, and allocated index bytes. Add them for total size. |
+| `growth_bytes_per_day` | Signed net change in allocated bytes normalized to a day, over up to a day of samples since boot. The first sample has no rate. |
+| `backfill_lag_seconds`, `backfill_lag_observed` | Age of the latest committed history page cursor for the configured guild, observed when the cursor table has at most 1,024 rows. |
+| `rollup_calls`, `rollup_latency_seconds`, `rollup_latency_observed` | Calls and mean execution time since the last stats reset, once `pg_stat_statements` observes the tagged `analytics-rollup` CLI query under the bot's database login. |
+| `rollup_cpu_seconds`, `rollup_cpu_observed` | Cumulative execution CPU where `pg_stat_kcache` provides it. PlanetScale exposes CPU and latency through Query Insights under the `two_bot_query=event_store_rollup` tag. |
 
 ### Lag threshold
 
