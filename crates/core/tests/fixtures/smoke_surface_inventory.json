@@ -251,7 +251,18 @@
       "gate": "always",
       "default_member_permissions": "32",
       "dm_permission": false,
-      "options": [],
+      "options": [
+        {
+          "name": "check-delivery",
+          "description": "Check where the bot can post the welcome without sending it",
+          "type": "boolean",
+          "required": false,
+          "min_value": null,
+          "max_value": null,
+          "max_length": null,
+          "choices": []
+        }
+      ],
       "smoke": "deferred",
       "expected_response": null,
       "deferral_reason": "Next-only private fixture rendering, pinned against a real-join render and zero writes with a disposable database rather than the live smoke five."

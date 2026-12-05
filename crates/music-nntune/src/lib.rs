@@ -103,6 +103,11 @@ impl Client {
             .await
     }
 
+    pub async fn release(&self, id: &str) -> Result<Value, Error> {
+        self.api(&format!("/v1/releases/{}", catalogue_id(id)?), None)
+            .await
+    }
+
     /// Use the same opaque session for every playback by one pool identity.
     pub fn with_session_id(mut self, id: &str) -> Result<Self, Error> {
         if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -166,13 +171,16 @@ fn endpoint(raw: &str, path: &str) -> Result<Url, Error> {
 }
 
 pub fn recording_id(track: &Track) -> Result<&str, Error> {
-    let id = &track.recording_mbid;
+    catalogue_id(&track.recording_mbid)
+}
+
+fn catalogue_id(id: &str) -> Result<&str, Error> {
     let valid = id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
             _ => b.is_ascii_hexdigit(),
         });
-    valid.then_some(id.as_str()).ok_or(Error::Contract)
+    valid.then_some(id).ok_or(Error::Contract)
 }
 
 #[derive(Deserialize)]

@@ -23,6 +23,7 @@ SELECT schema_name, name, kind FROM (VALUES
     ('public', 'scheduled_messages', 'table'),
     ('public', 'automation_audit_log', 'table'),
     ('public', 'event_rsvps', 'table'),
+    ('public', 'guild_event_tools', 'table'),
     ('public', 'announcements_audit_log', 'table'),
     ('public', 'community_facts', 'table'),
     ('public', 'lfg_posts', 'table'),

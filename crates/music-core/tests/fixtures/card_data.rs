@@ -98,7 +98,7 @@ pub fn track(art: Art<'static>, source: Source<'static>) -> Option<Track<'static
         artists: "1. The Example\u{2028}& Friend\u{202e}",
         album: Some("Long Roads"),
         year: Some(2024),
-        number: Some((3, 11)),
+        number: Some((3, Some(11))),
         duration: Duration::from_secs(4 * 60 + 5),
         art,
         cover_dominant_color: None,

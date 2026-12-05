@@ -78,7 +78,7 @@ export async function verifiedNonce(request: Request, secret: string, now: numbe
 }
 
 export async function callbackRequest(
-  secret: string, route: "channel-members" | "favorites-for" | "confirm", payload: object,
+  secret: string, route: "channel-members" | "favorites-for" | "confirm" | "favorite", payload: object,
   signal: AbortSignal, attempt?: string,
 ) {
   const nonce = attempt === undefined ? crypto.getRandomValues(new Uint8Array(16)) : hex(attempt, 16);

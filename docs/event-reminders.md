@@ -1,10 +1,10 @@
 # Event help: attendee reminders
 
 Going and Interested RSVPs receive one reminder in the scheduled event's channel
-on the first available scheduler tick in the final **15 minutes** before its
+on the first available scheduler tick within its reminder window before its
 start. Declined RSVPs are not included. Cancelled, completed, already-active,
 past, channel-less and attendee-less events in the event mirror are skipped.
-The lead time is fixed; there is no configuration or new RSVP command option.
+Fifteen minutes is the default when no guild reminder rule is saved.
 
 Reminders are **channel-only, never DMs**. Attendees are shown as `<@id>` mentions,
 but the closed outbound mention policy suppresses notifications. Event-controlled
@@ -45,6 +45,8 @@ reminder; the next tick does not repost. An event whose attendees cannot all fit
 in one 2,000-UTF-16-unit message gets the bounded fallback notice described
 above, never a partial roster or a burst of messages. Events with invalid ids
 still fail closed with no post.
+If the event starts while admission commits, the scheduler records a failed
+reminder and keeps the attempt without posting.
 
 The immutable `rsvp.reminder_attempt` fact in `automation_audit_log` is the
 pre-wire uncertainty fence, following the existing scheduler and text-command
@@ -59,5 +61,5 @@ per guild rather than recycling replay evidence.
 
 Do not reset fences based on a missing channel-history result or Discord's short
 nonce-deduplication window. Inspect the event channel and audit facts instead.
-Rolling back the code stops reminder scans; preserve the audit rows. No schema,
-permission, command publication or production-enable changes accompany this slice.
+Preserve the audit rows during a rollback. A previous reminder-capable build
+uses the original 15-minute window.
