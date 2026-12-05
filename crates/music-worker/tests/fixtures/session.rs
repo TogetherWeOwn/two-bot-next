@@ -1227,7 +1227,9 @@ async fn card_seek_buttons_move_inside_the_track_and_skip_past_its_end() {
     );
     assert_eq!(shared.lock().unwrap().card_view().seeks, 2);
     // 20 s + 30 s passes the 45 s end, so the song is skipped.
+    let before = shared.lock().unwrap().play;
     assert_eq!(press("seek_forward").await.unwrap().status(), 204);
+    assert_eq!(shared.lock().unwrap().play, before + 1);
     assert_eq!(
         shared.lock().unwrap().queue.position().unwrap().as_secs(),
         0

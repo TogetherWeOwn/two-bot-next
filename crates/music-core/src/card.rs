@@ -141,7 +141,7 @@ pub fn render(card: &Card) -> Rendered {
     if !card.up_next.is_empty() {
         let titles = card.up_next.iter().take(UP_NEXT).enumerate();
         let lines: Vec<_> = titles
-            .map(|(i, t)| format!("`{:02}` {}", i + 2, clean(t)))
+            .map(|(i, t)| format!("`{:02}` {}", card.song + 1 + i as u64, clean(t)))
             .collect();
         let more = match card.more {
             0 => String::new(),
