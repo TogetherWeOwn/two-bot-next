@@ -22,11 +22,15 @@ pub enum Action {
     Stop,
     Queue,
     Shuffle,
-    Loop,
+    LoopOff,
+    LoopTrack,
+    LoopQueue,
+    SeekBack,
+    SeekForward,
     Favorite,
 }
 
-const ACTIONS: [(&str, Action); 9] = [
+const ACTIONS: [(&str, Action); 13] = [
     ("previous", Action::Previous),
     ("play", Action::Play),
     ("pause", Action::Pause),
@@ -34,7 +38,11 @@ const ACTIONS: [(&str, Action); 9] = [
     ("stop", Action::Stop),
     ("queue", Action::Queue),
     ("shuffle", Action::Shuffle),
-    ("loop", Action::Loop),
+    ("loop_off", Action::LoopOff),
+    ("loop_track", Action::LoopTrack),
+    ("loop_queue", Action::LoopQueue),
+    ("seek_back", Action::SeekBack),
+    ("seek_forward", Action::SeekForward),
     ("favorite", Action::Favorite),
 ];
 

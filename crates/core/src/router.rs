@@ -69,7 +69,7 @@ use super::command_permissions::command_permission;
 use super::commands::{
     core_commands, merge_registry, next_event_command, CommandDefinition, CustomCommand,
     MergedRegistry, RegistryError, GUILD_COMMAND_LIMIT, MUSIC_COMMANDS, NEXT_EVENT_COMMAND,
-    PERM_MODERATE_MEMBERS,
+    PERM_ADMINISTRATOR, PERM_MANAGE_EVENTS, PERM_MODERATE_MEMBERS,
 };
 use super::feature_commands::{
     announcement_commands, automation_commands, scorecard_attendance_command, FeatureGates,
@@ -166,6 +166,7 @@ pub enum HandlerId {
     WelcomePreview,
     GameMix,
     GamePrice,
+    EventTools,
     HomeStats,
     ScorecardAttendance,
     AutomationAdmin,
@@ -490,6 +491,7 @@ pub struct InteractionRouter {
     home_stats: OnceLock<()>,
     game_price: OnceLock<()>,
     game_price_published: AtomicBool,
+    event_tools_published: AtomicBool,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
 }
 
@@ -521,6 +523,7 @@ impl InteractionRouter {
             home_stats: OnceLock::new(),
             game_price: OnceLock::new(),
             game_price_published: AtomicBool::new(false),
+            event_tools_published: AtomicBool::new(false),
             handlers: HashMap::new(),
         }
     }
@@ -637,15 +640,22 @@ impl InteractionRouter {
     }
 
     /// Update routing only after Discord accepts the complete registry.
-    pub fn confirm_game_price_publication(&self, defs: &[CommandDefinition]) {
+    pub fn confirm_optional_command_publication(&self, defs: &[CommandDefinition]) {
         let published =
             self.game_price_enabled() && defs.contains(&crate::commands::game_price_command());
         self.game_price_published.store(published, Release);
+        self.event_tools_published
+            .store(defs.contains(&crate::guild_event_tools::command()), Release);
     }
 
     #[must_use]
     pub fn game_price_owns_command(&self, name: &str) -> bool {
         name == crate::commands::GAME_PRICE_COMMAND && self.game_price_published.load(Acquire)
+    }
+
+    #[must_use]
+    pub fn event_tools_owns_command(&self, name: &str) -> bool {
+        name == crate::guild_event_tools::COMMAND && self.event_tools_published.load(Acquire)
     }
 
     /// Register a feature slice's handler (test stubs here; real slices in
@@ -855,6 +865,19 @@ impl InteractionRouter {
         // names stay free for custom commands.
         if self.gates.voice && voice_command_names().contains(ctx.name) {
             return SlashOutcome::Ignore;
+        }
+        if self.event_tools_owns_command(ctx.name) {
+            if !self.guild_ok(ctx.guild_id) {
+                return SlashOutcome::Ignore;
+            }
+            if ctx.actor_permissions.unwrap_or(0) & (PERM_MANAGE_EVENTS | PERM_ADMINISTRATOR) == 0 {
+                return SlashOutcome::Refuse {
+                    refusal: RouterRefusal::ManageEventsRequired,
+                };
+            }
+            return SlashOutcome::Handled {
+                handler: HandlerId::EventTools,
+            };
         }
         // The assistant has no handler yet and stays unpublished until its
         // slice lands. Keep the explicit unknown-command reply in every gate
@@ -1533,6 +1556,15 @@ impl InteractionRouter {
                 .permissions(PERM_MODERATE_MEMBERS),
             );
         }
+        let event_tools_selected = self.gates.configured_guild.is_some()
+            && self.handlers.contains_key(&HandlerId::EventTools)
+            && merged.commands.len() < GUILD_COMMAND_LIMIT
+            && !custom
+                .iter()
+                .any(|cmd| cmd.name == crate::guild_event_tools::COMMAND);
+        if event_tools_selected {
+            merged.commands.push(crate::guild_event_tools::command());
+        }
         if self.home_stats_enabled() && merged.commands.len() < GUILD_COMMAND_LIMIT {
             merged.commands.push(crate::commands::home_stats_command());
         }
@@ -1593,6 +1625,56 @@ mod tests {
         fn id(&self) -> HandlerId {
             self.0
         }
+    }
+
+    #[test]
+    fn event_tools_publication_and_routing_require_the_home_guild_and_host_permissions() {
+        let mut router = InteractionRouter::new(all_on());
+        let name = crate::guild_event_tools::COMMAND;
+        let publishes = |router: &InteractionRouter| {
+            let commands = router.publish_set(&[]).expect("command registry");
+            router.confirm_optional_command_publication(&commands);
+            commands.iter().any(|command| command.name == name)
+        };
+        assert!(!publishes(&router));
+        router.register(Box::new(Stub(HandlerId::EventTools)));
+        assert!(publishes(&router));
+        for permission in [PERM_MANAGE_EVENTS, PERM_ADMINISTRATOR] {
+            assert_eq!(
+                router.route_slash(&ctx(name, Some(GUILD), Some(permission))),
+                SlashOutcome::Handled {
+                    handler: HandlerId::EventTools
+                }
+            );
+        }
+        assert_eq!(
+            router.route_slash(&ctx(name, Some(GUILD + 1), Some(PERM_ADMINISTRATOR))),
+            SlashOutcome::Ignore
+        );
+        assert_eq!(
+            router.route_slash(&ctx(name, Some(GUILD), None)),
+            SlashOutcome::Refuse {
+                refusal: RouterRefusal::ManageEventsRequired
+            }
+        );
+        let custom = CustomCommand {
+            name: name.to_owned(),
+            description: "Custom event tools".to_owned(),
+            enabled: true,
+        };
+        let commands = router.publish_set(&[custom]).expect("custom registry");
+        assert!(router.event_tools_owns_command(name));
+        router.confirm_optional_command_publication(&commands);
+        assert!(!router.event_tools_owns_command(name));
+        assert_eq!(
+            router.route_slash(&SlashContext {
+                custom_row: Some(true),
+                ..ctx(name, Some(GUILD), None)
+            }),
+            SlashOutcome::Handled {
+                handler: HandlerId::AutomationCustom
+            }
+        );
     }
 
     #[test]
@@ -2927,7 +3009,7 @@ mod tests {
         router.enable_game_price();
         assert_eq!(router.route_slash(&slash), SlashOutcome::Unknown);
         let published = router.publish_set(&[]).expect("registry");
-        router.confirm_game_price_publication(&published);
+        router.confirm_optional_command_publication(&published);
         let row = published
             .iter()
             .find(|row| row.name == name)
@@ -2960,14 +3042,14 @@ mod tests {
             .all(|row| row.name != name));
         let published = router.publish_set(&[saved]).expect("registry");
         assert!(router.game_price_owns_command(name));
-        router.confirm_game_price_publication(&published);
+        router.confirm_optional_command_publication(&published);
         let row = published
             .iter()
             .find(|row| row.name == name)
             .expect("saved command");
         assert_eq!(row.description, "Saved command");
         assert!(!router.game_price_owns_command(name));
-        router.confirm_game_price_publication(&router.publish_set(&[]).expect("spare slot"));
+        router.confirm_optional_command_publication(&router.publish_set(&[]).expect("spare slot"));
         let rows: Vec<_> = (0..GUILD_COMMAND_LIMIT - published.len() + 1)
             .map(|i| CustomCommand {
                 name: format!("custom-{i}"),
@@ -2979,7 +3061,7 @@ mod tests {
         assert_eq!(full.len(), GUILD_COMMAND_LIMIT);
         assert!(full.iter().all(|row| row.name != name));
         assert!(router.game_price_owns_command(name));
-        router.confirm_game_price_publication(&full);
+        router.confirm_optional_command_publication(&full);
         assert_eq!(router.route_slash(&slash), SlashOutcome::Unknown);
     }
 

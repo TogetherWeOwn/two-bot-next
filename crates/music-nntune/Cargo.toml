@@ -18,6 +18,8 @@ rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
+httpdate = "1"
+tokio.workspace = true
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 # The no-provider reqwest feature keeps ring out; `Client::new` installs the
 # workspace aws-lc-rs provider (hybrid X25519MLKEM768 first).
@@ -25,4 +27,4 @@ rustls.workspace = true
 
 [dev-dependencies]
 http.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

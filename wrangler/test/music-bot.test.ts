@@ -112,25 +112,37 @@ test("concurrent enqueues share a launch and require the member to still be in v
   const room = { guild: GUILD, channel: A, identity: 1, epoch: 3 };
   const member = "500000000000000001";
   let channel = A;
+  let replacement = false;
+  let outcome = new Response(null, { status: 204 });
   const queued: unknown[] = [];
   Object.assign(runtime, { getTcpPort: () => ({ fetch: async (url: string, init: RequestInit) => {
     assert.equal(url, "http://music/control");
     assert.equal(new Headers(init.headers).get("x-music-session"), (values.get("session") as typeof SESSION).key);
     queued.push(JSON.parse(String(init.body)));
-    return new Response(null, { status: 204 });
+    return outcome.clone();
   } }) });
   t.mock.method(globalThis, "fetch", async (url: string) => {
     assert.equal(url, `https://discord.com/api/v10/guilds/${GUILD}/voice-states/${member}`);
+    if (replacement) values.set("session", { ...SESSION, epoch: 4 });
     return Response.json({ user_id: member, channel_id: channel });
   });
   const recording = "10000000-0000-4000-8000-000000000001";
-  const enqueue = () => instance.enqueue(room, member, recording, 1000, Date.now() + 40_000);
+  const enqueue = (next = false) => instance.enqueue(room, member, recording, 1000, Date.now() + 40_000, next);
   assert.deepEqual(await Promise.all([enqueue(), enqueue()]), [204, 204]);
   assert.equal(calls.length, 1, "one container start");
   assert.deepEqual(queued, Array(2).fill({ action: "enqueue", recording_mbid: recording, duration_ms: 1000, requester: member }));
+  outcome = new Response(null, { status: 200 });
+  assert.equal(await enqueue(), 503, "an unmarked success does not acknowledge a duplicate");
+  outcome = new Response(null, { status: 200, headers: { "x-music-enqueue-result": "already_queued" } });
+  assert.equal(await enqueue(true), "already_queued");
+  assert.deepEqual(queued[3], { action: "enqueue", recording_mbid: recording, duration_ms: 1000, requester: member, play_next: true });
+
   channel = "200000000000000002";
   assert.equal(await enqueue(), 403);
-  assert.equal(queued.length, 2);
+  channel = A;
+  replacement = true;
+  assert.equal(await enqueue(true), 409);
+  assert.equal(queued.length, 4, "neither a different channel nor a replaced lease reaches the queue");
 });
 
 test("player controls never start the container or cross a replacement epoch during voice readback", async (t) => {
@@ -468,16 +480,14 @@ test("player launches publish and control cover, placeholder, and text-only card
       return new Response(null, { status: 204 });
     } }) });
     const publish = async (revision: number, toggle: "pause" | "play") => {
-      const { components } = JSON.parse(fixture);
+      // The ids stay as the Rust builder wrote them; only the session's marker and revision change.
+      const { components } = JSON.parse(fixture.replaceAll("twm:k3v9q2m7x4c8b1n5z6w0:41:", `twm:${marker}:${revision}:`)
+        .replace(`:${revision}:pause`, `:${revision}:${toggle}`));
       const parts = components[0].components;
       if (artwork) parts[1].accessory.media.url = artwork;
       else parts.splice(1, 1, ...parts[1].components);
-      const actions = [["previous", toggle, "skip", "stop", "queue"], ["shuffle", "loop", "favorite"]];
       const rows = parts.filter((part: { type: number }) => part.type === 1);
-      const ids = actions.map((row) => row.map((action) => `twm:${marker}:${revision}:${action}`));
-      for (const [rowIndex, row] of rows.entries()) {
-        for (const [buttonIndex, button] of row.components.entries()) button.custom_id = ids[rowIndex]![buttonIndex];
-      }
+      const ids = rows.map((row: { components: { custom_id: string }[] }) => row.components.map((button) => button.custom_id));
       rows[0].components[1].label = toggle === "pause" ? "Pause" : "Play";
       const create = revision === 1;
       const response = await instance.publishCard(3, key, new Request("http://music.internal/card", {
@@ -632,4 +642,127 @@ test("a receipt comes only from this epoch's running process, under its own epoc
   }
   const starting = bot({ ...SESSION, phase: "starting" });
   assert.equal(await starting.instance.receipt(3), null);
+});
+
+test("a command's cold start retries one failed start within the same epoch and lease, inside its deadline", async () => {
+  const room = { guild: GUILD, channel: A, identity: 1, epoch: 5 };
+  const scripted = (...outcomes: Array<"fail" | "ok" | Promise<void>>) => {
+    const fresh = bot(undefined, false, 4);
+    const starts: Array<{ cancellationOptions?: { abort?: AbortSignal }; startOptions: { envVars: Record<string, string> } }> = [];
+    fresh.instance.startAndWaitForPorts = (async (options: (typeof starts)[number]) => {
+      starts.push(options);
+      const outcome = outcomes[starts.length - 1];
+      if (outcome === "fail") throw Error(`start ${starts.length} failed`);
+      if (outcome !== "ok") await outcome;
+      fresh.runtime.running = true;
+    }) as MusicBot["startAndWaitForPorts"];
+    return { ...fresh, starts };
+  };
+  const later = () => Date.now() + 60_000;
+  const tick = async () => { for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve)); };
+
+  // One transient failure then success serves the play under the same epoch, key and lease.
+  const transient = scripted("fail", "ok");
+  const deadline = later();
+  await transient.instance.launch(room, deadline);
+  assert.equal(transient.starts.length, 2);
+  assert.equal(transient.starts[0].startOptions.envVars.MUSIC_HEARTBEAT_KEY, transient.starts[1].startOptions.envVars.MUSIC_HEARTBEAT_KEY);
+  assert.equal(transient.starts[1].startOptions.envVars.MUSIC_EPOCH, "5");
+  assert.deepEqual(transient.calls, ["destroy"]); // a clean container for the retry; the lease is never released
+  const session = transient.values.get("session") as { epoch: number; phase: string; key: string };
+  assert.deepEqual([session.epoch, session.phase, session.key], [5, "running", transient.starts[1].startOptions.envVars.MUSIC_HEARTBEAT_KEY]);
+  assert.equal(transient.runtime.running, true);
+
+  // The retry is bounded by the deadline.
+  const real = AbortSignal.timeout;
+  const waits: number[] = [];
+  AbortSignal.timeout = (ms: number) => (waits.push(ms), real.call(AbortSignal, ms));
+  try {
+    const bounded = scripted("fail", "ok");
+    const cutoff = Date.now() + 20_000;
+    await bounded.instance.launch(room, cutoff);
+    assert.equal(waits.length, 1);
+    assert.ok(waits[0] > 0 && waits[0] <= 17_000, String(waits[0])); // the deadline less the command reserve
+    assert.equal(bounded.starts[1].cancellationOptions?.abort instanceof AbortSignal, true);
+  } finally { AbortSignal.timeout = real; }
+
+  // Two failures retire once and release the lease once.
+  const twice = scripted("fail", "fail");
+  await assert.rejects(twice.instance.launch(room, later()), /start 2 failed/);
+  assert.equal(twice.starts.length, 2);
+  assert.deepEqual([twice.calls, twice.values.has("session")], [["destroy", "destroy", `release ${GUILD} 1 5`], false]);
+
+  // No deadline (qualification joins) or too little time left: today's single start.
+  for (const [label, limit, qualification] of [["no deadline", undefined, undefined], ["expired", Date.now() - 1, undefined],
+    ["too little time", Date.now() + 9_000, undefined], ["unsafe deadline", Number.NaN, undefined], ["qualification", later(), true]] as const) {
+    const single = scripted("fail", "ok");
+    await assert.rejects(single.instance.launch({ ...room, ...(qualification ? { qualification } : {}) }, limit), /start 1 failed/, label);
+    assert.equal(single.starts.length, 1, label);
+    assert.deepEqual(single.calls, ["destroy", `release ${GUILD} 1 5`], label);
+  }
+
+  // A container that cannot be confirmed down is never started over; its lease is kept to expire.
+  const wedged = scripted("fail", "ok");
+  wedged.instance.destroy = async () => { wedged.calls.push("destroy"); wedged.runtime.running = true; };
+  await assert.rejects(wedged.instance.launch(room, later()), /start 1 failed/);
+  assert.equal(wedged.starts.length, 1);
+  assert.equal((wedged.values.get("session") as { phase: string }).phase, "retiring");
+  assert.ok(!wedged.calls.some((call) => call.startsWith("release")));
+
+  // Time lost to the destroy, or a stop during it, ends the retry before a second start.
+  const slow = scripted("fail", "ok");
+  const slowDestroy = slow.instance.destroy;
+  slow.instance.destroy = async () => { await slowDestroy.call(slow.instance); await new Promise((resolve) => setTimeout(resolve, 600)); };
+  await assert.rejects(slow.instance.launch(room, Date.now() + 10_400), /start 1 failed/);
+  assert.equal(slow.starts.length, 1);
+  const stopDuring = scripted("fail", "ok");
+  const destroyed = stopDuring.instance.destroy;
+  stopDuring.instance.destroy = async () => { await destroyed.call(stopDuring.instance); stopDuring.instance.stopped = 5; };
+  await assert.rejects(stopDuring.instance.launch(room, later()), /start 1 failed/);
+  assert.equal(stopDuring.starts.length, 1);
+
+  // A stop during the first attempt wins: no second start.
+  let failFirst!: () => void;
+  const first = new Promise<void>((_, reject) => { failFirst = () => reject(Error("start 1 failed")); });
+  const stoppedFirst = scripted(first);
+  const launchFirst = stoppedFirst.instance.launch(room, later());
+  await tick();
+  const stopFirst = stoppedFirst.instance.stopAndConfirm(5);
+  failFirst();
+  await assert.rejects(launchFirst, /start 1 failed/);
+  assert.equal(await stopFirst, true);
+  assert.equal(stoppedFirst.starts.length, 1);
+
+  // A newer epoch during the first attempt wins as well.
+  let failNewer!: () => void;
+  const newer = scripted(new Promise<void>((_, reject) => { failNewer = () => reject(Error("start 1 failed")); }));
+  const launchNewer = newer.instance.launch(room, later());
+  await tick();
+  newer.values.set("fence", 6);
+  failNewer();
+  await assert.rejects(launchNewer, /start 1 failed/);
+  assert.equal(newer.starts.length, 1);
+
+  // A stop during the retry wins: the started process is retired, with no third start.
+  let finishRetry!: () => void;
+  const retried = scripted("fail", new Promise<void>((resolve) => { finishRetry = resolve; }));
+  const launchRetry = retried.instance.launch(room, later());
+  await tick();
+  assert.equal(retried.starts.length, 2);
+  const stopRetry = retried.instance.stopAndConfirm(5);
+  finishRetry();
+  await assert.rejects(launchRetry, /stopped during launch/);
+  assert.equal(await stopRetry, true);
+  assert.equal(retried.starts.length, 2);
+  assert.equal(retried.runtime.running, false);
+  assert.equal(retried.values.has("session"), false);
+});
+
+test("enqueue hands its deadline to the cold start it shares", async () => {
+  const idle = bot(undefined, false, 4);
+  const seen: Array<number | undefined> = [];
+  idle.instance.launch = async (_room: unknown, deadline?: number) => { seen.push(deadline); throw Error("launch failed"); };
+  const expires = Date.now() + 30_000;
+  await assert.rejects(idle.instance.enqueue({ guild: GUILD, channel: A, identity: 1, epoch: 5 }, A, "0".repeat(8) + "-0000-0000-0000-" + "0".repeat(12), 1000, expires), /launch failed/);
+  assert.deepEqual(seen, [expires]);
 });

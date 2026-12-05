@@ -7,7 +7,7 @@
 //! guard precedent in `reconnect_adoption_guard.rs`.
 //!
 //! Exact stop/count semantics are pinned behaviorally in
-//! `reconcile_bound_acceptance.rs` (DB-backed, `#[ignore]`). This file pins
+//! `reconcile_bound_acceptance.rs` (DB-backed, ignored by default). This file pins
 //! adoption in the loop plus the preserved semantics: marker identity, floor
 //! and empty-history outcomes, and the untouched Send dedup preflight.
 //! Offline: no database, no Discord, no clock.

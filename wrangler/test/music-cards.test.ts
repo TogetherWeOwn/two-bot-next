@@ -431,3 +431,62 @@ test("guild music settings default to autoplay off and the state accent, and per
   await assert.rejects(music.updateSettings("100000000000000002", { stay_247: false }), /invalid guild/);
   assert.deepEqual(await make().settings(), { ...radio, accent: "cover" });
 });
+
+test("a cleanup 429 waits out a valid Retry-After across a reload, then deletes only the ended card", async (t) => {
+  let limit: string | null = "600"; // ten minutes, past the two-minute backoff
+  const page = [card(sf(1), OTHER_BOT, MARKER), card(sf(2), BOT, NEWER), card(sf(3), BOT, MARKER)];
+  const { make, calls, state, time, cards, ended } = setup(t, discord((call) => {
+    if (call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}`) return Response.json(card(ID, BOT, MARKER));
+    if (call.method === "DELETE" && limit !== null) {
+      time.now += 30_000; // Retry-After counts from the 429's arrival, not the alarm's start
+      return Response.json({ retry_after: 600 }, { status: 429, headers: { "retry-after": limit } });
+    }
+    if (history(call)) return Response.json(page.splice(0));
+  }));
+  await ended(ID);
+  const first = time.now;
+  let music = make();
+  const fire = () => { state.alarm = null; return music.alarm(); };
+  await fire();
+  assert.deepEqual(deletes(calls), [ID]);
+  assert.deepEqual(cards().map((row) => [row.failures, row.due]), [[1, first + 30_000 + 10 * MINUTE]]);
+  music = make(); // a reload keeps the persisted retry
+  time.now = state.alarm!; // the pre-claimed two-minute retry wakes once and rearms for Retry-After
+  const count = calls.length;
+  await fire();
+  assert.equal(calls.length, count);
+  assert.equal(state.alarm, first + 30_000 + 10 * MINUTE);
+  limit = null;
+  for (let wake = 0; wake < 8 && cards().length; wake++) {
+    time.now = Math.max(time.now, state.alarm!);
+    await fire();
+  }
+  assert.deepEqual(cards(), []);
+  assert.deepEqual(deletes(calls), [ID, ID, sf(3)]);
+});
+
+test("malformed Retry-After timing on a cleanup 429 keeps the existing backoff", async (t) => {
+  for (const header of [null, "", "soon", "-5", "1e3", "0", "86401", "Wed, 21 Oct 2026 07:28:00 GMT"]) {
+    const { fire, cards, state, time, ended } = setup(t, discord((call) => (call.path === "/users/@me"
+      ? new Response(null, { status: 429, headers: header === null ? {} : { "retry-after": header } }) : undefined)));
+    await ended(ID);
+    await fire();
+    assert.deepEqual(cards().map((row) => row.failures), [1], String(header));
+    assert.equal(state.alarm, time.now + 2 * MINUTE, String(header));
+  }
+});
+
+test("a rate-limited read defers the identity's other due cards without another request", async (t) => {
+  const { music, calls, cards, fire, time } = setup(t, discord((call) => (call.method === "GET" && call.path.startsWith(`/channels/${CHANNEL}/messages/`)
+    ? new Response(null, { status: 429, headers: { "retry-after": "600" } }) : undefined)));
+  await music.lease(GUILD, CHANNEL);
+  for (const marker of [MARKER, NEWER]) {
+    await music.cardBegin(1, 1, marker);
+    await music.cardSettled(1, 1, marker, ID);
+  }
+  await music.release(1, 1);
+  await fire();
+  assert.deepEqual(calls.map((call) => call.path), ["/users/@me", `/channels/${CHANNEL}/messages/${ID}`]);
+  // Both wait out Retry-After; the skipped card records no failure.
+  assert.deepEqual(cards().map((row) => [row.failures, row.due]).sort(), [[0, time.now + 10 * MINUTE], [1, time.now + 10 * MINUTE]]);
+});

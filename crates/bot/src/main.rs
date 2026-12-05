@@ -63,6 +63,7 @@ mod game_night;
 mod gateway;
 mod gateway_capture;
 mod gateway_lifecycle_capture;
+mod guild_event_tools;
 #[cfg(test)]
 mod slow_burn_ticket_tests;
 // Supervised reconnect runner: test-only until the gateway loop adopts it,

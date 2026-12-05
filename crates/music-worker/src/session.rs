@@ -17,7 +17,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::FutureExt;
-use music_core::queue::{Limits, LoopMode, Queue, Track};
+use music_core::queue::{AddError, Limits, LoopMode, Queue, Track};
 use music_core::{
     card::Status,
     card_message::Action,
@@ -45,6 +45,8 @@ use crate::now_playing::{self, CardConfig, Delivery, View};
 const IDLE: Duration = Duration::from_secs(300);
 const MAX_TRACK_LENGTH: Duration = Duration::from_secs(20 * 60);
 const MAX_UPCOMING: usize = 100;
+const SEEK_BACK: Duration = Duration::from_secs(10);
+const SEEK_FORWARD: Duration = Duration::from_secs(30);
 const SESSION: &str = "x-music-session";
 
 #[path = "session_autoplay.rs"]
@@ -120,6 +122,12 @@ enum Control {
     Status,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Applied {
+    Done,
+    AlreadyQueued,
+}
+
 struct Job {
     frames: Option<mpsc::Receiver<Vec<u8>>>,
     done: JoinHandle<Result<(), Failure>>,
@@ -146,6 +154,7 @@ struct Session {
     started_at: SystemTime,
     job: Option<Job>,
     play: u64,
+    seeks: u64,
     published_card: Option<(u64, u64)>,
     start_to_audio: Option<StartToAudio>,
     // Zero means no play is waiting for its first successful send.
@@ -180,6 +189,8 @@ impl Session {
             terminal: self.stopped,
             position: self.queue.position().unwrap_or_default(),
             play: self.play,
+            seeks: self.seeks,
+            queued: self.queue.upcoming().len(),
             favorites: self.attribution.clone(),
             upcoming: self
                 .queue
@@ -214,6 +225,7 @@ impl Session {
             started_at: SystemTime::now(),
             job: None,
             play: 0,
+            seeks: 0,
             published_card: None,
             start_to_audio: None,
             pending_start_play: Arc::new(AtomicU64::new(0)),
@@ -271,7 +283,7 @@ impl Session {
         Ok(())
     }
 
-    fn apply(&mut self, command: Control) -> Result<(), StatusCode> {
+    fn apply(&mut self, command: Control) -> Result<Applied, StatusCode> {
         let index = |position: u8| {
             position
                 .checked_sub(1)
@@ -294,12 +306,23 @@ impl Session {
                     duration: Duration::from_millis(duration_ms),
                 };
                 music_nntune::recording_id(&track).map_err(|_| StatusCode::BAD_REQUEST)?;
-                if self.queue.upcoming().len() >= MAX_UPCOMING {
+                if self.queue.upcoming().len() >= MAX_UPCOMING
+                    && !self
+                        .queue
+                        .has_pending_request(requester.get(), &track.recording_mbid)
+                {
                     return Err(StatusCode::CONFLICT);
                 }
-                self.queue
+                match self
+                    .queue
                     .add_requested(requester.get(), track, play_next, requested_at_ms)
-                    .map_err(|_| StatusCode::CONFLICT)?;
+                {
+                    Ok(()) => {}
+                    Err(AddError::AlreadyQueued) => return Ok(Applied::AlreadyQueued),
+                    Err(AddError::TrackLength | AddError::MemberCap) => {
+                        return Err(StatusCode::CONFLICT);
+                    }
+                }
                 if self.queue.start_next().is_some() {
                     self.accept_current();
                 }
@@ -320,6 +343,7 @@ impl Session {
                 {
                     return Err(StatusCode::CONFLICT);
                 }
+                self.seeks += 1;
                 self.discard_frames();
             }
             Control::Previous => {
@@ -361,7 +385,7 @@ impl Session {
             Control::ReverseQueue => self.queue.reverse(),
             Control::ClearQueue => self.queue.clear(),
             Control::Loop { mode } => self.queue.set_loop(mode),
-            Control::Status => return Ok(()),
+            Control::Status => return Ok(Applied::Done),
             Control::Card { .. } | Control::ReserveAutoplay { .. } => {
                 return Err(StatusCode::BAD_REQUEST)
             }
@@ -385,7 +409,7 @@ impl Session {
             }
         }
         self.activity = Instant::now();
-        Ok(())
+        Ok(Applied::Done)
     }
 
     fn card_command(&mut self, revision: &str, button: Action) -> Result<Response, StatusCode> {
@@ -407,13 +431,31 @@ impl Session {
                 self.activity = Instant::now();
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
-            Action::Loop => Control::Loop {
-                mode: match self.queue.loop_mode() {
-                    LoopMode::Off => LoopMode::Track,
-                    LoopMode::Track => LoopMode::Queue,
-                    LoopMode::Queue => LoopMode::Off,
-                },
+            Action::LoopOff => Control::Loop {
+                mode: LoopMode::Off,
             },
+            Action::LoopTrack => Control::Loop {
+                mode: LoopMode::Track,
+            },
+            Action::LoopQueue => Control::Loop {
+                mode: LoopMode::Queue,
+            },
+            Action::SeekBack | Action::SeekForward => {
+                let (track, at) = self
+                    .queue
+                    .current()
+                    .zip(self.queue.position())
+                    .ok_or(StatusCode::PRECONDITION_FAILED)?;
+                let target = if button == Action::SeekBack {
+                    at.saturating_sub(SEEK_BACK)
+                } else {
+                    at + SEEK_FORWARD
+                };
+                match u16::try_from(target.as_secs()) {
+                    Ok(seconds) if target < track.duration => Control::Seek { seconds },
+                    _ => Control::Skip,
+                }
+            }
             Action::Favorite => {
                 let track = self
                     .queue
@@ -949,7 +991,13 @@ async fn control(
     let response = if let Control::Card { revision, button } = command {
         session.card_command(&revision, button)?
     } else {
-        session.apply(command)?;
+        if session.apply(command)? == Applied::AlreadyQueued {
+            return Ok((
+                StatusCode::OK,
+                [("x-music-enqueue-result", "already_queued")],
+            )
+                .into_response());
+        }
         StatusCode::NO_CONTENT.into_response()
     };
     let after = session.autoplay_revision();

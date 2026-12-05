@@ -789,6 +789,44 @@ async fn reservation_requires_matching_attempt_echo() {
 }
 
 #[tokio::test]
+async fn pending_duplicate_replies_privately_to_play_and_play_next() {
+    for (name, next) in [("play", false), ("play-next", true)] {
+        let (music, served) = serve("200 OK", r#"{"kind":"already_queued"}"#.to_owned()).await;
+        let commands = commands(Arc::new(music));
+        let sub = json!({"name": name, "type": 1,
+            "options": [{"name": "song", "type": 3, "value": MBID}]});
+        let interaction = interaction(2, "10", "music", sub);
+        let job = commands.accept(&interaction, &cache(Some(20))).unwrap();
+        let discord = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = RoomHttp::for_loopback_test(discord.local_addr().unwrap().port()).unwrap();
+        let posted = tokio::spawn(async move {
+            let ack = "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n";
+            let (defer, _) = exchange_open(&discord, ack).await;
+            let (edit, _) = exchange_open(&discord, ack).await;
+            (defer, edit)
+        });
+        MusicCommands::run(commands.music, Arc::new(http), interaction, job).await;
+
+        let request = served.await.unwrap();
+        assert!(request.starts_with("POST /internal/session/play HTTP/1.1\r\n"));
+        let body: Json = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["play_next"].as_bool(), next.then_some(true));
+        let (defer, edit) = tokio::time::timeout(Duration::from_secs(5), posted)
+            .await
+            .expect("Discord received the defer and original response edit")
+            .unwrap();
+        assert!(defer.starts_with("POST /api/v10/interactions/"));
+        let defer: Json = serde_json::from_str(defer.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(defer["type"], 5);
+        assert_eq!(defer["data"]["flags"], 64);
+        assert!(edit.starts_with("PATCH /api/v10/webhooks/2/token/messages/@original "));
+        let edit: Json = serde_json::from_str(edit.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(edit["content"], "Already in your queue");
+        assert_eq!(edit["allowed_mentions"]["parse"], json!([]));
+    }
+}
+
+#[tokio::test]
 async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueue_confirmation() {
     let at = Invocation {
         guild_id: 10,
@@ -797,11 +835,26 @@ async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueu
         roles: vec![40],
         requested_at_ms: None,
     };
-    for (status, expected) in [
-        ("204 No Content", Ok(Reply::Done)),
-        ("200 OK", Err(ControlError::Unavailable)),
+    for (status, reply, expected) in [
+        ("204 No Content", "", Ok(Reply::Done)),
+        ("200 OK", "", Err(ControlError::Unavailable)),
+        (
+            "409 Conflict",
+            r#"{"kind":"already_queued"}"#,
+            Err(ControlError::Unavailable),
+        ),
+        (
+            "200 OK",
+            r#"{"kind":"unknown_marker"}"#,
+            Err(ControlError::Unavailable),
+        ),
+        (
+            "200 OK",
+            r#"{"kind":"already_queued","member_id":"30"}"#,
+            Err(ControlError::Unavailable),
+        ),
     ] {
-        let (music, served) = serve(status, String::new()).await;
+        let (music, served) = serve(status, reply.to_owned()).await;
         let request = Control::Play("ABCDEF00-0000-4000-8000-000000000001".to_owned());
         assert_eq!(music.control(at.clone(), request).await, expected);
         let wire = served.await.unwrap();
@@ -930,6 +983,13 @@ async fn signed_player_controls_require_acknowledgment_and_match_the_readback_ki
             "stop",
             "200 OK",
             r#"{"kind":"pool_busy"}"#,
+            Err(ControlError::Unavailable),
+        ),
+        (
+            Control::Stop,
+            "stop",
+            "200 OK",
+            r#"{"kind":"already_queued"}"#,
             Err(ControlError::Unavailable),
         ),
         (

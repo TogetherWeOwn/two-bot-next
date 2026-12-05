@@ -7,13 +7,21 @@ import type { FollowupOutcome } from "./discord-followups.ts";
 import { type QueueComponents, queueSelection } from "./history.ts";
 
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|shuffle|loop|favorite|lyrics)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|lyrics|browse|settings)$/;
+// The Player options menu's values are card actions: its `twm:<marker>:<revision>:options` press becomes one.
+const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)options$/;
+const OPTION_VALUES = new Set(["favorite", "loop_off", "loop_track", "loop_queue", "seek_back", "seek_forward"]);
 const U64_MAX = 2n ** 64n - 1n;
 // Discord's timestamp is Unix seconds; a stale signed body is refused as a replay.
 const SKEW_S = 5 * 60;
 const BODY_LIMIT = 64 * 1024;
 const PERMISSIONS = /^(?:0|[1-9]\d{0,19})$/;
 const EPHEMERAL = 64;
+// Card buttons that point at a command instead of acting on the player.
+const INFO: Record<string, string> = {
+  browse: "Find a song with `/music play`: start typing a title or artist.",
+  settings: "Server staff set autoplay, 24/7 and the card colour with `/music autoplay`, `/music 247` and `/music accent`.",
+};
 // Discord invalidates an interaction not ACKed within 3 s; leave room for the response itself.
 const READ_MS = 2_000;
 
@@ -70,8 +78,11 @@ async function verified(key: Uint8Array, signature: Uint8Array, timestamp: strin
 export function press(payload: Record<string, any>, identity: number, guild: string | undefined, until: number): Press | undefined {
   const { member, data, message } = payload, roles: unknown = member?.roles;
   const channel: unknown = payload.channel?.id ?? payload.channel_id; // channel_id is the legacy field
+  const option = data?.component_type === 3 && typeof data.custom_id === "string" ? OPTIONS.exec(data.custom_id) : null;
+  const selected = option && Array.isArray(data.values) && data.values.length === 1 && OPTION_VALUES.has(data.values[0])
+    ? `${option[1]}${data.values[0]}` : undefined;
   const customId = data?.component_type === 2 && control(data.custom_id)
-    ? data.custom_id : queueSelection(data?.custom_id, data?.component_type, data?.values, message?.flags);
+    ? data.custom_id : selected ?? queueSelection(data?.custom_id, data?.component_type, data?.values, message?.flags);
   if (payload.type !== 3 || !customId) return;
   if (!guild || payload.guild_id !== guild || !SNOWFLAKE.test(payload.id) || !SNOWFLAKE.test(String(channel)) || !SNOWFLAKE.test(message?.id)) return;
   if (!SNOWFLAKE.test(member?.user?.id) || member.user.bot === true || !PERMISSIONS.test(member.permissions)) return;
@@ -127,6 +138,8 @@ export async function interaction(
     })());
     return Response.json({ type: 5, data: { flags: EPHEMERAL } });
   }
+  const pointer = INFO[control(pressed.customId)?.action ?? ""];
+  if (pointer) return Response.json({ type: 4, data: { content: pointer, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   ctx.waitUntil((async () => {
     let result: PressResult;
     try {

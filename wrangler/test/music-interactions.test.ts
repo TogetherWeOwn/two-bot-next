@@ -31,6 +31,34 @@ test("custom_id decoding matches music-core's Control::parse fixture", () => {
   for (const id of [...fixture.invalid, 42]) assert.equal(control(id), undefined, id);
 });
 
+test("every control on the real Rust card decodes, and Player options values reach the container as card actions", async (t) => {
+  const card = JSON.parse(readFileSync(new URL("../../crates/music-core/tests/fixtures/card_playing.json", import.meta.url), "utf8"));
+  const rows = card.components[0].components.filter((part: { type: number }) => part.type === 1);
+  const buttons = rows.flatMap((row: { components: { type: number; custom_id: string }[] }) => row.components.filter((c) => c.type === 2));
+  const menu = rows.flatMap((row: { components: { type: number }[] }) => row.components).find((c: { type: number }) => c.type === 3);
+  assert.equal(buttons.length, 9);
+  for (const { custom_id: id } of buttons) assert.ok(control(id), id);
+  const { send, presses } = await endpoint(t);
+  const options: { value: string }[] = menu.options;
+  assert.deepEqual(options.map((option) => option.value), ["favorite", "loop_off", "loop_track", "loop_queue", "seek_back", "seek_forward"]);
+  for (const { value } of options) {
+    const data = { component_type: 3, custom_id: menu.custom_id, values: [value] };
+    assert.deepEqual(await send(click({ data })), { status: 200, json: { type: 6 } });
+    assert.equal(control(presses.pop()!.customId)?.action, value);
+  }
+  for (const values of [[], ["stop"], ["seek_back", "seek_forward"]]) {
+    const refused = await send(click({ data: { component_type: 3, custom_id: menu.custom_id, values } }));
+    assert.equal(refused.json.type, 4); // not a card press: answered as an ended player
+  }
+  assert.equal(presses.length, 0);
+  for (const action of ["browse", "settings"]) {
+    const reply = await send(click({ data: { component_type: 2, custom_id: ID.replace(":pause", `:${action}`) } }));
+    assert.equal(reply.json.type, 4);
+    assert.match(reply.json.data.content, /\/music /);
+  }
+  assert.equal(presses.length, 0);
+});
+
 async function endpoint(t: TestContext, outcome: () => ReturnType<MusicBot["press"]> = async () => null) {
   const keys = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]) as CryptoKeyPair;
   const [presses, pending, deliveries] = [[] as Press[], [] as Promise<unknown>[], [] as string[][]];

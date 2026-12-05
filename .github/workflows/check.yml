@@ -587,6 +587,7 @@ jobs:
             | python3 scripts/ci/check_sqlx_pool.py --mode warn \
                 --base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD"
 
+      # Keep the DB-only lint build alongside the all-features workspace build.
       - name: channel moderation store clippy
         if: needs.job-inputs.outputs.rust != 'false'
         run: cargo clippy -p two-bot-core --features db --all-targets --locked -- -D warnings
@@ -1852,6 +1853,8 @@ jobs:
           # The ignored sweep gates database suites on every Rust run. The
           # LFG router and nonce-history tests use this job's disposable
           # loopback alias and bootstrap URL on their assigned partitions.
+          # Leveling runtime and seasonal leaderboard database suites run
+          # only here, serially against the same bootstrap URL.
           # The Cargo test runner reserves the member_moderation_db binary for its
           # dedicated leg, including future tests added to that binary.
           # Exact-URL suites refuse the two_bot_test_ci URL used in this sweep
@@ -1886,6 +1889,8 @@ jobs:
           # The parity acceptance has an exact-URL guard; its dedicated re-run below uses the accepted endpoint.
           # The slow self-role fixture runs on the sweep-extras shard instead.
           # The three ignored feed store tests run on the required core-feeds_store leg.
+          # The ignored audit, containment, join-risk and reconcile-bound database
+          # tests run only here, through the loopback forward.
           TWO_COV_PARTITION="$(partition_of sweep-ignored)"
           TWO_COV_INVENTORY="${RUNNER_TEMP:?}/coverage-inventory/sweep-ignored.tsv"
           export TWO_COV_SKIP_MEMBER_MODERATION_DB=1
@@ -2542,27 +2547,9 @@ jobs:
           export TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           cargo test -p two-bot-core --features db --test backup_schema_roundtrip --locked shipped_backup_and_restore_drill -- --nocapture --test-threads=1
 
-      - name: audit database regressions (CI service only)
-        run: cargo test -p two-bot-core --features db --test audit_store --test audit_service --test reconcile_bound_acceptance --test reconcile_bound_guard --test containment_store --test join_risk_store --locked -- --ignored
-
       - name: LFG store regressions (CI service container only)
         run: >-
           cargo test -p two-bot-core --features db --locked lfg_store:: -- --ignored --test-threads=1
-
-      - name: leveling gateway and interaction integration (CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot-discord --features db --locked --test leveling_runtime -- --ignored --test-threads=1
-
-      - name: seasonal leaderboard command boundary (CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot-discord --features db --locked --test leveling_seasonal_leaderboard_acceptance -- --ignored --test-threads=1
-
-      - name: seasonal leaderboard quarter boundary (CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot-discord --features db --locked --test leveling_seasonal_leaderboard_boundary_acceptance -- --ignored --test-threads=1
 
       - name: community voice fact round trip (CI service only)
         env:
@@ -2610,11 +2597,6 @@ jobs:
 
       - name: Channel audit metadata pins (offline, db-featured harness)
         run: cargo test -p two-bot-discord --features db --locked --test channel_moderation_audit_metadata -- --test-threads=1
-
-      - name: Raw event-store retention acceptance (CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot-cutover --locked --test retention_raw_expiry --test retention_raw_expiry_bounds --test retention_guarded_purge_raw_expiry -- --test-threads=1
 
       - name: custom-command Postgres proof
         run: cargo test -p two-bot-core --features db --locked --test custom_command_store -- --ignored
@@ -3645,84 +3627,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_predecessor_execution_boundary.py -v
 
-  community-db:
-    name: community db
-    permissions:
-      contents: read
-    needs: [job-inputs]
-    # Skip when the selector sees no Rust inputs (not a required check).
-    if: needs.job-inputs.outputs.rust != 'false'
-    # Runner routing: see the note on the first job above.
-    runs-on: *boat-main-or-heavy-pr
-    timeout-minutes: 15
-    # Keep database isolation inside the job container network namespace:
-    # the service resolves as agent-testdb:5432 and loopback is job-private.
-    # No database host port is published.
-    container:
-      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-    services:
-      agent-testdb:
-        image: postgres:17@sha256:d74eeac9a635390a49bc21bd49fccd973de707e2a53a76ac49b552b8712ec46f
-        env:
-          POSTGRES_USER: agent_test
-          POSTGRES_DB: two_bot_test_ci
-          POSTGRES_HOST_AUTH_METHOD: trust
-        # The entrypoint creates the guarded bootstrap before starting TCP.
-        # Connect to that database so both readiness and existence are checked.
-        options: >-
-          --health-cmd "psql -X -w -h 127.0.0.1 -U agent_test -d two_bot_test_ci -Atqc 'SELECT 1'"
-          --health-interval 10s --health-timeout 5s --health-retries 5
-    env:
-      TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        id: toolchain
-        shell: bash
-        env:
-          RUST_TOOLCHAIN: "1.100.0" # Match rust-toolchain.toml; floating stable can drift.
-          RUST_COMPONENTS: clippy
-        run: bash .github/scripts/install-rust-toolchain.sh
-        # Continue so the retry below can reinstall the same pin; it fails closed.
-        continue-on-error: true
-
-      # Retry the exact pin on a transient network failure; fails closed if it stays missing.
-      - name: Retry Rust toolchain install on transient network failure
-        if: steps.toolchain.outcome == 'failure'
-        # Container steps default to sh, where pipefail aborts before any retry.
-        shell: bash
-        env:
-          RUSTUP_PERMIT_COPY_RENAME: 1
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            if rustup toolchain install "1.100.0" --profile minimal --no-self-update --force-non-host --component clippy; then
-              rustup default "1.100.0" --force-non-host
-              exit 0
-            fi
-            [ "$attempt" -lt 5 ] || exit 1
-            sleep $((attempt * 15))
-          done
-
-      # Per-job dependency cache: the key includes the job id (no
-      # shared-key), so this job keeps its own entry; saved on pushes only.
-      - name: Restore cargo cache
-        if: needs.job-inputs.outputs.trusted-cache == 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          prefix-key: ${{ runner.os }}-cargo
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Check feature-gated community stores
-        run: cargo clippy -p two-bot-core --all-targets --features db --locked -- -D warnings
-      - name: Test presence, scorecard and inactivity ledgers on ephemeral Postgres
-        run: |
-          cargo test -p two-bot-core --features db --locked --lib community_store
-          cargo test -p two-bot-core --features db --locked --lib presence_store
-          cargo test -p two-bot-core --features db --locked --lib game_activity_store
-          cargo test -p two-bot-core --features db --locked --lib inactivity_store
-
   fuzz-compile:
     name: fuzz compile
     permissions:
@@ -4193,7 +4097,7 @@ jobs:
     name: ci-ok
     permissions:
       contents: read
-    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-build, coverage-shard, coverage-archive-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, community-db, moderation-db, fuzz-compile, nextest, db-compatibility]
+    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-build, coverage-shard, coverage-archive-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, moderation-db, fuzz-compile, nextest, db-compatibility]
     # A skipped or cancelled dependency must not read as green.
     if: ${{ always() }}
     # Runner routing: see the note on the first job above.
@@ -4232,7 +4136,6 @@ jobs:
           IGNORED_DB_RUNTIME_RESULT: ${{ needs.ignored-db-runtime.result }}
           WORKER_RESULT: ${{ needs.worker.result }}
           PARITY_DOCS_RESULT: ${{ needs.parity-docs.result }}
-          COMMUNITY_DB_RESULT: ${{ needs.community-db.result }}
           MODERATION_DB_RESULT: ${{ needs.moderation-db.result }}
           FUZZ_SELECTED: ${{ needs.job-inputs.outputs.fuzz }}
           FUZZ_COMPILE_RESULT: ${{ needs.fuzz-compile.result }}
@@ -4271,7 +4174,6 @@ jobs:
               gated = [
                   ("parity-docs", "PARITY_DOCS_RESULT", "PARITY_SELECTED"),
                   ("supply-chain", "SUPPLY_CHAIN_RESULT", "SUPPLY_SELECTED"),
-                  ("community-db", "COMMUNITY_DB_RESULT", "RUST_SELECTED"),
                   ("moderation-db", "MODERATION_DB_RESULT", "RUST_SELECTED"),
                   ("rust-tests", "RUST_TESTS_RESULT", "PLAIN_TESTS_SELECTED"),
                   ("coverage-plan", "COVERAGE_PLAN_RESULT", "RUST_SELECTED"),

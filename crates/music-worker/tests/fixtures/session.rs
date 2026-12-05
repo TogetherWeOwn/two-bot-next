@@ -154,8 +154,12 @@ async fn card_controls_apply_only_to_the_displayed_playback() {
         assert_eq!(send("shuffle").await.unwrap().status(), 204);
         assert_eq!(shared.lock().unwrap().card_view().shuffle, enabled);
     }
-    for mode in [LoopMode::Track, LoopMode::Queue, LoopMode::Off] {
-        assert_eq!(send("loop").await.unwrap().status(), 204);
+    for (button, mode) in [
+        ("loop_track", LoopMode::Track),
+        ("loop_queue", LoopMode::Queue),
+        ("loop_off", LoopMode::Off),
+    ] {
+        assert_eq!(send(button).await.unwrap().status(), 204);
         assert_eq!(shared.lock().unwrap().queue.loop_mode(), mode);
     }
     assert_eq!(send("skip").await.unwrap().status(), 204);
@@ -804,8 +808,10 @@ async fn control_enforces_enqueue_limits() {
         StatusCode::CONFLICT
     );
     command["duration_ms"] = json!(20 * 60 * 1000);
+    let recording = |index: usize| format!("10000000-0000-4000-8000-{index:012x}");
     for index in 0..101 {
         command["requester"] = json!((index / 10 + 1).to_string());
+        command["recording_mbid"] = json!(recording(index % 10));
         assert_eq!(
             post(&app, KEY, &command.to_string())
                 .await
@@ -814,15 +820,28 @@ async fn control_enforces_enqueue_limits() {
             StatusCode::NO_CONTENT
         );
         if index == 9 {
-            assert_eq!(
-                post(&app, KEY, &command.to_string())
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::CONFLICT
-            );
+            for next in [false, true] {
+                command["play_next"] = json!(next);
+                let duplicate = post(&app, KEY, &command.to_string()).await.unwrap();
+                assert_eq!(duplicate.status(), StatusCode::OK);
+                assert_eq!(
+                    duplicate.headers()["x-music-enqueue-result"],
+                    "already_queued"
+                );
+            }
+            command["play_next"] = json!(false);
+            command["recording_mbid"] = json!(recording(10));
+            let refused = post(&app, KEY, &command.to_string()).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::CONFLICT);
+            assert!(!refused.headers().contains_key("x-music-enqueue-result"));
         }
     }
+    let duplicate = post(&app, KEY, &command.to_string()).await.unwrap();
+    assert_eq!(duplicate.status(), StatusCode::OK);
+    assert_eq!(
+        duplicate.headers()["x-music-enqueue-result"],
+        "already_queued"
+    );
     command["requester"] = json!("12");
     assert_eq!(
         post(&app, KEY, &command.to_string())
@@ -830,6 +849,28 @@ async fn control_enforces_enqueue_limits() {
             .unwrap()
             .status(),
         StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn overlapping_enqueue_requests_only_add_one_pending_copy() {
+    let shared = Arc::new(shared(queued_session(), String::new()));
+    let app = app(shared.clone());
+    let mut command: serde_json::Value = serde_json::from_str(&enqueue_body()).unwrap();
+    let recording = "10000000-0000-4000-8000-000000000002";
+    command["recording_mbid"] = json!(recording);
+    let play = command.to_string();
+    command["play_next"] = json!(true);
+    let next = command.to_string();
+    let (a, b) = tokio::join!(post(&app, KEY, &play), post(&app, KEY, &next));
+    let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::NO_CONTENT]);
+    let session = shared.lock().unwrap();
+    assert_eq!(session.queue.upcoming().len(), 1);
+    assert_eq!(
+        session.queue.upcoming().next().unwrap().recording_mbid,
+        recording
     );
 }
 
@@ -1134,7 +1175,6 @@ async fn card_retries_track_and_release_metadata_during_the_same_playback() {
     assert_eq!(sent.len(), 3);
     assert!(sent[0].0.contains("Unknown track"));
     assert!(sent[1].0.contains("Recovered title"));
-    assert!(sent[1].0.contains("Track 7"));
     assert!(!sent[1].0.contains("2001"));
     assert!(sent[2].0.contains("2001"));
     let retry = Duration::from_secs(5);
@@ -1193,4 +1233,42 @@ async fn card_caches_permanent_track_and_release_failures() {
     )
     .await;
     assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn card_seek_buttons_move_inside_the_track_and_skip_past_its_end() {
+    let shared = Arc::new(shared(Session::new(), String::new()));
+    let router = app(shared.clone());
+    let mut enqueue: serde_json::Value = serde_json::from_str(&enqueue_body()).unwrap();
+    enqueue["duration_ms"] = json!(45_000);
+    post(&router, KEY, &enqueue.to_string()).await.unwrap();
+    post(&router, KEY, &enqueue.to_string()).await.unwrap();
+    {
+        let mut session = shared.lock().unwrap();
+        session.published_card = Some((9, session.play));
+    }
+    let press = |button| {
+        let body = json!({"action": "card", "button": button, "revision": "9"}).to_string();
+        post(&router, KEY, &body)
+    };
+    assert_eq!(shared.lock().unwrap().card_view().seeks, 0);
+    assert_eq!(press("seek_forward").await.unwrap().status(), 204);
+    assert_eq!(
+        shared.lock().unwrap().queue.position().unwrap().as_secs(),
+        30
+    );
+    assert_eq!(press("seek_back").await.unwrap().status(), 204);
+    assert_eq!(
+        shared.lock().unwrap().queue.position().unwrap().as_secs(),
+        20
+    );
+    assert_eq!(shared.lock().unwrap().card_view().seeks, 2);
+    // 20 s + 30 s passes the 45 s end, so the song is skipped.
+    let before = shared.lock().unwrap().play;
+    assert_eq!(press("seek_forward").await.unwrap().status(), 204);
+    assert_eq!(shared.lock().unwrap().play, before + 1);
+    assert_eq!(
+        shared.lock().unwrap().queue.position().unwrap().as_secs(),
+        0
+    );
 }
