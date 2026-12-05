@@ -1,13 +1,15 @@
-//! The aws-lc-rs provider must exist before Twilight's TLS connector is built.
+//! `gateway::config` leaves the aws-lc-rs provider installed, hybrid group first.
 //!
-//! Its own test binary, so no earlier test can have installed a provider.
+//! Its own test binary, so no earlier test can have installed a provider. With
+//! one compiled provider rustls would also self-install it, so this pins the
+//! contract and the PQC group order, not the call order by itself.
 
 use rustls::crypto::{aws_lc_rs, CryptoProvider};
 use rustls::NamedGroup;
 use two_bot_core::Secret;
 
 #[tokio::test]
-async fn shard_config_installs_aws_lc_rs_before_building_the_connector() {
+async fn shard_config_leaves_aws_lc_rs_installed_with_hybrid_first() {
     assert!(
         CryptoProvider::get_default().is_none(),
         "fresh process has no provider"
