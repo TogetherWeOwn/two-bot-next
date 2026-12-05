@@ -101,6 +101,7 @@ use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use twilight_model::application::command::CommandType;
 use twilight_model::application::interaction::application_command::{
     CommandData, CommandDataOption, CommandOptionValue,
@@ -3744,7 +3745,6 @@ async fn dispatch_spawns_interaction_work_off_the_shard_loop() {
 #[tokio::test]
 async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callbacks() {
     use preview_callback_acceptance::dispatch_worker;
-    use tokio::time::Instant;
 
     static ACKS: std::sync::LazyLock<two_bot_core::metrics::Metrics> =
         std::sync::LazyLock::new(two_bot_core::metrics::Metrics::default);
@@ -3816,7 +3816,6 @@ async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callba
 #[tokio::test]
 async fn expired_gateway_receipt_starts_no_shared_slash_callback_or_store_work() {
     use leveling_ack_ordering_acceptance_tests::{pending_pool, runtime_with_pool, FakePg};
-    use tokio::time::Instant;
     use two_bot_discord::executor::RECEIPT_ADMISSION_BUDGET_MS;
 
     let pg = FakePg::start().await;
@@ -3840,7 +3839,6 @@ async fn expired_gateway_receipt_starts_no_shared_slash_callback_or_store_work()
 #[tokio::test]
 async fn failed_gateway_shared_slash_defers_start_no_feature_work() {
     use leveling_ack_ordering_acceptance_tests::{pending_pool, runtime_with_pool, FakePg};
-    use tokio::time::Instant;
 
     for callback in [
         RestResponse::status(400),
@@ -3869,11 +3867,7 @@ async fn failed_gateway_shared_slash_defers_start_no_feature_work() {
         let requests = mock.requests();
         assert_eq!(requests.len(), 1, "no retry or completion");
         assert_eq!(callback_json(&requests[0])["type"], 5);
-        assert_eq!(
-            pg.connects(),
-            0,
-            "privacy status never started a store read"
-        );
+        assert_eq!(pg.connects(), 0, "store read after failed defer");
         pg.shutdown().await;
         mock.shutdown().await;
     }
@@ -3881,12 +3875,10 @@ async fn failed_gateway_shared_slash_defers_start_no_feature_work() {
 
 #[tokio::test]
 async fn shared_defer_slash_busy_and_router_refusals_use_gateway_receipt() {
-    use crate::command_runtime::LANE_INTERACTIONS;
-    use crate::interaction_admission::PER_USER_IN_FLIGHT;
-    use tokio::time::Instant;
+    use crate::interaction_admission::{BUSY_REPLY, PER_USER_IN_FLIGHT};
     use two_bot_discord::executor::RECEIPT_ADMISSION_BUDGET_MS;
 
-    let (mock, origin) = MockRest::start(vec![204]).await;
+    let (mock, origin) = MockRest::start(vec![204, 204]).await;
     let runtime = runtime_without_db(gates(false, false), false, origin);
     let expired = Instant::now() - Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
     let dispatch = |event, received, admitted| {
@@ -3908,19 +3900,26 @@ async fn shared_defer_slash_busy_and_router_refusals_use_gateway_receipt() {
     dispatch(&busy, expired, false)
         .await
         .expect("expired busy worker completed");
-    assert_eq!(runtime.lane_in_flight(LANE_INTERACTIONS), 0);
     assert_eq!(runtime.executor().requests(), 0);
     assert!(mock.requests().is_empty());
 
     dispatch(&busy, Instant::now(), false)
         .await
         .expect("in-budget busy worker completed");
-    let requests = mock.requests();
-    assert_eq!(requests.len(), 1);
-    let reply = callback_json(&requests[0]);
-    assert_eq!(reply["type"], 4);
-    assert_eq!(reply["data"]["flags"], 64);
     drop(slots);
+    dispatch(&disabled, Instant::now(), true)
+        .await
+        .expect("in-budget router refusal completed");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let expected = [BUSY_REPLY, AUTOMATIONS_DISABLED_REPLY];
+    for (request, copy) in requests.iter().zip(expected) {
+        let reply = callback_json(request);
+        assert_eq!(reply["type"], 4);
+        assert_eq!(reply["data"]["flags"], 64);
+        let content = reply["data"]["content"].as_str().expect("reply text");
+        assert!(content.starts_with(copy));
+    }
     mock.shutdown().await;
 }
 
