@@ -20,8 +20,9 @@ use sqlx::PgPool;
 use two_bot_core::{
     activation::LiveCapability, audit_scheduled, begin_scheduled_delivery, claim_due,
     clamp_retry_delay_ms, complete_run, format_iso_ms, lease_until_ms, neutralize_scheduled_body,
-    post_failure_retryable, retry_scheduled, FeatureGates, OccurrenceOutcome, ScheduledAuditInput,
-    ScheduledMessageRow, ScheduledStoreError, SCHEDULER_TICK_MS, TICKER_BATCH_LIMIT,
+    parse_iso_ms, post_failure_retryable, retry_scheduled, FeatureGates, OccurrenceOutcome,
+    ScheduledAuditInput, ScheduledMessageRow, ScheduledStoreError, SCHEDULER_TICK_MS,
+    TICKER_BATCH_LIMIT,
 };
 use two_bot_discord::executor::{ActionExecutor, DiscordError};
 
@@ -244,7 +245,9 @@ async fn remind_event_attendees(
             continue;
         }
         let now = clock();
-        let (outcome, reason) = if let Some(content) = event_reminder_content(guild, &event) {
+        let (outcome, reason) = if parse_iso_ms(&event.starts_at).is_none_or(|start| start <= now) {
+            ("failed", Some("reminder_window_closed"))
+        } else if let Some(content) = event_reminder_content(guild, &event) {
             match rest
                 .post_message_confirmed(&event.channel_id, &content, &random_nonce())
                 .await
