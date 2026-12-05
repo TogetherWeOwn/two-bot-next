@@ -196,6 +196,134 @@ fn text(sent: &Sent) -> &str {
     data.and_then(|data| data.content.as_deref()).unwrap_or("")
 }
 
+fn playlist_sub(group: &str, action: &str, options: Json) -> Json {
+    json!({"name": group, "type": 2, "options": [
+        {"name": action, "type": 1, "options": options}
+    ]})
+}
+
+#[test]
+fn playlist_commands_require_exact_shapes_and_redact_names() {
+    let commands = commands(Arc::new(Stalled));
+    let name = json!({"name": "name", "type": 3, "value": "private name sentinel"});
+    let add = playlist_sub("add", "song", json!([name]));
+    let accept = |kind, guild, sub| {
+        commands.accept(&interaction(kind, guild, "music", sub), &cache(Some(20)))
+    };
+    let Some(Job::Playlist(10, 7, Ok(command @ PlaylistCommand::AddSong(..)))) =
+        accept(2, "10", add.clone())
+    else {
+        panic!("expected an authorized add");
+    };
+    assert!(!format!("{command:?} {command:#?}").contains("private name sentinel"));
+    let blank = json!([{"name":"name","type":3,"value":"   "}]);
+    let invalid = accept(2, "10", playlist_sub("add", "song", blank));
+    assert!(matches!(invalid, Some(Job::Playlist(10, 7, Err(_)))));
+    assert!(accept(2, "11", add.clone()).is_none());
+    assert!(accept(4, "10", add).is_none());
+    let forged = json!([{"name":"owner","type":3,"value":"8"}]);
+    assert!(accept(2, "10", playlist_sub("playlist", "list", forged)).is_none());
+    assert!(accept(2, "10", playlist_sub("add", "song", json!([name, name]))).is_none());
+    let rows: Vec<_> = (1..=100)
+        .map(|id| music_member::Playlist {
+            id,
+            name: Secret::new("🎶*".repeat(50)),
+        })
+        .collect();
+    let first = playlist_page(&rows, 1);
+    assert!(first.encode_utf16().count() < 2000);
+    assert!(first.contains(&"🎶\\*".repeat(50)));
+    assert!(!first.contains("`9`"));
+    assert!(playlist_page(&rows, 13).contains("`100`"));
+}
+
+#[tokio::test]
+async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_recording() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert_ne!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        return;
+    };
+    let db =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .unwrap();
+    let pool = db.pool();
+    sqlx::raw_sql(
+        "INSERT INTO members (guild_id, member_id, joined_at) VALUES ('10', '7', now() - interval '1 minute');
+         INSERT INTO music_playlists (id, guild_id, owner_user_id, name) OVERRIDING SYSTEM VALUE VALUES
+         (101, '10', '8', 'other owner'), (102, '11', '7', 'other guild'),
+         (103, '10', '7', 'private *mix*')",
+    )
+    .execute(pool).await.unwrap();
+    let request = json!({"kind":"now_playing", "song":{
+        "mbid": MBID, "title":"catalogue title", "artist":"catalogue artist"
+    }});
+    let (mut music, served) = serve("200 OK", request.to_string()).await;
+    music.member_store = Some(pool.clone());
+    let music = Arc::new(music);
+    let run = |sub, channel| {
+        let music = Arc::clone(&music);
+        async move {
+            let replies = answer(music, Replies::default(), (channel, 2), sub).await;
+            assert_eq!(replies.1.lock().unwrap().join(","), "defer,complete");
+            text(&replies.0.into_inner().unwrap()[0]).to_owned()
+        }
+    };
+    let id = |id: i64| json!({"name":"id","type":3,"value":id.to_string()});
+    let name = |value| json!({"name":"name","type":3,"value":value});
+    let add = playlist_sub("add", "song", json!([name("private *mix*")]));
+    let list = playlist_sub("playlist", "list", json!([]));
+    assert_eq!(run(add.clone(), None).await, "Join a voice channel first.");
+    assert_eq!(
+        run(add.clone(), Some(20)).await,
+        "Song saved to your playlist."
+    );
+    let wire = served.await.unwrap();
+    assert!(wire.starts_with("POST /internal/session/control HTTP/1.1"));
+    let sent: Json = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(
+        sent,
+        json!({"action":"np", "guild_id":"10", "member_id":"7",
+        "channel_id":"20", "expires_at_ms":sent["expires_at_ms"]})
+    );
+    let tracks = music_member::playlist_tracks(pool, "10", "7", 103)
+        .await
+        .unwrap();
+    assert_eq!(tracks, Some(vec![MBID.to_owned()]));
+    let listed = run(list.clone(), None).await;
+    assert!(listed.contains("`103` · private \\*mix\\*"));
+    assert!(!listed.contains("other"));
+    let rename = |value| playlist_sub("playlist", "rename", json!([id(value), name("renamed")]));
+    let delete = |value| playlist_sub("playlist", "delete", json!([id(value)]));
+    for foreign in [101, 102, i64::MAX] {
+        assert_eq!(
+            run(rename(foreign), None).await,
+            "Playlist unavailable or the new name is already in use."
+        );
+        assert_eq!(run(delete(foreign), None).await, "Playlist unavailable.");
+    }
+    assert_eq!(run(rename(103), None).await, "Playlist renamed.");
+    assert!(run(list.clone(), None).await.contains("`103` · renamed"));
+    assert_eq!(run(delete(103), None).await, "Playlist deleted.");
+    let (mut denied, received) = serve("403 Forbidden", String::new()).await;
+    denied.member_store = Some(pool.clone());
+    let reply = answer(Arc::new(denied), Replies::default(), (Some(20), 2), add).await;
+    assert!(text(&reply.0.lock().unwrap()[0]).starts_with("Couldn't confirm the playlist request."));
+    received.await.unwrap();
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM music_playlists ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(names, ["other owner", "other guild"]);
+    sqlx::raw_sql("INSERT INTO music_playlists (guild_id, owner_user_id, name) VALUES ('10', '7', 'pending erasure');
+        INSERT INTO retention_deletion_requests (request_id, guild_id, user_id) VALUES ('playlist-test', '10', '7');")
+        .execute(pool).await.unwrap();
+    assert!(run(list, None)
+        .await
+        .starts_with("Couldn't confirm the playlist request."));
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn favorite_removal_changes_only_the_invokers_saved_tracks() {
     let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {

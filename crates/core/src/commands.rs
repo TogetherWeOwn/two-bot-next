@@ -74,6 +74,7 @@ pub const MAX_RESOURCE_ID_CHARS: usize = 128;
 #[repr(u8)]
 pub enum CommandOptionType {
     SubCommand = 1,
+    SubCommandGroup = 2,
     String = 3,
     Integer = 4,
     Boolean = 5,
@@ -115,7 +116,7 @@ pub struct CommandOption {
     /// Allowed Discord channel type integers for a channel picker.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub channel_types: Vec<u8>,
-    /// Nested options of a sub-command; empty for every other option.
+    /// Nested options of a subcommand or subcommand group.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub options: Vec<CommandOption>,
     /// Discord asks the bot for suggestions while the member types.
@@ -149,8 +150,7 @@ impl CommandOption {
         self
     }
 
-    /// Nested options for a [`CommandOptionType::SubCommand`]; required ones
-    /// must come first (Discord rejects the definition otherwise).
+    /// Nested options for a subcommand or group. Required options come first.
     #[must_use]
     pub fn sub_options(mut self, options: Vec<CommandOption>) -> Self {
         self.options = options;
@@ -325,6 +325,7 @@ pub const MUSIC_QUERY_MAX: u32 = 160;
 pub const MUSIC_QUEUE_PAGES: i64 = 100;
 pub const MUSIC_QUEUE_POSITIONS: i64 = 100;
 pub const MUSIC_SEEK_MAX_SECONDS: i64 = 1200;
+pub const MUSIC_PLAYLIST_PAGES: i64 = 13;
 
 pub fn music_commands() -> Vec<CommandDefinition> {
     music_commands_with_lyrics(false)
@@ -334,6 +335,17 @@ pub fn music_commands_with_lyrics(enabled: bool) -> Vec<CommandDefinition> {
     let sub = |name: &str, description: &str| {
         CommandOption::new(name, description, CommandOptionType::SubCommand)
     };
+    let group = |name, description| {
+        CommandOption::new(name, description, CommandOptionType::SubCommandGroup)
+    };
+    let playlist_text = |name, description, max| {
+        CommandOption::new(name, description, CommandOptionType::String)
+            .required()
+            .min_length(1)
+            .max_length(max)
+    };
+    let playlist_name = || playlist_text("name", "Private playlist name", 100);
+    let playlist_id = || playlist_text("id", "ID from playlist list", 19);
     let choice = |name: &str, value: &str| CommandChoice {
         name: name.into(),
         value: value.into(),
@@ -410,6 +422,20 @@ pub fn music_commands_with_lyrics(enabled: bool) -> Vec<CommandDefinition> {
                 .autocomplete(),
             ]),
             sub("clear-favorites", "Remove every song from your favorites"),
+            group("playlist", "Manage your private playlists").sub_options(vec![
+                sub("list", "Show your playlists and their IDs").sub_options(vec![
+                    CommandOption::new("page", "Playlist page", CommandOptionType::Integer)
+                        .int_range(1, MUSIC_PLAYLIST_PAGES),
+                ]),
+                sub("rename", "Rename a playlist")
+                    .sub_options(vec![playlist_id(), playlist_name()]),
+                sub("delete", "Delete a playlist").sub_options(vec![playlist_id()]),
+            ]),
+            group("add", "Save music to a private playlist").sub_options(vec![sub(
+                "song",
+                "Save the current song",
+            )
+            .sub_options(vec![playlist_name()])]),
             sub("247", "Staff: keep the bot in its voice channel").sub_options(vec![
                 CommandOption::new("mode", "24/7 mode", CommandOptionType::String)
                     .required()
