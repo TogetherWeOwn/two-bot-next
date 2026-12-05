@@ -28,7 +28,7 @@ export async function eligibleVoice({ room, token }: Readback, user: string, sig
   } catch { /* the voice read failed */ }
 }
 
-export async function readback({ callback, secret }: Readback, route: Parameters<typeof callbackRequest>[1],
+export async function readback({ callback, secret }: Pick<Readback, "callback" | "secret">, route: Parameters<typeof callbackRequest>[1],
   body: object, signal: AbortSignal, attempt?: string) {
   const signed = await callbackRequest(secret, route, body, signal, attempt);
   if (!signed) throw Error("music callback unavailable");

@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use time::{Duration, OffsetDateTime};
+use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 use twilight_model::id::{marker::MessageMarker, Id};
 use two_bot_cutover::{
     backfill_metadata::{HistoricalMessage, HistoryChannel, HistoryError},
@@ -125,8 +125,8 @@ async fn protected_page_rehearses_and_restores_only_its_changes() {
         Err(HistoryError::Concurrent)
     ));
     let first = HistoryChannel {
-        channel: Id::new(22),
-        ..scope
+        guild: Id::new(10_000_000_000_000_010),
+        channel: Id::new(10_000_000_000_000_022),
     };
     assert!(matches!(
         rehearse_and_apply(live.pool(), copy.pool(), first, None, &rows, |_| {
@@ -139,9 +139,54 @@ async fn protected_page_rehearses_and_restores_only_its_changes() {
     let receipt = rehearse_and_apply(live.pool(), copy.pool(), first, None, &rows, |_| Ok(()))
         .await
         .unwrap();
-    restore(live.pool(), copy.pool(), first, &receipt)
-        .await
-        .unwrap();
+    let (authority, _) = url.rsplit_once('/').unwrap();
+    let fixture_url = |db: &TestDatabase| {
+        let options = db.pool().connect_options();
+        let url = format!("{authority}/{}", options.get_database().unwrap());
+        two_bot_testsupport::guard_database_url(&url).unwrap();
+        url
+    };
+    let live_url = fixture_url(&live);
+    let copy_url = fixture_url(&copy);
+    let receipt = format!(
+        "{} {} {} {}",
+        receipt.at.format(&Rfc3339).unwrap(),
+        receipt.baseline,
+        receipt.change.raw,
+        receipt.change.days
+    );
+    for (restore_url, success) in [(&live_url, false), (&copy_url, true)] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_backfill-metadata"));
+        command
+            .env_clear()
+            .env("TWO_DATABASE_URL", &live_url)
+            .env("TWO_DATABASE_TLS", "local-only")
+            .env("TWO_ANALYTICS_BACKFILL_ENABLED", "1")
+            .env("STATBOT_COPY_DATABASE_URL", restore_url)
+            .arg(format!("--guild={}", first.guild))
+            .arg(format!("--channel={}", first.channel))
+            .args([
+                "--protected-history=restore",
+                "--max-rows=2",
+                "--restore-receipt",
+                &receipt,
+            ]);
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), success, "{stderr}");
+        if success {
+            assert_eq!(output.stdout, b"Scoped backfill restore verified.\n");
+        } else {
+            assert!(
+                stderr.contains("Restore copy must be isolated."),
+                "{stderr}"
+            );
+            assert_eq!(first.cursor(live.pool()).await.unwrap(), Some(rows[1].id));
+        }
+    }
     assert_eq!(first.cursor(live.pool()).await.unwrap(), None);
     live.close().await.unwrap();
     copy.close().await.unwrap();
