@@ -2869,9 +2869,11 @@ mod tests {
         };
         assert!(music(&router).is_none());
         assert!(!router.music_owns_command("music"));
-        router.enable_music(false);
-        let play = &music(&router).expect("published").options[0];
+        router.enable_music(true);
+        let options = music(&router).expect("published").options;
+        let play = &options[0];
         assert!(play.options[0].autocomplete && play.options[0].max_length == Some(160));
+        assert!(options.iter().any(|option| option.name == "lyrics"));
         assert!(router.music_owns_command("music"));
         assert!(matches!(
             router.route_slash(&ctx("music", Some(GUILD), None)),

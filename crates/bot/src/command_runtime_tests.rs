@@ -14225,7 +14225,7 @@ async fn cross_channel_replaced_self_role_gets_expired_reply() {
 async fn music_slash_and_autocomplete_yield_to_the_music_handler_once_enabled() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let runtime = runtime_without_db(gates(true, false), true, origin);
-    runtime.enable_music(false);
+    runtime.enable_music();
     let mut published =
         two_bot_discord::publish_commands(&two_bot_core::commands::music_commands());
     published[0].id = Some(Id::new(9002));

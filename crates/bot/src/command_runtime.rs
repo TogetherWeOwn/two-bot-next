@@ -436,7 +436,8 @@ impl CommandRuntime {
         self.interactions.router.enable_lobby_beacon();
     }
 
-    pub(crate) fn enable_music(&self, lyrics: bool) {
+    pub(crate) fn enable_music(&self) {
+        let lyrics = std::env::var("TWO_MUSIC_LYRICS_ENABLED").as_deref() == Ok("1");
         self.interactions.router.enable_music(lyrics);
     }
 
