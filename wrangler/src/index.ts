@@ -201,6 +201,7 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv
   TWO_MUSIC_LYRICS_ENABLED?: string;
   /** 32-byte hex HMAC key shared with two-music; optional Worker secret. */
   MUSIC_CONTROL_HMAC?: string;
+  TWO_MUSIC_FIXTURE_IDS?: string;
   TWO_GAME_PRICE?: string;
   GAME_DATA_API_KEY?: string;
   /** Cloudflare version identity, never a client-supplied owner name. */
@@ -809,6 +810,9 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   };
   if (env.DISCORD_TOKEN) vars["DISCORD_TOKEN"] = env.DISCORD_TOKEN;
   if (env.DATABASE_URL) vars["DATABASE_URL"] = env.DATABASE_URL;
+  if (env.TWO_DEPLOY_ENV === "staging" && env.TWO_MUSIC_FIXTURE_IDS) {
+    vars["TWO_MUSIC_FIXTURE_IDS"] = env.TWO_MUSIC_FIXTURE_IDS;
+  }
   if (env.TWO_GAME_PRICE === "1" && env.GAME_DATA_API_KEY) {
     vars["TWO_GAME_PRICE"] = "1";
     vars["GAME_DATA_API_KEY"] = env.GAME_DATA_API_KEY;
