@@ -243,11 +243,13 @@ finishes: `check` (lint: offline guards, cargo-deny, fmt, clippy), the sharded
 database lanes, `ignored db (stores)` and `ignored db (runtime)`. The
 `sweep-nonignored` and `sweep-ignored` coverage legs are the gating runs of the unit, binary,
 integration, ignored and doc tests; a test failure fails them after the LCOV upload, so
-test and coverage verdicts stay separate. Each sweep runs as eight libtest partitions
-(`<leg>:<k>/<n>` in the shard matrix, run by `scripts/ci/coverage_partition.py`): a
-sweep shard builds the instrumented workspace once and runs one partition of each
-sweep. One `sweep-extras` shard runs the once-per-run steps (serial re-runs, doc tests,
-lifecycle check, metrics RSS), and the dedicated legs share two smaller shards. The uninstrumented
+test and coverage verdicts stay separate. Each sweep shard builds the instrumented
+workspace once and runs one libtest partition of each sweep (`<leg>:<k>/<n>`, run
+by `scripts/ci/coverage_partition.py`). Pull requests use two sweep shards and
+group their selected dedicated legs in one shard. Full runs on main pushes,
+merge groups, manual dispatches and schedules use eight sweep shards and two
+dedicated shards. Both layouts run the once-per-run steps (serial re-runs,
+doc tests, lifecycle check, metrics RSS) on one `sweep-extras` shard. The uninstrumented
 `rust tests` and `rust nextest` lanes run in the weekly scheduled run and on manual dispatch; `rust nextest`
 also runs on a PR that changes its own inputs (job-inputs `nextest`).
 `fuzz-compile` builds every fuzz target and runs the eight bounded seed replays

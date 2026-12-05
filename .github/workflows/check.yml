@@ -1182,21 +1182,26 @@ jobs:
           PLAN_EVENT: ${{ github.event_name }}
           PLAN_REF: ${{ github.ref }}
           PLAN_FULL: ${{ needs.job-inputs.outputs.full-suite }}
-          # The planner and the matrix check below share this partition count.
+          # Full layout used outside PRs. The matrix check uses the effective
+          # count after the PR override below.
           SWEEP_PARTITIONS: "8"
         run: |
           set -euo pipefail
+          dedicated_shards=2
+          if [[ "$PLAN_EVENT" == pull_request ]]; then
+            export SWEEP_PARTITIONS=2
+            dedicated_shards=1
+          fi
           # A full-suite run (a ready PR head) measures every leg so a
-          # tree-identical main push can reuse it.
+          # tree-identical main push can reuse it. Non-PR events that reach
+          # this job always measure every leg with the full layout.
           full=()
-          if [[ "$PLAN_FULL" == true ]]; then
+          if [[ "$PLAN_FULL" == true || "$PLAN_EVENT" != pull_request ]]; then
             full=(--full)
           fi
-          # 8 sweep-partition shards, the sweep-extras shard and 2
-          # dedicated-leg shards (SWEEP_PARTITIONS).
           python3 scripts/ci/plan-coverage-shards.py \
             --base-ref "$PLAN_BASE" --head-ref "$PLAN_HEAD" \
-            --shards 2 --sweep-partitions "$SWEEP_PARTITIONS" --event "$PLAN_EVENT" --ref "$PLAN_REF" \
+            --shards "$dedicated_shards" --sweep-partitions "$SWEEP_PARTITIONS" --event "$PLAN_EVENT" --ref "$PLAN_REF" \
             "${full[@]}" --output plan.json
           python3 - <<'PY'
           import json
