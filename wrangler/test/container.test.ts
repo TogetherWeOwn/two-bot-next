@@ -124,7 +124,7 @@ type StartConfig = {
 
 async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: {
   owner?: unknown; readError?: boolean; stopError?: boolean; unreadableKey?: string; running?: boolean;
-  values?: Map<string, unknown>;
+  values?: Map<string, unknown>; retentionError?: boolean;
 } | Map<string, unknown> = {}, sqlStore?: DatabaseSync) {
   const database = sqlStore ?? new DatabaseSync(":memory:");
   if (!sqlStore) t.after(() => database.close());
@@ -139,6 +139,7 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
   const requests: { pathname: string; port: number }[] = [];
   const alarms: (number | null)[] = [];
   const retentions: number[] = [];
+  const outbound: [string, Fetcher][] = [];
   let monitors = 0;
   const values = options instanceof Map ? options
     : flags.values ?? new Map<string, unknown>([[OWNER_KEY, "owner" in flags ? flags.owner : ACTIVE_OWNER]]);
@@ -167,7 +168,11 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
       monitors++;
       return new Promise<void>(() => {});
     },
-    async setInactivityTimeout(ms: number) { retentions.push(ms); },
+    async setInactivityTimeout(ms: number) {
+      if (flags.retentionError) throw new Error("synthetic timeout refresh failure");
+      retentions.push(ms);
+    },
+    async interceptOutboundHttp(host: string, handler: Fetcher) { outbound.push([host, handler]); },
     getTcpPort: (port: number) => ({
       async fetch(input: string | Request, init?: RequestInit) {
         const pathname = new URL(typeof input === "string" ? input : input.url).pathname;
@@ -188,9 +193,7 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
     }),
   };
   const ctx = {
-    // SDK reconstruction obtains a loopback callback even without host rules.
-    // No outbound request is allowed by this local native-runtime fixture.
-    exports: { ContainerProxy: () => ({ fetch: () => { throw new Error("unexpected outbound request"); } }) },
+    exports: { MusicOutbound: { fetch: () => { throw new Error("unexpected outbound request"); } } },
     id: { toString: () => "synthetic-do-id" },
     container: runtime,
     storage: {
@@ -232,7 +235,7 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
   );
   await Promise.all(gates);
   return {
-    bot, runtime, starts, requests, logs, values, ctx, database, alarms, retentions,
+    bot, runtime, starts, requests, logs, values, ctx, database, alarms, retentions, outbound,
     monitorCalls: () => monitors,
     setProbeStatus: (status: number) => { probeStatus = status; },
     setProbeResponse: (factory: NonNullable<typeof probeResponse>) => { probeResponse = factory; },
@@ -4041,6 +4044,27 @@ test("native backstop restores keepalive only for the current owner", async (t) 
   await h.bot.alarm();
   assert.deepEqual(h.pending(), []);
   assert.equal(h.runtime.running, false);
+});
+
+test("authorized reattachment refreshes Music and keeps the process on timeout refresh failure", async (t) => {
+  const env = {
+    TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: "ab".repeat(32),
+    MUSIC_CONTROL: { fetch: async () => new Response(null, { status: 204 }) } as Fetcher,
+  };
+  const first = await harness(t, env, { running: true });
+  await first.bot.onStart();
+  const pending = first.pending();
+  assert.equal(pending.length, 1);
+  const attached = await harness(t, env, {
+    running: true, retentionError: true, values: first.values,
+  }, first.database);
+  assert.deepEqual(attached.outbound, [["music.internal", attached.ctx.exports.MusicOutbound]]);
+  assert.equal(attached.runtime.destroys, 0);
+  assert.deepEqual(attached.pending(), pending);
+  assert.ok(attached.logs.some(line => line.includes("container_inactivity_refresh_failed")));
+  const stale = await harness(t, env, { running: true, owner: undefined });
+  assert.deepEqual(stale.outbound, []);
+  assert.equal(stale.runtime.running, false);
 });
 
 test("native runtime keeps one persistent chain across concurrent health traffic, restart and eviction", async (t) => {

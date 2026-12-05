@@ -977,16 +977,16 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           const [pending] = await this.listSchedules<true | typeof AUTOMOD_STAGING_PURPOSE>("stagingExpiry");
           if (pending?.payload === true) {
             this.recoveryFailed = true;
-            if (await this.deferStagingTeardown(use)) await this.retainRunningContainer();
+            if (await this.deferStagingTeardown(use)) await this.retainAttachedContainer();
             return;
           }
           if (use?.purpose === AUTOMOD_STAGING_PURPOSE && use.phase === "active") {
             await this.scheduleStagingExpiry(use.expiresAt, AUTOMOD_STAGING_PURPOSE);
-            await this.retainRunningContainer();
+            await this.retainAttachedContainer();
             return;
           }
           if (await this.deferStagingTeardown(use)) {
-            await this.retainRunningContainer();
+            await this.retainAttachedContainer();
             if (!pending) await this.scheduleStagingExpiry(Date.now(), true);
             return;
           }
@@ -997,7 +997,14 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           const active = await this.stagingUse.require({ deploymentId: this.id(), sha: this.env.CONTAINER_RELEASE ?? "", owner });
           await this.scheduleStagingExpiry(active.expiresAt);
         }
-        await this.retainRunningContainer();
+        await this.retainAttachedContainer();
+        if (ctx.container?.running) {
+          try {
+            await this.configureContainer(ctx.container);
+          } catch {
+            console.warn(JSON.stringify({ event: "container_outbound_refresh_failed" }));
+          }
+        }
       } catch (error) {
         refused(error);
         if (this.boundedStaging() && await this.confirmedTeardownHold()) {
@@ -1017,6 +1024,14 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         }
       }
     });
+  }
+
+  private async retainAttachedContainer(): Promise<void> {
+    try {
+      await this.retainRunningContainer();
+    } catch {
+      console.warn(JSON.stringify({ event: "container_inactivity_refresh_failed" }));
+    }
   }
 
   private id(): string { return deploymentId(this.env.CF_VERSION_METADATA?.id); }
