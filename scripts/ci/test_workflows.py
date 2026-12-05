@@ -75,7 +75,7 @@ JOB_INVENTORY = {
     STAGING_SOAK: {"begin", "voice", "finish"},
     "deploy-production.yml": {"guard", "schema-gate", "roles-gate", "soak", "staging-soak-evidence", "recheck",
                               "promotion-skipped", "production", "release-plan", "release-prepare", "release-apply", "release-recover",
-                              "release-reconcile"},
+                              "release-reconcile", "capture-index"},
     "deploy-music-production.yml": {"guard", "staging", "production"},
     "deploy-music-staging.yml": {"qualify"},
     "test-site-sweep.yml": {"sweep", "sweep-db"},
@@ -84,7 +84,7 @@ JOB_INVENTORY = {
                            "staging-use-release"},
     "nightly.yml": {"changes", "pipeline-benchmark", "advisories", "sweep-plan",
                     "sweep-partition", "sweep-guarded", "sweep-docs", "sweep"},
-    "pipeline-benchmark.yml": {"benchmark"},
+    "pipeline-benchmark.yml": {"benchmark", "capture-budget"},
     "mutation.yml": {"rust-mutation", "python-mutation", "worker-mutation"},
     "release.yml": {"sbom-target", "release-sbom", "verify-sbom", "attach-sbom", "verdict"},
     # Daily digest release (docs/releases.md): at most one vYYYY.MDD.P tag a day,
@@ -258,8 +258,8 @@ DEPLOY_MARKERS = (
 # edit is a reviewed policy change; its invariants are asserted separately.
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
-    "deploy-music-production.yml": "51715eee9c6d108dada93df094ddc06e28135c6254fafad6d3dd81fd8770c963",
-    "deploy-music-staging.yml": "501d0e21e2ae027b10547d9c4deed10b416db969383578b0e710851f811b9f0d",
+    "deploy-music-production.yml": "4a6c35ef2af19ccd834f07630f0aa8f48a0d04bc6aba75b35fe8830f7fafbe77",
+    "deploy-music-staging.yml": "f9ea9545d1cf1a6d99ef2b077083f0b649c4cc04fc800c56696b85641ec2ef55",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -756,7 +756,8 @@ def production_error_rate_gate_errors(workflow, name="deploy-production.yml"):
     errors = []
     inputs = (((workflow.get("on") or {}).get("workflow_dispatch") or {}).get("inputs") or {})
     if set(inputs) != {"sha", "rollback", "image", "allow_unstaged", "takeover", "cutover_hold",
-                       "release_plan_run_id", "release_pins", "release_recovery_run_id", "enable_event_social"}:
+                       "release_plan_run_id", "release_pins", "release_recovery_run_id", "enable_event_social",
+                       "enable_statbot_capture", "statbot_budget_run_id"}:
         errors.append(f"{name}: production inputs must contain only the reviewed deploy/restore controls")
     jobs = workflow.get("jobs", {}) or {}
     steps = ((jobs.get("production") or {}).get("steps") or [])
@@ -3358,11 +3359,12 @@ def production_errors(workflow):
         "(needs.recheck.result == 'success' && needs.recheck.outputs.skip == '')) && "
         "(needs.guard.outputs.mode == 'rollback' || needs.guard.outputs.allow_unstaged == 'true' || "
         "(needs.schema-gate.result == 'success' && needs.roles-gate.result == 'success' && "
-        "needs.staging-soak-evidence.result == 'success' && needs.staging-soak-evidence.outputs.skip == ''))"
+        "needs.staging-soak-evidence.result == 'success' && needs.staging-soak-evidence.outputs.skip == '')) && "
+        "(needs.guard.outputs.enable_statbot_capture != 'true' || needs.capture-index.result == 'success')"
     )
     if production.get("environment") != "production" \
             or set(needs) != {"guard", "soak", "recheck", "schema-gate", "roles-gate", "staging-soak-evidence",
-                                "release-plan", "release-prepare", "release-apply"}:
+                                "release-plan", "release-prepare", "release-apply", "capture-index"}:
         errors.append(f"{name}:production: must wait for the guard, the soak, the recheck, "
                       "the schema gate, the roles gate, the staging soak evidence and the protected Environment")
     if production.get("if") != expected_production_if:
@@ -9957,6 +9959,10 @@ for (const optIn of ["false", "true"]) {
             self.assertEqual(len(deploys), 1)
             self.assertIn("--config music.wrangler.toml", deploys[0])
             self.assertIn('--tag "$SHA"', deploys[0])
+            relay = f'music-deploy.py deploy-followups --env {job_id} --sha "$SHA"'
+            self.assertLess(deploys[0].index(relay), deploys[0].index("wrangler deploy"))
+            if job_id == "production":
+                self.assertIn('if [ "$ACTION" = production ] && [ -f music-followups.wrangler.toml ]; then', deploys[0])
             self.assertTrue(all("CLOUDFLARE_API_TOKEN" not in str(step) for step in steps[:3]))
         names = [step.get("name") for step in jobs["production"]["steps"]]
         gates = {step["name"]: step for step in jobs["production"]["steps"] if step.get("name")}
@@ -9991,6 +9997,9 @@ for (const optIn of ["false", "true"]) {
             self.assertNotIn("--env production", step["run"])
             # deploy-music-production's staging-first proof never accepts these uploads.
             self.assertIn('--message "music qualify run $GITHUB_RUN_ID', step["run"])
+            relay = 'music-deploy.py deploy-followups --env staging --sha "$GITHUB_SHA"'
+            self.assertLess(step["run"].index(relay), step["run"].index("wrangler deploy"))
+        self.assertIn('if [ "$JOINS" = 0 ]; then', deploys[1]["run"])
         self.assertEqual(deploys[1]["if"], "always() && (inputs.joins == '0' || steps.armed.outputs.uploaded == 'true')")
         self.assertIn("--pool 0", deploys[1]["run"])
         self.assertIn('MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed"', deploys[1]["run"])
@@ -10483,6 +10492,14 @@ for (const optIn of ["false", "true"]) {
         self.assertEqual(production["jobs"]["schema-gate"].get("environment"),
                          "production-migrate-plan")
         self.assertEqual(production["jobs"]["schema-gate"].get("if"), PRODUCTION_GATE_IF)
+
+    def test_statbot_capture_gates_have_separate_trust_boundaries(self):
+        jobs = self.workflows["deploy-production.yml"]["jobs"]
+        self.assertEqual(jobs["capture-index"]["environment"], "production-migrate-plan")
+        self.assertIn("needs.capture-index.result == 'success'", jobs["production"]["if"])
+        budget = self.workflows["pipeline-benchmark.yml"]["jobs"]["capture-budget"]
+        self.assertNotIn("environment", budget)
+        self.assertNotIn("ref", budget["steps"][0]["with"])
 
     def test_production_roles_gate_shape_is_pinned_and_mutations_fail(self):
         import copy

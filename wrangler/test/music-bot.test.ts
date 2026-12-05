@@ -280,14 +280,17 @@ test("a launch hands its container the complete NNTune configuration", async () 
     NNTUNE_ACCESS_CLIENT_ID: "access-id.fixture", NNTUNE_ACCESS_CLIENT_SECRET: "access-secret-fixture",
   };
   const configured = bot(undefined, false, 3);
-  Object.assign((configured.instance as unknown as { env: object }).env, nntune);
+  Object.assign(configured.instance.env, nntune, { MUSIC_BOT_APP_1: APP });
   configured.instance.startAndWaitForPorts = async (options: unknown) => {
     configured.calls.push(JSON.stringify(options));
     configured.runtime.running = true;
   };
   await configured.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4 });
   const vars = JSON.parse(configured.calls.at(-1)!).startOptions.envVars;
-  assert.deepEqual(Object.fromEntries(Object.entries(vars).filter(([name]) => name.startsWith("NNTUNE_"))), nntune);
+  const bindings = Object.fromEntries(Object.entries(vars).filter(([name]) => name.startsWith("NNTUNE_")));
+  const { NNTUNE_PLAYBACK_SESSION_ID: session, ...credentials } = bindings;
+  assert.deepEqual(credentials, nntune);
+  assert.match(String(session), /^[a-f0-9]{32}$/);
 });
 
 test("only the chosen application inventory reaches a normal launch, with its guild accent", async () => {

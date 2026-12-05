@@ -394,7 +394,7 @@ jobs:
       # The deploy ID (`YYYY.MM.DD.N+sha7`, scripts/deploy_id.py) is derived
       # here, inside the serialized staging lane: N is one plus the count of
       # today's staging Deployments, so a queued lane entry cannot mint a
-      # duplicate. The prepare step stamps it into the image below.
+      # duplicate. The prepared image carries this new deployment stamp.
       - name: Compute the deploy ID for this staging deploy
         env:
           GH_TOKEN: ${{ github.token }}
@@ -421,6 +421,12 @@ jobs:
           STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
           OWNERSHIP_CONTROL_TOKEN: ${{ secrets.STAGING_OWNERSHIP_CONTROL_TOKEN }}
         run: node "${STAGING_GATE_ROOT:-..}"/wrangler/scripts/ownership-control.mjs preflight
+      - name: Admit the tested main CI runtime archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 ../tooling/scripts/deploy_runtime_image.py --sha "$DEPLOY_SHA" \
+            --context "$ROLLOUT_DIR/runtime-image"
       - name: Snapshot staging identity and generate per-deploy image provenance
         id: prepare
         env:
@@ -459,11 +465,15 @@ jobs:
           if [ "$INJECT_UNPAIRED_DISCONNECT" = "true" ]; then
             inject+=(--inject-unpaired-disconnect)
           fi
+          image_context=()
+          if [ -f "$ROLLOUT_DIR/runtime-image/Dockerfile" ]; then
+            image_context=(--image-context "$ROLLOUT_DIR/runtime-image")
+          fi
           python3 "$prepare_root"/scripts/staging_rollout.py prepare \
             --config wrangler.toml \
             --receipt "$ROLLOUT_DIR/baseline.json" \
             --output "$WRANGLER_OUTPUT_FILE_PATH" \
-            --deploy-config "$ROLLOUT_DIR/staging-deploy.json" "${inject[@]}"
+            --deploy-config "$ROLLOUT_DIR/staging-deploy.json" "${image_context[@]}" "${inject[@]}"
           if [ "${#inject[@]}" -eq 0 ]; then
             echo "promotion_clean=true" >> "$GITHUB_OUTPUT"
           else
@@ -473,7 +483,7 @@ jobs:
         run: |
           set -euo pipefail
           # This dry run only packages JavaScript. The real staging deploy
-          # below builds the container once and serves these saved modules.
+          # adds the deploy stamp to the admitted image and serves these modules.
           # Wrangler writes deploy/session records even on --dry-run. Keep
           # packaging out of the single-deploy receipt consumed below.
           env -u WRANGLER_OUTPUT_FILE_PATH npx --no-install wrangler deploy --config "$ROLLOUT_DIR/staging-deploy.json" \

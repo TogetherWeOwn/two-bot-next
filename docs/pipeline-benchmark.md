@@ -15,6 +15,17 @@ It selects standard GitHub-hosted `ubuntu-latest` explicitly under the
 job-private Postgres service DNS, without publishing host ports; never staging/production.
 The workflow uploads the JSON report and tested head SHA, including on failure.
 
+Pull-request and manual runs also upload `gateway-heartbeat-replay.json`. This
+smaller workload uses the real bot runner, a loopback gateway and a separate
+disposable database. It confirms RESUME with one replayed guild update, sends
+three presence updates and two confirmed heartbeat ACKs, and checks that the
+first ACK persists the cursor without a redundant refresh on the second ACK.
+PostgreSQL completion logs count the writer and refresh statements between
+explicit markers. The checkpoint reader suppresses its own query logs. The
+report divides those exchanges by the four observed dispatches and records the
+observed kinds and statement fingerprints. The two replays use different event
+mixes and report their ratios separately.
+
 Build in the CI job container first (compilation time is separate from replay time):
 
 ```sh

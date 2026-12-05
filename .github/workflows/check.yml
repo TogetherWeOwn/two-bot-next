@@ -137,6 +137,9 @@ jobs:
     timeout-minutes: 30
     container:
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+      # Use the runner's Docker client with the job container's existing socket.
+      volumes:
+        - /usr/bin/docker:/usr/local/bin/docker:ro
     env:
       CARGO_TERM_COLOR: always
       # Disk hygiene (same pins as the test lanes): smaller binaries, no incremental artifacts.
@@ -636,21 +639,41 @@ jobs:
             --base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD"
           PATH="$RUNNER_TEMP/ast-grep:$PATH" ast-grep test -c sgconfig.yml
 
-      # Official Semgrep 1.187.0 image; see docs/quality-gates.md.
+      # A container action would pull at job setup even if this step was skipped.
       - name: Semgrep Rust rules (HARD)
         if: needs.job-inputs.outputs.rust != 'false'
-        uses: docker://semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
+        shell: bash
         env:
           QUALITY_BASE: ${{ github.event.merge_group.base_sha || (github.event.pull_request && format('{0}^1', github.sha)) || github.event.before || 'origin/main' }}
           QUALITY_HEAD: ${{ github.sha }}
+          CHECK_CONTAINER_ID: ${{ job.container.id }}
+          # Official Semgrep 1.187.0 image. See docs/quality-gates.md.
+          SEMGREP_IMAGE: semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
           SEMGREP_SEND_METRICS: "off"
           SEMGREP_ENABLE_VERSION_CHECK: "0"
           GIT_CONFIG_COUNT: "1"
           GIT_CONFIG_KEY_0: safe.directory
-          GIT_CONFIG_VALUE_0: "*"
-        with:
-          entrypoint: /bin/sh
-          args: scripts/ci/semgrep-gate.sh
+          GIT_CONFIG_VALUE_0: /github/workspace
+        run: |
+          set -euo pipefail
+          # Sibling containers need the runner-host path of the checkout.
+          runner_work=$(docker inspect --type container \
+            --format '{{range .Mounts}}{{if eq .Destination "/__w"}}{{.Source}}{{end}}{{end}}' \
+            "$CHECK_CONTAINER_ID")
+          : "${runner_work:?Actions workspace mount is missing}"
+          workspace="${GITHUB_WORKSPACE#/__w/}"
+          if [[ -z "$workspace" || "$workspace" == "$GITHUB_WORKSPACE" ]]; then
+            echo "::error::Checkout is outside the Actions workspace mount"
+            exit 1
+          fi
+          docker pull "$SEMGREP_IMAGE"
+          docker run --rm --pull=never --network=none \
+            --mount "type=bind,source=$runner_work/$workspace,target=/github/workspace,readonly" \
+            --workdir /github/workspace \
+            --env QUALITY_BASE --env QUALITY_HEAD \
+            --env SEMGREP_SEND_METRICS --env SEMGREP_ENABLE_VERSION_CHECK \
+            --env GIT_CONFIG_COUNT --env GIT_CONFIG_KEY_0 --env GIT_CONFIG_VALUE_0 \
+            --entrypoint /bin/sh "$SEMGREP_IMAGE" scripts/ci/semgrep-gate.sh
 
   rust-tests:
     name: rust tests
@@ -1612,6 +1635,8 @@ jobs:
           TEST_DATABASE_URL: postgresql://agent_test@localhost:5432/postgres
           AUTOMOD_CI_TESTDB: '1'
           PAPERCLIP_RUN_SCRATCH_DIR: ${{ runner.temp }}/two-bot-coverage-tests
+          # The ignored heartbeat replay exercises its SQL accounting path here.
+          TWO_GATEWAY_HEARTBEAT_REPORT: ${{ runner.temp }}/two-bot-coverage-tests/gateway-heartbeat-replay.json
         run: |
           set -euo pipefail
           # Each shard runs a leg subset on its own runner, so no earlier
@@ -3479,6 +3504,7 @@ jobs:
           load: true
           push: false
           tags: ${{ env.IMAGE }}
+          build-args: BOT_BUILD_REVISION=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || 'unknown' }}
           cache-from: ${{ steps.cache_scope.outputs.trusted-cache == 'true' && 'type=gha,scope=two-bot-runtime-amd64' || '' }}
           cache-to: type=gha,mode=max,scope=two-bot-runtime-amd64
       - name: Runtime contract and size budgets
@@ -3509,6 +3535,33 @@ jobs:
             grep -F "exceeds size budget" "$log"
             printf 'PASS: deliberate %s budget violation rejected\n' "$budget"
           done
+      - name: Save tested main runtime image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: deploy-image
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # GitHub expression comparisons are case-insensitive.
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then exit 0; fi
+          out="$RUNNER_TEMP/two-bot-runtime"
+          mkdir "$out"
+          test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "$IMAGE_ID"
+          docker image save "$IMAGE" | gzip -1 > "$out/image.tar.gz"
+          printf '%s\n' "$IMAGE_ID" > "$out/image-id"
+          echo 'saved=true' >> "$GITHUB_OUTPUT"
+      - name: Publish tested main runtime image
+        if: steps.deploy-image.outputs.saved == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: two-bot-runtime-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/two-bot-runtime/image.tar.gz
+            ${{ runner.temp }}/two-bot-runtime/image-id
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
       - name: Remove only this run's smoke image
         if: ${{ always() }}
         run: |
