@@ -251,6 +251,7 @@ impl CustomCommandRuntime {
             .publish_guild_commands(self.application_id, guild, &publish_commands(&defs))
             .await
             .map_err(|_| CustomCommandError::Publication)?;
+        self.router.confirm_music_publication(&defs);
         self.router.confirm_game_price_publication(&defs);
         let snapshot: Arc<[two_bot_core::CommandDefinition]> = defs.into();
         *self
@@ -298,6 +299,7 @@ impl CustomCommandRuntime {
         let builtin = builtin_command_names().contains(&data.name);
         // This reserved builtin is router-owned even while unpublished.
         if data.name == "automod-preview"
+            || (data.name == "stats" && self.router.home_stats_enabled())
             || self.router.game_price_owns_command(&data.name)
             || (builtin && !management)
         {

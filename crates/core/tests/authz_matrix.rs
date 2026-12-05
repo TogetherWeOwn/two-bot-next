@@ -48,7 +48,9 @@ fn router(guild_id: u64) -> InteractionRouter {
         onboarding_picker: true,
         session_picker: true,
     });
-    router.enable_mod_preflight(1469137636663758888);
+    let application_id = 1469137636663758888;
+    router.enable_mod_preflight(application_id);
+    router.enable_home_stats(application_id);
     router
 }
 
@@ -148,8 +150,7 @@ fn role_x_route_matrix_matches_expected_status() {
             checked += 1;
         }
     }
-    // 50 routes x 10 roles: a silently emptied fixture must not pass.
-    assert_eq!(checked, 500, "matrix size drifted");
+    assert_eq!(checked, 510, "51 routes for each of 10 roles");
 }
 
 #[test]

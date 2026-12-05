@@ -252,6 +252,7 @@ SWEEP_LEGS = ["sweep-nonignored", "sweep-ignored"]
 # in focused plans, matching their former standalone runs.
 ALWAYS_ON_LEGS = [
     *SWEEP_LEGS,
+    "core-channel_moderation",
     "core-feeds_store",
     "core-stream_live_store",
     "cutover-legacy_verify_db",

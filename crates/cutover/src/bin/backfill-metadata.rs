@@ -1,10 +1,10 @@
-use std::{fs::OpenOptions, io::Write, path::Path};
+use std::{fs::OpenOptions, io::Write, path::Path, process::Command};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use twilight_model::id::{marker::MessageMarker, Id};
 use two_bot_cutover::{
     backfill_history::{self, MAX_PAGES_PER_RUN},
     backfill_metadata::{HistoricalMessage, HistoryChannel, HistoryError, PAGE_SIZE},
-    backfill_metadata_restore::{self, PageChange, PageReceipt},
+    backfill_metadata_restore::{self, PageChange, PageReceipt, RecoveryOutcome},
     backfill_snapshot::Snapshot,
     cli::{open_db, require_guild, Args},
     RestClient,
@@ -26,12 +26,16 @@ async fn main() -> std::process::ExitCode {
 
 async fn run() -> Result<(), String> {
     let args = Args::parse(&std::env::args().skip(1).collect::<Vec<_>>());
+    if args.has("check-statbot-capture") {
+        return require_capture().map_err(|e| e.to_string());
+    }
     if let Some(mode) = args.get("protected-history") {
         return protected_history(&args, mode).await;
     }
     if args.has("help") {
         eprintln!("Usage: backfill-metadata --apply --guild ID --channel ID [--max-pages=N] [--allow-live-guild]\n\
                    Requires TWO_ANALYTICS_BACKFILL_ENABLED=1. Maximum {MAX_PAGES_PER_RUN} history pages per invocation.\n\
+                   For a pending protected history receipt, see recovery-preflight in the backfill runbook.\n\
                    For a snapshot, use --snapshot RESOURCE [--cursor VALUE]. See the backfill runbook.");
         return Ok(());
     }
@@ -90,7 +94,7 @@ async fn run() -> Result<(), String> {
 }
 
 async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
-    if !matches!(mode, "dry-run" | "apply" | "restore")
+    if !matches!(mode, "dry-run" | "apply" | "restore" | "recovery-preflight")
         || args.has("snapshot")
         || (mode != "dry-run"
             && std::env::var("TWO_ANALYTICS_BACKFILL_ENABLED").as_deref() != Ok("1"))
@@ -111,9 +115,25 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
         .ok_or("Invalid channel ID.")?;
     let scope = HistoryChannel { guild, channel };
     let live = open_db(args, true).await;
-    if mode == "restore" {
+    if matches!(mode, "restore" | "recovery-preflight") {
         let receipt = parse_receipt(args.get("restore-receipt").unwrap_or_default())?;
         let copy = isolated_copy().await?;
+        if mode == "recovery-preflight" {
+            let outcome = backfill_metadata_restore::recovery_preflight(
+                live.pool(),
+                copy.pool(),
+                scope,
+                &receipt,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let verdict = match outcome {
+                RecoveryOutcome::ExactMatch => "exact-match",
+                RecoveryOutcome::UnchangedBaseline => "unchanged-baseline",
+                RecoveryOutcome::Investigate => return Err("investigate".into()),
+            };
+            return write_history_summary(format_args!("{verdict}"));
+        }
         backfill_metadata_restore::restore(live.pool(), copy.pool(), scope, &receipt)
             .await
             .map_err(|e| e.to_string())?;
@@ -185,6 +205,46 @@ async fn apply_history_page(
         receipt.change.raw,
         receipt.change.days
     ))
+}
+
+fn require_capture() -> Result<(), HistoryError> {
+    let response = Command::new("/usr/bin/curl")
+        .env_clear()
+        .args([
+            "-q",
+            "-fsS",
+            "--proto",
+            "=https",
+            "--max-time",
+            "5",
+            "--max-filesize",
+            "65536",
+            "--write-out",
+            "\n%{http_code}",
+            "https://two-bot-next-production.5150.workers.dev/readyz",
+        ])
+        .output()
+        .map_err(|_| HistoryError::CaptureUnavailable)?;
+    if response.status.success() && capture_ready(&response.stdout) {
+        Ok(())
+    } else {
+        Err(HistoryError::CaptureUnavailable)
+    }
+}
+
+fn capture_ready(output: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Readiness {
+        statbot_capture_active: bool,
+    }
+    output
+        .split_last_chunk::<4>()
+        .is_some_and(|(body, status)| {
+            status == b"\n200"
+                && body.len() <= 65_536
+                && serde_json::from_slice::<Readiness>(body)
+                    .is_ok_and(|ready| ready.statbot_capture_active)
+        })
 }
 
 fn write_history_summary(summary: std::fmt::Arguments<'_>) -> Result<(), String> {
@@ -304,6 +364,18 @@ mod tests {
         assert_eq!(scope.cursor(copy.pool()).await.unwrap(), None);
         live.close().await.unwrap();
         copy.close().await.unwrap();
+    }
+
+    #[test]
+    fn only_a_live_production_capture_readiness_reply_passes() {
+        for reply in [
+            b"{\"statbot_capture_active\":false}\n200".as_slice(),
+            b"{\"statbot_capture_active\":true}\n302",
+            b"{\"statbot_capture_active\":false,\"statbot_capture_active\":true}\n200",
+        ] {
+            assert!(!capture_ready(reply));
+        }
+        assert!(capture_ready(b"{\"statbot_capture_active\":true}\n200"));
     }
 
     #[test]

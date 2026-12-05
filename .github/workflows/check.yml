@@ -30,8 +30,14 @@ on:
         description: Pin native Rust test binaries to one allowed CPU for flake validation
         type: boolean
         default: false
+      coverage_archive_baseline: {description: Measure the original per-shard coverage build, type: boolean, default: false}
 
 permissions: {}
+
+# Fuzz and coverage can read main's compiler cache from trusted PRs. Only
+# runs on main write new objects.
+env:
+  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
 
 # Service and job-container images are pinned by digest, like the Dockerfile
 # bases, so a moved tag cannot change what a required check runs against.
@@ -46,7 +52,7 @@ permissions: {}
 concurrency:
   # Supersede runs of the same PR across head updates. Isolate other events
   # so a pending main push, weekly suite or manual run cannot displace another.
-  group: check-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  group: check-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}${{ inputs.coverage_archive_baseline && '-baseline' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -63,7 +69,8 @@ jobs:
     # dependency manifests, image inputs, `.github/**` or the selectors
     # change -- plus main pushes that do not reuse and the weekly schedule. Docs-only
     # and worker-UI-only PRs skip it. The base selector can also defer it for
-    # verified offline soak tooling drafts. `ci-ok` enforces the selection.
+    # verified offline soak tooling or integration-test source drafts.
+    # `ci-ok` enforces the selection.
     permissions:
       contents: read
     needs: [job-inputs]
@@ -662,6 +669,12 @@ jobs:
           python3 -m venv --without-pip "$scanner"
           PIP_CONFIG_FILE=/dev/null python3 -m pip --isolated --python "$scanner" install \
             --disable-pip-version-check --only-binary=:all: --require-hashes \
+            -r scripts/ci/semgrep-installer-requirements.txt
+          # Semgrep still caps wcmatch at 8.x. Override only that constraint,
+          # keeping the patched wheel's version and hash in the scanner lock.
+          sed -n '/^wcmatch==/p' scripts/ci/semgrep-requirements.txt > "$scanner/overrides.txt"
+          "$scanner/bin/uv" --no-config pip install --python "$scanner/bin/python" \
+            --only-binary=:all: --require-hashes --overrides "$scanner/overrides.txt" \
             -r scripts/ci/semgrep-requirements.txt
           PATH="$scanner/bin:$PATH" sh scripts/ci/semgrep-gate.sh
 
@@ -1139,6 +1152,8 @@ jobs:
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      local-matrix: ${{ steps.plan.outputs.local-matrix }}
+      archive-matrix: ${{ steps.plan.outputs.archive-matrix }}
       expected-shards: ${{ steps.plan.outputs.expected-shards }}
       legs: ${{ steps.plan.outputs.legs }}
       widened: ${{ steps.plan.outputs.widened }}
@@ -1220,7 +1235,10 @@ jobs:
           nonempty = [(index, shard) for index, shard in enumerate(shards) if shard]
           tokens = [token for _, shard in nonempty for token in shard]
           # Each leg runs once: whole, or as one complete set of k/n partitions.
-          for leg in ("core-feeds_store", "core-stream_live_store", "core-member_moderation_db"):
+          for leg in (
+              "core-channel_moderation", "core-feeds_store", "core-stream_live_store",
+              "core-member_moderation_db",
+          ):
               assert legs.count(leg) == 1, f"{leg} must be planned exactly once"
           for sweep in ("sweep-nonignored", "sweep-ignored"):
               assert sweep in legs and sweep not in tokens, shards
@@ -1236,6 +1254,9 @@ jobs:
               {"shard_index": index, "legs": " ".join(shard)}
               for index, shard in nonempty
           ]
+          archive = [entry for entry in include if entry["legs"] in (
+              "sweep-nonignored:1/8 sweep-ignored:6/8", "sweep-nonignored:2/8 sweep-ignored:5/8")]
+          assert len(archive) == (2 if count == 8 else 0), shards
           print(f"coverage plan: {len(legs)} legs in {len(nonempty)} shards "
                 f"(widened={plan['widened']}): {plan['reason']}")
           print(f"legs: {' '.join(legs)}")
@@ -1243,6 +1264,8 @@ jobs:
               print(f"shard {entry['shard_index']}: {entry['legs']}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"matrix={json.dumps({'include': include})}\n")
+              out.write(f"local-matrix={json.dumps({'include': [entry for entry in include if entry not in archive]})}\n")
+              out.write(f"archive-matrix={json.dumps({'include': archive})}\n")
               out.write(f"expected-shards={len(nonempty)}\n")
               out.write(f"legs={' '.join(legs)}\n")
               out.write(f"widened={str(plan['widened']).lower()}\n")
@@ -1261,7 +1284,7 @@ jobs:
     # cancel its siblings, so every shard reports its own verdict and timing.
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.coverage-plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(inputs.coverage_archive_baseline && needs.coverage-plan.outputs.matrix || needs.coverage-plan.outputs.local-matrix) }}
     # Runner routing: see the note on `check`.
     runs-on: *boat-main-or-heavy-pr
     # One shard's legs plus the instrumented build stay far below the 60-minute
@@ -1270,8 +1293,10 @@ jobs:
     # covers the ~32-min sweep shard plus its gating test steps.
     timeout-minutes: 55
     container:
+      &coverage_container
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
     env:
+      &coverage_environment
       CARGO_TERM_COLOR: always
       TWO_CUSTOM_COMMAND_TEST_CI: "1"
       TWO_AUTOMATION_TRANSFER_TEST_CI: "1"
@@ -1298,9 +1323,8 @@ jobs:
       # sccache wraps every rustc call, including the llvm-cov instrumented
       # build (proc-macro, bin, dylib and cdylib crates stay uncached: a
       # sccache limitation, visible in the stats step below). The GitHub cache
-      # backend is ref-scoped by the platform: pushes to main warm the entries
-      # PR shards restore, and PR writes stay on the merge ref, so a PR can
-      # never poison main's cache.
+      # backend is ref-scoped by the platform. Main warms the entries and PR
+      # shards read them in the workflow's read-only mode.
       # Cache-restore policy (every Rust lane): restore compiled artifacts
       # only when the cache scope chain is main's, i.e. a PR into main or a
       # run on main. A stacked PR or an off-main dispatch could read entries
@@ -1309,6 +1333,7 @@ jobs:
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: ${{ needs.job-inputs.outputs.trusted-cache == 'true' && 'true' || 'false' }}
     services:
+      &coverage_services
       agent-testdb:
         image: postgres:18.6@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
         env:
@@ -1334,6 +1359,7 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     steps:
+      &coverage_steps
       # Build and measure the event tree with a single-commit fetch.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1492,14 +1518,17 @@ jobs:
           PY
 
       - name: Start sccache
+        if: github.job != 'coverage-archive-shard'
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
+          version: v0.18.0 # Supports SCCACHE_GHA_RW_MODE.
           # The action installs the binary, but its post step starts the server
           # again to collect stats. Use the guarded advisory stats below instead.
           disable_annotations: 'true'
 
       - name: Check compiler cache availability
         id: sccache_ready
+        if: github.job != 'coverage-archive-shard'
         shell: bash
         run: |
           set -euo pipefail
@@ -1519,7 +1548,7 @@ jobs:
       # writes it. Dedicated-leg shards keep one entry per index. The weekly
       # run also saves, since a tree-reusing main push builds nothing.
       - name: Restore cargo cache
-        if: needs.job-inputs.outputs.trusted-cache == 'true'
+        if: github.job != 'coverage-archive-shard' && needs.job-inputs.outputs.trusted-cache == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: ${{ runner.os }}-cargo
@@ -1590,7 +1619,7 @@ jobs:
             -c "SELECT name, setting FROM pg_settings WHERE name IN ('data_directory', 'max_wal_size', 'min_wal_size') ORDER BY 1"
 
       - name: Generate command reference before coverage compilation
-        run: python3 scripts/generate_command_reference.py
+        run: test "$GITHUB_JOB" = coverage-archive-shard || python3 scripts/generate_command_reference.py
 
       # Once per run, on the sweep-extras shard.
       - name: Generate command reference and verify isolated lifecycle
@@ -1604,6 +1633,9 @@ jobs:
         if: ${{ contains(format(' {0} ', matrix.legs), ' sweep-nonignored ') || contains(format(' {0} ', matrix.legs), ' sweep-nonignored:') || contains(format(' {0} ', matrix.legs), ' sweep-extras ') }}
         run: python3 tests/gateway_lifecycle/prepare.py --prepare
 
+      - if: github.job == 'coverage-archive-shard'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: "${{ env.COVERAGE_BUILD_NAME }}", path: "${{ runner.temp }}/coverage-build"}
       # The HARD gate's measurement half: this shard runs its planner-assigned
       # legs with --no-report, then exports its own LCOV for the
       # `patch-coverage` merge. The `always()` gate still collects coverage
@@ -1630,6 +1662,10 @@ jobs:
           TWO_GATEWAY_HEARTBEAT_REPORT: ${{ runner.temp }}/two-bot-coverage-tests/gateway-heartbeat-replay.json
         run: |
           set -euo pipefail
+          if [[ "${GITHUB_JOB:-}" == coverage-archive-shard ]]; then
+            python3 scripts/ci/coverage_archive.py unpack "$RUNNER_TEMP/coverage-build/coverage-build.tar.gz" "${ARCHIVE_SHA256:?same-run coverage build unavailable}"
+            unset RUSTC_WRAPPER
+          fi
           # Each shard runs a leg subset on its own runner, so no earlier
           # leg can be relied on to create the scratch dir (the monolith's
           # sweep legs did so implicitly via create_dir_all). The
@@ -1656,6 +1692,10 @@ jobs:
           # Gating runs: a failure keeps measuring; the step fails at the end.
           tests_failed=0
           test_run() {
+            if [[ "${GITHUB_JOB:-}" == coverage-archive-shard ]]; then
+              shift
+              set -- python3 scripts/ci/coverage_archive.py replay "$@"
+            fi
             if ! "$@"; then
               echo "::error::tests failed in a gating coverage run: $*" >&2
               tests_failed=1
@@ -1917,6 +1957,7 @@ jobs:
           if selected discord-mutation_429_proves_no_effect_channel; then
           cov_run "$COV" llvm-cov --no-report -p two-bot-discord --features db --locked --test mutation_429_proves_no_effect_channel -- --include-ignored --test-threads=1 --skip regenerate_reference_docs
           fi
+          # This required leg is the dedicated core channel-moderation gate.
           if selected core-channel_moderation; then
           cov_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked -- channel_moderation --include-ignored --test-threads=1 --skip regenerate_reference_docs
           fi
@@ -1965,9 +2006,9 @@ jobs:
           if selected core-member_moderation_db; then
           test_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked --test member_moderation_db -- --ignored --test-threads=1 --skip regenerate_reference_docs
           fi
-          # Keep the fail-closed starboard replay with the ignored sweep's
-          # base partition, not every shard. Its exact-URL fixtures refuse the
-          # broad sweep's bootstrap URL.
+          # The dedicated Starboard replay runs once on the ignored sweep's
+          # base partition. It runs the whole ignored inventory using the
+          # disposable agent_test database and fails the shard on a test error.
           if selected sweep-ignored && base_partition sweep-ignored; then
           cov_run env TEST_DATABASE_URL=postgres://agent_test@agent-testdb:5432/agent_test "$COV" llvm-cov --no-report -p two-bot-store --locked --test starboard_store --test starboard_api --test starboard_config_updated_at -- --ignored --test-threads=1 --skip regenerate_reference_docs
           fi
@@ -2051,11 +2092,68 @@ jobs:
             -c "SELECT pg_size_pretty(COALESCE(sum(size), 0)::bigint) AS wal_bytes, count(*) AS wal_segments FROM pg_ls_waldir()" \
             -c "SELECT name, setting FROM pg_settings WHERE name IN ('data_directory', 'max_wal_size', 'min_wal_size') ORDER BY 1"
 
+  coverage-build:
+    name: coverage archive build
+    permissions: {contents: read}
+    needs: [job-inputs]
+    if: needs.job-inputs.outputs.rust == 'true' && github.event_name != 'pull_request' && !inputs.coverage_archive_baseline
+    runs-on: *boat-main-or-heavy-pr
+    timeout-minutes: 55
+    container: *coverage_container
+    env: *coverage_environment
+    outputs: {archive-name: &coverage_build_name "coverage-build-${{ github.run_attempt }}", archive-sha256: "${{ steps.build.outputs.sha256 }}"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends python3 cmake
+          rustup component add llvm-tools-preview
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with: {disable_annotations: 'true'}
+      - if: needs.job-inputs.outputs.trusted-cache == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: {prefix-key: "${{ runner.os }}-cargo", shared-key: coverage-shard-0, save-if: false}
+      - name: Build and pack the instrumented sweeps
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s scripts/ci -p test_coverage_archive.py
+          if ! timeout 30s sccache rustc --print cfg >/dev/null 2>&1; then
+            echo "::warning::compiler cache unavailable; coverage will compile without sccache"
+            unset RUSTC_WRAPPER
+          fi
+          python3 scripts/generate_command_reference.py
+          python3 tests/gateway_lifecycle/prepare.py --prepare
+          archive="$RUNNER_TEMP/cargo-llvm-cov.tar.gz"
+          curl --retry 3 -fsSL -o "$archive" https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
+          echo "b3f68e625481fed9b16444174f3fa5ebcdbde4a1878803a35eabe2dcefcdc41a  $archive" | sha256sum --check -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" cargo-llvm-cov
+          python3 scripts/ci/coverage_archive.py pack "$RUNNER_TEMP/cargo-llvm-cov" "$RUNNER_TEMP/coverage-build.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: *coverage_build_name, path: "${{ runner.temp }}/coverage-build.tar.gz",
+               if-no-files-found: error, compression-level: 0, retention-days: 7}
+  coverage-archive-shard:
+    name: coverage shard
+    permissions: {contents: read}
+    needs: [job-inputs, coverage-plan, coverage-build]
+    if: needs.coverage-build.outputs.archive-name != '' && needs.coverage-build.outputs.archive-sha256 != ''
+    strategy: {fail-fast: false, matrix: "${{ fromJSON(needs.coverage-plan.outputs.archive-matrix) }}"}
+    runs-on: *boat-main-or-heavy-pr
+    timeout-minutes: 55
+    container:
+      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+      env: *coverage_environment
+    env: {COVERAGE_BUILD_NAME: "${{ needs.coverage-build.outputs.archive-name }}", ARCHIVE_SHA256: "${{ needs.coverage-build.outputs.archive-sha256 }}"}
+    services: *coverage_services
+    steps: *coverage_steps
   patch-coverage:
     name: patch coverage
     permissions:
       contents: read
-    needs: [job-inputs, coverage-plan, coverage-shard]
+    needs: [job-inputs, coverage-plan, coverage-shard, coverage-archive-shard]
     # Fail-closed merge: runs whenever Rust was selected and planning
     # succeeded, even when a shard failed, so a partial shard set can never
     # read as measured. The merge script refuses anything but exactly N-of-N
@@ -2489,16 +2587,10 @@ jobs:
       - name: Store Postgres integration (isolated CI schemas)
         env:
           TEST_DATABASE_URL: postgresql://agent_test@localhost:5432/postgres
-        run: cargo test -p two-bot-store --locked --test postgres --test journal --test journal_writer --test membership_pg --test backfill_cursors --test backfill_history --test backfill_audit_log --test backfill_event_users_reactions_pins --test backfill_bans_invites_onboarding --test explain_seqscan --test assistant_cap_ledger_acceptance --test starboard_store --test starboard_api --test starboard_config_updated_at -- --ignored --skip audit_log_pagination_limit_1_to_100_before_after_covers_45d_window --skip audit_log_requests_ride_rate_limit_client_never_direct_rest --skip audit_cursor_persists_per_window_and_resumes_mid_window --skip audit_rows_hold_ids_timestamps_enums_only --skip audit_429_retry_after_pauses_without_losing_place --skip event_users_paginate_through_rate_limit_client_with_max_100 --skip reaction_users_paginate_through_rate_limit_client --skip pins_list_through_rate_limit_client_persists_metadata_only --skip blocklisted_users_skipped_for_per_user_rows_while_aggregates_keep_counting --skip persisted_rows_hold_ids_timestamps_enums_only --skip resume_continues_from_persisted_cursors_per_family --skip bans_fetch_applies_blocklist_and_counts_everyone --skip invite_rows_hold_metadata_only --skip onboarding_rows_hold_ids_enums_metadata_only --skip bans_invites_onboarding_resume_continues_from_persisted_cursors
+        run: cargo test -p two-bot-store --locked --test postgres --test journal --test journal_writer --test membership_pg --test backfill_cursors --test backfill_history --test backfill_audit_log --test backfill_event_users_reactions_pins --test backfill_bans_invites_onboarding --test explain_seqscan --test assistant_cap_ledger_acceptance -- --ignored --skip audit_log_pagination_limit_1_to_100_before_after_covers_45d_window --skip audit_log_requests_ride_rate_limit_client_never_direct_rest --skip audit_cursor_persists_per_window_and_resumes_mid_window --skip audit_rows_hold_ids_timestamps_enums_only --skip audit_429_retry_after_pauses_without_losing_place --skip event_users_paginate_through_rate_limit_client_with_max_100 --skip reaction_users_paginate_through_rate_limit_client --skip pins_list_through_rate_limit_client_persists_metadata_only --skip blocklisted_users_skipped_for_per_user_rows_while_aggregates_keep_counting --skip persisted_rows_hold_ids_timestamps_enums_only --skip resume_continues_from_persisted_cursors_per_family --skip bans_fetch_applies_blocklist_and_counts_everyone --skip invite_rows_hold_metadata_only --skip onboarding_rows_hold_ids_enums_metadata_only --skip bans_invites_onboarding_resume_continues_from_persisted_cursors
 
       - name: sticky live store regressions (CI service container only)
         run: cargo test -p two-bot-core --features db --locked --test sticky_store_live -- --ignored
-
-      # Only this slice's tests activate their test-container guard here.
-      - name: channel moderation domain and store tests
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-core --features db --locked channel_moderation -- --include-ignored
 
       - name: channel moderation shared-router REST acceptance (CI service only)
         env:
@@ -3405,9 +3497,7 @@ jobs:
   # starts immediately and never blocks on the test jobs. Fail-closed end
   # to end: the shell step defaults to build=true, so an undecidable diff,
   # missing SHAs, a classifier error or any non-PR event selects a full
-  # build. Skipped PR runs deliberately write no image cache: the GHA
-  # cache is PR-safe by platform ref-scoping (PR restores base/main, PR
-  # writes stay on the merge ref), so no scope-string change is needed.
+  # build. PRs into main can restore the image cache. Main alone exports it.
   container-inputs:
     name: container inputs changed
     needs: job-inputs
@@ -3551,7 +3641,7 @@ jobs:
           tags: ${{ env.IMAGE }}
           build-args: BOT_BUILD_REVISION=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || 'unknown' }}
           cache-from: ${{ steps.cache_scope.outputs.trusted-cache == 'true' && 'type=gha,scope=two-bot-runtime-amd64' || '' }}
-          cache-to: type=gha,mode=max,scope=two-bot-runtime-amd64
+          cache-to: ${{ github.event_name != 'pull_request' && steps.cache_scope.outputs.trusted-cache == 'true' && 'type=gha,mode=max,scope=two-bot-runtime-amd64' || '' }}
       - name: Runtime contract and size budgets
         if: needs.container-inputs.outputs.build == 'true'
         env:
@@ -3843,16 +3933,29 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
-          cache: ${{ needs.job-inputs.outputs.worker-drift-only == 'false' && 'npm' || '' }}
-          cache-dependency-path: wrangler/package-lock.json
       - name: Check Rust-to-Worker environment allowlist drift
         if: needs.job-inputs.outputs.worker-drift-only == 'true'
         run: node --test test/container-env-drift.test.ts
+      - name: Restore npm download cache
+        id: npm-cache
+        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false' && needs.job-inputs.outputs.trusted-cache == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-worker-npm-${{ hashFiles('wrangler/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-worker-npm-
       - name: Audit Worker dependencies (high/critical gate)
         if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
         run: npm audit --audit-level=high --include=dev --json
       - run: npm ci
         if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
+      - name: Save npm download cache on main
+        if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-primary-key != '' && steps.npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: ${{ steps.npm-cache.outputs.cache-primary-key }}
       - run: npm run typecheck
         if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
       - run: npm test
@@ -4094,7 +4197,7 @@ jobs:
     name: ci-ok
     permissions:
       contents: read
-    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, moderation-db, fuzz-compile, nextest, db-compatibility]
+    needs: [job-inputs, container-inputs, supply-chain, check, audio-receive, rust-tests, coverage-plan, coverage-build, coverage-shard, coverage-archive-shard, patch-coverage, ignored-db-stores, ignored-db-runtime, worker, parity-docs, moderation-db, fuzz-compile, nextest, db-compatibility]
     # A skipped or cancelled dependency must not read as green.
     if: ${{ always() }}
     # Runner routing: see the note on the first job above.
@@ -4124,7 +4227,10 @@ jobs:
           AUDIO_RECEIVE_RESULT: ${{ needs.audio-receive.result }}
           RUST_TESTS_RESULT: ${{ needs.rust-tests.result }}
           COVERAGE_PLAN_RESULT: ${{ needs.coverage-plan.result }}
+          COVERAGE_BUILD_RESULT: ${{ needs.coverage-build.result }}
+          COVERAGE_BUILD_SELECTED: ${{ needs.job-inputs.outputs.rust == 'true' && github.event_name != 'pull_request' && !inputs.coverage_archive_baseline }}
           COVERAGE_SHARD_RESULT: ${{ needs.coverage-shard.result }}
+          COVERAGE_ARCHIVE_SHARD_RESULT: ${{ needs.coverage-archive-shard.result }}
           PATCH_COVERAGE_RESULT: ${{ needs.patch-coverage.result }}
           IGNORED_DB_STORES_RESULT: ${{ needs.ignored-db-stores.result }}
           IGNORED_DB_RUNTIME_RESULT: ${{ needs.ignored-db-runtime.result }}
@@ -4171,7 +4277,9 @@ jobs:
                   ("moderation-db", "MODERATION_DB_RESULT", "RUST_SELECTED"),
                   ("rust-tests", "RUST_TESTS_RESULT", "PLAIN_TESTS_SELECTED"),
                   ("coverage-plan", "COVERAGE_PLAN_RESULT", "RUST_SELECTED"),
+                  ("coverage-build", "COVERAGE_BUILD_RESULT", "COVERAGE_BUILD_SELECTED"),
                   ("coverage-shard", "COVERAGE_SHARD_RESULT", "RUST_SELECTED"),
+                  ("coverage-archive-shard", "COVERAGE_ARCHIVE_SHARD_RESULT", "COVERAGE_BUILD_SELECTED"),
                   ("patch-coverage", "PATCH_COVERAGE_RESULT", "RUST_SELECTED"),
                   ("ignored-db-stores", "IGNORED_DB_STORES_RESULT", "RUST_SELECTED"),
                   ("ignored-db-runtime", "IGNORED_DB_RUNTIME_RESULT", "RUST_SELECTED"),

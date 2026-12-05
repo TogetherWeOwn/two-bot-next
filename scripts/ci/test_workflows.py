@@ -67,6 +67,7 @@ JOB_INVENTORY = {
                   # `patch-coverage` merges and gates, so the unit-test signal
                   # and the coverage verdict fail independently.
                   "rust-tests", "coverage-plan", "coverage-shard",
+                  "coverage-build", "coverage-archive-shard",
                   "patch-coverage", "ignored-db-stores", "ignored-db-runtime",
                   # Compile-only libFuzzer build, gated by ci-ok like the Rust lanes.
                   "fuzz-compile",
@@ -258,7 +259,7 @@ DEPLOY_MARKERS = (
 # edit is a reviewed policy change; its invariants are asserted separately.
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
-    "deploy-music-production.yml": "97d01dfc345071d8a9e4ca9e742072285de2691aa8d5324e0f5d58a09cb91b39",
+    "deploy-music-production.yml": "21cee900138cb30ab71e96fb2dc52aeffe01adbc73a9d9c70b181100e2940de3",
     "deploy-music-staging.yml": "0c2981bd970569653f06679e895b925faa7a6109d6dc215aa77319be006c98d6",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
@@ -5151,6 +5152,7 @@ DISJOINT_PRE_REAPER_EXPRESSIONS.update({
                                      "${{ github.event.pull_request.number || github.ref }}",
     ("deploy-production.yml", None): PRODUCTION_RELEASE_GROUP,
     ("deploy-production.yml", "production"): PRODUCTION_GROUP,
+    ("deploy-music-production.yml", None): "${{ startsWith(inputs.action, 'catalogue-') && 'music-catalogue' || 'deploy-music' }}",
 })
 
 
@@ -5921,7 +5923,7 @@ class WorkflowTests(unittest.TestCase):
     def assert_compiler_cache(self, workflows, workflow, job, prefix):
         steps = workflows[workflow]["jobs"][job]["steps"]
         caches = [step for step in steps
-                  if str(step.get("uses", "")).startswith("actions/cache@")]
+                  if str(step.get("uses", "")).startswith("actions/cache/restore@")]
         self.assertEqual(len(caches), 1, f"{workflow}:{job} needs one primary cache")
         options = caches[0]["with"]
         self.assertEqual(options.get("key"),
@@ -5929,7 +5931,7 @@ class WorkflowTests(unittest.TestCase):
                          "-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}")
         self.assertEqual(options.get("path"), CACHE_PATHS)
         self.assertEqual(options.get("restore-keys"),
-                         "${{ runner.os }}-nightly-cargo-\n" if workflow == "nightly.yml" else None)
+                         "${{ runner.os }}-" + prefix + "-\n")
 
     def test_bookworm_image_policy_inventory_is_complete(self):
         # Deliberately independent of the inventory used by both the real-tree
@@ -5962,6 +5964,46 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(workflow=workflow, job=job):
                 self.assert_compiler_cache(self.workflows, workflow, job, prefix)
 
+    def test_dependency_cache_writers_require_main_and_a_missed_restore(self):
+        expected = {
+            "check.yml": ("worker", "npm-cache"),
+            "pipeline-benchmark.yml": ("benchmark", "benchmark-cache"),
+            "nightly.yml": ("sweep-plan", "nightly-cache"),
+        }
+        for workflow, (writer, cache_id) in expected.items():
+            with self.subTest(workflow=workflow):
+                jobs = self.workflows[workflow]["jobs"]
+                saves = [(job_id, step) for job_id, job in jobs.items()
+                         for step in job.get("steps", [])
+                         if step.get("uses", "").startswith("actions/cache/save@")]
+                self.assertEqual([job_id for job_id, _ in saves], [writer])
+                save = saves[0][1]
+                restore = next(step for step in jobs[writer]["steps"]
+                               if step.get("id") == cache_id)
+                self.assertTrue(restore["uses"].startswith("actions/cache/restore@"))
+                self.assertEqual(save["if"],
+                                 "github.ref == 'refs/heads/main'"
+                                 f" && steps.{cache_id}.outputs.cache-primary-key != ''"
+                                 f" && steps.{cache_id}.outputs.cache-hit != 'true'")
+                self.assertEqual(save["with"]["key"],
+                                 "${{ steps." + cache_id + ".outputs.cache-primary-key }}")
+                self.assertEqual(save["with"]["path"], restore["with"]["path"])
+                for job in jobs.values():
+                    self.assertFalse(any(step.get("uses", "").startswith("actions/cache@")
+                                         for step in job.get("steps", [])))
+        worker = self.workflows["check.yml"]["jobs"]["worker"]
+        node = next(step for step in worker["steps"]
+                    if step.get("uses", "").startswith("actions/setup-node@"))
+        self.assertEqual(node["with"]["package-manager-cache"], "false")
+        self.assertNotIn("cache", node["with"])
+        npm = next(step for step in worker["steps"] if step.get("id") == "npm-cache")
+        install = next(step for step in worker["steps"] if step.get("run") == "npm ci")
+        self.assertEqual(npm["if"],
+                         install["if"] + " && needs.job-inputs.outputs.trusted-cache == 'true'")
+        self.assertEqual(npm["with"]["key"],
+                         "${{ runner.os }}-worker-npm-${{ hashFiles('wrangler/package-lock.json') }}")
+        self.assertEqual(npm["with"]["restore-keys"], "${{ runner.os }}-worker-npm-\n")
+
     def test_bookworm_image_and_compiler_cache_policy_mutations(self):
         # Exercise the policy independently of the still-unmigrated workflows.
         fixed = deepcopy(self.workflows)
@@ -5971,7 +6013,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assert_bookworm_image(fixed, workflow, job)
         for workflow, job, prefix in CACHE_JOBS:
             step = next(step for step in fixed[workflow]["jobs"][job]["steps"]
-                        if str(step.get("uses", "")).startswith("actions/cache@"))
+                        if str(step.get("uses", "")).startswith("actions/cache/restore@"))
             step["with"]["key"] = ("${{ runner.os }}-" + prefix +
                                    "-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}")
             self.assert_compiler_cache(fixed, workflow, job, prefix)
@@ -6001,7 +6043,7 @@ class WorkflowTests(unittest.TestCase):
                 with self.subTest(workflow=workflow, job=job, missing=missing):
                     mutated = deepcopy(fixed)
                     step = next(step for step in mutated[workflow]["jobs"][job]["steps"]
-                                if str(step.get("uses", "")).startswith("actions/cache@"))
+                                if str(step.get("uses", "")).startswith("actions/cache/restore@"))
                     remaining = "rust-toolchain.toml" if missing == "Cargo.lock" else "Cargo.lock"
                     step["with"]["key"] = ("${{ runner.os }}-" + prefix +
                                            "-${{ hashFiles('" + remaining + "') }}")
@@ -6012,7 +6054,7 @@ class WorkflowTests(unittest.TestCase):
                 with self.subTest(workflow=workflow, job=job, field=field):
                     mutated = deepcopy(fixed)
                     step = next(step for step in mutated[workflow]["jobs"][job]["steps"]
-                                if str(step.get("uses", "")).startswith("actions/cache@"))
+                                if str(step.get("uses", "")).startswith("actions/cache/restore@"))
                     step["with"][field] = value
                     with self.assertRaises(AssertionError):
                         self.assert_compiler_cache(mutated, workflow, job, prefix)
@@ -6962,7 +7004,10 @@ class WorkflowTests(unittest.TestCase):
         plan = self.workflows["check.yml"]["jobs"]["coverage-plan"]["steps"][-1]["run"]
         script = plan.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         sweeps = ["sweep-nonignored", "sweep-ignored"]
-        required_db_legs = ["core-feeds_store", "core-stream_live_store", "core-member_moderation_db"]
+        required_db_legs = [
+            "core-feeds_store", "core-stream_live_store", "core-member_moderation_db",
+            "core-channel_moderation",
+        ]
         plan_legs = [*sweeps, *required_db_legs]
         paired = [["sweep-nonignored:0/2", "sweep-ignored:1/2"], ["sweep-nonignored:1/2", "sweep-ignored:0/2"],
                   ["sweep-extras"]]
@@ -7774,6 +7819,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn(qualified, name)
         mutated = deepcopy(self.workflows)
         jobs = mutated["check.yml"]["jobs"]
+        jobs.pop("coverage-archive-shard")
         touched = 0
         for job in jobs.values():
             for candidate in job.get("steps", []):
@@ -7828,15 +7874,18 @@ class WorkflowTests(unittest.TestCase):
         end = run.index("if selected_any discord-internal_events")
         # Execute the real replay block and failure wrapper, but replace Cargo
         # with a fixture that records its arguments and effective target URL.
-        # The wrapper now carries the shard-selection helpers, so run it with
-        # a two-leg SHARD_LEGS: only the selected legs execute.
-        targets = ("stream_live_store", "mutation_429_proves_no_effect_channel")
-        legs = "core-stream_live_store discord-mutation_429_proves_no_effect_channel"
+        # Only the selected legs execute.
+        targets = (
+            "--test stream_live_store",
+            "--test mutation_429_proves_no_effect_channel",
+            "-- channel_moderation",
+        )
+        legs = "core-stream_live_store discord-mutation_429_proves_no_effect_channel core-channel_moderation"
         with tempfile.TemporaryDirectory() as directory:
             stub = Path(directory) / "cargo-llvm-cov"
             stub.write_text(
                 '#!/bin/bash\nprintf "%s %s\\n" "$TWO_TEST_DATABASE_URL" "$*"\n'
-                'if [ -n "$FAIL_TARGET" ] && [[ " $* " == *" --test $FAIL_TARGET "* ]]; '
+                'if [ -n "$FAIL_TARGET" ] && [[ " $* " == *" $FAIL_TARGET "* ]]; '
                 'then exit 23; fi\n'
             )
             stub.chmod(0o755)
@@ -7858,7 +7907,7 @@ class WorkflowTests(unittest.TestCase):
                         for target in targets:
                             matches = [
                                 line for line in invocations
-                                if f"--test {target} " in line
+                                if f" {target} " in line
                             ]
                             self.assertEqual(len(matches), 1, target)
                             self.assertTrue(matches[0].startswith(
@@ -7868,8 +7917,23 @@ class WorkflowTests(unittest.TestCase):
                             self.assertIn("--features db", matches[0])
                             self.assertIn("--locked", matches[0])
                             self.assertIn("--test-threads=1", matches[0])
-                            self.assertRegex(matches[0], r"-- --(?:include-)?ignored(?: |$)")
+                            self.assertRegex(matches[0], r"-- (?:channel_moderation )?--(?:include-)?ignored(?: |$)")
                             self.assertNotIn("--ignore-run-fail", matches[0])
+
+    def test_core_channel_moderation_has_one_dedicated_check_run(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        dedicated = [
+            (job_id, line)
+            for job_id, job in jobs.items()
+            for step in job.get("steps", [])
+            for line in shell_logical_lines(str(step.get("run", "")))
+            if re.search(r"-p two-bot-core\b.*\s+channel_moderation(?=\s|$)", line)
+        ]
+        self.assertEqual(dedicated, [(
+            "coverage-shard",
+            'cov_run "$COV" llvm-cov --no-report -p two-bot-core --features db --locked '
+            '-- channel_moderation --include-ignored --test-threads=1 --skip regenerate_reference_docs',
+        )])
 
     def test_cutover_db_targets_have_no_duplicate_required_lane(self):
         jobs = self.workflows["check.yml"]["jobs"]
@@ -7878,7 +7942,7 @@ class WorkflowTests(unittest.TestCase):
             "legacy_verify_db", "legacy_tls_fence", "staging_migrate_db",
         )
         for job_id, job in jobs.items():
-            if job_id == "coverage-shard":
+            if job_id in {"coverage-shard", "coverage-archive-shard"}:
                 continue
             for step in job.get("steps", []):
                 for target in cutover_targets:
@@ -7903,7 +7967,7 @@ class WorkflowTests(unittest.TestCase):
                          "cargo test -p two-bot-core --features db --locked "
                          "--test member_audit_suppression_db -- --ignored")
         for job_id, other_job in jobs.items():
-            if job_id != "coverage-shard":
+            if job_id not in {"coverage-shard", "coverage-archive-shard"}:
                 for step in other_job.get("steps", []):
                     self.assertNotRegex(step.get("run", ""), r"--test\s+member_moderation_db\b", job_id)
 
@@ -7922,7 +7986,23 @@ class WorkflowTests(unittest.TestCase):
                         if "--workspace" in command or "nightly_partition.py plan " in command:
                             skips = set(re.findall(r"--skip (\S+)", command))
                             self.assertLessEqual(set(names), skips, f"{workflow}/{job_id}")
-        self.assertEqual(targeted, [("check.yml", "coverage-shard")])
+        self.assertEqual(targeted, [("check.yml", "coverage-shard"), ("check.yml", "coverage-archive-shard")])
+
+    def test_ignored_starboard_targets_have_one_dedicated_ci_route(self):
+        targets = ("starboard_store", "starboard_api", "starboard_config_updated_at")
+        for target in targets:
+            with self.subTest(target=target):
+                self.assertTrue(ignored_test_names(target))
+                target_arg = re.compile(rf"--test(?:\s+|=){target}(?=\s|$)")
+                routes = [
+                    (workflow, job_id, step.get("id"))
+                    for workflow, spec in self.workflows.items()
+                    for job_id, job in spec["jobs"].items()
+                    for step in job.get("steps", [])
+                    for command in shell_logical_lines(step.get("run", ""))
+                    if not command.startswith("#") and target_arg.search(command)
+                ]
+                self.assertEqual(routes, [("check.yml", "coverage-shard", "legs")])
 
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
@@ -8010,6 +8090,14 @@ class WorkflowTests(unittest.TestCase):
 
     def test_coverage_shard_matrix_comes_from_the_plan(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
+        build = self.workflows["check.yml"]["jobs"]["coverage-build"]
+        replay = self.workflows["check.yml"]["jobs"]["coverage-archive-shard"]
+        self.assertEqual(build["container"], job["container"])
+        self.assertEqual(replay["container"], job["container"] | {"env": job["env"]})
+        self.assertEqual((replay["steps"], replay["needs"]), (job["steps"], [*job["needs"], "coverage-build"]))
+        download = next(step for step in replay["steps"] if step.get("uses", "").startswith("actions/download-artifact@"))
+        self.assertEqual((download["if"], download["with"]["name"]), ("github.job == 'coverage-archive-shard'", "${{ env.COVERAGE_BUILD_NAME }}"))
+        self.assertEqual(build["steps"][-1]["with"]["name"], build["outputs"]["archive-name"])
         self.assertEqual(job.get("name"), "coverage shard")
         self.assertEqual(job.get("permissions"), {"contents": "read"})
         self.assertIn("job-inputs", job.get("needs", []))
@@ -8020,6 +8108,8 @@ class WorkflowTests(unittest.TestCase):
         # every shard reports its own verdict and timing.
         self.assertEqual(strategy.get("fail-fast"), "false")
         self.assertIn("needs.coverage-plan.outputs.matrix", strategy.get("matrix", ""))
+        self.assertIn("needs.coverage-plan.outputs.local-matrix", strategy.get("matrix", ""))
+        self.assertIn("needs.coverage-plan.outputs.archive-matrix", replay["strategy"]["matrix"])
         self.assertEqual(job.get("runs-on"), expected_runner("check.yml", "coverage-shard"))
         upload = next(
             step for step in job["steps"]
@@ -8153,6 +8243,7 @@ class WorkflowTests(unittest.TestCase):
         expected = {
             "check.yml": (TRUSTED_CACHE_SCOPE, (
                 "check", "rust-tests", "coverage-shard", "ignored-db-stores",
+                "coverage-build", "coverage-archive-shard",
                 "ignored-db-runtime", "moderation-db", "fuzz-compile",
             )),
             "reusable-rust-nextest.yml": (
@@ -8182,6 +8273,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(build["with"]["cache-from"],
                          "${{ steps.cache_scope.outputs.trusted-cache == 'true' "
                          "&& 'type=gha,scope=two-bot-runtime-amd64' || '' }}")
+
+    def test_check_compiler_and_image_cache_writers_are_main_only(self):
+        workflow = self.workflows["check.yml"]
+        self.assertEqual(workflow["env"]["SCCACHE_GHA_RW_MODE"],
+                         "${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}")
+        jobs = workflow["jobs"]
+        for job_id in ("coverage-shard", "fuzz-compile"):
+            job = jobs[job_id]
+            self.assertNotIn("SCCACHE_GHA_RW_MODE", job.get("env", {}))
+            for step in job["steps"]:
+                self.assertNotIn("SCCACHE_GHA_RW_MODE", step.get("env", {}))
+                if step.get("uses", "").startswith("mozilla-actions/sccache-action@"):
+                    self.assertEqual(step["with"]["version"], "v0.18.0")
+        build = next(step for step in jobs["container"]["steps"] if step.get("id") == "build")
+        self.assertEqual(build["with"]["cache-to"],
+                         "${{ github.event_name != 'pull_request'"
+                         " && steps.cache_scope.outputs.trusted-cache == 'true'"
+                         " && 'type=gha,mode=max,scope=two-bot-runtime-amd64' || '' }}")
+
+    def test_vote_kick_fuzz_smoke_only_runs_by_dispatch(self):
+        self.assertEqual(self.workflows["vote-kick-fuzz-smoke.yml"]["on"],
+                         {"workflow_dispatch": ""})
 
     def test_cache_scope_decision_is_case_sensitive(self):
         cases = [
@@ -10077,18 +10190,25 @@ for (const optIn of ["false", "true"]) {
         workflow, jobs = self.workflows[name], self.workflows[name]["jobs"]
         self.assertEqual(list(workflow["on"]), ["workflow_dispatch"])
         self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["action"]["options"],
-                         ["staging", "production", "drain"])
+                         ["staging", "production", "drain", "catalogue-staging", "catalogue-production"])
         self.assertEqual(workflow["permissions"], {})
+        self.assertEqual(workflow["concurrency"]["group"], DISJOINT_PRE_REAPER_EXPRESSIONS[(name, None)])
         # The raw input is read only by the run title and the guard; jobs use its verified output.
         self.assertEqual(str(workflow).count("inputs.sha"), 2)
         self.assertEqual(jobs["guard"]["steps"][0]["env"]["SHA"], "${{ inputs.sha }}")
         self.assertEqual({job_id: (job.get("environment"), job.get("needs"), job.get("if")) for job_id, job in jobs.items()}, {
             "guard": (None, None, None),
-            "staging": ("staging", "guard", "inputs.action == 'staging'"),
-            "production": ("production", "guard", "inputs.action == 'production' || inputs.action == 'drain'"),
+            "staging": ("staging", "guard", "inputs.action == 'staging' || inputs.action == 'catalogue-staging'"),
+            "production": ("production", "guard", "inputs.action == 'production' || inputs.action == 'drain' || inputs.action == 'catalogue-production'"),
         })
         for job_id in ("staging", "production"):
             steps = jobs[job_id]["steps"]
+            probe = next(step for step in steps if step.get("name") == "Verify the served catalogue")
+            self.assertEqual(probe["if"], "startsWith(inputs.action, 'catalogue-')")
+            self.assertIn('music-deploy.py catalogue --env "$TARGET" --sha "$SHA"', probe["run"])
+            for step in steps[steps.index(probe) + 1:]:
+                self.assertIn(step["if"], ("inputs.action == 'staging'", "inputs.action == 'production'",
+                                           "inputs.action == 'drain'", "inputs.action == 'production' || inputs.action == 'drain'"))
             self.assertEqual(steps[0]["with"], {"ref": "${{ needs.guard.outputs.sha }}", "persist-credentials": "false"})
             deploys = [step["run"] for step in steps if "wrangler deploy" in str(step.get("run"))]
             self.assertEqual(len(deploys), 1)
@@ -10132,6 +10252,19 @@ for (const optIn of ["false", "true"]) {
         self.assertIn('--var "MUSIC_POOL_SIZE:$pool" --var MUSIC_SMOKE_EXPIRES_AT:0', deploy)
         self.assertIn('--pool "$pool"', steps["Verify the served version"])
         self.assertIn("Previous production music dispatch", steps["Recheck that the admitted CI attempt is still current and green"])
+
+    def test_music_lyrics_use_one_default_off_setting_per_environment(self):
+        value = "${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}"
+        music = self.workflows["deploy-music-production.yml"]["jobs"]
+        for environment in ("staging", "production"):
+            bot = self.workflows[f"deploy-{environment}.yml"]["jobs"]["deploy" if environment == "staging" else "production"]
+            self.assertEqual(bot["environment"], environment)
+            bot_deploy = next(step for step in bot["steps"] if step.get("name") == f"Deploy to {environment}")
+            self.assertIn(f"--var TWO_MUSIC_LYRICS_ENABLED:{value}", bot_deploy["with"]["command"])
+            self.assertEqual(music[environment]["environment"], environment)
+            music_deploy = next(step for step in music[environment]["steps"] if step.get("name") == "Deploy")
+            self.assertEqual(music_deploy["env"]["MUSIC_LYRICS"], value)
+            self.assertIn('--var "TWO_MUSIC_LYRICS_ENABLED:$MUSIC_LYRICS"', music_deploy["run"])
 
     def test_music_qualification_uploads_staging_only_and_always_disarms(self):
         name = "deploy-music-staging.yml"
@@ -12359,6 +12492,7 @@ for (const optIn of ["false", "true"]) {
         installers = {job: steps for job, steps in installers.items() if steps}
         self.assertEqual(set(installers), {
             "check", "rust-tests", "coverage-plan", "coverage-shard",
+            "coverage-archive-shard",
             "ignored-db-stores", "ignored-db-runtime",
             "moderation-db",
             "fuzz-compile",

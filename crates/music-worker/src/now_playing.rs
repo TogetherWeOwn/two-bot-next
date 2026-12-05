@@ -23,7 +23,7 @@ use tokio::time::{sleep, Instant};
 
 pub struct CardConfig {
     marker: String,
-    placeholder: Placeholder,
+    placeholder: Option<Placeholder>,
     cover: AtomicBool,
     assets: Value,
 }
@@ -38,7 +38,7 @@ impl CardConfig {
         {
             return None;
         }
-        let placeholder = Placeholder::new(&env("MUSIC_PLACEHOLDER_IMAGE_URL")?)?;
+        let placeholder = env("MUSIC_PLACEHOLDER_IMAGE_URL").and_then(|url| Placeholder::new(&url));
         let assets = env("MUSIC_CARD_EMOJIS")
             .and_then(|inventory| serde_json::from_str(&inventory).ok())
             .unwrap_or_default();
@@ -165,7 +165,7 @@ fn payload(
         loop_mode: view.loop_mode,
         resumable: view.track.is_some(),
         quality: &quality,
-        placeholder: &config.placeholder,
+        placeholder: config.placeholder.as_ref(),
         emoji: &|name| config.emoji(name),
     };
     let rendered = render(&card);
@@ -354,8 +354,42 @@ pub async fn publish<F: Future<Output = Delivery>>(
 }
 
 #[cfg(test)]
+#[test]
+fn placeholder_configuration_still_requires_a_valid_marker() {
+    for marker in [None, Some("short"), Some("ABCDEFGHIJ0123456789")] {
+        assert!(CardConfig::from_env(&|key| match key {
+            "MUSIC_CARD_MARKER" => marker.map(str::to_owned),
+            "MUSIC_PLACEHOLDER_IMAGE_URL" => Some("https://media.example/placeholder".into()),
+            _ => None,
+        })
+        .is_none());
+    }
+}
+
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
-async fn playback_edits_keep_the_accent_and_swap_the_indicator_and_labels() {
+async fn playback_edits_keep_controls_with_cover_placeholder_or_text() {
+    const COVER: &str = "https://media.example/cover";
+    const PLACEHOLDER: &str = "https://media.example/placeholder";
+    // This parses in the Worker, but is outside the renderer's DNS contract.
+    const INVALID: &str = "https://localhost/placeholder";
+    for (cover, placeholder, expected_image) in [
+        (Some(COVER), None, Some(COVER)),
+        (Some(COVER), Some(INVALID), Some(COVER)),
+        (None, Some(PLACEHOLDER), Some(PLACEHOLDER)),
+        (None, None, None),
+        (None, Some(INVALID), None),
+    ] {
+        playback_edits(cover, placeholder, expected_image).await;
+    }
+}
+
+#[cfg(test)]
+async fn playback_edits(
+    cover: Option<&'static str>,
+    placeholder: Option<&str>,
+    expected_image: Option<&str>,
+) {
     const MBID: &str = "10000000-0000-4000-8000-000000000001";
     const NEXT: &str = "10000000-0000-4000-8000-000000000002";
     const RELEASE: &str = "10000000-0000-4000-8000-000000000003";
@@ -369,19 +403,25 @@ async fn playback_edits_keep_the_accent_and_swap_the_indicator_and_labels() {
     let config = CardConfig::from_env(&|key| match key {
         "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
         "MUSIC_CARD_ACCENT" => Some("cover".into()),
-        "MUSIC_PLACEHOLDER_IMAGE_URL" => Some("https://media.example/placeholder".into()),
+        "MUSIC_PLACEHOLDER_IMAGE_URL" => placeholder.map(str::to_owned),
         "MUSIC_CARD_EMOJIS" => Some(r#"{"nt_playing":{"id":"1","animated":true},"nt_playing_still":{"id":"2","animated":false}}"#.into()),
         _ => None,
     }).unwrap();
     let client = Client::new("https://api.nntune.com", "ntk_fixture")
         .unwrap()
-        .with_fixture(|request| {
+        .with_fixture(move |request| {
             assert_eq!(request.url().host_str(), Some("api.nntune.com"));
             let body = match request.url().path() {
-                path if path == format!("/v1/tracks/{MBID}") => json!({
-                    "title": "Fixture", "track_no": 7, "release_mbid": RELEASE,
-                    "art_url": "https://media.example/cover", "cover_dominant_color": "#9090d0",
-                }),
+                path if path == format!("/v1/tracks/{MBID}") => {
+                    let mut track = json!({
+                        "title": "Fixture", "track_no": 7, "release_mbid": RELEASE,
+                        "cover_dominant_color": "#9090d0",
+                    });
+                    if let Some(url) = cover {
+                        track["art_url"] = json!(url);
+                    }
+                    track
+                }
                 path if path == format!("/v1/tracks/{NEXT}") => json!({"title": "Next fixture"}),
                 path => {
                     assert_eq!(path, format!("/v1/releases/{RELEASE}"));
@@ -449,24 +489,58 @@ async fn playback_edits_keep_the_accent_and_swap_the_indicator_and_labels() {
     for text in ["Next fixture", "Shuffle: on", "Loop: track"] {
         assert!(updated.contains(text), "{text}");
     }
-    let details = &sent[1]["body"]["components"][0]["components"][1]["components"];
-    assert_eq!(
-        details[2]["content"],
-        r"FLAC 24\-bit/44\.1 kHz → Opus 96 kbps"
-    );
-    let cover = &sent[0]["body"]["components"][0]["accent_color"];
-    assert_ne!(cover, &json!(music_core::card::PLAYING_ACCENT));
+    let updated_parts = sent[1]["body"]["components"][0]["components"]
+        .as_array()
+        .unwrap();
+    let quality = if expected_image.is_some() {
+        &updated_parts[1]["components"][2]
+    } else {
+        &updated_parts[3]
+    };
+    assert_eq!(quality["content"], r"FLAC 24\-bit/44\.1 kHz → Opus 96 kbps");
     for (index, (update, (status, indicator, label))) in sent.iter().zip(cases).enumerate() {
         assert_eq!(update["create"], json!(index == 0));
-        let card = &update["body"]["components"][0];
-        let content = card["components"][0]["content"].as_str().unwrap();
+        let body = &update["body"];
+        assert_eq!(body["flags"], 1 << 15);
+        assert_eq!(body["allowed_mentions"], json!({"parse": []}));
+        let card = &body["components"][0];
+        let parts = card["components"].as_array().unwrap();
+        let content = parts[0]["content"].as_str().unwrap();
         assert!(content.starts_with(indicator));
-        assert!(card.to_string().contains(&format!(r#""label":"{label}""#)));
-        assert!(!update["fallback"].to_string().contains("nt_playing"));
-        let expected = if status == Status::Stopped {
-            json!(music_core::card::IDLE_ACCENT)
+        let image = parts.iter().find(|part| part["type"] == 9);
+        let stopped = status == Status::Stopped;
+        let image_url = (!stopped).then_some(expected_image).flatten();
+        assert_eq!(image.is_some(), image_url.is_some());
+        assert_eq!(
+            image.and_then(|part| part["accessory"]["media"]["url"].as_str()),
+            image_url
+        );
+        let toggle = if status == Status::Playing {
+            "pause"
         } else {
-            cover.clone()
+            "play"
+        };
+        let controls = &parts[parts.len() - 2..];
+        assert_eq!(controls[0]["components"][1]["label"], label);
+        let marker = update["marker"].as_str().unwrap();
+        for (row, actions) in controls.iter().zip([
+            &["previous", toggle, "skip", "stop", "queue"][..],
+            &["shuffle", "loop", "favorite"],
+        ]) {
+            assert_eq!(row["type"], 1);
+            assert_eq!(row["components"].as_array().unwrap().len(), actions.len());
+            for (button, action) in row["components"].as_array().unwrap().iter().zip(actions) {
+                assert_eq!(
+                    button["custom_id"],
+                    format!("twm:{marker}:{}:{action}", index + 1)
+                );
+            }
+        }
+        assert!(!update["fallback"].to_string().contains("nt_playing"));
+        let expected = match status {
+            Status::Playing | Status::Paused if cover.is_some() => 0x8282CA,
+            Status::Playing => music_core::card::PLAYING_ACCENT,
+            Status::Paused | Status::Stopped => music_core::card::IDLE_ACCENT,
         };
         assert_eq!(card["accent_color"], expected);
     }

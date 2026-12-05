@@ -18,6 +18,7 @@ CHECK = ROOT / "scripts/ci/check-semgrep-trust-store.py"
 BAD_SHA256 = "86a1ecba089c4a8d3bbe2734c612ba341d813e043cf9e8a862cd5c57a36bbe6b"
 GATE = ROOT / "scripts/ci/semgrep-gate.sh"
 LOCK = ROOT / "scripts/ci/semgrep-requirements.txt"
+INSTALLER_LOCK = ROOT / "scripts/ci/semgrep-installer-requirements.txt"
 CHECK_WORKFLOW = ROOT / ".github/workflows/check.yml"
 
 
@@ -115,10 +116,15 @@ class SemgrepTrustStoreTests(unittest.TestCase):
         self.assertNotRegex(step["run"], r"\bdocker\b|docker\.sock")
         self.assertNotRegex(GATE.read_text(), r"\bdocker\b|docker\.sock")
         requirements = [line for line in LOCK.read_text().splitlines() if not line.startswith("#")]
-        self.assertEqual(sum(line.startswith("semgrep==1.187.0 ") for line in requirements), 1)
+        self.assertEqual(sum(line.startswith("semgrep==1.188.0 ") for line in requirements), 1)
         self.assertEqual(sum(line.startswith("certifi==2026.11.20 ") for line in requirements), 1)
+        self.assertEqual(sum(line.startswith("opentelemetry-api==1.45.3 ") for line in requirements), 1)
+        self.assertEqual(sum(line.startswith("wcmatch==11.2 ") for line in requirements), 1)
         for requirement in requirements:
             self.assertRegex(requirement, r"^[\w.-]+==[\w.]+ --hash=sha256:[a-f0-9]{64}$")
+        installer = [line for line in INSTALLER_LOCK.read_text().splitlines() if not line.startswith("#")]
+        self.assertEqual(len(installer), 1)
+        self.assertRegex(installer[0], r"^uv==[\d.]+ --hash=sha256:[a-f0-9]{64}$")
         self.assertEqual(step["env"]["SEMGREP_SEND_METRICS"], "off")
         self.assertEqual(step["env"]["SEMGREP_ENABLE_VERSION_CHECK"], "0")
         self.assertLessEqual({"QUALITY_BASE", "QUALITY_HEAD"}, set(step["env"]))
@@ -147,13 +153,31 @@ class SemgrepTrustStoreTests(unittest.TestCase):
         python.write_text(
             f"#!{sys.executable}\n"
             "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "if sys.argv[2] == 'venv':\n"
+            "    bin_dir = Path(sys.argv[-1]) / 'bin'\n"
+            "    bin_dir.mkdir()\n"
+            "    (bin_dir / 'uv').symlink_to(Path(__file__).with_name('uv'))\n"
             "with open(os.environ['CALLS'], 'a') as calls:\n"
             "    print(json.dumps(sys.argv[1:]), file=calls)\n"
             "sys.exit(int(os.environ[sys.argv[2].upper() + '_EXIT']))\n"
         )
         python.chmod(0o755)
+        uv = self.root / "uv"
+        uv.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "override = Path(args[args.index('--overrides') + 1]).read_text()\n"
+            "with open(os.environ['CALLS'], 'a') as calls:\n"
+            "    print(json.dumps(['uv', *args, override]), file=calls)\n"
+            "sys.exit(int(os.environ['UV_EXIT']))\n"
+        )
+        uv.chmod(0o755)
         gate = self.root / "scripts/ci/semgrep-gate.sh"
         gate.parent.mkdir(parents=True)
+        (gate.parent / LOCK.name).write_text(LOCK.read_text())
         gate.write_text(
             "printf '%s\\n' '[\"scan\"]' >> \"$CALLS\"\n"
             'case "$PATH" in "$RUNNER_TEMP"/semgrep.*/bin:*) ;; *) exit 99;; esac\n'
@@ -161,17 +185,19 @@ class SemgrepTrustStoreTests(unittest.TestCase):
         )
         env = {"PATH": f"{self.root}{os.pathsep}{os.defpath}", "RUNNER_TEMP": str(self.root),
                "CALLS": str(calls)}
-        for venv, pip, scan, outcome, expected in (
-            (0, 0, 0, 0, ["venv", "pip", "scan"]),
-            (1, 0, 0, 1, ["venv"]),
-            (0, 1, 0, 1, ["venv", "pip"]),
-            (0, 0, 1, 1, ["venv", "pip", "scan"]),
+        for venv, pip, resolver, scan, outcome, expected in (
+            (0, 0, 0, 0, 0, ["venv", "pip", "uv", "scan"]),
+            (1, 0, 0, 0, 1, ["venv"]),
+            (0, 1, 0, 0, 1, ["venv", "pip"]),
+            (0, 0, 1, 0, 1, ["venv", "pip", "uv"]),
+            (0, 0, 0, 1, 1, ["venv", "pip", "uv", "scan"]),
         ):
-            with self.subTest(venv=venv, pip=pip, scan=scan):
+            with self.subTest(venv=venv, pip=pip, resolver=resolver, scan=scan):
                 calls.write_text("")
                 result = subprocess.run(
                     ["bash", "-c", step["run"]], cwd=self.root, capture_output=True, text=True, timeout=10,
-                    env={**env, "VENV_EXIT": str(venv), "PIP_EXIT": str(pip), "SCAN_EXIT": str(scan)},
+                    env={**env, "VENV_EXIT": str(venv), "PIP_EXIT": str(pip),
+                         "UV_EXIT": str(resolver), "SCAN_EXIT": str(scan)},
                 )
                 self.assertEqual(result.returncode, outcome, result.stderr)
                 commands = [json.loads(line) for line in calls.read_text().splitlines()]
@@ -180,7 +206,15 @@ class SemgrepTrustStoreTests(unittest.TestCase):
                     self.assertEqual(commands[1], [
                         "-m", "pip", "--isolated", "--python", commands[0][-1], "install",
                         "--disable-pip-version-check", "--only-binary=:all:", "--require-hashes",
-                        "-r", str(LOCK.relative_to(ROOT)),
+                        "-r", str(INSTALLER_LOCK.relative_to(ROOT)),
+                    ])
+                if "uv" in expected:
+                    scanner = Path(commands[0][-1])
+                    wcmatch = next(line for line in LOCK.read_text().splitlines() if line.startswith("wcmatch=="))
+                    self.assertEqual(commands[2], [
+                        "uv", "--no-config", "pip", "install", "--python", str(scanner / "bin/python"),
+                        "--only-binary=:all:", "--require-hashes", "--overrides", str(scanner / "overrides.txt"),
+                        "-r", str(LOCK.relative_to(ROOT)), f"{wcmatch}\n",
                     ])
                 self.assertFalse(list(self.root.glob("semgrep.*")))
 

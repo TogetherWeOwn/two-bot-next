@@ -731,7 +731,119 @@ class GitCandidateSelectionTests(unittest.TestCase):
                 offline.write_text("# offline tool changes\n")
                 head = self.commit("offline edit")
                 self.assertEqual(inputs.draft_can_defer_sbom(
-                    self.root, base, head, ["scripts/soak_evidence.py"], []), override is None)
+                    self.root, base, head, head, ["scripts/soak_evidence.py"], []), override is None)
+
+    def sbom_fixture(self):
+        for path in (".dockerignore", ".github/workflows/sbom.yml", "scripts/job-inputs.py"):
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((ROOT / path).read_bytes())
+        for tree in inputs.SBOM_TEST_TREES:
+            path = self.root / tree / "existing_test.rs"
+            path.parent.mkdir(parents=True)
+            path.write_text("// reviewed test source\n")
+        return self.commit("immutable selector and scanner inputs")
+
+    def sbom_candidate(self, base, head, tree=None):
+        merge = self.git("commit-tree", f"{tree or head}^{{tree}}", "-p", base, "-p", head, "-m", "candidate")
+        self.git("switch", "-q", "--detach", merge)
+        return merge
+
+    def test_integration_test_draft_defers_only_supply(self):
+        base = self.sbom_fixture()
+        for tree in inputs.SBOM_TEST_TREES:
+            (self.root / tree / "existing_test.rs").write_text("// edited test\n")
+        (self.root / "crates/bot/tests/new_test.rs").write_text("// added test\n")
+        head = self.commit("only integration-test source")
+        merge = self.sbom_candidate(base, head)
+        regular = self.select_jobs(base, head, merge)
+        self.assertEqual(regular[SUPPLY], "true")
+        self.assertEqual(regular[RUST], "true")
+        self.assertEqual(self.select_jobs(base, head, merge, PR_DRAFT_CONFIRMED="true"),
+                         regular | {SUPPLY: "false"})
+        for mode in ({"PR_DRAFT": "false"}, {"FULL_SUITE": "true"}, {"EVENT_NAME": "schedule"},
+                     {"EVENT_NAME": "workflow_dispatch"}, {"EVENT_NAME": "merge_group"}):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.select_jobs(base, head, merge, PR_DRAFT_CONFIRMED="true",
+                                                  **mode)[SUPPLY], "true")
+
+    def test_integration_test_deferral_checks_both_source_trees(self):
+        base = self.sbom_fixture()
+        safe = self.root / "crates/bot/tests/existing_test.rs"
+        safe.write_text("// edited test\n")
+        head = self.commit("eligible test edit")
+        for path in ("Cargo.toml", "Cargo.lock", "crates/bot/Cargo.toml", "crates/store/src/lib.rs",
+                     "crates/core/tests/reference_docs.rs", "crates/bot/tests/support/helper.rs",
+                     "crates/bot/tests/fixtures/case.json", "crates/music-worker/tests/runtime.rs",
+                     "crates/bot/tests/extra.test.rs", "crates/bot/tests/test name.rs",
+                     "crates/bot/tests/extra.RS", "crates/bot/tests-sibling/extra.rs",
+                     "scripts/soak_evidence.py", ".github/workflows/sbom.yml", "scripts/install-trivy.sh",
+                     ".trivyignore.yaml", "scripts/validate-sbom.py", "Dockerfile",
+                     "crates/music-worker/Dockerfile", ".dockerignore"):
+            with self.subTest(path=path):
+                self.git("switch", "-q", "--detach", head)
+                target = self.root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("additional input\n")
+                mixed = self.commit("mixed source")
+                for source, tree in ((mixed, head), (head, mixed), (mixed, mixed)):
+                    merge = self.sbom_candidate(base, source, tree)
+                    self.assertEqual(self.select_jobs(base, source, merge,
+                                                      PR_DRAFT_CONFIRMED="true")[SUPPLY], "true")
+
+        # A merge tree can appear narrow against the common ancestor while
+        # removing an event-base input. Inspect the base-to-merge diff too.
+        self.git("switch", "-q", "--detach", base)
+        (self.root / "Cargo.lock").write_text("base-only lockfile\n")
+        advanced = self.commit("event base changes")
+        self.git("switch", "-q", "--detach", advanced)
+        safe.write_text("// edited test\n")
+        matching_source = self.commit("source includes base lockfile")
+        # Give the source a sibling history so the common ancestor is fixed.
+        sibling = self.git("commit-tree", f"{matching_source}^{{tree}}", "-p", base, "-m", "sibling source")
+        merge = self.sbom_candidate(advanced, sibling, head)
+        self.assertEqual(self.select_jobs(advanced, sibling, merge,
+                                          PR_DRAFT_CONFIRMED="true")[SUPPLY], "true")
+
+    def test_integration_test_deferral_requires_regular_source_and_reviewed_base(self):
+        start = self.sbom_fixture()
+        safe = self.root / "crates/bot/tests/existing_test.rs"
+        ignore = self.root / ".dockerignore"
+        for change in ("delete", "rename", "symlink", "mode", "empty"):
+            with self.subTest(change=change):
+                self.git("switch", "-q", "--detach", start)
+                if change == "delete":
+                    safe.unlink()
+                elif change == "rename":
+                    safe.rename(safe.with_name("renamed.rs"))
+                elif change == "symlink":
+                    safe.unlink()
+                    safe.symlink_to("../../../Cargo.lock")
+                elif change == "mode":
+                    safe.chmod(0o755)
+                self.git("add", ".")
+                self.git("commit", "-qm", change, "--allow-empty")
+                head = self.git("rev-parse", "HEAD")
+                merge = self.sbom_candidate(start, head)
+                self.assertEqual(self.select_jobs(start, head, merge,
+                                                  PR_DRAFT_CONFIRMED="true")[SUPPLY], "true")
+
+        for path in (".dockerignore", "Dockerfile.dockerignore", "crates/music-worker/Dockerfile.dockerignore",
+                     ".github/workflows/sbom.yml"):
+            with self.subTest(base_drift=path):
+                self.git("switch", "-q", "--detach", start)
+                target = self.root / path
+                if target == ignore:
+                    ignore.write_bytes(ignore.read_bytes() + b"!crates/bot/tests/existing_test.rs\n")
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("changed scanner input\n")
+                base = self.commit("base no longer proves exclusion")
+                safe.write_text("// edited test\n")
+                head = self.commit("eligible test edit")
+                merge = self.sbom_candidate(base, head)
+                self.assertEqual(self.select_jobs(base, head, merge,
+                                                  PR_DRAFT_CONFIRMED="true")[SUPPLY], "true")
 
     def test_pr_modes_use_the_event_base_selector_for_narrow_plans(self):
         path = self.root / "scripts/job-inputs.py"

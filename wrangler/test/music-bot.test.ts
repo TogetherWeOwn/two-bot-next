@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { MUSIC_HOST } from "../src/music-bridge.ts";
 import { MusicBot } from "../src/music/bot.ts";
+import { sendCard, type CardUpdate } from "../src/music/card.ts";
 
 const GUILD = "100000000000000001";
 const A = "200000000000000001";
@@ -16,6 +18,7 @@ function bot(session?: object, running = true, fence?: number, renewed = (epoch:
   const calls: string[] = [];
   const runtime = { running };
   const env = { MUSIC_BOT_TOKEN_1: "token-1", MUSIC_BOT_TOKEN_2: "token-2", GUILD_MUSIC: { getByName: (name: string) => ({
+    settings: async () => ({ accent: "state" }),
     renew: async (identity: number, epoch: number) => (calls.push(`renew ${name} ${identity} ${epoch}`), renewed(epoch)),
     release: async (identity: number, epoch: number) => { calls.push(`release ${name} ${identity} ${epoch}`); },
   }) } };
@@ -78,6 +81,32 @@ test("heartbeats need the current epoch and launch key; only the current launch 
   assert.deepEqual([beats, Object.keys(MusicBot.outboundByHost!)], [[[3, KEY]], [MUSIC_HOST]]);
 });
 
+test("occupancy reads are scoped to the live launch and return no roster", async () => {
+  const { instance, values } = bot(SESSION);
+  instance.env.MUSIC_CONTROL_HMAC = "11".repeat(32);
+  instance.env.GUILD_MUSIC.getByName = () => ({ settings: async () => ({
+    stay_247: true, pause_when_empty: true, autoplay_mode: "radio", accent: "state",
+  }) }) as never;
+  let calls = 0;
+  instance.env.TWO_BOT = { fetch: async (request: Request) => {
+    calls++;
+    assert.equal(new URL(request.url).pathname, "/internal/music/humans-present");
+    assert.match(request.headers.get("x-music-signature") ?? "", /^[0-9a-f]{64}$/);
+    assert.deepEqual(await request.json(), { guild_id: GUILD, channel_id: A });
+    if (calls === 2) return Response.json({ presence: "unknown" });
+    if (calls === 3) values.set("session", { ...SESSION, epoch: 4 });
+    return Response.json({ presence: "empty", user_ids: [] });
+  } } as never;
+  assert.equal((await instance.occupancy(2, KEY)).status, 409);
+  assert.equal((await instance.occupancy(3, "cd".repeat(16))).status, 409);
+  assert.equal(calls, 0);
+  const body = { stay_247: true, pause_when_empty: true, presence: "empty" };
+  assert.deepEqual(await (await instance.occupancy(3, KEY)).json(), body);
+  assert.deepEqual(await (await instance.occupancy(3, KEY)).json(), { ...body, presence: "unverifiable" });
+  assert.equal((await instance.occupancy(3, KEY)).status, 409);
+  assert.equal(calls, 3);
+});
+
 test("concurrent enqueues share a launch and require the member to still be in voice", async (t) => {
   const { instance, runtime, calls, values } = bot(undefined, false);
   const room = { guild: GUILD, channel: A, identity: 1, epoch: 3 };
@@ -126,6 +155,34 @@ test("player controls never start the container or cross a replacement epoch dur
   const cold = bot(undefined, false);
   assert.equal((await cold.instance.command(room, member, { action: "status" }, expires)).status, 409);
   assert.deepEqual(cold.calls, []);
+});
+
+test("remove mine forwards only the verified member to the current player", async (t) => {
+  const member = "500000000000000001";
+  const room = { guild: GUILD, channel: A, identity: 1, epoch: 3 };
+  const live = bot(SESSION);
+  const forwarded: unknown[] = [];
+  Object.assign(live.runtime, { getTcpPort: () => ({ fetch: async (_url: string, init: RequestInit) => {
+    assert.equal(new Headers(init.headers).get("x-music-session"), KEY);
+    forwarded.push(JSON.parse(String(init.body)));
+    return new Response(null, { status: 204 });
+  } }) });
+  let channel = A;
+  let replace = false;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    assert.equal(url, `https://discord.com/api/v10/guilds/${GUILD}/voice-states/${member}`);
+    if (replace) live.values.set("session", { ...SESSION, epoch: 4, key: "f".repeat(32) });
+    return Response.json({ user_id: member, channel_id: channel });
+  });
+  const invoked_at_ms = Date.now();
+  const remove = () => live.instance.command(room, member, { action: "remove_mine", invoked_at_ms }, invoked_at_ms + 5_000);
+  assert.equal((await remove()).status, 204);
+  channel = "200000000000000002";
+  assert.equal((await remove()).status, 403);
+  channel = A;
+  replace = true;
+  assert.equal((await remove()).status, 409);
+  assert.deepEqual(forwarded, [{ action: "remove_mine", requester: member, invoked_at_ms }]);
 });
 
 test("autoplay reads favorites only for live, verified listeners and stops when the switch changes", async (t) => {
@@ -316,6 +373,100 @@ test("only the chosen application inventory reaches a normal launch, with its gu
     const { key } = fresh.values.get("session") as { key: string };
     fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "state" }) }) as never;
     assert.equal(await fresh.instance.heartbeat(4, key, true), "state");
+  }
+});
+
+test("player launches publish and control cover, placeholder, and text-only cards", async (t) => {
+  const placeholder = "https://example.com/placeholder.png";
+  const invalid = "http://example.com/placeholder.png";
+  const fixture = readFileSync(new URL("../../crates/music-core/tests/fixtures/card_playing.json", import.meta.url), "utf8");
+  const cover = JSON.parse(fixture).components[0].components[1].accessory.media.url as string;
+  const message = "300000000000000001";
+  const endpoint = `https://discord.com/api/v10/channels/${A}/messages`;
+  const writes: { url: string; method: string | undefined; body: ReturnType<typeof JSON.parse> }[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(new Headers(init.headers).get("authorization"), "Bot token-1");
+    writes.push({ url, method: init.method, body: JSON.parse(String(init.body)) });
+    return new Response(null, { status: 204 });
+  });
+
+  for (const [setting, artwork] of [[undefined, cover], [invalid, cover], [placeholder, placeholder],
+    [undefined, undefined], [invalid, undefined]]) {
+    const live = bot(undefined, false);
+    const { instance } = live;
+    Object.assign(instance.env, { MUSIC_BOT_APP_1: APP, MUSIC_PLACEHOLDER_IMAGE_URL: setting });
+    instance.env.GUILD_MUSIC.getByName = (guild) => {
+      assert.equal(guild, GUILD);
+      return {
+        settings: async () => ({ accent: "cover" }),
+        publishCard: async (identity: number, epoch: number, update: CardUpdate) => {
+          assert.deepEqual([identity, epoch], [1, 3]);
+          const response = await sendCard("token-1", A, update.create ? null : message, update, () => true);
+          return { status: response.status };
+        },
+      } as never;
+    };
+    await instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 3 });
+    const vars = JSON.parse(live.calls[0]!).startOptions.envVars;
+    const { key, cardMarker: marker } = live.values.get("session") as { key: string; cardMarker: string };
+    assert.match(marker, /^[0-9a-f]{20}$/);
+    assert.equal(vars.MUSIC_CARD_MARKER, marker);
+    assert.equal(vars.MUSIC_CARD_ACCENT, "cover");
+    assert.equal(vars.MUSIC_PLACEHOLDER_IMAGE_URL, setting === placeholder ? placeholder : undefined);
+
+    const presses: unknown[] = [];
+    Object.assign(live.runtime, { getTcpPort: () => ({ fetch: async (url: string, init: RequestInit) => {
+      assert.equal(url, "http://music/control");
+      assert.equal(new Headers(init.headers).get("x-music-session"), key);
+      presses.push(JSON.parse(String(init.body)));
+      return new Response(null, { status: 204 });
+    } }) });
+    const publish = async (revision: number, toggle: "pause" | "play") => {
+      const { components } = JSON.parse(fixture);
+      const parts = components[0].components;
+      if (artwork) parts[1].accessory.media.url = artwork;
+      else parts.splice(1, 1, ...parts[1].components);
+      const actions = [["previous", toggle, "skip", "stop", "queue"], ["shuffle", "loop", "favorite"]];
+      const rows = parts.filter((part: { type: number }) => part.type === 1);
+      const ids = actions.map((row) => row.map((action) => `twm:${marker}:${revision}:${action}`));
+      for (const [rowIndex, row] of rows.entries()) {
+        for (const [buttonIndex, button] of row.components.entries()) button.custom_id = ids[rowIndex]![buttonIndex];
+      }
+      rows[0].components[1].label = toggle === "pause" ? "Pause" : "Play";
+      const create = revision === 1;
+      const response = await instance.publishCard(3, key, new Request("http://music.internal/card", {
+        method: "POST", body: JSON.stringify({ marker, create, body: { components }, fallback: null }),
+      }));
+      assert.equal(response.status, 204);
+      assert.equal(writes.length, 1);
+      const [write] = writes.splice(0);
+      assert.equal(write?.url, create ? endpoint : `${endpoint}/${message}`);
+      assert.equal(write?.method, create ? "POST" : "PATCH");
+      assert.equal(write?.body.flags, 1 << 15);
+      assert.deepEqual(write?.body.allowed_mentions, { parse: [] });
+      const sent = write?.body.components[0].components;
+      assert.equal(sent.find((part: { type: number }) => part.type === 9)?.accessory.media.url, artwork);
+      const sentRows = sent.filter((part: { type: number }) => part.type === 1);
+      assert.deepEqual(sentRows.map((row: { components: { custom_id: string }[] }) =>
+        row.components.map((button: { custom_id: string }) => button.custom_id)), ids);
+      return sentRows[0].components[1].custom_id as string;
+    };
+    const customId = await publish(1, "pause");
+    const until = Date.now() + 10_000;
+    assert.equal(await instance.press(3, { customId, id: message, until, identity: 1, guild: GUILD,
+      channel: A, message, user: OTHER_APP, roles: [], permissions: "0" }, until), null);
+    assert.deepEqual(presses, [{ action: "card", revision: "1", button: "pause" }]);
+    await publish(2, "play");
+  }
+});
+
+test("placeholder configuration still requires a valid player application", async () => {
+  for (const app of [undefined, "invalid"]) {
+    const fresh = bot(undefined, false);
+    Object.assign(fresh.instance.env, { MUSIC_BOT_APP_1: app, MUSIC_PLACEHOLDER_IMAGE_URL: "https://example.com/art" });
+    await fresh.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 3 });
+    assert.equal(JSON.parse(fresh.calls[0]!).startOptions.envVars.MUSIC_CARD_MARKER, undefined);
+    assert.equal((fresh.values.get("session") as { cardMarker?: string }).cardMarker, undefined);
   }
 });
 
