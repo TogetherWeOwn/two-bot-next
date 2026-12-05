@@ -9172,6 +9172,8 @@ for (const optIn of ["false", "true"]) {
 
     def test_production_watch_binds_the_cut_and_admitted_build(self):
         jobs = self.workflows["deploy-production.yml"]["jobs"]
+        guard = jobs["guard"]["steps"][0]["run"]
+        self.assertIn('compare/{metrics_stamp}...{sha}', guard)
         steps = jobs["production"]["steps"]
         indices = {step["id"]: index for index, step in enumerate(steps) if "id" in step}
         protected_takeover = next(index for index, step in enumerate(steps)

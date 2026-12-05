@@ -43,7 +43,6 @@ import subprocess
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -57,6 +56,7 @@ from script_intake import decode_legacy_json, no_redirect_opener, read_with_over
 
 GateError = base.GateError
 WORKER = wcr.WORKERS["production"]
+PRODUCTION_ORIGIN = "https://two-bot-next-production.5150.workers.dev"
 USER_AGENT = "two-bot-next-production-rollout/1.0"
 DURATION_SECONDS = 1800
 POLL_SECONDS = 10
@@ -114,7 +114,7 @@ def ready(url, sha, fetch_fn=fetch):
 def scrape(url):
     """Fetch one bounded, uncached production scrape without forwarding the bearer."""
     token = os.environ.get("METRICS_SCRAPE_TOKEN")
-    if not token:
+    if not token or url != PRODUCTION_ORIGIN:
         return None
     try:
         request = urllib.request.Request(url + "/ops/metrics", headers={
@@ -228,6 +228,16 @@ def watch(*, url, sha, version, deploy_id, cut_start, client, gate, now=time.mon
         # must still be the promoted version that is serving.
         return serving_changed() or finish("breach", reason)
 
+    def observe_events():
+        if sample := scheduled_events(scrape_fn(url), deploy_id):
+            successes, failures, last_success = sample
+            evidence["scheduled_events_failures"] = failures
+            if failures:
+                return breach("scheduled_events_failure")
+            if successes and cut_start < last_success <= wall_time():
+                evidence["scheduled_events_success_at"] = last_success
+        return None
+
     # The last error-rate window may start late with a shorter sample, and
     # the watch waits up to FINAL_GRACE_SECONDS past the deadline for it, so
     # the final minutes are judged too.
@@ -242,16 +252,8 @@ def watch(*, url, sha, version, deploy_id, cut_start, client, gate, now=time.mon
         if passed:
             streak = 0
             if evidence["scheduled_events_success_at"] is None:
-                sample = scheduled_events(scrape_fn(url), deploy_id)
-                if sample is not None:
-                    successes, failures, last_success = sample
-                    evidence["scheduled_events_failures"] = failures
-                    # Check the cumulative count first. A retry between
-                    # scrapes can reset the failure streak after a failure.
-                    if failures:
-                        return breach("scheduled_events_failure")
-                    if successes and cut_start < last_success <= wall_time():
-                        evidence["scheduled_events_success_at"] = last_success
+                if result := observe_events():
+                    return result
         else:
             streak += 1
             evidence["misses"] += 1
@@ -285,6 +287,8 @@ def watch(*, url, sha, version, deploy_id, cut_start, client, gate, now=time.mon
         if gate.errors + 1 >= GATE_ERROR_LIMIT:
             return breach("rest_5xx_unreadable")
         reason = "no_breach_final_window_unfinished"
+    if evidence["scheduled_events_success_at"] is None and (result := observe_events()):
+        return result
     if result := serving_changed():
         return result
     if evidence["scheduled_events_success_at"] is None:
@@ -309,14 +313,8 @@ def main(argv=None, *, client_factory=wcr.RollbackClient, gate_factory=Gate, **w
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--tooling", default=str(Path(__file__).resolve().parents[1]))
     args = parser.parse_args(argv)
-    url = args.worker_url.strip().rstrip("/")
-    try:
-        origin = urllib.parse.urlsplit(url)
-        https_origin = (origin.scheme == "https" and origin.hostname and origin.username is None
-                        and not (origin.path or origin.query or origin.fragment))
-    except ValueError:
-        https_origin = False
-    if not (https_origin and SHA.fullmatch(args.sha) and wcr.VERSION_ID.fullmatch(args.version)
+    url = args.worker_url.strip().removesuffix("/")
+    if not (url == PRODUCTION_ORIGIN and SHA.fullmatch(args.sha) and wcr.VERSION_ID.fullmatch(args.version)
             and is_deploy_id_shape(args.deploy_id) and args.deploy_id.endswith("+" + args.sha[:7])
             and 0 < args.cut_start <= watch_kwargs.get("wall_time", time.time)()):
         print("::error::post-deploy watch needs the production https origin, guarded SHA, "

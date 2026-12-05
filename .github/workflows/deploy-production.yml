@@ -995,6 +995,12 @@ jobs:
                           green_at_out = str(int(green_at))
                           soak_seconds = max(0, SOAK_SECONDS - int(now - green_at))
 
+          if not skip and needs_staging and takeover == "true":
+              metrics_stamp = "32015a65ab67e2bb62c93f0f73211058a5dc84d4"  # first two_bot_build_info renderer
+              support = api(f"repos/{repo}/compare/{metrics_stamp}...{sha}", "scheduled-events watch support", per_page="1")
+              if support.get("status") not in ("ahead", "identical"):
+                  refuse("stage a newer source with stamped metrics before requesting a production takeover")
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"sha={sha}\nmode={mode}\nversion={version}\nrestore_image={image}\n"
                         f"takeover={takeover}\nallow_unstaged={allow_unstaged}\n"

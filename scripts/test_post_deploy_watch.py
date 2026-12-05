@@ -5,6 +5,7 @@ scripted fetch, and the error-rate gate is a stub that never spawns node.
 """
 
 import contextlib
+from http.client import HTTPResponse
 import io
 import json
 import os
@@ -24,7 +25,7 @@ from test_worker_container_rollback import FakeClient
 SHA = "0123456789abcdef0123456789abcdef01234567"
 VERSION = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
-URL = "https://two-bot-next-production.example.workers.dev"
+URL = "https://two-bot-next-production.5150.workers.dev"
 DEPLOY_ID = "2026.12.04.1+0123456"
 CUT_START = 1796342400
 
@@ -170,6 +171,12 @@ class ScrapeTests(unittest.TestCase):
             for body, unread in ((metrics(), 1), (b" " * (watcher.MAX_METRICS_BYTES + 1), 0)):
                 response.read.return_value, response.length = body, unread
                 self.assertIsNone(watcher.scrape(URL))
+            for remaining in (0, 1):
+                wire = f"HTTP/1.1 200 OK\r\nContent-Length: {len(metrics()) + remaining}\r\n\r\n".encode()
+                response = HTTPResponse(mock.Mock(makefile=mock.Mock(return_value=io.BytesIO(wire + metrics()))))
+                response.begin()
+                opener.open.return_value = response
+                self.assertEqual(watcher.scrape(URL), None if remaining else metrics())
             opener.open.side_effect = urllib.error.HTTPError(request.full_url, 302, "moved", {}, io.BytesIO())
             self.assertIsNone(watcher.scrape(URL))
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(watcher, "no_redirect_opener") as opener:
@@ -206,6 +213,12 @@ class WatchTests(unittest.TestCase):
                              scrape_fn=lambda _: metrics(success=0, failure=1, last_success=0))
         self.assertEqual((evidence["verdict"], evidence["reason"]),
                          ("superseded", "version_no_longer_serving"))
+
+    def test_scheduled_events_failure_at_close_still_breaches(self):
+        samples = iter([metrics(last_success=0)] * 4 + [metrics(failure=1)])
+        evidence, _, clock = run(scrape_fn=lambda _: next(samples), duration=10)
+        self.assertEqual(evidence["reason"], "scheduled_events_failure")
+        self.assertEqual(clock.t, 40)
 
     def test_scheduled_events_success_requires_readable_serving_version_at_close(self):
         cases = ((OTHER, "superseded", "version_no_longer_serving"),
@@ -402,7 +415,8 @@ class MainTests(unittest.TestCase):
         self.assertEqual((code, outputs["verdict"]), (3, "error"))
 
     def test_bad_inputs_refuse_before_watching(self):
-        cases = ({"worker-url": "http://x"}, {"worker-url": URL + "/path"}, {"sha": "abc"},
+        cases = ({"worker-url": "http://x"}, {"worker-url": URL + "/path"}, {"worker-url": URL + ":443"},
+                 {"worker-url": URL.replace(".5150.", ".other.")}, {"sha": "abc"},
                  {"version": "v1"}, {"deploy-id": "2026.12.04.1+fffffff"}, {"cut-start": "0"})
         for overrides in cases:
             with self.subTest(overrides=overrides):

@@ -967,8 +967,10 @@ for 30 minutes (`scripts/post_deploy_watch.py`):
   intentional publication skip as a successful attempt. The watch records the
   completion time in `watch.json`. Clock differences can delay confirmation
   until the next attempt. The health watch still runs for its full window when
-  the scrape bearer is missing. Missing or stale evidence at the deadline fails
-  the watch;
+  the scrape bearer is missing. A final sample checks any unconfirmed result.
+  Missing or stale evidence fails the watch. The watcher uses the production
+  `two-bot-next-production.5150.workers.dev` origin. The SHA guard refuses
+  staged takeovers whose source predates the stamped metrics;
 - every minute, and again before closing the watch or reporting a breach:
   the promoted Worker version still serves 100%. If an operator rollback, a manual
   Cloudflare change, or a traffic split moved traffic, the watch stops
