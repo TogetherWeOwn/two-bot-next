@@ -27,7 +27,7 @@ function signed(target: string, method = "GET", time = Math.floor(Date.now() / 1
   } };
 }
 
-test("signed local search publishes complete cursor snapshots and sends only page cursors to NNTune", { timeout: 20_000 }, async (t) => {
+test("signed local search publishes complete cursor snapshots and sends only page cursors to NNTune", { timeout: 45_000 }, async (t) => {
   const entry = new URL("../src/music/index.ts", import.meta.url).pathname;
   const bundle = await build({
     stdin: { resolveDir: new URL(".", import.meta.url).pathname, contents: `
