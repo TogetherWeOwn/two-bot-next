@@ -150,6 +150,8 @@ struct Session {
     room_hold: bool,
     stay_247: bool,
     stopped: bool,
+    /// NNTune refused the account key, so the terminal card carries the notice.
+    refused: bool,
     activity: Instant,
     started_at: SystemTime,
     job: Option<Job>,
@@ -187,6 +189,7 @@ impl Session {
             status,
             track,
             terminal: self.stopped,
+            refused: self.refused,
             position: self.queue.position().unwrap_or_default(),
             play: self.play,
             seeks: self.seeks,
@@ -221,6 +224,7 @@ impl Session {
             pick: None,
             attribution: None,
             stopped: false,
+            refused: false,
             activity: Instant::now(),
             started_at: SystemTime::now(),
             job: None,
@@ -530,7 +534,8 @@ impl Session {
             }
             match (&mut job.done).now_or_never() {
                 Some(Ok(Ok(()))) => {}
-                Some(_) => {
+                Some(result) => {
+                    self.refused = matches!(result, Ok(Err(Failure::Refused)));
                     self.job = None;
                     self.stop();
                     return Frame::End;

@@ -112,3 +112,18 @@ pub fn playback_with_range(
     });
     (Arc::new(client), beat, ended)
 }
+
+/// A client whose play start answers `status`, or fails in transport for `None`.
+pub fn refusing(status: Option<u16>) -> (Arc<Client>, Arc<AtomicUsize>) {
+    let plays = Arc::new(AtomicUsize::new(0));
+    let count = plays.clone();
+    let client = Client::new("https://api.nntune.com", "ntk_fixture").unwrap();
+    let client = client.with_fixture(move |request| {
+        assert_eq!(request.url().path(), "/v1/plays");
+        count.fetch_add(1, Ordering::Relaxed);
+        let status = status.ok_or(Error::Transport)?;
+        let response = Response::builder().status(status).body(Vec::new()).unwrap();
+        Ok(reqwest::Response::from(response))
+    });
+    (Arc::new(client), plays)
+}

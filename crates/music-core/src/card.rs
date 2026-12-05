@@ -14,6 +14,8 @@ const COMPONENTS_V2: u32 = 1 << 15;
 pub const UP_NEXT: usize = 3;
 const TEXT_CHARS: usize = 100;
 const IDLE: &str = "Queue something with `/music play`.";
+pub const REFUSED: &str =
+    "Music is unavailable right now: the music service refused access, so playback has stopped.";
 const MARKDOWN: &str = "\\*_~`|><#[]()-+.:@";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,6 +96,8 @@ pub struct Card<'a> {
     pub loop_mode: LoopMode,
     pub resumable: bool,
     pub quality: &'a str,
+    /// NNTune refused the account key; an empty card shows `REFUSED`, not the idle hint.
+    pub refused: bool,
     pub placeholder: Option<&'a Placeholder>,
     pub emoji: &'a dyn Fn(&str) -> Option<Emoji>,
 }
@@ -112,7 +116,7 @@ pub fn render(card: &Card) -> Rendered {
     };
     let mut parts = vec![text(&status_line(card))];
     match &card.track {
-        None => parts.push(text(IDLE)),
+        None => parts.push(text(if card.refused { REFUSED } else { IDLE })),
         Some(track) => {
             let details = details(track, card.quality, card.song);
             let placeholder = card.placeholder.map(|image| image.0.as_str());

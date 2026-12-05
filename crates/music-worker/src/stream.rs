@@ -1,7 +1,7 @@
 use std::{io, sync::Arc, time::Duration};
 
 use music_core::queue::Track;
-use music_nntune::{Client, Playback};
+use music_nntune::{Client, Error, Playback};
 use tokio::{
     runtime::Handle,
     sync::{mpsc::Sender, Mutex},
@@ -61,6 +61,16 @@ impl RangeReader for Ranges {
     }
 }
 
+/// A refused account key ends the channel's playback; every other NNTune error
+/// stays a track failure.
+fn failure(error: Error) -> Failure {
+    let Error::Refused(status) = error else {
+        return Failure::Audio;
+    };
+    tracing::warn!(event = "music_nntune_refused", status = status.as_u16());
+    Failure::Refused
+}
+
 /// Runs on the blocking pool because the FLAC reader needs synchronous random access.
 pub fn track(
     client: Arc<Client>,
@@ -75,7 +85,7 @@ pub fn track(
     let run = || {
         let (bytes, total) = runtime.block_on(async {
             let mut play = playback.lock().await;
-            play.advance(track).await.map_err(|_| Failure::Audio)?;
+            play.advance(track).await.map_err(failure)?;
             read_range(&mut play, &output, 0)
                 .await
                 .map_err(|_| Failure::Audio)
@@ -90,7 +100,7 @@ pub fn track(
         encode_with_quality(ranges, start, opened, |packet| {
             runtime.block_on(async {
                 let permit = loop {
-                    maintain().await.map_err(|_| Failure::Audio)?;
+                    maintain().await.map_err(failure)?;
                     tokio::select! {
                         ready = output.reserve() => break ready,
                         () = sleep(Duration::from_secs(1)) => {}
@@ -101,7 +111,7 @@ pub fn track(
         })?;
         runtime.block_on(async {
             while !output.is_closed() && output.capacity() != output.max_capacity() {
-                maintain().await.map_err(|_| Failure::Audio)?;
+                maintain().await.map_err(failure)?;
                 sleep(Duration::from_millis(100)).await;
             }
             Ok(())
@@ -218,5 +228,62 @@ async fn decoder_reads_incremental_ranges_and_encodes_the_fixture_once() {
         drop(receive);
         done.await.unwrap().unwrap();
         assert_eq!(ended.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn account_refusal_ends_the_start_once_with_one_bounded_log() {
+    use std::{
+        io::Write,
+        sync::{atomic::Ordering, Mutex as Shared},
+    };
+
+    struct Capture(Arc<Shared<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(data)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for status in [Some(401), Some(403), Some(429), Some(503), None] {
+        let refused = matches!(status, Some(401 | 403));
+        let (client, plays) = fixture::refusing(status);
+        let (send, _receive) = tokio::sync::mpsc::channel(1);
+        let output = Arc::new(Shared::new(Vec::new()));
+        let capture = output.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_writer(move || Capture(capture.clone()))
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                track(client, &fixture::track(), Duration::ZERO, send, |_| {
+                    panic!("a refused start opens no audio")
+                })
+            })
+        })
+        .await
+        .unwrap();
+        let expected = if refused { "Refused" } else { "Audio" };
+        assert_eq!(format!("{result:?}"), format!("Err({expected})"));
+        assert_eq!(plays.load(Ordering::Relaxed), 1, "{status:?}");
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let events: Vec<serde_json::Value> = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"].clone())
+            .collect();
+        let logged = status
+            .filter(|_| refused)
+            .map(|status| serde_json::json!({"event": "music_nntune_refused", "status": status}));
+        assert_eq!(events, Vec::from_iter(logged), "{status:?}");
+        for secret in ["ntk_", "fixture", "10000000-"] {
+            assert!(!output.contains(secret), "{output}");
+        }
     }
 }
