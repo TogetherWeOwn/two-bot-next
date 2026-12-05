@@ -47,7 +47,8 @@ impl CommandPermission {
     #[must_use]
     pub fn allows(self, actor_permissions: Option<u64>) -> bool {
         self.required_permissions == 0
-            // Staff activity reports admit Administrator or Manage Guild.
+            // These staff reads follow /export's Administrator OR
+            // Manage Guild contract. Preserve every legacy command's mask.
             || (matches!(self.command, "game-mix" | "stats")
                 && actor_permissions.is_some_and(|bits| bits & 8 != 0))
             || actor_permissions

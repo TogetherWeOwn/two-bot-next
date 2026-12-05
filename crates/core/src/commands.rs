@@ -634,7 +634,6 @@ pub fn core_commands() -> Vec<CommandDefinition> {
     ]
 }
 
-/// Staff overview, published only when the home guild's capture is active.
 pub(crate) fn home_stats_command() -> CommandDefinition {
     let choices = ["Day", "Week", "Month"].map(|name| CommandChoice {
         name: name.to_owned(),
