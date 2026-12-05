@@ -28,7 +28,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
-import http.client
 import json
 import os
 import re
@@ -238,7 +237,7 @@ def verify_catalogue(env: str, sha: str, repo: str) -> None:
                     break
                 if response.status != 202:
                     raise Refused("catalogue probe could not verify the serving Worker")
-        except (OSError, ValueError, http.client.HTTPException):
+        except (OSError, ValueError, HTTPException):
             raise Refused("catalogue probe failed") from None
         time.sleep(3)
     else:

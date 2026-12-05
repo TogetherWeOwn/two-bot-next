@@ -1481,6 +1481,7 @@ committed pool, so re-uploading a drained SHA with a nonzero pool restores it.
 | `MUSIC_GUILD_ID` | The guild of that environment (`MUSIC_STAGING_GUILD_ID` for staging). |
 | `MUSIC_PLACEHOLDER_IMAGE_URL` | Approved HTTPS fallback artwork. The playback card requires this slot even when NNTune returns a track cover. |
 | `MUSIC_CONTROL_HMAC` | 64 lowercase hex characters, the same value on two-bot of that environment. Two-bot's music routes turn on only when it also has `TWO_MUSIC_ENABLED = "1"` and the `MUSIC_CONTROL` binding, so the key alone changes nothing. |
+| `MUSIC_CATALOGUE_HMAC` | 64 lowercase hex characters, shared with the matching protected GitHub Environment. Set it before the SHA-tagged upload used for coverage. |
 | `NNTUNE_API_BASE` | `https://nntune.com` |
 | `NNTUNE_ACCESS_CLIENT_ID`, `NNTUNE_ACCESS_CLIENT_SECRET` | NNTune's Cloudflare Access service token for the music bot. NNTune's API sits behind Access until launch, so a call without the pair gets a 302 to the Access login page. Set both or neither. Blank or whitespace values are refused. |
 | `NNTUNE_STREAM_ORIGIN` | NNTune's stream Worker origin, `https://stream.nntune.com`. It is separate from the API origin. |
@@ -1494,8 +1495,8 @@ partial credential. NNTune's default plan allows three concurrent streams and
 no billing, which matches the largest pool (`MUSIC_POOL_SIZE` 3).
 
 **Catalogue coverage.** Set `MUSIC_CATALOGUE_ORIGIN` to the Worker HTTPS origin
-in each protected Environment. Set `MUSIC_CATALOGUE_HMAC` in the same Environment
-and Worker before upload, using distinct 32-byte lowercase hex keys per environment.
+in each protected Environment. Use distinct `MUSIC_CATALOGUE_HMAC` keys for staging
+and production, set before uploading the SHA that will serve the probe.
 Rehearse on staging Workers.dev while `staging_interactions` is enabled. The probe
 works at pool zero and needs a fresh full sweep and index scan within 590 seconds.
 
