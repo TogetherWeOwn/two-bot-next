@@ -532,7 +532,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         room: Snowflake,
         error: StoreError,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         self.record(LifecycleFailure::Persistence {
             channel_id: Some(room),
@@ -555,7 +555,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         &mut self,
         action: QueuedAction,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         match action.action.clone() {
             RoomAction::SetEveryoneConnect { channel_id, deny } => {
@@ -602,7 +602,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         room: Snowflake,
         deny: bool,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         if !self.rooms.contains_key(&room) {
             self.queue.mark_succeeded(&action);
@@ -781,7 +781,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         room: Snowflake,
         name: String,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         let planned = self.privacy.get(&room).is_some_and(|state| {
             state.private && state.join_channel == Some(JoinChannel::Requested)
@@ -898,7 +898,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         channel_id: Snowflake,
         name: &str,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         self.join_deletable.insert(channel_id);
         let mut unwanted = Vec::new();
@@ -948,7 +948,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         action: QueuedAction,
         channel_id: Snowflake,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         if !self.join_deletable.contains(&channel_id) {
             self.queue.mark_succeeded(&action);
