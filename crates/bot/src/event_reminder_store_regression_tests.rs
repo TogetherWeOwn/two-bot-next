@@ -603,24 +603,25 @@ async fn join_host(pool: &PgPool, guild: &str, joined_at: u64) {
 async fn host_event_writes_refuse_a_purge_and_an_old_membership() {
     use two_bot_core::website_store::upsert_host_event;
 
+    let guild = "1546451670500643001";
     let db = required_fixture().await;
     let pool = db.pool();
     let host_write = async || {
-        begin_host_event_write(pool, GUILD, U1, T0 as i64)
+        begin_host_event_write(pool, guild, U1, T0 as i64)
             .await
             .unwrap()
     };
     assert!(host_write().await.is_none());
-    join_host(pool, GUILD, T0 - 1).await;
+    join_host(pool, guild, T0 - 1).await;
     sqlx::query("UPDATE members SET left_at = now() WHERE guild_id = $1 AND member_id = $2")
-        .bind(GUILD)
+        .bind(guild)
         .bind(U1)
         .execute(pool)
         .await
         .unwrap();
     assert!(host_write().await.is_none());
     sqlx::query("UPDATE members SET left_at = NULL WHERE guild_id = $1 AND member_id = $2")
-        .bind(GUILD)
+        .bind(guild)
         .bind(U1)
         .execute(pool)
         .await
@@ -641,21 +642,32 @@ async fn host_event_writes_refuse_a_purge_and_an_old_membership() {
     );
     enqueue.rollback().await.unwrap();
     tx.commit().await.unwrap();
-    two_bot_cutover::retention::handle_guild_delete(pool, GUILD, None)
-        .await
-        .unwrap();
+    let mirrored: String = sqlx::query_scalar(
+        "SELECT name FROM scheduled_events WHERE guild_id = $1 AND event_id = $2",
+    )
+    .bind(guild)
+    .bind(E1)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(mirrored, "Games");
+    assert!(
+        two_bot_cutover::retention::handle_guild_delete(pool, guild, None)
+            .await
+            .unwrap()
+    );
     assert!(host_write().await.is_none());
     sqlx::query("DELETE FROM members WHERE guild_id = $1 AND member_id = $2")
-        .bind(GUILD)
+        .bind(guild)
         .bind(U1)
         .execute(pool)
         .await
         .unwrap();
-    two_bot_cutover::retention::cancel_guild_purge(pool, GUILD)
+    assert!(two_bot_cutover::retention::cancel_guild_purge(pool, guild)
         .await
-        .unwrap();
+        .unwrap());
     assert!(host_write().await.is_none());
-    join_host(pool, GUILD, T0 + 1).await;
+    join_host(pool, guild, T0 + 1).await;
     assert!(host_write().await.is_none());
     db.close().await.unwrap();
 }

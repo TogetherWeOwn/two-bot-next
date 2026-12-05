@@ -164,7 +164,7 @@ pub async fn begin_host_event_write<'guild>(
     .execute(&mut *tx)
     .await?;
     lock_guild(&mut tx, guild).await?;
-    // Include the audit table for event scheduling claims.
+    // Match retention's sorted table order, including audit claims for scheduling.
     sqlx::query("LOCK TABLE automation_audit_log, guild_event_tools IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
