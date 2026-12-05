@@ -209,7 +209,7 @@ export class MusicBot extends Container<MusicEnv> {
     return container.getTcpPort(bot.defaultPort).fetch("http://music/control", {
       method: "POST", signal: AbortSignal.timeout(remaining),
       headers: { "x-music-session": session.key, "x-music-command-expires": String(expires) },
-      body: JSON.stringify(command.action === "remove_mine" ? { action: command.action, requester: member } : command),
+      body: JSON.stringify(command.action === "remove_mine" ? { ...command, requester: member } : command),
     });
   }
 

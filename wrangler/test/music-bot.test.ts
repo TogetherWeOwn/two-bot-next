@@ -145,14 +145,15 @@ test("remove mine forwards only the verified member to the current player", asyn
     if (replace) live.values.set("session", { ...SESSION, epoch: 4, key: "f".repeat(32) });
     return Response.json({ user_id: member, channel_id: channel });
   });
-  const remove = () => live.instance.command(room, member, { action: "remove_mine" }, Date.now() + 5_000);
+  const invoked_at_ms = Date.now();
+  const remove = () => live.instance.command(room, member, { action: "remove_mine", invoked_at_ms }, invoked_at_ms + 5_000);
   assert.equal((await remove()).status, 204);
   channel = "200000000000000002";
   assert.equal((await remove()).status, 403);
   channel = A;
   replace = true;
   assert.equal((await remove()).status, 409);
-  assert.deepEqual(forwarded, [{ action: "remove_mine", requester: member }]);
+  assert.deepEqual(forwarded, [{ action: "remove_mine", requester: member, invoked_at_ms }]);
 });
 
 test("autoplay reads favorites only for live, verified listeners and stops when the switch changes", async (t) => {

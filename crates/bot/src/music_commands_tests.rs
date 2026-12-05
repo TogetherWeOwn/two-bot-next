@@ -492,6 +492,7 @@ async fn queue_controls_sign_the_discord_options() {
     ] {
         let (music, served) = serve("204 No Content", String::new()).await;
         let sub = json!({"name": name, "type": 1, "options": options});
+        let started_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         answer(Arc::new(music), Replies::default(), (Some(20), 2), sub).await;
         let wire = served.await.unwrap();
         let (headers, body) = wire.split_once("\r\n\r\n").unwrap();
@@ -507,9 +508,18 @@ async fn queue_controls_sign_the_discord_options() {
         for (field, value) in [("guild_id", "10"), ("channel_id", "20"), ("member_id", "7")] {
             assert_eq!(fields.remove(field), Some(json!(value)));
         }
-        assert!(fields
+        let expires_at_ms = fields
             .remove("expires_at_ms")
-            .is_some_and(|expires| expires.is_u64()));
+            .and_then(|expires| expires.as_u64())
+            .unwrap();
+        if name == "remove-mine" {
+            let invoked_at_ms = fields
+                .remove("invoked_at_ms")
+                .and_then(|invoked| invoked.as_u64())
+                .unwrap();
+            assert!(u128::from(invoked_at_ms) >= started_at.as_millis());
+            assert!(invoked_at_ms < expires_at_ms);
+        }
         assert_eq!(body, expected);
     }
 }

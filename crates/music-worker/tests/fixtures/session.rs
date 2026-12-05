@@ -190,7 +190,9 @@ async fn empty_startup_waits_for_a_track_after_skip_or_resume() {
 
 #[tokio::test]
 async fn remove_mine_keeps_current_playback_and_other_requesters_in_order() {
-    let shared = Arc::new(shared(Session::new(), String::new()));
+    let mut session = Session::new();
+    session.started_at = UNIX_EPOCH + Duration::from_millis(100);
+    let shared = Arc::new(shared(session, String::new()));
     let router = app(shared.clone());
     let recording = |n: u8| format!("10000000-0000-4000-8000-{n:012x}");
     for (n, requester) in [(0, "1"), (1, "2"), (2, "1"), (2, "3"), (3, "1"), (4, "2")] {
@@ -222,11 +224,20 @@ async fn remove_mine_keeps_current_playback_and_other_requesters_in_order() {
         )
     };
     let before = snapshot();
-    let remove = r#"{"action":"remove_mine","requester":"1"}"#;
+    let remove = r#"{"action":"remove_mine","requester":"1","invoked_at_ms":101}"#;
     for (key, body, status) in [
         ("ffffffffffffffffffffffffffffffff", remove, 401),
-        (KEY, r#"{"action":"remove_mine"}"#, 400),
-        (KEY, r#"{"action":"remove_mine","requester":"0"}"#, 400),
+        (KEY, r#"{"action":"remove_mine","invoked_at_ms":101}"#, 400),
+        (
+            KEY,
+            r#"{"action":"remove_mine","requester":"0","invoked_at_ms":101}"#,
+            400,
+        ),
+        (
+            KEY,
+            r#"{"action":"remove_mine","requester":"1","invoked_at_ms":99}"#,
+            409,
+        ),
     ] {
         assert_eq!(post(&router, key, body).await.unwrap().status(), status);
         assert_eq!(snapshot(), before);

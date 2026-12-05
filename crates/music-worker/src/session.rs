@@ -1,7 +1,7 @@
 use std::{
     num::NonZeroU64,
     sync::{Arc, Mutex},
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -87,6 +87,7 @@ enum Control {
     },
     RemoveMine {
         requester: String,
+        invoked_at_ms: u64,
     },
     Move {
         from: u8,
@@ -111,6 +112,7 @@ struct Session {
     paused: bool,
     stopped: bool,
     activity: Instant,
+    started_at: SystemTime,
     job: Option<Job>,
     play: u64,
     published_card: Option<(u64, u64)>,
@@ -146,6 +148,7 @@ impl Session {
             attribution: None,
             stopped: false,
             activity: Instant::now(),
+            started_at: SystemTime::now(),
             job: None,
             play: 0,
             published_card: None,
@@ -253,10 +256,22 @@ impl Session {
                     .remove(index(from)?)
                     .ok_or(StatusCode::CONFLICT)?;
             }
-            Control::RemoveMine { requester } => {
+            Control::RemoveMine {
+                requester,
+                invoked_at_ms,
+            } => {
                 let requester = requester
                     .parse::<NonZeroU64>()
                     .map_err(|_| StatusCode::BAD_REQUEST)?;
+                // A signed command can reach the guild after it has replaced the player.
+                let invoked_at = Duration::from_millis(invoked_at_ms);
+                if self
+                    .started_at
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(true, |started_at| invoked_at <= started_at)
+                {
+                    return Err(StatusCode::CONFLICT);
+                }
                 self.queue.remove_requester(requester.get());
             }
             Control::Move { from, to } => {

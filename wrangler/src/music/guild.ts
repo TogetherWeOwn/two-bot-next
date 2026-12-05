@@ -480,7 +480,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       if (typeof guild !== "string" || typeof channel !== "string" || !SNOWFLAKE.test(channel)
         || typeof member !== "string" || !SNOWFLAKE.test(member) || !command
         || (action === "queue" ? !Number.isSafeInteger(page) || page < 1 || page > 100 : page !== undefined)
-        || !Number.isSafeInteger(expires) || expires > Date.now() + SESSION_WINDOW_MS) return reject(400);
+        || !Number.isSafeInteger(expires) || expires > Date.now() + SESSION_WINDOW_MS
+        || command.action === "remove_mine" && command.invoked_at_ms >= expires) return reject(400);
       if (expires <= Date.now()) return reject(408);
       this.#bind(guild);
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE channel = ?", channel);
