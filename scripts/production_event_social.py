@@ -1,9 +1,12 @@
 """Check which paired secrets a protected Worker upload can inherit."""
 
 import os
+from pathlib import Path
 import sys
 import time
 
+from production_deploy import CAPTURE_FLAGS, MEASURED_CAPTURE_FLAGS
+from script_intake import decode_json
 from staging_rollout import Client, GateError, mapping, require, sequence
 from worker_container_rollback import VERSION_ID, serving_version
 
@@ -67,15 +70,47 @@ def expected_binding_state(client, activate):
     return inherited
 
 
+def capture_state(client, snapshot, enable):
+    active = active_version(client)
+    require(active is not None and active == snapshot.get("serving_version"),
+            "statbot_prior_pair_changed")
+    details = mapping(client.api(f"{SCRIPT}/versions/{active}"))
+    require(details.get("id") == active, "statbot_version_mismatch")
+    bindings = sequence(mapping(details.get("resources")).get("bindings"))
+    secrets = sequence(client.api(f"{SCRIPT}/secrets"))
+    require(not any(mapping(row).get("name") in CAPTURE_FLAGS for row in secrets),
+            "statbot_secret_binding_refused")
+    observed = {}
+    for value in bindings:
+        row = mapping(value)
+        name = row.get("name")
+        if name in CAPTURE_FLAGS:
+            require(name not in observed and row.get("type") == "plain_text"
+                    and row.get("text") in ("0", "1"), "statbot_binding_invalid")
+            observed[name] = row["text"]
+    enabled = {flag for flag, value in observed.items() if value == "1"}
+    require(not enabled or enable and enabled == MEASURED_CAPTURE_FLAGS,
+            "statbot_capture_change_requires_explicit_qualified_deploy_or_rollback")
+    return enable and not enabled
+
+
 def main(env):
     try:
         client = Client(env.get("CLOUDFLARE_ACCOUNT_ID"), env.get("CLOUDFLARE_API_TOKEN"),
                         deadline=time.monotonic() + 55)
+        root = Path(env["RUNNER_TEMP"])
+        snapshot = decode_json((root / "production-rollback-snapshot.json").read_bytes())
+        if capture_state(client, snapshot, env["ENABLE_STATBOT_CAPTURE"] == "true"):
+            require(env.get("STATBOT_IDENTIFY_ARMED") == "true", "statbot_first_identify_not_armed")
+            (root / "statbot-fresh-required").touch()
         active = expected_binding_state(client, env.get("ENABLE_EVENT_SOCIAL") == "true")
         print("true" if active else "false")
         return 0
     except GateError as error:
-        print(f"Event-social binding check refused ({error})", file=sys.stderr)
+        print(f"Production bindings check refused ({error})", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, RecursionError):
+        print("Production binding evidence is unavailable", file=sys.stderr)
         return 1
 
 
