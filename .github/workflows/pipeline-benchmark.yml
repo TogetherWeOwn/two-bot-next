@@ -93,13 +93,18 @@ jobs:
           RUST_TOOLCHAIN: "1.100.0" # Match rust-toolchain.toml; floating stable can drift.
           RUST_COMPONENTS: ""
         run: bash .github/scripts/install-rust-toolchain.sh
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore benchmark Cargo cache
+        id: benchmark-cache
+        if: github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.base_ref == 'main')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
+          path: &benchmark_cache_paths |
             ~/.cargo/registry
             ~/.cargo/git
             target
           key: ${{ runner.os }}-pipeline-bench-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-pipeline-bench-
       - name: Comparator and source-receipt regressions
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test*pipeline_bench*.py' -v
       - name: Benchmark fixture and guard regressions (CI job container only)
@@ -111,6 +116,12 @@ jobs:
           timeout 120s cargo test -p two-bot-cutover --test pipeline_durability --locked -- --test-threads=1
       - name: Build benchmark (CI job container only)
         run: cargo build -p two-bot-discord --example pipeline_bench --locked
+      - name: Save benchmark Cargo cache on main
+        if: github.ref == 'refs/heads/main' && steps.benchmark-cache.outputs.cache-primary-key != '' && steps.benchmark-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *benchmark_cache_paths
+          key: ${{ steps.benchmark-cache.outputs.cache-primary-key }}
       - name: Measure bounded synthetic pipeline
         run: |
           timeout 240s target/debug/examples/pipeline_bench > pipeline-benchmark.json
