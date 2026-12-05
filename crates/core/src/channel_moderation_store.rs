@@ -1789,6 +1789,13 @@ mod tests {
             .expect("counts isolated audit rows");
         assert_eq!(count, 5);
         store.cleanup().await;
+        // Temporary Actions proof. Fail only in the dedicated coverage leg.
+        assert!(
+            !std::env::var("SHARD_LEGS").is_ok_and(|legs| legs
+                .split_whitespace()
+                .any(|leg| leg == "core-channel_moderation")),
+            "intentional core channel moderation database failure for CI propagation proof"
+        );
     }
 }
 
