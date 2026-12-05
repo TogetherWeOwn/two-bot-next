@@ -2607,7 +2607,7 @@ jobs:
       # snapshot (Worker version AND container image) only if the promoted
       # version still serves; the run then fails red. Cancel the run to free
       # the lane for an urgent operator dispatch.
-      - name: Watch production health and the first scheduled-events outcome
+      - name: Watch production for 30 minutes after the promotion
         id: watch
         if: success() && env.MODE == 'deploy' && env.ALLOW_UNSTAGED != 'true' && env.TAKEOVER == 'true'
         env:

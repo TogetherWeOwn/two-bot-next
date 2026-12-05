@@ -126,6 +126,15 @@ def run(answers=None, versions=(VERSION,), gate=None, duration=watcher.DURATION_
 
 
 class ReadyTests(unittest.TestCase):
+    def test_health_and_readiness_require_a_direct_response(self):
+        for path in ("/health", "/readyz"):
+            with self.subTest(path=path), mock.patch.object(watcher, "no_redirect_opener") as make_opener:
+                url = URL + path
+                opener = make_opener.return_value
+                opener.open.side_effect = urllib.error.HTTPError(url, 302, "moved", {}, io.BytesIO())
+                self.assertEqual(watcher.fetch(url), (302, b""))
+                self.assertEqual(opener.open.call_args.args[0].full_url, url)
+
     def test_only_health_200_and_ready_gateway_on_the_promoted_revision_pass(self):
         cases = {
             "ready": (HEALTHY, (True, "ready")),

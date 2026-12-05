@@ -81,14 +81,12 @@ def fetch(url):
     """(status, body) for one GET; 0 on transport failure. Never raises."""
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with no_redirect_opener().open(request, timeout=10) as response:
             return response.status, read_with_overflow(response, MAX_READYZ_BYTES)
     except urllib.error.HTTPError as error:
-        try:
-            return error.code, read_with_overflow(error, MAX_READYZ_BYTES)
-        except OSError:
-            return error.code, b""
-    except (OSError, ValueError):
+        error.close()
+        return error.code, b""
+    except (OSError, ValueError, http.client.HTTPException):
         return 0, b""
 
 
