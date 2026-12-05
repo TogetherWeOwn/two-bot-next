@@ -899,7 +899,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         &mut self,
         action: QueuedAction,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         match action.action.clone() {
             RoomAction::AskJoinOwner {
@@ -960,7 +960,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         member: Snowflake,
         request_id: u64,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         // Answered, withdrawn or forgotten while this waited: post nothing.
         let still_pending = self.privacy.get(&room).is_some_and(|state| {
@@ -1050,7 +1050,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         room: Snowflake,
         member: Snowflake,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         let granted = self
             .privacy
@@ -1325,7 +1325,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         room: Snowflake,
         error: StoreError,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         self.record(LifecycleFailure::Persistence {
             channel_id: Some(room),
@@ -1356,7 +1356,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         room: Snowflake,
         member: Snowflake,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         // Approved again since (the room went private again): keep the access.
         let regranted = self
@@ -1468,7 +1468,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         action: QueuedAction,
         message: MessageRef,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         match self
             .http
