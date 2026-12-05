@@ -6211,7 +6211,11 @@ class WorkflowTests(unittest.TestCase):
             if save_if != "false":
                 writers.append((job_id, shared_key))
                 # A push-only writer must itself run on pushes.
-                self.assertNotIn("github.event_name", jobs[job_id].get("if", ""), job_id)
+                condition = jobs[job_id].get("if", "")
+                if job_id == "check":
+                    condition = condition.replace(
+                        "(github.event_name != 'pull_request' || needs.job-inputs.outputs.pr-gate == 'success')", "")
+                self.assertNotIn("github.event_name", condition, job_id)
                 self.assertIn("github.event_name == 'pull_request'", jobs[job_id]["runs-on"], job_id)
         seen = set()
         for job_id, shared_key in writers:

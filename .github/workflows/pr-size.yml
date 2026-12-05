@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}
+
 jobs:
   pr-size-weekly:
     name: pr-size-weekly
