@@ -244,10 +244,18 @@ FULL_LEGS = [
     },
 ]
 
-# Minimal always-on set for docs-only / no-crate changes: both workspace
-# sweeps, which gate every Rust run. Dedicated core/discord/cutover legs stay out so leaf-crate
-# changes select no dedicated legs (acceptance contract).
-ALWAYS_ON_LEGS = ["sweep-nonignored", "sweep-ignored"]
+SWEEP_LEGS = ["sweep-nonignored", "sweep-ignored"]
+# These guarded cutover inventories used to gate every Rust run in
+# ignored-db-runtime. Keep them required even in focused coverage plans.
+ALWAYS_ON_LEGS = [
+    *SWEEP_LEGS,
+    "cutover-legacy_verify_db",
+    "cutover-legacy_tls_fence",
+    "cutover-staging_migrate_db",
+    "cutover-raid_list_db",
+    "cutover-reengagement_list_db",
+    "cutover-game_activity_report_db",
+]
 
 # Sweep test execution (~21 and ~24 min on one runner) outweighs the ~7.5 min
 # build, so each sweep runs as SWEEP_PARTITIONS libtest partitions
@@ -459,7 +467,7 @@ def execution_shards(result, partitions=SWEEP_PARTITIONS):
     count = int(partitions)
     if count < 1:
         raise ValueError("sweep partitions must be at least 1")
-    sweeps = [leg for leg in ALWAYS_ON_LEGS if leg in result["legs"]]
+    sweeps = [leg for leg in SWEEP_LEGS if leg in result["legs"]]
     shards = []
     for index in range(count):
         shard = []

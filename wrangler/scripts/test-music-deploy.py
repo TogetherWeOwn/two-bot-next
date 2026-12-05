@@ -4,6 +4,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import tomllib
 import unittest
 import urllib.error
@@ -145,6 +146,30 @@ class MusicDeployTest(unittest.TestCase):
         request = urllib.request.Request("https://api.cloudflare.com/x", headers={"Authorization": "Bearer t"})
         self.assertIsNone(music._NoRedirect().redirect_request(request, None, 302, "Found", {}, "https://elsewhere.invalid/"))
 
+    def test_followups_requires_served_sha_and_disabled_telemetry(self):
+        safe = {"observability": {"enabled": False, "logs": {"enabled": False, "invocation_logs": False},
+                                  "traces": {"enabled": False}}}
+        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
+
+        def settings(result):
+            def open_settings(request):
+                self.assertTrue(request.full_url.endswith("/workers/scripts/two-music-followups-staging/settings"))
+                return io.BytesIO(json.dumps({"success": True, "result": result}).encode())
+            return open_settings
+
+        with mock.patch.dict("os.environ", env), mock.patch.object(music, "served", return_value=version()) as served:
+            with mock.patch.object(music, "_open", settings(safe)):
+                music.verify_followups("staging", SHA, "music staging run 42")
+                served.assert_called_once_with("staging", music.FOLLOWUPS_CONFIG)
+                with self.assertRaises(music.Refused):
+                    music.verify_followups("staging", "b" * 40, "music staging run 42")
+            for unsafe in ({}, {"observability": {"enabled": True}},
+                           {"observability": {"enabled": False, "logs": {"enabled": True}}},
+                           {"observability": {"enabled": False, "traces": {"enabled": True}}},
+                           safe | {"logpush": True}, safe | {"tail_consumers": [{"service": "tail"}]}):
+                with self.subTest(settings=unsafe), mock.patch.object(music, "_open", settings(unsafe)), self.assertRaises(music.Refused):
+                    music.verify_followups("staging", SHA, "music staging run 42")
+
     def test_production_config_ships_dormant_against_production_two_bot(self):
         config = tomllib.loads((HERE.parent / "music.wrangler.toml").read_text())
         production, staging = config["env"]["production"], config["env"]["staging"]
@@ -152,7 +177,8 @@ class MusicDeployTest(unittest.TestCase):
         self.assertEqual(music.committed_pool(config, "production"), 0)
         self.assertEqual(production["vars"], {"MUSIC_POOL_SIZE": "0"})
         self.assertEqual(production["services"], [
-            {"binding": "TWO_BOT", "service": "two-bot-next-production", "entrypoint": "MusicCallback"}])
+            {"binding": "TWO_BOT", "service": "two-bot-next-production", "entrypoint": "MusicCallback"},
+            {"binding": "DISCORD_FOLLOWUPS", "service": "two-music-followups-production", "entrypoint": "DiscordFollowups"}])
         self.assertFalse(production["workers_dev"])
         self.assertFalse(production["preview_urls"])
         for key in ("durable_objects", "migrations"):

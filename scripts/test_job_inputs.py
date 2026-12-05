@@ -489,6 +489,155 @@ class GitCandidateSelectionTests(unittest.TestCase):
         self.assertFalse(plan.pop(inputs.NEXTEST))
         self.assertTrue(all(plan.values()))
 
+    def test_supply_deferral_is_draft_only_and_bound_to_both_trees(self):
+        selector = self.root / "scripts/job-inputs.py"
+        selector.parent.mkdir()
+        selector.write_bytes((ROOT / "scripts/job-inputs.py").read_bytes())
+        ignore = self.root / ".dockerignore"
+        ignore.write_bytes((ROOT / ".dockerignore").read_bytes())
+        offline = self.root / "scripts/soak_evidence.py"
+        offline.write_text("# offline tool\n")
+        base = self.commit("reviewed selector and Docker exclusions")
+        offline.write_text("# offline tool edit\n")
+        fixture_path = self.root / "scripts/fixtures/soak_evidence_sample.jsonl"
+        fixture_path.parent.mkdir()
+        fixture_path.write_text("{}\n")
+        head = self.commit("offline tool and fixture change")
+        self.git("switch", "-q", "--detach", base)
+        self.git("merge", "-q", "--no-ff", head, "-m", "draft candidate")
+        merge = self.git("rev-parse", "HEAD")
+
+        selector_job = WorkflowSurfaceTests.job_text(CHECK_YML.read_text(), "job-inputs")
+        check = selector_job.split("id: draft\n", 1)[1].split("\n      - name:", 1)[0]
+        live_check = textwrap.dedent(check.split("run: |\n", 1)[1])
+        step = selector_job.split("id: select\n", 1)[1].split("\n      - name:", 1)[0]
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        output = self.root / ".git/job-inputs-outputs"
+        env = {**os.environ, "REUSE": "false", "RUNNER_TEMP": str(self.root),
+               "GITHUB_WORKSPACE": str(self.root), "GITHUB_OUTPUT": str(output)}
+
+        def confirm(response, status="0", number="17"):
+            output.write_text("")
+            gh = ('gh() { [[ "$1" == api && "$2" == "repos/owner/repo/pulls/17" ]] || return 99; '
+                  'printf "%s\\n" "$RESPONSE"; return "$STATUS"; }\n'
+                  'timeout() { [[ "$1" == 10s ]] || return 99; shift; "$@"; }\n')
+            run = subprocess.run(
+                ["bash", "-e", "-c", gh + live_check], cwd=self.root, capture_output=True, text=True, timeout=5,
+                env={**env, "PR_NUMBER": number, "HEAD_SHA": head, "GITHUB_REPOSITORY": "owner/repo",
+                     "RESPONSE": response, "STATUS": status})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return output.read_text().removeprefix("confirmed=").strip()
+
+        def plan(candidate_base, candidate_head, draft="true", event="pull_request",
+                 full="false", merge_ref=None, confirmed="true"):
+            output.write_text("")
+            run = subprocess.run(
+                ["bash", "-e", "-c", script], cwd=self.root, capture_output=True, text=True, timeout=5,
+                env={**env, "EVENT_NAME": event, "PR_DRAFT": draft, "FULL_SUITE": full,
+                     "PR_DRAFT_CONFIRMED": confirmed,
+                     "BASE_SHA": candidate_base, "HEAD_SHA": candidate_head,
+                     "MERGE_SHA": merge_ref or self.git("rev-parse", "HEAD")})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+        draft = plan(base, head, confirmed=confirm(f"true\t{head}"))
+        self.assertEqual(draft[SUPPLY], "false")
+        for lane in (RUST, WORKER, PARITY, inputs.WORKFLOW_FIXTURES):
+            self.assertEqual(draft[lane], "true")
+        for draft_value, event, full in (("false", "pull_request", "true"),
+                                         ("false", "pull_request", "false"),
+                                         ("", "pull_request", "false"),
+                                         ("True", "pull_request", "false"),
+                                         ("true", "workflow_dispatch", "true"),
+                                         ("true", "push", "true"),
+                                         ("true", "schedule", "true"),
+                                         ("true", "merge_group", "true")):
+            with self.subTest(draft=draft_value, event=event, full=full):
+                self.assertEqual(plan(base, head, draft_value, event, full)[SUPPLY], "true")
+        self.assertEqual(plan(base, head, merge_ref=head)[SUPPLY], "true")
+        # A late draft event may replace the ready event. A closed or ready
+        # PR, moved head, malformed response or failed lookup still scans.
+        for response, status, number in ((f"false\t{head}", "0", "17"),
+                                         (f"true\t{base}", "0", "17"),
+                                         (f"true {head}", "0", "17"),
+                                         (f"true\t{head}", "124", "17"),
+                                         (f"true\t{head}", "0", "/bad")):
+            with self.subTest(response=response, status=status, number=number):
+                self.assertEqual(plan(base, head, confirmed=confirm(response, status, number))[SUPPLY], "true")
+
+        # A merge candidate can appear offline-only while the separately
+        # inventoried head differs in a runtime input. Test the actual head.
+        self.git("switch", "-q", "--detach", head)
+        (self.root / "Cargo.lock").write_text("# altered source lockfile\n")
+        source_with_lock = self.commit("runtime input on head")
+        merge_with_different_source = self.git(
+            "commit-tree", f"{merge}^{{tree}}", "-p", base, "-p", source_with_lock, "-m", "different source")
+        self.git("switch", "-q", "--detach", merge_with_different_source)
+        self.assertEqual(plan(base, source_with_lock)[SUPPLY], "true")
+
+        for path in ("Dockerfile", "crates/music-worker/Dockerfile", ".dockerignore",
+                     "crates/bot/src/main.rs", "crates/music-worker/native-components.json",
+                     "Cargo.lock", "nested/package-lock.json", ".trivyignore.yaml",
+                     ".github/workflows/sbom.yml", "scripts/install-trivy.sh",
+                     "scripts/script_intake.py", "scripts/validate-sbom.py",
+                     "scripts/fixtures/unknown.json"):
+            with self.subTest(path=path):
+                self.git("switch", "-q", "--detach", head)
+                path = self.root / path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("changed\n")
+                mixed = self.commit("offline and other inputs")
+                self.git("switch", "-q", "--detach", base)
+                self.git("merge", "-q", "--no-ff", mixed, "-m", "mixed draft candidate")
+                self.assertEqual(plan(base, mixed)[SUPPLY], "true")
+
+        for change in ("delete", "rename", "symlink", "mode", "empty"):
+            with self.subTest(change=change):
+                self.git("switch", "-q", "--detach", base)
+                if change == "delete":
+                    offline.unlink()
+                elif change == "rename":
+                    offline.rename(offline.with_name("test_soak_evidence.py"))
+                elif change == "symlink":
+                    offline.unlink()
+                    offline.symlink_to(selector.name)
+                elif change == "mode":
+                    offline.chmod(0o755)
+                self.git("add", "--", "scripts")
+                self.git("commit", "-qm", change, "--allow-empty")
+                ambiguous = self.git("rev-parse", "HEAD")
+                self.git("switch", "-q", "--detach", base)
+                self.git("merge", "-q", "--no-ff", ambiguous, "-m", "ambiguous candidate")
+                self.assertEqual(plan(base, ambiguous)[SUPPLY], "true")
+
+    def test_draft_supply_requires_effective_docker_exclusions(self):
+        ignore_text = (ROOT / ".dockerignore").read_bytes()
+        ignore = self.root / ".dockerignore"
+        offline = self.root / "scripts/soak_evidence.py"
+        offline.parent.mkdir()
+        offline.write_text("# offline tool\n")
+        ignore.write_bytes(ignore_text)
+        start = self.commit("known exclusions")
+        for override in (None, "Dockerfile.dockerignore", "crates/music-worker/Dockerfile.dockerignore",
+                         "negation", "carriage returns"):
+            with self.subTest(override=override):
+                self.git("switch", "-q", "--detach", start)
+                base = start
+                if override is not None:
+                    if override == "negation":
+                        ignore.write_bytes(ignore_text + b"!scripts/soak_evidence.py\n")
+                    elif override == "carriage returns":
+                        ignore.write_bytes(ignore_text.replace(b"\n", b"\r"))
+                    else:
+                        specific = self.root / override
+                        specific.parent.mkdir(parents=True, exist_ok=True)
+                        specific.write_text(".git\n")
+                    base = self.commit("effective Docker ignore changes")
+                offline.write_text("# offline tool changes\n")
+                head = self.commit("offline edit")
+                self.assertEqual(inputs.draft_can_defer_sbom(
+                    self.root, base, head, ["scripts/soak_evidence.py"], []), override is None)
+
     def test_ready_markdown_pr_uses_the_event_base_selector(self):
         path = self.root / "scripts/job-inputs.py"
         path.parent.mkdir()
@@ -541,7 +690,9 @@ class GitCandidateSelectionTests(unittest.TestCase):
     def test_database_proof_binds_base_only_migration_to_candidate(self):
         guide = self.root / "guide.md"
         guide.write_text("original")
-        common = self.commit("common")
+        event_base = self.commit("event base")
+        guide.write_text("main advance shared with topic")
+        prior = self.commit("shared advance after event base")
         self.git("switch", "-qc", "topic")
         guide.write_text("edited")
         head = self.commit("docs change")
@@ -549,25 +700,58 @@ class GitCandidateSelectionTests(unittest.TestCase):
         migration = self.root / "crates/store/migrations/0500_fixture.sql"
         migration.parent.mkdir(parents=True)
         migration.write_text("-- fixture\n")
-        base = self.commit("migration on base")
+        candidate_base = self.commit("migration on candidate base")
         self.git("merge", "-q", "--no-ff", "topic", "-m", "candidate")
         merge = self.git("rev-parse", "HEAD")
-        changed, uncertain = inputs.git_changes(common, merge, self.root)
+        changed, uncertain = inputs.git_changes(prior, merge, self.root)
         self.assertTrue(inputs.workflow_selection(changed, uncertain)[inputs.DB_COMPAT])
+        # Until the trusted event-base selector can verify a pair, the workflow
+        # falls back to the full plan, which also includes database compatibility.
+        with self.assertRaises(inputs.JobInputsError):
+            inputs.pr_comparison(self.root, event_base, head, merge)
 
-        # Exercise the actual identity check before the build and database work.
-        script = (ROOT / "scripts/ci/db_compatibility.sh").read_text().split("scratch=$(mktemp", 1)[0]
+        # Exercise the actual identity and prior revision checks without building
+        # Rust or running the disposable database.
+        script = ((ROOT / "scripts/ci/db_compatibility.sh").read_text().split("scratch=$(mktemp", 1)[0]
+                  + '\nprintf "%s\\n" "$prior_sha"\n')
         env = {**os.environ, "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request",
-               "GITHUB_SHA": merge, "PR_BASE_SHA": base, "PR_HEAD_SHA": head}
-        for ref, expected in ((merge, 0), (head, 1)):
-            with self.subTest(ref=ref):
+               "GITHUB_SHA": merge, "PR_BASE_SHA": candidate_base, "PR_HEAD_SHA": head}
+        tree = self.git("rev-parse", f"{merge}^{{tree}}")
+        alternate = self.git("commit-tree", tree, "-p", candidate_base, "-p", head,
+                             "-m", "different candidate with the same parents")
+        advanced = self.git("commit-tree", tree, "-p", candidate_base, "-m", "newer main")
+        octopus = self.git("commit-tree", tree, "-p", candidate_base, "-p", head,
+                           "-p", event_base, "-m", "extra parent")
+        reversed_merge = self.git("commit-tree", tree, "-p", head, "-p", candidate_base,
+                                  "-m", "merge from the other side")
+        ambiguous = self.git("commit-tree", tree, "-p", merge, "-p", reversed_merge,
+                             "-m", "candidate with two merge bases")
+        wrong_candidate = "requires the exact two-parent candidate"
+        invalid_base = "requires the event base to be an ancestor"
+        for case, ref, overrides, failure in (
+            ("exact event base", merge, {}, None),
+            ("base advanced", merge, {"PR_BASE_SHA": event_base}, None),
+            ("wrong checkout", alternate, {}, wrong_candidate),
+            ("wrong head", merge, {"PR_HEAD_SHA": prior}, wrong_candidate),
+            ("unrelated base", merge, {"PR_BASE_SHA": head}, invalid_base),
+            ("rewound base", merge, {"PR_BASE_SHA": advanced}, invalid_base),
+            ("missing base commit", merge, {"PR_BASE_SHA": "0" * 40}, invalid_base),
+            ("non-merge candidate", head, {"GITHUB_SHA": head}, wrong_candidate),
+            ("octopus candidate", octopus, {"GITHUB_SHA": octopus}, wrong_candidate),
+            ("multiple merge bases", ambiguous, {"GITHUB_SHA": ambiguous, "PR_HEAD_SHA": reversed_merge},
+             "requires a unique merge base"),
+        ):
+            with self.subTest(case=case):
                 self.git("switch", "-q", "--detach", ref)
                 run = subprocess.run(["bash", "-c", script], cwd=self.root,
-                                     env=env, capture_output=True, text=True, timeout=5)
-                self.assertEqual(run.returncode, expected, run.stderr)
-                self.assertEqual(migration.is_file(), expected == 0)
-                if expected:
-                    self.assertIn("checkout does not match the PR event merge", run.stderr)
+                                     env={**env, **overrides}, capture_output=True, text=True, timeout=5)
+                self.assertEqual(run.returncode, int(failure is not None), run.stderr)
+                if failure:
+                    self.assertIn(failure, run.stderr)
+                    self.assertEqual(run.stdout, "")
+                else:
+                    self.assertEqual(run.stdout, f"{prior}\n")
+                    self.assertTrue(migration.is_file())
 
 
 class DocsIndexWiringTests(unittest.TestCase):

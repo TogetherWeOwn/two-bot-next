@@ -203,8 +203,18 @@ jobs:
     # (a `needs` without a needs-referencing `if` would skip on failure);
     # fail closed on cancellation.
     if: ${{ !cancelled() && (needs.image.result == 'success' || needs.image.result == 'failure') }}
-    # Runner routing: see the note on `check` in check.yml.
-    runs-on: ubuntu-latest
+    # Docker's image store determines whether .Id is the config or manifest
+    # digest. Use the same runner type as the scanner for the exact ID check.
+    runs-on: >-
+      ${{ inputs.allow_blacksmith && github.repository == 'TogetherWeOwn/two-bot-next'
+      && vars.CI_BLACKSMITH_HEAVY == 'true'
+      && (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.base_ref == 'main'
+      || (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main')
+      && vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'
+      && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 10
     env:
       IMAGE: two-bot-next:scan-${{ github.run_id }}-${{ github.run_attempt }}

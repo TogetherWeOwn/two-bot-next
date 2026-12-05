@@ -1,8 +1,11 @@
 //! Global guard acceptance against the existing local Discord REST double.
 #[allow(dead_code)]
 mod common;
+#[path = "../src/test_clock.rs"]
+mod test_clock;
 
 use common::{MockRest, ScriptedResponse};
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -611,40 +614,66 @@ async fn guard_rejection_releases_paced_lanes_during_global_cooldown() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cooldown_release_preserves_get_and_kick_wire_spacing() {
-    for kick_lane in [false, true] {
-        let mock = MockRest::start(vec![], ScriptedResponse::status(204)).await;
-        let guard = Arc::new(RateLimitGuard::new(Default::default()).unwrap());
-        let executor = executor(&mock, &guard);
-        guard.observe_global(Some(0.5));
-        let start = Instant::now();
-        let call = || async {
-            if kick_lane {
+    use test_clock::{advance, mark_progress, stall_watchdog, ClockHold, STALL_GRACE};
+
+    stall_watchdog(STALL_GRACE, async {
+        // Keep Tokio from advancing timers while loopback I/O is pending.
+        let clock = ClockHold::start().await;
+        for (kick_lane, interval_ms) in [(false, 110), (true, 350)] {
+            let mock = MockRest::start(vec![], ScriptedResponse::status(204)).await;
+            let guard = Arc::new(RateLimitGuard::new(Default::default()).unwrap());
+            let executor = executor(&mock, &guard);
+            let start = Instant::now();
+            guard.observe_global(Some(0.5));
+            let mut calls: FuturesUnordered<_> = (0..3)
+                .map(|_| async {
+                    if kick_lane {
+                        let result = executor.kick_paced("2222", "3333", "guard test").await;
+                        assert_eq!(result.outcome, two_bot_core::KickOutcome::Kicked);
+                        assert_eq!(result.attempts, 1);
+                    } else {
+                        executor.get_json("/guilds/2222").await.unwrap();
+                    }
+                })
+                .collect();
+            assert!(futures_util::poll!(calls.next()).is_pending());
+            assert_eq!(executor.requests(), 0, "dispatched during global cooldown");
+
+            // The first wait includes the 250 ms pad on Discord's 500 ms
+            // cooldown. Cross each deadline by one tick for timer rounding.
+            for (completed, wait_ms) in [750, interval_ms, interval_ms].into_iter().enumerate() {
+                advance(Duration::from_millis(wait_ms - 1)).await;
+                assert!(futures_util::poll!(calls.next()).is_pending());
                 assert_eq!(
-                    executor
-                        .kick_paced("2222", "3333", "guard test")
-                        .await
-                        .attempts,
-                    1
+                    executor.requests(),
+                    completed as u64,
+                    "dispatched before the next deadline (kick={kick_lane})"
                 );
-            } else {
-                executor.get_json("/guilds/2222").await.unwrap();
+                advance(Duration::from_millis(2)).await;
+                calls.next().await.expect("one paced call must finish");
+                mark_progress();
             }
-        };
-        tokio::join!(call(), call(), call());
-        let requests = mock.requests();
-        assert_eq!(requests.len(), 3);
-        assert!(requests[0].received_at.duration_since(start) >= Duration::from_millis(700));
-        let floor = Duration::from_millis(if kick_lane { 330 } else { 100 });
-        for pair in requests.windows(2) {
-            assert!(
-                pair[1].received_at.duration_since(pair[0].received_at) >= floor,
-                "cooldown released queued calls in a burst (kick={kick_lane})"
-            );
+            assert_eq!(executor.requests(), 3);
+            let requests = mock.requests();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[0].received_at.duration_since(start) >= Duration::from_millis(750));
+            for pair in requests.windows(2) {
+                assert!(
+                    pair[1].received_at.duration_since(pair[0].received_at)
+                        >= Duration::from_millis(interval_ms),
+                    "cooldown released queued calls in a burst (kick={kick_lane})"
+                );
+            }
+            mock.shutdown().await;
         }
-        mock.shutdown().await;
-    }
+        let released = clock.released.clone();
+        drop(clock);
+        released.notified().await;
+    })
+    .await
+    .expect("queued GET and kick calls must complete at the paced deadlines");
 }
 
 #[tokio::test]

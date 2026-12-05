@@ -95,9 +95,9 @@ use PolicyHook::{
 /// publication slice), in-place saved-response correction `/command-edit`
 /// (49), management-only `/command-clone` (50), and the Next-only private
 /// automod verdict preview `/automod-preview` (51, dark until its
-/// publication slice). Only `/game-mix` admits
+/// publication slice) and `/mod-preflight` (52). Only `/game-mix` admits
 /// Administrator alone; legacy masks are unchanged.
-pub const COMMAND_PERMISSIONS: [CommandPermission; 52] = [
+pub const COMMAND_PERMISSIONS: [CommandPermission; 53] = [
     row(1, "rank", BuiltinSlash, 0, None),
     row(2, "leaderboard", BuiltinSlash, 0, None),
     row(31, "help", BuiltinSlash, 0, None),
@@ -177,6 +177,13 @@ pub const COMMAND_PERMISSIONS: [CommandPermission; 52] = [
     row(
         47,
         "moderation-recent",
+        BuiltinSlash,
+        PERM_MODERATE_MEMBERS,
+        None,
+    ),
+    row(
+        52,
+        "mod-preflight",
         BuiltinSlash,
         PERM_MODERATE_MEMBERS,
         None,
