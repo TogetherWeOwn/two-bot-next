@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -286,16 +287,34 @@ test("MusicBot hands a press to its own epoch's running process and bounds the r
 test("card buttons use the typed player command and Favorite saves the selected track", async () => {
   const recording = "10000000-0000-4000-8000-000000000001";
   const playing = bot(() => Response.json({ recording_mbid: recording }));
+  const key = Buffer.alloc(32, 1);
   const writes: Request[] = [];
   Object.assign(playing.instance, { env: {
-    MUSIC_CONTROL_HMAC: "01".repeat(32),
-    TWO_BOT: { fetch: async (request: Request) => (writes.push(request), status(204)()) },
+    MUSIC_CONTROL_HMAC: key.toString("hex"),
+    TWO_BOT: { fetch: async (request: Request) => {
+      writes.push(request);
+      const { pathname, search } = new URL(request.url);
+      const length = (value: number) => {
+        const bytes = Buffer.alloc(8);
+        bytes.writeBigUInt64BE(BigInt(value));
+        return bytes;
+      };
+      const time = Number(request.headers.get("x-music-timestamp"));
+      assert.ok(Math.abs(Math.floor(Date.now() / 1000) - time) <= 60);
+      const nonce = request.headers.get("x-music-nonce") ?? "";
+      assert.match(nonce, /^[0-9a-f]{32}$/);
+      const mac = createHmac("sha256", key).update("two-music-control-v1\x02");
+      for (const field of [request.method, pathname + search]) mac.update(length(Buffer.byteLength(field))).update(field);
+      const digest = createHash("sha256").update(Buffer.from(await request.clone().arrayBuffer())).digest();
+      mac.update(digest).update(length(time)).update(Buffer.from(nonce, "hex"));
+      assert.equal(request.headers.get("x-music-signature"), mac.digest("hex"));
+      return status(204)();
+    } },
   } });
   const favorite = { ...PRESS, customId: ID.replace("pause", "favorite") };
   assert.deepEqual(await playing.instance.press(3, favorite, LIVE), { message: "Saved to your favorites." });
   assert.equal(writes.length, 1);
   assert.equal(new URL(writes[0]!.url).pathname, "/internal/music/favorite");
-  assert.match(writes[0]!.headers.get("x-music-signature") ?? "", /^[0-9a-f]{64}$/);
   assert.deepEqual(await writes[0]!.json(), {
     guild_id: GUILD, user_id: USER, recording_mbid: recording, interaction_id: PRESS_ID, action: "add",
   });
@@ -313,11 +332,16 @@ test("queue replies stay private and validate the player readback", async (t) =>
   const invalid = bot(() => Response.json({ count: 1, upcoming: ["invalid"] }));
   Object.assign(invalid.instance, { env: {} });
   assert.equal(await invalid.instance.press(3, queue, LIVE), UNAVAILABLE);
-  const recording = "10000000-0000-4000-8000-000000000001";
-  const full = bot(() => Response.json({ count: 101, upcoming: Array(5).fill(recording) }));
+  const recordings = Array.from({ length: 5 }, (_, i) => `10000000-0000-4000-8000-00000000000${i + 1}`);
+  const full = bot(() => Response.json({ count: 101, upcoming: recordings }));
   Object.assign(full.instance, { env: { NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture" } });
-  t.mock.method(globalThis, "fetch", async () => Response.json({ mbid: recording, title: "*A*\ntrack", artist: "Artist" }));
+  t.mock.method(globalThis, "fetch", async (url: URL) => {
+    const mbid = url.pathname.split("/").at(-1) ?? "";
+    const index = recordings.indexOf(mbid);
+    assert.notEqual(index, -1);
+    return Response.json({ mbid, title: `*Track ${index + 1}*\nname`, artist: "Artist" });
+  });
   const reply = await full.instance.press(3, queue, LIVE);
-  assert.deepEqual(reply, { message: ["101 queued", ...Array.from({ length: 5 }, (_, i) => `${i + 1}. \\*A\\* track`),
+  assert.deepEqual(reply, { message: ["101 queued", ...recordings.map((_, i) => `${i + 1}. \\*Track ${i + 1}\\* name`),
     "Use /music queue to see the rest."].join("\n") });
 });
