@@ -59,6 +59,11 @@ The sampled trace has one `music_followup_outcome` span with the same
 after retries, or `rpc_failure` for binding, transport or relay input failures.
 [Cloudflare span attributes](https://developers.cloudflare.com/workers/observability/traces/spans-and-attributes/)
 
+The protected workflow deploys the relay before the caller. If recovery crosses
+this RPC change, use the protected Music drain before switching to the older
+pair. Rolling back the relay alone while the new caller serves leaves the outcome
+methods unavailable. See [TWO Music recovery](production-deploy.md#two-music).
+
 HTTP responses from both Worker entrypoints carry `x-request-id`. The edge
 forwards a valid inbound ID or uses `RAY0000000` followed by the uppercase
 Ray ID, with a generated ID as the fallback. To query native invocation

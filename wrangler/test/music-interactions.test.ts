@@ -311,7 +311,8 @@ test("workerd correlates signed card and Lyrics deliveries in native logs and sp
 
       if (lyrics) {
         trace = Promise.withResolvers<Tail[]>();
-        await (await mf.dispatchFetch(url, request)).body?.cancel();
+        const replayAck = await mf.dispatchFetch(url, request);
+        assert.deepEqual(await replayAck.json(), { type: 5, data: { flags: 64 } });
         const replay = await trace.promise;
         assert.doesNotMatch(JSON.stringify(replay), /music_followup_(?:failed|outcome)/);
         assert.equal(deliveries.length, statuses.length);
@@ -382,6 +383,25 @@ test("GuildMusic follows a live lyrics card, rejects a mismatched message and ig
   await Promise.all(pending);
   assert.deepEqual(edits, [ENDED, "**Now** Opening", "Playback moved on. Press Lyrics on the card for the current song."]);
   assert.equal(lookups.length, 1);
+});
+
+test("GuildMusic returns the initial fallback outcome when playback status fails", async (t) => {
+  const edits: string[][] = [];
+  const { music, lookups, pending } = guild(t, status(500), {
+    TWO_MUSIC_LYRICS_ENABLED: "1", MUSIC_BOT_APP_1: APP,
+    MUSIC_BOT: { getByName: () => ({ command: status(503) }) } as unknown as MusicEnv["MUSIC_BOT"],
+    DISCORD_FOLLOWUPS: { editLyricsOutcome: async (...args: string[]) => {
+      edits.push(args);
+      return "discord_refusal";
+    } } as unknown as MusicEnv["DISCORD_FOLLOWUPS"],
+  });
+  await music.lease(GUILD, CHANNEL);
+  assert.equal(await music.cardBegin(1, 1, MARKER), true);
+  await music.cardSettled(1, 1, MARKER, MESSAGE);
+  assert.equal(await music.lyricView({ ...PRESS, customId: LYRICS_ID }, TOKEN), "discord_refusal");
+  await Promise.all(pending);
+  assert.deepEqual(edits, [[APP, TOKEN, "Lyrics unavailable right now"]]);
+  assert.deepEqual(lookups, []);
 });
 
 test("GuildMusic forwards a press only from the live session's channel and a listener in it", async (t) => {
