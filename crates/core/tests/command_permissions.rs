@@ -107,8 +107,7 @@ fn documented_legacy_rows_equal_parity_section1() {
     // `/lockdown-preview` (48, unpublished until its publication slice),
     // in-place `/command-edit` (49), plus `/command-clone` (50), and the
     // dark private automod verdict preview `/automod-preview`
-    // (51, unpublished until its publication slice), `/mod-preflight` (52)
-    // and `/next-event` (53).
+    // (51, unpublished until its publication slice), `/mod-preflight` (52) and `/next-event` (53).
     // No Next-only row appears in the legacy §1 table above;
     // the registry-equality test below covers every published builtin instead.
     // 54 entries, including the `/lfg-edit` companion to row 26.

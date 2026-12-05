@@ -900,7 +900,7 @@ async fn toggle_paused_trigger_remains_owned_and_existing_replacement_semantics_
 async fn toggle_at_capacity_can_resume_existing_definition_but_cannot_add_another() {
     let f = Fixture::new(false).await;
     let published = publishable_builtin_names().len();
-    assert_eq!(published, EXPECTED_BUILTINS_WITH_VOICE);
+    assert_eq!(published, EXPECTED_BUILTINS_WITH_VOICE + 1);
     let capacity = EXPECTED_GUILD_LIMIT - published;
     for index in 2..capacity {
         seed(

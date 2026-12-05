@@ -148,8 +148,7 @@ fn role_x_route_matrix_matches_expected_status() {
             checked += 1;
         }
     }
-    // 50 routes x 10 roles: a silently emptied fixture must not pass.
-    assert_eq!(checked, 500, "matrix size drifted");
+    assert_eq!(checked, 51 * 10, "matrix size drifted");
 }
 
 #[test]

@@ -17,14 +17,12 @@ pub(super) async fn reply(
     executor: &ActionExecutor,
     interaction: &Interaction,
 ) -> String {
-    tokio::time::timeout(
-        Duration::from_secs(15),
-        next_event(pool, executor, interaction),
-    )
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| "I couldn't find an upcoming event you can open.".to_owned())
+    let lookup = next_event(pool, executor, interaction);
+    tokio::time::timeout(Duration::from_secs(15), lookup)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "I couldn't find an upcoming event you can open.".to_owned())
 }
 
 async fn next_event(
@@ -41,7 +39,6 @@ async fn next_event(
     }
     let member = interaction.member.as_ref()?.user.as_ref()?;
     let guild = guild_id.to_string();
-    // The mirror stores canonical UTC millis and indexes (guild_id, starts_at).
     let ids = sqlx::query_scalar::<_, String>(
         "SELECT event_id FROM scheduled_events
          WHERE guild_id = $1 AND status = 'scheduled' AND starts_at > $2
@@ -63,9 +60,7 @@ async fn next_event(
         };
         candidates.extend(live_candidate(&event, &guild, &id));
     }
-    if candidates.is_empty() {
-        return None;
-    }
+    candidates.first()?;
     // The live start may have changed since the mirror was refreshed.
     candidates.sort_unstable_by_key(|candidate| (candidate.start, candidate.id));
     let access = MemberAccess::load(executor, guild_id, member.id.get())
@@ -103,9 +98,6 @@ fn live_candidate(event: &Value, guild: &str, id: &str) -> Option<Candidate> {
         (3, None | Some(Value::Null)) => None,
         _ => return None,
     };
-    Some(Candidate {
-        id: id.parse().ok()?,
-        start,
-        channel,
-    })
+    let id = id.parse().ok()?;
+    Some(Candidate { id, start, channel })
 }

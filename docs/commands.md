@@ -62,8 +62,7 @@ Use `/help` in Discord for this server's last confirmed publication and
 the selected command or guarantee that the caller is authorized to use it.
 
 In TWO, `/next-event` privately links the first event you can open from the next
-five scheduled events in the mirror. It checks Discord for the current schedule,
-guild membership and access to any linked voice or stage channel.
+five in the mirror after checking Discord's schedule, membership and channel access.
 
 The [staging E2E matrix](staging-e2e-command-matrix.md) and saved publication JSON
 fixtures remain independent authored contracts. Neither a generated reference nor
