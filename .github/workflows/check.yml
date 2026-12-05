@@ -1263,9 +1263,11 @@ jobs:
     # ~30 min of a 42m16s job, with one 60m07s mid-measurement kill). 55 minutes
     # covers the ~32-min sweep shard plus its gating test steps.
     timeout-minutes: 55
-    container: &coverage_container
+    container:
+      &coverage_container
       image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-    env: &coverage_environment
+    env:
+      &coverage_environment
       CARGO_TERM_COLOR: always
       TWO_CUSTOM_COMMAND_TEST_CI: "1"
       TWO_AUTOMATION_TRANSFER_TEST_CI: "1"
