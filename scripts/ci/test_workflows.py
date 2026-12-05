@@ -7877,8 +7877,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(audit["run"],
                          "cargo test -p two-bot-core --features db --locked "
                          "--test member_audit_suppression_db -- --ignored")
+        # `coverage-archive-shard` replays coverage-shard's exact steps on the
+        # archived build (#3162); it is the same coverage leg, not a duplicate.
+        self.assertEqual(jobs["coverage-archive-shard"]["steps"], jobs["coverage-shard"]["steps"])
         for job_id, other_job in jobs.items():
-            if job_id != "coverage-shard":
+            if job_id not in {"coverage-shard", "coverage-archive-shard"}:
                 for step in other_job.get("steps", []):
                     self.assertNotRegex(step.get("run", ""), r"--test\s+member_moderation_db\b", job_id)
 
@@ -7897,7 +7900,10 @@ class WorkflowTests(unittest.TestCase):
                         if "--workspace" in command or "nightly_partition.py plan " in command:
                             skips = set(re.findall(r"--skip (\S+)", command))
                             self.assertLessEqual(set(names), skips, f"{workflow}/{job_id}")
-        self.assertEqual(targeted, [("check.yml", "coverage-shard")])
+        # coverage-archive-shard replays coverage-shard's steps (#3162).
+        self.assertEqual(targeted, [("check.yml", "coverage-shard"), ("check.yml", "coverage-archive-shard")])
+        jobs = self.workflows["check.yml"]["jobs"]
+        self.assertEqual(jobs["coverage-archive-shard"]["steps"], jobs["coverage-shard"]["steps"])
 
     def test_coverage_shard_rejects_unknown_leg_before_replay(self):
         job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
@@ -8137,7 +8143,8 @@ class WorkflowTests(unittest.TestCase):
     def test_every_rust_cache_restore_requires_a_trusted_cache_scope(self):
         expected = {
             "check.yml": (TRUSTED_CACHE_SCOPE, (
-                "check", "rust-tests", "coverage-shard", "ignored-db-stores",
+                "check", "rust-tests", "coverage-build", "coverage-shard", "coverage-archive-shard",
+                "ignored-db-stores",
                 "ignored-db-runtime", "moderation-db", "community-db", "fuzz-compile",
             )),
             "reusable-rust-nextest.yml": (
