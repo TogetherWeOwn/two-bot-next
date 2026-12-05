@@ -507,9 +507,9 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let epoch = HeaderValue::from_static("7");
     let key = HeaderValue::from_static(KEY);
-    assert!(PlaybackReports::start(&http, None, &epoch, &key).is_none());
+    assert!(PlaybackReports::start(&http, None, &epoch, &key, false).is_none());
     let (mut reporter, task) =
-        PlaybackReports::start(&http, Some(&endpoint), &epoch, &key).unwrap();
+        PlaybackReports::start(&http, Some(&endpoint), &epoch, &key, false).unwrap();
     let (packets, frames) = mpsc::channel(2);
     packets.try_send(vec![1]).unwrap();
     packets.try_send(vec![2]).unwrap();

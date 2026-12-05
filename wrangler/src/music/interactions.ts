@@ -104,10 +104,9 @@ export async function interaction(
       result = UNAVAILABLE;
     }
     if (!result) return;
-    const content = typeof result === "string" ? refusalContent(result) : result.message;
-    const components = typeof result === "string" ? undefined : result.components;
+    const { message, components } = typeof result === "string" ? { message: refusalContent(result) } : result;
     try {
-      if (await env.DISCORD_FOLLOWUPS.deliver(application, token, content, components)) return;
+      if (await env.DISCORD_FOLLOWUPS.deliver(application, token, message, components)) return;
     } catch { /* the binding may be unavailable */ }
     console.warn(JSON.stringify({ event: "music_followup_failed", request_id: requestId }));
   })());

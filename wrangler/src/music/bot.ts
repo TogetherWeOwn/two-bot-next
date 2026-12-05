@@ -21,7 +21,6 @@ const RECEIPT_MS = 125_000;
 type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true | "saturation" };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
 type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string; play_next?: true; requested_at_ms?: number };
-type QueueMutation = { action: "reverse_queue" | "clear_queue" };
 
 /** Private container traffic, bound to its DO by the platform and to its launch by key and epoch. */
 async function containerRequest(request: Request, env: MusicEnv, ctx: { containerId: string }): Promise<Response> {
@@ -180,7 +179,7 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   /** Control a running lease without starting a stopped container. */
-  async command(room: Session, member: string, command: PlayerCommand | QueueMutation, expires: number): Promise<Response> {
+  async command(room: Session, member: string, command: PlayerCommand, expires: number): Promise<Response> {
     const { action, ...fields } = command;
     const simple = action === "status" || action === "reverse_queue" || action === "clear_queue";
     const valid = simple && !Object.keys(fields).length ? { action } : playerCommand(action, fields);
@@ -194,7 +193,7 @@ export class MusicBot extends Container<MusicEnv> {
     return MusicBot.#sendCommand(this, room, { action: "status" }, expires);
   }
 
-  static async #playerCommand(bot: MusicBot, room: Session, member: string, command: PlayerCommand | Enqueue | QueueMutation, expires: number): Promise<Response> {
+  static async #playerCommand(bot: MusicBot, room: Session, member: string, command: PlayerCommand | Enqueue, expires: number): Promise<Response> {
     const { guild, channel, epoch, identity } = room;
     const reject = (status: number) => new Response(null, { status });
     const token = bot.env[`MUSIC_BOT_TOKEN_${identity}`];

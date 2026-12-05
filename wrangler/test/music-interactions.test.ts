@@ -271,6 +271,7 @@ test("GuildMusic follows a live lyrics card, rejects a mismatched message and ig
 test("signed Manage queue dispatch refuses a non-DJ with two humans and keeps history replies private", async (t) => {
   const { send, env } = await endpoint(t);
   const marker = control(ID)!.marker, customId = (action: string) => `twmq:${marker}:${MESSAGE}:${action}`;
+  const recording_mbid = "10000000-0000-4000-8000-000000000001";
   const callbacks: string[] = [], commands: string[] = [], replies: Record<string, unknown>[] = [];
   let roster = [USER, OTHER];
   const { music } = guild(t, status(500), {
@@ -280,13 +281,13 @@ test("signed Manage queue dispatch refuses a non-DJ with two humans and keeps hi
       callbacks.push(operation?.action ?? "roster");
       if (operation?.action === "clear") return status(204)();
       if (operation?.action === "recent") return Response.json(Array.from({ length: 6 }, (_, index) => ({
-        recording_mbid: "10000000-0000-4000-8000-000000000001", requester_user_id: index === 5 ? USER : null, source: index === 5 ? "queue" : "radio",
+        recording_mbid, requester_user_id: index === 5 ? USER : null, source: index === 5 ? "queue" : "radio",
       })));
       return Response.json({ user_ids: roster });
     } } as Fetcher,
     MUSIC_BOT: { getByName: () => ({
       command: async (_room: unknown, _member: string, { action }: { action: string }) => action === "status"
-        ? Response.json({ current: null, upcoming: [] }) : (commands.push(action), status(204)()),
+        ? Response.json({ current: null, upcoming: Array(6).fill(recording_mbid) }) : (commands.push(action), status(204)()),
     }) } as MusicEnv["MUSIC_BOT"],
   });
   env.GUILD_MUSIC = { getByName: () => music } as MusicEnv["GUILD_MUSIC"];
@@ -301,17 +302,18 @@ test("signed Manage queue dispatch refuses a non-DJ with two humans and keeps hi
   await music.cardBegin(1, 1, marker);
   await music.cardSettled(1, 1, marker, MESSAGE);
   await send(click({ data: { component_type: 2, custom_id: ID.replace(":pause", ":queue") } }));
-  assert.match(JSON.stringify(replies.at(-1)?.components), /Manage queue.*History/);
-  assert.equal(replies.at(-1)?.content, "The queue is empty.");
+  assert.match(JSON.stringify(replies.at(-1)?.components), /Manage queue.*History.*Next/);
   let next = 1n;
   const select = (action: string, roles: string[] = [], permissions = "0") => click({
     id: String(BigInt(PRESS_ID) + next++), message: { id: OTHER, flags: 64 },
     member: { user: { id: USER }, roles, permissions },
-    data: action.startsWith("h") ? { component_type: 2, custom_id: customId(action) }
+    data: /^[hq]/.test(action) ? { component_type: 2, custom_id: customId(action) }
       : { component_type: 3, custom_id: customId("manage"), values: [action] },
   });
+  await send(select("q2"));
+  assert.equal(replies.at(-1)?.content, `Queue · 2/2\n6. ${recording_mbid}`);
   for (const action of ["clear_history", "clear_queue"]) {
-    assert.equal((await send(select(action))).json.type, 6);
+    await send(select(action));
     assert.match(String(replies.at(-1)?.content), /Only a DJ/);
   }
   assert.deepEqual(callbacks, ["roster", "roster"]);

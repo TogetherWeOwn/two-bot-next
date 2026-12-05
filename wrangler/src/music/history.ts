@@ -4,7 +4,7 @@ import type { Press } from "./interactions.ts";
 import { listenMetadata } from "./listen.ts";
 
 const MANAGEMENT = { reverse_queue: "Reverse queue", clear_queue: "Clear queue", clear_history: "Clear history" } as const;
-const CONTROL = /^twmq:([a-z0-9]{20}):([1-9]\d{16,19}):(manage|reverse_queue|clear_queue|clear_history|h[1-9]\d?)$/;
+const CONTROL = /^twmq:([a-z0-9]{20}):([1-9]\d{16,19}):(manage|reverse_queue|clear_queue|clear_history|[hq][1-9]\d?)$/;
 const PAGE_SIZE = 5;
 
 export function queueControl(id: unknown) {
@@ -15,26 +15,25 @@ export function queueControl(id: unknown) {
 export function queueSelection(id: unknown, type: unknown, values: unknown, flags: unknown) {
   const menu = queueControl(id);
   if (!menu || typeof flags !== "number" || (flags & 64) === 0) return;
-  if (type === 2 && menu.action.startsWith("h")) return id as string;
+  if (type === 2 && /^[hq]/.test(menu.action)) return id as string;
   if (type === 3 && menu.action === "manage" && Array.isArray(values) && values.length === 1
     && typeof values[0] === "string" && Object.hasOwn(MANAGEMENT, values[0])) {
     return `twmq:${menu.marker}:${menu.card}:${values[0]}`;
   }
 }
 
-export function queueComponents(marker: string, card: string, page = 0, pages = 0) {
+export function queueComponents(marker: string, card: string, view: "h" | "q", page: number, pages: number) {
   const id = (action: string) => `twmq:${marker}:${card}:${action}`;
-  const button = (label: string, page: number) => ({
-    type: 2, style: 2, label, custom_id: id(`h${page}`),
-  });
-  const buttons = page ? [
-    ...(page > 1 ? [button("Previous", page - 1)] : []),
-    ...(page < pages ? [button("Next", page + 1)] : []),
-  ] : [button("History", 1)];
+  const button = (label: string, action: string) => ({ type: 2, style: 2, label, custom_id: id(action) });
+  const buttons = [
+    view === "q" ? button("History", "h1") : button("Queue", "q1"),
+    ...(page > 1 ? [button("Previous", `${view}${page - 1}`)] : []),
+    ...(page < pages ? [button("Next", `${view}${page + 1}`)] : []),
+  ];
   return [
     { type: 1, components: [{ type: 3, custom_id: id("manage"), placeholder: "Manage queue",
       options: Object.entries(MANAGEMENT).map(([value, label]) => ({ value, label })) }] },
-    ...(buttons.length ? [{ type: 1, components: buttons }] : []),
+    { type: 1, components: buttons },
   ];
 }
 export type QueueComponents = ReturnType<typeof queueComponents>;
@@ -60,7 +59,8 @@ export const historyRequest = (env: MusicEnv, guild: string, operation: object, 
 type HistoryRow = { recording_mbid: string; requester_user_id: string | null; source: "queue" | "similar" | "radio" };
 
 export function trackTitle(title: string) {
-  return title.replace(/\s+/gu, " ").trim().slice(0, 100).replace(/[\\`*_~|><#\[\]@]/gu, "\\$&") || "Unknown track";
+  const clipped = Array.from(title.replace(/\s+/gu, " ").trim()).slice(0, 100).join("");
+  return clipped.replace(/[\\`*_~|><#\[\]@]/gu, "\\$&") || "Unknown track";
 }
 
 export async function historyPage(env: MusicEnv, guild: string, control: NonNullable<ReturnType<typeof queueControl>>, signal: AbortSignal) {
@@ -80,6 +80,6 @@ export async function historyPage(env: MusicEnv, guild: string, control: NonNull
   }));
   if (!signal.aborted) return {
     message: rows.length ? [`History · ${page}/${pages}`, ...lines].join("\n\n") : "No plays in this server’s history yet.",
-    components: queueComponents(control.marker, control.card, page, pages),
+    components: queueComponents(control.marker, control.card, "h", page, pages),
   };
 }

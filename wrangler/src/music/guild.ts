@@ -295,8 +295,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (history && guild) {
       const { requested_at_ms, ...start } = history;
       const play = { ...start, recording_mbid: recording_mbid.toLowerCase() };
-      const response = await historyRequest(this.env, guild, { action: "record", play, requested_at_ms }, AbortSignal.timeout(3_000));
-      await response?.body?.cancel();
+      const request = historyRequest(this.env, guild, { action: "record", play, requested_at_ms }, AbortSignal.timeout(3_000));
+      await request?.then((response) => response.body?.cancel()).catch(() => {});
     }
     if (!hasListenBrainzToken(this.env) || !live()) return;
     const metadata = await listenMetadata(this.env, report.recording_mbid);
@@ -427,7 +427,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!this.#claimPress(press, now)) return null;
     const button = control(press.customId);
     const queue = queueControl(press.customId) ?? (button?.action === "queue" && this.env.MUSIC_HISTORY === "1"
-      ? { marker: button.marker, card: press.message, action: "queue" } : undefined);
+      ? { marker: button.marker, card: press.message, action: "q1" } : undefined);
     const marker = queue?.marker ?? button?.marker, message = queue?.card ?? press.message;
     if (!marker || (queue && this.env.MUSIC_HISTORY !== "1")) return ENDED;
     const live = (epoch?: number) => this.#rows<Slot & { card_message: string | null }>(
@@ -463,13 +463,14 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (remaining <= 0) return ENDED;
     const signal = AbortSignal.timeout(remaining);
     const { guild, channel, identity, user } = press, { epoch } = slot, { action } = queue;
-    if (action === "queue") {
-      const response = await this.#command({ guild_id: guild, channel_id: channel, member_id: user, action, page: 1, expires_at_ms: expires });
+    if (action.startsWith("q")) {
+      const response = await this.#command({ guild_id: guild, channel_id: channel, member_id: user, action: "queue",
+        page: Number(action.slice(1)), expires_at_ms: expires });
       if (!response.ok) return UNAVAILABLE;
-      const { songs, pages } = await response.json<{ songs: { title: string }[]; pages: number }>();
+      const { songs, page, pages } = await response.json<{ songs: { title: string }[]; page: number; pages: number }>();
       if (!live(epoch) || !card(epoch)) return ENDED;
-      return { message: songs.length ? [`Queue · 1/${pages}`, ...songs.map(({ title }, i) => `${i + 1}. ${trackTitle(title)}`)].join("\n")
-        : "The queue is empty.", components: queueComponents(queue.marker, queue.card) };
+      return { message: songs.length ? [`Queue · ${page}/${pages}`, ...songs.map(({ title }, i) => `${(page - 1) * PAGE_SIZE + i + 1}. ${trackTitle(title)}`)].join("\n")
+        : "The queue is empty.", components: queueComponents(queue.marker, queue.card, "q", page, pages) };
     }
     if (action.startsWith("h")) {
       const page = await historyPage(this.env, guild, queue, signal);

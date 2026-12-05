@@ -7,7 +7,7 @@ export const SESSION_ROUTE = "/internal/session/control";
 export const SESSION_WINDOW_MS = 10_000;
 const SIMPLE_ACTIONS = ["pause", "resume", "skip", "stop", "shuffle", "previous"] as const;
 export type PlayerCommand =
-  | { action: typeof SIMPLE_ACTIONS[number] | "status" }
+  | { action: typeof SIMPLE_ACTIONS[number] | "status" | "reverse_queue" | "clear_queue" }
   | { action: "remove"; from: number }
   | { action: "move"; from: number; to: number }
   | { action: "seek"; seconds: number }
