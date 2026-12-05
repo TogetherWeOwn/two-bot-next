@@ -1239,8 +1239,8 @@ fn music_departure_for(event: &Event, fence: bool) -> Option<MusicDeparture> {
 /// the dispatch's `unavailable` flag preserved (`None`/available queues,
 /// outage `Some(true)` never queues); an available `GUILD_CREATE`/rejoin
 /// cancels the queued purge before the next retention run can erase the
-/// guild's rows (its advisory fence also stops a pass that is already running
-/// and holding the queue lock), while an unavailable create is not a rejoin and
+/// guild's rows (its advisory fence also stops a running pass that holds
+/// the queue lock, for as long as the cancel's DELETE waits), while an unavailable create is not a rejoin and
 /// cancels nothing. Voice cleanup is untouched: the sink already invalidated the
 /// live actor above for every deletion variant. Returns the SQL error when
 /// the queue/cancel write fails so the caller holds the cursor and the

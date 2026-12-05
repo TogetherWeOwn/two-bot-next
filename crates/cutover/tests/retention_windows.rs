@@ -426,7 +426,9 @@ async fn wait_for_lock_wait(pool: &PgPool, prefix: &'static str) {
 
 /// A rejoin ordered before the drain's deletes cancels the purge even while its
 /// queue DELETE waits behind the Execute pass's table lock; a rejoin after the
-/// commit changes nothing already purged.
+/// commit changes nothing already purged. The pass's 5 s `lock_timeout` and the
+/// fixture pool's 5 s `statement_timeout` bound how long the test may hold the
+/// pass before releasing it.
 #[tokio::test]
 async fn rejoin_during_held_execute_pass_fences_the_purge() {
     let Some(db) = database().await else { return };
