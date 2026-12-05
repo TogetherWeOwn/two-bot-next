@@ -6766,6 +6766,82 @@ class WorkflowTests(unittest.TestCase):
             r"--test lfg_interactions(?: --test \S+)* -- --ignored --test-threads=1",
         )
 
+    def test_event_store_acceptance_runs_in_required_disposable_sweep(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        stores = jobs["ignored-db-stores"]
+        coverage = jobs["coverage-shard"]
+        targets = {f"event_store_s{slice_number}" for slice_number in range(1, 9)}
+        for job in (stores, coverage):
+            with self.subTest(job=job["name"]):
+                for step in job["steps"]:
+                    for target in targets:
+                        self.assertNotRegex(step.get("run", ""), rf"--test\s+{target}\b")
+
+        self.assertEqual(coverage["if"], stores["if"])
+        self.assertEqual(jobs["coverage-plan"]["if"], coverage["if"])
+        self.assertIn("coverage-plan", coverage["needs"])
+        self.assertEqual(
+            coverage["strategy"]["matrix"],
+            "${{ fromJSON(needs.coverage-plan.outputs.matrix) }}",
+        )
+        self.assertIn("coverage-shard", jobs["ci-ok"]["needs"])
+        [aggregate] = [step for step in jobs["ci-ok"]["steps"] if step.get("id") == "aggregate"]
+        self.assertEqual(aggregate["env"]["COVERAGE_SHARD_RESULT"], "${{ needs.coverage-shard.result }}")
+        self.assertIn('("coverage-shard", "COVERAGE_SHARD_RESULT", "RUST_SELECTED")', aggregate["run"])
+
+        [legs] = [step for step in coverage["steps"] if step.get("id") == "legs"]
+        self.assertEqual(
+            legs["env"]["TWO_TEST_DATABASE_URL"],
+            "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci",
+        )
+        coverage_db = coverage["services"]["agent-testdb"]
+        stores_db = stores["services"]["agent-testdb"]
+        self.assertNotIn("ports", coverage_db)
+        self.assertEqual(coverage_db["image"], stores_db["image"])
+        for key in ("POSTGRES_USER", "POSTGRES_DB", "POSTGRES_HOST_AUTH_METHOD"):
+            self.assertEqual(coverage_db["env"][key], stores_db["env"][key])
+        steps_by_id = {step["id"]: step for step in coverage["steps"] if "id" in step}
+        self.assertIn("createdb -h agent-testdb -U agent_test two_bot_test_ci",
+                      steps_by_id["prepare_test_databases"]["run"])
+        for step_id in ("prepare_test_databases", "verify_disposable_postgres"):
+            self.assertIn(f"steps.{step_id}.outcome == 'success'", legs["if"])
+
+        # The workspace graph enables Discord's DB feature through the bot.
+        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+        self.assertTrue({"crates/discord", "crates/bot"}.issubset(workspace["members"]))
+        bot = tomllib.loads((ROOT / "crates/bot/Cargo.toml").read_text())
+        discord_dependency = bot["dependencies"]["two-bot-discord"]
+        self.assertFalse(discord_dependency.get("optional", False))
+        self.assertIn("db", discord_dependency["features"])
+        discord = tomllib.loads((ROOT / "crates/discord/Cargo.toml").read_text())
+        registered = {target["name"]: target["path"] for target in discord["test"]}
+        [block] = re.findall(r"^if selected sweep-nonignored; then\n(.*?)\nfi$",
+                             legs["run"], re.MULTILINE | re.DOTALL)
+        [command] = shell_logical_lines(block.strip())
+        cargo, _, libtest = command.partition(" -- ")
+        self.assertEqual(shlex.split(cargo), [
+            "test_run", "$COV", "llvm-cov", "--workspace", "--lib", "--bins", "--tests",
+            "--features", "two-bot-core/db", "--locked", "--no-fail-fast", "--no-report",
+        ])
+        # Every argument after the separator belongs to a skip pair. A bare
+        # libtest filter or --ignored could silently drop the acceptance tests.
+        args = shlex.split(libtest)
+        self.assertEqual(len(args) % 2, 0)
+        self.assertTrue(all(arg == "--skip" for arg in args[::2]), args)
+        for target in sorted(targets):
+            with self.subTest(target=target):
+                self.assertEqual(registered[target], f"tests/{target}.rs")
+                source = (ROOT / "crates/discord" / registered[target]).read_text()
+                tests = re.findall(r"(?m)^#\[(?:tokio::)?test(?:\([^\n]*\))?\]\n"
+                                   r"(?:#\[[^\n]*\]\n)*(?:async )?fn (\w+)\(", source)
+                self.assertTrue(tests)
+                self.assertNotRegex(source, r"(?m)^#\[[^\n]*\bignore\b")
+                self.assertIn('std::env::var("TWO_TEST_DATABASE_URL")', source)
+                self.assertEqual(
+                    [(name, skip) for name in tests for skip in args[1::2] if skip in name],
+                    [],
+                )
+
     def test_community_db_bootstrap_is_ready_before_cargo(self):
         job = self.workflows["check.yml"]["jobs"]["community-db"]
         service = job["services"]["agent-testdb"]
