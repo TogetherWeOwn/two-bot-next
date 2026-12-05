@@ -1097,7 +1097,11 @@ enum ReceivedWork {
 }
 
 impl ReceivedWork {
-    fn groupable_checkpoint(&self) -> Option<(&GatewaySession, u64)> {
+    fn groupable_checkpoint(
+        &self,
+        group_messages: bool,
+        group_voice: bool,
+    ) -> Option<(&GatewaySession, u64)> {
         match self {
             Self::Dispatch {
                 dispatch: Some(dispatch),
@@ -1108,12 +1112,11 @@ impl ReceivedWork {
                 generation,
                 acknowledgement: None,
                 committed: None,
+                restart_replay: None,
                 ..
             } if dispatch.completion.is_none()
-                && matches!(
-                    dispatch.event,
-                    Event::MessageCreate(_) | Event::VoiceStateUpdate(_)
-                ) =>
+                && ((group_messages && matches!(dispatch.event, Event::MessageCreate(_)))
+                    || (group_voice && matches!(dispatch.event, Event::VoiceStateUpdate(_)))) =>
             {
                 Some((checkpoint, *generation))
             }
@@ -1393,7 +1396,7 @@ fn apply_dispatch<I: InviteSource>(
     observed_generation: u64,
     acknowledgement: Option<tokio::sync::oneshot::Receiver<bool>>,
     committed: Option<tokio::sync::oneshot::Sender<()>>,
-    group: Option<&mut Option<PendingGatewayCommit>>,
+    group: Option<&mut Vec<PendingGatewayCommit>>,
     presence_outcome: Option<&CheckpointLiveness>,
 ) -> Result<(), sqlx::Error> {
     // Presence updates (TWO_VOICE_PRESENCE) feed in-memory room names
@@ -1725,7 +1728,7 @@ fn apply_dispatch<I: InviteSource>(
                 two_bot_core::metrics::global().checkpoint_failure("pre_commit");
                 return Err(sqlx::Error::Protocol("invalid grouped checkpoint".into()));
             }
-            *group = Some(PendingGatewayCommit {
+            group.push(PendingGatewayCommit {
                 write: FunnelDispatch {
                     session: checkpoint,
                     batch,
@@ -2676,7 +2679,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             if worker_failed.load(Ordering::Acquire) {
                 return;
             }
-            let apply = |work, group: Option<&mut Option<PendingGatewayCommit>>| match work {
+            let apply = |work, group: Option<&mut Vec<PendingGatewayCommit>>| match work {
                 ReceivedWork::Activity(deadline, cursor, activity) => {
                     let committed = handle.block_on(checkpoint_io(
                         &worker_state,
@@ -2803,42 +2806,67 @@ pub async fn run_shard<I: InviteSource + 'static>(
             };
 
             let operation = (|| {
-                let Some((first_cursor, work_generation)) = work.groupable_checkpoint() else {
+                let queued = worker.queued_len().min(FunnelDispatch::MAX_GROUP_SIZE - 1);
+                // The voice sink can schedule reconciliation on any frame.
+                // Keep those calls and the pipeline's independent writes
+                // behind the preceding durable cursor.
+                if queued == 0 || worker_voice.is_some() || pipeline.has_dispatch_side_effects() {
                     return apply(work, None);
-                };
-                let Some(next) = worker.next_if(|next| {
-                    next.groupable_checkpoint()
-                        .is_some_and(|(cursor, generation)| {
-                            generation == work_generation
-                                && cursor.session_id == first_cursor.session_id
-                                && first_cursor.sequence.checked_add(1) == Some(cursor.sequence)
-                        })
-                }) else {
-                    return apply(work, None);
-                };
-
-                let mut pending = None;
-                apply(work, Some(&mut pending))?;
-                let Some(first) = pending.take() else {
-                    return Ok(());
-                };
-                if !worker.renew_deadline() {
-                    return Ok(());
                 }
-                let prepared = apply(next, Some(&mut pending));
+                let group_messages = automod.is_none();
+                let group_voice = crate::audit_runtime::handle().is_none();
+                let Some((first, work_generation)) =
+                    work.groupable_checkpoint(group_messages, group_voice)
+                else {
+                    return apply(work, None);
+                };
+                let mut followups = Vec::new();
+                for offset in (1_u64..).take(queued) {
+                    let expected_sequence = first.sequence.checked_add(offset);
+                    let Some(next) = worker.next_if(|next| {
+                        next.groupable_checkpoint(group_messages, group_voice)
+                            .is_some_and(|(cursor, generation)| {
+                                generation == work_generation
+                                    && cursor.session_id == first.session_id
+                                    && Some(cursor.sequence) == expected_sequence
+                            })
+                    }) else {
+                        break;
+                    };
+                    followups.push(next);
+                }
+                if followups.is_empty() {
+                    return apply(work, None);
+                }
+
+                let mut pending = Vec::with_capacity(followups.len() + 1);
+                let mut prepared = Ok(());
+                for dispatch in std::iter::once(work).chain(followups) {
+                    if !worker.renew_deadline() {
+                        return Ok(());
+                    }
+                    prepared = apply(dispatch, Some(&mut pending));
+                    if prepared.is_err() {
+                        break;
+                    }
+                }
+                // A failed preparation stops the writer after committing its
+                // prepared prefix. No work after that failure is applied.
+                let Some(last) = pending.last() else {
+                    return prepared;
+                };
                 if !worker.renew_deadline() {
                     return prepared;
                 }
-                let mut writes = vec![first.write];
-                let mut deadline = first.deadline;
-                let second_timer = pending.map(|second| {
-                    writes.push(second.write);
-                    deadline = deadline.min(second.deadline);
-                    second.timer
+                let session_id = last.write.session.session_id.clone();
+                let sequence = last.write.session.sequence;
+                let deadline = pending.iter().fold(last.deadline, |earliest, pending| {
+                    earliest.min(pending.deadline)
                 });
-                let through = writes
-                    .last()
-                    .map(|write| (write.session.session_id.clone(), write.session.sequence));
+                let (writes, timers): (Vec<_>, Vec<_>) = pending
+                    .into_iter()
+                    .map(|pending| (pending.write, pending.timer))
+                    .unzip();
                 let committed = handle.block_on(checkpoint_io(
                     &worker_state,
                     &generation,
@@ -2848,13 +2876,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 ));
                 match &committed {
                     Ok(_) => {
-                        first.timer.committed();
-                        if let Some(timer) = second_timer {
+                        for timer in timers {
                             timer.committed();
                         }
-                        if let Some((session_id, sequence)) = &through {
-                            writer_liveness.committed_through(session_id, *sequence);
-                        }
+                        writer_liveness.committed_through(&session_id, sequence);
                     }
                     Err(_) if prepared.is_ok() => {
                         two_bot_core::metrics::global().checkpoint_failure("commit");
