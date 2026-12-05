@@ -41,6 +41,23 @@ test("signed local search publishes complete cursor snapshots and sends only pag
         },
       };
       const realNow = Date.now;
+      // Inside workerd, so the page reader sees a real stream error, not a body the bridge ends cleanly.
+      let cut = null;
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (input, init) => {
+        const mode = new URL(input instanceof Request ? input.url : input).hostname === "api.nntune.com" ? cut : null;
+        cut = null;
+        if (mode === "reject") return Promise.reject(new TypeError("Network connection lost."));
+        if (mode === "body") {
+          return realFetch(input, init).then((response) => new Response(new ReadableStream({
+            async start(controller) {
+              controller.enqueue((await response.arrayBuffer()).slice(0, 8));
+              controller.error(new Error("Network connection lost."));
+            },
+          }), { status: 200 }));
+        }
+        return realFetch(input, init);
+      };
       export class FixtureCatalogue extends Catalogue {
         delay = null;
         ranks = 0;
@@ -76,9 +93,14 @@ test("signed local search publishes complete cursor snapshots and sends only pag
             case "/fixture-legacy-page": return Response.json(this.sql.exec("UPDATE state SET cursor = cursor").toArray());
             case "/fixture-legacy-publish": return Response.json(this.sql.exec("UPDATE state SET published = 1 - published, cursor = NULL").toArray());
             case "/fixture-probes": return Response.json(this.probes);
+            case "/fixture-cut-reject": case "/fixture-cut-body": // the next NNTune call fails in transit
+              cut = new URL(request.url).pathname.slice("/fixture-cut-".length);
+              return Response.json(null);
             case "/fixture-state": return Response.json(this.sql.exec("SELECT cursor, synced, alerted FROM state").one());
             case "/fixture-age": // the last publication is a day and an hour old, and no alert has fired
               return Response.json(this.sql.exec("UPDATE state SET synced = synced - 90000000, alerted = 0").toArray());
+            case "/fixture-age-scan": // the scan in progress began a day and an hour ago
+              return Response.json(this.sql.exec("UPDATE state SET started = started - 90000000").toArray());
             case "/fixture-corrupt-cursor": // a stored cursor no NNTune page could have produced
               this.sql.exec("UPDATE state SET cursor = 'bad cursor'");
               this.sql.exec("UPDATE artist_state SET cursor = 'bad cursor'");
@@ -388,11 +410,16 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   failWith = 429;
   assert.equal(await step(), 60_000);
   assert.deepEqual(await state(), { cursor: "c-two", synced: publishedAt, alerted: 0 });
+  for (const mode of ["reject", "body"]) {
+    await fixture(`cut-${mode}`);
+    assert.equal(await step(), 60_000, mode);
+    assert.equal((await state()).cursor, "c-two", mode);
+  }
   assert.deepEqual(await titles("storm"), []); // staged pages stay unpublished
   assert.deepEqual(await titles("rain"), lastPublication);
   pages = scan.slice(2);
   assert.equal(await step(), 6 * 60 * 60 * 1000);
-  assert.deepEqual(calls.slice(late), Array(3).fill(`${tracksUrl}&cursor=c-two`));
+  assert.deepEqual(calls.slice(late), Array(4).fill(`${tracksUrl}&cursor=c-two`));
   // The final page publishes every staged page at once.
   assert.deepEqual(await titles("storm"), ["Storm One", "Storm Three", "Storm Two"]);
   assert.deepEqual(await titles("rain"), []);
@@ -422,9 +449,16 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   assert.ok(stale.alerted > 0, "the stale alert fired");
   assert.equal(await step(), 60_000);
   assert.equal((await state()).alerted, stale.alerted);
-  pages = scan.slice(1);
+  // A scan still failing a day after it began starts over from the first page.
+  await fixture("age-scan");
+  assert.equal(await step(), 60_000);
+  assert.equal((await state()).cursor, null);
+  const restarted = calls.length;
+  pages = [...scan];
+  assert.equal(await step(), 1);
   assert.equal(await step(), 1);
   assert.equal(await step(), 6 * 60 * 60 * 1000);
+  assert.deepEqual(calls.slice(restarted), [tracksUrl, `${tracksUrl}&cursor=c-one`, `${tracksUrl}&cursor=c-two`]);
   assert.equal((await state()).cursor, null);
   // A half-set Access pair is a configuration error: no NNTune call is made.
   access = { NNTUNE_ACCESS_CLIENT_ID: pair.NNTUNE_ACCESS_CLIENT_ID };

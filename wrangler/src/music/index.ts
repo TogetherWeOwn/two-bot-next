@@ -161,7 +161,8 @@ async function page(env: Env, cursor: string | null) {
       size += value.byteLength;
     }
   } finally {
-    await reader.cancel();
+    // A failed stream rejects cancel() with its own error, which would mask the Transient.
+    await reader.cancel().catch(() => {});
   }
   const { items, next_cursor: next } = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(buffer.subarray(0, size)));
   if (!Array.isArray(items) || items.length > CATALOGUE_PAGE_SIZE || !(next === null
@@ -319,7 +320,7 @@ export class Catalogue extends DurableObject<Env> {
   }
 
   async #refresh() {
-    const { cursor: pending, published, synced, alerted } = this.#state();
+    const { cursor: pending, published, synced, alerted, started } = this.#state();
     // An older Worker can continue a refresh without populating the artist index.
     const indexed = this.sql.exec<{ cursor: string | null }>("SELECT cursor FROM artist_state WHERE id = 1").one();
     // Resume only a well-formed cursor that the last committed page recorded.
@@ -357,8 +358,9 @@ export class Catalogue extends DurableObject<Env> {
       });
       await this.schedule(next === null ? 6 * HOUR : 1);
     } catch (error) {
-      // The staged pages and their cursor survive an outage; the published slot is untouched either way.
-      if (!(error instanceof Transient)) this.sql.exec("UPDATE state SET cursor = NULL");
+      // The staged pages and their cursor survive an outage, but a scan stuck for
+      // a day starts over in case the cursor itself fails. The published slot is untouched either way.
+      if (!(error instanceof Transient) || Date.now() - started >= 24 * HOUR) this.sql.exec("UPDATE state SET cursor = NULL");
       const now = Date.now();
       if (now - synced >= 24 * HOUR && now - alerted >= 6 * HOUR) {
         this.sql.exec("UPDATE state SET alerted = ?", now);
