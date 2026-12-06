@@ -90,6 +90,8 @@ mod interaction_composition_tests;
 mod internal_action_http;
 pub use internal_action_http::live_snapshot::LiveSnapshotEndpoint;
 mod event_store_metrics;
+#[cfg(test)]
+mod home_gate_matrix_tests;
 mod internal_action_rehearsal;
 #[cfg(test)]
 mod job_emission_conformance_tests;
