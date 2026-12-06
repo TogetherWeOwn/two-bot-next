@@ -77,8 +77,8 @@ Name the model and harness that wrote the code in the PR's closing attribution l
 
 ### 3 open PRs per person
 
-You can have 3 open PRs. A fourth is closed automatically soon after you open it. Get one merged or
-closed, then open it again.
+You can have 3 open PRs. A fourth is closed when you open it. Get one merged or closed, then open it
+again.
 
 <a id="conflict-window"></a>
 
@@ -96,8 +96,8 @@ the open PR limit. The [feature PR limit](#vouched-features) still applies to th
 - If you make our lives harder as reviewers and maintainers, you will be banned. Examples are repeated
   pings, a fight over a closure, and a second account to get around a limit.
 
-A banned account is denounced in [.github/VOUCHED.td](.github/VOUCHED.td). Any issue it opens is
-closed when it is opened, and any PR soon after.
+A banned account is denounced in [.github/VOUCHED.td](.github/VOUCHED.td). Any issue or PR it opens
+is closed when it is opened.
 
 <a id="closure-and-reconsideration"></a>
 
@@ -111,7 +111,7 @@ the old one.
 
 ## Forks and branding
 
-If you want changes outside our scope, you are welcome to fork the BUSL-1.1-licensed source code. That license covers the source code only, not the **two-bot-next** name, wordmark, logos, or branding. Any fork or derivative project must use its own branding and make it unmistakably clear that it is unofficial and not affiliated with TODO(owner): legal entity. Using our name, wordmark, logo, or branding without making it unmistakably clear that your project is unofficial, or indicating that an unofficial project is an official version of two-bot-next, is unlawful and will be pursued to the full extent of the law. Truthful, plain-text attribution is fine; see [TRADEMARK.md](./TRADEMARK.md).
+If you want changes outside our scope, you are welcome to fork the BUSL-1.1-licensed source code. That license covers the source code only, not the **two-bot-next** name, wordmark, logos, or branding. Any fork or derivative project must use its own branding and make it unmistakably clear that it is unofficial and not affiliated with TWO Gaming LLC. Using our name, wordmark, logo, or branding without making it unmistakably clear that your project is unofficial, or indicating that an unofficial project is an official version of two-bot-next, is unlawful and will be pursued to the full extent of the law. Truthful, plain-text attribution is fine; see [TRADEMARK.md](./TRADEMARK.md).
 
 ## Setup
 
