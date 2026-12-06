@@ -234,7 +234,9 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
         .connect(&format!("{head}/template1"))
         .await
         .expect("park a session on template1");
-    let template = template_database_name(&migrations);
+    let template = template_database_name(&parked, &migrations)
+        .await
+        .expect("name the fixture template");
     let parked_template = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .connect(&format!("{head}/{template}"))
@@ -259,8 +261,10 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
         Some("55006"),
         "expected deterministic 55006 while template1 is parked, got: {error:#}"
     );
+    // The clone fails first (about 18 s with retries), so only a bound past
+    // that proves the fallback CREATE also ran its retry backoff.
     assert!(
-        elapsed >= Duration::from_secs(10),
+        elapsed >= Duration::from_secs(30),
         "CREATE returned in {elapsed:?} without running the 1s/2s production retry backoff"
     );
     parked.close().await;
