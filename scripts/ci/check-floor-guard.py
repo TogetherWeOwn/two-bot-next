@@ -13,7 +13,10 @@ Contract (reference: constraint-driven-development floor-guard):
   lint attribute in docs is not adding one.
 - Exceptions come from the merge base's CONSTRAINTS.md, never the head's, so
   a PR cannot exempt its own waiver. A row names a path glob, the waiver text,
-  an owner and an expiry date, and stops covering after that date.
+  an owner and an expiry date, and stops covering after that date. A row whose
+  waiver cell is exactly ``deleted-test`` or ``assertion-removed`` instead
+  covers that violation (an owner-approved test purge) and never acts as
+  waiver text.
 - A database ignore that names the agent test DB (or a disposable test
   database) is accepted in an integration target or a crate src tree, where
   the onboarding and gateway test lanes run the ignored DB scenarios.
@@ -450,9 +453,30 @@ def _exceptions(text):
     return rows
 
 
+# An Exceptions row whose waiver cell is exactly one of these names covers that
+# violation for matching paths until it expires, the same way a waiver row
+# covers its waiver text. It is how an owner-approved test purge lands: the
+# row must already be on main, so a PR still cannot exempt itself.
+DELETED_TEST = "deleted-test"
+ASSERTION_REMOVED = "assertion-removed"
+# Purge rows never act as waiver text: a skip or lint waiver that merely
+# mentions one of these names is still a violation.
+PURGE_VIOLATIONS = (DELETED_TEST, ASSERTION_REMOVED)
+
+
+def _purge_exempt(path, violation, exceptions, today):
+    return any(
+        fnmatch.fnmatchcase(path, glob) and waiver == violation and today <= expires
+        for glob, waiver, expires in exceptions
+    )
+
+
 def _exempt(path, line, exceptions, today):
     return any(
-        fnmatch.fnmatchcase(path, glob) and waiver in line and today <= expires
+        fnmatch.fnmatchcase(path, glob)
+        and waiver not in PURGE_VIOLATIONS
+        and waiver in line
+        and today <= expires
         for glob, waiver, expires in exceptions
     )
 
@@ -507,12 +531,16 @@ def scan(added, removed, deleted, exceptions=(), today=None):
             errors.append(f"test-made-easier: skip added in {path}: {line.strip()[:120]}")
 
     for path in deleted:
-        if TEST_PATH.search(path):
+        if TEST_PATH.search(path) and not _purge_exempt(path, DELETED_TEST, exceptions, today):
             errors.append(f"deleted-test: test file removed: {path}")
         if Path(path).name == CONSTRAINTS:
             errors.append("threshold-lowered: CONSTRAINTS.md deleted")
 
-    dropped = [path for path, line in removed if _is_assertion(path, line)]
+    dropped = [
+        path
+        for path, line in removed
+        if _is_assertion(path, line) and not _purge_exempt(path, ASSERTION_REMOVED, exceptions, today)
+    ]
     gained = [path for path, line in added if _is_assertion(path, line)]
     net = len(dropped) - len(gained)
     if net > 0:
