@@ -115,6 +115,23 @@ fn imported_history(reply: &mut String, history: &History) {
     }
 }
 
+fn channels(
+    reply: &mut String,
+    heading: &str,
+    channels: &[TopChannel],
+    label: impl Fn(i64) -> String,
+) {
+    if channels.is_empty() {
+        return;
+    }
+    let _ = writeln!(reply, "\n**{heading}**");
+    for channel in channels {
+        if let Ok(id @ 1..) = channel.channel_id.parse::<u64>() {
+            let _ = writeln!(reply, "<#{id}> · {}", label(channel.total));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,22 +152,5 @@ mod tests {
             reply,
             "\n\n**Imported history**\n42 messages over 3 days (2026-01-02 to 2026-02-03) from the history import. Older than the live window, anonymous daily totals only."
         );
-    }
-}
-
-fn channels(
-    reply: &mut String,
-    heading: &str,
-    channels: &[TopChannel],
-    label: impl Fn(i64) -> String,
-) {
-    if channels.is_empty() {
-        return;
-    }
-    let _ = writeln!(reply, "\n**{heading}**");
-    for channel in channels {
-        if let Ok(id @ 1..) = channel.channel_id.parse::<u64>() {
-            let _ = writeln!(reply, "<#{id}> · {}", label(channel.total));
-        }
     }
 }
