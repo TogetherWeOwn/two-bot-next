@@ -228,7 +228,7 @@ fn expected_values(name: &str) -> Vec<(&'static str, Vec<&'static str>)> {
         }
         "two_bot_dispatch_drops_total" => vec![("lane", DISPATCH_LANES.to_vec())],
         "two_bot_interaction_outcomes_total" => vec![
-            ("kind", vec!["slash", "component"]),
+            ("kind", vec!["component"]),
             ("command", vec!["other"]),
             ("outcome", vec!["handled", "errored", "missed_3s_deadline"]),
         ],

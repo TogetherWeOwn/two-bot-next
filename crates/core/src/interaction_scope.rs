@@ -375,6 +375,7 @@ pub(crate) fn builtin_commands() -> &'static [&'static str] {
         let mut names: Vec<String> = [
             crate::commands::core_commands(),
             crate::commands::lobby_beacon_commands(),
+            vec![crate::commands::next_event_command()],
             crate::feature_commands::feature_commands(),
             crate::moderation::moderation_commands(),
             crate::voice_rooms::voice_commands(),
