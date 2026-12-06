@@ -164,6 +164,7 @@ mod shutdown;
 mod smoke_error_contract_tests;
 mod staging_help_smoke_reconcile;
 mod staging_music_fixture_reconcile;
+mod start_card;
 mod steam_jobs;
 #[cfg(test)]
 mod ticket_component_admission_acceptance_tests;
