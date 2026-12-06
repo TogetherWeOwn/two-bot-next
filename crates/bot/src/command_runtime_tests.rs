@@ -2815,7 +2815,7 @@ async fn gateway_help_opens_a_new_private_page_from_the_confirmed_registry() {
     }
     for (outcome, count) in [("handled", 1), ("errored", 1), ("missed_3s_deadline", 1)] {
         assert!(metrics.contains(&format!(
-            "two_bot_interaction_outcomes_total{{kind=\"slash\",command=\"help\",outcome=\"{outcome}\"}} {count}\n"
+            "two_bot_command_invocations_total{{command=\"help\",outcome=\"{outcome}\"}} {count}\n"
         )));
     }
     mock.shutdown().await;
@@ -3829,7 +3829,7 @@ async fn gateway_slash_ack_latency_uses_receipt_and_counts_only_confirmed_callba
         .render(None)
         .contains("two_bot_interaction_ack_seconds_bucket{kind=\"slash\",le=\"1\"} 0\n"));
     assert!(ACKS.render(None).contains(
-        "two_bot_interaction_outcomes_total{kind=\"slash\",command=\"sticky\",outcome=\"missed_3s_deadline\"} 1\n"
+        "two_bot_command_invocations_total{command=\"sticky\",outcome=\"missed_3s_deadline\"} 1\n"
     ));
     mock.shutdown().await;
 }

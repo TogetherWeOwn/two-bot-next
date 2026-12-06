@@ -231,6 +231,7 @@ fn allowlisted_labels(name: &str) -> Vec<&'static str> {
         "two_bot_voice_join_refused_total" => vec!["reason"],
         "two_bot_dispatch_drops_total" => vec!["lane"],
         "two_bot_interaction_outcomes_total" => vec!["kind", "command", "outcome"],
+        "two_bot_command_invocations_total" => vec!["command", "outcome"],
         "two_bot_raid_dropped_joins_total" => vec!["reason"],
         "two_bot_join_risk_dropped_joins_total" => vec!["reason"],
         "two_bot_voice_vote_kick_total" => vec!["outcome"],
@@ -293,7 +294,11 @@ fn expected_values(name: &str) -> Vec<(&'static str, Vec<&'static str>)> {
         }
         "two_bot_dispatch_drops_total" => vec![("lane", DISPATCH_LANES.to_vec())],
         "two_bot_interaction_outcomes_total" => vec![
-            ("kind", vec!["slash", "component"]),
+            ("kind", vec!["component"]),
+            ("command", vec!["other"]),
+            ("outcome", vec!["handled", "errored", "missed_3s_deadline"]),
+        ],
+        "two_bot_command_invocations_total" => vec![
             ("command", vec!["other"]),
             ("outcome", vec!["handled", "errored", "missed_3s_deadline"]),
         ],
@@ -417,6 +422,7 @@ const KNOWN_COUNTERS: &[&str] = &[
     "two_bot_gateway_prefix_trigger_refused_total",
     "two_bot_dispatch_drops_total",
     "two_bot_interaction_outcomes_total",
+    "two_bot_command_invocations_total",
     "two_bot_raid_dropped_joins_total",
     "two_bot_join_risk_dropped_joins_total",
     "two_bot_internal_actions_total",
