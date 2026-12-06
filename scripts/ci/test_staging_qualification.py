@@ -111,7 +111,8 @@ class ReviewedStagingTests(unittest.TestCase):
                                          "per_page": ["100"], "page": ["1"]})
                 return {"total_count": 1, "workflow_runs": [deepcopy(run)]}
             if re.fullmatch(rf"actions/runs/{run['id']}/attempts/[0-9]+/jobs", path):
-                return {"total_count": 2, "jobs": [deepcopy(self.jobs[name]) for name in qualification.CHECKS[workflow]]}
+                jobs = [deepcopy(self.jobs[name]) for name in qualification.CHECKS[workflow]]
+                return {"total_count": len(jobs), "jobs": jobs}
         if path == f"commits/{self.source}/check-runs":
             return {"check_runs": [deepcopy(self.checks[query["check_name"][0]])]}
         self.fail(f"unexpected API route {route}")

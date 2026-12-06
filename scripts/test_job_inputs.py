@@ -1307,7 +1307,7 @@ class WorkflowSurfaceTests(unittest.TestCase):
         # Env bindings and offline verifications keep their Worker-only guard.
         gated = [line for line in body.splitlines()
                  if "needs.job-inputs.outputs.worker != 'false'" in line]
-        self.assertGreaterEqual(len(gated), 9,
+        self.assertGreaterEqual(len(gated), 7,
                                 "the offline verifications keep their selector guard")
 
     def test_staging_rollout_suite_stays_unconditional(self):

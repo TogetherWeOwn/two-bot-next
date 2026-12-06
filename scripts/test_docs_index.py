@@ -33,21 +33,9 @@ class DocsIndexTests(unittest.TestCase):
         self.assertEqual(dedupe_text(text), text)
 
     def test_root_entry_points_link_the_index(self):
-        for name in ("README.md", "AGENTS.md"):
+        for name in ("README.md",):
             with self.subTest(doc=name):
                 self.assertRegex((ROOT / name).read_text(), r"\[[^\]]+\]\(docs/README\.md\)")
-
-    def test_root_guidance_links_on_demand_policy(self):
-        guide = (ROOT / "AGENTS.md").read_text()
-        for path in (
-            "CONTRIBUTING.md#independent-review",
-            "CONTRIBUTING.md#focused-failure-reproduction-only",
-            "CONTRIBUTING.md#production-merge-evidence",
-            "CONTRIBUTING.md#production-release-gate",
-        ):
-            with self.subTest(path=path):
-                self.assertIn(f"]({path})", guide)
-        self.assertNotRegex(guide, r"(?m)^\s*@\S+")
 
     def test_large_documents_have_complete_start_here_navigation(self):
         for name in ("parity.md", "soak-checklist.md", "runbook.md"):

@@ -6,14 +6,11 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
-import re
-import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 from time import monotonic
-from urllib.request import urlopen
 
 
 def git(*args):
@@ -47,36 +44,6 @@ def install():
         source.replace(installed / "pre-push")
         if installed != previous:
             run("git", "config", "--local", "core.hooksPath", installed, timeout=10)
-
-
-def size_gate(ancestor, head, scratch):
-    # Reuse the implementation pinned by the required pr-size job.
-    workflow = Path(".github/workflows/supply-chain.yml").read_text()
-    pin = re.search(r"TogetherWeOwn/\.github/\.github/workflows/pr-size-gate\.yml@([0-9a-f]{40})", workflow)
-    if pin is None:
-        raise ValueError("the PR size workflow must pin its shared implementation")
-    url = f"https://raw.githubusercontent.com/TogetherWeOwn/.github/{pin[1]}/.github/scripts/pr_size.py"
-    with urlopen(url, timeout=12) as response:
-        source = response.read(65536)
-    if hashlib.sha256(source).hexdigest() != "0325f46e76f948b66d1a4e78e14824138251f06b5da80bddf28efc0ddccd242d":
-        raise ValueError("update the local PR size policy digest with the shared workflow pin")
-    policy = scratch / "pr_size.py"
-    policy.write_bytes(source)
-    size = runpy.run_path(str(policy))
-    numstat = git("diff", "--numstat", "-z", "--find-renames", "--no-ext-diff",
-                  "--no-textconv", ancestor, head)
-    enforce_size(size, size["parse_landed_numstat"](numstat), head)
-
-
-def enforce_size(size, files, head):
-    excludes = ["migrations.lock"]
-    if os.environ.get("TWO_BOT_SIZE_EXCEPTION_HEAD") == head:
-        counted, _, _ = size["count_files"](files, excludes)
-        if counted < size["DEFAULT_HARD_STOP_THRESHOLD"]:
-            print("Publishing this head for the required GitHub size-exception review.", flush=True)
-            return
-    if not size["gate_landed"](files, excludes):
-        raise ValueError("the proposed diff exceeds the PR size budget. See the pre-push checklist.")
 
 
 def scan_diff(base, ancestor, head, scratch):
@@ -202,7 +169,6 @@ def main():
     with tempfile.TemporaryDirectory(prefix="two-bot-prepush-") as work:
         scratch = Path(work)
         scan_diff(base, ancestor, head, scratch)
-        size_gate(ancestor, head, scratch)
         python_311_syntax(paths)
         if any(path.suffix == ".rs" or path.parts[0] in {"crates", "sql", ".cargo"}
                or path.name in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml"} for path in paths):

@@ -379,7 +379,7 @@ class SupplyChainTests(unittest.TestCase):
         self.assertIn('docker image rm "$IMAGE"', supply)
         self.assertEqual(supply.count("cache-dir: ${{ runner.temp }}/trivy-cache"), 4)
         self.assertEqual(supply.count("cache: false"), 4)
-        # Folded pr-lint + gitleaks gate (TOG-11810) shares its filename
+        # Gitleaks gate (TOG-11810) shares its filename
         # with the pre-fold SBOM workflow; assert on our renamed file plus
         # the callers that reference it.
         for name in ["check", "release", "sbom", "supply-chain"]:

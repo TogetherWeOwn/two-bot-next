@@ -124,7 +124,7 @@ Run `check` in parallel with the DB and SBOM jobs.
 - Change `check` to `needs: [job-inputs]` and drop its three "require
   ... to pass" steps for `parity-docs`, `self-role-store` and
   `supply-chain` (`check.yml` lines 166–176 on `8f119e1c`); `ci-ok`
-  carries them. `scripts/ci/test_required_checks.py` pins the single
+  carries them. the required-checks contract test pins the single
   `ci-ok` aggregator's needs, result mapping and verdict evaluation,
   and `check`'s `job-inputs` need. Its `REQUIRED` set now matches the
   live rules (`ci-ok`, `pr-lint`, `gitleaks`), and the legacy duplicate
@@ -153,7 +153,7 @@ integration, property and doc tests), `ignored-db-stores` and
 `ignored-db-runtime` (the `--ignored` database suites, and the two backup
 CLI regressions in the stores lane). Every lane needs only `job-inputs`;
 the single `ci-ok` aggregate gates all of them, including the always-run
-`container-inputs` selector. `scripts/ci/test_required_checks.py` runs the
+`container-inputs` selector. the required-checks contract test runs the
 aggregate for every job, result and selector combination and pins the
 explicit exemption for advisory image smoke.
 

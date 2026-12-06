@@ -164,9 +164,9 @@ class TreeReuseReplayTests(unittest.TestCase):
         for reason, (job_rows, run) in cases.items():
             with self.subTest(reason=reason):
                 self.assertNoReuse(self.decide(head, main_sha, job_rows, run), reason.split(" (")[0])
-        # Exempt jobs never decide: advisory smoke may fail, evidence may still run.
+        # Exempt jobs never decide: advisory smoke may fail.
         self.assertNoReuse(self.decide(head, main_sha, latest={"run_attempt": 2}), "changed during the lookup")
-        rows = jobs(**{"container smoke": "failure"}) + [{"name": "ci-evidence", "run_attempt": 1}]
+        rows = jobs(**{"container smoke": "failure"})
         self.assertEqual(self.decide(head, main_sha, rows)["reuse"], "true")
 
     def test_commit_shape_and_pr_association_are_strict(self):

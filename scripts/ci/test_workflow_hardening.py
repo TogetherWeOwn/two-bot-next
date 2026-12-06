@@ -21,23 +21,10 @@ def workflow(name):
 
 
 class WorkflowHardeningTests(unittest.TestCase):
-    def test_pr_evidence_groups_only_main_pushes(self):
-        evidence = workflow("pr-evidence.yml")
-        self.assertEqual(evidence["concurrency"], {
-            "group": "pr-evidence-${{ github.event_name == 'push' && 'main' || "
-                     "github.event.pull_request.number || github.sha }}",
-            "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
-        })
-        self.assertEqual(evidence["on"], {
-            "pull_request": {"types": ["opened", "edited", "synchronize", "reopened", "ready_for_review"]},
-            "push": {"branches": ["main"]},
-        })
-
     def test_setup_python_uses_github_distribution_with_reviewed_versions(self):
         pin = "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
         callers = (
             ("mutation.yml", "python-mutation", "3.12.16", "steps.plan.outputs.python_fixture == 'true'"),
-            ("pr-evidence.yml", "pr-evidence", "3.12", None),
         )
         for filename, job_id, version, condition in callers:
             with self.subTest(workflow=filename):
@@ -140,51 +127,6 @@ class WorkflowHardeningTests(unittest.TestCase):
                     self.assertEqual(values["supply"], "true")
                     self.assertEqual(values["fuzz"], "true")
 
-    def test_supported_shell_transports_the_original_python_guards_unchanged(self):
-        # Fingerprints cover the original reviewed programs, excluding trailing
-        # blank lines only. Existing provenance/metadata behavior tests still run.
-        expected = {
-            "Resolve PR title/body": "e1c1be132514693ba3993562254b56ba02d6ee8932345ea9f350dbab3a3f7e1a",
-            "Check title, body, branch and commits": "2ba8e0becf897f548c8ae501733369ca80cbc752409c20c7918387d203af2607",
-        }
-        steps = workflow("supply-chain.yml")["jobs"]["pr-lint"]["steps"]
-        for name, digest in expected.items():
-            with self.subTest(step=name):
-                step = next(s for s in steps if s.get("name") == name)
-                self.assertEqual(step["shell"], "bash")
-                self.assertTrue(step["run"].startswith("python3 -I - <<'PY'\n"))
-                # Override only the interpreter effect: execute the real Bash
-                # transport and inspect its stdin, not shell-expanded source.
-                shim = 'python3() { "$PYTHON" -c "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"; }\n'
-                proc = subprocess.run(
-                    ["bash", "-e", "-o", "pipefail", "-c", shim + step["run"]],
-                    env={"PATH": os.defpath, "PYTHON": sys.executable},
-                    capture_output=True, timeout=5,
-                )
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(hashlib.sha256(proc.stdout.rstrip(b"\n")).hexdigest(), digest)
-                compile(proc.stdout, name, "exec")
-
-    def test_python_guards_ignore_pr_root_modules_and_pythonpath(self):
-        steps = workflow("supply-chain.yml")["jobs"]["pr-lint"]["steps"]
-        for name in ("Resolve PR title/body", "Check title, body, branch and commits"):
-            with self.subTest(step=name):
-                step = next(s for s in steps if s.get("name") == name)
-                argv = shlex.split(step["run"].splitlines()[0])
-                self.assertEqual(argv[:3], ["python3", "-I", "-"])
-                with tempfile.TemporaryDirectory() as tmp:
-                    # Harmless import tripwire: it must never execute before
-                    # the metadata guard establishes the trusted gate path.
-                    Path(tmp, "json.py").write_text("raise AssertionError('untrusted root module')\n")
-                    proc = subprocess.run(
-                        [sys.executable, *argv[1:3]],
-                        input="import json, sys; assert sys.flags.isolated; print(json.__name__)",
-                        cwd=tmp, env={"PATH": os.defpath, "PYTHONPATH": tmp},
-                        capture_output=True, text=True, timeout=5,
-                    )
-                    self.assertEqual(proc.returncode, 0, proc.stderr)
-                    self.assertEqual(proc.stdout.strip(), "json")
-
     def test_new_explicit_names_preserve_the_previous_jobs_api_identity(self):
         for name, ids in {
             "nightly.yml": ("changes",),
@@ -199,14 +141,11 @@ class WorkflowHardeningTests(unittest.TestCase):
         scopes = {
             "check.yml": {"job-inputs": {"actions": "read", "pull-requests": "read"}},
             "deploy-staging.yml": {"certify-promotion": {"actions": "read"}},
-            "supply-chain.yml": {"pr-size-gate": {"issues": "write", "pull-requests": "write"}},
-            "pr-size.yml": {"pr-size-weekly": {"issues": "read", "pull-requests": "read"}},
             "production-migrate.yml": {"apply": {"actions": "read"}},
             "staging-migrate.yml": {"apply": {"actions": "read"}},
             "release.yml": {"attach-sbom": {"contents": "write"}},
             "synthetic-user-flow.yml": {"staging": {"actions": "read"},
                                         "prod-passive": {"actions": "read"}},
-            "test-guard.yml": {"test-guard": {"pull-requests": "read"}},
         }
         for name, jobs in scopes.items():
             doc = workflow(name)

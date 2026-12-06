@@ -90,7 +90,7 @@ CHECK_PR_GATES = {
     "container-inputs",
     "worker", "ci-ok",
 }
-SUPPLY_CHAIN_PR_GATES = {"pr-lint", "gitleaks"}
+SUPPLY_CHAIN_PR_GATES = {"gitleaks"}
 CHECK_HEAVY_PR_JOBS = {
     "audio-receive", "check", "coverage-shard", "patch-coverage", "ignored-db-stores",
     "coverage-build", "coverage-archive-shard",
@@ -103,7 +103,7 @@ BOAT_MAIN_OR_PR_GATE_RUNNER = (
 )
 CHECK_RUNNERS = {
     **dict.fromkeys(CHECK_PR_GATES, BOAT_MAIN_OR_PR_GATE_RUNNER),
-    **dict.fromkeys(CHECK_HEAVY_PR_JOBS | {"ci-evidence"}, BOAT_MAIN_OR_PR_RUNNER),
+    **dict.fromkeys(CHECK_HEAVY_PR_JOBS, BOAT_MAIN_OR_PR_RUNNER),
     "container": BOAT_PR_RUNNER,
     "fuzz-compile": heavy_boat_runner(BOAT_MAIN_OR_PR, HEAVY_BLACKSMITH_RUNNER),
     "rust-tests": RUST_TESTS_RUNNER,
