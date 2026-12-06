@@ -1,0 +1,2696 @@
+name: deploy-production
+run-name: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.release_plan_run_id != '' && format('attendance release plan {0}', inputs.release_plan_run_id) || 'deploy-production' }}
+
+# Production deploy and rollback, plus automatic promotion of green staging.
+# Triggers: manual dispatch, a completed deploy-staging run on main
+# (`workflow_run`), and a daily schedule backstop. Never runs on push or
+# pull_request. For new source, staging admits the completed exact-main CI
+# build before deployment. The daily backstop retries if a newer CI attempt
+# is pending at promotion time. An automatic run promotes what a manual dispatch with
+# an empty `sha` would: the commit of the latest successful deploy-staging
+# run on main (merges supersede pending staging deploys, so the newest main
+# SHA is rarely staged), after a 30-minute soak past the staging-green time.
+# A green staging completion does NOT promote its own run SHA: a re-run of an
+# older staging run must never downgrade production, so the guard re-selects
+# the latest successful staging commit. Automatic runs skip green when the
+# target is already live (production /readyz reports the SHA), when the live
+# revision already contains the target (an older build must never replace a
+# newer one), when the dedicated automatic-promotion disable is set, when the
+# hold variable is still in the future, or when the triggering staging run
+# did not succeed. Manual dispatches (deploy, rollback, live-SHA takeover)
+# ignore both the disable and the hold, so recovery never waits on them. The
+# guard job refuses
+# a SHA that is not on main with a successful full `Check` verdict and
+# `worker check` from the latest ci.yml run/current attempt, plus a
+# successful deploy-staging run whose exact-SHA user-flow synthetic job
+# succeeded in the same attempt, except that a rollback (Worker version +
+# container image) never needs staging history, and a live-SHA takeover
+# redeploy (`allow_unstaged` with `takeover`) waives it when the operator
+# confirms the SHA is live. A pre-deploy schema gate then runs the
+# read-only production-migrate plan on the guarded SHA and refuses a new
+# build whose migrations are ahead of the production ledger (rollback and
+# live-SHA redeploy waive it: they serve no new schema), and a pre-deploy
+# role gate runs the read-only `two-bot db roles verify` on the same binding
+# and refuses a new build whose grants lag the migrations (same waivers: a
+# rollback re-serves grants its build already held). The guard also refuses
+# when the `production` Environment is missing or unprotected: a job that
+# names a missing Environment makes GitHub create it with no reviewers, which
+# would remove the human gate. Automatic promotion additionally needs
+# `vars.PRODUCTION_AUTO_APPROVE` true (or Environment reviewers, which pause
+# the run for approval): without either, the guard refuses. With automated
+# approval and no reviewers, a rollback runs only when its whole target
+# (version, image, sha) is a verified rollback snapshot of a recent
+# deploy-production run. A deploy always takes over ownership (only the
+# explicit `cutover_hold` input keeps the fence held). Fault switches have no
+# input or execution path here; daily recovery proofs run only on staging.
+# The 30-minute automatic promotion soak runs outside the deploy-production
+# lane. The schema and role gates start after soak evidence and release-apply
+# resolve, even when ordinary deploys skip release-apply. The `recheck` job
+# reads the disable, the hold and the live revision after those gates and
+# skips green if any of them now rule out promotion. A
+# regression gate (`staging-soak-evidence` plus a step in `production`)
+# compares the soaked candidate on staging with production before any
+# mutation: no journey that passes on production may fail on staging, and
+# staging's REST 5xx ratio may not exceed max(1.5 x production's, 5%). A
+# failed gate after a takeover auto-rolls back to the pre-deploy snapshot
+# (Worker version AND container image) and still fails the run. Runbook:
+# docs/production-deploy.md.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] promotion notifier only: the guard re-resolves the SHA from the API and refuses unless it is on origin/main with green Check, worker check and a successful deploy-staging run, in the protected production Environment
+    workflows: [deploy-staging]
+    types: [completed]
+    branches: [main]
+  # Daily backstop: promotes a staged-then-soaked commit the workflow_run
+  # missed (skipped/dropped trigger, hold expiry, incident pause). Off-minute
+  # so fleet cron does not bunch on the hour.
+  schedule:
+    - cron: "42 7 * * *"
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Full 40-hex commit on main with green Check and worker check in the latest CI attempt, plus deploy-staging (waived for rollback and for allow_unstaged live-SHA redeploys). Empty promotes the commit of the latest successful deploy-staging run on main"
+        required: false
+        type: string
+        default: ""
+      rollback:
+        description: "Worker version ID to roll back to; empty deploys the SHA"
+        required: false
+        type: string
+        default: ""
+      image:
+        description: "Previous container image digest URL to restore (rollback only; from the failed run's rollback snapshot)"
+        required: false
+        type: string
+        default: ""
+      allow_unstaged:
+        description: "Redeploy the currently live SHA with takeover when deploy-staging history aged out; requires takeover true and never applies to a new build"
+        required: false
+        type: boolean
+        default: false
+      takeover:
+        description: "Rollback mode: read and confirm ownership after the restore. Deploy mode ALWAYS takes over (a manual deploy can never leave production fenced); only cutover_hold skips it"
+        required: false
+        type: boolean
+        default: true
+      cutover_hold:
+        description: "B4 cutover hold only: deploy WITHOUT the ownership takeover so the fence stays held (production stays fenced until the cutover lead takes over). Deploy mode only"
+        required: false
+        type: boolean
+        default: false
+      enable_event_social:
+        description: Upload both production event-social secrets with the explicitly pinned deployment
+        required: false
+        type: boolean
+        default: false
+      enable_statbot_capture:
+        description: Enable the Statbot event-store capture flags for this exact staged production deployment
+        type: boolean
+        default: false
+      statbot_budget_run_id:
+        description: Exact main pipeline capture budget run ID (capture only)
+        type: string
+
+      release_plan_run_id:
+        description: "Protected attendance release only: attempt-one reviewed production plan run ID"
+        type: string
+        default: ""
+      release_pins:
+        description: "Protected attendance release only: exact archive, image, prior pair and restore proof digest as JSON"
+        type: string
+        default: ""
+      release_recovery_run_id:
+        description: "Interrupted attendance apply only: supply just the terminal originating attempt-one run ID"
+        type: string
+        default: ""
+
+permissions: {}
+
+# The protected manual release holds the lane through every protected job.
+# Ordinary workflows use a run-local group here;
+# only the `production` job below holds the
+# `deploy-production` lane (through its post-deploy watch). The guard, gates, soak and recheck jobs run outside it, so a sleeping automatic promotion can never queue an
+# operator rollback behind it. The lane keeps more than one pending
+# slot, so the `recheck` job skips an automatic run while an operator
+# dispatch is active — otherwise the automatic `production` job would enter
+# the lane alongside queued recovery work. A
+# dispatch queued in the seconds between the recheck and the lane entry is
+# covered by the in-lane recheck.
+
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && (inputs.release_plan_run_id != '' || inputs.release_recovery_run_id != '') && 'deploy-production' || format('deploy-production-run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  guard:
+    name: sha guard
+    # Runner routing: see the note on `check` in ci.yml.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # compare API: ancestry of the SHA on main
+      actions: read # deploy-staging runs and the Environment's protection
+      checks: read # full `Check` verdict and `worker check` runs on the SHA
+    outputs:
+      sha: ${{ steps.guard.outputs.sha }}
+      mode: ${{ steps.guard.outputs.mode }}
+      version: ${{ steps.guard.outputs.version }}
+      restore_image: ${{ steps.guard.outputs.restore_image }}
+      takeover: ${{ steps.guard.outputs.takeover }}
+      allow_unstaged: ${{ steps.guard.outputs.allow_unstaged }}
+      skip: ${{ steps.guard.outputs.skip }}
+      soak_seconds: ${{ steps.guard.outputs.soak_seconds }}
+      auto: ${{ steps.guard.outputs.auto }}
+      green_at: ${{ steps.guard.outputs.green_at }}
+      staging_run_id: ${{ steps.guard.outputs.staging_run_id }}
+      staging_attempt: ${{ steps.guard.outputs.staging_attempt }}
+      protected_release: ${{ steps.guard.outputs.protected_release }}
+      enable_event_social: ${{ steps.guard.outputs.enable_event_social }}
+      enable_statbot_capture: ${{ steps.guard.outputs.enable_statbot_capture }}
+    steps:
+      - name: Refuse unverified SHA or unprotected Environment
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Inputs travel through env, never into the script text. On
+          # workflow_run/schedule triggers there is no dispatch payload:
+          # every dispatch input below evaluates to empty and the script
+          # applies the automatic-promotion defaults instead.
+          SHA: ${{ inputs.sha }}
+          RELEASE_PLAN_ID: ${{ inputs.release_plan_run_id }}
+          RELEASE_PINS: ${{ inputs.release_pins }}
+          RELEASE_RECOVERY_RUN_ID: ${{ inputs.release_recovery_run_id }}
+          ROLLBACK: ${{ inputs.rollback }}
+          IMAGE: ${{ inputs.image }}
+          ALLOW_UNSTAGED: ${{ inputs.allow_unstaged }}
+          TAKEOVER: ${{ inputs.takeover }}
+          # B4 cutover hold: the only way a deploy skips the takeover.
+          CUTOVER_HOLD: ${{ inputs.cutover_hold }}
+          ENABLE_EVENT_SOCIAL: ${{ inputs.enable_event_social }}
+          ENABLE_STATBOT_CAPTURE: ${{ inputs.enable_statbot_capture }}
+          STATBOT_BUDGET_RUN_ID: ${{ inputs.statbot_budget_run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW_RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WORKFLOW_RUN_UPDATED_AT: ${{ github.event.workflow_run.updated_at }}
+          WORKFLOW_RUN_PATH: ${{ github.event.workflow_run.path }}
+          # Promotion hold with expiry (repo/org variable, ISO-8601 UTC):
+          # automatic runs skip green while now is before it. Empty means
+          # no hold. Manual dispatch ignores it.
+          HOLD_UNTIL: ${{ vars.PRODUCTION_AUTO_PROMOTE_HOLD_UNTIL }}
+          # Dedicated non-expiring automatic-new-build disable: exactly
+          # "true" skips every automatic run green (workflow_run and
+          # schedule). Any other value (including unset/empty) is off.
+          # Manual dispatch ignores it, so rollback and live-SHA takeover
+          # are preserved.
+          AUTO_DISABLED: ${{ vars.PRODUCTION_AUTO_PROMOTE_DISABLED }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          # Exactly "true" replaces the human Environment reviewer with
+          # automated evidence (latest deploy-staging run on the SHA is green).
+          AUTO_APPROVE: ${{ vars.PRODUCTION_AUTO_APPROVE }}
+        shell: python3 {0}
+        run: |
+          import datetime
+          import io, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, zipfile, zlib
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          event = os.environ.get("EVENT_NAME", "")
+          if event not in ("workflow_dispatch", "workflow_run", "schedule"):
+              print(f"::error::Refusing production run: unexpected trigger {event or 'unknown'} "
+                    "(this workflow runs on dispatch, staging completion or schedule only)")
+              sys.exit(1)
+          # Automatic promotion (staging completion or the daily backstop) is
+          # exactly the empty-sha manual dispatch: the latest green staging
+          # commit, with takeover so the owned probes can certify it. A
+          # routine automatic deploy leaves nothing held: without takeover
+          # the gate below keeps failing on fenced answers.
+          auto = event in ("workflow_run", "schedule")
+          skip = ""
+          soak_seconds = 0
+          staging_conclusion = ""
+          sha = os.environ.get("SHA", "").strip().lower()
+          version = os.environ.get("ROLLBACK", "").strip().lower()
+          image = os.environ.get("IMAGE", "").strip()
+          if auto:
+              # No inputs on automatic triggers: a rollback or image input
+              # here refuses, because recovery is always an explicit
+              # operator dispatch, never an automatic run.
+              if version or image:
+                  print("::error::Refusing production run: rollback inputs never apply to an automatic run")
+                  sys.exit(1)
+              takeover, allow_unstaged = "true", "false"
+              if event == "workflow_run":
+                  run_sha = os.environ.get("WORKFLOW_RUN_SHA", "").strip().lower()
+                  if not re.fullmatch(r"[0-9a-f]{40}", run_sha):
+                      print("::error::Refusing production run: "
+                            "the completed staging run carries no verifiable head SHA")
+                      sys.exit(1)
+                  if os.environ.get("WORKFLOW_RUN_PATH", "").split("@")[0] != ".github/workflows/deploy-staging.yml":
+                      print("::error::Refusing production run: unexpected workflow completion")
+                      sys.exit(1)
+                  staging_conclusion = os.environ.get("WORKFLOW_RUN_CONCLUSION", "")
+                  if staging_conclusion != "success":
+                      skip = "staging-not-green"
+                      sha = run_sha
+                  # A green completion promotes the LATEST successful staging
+                  # deploy (the empty-sha path below), never the triggering
+                  # run's SHA: a re-run of an older staging run must not
+                  # downgrade production over a newer live build.
+          else:
+              takeover = os.environ.get("TAKEOVER", "")
+              allow_unstaged = os.environ.get("ALLOW_UNSTAGED", "")
+          cutover_hold = os.environ.get("CUTOVER_HOLD", "")
+          mode = "rollback" if version else "deploy"
+          auto_approve = os.environ.get("AUTO_APPROVE") == "true"
+          # Only GitHub Actions may vouch for a check run: another app with
+          # checks:write could otherwise post a green run named `Check`.
+          # `Check` (ci.yml) passes only when every CI job passed or was rightly skipped.
+          ACTIONS_APP_ID = "15368"
+          REQUIRED_CHECKS = ("Check", "worker check")
+
+          def refuse(reason):
+              print(f"::error::Refusing production {mode}: {reason}")
+              sys.exit(1)
+
+          def api(path, what, **query):
+              args = ["gh", "api", "--method", "GET", path]
+              for key, value in query.items():
+                  args += ["-f", f"{key}={value}"]
+              try:
+                  return json.loads(subprocess.check_output(args, text=True))
+              except (subprocess.CalledProcessError, ValueError):
+                  refuse(f"could not read {what} from the GitHub API; failing closed")
+
+          def production_environment():
+              settings = api(f"repos/{repo}/environments/production", "the production Environment")
+              reviewers = sum(
+                  len(rule.get("reviewers") or [])
+                  for rule in settings.get("protection_rules") or []
+                  if rule.get("type") == "required_reviewers"
+              )
+              if not reviewers and not auto_approve:
+                  refuse("the production Environment has no required reviewers")
+              return settings, reviewers
+
+          def require_production_main_policy(settings):
+              policy = settings.get("deployment_branch_policy") or {}
+              if not policy.get("custom_branch_policies"):
+                  refuse("the production Environment must restrict deployments to main")
+              branches = api(
+                  f"repos/{repo}/environments/production/deployment-branch-policies",
+                  "the production deployment branch policies",
+              ).get("branch_policies", [])
+              if [(b.get("type", "branch"), b.get("name")) for b in branches] != [("branch", "main")]:
+                  refuse("the production Environment must allow deployments from main only")
+
+          release_plan = os.environ.get("RELEASE_PLAN_ID", "")
+          release_pins = os.environ.get("RELEASE_PINS", "")
+          recovery_run = os.environ.get("RELEASE_RECOVERY_RUN_ID", "")
+          enable_event_social = os.environ.get("ENABLE_EVENT_SOCIAL") == "true"
+          enable_statbot_capture = os.environ.get("ENABLE_STATBOT_CAPTURE") == "true"
+          if (enable_event_social or enable_statbot_capture) and (
+              event != "workflow_dispatch" or repo != "TogetherWeOwn/two-bot-next"
+              or os.environ.get("GITHUB_REPOSITORY_ID") != "1396224242"
+              or os.environ.get("GITHUB_REF") != "refs/heads/main"
+              or os.environ.get("GITHUB_REF_PROTECTED") != "true"
+              or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"
+              or os.environ.get("AUTO_DISABLED") != "true"
+              or not re.fullmatch(r"[a-f0-9]{40}", os.environ.get("SHA", ""))
+              or version or image or allow_unstaged != "false" or takeover != "true"
+              or cutover_hold != "false" or release_plan or release_pins or recovery_run
+          ):
+              control = "event-social" if enable_event_social else "Statbot capture"
+              refuse(f"{control} requires a fresh protected, staged, exact-SHA deploy with automatic promotion disabled")
+          if enable_statbot_capture and enable_event_social:
+              refuse("Statbot capture requires a dedicated deployment")
+          budget_run = os.environ.get("STATBOT_BUDGET_RUN_ID", "")
+          if enable_statbot_capture:
+              if not re.fullmatch(r"[1-9][0-9]{0,19}", budget_run):
+                  refuse("Statbot capture requires an exact main capture-budget run")
+              # TODO(owner): pipeline-benchmark.yml left with the old setup layer, so a
+              # Statbot capture deploy refuses here until it is restored or this gate changes.
+              base = f"repos/{repo}/actions/runs/{budget_run}"
+              budget = api(base, "the Statbot capture-budget run")
+              if (budget.get("head_sha") != sha or budget.get("head_branch") != "main"
+                      or budget.get("event") != "workflow_dispatch"
+                      or budget.get("path") != ".github/workflows/pipeline-benchmark.yml"
+                      or budget.get("run_attempt") != 1 or budget.get("conclusion") != "success"
+                      or (budget.get("head_repository") or {}).get("full_name") != repo):
+                  refuse("Statbot capture-budget run does not qualify this exact source")
+              jobs = api(f"{base}/attempts/1/jobs", "the Statbot capture-budget job").get("jobs", [])
+              if not any(j.get("name") == "capture-budget" and j.get("conclusion") == "success" for j in jobs):
+                  refuse("Statbot capture-budget job did not pass")
+          elif budget_run:
+              refuse("Statbot capture-budget evidence applies only to capture deployments")
+          if recovery_run:
+              mode = "interrupted-recovery"
+              if (event != "workflow_dispatch" or repo != "TogetherWeOwn/two-bot-next"
+                      or os.environ.get("GITHUB_REPOSITORY_ID") != "1396224242"
+                      or os.environ.get("GITHUB_REF") != "refs/heads/main"
+                      or os.environ.get("GITHUB_REF_PROTECTED") != "true"
+                      or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"
+                      or not re.fullmatch(r"[1-9][0-9]{0,19}", recovery_run)
+                      or any(os.environ.get(key) for key in ("SHA", "ROLLBACK", "IMAGE"))
+                      or release_plan or release_pins or takeover != "true"
+                      or allow_unstaged != "false" or cutover_hold != "false"):
+                  refuse("interrupted recovery requires a fresh protected main dispatch with only the original run ID")
+              if os.environ.get("AUTO_DISABLED") != "true":
+                  refuse("interrupted recovery requires automatic production promotion to be disabled")
+              # Verify protection before GitHub can create a missing Environment
+              # for the first job of the reusable workflow.
+              settings, _ = production_environment()
+              require_production_main_policy(settings)
+              # The reusable workflow authenticates the terminal origin and
+              # bound stop intent before any provider or database access.
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("mode=interrupted-recovery\n")
+              sys.exit(0)
+
+          if release_plan or release_pins:
+              if (event != "workflow_dispatch" or repo != "TogetherWeOwn/two-bot-next"
+                      or os.environ.get("GITHUB_REPOSITORY_ID") != "1396224242"
+                      or os.environ.get("GITHUB_REF") != "refs/heads/main"
+                      or os.environ.get("GITHUB_REF_PROTECTED") != "true"
+                      or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"
+                      or not re.fullmatch(r"[1-9][0-9]{0,19}", release_plan)
+                      or not release_pins or len(release_pins) > 2048
+                      or not re.fullmatch(r"[0-9a-f]{40}", os.environ.get("SHA", ""))
+                      or mode != "deploy" or allow_unstaged != "false" or takeover != "true"
+                      or cutover_hold != "false"):
+                  refuse("protected release requires a fresh manual exact-SHA staged takeover from protected main with both release inputs")
+              if os.environ.get("AUTO_DISABLED") != "true":
+                  refuse("protected release requires automatic production promotion to be disabled")
+
+          def staged_source(run):
+              title = run.get("display_title")
+              if isinstance(title, str) and title.startswith("reviewed staging source "):
+                  source = title.removeprefix("reviewed staging source ")
+                  if (re.fullmatch(r"[0-9a-f]{40}", source)
+                          and run.get("event") == "workflow_dispatch"
+                          and str(run.get("path") or "").split("@", 1)[0] == ".github/workflows/deploy-staging.yml"
+                          and run.get("head_branch") == "main"
+                          and (run.get("repository") or {}).get("full_name") == repo
+                          and (run.get("head_repository") or {}).get("full_name") == repo):
+                      return source
+                  return None
+              return run.get("head_sha")
+
+          def probe_readyz(worker_url):
+              """One live (status, body) read of a Worker's /readyz endpoint.
+
+              The guard's only live-production probe: both the live-SHA
+              waiver and the already-live check read through it. A truthful
+              503 while the gateway reconnects returns instead of raising,
+              so a parked build stays verdictable; any other transport
+              failure raises, and each caller decides whether that refuses
+              or skips.
+              """
+              request = urllib.request.Request(
+                  worker_url + "/readyz",
+                  headers={"User-Agent": "two-bot-next-production-rollout/1.0"},
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=10) as response:
+                      return response.status, response.read()
+              except urllib.error.HTTPError as error:
+                  if error.code != 503:
+                      raise
+                  return error.code, error.read()
+
+          if not sha and not version:
+              # Promote what staging last verified: merges keep landing on main
+              # and supersede pending staging deploys, so "the newest main SHA"
+              # is rarely staged. Every gate below still applies to this SHA.
+              staged = api(
+                  f"repos/{repo}/actions/workflows/deploy-staging.yml/runs", "the latest staging deploy",
+                  branch="main", status="success", per_page="1",
+              ).get("workflow_runs") or []
+              selected_source = staged_source(staged[0]) if staged else None
+              if not isinstance(selected_source, str):
+                  refuse("no successful deploy-staging run on main to promote")
+              sha = selected_source.strip().lower()
+              print(f"Promoting the latest successful staging deploy: {sha}")
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              # Accept an unambiguous 7-39 character hex prefix: resolve it to
+              # the full commit via the commits API, then run every downstream
+              # gate on that full SHA. An ambiguous/unknown prefix refuses with
+              # the exact accepted format (10-15 incident: short SHAs refused).
+              accepted = ("sha must be a full 40-character hex commit SHA "
+                          "or an unambiguous 7-40 character hex prefix")
+              if not re.fullmatch(r"[0-9a-f]{7,39}", sha):
+                  refuse(accepted)
+              short = sha
+              try:
+                  commit = json.loads(subprocess.check_output(
+                      ["gh", "api", "--method", "GET", f"repos/{repo}/commits/{short}"],
+                      text=True,
+                  ))
+              except (subprocess.CalledProcessError, ValueError):
+                  refuse(accepted)
+              raw = commit.get("sha", "") if isinstance(commit, dict) else ""
+              full = raw.strip().lower() if isinstance(raw, str) else ""
+              if not re.fullmatch(r"[0-9a-f]{40}", full) or not full.startswith(short):
+                  refuse(accepted)
+              sha = full
+          if version and not re.fullmatch(
+              r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", version
+          ):
+              refuse("rollback must be a Worker version ID (UUID)")
+          # Dispatch booleans arrive as "true"/"false" strings. Anything else
+          # fails closed: an unparsed takeover flag must never unpark the fence.
+          # Automatic runs preset both above (takeover with the deploy, never
+          # a staging-history waiver); the checks below still apply to them.
+          if takeover not in ("true", "false"):
+              refuse("takeover must be true or false")
+          if allow_unstaged not in ("true", "false"):
+              refuse("allow_unstaged must be true or false")
+          # A deploy ALWAYS takes over ownership, manual or automatic, unless
+          # the explicit B4 cutover hold asks to keep the fence held. The
+          # 10-20 13:31Z manual deploy without takeover left the new version
+          # fenced (503 ownership_fenced/not_owner) for 23 minutes. The
+          # takeover input no longer opts a deploy out of the takeover.
+          if cutover_hold not in ("", "true", "false"):
+              refuse("cutover_hold must be true or false")
+          if cutover_hold == "true":
+              if auto:
+                  refuse("cutover_hold never applies to an automatic run")
+              if mode != "deploy":
+                  refuse("cutover_hold applies to a deploy, never a rollback")
+          if mode == "deploy":
+              if takeover != "true" and cutover_hold != "true":
+                  print("::notice::takeover=false no longer skips the deploy takeover; "
+                        "the deploy takes over ownership (use cutover_hold true to keep the fence held)")
+              takeover = "false" if cutover_hold == "true" else "true"
+          # A rollback restores the Worker version AND the container image, so
+          # it names both explicitly. The digest is a content hash, safe to
+          # pass as an input. Deploy mode never takes an image.
+          if mode == "rollback":
+              # Digest-only: a mutable `:tag` prefix cannot pin the build.
+              if not re.fullmatch(
+                  r"registry\.cloudflare\.com/[^/:@\s]+/[^/:@\s]+@sha256:[0-9a-f]{64}", image
+              ):
+                  refuse("rollback needs the previous container image digest URL")
+          elif image:
+              refuse("image is a rollback-only input")
+          if allow_unstaged == "true":
+              if mode != "deploy":
+                  refuse("allow_unstaged applies to a deploy, never a rollback")
+              if takeover != "true":
+                  refuse("allow_unstaged needs takeover true (no cutover_hold): it re-serves the live build")
+              worker_url = os.environ.get("PRODUCTION_WORKER_URL", "").strip().rstrip("/")
+              parsed_url = urllib.parse.urlsplit(worker_url)
+              if parsed_url.scheme != "https" or not parsed_url.netloc or parsed_url.username:
+                  refuse("allow_unstaged needs a valid production Worker URL")
+              try:
+                  status, body = probe_readyz(worker_url)
+                  if status not in (200, 503):
+                      refuse(f"production /readyz returned unexpected status {status}")
+                  live_report = json.loads(body)
+              except (OSError, ValueError, urllib.error.URLError):
+                  refuse("could not read live production build revision; failing closed")
+              if not isinstance(live_report, dict) or live_report.get("build_revision") != sha:
+                  refuse("live production build revision does not match requested SHA")
+          if os.environ.get("GITHUB_REF") != "refs/heads/main":
+              refuse("dispatch this workflow from main only")
+          def skip_green(code, reason):
+              """Exit green with nothing promoted: no deploy job runs after this.
+
+              The next qualifying completion (or the daily backstop) promotes.
+              Every refusal still applies to runs that do not skip here.
+              """
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"sha={sha}\nmode={mode}\nversion=\nrestore_image=\n"
+                            f"takeover={takeover}\nallow_unstaged={allow_unstaged}\n"
+                            f"skip={code}\nsoak_seconds=0\n"
+                            f"auto={'true' if auto else 'false'}\ngreen_at=\n")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(
+                      "### Automatic production promotion skipped\n\n"
+                      f"- SHA: `{sha}`\n"
+                      f"- Reason: {reason}; nothing to promote\n"
+                  )
+              print(f"skipped: {code} {sha}")
+              sys.exit(0)
+
+          if skip:
+              skip_green(skip, f"the triggering deploy-staging run concluded `{staging_conclusion}`, not success")
+
+          # compare/{sha}...main is `ahead` or `identical` exactly when main
+          # contains the SHA, i.e. the SHA is an ancestor of origin/main.
+          compare = api(f"repos/{repo}/compare/{sha}...main", "the SHA's ancestry", per_page="1")
+          if compare.get("status") not in ("ahead", "identical"):
+              refuse(f"{sha} is not an ancestor of origin/main ({compare.get('status')})")
+
+          def collection(path, what, key, **query):
+              # SHA-filtered workflow searches are capped at 1,000 by GitHub.
+              # Enumerate pages, never assume the first returned run is newest.
+              found = []
+              for page in range(1, 11):
+                  result = api(path, what, per_page="100", page=str(page), **query)
+                  batch, count = result.get(key), result.get("total_count")
+                  if not isinstance(batch, list) or type(count) is not int or not 0 <= count <= 1000:
+                      refuse(f"could not enumerate {what}; failing closed")
+                  found.extend(batch)
+                  if len(found) == count:
+                      return found
+                  if not batch or len(found) > count:
+                      break
+              refuse(f"could not enumerate {what}; failing closed")
+
+          def latest_ci(pending_skips=False):
+              # Check is created only after its needs finish. Name-only queries
+              # can still return an old green aggregate during a newer run.
+              # Run numbers stay fixed on rerun; run_attempt increments:
+              # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
+              # Only main's push run is release evidence: the daily schedule
+              # diffs main against itself, so it must never stand in for it.
+              runs = collection(
+                  f"repos/{repo}/actions/workflows/ci.yml/runs", "ci.yml runs",
+                  "workflow_runs", head_sha=sha, event="push",
+              )
+              if not runs or any(
+                  run.get("head_sha") != sha or run.get("event") != "push" or any(
+                      type(run.get(key)) is not int or run[key] <= 0
+                      for key in ("id", "run_number")
+                  ) for run in runs
+              ):
+                  refuse(f"ci.yml has no verifiable latest run on {sha}")
+              newest = max(runs, key=lambda run: (run["run_number"], run["id"]))
+              current = api(f"repos/{repo}/actions/runs/{newest['id']}", "the latest ci.yml attempt")
+              if any(current.get(key) != newest.get(key) for key in ("id", "run_number", "head_sha")) or any(
+                  type(current.get(key)) is not int or current[key] <= 0
+                  for key in ("run_attempt", "check_suite_id")
+              ):
+                  refuse("could not verify the latest ci.yml attempt; failing closed")
+              if pending_skips and current.get("status") != "completed":
+                  skip_green("ci-pending", "ci.yml is still running on this SHA; the daily backstop retries")
+              if current.get("status") != "completed" or current.get("conclusion") != "success":
+                  refuse(f"ci.yml latest run/attempt has no successful completed verdict on {sha}")
+              return current
+
+          # Automatic runs skip green while CI is still running (the 10-20
+          # race: 12 refusals); a completed red CI still refuses loudly.
+          ci = latest_ci(pending_skips=auto and mode == "deploy")
+          # The attempt endpoint provides check_run_url for each job, so an old
+          # aggregate or worker from another run/attempt cannot stand in for it.
+          # https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-specific-workflow-run-attempt
+          jobs = collection(
+              f"repos/{repo}/actions/runs/{ci['id']}/attempts/{ci['run_attempt']}/jobs",
+              "the latest ci.yml attempt's jobs", "jobs",
+          )
+          for name in REQUIRED_CHECKS:
+              selected = [job for job in jobs if job.get("name") == name]
+              if len(selected) != 1 or any(
+                  job.get("run_id") != ci["id"] or job.get("run_attempt") != ci["run_attempt"]
+                  or job.get("head_sha") != sha or not job.get("check_run_url")
+                  or job.get("status") != "completed" or job.get("conclusion") != "success"
+                  for job in selected
+              ):
+                  refuse(f"`{name}` has no successful completed job in the latest ci.yml attempt")
+              runs = api(
+                  f"repos/{repo}/commits/{sha}/check-runs", f"the `{name}` check runs",
+                  check_name=name, app_id=ACTIONS_APP_ID, filter="latest", per_page="100",
+              ).get("check_runs", [])
+              bound = [run for run in runs if (
+                  run.get("url") == selected[0]["check_run_url"] and run.get("head_sha") == sha
+                  and (run.get("check_suite") or {}).get("id") == ci["check_suite_id"]
+                  and run.get("name") == name and str((run.get("app") or {}).get("id")) == ACTIONS_APP_ID
+              )]
+              if len(bound) != 1 or any(
+                  run.get("status") != "completed" or run.get("conclusion") != "success"
+                  for run in bound
+              ):
+                  refuse(f"`{name}` has no successful completed run on {sha} bound to the latest ci.yml attempt")
+
+          # A rollback must never depend on staging history: its only
+          # requirements are the version that previously ran in prod (restored
+          # with takeover below) and this guard's ancestry/CI/Environment
+          # checks. A live-SHA takeover redeploy waives it the same way when
+          # the operator confirms the SHA is live.
+          needs_staging = mode == "deploy" and allow_unstaged != "true"
+          staging_run = None
+          if needs_staging:
+              # Immutable promotion needs the LATEST staging deploy of this SHA to be
+              # green: an older success cannot hide a newer failed or running deploy.
+              staging_path = f"repos/{repo}/actions/workflows/deploy-staging.yml/runs"
+              head_runs = collection(
+                  staging_path, "deploy-staging runs on the SHA",
+                  "workflow_runs", head_sha=sha, branch="main",
+              )
+              if any(
+                  run.get("head_sha") != sha or any(
+                      type(run.get(key)) is not int or run[key] <= 0 for key in ("id", "run_number")
+                  ) for run in head_runs
+              ):
+                  refuse(f"deploy-staging has no verifiable latest run on {sha}")
+              # Reviewed-source runs carry a different GitHub head SHA. Search
+              # past the 14-day artifact retention and GitHub's 35-day run
+              # limit (including wait/approval), since created_at precedes upload.
+              since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=50)).strftime("%Y-%m-%dT%H:%M:%SZ")
+              recent = collection(staging_path, "recent deploy-staging dispatches", "workflow_runs",
+                                  branch="main", event="workflow_dispatch", created=f">={since}")
+              reviewed_runs = [
+                  run for run in recent if staged_source(run) == sha
+                  and str(run.get("display_title") or "").startswith("reviewed staging source ")
+              ]
+              if any(not re.fullmatch(r"[0-9a-f]{40}", str(run.get("head_sha") or ""))
+                     or any(type(run.get(key)) is not int or run[key] <= 0 for key in ("id", "run_number"))
+                     for run in reviewed_runs):
+                  refuse(f"deploy-staging has no verifiable latest run on {sha}")
+              staging_runs = {run["id"]: run for run in head_runs if staged_source(run) == sha}
+              staging_runs.update({run["id"]: run for run in reviewed_runs})
+              if not staging_runs:
+                  refuse(f"deploy-staging has no successful run on {sha}")
+              def verified_proof(row):
+                  # A name alone cannot excuse red history. Only this workflow's
+                  # dispatch-only proof identity, exact attempt, and complete
+                  # expected failure + successful restore chain may be excluded.
+                  if row.get("display_title") != "staging rollback proof":
+                      return False
+                  current = api(f"repos/{repo}/actions/runs/{row['id']}", "the staging proof attempt")
+                  if any(current.get(key) != row.get(key) for key in ("id", "run_number", "head_sha")):
+                      return False
+                  if (current.get("display_title") != "staging rollback proof"
+                          or current.get("event") != "workflow_dispatch"
+                          or current.get("path", "").split("@")[0] != ".github/workflows/deploy-staging.yml"
+                          or current.get("head_branch") != "main"
+                          or (current.get("repository") or {}).get("full_name") != repo
+                          or (current.get("head_repository") or {}).get("full_name") != repo
+                          or current.get("status") != "completed" or current.get("conclusion") != "failure"
+                          or current.get("run_attempt") != 1):
+                      return False
+                  proof_jobs = collection(
+                      f"repos/{repo}/actions/runs/{row['id']}/attempts/1/jobs",
+                      "the staging proof jobs", "jobs",
+                  )
+                  deploy = [job for job in proof_jobs if any(
+                      step.get("name") == "Gate promotion on REST 5xx error rate"
+                      for step in job.get("steps", [])
+                  )]
+                  if len(deploy) != 1 or any(
+                      deploy[0].get(key) != expected for key, expected in {
+                          "run_id": row["id"], "run_attempt": 1, "head_sha": sha,
+                          "status": "completed", "conclusion": "failure",
+                      }.items()
+                  ):
+                      return False
+                  expected_steps = {
+                      "Snapshot the pre-deploy rollback state": "success",
+                      "Deploy to staging": "success",
+                      "Verify exact new rollout and serving Worker/container readiness": "success",
+                      "Gate promotion on REST 5xx error rate": "failure",
+                      "Auto-roll back Worker version and container image": "success",
+                      "Upload the rollout evidence": "success",
+                  }
+                  for name, outcome in expected_steps.items():
+                      steps = [step for step in deploy[0].get("steps", []) if step.get("name") == name]
+                      if len(steps) != 1 or steps[0].get("conclusion") != outcome:
+                          return False
+                  return True
+
+              staging_runs = [run for run in staging_runs.values() if not verified_proof(run)]
+              if not staging_runs:
+                  refuse(f"deploy-staging has no certification run on {sha}; proofs never certify a build")
+              staging_run = max(staging_runs, key=lambda run: (run["run_number"], run["id"]))
+              if staging_run.get("status") != "completed" or staging_run.get("conclusion") != "success":
+                  refuse(f"the latest deploy-staging run on {sha} is not a completed success")
+              # The exact-SHA user-flow synthetic is a promotion prerequisite,
+              # not only a scheduled check: a green run whose synthetic job
+              # was skipped, renamed or ran in another attempt certifies nothing.
+              staging_attempt = staging_run.get("run_attempt")
+              reviewed = str(staging_run.get("display_title") or "").startswith("reviewed staging source ")
+              if type(staging_attempt) is not int or staging_attempt <= 0 or (reviewed and staging_attempt != 1):
+                  refuse(f"the latest deploy-staging run on {sha} carries no verifiable attempt")
+              staging_jobs = collection(
+                  f"repos/{repo}/actions/runs/{staging_run['id']}/attempts/{staging_attempt}/jobs",
+                  "the latest deploy-staging attempt's jobs", "jobs",
+              )
+              synthetic = [job for job in staging_jobs
+                           if job.get("name") == "staging user-flow synthetic (exact SHA)"]
+              if len(synthetic) != 1 or any(
+                  job.get("run_id") != staging_run["id"] or job.get("run_attempt") != staging_attempt
+                  or job.get("head_sha") != staging_run["head_sha"]
+                  or job.get("status") != "completed" or job.get("conclusion") != "success"
+                  for job in synthetic
+              ):
+                  refuse(f"the staging user-flow synthetic has no successful run on {sha} "
+                         "in the latest deploy-staging attempt")
+
+          SNAPSHOT_ARTIFACT = "production-rollback-snapshot"
+          SNAPSHOT_FILE = SNAPSHOT_ARTIFACT + ".json"
+          SNAPSHOT_MAX_AGE_SECONDS = 14 * 86400  # the artifact's retention-days
+          SNAPSHOT_MAX_BYTES = 65536
+          PRODUCTION_WORKFLOW = ".github/workflows/deploy-production.yml"
+
+          def verified_rollback_snapshot():
+              """The deploy-production run whose snapshot names exactly this rollback, or None.
+
+              Recovery must not wait for a human (the owner removed every
+              Environment reviewer by policy), so with automated approval a
+              rollback needs no reviewer when its whole target is a receipt
+              production itself recorded: a `production-rollback-snapshot`
+              artifact, at most 14 days old, uploaded by a deploy-production
+              run on main of this repository, whose complete provenance
+              (has_previous, provenance_complete) names this Worker version,
+              this image digest and this SHA. The rollback step still
+              validates that receipt against live Cloudflare state before any
+              restore, and the SHA still passed every ancestry/CI check above.
+              An unlistable artifact history refuses outright; anything
+              unreadable or unmatched returns None, and the human reviewer
+              refusal below then applies, as before.
+              """
+              # Enumerate every page and inspect every fresh snapshot: a match
+              # may sit behind a busy artifact history, and only an exact
+              # target match may approve. Newest first, as listed.
+              artifacts = collection(f"repos/{repo}/actions/artifacts",
+                                     "the production rollback snapshots",
+                                     "artifacts", name=SNAPSHOT_ARTIFACT)
+              now = time.time()
+              fresh = []
+              for artifact in artifacts:
+                  if not isinstance(artifact, dict) or artifact.get("name") != SNAPSHOT_ARTIFACT \
+                          or artifact.get("expired") is not False or type(artifact.get("id")) is not int:
+                      continue
+                  origin = artifact.get("workflow_run")
+                  if not isinstance(origin, dict) or type(origin.get("id")) is not int \
+                          or origin.get("head_branch") != "main" \
+                          or origin.get("repository_id") is None \
+                          or origin.get("head_repository_id") != origin.get("repository_id"):
+                      continue
+                  try:
+                      created = datetime.datetime.fromisoformat(
+                          str(artifact.get("created_at") or "").replace("Z", "+00:00"))
+                  except ValueError:
+                      continue
+                  if created.tzinfo is None or not 0 <= now - created.timestamp() <= SNAPSHOT_MAX_AGE_SECONDS:
+                      continue
+                  fresh.append((created.timestamp(), artifact))
+              fresh.sort(key=lambda item: item[0], reverse=True)
+              for _, artifact in fresh:
+                  try:
+                      blob = subprocess.check_output(
+                          ["gh", "api", "--method", "GET", f"repos/{repo}/actions/artifacts/{artifact['id']}/zip"])
+                      with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+                          if archive.getinfo(SNAPSHOT_FILE).file_size > SNAPSHOT_MAX_BYTES:
+                              continue
+                          receipt = json.loads(archive.read(SNAPSHOT_FILE))
+                  except (subprocess.CalledProcessError, OSError, KeyError, ValueError,
+                          zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error,
+                          EOFError, RuntimeError, NotImplementedError):
+                      continue
+                  if not isinstance(receipt, dict) or receipt.get("has_previous") is not True \
+                          or receipt.get("provenance_complete") is not True:
+                      continue
+                  target = (str(receipt.get("serving_version") or "").strip().lower(),
+                            str(receipt.get("serving_image") or "").strip(),
+                            str(receipt.get("serving_sha") or "").strip().lower())
+                  if target != (version, image, sha):
+                      continue
+                  run_id = artifact["workflow_run"]["id"]
+                  run = api(f"repos/{repo}/actions/runs/{run_id}", "the snapshot's production run")
+                  if (run.get("id") == run_id
+                          and str(run.get("path") or "").split("@")[0] == PRODUCTION_WORKFLOW
+                          and run.get("head_branch") == "main"
+                          and run.get("event") in ("workflow_dispatch", "workflow_run", "schedule")
+                          and (run.get("repository") or {}).get("full_name") == repo
+                          and (run.get("head_repository") or {}).get("full_name") == repo):
+                      return run_id
+              return None
+
+          settings, reviewers = production_environment()
+          # 10-20 13:31Z: with no reviewers the designed rollback dispatch was
+          # refused while production stayed fenced. A rollback whose target is
+          # a verified production snapshot needs no human (see above).
+          snapshot_run = verified_rollback_snapshot() if not reviewers and mode == "rollback" else None
+          if not reviewers and mode == "rollback" and snapshot_run is None:
+              refuse("the production Environment has no required reviewers and the rollback target matches "
+                     "no verified rollback snapshot of a deploy-production run on main in the last 14 days "
+                     "(take rollback, image and sha together from that run's rollback summary line)")
+          if not reviewers and not needs_staging and mode != "rollback":
+              # Automated approval vouches through staging history: the
+              # latest green deploy-staging run on this SHA. A live-SHA
+              # redeploy waives that history, so it still needs the human
+              # Environment reviewers even with auto-approve on.
+              refuse("the production Environment has no required reviewers for a staging-history waiver "
+                     "(add a required reviewer; auto-approve does not cover the live-SHA cure)")
+          require_production_main_policy(settings)
+
+          # Refuse a new run/rerun that appeared while the other guards were read.
+          fresh = latest_ci()
+          if any(fresh[key] != ci[key] for key in ("id", "run_attempt", "check_suite_id")):
+              refuse("ci.yml latest run/attempt changed during validation; retry after CI completes")
+
+          SOAK_SECONDS = 1800
+
+          def hold_until(raw):
+              """Parse the promotion-hold expiry, or refuse an unparseable one.
+
+              ISO-8601 with an explicit zone (`Z` or a numeric offset); a
+              bare timestamp without a zone refuses instead of assuming UTC.
+              """
+              text = (raw or "").strip()
+              if not text:
+                  return None
+              try:
+                  moment = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+              except ValueError:
+                  refuse("the promotion hold is not an ISO-8601 timestamp with a zone; "
+                         "clear it or set a valid expiry")
+              if moment.tzinfo is None:
+                  refuse("the promotion hold carries no time zone; set an explicit expiry")
+              return moment
+
+          def live_revision():
+              """The production build revision, or None when it cannot be read.
+
+              A probe failure is not a refusal here: the deploy-time gates
+              still judge the build. Only a revision that exactly matches the
+              guarded SHA proves the target is already live.
+              """
+              worker_url = os.environ.get("PRODUCTION_WORKER_URL", "").strip().rstrip("/")
+              parsed_url = urllib.parse.urlsplit(worker_url)
+              if parsed_url.scheme != "https" or not parsed_url.netloc or parsed_url.username:
+                  return None
+              try:
+                  status, body = probe_readyz(worker_url)
+                  if status not in (200, 503):
+                      return None
+                  live_report = json.loads(body)
+              except (OSError, ValueError, urllib.error.URLError):
+                  return None
+              if not isinstance(live_report, dict):
+                  return None
+              revision = live_report.get("build_revision")
+              return revision if isinstance(revision, str) else None
+
+          def live_contains(target, live):
+              """True when the live revision already contains the target.
+
+              A non-refusing compare read: an unknown live revision (or an
+              API failure) returns False, so the existing gates still judge
+              the build instead of refusing a deployable one.
+              """
+              try:
+                  compared = json.loads(subprocess.check_output(
+                      ["gh", "api", "--method", "GET",
+                       f"repos/{repo}/compare/{target}...{live}",
+                       "-f", "per_page=1"],
+                      text=True,
+                  ))
+              except (subprocess.CalledProcessError, ValueError):
+                  return False
+              if not isinstance(compared, dict):
+                  return False
+              return compared.get("status") in ("ahead", "identical")
+
+          def green_at_seconds():
+              """When the latest successful staging deploy of the SHA finished.
+
+              None when no timestamp is readable: the caller then soaks the
+              full window instead of skipping it.
+              """
+              raw = staging_run.get("updated_at") if staging_run else None
+              if not isinstance(raw, str) or not raw:
+                  return None
+              try:
+                  moment = datetime.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+              except ValueError:
+                  return None
+              if moment.tzinfo is None:
+                  return None
+              return moment.timestamp()
+
+          green_at_out = ""
+          if auto and mode == "deploy" and not skip:
+              # The dedicated non-expiring disable wins over every timed
+              # check: with it set, an automatic run (workflow_run or
+              # schedule) that otherwise passes the guard promotes no new
+              # build. Manual dispatch never reaches this branch (auto is
+              # false), so rollback and live-SHA takeover stay available.
+              if os.environ.get("AUTO_DISABLED", "") == "true":
+                  skip = "auto-promote-disabled"
+                  held = None
+              else:
+                  held = hold_until(os.environ.get("HOLD_UNTIL", ""))
+              now = time.time()
+              if skip == "auto-promote-disabled":
+                  pass
+              elif held is not None and now < held.timestamp():
+                  skip = f"held until {held.isoformat()}"
+              else:
+                  live = live_revision()
+                  if live == sha:
+                      skip = "live"
+                  elif (live and re.fullmatch(r"[0-9a-f]{40}", live)
+                          and live_contains(sha, live)):
+                      # The live build already contains the target: deploying
+                      # it would downgrade production (and serve older code
+                      # under newer migrations). Intentional downgrades stay
+                      # an explicit operator rollback, never automatic.
+                      skip = "older-than-live"
+                  elif allow_unstaged != "true":
+                      green_at = green_at_seconds()
+                      if green_at is None:
+                          soak_seconds = SOAK_SECONDS
+                      else:
+                          green_at_out = str(int(green_at))
+                          soak_seconds = max(0, SOAK_SECONDS - int(now - green_at))
+
+          if not skip and needs_staging and takeover == "true":
+              metrics_stamp = "32015a65ab67e2bb62c93f0f73211058a5dc84d4"  # first two_bot_build_info renderer
+              support = api(f"repos/{repo}/compare/{metrics_stamp}...{sha}", "scheduled-events watch support", per_page="1")
+              if support.get("status") not in ("ahead", "identical"):
+                  refuse("stage a newer source with stamped metrics before requesting a production takeover")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"sha={sha}\nmode={mode}\nversion={version}\nrestore_image={image}\n"
+                        f"takeover={takeover}\nallow_unstaged={allow_unstaged}\n"
+                        f"skip={skip}\nsoak_seconds={soak_seconds}\n"
+                        f"auto={'true' if auto else 'false'}\ngreen_at={green_at_out}\n"
+                        f"protected_release={'true' if release_plan else 'false'}\n"
+                        f"staging_run_id={staging_run['id'] if staging_run else ''}\n"
+                        f"staging_attempt={staging_run.get('run_attempt', '') if staging_run else ''}\n")
+              if enable_event_social:
+                  out.write("enable_event_social=true\n")
+              if enable_statbot_capture:
+                  out.write("enable_statbot_capture=true\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(
+                  f"### Production {mode} guard passed\n\n"
+                  f"- SHA: `{sha}` (on main; full `Check` verdict and `worker check` green"
+                  + ("; deploy-staging green" if needs_staging else "; staging history waived")
+                  + ")\n"
+                  f"- Full CI: ci.yml run `{ci['id']}`, attempt `{ci['run_attempt']}` (latest, completed/success)\n"
+                  + (
+                      f"- Staging user-flow synthetic: green on `{sha}` in deploy-staging run "
+                      f"`{staging_run['id']}`, attempt `{staging_run['run_attempt']}`\n"
+                      if staging_run else ""
+                  )
+                  + (
+                      f"- Approval: automated (PRODUCTION_AUTO_APPROVE), latest deploy-staging run `{staging_run['id']}` green\n"
+                      if auto_approve and needs_staging else ""
+                  )
+                  + (
+                      f"- Approval: automated rollback (no reviewer needed): target matches the verified "
+                      f"rollback snapshot of deploy-production run `{snapshot_run}`\n"
+                      if snapshot_run is not None else ""
+                  )
+                  + f"- Environment: `production`, {reviewers} required reviewer(s), main only\n"
+                  + (f"- Rollback target: Worker `{version}`, image `{image}`\n" if version else "")
+                  + ("- Staging history: waived for a rollback (never blocks recovery)\n"
+                     if mode == "rollback" else "")
+                  + ("- Staging history: waived for a live-SHA takeover redeploy (operator confirms the SHA is live)\n"
+                     if allow_unstaged == "true" else "")
+                  + ("- Takeover: on (P2/P3 run after the change; a deploy always takes over)\n"
+                     if takeover == "true"
+                     else "- Takeover: SKIPPED by cutover_hold: the ownership fence STAYS HELD and production "
+                          "answers 503 ownership_fenced until the B4 cutover takeover\n"
+                     if cutover_hold == "true"
+                     else "- Takeover: not requested (rollback: the restore step hands ownership; "
+                          "no post-restore ownership read)\n")
+                  + (f"- Trigger: automatic (`{event}`; takeover with the deploy so the owned probes certify it)\n"
+                     if auto else "- Trigger: manual dispatch\n")
+                  + (f"- Skip: `{skip}` (the run stays green; nothing is deployed)\n" if skip else "")
+                  + (f"- Soak: {soak_seconds}s until 30 min past the staging-green time\n"
+                     if auto and not skip and mode == "deploy" and allow_unstaged != "true" else "")
+              )
+          print(f"guard passed: {mode} {sha}")
+
+  # Pre-deploy schema-drift gate: a drifted production database fails this job
+  # (and, through `needs`, the deploy below) instead of crash-looping the new
+  # build at gateway startup. Read-only `production-migrate plan` through the
+  # no-reviewer `production-migrate-plan` environment binding; the expected
+  # host/database/branch pins are non-secret `vars.*` compared against that binding
+  # (never derived from it), so a wrong-target binding refuses instead of
+  # reading the wrong database. Drift is fixed by the manual
+  # production-migrate apply dispatch named in the failure, never by this
+  # workflow. Rollback and live-SHA takeover jobs skip this gate because they
+  # serve no new schema; production's condition accepts only those guard-validated
+  # modes, while ordinary deploys require this gate to succeed.
+  schema-gate:
+    name: prod schema drift gate (production-migrate plan)
+    needs: [guard, release-apply]
+    if: "!cancelled() && needs.guard.result == 'success' && (needs.guard.outputs.protected_release != 'true' || needs.release-apply.result == 'success') && needs.guard.outputs.mode == 'deploy' && needs.guard.outputs.allow_unstaged != 'true' && needs.guard.outputs.skip == ''"
+    permissions:
+      contents: read
+    environment: production-migrate-plan
+    # Runner routing: see the note on `check` in ci.yml.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Gate exactly the guarded SHA, not a newer main head.
+          ref: ${{ needs.guard.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Reviewed tooling runs from the workflow's own commit: a rollback
+          # (or live-SHA redeploy) targets an older SHA that predates these
+          # scripts, so the guarded checkout above may not contain them.
+          ref: ${{ github.sha }}
+          path: tooling
+          persist-credentials: false
+          fetch-depth: 1
+          # The schema gate imports schema_gate_common, which imports script_intake.
+          sparse-checkout: |
+            /scripts/ci/production_schema_gate.py
+            /scripts/ci/schema_gate_common.py
+            /scripts/script_intake.py
+          sparse-checkout-cone-mode: false
+      - name: Deploy SHA must be exact
+        env:
+          SOURCE_SHA: ${{ needs.guard.outputs.sha }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Build runner
+        run: cargo build -p two-bot-cutover --bin staging-migrate --locked
+      - name: Fail closed on schema drift
+        env:
+          # Must already exist as a production-migrate-plan environment secret; absent means refusal.
+          # Read-only login: the gate never applies and never reads the migrator binding.
+          TWO_BOT_PRODUCTION_PLAN_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_PLAN_DATABASE_URL }}
+          # Non-secret expected production identity (repo vars, Operator-owned;
+          # unset pins refuse): the gate refuses unless the secret binding
+          # matches these pins. Vars: TWO_BOT_PRODUCTION_HOST,
+          # TWO_BOT_PRODUCTION_DATABASE and TWO_BOT_PRODUCTION_BRANCH_ID
+          # (see docs/production-deploy.md).
+          TWO_BOT_PRODUCTION_HOST: ${{ vars.TWO_BOT_PRODUCTION_HOST }}
+          TWO_BOT_PRODUCTION_DATABASE: ${{ vars.TWO_BOT_PRODUCTION_DATABASE }}
+          TWO_BOT_PRODUCTION_BRANCH_ID: ${{ vars.TWO_BOT_PRODUCTION_BRANCH_ID }}
+          SOURCE_SHA: ${{ needs.guard.outputs.sha }}
+          MODE: ${{ needs.guard.outputs.mode }}
+          ALLOW_UNSTAGED: ${{ needs.guard.outputs.allow_unstaged }}
+        # `shell: bash` runs with `-eo pipefail`. The container's default `sh`
+        # has no pipefail, so a gate refusal piped anywhere would read green.
+        # `set -o pipefail` is belt-and-braces for the same guarantee if the
+        # shell key is ever re-targeted; the workflow-policy test pins both.
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 tooling/scripts/ci/production_schema_gate.py \
+            --binary ./target/debug/staging-migrate --source-sha "$SOURCE_SHA" \
+            --mode "$MODE" --allow-unstaged "$ALLOW_UNSTAGED"
+
+  capture-index:
+    needs: guard
+    outputs:
+      identify_armed: ${{ steps.index.outputs.identify_armed }}
+    if: needs.guard.outputs.enable_statbot_capture == 'true'
+    environment: production-migrate-plan
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require the valid production member identity index
+        id: index
+        env:
+          TWO_BOT_PRODUCTION_PLAN_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_PLAN_DATABASE_URL }}
+          TWO_BOT_PRODUCTION_HOST: ${{ vars.TWO_BOT_PRODUCTION_HOST }}
+          TWO_BOT_PRODUCTION_DATABASE: ${{ vars.TWO_BOT_PRODUCTION_DATABASE }}
+          TWO_BOT_PRODUCTION_BRANCH_ID: ${{ vars.TWO_BOT_PRODUCTION_BRANCH_ID }}
+        run: python3 scripts/ci/statbot_capture_gate.py index >> "$GITHUB_OUTPUT"
+
+  # Pre-deploy role-drift gate: a production database whose grants lag the
+  # migrations fails this job (and, through `needs`, the deploy below)
+  # instead of crash-looping the new build at gateway startup with SQLSTATE
+  # 42501 (the 2026-10-16 incident: migrations 0424-0441 applied, role plan
+  # never reapplied, schema gate green). Read-only `two-bot db roles verify`
+  # through the no-reviewer `production-migrate-plan` environment binding (a
+  # login holding only the read-only plan group); the expected
+  # host/database/branch pins are non-secret `vars.*` compared against that
+  # binding (never derived from it), so a wrong-target binding refuses
+  # instead of reading the wrong database. Drift is fixed by the operator
+  # reapplying the full role plan (`two-bot db roles plan`) until `verify`
+  # reads 0, never by this workflow. Rollback and live-SHA takeover jobs skip
+  # this gate because they serve no new-table grants; production's condition
+  # accepts only those guard-validated modes, while ordinary deploys require
+  # this gate to succeed.
+  roles-gate:
+    name: prod role drift gate (two-bot db roles verify)
+    needs: [guard, release-apply]
+    if: "!cancelled() && needs.guard.result == 'success' && (needs.guard.outputs.protected_release != 'true' || needs.release-apply.result == 'success') && needs.guard.outputs.mode == 'deploy' && needs.guard.outputs.allow_unstaged != 'true' && needs.guard.outputs.skip == ''"
+    permissions:
+      contents: read
+    environment: production-migrate-plan
+    # Runner routing: see the note on `check` in ci.yml.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Gate exactly the guarded SHA, not a newer main head.
+          ref: ${{ needs.guard.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Reviewed tooling runs from the workflow's own commit: a rollback
+          # (or live-SHA redeploy) targets an older SHA that predates these
+          # scripts, so the guarded checkout above may not contain them.
+          ref: ${{ github.sha }}
+          path: tooling
+          persist-credentials: false
+          fetch-depth: 1
+          # Keep the role verifier and its local Python imports together.
+          sparse-checkout: |
+            /scripts/ci/roles_gate.py
+            /scripts/ci/production_schema_gate.py
+            /scripts/ci/staging_schema_gate.py
+            /scripts/ci/schema_gate_common.py
+            /scripts/script_intake.py
+          sparse-checkout-cone-mode: false
+      - name: Deploy SHA must be exact
+        env:
+          SOURCE_SHA: ${{ needs.guard.outputs.sha }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Build runner
+        run: cargo build -p two-bot --bin two-bot --locked
+      - name: Fail closed on role drift
+        env:
+          # Must already exist as a production-migrate-plan environment secret; absent means refusal.
+          # Read-only login: the gate never applies and never reads the migrator binding.
+          TWO_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_PLAN_DATABASE_URL }}
+          # Non-secret expected production identity (repo vars, Operator-owned;
+          # unset pins refuse): the gate refuses unless the secret binding
+          # matches these pins. Vars: TWO_BOT_PRODUCTION_HOST,
+          # TWO_BOT_PRODUCTION_DATABASE and TWO_BOT_PRODUCTION_BRANCH_ID
+          # (see docs/production-deploy.md).
+          TWO_BOT_PRODUCTION_HOST: ${{ vars.TWO_BOT_PRODUCTION_HOST }}
+          TWO_BOT_PRODUCTION_DATABASE: ${{ vars.TWO_BOT_PRODUCTION_DATABASE }}
+          TWO_BOT_PRODUCTION_BRANCH_ID: ${{ vars.TWO_BOT_PRODUCTION_BRANCH_ID }}
+          MODE: ${{ needs.guard.outputs.mode }}
+          ALLOW_UNSTAGED: ${{ needs.guard.outputs.allow_unstaged }}
+        # `shell: bash` runs with `-eo pipefail`. The container's default `sh`
+        # has no pipefail, so a gate refusal piped anywhere would read green.
+        # `set -o pipefail` is belt-and-braces for the same guarantee if the
+        # shell key is ever re-targeted; the workflow-policy test pins both.
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 tooling/scripts/ci/roles_gate.py \
+            --binary ./target/debug/two-bot --target production \
+            --expected-host "$TWO_BOT_PRODUCTION_HOST" --expected-database "$TWO_BOT_PRODUCTION_DATABASE" \
+            --expected-branch-id "$TWO_BOT_PRODUCTION_BRANCH_ID" \
+            --mode "$MODE" --allow-unstaged "$ALLOW_UNSTAGED"
+
+  # One canonical staging lock spans startup, baseline, a fresh full live
+  # interval, final regression evidence and release. Historical staging-green
+  # age is not live soak credit. Only this job holds staging: production and
+  # its rollback dispatch remain independent of the staging queue.
+  soak:
+    name: bounded live staging soak and regression evidence
+    needs: guard
+    if: needs.guard.outputs.skip == '' && needs.guard.outputs.mode == 'deploy' && needs.guard.outputs.allow_unstaged != 'true'
+    permissions:
+      contents: read
+      actions: read # deploy-staging runs: which build the serving revision still promotes
+    uses: ./.github/workflows/staging-soak.yml
+    with:
+      sha: ${{ needs.guard.outputs.sha }}
+      auto: ${{ needs.guard.outputs.auto }}
+      full_soak: ${{ needs.guard.outputs.auto == 'true' || (github.event_name == 'workflow_dispatch' && needs.guard.outputs.takeover == 'true' && needs.guard.outputs.allow_unstaged != 'true') }}
+      staging_run_id: ${{ needs.guard.outputs.staging_run_id }}
+      staging_attempt: ${{ needs.guard.outputs.staging_attempt }}
+    secrets: {STAGING_OWNERSHIP_CONTROL_TOKEN: "${{ secrets.STAGING_OWNERSHIP_CONTROL_TOKEN }}", STAGING_METRICS_SCRAPE_TOKEN: "${{ secrets.STAGING_METRICS_SCRAPE_TOKEN }}",
+              TWO_VOICE_SYNTHETIC_BOT_TOKEN: "${{ secrets.TWO_VOICE_SYNTHETIC_BOT_TOKEN }}"}
+
+  # Publish only the completed bounded job's verdict; no live staging reads
+  # can escape its lock. Failure, cancellation or unconfirmed release blocks it.
+  staging-soak-evidence:
+    name: staging soak evidence for the regression gate
+    needs: [guard, soak]
+    if: "!cancelled() && needs.guard.result == 'success' && needs.guard.outputs.skip == '' && needs.guard.outputs.mode == 'deploy' && needs.guard.outputs.allow_unstaged != 'true' && github.run_attempt == 1 && needs.soak.result == 'success'"
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.judge.outputs.skip }}
+      evidence: ${{ steps.judge.outputs.evidence }}
+    steps:
+      - name: Publish the completed bounded staging verdict
+        id: judge
+        env:
+          SKIP: ${{ needs.soak.outputs.skip }}
+          EVIDENCE: ${{ needs.soak.outputs.evidence }}
+        shell: python3 {0}
+        run: |
+          import json, os
+
+          evidence = os.environ["EVIDENCE"]
+          # Validate single-line JSON before writing an Actions output. Never
+          # turn absent evidence into a green promotion after failed cleanup.
+          if not isinstance(json.loads(evidence), dict) or "\n" in evidence or "\r" in evidence:
+              raise SystemExit("invalid bounded staging evidence")
+          skip = os.environ["SKIP"]
+          if "\n" in skip or "\r" in skip:
+              raise SystemExit("invalid bounded staging skip")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"skip={skip}\nevidence={evidence}\n")
+
+  # Pre-deploy recheck for automatic runs: the guard's hold and live checks
+  # can go stale during the soak and subsequent gate builds. It waits for
+  # the soak and both gates, so the fresh read happens before the deploy: a hold
+  # set mid-run, an already-live target, a target the live build already
+  # contains, or an active operator dispatch skips green instead of deploying
+  # through the incident.
+  # Manual dispatches skip this job (they ignore the hold, and a live-SHA
+  # redeploy is a legitimate manual cure). A cancelled run never rechecks:
+  # `!cancelled()` still bypasses skipped gates for rollback and live-SHA
+  # redeploys, while a cancelled soak or gate fails closed into a skipped
+  # production job.
+  recheck:
+    name: pre-deploy hold and live recheck (automatic runs only)
+    needs: [guard, soak, schema-gate, roles-gate, staging-soak-evidence]
+    if: "!cancelled() && needs.guard.result == 'success' && needs.guard.outputs.skip == '' && needs.guard.outputs.mode == 'deploy' && needs.guard.outputs.auto == 'true' && (needs.soak.result == 'success' || needs.soak.result == 'skipped') && needs.schema-gate.result == 'success' && needs.roles-gate.result == 'success' && needs.staging-soak-evidence.result == 'success' && needs.staging-soak-evidence.outputs.skip == ''"
+    permissions:
+      contents: read # compare API: whether the live revision contains the target
+      actions: read # workflow runs: whether an operator dispatch is active
+    # Runner routing: see the note on `check` in ci.yml.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.recheck.outputs.skip }}
+    steps:
+      - &automatic_recheck
+        name: Re-read the promotion hold and the live revision
+        if: needs.guard.outputs.auto == 'true'
+        id: recheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.guard.outputs.sha }}
+          # Promotion hold with expiry (repo/org variable, ISO-8601 UTC):
+          # skip green while now is before it. Empty means no hold.
+          HOLD_UNTIL: ${{ vars.PRODUCTION_AUTO_PROMOTE_HOLD_UNTIL }}
+          # Dedicated non-expiring automatic-new-build disable, re-read
+          # before the deploy: exactly "true" skips green without expiry.
+          # Automatic runs only (this job never runs for manual dispatch).
+          AUTO_DISABLED: ${{ vars.PRODUCTION_AUTO_PROMOTE_DISABLED }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+        shell: python3 {0}
+        run: |
+          import datetime, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ.get("SHA", "").strip().lower()
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              print(f"::error::Refusing pre-deploy recheck: unexpected guarded SHA {sha or 'empty'}")
+              sys.exit(1)
+          skip = ""
+
+          def refuse(reason):
+              print(f"::error::Refusing pre-deploy recheck: {reason}")
+              sys.exit(1)
+
+          def recheck_hold_until(raw):
+              """Parse the promotion-hold expiry, or refuse an unparseable one.
+
+              Same rule as the guard: ISO-8601 with an explicit zone (`Z` or a
+              numeric offset); a bare timestamp without a zone refuses instead
+              of assuming UTC.
+              """
+              text = (raw or "").strip()
+              if not text:
+                  return None
+              try:
+                  moment = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+              except ValueError:
+                  refuse("the promotion hold is not an ISO-8601 timestamp with a zone; "
+                         "clear it or set a valid expiry")
+              if moment.tzinfo is None:
+                  refuse("the promotion hold carries no time zone; set an explicit expiry")
+              return moment
+
+          def recheck_live_revision():
+              """The production build revision, or None when it cannot be read.
+
+              Never a refusal here: an unreadable revision falls through and
+              the deploy proceeds under the guard's gates.
+              """
+              worker_url = os.environ.get("PRODUCTION_WORKER_URL", "").strip().rstrip("/")
+              parsed_url = urllib.parse.urlsplit(worker_url)
+              if parsed_url.scheme != "https" or not parsed_url.netloc or parsed_url.username:
+                  return None
+              request = urllib.request.Request(
+                  worker_url + "/readyz",
+                  headers={"User-Agent": "two-bot-next-production-rollout/1.0"},
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=10) as response:
+                      status, body = response.status, response.read()
+              except urllib.error.HTTPError as error:
+                  if error.code != 503:
+                      return None
+                  status, body = error.code, error.read()
+              except (OSError, urllib.error.URLError):
+                  return None
+              if status not in (200, 503):
+                  return None
+              try:
+                  live_report = json.loads(body)
+              except ValueError:
+                  return None
+              if not isinstance(live_report, dict):
+                  return None
+              revision = live_report.get("build_revision")
+              return revision if isinstance(revision, str) else None
+
+          def recheck_live_contains(target, live):
+              """True when the live revision already contains the target.
+
+              A non-refusing compare read: an unknown live revision (or an
+              API failure) returns False, so the deploy proceeds under the
+              guard's gates instead of refusing a deployable build.
+              """
+              try:
+                  compared = json.loads(subprocess.check_output(
+                      ["gh", "api", "--method", "GET",
+                       f"repos/{repo}/compare/{target}...{live}",
+                       "-f", "per_page=1"],
+                      text=True,
+                  ))
+              except (subprocess.CalledProcessError, ValueError):
+                  return False
+              if not isinstance(compared, dict):
+                  return False
+              return compared.get("status") in ("ahead", "identical")
+
+          def recheck_dispatch_state():
+              """Whether an operator dispatch of this workflow is active.
+
+              Returns "active" when any workflow_dispatch run is
+              queued, waiting or in progress, "idle" when none is, and
+              "unreadable" when the runs cannot be listed — which also skips,
+              so a blind run never risks the lane. The backstop retries the
+              promotion on the next staging completion or daily run.
+              """
+              try:
+                  runs = json.loads(subprocess.check_output(
+                      ["gh", "api", "--method", "GET",
+                       f"repos/{repo}/actions/workflows/deploy-production.yml/runs",
+                       "-f", "event=workflow_dispatch", "-f", "per_page=20"],
+                      text=True,
+                  ))
+              except (subprocess.CalledProcessError, ValueError):
+                  return "unreadable"
+              if not isinstance(runs, dict) or not isinstance(runs.get("workflow_runs"), list):
+                  return "unreadable"
+              for run in runs["workflow_runs"]:
+                  if not isinstance(run, dict):
+                      return "unreadable"
+                  if run.get("status") in ("queued", "waiting", "in_progress",
+                                           "requested", "pending"):
+                      return "active"
+              return "idle"
+
+          # The dedicated non-expiring disable is checked first: a disable
+          # set while gates built or the soak slept still skips green,
+          # with no expiry to outlast.
+          if os.environ.get("AUTO_DISABLED", "") == "true":
+              skip = "auto-promote-disabled"
+              held = None
+          else:
+              held = recheck_hold_until(os.environ.get("HOLD_UNTIL", ""))
+          now = time.time()
+          if skip == "auto-promote-disabled":
+              pass
+          elif held is not None and now < held.timestamp():
+              skip = f"held until {held.isoformat()}"
+          else:
+              dispatch = recheck_dispatch_state()
+              if dispatch == "active":
+                  skip = "operator-dispatch-active"
+              elif dispatch == "unreadable":
+                  skip = "dispatch-check-unreadable"
+              else:
+                  if os.environ.get("MODE") == "deploy":
+                      with open(os.path.join(os.environ["RUNNER_TEMP"], "production-rollback-snapshot.json")) as snapshot:
+                          live = json.load(snapshot)["serving_sha"]
+                      if not re.fullmatch(r"[0-9a-f]{40}", live or ""):
+                          refuse("serving SHA absent from the production snapshot")
+                  else:
+                      live = recheck_live_revision()
+                  if live == sha:
+                      skip = "live"
+                  elif (live and re.fullmatch(r"[0-9a-f]{40}", live)
+                          and recheck_live_contains(sha, live)):
+                      skip = "older-than-live"
+
+          if skip and os.environ.get("MODE") == "deploy":
+              refuse(skip)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"skip={skip}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              if skip:
+                  summary.write(
+                      "### Automatic production promotion recheck skipped\n\n"
+                      f"- SHA: `{sha}`\n"
+                      f"- Reason: `{skip}` (the run stays green; nothing is deployed)\n"
+                  )
+              else:
+                  summary.write(
+                      "### Pre-deploy recheck passed\n\n"
+                      f"- SHA: `{sha}` (no hold set; no dispatch active; "
+                      "target neither live nor older than live)\n"
+                  )
+          print(f"recheck: {'skipped: ' + skip if skip else 'passed'} {sha}")
+
+  # A successful guard can deliberately promote nothing. Expose that decision
+  # as a named job/check and a receipt: run conclusion alone is not deployment
+  # evidence. This has no environment, secrets, checkout or deployment authority.
+  promotion-skipped:
+    name: production promotion skipped (${{ needs.guard.outputs.skip || needs.recheck.outputs.skip }})
+    needs: [guard, recheck]
+    if: always() && needs.guard.result == 'success' && (needs.guard.outputs.skip != '' || (needs.recheck.result == 'success' && needs.recheck.outputs.skip != ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      outcome: ${{ steps.report.outputs.outcome }}
+      reason: ${{ steps.report.outputs.reason }}
+    steps:
+      - name: Report no deployment
+        id: report
+        env:
+          SHA: ${{ needs.guard.outputs.sha }}
+          REASON: ${{ needs.guard.outputs.skip || needs.recheck.outputs.skip }}
+          RECEIPT: ${{ runner.temp }}/production-promotion-skipped.json
+        shell: python3 {0}
+        run: |
+          import json, os
+
+          reason, sha = os.environ["REASON"], os.environ["SHA"]
+          receipt = {"outcome": "skipped", "reason": reason, "sha": sha,
+                     "run_id": os.environ["GITHUB_RUN_ID"],
+                     "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
+          with open(os.environ["RECEIPT"], "w", encoding="utf-8") as out:
+              json.dump(receipt, out)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"outcome=skipped\nreason={reason}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"### No production deployment\n\n- Outcome: `skipped`\n"
+                            f"- Reason: `{reason}`\n- Target SHA: `{sha}`\n"
+                            "- A successful workflow conclusion is not a deployment receipt.\n")
+          print(f"::warning::Production promotion skipped: {reason}; nothing deployed ({sha})")
+      - name: Upload skipped promotion receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-promotion-skipped-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production-promotion-skipped.json
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  release-plan:
+    name: Production release / Read the fresh production plan
+    needs: [guard, staging-soak-evidence]
+    if: github.repository_id == '1396224242' && github.ref_protected && github.run_attempt == 1 && needs.guard.outputs.protected_release == 'true' && needs.guard.outputs.skip == '' && needs.staging-soak-evidence.outputs.skip == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production-migrate-plan
+    permissions: &release-permissions
+      contents: read
+      actions: read
+      checks: read
+    env:
+      RELEASE_SHA: ${{ needs.guard.outputs.sha }}
+      RELEASE_PLAN_ID: ${{ inputs.release_plan_run_id }}
+      RELEASE_PINS: ${{ inputs.release_pins }}
+    outputs:
+      runner-artifact-id: ${{ steps.release-runner.outputs.artifact-id }}
+      runner-sha256: ${{ steps.build.outputs.sha256 }}
+      target-fingerprint: ${{ steps.release-target.outputs.target-fingerprint }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "${{ github.sha }}", persist-credentials: false, fetch-depth: 0}
+      - name: Compare the candidate migrations and role policy and build the trusted runner
+        id: build
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$RELEASE_SHA" HEAD
+          git diff --exit-code "$RELEASE_SHA" HEAD -- crates/cutover/migrations crates/store/migrations \
+            sql/database_role_matrix.sql sql/verify_database_roles.sql sql/web_v1.sql crates/store/sql/web_v1.sql >/dev/null
+          cargo build -p two-bot-cutover --bin staging-migrate --locked
+          checksum=$(sha256sum target/debug/staging-migrate)
+          printf 'sha256=%s\n' "${checksum%% *}" >> "$GITHUB_OUTPUT"
+      - name: Retain the forward runner before stopping the writer
+        id: release-runner
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-release-runner-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/debug/staging-migrate
+          if-no-files-found: error
+          retention-days: 14
+      - name: Read both production migration ledgers
+        id: release-target
+        env:
+          PRODUCTION_HOST: ${{ vars.TWO_BOT_PRODUCTION_HOST }}
+          PRODUCTION_DATABASE: ${{ vars.TWO_BOT_PRODUCTION_DATABASE }}
+          PRODUCTION_BRANCH_ID: ${{ vars.TWO_BOT_PRODUCTION_BRANCH_ID }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUNNER: ${{ github.workspace }}/target/debug/staging-migrate
+          TWO_BOT_PRODUCTION_PLAN_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_PLAN_DATABASE_URL }}
+        run: python3 scripts/production_release.py plan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-release-fresh-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production-release/fresh-plan.json
+          if-no-files-found: error
+          retention-days: 14
+
+  release-prepare:
+    name: Production release / Prepare and stop the prior pair
+    needs: [guard, release-plan, staging-soak-evidence]
+    if: github.run_attempt == 1 && success()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: {name: production, deployment: false}
+    permissions: *release-permissions
+    env: &release-env
+      RELEASE_SHA: ${{ needs.guard.outputs.sha }}
+      RELEASE_PLAN_ID: ${{ inputs.release_plan_run_id }}
+      RELEASE_PINS: ${{ inputs.release_pins }}
+      RELEASE_TARGET_FINGERPRINT: ${{ needs.release-plan.outputs.target-fingerprint }}
+    outputs:
+      epoch: ${{ steps.preflight.outputs.epoch }}
+      stopped: ${{ steps.release-stop.outputs.ack }}
+    steps:
+      - &release-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "${{ github.sha }}", persist-credentials: false, fetch-depth: 1}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: {node-version: 22, package-manager-cache: false}
+      - name: Install pinned Wrangler for the rollback image preflight
+        working-directory: wrangler
+        run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: production-release-fresh-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production-release
+      - name: Verify forward release preflight
+        id: preflight
+        env: &release-provider-env
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN }}
+        run: python3 scripts/production_release.py prepare
+      - name: Verify the approved staging archive without copying the image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          STAGING_RUN_ID: ${{ needs.guard.outputs.staging_run_id }}
+          STAGING_ATTEMPT: ${{ needs.guard.outputs.staging_attempt }}
+          APPROVED_ARCHIVE: ${{ steps.preflight.outputs.archive }}
+          APPROVED_IMAGE: ${{ steps.preflight.outputs.image }}
+        run: |
+          set -euo pipefail
+          python3 scripts/bot_promotion.py admit --sha "$RELEASE_SHA" \
+            --run-id "$STAGING_RUN_ID" --attempt "$STAGING_ATTEMPT" --account-id "$CLOUDFLARE_ACCOUNT_ID" \
+            --out "$RUNNER_TEMP/bot-promotion" --verify-only \
+            --approved-archive "$APPROVED_ARCHIVE" --approved-image "$APPROVED_IMAGE"
+      - name: Gate the protected release on regression against the live baseline
+        env:
+          PROD_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          METRICS_SCRAPE_TOKEN: ${{ secrets.PRODUCTION_METRICS_SCRAPE_TOKEN }}
+          STAGING_EVIDENCE: ${{ needs.staging-soak-evidence.outputs.evidence }}
+        run: |
+          set -euo pipefail
+          probe=0
+          python3 scripts/prod_passive_probe.py --evidence "$RUNNER_TEMP/production-release/baseline-probe.json" || probe=$?
+          test "$probe" -le 1
+          node wrangler/scripts/rest-5xx-counters.mjs --metrics-url "$PRODUCTION_WORKER_URL" \
+            --user-agent "two-bot-next-production-rollout/1.0" --out "$RUNNER_TEMP/production-release/baseline-counters.json"
+          python3 scripts/promotion_regression_gate.py compare --staging-evidence "$STAGING_EVIDENCE" \
+            --probe "$RUNNER_TEMP/production-release/baseline-probe.json" \
+            --counters "$RUNNER_TEMP/production-release/baseline-counters.json" \
+            --sha "$RELEASE_SHA" --out "$RUNNER_TEMP/production-release/regression-gate.json"
+      - name: Retain the exact recovery stop intent
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-release-stop-intent-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production-release/production-release-stop-intent.json
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+      - name: Confirm the exact stopped writer
+        id: release-stop
+        env: *release-provider-env
+        run: python3 scripts/production_release.py stop
+      - name: Retain the protected preflight and stopped-writer evidence
+        if: always() && steps.preflight.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-release-prepare-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/production-release/production-release-stop-intent.json
+            ${{ runner.temp }}/production-release/stopped.json
+            ${{ runner.temp }}/production-release/regression-gate.json
+          if-no-files-found: error
+          retention-days: 14
+
+  release-apply:
+    name: Production release / Apply the approved schema
+    needs: [guard, release-plan, release-prepare]
+    if: github.run_attempt == 1 && success()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production-migrate-apply
+    permissions: *release-permissions
+    env: *release-env
+    outputs:
+      artifact-id: ${{ steps.release-forward.outputs.artifact-id }}
+      archive-sha256: ${{ steps.release-forward.outputs.artifact-digest }}
+    steps:
+      - *release-checkout
+      - name: Validate the protected forward runner pins
+        env:
+          ARTIFACT_ID: ${{ needs.release-plan.outputs.runner-artifact-id }}
+          RUNNER_SHA256: ${{ needs.release-plan.outputs.runner-sha256 }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ && "$RUNNER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+      - name: Download the prebuilt protected forward runner
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.release-plan.outputs.runner-artifact-id }}
+          path: ${{ runner.temp }}/production-release-runner
+          merge-multiple: true
+      - name: Verify the prebuilt forward runner checksum
+        env:
+          RUNNER_SHA256: ${{ needs.release-plan.outputs.runner-sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/production-release-runner"
+          test -f staging-migrate && test ! -L staging-migrate
+          printf '%s  staging-migrate\n' "$RUNNER_SHA256" | sha256sum --check --strict
+          chmod u+x staging-migrate
+      - name: Apply the protected forward transaction
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PREFLIGHT_EPOCH: ${{ needs.release-prepare.outputs.epoch }}
+          RELEASE_STOPPED: ${{ needs.release-prepare.outputs.stopped }}
+          RELEASE_RUNNER: ${{ runner.temp }}/production-release-runner/staging-migrate
+          TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL }}
+        run: python3 scripts/production_release.py apply
+      - name: Upload the verified forward result
+        id: release-forward
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-release-forward-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production-release/production-release-forward.json
+          if-no-files-found: error
+          retention-days: 14
+
+  production:
+    name: wrangler ${{ needs.guard.outputs.mode }} + readyz gate
+    needs: [guard, soak, recheck, schema-gate, roles-gate, staging-soak-evidence, release-plan, release-prepare, release-apply, capture-index]
+    # `!cancelled()` (not `always()`): a cancelled run must never deploy, while
+    # skipped gates still bypass for rollback and live-SHA redeploys. The soak
+    # must have succeeded or been skipped (a failed soak fails closed: no bake,
+    # no deploy), and a skipped recheck counts only for manual runs — an
+    # automatic run always needs a fresh recheck pass with no skip.
+    if: "!cancelled() && needs.guard.result == 'success' && needs.guard.outputs.mode != 'interrupted-recovery' && needs.guard.outputs.skip == '' && (needs.guard.outputs.protected_release != 'true' || needs.release-apply.result == 'success') && (needs.soak.result == 'success' || needs.soak.result == 'skipped') && ((needs.guard.outputs.auto != 'true' && needs.recheck.result == 'skipped') || (needs.recheck.result == 'success' && needs.recheck.outputs.skip == '')) && (needs.guard.outputs.mode == 'rollback' || needs.guard.outputs.allow_unstaged == 'true' || (needs.schema-gate.result == 'success' && needs.roles-gate.result == 'success' && needs.staging-soak-evidence.result == 'success' && needs.staging-soak-evidence.outputs.skip == '')) && (needs.guard.outputs.enable_statbot_capture != 'true' || needs.capture-index.result == 'success')"
+    # The protected status read shares the deploy-production lane.
+    # Outside this job, the guard, gates, soak and recheck
+    # jobs carry no concurrency, so recovery
+    # dispatches are never queued behind a sleeping promotion. The lane keeps
+    # pending recoveries, preserving their place,
+    # so automatic runs recheck for an active operator dispatch first and skip
+    # instead of entering the lane behind one.
+    concurrency:
+      group: ${{ inputs.release_plan_run_id != '' && format('deploy-production-release-job-{0}', github.run_id) || github.run_attempt != 1 && needs.guard.outputs.mode != 'rollback' && needs.guard.outputs.allow_unstaged != 'true' && format('deploy-production-refused-{0}-{1}', github.run_id, github.run_attempt) || 'deploy-production' }}
+      cancel-in-progress: false
+      queue: max
+    # Runner routing: see the note on `check` in ci.yml.
+    runs-on: ubuntu-latest
+    # Sized for the worst case: a ~442 s deploy, a failing readyz gate
+    # (~15 min of polls), the error-rate gate (~4 min of live scrapes) and
+    # the auto-rollback budget (600 s image + 900 s gate), then the 30 min
+    # post-deploy watch (plus its final-window grace) and a second rollback
+    # budget. The 30 min soak sleeps in its own job, outside this cap. A
+    # tighter cap can cancel the run mid-rollback and leave production fenced.
+    timeout-minutes: 150
+    # The human gate: this job waits for the Environment's required
+    # reviewers. The guard job refused to get here without them, unless
+    # vars.PRODUCTION_AUTO_APPROVE is true and either the latest staging
+    # deploy of this exact SHA is green or (rollback) the whole rollback
+    # target is a verified production rollback snapshot.
+    environment: production
+    permissions:
+      contents: read
+      checks: read # verify the independent App approval for a protected release
+      actions: read # fetch the exact immutable staging artifact by ID
+      deployments: write # derive the deploy ID from today's production Deployments, then record this one
+    outputs:
+      release-worker: ${{ steps.release-version.outputs.worker }}
+    env:
+      SHA: ${{ needs.guard.outputs.sha }}
+      MODE: ${{ needs.guard.outputs.mode }}
+      TARGET_VERSION: ${{ needs.guard.outputs.version }}
+      TARGET_IMAGE: ${{ needs.guard.outputs.restore_image }}
+      TAKEOVER: ${{ needs.guard.outputs.takeover }}
+      ALLOW_UNSTAGED: ${{ needs.guard.outputs.allow_unstaged }}
+      ENABLE_EVENT_SOCIAL: ${{ needs.guard.outputs.enable_event_social }}
+      ENABLE_STATBOT_CAPTURE: ${{ needs.guard.outputs.enable_statbot_capture }}
+      STATBOT_IDENTIFY_ARMED: ${{ needs.capture-index.outputs.identify_armed }}
+    defaults:
+      run:
+        working-directory: wrangler
+    steps:
+      - {if: "github.run_attempt != 1 && env.MODE != 'rollback' && env.ALLOW_UNSTAGED != 'true'", working-directory: ., run: 'echo "::error::Staged production deploys require a fresh dispatch"; exit 1'}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Deploy exactly the guarded SHA, not a newer main head.
+          ref: ${{ needs.guard.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Reviewed tooling runs from the workflow's own commit: a rollback
+          # targets an older SHA that predates these scripts, so the guarded
+          # checkout above may not contain them.
+          ref: ${{ github.sha }}
+          path: tooling
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Recheck the SHA is on origin/main after approval
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SHA"
+          git merge-base --is-ancestor "$SHA" origin/main
+      - name: Require a production Worker URL distinct from staging
+        env:
+          PRODUCTION_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          STAGING_URL: ${{ vars.STAGING_WORKER_URL }}
+        run: |
+          set -euo pipefail
+          case "$PRODUCTION_URL" in
+            https://*) ;;
+            *) echo "::error::PRODUCTION_WORKER_URL must be set to the https:// production Worker URL (see docs/production-deploy.md)"; exit 1 ;;
+          esac
+          if [ "${PRODUCTION_URL%/}" = "${STAGING_URL%/}" ]; then
+            echo "::error::PRODUCTION_WORKER_URL equals STAGING_WORKER_URL; refusing to gate production on staging"
+            exit 1
+          fi
+      # The deploy ID (`YYYY.MM.DD.N+sha7`, scripts/deploy_id.py) is derived
+      # here, inside the deploy-production lane: N is one plus the count of
+      # today's production Deployments, so a queued lane entry cannot mint a
+      # duplicate. Rollbacks mint one too: the record names the deploy event,
+      # while the restored build keeps reporting its original stamped ID.
+      - name: Compute the deploy ID for this production deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: | # zizmor: ignore[github-env] the script prints only DEPLOY_ID=<canonical id> (shape-enforced, no newlines); the SHA is the guarded SHA
+          set -euo pipefail
+          python3 ../tooling/scripts/deploy_id.py next --environment production --sha "$SHA" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          # Deploys must not consume caches populated by untrusted PR checks.
+          package-manager-cache: false
+      - run: npm ci
+      # Validate the production control binding BEFORE replacing a healthy
+      # deployment, and only when the takeover was requested. Missing
+      # credentials are not permission to auto-claim an owner: preflight
+      # refuses a short/absent token or a non-production origin.
+      - name: Require production ownership-control configuration
+        if: env.TAKEOVER == 'true'
+        env:
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN }}
+        run: node ../tooling/wrangler/scripts/production-ownership-control.mjs preflight
+      # The version serving before the change is the rollback target. The
+      # first production deploy has none, so this step may fail.
+      - name: Read the active production version
+        id: before
+        continue-on-error: true
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          workingDirectory: wrangler
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          environment: production
+          quiet: true
+          command: deployments status --json
+      # Snapshot the serving Worker version, its stamped Git SHA and the
+      # container image BEFORE replacing anything: a failed gate below
+      # auto-rolls back to exactly this provenance receipt, and a later
+      # manual rollback derives its sha/version/image inputs from it.
+      # Allowlisted IDs only, safe to keep as a run artifact.
+      - name: Snapshot the pre-deploy rollback state
+        id: snapshot
+        if: env.MODE == 'deploy'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          python3 ../tooling/scripts/worker_container_rollback.py snapshot \
+            --variant production \
+            --out "$RUNNER_TEMP/production-rollback-snapshot.json"
+          python3 -c 'import json,os; print(json.dumps(json.load(open(os.environ["RUNNER_TEMP"]+"/production-rollback-snapshot.json")), sort_keys=True))'
+      - name: Upload the rollback snapshot
+        if: always() && env.MODE == 'deploy' && steps.snapshot.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-rollback-snapshot
+          path: ${{ runner.temp }}/production-rollback-snapshot.json
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+      # Rollback-target preflight, before any production mutation: the
+      # snapshot must name a complete receipt (previous Worker version, its
+      # SHA, its image digest), live Cloudflare state must still bind it, the
+      # registry must still hold the image, and no migration added since the
+      # serving SHA may be backward-incompatible (the serving build must run
+      # on the candidate's schema after a rollback). No valid target refuses
+      # the promotion. Recovery paths (rollback, live-SHA redeploy) skip it.
+      - name: Preflight the rollback target before production mutation
+        id: rollback_preflight
+        if: env.MODE == 'deploy' && env.ALLOW_UNSTAGED != 'true' && inputs.release_plan_run_id == ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          python3 ../tooling/scripts/rollback_target_preflight.py \
+            --snapshot "$RUNNER_TEMP/production-rollback-snapshot.json" \
+            --sha "$SHA" --repo .. --out "$RUNNER_TEMP/production-rollback-preflight.json"
+      # Promotion regression gate, production leg, before any production
+      # mutation: the passive production probe and production's cumulative
+      # REST counters are the baseline. A journey that passes on production
+      # but failed on staging for the candidate, or a staging soak REST 5xx
+      # ratio above max(1.5 x production's, 5%) with at least 3 staging 5xx,
+      # refuses the promotion. Recovery paths skip it.
+      - name: Gate on regression against the production baseline
+        id: regression_gate
+        if: env.MODE == 'deploy' && env.ALLOW_UNSTAGED != 'true' && inputs.release_plan_run_id == ''
+        env:
+          PROD_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          METRICS_SCRAPE_TOKEN: ${{ secrets.PRODUCTION_METRICS_SCRAPE_TOKEN }}
+          STAGING_EVIDENCE: ${{ needs.staging-soak-evidence.outputs.evidence }}
+        run: |
+          set -euo pipefail
+          # A failing production journey lowers the baseline, never the bar;
+          # only a refused origin (exit 2) fails here.
+          probe=0
+          python3 ../tooling/scripts/prod_passive_probe.py \
+            --evidence "$RUNNER_TEMP/production-baseline-probe.json" || probe=$?
+          if [ "$probe" -gt 1 ]; then
+            echo "::error::production probe refused to run (exit $probe); the regression gate cannot judge"
+            exit 1
+          fi
+          node ../tooling/wrangler/scripts/rest-5xx-counters.mjs --metrics-url "$PRODUCTION_WORKER_URL" \
+            --user-agent "two-bot-next-production-rollout/1.0" \
+            --out "$RUNNER_TEMP/production-baseline-counters.json"
+          python3 ../tooling/scripts/promotion_regression_gate.py compare \
+            --staging-evidence "$STAGING_EVIDENCE" \
+            --probe "$RUNNER_TEMP/production-baseline-probe.json" \
+            --counters "$RUNNER_TEMP/production-baseline-counters.json" \
+            --sha "$SHA" --out "$RUNNER_TEMP/production-regression-gate.json"
+      # Ordinary promotion consumes only the bytes certified by the exact
+      # guarded staging attempt. Recovery remains independent of artifacts.
+      - name: Authorize the exact forward result and stopped pair
+        id: release-authorize
+        if: inputs.release_plan_run_id != ''
+        working-directory: tooling
+        env: &release-deploy-env
+          RELEASE_SHA: ${{ needs.guard.outputs.sha }}
+          RELEASE_PLAN_ID: ${{ inputs.release_plan_run_id }}
+          RELEASE_PINS: ${{ inputs.release_pins }}
+          RELEASE_PREFLIGHT_EPOCH: ${{ needs.release-prepare.outputs.epoch }}
+          RELEASE_TARGET_FINGERPRINT: ${{ needs.release-plan.outputs.target-fingerprint }}
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN }}
+          RELEASE_STOPPED: ${{ needs.release-prepare.outputs.stopped }}
+          FORWARD_ARTIFACT_ID: ${{ needs.release-apply.outputs.artifact-id }}
+          FORWARD_ARCHIVE_SHA256: ${{ needs.release-apply.outputs.archive-sha256 }}
+        run: python3 scripts/production_release.py authorize-deploy
+      - name: Admit the immutable staging artifact before production mutation
+        if: env.MODE == 'deploy' && env.ALLOW_UNSTAGED != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          STAGING_RUN_ID: ${{ needs.guard.outputs.staging_run_id }}
+          STAGING_ATTEMPT: ${{ needs.guard.outputs.staging_attempt }}
+          APPROVED_ARCHIVE: ${{ steps.release-authorize.outputs.archive }}
+          APPROVED_IMAGE: ${{ steps.release-authorize.outputs.image }}
+          RELEASE_PLAN_ID: ${{ inputs.release_plan_run_id }}
+        run: |
+          set -euo pipefail
+          approved=()
+          if [ -n "${RELEASE_PLAN_ID:-}" ]; then
+            test -n "$APPROVED_ARCHIVE" && test -n "$APPROVED_IMAGE"
+            approved=(--approved-archive "$APPROVED_ARCHIVE" --approved-image "$APPROVED_IMAGE")
+          fi
+          python3 ../tooling/scripts/bot_promotion.py admit --sha "$SHA" \
+            --run-id "$STAGING_RUN_ID" --attempt "$STAGING_ATTEMPT" \
+            --account-id "$CLOUDFLARE_ACCOUNT_ID" --out "$RUNNER_TEMP/bot-promotion" "${approved[@]}"
+      - name: Admit the tested main CI runtime archive for live-SHA recovery
+        if: env.MODE == 'deploy' && env.ALLOW_UNSTAGED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 ../tooling/scripts/deploy_runtime_image.py --sha "$SHA" --recovery \
+            --context "$RUNNER_TEMP/production-runtime-image-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+      # The production event ID is recorded separately. The promoted image
+      # retains its original staging build/deploy stamps.
+      - name: Render the production deploy config with build identity
+        if: env.MODE == 'deploy'
+        run: | # zizmor: ignore[github-env] fixed RUNNER_TEMP path only; no trigger, input or API data reaches GITHUB_ENV here
+          set -euo pipefail
+          config="$RUNNER_TEMP/production-deploy.json"
+          artifact_arg=()
+          if [ "$ALLOW_UNSTAGED" != "true" ]; then
+            artifact_arg=(--artifact "$RUNNER_TEMP/bot-promotion/admitted.json")
+          else
+            context="$RUNNER_TEMP/production-runtime-image-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            if [ -f "$context/Dockerfile" ]; then
+              artifact_arg=(--image-context "$context")
+            fi
+          fi
+          if [ "${ENABLE_STATBOT_CAPTURE:-false}" = true ]; then
+            artifact_arg+=(--enable-statbot-capture)
+          fi
+          python3 ../tooling/scripts/production_deploy.py render \
+            --config wrangler.toml --out "$config" \
+            --sha "$SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --deploy-id "$DEPLOY_ID" "${artifact_arg[@]}"
+          if [ "$ALLOW_UNSTAGED" = "true" ]; then
+            # Bundle the guarded live source before the no-bundle deployment.
+            npx --no-install wrangler deploy --config "$config" --env production \
+              --dry-run --containers-rollout=none --outdir "$RUNNER_TEMP/recovery-modules"
+            python3 - "$config" "$RUNNER_TEMP/recovery-modules" <<'PY'
+          import json, pathlib, sys
+          sys.path.insert(0, "../tooling/scripts")
+          from bot_promotion import configure_bundle
+          path = pathlib.Path(sys.argv[1])
+          config = json.loads(path.read_text())
+          configure_bundle(config, pathlib.Path(sys.argv[2]), "index.js")
+          path.write_text(json.dumps(config) + "\n")
+          PY
+          fi
+          echo "PRODUCTION_DEPLOY_CONFIG=$config" >> "$GITHUB_ENV"
+      - *automatic_recheck
+      - name: Refuse to replace a pair protected by a schema recovery fence
+        if: env.MODE == 'deploy' && inputs.release_plan_run_id == ''
+        env:
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN }}
+        run: node ../tooling/wrangler/scripts/production-ownership-control.mjs unreserved
+      - name: Recheck the protected pair immediately before upload
+        if: inputs.release_plan_run_id != ''
+        working-directory: tooling
+        env: *release-deploy-env
+        run: python3 scripts/production_release.py authorize-deploy
+      - name: Verify safe inheritance of event-social secrets
+        if: env.MODE == 'deploy'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          enabled="$(python3 ../tooling/scripts/production_event_social.py)"
+          case "$enabled" in
+            true) echo "EXPECT_EVENT_SOCIAL=true" >> "$GITHUB_ENV" ;;
+            false) echo "EXPECT_EVENT_SOCIAL=false" >> "$GITHUB_ENV" ;;
+            *) exit 1 ;;
+          esac
+      - name: Prepare the paired event-social secret upload
+        if: env.ENABLE_EVENT_SOCIAL == 'true'
+        env:
+          TWO_EVENT_SOCIAL_WEBHOOK_URL: ${{ secrets.TWO_EVENT_SOCIAL_WEBHOOK_URL }}
+          TWO_EVENT_SOCIAL_WEBHOOK_SECRET: ${{ secrets.TWO_EVENT_SOCIAL_WEBHOOK_SECRET }}
+        shell: python3 {0}
+        run: |
+          import ipaddress, json, os, re
+          from urllib.parse import urlsplit
+
+          url = os.environ["TWO_EVENT_SOCIAL_WEBHOOK_URL"]
+          secret = os.environ["TWO_EVENT_SOCIAL_WEBHOOK_SECRET"]
+          try:
+              destination = urlsplit(url)
+              port = destination.port
+              host = destination.hostname or ""
+              try:
+                  ipaddress.ip_address(host)
+                  domain = False
+              except ValueError:
+                  last_label = host.rstrip(".").rsplit(".", 1)[-1]
+                  domain = bool(last_label) and not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", last_label, re.I)
+              valid = (destination.scheme == "https"
+                       and (port is None or port > 0)
+                       and domain and len(url.encode()) <= 2048 and "?" not in url and "#" not in url
+                       and destination.username is None and destination.password is None
+                       and not any(char.isspace() for char in url))
+          except ValueError:
+              valid = False
+          if not valid or secret.strip() != secret or not 32 <= len(secret.encode()) <= 256:
+              raise SystemExit("Event-social requires a valid HTTPS destination and signing secret")
+          path = os.path.join(os.environ["RUNNER_TEMP"], "production-event-social.json")
+          with open(path, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as file:
+              json.dump({"TWO_EVENT_SOCIAL_WEBHOOK_URL": url, "TWO_EVENT_SOCIAL_WEBHOOK_SECRET": secret}, file)
+      - name: Deploy to production
+        id: deploy
+        if: env.MODE == 'deploy'
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          workingDirectory: wrangler
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          environment: production
+          # The guard proved this output is 40 hex; the message ties the
+          # Worker version to its commit in `wrangler versions list`. The
+          # rendered config carries the build identity the gate checks.
+          command: deploy --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ needs.guard.outputs.sha }} --no-bundle --var TWO_MUSIC_LYRICS_ENABLED:${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }} ${{ env.ENABLE_EVENT_SOCIAL == 'true' && format('--secrets-file {0}/production-event-social.json', runner.temp) || '' }}
+      - name: Remove the paired event-social upload file
+        if: always() && env.ENABLE_EVENT_SOCIAL == 'true'
+        shell: python3 {0}
+        run: |
+          import os
+          from pathlib import Path
+          (Path(os.environ["RUNNER_TEMP"]) / "production-event-social.json").unlink(missing_ok=True)
+      - name: Record the exact Worker version produced by this upload
+        id: release-version
+        if: inputs.release_plan_run_id != ''
+        working-directory: tooling
+        env:
+          WRANGLER_DEPLOY_OUTPUT: ${{ steps.deploy.outputs.command-output }}
+        run: python3 scripts/production_release.py version
+      # A Worker-version rollback alone leaves the new container image
+      # serving, so a rollback restores BOTH the named Worker version and
+      # the named container image, with takeover and the stable gate, in one
+      # reviewed step. The guard proved the input shapes; the script then
+      # validates (version, sha, image) as one provenance receipt against
+      # live Cloudflare state (the version's stamped deploy SHA, its
+      # serving history, the completed rollouts) before any restore POST,
+      # so a CI-green SHA that this version was not built from refuses
+      # here instead of after traffic moves. The digest is a content hash,
+      # safe in the log.
+      - name: Roll back production Worker version and container image
+        id: rollback
+        if: env.MODE == 'rollback'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          ROLLBACK_ACTOR: github-actions:${{ github.run_id }}:${{ needs.guard.outputs.sha }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "${TARGET_VERSION:?rollback needs the guarded Worker version}"
+          test -n "${TARGET_IMAGE:?rollback needs the guarded container image}"
+          python3 ../tooling/scripts/worker_container_rollback.py rollback \
+            --variant production \
+            --worker-url "$PRODUCTION_WORKER_URL" \
+            --staging-url "$STAGING_WORKER_URL" \
+            --expected-sha "$SHA" \
+            --target-version "$TARGET_VERSION" \
+            --target-image "$TARGET_IMAGE" \
+            --actor "$ROLLBACK_ACTOR" \
+            --evidence "$RUNNER_TEMP/production-rollback-evidence.json"
+          python3 -c 'import json, os; print(json.dumps(json.load(open(os.environ["RUNNER_TEMP"] + "/production-rollback-evidence.json")), sort_keys=True))'
+      - name: Read the new active production version
+        id: after
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          workingDirectory: wrangler
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          environment: production
+          quiet: true
+          command: deployments status --json
+      # Recorded before the gate, so a failed gate still leaves the version
+      # IDs needed to roll back.
+      - name: Record the Worker version and SHA
+        env:
+          BEFORE: ${{ steps.before.outputs.command-output }}
+          AFTER: ${{ steps.after.outputs.command-output }}
+          RELEASE_PLAN_ID: ${{ inputs.release_plan_run_id }}
+          UPLOADED_WORKER: ${{ steps.release-version.outputs.worker }}
+        shell: python3 {0}
+        run: |
+          import json, os, sys
+
+          def versions(raw):
+              # quiet `deployments status --json` prints one JSON object.
+              try:
+                  deployment = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+                  return [(v["version_id"], v["percentage"]) for v in deployment["versions"]]
+              except (ValueError, KeyError, TypeError):
+                  return []
+
+          def show(found):
+              return ", ".join(f"`{vid}` ({pct}%)" for vid, pct in found) or "none"
+
+          sha, mode, target = os.environ["SHA"], os.environ["MODE"], os.environ["TARGET_VERSION"]
+          takeover = os.environ.get("TAKEOVER", "false") == "true"
+          before = versions(os.environ.get("BEFORE", ""))
+          after = versions(os.environ.get("AFTER", ""))
+          # The pre-deploy snapshot is the provenance receipt a manual
+          # rollback derives its inputs from: the previous version's
+          # container image and the Git SHA that version was deployed
+          # from. Both are content hashes, safe in the summary.
+          try:
+              with open((os.environ.get("RUNNER_TEMP") or "") + "/production-rollback-snapshot.json",
+                        encoding="utf-8") as handle:
+                  snapshot = json.load(handle)
+              prev_image = snapshot.get("serving_image") if snapshot.get("has_previous") else None
+              prev_sha = snapshot.get("serving_sha") if snapshot.get("has_previous") else None
+          except (OSError, ValueError, AttributeError):
+              prev_image = None
+              prev_sha = None
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(
+                  f"\n### Production {mode}\n\n"
+                  f"- SHA: `{sha}`\n"
+                  f"- Worker version ID now active: {show(after)}\n"
+                  f"- Previously active: {show(before)}\n"
+              )
+              if len(before) == 1:
+                  summary.write(f"- Roll back by dispatching with `rollback={before[0][0]}`")
+                  if prev_image:
+                      summary.write(f", `image={prev_image}`")
+                  if prev_sha:
+                      summary.write(f" and `sha={prev_sha}`")
+                  summary.write("\n")
+          if os.environ.get("RELEASE_PLAN_ID"):
+              if not os.environ.get("UPLOADED_WORKER") or after != [(os.environ["UPLOADED_WORKER"], 100)]:
+                  sys.exit("::error::The Worker version produced by the protected upload must serve 100%")
+          if not after:
+              print("::error::could not read the active production version after the change")
+              sys.exit(1)
+          if mode == "rollback" and after != [(target, 100)]:
+              print(f"::error::rollback did not make {target} the only active version")
+              sys.exit(1)
+          if mode == "deploy" and after == before:
+              print("::error::the active production version did not change")
+              sys.exit(1)
+          # The takeover steps below pin to the single version serving 100% of
+          # traffic. Anything else (split traffic, unreadable status) refuses
+          # the takeover rather than handing ownership to an unknown version.
+          # The release notification also needs the published version ID on a
+          # cutover hold (takeover=false still publishes a new Worker), so
+          # export it for every deploy that leaves one version at 100%.
+          if mode == "deploy" and len(after) == 1 and after[0][1] == 100:
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+                  env_file.write(f"NEW_VERSION={after[0][0]}\n")
+          if takeover:
+              if len(after) != 1 or after[0][1] != 100:
+                  print("::error::takeover requested but no single Worker version serves 100% of traffic")
+                  sys.exit(1)
+      # P2/P3 (docs/cutover-production-takeover-design.md): read control state
+      # without starting, then take over at exactly the read epoch. Both run
+      # only when the dispatch requested the takeover; a routine deploy leaves
+      # the fence held and the gate below keeps failing on fenced answers.
+      - name: Read production ownership state without starting
+        if: env.TAKEOVER == 'true' && inputs.release_plan_run_id == ''
+        env:
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN }}
+          OWNERSHIP_EXPECTED_DEPLOYMENT: ${{ env.NEW_VERSION }}
+        run: |
+          set -euo pipefail
+          test -n "${OWNERSHIP_EXPECTED_DEPLOYMENT:?takeover needs the recorded new Worker version}"
+          node ../tooling/wrangler/scripts/production-ownership-control.mjs status | tee "$RUNNER_TEMP/production-ownership-status.json"
+      - name: Record the start of the production ownership cut
+        id: watch_cut
+        if: env.TAKEOVER == 'true' && env.MODE == 'deploy' && env.ALLOW_UNSTAGED != 'true'
+        run: date '+cut_start=%s' >> "$GITHUB_OUTPUT"
+      # Deploy mode only: the rollback step above already fenced, restored
+      # and handed ownership to the target version through the same client.
+      - name: Take over production ownership at the read epoch
+        id: takeover
+        if: env.TAKEOVER == 'true' && env.MODE == 'deploy' && inputs.release_plan_run_id == ''
+        env:
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN }}
+          OWNERSHIP_ACTOR: github-actions:${{ github.run_id }}:${{ needs.guard.outputs.sha }}
+          OWNERSHIP_RELEASE_FENCE: "true"
+          OWNERSHIP_EXPECTED_DEPLOYMENT: ${{ env.NEW_VERSION }}
+        run: |
+          set -euo pipefail
+          test -n "${OWNERSHIP_EXPECTED_DEPLOYMENT:?takeover needs the recorded new Worker version}"
+          epoch="$(python3 -c 'import json, os; state = json.load(open(os.environ["RUNNER_TEMP"] + "/production-ownership-status.json")); owner = state["owner"]; print(owner["epoch"] if owner else 0)')"
+          case "$epoch" in
+            ''|*[!0-9]*) echo "::error::takeover needs the numeric epoch read in the previous step"; exit 1 ;;
+          esac
+          node ../tooling/wrangler/scripts/production-ownership-control.mjs takeover "$epoch"
+      - name: Verify the exact protected Worker and configured image before takeover
+        if: inputs.release_plan_run_id != ''
+        env: &promotion-identity-env
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: &promotion-identity |
+          set -euo pipefail
+          # Identity only: takeover intentionally leaves the process stopped.
+          # The next owned /health probe starts it; convergence is proved after
+          # the stable readiness window, never before that first request.
+          python3 ../tooling/scripts/production_deploy.py serving --preflight --sha "$SHA" --deploy-id "$DEPLOY_ID" \
+            --artifact "$RUNNER_TEMP/bot-promotion/admitted.json" \
+            --snapshot "$RUNNER_TEMP/production-rollback-snapshot.json" \
+            --expected-worker-version "$NEW_VERSION" --out "$RUNNER_TEMP/production-promotion-evidence.json"
+      - name: Take over only the Worker produced by this protected upload
+        if: inputs.release_plan_run_id != ''
+        working-directory: tooling
+        env: *release-deploy-env
+        run: python3 scripts/production_release.py takeover
+      - name: Verify the promoted production Worker and image
+        if: env.MODE == 'deploy' && env.ALLOW_UNSTAGED != 'true' && inputs.release_plan_run_id == ''
+        env: *promotion-identity-env
+        run: *promotion-identity
+      # Same contract as staging, plus the build identity and stability:
+      # /health must be 200, which proves the Container/DO bindings are wired.
+      # /readyz must answer 200 with gateway=ready and this run's build
+      # identity: the guarded SHA, this run's `<run id>-<attempt>` and this
+      # run's `YYYY.MM.DD.N+sha7` deploy ID. A
+      # truthful 503 while the gateway reconnects is NEVER a pass: the gate
+      # keeps polling, and anything short of 200-with-gateway-ready fails the
+      # run and rolls back below. The build ID matters because a replaced
+      # container can keep serving the previous build of the same SHA; without
+      # it a same-SHA redeploy would pass on the old container's answer. One
+      # passing poll is not enough either: the gate then needs 18 consecutive
+      # passing polls (~3 min), so a crash loop that briefly answers ready
+      # cannot certify. Any miss resets the streak. Rollback checks the
+      # revision only (the serving version was built by an older run) and
+      # accepts an unstamped pre-stamp target as a recorded outcome, never a
+      # different revision as a pass. A guarded SHA from before stamping (no
+      # BOT_DEPLOY_ID ARG in its Dockerfile) judges the legacy
+      # revision/build-ID shape in deploy mode too, since its binary can
+      # never report a deploy ID.
+      - name: Gate on stable /health + /readyz gateway-ready
+        id: gate
+        env:
+          PRODUCTION_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+        run: |
+          set -euo pipefail
+          url="${PRODUCTION_URL%/}"
+          health="$RUNNER_TEMP/production-health.json"
+          readyz="$RUNNER_TEMP/production-readyz.json"
+          # The same explicit agent name the staging gate sends (scripts/staging_rollout.py).
+          agent="two-bot-next-production-rollout/1.0"
+          capture_args=()
+          if [ "${ENABLE_STATBOT_CAPTURE:-false}" = true ]; then
+            capture_args+=(--require-statbot-capture)
+          fi
+          if [ -f "$RUNNER_TEMP/statbot-fresh-required" ]; then
+            capture_args+=(--require-fresh-identify)
+          fi
+          # The compute step always exports DEPLOY_ID, but a guarded SHA that
+          # predates stamping (its Dockerfile has no BOT_DEPLOY_ID ARG) can
+          # never report it: judge the legacy revision/build-ID shape then,
+          # exactly like a caller without an exported ID.
+          deploy_id_arg=()
+          if [ -n "${DEPLOY_ID:-}" ] && grep -q '^ARG BOT_DEPLOY_ID' ../Dockerfile; then
+            deploy_id_arg=(--deploy-id "$DEPLOY_ID")
+          fi
+          health_headers=()
+          readyz_headers=()
+          if [ "$MODE" = "deploy" ] && [ "${ALLOW_UNSTAGED:-}" = "false" ]; then
+            health_headers=(-D "$RUNNER_TEMP/production-health.headers")
+            readyz_headers=(-D "$RUNNER_TEMP/production-readyz.headers")
+            image="$(python3 -c 'import json,os; print(json.load(open(os.environ["RUNNER_TEMP"]+"/production-promotion-evidence.json"))["production_image"])')"
+            deploy_id_arg+=(--artifact "$RUNNER_TEMP/bot-promotion/admitted.json"
+              --expected-worker-version "$NEW_VERSION" --image "$image"
+              --headers "$RUNNER_TEMP/production-readyz.headers" --health-headers "$RUNNER_TEMP/production-health.headers")
+          fi
+          poll() {
+            # Match production_deploy.py's 64 KiB cap. A failed transfer can
+            # still report 200 with a valid prefix: never grade that as a pass.
+            hcode=$(curl -s --max-time 10 --max-filesize 65536 -H "User-Agent: $agent" "${health_headers[@]}" -o "$health" -w '%{http_code}' "$url/health") || hcode=000
+            if [ "$hcode" != "200" ]; then
+              state="/health -> $hcode"
+              return 1
+            fi
+            code=$(curl -s --max-time 10 --max-filesize 65536 -H "User-Agent: $agent" "${readyz_headers[@]}" -o "$readyz" -w '%{http_code}' "$url/readyz") || code=000
+            # The verdict follows the script's exit code; `state` carries its
+            # fixed-vocabulary reason either way.
+            if state=$(python3 ../tooling/scripts/production_deploy.py readyz --status "$code" --body "$readyz" --sha "$SHA" --mode "$MODE" --build-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "${deploy_id_arg[@]}" "${capture_args[@]}" "$@" 2>&1); then
+              return 0
+            else
+              return 1
+            fi
+          }
+          # Phase 1: the first fully-passing answer, up to ~5 min (container
+          # cold start, draining old container). Only this phase captures the
+          # startup sample for the receipt.
+          first_state=""
+          for i in $(seq 1 30); do
+            if poll --startup-evidence "$RUNNER_TEMP/production-gateway-startup.json"; then
+              first_state="$state"
+              echo "first pass after ~$((i * 10))s: $state"
+              python3 ../tooling/scripts/production_deploy.py excerpt --body "$readyz"
+              break
+            fi
+            echo "attempt $i: $state; waiting 10s"
+            if [ "$i" = "30" ]; then
+              python3 ../tooling/scripts/production_deploy.py excerpt --body "$readyz"
+              echo "- Gate failed: no fully-passing answer in ~5 min ($state); roll back" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            sleep 10
+          done
+          # Phase 2: 18 consecutive passing polls (~3 min stable). Any miss
+          # resets the streak; ~10 min without stability fails the run.
+          streak=0
+          for i in $(seq 1 60); do
+            if poll; then
+              streak=$((streak + 1))
+              echo "stable poll $i: gateway ready (streak $streak/18)"
+              if [ "$streak" -ge 18 ]; then
+                break
+              fi
+            else
+              echo "stable poll $i: $state (streak reset)"
+              streak=0
+            fi
+            if [ "$i" = "60" ]; then
+              python3 ../tooling/scripts/production_deploy.py excerpt --body "$readyz"
+              echo "- Gate failed: no 3 min stable gateway-ready window ($state); roll back" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            sleep 10
+          done
+          if [ "${EXPECT_EVENT_SOCIAL:-}" = "true" ]; then
+            if ! python3 - "$readyz" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as file:
+              job = json.load(file).get("jobs", {}).get("event_social")
+          if not isinstance(job, dict) or job.get("parked") is not False:
+              raise SystemExit("Event-social job is missing or parked")
+          PY
+            then
+              echo "- Gate failed: event-social job is missing or parked. Roll back." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          fi
+          echo "- /health 200, /readyz 200 with gateway ready, stable 18/18 polls ($first_state)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Recheck the promoted image after the stable readiness window
+        id: promotion_recheck
+        if: env.MODE == 'deploy' && env.ALLOW_UNSTAGED != 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PRODUCTION_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+        run: |
+          set -euo pipefail
+          python3 ../tooling/scripts/production_deploy.py serving --sha "$SHA" --deploy-id "$DEPLOY_ID" \
+            --artifact "$RUNNER_TEMP/bot-promotion/admitted.json" \
+            --snapshot "$RUNNER_TEMP/production-rollback-snapshot.json" --url "$PRODUCTION_URL" \
+            --startup-evidence "$RUNNER_TEMP/production-gateway-startup.json" \
+            --expected-worker-version "$NEW_VERSION" --out "$RUNNER_TEMP/production-promotion-evidence.json"
+      # REST 5xx error-rate promotion gate, staging parity: judges the same
+      # evaluatePromotionGate() verdict over live production /ops/metrics, so
+      # a 5xx burst fails this stage and the auto-rollback step below
+      # restores the recorded pre-promote snapshot (Worker version AND
+      # container image, step_percentage 100). Live mode scrapes with the
+      # production scrape token; without that token the script records a
+      # skip, never a failure and never a silent pass. Only live observations
+      # can fail this gate; recovery proofs run on staging only. Reviewed
+      # tooling runs from the workflow commit (../tooling), never the guarded
+      # SHA. Deploy mode only: after a rollback restore there is no snapshot
+      # to roll back to, so a firing verdict would fail the recovery run red
+      # with no action possible.
+      - name: Gate promotion on REST 5xx error rate
+        id: error_rate_gate
+        if: env.MODE == 'deploy'
+        env:
+          PRODUCTION_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          # Optional until the Operator provisions it: absent means the gate
+          # records a skip, never a failure and never a silent pass.
+          METRICS_SCRAPE_TOKEN: ${{ secrets.PRODUCTION_METRICS_SCRAPE_TOKEN }}
+          SHA: ${{ needs.guard.outputs.sha }}
+        run: |
+          set -euo pipefail
+          node ../tooling/wrangler/scripts/promotion-error-gate.mjs \
+            --metrics-url "$PRODUCTION_URL" \
+            --evidence "$RUNNER_TEMP/production-error-rate-gate.json" \
+            --sha "$SHA" \
+            --user-agent "two-bot-next-production-rollout/1.0"
+          # Evidence carries the mode, firing list and verdict only.
+          # No tokens, no raw exposition bodies.
+          python3 -c 'import json, os; print(json.dumps(json.load(open(os.environ["RUNNER_TEMP"] + "/production-error-rate-gate.json")), sort_keys=True))'
+      # A failed gate after a takeover rolls back automatically to the
+      # pre-deploy snapshot (Worker version AND container image, with
+      # takeover). The run still fails red: the rollback restores service,
+      # it never certifies the build. Without a takeover nothing moved, and
+      # without a deploy or a snapshot there is nothing to restore.
+      - name: Auto-roll back Worker version and container image
+        id: auto_rollback
+        if: failure() && env.MODE == 'deploy' && env.TAKEOVER == 'true' && steps.deploy.outcome == 'success' && steps.snapshot.outcome == 'success' && inputs.release_plan_run_id == ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          ROLLBACK_ACTOR: github-actions:${{ github.run_id }}:${{ needs.guard.outputs.sha }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN }}
+        run: |
+          set -euo pipefail
+          # No pinned-revision flag here: the snapshot's recorded serving
+          # SHA is the receipt member the stable gate pins (the restored
+          # build reports the previous revision, not the failed SHA).
+          # Production rollback requires a stamped snapshot.
+          python3 ../tooling/scripts/worker_container_rollback.py rollback \
+            --variant production \
+            --worker-url "$PRODUCTION_WORKER_URL" \
+            --staging-url "$STAGING_WORKER_URL" \
+            --snapshot "$RUNNER_TEMP/production-rollback-snapshot.json" \
+            --actor "$ROLLBACK_ACTOR" \
+            --evidence "$RUNNER_TEMP/production-auto-rollback-evidence.json"
+          python3 -c 'import json, os; print(json.dumps(json.load(open(os.environ["RUNNER_TEMP"] + "/production-auto-rollback-evidence.json")), sort_keys=True))'
+          echo "- Auto-rollback: restored the pre-deploy Worker version and container image with takeover (the run still fails)" >> "$GITHUB_STEP_SUMMARY"
+      # Record the deploy as a GitHub Deployment carrying the deploy ID (never
+      # a tag or Release): success only when the readyz gate passed and the
+      # error-rate gate did not fail (it skips in rollback mode). A rollback
+      # record names itself, since its event ID differs from the restored
+      # build's stamped ID. Runs after the auto-rollback so bookkeeping can
+      # never gate recovery: a failed record fails the run red with the
+      # service already restored. Without a deploy or rollback there is
+      # nothing to record.
+      - name: Record the production deployment
+        if: always() && (steps.deploy.outcome == 'success' || steps.rollback.outcome == 'success')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_OUTCOME: ${{ steps.gate.outcome }}
+          ERROR_GATE_OUTCOME: ${{ steps.error_rate_gate.outcome }}
+          PROMOTION_OUTCOME: ${{ steps.promotion_recheck.outcome }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+        run: |
+          set -euo pipefail
+          status=failure
+          if [ "$GATE_OUTCOME" = "success" ] && [ "$ERROR_GATE_OUTCOME" != "failure" ] \
+              && [ "$ERROR_GATE_OUTCOME" != "cancelled" ]; then
+            status=success
+          fi
+          if [ "$MODE" = "deploy" ] && [ "$ALLOW_UNSTAGED" != "true" ] \
+              && [ "$PROMOTION_OUTCOME" != "success" ]; then
+            status=failure
+          fi
+          rollback=()
+          if [ "$MODE" = "rollback" ]; then
+            rollback=(--rollback)
+          fi
+          python3 ../tooling/scripts/deploy_id.py record --environment production --sha "$SHA" \
+            --deploy-id "$DEPLOY_ID" --state "$status" "${rollback[@]}" --run-url "$RUN_URL" \
+            --startup-evidence "$RUNNER_TEMP/production-gateway-startup.json" \
+            --environment-url "$WORKER_URL"
+      - name: Upload the auto-rollback evidence
+        if: always() && steps.auto_rollback.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-auto-rollback-evidence
+          path: ${{ runner.temp }}/production-auto-rollback-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+      # P4 (docs/cutover-production-takeover-design.md): re-read the
+      # rollout/Worker control-plane state after the owned probes, so the run
+      # proves the taken-over version still serves 100% of traffic.
+      - name: Re-read the active production version after takeover
+        id: reread
+        if: env.TAKEOVER == 'true'
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          workingDirectory: wrangler
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          environment: production
+          quiet: true
+          command: deployments status --json
+      - name: Confirm the taken-over version still serves
+        if: env.TAKEOVER == 'true'
+        env:
+          REREAD: ${{ steps.reread.outputs.command-output }}
+          NEW_VERSION: ${{ env.NEW_VERSION }}
+        shell: python3 {0}
+        run: |
+          import json, os, sys
+
+          raw = os.environ.get("REREAD", "")
+          try:
+              deployment = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+              found = [(v["version_id"], v["percentage"]) for v in deployment["versions"]]
+          except (ValueError, KeyError, TypeError):
+              found = []
+          expected = os.environ.get("NEW_VERSION", "")
+          if not expected or found != [(expected, 100)]:
+              print("::error::the taken-over version does not serve 100% of traffic after the probes")
+              sys.exit(1)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"- Takeover confirmed: `{expected}` still serves 100% after the owned probes\n")
+      - name: Upload immutable production promotion evidence
+        if: success() && env.MODE == 'deploy' && env.ALLOW_UNSTAGED != 'true' && steps.promotion_recheck.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-promotion-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/production-promotion-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+      # Post-deploy watch (docs/production-deploy.md, "Post-deploy watch"):
+      # the gates above judge minutes; these steps keep judging /health,
+      # /readyz (200, gateway ready, the promoted revision), the REST 5xx
+      # gate and the first scheduled-events mirror outcome after takeover.
+      # They run inside this job, so the deploy-production lane stays held
+      # from the deploy to the end of the watch: no newer deploy lands
+      # mid-watch. A breach re-reads the serving version and restores the pre-deploy
+      # snapshot (Worker version AND container image) only if the promoted
+      # version still serves; the run then fails red. Cancel the run to free
+      # the lane for an urgent operator dispatch.
+      - name: Watch production for 30 minutes after the promotion
+        id: watch
+        if: success() && env.MODE == 'deploy' && env.ALLOW_UNSTAGED != 'true' && env.TAKEOVER == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          METRICS_SCRAPE_TOKEN: ${{ secrets.PRODUCTION_METRICS_SCRAPE_TOKEN }}
+          CUT_START: ${{ steps.watch_cut.outputs.cut_start }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/post-deploy-watch"
+          build_deploy_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["receipt"]["build"]["deploy_id"])' \
+            "$RUNNER_TEMP/production-promotion-evidence.json")
+          python3 ../tooling/scripts/post_deploy_watch.py --worker-url "$PRODUCTION_WORKER_URL" \
+            --sha "$SHA" --version "$NEW_VERSION" --deploy-id "$build_deploy_id" \
+            --cut-start "$CUT_START" --evidence "$RUNNER_TEMP/post-deploy-watch/watch.json"
+      - name: Auto-roll back Worker version and container image after a watch breach
+        id: watch_rollback
+        if: failure() && steps.watch.outputs.verdict == 'breach' && inputs.release_plan_run_id == ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          ROLLBACK_ACTOR: github-actions:${{ github.run_id }}:${{ needs.guard.outputs.sha }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 ../tooling/scripts/worker_container_rollback.py rollback \
+            --variant production \
+            --worker-url "$PRODUCTION_WORKER_URL" \
+            --staging-url "$STAGING_WORKER_URL" \
+            --snapshot "$RUNNER_TEMP/production-rollback-snapshot.json" \
+            --actor "$ROLLBACK_ACTOR" \
+            --evidence "$RUNNER_TEMP/post-deploy-watch/rollback.json"
+          echo "- Post-deploy watch auto-rollback: restored the pre-deploy Worker version and container image with takeover (the run still fails)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the post-deploy watch evidence
+        if: always() && steps.watch.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-post-deploy-watch
+          path: ${{ runner.temp }}/post-deploy-watch
+          if-no-files-found: ignore
+          retention-days: 14
+      # Deploy-notify (docs/production-deploy.md, "Deploy notifications"): the
+      # final step reports every production change (a deploy, its automatic
+      # rollback, or an operator rollback) to the release-verification
+      # webhook as one HMAC-signed record: SHA, Worker version, image digest,
+      # outcome, reason and run URL. Never a gate: continue-on-error, a short
+      # timeout, and a notice when the bindings are unset. The daily release
+      # audit cross-checks GitHub runs, so a missed delivery is still caught.
+      - name: Require a clean completed watch for the protected release
+        if: inputs.release_plan_run_id != ''
+        env:
+          WATCH_VERDICT: ${{ steps.watch.outputs.verdict }}
+        run: test "$WATCH_VERDICT" = clean
+      - name: Notify the release log of this production change
+        if: always() && (steps.deploy.outcome == 'success' || steps.rollback.outcome == 'success' || steps.rollback.outcome == 'failure')
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAPERCLIP_DEPLOY_WEBHOOK_URL: ${{ vars.PAPERCLIP_DEPLOY_WEBHOOK_URL }}
+          PAPERCLIP_DEPLOY_WEBHOOK_SECRET: ${{ secrets.PAPERCLIP_DEPLOY_WEBHOOK_SECRET }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          JOB_STATUS: ${{ job.status }}
+          ALLOW_UNSTAGED: ${{ env.ALLOW_UNSTAGED }}
+          ROLLBACK_OUTCOME: ${{ steps.rollback.outcome }}
+          GATE_OUTCOME: ${{ steps.gate.outcome }}
+          PROMOTION_OUTCOME: ${{ steps.promotion_recheck.outcome }}
+          ERROR_GATE_OUTCOME: ${{ steps.error_rate_gate.outcome }}
+          AUTO_ROLLBACK_OUTCOME: ${{ steps.auto_rollback.outcome }}
+          WATCH_ROLLBACK_OUTCOME: ${{ steps.watch_rollback.outcome }}
+          WATCH_REASON: ${{ steps.watch.outputs.reason }}
+        run: |
+          set -euo pipefail
+          python3 ../tooling/scripts/deploy_notify.py --from-workflow --sha "$SHA" --run-url "$RUN_URL"
+
+  release-recover:
+    name: Production release / Recover production schema
+    needs: [guard, release-plan, release-prepare, release-apply, production]
+    if: "!cancelled() && inputs.release_plan_run_id != '' && needs.release-apply.result == 'success' && needs.production.result != 'success'"
+    permissions: *release-permissions
+    uses: ./.github/workflows/deploy-production-recovery.yml # zizmor: ignore[self-repository] same-repo reusable call, pinned by test_workflows
+    secrets: &release-recovery-secrets
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      PRODUCTION_OWNERSHIP_CONTROL_TOKEN: ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN }}
+      TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL }}
+    with:
+      candidate-sha: ${{ needs.guard.outputs.sha }}
+      pins: ${{ inputs.release_pins }}
+      plan-run-id: ${{ inputs.release_plan_run_id }}
+      preflight-epoch: ${{ needs.release-prepare.outputs.epoch }}
+      target-fingerprint: ${{ needs.release-plan.outputs.target-fingerprint }}
+      stopped: ${{ needs.release-prepare.outputs.stopped }}
+      forward-artifact-id: ${{ needs.release-apply.outputs.artifact-id }}
+      forward-archive-sha256: ${{ needs.release-apply.outputs.archive-sha256 }}
+      candidate-worker: ${{ needs.production.outputs.release-worker }}
+
+  release-reconcile:
+    name: Production release / Reconcile interrupted apply
+    needs: guard
+    if: needs.guard.outputs.mode == 'interrupted-recovery'
+    permissions: *release-permissions
+    uses: ./.github/workflows/deploy-production-interrupted.yml # zizmor: ignore[self-repository] same-repo reusable call, pinned by test_workflows
+    secrets: *release-recovery-secrets
+    with:
+      origin-run-id: ${{ inputs.release_recovery_run_id }}
