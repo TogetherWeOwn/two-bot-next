@@ -1046,7 +1046,7 @@ def staging_pinned_sha_errors(workflows):
                     or job.get("outputs", {}).get("reviewed_source") != "${{ steps.reviewed-source.outputs.source_sha }}"):
                 errors.append("deploy-staging.yml:deploy: reviewed opt-in must run the protected authorizer before staging writes")
         # Flipping any refusal green, including the ancestry check, trips this count.
-        if run.count("exit 1") != (8 if job_id == "deploy" else 5):
+        if run.count("exit 1") != (9 if job_id == "deploy" else 5):
             errors.append(f"deploy-staging.yml:{job_id}: SHA step must preserve every pinned refusal")
         # The workflow-ref refusal runs before the shape check: a job not
         # running from main stops before it can judge or touch anything else.
@@ -10465,7 +10465,7 @@ for (const optIn of ["false", "true"]) {
                                        GITHUB_SHA=head, RECOVER_PRIOR_SHA="false", GITHUB_ENV=str(exported))
                             workdir = repo / "wrangler" if job_id == "deploy" else repo
                             proc = subprocess.run(
-                                ["bash", "-e", "-c", shell], cwd=str(workdir), env=env,
+                                ["bash", "-e", "-c", "python3() { return 0; }\n" + shell], cwd=str(workdir), env=env,
                                 capture_output=True, text=True, timeout=30,
                             )
                             output = proc.stdout + proc.stderr
@@ -10574,7 +10574,7 @@ for (const optIn of ["false", "true"]) {
             self.assertEqual(inert.returncode, 0, inert.stderr)
             for name in names:
                 with self.subTest(advanced=name):
-                    (origin / name).write_text("changed\n")
+                    (origin / name).write_text(f"plain {name}\n")
                     git(origin, "commit", "-qam", f"change {name}")
                     admitted = admit_plain()
                     self.assertEqual(admitted.returncode, 0, admitted.stderr)

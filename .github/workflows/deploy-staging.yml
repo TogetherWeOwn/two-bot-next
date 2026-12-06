@@ -377,7 +377,7 @@ jobs:
               # Pathspecs are top-anchored: this job runs from wrangler/.
               git diff --quiet "$GITHUB_SHA" origin/main -- ':(top)' ':(top,exclude)crates' ':(top,exclude)docs' || { echo "::error::Deploy tooling changed on main since this recovery dispatch; start a fresh dispatch" >&2; exit 1; }
             else
-              python3 ../tooling/scripts/staging_plain_pin_guard.py
+              python3 ../tooling/scripts/staging_plain_pin_guard.py || { echo "::error::Plain staging dispatch refused by the staging history guard" >&2; exit 1; }
             fi
           fi
           # Export the validated dispatch-or-head SHA: every build-identity
