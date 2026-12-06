@@ -452,8 +452,8 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
     .unwrap();
     assert_eq!(saved, [MBID]);
     sqlx::query(
-        "INSERT INTO music_playlists (guild_id, owner_user_id, name)
-         SELECT '10', '7', 'filler ' || n FROM generate_series(1, 99) AS n",
+        "INSERT INTO music_playlists (id, guild_id, owner_user_id, name) OVERRIDING SYSTEM VALUE
+         SELECT 1000 + n, '10', '7', 'filler ' || n FROM generate_series(1, 99) AS n",
     )
     .execute(pool)
     .await
