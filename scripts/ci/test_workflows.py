@@ -5072,7 +5072,7 @@ STAGING_ONLY_CLOUDFLARE_SECRETS = {"staging_cloudflare_api_token", "production_p
 
 
 # One `${{ }}` body; a `}}` inside a quoted string does not end it, as in the runner.
-WORKFLOW_EXPRESSION = re.compile(r"\$\{\{((?:'(?:[^']|'')*'|[^'}]|\}(?!\}))*)\}\}")
+WORKFLOW_EXPRESSION = re.compile(r"\$\{\{((?:'(?:[^']|'')*'(?!')|[^'}]|\}(?!\}))*)\}\}")
 
 
 def secret_expression_names(value):
@@ -5091,7 +5091,7 @@ def secret_expression_names(value):
             stack.extend(item)
         elif isinstance(item, str):
             for expression in WORKFLOW_EXPRESSION.findall(item):
-                expression = re.sub(r"'(?:[^']|'')*'", "''", expression.lower())
+                expression = re.sub(r"'(?:[^']|'')*'(?!')", "''", expression.lower())
                 expression = re.sub(r"\s", "", expression)
                 for match in re.finditer(r"(?<![a-z0-9_.\-])secrets(?![a-z0-9_\-])(\.[a-z0-9_\-]+)?", expression):
                     if match.group(1):
@@ -10070,6 +10070,7 @@ for (const optIn of ["false", "true"]) {
     def test_cloudflare_secrets_stay_environment_scoped(self):
         workflows = self.workflows
         self.assertEqual(cloudflare_environment_errors(workflows), [])
+        self.assertEqual(secret_expression_names("${{ '" + "''" * 99 + " secrets.x"), (set(), False))  # no backtracking
         def staging_env(value):
             return lambda w: w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__("T", value)
 
