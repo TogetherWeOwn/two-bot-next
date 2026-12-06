@@ -79,6 +79,13 @@ fn card_stays_within_eight_lines_and_one_message() {
     assert_eq!(empty.lines().count(), 2);
 }
 
+fn staging_channel() -> String {
+    use two_bot_core::backup::guild_config::{STAGING_BOT_APPLICATION_ID, TWO_STAGING_GUILD_ID};
+    let id = |raw: &str| raw.parse::<u64>().expect("fixture id");
+    let (guild, app) = (id(TWO_STAGING_GUILD_ID), id(STAGING_BOT_APPLICATION_ID));
+    configured_channel(Some("12"), guild, app).expect("staging may post")
+}
+
 struct Channel {
     messages: Mutex<Vec<Value>>,
 }
@@ -130,21 +137,24 @@ async fn first_publish_posts_once_then_each_change_costs_one_edit() {
     let executor =
         ActionExecutor::with_proxy("start-card-fixture".into(), Some(mock.origin())).expect("rest");
     let defs = published();
+    // The channel comes through the configured-channel parser, as in production.
+    let channel_id = staging_channel();
+    let channel_id = channel_id.as_str();
 
     assert_eq!(
-        sync(&executor, "12", BOT, &defs).await.ok(),
+        sync(&executor, channel_id, BOT, &defs).await.ok(),
         Some(Outcome::Posted)
     );
     for _ in 0..3 {
         // Repeat publishes of the same registry: no post, no edit.
-        let again = sync(&executor, "12", BOT, &defs).await;
+        let again = sync(&executor, channel_id, BOT, &defs).await;
         assert_eq!(again.ok(), Some(Outcome::Unchanged));
     }
     assert_eq!((count(&mock, "POST"), count(&mock, "PATCH")), (1, 0));
 
     let fewer: Vec<_> = defs.iter().filter(|d| d.name != "rsvp").cloned().collect();
     assert_eq!(
-        sync(&executor, "12", BOT, &fewer).await.ok(),
+        sync(&executor, channel_id, BOT, &fewer).await.ok(),
         Some(Outcome::Edited)
     );
     assert_eq!((count(&mock, "POST"), count(&mock, "PATCH")), (1, 1));
