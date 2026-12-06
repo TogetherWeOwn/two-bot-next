@@ -1252,17 +1252,45 @@ pub async fn handle_guild_delete(
     Ok(true)
 }
 
+/// Advisory-lock key for one guild's rejoin fence. The rejoin and the Execute
+/// drain's [`purge_guild`] both derive it, so it is the only coordination
+/// that does not queue behind the pass's table locks.
+const REJOIN_FENCE_KEY: &str = "retention_guild_rejoin:";
+
 /// Cancel a queued guild purge (e.g. on `GUILD_CREATE`/rejoin before the next
 /// run). Returns true when a queued purge was removed; the guild's rows are
 /// left untouched. Wire this to the gateway rejoin path alongside
 /// [`handle_guild_delete`].
+///
+/// The rejoin takes the guild's transaction-scoped advisory fence before its
+/// DELETE. An Execute pass holds `SHARE ROW EXCLUSIVE` on the queue, so the
+/// DELETE can wait behind a running pass while `purge_guild` still sees the
+/// queue row; the fence is acquired without waiting on that table lock, so
+/// `purge_guild` skips the guild instead of purging a guild that has already
+/// rejoined. A rejoin that finds the fence held by a running pass that purged
+/// the guild waits for that pass to commit and then removes nothing; if the
+/// pass deferred or rolled back, the fence is released and the rejoin dequeues
+/// the guild.
+///
+/// Bound: the fence lasts only while the rejoin's DELETE waits, at most the
+/// connection's `statement_timeout`. A rejoin that times out behind a pass
+/// slower than that releases the fence, and the pass can still purge the guild;
+/// the gateway then holds the cursor and replays the rejoin. A lasting rejoin
+/// marker in a table the pass does not lock would close that gap.
 pub async fn cancel_guild_purge(pool: &PgPool, guild_id: &str) -> Result<bool, sqlx::Error> {
     validate_snowflake(guild_id)?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || $2, 0))")
+        .bind(REJOIN_FENCE_KEY)
+        .bind(guild_id)
+        .execute(&mut *tx)
+        .await?;
     let removed = sqlx::query("DELETE FROM retention_guild_purge_queue WHERE guild_id = $1")
         .bind(guild_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+    tx.commit().await?;
     Ok(removed > 0)
 }
 
@@ -1720,6 +1748,8 @@ async fn guild_purge_waits_for_deletions(
 /// fences, so a late completion cannot recreate them after dequeue.
 /// Re-checks the queue row under the caller's lock: a guild whose purge was
 /// cancelled via [`cancel_guild_purge`] (rejoin before the run) keeps its rows.
+/// Also skips a guild whose rejoin holds the advisory fence (its queue DELETE is
+/// still waiting behind this pass's table lock), leaving it queued and untouched.
 /// Refuses before the guild-purge DELETEs while any replay guard is unresolved
 /// anywhere in the guild (see `has_unresolved_guild_guards` in
 /// `crate::member_erasure`, which takes no member exclusions): the purge keeps
@@ -1748,6 +1778,21 @@ async fn purge_guild(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     guild_id: &str,
 ) -> Result<u64, sqlx::Error> {
+    // Rejoin fence: a `GUILD_CREATE` ordered before this drain holds the
+    // guild's advisory lock while its queue DELETE waits on this pass's table
+    // lock (bounded by its `statement_timeout`). Skip such a guild, leaving it
+    // queued for the rejoin to dequeue; holding the lock to commit makes a
+    // later rejoin wait out the purge.
+    let fenced: bool =
+        sqlx::query_scalar("SELECT NOT pg_try_advisory_xact_lock(hashtextextended($1 || $2, 0))")
+            .bind(REJOIN_FENCE_KEY)
+            .bind(guild_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    if fenced {
+        tracing::info!(guild_id = %guild_id, "retention guild purge skipped, rejoin in flight");
+        return Ok(0);
+    }
     let still_queued: Option<String> =
         sqlx::query_scalar("SELECT guild_id FROM retention_guild_purge_queue WHERE guild_id = $1")
             .bind(guild_id)
