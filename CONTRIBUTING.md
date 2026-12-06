@@ -749,7 +749,10 @@ async fn persists_a_row() {
 ```
 
 Each fixture creates a unique database, applies the supplied migrations, and
-closes/drops only that owned database. Migrations and all fixture connections,
+closes/drops only that owned database. The database is cloned from a migrated
+`two_bot_tpl_<fingerprint>` template, one per distinct migration set, and the
+migrations are then verified on the clone. Templates stay on the disposable
+service for later runs until the service is discarded. Migrations and all fixture connections,
 including independent pools, enforce a five-second SQL statement timeout. Only
 the teardown admin session gets a finite 30-second `DROP DATABASE` budget, since
 Postgres can wait for a forced checkpoint on a loaded test service. That timeout
