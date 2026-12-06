@@ -249,7 +249,31 @@ by `scripts/ci/coverage_partition.py`). Pull requests use two sweep shards and
 group their selected dedicated legs in one shard. Full runs on main pushes,
 merge groups, manual dispatches and schedules use eight sweep shards and two
 dedicated shards. Both layouts run the once-per-run steps (serial re-runs,
-doc tests, lifecycle check, metrics RSS) on one `sweep-extras` shard. The uninstrumented
+doc tests, lifecycle check, metrics RSS) on one `sweep-extras` shard.
+
+In a full run, two of the eight sweep shards consume a shared coverage archive
+instead of compiling: the shard that runs `sweep-nonignored:1/8` with
+`sweep-ignored:6/8` and the shard that runs `sweep-nonignored:2/8` with
+`sweep-ignored:5/8` (the `coverage-archive-shard` jobs). The `coverage archive
+build` job (`coverage-build`) compiles the instrumented workspace once, records
+each Cargo test harness with its working directory and runtime environment, and
+uploads the archive as `coverage-build-<run attempt>` (seven-day retention). Each
+consumer checks the archive digest from the build job's output, the run, the
+event SHA and tree, and the workspace path, extracts only validated members, then
+replays the recorded harnesses through the same partition runner
+(`scripts/ci/coverage_archive.py unpack` and `replay`). A refused archive, a
+mismatched checkout or run, or a recorded harness inventory that disagrees with
+Cargo's compiled test inventory fails the job, and `ci-ok` requires the build
+job. The other six sweep shards, the dedicated shards, `sweep-extras` and every
+pull request shard keep compiling their own instrumented build, and the
+partition selection, coverage gates and artifact policy are unchanged.
+
+For a baseline on the same revision, dispatch `check.yml` with
+`coverage_archive_baseline` set. The run skips `coverage-build` and the archive
+consumers and runs every planned shard through `coverage-shard` with the
+original per-shard compilation, in its own `-baseline` concurrency group. Compare
+its coverage report and runner minutes with a default dispatch of that revision.
+Dispatch is validation, not a waiver of merge requirements. The uninstrumented
 `rust tests` and `rust nextest` lanes run in the weekly scheduled run and on manual dispatch; `rust nextest`
 also runs on a PR that changes its own inputs (job-inputs `nextest`).
 `fuzz-compile` builds every fuzz target and runs the eight bounded seed replays
