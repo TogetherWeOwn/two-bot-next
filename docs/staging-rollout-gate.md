@@ -474,16 +474,16 @@ Production selects the serving SHA with the same latest-outcome, soak and immuta
 
 **Queued staging work:** Every holder uses `queue: max` and preserves the
 running holder. The queue is bounded; admission order is not a freshness check.
-After acquiring the lock, `deploy-staging` rechecks the fetched main tip before
-changing staging. A superseded workflow head fails red on the default path. The one
-exception is the expected-red rollback proof (`inject_error_rate_spike` with
-`recover_prior_sha`): it restores the prior pair and cannot become staging
-history, so it keeps its workflow head when `main` advanced only under `crates/`
-or `docs/`. A change to any other path, a non-ancestor head or an unreadable
-diff still needs a fresh dispatch. A stale repeat can
-become the newest outcome for the still-serving SHA and block promotion even
-with an older green run. Do not skip that failure; qualify current `main`
-with a fresh dispatch only if the match above holds. To intentionally recover a
+After acquiring the lock, `deploy-staging` judges a plain run against its pin,
+never `main`'s moving tip: it keeps its own workflow head (deploy tooling) and
+deploys the source it was dispatched with, so a merge to `main` while it waits
+cannot fail it and no release needs a `main` freeze. Head and source must be
+ancestors of `main`; a source other than the head needs `recover_prior_sha` or
+`reviewed_plan`. A plain run without `recover_prior_sha` also runs
+`scripts/staging_plain_pin_guard.py`, which refuses a source behind the latest
+successful `deploy-staging` source (a stale dispatch would become the newest outcome). Reviewed and recovery runs keep their own
+history checks. Release by pinning the qualified SHA with `reviewed_plan`.
+To intentionally recover a
 prior main SHA, dispatch from current `main` with the full ancestor SHA and
 `recover_prior_sha: true` ([voice heat backout](database-roles.md#voice-heat-staging-backout)).
 This does not qualify as staging history. Do not rerun old workflow revisions
