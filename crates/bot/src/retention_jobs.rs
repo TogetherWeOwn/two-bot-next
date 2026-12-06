@@ -316,13 +316,16 @@ pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cu
 }
 
 async fn expire_moderation(pool: &PgPool, mode: RetentionMode, cutover: V12Cutover) {
-    use two_bot_cutover::retention::run_moderation_retention;
+    use two_bot_cutover::retention::{run_moderation_retention, ModerationSweep};
     const BUDGET: Duration = Duration::from_secs(10);
     let sweep = run_moderation_retention(pool, mode, cutover);
     let cause = match tokio::time::timeout(BUDGET, sweep).await {
-        Ok(Ok(0)) => return,
-        Ok(Ok(rows)) => {
-            tracing::info!(message = "moderation_retention", mode = ?mode, rows);
+        Ok(Ok(report)) if report == ModerationSweep::default() => return,
+        Ok(Ok(ModerationSweep {
+            expired,
+            unparsable,
+        })) => {
+            tracing::info!(message = "moderation_retention", mode = ?mode, rows = expired, unparsable);
             return;
         }
         Ok(Err(err)) => db_class(&err),
