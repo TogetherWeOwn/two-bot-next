@@ -98,6 +98,63 @@ void bounds_the_tree()
   expect(used < hostile * sizeof(OptionalNode) / 8, "hostile tree allocates before the refusal");
 }
 
+// Length prefix as a minimal TLS varint.
+void put_varint(std::vector<uint8_t>& out, size_t value)
+{
+  if (value < 64) {
+    out.push_back(uint8_t(value));
+  } else if (value < (size_t(1) << 14)) {
+    out.push_back(uint8_t(0x40 | (value >> 8)));
+    out.push_back(uint8_t(value));
+  } else {
+    out.push_back(uint8_t(0x80 | (value >> 24)));
+    out.push_back(uint8_t(value >> 16));
+    out.push_back(uint8_t(value >> 8));
+    out.push_back(uint8_t(value));
+  }
+}
+
+// A credential nested `depth` MultiCredentials deep around a basic one. Each level
+// is a type tag, a length, a cipher suite, the inner credential and two empty fields.
+std::vector<uint8_t> nested_credential(size_t depth)
+{
+  std::vector<uint8_t> inner = { 0x00, 0x01, 0x00 };
+  for (size_t level = 0; level < depth; level++) {
+    std::vector<uint8_t> binding = { 0x00, 0x02 };
+    binding.insert(binding.end(), inner.begin(), inner.end());
+    binding.push_back(0);
+    binding.push_back(0);
+    std::vector<uint8_t> wrapped = { 0xFF, 0x00 };
+    put_varint(wrapped, binding.size() + 1);
+    put_varint(wrapped, binding.size());
+    wrapped.insert(wrapped.end(), binding.begin(), binding.end());
+    inner = std::move(wrapped);
+  }
+  return inner;
+}
+
+void refuses_nested_credentials()
+{
+  // A basic credential still decodes.
+  const auto basic = bytes(std::vector<uint8_t>{ 0x00, 0x01, 0x00 });
+  tls::get<Credential>(basic);
+  // A credential nested two thousand levels deep is refused at the first level,
+  // after a small allocation, instead of recursing through every level.
+  const auto hostile = bytes(nested_credential(2000));
+  const auto before = allocated;
+  std::string message;
+  try {
+    tls::get<Credential>(hostile);
+  } catch (const std::exception& error) {
+    message = error.what();
+  }
+  const auto used = allocated - before;
+  expect(message.find("Multi credentials are not accepted") != std::string::npos,
+         "nested credential is refused", message);
+  std::printf("nested credential: %zu bytes, decode allocated %zu bytes\n", hostile.size(), used);
+  expect(used < 4 * hostile.size(), "nested credential allocates before the refusal");
+}
+
 void normal_join_works()
 {
   const bytes group_id = { 0, 1, 2, 3 };
@@ -134,6 +191,7 @@ void normal_join_works()
 int main()
 {
   bounds_the_tree();
+  refuses_nested_credentials();
   normal_join_works();
   std::puts("ratchet tree limit test passed");
   return 0;

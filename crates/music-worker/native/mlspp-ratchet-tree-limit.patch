@@ -1,11 +1,30 @@
+--- a/include/mls/credential.h
++++ b/include/mls/credential.h
+@@ -135,6 +135,16 @@
+   TLS_SERIALIZABLE(bindings)
+ };
+ 
++// A MultiCredential nests whole credentials inside its bindings, and the reader
++// has no depth limit: about 10 wire bytes per level can cost gigabytes and
++// overflow the stack. The worker's libdave accepts only basic credentials, so
++// the reader refuses this one, before it allocates anything.
++inline tls::istream&
++operator>>(tls::istream&, MultiCredential&)
++{
++  throw tls::ReadError("Multi credentials are not accepted");
++}
++
+ // struct {
+ //     CredentialType credential_type;
+ //     select (credential_type) {
 --- a/include/mls/treekem.h
 +++ b/include/mls/treekem.h
 @@ -130,6 +130,10 @@
                          const bytes& path_secret);
  };
  
-+// The largest ratchet tree this build decodes: 4096 leaves, 40 times Discord's
-+// 99-member voice channel. A larger encoding is refused before it allocates.
++// The largest ratchet tree this build decodes: 4096 leaves, far above any voice
++// channel's roster. A larger encoding is refused before it allocates.
 +constexpr size_t MAX_RATCHET_TREE_NODES = (size_t(1) << 13) - 1;
 +
  struct TreeKEMPublicKey
