@@ -135,6 +135,7 @@ fn offline_pool() -> PgPool {
     refused_admission_pool(
         "postgres://fixture:fixture-password@127.0.0.1:1/fixture?sslmode=disable",
     )
+    .expect("fixture admission URL builds a lazy pool")
 }
 
 fn events_gets(requests: &[RestRequest]) -> usize {
