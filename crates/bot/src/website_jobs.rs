@@ -144,7 +144,7 @@ fn cadence(kind: Kind) -> Duration {
 /// Events run half a counter period after the counter. Every job used to draw
 /// its own start in the same 5 s window, so the 10-minute events GET landed
 /// beside the counter/rank requests at every tick; a draw that overlapped did
-/// so for the whole process (HOME-REST-BLOCKED-ATTR: 31 of 417 token-wide
+/// so for the whole process (production measured 31 of 417 token-wide
 /// admissions blocked). Because the events cadence is a whole multiple of the
 /// counter cadence, the half-period offset keeps the three jobs on separate
 /// lane windows at every deadline.

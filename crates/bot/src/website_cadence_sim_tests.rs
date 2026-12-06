@@ -1,4 +1,4 @@
-//! HOME-REST-BLOCKED-ATTR: the website jobs at production cadences share one
+//! The website jobs at production cadences share one
 //! token-wide send lane (counter 60 s, rank 600 s, scheduled-events 600 s).
 //! Prod 47d101ffa blocked 31 of 417 admissions in a 4.8 h window. This model
 //! replays every deadline of that window through a single fail-closed lane:
