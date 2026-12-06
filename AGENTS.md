@@ -5,7 +5,12 @@ two-bot-next is the Together We Own Discord bot (Owen), written in Rust and run 
 
 ## What makes two-bot-next special?
 
-- TODO(owner): the project's ranked priorities, for example reliability of the live bot first.
+- **The live bot stays up.** Owen is always on in the TWO server; a change that risks the gateway connection, readiness or rollback waits until it is safe.
+- **Members' data stays private.** Credentials stay in `Secret<T>`, logs never echo them, and the shared schema stays compatible with two-web-next.
+- **One server.** Owen serves the Together We Own Discord server only; it is not a bot for other servers.
+- **Cheap to run.** One `lite` Container; a cost improvement that is worth doing is done now, even when today's saving is small.
+- **Measured.** Alerts, readiness and deploy-to-PR correlation tell us what changed and when.
+- TODO(owner): confirm the order of these priorities.
 
 ## A note from TODO(owner): owner first name
 
@@ -15,11 +20,11 @@ Channel both "measure twice, cut once" and "yagni". Fight scope creep. Try to ho
 
 The rest of this document is meant to help you navigate the codebase and make changes effectively. Think of these instructions less as "hard rules", more as "good defaults". The developer's preferences should be able to override anything here.
 
-TODO(owner): how the owner wants agents to work in this repo.
+Of note: Most two-bot-next changes come from AI agents running in T3 Code on a shared machine that also runs other projects' dev servers and agents. Be careful with processes, ports and data that are not yours. When you find a problem, fix its cause instead of working around it, and write code the next agent can read and change safely.
 
 ## Terminology
 
-TODO(owner): how to refer to people (members, server staff, operators).
+Say member for anyone in the TWO Discord server, server staff for moderators and admins, operator for whoever runs deploys and on-call, and we, us or maintainers for Ricky and the agents building Owen.
 - Domain terms (room, caretaker, cutover, staging soak, promotion): [00_glossary.md](docs/internals/00_glossary.md).
 
 ## The ways to hurt yourself

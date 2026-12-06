@@ -1,5 +1,5 @@
 # Install Owen
 
-Owen runs in the TogetherWeOwn Discord server; there is nothing to install. Server staff add it through Discord's app directory.
+Owen runs in the TogetherWeOwn Discord server; there is nothing to install.
 
-TODO(owner): whether other servers may install Owen.
+Owen is only for the Together We Own Discord server. Other servers cannot install it.

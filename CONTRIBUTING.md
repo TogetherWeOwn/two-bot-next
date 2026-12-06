@@ -2,6 +2,14 @@
 
 two-bot-next is the source-available code behind Owen, the Together We Own Discord bot. Bug reports with a clear reproduction and small, focused fixes are the most useful help.
 
+Things we are explicitly NOT interested in (and we will auto close):
+
+- New features (vouched contributors have [an exception](#vouched-features))
+- Support for other Discord servers
+- New permissions or wider access in the server
+- Schema changes that two-web-next cannot read
+- Deferred roadmap proposals without a scope decision
+
 ## The best way to help
 
 Help us find things we can close.
@@ -36,7 +44,8 @@ A maintainer can ask you to open a PR that is not a bug fix. Link the request.
 <a id="vouched-features"></a>
 
 Vouched contributors in [.github/VOUCHED.td](.github/VOUCHED.td) can also open a small, focused
-feature PR without a request. Everything else on the list above is still closed: TODO(owner): what the project will not take.
+feature PR without a request. Everything else on the list above is still closed: other servers, wider permissions,
+incompatible schema changes, and deferred proposals.
 
 You can have 3 of these feature PRs open. A fourth is closed. Get one merged or closed, then open it
 again. Bug fix PRs do not count.
@@ -61,8 +70,8 @@ timing. Upload them to the PR. Do not commit them.
 
 ### Models
 
-Name the model and harness that wrote the code in the PR's closing attribution line. TODO(owner): which
-models, if any, the project will not accept code from.
+Name the model and harness that wrote the code in the PR's closing attribution line, for example
+`Claude Opus 5.5 in Claude Code`. Code from any model is reviewed the same way.
 
 <a id="open-pr-limit"></a>
 
