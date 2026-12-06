@@ -135,6 +135,6 @@ LOGIN without effective TEMPORARY or privileged memberships: empty/canonical
 upgrades, genuine authority refusal with unchanged rows/catalog/history, mirrored
 convergence and no helper residue. Existing backup roundtrip, erasure
 schema coverage and cross-chain convergence suites remain required regressions.
-Follow [contribution test-database rules](../CONTRIBUTING.md#database-tests) and
-[controller build rules](../AGENTS.md#controller-builds); never test or migrate
+Follow [contribution test-database rules](../CONTRIBUTING.md#database-tests);
+never test or migrate
 against staging or production for this foundation repair.

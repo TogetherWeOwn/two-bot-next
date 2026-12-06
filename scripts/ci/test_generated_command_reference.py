@@ -344,7 +344,7 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
 
     def test_documented_local_verification_generates_before_compiling_tests(self):
         self.assertTrue((ROOT / GENERATOR).is_file())
-        for path in ("AGENTS.md", "CONTRIBUTING.md"):
+        for path in ("CONTRIBUTING.md",):
             with self.subTest(path=path):
                 text = (ROOT / path).read_text()
                 self.assertIn(GENERATOR, text)

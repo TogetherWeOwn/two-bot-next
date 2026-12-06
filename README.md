@@ -213,8 +213,7 @@ evidence, and release-log recording remain required. Production schema/data
 operations and rollback need separate authorization. Neither this policy nor CI
 evidence claims a staging pass or hold lift, or replaces post-merge
 qualification and exact-SHA artifact/promotion evidence. See
-[Contributing](CONTRIBUTING.md#verification-on-github-actions) and
-[AGENTS.md](AGENTS.md). The toolchain stays pinned in `rust-toolchain.toml`.
+[Contributing](CONTRIBUTING.md#verification-on-github-actions). The toolchain stays pinned in `rust-toolchain.toml`.
 
 Local tests are only for focused reproduction of one failing test or crate;
 heavy focused work uses guarded Boat, never raw-host builds. Permitted non-heavy

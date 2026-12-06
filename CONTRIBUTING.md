@@ -2,8 +2,7 @@
 
 ## Pull request contract
 
-The root [`AGENTS.md`](AGENTS.md) carries the same contract for human and AI
-contributors. Every change lands through a PR; nobody pushes to `main`.
+Every change lands through a PR; nobody pushes to `main`.
 
 - **Branch.** Name it `type/short-slug`, for example `fix/gateway-resume`.
 - **One logical change per PR.** Keep it small enough to review in one sitting.
@@ -652,7 +651,7 @@ python3 scripts/check_docs_index.py --json
 ```
 
 A formatting-only check such as `cargo fmt --all -- --check` does not compile.
-For Rust diffs, the [affected package command](AGENTS.md#before-pushing-rust-changes)
+For Rust diffs, `python3 scripts/check_affected_rust.py`
 runs scoped formatting and Clippy, with compilation on guarded Boat compute.
 Do not execute a local full suite or CI mirror, including
 `python3 scripts/local_testdb.py test`, workspace-wide Cargo test/Clippy/build
