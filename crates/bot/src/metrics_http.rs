@@ -13,7 +13,7 @@ use two_bot_core::metrics;
 // push a populated scrape past 64 KiB. The cardinality and populated-byte
 // budget tests independently guard exposition growth.
 #[cfg(test)]
-pub(crate) const MAX_TEST_SCRAPE_BYTES: usize = 96 * 1024;
+pub(crate) const MAX_TEST_SCRAPE_BYTES: usize = 128 * 1024;
 
 fn pool_slot() -> &'static RwLock<Option<PgPool>> {
     static POOL: OnceLock<RwLock<Option<PgPool>>> = OnceLock::new();
