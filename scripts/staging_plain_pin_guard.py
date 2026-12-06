@@ -27,7 +27,7 @@ def guard(source, api=None, git=check_git):
     # The reviewed qualifier fails closed on the same query.
     require(len(latest) == 1, "staging_history_unproved")
     prior = mapping(latest[0])
-    run_identity(prior, WORKFLOW, prior.get("event"))
+    run_identity(prior, WORKFLOW, "workflow_dispatch")
     prior_source = staging_source(prior)
     require(successful(prior) and matches(SHA, prior_source), "staging_history_unproved")
     git("merge-base", "--is-ancestor", prior_source, source)
@@ -36,6 +36,8 @@ def guard(source, api=None, git=check_git):
 
 def main(env):
     try:
+        # A rerun keeps its old workflow head and stale gate outputs; only a fresh dispatch qualifies.
+        require(env.get("GITHUB_RUN_ATTEMPT") == "1", "plain_rerun_refused")
         source = env.get("SOURCE_SHA")
         prior = guard(source)
         print(f"Plain staging pin {source} is not behind the latest success {prior}")
