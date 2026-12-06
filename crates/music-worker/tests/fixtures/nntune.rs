@@ -85,6 +85,8 @@ pub fn playback_with_range(
 
 /// Like `playback`, but the play start or heartbeat answers its given status,
 /// and a start status of 0 fails in transport. The last value counts starts.
+/// The session tests include this file too and never call it.
+#[allow(dead_code)]
 pub fn refusing(
     audio: Audio,
     start: Option<u16>,
