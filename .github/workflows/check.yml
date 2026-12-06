@@ -1240,7 +1240,7 @@ jobs:
           # Each leg runs once: whole, or as one complete set of k/n partitions.
           for leg in (
               "core-channel_moderation", "core-feeds_store", "core-stream_live_store",
-              "core-member_moderation_db",
+              "core-member_moderation_db", "discord-internal_events",
               "discord-channel_moderation_runtime", "discord-internal_channel_moderation",
               "discord-mutation_429_proves_no_effect_channel",
           ):
@@ -2004,6 +2004,7 @@ jobs:
           if selected_any discord-internal_events cutover-raid_list_db cutover-reengagement_list_db cutover-game_activity_report_db core-member_moderation_db; then
           export TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/agent_test
           fi
+          # Required mirror acceptance, including the real Postgres write.
           if selected discord-internal_events; then
           cov_run "$COV" llvm-cov --no-report -p two-bot-discord --features db --locked --test internal_events -- --include-ignored --test-threads=1 --skip regenerate_reference_docs
           fi
@@ -2599,11 +2600,6 @@ jobs:
 
       - name: Channel audit metadata pins (offline, db-featured harness)
         run: cargo test -p two-bot-discord --features db --locked --test channel_moderation_audit_metadata -- --test-threads=1
-
-      - name: Internal event executor mirror acceptance (CI service only)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/agent_test
-        run: cargo test -p two-bot-discord --features db --locked --test internal_events -- --include-ignored --test-threads=1
 
       - name: custom-command Postgres proof
         run: cargo test -p two-bot-core --features db --locked --test custom_command_store -- --ignored

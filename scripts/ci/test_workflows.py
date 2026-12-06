@@ -7225,7 +7225,7 @@ class WorkflowTests(unittest.TestCase):
         sweeps = ["sweep-nonignored", "sweep-ignored"]
         required_db_legs = [
             "core-feeds_store", "core-stream_live_store", "core-member_moderation_db",
-            "core-channel_moderation",
+            "core-channel_moderation", "discord-internal_events",
             "discord-channel_moderation_runtime", "discord-internal_channel_moderation",
             "discord-mutation_429_proves_no_effect_channel",
         ]
@@ -8116,7 +8116,7 @@ class WorkflowTests(unittest.TestCase):
                         touched += 1
                     rewritten.append(line)
                 candidate["run"] = "\n".join(rewritten)
-        self.assertEqual(touched, 2)
+        self.assertEqual(touched, 1)
         runs = [
             line
             for job in jobs.values() for candidate in job.get("steps", [])
@@ -8128,7 +8128,7 @@ class WorkflowTests(unittest.TestCase):
             re.findall(r"--skip (\S+)", line) for line in runs
             if target.search(line) and re.search(r"--(?:include-)?ignored\b", line)
         ]
-        self.assertEqual(len(gates), 2)
+        self.assertEqual(len(gates), 1)
         self.assertTrue(all(qualified in skips for skips in gates))
         self.assertFalse(
             any(
@@ -8216,6 +8216,85 @@ class WorkflowTests(unittest.TestCase):
         )
         # coverage-archive-shard replays the coverage-shard legs.
         self.assertEqual(dedicated, [("coverage-shard", command), ("coverage-archive-shard", command)])
+
+    def test_internal_events_has_one_required_dedicated_check_route(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        routes = [
+            (job_id, step)
+            for job_id, job in jobs.items()
+            for step in job.get("steps", [])
+            for command in shell_logical_lines(step.get("run", ""))
+            if re.search(r"--test[ =]internal_events\b", command)
+        ]
+        # The archive shard reuses the coverage-shard steps; only its matrix differs.
+        self.assertEqual([job_id for job_id, _ in routes], ["coverage-shard", "coverage-archive-shard"])
+        self.assertEqual(jobs["coverage-archive-shard"]["steps"], jobs["coverage-shard"]["steps"])
+        step = routes[0][1]
+        self.assertEqual(step["name"], "Patch coverage legs (shard instrumented run, no report)")
+        self.assertNotIn("continue-on-error", step)
+        for job_id, result_var in (("coverage-shard", "COVERAGE_SHARD_RESULT"),
+                                   ("coverage-archive-shard", "COVERAGE_ARCHIVE_SHARD_RESULT")):
+            self.assertNotIn("continue-on-error", jobs[job_id])
+            self.assertIn(job_id, jobs["ci-ok"]["needs"])
+            self.assertEqual(
+                jobs["ci-ok"]["steps"][0]["env"][result_var],
+                f"${{{{ needs.{job_id}.result }}}}",
+            )
+        # Archive shards take only fixed sweep partitions, so the leg never runs there.
+        plan = jobs["coverage-plan"]["steps"][-1]["run"]
+        archive = re.search(r'archive = \[entry for entry in include if entry\["legs"\] in \((.*?)\)\]',
+                            plan, re.S)
+        self.assertIsNotNone(archive)
+        tokens = " ".join(re.findall(r'"([^"]*)"', archive.group(1))).split()
+        self.assertTrue(tokens)
+        self.assertTrue(all(token.startswith("sweep-") for token in tokens), tokens)
+
+    def test_internal_events_coverage_leg_runs_serially_with_guarded_url_and_fails_closed(self):
+        job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
+        step = next(
+            step for step in job["steps"]
+            if step.get("name") == "Patch coverage legs (shard instrumented run, no report)"
+        )
+        run = step["run"]
+        wrapper = run[run.index("cov_run() {"):run.index("# Main sweep")]
+        block = run[run.index("if selected_any discord-internal_events"):
+                    run.index("if selected cutover-raid_list_db; then")]
+        target_url = "postgres://agent_test:@agent-testdb:5432/agent_test"
+        command = (
+            "llvm-cov --no-report -p two-bot-discord --features db --locked "
+            "--test internal_events -- --include-ignored --test-threads=1 "
+            "--skip regenerate_reference_docs"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            stub = Path(directory) / "cargo-llvm-cov"
+            stub.write_text(
+                '#!/bin/bash\nprintf "%s\\t%s\\n" "$TWO_TEST_DATABASE_URL" "$*"\n'
+                'exit "$COV_STATUS"\n'
+            )
+            stub.chmod(0o755)
+            for legs, status, selected in (
+                ("core-feeds_store", "0", False),
+                ("cutover-raid_list_db", "0", False),
+                ("discord-internal_events", "0", True),
+                ("core-feeds_store discord-internal_events", "23", True),
+            ):
+                with self.subTest(legs=legs, status=status):
+                    result = subprocess.run(
+                        ["bash", "-c", "set -euo pipefail\n" + wrapper + block
+                         + 'printf "after internal_events\\n"'],
+                        env=dict(os.environ, COV=str(stub), COV_STATUS=status, SHARD_LEGS=legs,
+                                 TWO_TEST_DATABASE_URL="postgres://agent_test:@agent-testdb:5432/two_bot_test_ci"),
+                        capture_output=True, text=True, check=False, timeout=15,
+                    )
+                    expected = [f"{target_url}\t{command}"] if selected else []
+                    if status == "0":
+                        expected.append("after internal_events")
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stderr, "")
+                    else:
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn("patch coverage measurement failed", result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_cutover_db_targets_have_no_duplicate_required_lane(self):
         jobs = self.workflows["check.yml"]["jobs"]
