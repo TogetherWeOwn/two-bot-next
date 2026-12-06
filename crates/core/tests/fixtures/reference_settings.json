@@ -127,6 +127,7 @@
   "TWO_STAGING_DATABASE_URL": "Staging database connection secret; never rendered.",
   "TWO_STAGING_RESTART_CONTAINMENT": "Staging restart containment gate; legacy boot input with no Next reader.",
   "TWO_STAGING_RESTART_SYNTHETIC_ACTORS": "Synthetic-actor allowlist for staging restart containment; legacy input with no Next reader.",
+  "TWO_START_CARD_CHANNEL_ID": "Generated quick-start card channel; unset keeps the card off, and a live identity not cleared for announcements is refused.",
   "TWO_TEMP_VOICE": "Temporary-voice capability flag; classification does not imply runtime wiring.",
   "TWO_TEMP_VOICE_CATEGORY_ID": "Category for generated temporary voice rooms.",
   "TWO_TEMP_VOICE_CREATE_COOLDOWN_SECONDS": "Cooldown between a member's temporary-room creations.",
