@@ -231,12 +231,13 @@ fn render_queue(
             clean(track.title)
         ));
     }
-    lines.extend(
-        card.up_next
-            .iter()
-            .enumerate()
-            .map(|(i, (row, member))| format!("{} {}", requester_tag(start + i as u64, *member), clean(row))),
-    );
+    lines.extend(card.up_next.iter().enumerate().map(|(i, (row, member))| {
+        format!(
+            "{} {}",
+            requester_tag(start + i as u64, *member),
+            clean(row)
+        )
+    }));
     let mut parts = vec![
         json!({"type": 1, "components": [manage]}),
         json!({"type": 1, "components": [
