@@ -533,7 +533,7 @@ class MetricsSnapshotTest(unittest.TestCase):
             received, refused = synth.metrics_snapshot("https://two-bot-next-staging.x", "tok")
         self.assertEqual(received, 7)
         self.assertEqual(refused, {"unknown_creator": 2.0, "halted": 1.0})
-        self.assertEqual(seen, [synth.MAX_BODY_BYTES + 1])
+        self.assertEqual(seen, [synth.METRICS_BODY_BYTES + 1])
 
     def test_unavailable_metrics_report_none(self):
         with mock.patch.object(synth, "_open_no_redirect",
@@ -1124,18 +1124,18 @@ class BodyCapTest(unittest.TestCase):
         seen = []
         line = 'two_bot_voice_names_total{outcome="created_with_template"} 4\n'
         body = line.encode() + b"# pad\n" * 10
-        body = body + b" " * (synth.MAX_BODY_BYTES - len(body))
-        self.assertEqual(len(body), synth.MAX_BODY_BYTES)
+        body = body + b" " * (synth.METRICS_BODY_BYTES - len(body))
+        self.assertEqual(len(body), synth.METRICS_BODY_BYTES)
         with mock.patch.object(synth, "_open_no_redirect",
                                return_value=self.response(body, seen)):
             self.assertEqual(synth.metrics_value("https://two-bot-next-staging.x", "tok"), 4)
-        self.assertEqual(seen, [synth.MAX_BODY_BYTES + 1])
+        self.assertEqual(seen, [synth.METRICS_BODY_BYTES + 1])
 
     def test_metrics_over_cap_refuses_instead_of_silent_skip(self):
         sentinel = "SENTINEL_BODY_voice_metrics_padded"
         base = (f'# {sentinel}\ntwo_bot_voice_names_total{{outcome="created_with_template"}} 9\n').encode()
-        body = base + b" " * (synth.MAX_BODY_BYTES + 1 - len(base))
-        self.assertEqual(len(body), synth.MAX_BODY_BYTES + 1)
+        body = base + b" " * (synth.METRICS_BODY_BYTES + 1 - len(base))
+        self.assertEqual(len(body), synth.METRICS_BODY_BYTES + 1)
         seen = []
         with mock.patch.object(synth, "_open_no_redirect",
                                return_value=self.response(body, seen)):
@@ -1143,21 +1143,21 @@ class BodyCapTest(unittest.TestCase):
                 synth.metrics_value("https://two-bot-next-staging.x", "tok")
         self.assertEqual(str(ctx.exception), "metrics read answered over the body cap")
         self.assertNotIn(sentinel, str(ctx.exception))
-        self.assertEqual(seen, [synth.MAX_BODY_BYTES + 1])
+        self.assertEqual(seen, [synth.METRICS_BODY_BYTES + 1])
 
     def test_metrics_http_error_path_is_bounded(self):
         seen = []
-        big = b"z" * (synth.MAX_BODY_BYTES + 1)
+        big = b"z" * (synth.METRICS_BODY_BYTES + 1)
         with mock.patch.object(synth, "_open_no_redirect",
                                side_effect=self.http_error(big, seen)):
             with self.assertRaises(synth.BodyTooLarge):
                 synth.metrics_value("https://two-bot-next-staging.x", "tok")
-        self.assertEqual(seen, [synth.MAX_BODY_BYTES + 1])
+        self.assertEqual(seen, [synth.METRICS_BODY_BYTES + 1])
         seen.clear()
         with mock.patch.object(synth, "_open_no_redirect",
                                side_effect=self.http_error(b"oops", seen)):
             self.assertIsNone(synth.metrics_value("https://two-bot-next-staging.x", "tok"))
-        self.assertEqual(seen, [synth.MAX_BODY_BYTES + 1])
+        self.assertEqual(seen, [synth.METRICS_BODY_BYTES + 1])
 
     def test_patch_reports_status_without_raising(self):
         seen = []
