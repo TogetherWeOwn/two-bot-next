@@ -1193,7 +1193,7 @@ and `sha` set to the full 40-character lowercase candidate commit.
    statuses fail `github_request_failed_no_retry` at once. The dispatch is
    never repeated. The child's admission step judges the queued proof against
    its pinned workflow head and source, never `main`'s moving tip: queue time
-   behind a normal staging or a merge to `main` does not fail it. A timeout does
+   behind a normal staging deploy or a merge to `main` does not fail it. A timeout does
    not cancel the child: inspect the exact `child_run_id` in the wrapper log
    and its staging outcome without redispatching. The snapshot, deploy and
    rollout readiness steps must pass, the injected error-rate gate must fail,

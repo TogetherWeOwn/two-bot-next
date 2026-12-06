@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from rollback_proof import REPO, ProofError
 import staging_plain_pin_guard as guard
@@ -55,8 +56,9 @@ class PlainPinGuardTests(unittest.TestCase):
         self.assertEqual(self.check(self.new, [self.run_row(self.mid)]), self.mid)
         self.assertEqual(self.check(self.mid, [self.run_row(self.mid)]), self.mid)
 
-    def test_no_successful_history_has_nothing_to_move_behind(self):
-        self.assertIsNone(self.check(self.old, []))
+    def test_missing_successful_history_fails_closed(self):
+        with self.assertRaises(GateError):
+            self.check(self.old, [])
 
     def test_reviewed_success_is_compared_by_its_served_source(self):
         row = self.run_row(self.new, title=REVIEWED_STAGING_TITLE + self.mid)
@@ -82,12 +84,15 @@ class PlainPinGuardTests(unittest.TestCase):
 
     def test_main_reports_a_stable_refusal_and_exit_codes(self):
         self.assertEqual(guard.main({"SOURCE_SHA": "short"}), 1)
-        original = guard.github
-        try:
-            guard.github = lambda path: (_ for _ in ()).throw(OSError("offline"))
+        reads = []
+
+        def offline(path):
+            reads.append(path)
+            raise OSError("offline")
+
+        with patch.object(guard, "github", offline):
             self.assertEqual(guard.main({"SOURCE_SHA": self.new}), 1)
-        finally:
-            guard.github = original
+        self.assertEqual(reads, [guard.LATEST])  # the stub, not the network, was read
 
 
 if __name__ == "__main__":

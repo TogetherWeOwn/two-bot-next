@@ -1046,7 +1046,7 @@ def staging_pinned_sha_errors(workflows):
                     or job.get("outputs", {}).get("reviewed_source") != "${{ steps.reviewed-source.outputs.source_sha }}"):
                 errors.append("deploy-staging.yml:deploy: reviewed opt-in must run the protected authorizer before staging writes")
         # Flipping any refusal green, including the ancestry check, trips this count.
-        if run.count("exit 1") != (7 if job_id == "deploy" else 5):
+        if run.count("exit 1") != (8 if job_id == "deploy" else 5):
             errors.append(f"deploy-staging.yml:{job_id}: SHA step must preserve every pinned refusal")
         # The workflow-ref refusal runs before the shape check: a job not
         # running from main stops before it can judge or touch anything else.
@@ -10494,29 +10494,33 @@ for (const optIn of ["false", "true"]) {
                 'rev-parse HEAD') printf '%s\n' "$SOURCE_SHA" ;;
                 'fetch origin main') return "$FETCH_STATUS" ;;
                 "merge-base --is-ancestor $GITHUB_SHA origin/main") return "$HEAD_ANCESTOR_STATUS" ;;
+                "diff --quiet $GITHUB_SHA origin/main -- :(top) :(top,exclude)crates :(top,exclude)docs") return "$DIFF_STATUS" ;;
                 config*|'merge-base --is-ancestor '*) return 0 ;;
                 *) return 2 ;;
             esac
         }\n'''
         tip, prior = "a" * 40, "b" * 40
-        # (source, workflow head, recovery, reviewed plan, fetch, head ancestor, allowed, needle)
-        for source, workflow, recovery, plan, fetch, ancestor, allowed, needle in (
-            (tip, tip, "false", "", "0", "0", True, ""),              # current ordinary deploy
-            (prior, prior, "false", "", "0", "0", True, ""),          # main advanced in the queue: still its own pin
-            (prior, tip, "false", "", "0", "0", False, "Prior-main pins"),  # pin differs from head without recovery
-            (prior, tip, "true", "", "0", "0", True, ""),             # explicit prior-main recovery
-            (prior, prior, "true", "", "0", "0", True, ""),           # recovery from an older head keeps its tooling
-            (prior, tip, "true", "", "2", "0", False, ""),            # fetching main failed
-            (prior, prior, "false", "", "0", "1", False, "not an ancestor of origin/main"),  # head off main
-            (prior, tip, "false", "1@sha256:" + "c" * 64, "0", "1", True, ""),  # reviewed runs have their own qualifier
+        # (source, workflow head, recovery, reviewed plan, fetch, head ancestor, tooling diff, allowed, needle)
+        for source, workflow, recovery, plan, fetch, ancestor, diff, allowed, needle in (
+            (tip, tip, "false", "", "0", "0", "1", True, ""),              # current ordinary deploy
+            (prior, prior, "false", "", "0", "0", "1", True, ""),          # main advanced in the queue: still its own pin
+            (prior, tip, "false", "", "0", "0", "1", False, "Prior-main pins"),  # pin differs from head without recovery
+            (prior, tip, "true", "", "0", "0", "0", True, ""),             # explicit prior-main recovery, tooling unchanged
+            (prior, prior, "true", "", "0", "0", "1", False, "tooling changed on main"),  # recovery: tooling moved on
+            (prior, prior, "true", "", "0", "0", "128", False, "tooling changed on main"),  # unreadable diff fails closed
+            (prior, tip, "true", "", "2", "0", "0", False, ""),            # fetching main failed
+            (prior, prior, "false", "", "0", "1", "0", False, "not an ancestor of origin/main"),  # head off main
+            (prior, prior, "true", "", "0", "1", "0", False, "not an ancestor of origin/main"),   # recovery head off main
+            (prior, tip, "false", "1@sha256:" + "c" * 64, "0", "1", "1", True, ""),  # reviewed runs have their own qualifier
         ):
             with self.subTest(source=source, workflow=workflow, recovery=recovery, plan=bool(plan),
-                              fetch=fetch, ancestor=ancestor):
+                              fetch=fetch, ancestor=ancestor, diff=diff):
                 result = subprocess.run(
                     ["bash", "-e", "-c", git + sha_step["run"]], capture_output=True, text=True, timeout=10,
                     env={"GITHUB_WORKSPACE": ".", "GITHUB_ENV": "/dev/stdout", "WORKFLOW_REF": "refs/heads/main",
                          "SOURCE_SHA": source, "GITHUB_SHA": workflow, "REVIEWED_PLAN": plan,
-                         "RECOVER_PRIOR_SHA": recovery, "FETCH_STATUS": fetch, "HEAD_ANCESTOR_STATUS": ancestor},
+                         "RECOVER_PRIOR_SHA": recovery, "FETCH_STATUS": fetch, "HEAD_ANCESTOR_STATUS": ancestor,
+                         "DIFF_STATUS": diff},
                 )
                 self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
                 self.assertEqual(f"DEPLOY_SHA={source}" in result.stdout, allowed)
@@ -10554,15 +10558,20 @@ for (const optIn of ["false", "true"]) {
             git(root, "clone", str(origin), str(work))
             git(work, "checkout", "--detach", head)
 
-            def admit_plain():
+            def admit_plain(recovery="false"):
                 return subprocess.run(
                     ["bash", "-e", "-c", "python3() { return 0; }\n" + admit], cwd=work / "wrangler",
                     capture_output=True, text=True, timeout=30,
                     env=env | {"GITHUB_WORKSPACE": str(work), "GITHUB_ENV": str(root / "env"), "GITHUB_SHA": head,
-                               "SOURCE_SHA": head, "WORKFLOW_REF": "refs/heads/main", "RECOVER_PRIOR_SHA": "false",
+                               "SOURCE_SHA": head, "WORKFLOW_REF": "refs/heads/main", "RECOVER_PRIOR_SHA": recovery,
                                "REVIEWED_PLAN": ""})
 
             self.assertEqual(admit_plain().returncode, 0)  # head is still main
+            for name in ("crates/c", "docs/d"):  # a recovery run tolerates only inert advances
+                (origin / name).write_text("changed\n")
+                git(origin, "commit", "-qam", f"change {name}")
+            inert = admit_plain("true")
+            self.assertEqual(inert.returncode, 0, inert.stderr)
             for name in names:
                 with self.subTest(advanced=name):
                     (origin / name).write_text("changed\n")
@@ -10571,6 +10580,9 @@ for (const optIn of ["false", "true"]) {
                     self.assertEqual(admitted.returncode, 0, admitted.stderr)
                     self.assertNotIn("superseded", admitted.stderr)
             self.assertEqual((root / "env").read_text().splitlines()[-1], f"DEPLOY_SHA={head}")
+            refused = admit_plain("true")  # tooling paths moved: a stale recovery head needs a fresh dispatch
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("tooling changed on main", refused.stderr)
 
     def test_plain_dispatch_runs_the_history_guard_only_without_reviewed_plan_or_recovery(self):
         import subprocess
@@ -10586,7 +10598,7 @@ python3() { printf 'guard %s\\n' "$*"; return "$GUARD_STATUS"; }
         for plan, recovery, status, ran, allowed in (
             ("", "false", "0", True, True),
             ("", "false", "1", True, False),      # a stale pin behind the latest success is refused
-            ("", "true", "1", False, True),       # recovery carries its own pin rules
+            ("", "true", "1", False, True),       # recovery carries its own tooling-identity rule
             ("1@sha256:" + "c" * 64, "false", "1", False, True),  # the reviewed qualifier is unchanged
         ):
             with self.subTest(plan=bool(plan), recovery=recovery, status=status):

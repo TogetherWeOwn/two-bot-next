@@ -20,12 +20,12 @@ from worker_container_rollback import SHA
 LATEST = "actions/workflows/deploy-staging.yml/runs?branch=main&status=success&per_page=1"
 
 
-def guard(source, api=github, git=check_git):
-    """Return the latest successful staging source the pin is not behind (None without history)."""
+def guard(source, api=None, git=check_git):
+    """Return the latest successful staging source the pin is not behind."""
     require(matches(SHA, source), "plain_pin_invalid")
-    latest = sequence(mapping(api(LATEST)).get("workflow_runs"))
-    if not latest:
-        return None
+    latest = sequence(mapping((api or github)(LATEST)).get("workflow_runs"))
+    # The reviewed qualifier fails closed on the same query.
+    require(len(latest) == 1, "staging_history_unproved")
     prior = mapping(latest[0])
     run_identity(prior, WORKFLOW, prior.get("event"))
     prior_source = staging_source(prior)
@@ -38,7 +38,7 @@ def main(env):
     try:
         source = env.get("SOURCE_SHA")
         prior = guard(source)
-        print(f"Plain staging pin {source} is not behind the latest success {prior or '(none)'}")
+        print(f"Plain staging pin {source} is not behind the latest success {prior}")
         return 0
     except (GateError, ProofError) as error:
         print(f"Plain staging dispatch refused: {error}", file=sys.stderr)
