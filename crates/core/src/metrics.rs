@@ -243,7 +243,7 @@ pub const CONTAINMENT_STORE_OPS: &[&str] = &["complete_incident", "other"];
 /// db_errors: the admit decision was already recorded.
 pub const SEND_ADMISSION_OUTCOMES: &[&str] = &["admitted", "blocked", "storage_error", "other"];
 /// Route class of a `blocked` admission: which kind of send was refused while
-/// the token-wide lane was held. Fixed at eight (HOME-REST-BLOCKED-ATTR); the
+/// the token-wide lane was held. Fixed at eight; the
 /// executor classifies by method and path shape, never by id or text.
 pub const SEND_ADMISSION_BLOCKED_ROUTE_CLASSES: &[&str] = &[
     "members_read",
