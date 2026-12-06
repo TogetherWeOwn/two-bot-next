@@ -93,14 +93,14 @@ const history = (call: Call) => call.method === "GET" && call.path.startsWith(`/
 const deletes = (calls: Call[]) => calls.filter((call) => call.method === "DELETE").map((call) => call.path.split("/").at(-1));
 
 test("the next card edit clears erased requester and radio tags without pinging", async (t) => {
-  let allowed = [ID, OTHER_BOT];
+  let allowed: string[] | null = [ID, OTHER_BOT];
   const { music, calls, time } = setup(t, ({ method }) => method === "POST"
     ? Response.json(card(ID, BOT, MARKER)) : new Response(null, { status: 204 }), undefined, {
     MUSIC_CONTROL_HMAC: "01".repeat(32),
     TWO_BOT: { fetch: async (req: Request) => {
       assert.equal(new URL(req.url).pathname, "/internal/music/requesters");
       assert.deepEqual(await req.json(), { guild_id: GUILD, opened_ms: time.now, user_ids: [ID, OTHER_BOT] });
-      return Response.json(allowed);
+      return allowed ? Response.json(allowed) : new Response(null, { status: 503 });
     } } as never,
   });
   const update = () => {
@@ -118,7 +118,10 @@ test("the next card edit clears erased requester and radio tags without pinging"
   const edit = JSON.stringify(calls[1]?.body);
   assert.ok(!edit.includes(ID) && edit.includes(`<@${OTHER_BOT}>`));
   assert.ok(edit.includes("Community Radio · from a member's favorites"));
-  assert.deepEqual(calls.map(({ body }) => body?.allowed_mentions), [{ parse: [] }, { parse: [] }]);
+  allowed = null;
+  assert.equal((await music.publishCard(1, 1, update())).status, 204);
+  assert.ok(!/<@\d/.test(JSON.stringify(calls[2]?.body)), "an unavailable check hides every tag");
+  assert.deepEqual(calls.map(({ body }) => body?.allowed_mentions), [{ parse: [] }, { parse: [] }, { parse: [] }]);
 });
 
 test("card publishing fences the lease, records the create and edits with one fallback", async (t) => {
