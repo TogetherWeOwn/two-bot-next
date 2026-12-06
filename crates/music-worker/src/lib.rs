@@ -28,6 +28,8 @@ pub struct Stats {
     /// Voice gateway closes with 4017 (DAVE required), retried or not.
     pub close_4017: u32,
     /// Inbound UDP datagrams other than keepalive echoes, discovery replies and receiver reports.
+    /// The listener counts only the player's announced-SSRC media read after DAVE is ready and
+    /// after discovery.
     pub media_datagrams: u64,
     /// Player only: the SSRC assigned by Discord to this transport.
     pub ssrc: Option<u32>,
@@ -39,6 +41,24 @@ pub struct Stats {
     pub heard_ssrcs: Vec<u32>,
     /// A voice session ended before its own exit was observed, so the counts are incomplete.
     pub unobserved: bool,
+}
+
+impl Stats {
+    /// Add inbound media datagrams. A counter that cannot grow is an invalid measurement.
+    pub fn add_media(&mut self, count: u64) {
+        match self.media_datagrams.checked_add(count) {
+            Some(total) => self.media_datagrams = total,
+            None => self.unobserved = true,
+        }
+    }
+
+    /// Count one voice gateway close with 4017, with the same overflow rule as `add_media`.
+    pub fn count_close_4017(&mut self) {
+        match self.close_4017.checked_add(1) {
+            Some(total) => self.close_4017 = total,
+            None => self.unobserved = true,
+        }
+    }
 }
 
 pub fn start_to_audio_ms(accepted: Instant, sent: Instant) -> u64 {
@@ -56,6 +76,8 @@ pub enum Failure {
     Dave,
     /// Discord never confirmed the leave, so the bot may still be in the voice channel.
     Leave,
+    /// Listener only: it left cleanly, but a count was cut short or invalid, so there is no measurement.
+    Unobserved,
 }
 
 impl From<io::Error> for Failure {
