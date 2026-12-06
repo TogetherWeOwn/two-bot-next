@@ -161,10 +161,7 @@ pub fn render(card: &Card) -> Rendered {
     if !card.up_next.is_empty() {
         let titles = card.up_next.iter().take(UP_NEXT).enumerate();
         let lines: Vec<_> = titles
-            .map(|(i, (row, member))| {
-                let tag = requester_tag(card.song + 1 + i as u64, *member);
-                format!("{tag} {}", clean(row))
-            })
+            .map(|(i, row)| up_next_row(card.song + 1 + i as u64, row))
             .collect();
         let more = match card.more {
             0 => String::new(),
@@ -231,13 +228,12 @@ fn render_queue(
             clean(track.title)
         ));
     }
-    lines.extend(card.up_next.iter().enumerate().map(|(i, (row, member))| {
-        format!(
-            "{} {}",
-            requester_tag(start + i as u64, *member),
-            clean(row)
-        )
-    }));
+    lines.extend(
+        card.up_next
+            .iter()
+            .enumerate()
+            .map(|(i, row)| up_next_row(start + i as u64, row)),
+    );
     let mut parts = vec![
         json!({"type": 1, "components": [manage]}),
         json!({"type": 1, "components": [
@@ -342,6 +338,10 @@ fn status_line(card: &Card) -> String {
         line += &format!("\n-# {source}");
     }
     line
+}
+
+fn up_next_row(position: u64, (row, member): &(&str, Option<u64>)) -> String {
+    format!("{} {}", requester_tag(position, *member), clean(row))
 }
 
 pub fn requester_tag(position: u64, member: Option<u64>) -> String {
