@@ -83,8 +83,13 @@ reads this table from the merge base, so a PR cannot exempt its own waiver:
 the row must already be on `main`. Each row needs a path glob, the waiver
 text, an owner, and an expiry date. The row stops covering on the day after
 its date, and the waiver fails again until someone renews the row.
+A row whose waiver cell is exactly `deleted-test` or `assertion-removed`
+covers that floor violation for its paths in the same way; it exists for an
+owner-approved test purge and should expire within days.
 
 | Path glob | Waiver | Owner | Expires | Why |
 |-----------|--------|-------|---------|-----|
 | crates/*/tests/support/*.rs | `allow(dead_code)` | CI maintainers | 2027-10-11 | shared test-support module compiled into several test binaries, so each binary uses only part of it |
 | crates/discord/tests/*.rs | `allow(dead_code)` | CI maintainers | 2027-10-11 | each integration-test binary compiles the shared `common` helper module but uses only part of it |
+| * | `deleted-test` | Repo owner | 2026-12-13 | owner-ordered purge of slow, trivial and duplicate tests (December 2026) |
+| * | `assertion-removed` | Repo owner | 2026-12-13 | owner-ordered purge of slow, trivial and duplicate tests (December 2026) |

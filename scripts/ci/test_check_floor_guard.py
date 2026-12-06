@@ -403,6 +403,19 @@ class ScanTests(unittest.TestCase):
                 )
                 self.assertTrue(any("silenced-checker" in e for e in errors), errors)
 
+    def test_purge_exception_covers_deleted_tests_and_assertions_until_expiry(self):
+        rows = [
+            ("crates/*", "deleted-test", date(2026, 12, 13)),
+            ("crates/*", "assertion-removed", date(2026, 12, 13)),
+        ]
+        args = ([], [("crates/core/tests/a.rs", "    assert_eq!(got, want);")], ["crates/core/tests/a.rs"])
+        self.assertEqual(gate.scan(*args, exceptions=rows, today=date(2026, 12, 13)), [])
+        errors = gate.scan(*args, exceptions=rows, today=date(2026, 12, 14))
+        self.assertTrue(any("deleted-test" in e for e in errors), errors)
+        self.assertTrue(any("assertion-removed" in e for e in errors), errors)
+        errors = gate.scan(*args, exceptions=[("crates/*", "test", date(2026, 12, 13))], today=TODAY)
+        self.assertTrue(any("deleted-test" in e for e in errors), errors)
+
     def test_numbers_outside_constraints_are_not_thresholds(self):
         errors = gate.scan(
             added("docs/plan.md", "coverage fell from 80% to 70% this week"),

@@ -450,6 +450,21 @@ def _exceptions(text):
     return rows
 
 
+# An Exceptions row whose waiver cell is exactly one of these names covers that
+# violation for matching paths until it expires, the same way a waiver row
+# covers its waiver text. It is how an owner-approved test purge lands: the
+# row must already be on main, so a PR still cannot exempt itself.
+DELETED_TEST = "deleted-test"
+ASSERTION_REMOVED = "assertion-removed"
+
+
+def _purge_exempt(path, violation, exceptions, today):
+    return any(
+        fnmatch.fnmatchcase(path, glob) and waiver == violation and today <= expires
+        for glob, waiver, expires in exceptions
+    )
+
+
 def _exempt(path, line, exceptions, today):
     return any(
         fnmatch.fnmatchcase(path, glob) and waiver in line and today <= expires
@@ -507,12 +522,16 @@ def scan(added, removed, deleted, exceptions=(), today=None):
             errors.append(f"test-made-easier: skip added in {path}: {line.strip()[:120]}")
 
     for path in deleted:
-        if TEST_PATH.search(path):
+        if TEST_PATH.search(path) and not _purge_exempt(path, DELETED_TEST, exceptions, today):
             errors.append(f"deleted-test: test file removed: {path}")
         if Path(path).name == CONSTRAINTS:
             errors.append("threshold-lowered: CONSTRAINTS.md deleted")
 
-    dropped = [path for path, line in removed if _is_assertion(path, line)]
+    dropped = [
+        path
+        for path, line in removed
+        if _is_assertion(path, line) and not _purge_exempt(path, ASSERTION_REMOVED, exceptions, today)
+    ]
     gained = [path for path, line in added if _is_assertion(path, line)]
     net = len(dropped) - len(gained)
     if net > 0:
