@@ -46,8 +46,8 @@
 //! to the test author): `MockRest::start`, `start_gated_at`, `requests` and
 //! `shutdown`; `ActionExecutor::with_proxy` and `get_json`;
 //! `admission_pool_with_tls` (via `refused_admission_pool`); the three
-//! interval constants; `NAMES`; `settings_jobs::NAME`; `JobGate::try_acquire` (frozen: the gate itself
-//! must not change).
+//! interval constants; `NAMES`; `settings_jobs::NAME`; `JobGate::try_acquire`
+//! (frozen: the gate itself must not change).
 //!
 //! The existing `job_gate_is_single_flight` unit test is the
 //! no-`JobGate`-behavior-change pin: it is untouched and must stay green.
