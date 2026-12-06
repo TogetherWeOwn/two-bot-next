@@ -136,15 +136,19 @@ async fn cancelling_the_first_range_retry_releases_the_active_grant() {
     let started = Arc::new(Notify::new());
     let first_attempt = started.clone();
     let count = attempts.clone();
-    let (client, _, ended) = fixture::playback_with_range(move || {
-        count.fetch_add(1, Ordering::Relaxed);
-        first_attempt.notify_one();
-        axum::http::Response::builder()
-            .status(503)
-            .header("retry-after", "10")
-            .body(Vec::new())
-            .unwrap()
-    });
+    let (client, _, ended, _) = fixture::build(
+        move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            first_attempt.notify_one();
+            axum::http::Response::builder()
+                .status(503)
+                .header("retry-after", "10")
+                .body(Vec::new())
+                .unwrap()
+        },
+        None,
+        None,
+    );
     let (send, receive) = tokio::sync::mpsc::channel(1);
     let opened = Arc::new(AtomicUsize::new(0));
     let decoder = opened.clone();

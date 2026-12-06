@@ -64,29 +64,12 @@ pub fn track() -> Track {
 }
 
 pub fn playback(audio: Audio) -> (Arc<Client>, Arc<Notify>, Arc<AtomicUsize>) {
-    playback_with_range(move || {
-        Response::builder()
-            .status(206)
-            .header(
-                "content-range",
-                format!("bytes 0-{}/{}", audio.0.len() - 1, audio.0.len()),
-            )
-            .body(audio.0.to_vec())
-            .unwrap()
-    })
-}
-
-pub fn playback_with_range(
-    range: impl Fn() -> Response<Vec<u8>> + Send + Sync + 'static,
-) -> (Arc<Client>, Arc<Notify>, Arc<AtomicUsize>) {
-    let (client, beat, ended, _) = build(range, None, None);
+    let (client, beat, ended, _) = refusing(audio, None, None);
     (client, beat, ended)
 }
 
 /// Like `playback`, but the play start or heartbeat answers its given status,
 /// and a start status of 0 fails in transport. The last value counts starts.
-/// The session tests include this file too and never call it.
-#[allow(dead_code)]
 pub fn refusing(
     audio: Audio,
     start: Option<u16>,
@@ -105,7 +88,9 @@ pub fn refusing(
     build(range, start, heartbeat)
 }
 
-fn build(
+/// The client for a custom range answer, with the optional start and
+/// heartbeat statuses of `refusing`.
+pub fn build(
     range: impl Fn() -> Response<Vec<u8>> + Send + Sync + 'static,
     start: Option<u16>,
     heartbeat: Option<u16>,
