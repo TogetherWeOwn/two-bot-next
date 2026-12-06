@@ -1,17 +1,18 @@
 --- a/include/mls/credential.h
 +++ b/include/mls/credential.h
-@@ -135,6 +135,16 @@
+@@ -135,6 +135,17 @@
    TLS_SERIALIZABLE(bindings)
  };
  
 +// A MultiCredential nests whole credentials inside its bindings, and the reader
 +// has no depth limit: about 10 wire bytes per level can cost gigabytes and
 +// overflow the stack. The worker's libdave accepts only basic credentials, so
-+// the reader refuses this one, before it allocates anything.
++// this build refuses every other type (see also X509Credential and
++// UserInfoVCCredential in credential.cpp), before it allocates anything.
 +inline tls::istream&
 +operator>>(tls::istream&, MultiCredential&)
 +{
-+  throw tls::ReadError("Multi credentials are not accepted");
++  throw tls::ReadError("Only basic credentials are accepted");
 +}
 +
  // struct {
@@ -79,6 +80,26 @@
  // Abbreviations
  template<typename T>
  std::vector<uint8_t>
+--- a/src/credential.cpp
++++ b/src/credential.cpp
+@@ -98,6 +98,8 @@
+ tls::istream&
+ operator>>(tls::istream& str, X509Credential& obj)
+ {
++  // The worker's libdave accepts only basic credentials. Refuse before any allocation.
++  throw tls::ReadError("Only basic credentials are accepted");
+   auto der_chain = std::vector<X509Credential::CertData>{};
+   str >> der_chain;
+ 
+@@ -152,6 +154,8 @@
+ tls::istream
+ operator>>(tls::istream& str, UserInfoVCCredential& obj)
+ {
++  // The VC reader parses attacker JSON with a recursive dump(): refuse it unread.
++  throw tls::ReadError("Only basic credentials are accepted");
+   auto jwt = bytes{};
+   str >> jwt;
+   obj = UserInfoVCCredential(to_ascii(jwt));
 --- a/src/treekem.cpp
 +++ b/src/treekem.cpp
 @@ -1351,9 +1351,10 @@

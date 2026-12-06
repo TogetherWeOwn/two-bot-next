@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <utility>
+#include <vector>
 #include <string>
 
 namespace {
@@ -49,55 +51,6 @@ namespace {
 
 const CipherSuite suite{ CipherSuite::ID::P256_AES128GCM_SHA256_P256 };
 
-// A ratchet tree of `count` blank nodes: a minimal length prefix, then one byte each.
-bytes blank_tree(size_t count)
-{
-  std::vector<uint8_t> data;
-  if (count < (size_t(1) << 14)) {
-    data = { uint8_t(0x40 | (count >> 8)), uint8_t(count) };
-  } else {
-    data = { uint8_t(0x80 | (count >> 24)), uint8_t(count >> 16), uint8_t(count >> 8),
-             uint8_t(count) };
-  }
-  data.resize(data.size() + count, 0);
-  return bytes(data);
-}
-
-// Decode a hostile tree; return the error text and the bytes the decode allocated.
-std::string refusal(size_t count, size_t& used)
-{
-  const auto data = blank_tree(count);
-  const auto before = allocated;
-  std::string message;
-  try {
-    tls::get<TreeKEMPublicKey>(data, suite);
-  } catch (const std::exception& error) {
-    message = error.what();
-  }
-  used = allocated - before;
-  return message;
-}
-
-void bounds_the_tree()
-{
-  size_t used = 0;
-  // At the limit the count is accepted: only the later, ordinary check fails
-  // (every node is blank), so the decoder got past the bound.
-  auto message = refusal(MAX_RATCHET_TREE_NODES, used);
-  expect(message.find("minimal encoding") != std::string::npos, "at-limit tree passes the bound", message);
-  // One over is refused by the bound itself.
-  message = refusal(MAX_RATCHET_TREE_NODES + 1, used);
-  expect(message.find("too many elements") != std::string::npos, "over-limit tree is refused", message);
-  // A hostile megabyte of blank nodes is refused having allocated a small
-  // fraction of the node objects it declares.
-  constexpr size_t hostile = size_t(1) << 20;
-  message = refusal(hostile, used);
-  expect(message.find("too many elements") != std::string::npos, "hostile tree is refused", message);
-  std::printf("hostile tree: %zu nodes of %zu bytes, decode allocated %zu bytes\n",
-              hostile, sizeof(OptionalNode), used);
-  expect(used < hostile * sizeof(OptionalNode) / 8, "hostile tree allocates before the refusal");
-}
-
 // Length prefix as a minimal TLS varint.
 void put_varint(std::vector<uint8_t>& out, size_t value)
 {
@@ -114,8 +67,59 @@ void put_varint(std::vector<uint8_t>& out, size_t value)
   }
 }
 
-// A credential nested `depth` MultiCredentials deep around a basic one. Each level
-// is a type tag, a length, a cipher suite, the inner credential and two empty fields.
+// A ratchet tree of `count` blank nodes: a length prefix, then one byte each.
+bytes blank_tree(size_t count)
+{
+  std::vector<uint8_t> data;
+  put_varint(data, count);
+  data.resize(data.size() + count, 0);
+  return bytes(data);
+}
+
+// Run a decode; return the error text and the bytes it allocated.
+template<typename Decode>
+std::string refusal(Decode decode, size_t& used)
+{
+  const auto before = allocated;
+  std::string message;
+  try {
+    decode();
+  } catch (const std::exception& error) {
+    message = error.what();
+  }
+  used = allocated - before;
+  return message;
+}
+
+std::string tree_refusal(size_t count, size_t& used)
+{
+  const auto data = blank_tree(count);
+  return refusal([&] { tls::get<TreeKEMPublicKey>(data, suite); }, used);
+}
+
+void bounds_the_tree()
+{
+  size_t used = 0;
+  // At the limit the count is accepted: only the later, ordinary check fails
+  // (every node is blank), so the decoder got past the bound.
+  auto message = tree_refusal(MAX_RATCHET_TREE_NODES, used);
+  expect(message.find("minimal encoding") != std::string::npos, "at-limit tree passes the bound", message);
+  // One over is refused by the bound itself.
+  message = tree_refusal(MAX_RATCHET_TREE_NODES + 1, used);
+  expect(message.find("too many elements") != std::string::npos, "over-limit tree is refused", message);
+  // A hostile megabyte of blank nodes is refused having allocated a small
+  // fraction of the node objects it declares.
+  constexpr size_t hostile = size_t(1) << 20;
+  message = tree_refusal(hostile, used);
+  expect(message.find("too many elements") != std::string::npos, "hostile tree is refused", message);
+  std::printf("hostile tree: %zu nodes of %zu bytes, decode allocated %zu bytes\n",
+              hostile, sizeof(OptionalNode), used);
+  expect(used < hostile * sizeof(OptionalNode) / 8, "hostile tree allocates before the refusal");
+}
+
+// A credential nested `depth` MultiCredentials deep around a basic one. A credential
+// is a type tag and its body. A MultiCredential body is one length-prefixed list of
+// bindings, and a binding is a cipher suite, a credential and two empty fields.
 std::vector<uint8_t> nested_credential(size_t depth)
 {
   std::vector<uint8_t> inner = { 0x00, 0x01, 0x00 };
@@ -125,7 +129,6 @@ std::vector<uint8_t> nested_credential(size_t depth)
     binding.push_back(0);
     binding.push_back(0);
     std::vector<uint8_t> wrapped = { 0xFF, 0x00 };
-    put_varint(wrapped, binding.size() + 1);
     put_varint(wrapped, binding.size());
     wrapped.insert(wrapped.end(), binding.begin(), binding.end());
     inner = std::move(wrapped);
@@ -133,26 +136,37 @@ std::vector<uint8_t> nested_credential(size_t depth)
   return inner;
 }
 
-void refuses_nested_credentials()
+// A userinfo_vc credential holding `depth` nested JSON arrays: the library's JSON
+// writer recurses once per level and overflows a 2 MiB stack at about 30000.
+std::vector<uint8_t> json_credential(size_t depth)
+{
+  std::vector<uint8_t> out = { 0xFE, 0x00 };
+  put_varint(out, 2 * depth);
+  out.insert(out.end(), depth, '[');
+  out.insert(out.end(), depth, ']');
+  return out;
+}
+
+void refuses_all_but_basic_credentials()
 {
   // A basic credential still decodes.
-  const auto basic = bytes(std::vector<uint8_t>{ 0x00, 0x01, 0x00 });
-  tls::get<Credential>(basic);
-  // A credential nested two thousand levels deep is refused at the first level,
-  // after a small allocation, instead of recursing through every level.
-  const auto hostile = bytes(nested_credential(2000));
-  const auto before = allocated;
-  std::string message;
-  try {
-    tls::get<Credential>(hostile);
-  } catch (const std::exception& error) {
-    message = error.what();
+  tls::get<Credential>(bytes(std::vector<uint8_t>{ 0x00, 0x01, 0x00 }));
+  // Every other type is refused before it allocates anything beyond the input copy:
+  // a nest of MultiCredentials, a deep JSON userinfo_vc and an x509 chain.
+  const std::vector<std::pair<const char*, std::vector<uint8_t>>> hostile = {
+    { "nested multi credential", nested_credential(20000) },
+    { "deep userinfo_vc credential", json_credential(100000) },
+    { "x509 credential", { 0x00, 0x02, 0x01, 0x00 } },
+  };
+  for (const auto& [name, wire] : hostile) {
+    size_t used = 0;
+    const auto data = bytes(wire);
+    const auto message = refusal([&] { tls::get<Credential>(data); }, used);
+    std::printf("%s: %zu bytes, decode allocated %zu bytes\n", name, wire.size(), used);
+    expect(message.find("Only basic credentials are accepted") != std::string::npos,
+           "non-basic credential is refused", message);
+    expect(used < 4 * wire.size() + 1024, "non-basic credential allocates before the refusal");
   }
-  const auto used = allocated - before;
-  expect(message.find("Multi credentials are not accepted") != std::string::npos,
-         "nested credential is refused", message);
-  std::printf("nested credential: %zu bytes, decode allocated %zu bytes\n", hostile.size(), used);
-  expect(used < 4 * hostile.size(), "nested credential allocates before the refusal");
 }
 
 void normal_join_works()
@@ -191,7 +205,7 @@ void normal_join_works()
 int main()
 {
   bounds_the_tree();
-  refuses_nested_credentials();
+  refuses_all_but_basic_credentials();
   normal_join_works();
   std::puts("ratchet tree limit test passed");
   return 0;
