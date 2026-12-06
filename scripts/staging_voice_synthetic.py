@@ -134,6 +134,9 @@ LIMIT_UNCERTAIN = "room user_limit write was not verified"
 # exceptions.
 MAX_BODY_BYTES = 64 * 1024
 BODY_CAP = MAX_BODY_BYTES
+# /ops/metrics only: the exposition outgrows the REST cap and the Worker serves
+# up to 128 KiB (MAX_METRICS_BODY_BYTES in wrangler/src/index.ts).
+METRICS_BODY_BYTES = 128 * 1024
 
 # Timing-input bound (seconds). Every synthetic deadline is a live gateway
 # wait, and the workflow budget is one run. Cap CLI timing inputs at 600 s.
@@ -618,18 +621,18 @@ def metrics_snapshot(staging_url, token):
         "Authorization": f"Bearer {token}", "User-Agent": "two-bot-voice-synthetic (staging)"})
     try:
         with _open_no_redirect(req, timeout=20) as resp:
-            raw = read_with_overflow(resp, MAX_BODY_BYTES)
+            raw = read_with_overflow(resp, METRICS_BODY_BYTES)
     except urllib.error.HTTPError as exc:
         if exc.code in REDIRECT_STATUSES:
             raise RedirectRefused(
                 f"metrics read refused redirect with status {exc.code}") from None
-        raw = read_with_overflow(exc, MAX_BODY_BYTES)
-        if len(raw) > MAX_BODY_BYTES:
+        raw = read_with_overflow(exc, METRICS_BODY_BYTES)
+        if len(raw) > METRICS_BODY_BYTES:
             raise BodyTooLarge("metrics read answered over the body cap") from None
         return None, None
     except (urllib.error.URLError, OSError):
         return None, None
-    if len(raw) > MAX_BODY_BYTES:
+    if len(raw) > METRICS_BODY_BYTES:
         raise BodyTooLarge("metrics read answered over the body cap")
     text = raw.decode()
     return parse_received(text), parse_refusals(text)
@@ -812,18 +815,18 @@ def metrics_value(staging_url, token):
         "Authorization": f"Bearer {token}", "User-Agent": "two-bot-voice-synthetic (staging)"})
     try:
         with _open_no_redirect(req, timeout=20) as resp:
-            raw = read_with_overflow(resp, MAX_BODY_BYTES)
+            raw = read_with_overflow(resp, METRICS_BODY_BYTES)
     except urllib.error.HTTPError as exc:
         if exc.code in REDIRECT_STATUSES:
             raise RedirectRefused(
                 f"metrics read refused redirect with status {exc.code}") from None
-        raw = read_with_overflow(exc, MAX_BODY_BYTES)
-        if len(raw) > MAX_BODY_BYTES:
+        raw = read_with_overflow(exc, METRICS_BODY_BYTES)
+        if len(raw) > METRICS_BODY_BYTES:
             raise BodyTooLarge("metrics read answered over the body cap") from None
         return None
     except (urllib.error.URLError, OSError):
         return None
-    if len(raw) > MAX_BODY_BYTES:
+    if len(raw) > METRICS_BODY_BYTES:
         raise BodyTooLarge("metrics read answered over the body cap")
     return counter(raw.decode(), "created_with_template")
 
