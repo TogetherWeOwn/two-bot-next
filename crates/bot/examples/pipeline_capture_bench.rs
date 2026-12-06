@@ -3,6 +3,8 @@
 
 #[path = "../src/gateway_capture.rs"]
 mod gateway_capture;
+#[path = "../src/gateway_lifecycle_capture.rs"]
+mod gateway_lifecycle_capture;
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -145,19 +147,42 @@ async fn commit(
     Ok(())
 }
 
+fn message_payload(id: u64, channel: u64, index: u64, at_ms: i64) -> Value {
+    json!({"guild_id":GUILD.to_string(),"id":id.to_string(),
+    "channel_id":channel.to_string(),"author":user(100+index%MEMBERS),"timestamp":stamp(at_ms),
+    "edited_timestamp":null,"type":0,"content":"synthetic benchmark message","attachments":[],
+    "embeds":[],"mentions":[],"mention_roles":[],"mention_everyone":false,"pinned":false,"tts":false})
+}
+
 fn replay_event(second: u64, slot: u64, cursor: &GatewaySession) -> (&'static str, Value) {
     let at_ms = cursor.updated_at_ms;
     match slot {
-        0..20 => {
-            let index = 20 * second + slot;
+        0..18 => {
+            let index = 18 * second + slot;
             let channel = 10_000 + 2 * (index % 5);
-            (
-                "MESSAGE_CREATE",
-                json!({"guild_id":GUILD.to_string(),"id":(1_000_000+cursor.sequence).to_string(),
-                "channel_id":channel.to_string(),"author":user(100+index%MEMBERS),"timestamp":stamp(at_ms),
-                "type":0,"content":"synthetic benchmark message","attachments":[],"embeds":[],
-                "mentions":[],"mention_roles":[],"mention_everyone":false,"pinned":false,"tts":false}),
-            )
+            let mut message = message_payload(1_000_000 + cursor.sequence, channel, index, at_ms);
+            message["timestamp"] = json!(stamp(at_ms));
+            ("MESSAGE_CREATE", message)
+        }
+        // An edit and a delete of messages created earlier in the same second.
+        // Real deletes carry no author, so attribution comes from the cache or
+        // the stored create, as in the live lifecycle writer.
+        18 | 19 => {
+            let created = slot - 15;
+            let index = 18 * second + created;
+            let channel = 10_000 + 2 * (index % 5);
+            let id = 1_000_000 + cursor.sequence - 15;
+            if slot == 18 {
+                let mut edit = message_payload(id, channel, index, at_ms);
+                edit["edited_timestamp"] = json!(stamp(at_ms));
+                ("MESSAGE_UPDATE", edit)
+            } else {
+                (
+                    "MESSAGE_DELETE",
+                    json!({"guild_id":GUILD.to_string(),"id":id.to_string(),
+                    "channel_id":channel.to_string()}),
+                )
+            }
         }
         20..30 => {
             let index = 10 * second + slot - 20;
@@ -194,12 +219,12 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
         env("TWO_EVENT_STORE_CAPTURE").as_deref(),
         retention.as_deref(),
     );
-    let lifecycle_on = gateway_capture::deployment_guild(
+    let lifecycle_guild = gateway_capture::deployment_guild(
         GUILD,
         env("TWO_EVENT_STORE_LIFECYCLE").as_deref(),
         retention.as_deref(),
-    )
-    .is_some();
+    );
+    let lifecycle_on = lifecycle_guild.is_some();
     let channel_flag = env("TWO_EVENT_STORE_CHANNEL_ACTIVITY");
     let voice_on = event_capture::enabled(
         env("TWO_VOICE_PRESENCE_CAPTURE").as_deref(),
@@ -264,21 +289,38 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
         cursor.updated_at_ms = epoch + deadline.as_millis() as i64;
         let (kind, data) = replay_event(index / RATE, index % RATE, &cursor);
         let text = packet(cursor.sequence, kind, data);
-        if let ("MESSAGE_CREATE", Some(capture)) = (kind, &channel) {
+        // Mirror the live gateway: with lifecycle capture on, edits and deletes
+        // join the dispatch commit instead of the batched channel worker.
+        let activity_kind = kind
+            .starts_with("MESSAGE_")
+            .then(|| channel_activity::Kind::from_dispatch(kind));
+        let mut lifecycle = Vec::new();
+        let lifecycle_message = lifecycle_guild
+            .zip(activity_kind)
+            .and_then(|(guild, kind)| {
+                gateway_lifecycle_capture::message(guild, kind, &text).map(|row| (guild, row))
+            });
+        if let (Some(kind), None, Some(capture)) = (activity_kind, &lifecycle_message, &channel) {
             capture.observe(
-                channel_activity::Kind::MessageCreate,
+                kind,
                 &text,
                 &cursor.session_id,
                 cursor.sequence,
                 cursor.updated_at_ms,
             );
         }
+        if let Some((guild, mut row)) = lifecycle_message {
+            gateway_lifecycle_capture::attribute_message(&mut row, pipeline.cache(), guild);
+            lifecycle.push(row);
+        }
         let event = parse(text)?;
         if let Some(capture) = &voice {
             capture.gateway(&event, &cursor);
         }
         let family = match event {
-            Event::MessageCreate(_) => &mut messages,
+            Event::MessageCreate(_) | Event::MessageUpdate(_) | Event::MessageDelete(_) => {
+                &mut messages
+            }
             Event::VoiceStateUpdate(_) | Event::PresenceUpdate(_) => &mut voice_presence,
             Event::MemberUpdate(_) | Event::MemberAdd(_) => &mut members,
             _ => return Err("unexpected replay family".into()),
@@ -291,14 +333,9 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
         let raw = member_scope.and_then(|guild| {
             gateway_capture::translate(guild, &event, pipeline.cache(), pipeline.handlers().store())
         });
-        let lifecycle = match &event {
-            Event::MemberAdd(joined) if lifecycle_on => vec![LifecycleCapture {
-                event_type: "GUILD_MEMBER_ADD",
-                user_id: Some(joined.user.id),
-                ..LifecycleCapture::default()
-            }],
-            _ => Vec::new(),
-        };
+        if let Some(guild) = lifecycle_guild {
+            lifecycle.extend(gateway_lifecycle_capture::dispatch(guild, &event));
+        }
         commit(&pipeline, &store, &event, &cursor, raw, &lifecycle).await?;
         let (statements, commits) = queries.take(None);
         family.statements += statements;
@@ -337,8 +374,21 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
             .await?
             .into_iter()
             .collect();
+    // Deletes carry no author. Attribution needs the cache or a flushed create,
+    // so the stored count depends on timing; the statements run either way.
+    let mut checked = rows.clone();
+    let deletes = checked.remove("MESSAGE_DELETE").unwrap_or_default();
+    let edits = checked.remove("MESSAGE_UPDATE").unwrap_or_default();
+    if deletes > SECONDS as i64
+        || edits > SECONDS as i64
+        || (lifecycle_on && edits != SECONDS as i64)
+    {
+        return Err(
+            format!("edit rows ({edits}) or delete rows ({deletes}) disagree with replay").into(),
+        );
+    }
     let wanted = [
-        ("MESSAGE_CREATE", channel_on, 20 * SECONDS),
+        ("MESSAGE_CREATE", channel_on, 18 * SECONDS),
         ("VOICE_STATE_UPDATE", voice_on, 10 * SECONDS),
         ("PRESENCE_UPDATE", voice_on, SECONDS),
         (
@@ -352,7 +402,7 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
     .filter(|&(_, enabled, _)| enabled)
     .map(|(kind, _, count)| (kind.to_owned(), count as i64))
     .collect();
-    if rows != wanted {
+    if checked != wanted {
         return Err(format!("capture row counts disagree with replay: {rows:?}").into());
     }
 
