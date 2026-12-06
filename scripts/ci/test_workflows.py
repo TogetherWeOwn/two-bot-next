@@ -38,6 +38,11 @@ ROOT = Path(__file__).resolve().parents[2]
 # Cache-restore policy for every Rust lane (#2955): job-inputs decides it
 # case-sensitively in the shell; restores consume only that output.
 TRUSTED_CACHE_SCOPE = "needs.job-inputs.outputs.trusted-cache == 'true'"
+# Single conjuncts a cache restore may add ahead of the trusted-scope guard.
+CACHE_RESTORE_PREFIXES = (
+    "needs.job-inputs.outputs.rust != 'false'",
+    "github.job != 'coverage-archive-shard'",
+)
 _HISTORY_SPEC = importlib.util.spec_from_file_location(
     "synthetic_alert_history", ROOT / "scripts/synthetic_alert_history.py")
 _HISTORY_MODULE = importlib.util.module_from_spec(_HISTORY_SPEC)
@@ -8649,9 +8654,10 @@ class WorkflowTests(unittest.TestCase):
                         continue
                     restore_jobs.append(job_id)
                     with self.subTest(workflow=name, job=job_id):
-                        condition = str(step.get("if", ""))
-                        self.assertTrue(condition == guard or condition.endswith(" && " + guard),
-                                        condition)
+                        # Exact forms only: a looser suffix match would pass
+                        # `x || y && guard`, which restores the cache when x holds.
+                        self.assertIn(str(step.get("if", "")), {
+                            guard, *(f"{prefix} && {guard}" for prefix in CACHE_RESTORE_PREFIXES)})
             self.assertCountEqual(restore_jobs, expected_jobs, name)
         jobs = self.workflows["check.yml"]["jobs"]
         self.assertEqual(jobs["nextest"]["with"]["trusted-cache"],
