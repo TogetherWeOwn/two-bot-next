@@ -198,6 +198,7 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
     // human occupants. A dashboard must never widen it.
     ("TWO_TEMP_VOICE_SYNTHETIC_HUMAN_IDS", SettingClass::EnvOnly),
     ("TWO_LFG_PILOT_CHANNEL_ID", SettingClass::EnvOnly),
+    ("TWO_START_CARD_CHANNEL_ID", SettingClass::EnvOnly),
     // --- cold: read once at boot ---
     ("TWO_AUTOMOD", SettingClass::Cold),
     ("TWO_ANNOUNCEMENTS", SettingClass::Hot),
@@ -1346,6 +1347,7 @@ mod tests {
         "TWO_STAGING_DATABASE_URL",
         "TWO_STAGING_RESTART_CONTAINMENT",
         "TWO_STAGING_RESTART_SYNTHETIC_ACTORS",
+        "TWO_START_CARD_CHANNEL_ID",
         "TWO_TEMP_VOICE_SYNTHETIC_HUMAN_IDS",
         "TWO_TWITCH_BROADCASTERS",
         "TWO_TWITCH_CALLBACK_URL",
