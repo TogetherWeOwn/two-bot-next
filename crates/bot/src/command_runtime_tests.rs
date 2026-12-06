@@ -6369,10 +6369,11 @@ async fn resumed_boot_synchronizes_current_gates_once_without_ready() {
             "resumed boot registry publish",
         )
         .await;
-        // The first sync must publish without a store read. This test runs on
-        // one thread and nothing has yielded since the PUT was seen, so the
-        // second RESUMED (which reads the pending marker once the first sync
-        // finishes) cannot have run yet.
+        // The first sync must publish without a store read. The PUT reply is
+        // scripted 50 ms late while `wait_for` polls every 10 ms, so this
+        // check runs before the reply can release the first sync. Keep that
+        // delay well above the poll interval: a store read can only start
+        // after the reply.
         assert_eq!(
             store.connects(),
             0,
@@ -6427,7 +6428,7 @@ async fn resumed_boot_synchronizes_current_gates_once_without_ready() {
         assert_eq!(puts[0].body, puts[1].body, "identical complete set");
         assert!(
             store.connects() >= 1,
-            "an already-synced RESUMED reads the pending marker (proves the counter is wired)"
+            "the explicit publish_registry(None) on a synced registry reads the pending marker (proves the counter is wired)"
         );
         store.shutdown().await;
         mock.shutdown().await;

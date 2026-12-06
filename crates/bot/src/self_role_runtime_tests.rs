@@ -1292,7 +1292,8 @@ async fn terminal_partial_repair_exchange_outcomes(pool: &PgPool) -> TestResult 
         // Even after the delayed mock send has finished, its lost response was
         // not received by this owner. Elapsed time cannot retire that uncertainty.
         if pending {
-            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            tokio::time::sleep(EXCHANGE_STALL - EXCHANGE_TIMEOUT + Duration::from_millis(100))
+                .await;
             terminal_evidence(pool, &audit, true, false).await?;
         }
         mock.shutdown().await;
