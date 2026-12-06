@@ -2218,16 +2218,16 @@ jobs:
           python3 scripts/ci/check-patch-coverage.py --lcov "$GITHUB_WORKSPACE/lcov.info" \
             --base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD"
 
-  # Required nextest lane (SDLC 2.3 CI speed pilot, promoted): the workspace
-  # lib/bins scope under cargo-nextest (one retry, JUnit, flake ledger) via
-  # the shared reusable lane. Same rust-selector gate as the other Rust test
-  # lanes; `ci-ok` only accepts the skip when the selector deselected it.
+  # Nextest lane (SDLC 2.3 CI speed pilot): the workspace lib/bins scope
+  # under cargo-nextest (one retry, JUnit, flake ledger) via the shared
+  # reusable lane. `ci-ok` requires it when selected and accepts the skip
+  # only when the selector deselected it.
   nextest:
     name: rust nextest
     permissions:
       contents: read
     needs: [job-inputs]
-    # Daily flake-ledger sample; its lib/bins scope is a subset of the
+    # Weekly flake-ledger sample; its lib/bins scope is a subset of the
     # fail-closed coverage sweep-nonignored leg. A PR that changes the lane's
     # own inputs runs it too (job-inputs `nextest`).
     if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.job-inputs.outputs.nextest == 'true')
@@ -3199,14 +3199,15 @@ jobs:
             ! IFS= read -r row
           }
 
-          # `nextest` defaults on only for PRs; other events run that lane
-          # through the weekly schedule or a manual dispatch.
+          # The `rust nextest` lane repeats the coverage sweep's tests, so the
+          # full plan leaves it off. It runs weekly, on dispatch and on a PR
+          # that changes its own inputs (the selector's `nextest`).
           db_compat=false
           if [[ "$EVENT_NAME" == pull_request ]]; then
             db_compat=true
           fi
           result=$(printf '%s\n' rust=true worker=true parity=true supply=true docs=false voice=true \
-            "db-compat=$db_compat" migrations=true workflow-fixtures=true "nextest=$db_compat" worker-drift-only=false)
+            "db-compat=$db_compat" migrations=true workflow-fixtures=true nextest=false worker-drift-only=false)
           fuzz=true
           # Only the immutable event base may grant PR skips. A ready,
           # up-to-date code head defaults to the full plan for main's tree
@@ -3242,9 +3243,14 @@ jobs:
               }; then
                 result="$plan"
                 FULL_SUITE=false
+              elif grep -qxF 'nextest=true' <<< "$plan"; then
+                # The full plan still runs the lane on a PR that changes its inputs.
+                result=${result/nextest=false/nextest=true}
               fi
             else
+              # Unverified diff: the lane may guard changed inputs, so keep it.
               echo "job-inputs: using the full plan because the base selector could not verify this comparison"
+              result=${result/nextest=false/nextest=true}
             fi
           fi
           result+=$'\n'fuzz="$fuzz"

@@ -39,7 +39,10 @@ concurrency:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    if: github.ref == 'refs/heads/main'
+    # GitHub rejects advanced uploads while default setup is on, so every run
+    # failed. Runs start once the switch sets CODEQL_ADVANCED_SETUP
+    # (docs/ci-security.md#switch-from-default-setup).
+    if: github.ref == 'refs/heads/main' && vars.CODEQL_ADVANCED_SETUP == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
