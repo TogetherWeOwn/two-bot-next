@@ -260,7 +260,7 @@ async fn mirror(pool: &PgPool) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn rank_rescans_after_an_expired_handoff_or_a_failed_counter_tick() {
+async fn rank_rescans_after_a_stale_handoff_or_a_failed_counter_tick() {
     let Some(db) = fixture().await else {
         return;
     };
@@ -271,23 +271,30 @@ async fn rank_rescans_after_an_expired_handoff_or_a_failed_counter_tick() {
             .bind(guild).bind((9100 + index).to_string()).bind(start).execute(db.pool()).await.unwrap();
     }
 
-    for (handoff_guild, age, failed_counter) in [
+    let roster_watch: &'static RosterWatch = Box::leak(Box::new(RosterWatch::default()));
+    for (handoff_guild, age, failed_counter, current_generation) in [
         (
             guild,
-            MAX_SHARED_ROSTER_AGE + Duration::from_millis(1),
+            ROSTER_RECONCILE_INTERVAL + Duration::from_millis(1),
             false,
+            true,
         ),
-        (guild, Duration::ZERO, true),
-        ("3333", Duration::ZERO, false),
+        (guild, Duration::ZERO, true, false),
+        (guild, Duration::ZERO, false, false),
+        ("3333", Duration::ZERO, false, true),
     ] {
         let mock = MockRest::start(vec![], ScriptedResponse::status(403)).await;
         let rest = executor(&mock);
         let (_stop, shutdown) = watch::channel(false);
-        let observation = ObservationLane::new(Some(CounterRoster {
-            guild: handoff_guild.to_owned(),
-            started_at: Instant::now() - age,
-            members: Vec::new(),
-        }));
+        let observation = ObservationLane::with_watch(
+            Some(CounterRoster {
+                guild: handoff_guild.to_owned(),
+                started_at: Instant::now() - age,
+                generation: roster_watch.generation() + u64::from(!current_generation),
+                members: Vec::new(),
+            }),
+            roster_watch,
+        );
         if failed_counter {
             assert_eq!(
                 run_once(

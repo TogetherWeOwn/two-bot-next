@@ -48,6 +48,15 @@ roster. Waiting for this lane consumes the attempt's timeout; cancellation
 releases it. Scheduled events remain independent. Publication timestamps reuse
 core `now_iso`, the fixed `YYYY-MM-DDTHH:mm:ss.sssZ` website contract.
 
+Idle roster reuse: counter and rank reuse the last
+scanned roster, with no `GET /guilds/:guild/members`, until the gateway signals
+a member add, update or remove, or a possible gap (new session, sequence jump),
+or 15 minutes pass and the counter reconciles with one scan: at most 96 scans a
+day when idle, against 1,440. Raid windows are still read every tick, so the
+published count equals a scan's. A rank tick that finds a non-nested ladder
+rescans first unless the roster is at most 10 seconds old, so no role is
+granted from an older roster.
+
 The jobs park when `DISCORD_TOKEN`, `DATABASE_URL` or nonzero `GUILD_ID` is
 missing. They share a paced, durably governed REST executor and lazily initialized
 pools using the gateway's `DATABASE_URL` authority. The operator must provision

@@ -2345,6 +2345,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             shard.state() == twilight_gateway::ShardState::Active, missed,
                         );
                         if missed > 0 || !same_session {
+                            // Member dispatches may have been missed.
+                            crate::roster_watch::RosterWatch::global().mark_dirty();
                             disconnect_live(live.as_deref()).await;
                         }
                         let was_empty = activity.is_empty();
@@ -2429,6 +2431,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 _ => return true,
                             };
                             if guild.get().to_string() == refresh_store.guild_id() {
+                                // Roster scans are reusable only until a member change.
+                                crate::roster_watch::RosterWatch::global().mark_dirty();
                                 return true;
                             }
                             // Discord delivers every guild on the shard. Keep this

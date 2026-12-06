@@ -1,0 +1,172 @@
+//! Idle counter scan: replay one member timeline against a reusing lane
+//! and a scan-every-tick lane; the published counts must match.
+
+use std::sync::Mutex as StdMutex;
+
+use serde_json::json;
+use two_bot_core::apply_web_contract;
+use two_bot_testsupport::TestDatabase;
+
+use super::*;
+use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
+
+const GUILD: &str = "2222";
+const PAGE: &str = "/api/v10/guilds/2222/members?";
+
+type Truth = Arc<StdMutex<Vec<(u64, bool, Vec<&'static str>)>>>;
+
+fn watch_leak() -> &'static RosterWatch {
+    Box::leak(Box::new(RosterWatch::default()))
+}
+
+/// Members 1..=12; every tenth is a bot, and id 7 is a raid-window joiner.
+fn truth() -> Truth {
+    Arc::new(StdMutex::new(
+        (1..=12).map(|id| (id, id % 10 == 0, vec![])).collect(),
+    ))
+}
+
+/// Discord double over `truth`.
+async fn discord(truth: &Truth) -> MockRest {
+    let truth = Arc::clone(truth);
+    MockRest::with_responder(move |request: &RestRequest| {
+        if request.path.starts_with(PAGE) {
+            let page: Vec<_> = truth.lock().unwrap().iter().map(|(id, bot, roles)| {
+                json!({"user": {"id": id.to_string(), "bot": bot}, "roles": roles})
+            }).collect();
+            return ScriptedResponse::json(200, json!(page));
+        }
+        if request.path.ends_with("/guilds/2222") {
+            let rungs = ["Bot", "Prospect", "Member", "Soldier", "Veteran", "Legend"];
+            let roles: Vec<_> = rungs
+                .iter()
+                .enumerate()
+                .map(|(i, name)| json!({"id": (10 + i).to_string(), "name": name, "position": i}))
+                .collect();
+            return ScriptedResponse::json(200, json!({ "roles": roles }));
+        }
+        ScriptedResponse::status(404)
+    })
+    .await
+}
+
+fn rest(mock: &MockRest) -> ActionExecutor {
+    crate::gateway::ensure_crypto_provider();
+    ActionExecutor::with_proxy("synthetic-idle-scan-token".to_owned(), Some(mock.origin())).unwrap()
+}
+
+fn scans(mock: &MockRest) -> usize {
+    let requests = mock.requests();
+    requests.iter().filter(|r| r.path.starts_with(PAGE)).count()
+}
+
+async fn database() -> Option<TestDatabase> {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var("GITHUB_ACTIONS").is_err(),
+            "CI must supply the test database"
+        );
+        return None;
+    };
+    let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+        .await
+        .unwrap();
+    apply_web_contract(db.pool()).await.unwrap();
+    for (anomaly, id) in two_bot_core::RAID_ANOMALIES.iter().zip([7, 17, 27]) {
+        let (start, _) = two_bot_core::window_bounds(anomaly.start, anomaly.end).unwrap();
+        sqlx::query("INSERT INTO members (guild_id, member_id, joined_at, is_bot) VALUES ($1,$2,$3::timestamptz,FALSE)")
+            .bind(GUILD).bind(format!("{id}")).bind(start).execute(db.pool()).await.unwrap();
+    }
+    Some(db)
+}
+
+async fn tick(kind: Kind, db: &TestDatabase, rest: &ActionExecutor, lane: &ObservationLane) {
+    let (_stop, shutdown) = watch::channel(false);
+    run_once(kind, db.pool(), rest, GUILD, lane, &shutdown, true)
+        .await
+        .unwrap();
+}
+
+async fn count(db: &TestDatabase) -> i32 {
+    let sql = "SELECT human_member_count FROM guild_counters WHERE guild_id = $1";
+    sqlx::query_scalar(sql)
+        .bind(GUILD)
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+}
+
+/// Pretend `by` has passed since the lane's roster was scanned.
+async fn age(lane: &ObservationLane, by: Duration) {
+    if let Some(roster) = lane.lock().await.as_mut() {
+        roster.started_at -= by;
+    }
+}
+
+#[tokio::test]
+async fn idle_counter_replay_matches_a_scan_every_tick() {
+    let Some(db) = database().await else { return };
+    let (watch, truth) = (watch_leak(), truth());
+    let (idle, full) = (discord(&truth).await, discord(&truth).await);
+    let (idle_rest, full_rest) = (rest(&idle), rest(&full));
+    let lane = ObservationLane::with_watch(None, watch);
+    let minute = Duration::from_secs(60);
+    type Change = fn(&mut Vec<(u64, bool, Vec<&'static str>)>);
+    let timeline: [(Option<Change>, Duration, bool); 11] = [
+        (None, Duration::ZERO, true),
+        (None, minute, false),
+        (Some(|t| t.push((100, false, vec![]))), minute, true),
+        (None, minute, false),
+        (Some(|t| t.push((101, true, vec![]))), minute, true),
+        (Some(|t| t.retain(|m| m.0 != 3)), minute, true),
+        (Some(|t| t[4].2 = vec!["11"]), minute, true),
+        (Some(|t| t.retain(|m| m.0 != 7)), minute, true),
+        (None, minute * 14, false),
+        (None, minute * 2, true),
+        (None, minute, false),
+    ];
+    for (index, (change, wait, scan)) in timeline.into_iter().enumerate() {
+        if let Some(change) = change {
+            change(&mut truth.lock().unwrap());
+            watch.mark_dirty();
+        }
+        age(&lane, wait).await;
+        let before = scans(&idle);
+        tick(Kind::Counter, &db, &idle_rest, &lane).await;
+        assert_eq!(scans(&idle) - before, usize::from(scan), "step {index}");
+        let reused = count(&db).await;
+        let full_lane = ObservationLane::with_watch(None, watch);
+        tick(Kind::Counter, &db, &full_rest, &full_lane).await;
+        assert_eq!(reused, count(&db).await, "step {index}");
+    }
+    db.close().await.unwrap();
+}
+
+// Idle ticks scan once per interval (the replay proves it): 96 a day at most.
+const _: () = assert!(24 * 60 * 60 / ROSTER_RECONCILE_INTERVAL.as_secs() <= 96);
+
+/// Freshness before grants: a stale roster that looks non-nested is rescanned
+/// first; Discord has since fixed the member, so nothing is granted.
+#[tokio::test]
+async fn rank_rescans_a_stale_roster_before_deciding_to_grant() {
+    let Some(db) = database().await else { return };
+    let (watch, truth) = (watch_leak(), truth());
+    truth.lock().unwrap()[2].2 = vec!["11", "12"];
+    let mock = discord(&truth).await;
+    let stale = RosterMember {
+        user_id: "3".into(),
+        is_bot: false,
+        roles: vec!["12".into()],
+    };
+    let seeded = CounterRoster {
+        guild: GUILD.to_owned(),
+        started_at: Instant::now() - MAX_SHARED_ROSTER_AGE - Duration::from_secs(1),
+        generation: watch.generation(),
+        members: vec![stale],
+    };
+    let lane = ObservationLane::with_watch(Some(seeded), watch);
+    tick(Kind::Rank, &db, &rest(&mock), &lane).await;
+    assert_eq!(scans(&mock), 1);
+    assert!(mock.requests().iter().all(|r| r.method == "GET"));
+    db.close().await.unwrap();
+}
