@@ -91,9 +91,7 @@ CI and review on `main`.
   (`fix`, `security`), plus `BREAKING CHANGE` footers; the config's hidden
   types stay out. To retitle a heading, edit that config, not the releaser.
 - Notes use only commit subjects (plus `BREAKING CHANGE:` footers), so a PR body
-  can no longer drop a note. The `pr-lint` commit-parse guard
-  (`.github/scripts/commit-parse-guard.cjs`, `.github/release-parse-exceptions.txt`)
-  still keeps every squash commit parseable as a Conventional Commit.
+  can no longer drop a note.
 - Cargo package versions stay at `0.4.0`; the tag is the release version.
   `CHANGELOG.md` keeps the history up to `v0.4.0`; later notes live on the
   GitHub Releases page.
