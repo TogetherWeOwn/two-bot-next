@@ -206,7 +206,7 @@ impl Session {
             play: self.play,
             seeks: self.seeks,
             queued: self.queue.upcoming().len(),
-            favorites: self.attribution.clone(),
+            favorites: self.attribution,
             opened_ms: self.opened_ms,
             requester: self.queue.current_requester(),
             queue_page: page.map(|page| (page, self.queue_pages())),
