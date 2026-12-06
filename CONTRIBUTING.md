@@ -68,8 +68,8 @@ models, if any, the project will not accept code from.
 
 ### 3 open PRs per person
 
-You can have 3 open PRs. A fourth is closed when you open it. Get one merged or closed, then open it
-again.
+You can have 3 open PRs. A fourth is closed automatically soon after you open it. Get one merged or
+closed, then open it again.
 
 <a id="conflict-window"></a>
 
@@ -87,8 +87,8 @@ the open PR limit. The [feature PR limit](#vouched-features) still applies to th
 - If you make our lives harder as reviewers and maintainers, you will be banned. Examples are repeated
   pings, a fight over a closure, and a second account to get around a limit.
 
-A banned account is denounced in [.github/VOUCHED.td](.github/VOUCHED.td). Any issue or PR it opens
-is closed when it is opened.
+A banned account is denounced in [.github/VOUCHED.td](.github/VOUCHED.td). Any issue it opens is
+closed when it is opened, and any PR soon after.
 
 <a id="closure-and-reconsideration"></a>
 
