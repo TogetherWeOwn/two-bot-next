@@ -6155,7 +6155,7 @@ fn production_router_matches_composed_production_wiring() {
                         // Equal absence is not conformance: both constructors
                         // must register the dedicated handler while enabled.
                         for (name, router) in [("composed", &real), ("seam", &seam)] {
-                            assert!(router.handler_for(&HandlerId::EventTools).is_none());
+                            assert!(router.handler_for(&HandlerId::EventTools).is_some());
                             assert_eq!(
                                 router.handler_for(&HandlerId::Giveaway).map(|h| h.id()),
                                 automations.then_some(HandlerId::Giveaway),
@@ -14727,9 +14727,10 @@ async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
         from_member(interaction, 4444, Permissions::MANAGE_EVENTS)
     };
     let slot = || option("slot", Integer(1));
-    let run = async |verb, options| execute(GUILD, &db.pool, &command(verb, options)).await;
-    let mut router = router_with_commands(gates(false, false));
-    crate::command_runtime::register_event_tools_for_test(&mut router);
+    let run =
+        async |verb, options| execute(GUILD, &db.pool, &rest, &command(verb, options), 0).await;
+    let router = router_with_commands(gates(false, false));
+    router.enable_event_tools();
     router.confirm_optional_command_publication(&router.publish_set(&[]).unwrap());
     let runtime = Arc::new(CommandRuntime::new(
         db.pool.clone(),
@@ -14742,7 +14743,7 @@ async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
         "save",
         vec![slot(), option("title", Text("Games @everyone".into()))],
     );
-    assert!(execute(GUILD + 1, &db.pool, &save).await.is_err());
+    assert!(execute(GUILD + 1, &db.pool, &rest, &save, 0).await.is_err());
     let expired = Instant::now()
         - Duration::from_millis(two_bot_discord::executor::RECEIPT_ADMISSION_BUDGET_MS);
     let event = interaction_event(save.clone());
@@ -14792,6 +14793,139 @@ async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
     assert!(run("reminder", vec![option("minutes", Integer(75))])
         .await
         .is_err());
+    mock.shutdown().await;
+    db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the explicit agent-testdb/CI test URL"]
+async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
+    use crate::guild_event_tools::execute;
+    use two_bot_core::guild_event_tools::COMMAND;
+    use CommandOptionValue::{Channel, Integer, String as Text, SubCommand};
+
+    let db = TestDb::new().await;
+    sqlx::query(
+        "INSERT INTO members (guild_id, member_id, joined_at) VALUES ($1, '4444', '2014-12-01')",
+    )
+    .bind(GUILD_S)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let at = "2027-01-30T20:00:00Z";
+    let response = serde_json::json!({
+        "id": "9001", "guild_id": GUILD_S, "channel_id": CHANNEL_S,
+        "name": "Games", "scheduled_start_time": at,
+        "scheduled_end_time": "2027-01-30T21:00:00Z", "status": 1,
+    });
+    let mut unmirrored = response.clone();
+    unmirrored["id"] = serde_json::json!("9002");
+    unmirrored["name"] = serde_json::json!("Unmirrored");
+    let (mock, origin) = MockRest::start_script(vec![
+        RestResponse {
+            body: Some(r#"{"retry_after":0.001}"#.into()),
+            ..RestResponse::status(429)
+        },
+        RestResponse::status(403),
+        RestResponse {
+            body: Some(response.to_string()),
+            ..RestResponse::status(201)
+        },
+        RestResponse {
+            body: Some(unmirrored.to_string()),
+            ..RestResponse::status(201)
+        },
+        RestResponse::status(201),
+    ])
+    .await;
+    let rest = executor_at(origin);
+    let command = |verb, options| {
+        let options = vec![option(verb, SubCommand(options))];
+        let interaction = slash(COMMAND, Some(CHANNEL), options);
+        from_member(interaction, 4444, Permissions::MANAGE_EVENTS)
+    };
+    let slot = || option("slot", Integer(1));
+    let run =
+        async |verb, options| execute(GUILD, &db.pool, &rest, &command(verb, options), 0).await;
+    run("save", vec![slot(), option("title", Text("Games".into()))])
+        .await
+        .unwrap();
+    let schedule = |permissions: Permissions| {
+        let mut interaction = command(
+            "schedule",
+            vec![
+                slot(),
+                option("channel", Channel(Id::new(CHANNEL))),
+                option("at", Text(at.into())),
+            ],
+        );
+        if let Some(InteractionData::ApplicationCommand(data)) = &mut interaction.data {
+            data.resolved = Some(
+                serde_json::from_value(serde_json::json!({
+                    "channels": { (CHANNEL_S): {
+                        "id": CHANNEL_S, "name": "Games", "type": 2,
+                        "permissions": permissions.bits().to_string(),
+                    }}
+                }))
+                .unwrap(),
+            );
+        }
+        interaction
+    };
+    let connect = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
+    let now = 1_798_761_600_000; // 2027-01-01 UTC
+    let submit =
+        async |interaction: &Interaction| execute(GUILD, &db.pool, &rest, interaction, now).await;
+    assert!(submit(&schedule(connect)).await.is_err());
+    assert!(mock.requests().is_empty());
+    let allowed = schedule(connect | Permissions::CREATE_EVENTS);
+    for _ in 0..2 {
+        assert_eq!(
+            submit(&allowed).await,
+            Err("Event creation was refused. Try again shortly.")
+        );
+    }
+    let receipt = submit(&allowed).await.unwrap();
+    assert!(receipt.ends_with("/9001"));
+    let mut retry = allowed.clone();
+    retry.id = Id::new(7000);
+    assert_eq!(submit(&retry).await.unwrap(), receipt);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    let path = format!("/api/v10/guilds/{GUILD}/scheduled-events");
+    assert_eq!(requests[2].path, path);
+    let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "name": "Games", "entity_type": 2, "channel_id": CHANNEL_S, "privacy_level": 2,
+            "scheduled_start_time": "2027-01-30T20:00:00.000Z",
+            "scheduled_end_time": "2027-01-30T21:00:00.000Z",
+        })
+    );
+    sqlx::query("ALTER TABLE scheduled_events ADD CHECK (name <> 'Unmirrored')")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    run(
+        "save",
+        vec![slot(), option("title", Text("Unmirrored".into()))],
+    )
+    .await
+    .unwrap();
+    for interaction in [&allowed, &retry] {
+        assert!(submit(interaction).await.unwrap().ends_with("/9002"));
+    }
+    let save_options = || vec![slot(), option("title", Text("A new event".into()))];
+    run("save", save_options()).await.unwrap();
+    for interaction in [&allowed, &retry] {
+        assert!(submit(interaction)
+            .await
+            .expect_err("unconfirmed event")
+            .contains("Check Discord Events"));
+    }
+    assert_eq!(mock.requests().len(), 5);
+
     mock.shutdown().await;
     db.close().await;
 }

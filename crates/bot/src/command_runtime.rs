@@ -630,6 +630,9 @@ impl CommandRuntime {
         ) {
             runtime.enable_game_price(lookup);
         }
+        if std::env::var("TWO_EVENT_TOOLS").is_ok_and(|value| value == "1") {
+            runtime.interactions.router.enable_event_tools();
+        }
         Some(runtime)
     }
 
@@ -2010,10 +2013,15 @@ impl CommandRuntime {
         }
         match name.as_str() {
             two_bot_core::guild_event_tools::COMMAND => {
-                let reply =
-                    crate::guild_event_tools::execute(self.guild_id, &self.pool, interaction)
-                        .await
-                        .unwrap_or_else(str::to_owned);
+                let reply = crate::guild_event_tools::execute(
+                    self.guild_id,
+                    &self.pool,
+                    &self.executor,
+                    interaction,
+                    now_millis_for_test().max(0) as u64,
+                )
+                .await
+                .unwrap_or_else(str::to_owned);
                 self.finish(interaction, reply).await;
             }
             "next-event" => {
@@ -3840,12 +3848,10 @@ pub(crate) fn router_with_commands(gates: RouterGates) -> InteractionRouter {
     router.register(Box::new(SliceHandler(HandlerId::WelcomePreview)));
     router.register(Box::new(SliceHandler(HandlerId::GameMix)));
     router.register(Box::new(SliceHandler(HandlerId::HomeStats)));
-    router
-}
-
-#[cfg(test)]
-pub(crate) fn register_event_tools_for_test(router: &mut InteractionRouter) {
+    // Registered always; publication stays off until `TWO_EVENT_TOOLS=1`
+    // calls `enable_event_tools`, so an unset flag advertises nothing.
     router.register(Box::new(SliceHandler(HandlerId::EventTools)));
+    router
 }
 
 struct CommandReceipt {
