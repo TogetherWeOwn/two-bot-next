@@ -3254,7 +3254,13 @@ mod tests {
             .values()
             .all(|value| value.is_finite() && *value >= 0.0));
         assert_eq!(full.lines().count(), empty.lines().count());
-        assert!(full.len() < 65_536, "must fit the Worker scrape body cap");
+        // The Worker streams metrics under MAX_METRICS_BODY_BYTES (96 KiB,
+        // wrangler/src/index.ts); the old 64 KiB bound predates the job and
+        // error-class series growth and is no longer the real cap.
+        assert!(
+            full.len() < 96 * 1024,
+            "must fit the Worker scrape body cap"
+        );
         let pending = metrics.render_with_rest_guard(
             None,
             RestGuardSnapshot {
