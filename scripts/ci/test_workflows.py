@@ -5068,9 +5068,37 @@ def scheduled_binding_audit_errors(workflows):
 # Environment-scoped (no repository-scope copy), so a job may read it only
 # from inside one of these Environments.
 CLOUDFLARE_ENVIRONMENTS = ("staging", "production")
-STAGING_ONLY_CLOUDFLARE_SECRETS = (
-    "secrets.STAGING_CLOUDFLARE_API_TOKEN", "secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN",
-)
+STAGING_ONLY_CLOUDFLARE_SECRETS = {"staging_cloudflare_api_token", "production_probe_cloudflare_api_token"}
+
+
+# One `${{ }}` body; a `}}` inside a quoted string does not end it, as in the runner.
+WORKFLOW_EXPRESSION = re.compile(r"\$\{\{((?:'(?:[^']|'')*'(?!')|[^'}]|\}(?!\}))*)\}\}")
+
+
+def secret_expression_names(value):
+    """Lowered secret names read in `${{ }}` expressions under value, and whether any read is dynamic.
+
+    Strings and whitespace are dropped, then every `secrets` token must be followed by `.name`;
+    `secrets[...]`, `toJSON(secrets)`, `secrets.*` and `format('{0}', secrets)` are dynamic.
+    """
+    names, dynamic = set(), False
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend((*item.keys(), *item.values()))
+        elif isinstance(item, (list, tuple, set)):
+            stack.extend(item)
+        elif isinstance(item, str):
+            for expression in WORKFLOW_EXPRESSION.findall(item):
+                expression = re.sub(r"'(?:[^']|'')*'(?!')", "''", expression.lower())
+                expression = re.sub(r"\s", "", expression)
+                for match in re.finditer(r"(?<![a-z0-9_.\-])secrets(?![a-z0-9_\-])(\.[a-z0-9_\-]+)?", expression):
+                    if match.group(1):
+                        names.add(match.group(1)[1:])
+                    else:
+                        dynamic = True
+    return names, dynamic
 
 
 def cloudflare_environment_errors(workflows):
@@ -5094,27 +5122,23 @@ def cloudflare_environment_errors(workflows):
                     and job.get("secrets") == PRODUCTION_RECOVERY_SECRET_BINDINGS):
                 references = {key: value for key, value in job.items() if key != "secrets"}
             # The workflow-level `env` reaches every job, so scan it with each job.
-            text = str((references, workflow.get("env")))
+            names, dynamic = secret_expression_names((references, workflow.get("env")))
             environment = job.get("environment")
             if isinstance(environment, dict):
                 environment = environment.get("name")
             # #3051: the staging Environment holds a token scoped to the staging
             # Workers (STAGING_CLOUDFLARE_API_TOKEN) and a read-only production
             # metadata probe; the account-wide deploy token never reaches staging.
-            # GitHub resolves secret names case-insensitively, and `secrets[...]` or
-            # `toJSON(secrets)` reach any secret without naming it, so match on the
-            # lowered text and reject dynamic access outright.
-            text = re.sub(r"\s|\\n", "", text.lower())
-            if "secrets[" in text or "tojson(secrets" in text:
+            # GitHub resolves secret names case-insensitively, so names are lowered.
+            if dynamic:
                 errors.append(f"{name}:{job_id}: dynamic secret access hides which secret a job reads")
-            if environment == "staging" and "secrets.cloudflare_api_token" in text:
+            if environment == "staging" and "cloudflare_api_token" in names:
                 errors.append(f"{name}:{job_id}: staging jobs must use STAGING_CLOUDFLARE_API_TOKEN, "
                               "never the production deploy token")
-            if environment != "staging" and any(secret.lower() in text for secret in STAGING_ONLY_CLOUDFLARE_SECRETS):
+            if environment != "staging" and names & STAGING_ONLY_CLOUDFLARE_SECRETS:
                 errors.append(f"{name}:{job_id}: the staging Cloudflare tokens are readable only "
                               "from the staging environment")
-            if "secrets.cloudflare_api_token" not in text \
-                    and "secrets.cloudflare_account_id" not in text:
+            if not names & {"cloudflare_api_token", "cloudflare_account_id"}:
                 continue
             if environment not in CLOUDFLARE_ENVIRONMENTS:
                 errors.append(f"{name}:{job_id}: Cloudflare secrets are Environment-scoped; "
@@ -9869,6 +9893,10 @@ for (const optIn of ["false", "true"]) {
     def test_cloudflare_secrets_stay_environment_scoped(self):
         workflows = self.workflows
         self.assertEqual(cloudflare_environment_errors(workflows), [])
+        self.assertEqual(secret_expression_names("${{ '" + "''" * 99 + " secrets.x"), (set(), False))  # no backtracking
+        def staging_env(value):
+            return lambda w: w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__("T", value)
+
         mutations = {
             "staging deploy loses its environment": lambda w:
                 w["deploy-staging.yml"]["jobs"]["deploy"].pop("environment"),
@@ -9909,11 +9937,25 @@ for (const optIn of ["false", "true"]) {
                 next(iter(w["check.yml"]["jobs"].values())).setdefault("env", {}).__setitem__(
                     "T", "${{ secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN }}"),
         }
+        deploy, dynamic = "staging jobs must use", "dynamic secret access"
+        expected_rule = {}
+        for label, rule, value in (
+            ("staging reads the deploy token through tab padding", deploy, "${{\tsecrets\t.\tCLOUDFLARE_API_TOKEN }}"),
+            ("staging dumps every secret through doubled parentheses", dynamic, "${{ toJSON((secrets)) }}"),
+            ("staging reads every secret through a wildcard", dynamic, "${{ secrets.* }}"),
+            ("staging hides the deploy token behind a quoted closing brace", deploy, "${{ ('}}' && secrets.CLOUDFLARE_API_TOKEN) }}"),
+            ("staging hides a secret dump behind a quoted closing brace", dynamic, "${{ format('{0}}}', secrets) }}"),
+        ):
+            expected_rule[label] = rule
+            mutations[label] = lambda w, value=value: w["deploy-staging.yml"]["jobs"]["deploy"].setdefault(
+                "env", {}).__setitem__("T", value)
         for label, mutate in mutations.items():
             with self.subTest(label):
                 changed = deepcopy(workflows)
                 mutate(changed)
-                self.assertTrue(cloudflare_environment_errors(changed), label)
+                errors = "; ".join(cloudflare_environment_errors(changed))
+                self.assertTrue(errors, label)
+                self.assertIn(expected_rule.get(label, ""), errors, label)
                 self.assertTrue(workflow_policy_errors(changed), label)
 
     def test_predecessor_checkout_keeps_history_and_limits_worktree(self):
