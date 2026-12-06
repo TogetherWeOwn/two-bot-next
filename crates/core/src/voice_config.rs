@@ -493,9 +493,9 @@ pub fn validate_configuration(
     for (i, restriction) in settings.command_roles.iter().enumerate() {
         let path = format!("settings.command_roles[{i}]");
         // Config import writes the live access-policy store
-        // (`voice_access_controls.command_roles`), which the gate refuses a row
-        // with any name outside the restrictable vocabulary (`VOICE_COMMANDS`);
-        // `myroom` is not in it and refuses here.
+        // (`voice_access_controls.command_roles`), and the gate refuses a row
+        // holding any name outside the restrictable vocabulary
+        // (`VOICE_COMMANDS`); `myroom` is not in it and refuses here.
         if !is_voice_command(&restriction.command) {
             return Err(invalid(
                 &format!("{path}.command"),

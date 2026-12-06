@@ -1049,8 +1049,9 @@ fn input_size_cap_is_exact_at_boundary() {
 // --- myroom config-import refusal -------------------------------------------
 // Config and the runtime both use `voice_access_controls.command_roles`, whose
 // vocabulary excludes `myroom`. The codec must refuse it in parse/import,
-// preview and forged Confirm, with no saved success and no writes. Established valid commands (e.g. `kick`) are
-// the controls that still preview and confirm.
+// preview and forged Confirm, with no saved success and no writes.
+// Established valid commands (e.g. `kick`) are the controls that still
+// preview and confirm.
 
 fn myroom_restricted_config() -> VoiceConfiguration {
     let mut incoming = empty_config();

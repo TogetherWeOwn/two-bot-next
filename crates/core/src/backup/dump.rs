@@ -870,9 +870,8 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     // names are dropped, as in 0469. The legacy tables are then emptied so
     // the move happens once: a dump of the restored database carries the
     // restrictions only where the gate reads them. The translation reads the
-    // archive, not the restored target tables, so it survives the removal of
-    // those tables (#1934). Targets predating either store fail the column
-    // guards and take no translation.
+    // archive, not the restored target tables (#1934). Targets predating
+    // either store fail the column guards and take no translation.
     //
     // Only a source that had not applied 0469 holds authoritative
     // restrictions in the legacy tables. After 0469, /import mirrors its
@@ -1160,12 +1159,33 @@ fn legacy_voice_command_roles(
             ))
         })
     }
+    // The legacy tables' CHECKs are not the only line of defence: the ids land
+    // in `command_roles`, whose own CHECK only wants a JSON object, so a bad id
+    // would block the guild's gate. Same rule as `voice_config::snowflake`.
+    fn snowflake<'a>(id: &'a str, table: &str, column: &str) -> Result<&'a str, DbDumpError> {
+        if id.starts_with('0')
+            || !id.bytes().all(|c| c.is_ascii_digit())
+            || !id.parse::<u64>().is_ok_and(|n| n > 0)
+        {
+            return Err(DbDumpError::Refused(format!(
+                "{table}: legacy voice command row has a non-snowflake {column}"
+            )));
+        }
+        Ok(id)
+    }
     let mut roles_by_command: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
     for row in roles {
         let command = text(row, "voice_command_roles", "command")?;
         if crate::voice_access::VOICE_COMMANDS.contains(&command) {
             roles_by_command.insert(
-                (text(row, "voice_command_roles", "guild_id")?, command),
+                (
+                    snowflake(
+                        text(row, "voice_command_roles", "guild_id")?,
+                        "voice_command_roles",
+                        "guild_id",
+                    )?,
+                    command,
+                ),
                 Vec::new(),
             );
         }
@@ -1176,7 +1196,8 @@ fn legacy_voice_command_roles(
             text(row, "voice_command_role_members", "command")?,
         );
         if let Some(role_ids) = roles_by_command.get_mut(&key) {
-            role_ids.push(text(row, "voice_command_role_members", "role_id")?);
+            let role = text(row, "voice_command_role_members", "role_id")?;
+            role_ids.push(snowflake(role, "voice_command_role_members", "role_id")?);
         }
     }
     let mut guilds: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
@@ -1319,6 +1340,20 @@ mod tests {
                 ("3".to_owned(), serde_json::json!({"private": ["44"]})),
             ])
         );
+    }
+
+    #[test]
+    fn legacy_translation_refuses_ids_the_gate_would_reject() {
+        for bad in ["0", "012", "+5", "abc", "18446744073709551616", ""] {
+            let guild = [legacy_row(&[("guild_id", bad), ("command", "kick")])];
+            assert!(legacy_voice_command_roles(&guild, &[]).is_err(), "{bad:?}");
+            let roles = [legacy_row(&[("guild_id", "1"), ("command", "kick")])];
+            let member = legacy_row(&[("guild_id", "1"), ("command", "kick"), ("role_id", bad)]);
+            assert!(
+                legacy_voice_command_roles(&roles, &[member]).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
