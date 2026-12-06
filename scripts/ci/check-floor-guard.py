@@ -13,7 +13,10 @@ Contract (reference: constraint-driven-development floor-guard):
   lint attribute in docs is not adding one.
 - Exceptions come from the merge base's CONSTRAINTS.md, never the head's, so
   a PR cannot exempt its own waiver. A row names a path glob, the waiver text,
-  an owner and an expiry date, and stops covering after that date.
+  an owner and an expiry date, and stops covering after that date. A row whose
+  waiver cell is exactly ``deleted-test`` or ``assertion-removed`` instead
+  covers that violation (an owner-approved test purge) and never acts as
+  waiver text.
 - A database ignore that names the agent test DB (or a disposable test
   database) is accepted in an integration target or a crate src tree, where
   the onboarding and gateway test lanes run the ignored DB scenarios.
@@ -456,6 +459,9 @@ def _exceptions(text):
 # row must already be on main, so a PR still cannot exempt itself.
 DELETED_TEST = "deleted-test"
 ASSERTION_REMOVED = "assertion-removed"
+# Purge rows never act as waiver text: a skip or lint waiver that merely
+# mentions one of these names is still a violation.
+PURGE_VIOLATIONS = (DELETED_TEST, ASSERTION_REMOVED)
 
 
 def _purge_exempt(path, violation, exceptions, today):
@@ -467,7 +473,10 @@ def _purge_exempt(path, violation, exceptions, today):
 
 def _exempt(path, line, exceptions, today):
     return any(
-        fnmatch.fnmatchcase(path, glob) and waiver in line and today <= expires
+        fnmatch.fnmatchcase(path, glob)
+        and waiver not in PURGE_VIOLATIONS
+        and waiver in line
+        and today <= expires
         for glob, waiver, expires in exceptions
     )
 

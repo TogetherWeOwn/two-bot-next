@@ -416,6 +416,13 @@ class ScanTests(unittest.TestCase):
         errors = gate.scan(*args, exceptions=[("crates/*", "test", date(2026, 12, 13))], today=TODAY)
         self.assertTrue(any("deleted-test" in e for e in errors), errors)
 
+    def test_purge_rows_never_act_as_waiver_text(self):
+        rows = [("*", "deleted-test", date(2026, 12, 13)), ("*", "assertion-removed", date(2026, 12, 13))]
+        for line in ('#[ignore = "deleted-test: flaky"]', "#[allow(clippy::all)] // assertion-removed"):
+            with self.subTest(line=line):
+                errors = gate.scan(added("crates/core/src/lib.rs", line), [], [], exceptions=rows, today=TODAY)
+                self.assertTrue(errors, line)
+
     def test_numbers_outside_constraints_are_not_thresholds(self):
         errors = gate.scan(
             added("docs/plan.md", "coverage fell from 80% to 70% this week"),

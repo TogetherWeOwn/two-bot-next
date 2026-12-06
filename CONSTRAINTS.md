@@ -84,7 +84,8 @@ the row must already be on `main`. Each row needs a path glob, the waiver
 text, an owner, and an expiry date. The row stops covering on the day after
 its date, and the waiver fails again until someone renews the row.
 A row whose waiver cell is exactly `deleted-test` or `assertion-removed`
-covers that floor violation for its paths in the same way; it exists for an
+covers that floor violation for its paths in the same way, for every PR
+while it is active, and never acts as waiver text. It exists for an
 owner-approved test purge and should expire within days.
 
 | Path glob | Waiver | Owner | Expires | Why |
