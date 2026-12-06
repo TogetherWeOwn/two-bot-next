@@ -46,9 +46,9 @@ body:
       label: Steps to reproduce
       description: Provide a minimal, deterministic repro.
       placeholder: |
-1. In the TogetherWeOwn server, run /event create
-2. RSVP Going from a second account
-3. Restart nothing; wait for the reminder
+        1. In the TogetherWeOwn server, run /event create
+        2. RSVP Going from a second account
+        3. Restart nothing; wait for the reminder
     validations:
       required: true
 
