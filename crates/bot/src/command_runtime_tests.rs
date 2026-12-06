@@ -14658,6 +14658,52 @@ async fn music_slash_and_autocomplete_require_a_successful_registry_receipt() {
 }
 
 #[tokio::test]
+async fn music_stays_unowned_while_the_gate_is_off_even_with_a_confirmed_receipt() {
+    // Music never enabled: a stored receipt naming the built-in `/music` ID
+    // must not make the runtime (or the voice sink) answer it.
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let runtime = runtime_without_db(gates(true, false), true, origin);
+    let mut receipt = two_bot_discord::publish_commands(&two_bot_core::commands::music_commands());
+    receipt[0].id = Some(Id::new(9002));
+    runtime
+        .executor()
+        .command_identities()
+        .replace_guild(1111, GUILD, &receipt)
+        .unwrap();
+    for suggest in [false, true] {
+        let mut invocation = slash("music", Some(CHANNEL), Vec::new());
+        if suggest {
+            invocation.kind = InteractionType::ApplicationCommandAutocomplete;
+        }
+        let Some(InteractionData::ApplicationCommand(command)) = invocation.data.as_mut() else {
+            unreachable!();
+        };
+        (command.id, command.guild_id) = (Id::new(9002), Some(Id::new(GUILD)));
+        // Pin the precondition: the receipt does confirm `/music`, so only
+        // the closed gate can explain the refusal below.
+        assert_eq!(
+            runtime
+                .executor()
+                .command_identities()
+                .confirmed_name(&invocation)
+                .as_deref(),
+            Some("music"),
+            "autocomplete {suggest}"
+        );
+        assert_eq!(
+            (
+                runtime.music_owns_interaction(&invocation),
+                runtime.voice_owns_interaction(&invocation),
+            ),
+            (false, false),
+            "autocomplete {suggest}"
+        );
+    }
+    assert!(mock.requests().is_empty());
+    mock.shutdown().await;
+}
+
+#[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
     use crate::guild_event_tools::execute;
