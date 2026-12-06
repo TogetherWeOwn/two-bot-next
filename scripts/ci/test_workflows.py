@@ -21,7 +21,7 @@ import yaml
 
 from runner_policy import (
     BENCHMARK_RUNNER, CHECK_HEAVY_PR_JOBS, CHECK_PR_GATES, IGNORED_DB_RUNTIME_RUNNER,
-    IMAGE_SMOKE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT, PUBLIC_RUNNER,
+    IMAGE_SMOKE_RUNNER, PUBLIC_RUNNER,
     RELEASE_READ_JOBS, RUST_TESTS_RUNNER, SUPPLY_CHAIN_PR_GATES, expected_runner,
 )
 from staging_pre_reaper_policy import PRE_REAPER, PRE_REAPER_QUEUE, dormant_pre_reaper_errors
@@ -57,14 +57,13 @@ DECIDE_STEPS = _HISTORY_MODULE.DECIDE_STEPS
 JOB_NAMES = _HISTORY_MODULE.JOB_NAMES
 PROBE_STEPS = _HISTORY_MODULE.PROBE_STEPS
 STATIC_FALSE = "${{ false }}"
-PR_SIZE_ORG_SHA = "649943c1ed8a1af8f8760e075f3923237dd72e50"
 JOB_INVENTORY = {
     "build-predecessor.yml": {"build"},
     "codeql.yml": {"analyze"},
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
     "check.yml": {"check", "audio-receive", "parity-docs", "job-inputs", "container-inputs", "container",
-                  "worker", "supply-chain", "ci-ok", "ci-evidence",
+                  "worker", "supply-chain", "ci-ok",
                   # `check` is now the lint lane; the test steps it used to
                   # carry run in these parallel lanes, all gated by ci-ok.
                   # The HARD patch-coverage measurement is sharded: the plan
@@ -133,8 +132,7 @@ JOB_INVENTORY = {
     # Manual gradual-promote proof caller (passive until the synthetic
     # fixture lands); pinned shape below.
     "gradual-promote-proof.yml": {"proof"},
-    "supply-chain.yml": {"pr-lint", "gitleaks", "pr-size-gate"},
-    "pr-evidence.yml": {"pr-evidence"},
+    "supply-chain.yml": {"gitleaks"},
     # TOG-10893: read-only SBOM inventory/gates shared by the PR dry-run and releases.
     # `image` builds/scans the untrusted ref with pinned actions only; `verify`
     # runs the local validation/evidence/preflight scripts without ever
@@ -153,11 +151,6 @@ JOB_INVENTORY = {
     # (docs/runbook.md#alert-voice-join-slow-burn): live staging `tracker`
     # plus the environment-free `fixture` proof job; pinned shape below.
     "slow-burn-tracker.yml": {"tracker", "fixture"},
-    # SDLC separation gate (org test-guard reusable, warn mode): one
-    # reusable call, least-privilege grant pinned below.
-    "test-guard.yml": {"test-guard"},
-    # Advisory changed-file review rules; no deploy route or new required gate.
-    "review-rules.yml": {"review-rules"},
     # TOG-21027: manual, bounded vote_kick libFuzzer smoke on a GitHub-hosted
     # runner. Read-only, no secrets, no deploy route: the generic
     # deployment/probe scan already passes, so only the inventory pin is needed.
@@ -171,9 +164,6 @@ JOB_INVENTORY = {
     # Shared nextest lane, called by check.yml; org-level home is
     # TogetherWeOwn/.github with a pinned SHA like test-guard.
     "reusable-rust-nextest.yml": {"nextest"},
-    # The required gate measures and labels in one job. The weekly tally
-    # remains a separate read-only reusable call.
-    "pr-size.yml": {"pr-size-weekly"},
     # Weekly DORA delivery metrics (docs/dora-metrics.md): the read-only
     # compute job reads 30 days of production Deployments; the main-only
     # publish job commits one JSON file plus a markdown summary to
@@ -194,27 +184,10 @@ REUSABLE_CALLS = {("nightly.yml", "pipeline-benchmark"): "./.github/workflows/pi
                    **{(MEASUREMENT, job): MEASUREMENT_TARGET for job in MEASUREMENT_CALLS},
                    # After every staging deploy; its failure fails deploy-staging (promotion gate).
                    ("deploy-staging.yml", "help-embed-synthetic"): "./.github/workflows/help-embed-synthetic.yml",
-                   # SDLC separation gate: org reusable, warn mode, pinned SHA.
-                   ("test-guard.yml", "test-guard"): "TogetherWeOwn/.github/.github/workflows/test-guard.yml@8059ac2b121b63443db656b1e10e927b8af8133c",
-                   # Read-only shadow engine, pinned to the published central merge commit.
-                   ("review-rules.yml", "review-rules"): "TogetherWeOwn/.github/.github/workflows/review-rules.yml@8059ac2b121b63443db656b1e10e927b8af8133c",
                    # SDLC 2.3 CI speed pilot, promoted: required check.yml
                    # caller to the shared nextest lane (local path until
                    # the central move).
-                   ("check.yml", "nextest"): "./.github/workflows/reusable-rust-nextest.yml",
-                   # Both PR-size reusables use the same reviewed org squash.
-                   ("supply-chain.yml", "pr-size-gate"): f"TogetherWeOwn/.github/.github/workflows/pr-size-gate.yml@{PR_SIZE_ORG_SHA}",
-                   ("pr-size.yml", "pr-size-weekly"): f"TogetherWeOwn/.github/.github/workflows/pr-size-weekly.yml@{PR_SIZE_ORG_SHA}"}
-# The combined job runs on PR events and numbered manual dispatches. The
-# weekly tally runs on schedule and blank dispatches.
-PR_SIZE_JOB_IF = "github.event.pull_request.number || github.event_name == 'workflow_dispatch'"
-PR_SIZE_IF_CONDITIONS = {("supply-chain.yml", "pr-size-gate"): PR_SIZE_JOB_IF}
-PR_SIZE_GATE_INPUTS = {
-    "runs-on": PR_SIZE_GATE_RUNNER_INPUT,
-    "pr-number": "${{ inputs.pr_number || '' }}",
-    "advisory-label": "true",
-    "exclude-extra": "migrations.lock",
-}
+                   ("check.yml", "nextest"): "./.github/workflows/reusable-rust-nextest.yml"}
 # Negative fixture only: even a public-first route retains dormant source paths.
 LEGACY_ROUTED_RUNNER = (
     "${{{{ fromJSON((!github.event.repository.private && '[\"ubuntu-latest\"]') || "
@@ -5231,20 +5204,6 @@ def workflow_policy_errors(workflows):
             errors.append(f"{name}:{job_id}: missing reusable call")
         elif job.get("uses") != expected_uses:
             errors.append(f"{name}:{job_id}: reusable call missing or retargeted")
-    for (name, job_id), expected_if in PR_SIZE_IF_CONDITIONS.items():
-        job = workflows.get(name, {}).get("jobs", {}).get(job_id)
-        if job is None:
-            errors.append(f"{name}:{job_id}: missing PR-size job")
-        elif job.get("if") != expected_if:
-            errors.append(f"{name}:{job_id}: PR-size activation condition changed")
-    pr_size_jobs = workflows.get("pr-size.yml", {}).get("jobs", {})
-    gate = workflows.get("supply-chain.yml", {}).get("jobs", {}).get("pr-size-gate", {})
-    if gate.get("name") != "pr-size-gate" or gate.get("with") != PR_SIZE_GATE_INPUTS:
-        errors.append("supply-chain.yml:pr-size-gate: required job name or caller inputs changed")
-    if {"needs", "continue-on-error"} & gate.keys():
-        errors.append("supply-chain.yml:pr-size-gate: required verdict must stay independent")
-    if "with" in pr_size_jobs.get("pr-size-weekly", {}):
-        errors.append("pr-size.yml:pr-size-weekly: weekly tally must use the reusable defaults")
     for name, workflow in workflows.items():
         jobs = workflow.get("jobs", {})
         if set(jobs) != JOB_INVENTORY.get(name, set()):
@@ -6087,28 +6046,6 @@ class WorkflowTests(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         self.assert_compiler_cache(mutated, workflow, job, prefix)
 
-    def test_merge_queue_reports_required_checks_without_pr_metadata(self):
-        for name in ("check.yml", "supply-chain.yml"):
-            workflow = self.workflows[name]
-            self.assertEqual(workflow["on"]["merge_group"], {"types": ["checks_requested"]})
-            self.assertEqual(workflow["concurrency"]["cancel-in-progress"],
-                             "${{ github.event_name == 'pull_request' }}")
-        gates = self.workflows["supply-chain.yml"]["jobs"]
-        self.assertEqual(gates["pr-lint"]["name"], "pr-lint")
-        self.assertEqual(gates["gitleaks"]["name"], "gitleaks")
-        self.assertEqual(gates["gitleaks"]["if"], "${{ !cancelled() }}")
-        steps = gates["pr-lint"]["steps"]
-        for name in ("Resolve PR title/body", "Check title, body, branch and commits"):
-            step = next(s for s in steps if s.get("name") == name)
-            self.assertEqual(step["if"], "github.event_name != 'merge_group'")
-        receipt = next(s for s in steps if s.get("name") == "Accept metadata already linted on the PR")
-        self.assertEqual(receipt["if"], "github.event_name == 'merge_group'")
-        self.assertIn("echo ", receipt["run"])
-        self.assertEqual(self.workflows["check.yml"]["jobs"]["ci-ok"]["name"], "ci-ok")
-        # Queue validation never becomes a deployment entry point.
-        for name in ("deploy-staging.yml", "deploy-production.yml"):
-            self.assertNotIn("merge_group", self.workflows[name]["on"])
-
     def test_gitleaks_dispatch_uses_trusted_main_policy(self):
         steps = self.workflows["supply-chain.yml"]["jobs"]["gitleaks"]["steps"]
         checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@"))
@@ -6124,88 +6061,6 @@ class WorkflowTests(unittest.TestCase):
         selftest = next(s for s in steps if s.get("name") == "Self-test the PR scan policy")
         self.assertEqual(selftest["run"], "bash .github/scripts/test-gitleaks-scan.sh")
         self.assertLess(steps.index(selftest), steps.index(scan))
-
-    def test_pr_lint_feeds_changed_files_to_the_t0_gate(self):
-        # The T0 attestation floor in pr_standards.py needs the PR file list.
-        # Pin the step and its wiring so the gate cannot be silently starved.
-        # The step runs on PR events only: on push there is no PR number and
-        # the numeric guard would fail every main commit.
-        steps = self.workflows["supply-chain.yml"]["jobs"]["pr-lint"]["steps"]
-        listed = next(s for s in steps if s.get("name") == "List changed files")
-        self.assertEqual(listed["if"],
-                         "github.event.pull_request.number || github.event_name == 'workflow_dispatch'")
-        self.assertIn("pulls/", listed["run"])
-        self.assertIn("previous_filename", listed["run"])
-        self.assertEqual(listed["shell"], "python3 -I {0}")
-        self.assertEqual(listed["env"]["EVENT_HEAD_SHA"], "${{ github.event.pull_request.head.sha }}")
-        self.assertEqual(listed["env"]["EVENT_BASE_SHA"], "${{ github.event.pull_request.base.sha }}")
-        self.assertIn('"--paginate", "--slurp"', listed["run"])
-        self.assertIn('len(entries) != count', listed["run"])
-        self.assertLess(listed["run"].index('len(entries) != count'),
-                        listed["run"].index('entry.get("previous_filename")'))
-        self.assertIn('"--ignore-submodules=none"', listed["run"])
-        self.assertIn('"--no-renames", "-z", merge_base, head', listed["run"])
-        self.assertIn('"merge-base", base, head', listed["run"])
-        self.assertIn('f"repos/{repo}/git/ref/heads/main"', listed["run"])
-        self.assertLess(listed["run"].index('base = main["object"]["sha"]'),
-                        listed["run"].index('"merge-base", base, head'))
-        self.assertIn('identity(snapshot()) != identity(pr)', listed["run"])
-        history = next(s for s in steps if s.get("name") == "Check out complete dispatch history")
-        self.assertEqual(history["if"], "github.event_name == 'workflow_dispatch'")
-        self.assertTrue(history["uses"].startswith("actions/checkout@"))
-        self.assertEqual(history["with"]["ref"], "${{ github.sha }}")
-        self.assertEqual(history["with"]["path"], "pr-diff")
-        self.assertEqual(history["with"]["fetch-depth"], "0")
-        self.assertEqual(history["with"]["persist-credentials"], "false")
-        self.assertLess(steps.index(history), steps.index(listed))
-        check = next(s for s in steps if s.get("name") == "Check title, body, branch and commits")
-        self.assertEqual(check["env"]["CHANGED_FILES_FILE"],
-                         "${{ steps.changed.outputs.changed_files_file }}")
-        self.assertIn("CHANGED_FILES", check["run"])
-
-    def test_pr_lint_runs_the_gate_from_the_base_branch(self):
-        # The working tree is the PR merge ref: importing pr_standards.py from
-        # it would let a PR weaken its own T0 floor and pass itself. The gate
-        # must come from the base branch (same shape as the gitleaks
-        # base-branch policy) and fail closed when that copy is missing.
-        steps = self.workflows["supply-chain.yml"]["jobs"]["pr-lint"]["steps"]
-        base = next(s for s in steps if s.get("name") == "Check out base-branch gate")
-        self.assertEqual(base["if"],
-                         "github.event.pull_request.number || github.event_name == 'workflow_dispatch'")
-        self.assertTrue(str(base.get("uses", "")).startswith("actions/checkout@"))
-        self.assertEqual(base["with"]["ref"],
-                         "${{ github.event.pull_request.base.sha || 'main' }}")
-        verify = next(s for s in steps if s.get("name") == "Verify base-branch gate snapshot")
-        self.assertEqual(verify["if"], base["if"])
-        self.assertEqual(verify["env"]["EXPECTED_BASE_SHA"], "${{ steps.changed.outputs.base_sha }}")
-        self.assertEqual(verify["shell"], "python3 -I {0}")
-        self.assertIn('if actual != expected:', verify["run"])
-        self.assertLess(steps.index(base), steps.index(verify))
-        self.assertEqual(base["with"]["path"], "base-gate")
-        self.assertEqual(base["with"]["sparse-checkout"], ".github/scripts")
-        self.assertEqual(base["with"]["persist-credentials"], "false")
-        check = next(s for s in steps if s.get("name") == "Check title, body, branch and commits")
-        self.assertLess(steps.index(base), steps.index(check))
-        self.assertLess(steps.index(verify), steps.index(check))
-        self.assertIn("base-gate", check["run"])
-        self.assertIn("Base-branch gate checkout is missing", check["run"])
-
-    def test_pr_lint_runs_no_pr_controlled_code_before_the_gate(self):
-        # The unit-test and squash-parse steps execute the PR head's own files
-        # (test_pr_standards.py imports the head's pr_standards.py;
-        # commit-parse-guard.cjs runs from the head checkout). They must run
-        # only after the base-branch gate has consumed its inputs: an earlier
-        # slot runs after Resolve writes the body to the predictable
-        # $RUNNER_TEMP/pr-body.md, so a PR could rewrite that file (or poison
-        # $GITHUB_PATH/$GITHUB_ENV) and have the trusted gate validate
-        # substituted input.
-        steps = self.workflows["supply-chain.yml"]["jobs"]["pr-lint"]["steps"]
-        names = [s.get("name") for s in steps]
-        check = names.index("Check title, body, branch and commits")
-        for name in ("Unit-test the lint",
-                     "Check the squash commit parses for release notes"):
-            self.assertLess(check, names.index(name),
-                            f"{name} must run after the gate has consumed its inputs")
 
     def test_quality_gates_diff_merge_checkout_against_its_first_parent(self):
         steps = self.workflows["check.yml"]["jobs"]["check"]["steps"]
@@ -11040,8 +10895,6 @@ for (const optIn of ["false", "true"]) {
 
     def test_shared_reusable_call_cannot_revert_to_previous_pin(self):
         previous = {
-            ("test-guard.yml", "test-guard"): "3fffeb9f9465f371763fcc3c789ed4baefe38f95",
-            ("review-rules.yml", "review-rules"): "63699075b492914c137281acffd4c89e51cc1c4c",
         }
         for (name, job_id), sha in previous.items():
             with self.subTest(workflow=name):
@@ -11064,11 +10917,7 @@ for (const optIn of ["false", "true"]) {
                                           ("voice-rest-measurement.yml", "voice-first"): "./.github/workflows/voice-synthetic.yml",
                                           ("voice-rest-measurement.yml", "voice-second"): "./.github/workflows/voice-synthetic.yml",
                                           ("deploy-staging.yml", "help-embed-synthetic"): "./.github/workflows/help-embed-synthetic.yml",
-                                          ("test-guard.yml", "test-guard"): "TogetherWeOwn/.github/.github/workflows/test-guard.yml@8059ac2b121b63443db656b1e10e927b8af8133c",
-                                          ("review-rules.yml", "review-rules"): "TogetherWeOwn/.github/.github/workflows/review-rules.yml@8059ac2b121b63443db656b1e10e927b8af8133c",
-                                          ("check.yml", "nextest"): "./.github/workflows/reusable-rust-nextest.yml",
-                                          ("supply-chain.yml", "pr-size-gate"): f"TogetherWeOwn/.github/.github/workflows/pr-size-gate.yml@{PR_SIZE_ORG_SHA}",
-                                          ("pr-size.yml", "pr-size-weekly"): f"TogetherWeOwn/.github/.github/workflows/pr-size-weekly.yml@{PR_SIZE_ORG_SHA}"})
+                                          ("check.yml", "nextest"): "./.github/workflows/reusable-rust-nextest.yml"})
         for (name, job_id), expected_uses in REUSABLE_CALLS.items():
             with self.subTest(workflow=name, job=job_id):
                 job = self.workflows[name]["jobs"].get(job_id, {})
@@ -11084,90 +10933,14 @@ for (const optIn of ["false", "true"]) {
                 workflows[name]["jobs"][job_id] = {"runs-on": "ubuntu-latest",
                                                    "steps": [{"run": "echo stub"}]}
                 self.assertTrue(workflow_policy_errors(workflows))
-        workflows = deepcopy(self.workflows)
-        del workflows["supply-chain.yml"]["jobs"]["pr-size-gate"]
-        self.assertTrue(workflow_policy_errors(workflows))
-
-    def test_pr_size_activation_conditions_are_pinned(self):
-        jobs = self.workflows["supply-chain.yml"]["jobs"]
-        self.assertEqual(jobs["pr-size-gate"]["if"], PR_SIZE_JOB_IF)
-        workflows = deepcopy(self.workflows)
-        workflows["supply-chain.yml"]["jobs"]["pr-size-gate"]["if"] = "${{ false }}"
-        self.assertTrue(workflow_policy_errors(workflows))
-
-    def test_pr_size_one_runner_keeps_labeling_and_required_verdict(self):
-        jobs = self.workflows["supply-chain.yml"]["jobs"]
-        self.assertEqual(jobs["pr-size-gate"]["name"], "pr-size-gate")
-        self.assertEqual(jobs["pr-size-gate"]["with"], {
-            "runs-on": PR_SIZE_GATE_RUNNER_INPUT,
-            "pr-number": "${{ inputs.pr_number || '' }}",
-            "advisory-label": "true",
-            "exclude-extra": "migrations.lock",
-        })
-        # The reusable declares a boolean. BaseLoader reads quoted strings
-        # and YAML booleans alike as strings.
-        source = (ROOT / ".github/workflows/supply-chain.yml").read_text()
-        gate_inputs = yaml.safe_load(source)["jobs"]["pr-size-gate"]["with"]
-        self.assertIs(gate_inputs["advisory-label"], True)
-        for updates, error in (
-            ({"with": {**jobs["pr-size-gate"]["with"], "advisory-label": "false"}},
-             "required job name or caller inputs changed"),
-            ({"name": "size advisory"}, "required job name or caller inputs changed"),
-            ({"needs": "pr-size-weekly"}, "required verdict must stay independent"),
-            ({"continue-on-error": "true"}, "required verdict must stay independent"),
-        ):
-            with self.subTest(updates=updates):
-                workflows = deepcopy(self.workflows)
-                workflows["supply-chain.yml"]["jobs"]["pr-size-gate"].update(updates)
-                self.assertIn(f"supply-chain.yml:pr-size-gate: {error}", workflow_policy_errors(workflows))
-
-    def test_pr_size_weekly_keeps_read_only_tally(self):
-        workflow = self.workflows["pr-size.yml"]
-        weekly = workflow["jobs"]["pr-size-weekly"]
-        self.assertEqual(workflow["on"]["schedule"], [{"cron": "17 7 * * 1"}])
-        self.assertEqual(weekly["permissions"], {
-            "contents": "read", "issues": "read", "pull-requests": "read",
-        })
-        self.assertNotIn("with", weekly)
-        workflows = deepcopy(self.workflows)
-        workflows["pr-size.yml"]["jobs"]["pr-size-weekly"]["with"] = {"advisory-label": "true"}
-        self.assertIn("pr-size.yml:pr-size-weekly: weekly tally must use the reusable defaults",
-                      workflow_policy_errors(workflows))
-
-    def test_pr_size_gate_uses_distinct_groups_for_pull_requests_and_reviews(self):
-        workflow = self.workflows["supply-chain.yml"]
-        template = workflow["concurrency"]["group"]
-        groups = {}
-        for event in ("pull_request", "pull_request_review"):
-            context = {
-                "github.workflow": workflow["name"],
-                "github.event_name": event,
-                "github.event.pull_request.number": "42",
-                "github.event.pull_request.head.sha": "a" * 40,
-            }
-            groups[event] = re.sub(
-                r"\$\{\{\s*(.*?)\s*\}\}",
-                lambda match: next(context[key] for key in match[1].split(" || ") if context.get(key)),
-                template,
-            )
-        self.assertNotEqual(groups["pull_request"].casefold(), groups["pull_request_review"].casefold())
 
     def test_pr_gate_cancels_only_in_progress_pull_request_runs(self):
-        # pr-evidence keeps its main-push supersede group, pinned in test_pr_evidence_merge_attempt.
-        for name in ("supply-chain", "review-rules"):
+        for name in ("supply-chain",):
             with self.subTest(workflow=name):
                 self.assertEqual(self.workflows[f"{name}.yml"]["concurrency"], {
                     "group": name + "-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",
                     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
                 })
-
-    def test_pr_size_gate_rechecks_on_grants_and_revocations(self):
-        triggers = self.workflows["supply-chain.yml"]["on"]
-        self.assertCountEqual(triggers["pull_request"]["types"], [
-            "opened", "edited", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled",
-        ])
-        self.assertCountEqual(triggers["pull_request_review"]["types"], ["submitted", "dismissed"])
-        self.assertNotIn("pull_request", self.workflows["pr-size.yml"]["on"])
 
     def test_production_dispatch_safety_rules_are_pinned(self):
         # 10-20 incidents: a manual deploy without takeover left production
@@ -12400,8 +12173,7 @@ for (const optIn of ["false", "true"]) {
 
     def test_staging_privacy_verify_suite_is_required_in_worker(self):
         jobs = self.workflows["check.yml"]["jobs"]
-        self.assertEqual(jobs["worker"]["if"], "${{ !cancelled() "
-                         "&& (github.event_name != 'pull_request' || needs.job-inputs.outputs.pr-gate == 'success') }}")
+        self.assertEqual(jobs["worker"]["if"], "${{ !cancelled() }}")
         command = "PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_privacy_verify_read.py -v"
         steps = [step for step in jobs["worker"]["steps"] if step.get("run") == command]
         self.assertEqual(len(steps), 1, "worker must run the collector suite exactly once")
@@ -13602,16 +13374,6 @@ for (const optIn of ["false", "true"]) {
                     self.assert_runner_cases(expression, defaults, (*cases,
                         ("review", {"github.event_name": "pull_request_review"}, PUBLIC_RUNNER)))
 
-        size_input = self.workflows["supply-chain.yml"]["jobs"]["pr-size-gate"]["with"]["runs-on"]
-        self.assertEqual(size_input, PR_SIZE_GATE_RUNNER_INPUT)
-        expression = size_input.removeprefix("${{ toJSON(").removesuffix(") }}")
-        self.assert_runner_cases(expression, defaults, (*cases,
-            ("same-repository review", {"github.event_name": "pull_request_review"}, label),
-            ("fork review", {"github.event_name": "pull_request_review",
-                             "github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
-        ))
-        self.assertNotIn("runs-on", self.workflows["pr-size.yml"]["jobs"]["pr-size-weekly"].get("with", {}))
-
     def test_heavy_pr_jobs_require_same_repo_trusted_actors_and_boat_switch(self):
         repository = "TogetherWeOwn/two-bot-next"
         defaults = {
@@ -13668,15 +13430,14 @@ for (const optIn of ["false", "true"]) {
         # same-repository guard. Workflows listed here stay on GitHub-hosted
         # runners. Boat's overflow replay skips only fully switched workflows.
         github_only = {
-            "supply-chain.yml": "PR lint, gitleaks and size gates stay on GitHub",
+            "supply-chain.yml": "gitleaks stays on GitHub",
             "codeql.yml": "security scanning on push and schedule",
             "staging-migrate-reviewed.yml": "holds staging migration credentials",
             "pipeline-benchmark.yml": "timings compare a GitHub-hosted baseline",
-            "pr-evidence.yml": "T0 evidence publisher; its runner changes under T0 review",
         }
         # Org reusable calls run the central workflow's own runner; the replay
         # treats them as neutral. Any new external call must be listed here.
-        neutral_calls = {("review-rules.yml", "review-rules"), ("test-guard.yml", "test-guard")}
+        neutral_calls = set()
         triggers = {"pull_request", "merge_group", "push"}
         pr_ci = {name for name, workflow in self.workflows.items() if triggers & set(workflow["on"])}
         self.assertLessEqual(set(github_only), pr_ci, "remove allowlisted workflows that no longer run PR CI")
@@ -13859,17 +13620,6 @@ for (const optIn of ["false", "true"]) {
     def test_duplicate_keys_cannot_hide_an_enabled_job(self):
         with self.assertRaises(ValueError):
             yaml.load("jobs:\n  deploy:\n    if: '${{ false }}'\n    if: true\n", Loader=UniqueKeyLoader)
-
-    def test_review_rules_stays_read_only_and_shadow(self):
-        workflow = self.workflows["review-rules.yml"]
-        self.assertEqual(set(workflow["on"]), {"pull_request", "merge_group"})
-        self.assertEqual(workflow["permissions"], {})
-        job = workflow["jobs"]["review-rules"]
-        self.assertEqual(job["permissions"], {"contents": "read"})
-        self.assertEqual(job["with"], {"packs": "rust,security,python-shell-ci", "mode": "warn"})
-        self.assertNotIn("secrets", job)
-        self.assertNotIn("environment", job)
-        self.assertEqual(job["uses"], REUSABLE_CALLS[("review-rules.yml", "review-rules")])
 
     def test_public_hosted_runner_and_service_isolation(self):
         for name, workflow in self.workflows.items():
@@ -14345,10 +14095,7 @@ for (const optIn of ["false", "true"]) {
 
     def test_minimal_grants_and_no_persisted_checkout_credentials(self):
         for name, workflow in self.workflows.items():
-            if name == "pr-size.yml":
-                self.assertEqual(workflow["permissions"], {"contents": "read"})
-            else:
-                self.assertEqual(workflow["permissions"], {})
+            self.assertEqual(workflow["permissions"], {})
             for job_id, job in workflow["jobs"].items():
                 with self.subTest(workflow=name, job=job_id):
                     expected = {"contents": "read"}
@@ -14359,10 +14106,6 @@ for (const optIn of ["false", "true"]) {
                         expected = {"contents": "read", "actions": "read", "issues": "write"}
                     elif (name, job_id) == ("codeql.yml", "analyze"):
                         expected["security-events"] = "write"
-                    elif (name, job_id) == ("supply-chain.yml", "pr-lint"):
-                        expected["pull-requests"] = "read"
-                    elif (name, job_id) == ("pr-evidence.yml", "pr-evidence"):
-                        expected.update({"actions": "read", "pull-requests": "read"})
                     elif name == "staging-migrate-reviewed.yml" and job_id in ("authorize", "apply"):
                         expected.update({"actions": "read", "checks": "read"})
                         if job_id == "authorize":
@@ -14370,11 +14113,6 @@ for (const optIn of ["false", "true"]) {
                     elif (name, job_id) == ("build-predecessor.yml", "build"):
                         # Verify the pinned source's Actions attempts and check runs.
                         expected.update({"actions": "read", "checks": "read"})
-                    elif (name, job_id) == ("check.yml", "ci-evidence"):
-                        expected["actions"] = "read"
-                    elif (name, job_id) == ("test-guard.yml", "test-guard"):
-                        # Marker-label actor audit via the issue-events API.
-                        expected["pull-requests"] = "read"
                     elif (name, job_id) in (("staging-migrate.yml", "claim"),
                                             ("staging-migrate.yml", "apply")):
                         # Read-only fetch of the producing plan
@@ -14463,16 +14201,6 @@ for (const optIn of ["false", "true"]) {
                     elif (name, job_id) == ("release.yml", "attach-sbom"):
                         # TOG-10893: uploads verified SBOMs to the published tag.
                         expected = {"contents": "write"}
-                    elif (name, job_id) == ("supply-chain.yml", "pr-size-gate"):
-                        # One job updates size labels, ensures the exception
-                        # label and maintains advisory and required comments.
-                        expected = {"contents": "read", "issues": "write",
-                                    "pull-requests": "write"}
-                    elif (name, job_id) == ("pr-size.yml", "pr-size-weekly"):
-                        # Advisory weekly tally: read-only count of merged PRs
-                        # by size label.
-                        expected = {"contents": "read", "issues": "read",
-                                    "pull-requests": "read"}
                     elif (name, job_id) in (("slow-burn-tracker.yml", "tracker"),
                                             ("slow-burn-tracker.yml", "fixture")):
                         # Slow-burn card filer: files, refreshes and resolves
@@ -14560,48 +14288,6 @@ for (const optIn of ["false", "true"]) {
                     if re.fullmatch(r"\d+", str(ceiling)):
                         self.assertGreaterEqual(int(ceiling), 1)
                         self.assertLessEqual(int(ceiling), 360)
-
-    def test_base_attestation_only_executes_verified_base(self):
-        self.assertNotIn("base-attestation.yml", self.workflows)
-        self.assertNotIn("base-attestation.yaml", self.workflows)
-        fixture = ROOT / "scripts/ci/fixtures/base-attestation.yml"
-        workflow = yaml.load(fixture.read_text(), Loader=UniqueKeyLoader)
-        self.assertEqual(set(workflow), {"name", "on", "permissions", "jobs"})
-        self.assertEqual(set(workflow["jobs"]), {"metadata"})
-        self.assertEqual(workflow["on"], {"pull_request_target": {"types": [
-            "opened", "edited", "synchronize", "reopened", "ready_for_review"]}})
-        self.assertNotIn("concurrency", workflow)
-        job = workflow["jobs"]["metadata"]
-        self.assertEqual(set(job), {"name", "permissions", "runs-on", "timeout-minutes", "steps"})
-        self.assertEqual(job["permissions"], {"contents": "read", "pull-requests": "read"})
-        self.assertEqual(job["runs-on"], "ubuntu-latest")
-        self.assertEqual(job["timeout-minutes"], "5")
-        checkout, execute = job["steps"]
-        self.assertEqual(checkout["uses"], "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1")
-        self.assertEqual(checkout["with"], {
-            "ref": "${{ github.sha }}", "persist-credentials": "false",
-            "sparse-checkout": ".github/scripts\nscripts/script_intake.py\n",
-            "sparse-checkout-cone-mode": "false"})
-        self.assertEqual(execute["shell"], "python3 -I {0}")
-        self.assertEqual(execute["env"], {"GH_TOKEN": "${{ github.token }}"})
-        self.assertEqual(set(execute), {"name", "env", "shell", "run"})
-        script = compile(execute["run"], "workflow", "exec")
-        environment = {"GITHUB_SHA": "a" * 40, "GITHUB_WORKSPACE": "/synthetic",
-                       "GITHUB_EVENT_PATH": "/synthetic-event"}
-        for actual, allowed in (("a" * 40, True), ("b" * 40, False)):
-            with self.subTest(allowed=allowed), patch.dict(os.environ, environment, clear=True), \
-                    patch("subprocess.check_output", return_value=actual + "\n"), \
-                    patch("runpy.run_path") as run, patch.object(sys, "path", list(sys.path)), \
-                    patch.object(sys, "argv", list(sys.argv)):
-                if allowed:
-                    exec(script, {})
-                    run.assert_called_once_with("/synthetic/.github/scripts/base_attestation_gate.py",
-                                                run_name="__main__")
-                    self.assertEqual(sys.argv[1:], ["--event", "/synthetic-event"])
-                else:
-                    with self.assertRaises(SystemExit):
-                        exec(script, {})
-                    run.assert_not_called()
 
     def test_own_trigger_workflows_serialize_at_the_top_level(self):
         # A workflow with its own triggers (anything beyond a pure

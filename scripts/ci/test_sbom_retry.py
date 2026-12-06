@@ -56,7 +56,7 @@ class SbomRetryTests(unittest.TestCase):
                     "status": "completed", "conclusion": "failure"}
         self.runs = inventory("workflow_runs", self.run)
         jobs = [(retry.PRODUCER, "success", 1), (retry.VERIFIER, "failure", 2), ("ci-ok", "failure", 2),
-                ("ci-evidence", "success", 2), ("check", "success", 1), ("patch coverage", "success", 2),
+                ("check", "success", 1), ("patch coverage", "success", 2),
                 ("worker check", "skipped", 1)]
         self.jobs = inventory("jobs", *[
             {"id": i, "name": name, "run_id": RUN, "head_sha": HEAD, "run_attempt": attempt,
@@ -75,7 +75,7 @@ class SbomRetryTests(unittest.TestCase):
         plan = self.plan()
         self.assertEqual(plan["producer_job_id"], self.producer["id"])
         self.assertNotEqual(plan["producer_job_id"], self.verifier["id"])
-        self.assertEqual(plan["dependent_jobs"], (retry.VERIFIER, "ci-ok", "ci-evidence"))
+        self.assertEqual(plan["dependent_jobs"], (retry.VERIFIER, "ci-ok"))
         self.assertEqual(plan["expected_artifact"], f"sbom-partial-{RUN}-3")
         # GitHub can present the retained success as part of the current attempt.
         self.producer["run_attempt"] = ATTEMPT
@@ -156,7 +156,6 @@ class SbomRetryTests(unittest.TestCase):
             edges[key] = [node for dep in needs(job)
                           for node in (names.values() if dep == "supply-chain" else [dep])]
         self.assertEqual(check["ci-ok"]["name"], "ci-ok")
-        self.assertEqual(check["ci-evidence"].get("name", "ci-evidence"), "ci-evidence")
 
         upload = next(step for step in sbom["image"]["steps"]
                       if step.get("name") == "Hand off SBOMs and image to verification")

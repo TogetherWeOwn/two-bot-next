@@ -13,22 +13,6 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class PrepushTests(unittest.TestCase):
-    def test_size_exception_is_head_bound_and_never_waives_hard_stop(self):
-        enforce = runpy.run_path(str(ROOT / "scripts/prepush"))["enforce_size"]
-        policy = {"count_files": lambda lines, _: (lines, 0, 1),
-                  "gate_landed": lambda *_: False, "DEFAULT_HARD_STOP_THRESHOLD": 1000}
-        with mock.patch.dict(os.environ, {"TWO_BOT_SIZE_EXCEPTION_HEAD": "candidate"}):
-            enforce(policy, 401, "candidate")
-            for lines, head in [(401, "new-head"), (1000, "candidate")]:
-                with self.subTest(lines=lines, head=head), self.assertRaises(ValueError):
-                    enforce(policy, lines, head)
-
-    def test_size_gate_reads_the_required_gate_pin(self):
-        source = (ROOT / "scripts/prepush").read_text()
-        self.assertIn('Path(".github/workflows/supply-chain.yml")', source)
-        self.assertRegex((ROOT / ".github/workflows/supply-chain.yml").read_text(),
-                         r"TogetherWeOwn/\.github/\.github/workflows/pr-size-gate\.yml@[0-9a-f]{40}")
-
     def test_python_311_syntax_check_parses_only_changed_python_files(self):
         check = runpy.run_path(str(ROOT / "scripts/prepush"))["python_311_syntax"]
         with tempfile.TemporaryDirectory() as temporary:

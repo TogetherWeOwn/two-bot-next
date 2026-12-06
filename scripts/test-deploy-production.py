@@ -762,7 +762,7 @@ class StaticGuardTests(unittest.TestCase):
         row = next(line for line in (ROOT / "docs/cutover-sequence.md").read_text().splitlines()
                    if line.startswith("| 0.1 |"))
         for gate in ("latest `check.yml` run/current attempt", "full `ci-ok` verdict",
-                     "Rust/DB lanes", "`worker check`", "`pr-lint`", "`gitleaks`",
+                     "Rust/DB lanes", "`worker check`", "`gitleaks`",
                      "on that exact head", "lint-only `check` is insufficient"):
             self.assertIn(gate, row)
         self.assertNotIn("`check` (`fmt`, `clippy -D warnings`, tests", row)

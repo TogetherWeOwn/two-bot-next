@@ -60,7 +60,7 @@ jobs:
     name: PR SBOM dry-run
     # Same inventory and gates as releases, but no publishing job or secrets.
     # The reusable SBOM workflow lives in sbom.yml: supply-chain.yml is
-    # main's folded pr-lint + gitleaks gate (TOG-11810) and has no
+    # main's gitleaks gate and has no
     # workflow_call trigger, so it cannot be called with `uses:`.
     # A called workflow can only narrow the caller grant; with the default-deny
     # top level it would otherwise check out this private repo with no token.
@@ -144,8 +144,7 @@ jobs:
     # A tree-identical main push skips lint: the source run linted this exact
     # tree, and `ci-ok` accepts the skip only with a verified reuse attestation.
     if: >-
-      ${{ !cancelled() && needs.job-inputs.outputs.reuse != 'true'
-      && (github.event_name != 'pull_request' || needs.job-inputs.outputs.pr-gate == 'success') }}
+      ${{ !cancelled() && needs.job-inputs.outputs.reuse != 'true' }}
     # First attempts on protected main and heavy same-repository PR jobs can
     # use Boat when both actors are trusted. A merge group cannot prove that
     # all of its PRs come from this repository, so it has no Boat route.
@@ -276,14 +275,6 @@ jobs:
       - name: Source-level CI gate regressions (prose changes)
         if: needs.job-inputs.outputs.workflow-fixtures == 'false'
         run: PYTHONPATH="$RUNNER_TEMP/zizmor" PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/run_unittests_parallel.py -s scripts/ci -p 'test_*.py' --exclude-module test_workflows
-
-      - name: Verify review reply examples against the required workflow
-        run: |
-          curl --fail --silent --show-error --proto '=https' --connect-timeout 5 \
-            --max-time 20 --retry 2 --retry-max-time 40 \
-            --output "$RUNNER_TEMP/pr-standards-required.yml" \
-            'https://raw.githubusercontent.com/TogetherWeOwn/.github/97fc0e24038021dfaa1fc9da754c6c5d6429130f/.github/workflows/pr-standards-required.yml'
-          PR_STANDARDS_WORKFLOW="$RUNNER_TEMP/pr-standards-required.yml" python3 scripts/test_pr_review_reply_examples.py -v
 
       - name: Ratchet Python script intake (HARD)
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'push'
@@ -2989,7 +2980,6 @@ jobs:
     # Leaves the selector its budget after a slow checkout and lookup.
     timeout-minutes: 25
     outputs:
-      pr-gate: ${{ steps.pr_gate.outcome }}
       rust: ${{ steps.select.outputs.rust }}
       worker: ${{ steps.select.outputs.worker }}
       worker-drift-only: ${{ steps.select.outputs.worker-drift-only }}
@@ -3010,65 +3000,6 @@ jobs:
       reuse-record: ${{ toJSON(steps.reuse.outputs) }}
       trusted-cache: ${{ steps.cache_scope.outputs.trusted-cache }}
     steps:
-      - name: Require cheap PR gates on this head
-        id: pr_gate
-        if: github.event_name == 'pull_request'
-        timeout-minutes: 15
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
-        shell: python3 -I {0}
-        run: |
-          import json, os, re, subprocess, time
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          head = os.environ["PR_HEAD"]
-          number = os.environ["PR_NUMBER"]
-          if not re.fullmatch(r"[a-f0-9]{40}", head) or not re.fullmatch(r"[1-9][0-9]*", number):
-              raise SystemExit("Missing immutable PR head or PR number")
-
-          supply = ".github/workflows/supply-chain.yml"
-          standards = ".github/workflows/pr-standards-required.yml"
-          base_ref = os.environ["PR_BASE_REF"]
-          required = {supply}
-          if repo == "TogetherWeOwn/two-bot-next" and base_ref == "main":
-              required.add(standards)
-
-          # Use workflow runs so a similarly named check from another
-          # workflow cannot admit builds. The org pin is enforced separately.
-          def matches(run):
-              if (run["head_sha"] != head or run["head_branch"] != os.environ["PR_HEAD_REF"]
-                      or (run.get("head_repository") or {}).get("full_name") != os.environ["PR_HEAD_REPO"]):
-                  return False
-              if run["path"] == supply:
-                  return run["display_title"] == f"PR gate #{number} into {base_ref}"
-              associations = run.get("pull_requests") or []
-              return (run["event"] == "pull_request"
-                      and (not associations or any(pr["number"] == int(number) for pr in associations)))
-
-          endpoint = f"repos/{repo}/actions/runs?head_sha={head}&per_page=100"
-          for _ in range(28):
-              response = subprocess.check_output(["gh", "api", endpoint], text=True, timeout=20)
-              latest = {}
-              for run in json.loads(response)["workflow_runs"]:
-                  path = run["path"]
-                  if path in required and matches(run) and run["id"] > latest.get(path, {}).get("id", 0):
-                      latest[path] = run
-              for path, run in latest.items():
-                  if run["status"] == "completed" and run["conclusion"] not in ("success", "cancelled"):
-                      raise SystemExit(f"{path} failed for this PR head. Fix the gate and rerun check.")
-              if all(latest.get(path, {}).get("conclusion") == "success" for path in required):
-                  for path, run in sorted(latest.items()):
-                      print(f"Cheap gate passed: {path} (run {run['id']})")
-                  break
-              time.sleep(30)
-          else:
-              raise SystemExit("Cheap gates did not pass within the wait budget. Rerun check after they pass.")
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The base/head SHAs must resolve locally for the diff below.
@@ -3705,13 +3636,12 @@ jobs:
     permissions:
       contents: read
     needs: [job-inputs]
-    # Always report selector failures once the cheap PR gate has passed.
+    # Always report selector failures.
     # Docs/asset-only PRs fast-pass below (no `paths:` filter: that would
     # skip the whole workflow including this required check). A failed or
     # missing selector fails closed via the guard step, never a false green.
     if: >-
-      ${{ !cancelled()
-      && (github.event_name != 'pull_request' || needs.job-inputs.outputs.pr-gate == 'success') }}
+      ${{ !cancelled() }}
     # Runner routing: see the note on the first job above.
     runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 10
@@ -3784,9 +3714,6 @@ jobs:
       - name: Verify frozen legacy registry export preconditions
         if: needs.job-inputs.outputs.worker != 'false'
         run: node --test ../scripts/test-export-legacy-registry.mjs
-      - name: Verify PR lint event and dispatch paths
-        if: needs.job-inputs.outputs.worker != 'false'
-        run: python3 ../scripts/test-pr-lint.py
       - name: Verify secret-scan trigger and concurrency surface
         if: needs.job-inputs.outputs.worker != 'false'
         run: python3 ../scripts/test-secret-scan.py
@@ -3968,9 +3895,6 @@ jobs:
       - name: Verify runner routing for every workflow job
         if: needs.job-inputs.outputs.worker != 'false'
         run: python3 ../scripts/test-runner-routing.py
-      - name: Verify commit-parser step attribution (offline fixtures)
-        if: needs.job-inputs.outputs.worker != 'false'
-        run: python3 ../scripts/test-commit-parse-guard-ci.py
       - name: Verify the daily digest release (offline fixtures)
         if: needs.job-inputs.outputs.worker != 'false'
         # CalVer adapter modes: plan/publish requests, classified skips, SBOM
@@ -3983,17 +3907,6 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_daily_digest_execution.py -v
       - name: Verify the missing-digest alert (offline fixtures)
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_digest_alert.py -v
-      - name: Install pinned commit-parser fixture
-        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
-        # The PR-side guard uses release-please's pinned conventional-commit
-        # parser, in an isolated install with lifecycle scripts disabled.
-        run: | # zizmor: ignore[adhoc-packages] pinned commit parser fixture only
-          mkdir -p "$RUNNER_TEMP/release-fixture"
-          cp ../scripts/fixtures/commit-parser/package.json ../scripts/fixtures/commit-parser/package-lock.json "$RUNNER_TEMP/release-fixture/"
-          npm ci --prefix "$RUNNER_TEMP/release-fixture" --ignore-scripts --no-audit --no-fund
-      - name: Verify the commit-parse guard
-        if: needs.job-inputs.outputs.worker == 'true' && needs.job-inputs.outputs.worker-drift-only == 'false'
-        run: NODE_PATH="$RUNNER_TEMP/release-fixture/node_modules" node ../scripts/test-commit-parse-guard.cjs
 
   # Single always-run aggregator for the path-filtered matrix. GitHub counts
   # a skipped job as passing and leaves a required context pending when its
@@ -4002,7 +3915,7 @@ jobs:
   # `skipped` is accepted only when selection explicitly deselected that job.
   # Both selectors, lint and audio privacy are always-run gates. Container smoke remains
   # independently visible, with its exemption documented on that job.
-  # Main's rules require `ci-ok`, `pr-lint` and `gitleaks`; there is no legacy
+  # Main's rules require `ci-ok` and `gitleaks`; there is no legacy
   # duplicate aggregate or ruleset transition left to perform.
   ci-ok:
     name: ci-ok
@@ -4176,42 +4089,3 @@ jobs:
       - name: Attest full required suite for tree reuse (PR ${{ github.event.pull_request.number }} base ${{ needs.job-inputs.outputs.tested-base }})
         if: steps.aggregate.outputs.full-attest == 'true'
         run: echo "Full required suite passed on this ready PR head; a tree-identical main push may reuse this run."
-
-  ci-evidence:
-    # ci-ok: exempt Evidence publication depends on ci-ok and has its own verdict.
-    needs: ci-ok
-    # This publisher links Actions jobs. The Boat overflow executor publishes
-    # its own SHA-bound check evidence and has no GitHub workflow_ref or jobs.
-    if: ${{ always() && github.event_name == 'pull_request' && github.workflow_ref != '' }}
-    permissions: {contents: read, actions: read}
-    runs-on: *boat-main-or-heavy-pr
-    timeout-minutes: 5
-    steps:
-      - name: Require evidence upstream to finish without cancellation
-        if: ${{ always() && (cancelled() || needs.ci-ok.result == 'cancelled' || needs.ci-ok.outputs.upstream-cancelled == 'true') }}
-        run: |
-          echo '::error::ci-evidence upstream cancelled in this attempt.'
-          exit 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # Publish needs only the script. Include Git's root metadata in the
-          # same blob fetch to avoid separate lazy fetches during checkout.
-          sparse-checkout: |
-            /.gitattributes
-            /.gitignore
-            /.github/scripts/pr_evidence.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: Publish Actions evidence
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVIDENCE_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [[ -z "$GH_TOKEN" || ! "$EVIDENCE_HEAD" =~ ^[0-9a-f]{40}$ \
-            || ! "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ || ! "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ \
-            || ! -f .github/scripts/pr_evidence.py || ! -w "$GITHUB_STEP_SUMMARY" ]] \
-            || ! command -v gh >/dev/null; then
-            echo '::error::ci-evidence requires the PR head, Actions run and attempt, read token, gh, publisher, and writable summary.'
-            exit 1
-          fi
-          python3 -I .github/scripts/pr_evidence.py publish

@@ -27,7 +27,7 @@ MARKER_STEP = "Attest full required suite for tree reuse"
 # nextest` only when job-inputs selects `nextest` (ci-ok fails it if selected
 # and not green). Main pushes run neither, so their skip never hides a lane.
 PR_SKIP_ALLOWED = {"rust tests", "rust nextest", "coverage archive build", "coverage shard"}
-EXEMPT = {"ci-evidence", "container smoke"}  # outside ci-ok; smoke reruns on main
+EXEMPT = {"container smoke"}  # outside ci-ok; smoke reruns on main
 # ci-ok lanes of a full PR run (pinned to check.yml by test_tree_reuse.py).
 REQUIRED = {"ci-ok", "job inputs changed", "container inputs changed", "check", "audio receive privacy", "coverage plan",
             "patch coverage", "ignored db (stores)", "ignored db (runtime)", "worker check",

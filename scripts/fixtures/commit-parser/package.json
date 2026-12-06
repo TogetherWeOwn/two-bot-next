@@ -1,9 +1,0 @@
-{
-  "name": "two-bot-commit-parser-fixture",
-  "version": "0.0.0",
-  "private": true,
-  "description": "Pinned release-please parser used by the commit-parse guard CI steps.",
-  "dependencies": {
-    "release-please": "17.9.0"
-  }
-}

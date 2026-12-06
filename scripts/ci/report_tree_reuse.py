@@ -30,7 +30,7 @@ REPO = "TogetherWeOwn/two-bot-next"
 RATE = 0.006
 WEEKS_PER_MONTH = 4.349
 PLAN_WEEKLY_PUSHES = 460
-ADVISORY = {"container smoke", "ci-evidence"}
+ADVISORY = {"container smoke"}
 LOG_PREFIX = r"^\d{4}-\d\d-\d\dT[\d:.]+Z "
 REFUSALS = {
     "tree differs:": "tree-mismatch",
