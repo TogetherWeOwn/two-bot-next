@@ -258,7 +258,9 @@ blob is unchanged. GitHub code scanning receives every result.
 3. Disable GitHub default setup and verify it returns `not-configured`. GitHub
    rejects advanced CodeQL uploads while default setup is active. Set this
    repository's variable `CODEQL_ADVANCED_SETUP` and the control repository
-   variable `CODEQL_PUBLISHER_ENABLED` to `true` and read both back. Dispatch missing runs for ready PRs, including the selected proof PR.
+   variable `CODEQL_PUBLISHER_ENABLED` to `true` and read both back. Dispatch
+   `CodeQL` on main and confirm both `/language:*` analyses upload. Dispatch
+   missing runs for ready PRs, including the selected proof PR.
 4. On the proof PR's current head, confirm GitHub processed both SARIF uploads
    and lists the `/language:rust` and `/language:javascript-typescript`
    analyses. Confirm that GitHub reports a successful `Trusted CodeQL` check

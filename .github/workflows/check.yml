@@ -2214,10 +2214,10 @@ jobs:
           python3 scripts/ci/check-patch-coverage.py --lcov "$GITHUB_WORKSPACE/lcov.info" \
             --base-ref "$QUALITY_BASE" --head-ref "$QUALITY_HEAD"
 
-  # Required nextest lane (SDLC 2.3 CI speed pilot, promoted): the workspace
-  # lib/bins scope under cargo-nextest (one retry, JUnit, flake ledger) via
-  # the shared reusable lane. Same rust-selector gate as the other Rust test
-  # lanes; `ci-ok` only accepts the skip when the selector deselected it.
+  # Nextest lane (SDLC 2.3 CI speed pilot): the workspace lib/bins scope
+  # under cargo-nextest (one retry, JUnit, flake ledger) via the shared
+  # reusable lane. `ci-ok` requires it when selected and accepts the skip
+  # only when the selector deselected it.
   nextest:
     name: rust nextest
     permissions:
@@ -3286,7 +3286,7 @@ jobs:
             ! IFS= read -r row
           }
 
-          # The advisory `rust nextest` lane repeats the gating sweep, so the
+          # The `rust nextest` lane repeats the coverage sweep's tests, so the
           # full plan leaves it off. It runs weekly, on dispatch and on a PR
           # that changes its own inputs (the selector's `nextest`).
           db_compat=false
@@ -3335,7 +3335,9 @@ jobs:
                 result=${result/nextest=false/nextest=true}
               fi
             else
+              # Unverified diff: the lane may guard changed inputs, so keep it.
               echo "job-inputs: using the full plan because the base selector could not verify this comparison"
+              result=${result/nextest=false/nextest=true}
             fi
           fi
           result+=$'\n'fuzz="$fuzz"

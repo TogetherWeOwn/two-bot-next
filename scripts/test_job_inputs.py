@@ -898,7 +898,7 @@ class GitCandidateSelectionTests(unittest.TestCase):
 
     def test_full_plan_runs_nextest_only_for_its_own_inputs(self):
         # A ready, up-to-date PR keeps the full plan; that plan leaves the
-        # advisory lane off unless the PR changes one of the lane's inputs.
+        # nextest lane off unless the PR changes one of the lane's inputs.
         selector = self.root / "scripts/job-inputs.py"
         selector.parent.mkdir()
         selector.write_text((ROOT / "scripts/job-inputs.py").read_text())
@@ -921,6 +921,13 @@ class GitCandidateSelectionTests(unittest.TestCase):
         # Non-PR events never consult the selector, so the lane stays off.
         plan = self.select_jobs(base, base, base, EVENT_NAME="push", FULL_SUITE="true")
         self.assertEqual(plan[inputs.NEXTEST], "false")
+        # A base selector that cannot verify the diff keeps the lane.
+        self.git("switch", "-q", "--detach", base)
+        selector.write_text("raise SystemExit('broken base selector')\n")
+        broken = self.commit("broken base selector")
+        plan = self.select_jobs(broken, broken, broken, FULL_SUITE="true", PR_DRAFT="false")
+        self.assertEqual(plan["full-suite"], "true")
+        self.assertEqual(plan[inputs.NEXTEST], "true")
 
     def test_database_proof_binds_base_only_migration_to_candidate(self):
         guide = self.root / "guide.md"
