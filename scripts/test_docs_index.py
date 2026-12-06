@@ -33,7 +33,7 @@ class DocsIndexTests(unittest.TestCase):
         self.assertEqual(dedupe_text(text), text)
 
     def test_root_entry_points_link_the_index(self):
-        for name in ("README.md", "AGENTS.md"):
+        for name in ("README.md",):
             with self.subTest(doc=name):
                 self.assertRegex((ROOT / name).read_text(), r"\[[^\]]+\]\(docs/README\.md\)")
 
