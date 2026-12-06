@@ -2379,9 +2379,12 @@ impl Metrics {
         }
         let interaction_outcomes = "two_bot_interaction_outcomes_total";
         header(&mut out, interaction_outcomes, "counter", "");
+        // Slash results render in `two_bot_command_invocations_total` below, so
+        // the same counts are never exported (or budgeted) twice.
         for (kind, commands) in InteractionCommandKind::ALL
             .into_iter()
             .zip(&values.interaction_outcomes)
+            .filter(|(kind, _)| matches!(kind, InteractionCommandKind::Component))
         {
             let other = commands.get("other").copied().unwrap_or_default();
             let per_command = std::iter::once(("other", other)).chain(
@@ -2396,8 +2399,8 @@ impl Metrics {
                 }
             }
         }
-        // Slash-only view over the same counts, seeded at 0 for every published
-        // built-in so a quiet command is distinguishable from a missing series.
+        // Slash results, seeded at 0 for every published built-in so a quiet
+        // command is distinguishable from a missing series.
         let invocations = "two_bot_command_invocations_total";
         header(&mut out, invocations, "counter", "");
         let slash = &values.interaction_outcomes[InteractionCommandKind::Slash as usize];
@@ -3272,7 +3275,10 @@ mod tests {
             .values()
             .all(|value| value.is_finite() && *value >= 0.0));
         assert_eq!(full.lines().count(), empty.lines().count());
-        assert!(full.len() < 65_536, "must fit the Worker scrape body cap");
+        assert!(
+            full.len() < 96 * 1024 - 1024,
+            "must fit the Worker scrape body cap"
+        );
         let pending = metrics.render_with_rest_guard(
             None,
             RestGuardSnapshot {

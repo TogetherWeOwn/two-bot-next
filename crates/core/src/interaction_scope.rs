@@ -381,6 +381,7 @@ pub(crate) fn builtin_commands() -> &'static [&'static str] {
         let mut names: Vec<String> = [
             crate::commands::core_commands(),
             crate::commands::lobby_beacon_commands(),
+            vec![crate::commands::next_event_command()],
             crate::feature_commands::feature_commands(),
             crate::moderation::moderation_commands(),
             crate::voice_rooms::voice_commands(),
@@ -463,7 +464,7 @@ mod tests {
             ("other", "missed_3s_deadline", 1),
         ] {
             assert!(text.contains(&format!(
-                "two_bot_interaction_outcomes_total{{kind=\"slash\",command=\"{command}\",outcome=\"{outcome}\"}} {count}\n"
+                "two_bot_command_invocations_total{{command=\"{command}\",outcome=\"{outcome}\"}} {count}\n"
             )));
         }
         assert!(!text.contains("untrusted custom command name"));
