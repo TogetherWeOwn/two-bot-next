@@ -432,12 +432,6 @@ class SelectionTests(unittest.TestCase):
                       ["scripts/ci/test_workflows.py"], ["docs/guide.md"], ["Cargo.lock"]):
             with self.subTest(paths=paths):
                 self.assertFalse(inputs.workflow_selection(paths, [])[inputs.NEXTEST])
-        # check.yml's fallback full plan (ready up-to-date PRs, non-PR events)
-        # must not select the lane either.
-        workflow = (ROOT / ".github/workflows/check.yml").read_text()
-        fallback = re.search(r'result=\$\(printf .*?rust=true .*?worker-drift-only=false\)', workflow, re.S)
-        self.assertIsNotNone(fallback)
-        self.assertIn(" nextest=false ", fallback.group(0))
 
     def test_fuzz_crate_exclusions_are_outside_the_locked_dependency_graph(self):
         lock = tomllib.loads((ROOT / "fuzz/Cargo.lock").read_text())
@@ -901,6 +895,32 @@ class GitCandidateSelectionTests(unittest.TestCase):
                     self.assertEqual(plan[lane], "true" if drift == "true" else expected, lane)
                 for lane in (inputs.MIGRATIONS, inputs.DB_COMPAT):
                     self.assertEqual(plan[lane], expected, lane)
+
+    def test_full_plan_runs_nextest_only_for_its_own_inputs(self):
+        # A ready, up-to-date PR keeps the full plan; that plan leaves the
+        # advisory lane off unless the PR changes one of the lane's inputs.
+        selector = self.root / "scripts/job-inputs.py"
+        selector.parent.mkdir()
+        selector.write_text((ROOT / "scripts/job-inputs.py").read_text())
+        base = self.commit("trusted base selector")
+        for relative, expected in ((".config/nextest.toml", "true"),
+                                   ("crates/core/src/lib.rs", "false")):
+            with self.subTest(path=relative):
+                self.git("switch", "-q", "--detach", base)
+                path = self.root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture\n")
+                head = self.commit("change one input")
+                self.git("switch", "-q", "--detach", base)
+                self.git("merge", "-q", "--no-ff", head, "-m", "candidate")
+                merge = self.git("rev-parse", "HEAD")
+                plan = self.select_jobs(base, head, merge, FULL_SUITE="true", PR_DRAFT="false")
+                self.assertEqual(plan["full-suite"], "true")
+                self.assertEqual(plan[RUST], "true")
+                self.assertEqual(plan[inputs.NEXTEST], expected)
+        # Non-PR events never consult the selector, so the lane stays off.
+        plan = self.select_jobs(base, base, base, EVENT_NAME="push", FULL_SUITE="true")
+        self.assertEqual(plan[inputs.NEXTEST], "false")
 
     def test_database_proof_binds_base_only_migration_to_candidate(self):
         guide = self.root / "guide.md"

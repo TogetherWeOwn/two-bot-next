@@ -2223,7 +2223,7 @@ jobs:
     permissions:
       contents: read
     needs: [job-inputs]
-    # Daily flake-ledger sample; its lib/bins scope is a subset of the
+    # Weekly flake-ledger sample; its lib/bins scope is a subset of the
     # fail-closed coverage sweep-nonignored leg. A PR that changes the lane's
     # own inputs runs it too (job-inputs `nextest`).
     if: needs.job-inputs.outputs.rust != 'false' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.job-inputs.outputs.nextest == 'true')
@@ -3330,6 +3330,9 @@ jobs:
               }; then
                 result="$plan"
                 FULL_SUITE=false
+              elif grep -qxF 'nextest=true' <<< "$plan"; then
+                # The full plan still runs the lane on a PR that changes its inputs.
+                result=${result/nextest=false/nextest=true}
               fi
             else
               echo "job-inputs: using the full plan because the base selector could not verify this comparison"
