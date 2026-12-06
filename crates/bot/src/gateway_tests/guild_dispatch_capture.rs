@@ -8,11 +8,11 @@ fn dispatch(sequence: u64, kind: &str, data: Value) -> Value {
     json!({"op":0,"s":sequence,"t":kind,"d":data})
 }
 
-/// A valid collector-only frame: Twilight does not type it, so only the
-/// capture projection reads it.
-fn voice_effect(sequence: u64) -> Value {
-    let data = json!({"guild_id":GUILD,"channel_id":"4","user_id":"5","sound_id":6});
-    dispatch(sequence, "VOICE_CHANNEL_EFFECT_SEND", data)
+/// A valid collector-only frame (Twilight does not type it). It names no
+/// member: the isolated schema lacks `public.privacy_opt_outs` for attributed writes.
+fn status_update(sequence: u64) -> Value {
+    let data = json!({"guild_id":GUILD,"id":"4"});
+    dispatch(sequence, "VOICE_CHANNEL_STATUS_UPDATE", data)
 }
 
 /// Runs the gateway with every collector on. The mock gateway sends READY at
@@ -83,7 +83,7 @@ async fn malformed_collector_frames_are_dropped_without_holding_the_cursor() {
             dispatch(5, "CHANNEL_PINS_UPDATE", json!({"channel_id":"4"})),
             dispatch(6, "TYPING_START", guild),
             dispatch(7, "MESSAGE_POLL_VOTE_ADD", json!({})),
-            voice_effect(8),
+            status_update(8),
         ],
     )
     .await;
@@ -94,7 +94,7 @@ async fn malformed_collector_frames_are_dropped_without_holding_the_cursor() {
         !runner.is_finished(),
         "a dropped frame never stops the runner"
     );
-    assert_eq!(stored(&db).await, ["VOICE_CHANNEL_EFFECT_SEND"]);
+    assert_eq!(stored(&db).await, ["VOICE_CHANNEL_STATUS_UPDATE"]);
     runner.abort();
     let _ = runner.await;
     mock.task.abort();
@@ -117,7 +117,7 @@ async fn malformed_typed_dispatch_holds_the_cursor_and_stops_the_runner() {
         false,
         None,
         false,
-        vec![voice_effect(3), bad, voice_effect(5)],
+        vec![status_update(3), bad, status_update(5)],
     )
     .await;
     let runner = spawn_capturing(&db, &mock.url).await;
@@ -135,7 +135,7 @@ async fn malformed_typed_dispatch_holds_the_cursor_and_stops_the_runner() {
         "{error}"
     );
     assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 3);
-    assert_eq!(stored(&db).await, ["VOICE_CHANNEL_EFFECT_SEND"]);
+    assert_eq!(stored(&db).await, ["VOICE_CHANNEL_STATUS_UPDATE"]);
     mock.task.abort();
     db.close().await;
 }
