@@ -3523,7 +3523,7 @@ mod tests {
         });
 
         discord.fail_with("kick", DiscordError::Rejected("unknown member".to_owned()));
-        store.arm_release();
+        store.arm_release(&_guard);
         let exec = execution(ModerationAction::Kick);
         let err = svc.execute(&exec).await.expect_err("must fail");
         assert!(matches!(
@@ -4484,7 +4484,13 @@ mod tests {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
 
-        fn arm_release(&self) {
+        /// A failed release logs `moderation_idempotency_release_failed`
+        /// through the process-global capture, so arming one is only safe
+        /// while holding [`RELEASE_TEST_LOCK`]. Demanding its guard makes
+        /// forgetting the lock a compile error. It proves a guard is in hand,
+        /// not that it stays held: bind it (`let _guard = ...lock().await;`)
+        /// for the whole test, never as a temporary in the call.
+        fn arm_release(&self, _serialized: &tokio::sync::MutexGuard<'_, ()>) {
             self.fail_release_once
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -5078,10 +5084,11 @@ mod tests {
 
     const RELEASE_FAILED: &str = "moderation_idempotency_release_failed";
 
-    /// The release tests share one process-global capture, and the two kick
+    /// The release tests share one process-global capture, and the kick
     /// tests emit the identical event+action pair, so overlapping runs
-    /// double-count lines. Serialize all three; the guard is held across
-    /// `.await` by design.
+    /// double-count lines. Every test that arms a release failure holds this
+    /// lock ([`FaultyStore::arm_release`] demands its guard); the guard is
+    /// held across `.await` by design.
     static RELEASE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     // A provably mutation-free refusal gives the key back. When that release
@@ -5117,7 +5124,7 @@ mod tests {
         // Fault: the release fails. The Discord refusal is still what the
         // caller sees, and exactly one fixed-field line is logged.
         let request = execution_with_id(ModerationAction::Kick, "req-release-fault");
-        store.arm_release();
+        store.arm_release(&_guard);
         let mark = capture.mark();
         let err = svc.execute(&request).await.expect_err("refused");
         assert_eq!(err, MemberError::Discord(refusal));
@@ -5162,7 +5169,7 @@ mod tests {
         let request = execution_with_id(ModerationAction::Kick, "req-rate-limit-release-fault");
 
         discord.fail_with("kick", DiscordError::RateLimited);
-        store.arm_release();
+        store.arm_release(&_guard);
         let mark = capture.mark();
         let err = svc.execute(&request).await.expect_err("rate limited");
         assert_eq!(err, MemberError::Discord(DiscordError::RateLimited));
@@ -5192,7 +5199,7 @@ mod tests {
         let request = execution_with_id(ModerationAction::Ban, "req-stage-release-fault");
 
         store.arm_stage();
-        store.arm_release();
+        store.arm_release(&_guard);
         let mark = capture.mark();
         let err = svc.execute(&request).await.expect_err("stage fails");
         assert!(matches!(err, MemberError::Store(ref e) if e.is_safe_pre_mutation()));
