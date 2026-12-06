@@ -131,20 +131,22 @@ export async function interaction(
   const token: unknown = payload.token;
   if (!validInteractionToken(token)) return new Response(null, { status: 400 });
   const pressed = press(payload, identity, env.MUSIC_GUILD_ID, (Number(timestamp) + SKEW_S) * 1000);
-  const refusal = (text: string) => {
-    console.warn(JSON.stringify({ event: "music_interaction_refused", request_id: requestId }));
+  const refusal = (text: string, reason = "refused") => {
+    console.warn(JSON.stringify({ event: "music_interaction_refused", request_id: requestId, reason }));
     return errorCard(title(text), text, requestId);
   };
+  // Lyrics replies are plain embed or edit text, so they carry the Ref line.
+  const refusalContent = (content: string) => `${content}\n-# Ref: ${requestId}`;
   if (!pressed) return Response.json({ type: 4, data: { flags: ERROR_FLAGS, components: refusal(ENDED), allowed_mentions: { parse: [] } } });
   if (control(pressed.customId)?.action === "lyrics") {
     if (!lyricsEnabled(env)) return Response.json({ type: 4, data: { flags: EPHEMERAL,
-      embeds: [{ description: LYRICS_UNAVAILABLE }], allowed_mentions: { parse: [] } } });
+      embeds: [{ description: refusalContent(LYRICS_UNAVAILABLE) }], allowed_mentions: { parse: [] } } });
     ctx.waitUntil((async () => {
       let outcome: FollowupOutcome | undefined;
       try {
-        outcome = await env.GUILD_MUSIC.getByName(pressed.guild).lyricView(pressed, token);
+        outcome = await env.GUILD_MUSIC.getByName(pressed.guild).lyricView(pressed, token, requestId);
       } catch {
-        outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.editLyricsOutcome(application, token, LYRICS_UNAVAILABLE));
+        outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.editLyricsOutcome(application, token, refusalContent(LYRICS_UNAVAILABLE)));
       }
       if (outcome !== undefined) {
         recordFollowup(ctx, requestId, "lyrics_initial", outcome);
@@ -156,13 +158,16 @@ export async function interaction(
   if (pointer) return Response.json({ type: 4, data: { content: pointer, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   ctx.waitUntil((async () => {
     let result: PressResult;
+    let rpcFailed = false;
     try {
       result = await env.GUILD_MUSIC.getByName(pressed.guild).press(pressed);
     } catch {
+      // Name the failure class only: RPC errors can echo member input.
+      rpcFailed = true;
       result = UNAVAILABLE;
     }
     if (!result) return;
-    const { message, components } = typeof result === "string" ? { message: "", components: refusal(result) } : result;
+    const { message, components } = typeof result === "string" ? { message: "", components: refusal(result, rpcFailed ? "rpc_failure" : "refused") } : result;
     const outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.deliverOutcome(application, token, message, components));
     recordFollowup(ctx, requestId, "card_reply", outcome);
   })());

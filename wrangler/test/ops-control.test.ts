@@ -64,7 +64,7 @@ test("dark without a configured token: all three paths 404 and never touch the D
   for (const path of [OPS_CONFIG_PATH, OPS_KILLSWITCH_PATH, OPS_AUDIT_PATH]) {
     const res = await worker.fetch(new Request(`https://ops.invalid${path}`), h.env, h.ctx);
     assert.equal(res.status, 404);
-    assert.equal(await res.text(), "not found\n");
+    assert.equal(await res.text(), `not found\nRef: ${res.headers.get("x-request-id")}\n`);
   }
   assert.deepEqual(h.names, []);
   assert.deepEqual(h.forwarded, []);

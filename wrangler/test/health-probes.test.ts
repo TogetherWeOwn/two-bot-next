@@ -181,7 +181,7 @@ test("/ops/metrics: short token 404s as not configured with one redacted log lin
       h.ctx,
     );
     assert.equal(res.status, 404);
-    assert.equal(await res.text(), "not found");
+    assert.equal(await res.text(), `not found\nRef: ${res.headers.get("x-request-id")}\n`);
     assert.equal(h.forwarded.length, 0, "short-token scrapes never reach the container");
   } finally {
     console.error = orig;
@@ -213,7 +213,7 @@ test("/ops/metrics: repeated wrong bearers throttle per caller before comparison
   const throttled = await get("10.7.7.7", "Bearer wrong-bearer-value");
   assert.equal(throttled.status, 429);
   assert.ok(Number(throttled.headers.get("retry-after")) >= 1);
-  assert.equal(await throttled.text(), "slow down\n");
+  assert.equal(await throttled.text(), `slow down\nRef: ${throttled.headers.get("x-request-id")}\n`);
   assert.equal(h.forwarded.length, 0, "failed scrapes never reach the container");
   // A throttled caller is refused before the secret comparison: even the
   // correct bearer from that address is 429 while the bucket is exhausted,

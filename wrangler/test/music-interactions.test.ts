@@ -121,7 +121,7 @@ test("Lyrics is flag-gated and defers a private reply before the session reads p
   const payload = click({ data: { component_type: 2, custom_id: LYRICS_ID } });
   const unavailable = (await send(payload)).json;
   assert.deepEqual(unavailable, { type: 4, data: { flags: 64,
-    embeds: [{ description: "Lyrics unavailable right now" }], allowed_mentions: { parse: [] } } });
+    embeds: [{ description: `Lyrics unavailable right now\n-# Ref: ${REQUEST_ID}` }], allowed_mentions: { parse: [] } } });
   assert.doesNotMatch(JSON.stringify(unavailable), /lrclib/i);
   assert.equal(presses.length, 0);
   assert.equal(fetch.mock.callCount(), 0);
@@ -142,7 +142,7 @@ test("signed Lyrics records the fallback delivery when the guild RPC fails", asy
   env.DISCORD_FOLLOWUPS.editLyricsOutcome = sendFallback;
   assert.deepEqual((await send(click({ data: { component_type: 2, custom_id: LYRICS_ID } }), { settle: false })).json,
     { type: 5, data: { flags: 64 } });
-  assert.deepEqual(sendFallback.mock.calls.map((call) => call.arguments), [[APP, TOKEN, "Lyrics unavailable right now"]]);
+  assert.deepEqual(sendFallback.mock.calls.map((call) => call.arguments), [[APP, TOKEN, `Lyrics unavailable right now\n-# Ref: ${REQUEST_ID}`]]);
   assert.equal(info.mock.callCount(), 0);
   delivery.resolve("success");
   await Promise.all(pending);
@@ -236,11 +236,12 @@ test("signed card presses ACK first and hand results to RPC without a Worker fet
   await saved.send(click());
   assert.deepEqual(saved.deliveries, [[APP, TOKEN, "Saved to your favorites."]]);
   assert.equal(saved.fetch.mock.callCount(), 0);
-  const logged = [JSON.stringify({ event: "music_interaction_refused", request_id: REQUEST_ID })];
+  const refusal = (reason: string) => [JSON.stringify({ event: "music_interaction_refused", request_id: REQUEST_ID, reason })];
+  const logged = refusal("refused");
   const outcome = (result: string) => [JSON.stringify({
     event: result === "success" ? "music_followup_outcome" : "music_followup_failed", request_id: REQUEST_ID,
     delivery: "card_reply", outcome: result })];
-  assert.deepEqual(log.mock.calls.map((call) => call.arguments), [logged, logged, logged, outcome("rpc_failure")]);
+  assert.deepEqual(log.mock.calls.map((call) => call.arguments), [logged, refusal("rpc_failure"), logged, outcome("rpc_failure")]);
   assert.deepEqual(info.mock.calls.map((call) => call.arguments), Array(3).fill(outcome("success")));
 });
 
@@ -357,7 +358,7 @@ test("workerd correlates signed card and Lyrics deliveries in native logs and sp
       assert.equal(spanEvents.filter(({ event: entry }) => entry.type === "spanClose").length, 1);
 
       const webhook = `https://discord.com/api/v10/webhooks/${APP}/${token}${lyrics ? "/messages/@original" : ""}`;
-      const body = { ...(lyrics ? { embeds: [{ description: ENDED }] } : { content: message, components, flags: 64 }),
+      const body = { ...(lyrics ? { embeds: [{ description: `${ENDED}\n-# Ref: ${requestId}` }] } : { content: message, components, flags: 64 }),
         allowed_mentions: { parse: [] } };
       assert.deepEqual(deliveries, Array(statuses.length).fill({ url: webhook, body, method: lyrics ? "PATCH" : "POST" }));
       const captured = JSON.stringify(events);

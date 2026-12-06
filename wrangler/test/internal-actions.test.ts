@@ -286,7 +286,8 @@ test("enabled route refuses non-POST, query and unsigned shapes without touching
   for (const method of ["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
     const response = await h.call(post(BODY, SIGNED_HEADERS, ACTIONS_PATH, method));
     assert.equal(response.status, 404, method);
-    if (method !== "HEAD") assert.equal(await bodyOf(response), "not found");
+    if (method === "GET") assert.equal(await bodyOf(response), `not found\nRef: ${response.headers.get("x-request-id")}\n`);
+    else if (method !== "HEAD") assert.equal(await bodyOf(response), "not found");
   }
   for (const query of ["?x=1", "?", "?token=abc", "?a=1&b=2"]) {
     const response = await h.call(post(BODY, SIGNED_HEADERS, `${ACTIONS_PATH}${query}`));

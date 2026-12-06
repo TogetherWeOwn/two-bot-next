@@ -35,7 +35,54 @@ export async function withRequestId(
       headers: withSecurityHeaders({ "cache-control": "no-store", "content-type": "text/plain; charset=utf-8" }),
     });
   }
+  const text = await visibleRefBody(request, response);
+  if (text !== null) {
+    // Human-facing plain-text errors show the same ID as the header and logs.
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    headers.set(REQUEST_ID_HEADER, id);
+    return new Response(requestErrorText(text, id), { status: response.status, statusText: response.statusText, headers });
+  }
   const result = new Response(response.body, response);
   result.headers.set(REQUEST_ID_HEADER, id);
   return result;
+}
+
+const MAX_REF_BODY_BYTES = 1024;
+
+/**
+ * The body of a small plain-text GET error that does not show a reference yet,
+ * else null. Reads at most MAX_REF_BODY_BYTES from a clone, so a large or
+ * streaming body is passed through untouched.
+ */
+async function visibleRefBody(request: Request, response: Response): Promise<string | null> {
+  if (request.method !== "GET" || response.status < 400 || response.body === null || response.bodyUsed) return null;
+  const type = response.headers.get("content-type") ?? "text/plain";
+  if (!/^text\/plain(?:;|$)/i.test(type) || response.headers.has("content-encoding")) return null;
+  const reader = response.clone().body?.getReader();
+  if (!reader) return null;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_REF_BODY_BYTES) return null;
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  } finally {
+    // A tee branch's cancel settles only once the other branch is read or cancelled, so never await it.
+    void reader.cancel().catch(() => undefined);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const text = new TextDecoder().decode(bytes);
+  return /(^|\n)Ref: /.test(text) ? null : text;
 }
