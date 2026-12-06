@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::json;
-use two_bot_core::database_tls::TlsPolicy;
 use two_bot_core::FeatureGates;
 use two_bot_discord::executor::ActionExecutor;
 use two_bot_discord::lfg_interactions::{LfgError, LfgInteractions};
@@ -23,7 +22,7 @@ use crate::{
     gateway::ensure_crypto_provider,
     jobs::ErrorClass,
     lfg_jobs::{register, register_fenced, NAME},
-    website_jobs::{admission_pool_with_tls, Context},
+    website_jobs::{refused_admission_pool, Context},
 };
 
 const GUILD: &str = "2222";
@@ -45,7 +44,7 @@ fn executor(mock: &MockRest) -> ActionExecutor {
 }
 
 fn offline_pool() -> sqlx::PgPool {
-    admission_pool_with_tls(OFFLINE_URL, TlsPolicy::LocalOnly).expect("lazy refused pool builds")
+    refused_admission_pool(OFFLINE_URL)
 }
 
 fn wired_context(mock: &MockRest) -> Context {

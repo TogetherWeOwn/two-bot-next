@@ -28,11 +28,9 @@ fn offline_pool() -> PgPool {
     // Proven `LocalOnly` happy path: lazy, so no socket opens here; the
     // refused loopback connect fails fast on first use (never a hanging
     // unroutable host).
-    admission_pool_with_tls(
+    refused_admission_pool(
         "postgres://fixture:fixture-password@127.0.0.1:1/fixture?sslmode=disable",
-        two_bot_core::database_tls::TlsPolicy::LocalOnly,
     )
-    .expect("fixture admission URL builds a lazy pool")
 }
 
 fn wired_context(mock: &MockRest) -> Context {

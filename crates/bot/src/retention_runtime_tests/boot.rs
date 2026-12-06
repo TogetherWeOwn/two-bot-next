@@ -23,6 +23,8 @@ fn boot_registers_safe_modes_and_parks_invalid_disabled_or_missing_database() {
         return;
     };
     two_bot_testsupport::guard_database_url(&url).expect("guard bootstrap before child process");
+    // Each child owns its database and listener, so all modes run at once.
+    let mut children = Vec::new();
     for mode in [
         "missing",
         "dry-run",
@@ -49,7 +51,18 @@ fn boot_registers_safe_modes_and_parks_invalid_disabled_or_missing_database() {
         if setting != "missing" {
             command.env(crate::retention_jobs::MODE_SETTING, setting);
         }
-        let output = command.output().expect("run isolated retention boot probe");
+        let child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run isolated retention boot probe");
+        children.push((mode, child));
+    }
+    for (mode, child) in children {
+        let output = child
+            .wait_with_output()
+            .expect("run isolated retention boot probe");
         assert!(
             output.status.success(),
             "boot mode {mode} failed:\n{}\n{}",
