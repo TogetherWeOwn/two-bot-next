@@ -54,6 +54,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_db_errors_total{op}` | Recorded storage-layer failures: send-admission SQL uses `op="admission"`, voice actor load uses `op="other"`; unknown instrumented operations also collapse to `other`. Not a database-wide total |
 | `two_bot_containment_store_errors_total{op}` | Containment-store failures; `op` is `complete_incident` or `other`. A failed completion increments `complete_incident` once and marks the staff alert outcome-unknown because the terminal outcome could not be durably recorded. Fixed two series from process start; no guild, actor, incident or error text labels |
 | `two_bot_send_admissions_total{outcome}` | Send-admission `admit()` decisions; `outcome` is `admitted`, `blocked`, `storage_error` (also counted in `two_bot_db_errors_total{op="admission"}`) or `other` |
+| `two_bot_send_admission_blocked_total{route_class}` | Blocked send admissions by route class of the refused send: `members_read`, `guild_read`, `events_read`, `events_write`, `channel_write`, `member_write`, `interaction` or `other`. Eight fixed series from process start; ids, paths and error text never become labels |
 | `two_bot_gateway_prefix_trigger_refused_total{reason}` | In-scope prefix candidates refused by the automod verdict before any trigger lookup; `reason` is `verdict` (contained, timed-out, uninspected, unrecorded or missing verdict) or `other`. The worker records candidates even when its capture-only gate prevents detached dispatch. Unmatched content (no trigger), scope mismatches, bot/webhook messages and disabled text-command gates never increment this family |
 | `two_bot_job_runs_total{job,outcome}` | Completed attempts; outcome is `success` or `failure` (including returned errors, timeouts and isolated panics) |
 | `two_bot_job_last_success_timestamp_seconds{job}` | Last successful completion time in Unix seconds; zero means no success recorded |
@@ -433,6 +434,10 @@ as dynamic labels.
   `blocked`, `storage_error` or `other`. Recorded once per `admit()`
   decision by the Postgres admission gate; failed `complete()`/`extend()`
   storage writes count only in `two_bot_db_errors_total`.
+- `two_bot_send_admission_blocked_total{route_class}` — one count per `blocked`
+  `admit()` decision, classified by the refused request's method and path
+  shape (`SEND_ADMISSION_BLOCKED_ROUTE_CLASSES`). Recorded by the REST executor
+  beside the `blocked` outcome; unknown classes collapse to `other`.
 - `two_bot_gateway_prefix_trigger_refused_total{reason}` — `reason` is
   `verdict` or `other`. Recorded once on the verdict-refusal arm in
   `crates/discord/src/custom_commands.rs` for prefix candidates only: the arm

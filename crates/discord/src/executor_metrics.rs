@@ -196,6 +196,36 @@ pub(crate) fn route(request: &Request) -> &'static str {
     }
 }
 
+/// Route class of a refused admission claim, one of
+/// `metrics::SEND_ADMISSION_BLOCKED_ROUTE_CLASSES`. Derived from the bounded
+/// [`route`] label, so ids, tokens and query strings never reach it.
+pub(crate) fn blocked_route_class(request: &Request) -> &'static str {
+    route_class(route(request))
+}
+
+fn route_class(route: &str) -> &'static str {
+    let (method, path) = route.split_once(' ').unwrap_or(("", route));
+    let read = method == "GET";
+    match path {
+        _ if path.starts_with("/interactions/") || path.starts_with("/webhooks/") => "interaction",
+        "/guilds/:guild/members" | "/guilds/:guild/members/:member" if read => "members_read",
+        "/guilds/:guild" if read => "guild_read",
+        "/guilds/:guild/scheduled-events" if read => "events_read",
+        _ if path.starts_with("/guilds/:guild/scheduled-events") && !read => "events_write",
+        _ if path.starts_with("/channels") || path == "/guilds/:guild/channels" => {
+            if read {
+                "other"
+            } else {
+                "channel_write"
+            }
+        }
+        _ if !read && (path.starts_with("/guilds/:guild/members") || path.contains("/bans/")) => {
+            "member_write"
+        }
+        _ => "other",
+    }
+}
+
 /// Cancellation (including the outer moderation timeout) is a transport failure,
 /// not a lost attempt. Each send records exactly one completion or cancellation.
 pub(crate) struct Attempt<'a> {
@@ -237,6 +267,37 @@ mod tests {
         marker::{ApplicationMarker, GuildMarker},
         Id,
     };
+
+    #[test]
+    fn every_rest_route_maps_to_one_of_the_eight_blocked_classes() {
+        for route in metrics::REST_ROUTES {
+            assert!(
+                metrics::SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.contains(&route_class(route)),
+                "{route}"
+            );
+        }
+        for (route, class) in [
+            ("GET /guilds/:guild/members", "members_read"),
+            ("GET /guilds/:guild", "guild_read"),
+            ("GET /guilds/:guild/scheduled-events", "events_read"),
+            (
+                "PATCH /guilds/:guild/scheduled-events/:event",
+                "events_write",
+            ),
+            ("PATCH /channels/:channel", "channel_write"),
+            (
+                "PUT /guilds/:guild/members/:member/roles/:role",
+                "member_write",
+            ),
+            (
+                "POST /interactions/:interaction/:token/callback",
+                "interaction",
+            ),
+            ("GET /users/@me", "other"),
+        ] {
+            assert_eq!(route_class(route), class, "{route}");
+        }
+    }
 
     #[tokio::test]
     async fn cancellation_and_headers_each_count_exactly_one_send() {

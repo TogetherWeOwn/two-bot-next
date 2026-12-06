@@ -67,6 +67,10 @@ mod jobgate_acceptance_tests;
 #[path = "website_events_dispatch_tests.rs"]
 mod events_dispatch_tests;
 
+#[cfg(test)]
+#[path = "website_cadence_sim_tests.rs"]
+mod cadence_sim_tests;
+
 #[derive(Clone, Copy)]
 pub enum Kind {
     Counter,
@@ -131,10 +135,15 @@ fn cadence(kind: Kind) -> Duration {
 /// Share one startup phase so each rank deadline follows a counter deadline.
 /// The short lead lets the counter enter the publication lane first even when
 /// the supervisors are scheduled separately.
-fn website_tick_schedules(
-    roster_sample: u64,
-    events_sample: u64,
-) -> [(Kind, Duration, Duration); 3] {
+///
+/// Events run half a counter period after the counter. Every job used to draw
+/// its own start in the same 5 s window, so the 10-minute events GET landed
+/// beside the counter/rank requests at every tick; a draw that overlapped did
+/// so for the whole process (HOME-REST-BLOCKED-ATTR: 31 of 417 token-wide
+/// admissions blocked). Because the events cadence is a whole multiple of the
+/// counter cadence, the half-period offset keeps the three jobs on separate
+/// lane windows at every deadline.
+fn website_tick_schedules(roster_sample: u64) -> [(Kind, Duration, Duration); 3] {
     let counter = cadence(Kind::Counter);
     let rank = cadence(Kind::Rank);
     let events = cadence(Kind::Events);
@@ -144,11 +153,7 @@ fn website_tick_schedules(
     [
         (Kind::Counter, counter, phase),
         (Kind::Rank, rank, phase + counter_lead),
-        (
-            Kind::Events,
-            events,
-            jobs::startup_jitter(events, events_sample),
-        ),
+        (Kind::Events, events, phase + counter / 2),
     ]
 }
 
@@ -355,7 +360,7 @@ pub async fn serve(
                 let rank_heal = activation.rank_heal_permitted();
                 for (name, (kind, cadence, startup_jitter)) in NAMES
                     .into_iter()
-                    .zip(website_tick_schedules(rand::random(), rand::random()))
+                    .zip(website_tick_schedules(rand::random()))
                 {
                     let context = context.clone();
                     let shutdown = shutdown.subscribe();

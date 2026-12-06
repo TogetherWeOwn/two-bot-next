@@ -20,7 +20,7 @@ high-rate event without a cap row fails the suite.
   guild/member/channel ID, token, query string, body or message content ever
   becomes a label or a log field.
 
-## Cardinality budget: 868 samples
+## Cardinality budget: 876 samples
 
 `GET /metrics` renders this many non-comment samples from process start,
 before any traffic. Adding any series fails the pinned count until this
@@ -50,6 +50,7 @@ table and the test are updated together.
 | `two_bot_db_errors_total{op}` | 2 | `admission`, `other` |
 | `two_bot_containment_store_errors_total{op}` | 2 | `complete_incident`, `other` |
 | `two_bot_send_admissions_total{outcome}` | 4 | `admitted`, `blocked`, `storage_error`, `other` |
+| `two_bot_send_admission_blocked_total{route_class}` | 8 | `members_read`, `guild_read`, `events_read`, `events_write`, `channel_write`, `member_write`, `interaction`, `other` |
 | `two_bot_gateway_prefix_trigger_refused_total{reason}` | 2 | `verdict`, `other` |
 | `two_bot_dispatch_drops_total{lane}` | 6 | `messages`, `interactions`, `registry`, `privileged`, `busy`, `reactions` |
 | `two_bot_raid_dropped_joins_total{reason}` | 2 | `queue_full`, `queue_closed`; fixed queue-drop reasons, no per-member/guild labels |

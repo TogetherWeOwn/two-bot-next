@@ -25,14 +25,14 @@ const HOME_RANK_FIXTURE: &str = "prospect=11,member=12,soldier=13,veteran=14,leg
 fn rank_deadlines_follow_every_tenth_counter_deadline() {
     for sample in [0, 1_296, u64::MAX] {
         let [(counter_kind, counter, counter_offset), (rank_kind, rank, rank_offset), (events_kind, events, events_offset)] =
-            website_tick_schedules(sample, 2_500);
+            website_tick_schedules(sample);
         assert!(matches!(counter_kind, Kind::Counter));
         assert!(matches!(rank_kind, Kind::Rank));
         assert!(matches!(events_kind, Kind::Events));
         assert_eq!(counter, Duration::from_millis(LIVE_COUNTER_INTERVAL_MS));
         assert_eq!(rank, Duration::from_millis(RANK_SNAPSHOT_INTERVAL_MS));
         assert_eq!(events, Duration::from_millis(SCHEDULED_EVENTS_INTERVAL_MS));
-        assert_eq!(events_offset, Duration::from_millis(2_500));
+        assert_eq!(events_offset, counter_offset + counter / 2);
         assert!(rank_offset <= Duration::from_secs(5));
         for tick in 0..144 {
             let counter_deadline = counter_offset + counter * (tick * 10);
