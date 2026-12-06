@@ -1,5 +1,5 @@
 use std::time::Duration;
-use two_bot_testsupport::{create_test_schema, TestDatabase};
+use two_bot_testsupport::{create_test_schema, template_database_name, TestDatabase};
 
 async fn assert_statement_timeout(pool: &sqlx::PgPool) {
     let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
@@ -221,6 +221,9 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
     // the public path: a session parked on template1 fails every CREATE
     // deterministically with 55006, and each attempt waits ~5s inside
     // Postgres, so the retried create takes ~18s versus ~5s single-attempt.
+    // Fixtures clone this migrator's template (built by the phases above),
+    // so park a session there too: the clone fails the same way and falls
+    // back to the plain CREATE from template1 that this phase pins.
     // This stays a phase of the single lifecycle test so no concurrent
     // fixture CREATE can observe the parked session.
     let (head, _) = url
@@ -231,6 +234,12 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
         .connect(&format!("{head}/template1"))
         .await
         .expect("park a session on template1");
+    let template = template_database_name(&migrations);
+    let parked_template = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("{head}/{template}"))
+        .await
+        .expect("park a session on the fixture template");
     let start = std::time::Instant::now();
     let error = match TestDatabase::create(&url, &migrations).await {
         Ok(fixture) => {
@@ -255,6 +264,7 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
         "CREATE returned in {elapsed:?} without running the 1s/2s production retry backoff"
     );
     parked.close().await;
+    parked_template.close().await;
     // Releasing template1 restores setup: the failure above was the parked
     // session, not the fixture path.
     TestDatabase::create(&url, &migrations)

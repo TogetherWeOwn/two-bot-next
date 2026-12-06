@@ -164,9 +164,41 @@ fn is_database_already_exists(error: &sqlx::Error) -> bool {
 /// Run CREATE DATABASE, absorbing a blip that kills the admin connection. Each
 /// attempt takes the DDL gate; the backoff sleep never holds it.
 async fn create_database_with_retry(admin: &PgPool, name: &str, delays: &[Duration]) -> Result<()> {
-    retry_with_backoff("create disposable test database", delays, || async {
+    run_create_with_retry(
+        admin,
+        "create disposable test database",
+        &format!("CREATE DATABASE \"{name}\""),
+        delays,
+    )
+    .await
+}
+
+/// Clone a fixture database from a ready template with the same gate, retry
+/// and duplicate handling as a plain CREATE.
+async fn clone_database_with_retry(
+    admin: &PgPool,
+    name: &str,
+    template: &str,
+    delays: &[Duration],
+) -> Result<()> {
+    run_create_with_retry(
+        admin,
+        "clone disposable test database",
+        &format!("CREATE DATABASE \"{name}\" TEMPLATE \"{template}\""),
+        delays,
+    )
+    .await
+}
+
+async fn run_create_with_retry(
+    admin: &PgPool,
+    what: &str,
+    statement: &str,
+    delays: &[Duration],
+) -> Result<()> {
+    retry_with_backoff(what, delays, || async {
         let _ddl = DATABASE_DDL.lock().await;
-        match sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+        match sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
             .execute(admin)
             .await
         {
@@ -176,6 +208,186 @@ async fn create_database_with_retry(admin: &PgPool, name: &str, delays: &[Durati
         }
     })
     .await
+}
+
+// Fixture templates: one migrated database per distinct migrator, cloned for
+// each fixture instead of replaying every migration. The name never starts
+// with the guarded `two_bot_test_` bootstrap prefix, so a template can never
+// be the bootstrap database.
+const TEMPLATE_PREFIX: &str = "two_bot_tpl_";
+
+const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// 64-bit FNV-1a: stable across processes, builds and platforms, unlike
+/// std's randomly seeded `DefaultHasher`.
+fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Fingerprint everything that decides what `Migrator::run` applies: the
+/// bookkeeping table, schemas, and each migration's version, kind,
+/// description, checksum and transaction mode. Every field is length-prefixed
+/// so adjacent fields cannot shift into each other.
+fn migrator_fingerprint(migrations: &Migrator) -> u64 {
+    let mut hash = FNV1A_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        hash = fnv1a(hash, &(bytes.len() as u64).to_le_bytes());
+        hash = fnv1a(hash, bytes);
+    };
+    feed(migrations.table_name.as_bytes());
+    feed(&[
+        u8::from(migrations.ignore_missing),
+        u8::from(migrations.no_tx),
+    ]);
+    feed(&(migrations.create_schemas.len() as u64).to_le_bytes());
+    for schema in migrations.create_schemas.iter() {
+        feed(schema.as_bytes());
+    }
+    feed(&(migrations.migrations.len() as u64).to_le_bytes());
+    for migration in migrations.iter() {
+        feed(&migration.version.to_le_bytes());
+        feed(migration.migration_type.label().as_bytes());
+        feed(migration.description.as_bytes());
+        feed(&migration.checksum);
+        feed(&[u8::from(migration.no_tx)]);
+    }
+    hash
+}
+
+fn template_name_for(fingerprint: u64) -> String {
+    format!("{TEMPLATE_PREFIX}{fingerprint:016x}")
+}
+
+/// The template database that fixtures for `migrations` are cloned from.
+pub fn template_database_name(migrations: &Migrator) -> String {
+    template_name_for(migrator_fingerprint(migrations))
+}
+
+/// `Some(true)` for a finished template, `Some(false)` for an unfinished
+/// build left by a crashed or cancelled process, `None` when absent.
+async fn template_state<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    template: &str,
+) -> Result<Option<bool>> {
+    sqlx::query_scalar("SELECT datistemplate FROM pg_database WHERE datname = $1")
+        .bind(template)
+        .fetch_optional(executor)
+        .await
+        .context("read test database template state")
+}
+
+async fn drop_unfinished_template(conn: &mut sqlx::PgConnection, template: &str) -> Result<()> {
+    let _ddl = DATABASE_DDL.lock().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS \"{template}\" WITH (FORCE)"
+    )))
+    .execute(conn)
+    .await
+    .context("drop unfinished test database template")?;
+    Ok(())
+}
+
+/// Return the name of a ready template for `migrations`, building it first if
+/// needed. A session advisory lock on the admin connection serializes builds
+/// across tests and processes that share the bootstrap database; readers that
+/// find a ready template never take it.
+async fn ensure_template(
+    admin: &PgPool,
+    fixture_options: &PgConnectOptions,
+    migrations: &Migrator,
+) -> Result<String> {
+    let fingerprint = migrator_fingerprint(migrations);
+    let template = template_name_for(fingerprint);
+    anyhow::ensure!(
+        Some(template.as_str()) != admin.connect_options().get_database(),
+        "test database template must not be the bootstrap database"
+    );
+    if template_state(admin, &template).await? == Some(true) {
+        return Ok(template);
+    }
+    let mut conn = admin
+        .acquire()
+        .await
+        .context("acquire test database template session")?;
+    // The lock lives as long as this session. Never hand a possibly locked
+    // session back to the pool, including when the caller is cancelled.
+    conn.close_on_drop();
+    let key = i64::from_le_bytes(fingerprint.to_le_bytes());
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(key)
+        .execute(&mut *conn)
+        .await
+        .context("lock test database template build")?;
+    let built = build_template_locked(&mut conn, fixture_options, migrations, &template).await;
+    let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(key)
+        .execute(&mut *conn)
+        .await;
+    conn.close().await.ok();
+    built?;
+    unlocked.context("unlock test database template build")?;
+    Ok(template)
+}
+
+/// Build the template while holding its advisory lock. `IS_TEMPLATE` is set
+/// only after every migration applied and every connection to the template
+/// closed, so it is the readiness marker: a failed or interrupted build never
+/// leaves a database that fixtures would clone.
+async fn build_template_locked(
+    conn: &mut sqlx::PgConnection,
+    fixture_options: &PgConnectOptions,
+    migrations: &Migrator,
+    template: &str,
+) -> Result<()> {
+    match template_state(&mut *conn, template).await? {
+        Some(true) => return Ok(()),
+        Some(false) => drop_unfinished_template(conn, template).await?,
+        None => {}
+    }
+    {
+        let _ddl = DATABASE_DDL.lock().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE \"{template}\""
+        )))
+        .execute(&mut *conn)
+        .await
+        .context("create test database template")?;
+    }
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_lazy_with(
+            fixture_options
+                .clone()
+                .database(template)
+                .application_name(template),
+        );
+    let migrated = run_migrations_with_retry(&pool, migrations, &SETUP_DDL_RETRY_DELAYS)
+        .await
+        .context("migrate test database template");
+    // CREATE ... TEMPLATE refuses a source with open sessions.
+    pool.close().await;
+    let marked = match migrated {
+        Ok(()) => sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER DATABASE \"{template}\" IS_TEMPLATE true"
+        )))
+        .execute(&mut *conn)
+        .await
+        .map(|_| ())
+        .context("mark test database template ready"),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = marked {
+        if let Err(cleanup) = drop_unfinished_template(conn, template).await {
+            eprintln!("test database template cleanup failed: {cleanup:#}");
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Run the fixture migrations, absorbing a blip that breaks the pool's first
@@ -395,6 +607,16 @@ impl Cleanup {
 /// The URL names a pre-created empty test bootstrap database. It is never
 /// migrated, truncated or dropped. Call `close().await` to verify teardown;
 /// Drop schedules best-effort cleanup if a test panics while a runtime exists.
+///
+/// Fixtures are cloned from a `two_bot_tpl_<fingerprint>` template database
+/// that holds the fully migrated schema for one migrator, then the migrator
+/// runs on the clone to verify its checksums (a no-op when they match). The
+/// fingerprint covers every migration's content, so an edited migration gets
+/// a new template. Templates stay on the disposable server and are reused by
+/// later runs; they go away only when that server is discarded. To remove one
+/// by hand: `ALTER DATABASE <name> IS_TEMPLATE false; DROP DATABASE <name>`.
+/// If the template cannot be built or cloned, the fixture is created empty
+/// and fully migrated as before.
 pub struct TestDatabase {
     cleanup: Option<Cleanup>,
 }
@@ -493,10 +715,22 @@ impl TestDatabase {
         .await
         .context("connect to test bootstrap database")?;
         let name = fixture_name();
-        if let Err(error) = create_database_with_retry(&admin, &name, &SETUP_DDL_RETRY_DELAYS).await
-        {
-            admin.close().await;
-            return Err(error).context("create disposable test database");
+        let cloned = match ensure_template(&admin, &options, migrations).await {
+            Ok(template) => {
+                clone_database_with_retry(&admin, &name, &template, &SETUP_DDL_RETRY_DELAYS).await
+            }
+            Err(error) => Err(error),
+        };
+        // Any template failure falls back to the plain create-then-migrate
+        // path, so its errors and contexts are what callers observe.
+        if let Err(error) = cloned {
+            eprintln!("test database template unavailable, migrating from scratch: {error:#}");
+            if let Err(error) =
+                create_database_with_retry(&admin, &name, &SETUP_DDL_RETRY_DELAYS).await
+            {
+                admin.close().await;
+                return Err(error).context("create disposable test database");
+            }
         }
         // Lazy construction cannot fail to connect before the cleanup owner
         // exists, so migration/connection failures still drop the new database.
@@ -1306,6 +1540,80 @@ mod tests {
             "expected to read 5 bytes, got 0 bytes at EOF",
         ));
         assert!(!is_database_already_exists(&eof));
+    }
+
+    fn one_migration(version: i64, description: &'static str, sql: &'static str) -> Migrator {
+        use sqlx::migrate::{Migration, MigrationType};
+        use sqlx::SqlSafeStr;
+        Migrator {
+            migrations: std::borrow::Cow::Owned(vec![Migration::new(
+                version,
+                description.into(),
+                MigrationType::Simple,
+                sql.into_sql_str(),
+                false,
+            )]),
+            ..Migrator::DEFAULT
+        }
+    }
+
+    #[test]
+    fn template_hash_is_standard_fnv1a() {
+        assert_eq!(fnv1a(FNV1A_OFFSET, b""), FNV1A_OFFSET);
+        assert_eq!(fnv1a(FNV1A_OFFSET, b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a(FNV1A_OFFSET, b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn template_name_is_stable_across_processes() {
+        // Pinned value, computed independently: a seeded or per-process hash
+        // would give every test process its own template.
+        assert_eq!(
+            template_database_name(&one_migration(1, "init", "CREATE TABLE t (id int)")),
+            "two_bot_tpl_7ab5366ee34d1554"
+        );
+    }
+
+    #[test]
+    fn template_names_follow_migrator_content() {
+        let fixture = sqlx::migrate!("./tests/migrations");
+        let name = template_database_name(&fixture);
+        assert_eq!(
+            name,
+            template_database_name(&sqlx::migrate!("./tests/migrations"))
+        );
+        assert_ne!(
+            name,
+            template_database_name(&sqlx::migrate!("./tests/broken_migrations"))
+        );
+        let suffix = name.strip_prefix(TEMPLATE_PREFIX).expect("template prefix");
+        assert_eq!(suffix.len(), 16);
+        assert!(suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert!(
+            !name.starts_with("two_bot_test_"),
+            "{name} looks like a bootstrap"
+        );
+
+        let base = template_database_name(&one_migration(1, "init", "CREATE TABLE t (id int)"));
+        for changed in [
+            one_migration(2, "init", "CREATE TABLE t (id int)"),
+            one_migration(1, "init2", "CREATE TABLE t (id int)"),
+            one_migration(1, "init", "CREATE TABLE t (id bigint)"),
+            Migrator {
+                migrations: std::borrow::Cow::Borrowed(&[]),
+                ..Migrator::DEFAULT
+            },
+        ] {
+            assert_ne!(template_database_name(&changed), base);
+        }
+        let mut no_tx = one_migration(1, "init", "CREATE TABLE t (id int)");
+        no_tx.migrations.to_mut()[0].no_tx = true;
+        assert_ne!(template_database_name(&no_tx), base);
+        let mut table = one_migration(1, "init", "CREATE TABLE t (id int)");
+        table.table_name = "other_migrations".into();
+        assert_ne!(template_database_name(&table), base);
     }
 
     #[test]
