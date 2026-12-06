@@ -303,6 +303,40 @@ fn retry_after_accepts_http_dates_and_bounds_overflowing_delays() {
     );
 }
 
+#[tokio::test]
+async fn play_start_refusal_is_distinct_from_busy_and_server_errors() {
+    for (status, expected) in [
+        (401_u16, Error::Refused(StatusCode::UNAUTHORIZED)),
+        (403, Error::Refused(StatusCode::FORBIDDEN)),
+        (429, Error::Busy),
+        (503, Error::Status(StatusCode::SERVICE_UNAVAILABLE)),
+    ] {
+        let mut client = Client::new("https://api.nntune.com", "ntk_fixture_only").unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = calls.clone();
+        client.capture = Some(Box::new(move |request| {
+            assert_eq!(request.url().path(), "/v1/plays");
+            seen.fetch_add(1, Ordering::Relaxed);
+            let response = http::Response::builder().status(status).body(Vec::new());
+            Ok(Response::from(response.unwrap()))
+        }));
+        let client = Arc::new(client);
+        let mut play = Playback::new(client.clone());
+        let track = Track {
+            recording_mbid: "10000000-0000-4000-8000-000000000001".into(),
+            duration: Duration::from_secs(1),
+        };
+        assert_eq!(play.advance(&track).await, Err(expected));
+        // A refused or busy start created no play, so stopping sends no end.
+        let definite = !matches!(expected, Error::Status(_));
+        assert_eq!(play.stop().await.is_ok(), definite, "{status}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "{status}");
+        let refused =
+            matches!(expected, Error::Refused(_)).then(|| StatusCode::from_u16(status).unwrap());
+        assert_eq!(client.refused(), refused);
+    }
+}
+
 type Reply = Result<(u16, String), Error>;
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 

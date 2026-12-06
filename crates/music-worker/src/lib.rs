@@ -68,6 +68,8 @@ pub fn start_to_audio_ms(accepted: Instant, sent: Instant) -> u64 {
 #[derive(Clone, Copy, Debug)]
 pub enum Failure {
     Audio,
+    /// NNTune refused the account key, so no track in this channel can play.
+    Refused,
     Config,
     Gateway,
     Timeout,

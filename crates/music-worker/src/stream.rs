@@ -70,7 +70,7 @@ pub fn track(
     opened: impl FnOnce(AudioQuality),
 ) -> Result<(), Failure> {
     let runtime = Handle::current();
-    let playback = Arc::new(Mutex::new(Playback::new(client)));
+    let playback = Arc::new(Mutex::new(Playback::new(client.clone())));
     let maintain = async || playback.lock().await.maintain().await;
     let run = || {
         let (bytes, total) = runtime.block_on(async {
@@ -111,7 +111,15 @@ pub fn track(
     let result = if output.is_closed() { Ok(()) } else { result };
     let mut play = playback.blocking_lock();
     let ended = runtime.block_on(play.stop()).map_err(|_| Failure::Audio);
-    result.and(ended)
+    // A refused key fails whichever request meets it first; report it once
+    // so the session ends with the notice instead of a track failure.
+    match (result.and(ended), client.refused()) {
+        (Err(_), Some(status)) => {
+            tracing::warn!(event = "music_nntune_refused", status = status.as_u16());
+            Err(Failure::Refused)
+        }
+        (result, _) => result,
+    }
 }
 
 #[cfg(test)]
@@ -128,15 +136,19 @@ async fn cancelling_the_first_range_retry_releases_the_active_grant() {
     let started = Arc::new(Notify::new());
     let first_attempt = started.clone();
     let count = attempts.clone();
-    let (client, _, ended) = fixture::playback_with_range(move || {
-        count.fetch_add(1, Ordering::Relaxed);
-        first_attempt.notify_one();
-        axum::http::Response::builder()
-            .status(503)
-            .header("retry-after", "10")
-            .body(Vec::new())
-            .unwrap()
-    });
+    let (client, _, ended, _) = fixture::build(
+        move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            first_attempt.notify_one();
+            axum::http::Response::builder()
+                .status(503)
+                .header("retry-after", "10")
+                .body(Vec::new())
+                .unwrap()
+        },
+        None,
+        None,
+    );
     let (send, receive) = tokio::sync::mpsc::channel(1);
     let opened = Arc::new(AtomicUsize::new(0));
     let decoder = opened.clone();
@@ -218,5 +230,72 @@ async fn decoder_reads_incremental_ranges_and_encodes_the_fixture_once() {
         drop(receive);
         done.await.unwrap().unwrap();
         assert_eq!(ended.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn account_refusal_ends_the_track_once_with_one_bounded_log() {
+    use std::{
+        io::Write,
+        sync::{atomic::Ordering, Mutex as Shared},
+    };
+
+    struct Capture(Arc<Shared<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(data)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // (play start, heartbeat, refusal); a start of 0 fails in transport.
+    for (start, heartbeat, refusal) in [
+        (Some(401), None, Some(401)),
+        (Some(403), None, Some(403)),
+        (Some(429), None, None),
+        (Some(503), None, None),
+        (Some(0), None, None),
+        (None, Some(401), Some(401)),
+    ] {
+        let refused = refusal.is_some();
+        let audio = fixture::Audio::new(None);
+        let (client, _, _, plays) = fixture::refusing(audio, start, heartbeat);
+        let (send, _receive) = tokio::sync::mpsc::channel(1);
+        let output = Arc::new(Shared::new(Vec::new()));
+        let capture = output.clone();
+        let player = client.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_writer(move || Capture(capture.clone()))
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                track(player, &fixture::track(), Duration::ZERO, send, |_| {})
+            })
+        })
+        .await
+        .unwrap();
+        let expected = if refused { "Refused" } else { "Audio" };
+        assert_eq!(format!("{result:?}"), format!("Err({expected})"));
+        let case = (start, heartbeat);
+        assert_eq!(plays.load(Ordering::Relaxed), 1, "{case:?}");
+        let status = refusal.map(|code| axum::http::StatusCode::from_u16(code).unwrap());
+        assert_eq!(client.refused(), status, "{case:?}");
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let events: Vec<serde_json::Value> = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"].clone())
+            .collect();
+        let logged = refusal
+            .map(|status| serde_json::json!({"event": "music_nntune_refused", "status": status}));
+        assert_eq!(events, Vec::from_iter(logged), "{case:?}");
+        for secret in ["ntk_", "fixture", "10000000-"] {
+            assert!(!output.contains(secret), "{output}");
+        }
     }
 }
