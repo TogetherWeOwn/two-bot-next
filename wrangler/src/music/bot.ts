@@ -424,7 +424,7 @@ export class MusicBot extends Container<MusicEnv> {
         const similarRevision = () => guild.autoplayRevision(session.identity, epoch, "similar");
         const switch_revision = await similarRevision();
         if (switch_revision === null) return refused();
-        const similar = await this.env.CATALOGUE.getByName("nntune").sameArtist(seed);
+        const similar = await this.env.CATALOGUE.getByName("nntune").similar(seed);
         return similar && this.stopped < epoch && await similarRevision() === switch_revision
           ? privateJson({ switch_revision, similar }) : refused();
       }
