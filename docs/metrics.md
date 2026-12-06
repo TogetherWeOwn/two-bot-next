@@ -255,7 +255,7 @@ REST clients are not silently claimed as covered.
   event or job completion. Per-command outcome series are added on first use,
   with `other` emitted from boot for each kind. The byte-budget regression
   saturates EventSub, AutoMod preview, pool, REST guard and interaction
-  samples, with 1 KiB headroom under the 96 KiB metrics body cap.
+  samples, with 1 KiB headroom under the 128 KiB metrics body cap.
 
 ### Game price funnel
 
@@ -769,7 +769,7 @@ Every DO ops read — the background alert scrape, the summary proxy, the
 read-only ops proxies (metrics, gateway, backfill and the signed
 backfill-progress read) and the keepalive `/readyz` probe — shares a single
 end-to-end six-second deadline across the container fetch and the body read.
-The streaming cap is 96 KiB for metrics and 64 KiB for the other reads.
+The streaming cap is 128 KiB for metrics and 64 KiB for the other reads.
 The deadline does not rely on the SDK
 or the response stream honoring abort: a fetch or body that ignores
 cancellation still settles the caller at six seconds, a response that only
@@ -817,7 +817,7 @@ exposition proxy, and ownership and bearer controls are unchanged.
   deadline (`504` at the deadline, generic body — the SDK resolves aborts
   as a 500 Response, which is mapped to 504 without proxying its text, and
   a fetch or stream that ignores abort still settles at the deadline) and
-  the upstream metrics body is capped at 96 KiB (larger → `502`, generic body).
+  the upstream metrics body is capped at 128 KiB (larger → `502`, generic body).
 - Rules live in `wrangler/src/alert-rules.ts`; each links to a
   [runbook](runbook.md#metrics-alerts) section (a test enforces the anchors):
 
