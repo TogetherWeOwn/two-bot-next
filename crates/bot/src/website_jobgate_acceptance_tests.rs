@@ -45,8 +45,8 @@
 //! Seams this file depends on (builder: preserve them, or return corrections
 //! to the test author): `MockRest::start`, `start_gated_at`, `requests` and
 //! `shutdown`; `ActionExecutor::with_proxy` and `get_json`;
-//! `admission_pool_with_tls`; the three interval constants; `NAMES`;
-//! `settings_jobs::NAME`; `JobGate::try_acquire` (frozen: the gate itself
+//! `admission_pool_with_tls` (via `refused_admission_pool`); the three
+//! interval constants; `NAMES`; `settings_jobs::NAME`; `JobGate::try_acquire` (frozen: the gate itself
 //! must not change).
 //!
 //! The existing `job_gate_is_single_flight` unit test is the
@@ -132,11 +132,9 @@ fn offline_pool() -> PgPool {
     // Proven `LocalOnly` happy path: lazy, so no socket opens here; the
     // refused loopback connect fails fast on first use (never a hanging
     // unroutable host).
-    admission_pool_with_tls(
+    refused_admission_pool(
         "postgres://fixture:fixture-password@127.0.0.1:1/fixture?sslmode=disable",
-        two_bot_core::database_tls::TlsPolicy::LocalOnly,
     )
-    .expect("fixture admission URL builds a lazy pool")
 }
 
 fn events_gets(requests: &[RestRequest]) -> usize {
