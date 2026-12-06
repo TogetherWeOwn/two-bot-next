@@ -1799,7 +1799,10 @@ jobs:
           # partitioned shard runs its share of the sweep; the serial re-runs
           # run once, on the sweep-extras shard.
           # This sweep also gates Discord event_store_s1 through event_store_s8
-          # on the prepared two_bot_test_ci database.
+          # on the prepared two_bot_test_ci database. Together with
+          # sweep-ignored it gates every custom_command_store,
+          # automation_transfer, custom_command_runtime and
+          # custom_command_uncertain_delivery_acceptance test on agent_test.
           # Partitioned sweeps record per-binary test inventories; the merge
           # requires one inventory per sweep across all of its shards.
           mkdir -p "${RUNNER_TEMP:?}/coverage-inventory"
@@ -2600,18 +2603,6 @@ jobs:
 
       - name: Channel audit metadata pins (offline, db-featured harness)
         run: cargo test -p two-bot-discord --features db --locked --test channel_moderation_audit_metadata -- --test-threads=1
-
-      - name: custom-command Postgres proof
-        run: cargo test -p two-bot-core --features db --locked --test custom_command_store -- --ignored
-
-      - name: automations import/export Postgres proof
-        run: cargo test -p two-bot-core --features db --locked --test automation_transfer -- --ignored
-
-      - name: custom-command routed runtime proof (mock Discord and CI Postgres only)
-        run: cargo test -p two-bot-discord --features db --locked --test custom_command_runtime -- --include-ignored
-
-      - name: custom-command uncertain-delivery acceptance (mock Discord and CI Postgres only)
-        run: cargo test -p two-bot-discord --features db --locked --test custom_command_uncertain_delivery_acceptance -- --include-ignored
 
       - name: Durable Discord send admission (isolated DBs and mock HTTP only)
         env:
