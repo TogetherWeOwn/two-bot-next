@@ -26,6 +26,9 @@ const selfRoleHandlersRs = read("crates/bot/src/self_role_handlers.rs");
 const memberRuntimeRs = read("crates/bot/src/member_runtime.rs");
 const automodGatewayRs = read("crates/bot/src/automod_gateway.rs");
 const lfgJobsRs = read("crates/bot/src/lfg_jobs.rs");
+const retentionJobsRs = read("crates/bot/src/retention_jobs.rs");
+const eventSocialRs = read("crates/bot/src/event_social.rs");
+const giveawayRuntimeRs = read("crates/bot/src/giveaway_runtime.rs");
 const metricsMd = read("docs/metrics.md");
 
 /** Labels with no fixed Worker cadence. `invite_snapshot`, `other`,
@@ -38,12 +41,16 @@ const metricsMd = read("docs/metrics.md");
 const UNKNOWN_STALE_JOBS = new Map<string, string>([
   ["invite_snapshot", "no periodic caller; stays zero until a real caller records a completion"],
   ["session_checkpoint", "event-driven: one success per durable gateway commit, not a scheduled tick"],
-  ["other", "catch-all for unknown job names only; every registered producer now has its own label, so this slot has no single cadence"],
+  ["other", "catch-all for unknown job names only; every registered producer has its own label, so this slot has no single cadence"],
   ["feeds", "covered by job_unknown_stale, not job_stale: boot-configured supervisor cadence (60–86400 s) with a live-configurable inner polling gate; skipped polls return success and reset the consecutive-failure streak, so failure alerting is reliable only while the live interval is at most the boot cadence; neither a fixed Worker cadence nor a last-success timestamp measures feed delivery freshness"],
   ["self_role_recovery", "covered by job_unknown_stale, not job_stale: 30 s recovery sweep with 0–5 s jitter and a 25 s timeout; two intervals are too close to the ~60 s scrape cadence for safe job_stale paging. This label-only slice retains failure-only alerting rather than adding ticker_stale policy; a successful sweep need not settle every repair"],
   ["member_unban_sweep", "covered by job_unknown_stale, not job_stale: 30 s unban sweep (UNBAN_SWEEP_INTERVAL_SECONDS) with startup jitter and a 180 s attempt timeout; two intervals are too close to the ~60 s scrape cadence for safe job_stale paging, and one attempt may outlive its cadence. Failure alerting is per-label job_consecutive_failures at 3; a sweep with no completions is covered only by the coarse 2-hour fallback"],
   ["automod_expiry", "covered by job_unknown_stale, not job_stale: 60 s repeat-history expiry tick (EXPIRY_CADENCE) with startup jitter and a 5 s timeout; a gateway without built activation is a no-op success, and the job only does real work when TWO_AUTOMOD=1. Failure alerting is per-label job_consecutive_failures at 3; staleness uses the coarse 2-hour fallback, not a precise cadence"],
   ["voice_heat", "covered by job_unknown_stale: the private sampler can complete a tick without a fresh observation; no cadence-based paging"],
+  ["retention", "covered by job_unknown_stale: 15 minute pass (RETENTION_CADENCE_SECONDS) with a 120 s timeout, registered in retention_jobs.rs; formerly folded into other"],
+  ["event_social", "covered by job_unknown_stale: 60 s discovery and delivery tick with a 45 s timeout, registered in event_social.rs; formerly folded into other"],
+  ["giveaway_countdown", "covered by job_unknown_stale: 15 s countdown refresh, parked when the automations gate is off; registered in giveaway_runtime.rs; formerly folded into other"],
+  ["giveaway_draw", "covered by job_unknown_stale: 15 s due-scan draw, parked when the automations gate is off; registered in giveaway_runtime.rs; formerly folded into other"],
   ["audit_retry", "covered by job_unknown_stale, not ticker_stale: 30 s supervisor sweep with parked/halt reporting in audit_runtime.rs (parked when unconfigured, halted sweeps still record success); a wedged sweep that keeps failing surfaces via job_consecutive_failures, and only a truly wedged sweep tickets here; not registered through the website/community schedulers this catalog parses"],
 ]);
 /** 15 s tickers covered by `ticker_stale` (TICKER_STALE_SECONDS window), not `job_stale`. */
@@ -207,6 +214,9 @@ const REGISTERED = [...new Set([
   ...directJobNames(automodGatewayRs, "automod_gateway.rs"),
   ...directJobNames(lfgJobsRs, "lfg_jobs.rs"),
   ...directJobNames(read("crates/bot/src/voice_snapshot.rs"), "voice_snapshot.rs"),
+  ...directJobNames(retentionJobsRs, "retention_jobs.rs"),
+  ...directJobNames(eventSocialRs, "event_social.rs"),
+  ...directJobNames(giveawayRuntimeRs, "giveaway_runtime.rs"),
 ])];
 const real: Catalog = { jobs: JOBS, registered: REGISTERED, rust: RUST, worker: JOB_INTERVAL_SECONDS, ticker: TICKER_COVERED, exempt: UNKNOWN_STALE_JOBS };
 
@@ -214,7 +224,7 @@ test("parses the full Rust job allowlist and every registered cadence", () => {
   assert.deepEqual(JOBS, [
     "invite_snapshot", "session_checkpoint", "counter", "rank", "scheduled_events",
     "settings", "presence_probe", "community_scorecard", "inactivity", "audit_retry", "scheduled_messages",
-    "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat", "other",
+    "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat", "retention", "event_social", "giveaway_countdown", "giveaway_draw", "other",
   ]);
   // Rust *_INTERVAL_MS / 1000: community_snapshots.rs:45,47, scheduled_events.rs:26,
   // presence.rs:36, community.rs:61, inactivity.rs:27.
@@ -239,7 +249,7 @@ test("feed and self-role producers retain their real cadence and explicit unknow
 });
 
 test("unban sweep and automod expiry producers retain their real cadence and explicit unknown-stale entries", () => {
-  assert.deepEqual(REGISTERED, ["feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat"]);
+  assert.deepEqual(REGISTERED, ["feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat", "retention", "event_social", "giveaway_countdown", "giveaway_draw"]);
   assert.match(memberRuntimeRs, /UNBAN_SWEEP_INTERVAL_SECONDS/);
   assert.match(memberRuntimeRs, /Job\s*\{\s*name:\s*NAMES\[0\],\s*cadence,/);
   assert.match(automodGatewayRs, /const EXPIRY_CADENCE: Duration = Duration::from_secs\(60\);/);

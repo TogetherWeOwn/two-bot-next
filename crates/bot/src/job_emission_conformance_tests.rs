@@ -60,7 +60,7 @@ fn has_framework_marker(source: &str) -> bool {
 }
 
 /// Emitter sources read at compile time so the suite is fully offline.
-const EMITTER_SOURCES: [(&str, &str); 12] = [
+const EMITTER_SOURCES: [(&str, &str); 15] = [
     ("website_jobs.rs", include_str!("website_jobs.rs")),
     ("settings_jobs.rs", include_str!("settings_jobs.rs")),
     ("community_jobs.rs", include_str!("community_jobs.rs")),
@@ -76,11 +76,14 @@ const EMITTER_SOURCES: [(&str, &str); 12] = [
     ("automod_gateway.rs", include_str!("automod_gateway.rs")),
     ("gateway_metrics.rs", include_str!("gateway_metrics.rs")),
     ("voice_snapshot.rs", include_str!("voice_snapshot.rs")),
+    ("retention_jobs.rs", include_str!("retention_jobs.rs")),
+    ("event_social.rs", include_str!("event_social.rs")),
+    ("giveaway_runtime.rs", include_str!("giveaway_runtime.rs")),
 ];
 
 /// Every scrape job with a supervised emitter, paired with the file that
 /// schedules it. The file must name the job and keep the framework marker.
-const LIVE_JOB_EMITTERS: [(&str, &str); 15] = [
+const LIVE_JOB_EMITTERS: [(&str, &str); 19] = [
     ("counter", "website_jobs.rs"),
     ("rank", "website_jobs.rs"),
     ("scheduled_events", "website_jobs.rs"),
@@ -96,6 +99,10 @@ const LIVE_JOB_EMITTERS: [(&str, &str); 15] = [
     ("automod_expiry", "automod_gateway.rs"),
     ("lfg_sweep", "lfg_jobs.rs"),
     ("voice_heat", "voice_snapshot.rs"),
+    ("retention", "retention_jobs.rs"),
+    ("event_social", "event_social.rs"),
+    ("giveaway_countdown", "giveaway_runtime.rs"),
+    ("giveaway_draw", "giveaway_runtime.rs"),
 ];
 
 /// Every `website_jobs.rs` call that schedules a live job. Naming the job in
