@@ -59,8 +59,7 @@ fn boot_registers_safe_modes_and_parks_invalid_disabled_or_missing_database() {
             .expect("run isolated retention boot probe");
         children.push((mode, child));
     }
-    // Reap every child before asserting so a failure cannot orphan the rest
-    // and the report names every failed mode.
+    // Reap every child before asserting so a failure cannot orphan the rest.
     let outputs: Vec<_> = children
         .into_iter()
         .map(|(mode, child)| {
@@ -70,18 +69,22 @@ fn boot_registers_safe_modes_and_parks_invalid_disabled_or_missing_database() {
             (mode, output)
         })
         .collect();
-    let failures: Vec<String> = outputs
-        .iter()
-        .filter_map(|(mode, output)| {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let ok = output.status.success()
-                && stdout.contains("running 1 test")
-                && stderr.contains("retention boot probe completed");
-            (!ok).then(|| format!("boot mode {mode} failed:\n{stdout}\n{stderr}"))
-        })
-        .collect();
-    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    for (mode, output) in outputs {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "boot mode {mode} failed:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("running 1 test"),
+            "boot mode {mode}: {stdout}"
+        );
+        assert!(
+            stderr.contains("retention boot probe completed"),
+            "boot mode {mode}: {stderr}"
+        );
+    }
 }
 
 async fn readiness(address: std::net::SocketAddr) -> Value {

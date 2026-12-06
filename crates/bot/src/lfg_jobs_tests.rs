@@ -44,7 +44,7 @@ fn executor(mock: &MockRest) -> ActionExecutor {
 }
 
 fn offline_pool() -> sqlx::PgPool {
-    refused_admission_pool(OFFLINE_URL)
+    refused_admission_pool(OFFLINE_URL).expect("lazy refused pool builds")
 }
 
 fn wired_context(mock: &MockRest) -> Context {
