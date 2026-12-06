@@ -12505,7 +12505,9 @@ async fn self_role_reactions_have_their_own_bounded_lane() {
     const SR_BOT: &str = "100000000000000003";
 
     let (mock, origin) = MockRest::start(Vec::new()).await;
+    // Refuse each store read after a second, not sqlx's default 30 s.
     let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(1))
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool");
     let executor =
