@@ -687,6 +687,9 @@ const INTERACTION_ACK_PHASE_COUNT: usize =
     InteractionCommandKind::ALL.len() * INTERACTION_ACK_PHASES.len();
 /// Space reserved for component outcome samples in the scrape budget test.
 pub const COMPONENT_OUTCOME_SCRAPE_RESERVE: usize = 6 * 1024;
+/// Label-value cap for `two_bot_command_invocations_total{command}`: the
+/// published built-in names plus the `other` fold must stay within it.
+pub const COMMAND_INVOCATION_LABEL_CAP: usize = 100;
 const INTERACTION_OUTCOMES: [&str; 3] = ["handled", "errored", "missed_3s_deadline"];
 
 /// Interaction kinds sampled by the shared command runtime.
@@ -2393,6 +2396,25 @@ impl Metrics {
                 }
             }
         }
+        // Slash-only view over the same counts, seeded at 0 for every published
+        // built-in so a quiet command is distinguishable from a missing series.
+        let invocations = "two_bot_command_invocations_total";
+        header(&mut out, invocations, "counter", "");
+        let slash = &values.interaction_outcomes[InteractionCommandKind::Slash as usize];
+        for command in crate::interaction_scope::builtin_commands()
+            .iter()
+            .copied()
+            .chain(std::iter::once("other"))
+        {
+            let counts = slash.get(command).copied().unwrap_or_default();
+            for (outcome, count) in INTERACTION_OUTCOMES.into_iter().zip(counts) {
+                writeln!(
+                    out,
+                    "{invocations}{{command=\"{command}\",outcome=\"{outcome}\"}} {count}"
+                )
+                .unwrap();
+            }
+        }
         values
             .voice_join_to_move
             .render(&mut out, "two_bot_voice_join_to_move_seconds");
@@ -3328,6 +3350,69 @@ mod tests {
             with_outcomes + COMPONENT_OUTCOME_SCRAPE_RESERVE < 96 * 1024 - 1024,
             "{with_outcomes} bytes leaves less than 1 KiB of scrape headroom",
         );
+    }
+
+    fn invocation_series(text: &str) -> Vec<(String, String, u64)> {
+        let prefix = "two_bot_command_invocations_total{command=\"";
+        text.lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .map(|rest| {
+                let (command, rest) = rest.split_once("\",outcome=\"").unwrap();
+                let (outcome, count) = rest.split_once("\"} ").unwrap();
+                (
+                    command.to_owned(),
+                    outcome.to_owned(),
+                    count.parse().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn command_invocations_list_every_published_builtin_at_zero_on_boot() {
+        let series = invocation_series(&Metrics::default().render(None));
+        let commands: std::collections::BTreeSet<&str> = series
+            .iter()
+            .map(|(command, _, _)| command.as_str())
+            .collect();
+        for name in crate::custom_commands::publishable_builtin_names() {
+            assert!(commands.contains(name.as_str()), "{name} missing on boot");
+        }
+        assert!(commands.contains("other"));
+        assert_eq!(series.len(), commands.len() * INTERACTION_OUTCOMES.len());
+        assert!(series.iter().all(|(_, _, count)| *count == 0));
+        assert!(
+            commands.len() <= COMMAND_INVOCATION_LABEL_CAP,
+            "{} command label values exceed the cap",
+            commands.len()
+        );
+    }
+
+    #[test]
+    fn command_invocations_count_slash_only_and_fold_custom_commands() {
+        let metrics = Metrics::default();
+        let builtin = crate::interaction_scope::builtin_commands()[0];
+        let record = |kind, command, handled, missed| {
+            metrics.record_interaction_outcome(kind, command, handled, missed);
+        };
+        record(InteractionCommandKind::Slash, builtin, true, false);
+        record(InteractionCommandKind::Slash, builtin, false, true);
+        record(InteractionCommandKind::Slash, "other", true, false);
+        record(InteractionCommandKind::Component, "two:lfg", true, false);
+        let series = invocation_series(&metrics.render(None));
+        let count = |command: &str, outcome: &str| {
+            series
+                .iter()
+                .find(|(c, o, _)| c == command && o == outcome)
+                .map(|(_, _, n)| *n)
+        };
+        assert_eq!(count(builtin, "handled"), Some(1));
+        assert_eq!(count(builtin, "errored"), Some(1));
+        assert_eq!(count(builtin, "missed_3s_deadline"), Some(1));
+        assert_eq!(count("other", "handled"), Some(1));
+        assert!(series.iter().all(|(c, _, _)| c != "two:lfg"));
+        let total: u64 = series.iter().map(|(_, _, n)| n).sum();
+        assert_eq!(total, 4, "component flows must not count as commands");
     }
 
     #[test]
