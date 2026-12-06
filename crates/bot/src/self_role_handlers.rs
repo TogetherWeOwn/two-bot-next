@@ -575,6 +575,7 @@ impl SelfRoleService {
             }
             Err(error) => {
                 warn!(?error, event_id = %event_id, "self-role admission unresolved");
+                two_bot_core::interaction_scope::record_failure("self_role_pending");
                 return SelfRoleResult::Pending;
             }
         };
@@ -610,6 +611,7 @@ impl SelfRoleService {
                 }
                 warn!(?error, event_id = %event_id, "self-role execution unresolved");
                 self.runtime.park(&mut prepared).await;
+                two_bot_core::interaction_scope::record_failure("self_role_pending");
                 SelfRoleResult::Pending
             }
         }

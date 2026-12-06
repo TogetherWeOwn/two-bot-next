@@ -569,3 +569,81 @@ fn every_result_reply_pins_its_exact_text_in_both_color_modes() {
         );
     }
 }
+
+/// Run one admission outcome in its component flow with the production log
+/// layer and send its reply through the executor. Returns the reply content
+/// on the wire and the `interaction_completed` line.
+async fn flow_reply(
+    event_id: u64,
+    admission: Result<Admission, RuntimeError>,
+) -> (String, serde_json::Value) {
+    let service = service(PanelMode::Select);
+    let panel = &gates(PanelMode::Select).panels[0];
+    let mock = MockRest::start(
+        vec![ScriptedResponse::json(200, json!({"id": "99"}))],
+        ScriptedResponse::status(500),
+    )
+    .await;
+    let executor = ActionExecutor::with_proxy("fixture-token".into(), Some(mock.origin())).unwrap();
+    let interaction = component(panel, event_id, vec![]);
+    let capture = crate::logging::Capture::default();
+    let _default =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+    two_bot_discord::flow::in_interaction_flow(&interaction, async {
+        let result = service
+            .handle_admission(admission, panel, "fixture-event")
+            .await;
+        let sent = executor
+            .edit_interaction_response(
+                interaction.application_id.get(),
+                &interaction.token,
+                result.reply(false),
+            )
+            .await;
+        assert!(sent.is_ok());
+    })
+    .await;
+    let requests = mock.requests();
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("edit body");
+    let completed = capture
+        .lines()
+        .into_iter()
+        .find(|line| line["msg"] == "interaction_completed")
+        .expect("completion line");
+    mock.shutdown().await;
+    (
+        body["content"].as_str().unwrap_or_default().to_owned(),
+        completed,
+    )
+}
+
+/// A pending (unresolved) selection is a failure: its reply ends with the
+/// flow's exact `Ref:`. Ignored and rejected selections are policy, no `Ref:`.
+#[tokio::test]
+async fn pending_selection_in_a_flow_shows_its_reference_and_policy_results_do_not() {
+    let reference = two_bot_core::reference::Reference::from_snowflake(901);
+    let (reply, completed) = flow_reply(901, Err(RuntimeError::InvalidSnapshot)).await;
+    assert_eq!(
+        reply,
+        format!(
+            "{}\n-# Ref: {reference}",
+            SelfRoleResult::Pending.reply(false)
+        )
+    );
+    assert_eq!(completed["outcome"], "failed");
+    assert_eq!(completed["error_class"], "self_role_pending");
+    assert_eq!(completed["ref"], reference.to_string());
+
+    for (id, admission, expected) in [
+        (902, Ok(Admission::Ignored), SelfRoleResult::Ignored),
+        (
+            903,
+            Ok(Admission::Rejected("unknown")),
+            SelfRoleResult::Rejected,
+        ),
+    ] {
+        let (reply, completed) = flow_reply(id, admission).await;
+        assert_eq!(reply, expected.reply(false));
+        assert_eq!(completed["outcome"], "ok");
+    }
+}

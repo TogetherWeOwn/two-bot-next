@@ -14929,3 +14929,95 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
     mock.shutdown().await;
     db.close().await;
 }
+
+/// Run `work` in `interaction`'s flow with the production log layer. Returns
+/// the single reply edit's content and the `interaction_completed` line.
+async fn flow_edit(
+    mock: &MockRest,
+    interaction: &Interaction,
+    work: impl std::future::Future<Output = ()>,
+) -> (String, serde_json::Value) {
+    let capture = crate::logging::Capture::default();
+    let _default =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+    two_bot_discord::flow::in_interaction_flow(interaction, work).await;
+    let edits: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "PATCH")
+        .collect();
+    assert_eq!(edits.len(), 1, "one reply edit");
+    let body: serde_json::Value = serde_json::from_slice(&edits[0].body).expect("edit body");
+    let completed = capture
+        .lines()
+        .into_iter()
+        .find(|line| line["msg"] == "interaction_completed")
+        .expect("completion line");
+    (
+        body["content"].as_str().unwrap_or_default().to_owned(),
+        completed,
+    )
+}
+
+/// An operational moderation failure (the bot identity read fails) ends with
+/// the flow's exact `Ref:`; a strict-decode refusal keeps its plain copy.
+#[tokio::test]
+async fn member_moderation_failure_shows_its_reference_and_a_refusal_does_not() {
+    let _metrics = MODERATION_METRICS_LOCK.lock().await;
+    let (mock, origin) = MockRest::start(vec![200, 500, 200]).await;
+    let runtime = runtime_with_member(member_gates(), origin, lazy_pool());
+    let interaction = member_slash("ban");
+    let reference = two_bot_core::reference::Reference::from_snowflake(interaction.id.get());
+    let (reply, completed) =
+        flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+    assert_eq!(
+        reply,
+        format!("Moderation command failed; try again.\n-# Ref: {reference}")
+    );
+    assert_eq!(completed["outcome"], "failed");
+    assert_eq!(completed["ref"], reference.to_string());
+    mock.shutdown().await;
+
+    // No target option: refused before any cooldown, read or mutation.
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let runtime = runtime_with_member(member_gates(), origin, lazy_pool());
+    let mut refused = slash("ban", Some(CHANNEL), Vec::new());
+    refused.member.as_mut().unwrap().permissions = Some(Permissions::all());
+    let (reply, completed) = flow_edit(&mock, &refused, runtime.on_interaction(&refused)).await;
+    assert!(!reply.is_empty() && !reply.contains("Ref:"), "{reply}");
+    assert_eq!(completed["outcome"], "ok");
+    mock.shutdown().await;
+}
+
+/// `/moderation-recent` cannot establish the actor: the unavailable reply ends
+/// with the flow's exact `Ref:`. An invalid page is the member's own input and
+/// stays plain.
+#[tokio::test]
+async fn moderation_recent_unavailable_shows_its_reference_and_a_refusal_does_not() {
+    let run = |interaction: Interaction| async move {
+        let (mock, origin) = MockRest::start(Vec::new()).await;
+        let executor = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin))
+            .expect("mock executor");
+        let pool = lazy_pool();
+        let work =
+            crate::moderation_recent_command::handle_command(&pool, GUILD, &executor, &interaction);
+        let result = flow_edit(&mock, &interaction, work).await;
+        mock.shutdown().await;
+        result
+    };
+    let mut anonymous = slash("moderation-recent", Some(CHANNEL), Vec::new());
+    (anonymous.member, anonymous.user) = (None, None);
+    let reference = two_bot_core::reference::Reference::from_snowflake(anonymous.id.get());
+    let (reply, completed) = run(anonymous).await;
+    assert_eq!(
+        reply,
+        format!("Could not verify your permissions right now, so no moderation rows are shown. Please try again shortly.\n-# Ref: {reference}")
+    );
+    assert_eq!(completed["outcome"], "failed");
+    assert_eq!(completed["ref"], reference.to_string());
+
+    let page = option("page", CommandOptionValue::Integer(0));
+    let (reply, completed) = run(slash("moderation-recent", Some(CHANNEL), vec![page])).await;
+    assert!(!reply.is_empty() && !reply.contains("Ref:"), "{reply}");
+    assert_eq!(completed["outcome"], "ok");
+}
