@@ -57,7 +57,7 @@
 - [Migrations](migrations.md)
 - [Legacy data copy](legacy-copy.md)
 - [Legacy verify](legacy-verify.md)
-- [Store cutover gates](store-cutover.md)
+- [Store](store-cutover.md)
 - [Member erasure](privacy.md)
 - [Membership](membership-contract.md)
 - [Send admission](discord-send-admission.md)
@@ -88,7 +88,7 @@
 - [Automod corpus](automod-corpus.md)
 - [Automod expiry](automod-repeat-expiry.md)
 - [Automod preview](automod-preview-spec.md)
-- [Attribution corpus](classifier-golden.md)
+- [Corpus](classifier-golden.md)
 - [Attribution PII](classifier-pii-absence.md)
 - [Channel access](channel-access-acceptance.md)
 - [Channel locking](channel-lockdown-acceptance.md)
@@ -116,6 +116,7 @@
 - [Live keys](ticket-feed-self-role-live-keys-acceptance.md)
 - [Giveaway check](giveaway-self-check-spec.md)
 - [Community jobs](community-jobs.md)
+- [Home gates](home-gate-matrix.md)
 - [Giveaways](giveaways.md)
 - [Snapshot edges](community-snapshot-edges.md)
 - [Member journey](member-journey-parity.md)
@@ -174,7 +175,7 @@
 - [Resolution](ticket-resolution-request-spec.md)
 - [Giveaway leave](giveaway-withdrawal-spec.md)
 - [Ticket life](ticket-lifecycle-observability.md)
-- [Suggestions triage](suggestions-triage-box.md)
+- [Triage](suggestions-triage-box.md)
 
 ## Voice
 
