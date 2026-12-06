@@ -7867,6 +7867,14 @@ class WorkflowTests(unittest.TestCase):
         )
         # Neither a --test target nor a name filter may re-add the duplicate.
         self.assertNotRegex(store_commands, rf"\b(?:{'|'.join(suites)})\b|--test[=\s]+['\"]?\*")
+        # A package-wide discord run (no named --test, or --tests/--all-targets)
+        # would also repeat both suites without naming them.
+        for command in shell_logical_lines(store_commands):
+            if "-p two-bot-discord" not in command:
+                continue
+            with self.subTest(stores_command=command):
+                self.assertNotRegex(command, r"--(?:tests|all-targets)\b")
+                self.assertRegex(command, r"--test[=\s]+[\w-]+|--lib\b")
 
         coverage = jobs["coverage-shard"]
         service = coverage["services"]["agent-testdb"]
@@ -7915,6 +7923,78 @@ class WorkflowTests(unittest.TestCase):
                     self.assertFalse([skip for skip in skips if skip_blocks_test(skip, name)])
             executed += len(names)
         self.assertGreaterEqual(executed, 50)
+
+    def test_internal_member_db_regressions_route_through_the_coverage_sweeps(self):
+        suites = ("internal_member_store", "internal_member_moderation")
+        jobs = self.workflows["check.yml"]["jobs"]
+        store_commands = "\n".join(
+            step.get("run", "") for step in jobs["ignored-db-stores"]["steps"]
+        )
+        # Neither a --test target nor a name filter may re-add the duplicate.
+        self.assertNotRegex(store_commands, rf"\b(?:{'|'.join(suites)})\b|--test[=\s]+['\"]?\*")
+        # A package-wide discord run (no named --test, or --tests/--all-targets)
+        # would also repeat both suites without naming them.
+        for command in shell_logical_lines(store_commands):
+            if "-p two-bot-discord" not in command:
+                continue
+            with self.subTest(stores_command=command):
+                self.assertNotRegex(command, r"--(?:tests|all-targets)\b")
+                self.assertRegex(command, r"--test[=\s]+[\w-]+|--lib\b")
+
+        coverage = jobs["coverage-shard"]
+        steps = coverage["steps"]
+        legs = next(index for index, step in enumerate(steps) if step.get("id") == "legs")
+        # The sweep and the removed steps used one disposable bootstrap URL.
+        self.assertEqual(
+            steps[legs]["env"]["TWO_TEST_DATABASE_URL"],
+            "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci",
+        )
+        lines = shell_logical_lines(steps[legs]["run"])
+
+        def skips_after(marker, prefix):
+            start = lines.index(marker)
+            [command] = lines[start + 1:lines.index("fi", start)]
+            self.assertTrue(command.startswith(prefix), command)
+            tail = shlex.split(command[len(prefix):])
+            # Only bare `--skip NAME` pairs may follow: no filters or other forms.
+            self.assertEqual(tail[::2], ["--skip"] * len(tail[1::2]))
+            self.assertEqual(len(tail) % 2, 0, tail)
+            return tail[1::2]
+
+        run_prefix = (
+            'test_run "$COV" llvm-cov --workspace --lib --bins --tests '
+            "--features two-bot-core/db --locked --no-fail-fast --no-report --"
+        )
+        ignored_skips = skips_after(
+            "if selected sweep-ignored; then",
+            run_prefix + " --ignored --test-threads=1",
+        )
+        plain_skips = skips_after("if selected sweep-nonignored; then", run_prefix)
+        # The bot crate enables the discord `db` feature these suites require.
+        self.assertRegex(
+            (ROOT / "crates/bot/Cargo.toml").read_text(),
+            r'(?m)^two-bot-discord\s*=\s*\{[^\n]*features\s*=\s*\[[^\]]*"db"',
+        )
+        executed = 0
+        for suite in suites:
+            [path] = ROOT.glob(f"crates/*/tests/{suite}.rs")
+            source = path.read_text(encoding="utf-8")
+            self.assertIn('#![cfg(feature = "db")]', source)
+            ignored = set(ignored_test_names(suite))
+            tests = set(re.findall(
+                r"#\[(?:tokio::)?test[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub )?(?:async )?fn (\w+)",
+                source,
+            ))
+            self.assertLessEqual(ignored, tests)
+            for name in sorted(tests):
+                skips = ignored_skips if name in ignored else plain_skips
+                with self.subTest(suite=suite, test=name):
+                    # These integration binaries list bare names, so cargo's
+                    # substring `--skip` matches only when the token is inside.
+                    self.assertFalse([skip for skip in skips if skip in name])
+            executed += len(tests)
+        # 8 store tests plus 14 moderation tests, 11 of them offline.
+        self.assertEqual(executed, 22)
 
     def test_coverage_shard_ignored_sweep_skips_tests_that_cannot_pass_there(self):
         # The ignored sweep gates through test_run, and the flake ledger reads
