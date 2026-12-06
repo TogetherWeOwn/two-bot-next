@@ -421,6 +421,11 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
         .await
         .unwrap();
     assert_eq!(names, ["other owner", "other guild"]);
+    let empty = playlist_sub("add", "history", json!([name("from history")]));
+    assert_eq!(
+        run(empty, Some(20)).await,
+        "This server has no recent plays."
+    );
     sqlx::query(
         "INSERT INTO music_play_history (guild_id, recording_mbid, requester_user_id, played_at, source)
          VALUES ('10', $1::uuid, '8', now(), 'queue'),
@@ -446,6 +451,18 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
     .await
     .unwrap();
     assert_eq!(saved, [MBID]);
+    sqlx::query(
+        "INSERT INTO music_playlists (guild_id, owner_user_id, name)
+         SELECT '10', '7', 'filler ' || n FROM generate_series(1, 99) AS n",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let overflow = playlist_sub("add", "history", json!([name("overflow")]));
+    assert_eq!(
+        run(overflow, Some(20)).await,
+        "Your playlist or collection is full."
+    );
     sqlx::raw_sql("INSERT INTO music_playlists (guild_id, owner_user_id, name) VALUES ('10', '7', 'pending erasure');
         INSERT INTO retention_deletion_requests (request_id, guild_id, user_id) VALUES ('playlist-test', '10', '7');")
         .execute(pool).await.unwrap();

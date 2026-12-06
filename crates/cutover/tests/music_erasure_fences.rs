@@ -249,6 +249,58 @@ async fn playlist_repository_scopes_access_redacts_names_and_preserves_track_ord
 }
 
 #[tokio::test]
+async fn playlist_saves_refuse_past_the_track_and_playlist_limits_without_partial_writes() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    join(pool, A).await;
+    let at = interaction(pool).await;
+    let append = async |name: &str, tracks: &[String]| {
+        write_playlist(
+            pool,
+            GUILD,
+            A,
+            at,
+            PlaylistWrite::Append(name.into(), tracks),
+        )
+        .await
+    };
+    let count = async || -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM music_playlists WHERE guild_id = $1),
+                    (SELECT count(*) FROM music_playlist_items)",
+        )
+        .bind(GUILD)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let song = |n: usize| vec![SONG.to_owned(); n];
+    for invalid in [0, 1001] {
+        let result = append("bounds", &song(invalid)).await;
+        assert!(matches!(result, Err(sqlx::Error::InvalidArgument(_))));
+    }
+    assert_eq!(count().await, (0, 0));
+    assert!(append("full", &song(1000)).await.unwrap().unwrap());
+    assert_eq!(count().await, (1, 1000));
+    assert!(!append("full", &song(1)).await.unwrap().unwrap());
+    assert!(append("second", &song(1)).await.unwrap().unwrap());
+    assert_eq!(count().await, (2, 1001));
+    sqlx::query(
+        "INSERT INTO music_playlists (guild_id, owner_user_id, name)
+         SELECT $1, $2, 'filler ' || n FROM generate_series(1, 98) AS n",
+    )
+    .bind(GUILD)
+    .bind(A)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(!append("one too many", &song(1)).await.unwrap().unwrap());
+    assert_eq!(count().await, (100, 1001));
+    assert!(append("second", &song(1)).await.unwrap().unwrap());
+    assert_eq!(count().await, (100, 1002));
+}
+
+#[tokio::test]
 async fn playlist_schema_stores_only_owner_name_and_ordered_recording_ids() {
     let Some(db) = database().await else { return };
     let columns: Vec<String> = sqlx::query_scalar(
