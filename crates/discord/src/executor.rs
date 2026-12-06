@@ -932,12 +932,14 @@ impl HyperTransport {
             (None, _) => None,
             (Some(admission), Some(at)) if read && !strict => {
                 use two_bot_core::send_admission::AdmissionError;
-                Some(match admission.admit_until(at).await {
-                    Err(AdmissionError::Deadline) => {
-                        return Err(HEADER_TIMEOUT_MESSAGE.to_owned().into())
-                    }
-                    result => result?,
-                })
+                Some(
+                    match attribute_blocked(request, admission.admit_until(at).await) {
+                        Err(AdmissionError::Deadline) => {
+                            return Err(HEADER_TIMEOUT_MESSAGE.to_owned().into())
+                        }
+                        result => result?,
+                    },
+                )
             }
             (Some(admission), _) => {
                 let take = if strict {
@@ -945,6 +947,7 @@ impl HyperTransport {
                 } else {
                     admission.admit()
                 };
+                let take = async { attribute_blocked(request, take.await) };
                 Some(match deadline {
                     None => take.await?,
                     // Recover an acknowledged permit even if this poll crossed cutoff.
@@ -1424,6 +1427,22 @@ fn is_interaction_callback(request: &Request) -> bool {
 fn bucket_route_key(request: &Request) -> String {
     let path = request.path().split('?').next().unwrap_or(request.path());
     format!("{} {path}", request.method().name())
+}
+
+/// Count a refused claim under its route class. The result passes through
+/// unchanged: admission stays fail-closed and every retry path sees `Blocked`.
+fn attribute_blocked<T>(
+    request: &Request,
+    result: Result<T, two_bot_core::send_admission::AdmissionError>,
+) -> Result<T, two_bot_core::send_admission::AdmissionError> {
+    if matches!(
+        result,
+        Err(two_bot_core::send_admission::AdmissionError::Blocked)
+    ) {
+        two_bot_core::metrics::global()
+            .send_admission_blocked(crate::executor_metrics::blocked_route_class(request));
+    }
+    result
 }
 
 fn is_interaction_token_request(request: &Request) -> bool {

@@ -441,7 +441,12 @@ impl AnnouncementExecutor {
         let permit = match &self.admission {
             Some(admission) => match tokio::time::timeout_at(deadline, admission.admit()).await {
                 Ok(Ok(permit)) => Some(permit),
-                _ => return ExecutionOutcome::NoEffect(Refusal::SendAdmissionBlocked),
+                refused => {
+                    if matches!(refused, Ok(Err(AdmissionError::Blocked))) {
+                        two_bot_core::metrics::global().send_admission_blocked("channel_write");
+                    }
+                    return ExecutionOutcome::NoEffect(Refusal::SendAdmissionBlocked);
+                }
             },
             None if is_loopback_http(&self.api_origin) => None,
             None => return ExecutionOutcome::NoEffect(Refusal::LocalConfiguration),

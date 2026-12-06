@@ -242,6 +242,19 @@ pub const CONTAINMENT_STORE_OPS: &[&str] = &["complete_incident", "other"];
 /// `other`. Failed `complete()`/`extend()` storage writes count only in
 /// db_errors: the admit decision was already recorded.
 pub const SEND_ADMISSION_OUTCOMES: &[&str] = &["admitted", "blocked", "storage_error", "other"];
+/// Route class of a `blocked` admission: which kind of send was refused while
+/// the token-wide lane was held. Fixed at eight; the
+/// executor classifies by method and path shape, never by id or text.
+pub const SEND_ADMISSION_BLOCKED_ROUTE_CLASSES: &[&str] = &[
+    "members_read",
+    "guild_read",
+    "events_read",
+    "events_write",
+    "channel_write",
+    "member_write",
+    "interaction",
+    "other",
+];
 /// Verdict-refused prefix triggers (TOG-19932): a prefix candidate refused by
 /// the automod verdict before any trigger lookup. `verdict` is the only
 /// production reason today; unknown reasons collapse to `other`. Unmatched
@@ -929,6 +942,7 @@ struct Values {
     db_errors: [u64; DB_ERROR_OPS.len()],
     containment_store_errors: [u64; CONTAINMENT_STORE_OPS.len()],
     send_admissions: [u64; SEND_ADMISSION_OUTCOMES.len()],
+    send_admission_blocked: [u64; SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len()],
     prefix_trigger_refused: [u64; PREFIX_TRIGGER_REFUSED_REASONS.len()],
     dispatch_drops: [u64; DISPATCH_LANES.len()],
     raid_dropped_joins: [u64; JOIN_QUEUE_DROP_REASONS.len()],
@@ -1866,6 +1880,19 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let counter = &mut values.send_admissions[bounded_index(outcome, SEND_ADMISSION_OUTCOMES)];
+        *counter = counter.saturating_add(1);
+    }
+
+    /// One `blocked` admission, attributed to the route class of the send that
+    /// was refused. Call once per refused claim next to the `blocked` outcome;
+    /// unknown classes collapse to `other`.
+    pub fn send_admission_blocked(&self, route_class: &str) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let counter = &mut values.send_admission_blocked
+            [bounded_index(route_class, SEND_ADMISSION_BLOCKED_ROUTE_CLASSES)];
         *counter = counter.saturating_add(1);
     }
 
@@ -2809,6 +2836,22 @@ impl Metrics {
             writeln!(
                 out,
                 "two_bot_send_admissions_total{{outcome=\"{outcome}\"}} {count}"
+            )
+            .unwrap();
+        }
+        header(
+            &mut out,
+            "two_bot_send_admission_blocked_total",
+            "counter",
+            "Blocked admissions by route class.",
+        );
+        for (class, count) in SEND_ADMISSION_BLOCKED_ROUTE_CLASSES
+            .iter()
+            .zip(values.send_admission_blocked)
+        {
+            writeln!(
+                out,
+                "two_bot_send_admission_blocked_total{{route_class=\"{class}\"}} {count}"
             )
             .unwrap();
         }
@@ -3809,6 +3852,25 @@ mod tests {
             assert!(series.insert(key), "duplicate series: {key}");
             assert!(value.parse::<f64>().is_ok(), "bad sample: {line}");
         }
+    }
+
+    #[test]
+    fn blocked_admissions_are_attributed_to_at_most_eight_bounded_classes() {
+        assert_eq!(SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len(), 8);
+        let metrics = Metrics::default();
+        metrics.send_admission_blocked("events_read");
+        metrics.send_admission_blocked("events_read");
+        metrics.send_admission_blocked("hostile\"\\\nclass");
+        let text = metrics.render(None);
+        assert!(
+            text.contains("two_bot_send_admission_blocked_total{route_class=\"events_read\"} 2\n")
+        );
+        assert!(text.contains("two_bot_send_admission_blocked_total{route_class=\"other\"} 1\n"));
+        assert_eq!(
+            text.matches("two_bot_send_admission_blocked_total{")
+                .count(),
+            SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len()
+        );
     }
 
     #[test]

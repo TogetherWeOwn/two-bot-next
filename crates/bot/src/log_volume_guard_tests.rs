@@ -225,6 +225,16 @@ const JOB_CAPS: [JobCap; 18] = [
 /// refused admits are counted, never silently dropped.
 const DB_ERROR_CAP_OPS: [&str; 2] = ["admission", "other"];
 const SEND_ADMISSION_CAP_OUTCOMES: [&str; 4] = ["admitted", "blocked", "storage_error", "other"];
+const SEND_ADMISSION_BLOCKED_CAP_CLASSES: [&str; 8] = [
+    "members_read",
+    "guild_read",
+    "events_read",
+    "events_write",
+    "channel_write",
+    "member_write",
+    "interaction",
+    "other",
+];
 const PREFIX_TRIGGER_REFUSED_CAP_REASONS: [&str; 2] = ["verdict", "other"];
 /// One row per `metrics::DISPATCH_LANES` entry, in the same order. A new
 /// dispatch lane fails here until it gets a budget row in the guard doc.
@@ -309,6 +319,11 @@ fn storage_and_send_gate_labels_match_their_caps() {
         metrics::SEND_ADMISSION_OUTCOMES,
         &SEND_ADMISSION_CAP_OUTCOMES[..],
         "SEND_ADMISSION_OUTCOMES grew without a budget row; update docs/log-volume-guard.md"
+    );
+    assert_eq!(
+        metrics::SEND_ADMISSION_BLOCKED_ROUTE_CLASSES,
+        &SEND_ADMISSION_BLOCKED_CAP_CLASSES[..],
+        "SEND_ADMISSION_BLOCKED_ROUTE_CLASSES grew without a budget row; update docs/log-volume-guard.md"
     );
     assert_eq!(
         metrics::PREFIX_TRIGGER_REFUSED_REASONS,
@@ -775,10 +790,10 @@ fn exposition_series_count_matches_the_cardinality_budget() {
         .filter(|line| line.starts_with("# TYPE "))
         .count();
     assert_eq!(help_headers, 5, "optional HELP uses the scrape byte budget");
-    assert_eq!(type_headers, 97, "rendered TYPE family count changed");
+    assert_eq!(type_headers, 98, "rendered TYPE family count changed");
     let series = text.lines().filter(|line| !line.starts_with('#')).count();
     assert_eq!(
-        series, 868,
+        series, 876,
         "cold-start exposition changed; update the per-family counts in docs/log-volume-guard.md"
     );
 }
