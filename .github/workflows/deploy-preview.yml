@@ -1,0 +1,127 @@
+name: Deploy preview
+
+# Labeling a same-repository PR `preview` deploys its head to the shared staging
+# Worker, takes the gateway and opens a 2 hour use window; every push to the PR
+# redeploys it while the label stays. One preview serves at a time: staging is
+# one Worker, one container and one test guild. Teardown is in
+# deploy-preview-cleanup.yml and never runs PR code.
+#
+# The job runs the PR's own code with the staging credentials. Only people with
+# write access can label, and fork PRs are skipped.
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: two-bot-preview
+  cancel-in-progress: false
+
+jobs:
+  deploy_preview:
+    name: Deploy preview
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'preview')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: staging
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+      PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+    defaults:
+      run:
+        working-directory: wrangler
+    steps:
+      - name: Confirm the PR is still open and labeled
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          state=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,labels \
+            --jq 'if .state == "OPEN" and any(.labels[]; .name == "preview") then "ok" else "stale" end')
+          if [ "$state" != "ok" ]; then
+            echo "PR #$PR_NUMBER is no longer open with the preview label; not deploying." >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - run: npm ci
+
+      - name: Deploy the PR head to staging
+        id: deploy
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          workingDirectory: wrangler
+          apiToken: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          environment: staging
+          command: deploy --env staging --message ${{ github.event.pull_request.head.sha }}
+
+      - name: Read the new active staging version
+        id: after
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          workingDirectory: wrangler
+          apiToken: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          environment: staging
+          quiet: true
+          command: deployments status --json
+
+      - name: Take over staging and open the use window
+        env:
+          AFTER: ${{ steps.after.outputs.command-output }}
+          OWNERSHIP_ACTOR: github-actions:${{ github.run_id }}:${{ github.event.pull_request.head.sha }}
+          STAGING_USE_MINUTES: "120"
+          STAGING_USE_ACQUIRE_ONLY: "1"
+          STAGING_USE_RECEIPT: ${{ runner.temp }}/staging-use.jsonl
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.STAGING_OWNERSHIP_CONTROL_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="$(python3 - <<'PY'
+          import json, os, sys
+          raw = os.environ["AFTER"]
+          versions = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])["versions"]
+          if len(versions) != 1 or versions[0]["percentage"] != 100:
+              sys.exit("::error::no single Worker version serves 100% of traffic")
+          print(versions[0]["version_id"])
+          PY
+          )"
+          OWNERSHIP_EXPECTED_DEPLOYMENT="$version" node scripts/ownership-control.mjs deployment-takeover
+          STAGING_USE_SHA="$HEAD_SHA" STAGING_USE_DEPLOYMENT="$version" node scripts/staging-use-pipeline.mjs begin
+
+      - name: Check /health and /readyz on the preview
+        run: |
+          set -euo pipefail
+          url="${STAGING_WORKER_URL%/}"
+          agent="two-bot-next-preview/1.0"
+          for i in $(seq 1 30); do
+            hcode=$(curl -s --max-time 10 -H "User-Agent: $agent" -o /dev/null -w '%{http_code}' "$url/health") || hcode=000
+            rcode=$(curl -s --max-time 10 -H "User-Agent: $agent" -o "$RUNNER_TEMP/readyz.json" -w '%{http_code}' "$url/readyz") || rcode=000
+            echo "attempt $i: /health $hcode, /readyz $rcode"
+            if [ "$hcode" = 200 ] && [ "$rcode" = 200 ]; then
+              echo "Preview of $HEAD_SHA is ready at $url" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::the preview did not become ready in ~5 min"
+          exit 1

@@ -12,8 +12,6 @@ evidence location, never in public GitHub or issue comments.
   [production-deploy.md](production-deploy.md).
 - Staging redeploy, Worker-version rollback and containment boundaries:
   [runbook.md](runbook.md) (`Redeploy and rollback`, `Containment`).
-- Staging rollout gate and provenance chain:
-  [staging-rollout-gate.md](staging-rollout-gate.md).
 - Next-window delta sizing (read-only): [rollback-delta.md](rollback-delta.md).
 
 ## 1. Decider
@@ -178,11 +176,9 @@ brief.
   A failed gate after a takeover rolls back automatically to the
   pre-deploy snapshot and still fails the run. Coverage: §7 below is a
   dry-walk that checked this route without executing a rollback or
-  deploy; the staging rollback drill
-  ([ci-security.md](ci-security.md#staging-rollback-drill-manual),
-  [runbook.md](runbook.md#worker-version-rollback)) rehearses fence,
+  deploy; the (now-retired) staging rollback drill rehearsed fence,
   unforced deployment with immediate Durable Object update, takeover
-  and restore, which matches the rollback's immediate update strategy.
+  and restore, which matched the rollback's immediate update strategy.
 - A rollback restores the previous container image; it does **not**
   rebuild an image or rewind data. A standalone `wrangler rollback` or
   full redeploy outside this workflow is **superseded as a production

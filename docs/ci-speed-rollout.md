@@ -70,7 +70,7 @@ and the re-run receipts on the promotion PR close out.
 
 ## Per-repo exceptions (genuinely repo-specific only)
 
-- The bot deploy singleton (`deploy-staging`/`deploy-production` and the
+- The bot deploy singleton (`deploy-production`, `deploy-preview` and the
   staging-migrate environments) stays per-repo.
 - DB-backed lane selection (`job-inputs` outputs) stays per-repo until the
   central selector learns every repo's layout.

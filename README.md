@@ -43,12 +43,12 @@ intentions, not release commitments or live feature availability.
 
 ## Deploys
 
-Deploys run in GitHub Actions; there is nothing to deploy from a laptop. Staging deploys
-from `main` by manual dispatch of [`deploy-staging.yml`](.github/workflows/deploy-staging.yml),
-which admits the runtime image tested by CI on `main`. The protected
-[`deploy-production.yml`](.github/workflows/deploy-production.yml) promotes the latest
-successful staging commit automatically after a 30-minute soak, on a daily schedule, or by
-dispatch; see the [production deploy reference](docs/production-deploy.md).
+Deploys run in GitHub Actions; there is nothing to deploy from a laptop. Every merge to
+`main` deploys production through
+[`deploy-production.yml`](.github/workflows/deploy-production.yml) with no manual gate; see
+the [production deploy reference](docs/production-deploy.md). Label a same-repository PR
+`preview` to deploy its head to staging with
+[`deploy-preview.yml`](.github/workflows/deploy-preview.yml).
 
 ## Secrets (never committed)
 

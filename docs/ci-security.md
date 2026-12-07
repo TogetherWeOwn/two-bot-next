@@ -330,148 +330,29 @@ completed with a runner or results-upload failure.
 
 ## Staging deployment
 
-Staging deployment is governed by `deploy-staging.yml`. Consult the workflow
-at the relevant ref for its triggers; a merge is not evidence of deployment,
-readiness, activation or qualification. Verify completed qualifying evidence
-for the intended exact `main` SHA. If it is absent, keep promotion held and
-follow the separately authorized [qualification/recovery procedure](staging-rollout-gate.md#full-window-workflow-and-recovery-semantics).
-A skipped job is not deployment, protected-environment or E2E success; no
-alternate manual deploy route is authorized.
+There is no standing "deploy every merge to staging" workflow. Staging is the
+shared Worker that preview deploys use: `deploy-preview.yml` deploys a
+same-repository PR's head to it when the PR carries the `preview` label (every
+push to the PR while labeled redeploys it), and `deploy-preview-cleanup.yml`
+redeploys `main` to it when the label is removed or the PR closes (skipped
+while another open PR still holds the label). One preview serves at a time
+(concurrency group `two-bot-preview`). See [production-deploy.md](production-deploy.md#previews-replace-staging).
 
-CISO accepted the prior disabled CI-only scope in TOG-10958 and TOG-11179 plan
-revision 2. This re-activation ships as a reviewed workflow PR with exact-head
-green `check`, `pr-lint`, `gitleaks` and an independent Code Reviewer pass
-(the reviewer decides whether CISO review is also needed). The frozen
-31-occurrence baseline and independent exact-head green-CI review and
-non-author squash-merge gates remain. The staging control secret is already
-provisioned (TOG-12030); no credential creation or rotation is included here.
+`CLOUDFLARE_ACCOUNT_ID` is a shared secret across the `staging` and
+`production` Environments with no repository-scope copy. Staging jobs read
+`STAGING_CLOUDFLARE_API_TOKEN` and `STAGING_OWNERSHIP_CONTROL_TOKEN`, scoped
+to Worker scripts `two-bot-next-staging`, `two-music-staging` and
+`two-music-followups-staging` (Individual Workers Editor) plus account-level
+Containers/Cloudchamber access for the rollout; Cloudflare answers 403 for any
+production Worker script read or write. `scripts/staging_token_boundary.py`
+is the live negative test (production Workers must answer 403, staging 200);
+run it after any re-scope.
 
-The offline workflow regression uses pinned PyYAML 6.0.3, rejects duplicate
-keys, inventories every workflow/job, requires the staging `deploy` job to
-carry no job condition while keeping the `staging` environment scope, the
-explicit `ubuntu-latest` runner for job `deploy`, and the fenced `release_fence`
-dispatch shape, rejects statically-disabled steps that would report success
-without deploying, and rejects new jobs/workflows or known CI jobs repurposed
-as unapproved deploy/probe alternatives. Negative fixtures cover job-condition
-insertion/mutation, step-level disables, dispatch-shape widening and alternate
-deployment jobs. It also preserves explicit public-hosted runner selection,
-job-container service isolation, per-job grants and nonpersistent checkouts.
-
-The active job retains GitHub environment `staging`. **A YAML environment
-name alone does not create protection rules or scope repository-level secrets.**
-The environment scoping stays in place, and secret placement is
-environment-scoped with no repository-level fallback:
-
-- The `staging` environment keeps its approved deployment approval and branch
-  restrictions (only approved staging code, normally `main`).
-- `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are stored only as
-  Environment secrets, in `staging` and in `production`; there are no
-  repository-scope copies, so only jobs running in those Environments can
-  read them. The offline regression rejects any job that references the pair
-  without declaring one of those Environments.
-- The `staging` Environment must not hold the account-wide deploy token (#3051;
-  the old secret is deleted from it once the release in flight at merge finishes).
-  Staging jobs read `STAGING_CLOUDFLARE_API_TOKEN`, an account API token whose
-  Worker permission is scoped per script (Individual Workers Editor) to
-  `two-bot-next-staging`, `two-music-staging` and `two-music-followups-staging`,
-  plus account-level Account Settings Read and Containers and Cloudchamber
-  access for the staging rollout.
-  Cloudflare answers 403 for any production Worker script, read or write.
-  Residual risk: Containers and Cloudchamber permissions are account-wide, so
-  this token can still list (and, by the same grant, change) the production
-  container application, which receives `DATABASE_URL` and `DISCORD_TOKEN`.
-  Cloudflare has no per-application scope for them; closing it needs a separate
-  staging account and is tracked in its own issue. The
-  `qualify` check that proves `two-music-production` was never uploaded uses
-  `PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN`, an account token with Workers
-  Metadata Read-Only and nothing else. `scripts/staging_token_boundary.py`
-  is the live negative test (production Workers must answer 403, staging 200;
-  it also reports the container read status as the residual; with the probe
-  token set it also probes every other Worker the account lists); run it
-  with the staging token after any re-scope. A new staging Worker script, including
-  `two-bot-next-gradual-proof` for `gradual-promote-proof`, is not covered until
-  the token's policy lists it, and a Worker's first workers.dev deploy needs the
-  account subdomain read the token lacks. The offline regression
-  rejects a staging job that reads `CLOUDFLARE_API_TOKEN` and any other job
-  that reads either staging-only secret.
-- As an in-file backstop behind the Environment branch policy, each
-  `deploy-staging` Environment job (`schema-gate`, `roles-gate`, `deploy`)
-  fails closed when its workflow ref is not `main`. The refusal is a step in
-  the existing SHA check, not a job condition, so a wrong-ref run goes red
-  instead of skipping silently.
-- The existing deployment/approval principal can still deploy and the
-  `STAGING_WORKER_URL` variable resolves in that environment.
-
-## Staging schema-drift gate (automatic, plan-only)
-
-Every `deploy-staging` run starts with the `soak-hold` job and then the
-`schema-gate` job, and `deploy` needs the gates, so a staging database behind
-the source fails the run before any deploy step instead of staying red
-silently. The hold reads only the Operator-owned `STAGING_SOAK_HOLD_UNTIL`
-repo variable. While armed, a run subject to the hold fails fast rather than
-reporting success without deploying. Ordinary manual dispatches bypass this
-hold; error-rate rollback rehearsal dispatches honor it. The schema gate job
-runs only in the `staging-migrate-plan` environment with `contents: read`, builds the reviewed
-`staging-migrate` binary at the exact deploy SHA, and runs
-`scripts/ci/staging_schema_gate.py`, which invokes the binary's read-only
-`--plan` through the plan environment's existing
-`TWO_BOT_STAGING_PLAN_DATABASE_URL` binding (a login holding only
-`two_bot_migrator_ro`). It never applies migrations, never reads the migrator
-binding, and never creates or grants roles: non-empty `pending_before` exits
-non-zero naming the pending versions and the manual `staging-migrate` apply
-dispatch that fixes them, and the reviewed-apply fence is unchanged.
-
-The expected staging identity is pinned independently of that secret: the
-non-secret variables `TWO_BOT_STAGING_HOST`, `TWO_BOT_STAGING_DATABASE` and
-`TWO_BOT_STAGING_BRANCH_ID`, scoped to the `staging-migrate-plan` environment
-and Operator-owned. The gate (and then the binary's own `verify_target`)
-refuses before any plan when the binding's host, database or PlanetScale
-branch suffix does not match those pins, when a pin is empty, production-like
-or a pooler endpoint, or when a PlanetScale pin carries no branch id; refusal
-messages are fixed strings that echo neither the URL nor the pins. PlanetScale
-hosts remain supported through the explicit branch pin — there is no blanket
-host-suffix rejection. Until the three variables are set, the gate fails
-closed on every deploy.
-
-The plan manifest's `audit.connection_usage` (sessions summed from
-`pg_stat_database.numbackends`, which the unprivileged plan login can read in
-full, against `effective_max_connections`, or `max_connections` minus
-`superuser_reserved_connections` when the effective field is absent) also
-drives a warning, never a failure, when usage is strictly above 80% of that
-non-superuser ceiling; older manifests without the effective/reserved fields
-fall back to raw `max_connections` and label the ceiling as such.
-
-## Staging rollback drill (manual)
-
-`staging-rollback-drill.yml` offers an [on-demand automatic proof](production-deploy.md#on-demand-staging-proof)
-and a [Worker-version rollback](runbook.md#worker-version-rollback). The proof dispatcher has no Cloudflare
-or ownership credentials. A separate job alerts on failure with `GITHUB_TOKEN` (`issues: write`).
-
-For the manual Worker-only option, pass a named, previously served
-`target_version` (never "latest"). It is an optional string with empty default:
-empty selects the automatic proof, not an inferred Worker target. The `drill`
-job runs only on a manual dispatch from `main` with a non-empty target, in the
-`staging` environment, and holds the `deploy-staging` job-level concurrency
-lane without cancelling. Pinned checkout, pinned setup-node and the script run
-are unconditional within that job; a fourth `always()` step uploads evidence.
-The input travels through the environment to `scripts/staging_rollback_drill.py`.
-The four existing staging bindings (`STAGING_WORKER_URL`,
-`STAGING_OWNERSHIP_CONTROL_TOKEN`, `CLOUDFLARE_API_TOKEN`,
-`CLOUDFLARE_ACCOUNT_ID`) are scoped to the script step alone. It creates,
-rotates and exports no credential and has no production path.
-
-The script fences the singleton, moves the Worker to the target with one
-Cloudflare deployment request, hands ownership to it, times the first `/readyz`
-200 against the 60 s budget, then restores the original version the same way.
-The deployment request never sends `force`, so a target whose secrets changed
-since it was deployed is refused; Wrangler's non-interactive rollback would
-answer yes to that prompt. The request sets `code_update_strategy` to
-`immediate` because Wrangler 4.152's default is `deferred` with a 300 s maximum
-delay, which would keep the old Durable Object code serving for up to five
-minutes. A 401/403 stops the run and skips the restore; it never retries with
-another credential. Recovery then is a `deploy-staging` dispatch with
-`release_fence=true` once the binding is fixed. Only allowlisted ids, integers,
-statuses and timestamps reach the log, the job summary and the evidence file.
+There is no staging schema-drift gate or staging rollback drill workflow
+anymore. `staging-migrate.yml` still plans/applies staging migrations
+on its own dispatch (unchanged); nothing gates a Worker deploy to staging on
+that plan, since staging deploys now come from `deploy-preview.yml` and
+`deploy-preview-cleanup.yml`, not a dedicated staging CI pipeline.
 
 ## Staging events read (manual)
 
@@ -637,34 +518,15 @@ recorded. Procedure: `docs/staging-fixture-census.md`.
 
 ## Production route
 
-`deploy-production.yml` (main #243) is the one live deployment workflow. The
-regression pins it to `workflow_dispatch`, a completed `deploy-staging` run on
-`main`, and the daily schedule backstop — never push or PR. Its `production`
-job must need `guard`, `soak`, `recheck`, `schema-gate` and `roles-gate`, run in GitHub environment `production`
-and carry exactly the pinned condition (not cancelled, guard success, no skip, a completed soak, a fresh recheck pass — or a
-skipped recheck on manual runs only — and both gates green unless a
-rollback or live-SHA redeploy waives them); any other condition fails the regression. The `recheck`
-job must need `guard`, `soak`, `schema-gate` and `roles-gate` so its fresh hold/live/dispatch read happens after the last long build,
-and must skip while an operator dispatch is active. Deploy and ownership status share the
-bounded `deploy-production` queue. The guard, gates, soak and recheck
-carry none, so a sleeping promotion can never delay a rollback behind it.
-The `guard` job may not have an environment, call a reusable workflow, or contain
-deploy/probe steps. Its script must still require a deploy-staging run with
-`status="success"` on the SHA, plus required reviewers on the production
-Environment. Negative fixtures cover extra triggers, removed `needs` or
-environment, a bypass condition, deploy steps in the guard, and dropping those
-checks.
-
-A merge is not evidence of staging deployment or qualification. Consult
-`deploy-staging.yml` at the relevant ref for its triggers and verify completed
-qualifying evidence for the intended exact `main` SHA. A skipped, failed or
-missing run does not qualify that SHA. If evidence is absent, keep promotion
-held and follow the separately authorized [qualification/recovery procedure](staging-rollout-gate.md#full-window-workflow-and-recovery-semantics).
-This does not authorize a production bypass. A pinned drill dispatch (a `sha`
-below the workflow head)
-deploys the pin but fails its run red in the `pinned-history-guard` job after
-the synthetic, so it never mints a successful run the guard could mistake for
-staging history of the head.
+`deploy-production.yml` is the one live deployment workflow, and every merge
+to `main` runs it (`push` on `main`, plus `workflow_dispatch` to redeploy
+`main`) — there is no staging-run gate, no reviewer and no SHA input. Its
+`deploy` job runs in GitHub environment `production`, needs `changes` and
+`migrate_apply` (or its skip), and is scoped to this repository on
+`refs/heads/main`. `migrate_plan`/`migrate_apply` run in the
+`production-migrate-plan`/`production-migrate-apply` environments with no
+approval step. See [production-deploy.md](production-deploy.md) for the full
+job breakdown and the automatic rollback on a failed readiness check.
 
 `supply-chain.yml` holds the required `pr-lint` and `gitleaks` jobs (main #187).
 The permitted same-repo reusable calls are the `pipeline-benchmark` call in
@@ -741,19 +603,13 @@ checkout includes both fixture files. The existing fixture-only `adhoc-packages`
 suppressions and read-only job grants are unchanged. This installation is not a
 dependency audit or an exception for deployment package installation.
 
-`deploy-production.yml` carries two inline suppressions for its automatic
-promotion trigger. `dangerous-triggers` on the `workflow_run` notifier: the
-trigger only wakes the run, and the guard re-resolves the SHA from the API
-and refuses unless it is on `origin/main` with green `ci-ok`, `worker
-check` and a successful `deploy-staging` run, inside the protected
-`production` Environment. `github-env` on the deploy-config render step:
-the only value written is a fixed `$RUNNER_TEMP` path, with no trigger,
-input or API data reaching `GITHUB_ENV`.
-
-The former `if: ${{ false }}` staging suspension (and its narrow
-`obfuscation` suppression) is removed by this re-activation; the workflow
-carries no such suppression. The offline regression now requires the deploy
-job to carry no job condition at all.
+`deploy-production.yml` triggers only on `push` to `main` and
+`workflow_dispatch` — no `workflow_run` trigger, so there is no
+`dangerous-triggers` suppression to carry. It has two `github-env`
+suppressions in the `deploy` job: the deploy-ID computation step (the script
+prints only a shape-enforced `DEPLOY_ID=<id>` line) and the config-render
+step (writes only a fixed `$RUNNER_TEMP` path), neither fed by trigger,
+input or API data.
 
 Pedantic zizmor may report informational `superfluous-actions` advisories for
 remaining pinned Rust toolchain Actions. Their Action SHAs and pin comments
@@ -935,7 +791,7 @@ python3 -m unittest discover -s scripts -p 'test_staging_ownership_status.py' -v
 ## Native Rust setup
 
 Rust setup in `check.yml`, `nightly.yml`, `pipeline-benchmark.yml`,
-`reusable-rust-nextest.yml`, `help-embed-synthetic.yml` and the two fuzz smoke
+`reusable-rust-nextest.yml` and the two fuzz smoke
 workflows executes `.github/scripts/install-rust-toolchain.sh` with an exact
 `RUST_TOOLCHAIN` and explicit `RUST_COMPONENTS`. Other workflows retain their
 pinned Rust setup action. Stable lanes match `rust-toolchain.toml`;

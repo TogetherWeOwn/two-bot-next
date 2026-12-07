@@ -303,11 +303,9 @@ a Cloudflare pricing change that moves the seven-day default.
 3. Read `/readyz` and, when authorized, the read-only `/ops/gateway` summary.
    Capture `build_revision` and `build_id` from the response. Never treat the
    Worker version ID as the Git SHA.
-4. In GitHub, compare the observed `build_revision` with the successful
-   `deploy-staging` run (staging) or gated `deploy-production` run (production)
-   for that exact SHA. The production run summary records the SHA and Worker
-   version; staging rollout evidence is in the `staging-rollout-evidence`
-   workflow artifact and emitted verification record. Open
+4. In GitHub, compare the observed `build_revision` with the `deploy-production`
+   run (production) or the `deploy-preview` run (staging preview) for that
+   exact SHA. The run summary records the SHA and old/new Worker version. Open
    the commit's PR list / commit details to identify the merged change; inspect
    the deployment's exact commit, not merely the newest `main` commit.
 5. Compare the last known-good build and the first failing observation. A
