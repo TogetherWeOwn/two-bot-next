@@ -2,7 +2,9 @@
 
 Every staging end-to-end run of two-bot-next is recorded in one template so
 QA verdicts are comparable across runs: which revision was deployed, which
-`deploy-staging` run put it there, which commands were exercised with
+deploy run put it there (the `deploy_staging_run_id` field, named for
+history — record whichever workflow run deployed staging, for example a
+`deploy-preview` run), which commands were exercised with
 timings, pass/fail per command, failure-signature reference, tester
 identity, cleanup result and the verdict. One run, one record. This is a
 **staging-only** record: it never covers production.
@@ -76,7 +78,7 @@ it:
 |---|---|---|
 | `run_id` | Unique run label | `staging-e2e-2026-10-04-001` |
 | `revision` | Exact deployed commit SHA (40 hex chars) | `c3efe26b…` (full SHA) |
-| `deploy_staging_run_id` | Numeric `deploy-staging` workflow run id | `37154963396` |
+| `deploy_staging_run_id` | Numeric run id of the workflow that deployed staging (any workflow, for example `deploy-preview`) | `37154963396` |
 | `command` | Command as invoked | `/rank` |
 | `started_utc` | Invocation time, UTC ISO-8601 | `2026-10-04T00:12:03Z` |
 | `duration_ms` | Invocation to observed reply, whole ms | `842` |

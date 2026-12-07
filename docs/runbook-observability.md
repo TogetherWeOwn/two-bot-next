@@ -68,7 +68,7 @@ after retries, or `rpc_failure` for binding, transport or relay input failures.
 The protected workflow deploys the relay before the caller. If recovery crosses
 this RPC change, use the protected Music drain before switching to the older
 pair. Rolling back the relay alone while the new caller serves leaves the outcome
-methods unavailable. See [TWO Music recovery](production-deploy.md#two-music).
+methods unavailable. See [TWO Music recovery](production-deploy.md).
 
 HTTP responses from both Worker entrypoints carry `x-request-id`. The edge
 forwards a valid inbound ID or uses `RAY0000000` followed by the uppercase
@@ -303,11 +303,9 @@ a Cloudflare pricing change that moves the seven-day default.
 3. Read `/readyz` and, when authorized, the read-only `/ops/gateway` summary.
    Capture `build_revision` and `build_id` from the response. Never treat the
    Worker version ID as the Git SHA.
-4. In GitHub, compare the observed `build_revision` with the successful
-   `deploy-staging` run (staging) or gated `deploy-production` run (production)
-   for that exact SHA. The production run summary records the SHA and Worker
-   version; staging rollout evidence is in the `staging-rollout-evidence`
-   workflow artifact and emitted verification record. Open
+4. In GitHub, compare the observed `build_revision` with the `deploy-production`
+   run (production) or the `deploy-preview` run (staging preview) for that
+   exact SHA. The run summary records the SHA and old/new Worker version. Open
    the commit's PR list / commit details to identify the merged change; inspect
    the deployment's exact commit, not merely the newest `main` commit.
 5. Compare the last known-good build and the first failing observation. A
@@ -508,7 +506,7 @@ claim them as shipped acceptance:
   `production-error-rate-gate.json`), failing the stage into the same
   auto-rollback; live enforcement needs the `PRODUCTION_METRICS_SCRAPE_TOKEN`
   secret, else a recorded skip. Production has no drill input, guard binding
-  or rehearsal flag. The [on-demand staging proof](production-deploy.md#on-demand-staging-proof)
+  or rehearsal flag. The [on-demand staging proof](production-deploy.md)
   exercises automatic rollback on staging only; a failed proof opens an incident.
 - The shared central gradual-promotion action promotes 5-50-100% with
   per-stage health gates and automatic rollback to the recorded pre-promote

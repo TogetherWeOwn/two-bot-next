@@ -8,7 +8,7 @@ a request is sent. No Gatus or third-party monitor is used.
 
 ## Bounded staging prerequisite
 
-Staging must follow the [finite-use lifecycle](staging-rollout-gate.md#no-always-on-staging-rule-and-activation-hold):
+Staging must follow the finite-use lifecycle:
 trusted pipeline acquisition/start and exact-SHA readiness precede the probe;
 serialization covers its entire use window, followed by release and native
 expiry on cancellation or runner loss. A scheduled probe is not permission for
@@ -53,21 +53,17 @@ and refusal; an idle run has no health sample. Each probe fails on any check FAI
 or fence refusal. Production is passive: the prod job observes and alerts
 only, and never blocks a deploy. The production promotion reuses the same
 probe once as a baseline (see
-[production-deploy.md](production-deploy.md#regression-gate-against-production)):
+[production-deploy.md](production-deploy.md)):
 a journey failing on production lowers that baseline, it never blocks a deploy.
 
-### Promotion prerequisite
+### Promotion prerequisite (removed)
 
-The scheduled run is not the only check. Every `deploy-staging` run also runs
-the staging probe once, as the `user-flow-synthetic` job ("staging user-flow
-synthetic (exact SHA)"), right after its deploy and pinned with
-`--expected-sha` to the commit that run deployed. `certify-promotion` needs
-that job, and the `deploy-production` guard refuses a promotion unless the
-job of that exact name succeeded in the same staging run and attempt it
-promotes. A failed, skipped or missing synthetic leaves the commit staged but
-never promoted. This job has no incident-issue path: the five-minute
-scheduled run keeps alerting. Rollbacks and the live-SHA redeploy waive
-staging history, so they never read it.
+There is no longer a per-deploy staging probe gating promotion: the
+`deploy-staging`/`certify-promotion`/`deploy-production` guard chain this
+section described is removed, and nothing calls `synthetic-user-flow.yml`
+pinned to a deploy's exact SHA anymore. `workflow_dispatch` and the five-minute
+`schedule` trigger above are the only ways it runs now; a failure only opens
+the incident alert below, it does not gate any deploy.
 
 The production probe accepts only a stamped identity with a 40-character,
 lowercase hexadecimal `build_revision` and a `build_id` containing exactly two

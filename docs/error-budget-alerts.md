@@ -73,7 +73,7 @@ Use a Prometheus-compatible store already scraping the authenticated Worker
 scoped to **one deployment/environment**. `/ops/metrics` itself returns a current
 snapshot, not a PromQL query service or a historical window. At each checkpoint,
 record the evaluation time, window coverage, request/error counts and both burn
-values in the [watch log](production-deploy.md#watch-rows-one-per-finding-and-per-checkpoint).
+values in the [watch log](production-deploy.md).
 Do not call a missing, incomplete or zero-traffic window green; record it as
 unknown and extend the watch. In particular, +15 min and +1 h do not yet cover
 a full 2 h watch window.

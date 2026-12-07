@@ -299,8 +299,7 @@ and public records.
    protected status and hands the agreed nonoverlapping window to the operator
    responsible for running the fixture. The protected handoff
    records that operator's acknowledgement and the serving Bot SHA, deployment
-   and owner epoch. Run under the existing
-   [`staging-lifecycle` lock](staging-rollout-gate.md#full-window-workflow-and-recovery-semantics).
+   and owner epoch. Run under the existing `staging-lifecycle` lock.
    Treat a missing, stale or mismatched admission receipt, an overlapping
    staging use or an unconfirmed writer as incomplete admission.
    Use `verify_lease=true` in the

@@ -13,8 +13,6 @@ refuses, what secrets it touches, and how it rolls back*. It is a
   [production-deploy.md](production-deploy.md).
 - Ordered rollback checklist:
   [cutover-rollback-runbook.md](cutover-rollback-runbook.md).
-- Staging-only gate (unchanged by this design):
-  [staging-rollout-gate.md](staging-rollout-gate.md).
 - Fence implementation:
   [`ownership.ts`](../wrangler/src/ownership.ts),
   [`index.ts`](../wrangler/src/index.ts);
