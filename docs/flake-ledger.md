@@ -13,10 +13,8 @@ were real breakage the required gate agreed with: a compile break on an
 in-progress branch (no JUnit, lane failed closed, report job still green)
 and two genuine test failures that went green after the branch fixed them.
 The lane ran the lib/bins scope in ~7 min against ~12 min for the
-`rust-tests` lane on the same SHAs. Verdict: required via the check.yml
-`nextest` job (rust-selector gated, aggregated by `ci-ok`); red-group
-ejection is the reusable lane's `quarantine` input (filters to `--skip`),
-drilled on a throwaway draft PR before merge.
+`rust-tests` lane on the same SHAs. Verdict: the lane was promoted to required in the old CI setup; it is not
+in `ci.yml` today.
 
 | Date | Tests | Shared state | Fix |
 |---|---|---|---|

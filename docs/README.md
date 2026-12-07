@@ -296,9 +296,7 @@
 
 - [Quality gates](quality-gates.md)
 - [CI security](ci-security.md)
-- [CI speed rollout](ci-speed-rollout.md)
 - [Delivery](dora-metrics.md)
-- [Docs queue](ci-docs-only-queue-note.md)
 - [Subprocess](bounded-subprocess-checks.md)
 - [Build cache](build-cache.md)
 - [Flakes](flake-ledger.md)

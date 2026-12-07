@@ -3565,9 +3565,8 @@ It checks example flags against that command's advertised flag sections because
 and malformed-alias fixtures verify refusal.
 It runs in `worker check` without credentials or deployed services. It verifies
 command existence, **not authorization, successful deployment, backup custody,
-Discord effects, or a live rollback**. Required exact-head merge gates remain
-`ci-ok` (the full verdict over lint, worker checks and all selected Rust/DB test
-lanes), `worker check`, `pr-lint`, and `gitleaks`; a docs test is not a waiver.
+Discord effects, or a live rollback**. The required exact-head merge gate remains
+`Check` (which includes `worker check`); a docs test is not a waiver.
 
 ## Giveaways
 

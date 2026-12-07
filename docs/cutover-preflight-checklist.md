@@ -15,9 +15,8 @@ evidence location, never in public comments.
 - [ ] The candidate is one full 40-character commit on `main`, merged and
   independently reviewed on its exact head, with that head re-verified
   on `origin/main` before dispatch.
-- [ ] `ci-ok` (the full verdict over lint, worker checks and all selected
-  Rust/DB test lanes), `worker check`, `pr-lint` and `gitleaks` are green on
-  that exact head. A green lint-only `check` job is not enough.
+- [ ] `Check` (the aggregate over every `ci.yml` job) and `worker check` are
+  green on that exact head.
   Missing or incomplete evidence is NO-GO; the deployer never waives it.
 - [ ] The resulting deployment digest (commit plus old and new Worker
   version IDs from the deploy summary) is pinned on the execution card.
@@ -25,7 +24,7 @@ evidence location, never in public comments.
 Source: [cutover.md § Preconditions](cutover.md#preconditions-all-must-pass)
 and [cutover.md § Roles](cutover.md#roles-safety-and-evidence);
 [production-deploy.md](production-deploy.md) (dispatch SHA rule,
-green full `ci-ok` verdict and `worker check` plus a successful staging run,
+green `Check` and `worker check` plus a successful staging run,
 `main`-only branch policy, checkout re-verification, digest in the run
 summary).
 
