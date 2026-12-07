@@ -249,7 +249,7 @@ async function poll() {
     lastAppliedSeq = seq;
     lastObserved = new Date().toISOString();
     if (result.status === 503) showFailure("updated " + lastObserved);
-    else status.textContent = "updated " + lastObserved;
+    else status.textContent = "updated " + lastObserved + (requestId ? " · Ref: " + requestId : "");
     document.getElementById("summary").innerHTML = html;
     clearFreshness();
     freshnessTimer = setTimeout(() => {
@@ -359,7 +359,7 @@ const DASHBOARD_CSP = (rum: boolean) => [
   "base-uri 'none'",
   "form-action 'none'",
   "frame-ancestors 'none'",
-  `script-src 'sha256-uV4ERTiAdbwa6P2ArsdRReIeQJqRV2P/T/cpqb9wYRY='${rum ? ` '${RUM_INTEGRITY}'` : ""}`,
+  `script-src 'sha256-moVfO4GN4gwnjuGdj5DCsJoNKnrOhEP6nmdgWeR0gNI='${rum ? ` '${RUM_INTEGRITY}'` : ""}`,
   "style-src 'sha256-XfBF+coe4Stt3RC6YIku87CPj/YAhk41yequAyR3nkA='",
 ].join("; ");
 

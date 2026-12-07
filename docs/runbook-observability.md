@@ -49,6 +49,12 @@ No Gatus or third-party monitor is used.
 | `two-music-production` | [`music.wrangler.toml`](../wrangler/music.wrangler.toml) | Full invocation logs, 10% trace sampling, query redaction. The committed pool is 0 and Workers.dev is off. | Its HTTP entrypoint serves Discord interaction JSON, the staging smoke route, and empty refusals. |
 | `two-music-followups-production` | [`music-followups.wrangler.toml`](../wrangler/music-followups.wrangler.toml) | Telemetry disabled across the private service. | Service binding only. |
 
+The inventory above is complete for this repository: the three Workers are the
+only production Workers, and `wrangler/test/observability-config.test.ts` and
+`scripts/test_immutable_bot_promotion.py` pin their telemetry, including the
+rendered production deploy config. Follow-ups stays off by design, so it is the
+one documented exception to Logs and Traces.
+
 The private `DiscordFollowups` RPC entrypoint sends the webhook URL. Fetch spans
 would capture its credential even with query redaction. On the public Music
 Worker, find a card reply or initial Lyrics edit by `request_id`. Logs use
@@ -68,8 +74,12 @@ HTTP responses from both Worker entrypoints carry `x-request-id`. The edge
 forwards a valid inbound ID or uses `RAY0000000` followed by the uppercase
 Ray ID, with a generated ID as the fallback. To query native invocation
 logs, strip `RAY0000000` and lowercase the remainder. Sampled HTTP root spans
-carry the full `request_id` attribute. Browser GET errors on invite routes,
-unexpected HTTP exceptions and dashboard polling errors show `Ref:` with the response ID.
+carry the full `request_id` attribute. Every small plain-text GET error from the bot Worker (404, 401, 429, 5xx)
+shows `Ref:` with the response ID; `withRequestId` adds it, so signed POST
+bodies, JSON and larger bodies stay unchanged. `container_probe_failed` logs the
+same `request_id`. Unexpected HTTP exceptions and dashboard polls show `Ref:`
+too, as do Music Lyrics and card refusals; `music_interaction_refused` carries a
+bounded `reason` (`refused` or `rpc_failure`).
 Redirect failure logs and `worker_request_failed` include the full ID and a
 bounded error class. For Music refusals, search for the full ID in
 `music_interaction_refused`. Shared Discord router refusals carry a `Ref:`
