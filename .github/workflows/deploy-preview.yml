@@ -66,6 +66,8 @@ jobs:
 
       - run: npm ci
 
+      # The Durable Object refuses a use window whose SHA differs from its
+      # CONTAINER_RELEASE, so the deploy stamps the PR head there.
       - name: Deploy the PR head to staging
         id: deploy
         uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
@@ -74,7 +76,7 @@ jobs:
           apiToken: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           environment: staging
-          command: deploy --env staging --message ${{ github.event.pull_request.head.sha }}
+          command: deploy --env staging --message ${{ github.event.pull_request.head.sha }} --var CONTAINER_RELEASE:${{ github.event.pull_request.head.sha }}
 
       - name: Read the new active staging version
         id: after

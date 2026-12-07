@@ -186,6 +186,19 @@ jobs:
       run:
         working-directory: wrangler
     steps:
+      # A rerun of an old push must not put an older commit over a newer one.
+      - name: Refuse a rerun that is no longer the head of main
+        if: github.run_attempt != '1'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          if [ "$head" != "$SHA" ]; then
+            echo "::error::$SHA is no longer the head of main ($head); merge or dispatch the newer commit instead"
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

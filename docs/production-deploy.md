@@ -104,9 +104,9 @@ back the same way as any other failed deploy.
 Labeling a same-repository PR `preview` runs `deploy-preview.yml`: it deploys
 the PR head to the shared `staging` Worker, takes ownership, and opens a
 120-minute use window. Every push to the PR while the label is on redeploys
-it. Only one preview is live at a time (concurrency group `two-bot-preview`);
-staging is one Worker, one container and one test guild, so a second `preview`
-label waits behind the first.
+it. Deploys run one at a time (concurrency group `two-bot-preview`), but staging is
+one Worker, one container and one test guild: the newest deploy replaces
+whatever preview was there, so keep the `preview` label on one PR at a time.
 
 Removing the label or closing the PR runs `deploy-preview-cleanup.yml`, which
 redeploys `main` to staging — skipped while another open PR still carries the

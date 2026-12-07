@@ -83,7 +83,7 @@ jobs:
           apiToken: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           environment: staging
-          command: deploy --env staging --message ${{ github.sha }}
+          command: deploy --env staging --message ${{ github.sha }} --var CONTAINER_RELEASE:${{ github.sha }}
 
       # Only reached after a successful restore. A failed one keeps the label,
       # so a dispatch of this workflow picks the PR up again.
@@ -157,7 +157,7 @@ jobs:
           apiToken: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           environment: staging
-          command: deploy --env staging --message ${{ github.sha }}
+          command: deploy --env staging --message ${{ github.sha }} --var CONTAINER_RELEASE:${{ github.sha }}
 
       - name: Clear the teardown markers
         if: steps.list.outputs.closed != '' && steps.list.outputs.open == ''
