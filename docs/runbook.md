@@ -2691,7 +2691,7 @@ approved revision" workflow for production: merge a revert PR to undo a bad
 change (it deploys automatically like any other merge), or re-run
 `workflow_dispatch` on `deploy-production.yml` from `main` to redeploy the
 current head. A failed post-deploy readiness check rolls back the Worker
-version and container image automatically in the same job
+version and container image automatically in the `rollback` job
 ([production-deploy.md#recovery](production-deploy.md#recovery)); no dispatch,
 input or reviewer is needed for that.
 

@@ -77,8 +77,10 @@ successful deploy and ownership takeover, `scripts/worker_container_rollback.py`
 restores the pre-deploy Worker version and container image it snapshotted
 before `deploy` ran, and re-verifies readiness on the restored build. The run
 still ends failed — the rollback restores service, it never certifies the
-failed build. No dispatch, input or reviewer is needed for this; it happens
-in the same job.
+failed build. No dispatch, input or reviewer is needed for this; the `rollback`
+job runs after `deploy` fails, times out or is cancelled, and does nothing when
+production still serves the pre-deploy version. If the rollback job itself
+fails, re-run it (it reads the snapshot its deploy attempt uploaded).
 
 **Fix forward / redeploy.** There is no SHA or rollback input. To undo a bad
 change, merge a revert PR; it deploys automatically like any other merge. To

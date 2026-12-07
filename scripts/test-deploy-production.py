@@ -64,10 +64,11 @@ class DeployProduction(unittest.TestCase):
         self.assertEqual(jobs["rollback"]["needs"], "deploy")
         self.assertNotIn("Roll back", " ".join(step.get("name", "") for step in self.deploy["steps"]))
         self.assertIn("cancelled", jobs["rollback"]["if"])
-        names = [step["with"]["name"] for job in ("deploy", "rollback") for step in jobs[job]["steps"]
-                 if "artifact" in step.get("uses", "")]
-        self.assertEqual(len(set(names)), 1)
-        self.assertIn("run_attempt", names[0], "a rerun must not read an earlier attempt's snapshot")
+        upload = next(s for s in self.deploy["steps"] if "upload-artifact" in s.get("uses", ""))
+        self.assertIn("run_attempt", upload["with"]["name"], "a rerun must not read an earlier attempt's snapshot")
+        download = next(s for s in jobs["rollback"]["steps"] if "download-artifact" in s.get("uses", ""))
+        self.assertEqual(download["with"]["name"], "${{ needs.deploy.outputs.snapshot }}")
+        self.assertIn("outputs.snapshot != ''", download["if"], "an empty name downloads every artifact")
 
     def test_migrations_apply_before_the_deploy_job(self):
         jobs = self.workflow["jobs"]

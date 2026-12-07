@@ -172,6 +172,10 @@ jobs:
       (needs.migrate_apply.result == 'success' || needs.migrate_apply.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The snapshot's artifact name, set once it is uploaded. The rollback job
+    # reads it so a rerun of that job alone still finds this attempt's snapshot.
+    outputs:
+      snapshot: ${{ steps.snapshot_artifact.outputs.name }}
     permissions:
       contents: read
       deployments: write
@@ -256,6 +260,10 @@ jobs:
           path: ${{ runner.temp }}/production-rollback-snapshot.json
           retention-days: 1
           if-no-files-found: error
+
+      - name: Publish the snapshot artifact name
+        id: snapshot_artifact
+        run: echo "name=production-rollback-snapshot-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
       - name: Render the production deploy config
         run: | # zizmor: ignore[github-env] fixed RUNNER_TEMP path only
@@ -415,13 +423,15 @@ jobs:
 
       - run: npm ci
 
-      # No artifact means the deploy failed before the snapshot, so nothing changed.
+      # No artifact name means the deploy failed before the snapshot, so
+      # nothing changed. (An empty name would download every artifact.)
       - name: Fetch the rollback snapshot
         id: snapshot
+        if: needs.deploy.outputs.snapshot != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: production-rollback-snapshot-${{ github.run_attempt }}
+          name: ${{ needs.deploy.outputs.snapshot }}
           path: ${{ runner.temp }}/snapshot
 
       - name: Read the active production version
