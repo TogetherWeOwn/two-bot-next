@@ -36,6 +36,12 @@ const USAGE: &str = "/moderation-recent page:1";
 const AUTHORITY_UNAVAILABLE_REPLY: &str =
     "Could not verify your permissions right now, so no moderation rows are shown. Please try again shortly.";
 
+/// Marks the flow failed so the unavailable reply shows its `Ref:`.
+fn unavailable_reply() -> String {
+    two_bot_core::interaction_scope::record_failure("moderation_recent_unavailable");
+    AUTHORITY_UNAVAILABLE_REPLY.to_owned()
+}
+
 fn refuse(detail: &str) -> String {
     format!("Cannot run /moderation-recent: {detail}. Try: {USAGE}")
 }
@@ -86,7 +92,7 @@ async fn recheck_staff(
             cause,
             "staff authority could not be established"
         );
-        AUTHORITY_UNAVAILABLE_REPLY.to_owned()
+        unavailable_reply()
     };
     let facts = guild_facts(executor, guild_id)
         .await
@@ -119,7 +125,7 @@ async fn reply_for(
     }
     let actor = actor_id(interaction);
     if actor.is_empty() {
-        return AUTHORITY_UNAVAILABLE_REPLY.to_owned();
+        return unavailable_reply();
     }
     let guild_id = configured_guild.to_string();
     if let Err(reply) = recheck_staff(executor, &guild_id, &actor).await {
@@ -137,6 +143,7 @@ async fn reply_for(
                 reason = db_class(&err),
                 "recent moderation ledger read failed"
             );
+            two_bot_core::interaction_scope::record_failure("moderation_recent_unavailable");
             RECENT_UNAVAILABLE_REPLY.to_owned()
         }
     }

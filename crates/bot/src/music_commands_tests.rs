@@ -1591,3 +1591,29 @@ async fn settings_travel_signed_in_the_body_and_answers_decode_strictly() {
         assert_eq!(answer, Err(ControlError::Unavailable));
     }
 }
+
+/// `/music` runs in its own spawned task, so `observe` opens the flow: an
+/// unconfirmed control ends with the flow's exact `Ref:`, a success has none.
+#[tokio::test]
+async fn music_failure_in_a_flow_shows_its_reference_and_success_does_not() {
+    for (music, failed) in [
+        (Arc::new(Stalled) as Arc<dyn MusicControl>, true),
+        (Arc::new(Fake::default()), false),
+    ] {
+        let commands = commands(music);
+        let interaction = interaction(2, "10", "music", json!({"name": "skip", "type": 1}));
+        let reference = two_bot_core::reference::Reference::from_snowflake(interaction.id.get());
+        let event = Event::InteractionCreate(Box::new(InteractionCreate(interaction)));
+        commands.observe(&event, &cache(Some(20)));
+        while commands.jobs.available_permits() < JOBS {
+            tokio::task::yield_now().await;
+        }
+        let sent = commands.replies.0.lock().unwrap().pop().expect("one reply");
+        if failed {
+            let expected = "Couldn't confirm the skip. Check what's playing before trying again.";
+            assert_eq!(text(&sent), format!("{expected}\n-# Ref: {reference}"));
+        } else {
+            assert_eq!(text(&sent), "Skipped.");
+        }
+    }
+}

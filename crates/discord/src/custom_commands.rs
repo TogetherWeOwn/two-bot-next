@@ -97,6 +97,30 @@ type PublishedCommands = Option<Arc<[two_bot_core::CommandDefinition]>>;
 const LOOKUP_OUTAGE_REPLY: &str =
     "Custom commands are temporarily unavailable. Please try again shortly.";
 
+/// Bounded class for a failed definition lookup; `None` is the deadline.
+fn lookup_error_class(error: Option<&sqlx::Error>) -> &'static str {
+    match error {
+        None => "timeout",
+        Some(sqlx::Error::PoolTimedOut) => "pool_timeout",
+        Some(sqlx::Error::PoolClosed) => "pool_closed",
+        Some(sqlx::Error::Io(_) | sqlx::Error::Tls(_)) => "connection",
+        Some(sqlx::Error::Database(_)) => "database",
+        Some(_) => "other",
+    }
+}
+
+/// One failure WARN for an answered lookup outage (class only, never the
+/// error text) and the flow mark that gives its fixed reply a `Ref:`.
+fn note_lookup_outage(class: &'static str) {
+    // Record first: the logging layer's own mark would name this module.
+    two_bot_core::interaction_scope::record_failure("custom_command_lookup");
+    tracing::warn!(
+        error_class = class,
+        failure = true,
+        "custom-command definition lookup unavailable"
+    );
+}
+
 /// Saved-but-pending suffix for a committed management mutation whose
 /// registry publication failed. Names the durable pending state and the
 /// automatic resync, and deliberately carries no restart instruction and
@@ -324,8 +348,16 @@ impl CustomCommandRuntime {
                 // Answer once with the fixed availability copy when the
                 // surface is in scope, instead of executing a cached or
                 // guessed definition.
-                Ok(Err(_)) | Err(_) => {
-                    return self.answer_lookup_outage(interaction, received).await;
+                Ok(Err(error)) => {
+                    let class = lookup_error_class(Some(&error));
+                    return self
+                        .answer_lookup_outage(interaction, received, class)
+                        .await;
+                }
+                Err(_) => {
+                    return self
+                        .answer_lookup_outage(interaction, received, lookup_error_class(None))
+                        .await;
                 }
             }
         };
@@ -359,6 +391,9 @@ impl CustomCommandRuntime {
             } if management => {
                 self.defer(interaction, true, received).await?;
                 let reply = self.manage(interaction, data, &guild, guild_name).await;
+                if reply.is_err() {
+                    two_bot_core::interaction_scope::record_failure("custom_command_manage");
+                }
                 let body = reply
                     .as_deref()
                     .unwrap_or("Custom-command operation failed. Please try again.");
@@ -659,6 +694,7 @@ impl CustomCommandRuntime {
         &self,
         interaction: &Interaction,
         received: tokio::time::Instant,
+        class: &'static str,
     ) -> Result<bool, CustomCommandError> {
         let RoutedInteraction::Slash { outcome, .. } =
             route_interaction(&self.router, interaction, None)
@@ -667,6 +703,8 @@ impl CustomCommandRuntime {
         };
         match outcome {
             SlashOutcome::Unknown if self.router.gates().automations => {
+                // Only an owned (replied) outage marks the flow failed.
+                note_lookup_outage(class);
                 let response = text_response(InteractionReply::new(LOOKUP_OUTAGE_REPLY, true));
                 // One attempt only, inside the receipt budget. The attempt's
                 // wire outcome (provably pre-wire or uncertain alike) is
@@ -907,7 +945,10 @@ impl CustomCommandRuntime {
         };
         let row = match store::get_command(&self.pool, guild, &name).await {
             Ok(row) => row,
-            Err(_) => return LOOKUP_OUTAGE_REPLY.to_owned(),
+            Err(error) => {
+                note_lookup_outage(lookup_error_class(Some(&error)));
+                return LOOKUP_OUTAGE_REPLY.to_owned();
+            }
         };
         let Some(row) = row else {
             return format_inspect_miss(&name);
