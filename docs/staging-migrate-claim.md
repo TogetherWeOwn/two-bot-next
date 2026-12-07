@@ -4,24 +4,18 @@ The claim is non-secret evidence of the staging apply request, not an approval
 or permission to apply migrations. The staging gate combines the `main`-only
 Environment branch rule and native reviewer approval. See the
 [staging migration runbook](runbook.md#staging-only-migration-runner) for recovery
-and ACL prerequisites. Production has its own approval and protection rules:
-`production-migrate.yml` with `scripts/ci/production_migrate_claim.py`, which
-binds the same projection hash but requires the production workflow path,
-environment, `migration_target` and
-`PRODUCTION_HOST`/`PRODUCTION_DATABASE`/`PRODUCTION_BRANCH_ID` pins (a
-PlanetScale plan without the pinned branch id, or a request pin that does not
-match the plan, refuses); a staging claim never satisfies it and vice versa.
-Both gates require the explicit `migration_target` the producer emits
-(`staging` here, `production` there); a field-less or wrong-target manifest
-refuses with fixed vocabulary, and the marker sits outside the projection
-hash. The host denylists are intentionally mirror-image rather than
-identical: the staging gate refuses prod-like hosts and databases, while the
-production gate refuses staging-like hosts (staging label, Neon, test
-database, pooler). Each gate therefore refuses the other's label-bearing
-canonical test host; label-free targets such as identical PlanetScale hosts
-are distinguished by the explicit marker, workflow identity and pin match,
-not the denylist. The explicit-target acceptance tests pin both
-directions.
+and ACL prerequisites.
+
+Production no longer has a parallel claim-based gate: `production-migrate.yml`
+and its claim step (`scripts/ci/production_migrate_claim.py`) are removed.
+`deploy-production.yml` now plans and applies pending production migrations
+itself before every deploy (`migrate_plan` in environment
+`production-migrate-plan`, `migrate_apply` in `production-migrate-apply`),
+with no claim artifact and no separate approval — `migrate_apply` trusts the
+plan the same run just produced. See
+[production-deploy.md](production-deploy.md) for that job pair. The
+`migration_target` marker, digest projection and host-identity checks
+described below are staging-only now.
 
 ## Required before the apply job
 

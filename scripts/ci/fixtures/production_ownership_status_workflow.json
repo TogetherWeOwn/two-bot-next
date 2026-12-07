@@ -46,7 +46,7 @@
       "needs": "guard",
       "if": "github.run_attempt == 1",
       "concurrency": {
-        "group": "deploy-production",
+        "group": "two-bot-production",
         "cancel-in-progress": "false",
         "queue": "max"
       },

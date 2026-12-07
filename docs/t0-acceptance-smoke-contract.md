@@ -220,7 +220,7 @@ Unknown or malformed summary formats earn no observation credit.
 ### Production execution card handoff
 
 After the authorized watch establishes the exact serving window, copy the
-Help and naming observations from the [execution card](production-deploy.md#watch-rows-one-per-finding-and-per-checkpoint)
+Help and naming observations from the [execution card](production-deploy.md)
 into one local TSV file per signal. Use UTF-8 and LF line endings. Include only
 the four columns `utc`, `signal`, `observation` and `disposition` with the
 header shown below. Use the exact codes shown for the signal and observation.

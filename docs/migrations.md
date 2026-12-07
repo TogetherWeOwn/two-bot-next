@@ -104,7 +104,7 @@ an org-ruleset required workflow; `--strict` is already enabled here.
 A production rollback restores the previous Worker version and container
 image, never the schema. Before every production promotion,
 `scripts/rollback_target_preflight.py` (see
-[production-deploy.md](production-deploy.md#rollback-target-preflight))
+[production-deploy.md](production-deploy.md))
 scans each migration added between the serving build's SHA and the
 candidate. A statement the serving build may not survive refuses the
 promotion: `DROP TABLE`/`COLUMN`/`TYPE`/`VIEW`/`SCHEMA`/`FUNCTION`/`SEQUENCE`,

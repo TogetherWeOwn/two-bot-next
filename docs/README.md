@@ -252,7 +252,6 @@
 - [Health](staging-health-contract-probe.md)
 - [Claim](staging-migrate-claim.md)
 - [0481 recovery](staging-0481-recovery.md)
-- [Rollout](staging-rollout-gate.md)
 - [PRE hosting](pre-hosting.md)
 - [Slash smoke](staging-slash-smoke.md)
 - [Help](staging-help-embed-smoke.md)

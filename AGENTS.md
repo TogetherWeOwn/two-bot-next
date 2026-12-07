@@ -29,9 +29,9 @@ Say member for anyone in the TWO Discord server, server staff for moderators and
 ## The ways to hurt yourself
 
 1. **Killing by pattern.** Never `pkill -f`, `pgrep | kill`, or `kill` a PID you found by matching a name, path, or worktree string. Your own agent process has this worktree's path in its argv, and this machine runs several other dev servers at once. Kill only a PID you captured at spawn, or the owner of your port from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
-1. **Deploying from the wrong place.** Staging deploys only by dispatching `deploy-staging.yml` on `main`, and production only through the protected `deploy-production.yml`, which can promote automatically after a staging soak. Never deploy, migrate or change secrets from a laptop; follow the [production deploy reference](docs/production-deploy.md).
+1. **Deploying from the wrong place.** Merging to `main` deploys production: `deploy-production.yml` runs on every push to `main` (and by `workflow_dispatch` on `main` to redeploy), with no staging soak, reviewer or SHA input, and finishes in about 15 minutes. Never deploy, migrate or change secrets from a laptop, and never merge a PR you would not want live in minutes. To undo a change, merge a revert; follow the [production deploy reference](docs/production-deploy.md).
 1. **Leaking a credential.** Credentials live in `two_bot_core::Secret<T>`; printing a raw sqlx error, panic or remote HTTP body can echo one ([SECURITY.md](SECURITY.md)).
-1. **Breaking the shared database.** two-web-next reads the same PlanetScale schema; a migration must stay compatible with both and run on staging first.
+1. **Breaking the shared database.** two-web-next reads the same PlanetScale schema, and a merged migration applies to production automatically before the new code serves. Ship migrations as expand/contract: the release that is live must keep working on the new schema, so a column or table is dropped or renamed only in a later release, after the code stopped using it, and a new column is nullable or has a default. The `migration safety` job in `Check` fails a PR that breaks this.
 1. **Losing Durable Object state.** Readiness, alerts, the ownership fence and staging lifecycle live in Durable Object SQLite; never drop or rename that storage.
 
 ## Hit every surface
@@ -40,8 +40,8 @@ The most common defect in this repo is a change that works on the path you teste
 
 - **Commands.** A command change updates the compiled registry in `crates/core`, the generated reference (`python3 scripts/generate_command_reference.py`) and [docs/commands.md](docs/commands.md).
 - **Settings.** A new setting key lands in the catalog and [docs/configuration.md](docs/configuration.md).
-- **Schema.** A schema change lands in `sql/` and `migrations.lock`, stays compatible with two-web-next's shared contract, and runs through `staging-migrate.yml` before `production-migrate.yml`.
-- **Deploy lanes.** A new binding, secret or variable lands in `wrangler/wrangler.toml`, the staging and production workflows that render it, and the [runbook](docs/runbook.md).
+- **Schema.** A schema change lands in `sql/` and `migrations.lock`, stays compatible with two-web-next's shared contract and with the release that is live (expand/contract), and applies to production from `deploy-production.yml` when it merges. A preview that needs it on the staging database uses `staging-migrate.yml`.
+- **Deploy lanes.** A new binding, secret or variable lands in `wrangler/wrangler.toml`, `deploy-production.yml`, `deploy-preview.yml` and the [runbook](docs/runbook.md).
 
 - **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
 
@@ -52,7 +52,7 @@ See [00_development.md](docs/operations/00_development.md) for setup, the Cargo 
 - **Rust builds** on the shared development host go through the bounded Cargo pool: `python3 scripts/cargo_cache.py run -- <cargo args>`. Never run a bare compiling Cargo command or a full workspace suite there; reproduce one failing test or crate.
 - **Database tests** run only against the disposable test database CI provides, never staging or production credentials.
 - **Process lifecycle:** Start dev servers, and builds from your own shell so they exit with your session—never detach with `systemd-run`, `nohup`, `setsid`, or `tmux` unless asked. Stop background tasks with your harness's own stop.
-- **Staging** is reached only through `deploy-staging.yml` on `main`; there is no local staging deploy and no preview deploy for PRs.
+- **Staging** is the PR preview: label a same-repository PR `preview` and `deploy-preview.yml` deploys its head to the shared staging Worker (one preview at a time; removing the label or closing the PR returns staging to `main`). There is no local staging deploy.
 - **Extra checkouts:** Put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.
 
 ## Verifying
@@ -60,7 +60,7 @@ See [00_development.md](docs/operations/00_development.md) for setup, the Cargo 
 - Before you push, run `cargo fmt --check`, `cargo clippy -p <crate> --all-targets -- -D warnings`, and `cargo test -p <crate>` for each crate you touched. **Do not run workspace-wide checks** (`cargo clippy --workspace`, `cargo test --workspace`) unless asked—CI owns the full suite.
 - Iterate with `cargo test -p <crate> <name>` for one test and `cargo check -p <crate>` for the type check.
 - Proof of a fix is not automatically a permanent test: commit a new test only when it clears the keep bar in [15_testing.md](docs/internals/15_testing.md) (zero new tests is valid, and almost never add a new standalone test file for a single bug fix). Follow [15_testing.md](docs/internals/15_testing.md).
-- Give user-visible member-facing changes one integrated pass in a real client: `test-app` (primary agent only; subagents do not launch dev servers). Inspect the rendered result and walk the flow as a user using the feature—checking layout, visual hierarchy, and ergonomics—and fix anything rough until you are satisfied before handing back. Report the build revision you checked and what you saw; member-facing flows are verified on the TWO Staging guild after merge.
+- Give user-visible member-facing changes one integrated pass in a real client: `test-app` (primary agent only; subagents do not launch dev servers). Inspect the rendered result and walk the flow as a user using the feature—checking layout, visual hierarchy, and ergonomics—and fix anything rough until you are satisfied before handing back. Report the build revision you checked and what you saw; member-facing flows are verified on the TWO Staging guild through a `preview` label before merge, because merging deploys production.
 
 ## Pull requests
 

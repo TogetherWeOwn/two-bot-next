@@ -100,7 +100,11 @@ jobs:
               refuse(f"the {environment} Environment must restrict deployments to main")
           policies = api(f"repos/{repo}/environments/{environment}/deployment-branch-policies",
                          f"the {environment} branch policies").get("branch_policies", [])
-          if [(p.get("type", "branch"), p.get("name")) for p in policies] != [("branch", "main")]:
+          # `staging` also serves PR previews, which run from the PR merge ref.
+          allowed = [("branch", "main")]
+          extra = [("branch", "refs/pull/*/merge")] if environment == "staging" else []
+          found = [(p.get("type", "branch"), p.get("name")) for p in policies]
+          if sorted(found) != sorted(allowed) and sorted(found) != sorted(allowed + extra):
               refuse(f"the {environment} Environment must allow deployments from main only")
 
           if action == "drain":  # a later CI rerun must never block rollback; drain proves the live upload instead

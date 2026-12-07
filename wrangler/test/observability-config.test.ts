@@ -13,7 +13,7 @@ import { experimental_readRawConfig, unstable_readConfig } from "wrangler";
 const CONFIG = fileURLToPath(new URL("../wrangler.toml", import.meta.url));
 const MUSIC_CONFIG = fileURLToPath(new URL("../music.wrangler.toml", import.meta.url));
 const FOLLOWUPS_CONFIG = fileURLToPath(new URL("../music-followups.wrangler.toml", import.meta.url));
-// staging: deploy-staging.yml; production: B4 (TOG-9699). Any other [env.*] is checked too.
+// staging: deploy-preview.yml; production: B4 (TOG-9699). Any other [env.*] is checked too.
 const REQUIRED_ENVS = ["staging", "production"];
 
 const MISSING = "missing (an inherited top-level block does not count)";
