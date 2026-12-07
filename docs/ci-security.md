@@ -2,9 +2,11 @@
 
 `ci.yml` has one required check, `Check`, an aggregate over every other job.
 `Lint` runs rustfmt, clippy, rustdoc, cargo-deny and the `Secret<T>` Debug guard
-(`scripts/check-secret-debug.py`). All workflows default to `permissions: {}` and
-declare job-specific grants. Every checkout sets `persist-credentials: false`.
-Untrusted PR metadata travels through environment variables, never interpolated
+(`scripts/check-secret-debug.py`). `ci.yml` grants `contents: read` at workflow
+scope and every checkout in it sets `persist-credentials: false`; the deploy
+workflows default to `permissions: {}` and declare job-specific grants. Other
+workflows (for example `pr-limits.yml`) carry their own permissions and checkout
+settings. Untrusted PR metadata travels through environment variables, never interpolated
 into shell source. The [public-hosted runner contract](#public-hosted-runner-contract)
 covers runner selection.
 
@@ -385,42 +387,7 @@ modified by this code change. An inaccessible environment API response is not
 proof of protection or proof of absence. Never create/substitute credentials to
 resolve such a response.
 
-## Source snowflakes
-
-`ci.yml` does not run these; run them by hand when touching the gate.
-
-```sh
-python3 scripts/ci/check-src-snowflakes.py
-python3 scripts/ci/verify-codeowners.py
-```
-
-The snowflake gate scans `crates/*/src/**/*.rs` alongside `src/**/*.rs` for decimal literals/strings with
-17–20 digits, including numeric separators and raw strings. Comments and exact
-`#[cfg(test)]` inline modules are excluded. External test modules must start with
-an explicit `#![cfg(test)]`; filenames alone do not exempt source. Integration-test
-fixtures under `crates/*/tests` are not production source. A production item after a test module
-is still scanned. This is a lexical guard, not a Rust constant-expression
-interpreter: computed, encoded, and non-decimal values still need code review.
-
-`scripts/ci/snowflakes-allowlist.json` pins **31 existing occurrences**, each by
-path, value, and full source line with a reason. This is a compatibility baseline,
-not a claim that existing source is ID-free:
-
-- 24 frozen onboarding catalog/parity constants and destinations already shipped
-  on main. Replacing these would change public constants and role/channel
-  routing; runtime wiring receives per-guild configured IDs.
-- Five backup preflight identity/guild pins, which reject incorrect bot identity
-  and unsafe live-guild operations. Removing safety pins is not a lint fix.
-- Two cutover constants: the live-guild refusal sentinel and the legacy staging
-  soak fixture.
-
-There are no file-wide or value-wide exceptions. A new use, duplicate, changed
-value/line, or stale allowance fails the gate. Any baseline reduction or expansion
-requires a justified reviewed change; never encode/move literals merely to hide
-from the gate. Existing compatibility data should be removed only with a
-separately verified runtime/config migration.
-
-## Console macros and ownership
+## Console macros
 
 All six Cargo packages inherit workspace Clippy `print_stdout = "deny"` and
 `dbg_macro = "deny"`. Only the nine cutover operator binary modules and the bot
@@ -430,11 +397,6 @@ macros remain denied even in CLI code. Runtime/library code uses tracing.
 Regression fixtures verify every package inherits the lint policy and the
 stdout exception paths remain CLI-only. CI Clippy provides compilation-based
 enforcement; those offline configuration fixtures are not a replacement for it.
-
-CODEOWNERS verification requires a non-empty repository-wide `*` rule, validates
-owner syntax, rejects unsupported patterns, and rejects later ownership-erasing
-rules. It verifies offline coverage, not GitHub account/team write access or
-branch protection. The existing advisory ownership policy is unchanged.
 
 ## Static audit exceptions
 
@@ -463,9 +425,11 @@ Every `ci.yml` job runs on `ubuntu-latest` unless the repository variable
 or a same-repository PR into `main`, started by `Rick7C2`,
 `togetherweown[bot]` or `two-ops-two-bot-next[bot]` (both the original and the
 triggering actor). Reruns, forks, other refs and other actors fall back to
-`ubuntu-latest`. The `lint` job's runner expression in
-[`ci.yml`](../.github/workflows/ci.yml) is the source of truth. A runner limit
-can delay or refuse a job even when the route is allowed.
+`ubuntu-latest`. The `worker` job also has a fallback: a same-repository PR
+(including reruns and any actor) uses `blacksmith-2vcpu-ubuntu-2404` when
+`CI_BLACKSMITH_2VCPU` has that value. The `lint` and `worker` runner
+expressions in [`ci.yml`](../.github/workflows/ci.yml) are the source of truth.
+A runner limit can delay or refuse a job even when the route is allowed.
 
 ## Native Rust setup
 
