@@ -17,7 +17,8 @@ from worker_container_rollback import SHA, VERSION_ID
 WORKFLOW = ".github/workflows/deploy-staging.yml"
 PLAN = re.compile(r"([1-9][0-9]{0,19})@(sha256:[a-f0-9]{64})")
 PAIR = re.compile(VERSION_ID.pattern + r"@sha256:[0-9a-f]{64}")
-CHECKS = {"check.yml": ("ci-ok", "worker check"), "supply-chain.yml": ("pr-lint", "gitleaks")}
+# ci.yml (repo blueprint): `Check` is the aggregate verdict over every CI job.
+CHECKS = {"ci.yml": ("Check", "worker check")}
 # The error-rate gate imports these Worker modules directly.
 TRUSTED_PATHS = (".github/workflows", ".github/scripts", "scripts", "wrangler/scripts",
                  "wrangler/src/alert-rules.ts", "wrangler/src/metrics-scrape.ts")

@@ -1,0 +1,252 @@
+name: voice-synthetic
+
+# Live staging voice synthetic (docs/voice-synthetic.md): a dedicated test bot
+# joins the staging "Create a Lobby" creator and scripts/staging_voice_synthetic.py
+# asserts the room lifecycle (template name at create, position below the
+# creator, owner grants, status line, delete after leaving), so no human has to
+# join to verify temp voice. Staging only; the script refuses any other guild.
+#
+# When it runs:
+#   - after every deploy-staging (called from deploy-staging.yml, so a failing
+#     synthetic fails the staging deploy and blocks promotion to production);
+#   - by hand.
+# On pull requests only the offline suite runs, and only when voice inputs
+# change (ci.yml): a PR's code is not on staging yet.
+#
+# Its only binding is the `voice-synthetic` environment secret
+# TWO_VOICE_SYNTHETIC_BOT_TOKEN (main-only deployment branches, no reviewer:
+# the test bot can only join voice and read channels in the staging guild).
+# A missing token fails the run (required by default): an unconfigured voice
+# gate must not read as green. Set the repo variable
+# VOICE_SYNTHETIC_REQUIRED to `false` to restore the old "not configured"
+# notice-and-pass behaviour while the test bot is being provisioned.
+on:
+  workflow_call:
+    # The test token crosses the boundary by name. The control token stays in
+    # the separate staging-environment job and never enters the consumer.
+    inputs:
+      artifact_invocation:
+        type: string
+        required: false
+        default: ''
+      deploy_staging_call:
+        type: boolean
+        required: false
+        default: false
+      staging_use_expires_at:
+        type: string
+        required: true
+      staging_use_sha:
+        type: string
+        required: true
+      staging_use_deployment:
+        type: string
+        required: true
+    outputs: {exercised: {value: "${{ jobs.synthetic.outputs.exercised }}"}}
+    secrets:
+      TWO_VOICE_SYNTHETIC_BOT_TOKEN:
+        required: false
+      # The caller must pass this name for the staging Environment to resolve
+      # it in the authorization job; the consumer never references it.
+      STAGING_OWNERSHIP_CONTROL_TOKEN:
+        required: true
+  workflow_dispatch:
+
+permissions: {}
+
+# Standalone owns the global window; a called run must never wait on its
+# parent's lock. Inputs are workflow_call-only and come from deploy outputs.
+concurrency:
+  group: ${{ (inputs.deploy_staging_call || inputs.staging_use_expires_at != '') && format('staging-voice-consumer-{0}', github.run_id) || 'staging-lifecycle' }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  rerun-refusal:
+    needs: [staging-window, synthetic, staging-use-release]
+    if: always() && inputs.deploy_staging_call && (github.run_attempt > 1 || inputs.staging_use_expires_at == '' || inputs.staging_use_sha == '' || inputs.staging_use_deployment == '')
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: exit 1
+
+  staging-window:
+    name: authorize staging use before the consumer
+    if: github.ref == 'refs/heads/main' && (!inputs.deploy_staging_call || (github.run_attempt == 1 && inputs.staging_use_expires_at != '' && inputs.staging_use_sha != '' && inputs.staging_use_deployment != ''))
+    permissions:
+      contents: read
+    environment: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      expires_at: ${{ steps.begin.outputs.expires_at }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          # Standalone begin and inherited ready share these local modules.
+          sparse-checkout: |
+            /wrangler/scripts/staging-use-pipeline.mjs
+            /wrangler/scripts/staging-use.mjs
+            /wrangler/scripts/is-direct-invocation.mjs
+            /wrangler/scripts/ownership-control-response.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Acquire a finite standalone window and prove readiness
+        id: begin
+        if: inputs.staging_use_expires_at == '' && !inputs.deploy_staging_call
+        env:
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.STAGING_OWNERSHIP_CONTROL_TOKEN }}
+          STAGING_USE_MINUTES: '45'
+          STAGING_USE_RECEIPT: ${{ runner.temp }}/staging-use.jsonl
+        run: node wrangler/scripts/staging-use-pipeline.mjs begin
+      - name: Assert the caller's exact window and readiness
+        if: (inputs.deploy_staging_call || inputs.staging_use_expires_at != '')
+        env:
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.STAGING_OWNERSHIP_CONTROL_TOKEN }}
+          STAGING_USE_SHA: ${{ inputs.staging_use_sha }}
+          STAGING_USE_DEPLOYMENT: ${{ inputs.staging_use_deployment }}
+          STAGING_USE_EXPIRES_AT: ${{ inputs.staging_use_expires_at }}
+          STAGING_USE_RECEIPT: ${{ runner.temp }}/staging-use.jsonl
+        run: node wrangler/scripts/staging-use.mjs ready
+      - name: Retain the acquisition or assertion receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staging-use-voice-start-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.artifact_invocation != '' && format('-{0}', inputs.artifact_invocation) || '' }}
+          path: ${{ runner.temp }}/staging-use.jsonl
+          if-no-files-found: error
+          retention-days: 14
+
+  # Called runs never release the parent's grant. The workflow lock covers
+  # standalone begin, consumer and cleanup; native expiry covers runner loss.
+  staging-use-release:
+    needs: [staging-window, synthetic]
+    if: inputs.staging_use_expires_at == '' && !inputs.deploy_staging_call && always() && github.ref == 'refs/heads/main' && needs.staging-window.outputs.expires_at != ''
+    permissions:
+      contents: read
+    environment: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Release only this standalone run's window
+        if: inputs.staging_use_expires_at == '' && !inputs.deploy_staging_call
+        env:
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.STAGING_OWNERSHIP_CONTROL_TOKEN }}
+          STAGING_USE_EXPIRES_AT: ${{ needs.staging-window.outputs.expires_at }}
+          STAGING_USE_RECEIPT: ${{ runner.temp }}/staging-use-release.jsonl
+        run: node wrangler/scripts/staging-use-pipeline.mjs finish
+      - name: Retain the cleanup receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staging-use-voice-stop-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/staging-use-release.jsonl
+          if-no-files-found: error
+          retention-days: 14
+
+  synthetic:
+    name: staging voice synthetic
+    needs: staging-window
+    permissions:
+      contents: read
+    if: github.ref == 'refs/heads/main' && (!inputs.deploy_staging_call || github.run_attempt == 1)
+    environment: voice-synthetic
+    # Runner routing: see the note on the heavy runner in ci.yml.
+    runs-on: ubuntu-latest
+    timeout-minutes: 13
+    outputs: {exercised: "${{ steps.voice.outputs.exercised }}"}
+    steps:
+      - name: Start the voice job budget and check the staging grant
+        id: budget
+        env:
+          VOICE_SYNTHETIC_REQUIRED: ${{ vars.VOICE_SYNTHETIC_REQUIRED }}
+          GRANT_EXPIRES_AT: ${{ inputs.staging_use_expires_at || needs.staging-window.outputs.expires_at }}
+        run: |
+          set -euo pipefail
+          now=$(date +%s)
+          printf 'started_at=%s\n' "$now" >> "$GITHUB_OUTPUT"
+          # Leave the optional binding decision to the only step with the token.
+          if [ "${VOICE_SYNTHETIC_REQUIRED:-true}" = false ]; then exit 0; fi
+          finish=$((now + 632)) # 480 s work, 150 s restoration, 2 s margin.
+          if [[ ! "$GRANT_EXPIRES_AT" =~ ^[1-9][0-9]{0,12}$ ]] || (( finish * 1000 >= GRANT_EXPIRES_AT )); then
+            echo '::error::not enough runner or staging grant time for voice work and cleanup'; exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            /scripts/staging_voice_synthetic.py
+            /scripts/staging_voice_smoke.py
+            /scripts/script_intake.py
+          sparse-checkout-cone-mode: false
+      - name: Run the staging voice synthetic
+        id: voice
+        env:
+          TWO_VOICE_SYNTHETIC_BOT_TOKEN: ${{ secrets.TWO_VOICE_SYNTHETIC_BOT_TOKEN }}
+          VOICE_SYNTHETIC_REQUIRED: ${{ vars.VOICE_SYNTHETIC_REQUIRED }}
+          TWO_STAGING_EMPTY_GRACE_SECONDS: ${{ vars.STAGING_EMPTY_GRACE_SECONDS || '60' }}
+          RUN_ID: ${{ github.run_id }}
+          GRANT_EXPIRES_AT: ${{ inputs.staging_use_expires_at || needs.staging-window.outputs.expires_at }}
+          VOICE_JOB_ANCHOR: ${{ steps.budget.outputs.started_at }}
+          VOICE_WORK_SECONDS: "480"
+        run: |
+          set -euo pipefail
+          if [ -z "${TWO_VOICE_SYNTHETIC_BOT_TOKEN:-}" ]; then
+            if [ "${VOICE_SYNTHETIC_REQUIRED:-true}" = "false" ]; then
+              echo "::notice::voice synthetic not configured yet (no test bot token); see docs/voice-synthetic.md"
+              exit 0
+            fi
+            echo "::error::TWO_VOICE_SYNTHETIC_BOT_TOKEN missing and the voice gate is required (set VOICE_SYNTHETIC_REQUIRED=false to opt out)"
+            exit 1
+          fi
+          # Count from the first step of this job and reserve 60 s within its timeout.
+          budget=$((VOICE_WORK_SECONDS + 150)) # Hard ceiling; includes Discord restoration.
+          reserve_attempt() {
+            local now finish
+            now=$(date +%s)
+            finish=$((now + budget + 2 + $1))
+            if [[ ! "$VOICE_JOB_ANCHOR" =~ ^[1-9][0-9]{0,9}$ || ! "$GRANT_EXPIRES_AT" =~ ^[1-9][0-9]{0,12}$ ]] || (( VOICE_JOB_ANCHOR > now || finish >= VOICE_JOB_ANCHOR + 720 || finish * 1000 >= GRANT_EXPIRES_AT )); then
+              echo '::error::not enough runner or staging grant time for voice work and cleanup'; exit 1
+            fi
+          }
+          for attempt in 1 2 3; do
+            reserve_attempt 0
+            if timeout -s KILL "${budget}s" python3 scripts/staging_voice_synthetic.py --room-naming --evidence "voice-synthetic-$RUN_ID-$attempt.json"; then
+              printf 'exercised=true\n' >> "$GITHUB_OUTPUT"
+              exit 0
+            else
+              case $? in 124|137) exit 1 ;; esac
+            fi
+            echo "::warning::voice synthetic attempt $attempt failed"
+            if [ "$attempt" != 3 ]; then
+              reserve_attempt 60
+              sleep 60
+            fi
+          done
+          exit 1
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: voice-synthetic-${{ github.run_id }}${{ inputs.artifact_invocation != '' && format('-{0}', inputs.artifact_invocation) || '' }}
+          path: voice-synthetic-${{ github.run_id }}-*.json
+          if-no-files-found: ignore
+          retention-days: 14

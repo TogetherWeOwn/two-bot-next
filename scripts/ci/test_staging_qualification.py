@@ -127,7 +127,7 @@ class ReviewedStagingTests(unittest.TestCase):
                          (self.source, self.workflow, self.tip))
         self.assertEqual(proof["plan"]["artifact_id"], 17)
         self.assertEqual(proof["recovery_pair"], self.inputs["recovery_pair"])
-        self.assertEqual(proof["checks"]["check.yml"], {"run_id": 51, "attempt": 1})
+        self.assertEqual(proof["checks"]["ci.yml"], {"run_id": 51, "attempt": 1})
 
     def test_bootstrap_baseline_for_the_reviewed_source_takes_no_pair(self):
         pair = self.inputs["recovery_pair"]
@@ -196,14 +196,14 @@ class ReviewedStagingTests(unittest.TestCase):
             self.fresh["target_fingerprint"] = "0" * 64
             self.authorize()
         self.fresh = fresh
-        self.checks["ci-ok"]["app"]["id"] = 99
+        self.checks["Check"]["app"]["id"] = 99
         with self.assertRaisesRegex(GateError, "candidate_check_unproved"):
             self.authorize()
-        self.checks["ci-ok"]["app"]["id"] = 15368
-        self.jobs["ci-ok"]["run_attempt"] = 2
+        self.checks["Check"]["app"]["id"] = 15368
+        self.jobs["Check"]["run_attempt"] = 2
         with self.assertRaisesRegex(GateError, "candidate_check_job_unproved"):
             self.authorize()
-        self.jobs["ci-ok"]["run_attempt"] = 1
-        self.ci["check.yml"]["conclusion"] = "failure"
+        self.jobs["Check"]["run_attempt"] = 1
+        self.ci["ci.yml"]["conclusion"] = "failure"
         with self.assertRaisesRegex(GateError, "candidate_ci_unproved"):
             self.authorize()

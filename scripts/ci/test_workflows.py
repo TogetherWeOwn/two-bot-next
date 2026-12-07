@@ -183,10 +183,10 @@ JOB_INVENTORY = {
 # Reusable-workflow calls are allowed only to these non-deploy workflows.
 # TOG-10893 registers the read-only sbom.yml calls alongside the benchmark one.
 REUSABLE_CALLS = {("nightly.yml", "pipeline-benchmark"): "./.github/workflows/pipeline-benchmark.yml",
-                   ("deploy-production.yml", "soak"): "$/.github/workflows/staging-soak.yml",
+                   ("deploy-production.yml", "soak"): "./.github/workflows/staging-soak.yml",
                    ("deploy-production.yml", "release-recover"): "./.github/workflows/deploy-production-recovery.yml",
                    ("deploy-production.yml", "release-reconcile"): "./.github/workflows/deploy-production-interrupted.yml",
-                   (STAGING_SOAK, "voice"): "$/.github/workflows/voice-synthetic.yml",
+                   (STAGING_SOAK, "voice"): "./.github/workflows/voice-synthetic.yml",
                    ("check.yml", "supply-chain"): "./.github/workflows/sbom.yml",
                    ("release.yml", "release-sbom"): "./.github/workflows/sbom.yml",
                    # After every staging deploy; its failure fails deploy-staging (promotion gate).
@@ -3354,7 +3354,7 @@ def production_errors(workflow):
     jobs = workflow.get("jobs", {})
     production, guard = jobs.get("production", {}), jobs.get("guard", {})
     soak, recheck = jobs.get("soak", {}), jobs.get("recheck", {})
-    if soak.get("uses") == "$/.github/workflows/staging-soak.yml":
+    if soak.get("uses") == "./.github/workflows/staging-soak.yml":
         soak = soak_view({**load_workflows(), name: workflow})
     needs = production.get("needs")
     needs = [needs] if isinstance(needs, str) else (needs or [])
@@ -11057,10 +11057,10 @@ for (const optIn of ["false", "true"]) {
                                           ("check.yml", "supply-chain"): "./.github/workflows/sbom.yml",
                                           ("release.yml", "release-sbom"): "./.github/workflows/sbom.yml",
                                           ("deploy-staging.yml", "voice-synthetic"): "./.github/workflows/voice-synthetic.yml",
-                                          ("deploy-production.yml", "soak"): "$/.github/workflows/staging-soak.yml",
+                                          ("deploy-production.yml", "soak"): "./.github/workflows/staging-soak.yml",
                                           ("deploy-production.yml", "release-recover"): "./.github/workflows/deploy-production-recovery.yml",
                                           ("deploy-production.yml", "release-reconcile"): "./.github/workflows/deploy-production-interrupted.yml",
-                                          (STAGING_SOAK, "voice"): "$/.github/workflows/voice-synthetic.yml",
+                                          (STAGING_SOAK, "voice"): "./.github/workflows/voice-synthetic.yml",
                                           ("voice-rest-measurement.yml", "voice-first"): "./.github/workflows/voice-synthetic.yml",
                                           ("voice-rest-measurement.yml", "voice-second"): "./.github/workflows/voice-synthetic.yml",
                                           ("deploy-staging.yml", "help-embed-synthetic"): "./.github/workflows/help-embed-synthetic.yml",
