@@ -67,7 +67,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     permissions:
       contents: read # checkout only; the drill authenticates with `staging` environment secrets
-    # Runner routing: see the note on `check` in check.yml.
+    # Runner routing: see the note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     environment: staging
     timeout-minutes: 30

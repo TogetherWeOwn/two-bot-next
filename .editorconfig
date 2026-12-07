@@ -1,3 +1,4 @@
+# Same whitespace rules in every editor; the formatter is the source of truth for the rest.
 root = true
 
 [*]
@@ -8,8 +9,11 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 2
 
-[*.rs]
+[Makefile]
+indent_style = tab
+
+[*.{py,rs}]
 indent_size = 4
 
-[Makefile]
+[*.go]
 indent_style = tab
