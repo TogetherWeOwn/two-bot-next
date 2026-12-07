@@ -659,6 +659,102 @@ async fn similar_uses_last_fifty_and_yields_to_an_enqueue_in_flight() {
 }
 
 #[tokio::test]
+async fn similar_uses_the_first_tier_with_an_eligible_recording_and_tolerates_absent_fields() {
+    let id = |n: u32| format!("10000000-0000-4000-8000-{n:012}");
+    let (seed, artist, group, label) = (id(1), id(2), id(3), id(4));
+    let (artist_mbid, group_mbid) = (
+        "20000000-0000-4000-8000-000000000001",
+        "40000000-0000-4000-8000-000000000001",
+    );
+    let all = json!({
+        "artist_mbid": artist_mbid, "recordings": [seed, artist],
+        "release_group_mbid": group_mbid, "release_group_recordings": [seed, group],
+        "genres": ["jazz"], "tags": ["live"], "label_recordings": [seed, label],
+    });
+    let cases = [
+        // The artist tier wins while it has an eligible recording.
+        (all, Some(&artist)),
+        // Only the seed shares the artist, so the release group serves.
+        (
+            json!({ "artist_mbid": artist_mbid, "recordings": [seed], "release_group_mbid": group_mbid,
+            "release_group_recordings": [seed, group], "label_recordings": [seed, label] }),
+            Some(&group),
+        ),
+        // No artist or group: genres and tags serve.
+        (
+            json!({ "artist_mbid": null, "genres": ["jazz"], "label_recordings": [seed, label] }),
+            Some(&label),
+        ),
+        (
+            json!({ "artist_mbid": null, "tags": ["live"], "label_recordings": [seed, label] }),
+            Some(&label),
+        ),
+        // A Worker that predates the optional fields still serves the artist tier.
+        (
+            json!({ "artist_mbid": artist_mbid, "recordings": [seed, artist] }),
+            Some(&artist),
+        ),
+        // A catalogue that supplies nothing yields no pick.
+        (
+            json!({ "artist_mbid": null, "release_group_mbid": null, "genres": [], "tags": [] }),
+            None,
+        ),
+    ];
+    for (similar, expected) in cases {
+        let mut session = Session::new();
+        let track = Track {
+            recording_mbid: seed.clone(),
+            duration: Duration::from_secs(1),
+        };
+        session.queue.add(1, track, false).unwrap();
+        session.queue.start_next();
+        session.queue.finish();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/autoplay", listener.local_addr().unwrap());
+        let shared = Arc::new(shared(session, endpoint));
+        let (sent, mut committed) = mpsc::unbounded_channel();
+        let callback = Router::new()
+            .route(
+                "/autoplay/candidates",
+                axum::routing::post(move || async move {
+                    Json(json!({"switch_revision": 8, "similar": similar}))
+                }),
+            )
+            .route(
+                "/autoplay/similar",
+                axum::routing::post(move |Json(body): Json<serde_json::Value>| async move {
+                    sent.send(body["recording_mbid"].as_str().unwrap().to_owned())
+                        .unwrap();
+                    StatusCode::NO_CONTENT
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, callback).await.unwrap() });
+        let client = Client::new("https://api.nntune.com", "ntk_fixture")
+            .unwrap()
+            .with_fixture(|request| {
+                let mbid = request
+                    .url()
+                    .path()
+                    .trim_start_matches("/v1/tracks/")
+                    .to_owned();
+                Ok(reqwest::Response::from(axum::http::Response::new(
+                    json!({"mbid": mbid, "duration_ms": 1000}).to_string(),
+                )))
+            });
+        let task = tokio::spawn(shared.clone().run_autoplay(Arc::new(client)));
+        shared.autoplay_ready.notify_one();
+        let picked = timeout(
+            Duration::from_millis(if expected.is_some() { 3000 } else { 300 }),
+            committed.recv(),
+        )
+        .await;
+        assert_eq!(picked.ok().flatten().as_ref(), expected);
+        task.abort();
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn playback_sender_posts_track_only_reports_to_the_callback() {
     let (capture, mut captured) = mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

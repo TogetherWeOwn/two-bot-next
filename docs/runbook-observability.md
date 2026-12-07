@@ -210,7 +210,7 @@ python3 scripts/test_music_launch_soak_evidence.py
 ## Music start-to-audio
 
 The Music player starts a monotonic timer when a track becomes current. The
-timer includes voice setup when needed, NNTune stream startup and encoding.
+timer includes voice setup when needed, music service stream startup and encoding.
 Queue wait and container boot before acceptance are outside this interval.
 Previous starts a new play. Seek keeps the current play and its original
 acceptance time. Time spent paused before the first send counts toward latency.
@@ -220,7 +220,7 @@ and subsequent frames add no samples. These events work with scrobbling off
 and carry only the event name, outcome and, on success, milliseconds.
 
 For the first live Music release, collect the production Music container's
-JSON log lines for the serving build during the genuine NNTune playback
+JSON log lines for the serving build during the genuine music service playback
 window. Use the complete window so the failure count is meaningful. This
 query reports nearest-rank p50 and p95 from successful first sends.
 
@@ -240,7 +240,7 @@ FLAC player. The existing epoch-checked receipt reports `start_to_audio_ms`
 and the workflow summary reports the same percentiles and failure count.
 The transport gate tracks missing or invalid receipt evidence as unmeasured.
 Synthetic results establish staging evidence. Record the production log
-aggregate from the live NNTune release window for launch evidence.
+aggregate from the live music release window for launch evidence.
 
 ## Command counts
 

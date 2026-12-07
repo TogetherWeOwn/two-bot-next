@@ -26,6 +26,7 @@ import { BotContainerRuntime, type ContainerTask } from "./bot-container-runtime
 import {
   controlRequest, forwardControl, FORWARD_TIMEOUT_MS, MUSIC_CALLBACK_PREFIX, MUSIC_HOST, musicEnabled, relayControl,
 } from "./music-bridge.ts";
+import { OPS_ALERT_ROUTE, OPS_ALERT_WINDOWS, opsAlertContent, verifiedOpsAlert } from "./music/ops-alert.ts";
 import type { bindStagingAutomodDeploymentTransport } from "../scripts/staging-automod-deployment-transport.ts";
 // SDK 0.3.7 reattaches outbound callbacks even for an already-running process.
 // https://developers.cloudflare.com/containers/container-package/
@@ -459,6 +460,8 @@ type ReadinessEvent = "container_unready_alert" | "container_unready_recovery";
 interface KeepaliveNotification {
   content: string;
   readinessEvent?: ReadinessEvent;
+  /** A failed delivery is logged under this event instead of the metrics default. */
+  failureEvent?: string;
 }
 
 // Two sequential six-second probes plus at most six seconds for ALL forwarding
@@ -1804,6 +1807,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
    */
   private async musicCallback(request: Request): Promise<Response> {
     if (!musicReady(this.env)) return notFound();
+    if (new URL(request.url).pathname === OPS_ALERT_ROUTE) return this.musicOpsAlert(request);
     const remaining = Number(request.headers.get(MUSIC_DEADLINE_HEADER)) - Date.now();
     if (!(remaining > 0)) return new Response(null, { status: 503 });
     const budget = Math.min(remaining, FORWARD_TIMEOUT_MS);
@@ -1830,6 +1834,39 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       return new Response(null, { status: 503 });
     });
     return Promise.race([expired, admitted]);
+  }
+
+  /**
+   * TWO Music's signed ops alert, posted through the ops alert path. The
+   * HMAC and fixed body are checked here, not in the container. Each event and
+   * guild posts once per window, which also makes a replayed request harmless.
+   */
+  private async musicOpsAlert(request: Request): Promise<Response> {
+    const alert = await verifiedOpsAlert(request, this.env.MUSIC_CONTROL_HMAC!);
+    if (!alert) return new Response(null, { status: 400 });
+    const { OPS_ALERT_FORWARDING, OPS_ALERT_CHANNEL_ID: channelId, DISCORD_TOKEN: token } = this.env;
+    if (OPS_ALERT_FORWARDING !== "on" || !channelId || !token) return new Response(null, { status: 204 });
+    try {
+      return await this.owned(async () => {
+        await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
+        const key = `two-bot:music-ops-alert:${alert.event}:${alert.guild}`;
+        const last = await this.ctx.storage.get<number>(key);
+        const now = Date.now();
+        if (typeof last === "number" && now - last < OPS_ALERT_WINDOWS[alert.event]) return new Response(null, { status: 204 });
+        // Claimed before the network wait, so a concurrent duplicate posts nothing.
+        await this.ctx.storage.put(key, now);
+        const notification = { content: opsAlertContent(alert), failureEvent: "music_ops_alert_webhook_failed" };
+        if (await this.postDiscordAlert(notification, channelId, token, AbortSignal.timeout(NOTIFICATION_TIMEOUT_MS))) {
+          return new Response(null, { status: 204 });
+        }
+        // Not delivered: reopen the window so the next report retries.
+        if (last === undefined) await this.ctx.storage.delete(key);
+        else await this.ctx.storage.put(key, last);
+        return new Response(null, { status: 503 });
+      });
+    } catch (error) {
+      return refused(error);
+    }
   }
 
   /**
@@ -2806,7 +2843,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
 
   private async postDiscordAlert(
     notification: KeepaliveNotification, channelId: string, token: string, signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let status: number | null = null;
     try {
       // The traced URL contains only a canonical snowflake. Cloudflare's
@@ -2826,20 +2863,22 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       // Cleanup shares the aggregate deadline, including rejection sinks for
       // late failures. A late fetch response is released by deadlineFetch.
       await abortable(response.body?.cancel() ?? Promise.resolve(), signal);
-      if (response.ok && !signal.aborted) return;
+      if (response.ok && !signal.aborted) return true;
     } catch {
       // Never log upstream errors, bodies or request headers.
       // Keep an already-received HTTP status when cleanup fails or times out.
     }
     // Keep established operational event IDs so saved queries still find failures.
     console.warn(JSON.stringify({
-      event: notification.readinessEvent ? "container_unready_webhook_failed" : "metrics_alert_webhook_failed",
+      event: notification.failureEvent
+        ?? (notification.readinessEvent ? "container_unready_webhook_failed" : "metrics_alert_webhook_failed"),
       ...(notification.readinessEvent ? { notification: notification.readinessEvent } : {}),
       status,
       release: releaseTag(this.lastRelease),
       worker_version: workerVersionTag(this.env.CF_VERSION_METADATA?.id),
       log_url: LOG_QUERY_URL,
     }));
+    return false;
   }
 
   override async onStart(): Promise<void> {

@@ -8,7 +8,10 @@
         "artist_mbid": "20000000-0000-4000-8000-000000000001",
         "artist_credit": [{ "name": "Kōji" }],
         "release": "Night Sessions",
-        "release_mbid": "30000000-0000-4000-8000-000000000001"
+        "release_mbid": "30000000-0000-4000-8000-000000000001",
+        "release_group_mbid": "40000000-0000-4000-8000-000000000001",
+        "genres": ["Jazz", " jazz ", "Cafe"],
+        "tags": ["live"]
       }
     ],
     "next_cursor": "dDE6MzAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxOjE6MQ"
@@ -21,7 +24,9 @@
         "artist": "Orchestra",
         "artist_mbid": null,
         "release": "Night Sessions",
-        "release_mbid": "30000000-0000-4000-8000-000000000002"
+        "release_mbid": "30000000-0000-4000-8000-000000000002",
+        "release_group_mbid": "40000000-0000-4000-8000-000000000001",
+        "tags": ["LIVE"]
       }
     ],
     "next_cursor": null

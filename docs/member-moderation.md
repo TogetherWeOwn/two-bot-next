@@ -412,5 +412,5 @@ password, or the ephemeral CI Postgres service (`MEMBER_TESTDB=ci` inside GitHub
 Actions). They never read `DATABASE_URL`, Discord credentials, or inherited
 credential fallbacks. Each run uses and cleans its own generated scratch schema.
 On Rust candidates, the dedicated `core-member_moderation_db` coverage leg
-runs these explicitly ignored integration tests. The `moderation db` job runs
-the audit-suppression test and DB-feature Clippy.
+runs these explicitly ignored integration tests. The ignored coverage sweep runs
+the audit-suppression test, and the `check` job runs DB-feature Clippy.

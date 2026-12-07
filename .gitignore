@@ -1,16 +1,22 @@
-/target/
-.env*
+.DS_Store
 *.log
+.env*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.logs/
+.plans/
+.t3
+.idea/
+target/
 # Operator raid cohort exports and per-account audit evidence are private.
 /data/
 .wrangler/
 node_modules/
 __pycache__/
-# Slow-burn tracker runtime outputs (scripts/slow_burn_tracker.py writes these
-# to the working directory): cache-restored ring/coverage, driver snapshot,
-# evidence and exposition (gh comment/body files go to private scratch). Never
-# commit: a checked-in coverage seed defeats the fresh-install warm-up on cache
-# miss; test_slow_burn_tracker.py fails if any of these is tracked.
+# Slow-burn tracker runtime outputs (scripts/slow_burn_tracker.py writes these to the
+# working directory). Never commit: test_slow_burn_tracker.py fails if any is tracked.
 /slow-burn-ring.json
 /slow-burn-coverage.json
 /slow-burn-ring-prev.json
