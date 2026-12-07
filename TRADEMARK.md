@@ -6,7 +6,7 @@ The [BUSL-1.1 License](./LICENSE) in this repository applies **only to the sourc
 
 TWO Gaming LLC owns the following marks and brand assets, whether registered or unregistered:
 
-- The names **Together We Own**, **TWO** and **Owen**. TODO(owner): any logos or wordmarks.
+- The names **Together We Own**, **TWO** and **Owen**, and any TWO or Owen logos and wordmarks used with them.
 
 ## Forks and derivative projects
 
@@ -26,7 +26,9 @@ Using the two-bot-next name, wordmark, logo, icons, or branding in your own proj
 
 The only official two-bot-next websites and distributions are:
 
-- The TogetherWeOwn Discord server and [two.gg](https://two.gg). TODO(owner): other channels.
+- Websites: <https://togetherweown.com> and <https://two.gg>.
+- The TWO Discord server (<https://discord.gg/4GwEDNRTtx>).
+- Source code: the [TogetherWeOwn GitHub organization](https://github.com/TogetherWeOwn).
 
 ## Contact
 

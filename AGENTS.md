@@ -10,7 +10,6 @@ two-bot-next is the Together We Own Discord bot (Owen), written in Rust and run 
 - **One server.** Owen serves the Together We Own Discord server only; it is not a bot for other servers.
 - **Cheap to run.** One `lite` Container; a cost improvement that is worth doing is done now, even when today's saving is small.
 - **Measured.** Alerts, readiness and deploy-to-PR correlation tell us what changed and when.
-- TODO(owner): confirm the order of these priorities.
 
 ## A note from Ricky
 
@@ -94,7 +93,7 @@ Most code changes do not need an internal documentation change. Agents can read 
 - `crates/discord/`: Twilight gateway and REST adapters, event normalization, gateway recovery and action execution.
 - `crates/bot/`: the `two-bot` executable: gateway supervision, readiness endpoints, runtime wiring and website jobs.
 - `crates/store/`, `crates/sqlx/`, `crates/cutover/`: Postgres stores, the pinned SQLx wrapper, and cutover and backup helpers.
-- `crates/music-*`: the music worker (`music-worker`, `music-worker-dave`), audio pipeline and NNTune client.
+- `crates/music-*`: the music worker (`music-worker`, `music-worker-dave`), audio pipeline and music service client.
 - `crates/testsupport/`, `crates/voice-probe/`, `tests/`, `fuzz/`: test support, the voice probe, cross-crate tests and fuzz targets.
 - `wrangler/`: the Cloudflare Worker and Durable Object in front of the Container, with its own npm tests.
 - `sql/`, `migrations.lock`: schema and migrations shared with two-web-next.

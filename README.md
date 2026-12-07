@@ -33,7 +33,7 @@ intentions, not release commitments or live feature availability.
   readiness endpoints and runtime wiring.
 - **`two-bot-cutover` (`crates/cutover`)**: migration and backup helpers and shared
   settings persistence for the cutover.
-- **Music (`crates/music-*`)**: the music worker, its audio pipeline and the NNTune client,
+- **Music (`crates/music-*`)**: the music worker, its audio pipeline and the music service client,
   deployed by `deploy-music-staging.yml` and `deploy-music-production.yml`.
 - **`wrangler/`**: the Cloudflare Worker and Durable Object that route HTTP to the
   singleton `lite` Container and keep it alive on a 60-second schedule. The Rust process

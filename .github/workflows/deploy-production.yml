@@ -327,13 +327,11 @@ jobs:
           if enable_statbot_capture:
               if not re.fullmatch(r"[1-9][0-9]{0,19}", budget_run):
                   refuse("Statbot capture requires an exact main capture-budget run")
-              # TODO(owner): pipeline-benchmark.yml left with the old setup layer, so a
-              # Statbot capture deploy refuses here until it is restored or this gate changes.
               base = f"repos/{repo}/actions/runs/{budget_run}"
               budget = api(base, "the Statbot capture-budget run")
               if (budget.get("head_sha") != sha or budget.get("head_branch") != "main"
                       or budget.get("event") != "workflow_dispatch"
-                      or budget.get("path") != ".github/workflows/pipeline-benchmark.yml"
+                      or budget.get("path") != ".github/workflows/statbot-capture-budget.yml"
                       or budget.get("run_attempt") != 1 or budget.get("conclusion") != "success"
                       or (budget.get("head_repository") or {}).get("full_name") != repo):
                   refuse("Statbot capture-budget run does not qualify this exact source")

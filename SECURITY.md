@@ -37,7 +37,8 @@ SQLx upgrades.
 
 ## How to audit and triage
 
-- Name the precondition first. TODO(owner): which actors the report assumes (member, server staff, operator).
+- Name the precondition first: a server member, server staff (a moderator or staff role), a holder
+  of an internal-action signing key (two-web-next), or the operator.
 - Read tests and comments beside the code before calling a behaviour a defect.
   They show author intent and are evidence, not a decision: a test can pin a
   behaviour nobody chose, and a comment can be stale. Only this file and the
