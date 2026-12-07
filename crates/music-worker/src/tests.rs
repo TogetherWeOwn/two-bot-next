@@ -161,6 +161,33 @@ async fn discovery_fails_a_reply_queued_at_expiry() {
     assert!(matches!(late, Err(Failure::Socket)));
 }
 
+/// Everything the closure logs, as text.
+fn capture_log(run: impl FnOnce()) -> String {
+    use std::sync::{Arc, Mutex};
+
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(data)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let capture = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || Capture(capture.clone()))
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    let bytes = output.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
 #[test]
 fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
     let mut dave = e2ee::Dave::default();
@@ -258,8 +285,18 @@ fn dave_keys_through_the_fixture_session_and_follows_transitions() {
     assert!(dave.ready());
     assert!(matches!(dave.binary(29, &[0, 9, 2]), Err(Failure::Dave)));
     assert!(matches!(dave.binary(29, &[0]), Err(Failure::Protocol)));
-    // An established group refuses a welcome.
-    assert!(matches!(dave.binary(30, &[0, 9, 1]), Err(Failure::Dave)));
+    // An established group refuses a welcome, and the session closes with one
+    // fixed log line that carries none of the welcome.
+    let logged = capture_log(|| {
+        assert!(matches!(dave.binary(30, &[0, 9, 1]), Err(Failure::Dave)));
+    });
+    assert!(logged.contains("music dave welcome refused"), "{logged}");
+    assert!(!logged.contains("[0, 9, 1]"), "{logged}");
+    // A refused commit stays out of that line.
+    assert!(!capture_log(|| {
+        assert!(matches!(dave.binary(29, &[0, 9, 2]), Err(Failure::Dave)));
+    })
+    .contains("welcome"));
     // A nonzero transition pauses audio until op 22 names the same transition.
     assert!(dave.binary(27, &[1]).unwrap().is_some());
     let ready = dave.binary(29, &[0, 7, 1]).unwrap().unwrap();
@@ -582,6 +619,169 @@ async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
         !seen.ops.contains(&15),
         "a listener leaves relay delivery enabled"
     );
+}
+
+#[tokio::test]
+async fn listener_stop_and_a_resumable_close_ready_together_send_only_a_leave() {
+    use voice_server::{keyed, Step::*};
+    // The server stops the listener and closes its socket with a resumable code in one go.
+    // The listener reads either first, at random: repeat so both orders run. Either way it must
+    // leave once and never rejoin or resume.
+    for _ in 0..8 {
+        let script = |ready| keyed(ready, [Stop, Close(4015), Until]);
+        let run = voice_server::listen_until_stop_step(script).await;
+        assert_eq!(format!("{:?}", run.result), "Ok(0)");
+        assert_eq!(run.updates, [false]);
+        assert!(!run.stats.unobserved);
+        let seen = run.server.await.unwrap();
+        assert_eq!((seen.tokens.len(), seen.resume_ack), (1, None));
+        assert!(!seen.ops.contains(&7), "{:?}", seen.ops);
+    }
+}
+
+#[tokio::test]
+async fn listener_stops_crediting_an_ssrc_another_user_announces() {
+    use voice_server::{keyed, speaking, Step::*};
+    let gap = || Quiet(100);
+    let other = |ssrc: u32| Send(5, json!({"user_id": "99", "ssrc": ssrc, "speaking": 1}));
+    let script = |ready| {
+        keyed(
+            ready,
+            [
+                speaking(5),
+                gap(),
+                // An unrelated SSRC changes nothing.
+                other(77),
+                MediaFrom(5),
+                gap(),
+                // Another user taking the player's SSRC ends attribution; the join stays heard.
+                other(5),
+                gap(),
+                MediaFrom(5),
+                gap(),
+                // The player announcing it again restores attribution without a second credit.
+                speaking(5),
+                gap(),
+                MediaFrom(5),
+                Quiet(100),
+                Stop,
+                Until,
+            ],
+        )
+    };
+    let run = voice_server::listen_until_stop_step(script).await;
+    assert_eq!(format!("{:?}", run.result), "Ok(0)");
+    assert_eq!(run.stats.media_datagrams, 2);
+    assert_eq!(run.stats.heard_ssrcs, [5]);
+    run.server.await.unwrap();
+}
+
+#[tokio::test]
+async fn listener_never_credits_an_announced_ssrc_of_zero() {
+    use voice_server::{keyed, speaking, Step::*};
+    let gap = || Quiet(100);
+    let script = |ready| {
+        keyed(
+            ready,
+            [
+                speaking(0),
+                gap(),
+                // Media too short to name an SSRC reads as SSRC 0 too.
+                Media,
+                MediaFrom(0),
+                gap(),
+                speaking(5),
+                gap(),
+                MediaFrom(5),
+                Quiet(100),
+                Stop,
+                Until,
+            ],
+        )
+    };
+    let run = voice_server::listen_until_stop_step(script).await;
+    assert_eq!(format!("{:?}", run.result), "Ok(0)");
+    assert_eq!(run.stats.media_datagrams, 1);
+    assert_eq!(run.stats.heard_ssrcs, [5]);
+    run.server.await.unwrap();
+}
+
+#[tokio::test]
+async fn listener_gives_media_read_before_the_players_announcement_no_credit() {
+    use voice_server::{keyed, speaking, Step::*};
+    let gap = || Quiet(100);
+    // UDP first: the datagram is read before op 5 names its SSRC, so it is not counted or heard.
+    let early = |ready| {
+        keyed(
+            ready,
+            [
+                MediaFrom(5),
+                gap(),
+                speaking(5),
+                gap(),
+                MediaFrom(5),
+                gap(),
+                Stop,
+                Until,
+            ],
+        )
+    };
+    let run = voice_server::listen_until_stop_step(early).await;
+    assert_eq!(format!("{:?}", run.result), "Ok(0)");
+    assert_eq!(
+        (run.stats.media_datagrams, &run.stats.heard_ssrcs[..]),
+        (1, &[5][..])
+    );
+    run.server.await.unwrap();
+    // With no announcement at all, nothing is heard.
+    let never = |ready| {
+        keyed(
+            ready,
+            [MediaFrom(5), gap(), MediaFrom(5), gap(), Stop, Until],
+        )
+    };
+    let run = voice_server::listen_until_stop_step(never).await;
+    assert_eq!(format!("{:?}", run.result), "Ok(0)");
+    assert_eq!(
+        (run.stats.media_datagrams, run.stats.heard_ssrcs.len()),
+        (0, 0)
+    );
+    run.server.await.unwrap();
+}
+
+#[tokio::test]
+async fn discovery_datagrams_count_for_the_player_but_not_the_listener() {
+    use voice_server::{keyed_after, Step::*};
+    let player = |ready| keyed_after(ready, NoisyDiscover, [Frames(6), Until]);
+    let run = voice_server::play(player, true).await;
+    assert_eq!(format!("{:?}", run.result), "Ok(1)");
+    assert_eq!(run.stats.media_datagrams, 1);
+    run.server.await.unwrap();
+    let listener = |ready| keyed_after(ready, NoisyDiscover, [Quiet(100), Stop, Until]);
+    let run = voice_server::listen_until_stop_step(listener).await;
+    assert_eq!(format!("{:?}", run.result), "Ok(0)");
+    assert_eq!(run.stats.media_datagrams, 0);
+    run.server.await.unwrap();
+}
+
+#[test]
+fn counter_overflow_is_an_invalid_measurement() {
+    let mut stats = Stats::default();
+    stats.add_media(2);
+    stats.count_close_4017();
+    assert_eq!(
+        (stats.media_datagrams, stats.close_4017, stats.unobserved),
+        (2, 1, false)
+    );
+    stats.media_datagrams = u64::MAX;
+    stats.add_media(1);
+    assert_eq!((stats.media_datagrams, stats.unobserved), (u64::MAX, true));
+    let mut stats = Stats {
+        close_4017: u32::MAX,
+        ..Stats::default()
+    };
+    stats.count_close_4017();
+    assert_eq!((stats.close_4017, stats.unobserved), (u32::MAX, true));
 }
 
 #[tokio::test]
@@ -946,6 +1146,49 @@ async fn fixture_listener_counts_ingress_and_leaves_at_its_deadline() {
     // A missing setting connects nothing: a zero measurement.
     let missing = playback::listen(|_| None).await;
     assert!(matches!(missing, (Err(Failure::Config), Some(_))));
+}
+
+#[tokio::test]
+async fn listener_rejects_an_unbounded_duration_or_a_zero_player() {
+    let env = |seconds: &'static str, player: &'static str| {
+        move |key: &str| match key {
+            "MUSIC_GUILD_ID" | "MUSIC_CHANNEL_ID" => Some("5".into()),
+            "MUSIC_LISTEN_SECONDS" => Some(seconds.into()),
+            "MUSIC_LISTEN_FOR" => Some(player.into()),
+            _ => Some("token".into()),
+        }
+    };
+    // The staging job's two hours is the longest listen; zero and anything beyond are config errors.
+    for (seconds, player) in [
+        ("0", "6"),
+        ("7201", "6"),
+        ("18446744073709551615", "6"),
+        ("60", "0"),
+    ] {
+        let refused =
+            playback::listen_with(env(seconds, player), async |_, _, _, _, _, _| Ok(0)).await;
+        assert!(
+            matches!(refused, (Err(Failure::Config), Some(_))),
+            "{seconds} {player}"
+        );
+    }
+    let accepted = playback::listen_with(env("7200", "6"), async |_, _, _, _, _, _| Ok(0)).await;
+    assert!(matches!(accepted, (Ok(0), Some(_))), "{accepted:?}");
+}
+
+#[tokio::test]
+async fn listener_that_ends_unobserved_reports_why_instead_of_ok() {
+    let env = |key: &str| match key {
+        "MUSIC_LISTEN_SECONDS" => Some("1".into()),
+        _ => Some("6".into()),
+    };
+    // The leave was never confirmed: Ok(0) with null counters would hide the cause.
+    let lost = playback::listen_with(env, async |_, _, _, _, _, stats| {
+        stats.unobserved = true;
+        Ok(0)
+    })
+    .await;
+    assert!(matches!(lost, (Err(Failure::Unobserved), None)), "{lost:?}");
 }
 
 #[test]

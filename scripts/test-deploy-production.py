@@ -152,7 +152,7 @@ GATE = inline_script(GATE_STEP)
 
 CI_RUN_ID = 101
 CI_SUITE_ID = 201
-CHECK_IDS = {"ci-ok": 301, "worker check": 302, "check": 303}
+CHECK_IDS = {"Check": 301, "worker check": 302, "check": 303}
 
 
 def workflow_run(run_id=CI_RUN_ID, number=1, attempt=1, suite_id=CI_SUITE_ID,
@@ -187,8 +187,8 @@ def green():
         "compare-metrics": {"status": "ahead"},
         "ci-runs": {"total_count": 1, "workflow_runs": [workflow_run()]},
         "ci-run": workflow_run(),
-        "ci-jobs": {"total_count": 2, "jobs": [workflow_job(name) for name in ("ci-ok", "worker check")]},
-        "ci-ok": {"check_runs": [check_run("ci-ok")]},
+        "ci-jobs": {"total_count": 2, "jobs": [workflow_job(name) for name in ("Check", "worker check")]},
+        "Check": {"check_runs": [check_run("Check")]},
         "check": {"check_runs": [check_run("check")]},
         "worker check": {"check_runs": [check_run("worker check")]},
         "staging-all": {"total_count": 1, "workflow_runs": [staging_run()]},
@@ -474,10 +474,11 @@ class StaticGuardTests(unittest.TestCase):
     def test_actions_are_pinned_and_wrangler_matches_staging(self):
         uses = [line.split("uses:", 1)[1].split(" #", 1)[0].strip() for line in LINES if "uses:" in line]
         self.assertTrue(uses)
-        self.assertCountEqual([ref for ref in uses if ref.startswith("./")], RECOVERY_WORKFLOWS.values())
+        self.assertCountEqual([ref for ref in uses if ref.startswith("./")],
+                              [*RECOVERY_WORKFLOWS.values(), "./.github/workflows/staging-soak.yml"])
         for ref in uses:
             if ref not in RECOVERY_WORKFLOWS.values():
-                self.assertRegex(ref, r"^(?:\$/\.github/workflows/staging-soak\.yml$|[\w.-]+/[\w.-]+@[0-9a-f]{40}(?:,?\s|$))", ref)
+                self.assertRegex(ref, r"^(?:\./\.github/workflows/staging-soak\.yml$|[\w.-]+/[\w.-]+@[0-9a-f]{40}(?:,?\s|$))", ref)
         staging = {
             line.split("uses:", 1)[1].split()[0]
             for line in STAGING.read_text().splitlines() if WRANGLER_ACTION in line
@@ -609,6 +610,20 @@ class StaticGuardTests(unittest.TestCase):
             verify([], paired[:1], [], inactive)
         with self.assertRaisesRegex(event_social.GateError, "event_social_activation_requires_serving_off_version"):
             verify(paired, [], paired, active, activate=True)
+
+    def test_capture_flip_covers_every_flag_its_consumers_require(self):
+        # /stats registration and the event-store lag sampler gate on capture
+        # flags in the bot. If the protected flip leaves one off, the surface
+        # stays dark after a green capture release.
+        flag = re.compile(r'"(TWO_(?:EVENT_STORE|VOICE_PRESENCE)_[A-Z_]+)"')
+        stats = (ROOT / "crates/bot/src/home_stats_command.rs").read_text()
+        stats = stats[stats.index("fn capture_enabled"):stats.index("fn range")]
+        main = (ROOT / "crates/bot/src/main.rs").read_text()
+        sizing = main[main.index("let statbot_sizing"):main.index("let sizing_task")]
+        for name, source in (("/stats", stats), ("sizing sampler", sizing)):
+            required = set(flag.findall(source.replace("std::env::var(", "").replace(").ok().as_deref()", "")))
+            self.assertTrue(required, name)
+            self.assertLessEqual(required, event_social.MEASURED_CAPTURE_FLAGS, name)
 
     def test_statbot_capture_binding_gate(self):
         measured = sorted(event_social.MEASURED_CAPTURE_FLAGS)
@@ -1217,7 +1232,7 @@ class GuardBehaviourTests(unittest.TestCase):
                 self.assertEqual(query["app_id"], "15368")
                 self.assertEqual(query["filter"], "latest")
                 key = query["check_name"]
-            elif path == f"repos/{REPO}/actions/workflows/check.yml/runs":
+            elif path == f"repos/{REPO}/actions/workflows/ci.yml/runs":
                 self.assertEqual(query["head_sha"], downstream)
                 # Release evidence is main's push run, never a scheduled check run.
                 self.assertEqual(query["event"], "push")
@@ -1407,11 +1422,11 @@ class GuardBehaviourTests(unittest.TestCase):
                                    "staging_run_id": "501", "staging_attempt": "2"})
         self.assertIn("Takeover: on", summary)
         self.assertIn(SHA, summary)
-        self.assertIn("full `ci-ok` verdict", summary)
-        self.assertIn("green ci-ok", "\n".join(TOP["on"]))
+        self.assertIn("full `Check` verdict", summary)
+        self.assertIn("green Check", "\n".join(TOP["on"]))
         self.assertEqual(
             [query.get("check_name") for path, query in calls if path.endswith("/check-runs")],
-            ["ci-ok", "worker check"],
+            ["Check", "worker check"],
         )
 
     def test_reviewed_stage_selects_exact_serving_sha_and_latest_outcome(self):
@@ -1709,7 +1724,7 @@ class GuardBehaviourTests(unittest.TestCase):
                 self.assertRefused(self.guard(compare={"status": status}), "not an ancestor of origin/main")
 
     def test_missing_or_red_checks_are_refused(self):
-        for name in ("ci-ok", "worker check"):
+        for name in ("Check", "worker check"):
             for runs in ([], [check_run(name, conclusion="failure")],
                          [check_run(name, status="queued", conclusion=None)],
                          [check_run(name), check_run(name, conclusion="cancelled")],
@@ -1722,28 +1737,28 @@ class GuardBehaviourTests(unittest.TestCase):
     def test_incomplete_full_ci_verdict_is_refused_even_with_green_lint_worker_and_staging(self):
         # Lint and worker success cannot vouch for the moved Rust/DB lanes.
         bad_runs = [[]]
-        bad_runs += [[check_run("ci-ok", conclusion=conclusion)] for conclusion in (
+        bad_runs += [[check_run("Check", conclusion=conclusion)] for conclusion in (
             "failure", "cancelled", "skipped", "neutral", "timed_out", "action_required", "stale", None,
         )]
-        bad_runs += [[check_run("ci-ok", status=status, conclusion=conclusion)]
+        bad_runs += [[check_run("Check", status=status, conclusion=conclusion)]
                      for status in ("queued", "in_progress", None)
                      for conclusion in (None, "success")]
         for rollback in ("", VERSION):
             for runs in bad_runs:
                 with self.subTest(rollback=bool(rollback), runs=runs):
                     self.assertRefused(
-                        self.guard(rollback=rollback, **{"ci-ok": {"check_runs": runs}}),
-                        "`ci-ok` has no successful completed run",
+                        self.guard(rollback=rollback, **{"Check": {"check_runs": runs}}),
+                        "`Check` has no successful completed run",
                     )
 
     def test_latest_pending_or_red_verdict_cannot_be_hidden_by_an_older_green_run(self):
-        for latest in (check_run("ci-ok", status="in_progress", conclusion=None),
-                       check_run("ci-ok", conclusion="failure")):
+        for latest in (check_run("Check", status="in_progress", conclusion=None),
+                       check_run("Check", conclusion="failure")):
             with self.subTest(latest=latest):
                 # The API may return latest runs from more than one check suite.
                 self.assertRefused(
-                    self.guard(**{"ci-ok": {"check_runs": [check_run("ci-ok"), latest]}}),
-                    "`ci-ok` has no successful completed run",
+                    self.guard(**{"Check": {"check_runs": [check_run("Check"), latest]}}),
+                    "`Check` has no successful completed run",
                 )
 
     def test_old_green_cannot_hide_a_new_run_without_an_aggregate(self):
@@ -1758,7 +1773,7 @@ class GuardBehaviourTests(unittest.TestCase):
                         "ci-runs": {"total_count": 2, "workflow_runs": [workflow_run(), newer]},
                         "ci-run": newer,
                         "ci-jobs": {"total_count": 1, "jobs": [workflow_job("worker check", run_id=102)]},
-                    }), "check.yml latest run/attempt has no successful completed verdict")
+                    }), "ci.yml latest run/attempt has no successful completed verdict")
 
     def test_old_green_cannot_hide_a_new_attempt_without_an_aggregate(self):
         for rollback in ("", VERSION):
@@ -1768,7 +1783,7 @@ class GuardBehaviourTests(unittest.TestCase):
                     # The list response can lag; refresh the current attempt by run ID.
                     self.assertRefused(self.guard(rollback=rollback, **{
                         "ci-run": workflow_run(attempt=2, status=status, conclusion=conclusion),
-                    }), "check.yml latest run/attempt has no successful completed verdict")
+                    }), "ci.yml latest run/attempt has no successful completed verdict")
 
     def test_latest_green_run_and_attempt_pass_in_both_modes(self):
         latest = workflow_run(run_id=102, number=2, attempt=2, suite_id=202)
@@ -1780,11 +1795,11 @@ class GuardBehaviourTests(unittest.TestCase):
                     "ci-run": latest,
                     "ci-jobs": {"total_count": 2, "jobs": [
                         workflow_job(name, run_id=102, attempt=2, check_id=CHECK_IDS[name] + 100)
-                        for name in ("ci-ok", "worker check")
+                        for name in ("Check", "worker check")
                     ]},
                     **{name: {"check_runs": [check_run(name), check_run(
                         name, check_id=CHECK_IDS[name] + 100, suite_id=202,
-                    )]} for name in ("ci-ok", "worker check")},
+                    )]} for name in ("Check", "worker check")},
                 })
                 self.assertEqual(result[0], 0)
                 self.assertEqual(result[1]["mode"], "rollback" if rollback else "deploy")
@@ -1794,12 +1809,12 @@ class GuardBehaviourTests(unittest.TestCase):
 
     def test_old_check_evidence_cannot_stand_in_for_the_latest_attempt(self):
         for rollback in ("", VERSION):
-            for name in ("ci-ok", "worker check"):
+            for name in ("Check", "worker check"):
                 for key, bad in (("run_id", 100), ("run_attempt", 1), ("head_sha", "f" * 40),
                                  ("status", "in_progress"), ("conclusion", "failure"),
                                  ("check_run_url", None)):
                     with self.subTest(rollback=bool(rollback), name=name, key=key):
-                        jobs = [workflow_job(n, attempt=2) for n in ("ci-ok", "worker check")]
+                        jobs = [workflow_job(n, attempt=2) for n in ("Check", "worker check")]
                         next(job for job in jobs if job["name"] == name)[key] = bad
                         self.assertRefused(self.guard(rollback=rollback, **{
                             "ci-run": workflow_run(attempt=2),
@@ -1814,8 +1829,8 @@ class GuardBehaviourTests(unittest.TestCase):
                         }), f"`{name}` has no successful completed run")
 
     def test_missing_or_duplicate_required_attempt_jobs_are_refused(self):
-        for name in ("ci-ok", "worker check"):
-            other = "worker check" if name == "ci-ok" else "ci-ok"
+        for name in ("Check", "worker check"):
+            other = "worker check" if name == "Check" else "Check"
             for selected in ([], [workflow_job(name), workflow_job(name)]):
                 with self.subTest(name=name, count=len(selected)):
                     jobs = [workflow_job(other), *selected]
@@ -1824,11 +1839,11 @@ class GuardBehaviourTests(unittest.TestCase):
                     }), f"`{name}` has no successful completed job")
 
     def test_completed_run_without_current_aggregate_evidence_is_refused(self):
-        for name in ("ci-ok", "worker check"):
+        for name in ("Check", "worker check"):
             with self.subTest(name=name):
                 # Run status alone is not evidence: only the old check URL exists.
                 jobs = [workflow_job(n, check_id=CHECK_IDS[n] + (100 if n == name else 0))
-                        for n in ("ci-ok", "worker check")]
+                        for n in ("Check", "worker check")]
                 self.assertRefused(self.guard(**{
                     "ci-jobs": {"total_count": 2, "jobs": jobs},
                 }), f"`{name}` has no successful completed run")
@@ -1844,13 +1859,13 @@ class GuardBehaviourTests(unittest.TestCase):
                      {"total_count": 2, "workflow_runs": [workflow_run(conclusion="failure"),
                                                           workflow_run(run_id=102, number=2, event="schedule")]}):
             with self.subTest(runs=runs):
-                self.assertRefused(self.guard(**{"ci-runs": runs}), "check.yml")
+                self.assertRefused(self.guard(**{"ci-runs": runs}), "ci.yml")
         for key, bad in (("id", 102), ("head_sha", "f" * 40), ("run_number", 2),
                          ("run_attempt", None), ("check_suite_id", None)):
             with self.subTest(key=key):
                 self.assertRefused(self.guard(**{
                     "ci-run": {**workflow_run(), key: bad},
-                }), "could not verify the latest check.yml attempt")
+                }), "could not verify the latest ci.yml attempt")
         self.assertRefused(self.guard(**{
             "ci-jobs": {"total_count": 2, "jobs": []},
         }), "could not enumerate")
@@ -1861,10 +1876,10 @@ class GuardBehaviourTests(unittest.TestCase):
             "ci-runs": lambda path, query: {"total_count": 2, "workflow_runs": [
                 workflow_run() if query["page"] == "1" else newer,
             ]}, "ci-run": newer,
-        }), "check.yml latest run/attempt has no successful completed verdict")
+        }), "ci.yml latest run/attempt has no successful completed verdict")
         result = self.guard(**{
             "ci-jobs": lambda path, query: {"total_count": 2, "jobs": [
-                workflow_job("ci-ok" if query["page"] == "1" else "worker check"),
+                workflow_job("Check" if query["page"] == "1" else "worker check"),
             ]},
         })
         self.assertEqual(result[0], 0)
@@ -1887,12 +1902,12 @@ class GuardBehaviourTests(unittest.TestCase):
                 self.assertRefused(self.guard(**responses), "latest run/attempt changed during validation")
 
     def test_another_apps_green_verdict_cannot_authorize_production(self):
-        untrusted = check_run("ci-ok", app_id=12345)
-        for trusted in ([], [check_run("ci-ok", conclusion="failure")]):
+        untrusted = check_run("Check", app_id=12345)
+        for trusted in ([], [check_run("Check", conclusion="failure")]):
             with self.subTest(trusted=trusted):
                 self.assertRefused(
-                    self.guard(**{"ci-ok": {"check_runs": [untrusted, *trusted]}}),
-                    "`ci-ok` has no successful completed run",
+                    self.guard(**{"Check": {"check_runs": [untrusted, *trusted]}}),
+                    "`Check` has no successful completed run",
                 )
 
     def test_sha_without_a_successful_staging_deploy_is_refused(self):
@@ -2029,7 +2044,7 @@ class GuardBehaviourTests(unittest.TestCase):
             if path == f"repos/{REPO}/actions/runs/500/attempts/1/jobs":
                 return proof_jobs
             return {"total_count": 2,
-                    "jobs": [workflow_job(name) for name in ("ci-ok", "worker check")]}
+                    "jobs": [workflow_job(name) for name in ("Check", "worker check")]}
 
         responses = {"ci-run": ci_run, "ci-jobs": ci_jobs}
         result = self.guard(
@@ -2137,7 +2152,7 @@ class GuardBehaviourTests(unittest.TestCase):
             "expired": snapshot_responses(artifact=snapshot_artifact(expired=True)),
             "not main": snapshot_responses(artifact=snapshot_artifact(branch="feature")),
             "fork run": snapshot_responses(artifact=snapshot_artifact(head_repo=2)),
-            "other workflow": snapshot_responses(run=snapshot_origin_run(path=".github/workflows/check.yml")),
+            "other workflow": snapshot_responses(run=snapshot_origin_run(path=".github/workflows/ci.yml")),
             "pull request run": snapshot_responses(run=snapshot_origin_run(event="pull_request")),
             "run off main": snapshot_responses(run=snapshot_origin_run(branch="feature")),
             "fork head repo": snapshot_responses(run=snapshot_origin_run(repo="evil/two-bot-next")),
@@ -2322,7 +2337,7 @@ class GuardBehaviourTests(unittest.TestCase):
             "no successful completed verdict")
 
     def test_only_staging_completion_can_notify_production(self):
-        for path in ("", ".github/workflows/check.yml", ".github/workflows/other.yml"):
+        for path in ("", ".github/workflows/ci.yml", ".github/workflows/other.yml"):
             with self.subTest(path=path):
                 result = self.guard(event="workflow_run", sha="", run_sha=SHA,
                                     run_conclusion="success", run_path=path)
@@ -2619,7 +2634,7 @@ class GuardBehaviourTests(unittest.TestCase):
         self.assertIn("tooling/scripts/ci/roles_gate.py", roles_gate)
 
     def test_api_failures_fail_closed(self):
-        for key in ("compare", "ci-runs", "ci-run", "ci-jobs", "ci-ok", "worker check",
+        for key in ("compare", "ci-runs", "ci-run", "ci-jobs", "Check", "worker check",
                     "staging-all", "branches"):
             for broken in (failed_call(), "not json"):
                 with self.subTest(key=key, broken=broken):
@@ -3193,7 +3208,7 @@ class RenderTests(unittest.TestCase):
 
         def replay(enabled, trips):
             return {"backend": "pg", "disposable_databases_dropped": True,
-                    "capture": dict.fromkeys(("channel_activity", "voice_presence", "member_update"), enabled),
+                    "capture": dict.fromkeys(("channel_activity", "voice_presence", "member_update", "member_lifecycle"), enabled),
                     "total": {"events": 960, "db_round_trips": trips, "db_round_trips_per_event": trips / 960,
                               "sqlx_statements": trips - 960, "dispatch_commits": 960,
                               "capture_worker_commits": 0}}

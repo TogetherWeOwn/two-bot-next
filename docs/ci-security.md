@@ -227,8 +227,11 @@ The `CodeQL` workflow analyzes Rust and JavaScript/TypeScript on main when
 scanner inputs change and on the weekly schedule. Maintainers can dispatch it
 on main to refresh the baseline. The `Analyze (rust)` and
 `Analyze (javascript-typescript)` jobs upload results to GitHub code scanning.
-Switching off default setup ends its Actions, Python, and C/C++ CodeQL coverage
-on main and pull requests.
+Its jobs run only while the repository variable `CODEQL_ADVANCED_SETUP` is
+`true`. GitHub rejects advanced uploads while default setup is on, so the
+variable stays unset until the switch below. Default setup scans main and pull
+requests until then. Switching off default setup ends its Actions, Python, and
+C/C++ CodeQL coverage on main and pull requests.
 
 The dispatcher sends each ready PR head targeting main to `scan.yml` on the
 protected main branch of `TogetherWeOwn/two-bot-codeql-control`. Its scanner
@@ -253,9 +256,11 @@ blob is unchanged. GitHub code scanning receives every result.
    context and `integration_id: 6067693`. Verify that both native `CodeQL`
    rules, their thresholds, and the other required rules remain in force.
 3. Disable GitHub default setup and verify it returns `not-configured`. GitHub
-   rejects advanced CodeQL uploads while default setup is active. Set the
-   control repository variable `CODEQL_PUBLISHER_ENABLED` to `true` and read it
-   back. Dispatch missing runs for ready PRs, including the selected proof PR.
+   rejects advanced CodeQL uploads while default setup is active. Set this
+   repository's variable `CODEQL_ADVANCED_SETUP` and the control repository
+   variable `CODEQL_PUBLISHER_ENABLED` to `true` and read both back. Dispatch
+   `CodeQL` on main and confirm both `/language:*` analyses upload. Dispatch
+   missing runs for ready PRs, including the selected proof PR.
 4. On the proof PR's current head, confirm GitHub processed both SARIF uploads
    and lists the `/language:rust` and `/language:javascript-typescript`
    analyses. Confirm that GitHub reports a successful `Trusted CodeQL` check
@@ -267,6 +272,8 @@ blob is unchanged. GitHub code scanning receives every result.
 ### Restore default setup
 
 1. Disable the control publisher and verify the repository variable is off.
+   Delete this repository's `CODEQL_ADVANCED_SETUP` variable so the `CodeQL`
+   workflow stops before default setup returns.
 2. Restore the prior `protect-main` ruleset using the snapshot taken immediately
    before the switch. Check for unrelated ruleset changes before restoring and
    preserve them. Read back the live ruleset and verify that the cutover
@@ -377,8 +384,11 @@ environment-scoped with no repository-level fallback:
   staging account and is tracked in its own issue. The
   `qualify` check that proves `two-music-production` was never uploaded uses
   `PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN`, an account token with Workers
-  Metadata Read-Only and nothing else. Run a read and a write probe of every production
-  Worker with the staging token after any re-scope and expect 403 each time. A new staging Worker script, including
+  Metadata Read-Only and nothing else. `scripts/staging_token_boundary.py`
+  is the live negative test (production Workers must answer 403, staging 200;
+  it also reports the container read status as the residual; with the probe
+  token set it also probes every other Worker the account lists); run it
+  with the staging token after any re-scope. A new staging Worker script, including
   `two-bot-next-gradual-proof` for `gradual-promote-proof`, is not covered until
   the token's policy lists it, and a Worker's first workers.dev deploy needs the
   account subdomain read the token lacks. The offline regression
