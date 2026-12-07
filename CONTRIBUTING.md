@@ -109,6 +109,10 @@ hours later. A reply or a push in that time sends it back for another look.
 After it is closed, fix the problem and comment on the PR, or open a focused replacement PR that links
 the old one.
 
+## Licensing your contribution
+
+By opening a pull request, you confirm that the contribution is your own work or that you have the right to submit it, and you license it under the project's BUSL-1.1 license. You also grant TWO Gaming LLC the right to relicense it with the rest of **two-bot-next**, including when the project's license changes. Questions go to [legal@two.gg](mailto:legal@two.gg).
+
 ## Forks and branding
 
 If you want changes outside our scope, you are welcome to fork the BUSL-1.1-licensed source code. That license covers the source code only, not the **two-bot-next** name, wordmark, logos, or branding. Any fork or derivative project must use its own branding and make it unmistakably clear that it is unofficial and not affiliated with TWO Gaming LLC. Using our name, wordmark, logo, or branding without making it unmistakably clear that your project is unofficial, or indicating that an unofficial project is an official version of two-bot-next, is unlawful and will be pursued to the full extent of the law. Truthful, plain-text attribution is fine; see [TRADEMARK.md](./TRADEMARK.md).
