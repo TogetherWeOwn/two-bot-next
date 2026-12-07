@@ -4,7 +4,7 @@ Operator-facing single sheet for the 48-hour watch after production cutover.
 It enumerates the alerts that already exist, where to read each signal, and
 how a page reaches the on-call operator. It installs no monitor, adds no
 alert rule, and changes no threshold. Threshold budgets live in
-[production-deploy.md](production-deploy.md#signal-thresholds-budgets-and-rollback-triggers)
+[production-deploy.md](production-deploy.md)
 and [cutover.md](cutover.md#48-hour-watch); when this sheet disagrees with
 those, those win and this sheet is the one to fix.
 

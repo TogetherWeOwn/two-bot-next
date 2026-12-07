@@ -2982,7 +2982,7 @@ the running container keeps the sender it registered at startup.
 - **Stop the sender itself.** Use the protected
   [production deploy workflow](production-deploy.md#production-worker-deploy)
   (a Worker-only change, so it skips the
-  [shared production window](production-deploy.md#shared-bot-and-web-production-window)):
+  [shared production window](production-deploy.md)):
   its **Roll back** dispatch to a verified
   snapshot whose Worker version has neither binding, or a reviewed change
   that adds a protected off path. Verify that `/readyz` reports the expected build SHA and that the

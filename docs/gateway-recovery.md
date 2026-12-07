@@ -183,7 +183,7 @@ summary has no release-gate wiring.
 ### Recording endpoint-policy evidence
 
 Use the `gateway` signal on the existing
-[execution card](production-deploy.md#watch-rows-one-per-finding-and-per-checkpoint).
+[execution card](production-deploy.md).
 Reference the full reviewed revision and its verified serving identity (build ID,
 image digest, Container application and UTC window). The examples below are
 synthetic. Each row can be recorded as its evidence becomes available.

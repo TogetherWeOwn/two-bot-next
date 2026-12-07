@@ -19,7 +19,7 @@ Companion docs (normative on conflict — this sheet never overrides them):
   [watch-ack-owners.md](watch-ack-owners.md).
 - External check for a missing Worker/alarm: [watch-external-uptime.md](watch-external-uptime.md).
 - Watch header, rows, budgets (thresholds live here):
-  [production-deploy.md](production-deploy.md#48-hour-watch-log-tog-9699).
+  [production-deploy.md](production-deploy.md).
 - Handover checklist, paging chain, window boundaries:
   [cutover-watch-handover.md](cutover-watch-handover.md).
 - Rollback decider, triggers, ordered steps:
@@ -136,7 +136,7 @@ UTC in §6 and mark each later row `N/A: closed <UTC> evidence-complete`
 with no readyz, incident or verdict observation invented. The ``readyz`` +
 revision match cell comes from
 `scripts/cutover_watch_checkpoint.py` output (one call per checkpoint — see
-the [48-hour watch log](production-deploy.md#48-hour-watch-log-tog-9699)),
+the [48-hour watch log](production-deploy.md)),
 not hand-filled; the verdict, decider, and deadline cells stay human.
 
 | Checkpoint | UTC time | `readyz` + revision match | Open incidents (name or none) | Verdict | Decider | New deadline (EXTEND only) |

@@ -53,7 +53,7 @@ and refusal; an idle run has no health sample. Each probe fails on any check FAI
 or fence refusal. Production is passive: the prod job observes and alerts
 only, and never blocks a deploy. The production promotion reuses the same
 probe once as a baseline (see
-[production-deploy.md](production-deploy.md#regression-gate-against-production)):
+[production-deploy.md](production-deploy.md)):
 a journey failing on production lowers that baseline, it never blocks a deploy.
 
 ### Promotion prerequisite (removed)

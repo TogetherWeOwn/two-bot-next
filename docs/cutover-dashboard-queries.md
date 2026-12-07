@@ -120,7 +120,7 @@ can log it many times before a RESUME.)
 
 Sources: [gateway recovery](gateway-recovery.md),
 [container readiness](container-readiness.md),
-[production deploy watch](production-deploy.md#48-hour-watch-log-tog-9699).
+[production deploy watch](production-deploy.md).
 
 ## Panel 2 — DB-error signals and pool/job health
 

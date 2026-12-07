@@ -26,7 +26,7 @@ rollback triggers are covered by their own tabletop, not this page.
 
 First action is the same for every row: freeze all Next and web writers,
 keep the current gateway fenced, investigate. Each trigger below names the
-numeric budget in [production-deploy.md](production-deploy.md#signal-thresholds-budgets-and-rollback-triggers).
+numeric budget in [production-deploy.md](production-deploy.md).
 
 | Trigger | Runbook section | Expected outcome | Gap / TBD |
 |---|---|---|---|

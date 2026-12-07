@@ -24,7 +24,7 @@ evidence location, never in public GitHub or issue comments.
 - The production dispatch additionally needs a **production environment
   reviewer** approval on the exact guarded commit, unless the repository
   variable `PRODUCTION_AUTO_APPROVE` is `true` and the Environment has no
-  reviewers ([production-deploy.md](production-deploy.md#production_auto_approve)).
+  reviewers ([production-deploy.md](production-deploy.md)).
   The executor performs only separately authorized steps, one host step per
   operator handoff.
 

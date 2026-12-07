@@ -48,7 +48,7 @@ exposition shaped like §§6–7. No staging system was touched:
 ## Threshold comparison
 
 The signal-thresholds table in
-[production-deploy.md](production-deploy.md#signal-thresholds-budgets-and-rollback-triggers)
+[production-deploy.md](production-deploy.md)
 covers DB pool pressure only; it has no numeric row for `db_errors` or
 `send_admission_blocked`. The authoritative numbers for these two signals
 live in the alert-rules table in
