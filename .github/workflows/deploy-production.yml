@@ -20,8 +20,8 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/he
 # did not succeed. Manual dispatches (deploy, rollback, live-SHA takeover)
 # ignore both the disable and the hold, so recovery never waits on them. The
 # guard job refuses
-# a SHA that is not on main with a successful full `ci-ok` verdict and
-# `worker check` from the latest check.yml run/current attempt, plus a
+# a SHA that is not on main with a successful full `Check` verdict and
+# `worker check` from the latest ci.yml run/current attempt, plus a
 # successful deploy-staging run whose exact-SHA user-flow synthetic job
 # succeeded in the same attempt, except that a rollback (Worker version +
 # container image) never needs staging history, and a live-SHA takeover
@@ -56,7 +56,7 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/he
 # (Worker version AND container image) and still fails the run. Runbook:
 # docs/production-deploy.md.
 on:
-  workflow_run: # zizmor: ignore[dangerous-triggers] promotion notifier only: the guard re-resolves the SHA from the API and refuses unless it is on origin/main with green ci-ok, worker check and a successful deploy-staging run, in the protected production Environment
+  workflow_run: # zizmor: ignore[dangerous-triggers] promotion notifier only: the guard re-resolves the SHA from the API and refuses unless it is on origin/main with green Check, worker check and a successful deploy-staging run, in the protected production Environment
     workflows: [deploy-staging]
     types: [completed]
     branches: [main]
@@ -68,7 +68,7 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: "Full 40-hex commit on main with green ci-ok and worker check in the latest CI attempt, plus deploy-staging (waived for rollback and for allow_unstaged live-SHA redeploys). Empty promotes the commit of the latest successful deploy-staging run on main"
+        description: "Full 40-hex commit on main with green Check and worker check in the latest CI attempt, plus deploy-staging (waived for rollback and for allow_unstaged live-SHA redeploys). Empty promotes the commit of the latest successful deploy-staging run on main"
         required: false
         type: string
         default: ""
@@ -144,13 +144,13 @@ concurrency:
 jobs:
   guard:
     name: sha guard
-    # Runner routing: see the note on `check` in check.yml.
+    # Runner routing: see the note on `check` in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read # compare API: ancestry of the SHA on main
       actions: read # deploy-staging runs and the Environment's protection
-      checks: read # full `ci-ok` verdict and `worker check` runs on the SHA
+      checks: read # full `Check` verdict and `worker check` runs on the SHA
     outputs:
       sha: ${{ steps.guard.outputs.sha }}
       mode: ${{ steps.guard.outputs.mode }}
@@ -263,10 +263,10 @@ jobs:
           mode = "rollback" if version else "deploy"
           auto_approve = os.environ.get("AUTO_APPROVE") == "true"
           # Only GitHub Actions may vouch for a check run: another app with
-          # checks:write could otherwise post a green run named `ci-ok`.
-          # `check` is lint-only; `ci-ok` gates all selected test lanes too.
+          # checks:write could otherwise post a green run named `Check`.
+          # `Check` (ci.yml) passes only when every CI job passed or was rightly skipped.
           ACTIONS_APP_ID = "15368"
-          REQUIRED_CHECKS = ("ci-ok", "worker check")
+          REQUIRED_CHECKS = ("Check", "worker check")
 
           def refuse(reason):
               print(f"::error::Refusing production {mode}: {reason}")
@@ -331,7 +331,7 @@ jobs:
               budget = api(base, "the Statbot capture-budget run")
               if (budget.get("head_sha") != sha or budget.get("head_branch") != "main"
                       or budget.get("event") != "workflow_dispatch"
-                      or budget.get("path") != ".github/workflows/pipeline-benchmark.yml"
+                      or budget.get("path") != ".github/workflows/statbot-capture-budget.yml"
                       or budget.get("run_attempt") != 1 or budget.get("conclusion") != "success"
                       or (budget.get("head_repository") or {}).get("full_name") != repo):
                   refuse("Statbot capture-budget run does not qualify this exact source")
@@ -556,14 +556,14 @@ jobs:
               refuse(f"could not enumerate {what}; failing closed")
 
           def latest_ci(pending_skips=False):
-              # ci-ok is created only after its needs finish. Name-only queries
+              # Check is created only after its needs finish. Name-only queries
               # can still return an old green aggregate during a newer run.
               # Run numbers stay fixed on rerun; run_attempt increments:
               # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
               # Only main's push run is release evidence: the daily schedule
               # diffs main against itself, so it must never stand in for it.
               runs = collection(
-                  f"repos/{repo}/actions/workflows/check.yml/runs", "check.yml runs",
+                  f"repos/{repo}/actions/workflows/ci.yml/runs", "ci.yml runs",
                   "workflow_runs", head_sha=sha, event="push",
               )
               if not runs or any(
@@ -572,18 +572,18 @@ jobs:
                       for key in ("id", "run_number")
                   ) for run in runs
               ):
-                  refuse(f"check.yml has no verifiable latest run on {sha}")
+                  refuse(f"ci.yml has no verifiable latest run on {sha}")
               newest = max(runs, key=lambda run: (run["run_number"], run["id"]))
-              current = api(f"repos/{repo}/actions/runs/{newest['id']}", "the latest check.yml attempt")
+              current = api(f"repos/{repo}/actions/runs/{newest['id']}", "the latest ci.yml attempt")
               if any(current.get(key) != newest.get(key) for key in ("id", "run_number", "head_sha")) or any(
                   type(current.get(key)) is not int or current[key] <= 0
                   for key in ("run_attempt", "check_suite_id")
               ):
-                  refuse("could not verify the latest check.yml attempt; failing closed")
+                  refuse("could not verify the latest ci.yml attempt; failing closed")
               if pending_skips and current.get("status") != "completed":
-                  skip_green("ci-pending", "check.yml is still running on this SHA; the daily backstop retries")
+                  skip_green("ci-pending", "ci.yml is still running on this SHA; the daily backstop retries")
               if current.get("status") != "completed" or current.get("conclusion") != "success":
-                  refuse(f"check.yml latest run/attempt has no successful completed verdict on {sha}")
+                  refuse(f"ci.yml latest run/attempt has no successful completed verdict on {sha}")
               return current
 
           # Automatic runs skip green while CI is still running (the 10-20
@@ -594,7 +594,7 @@ jobs:
           # https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-specific-workflow-run-attempt
           jobs = collection(
               f"repos/{repo}/actions/runs/{ci['id']}/attempts/{ci['run_attempt']}/jobs",
-              "the latest check.yml attempt's jobs", "jobs",
+              "the latest ci.yml attempt's jobs", "jobs",
           )
           for name in REQUIRED_CHECKS:
               selected = [job for job in jobs if job.get("name") == name]
@@ -604,7 +604,7 @@ jobs:
                   or job.get("status") != "completed" or job.get("conclusion") != "success"
                   for job in selected
               ):
-                  refuse(f"`{name}` has no successful completed job in the latest check.yml attempt")
+                  refuse(f"`{name}` has no successful completed job in the latest ci.yml attempt")
               runs = api(
                   f"repos/{repo}/commits/{sha}/check-runs", f"the `{name}` check runs",
                   check_name=name, app_id=ACTIONS_APP_ID, filter="latest", per_page="100",
@@ -618,7 +618,7 @@ jobs:
                   run.get("status") != "completed" or run.get("conclusion") != "success"
                   for run in bound
               ):
-                  refuse(f"`{name}` has no successful completed run on {sha} bound to the latest check.yml attempt")
+                  refuse(f"`{name}` has no successful completed run on {sha} bound to the latest ci.yml attempt")
 
           # A rollback must never depend on staging history: its only
           # requirements are the version that previously ran in prod (restored
@@ -836,7 +836,7 @@ jobs:
           # Refuse a new run/rerun that appeared while the other guards were read.
           fresh = latest_ci()
           if any(fresh[key] != ci[key] for key in ("id", "run_attempt", "check_suite_id")):
-              refuse("check.yml latest run/attempt changed during validation; retry after CI completes")
+              refuse("ci.yml latest run/attempt changed during validation; retry after CI completes")
 
           SOAK_SECONDS = 1800
 
@@ -975,10 +975,10 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write(
                   f"### Production {mode} guard passed\n\n"
-                  f"- SHA: `{sha}` (on main; full `ci-ok` verdict and `worker check` green"
+                  f"- SHA: `{sha}` (on main; full `Check` verdict and `worker check` green"
                   + ("; deploy-staging green" if needs_staging else "; staging history waived")
                   + ")\n"
-                  f"- Full CI: check.yml run `{ci['id']}`, attempt `{ci['run_attempt']}` (latest, completed/success)\n"
+                  f"- Full CI: ci.yml run `{ci['id']}`, attempt `{ci['run_attempt']}` (latest, completed/success)\n"
                   + (
                       f"- Staging user-flow synthetic: green on `{sha}` in deploy-staging run "
                       f"`{staging_run['id']}`, attempt `{staging_run['run_attempt']}`\n"
@@ -1032,7 +1032,7 @@ jobs:
     permissions:
       contents: read
     environment: production-migrate-plan
-    # Runner routing: see the note on `check` in check.yml.
+    # Runner routing: see the note on `check` in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
@@ -1139,7 +1139,7 @@ jobs:
     permissions:
       contents: read
     environment: production-migrate-plan
-    # Runner routing: see the note on `check` in check.yml.
+    # Runner routing: see the note on `check` in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
@@ -1215,7 +1215,7 @@ jobs:
     permissions:
       contents: read
       actions: read # deploy-staging runs: which build the serving revision still promotes
-    uses: $/.github/workflows/staging-soak.yml
+    uses: ./.github/workflows/staging-soak.yml
     with:
       sha: ${{ needs.guard.outputs.sha }}
       auto: ${{ needs.guard.outputs.auto }}
@@ -1277,7 +1277,7 @@ jobs:
     permissions:
       contents: read # compare API: whether the live revision contains the target
       actions: read # workflow runs: whether an operator dispatch is active
-    # Runner routing: see the note on `check` in check.yml.
+    # Runner routing: see the note on `check` in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -1734,7 +1734,7 @@ jobs:
       group: ${{ inputs.release_plan_run_id != '' && format('deploy-production-release-job-{0}', github.run_id) || github.run_attempt != 1 && needs.guard.outputs.mode != 'rollback' && needs.guard.outputs.allow_unstaged != 'true' && format('deploy-production-refused-{0}-{1}', github.run_id, github.run_attempt) || 'deploy-production' }}
       cancel-in-progress: false
       queue: max
-    # Runner routing: see the note on `check` in check.yml.
+    # Runner routing: see the note on `check` in ci.yml.
     runs-on: ubuntu-latest
     # Sized for the worst case: a ~442 s deploy, a failing readyz gate
     # (~15 min of polls), the error-rate gate (~4 min of live scrapes) and

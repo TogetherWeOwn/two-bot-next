@@ -58,7 +58,7 @@
 mod moderation;
 mod windows;
 
-pub use moderation::sweep as run_moderation_retention;
+pub use moderation::{sweep as run_moderation_retention, ModerationSweep};
 pub(crate) use windows::pg_cutoff;
 pub use windows::V12Cutover;
 use windows::{AUDIT, DETAIL, RAW};
@@ -107,6 +107,12 @@ const MAX_RAW_EXPIRY_BATCHES_PER_RUN: usize = 6;
 /// stored before the producer values were pinned.
 const FUNNEL_VOICE_EVENT_TYPES: &str =
     "'voice_session_start', 'voice_session_end', 'voice_session_started', 'voice_session_ended'";
+/// `operational_audit_log.event_kind` values written by
+/// `classify_voice_boundary` for voice join, leave and move. Privacy Policy
+/// Version 11 promised 30 days for raw voice-state records, so voice-boundary
+/// entries collected before v12 keep [`VOICE_RAW_RETENTION_DAYS`] rather than
+/// the 45-day operational window.
+const AUDIT_VOICE_BOUNDARY_KINDS: &str = "'voice_join', 'voice_leave', 'voice_move'";
 /// `event_store.event_type` for raw presence captures (Discord dispatch name).
 const CAPTURE_PRESENCE: &str = "PRESENCE_UPDATE";
 /// `event_store.event_type` values for raw voice captures, including the
@@ -1246,17 +1252,45 @@ pub async fn handle_guild_delete(
     Ok(true)
 }
 
+/// Advisory-lock key for one guild's rejoin fence. The rejoin and the Execute
+/// drain's [`purge_guild`] both derive it, so it is the only coordination
+/// that does not queue behind the pass's table locks.
+const REJOIN_FENCE_KEY: &str = "retention_guild_rejoin:";
+
 /// Cancel a queued guild purge (e.g. on `GUILD_CREATE`/rejoin before the next
 /// run). Returns true when a queued purge was removed; the guild's rows are
 /// left untouched. Wire this to the gateway rejoin path alongside
 /// [`handle_guild_delete`].
+///
+/// The rejoin takes the guild's transaction-scoped advisory fence before its
+/// DELETE. An Execute pass holds `SHARE ROW EXCLUSIVE` on the queue, so the
+/// DELETE can wait behind a running pass while `purge_guild` still sees the
+/// queue row; the fence is acquired without waiting on that table lock, so
+/// `purge_guild` skips the guild instead of purging a guild that has already
+/// rejoined. A rejoin that finds the fence held by a running pass that purged
+/// the guild waits for that pass to commit and then removes nothing; if the
+/// pass deferred or rolled back, the fence is released and the rejoin dequeues
+/// the guild.
+///
+/// Bound: the fence lasts only while the rejoin's DELETE waits, at most the
+/// connection's `statement_timeout`. A rejoin that times out behind a pass
+/// slower than that releases the fence, and the pass can still purge the guild;
+/// the gateway then holds the cursor and replays the rejoin. A lasting rejoin
+/// marker in a table the pass does not lock would close that gap.
 pub async fn cancel_guild_purge(pool: &PgPool, guild_id: &str) -> Result<bool, sqlx::Error> {
     validate_snowflake(guild_id)?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || $2, 0))")
+        .bind(REJOIN_FENCE_KEY)
+        .bind(guild_id)
+        .execute(&mut *tx)
+        .await?;
     let removed = sqlx::query("DELETE FROM retention_guild_purge_queue WHERE guild_id = $1")
         .bind(guild_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+    tx.commit().await?;
     Ok(removed > 0)
 }
 
@@ -1554,8 +1588,14 @@ fn guild_projection_time_exclusions(table: &str, first_placeholder: usize) -> Ve
             ),
             VOICE_RAW_RETENTION_DAYS,
         )],
+        // Dry-run projection with v12 inactive: the v11 policy holds, so voice
+        // boundaries use the raw voice window like the Execute predicate.
         "operational_audit_log" => vec![(
-            format!("occurred_at < now() - make_interval(days => ${first_placeholder})"),
+            format!(
+                "CASE WHEN event_kind IN ({AUDIT_VOICE_BOUNDARY_KINDS})
+                THEN occurred_at < now() - make_interval(days => {VOICE_RAW_RETENTION_DAYS})
+                ELSE occurred_at < now() - make_interval(days => ${first_placeholder}) END"
+            ),
             AUDIT_CACHE_RETENTION_DAYS,
         )],
         "event_voice_sessions" => vec![(
@@ -1605,8 +1645,14 @@ fn window_predicate(table: &str, days: &str, effective: &str) -> String {
         "operational_audit_log" => {
             let cohort = "LEAST(occurred_at, created_at)";
             let age = AUDIT.predicate("occurred_at", cohort, &daily, effective);
+            // Voice boundaries collected before v12 (or while v12 is inactive,
+            // so the v11 policy holds) keep the 30-day raw voice promise.
+            let voice = format!("now() - make_interval(days => {VOICE_RAW_RETENTION_DAYS})");
             format!(
                 "CASE WHEN event_kind = 'moderation_action' THEN {age}
+                WHEN event_kind IN ({AUDIT_VOICE_BOUNDARY_KINDS})
+                    AND ({effective}::timestamptz IS NULL OR {cohort} < {effective})
+                THEN occurred_at < {voice}
                 ELSE occurred_at < {daily} END"
             )
         }
@@ -1702,6 +1748,8 @@ async fn guild_purge_waits_for_deletions(
 /// fences, so a late completion cannot recreate them after dequeue.
 /// Re-checks the queue row under the caller's lock: a guild whose purge was
 /// cancelled via [`cancel_guild_purge`] (rejoin before the run) keeps its rows.
+/// Also skips a guild whose rejoin holds the advisory fence (its queue DELETE is
+/// still waiting behind this pass's table lock), leaving it queued and untouched.
 /// Refuses before the guild-purge DELETEs while any replay guard is unresolved
 /// anywhere in the guild (see `has_unresolved_guild_guards` in
 /// `crate::member_erasure`, which takes no member exclusions): the purge keeps
@@ -1730,6 +1778,21 @@ async fn purge_guild(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     guild_id: &str,
 ) -> Result<u64, sqlx::Error> {
+    // Rejoin fence: a `GUILD_CREATE` ordered before this drain holds the
+    // guild's advisory lock while its queue DELETE waits on this pass's table
+    // lock (bounded by its `statement_timeout`). Skip such a guild, leaving it
+    // queued for the rejoin to dequeue; holding the lock to commit makes a
+    // later rejoin wait out the purge.
+    let fenced: bool =
+        sqlx::query_scalar("SELECT NOT pg_try_advisory_xact_lock(hashtextextended($1 || $2, 0))")
+            .bind(REJOIN_FENCE_KEY)
+            .bind(guild_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    if fenced {
+        tracing::info!(guild_id = %guild_id, "retention guild purge skipped, rejoin in flight");
+        return Ok(0);
+    }
     let still_queued: Option<String> =
         sqlx::query_scalar("SELECT guild_id FROM retention_guild_purge_queue WHERE guild_id = $1")
             .bind(guild_id)
@@ -2422,6 +2485,14 @@ mod ledger_tests {
                 .expect("operational_audit_log needs a projection exclusion");
         assert!(audit_condition.contains("$2"), "{audit_condition}");
         assert_eq!(audit_days, AUDIT_CACHE_RETENTION_DAYS);
+        assert!(
+            audit_condition.contains("'voice_join', 'voice_leave', 'voice_move'"),
+            "{audit_condition}"
+        );
+        assert!(
+            audit_condition.contains(&format!("days => {VOICE_RAW_RETENTION_DAYS}")),
+            "{audit_condition}"
+        );
 
         let (attendance_condition, attendance_days) =
             guild_projection_time_exclusions("event_voice_sessions", 2)

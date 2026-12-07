@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_websockets::{CloseCode, Message, ServerBuilder, WebSocketStream};
-use two_bot_voice_probe::discovery::encode_response;
+use two_bot_voice_probe::discovery::{encode_response, DISCOVERY_LEN};
 
 pub const SSRC: u32 = 9;
 pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
@@ -39,6 +39,10 @@ pub enum Step {
     Expect(u8),
     /// Answer IP discovery.
     Discover,
+    /// Answer IP discovery after one unattributed media datagram.
+    NoisyDiscover,
+    /// Stop the listener, as its own caller would.
+    Stop,
     /// Send one inbound media datagram to the worker.
     Media,
     /// Send one inbound RTP datagram with this SSRC.
@@ -55,6 +59,8 @@ pub enum Step {
     Ping,
     /// Close the WebSocket with this code.
     Close(u16),
+    /// Pause this many milliseconds before the next step.
+    Sleep(u64),
     /// Keep the connection open without reading it again.
     Hold,
     /// Read, acknowledge heartbeats and count RTP until the worker closes the connection.
@@ -65,6 +71,7 @@ pub struct VoiceServer {
     listener: TcpListener,
     udp: UdpSocket,
     pub endpoint: String,
+    stop: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 /// Opcodes the worker sent, in order, and RTP datagrams received.
@@ -101,6 +108,7 @@ impl VoiceServer {
             listener,
             udp,
             endpoint,
+            stop: None,
         }
     }
 
@@ -136,10 +144,29 @@ impl VoiceServer {
                 }
                 Step::Expect(op) => while read(ws.as_mut().unwrap(), &mut seen).await != op {},
                 Step::Discover => {
-                    let (_, from) = self.udp.recv_from(&mut datagram).await.unwrap();
+                    // Skip RTP and keepalives that an earlier session left in the socket.
+                    let from = loop {
+                        let (size, from) = self.udp.recv_from(&mut datagram).await.unwrap();
+                        if size == DISCOVERY_LEN {
+                            break from;
+                        }
+                    };
                     worker = Some(from);
                     let reply = encode_response(SSRC, from);
                     self.udp.send_to(&reply, from).await.unwrap();
+                }
+                Step::NoisyDiscover => {
+                    let (_, from) = self.udp.recv_from(&mut datagram).await.unwrap();
+                    worker = Some(from);
+                    self.udp
+                        .send_to(&[0x80, 0x78, 0, 1, 0, 0, 0, 0], from)
+                        .await
+                        .unwrap();
+                    let reply = encode_response(SSRC, from);
+                    self.udp.send_to(&reply, from).await.unwrap();
+                }
+                Step::Stop => {
+                    let _ = self.stop.as_ref().unwrap().send(true);
                 }
                 Step::Media => {
                     let media = [0x80, 0x78, 0, 1, 0, 0, 0, 0];
@@ -198,6 +225,9 @@ impl VoiceServer {
                     let code = CloseCode::try_from(code).unwrap();
                     let ws = ws.as_mut().unwrap();
                     ws.send(Message::close(Some(code), "")).await.unwrap();
+                }
+                Step::Sleep(ms) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                 }
                 Step::Hold => {
                     std::future::pending::<()>().await;
@@ -270,12 +300,21 @@ pub fn join_at(endpoint: &str) -> crate::voice::Join {
 
 /// The server's script up to a keyed DAVE session, then `then`.
 pub fn keyed(ready: Value, then: impl IntoIterator<Item = Step>) -> Vec<Step> {
+    keyed_after(ready, Step::Discover, then)
+}
+
+/// Like `keyed`, answering IP discovery with `discover`.
+pub fn keyed_after(
+    ready: Value,
+    discover: Step,
+    then: impl IntoIterator<Item = Step>,
+) -> Vec<Step> {
     use Step::*;
     let script = [
         Accept,
         Expect(0),
         Send(2, ready),
-        Discover,
+        discover,
         Expect(1),
         Send(4, key()),
         Expect(26),
@@ -351,13 +390,32 @@ pub async fn play(script: impl FnOnce(Value) -> Vec<Step>, confirm: bool) -> Pla
 
 /// Listen (`Role::Listen`) against `script` until `stop_after`, with the leave confirmed at once.
 pub async fn listen(script: impl FnOnce(Value) -> Vec<Step>, stop_after: u64) -> Played {
+    listen_stopped(script, Some(stop_after)).await
+}
+
+/// Listen until `Step::Stop` in the script stops it.
+pub async fn listen_until_stop_step(script: impl FnOnce(Value) -> Vec<Step>) -> Played {
+    listen_stopped(script, None).await
+}
+
+async fn listen_stopped(
+    script: impl FnOnce(Value) -> Vec<Step>,
+    stop_after: Option<u64>,
+) -> Played {
     music_worker_dave::use_fixture().unwrap();
-    let server = VoiceServer::bind().await;
+    let mut server = VoiceServer::bind().await;
     let join = join_at(&server.endpoint);
     let script = script(server.ready());
+    let (stopper, stop) = tokio::sync::watch::channel(false);
+    let stopper = match stop_after {
+        Some(ms) => Some((ms, stopper)),
+        None => {
+            server.stop = Some(stopper);
+            None
+        }
+    };
     let server = tokio::spawn(server.run(script));
     let (left, departure) = tokio::sync::watch::channel(false);
-    let (stopper, stop) = tokio::sync::watch::channel(false);
     let updates = std::cell::RefCell::new(Vec::new());
     let mut stats = crate::Stats::default();
     let role = crate::voice::Role::Listen(stop, PLAYER);
@@ -368,8 +426,11 @@ pub async fn listen(script: impl FnOnce(Value) -> Vec<Step>, stop_after: u64) ->
         Ok(())
     });
     let stopping = async {
-        tokio::time::sleep(std::time::Duration::from_millis(stop_after)).await;
-        let _ = stopper.send(true);
+        if let Some((ms, stopper)) = stopper {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            let _ = stopper.send(true);
+            std::future::pending::<()>().await;
+        }
         std::future::pending::<()>().await;
     };
     let timeout = std::time::Duration::from_secs(10);

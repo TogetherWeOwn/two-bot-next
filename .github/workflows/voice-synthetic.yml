@@ -11,7 +11,7 @@ name: voice-synthetic
 #     synthetic fails the staging deploy and blocks promotion to production);
 #   - by hand.
 # On pull requests only the offline suite runs, and only when voice inputs
-# change (check.yml, job-inputs `voice`): a PR's code is not on staging yet.
+# change (ci.yml): a PR's code is not on staging yet.
 #
 # Its only binding is the `voice-synthetic` environment secret
 # TWO_VOICE_SYNTHETIC_BOT_TOKEN (main-only deployment branches, no reviewer:
@@ -168,7 +168,7 @@ jobs:
       contents: read
     if: github.ref == 'refs/heads/main' && (!inputs.deploy_staging_call || github.run_attempt == 1)
     environment: voice-synthetic
-    # Runner routing: see the note on `check` in check.yml.
+    # Runner routing: see the note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 13
     outputs: {exercised: "${{ steps.voice.outputs.exercised }}"}

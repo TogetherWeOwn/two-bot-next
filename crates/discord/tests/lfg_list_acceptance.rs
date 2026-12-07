@@ -10,7 +10,7 @@ use std::panic::AssertUnwindSafe;
 use twilight_model::{application::interaction::Interaction, guild::Permissions};
 use two_bot_core::{
     backup::guild_config::{LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID},
-    commands::PERM_MANAGE_EVENTS,
+    commands::{CommandOptionType, PERM_MANAGE_EVENTS},
     lfg_list::PILOT_REFUSAL,
     InteractionRouter, RouterGates,
 };
@@ -326,23 +326,29 @@ fn ids(content: &str) -> Vec<String> {
 }
 
 fn cursor(content: &str) -> Option<String> {
-    content.split_once("/lfg-list cursor:").map(|(_, tail)| {
-        let token = tail
-            .split(|c: char| c == '`' || c.is_whitespace())
-            .next()
-            .expect("cursor token");
-        assert!(
-            !token.is_empty() && token.len() <= 512,
-            "usable bounded continuation"
-        );
-        assert!(
-            token
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
-            "copyable opaque token"
-        );
-        token.to_owned()
-    })
+    cursor_for(content, "lfg-list")
+}
+
+fn cursor_for(content: &str, command: &str) -> Option<String> {
+    content
+        .split_once(&format!("/{command} cursor:"))
+        .map(|(_, tail)| {
+            let token = tail
+                .split(|c: char| c == '`' || c.is_whitespace())
+                .next()
+                .expect("cursor token");
+            assert!(
+                !token.is_empty() && token.len() <= 512,
+                "usable bounded continuation"
+            );
+            assert!(
+                token
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
+                "copyable opaque token"
+            );
+            token.to_owned()
+        })
 }
 
 fn assert_rows(reply: &Reply, expected: &[&str]) {
@@ -787,6 +793,9 @@ async fn regular_member_finds_and_joins_the_original_pilot_post() {
         let defs = runtime.router.publish_set(&[]).expect("pilot registry");
         let find = defs.iter().find(|def| def.name == "lfg-find").expect("member command");
         assert_eq!(find.default_member_permissions, None);
+        assert!(find.options.iter().any(|option| option.name == "upcoming"
+            && option.kind == CommandOptionType::Boolean.as_u8()
+            && option.required != Some(true)));
         assert!(!defs.iter().any(|def| def.name == "rsvp" || def.name == "lfg-edit"));
         seed(pool, "pilot", LIVE_GUILD_ID, CHANNEL, Some("8000"), "Pilot raid").await;
         sqlx::query("INSERT INTO lfg_roles (lfg_id,role_key,label,slots,position) VALUES ('pilot','tank','Tank',2,0)")
@@ -835,6 +844,159 @@ async fn regular_member_finds_and_joins_the_original_pilot_post() {
         assert_eq!(signups.first().map(|signup| signup.user_id.as_str()), Some("3333"));
         mock.shutdown().await;
     })).await;
+}
+
+async fn pilot_reply(runtime: &InteractionRuntime, mock: &MockRest, wire: Value) -> String {
+    let before = mock.requests().len();
+    invoke_pilot(runtime, wire).await;
+    let requests = mock.requests();
+    assert_eq!(requests.len(), before + 1);
+    let request = &requests[before];
+    assert_eq!(request.method, "POST");
+    assert!(request.path.starts_with("/api/v10/interactions/"));
+    assert!(request.path.ends_with("/callback"));
+    let reply = body(request);
+    assert_eq!(reply["type"], 4);
+    assert_eq!(reply["data"]["flags"], 64);
+    assert_eq!(reply["data"]["allowed_mentions"]["parse"], json!([]));
+    reply["data"]["content"]
+        .as_str()
+        .expect("private reply")
+        .to_owned()
+}
+
+#[tokio::test]
+async fn upcoming_pilot_filters_before_pagination_and_keeps_scope() {
+    with_database(|pool| {
+        Box::pin(async move {
+            for n in 0..11 {
+                seed(
+                    pool,
+                    &format!("p-{n:02}"),
+                    LIVE_GUILD_ID,
+                    CHANNEL,
+                    Some(&(8100 + n).to_string()),
+                    "Pilot game",
+                )
+                .await;
+            }
+            sqlx::query(
+                "UPDATE lfg_posts SET starts_at = CASE
+                   WHEN id IN ('p-00','p-08') THEN '2020-01-01T00:00:00Z'::timestamptz
+                   WHEN id = 'p-02' THEN 'infinity'::timestamptz
+                   ELSE '-infinity'::timestamptz END
+                 WHERE id IN ('p-00','p-01','p-02','p-08','p-09')",
+            )
+            .execute(pool)
+            .await
+            .expect("seed past and unknown starts before and after the keyset");
+            seed(
+                pool,
+                "p-outside",
+                LIVE_GUILD_ID,
+                "5555",
+                Some("9000"),
+                "Other channel",
+            )
+            .await;
+
+            let mock = MockRest::start(vec![], ScriptedResponse::status(204)).await;
+            let runtime = pilot_runtime(pool.clone(), &mock, Some(CHANNEL));
+            let before = snapshot(pool).await;
+            let request = |id, options| {
+                let mut wire = pilot_slash(id, "lfg-find", CHANNEL, PILOT_VIEW);
+                wire["data"]["options"] = options;
+                wire
+            };
+            let upcoming = json!({"type":5,"name":"upcoming","value":true});
+            let all = json!({"type":5,"name":"upcoming","value":false});
+            let unfiltered = pilot_reply(&runtime, &mock, request(7600, json!([]))).await;
+            assert_eq!(ids(&unfiltered), ["p-00", "p-01", "p-02", "p-03", "p-04"]);
+            assert!(unfiltered.contains("(past)"));
+            assert!(unfiltered.contains("Start time unknown"));
+            assert_eq!(
+                pilot_reply(&runtime, &mock, request(7601, json!([all]))).await,
+                unfiltered
+            );
+            let open_token = cursor_for(&unfiltered, "lfg-find").expect("unfiltered continuation");
+            let open_next = json!({"type":3,"name":"cursor","value":open_token});
+            let open_second = pilot_reply(&runtime, &mock, request(7605, json!([open_next]))).await;
+            assert_eq!(ids(&open_second), ["p-05", "p-06", "p-07", "p-08", "p-09"]);
+
+            let first = pilot_reply(&runtime, &mock, request(7602, json!([upcoming]))).await;
+            assert_eq!(ids(&first), ["p-03", "p-04", "p-05", "p-06", "p-07"]);
+            let token = cursor_for(&first, "lfg-find").expect("filtered continuation");
+            let next = json!({"type":3,"name":"cursor","value":token});
+            let second = pilot_reply(&runtime, &mock, request(7603, json!([next]))).await;
+            assert_eq!(ids(&second), ["p-10"]);
+            assert!(second.ends_with("End of list."));
+            assert_eq!(
+                pilot_reply(&runtime, &mock, request(7604, json!([upcoming, next]))).await,
+                second
+            );
+
+            let unavailable = pilot_runtime(closed_pool().await, &mock, Some(CHANNEL));
+            for (offset, (channel, permissions)) in [
+                ("5555", PILOT_VIEW),
+                (CHANNEL, Permissions::READ_MESSAGE_HISTORY),
+                (CHANNEL, Permissions::VIEW_CHANNEL),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut denied =
+                    pilot_slash(7610 + offset as u64, "lfg-find", channel, permissions);
+                denied["data"]["options"] = json!([next]);
+                assert_eq!(
+                    pilot_reply(&unavailable, &mock, denied).await,
+                    PILOT_REFUSAL
+                );
+            }
+            for (offset, options) in [
+                json!([next, all]),
+                json!([upcoming, upcoming]),
+                json!([{"type":3,"name":"upcoming","value":"true"}]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let invalid = request(7620 + offset as u64, options);
+                assert_eq!(
+                    pilot_reply(&unavailable, &mock, invalid).await,
+                    INVALID_PAGE.replace("lfg-list", "lfg-find")
+                );
+            }
+            let staff = execute(
+                closed_pool().await,
+                RouterGates {
+                    configured_guild: Some(LIVE_GUILD_ID.parse().expect("guild snowflake")),
+                    ..gates()
+                },
+                invocation(7630, Some(LIVE_GUILD_ID), CHANNEL, Some(&token)),
+            )
+            .await;
+            assert_reply_only(&staff);
+            assert_eq!(staff.content, INVALID_PAGE);
+            assert_eq!(before, snapshot(pool).await);
+
+            sqlx::query(
+                "UPDATE lfg_posts SET starts_at = '2020-01-01T00:00:00Z'
+                 WHERE channel_id = '4444' AND isfinite(starts_at)",
+            )
+            .execute(pool)
+            .await
+            .expect("advance all finite games past the cutoff");
+            let empty = pilot_reply(&runtime, &mock, request(7631, json!([upcoming]))).await;
+            assert_eq!(
+                empty,
+                "No open game posts with an upcoming start in this channel."
+            );
+            let end = pilot_reply(&runtime, &mock, request(7632, json!([next]))).await;
+            assert_eq!(end, "End of list.");
+            mock.shutdown().await;
+        })
+    })
+    .await;
 }
 
 #[tokio::test]

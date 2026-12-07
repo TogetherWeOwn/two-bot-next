@@ -45,6 +45,8 @@ use crate::now_playing::{self, CardConfig, Delivery, View};
 const IDLE: Duration = Duration::from_secs(300);
 const MAX_TRACK_LENGTH: Duration = Duration::from_secs(20 * 60);
 const MAX_UPCOMING: usize = 100;
+const SEEK_BACK: Duration = Duration::from_secs(10);
+const SEEK_FORWARD: Duration = Duration::from_secs(30);
 const SESSION: &str = "x-music-session";
 
 #[path = "session_autoplay.rs"]
@@ -152,6 +154,9 @@ struct Session {
     started_at: SystemTime,
     job: Option<Job>,
     play: u64,
+    seeks: u64,
+    /// The open page of the in-place queue view, or the player.
+    queue_page: Option<usize>,
     published_card: Option<(u64, u64)>,
     start_to_audio: Option<StartToAudio>,
     // Zero means no play is waiting for its first successful send.
@@ -173,8 +178,20 @@ impl Session {
         }
     }
 
+    fn queue_pages(&self) -> usize {
+        self.queue
+            .upcoming()
+            .len()
+            .div_ceil(music_core::card::QUEUE_PAGE)
+            .max(1)
+    }
+
     fn card_view(&self) -> View {
         let track = self.queue.current().cloned();
+        let page = self
+            .queue_page
+            .filter(|_| track.is_some())
+            .map(|page| page.min(self.queue_pages()));
         let status = match (self.stopped || track.is_none(), self.is_paused()) {
             (true, _) => Status::Stopped,
             (false, true) => Status::Paused,
@@ -186,11 +203,15 @@ impl Session {
             terminal: self.stopped,
             position: self.queue.position().unwrap_or_default(),
             play: self.play,
+            seeks: self.seeks,
+            queued: self.queue.upcoming().len(),
             favorites: self.attribution.clone(),
+            queue_page: page.map(|page| (page, self.queue_pages())),
             upcoming: self
                 .queue
                 .upcoming()
-                .take(music_core::card::UP_NEXT)
+                .skip(page.map_or(0, |page| (page - 1) * music_core::card::QUEUE_PAGE))
+                .take(page.map_or(music_core::card::UP_NEXT, |_| music_core::card::QUEUE_PAGE))
                 .cloned()
                 .collect(),
             shuffle: self.queue.shuffle_enabled(),
@@ -220,6 +241,8 @@ impl Session {
             started_at: SystemTime::now(),
             job: None,
             play: 0,
+            seeks: 0,
+            queue_page: None,
             published_card: None,
             start_to_audio: None,
             pending_start_play: Arc::new(AtomicU64::new(0)),
@@ -337,6 +360,7 @@ impl Session {
                 {
                     return Err(StatusCode::CONFLICT);
                 }
+                self.seeks += 1;
                 self.discard_frames();
             }
             Control::Previous => {
@@ -424,13 +448,31 @@ impl Session {
                 self.activity = Instant::now();
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
-            Action::Loop => Control::Loop {
-                mode: match self.queue.loop_mode() {
-                    LoopMode::Off => LoopMode::Track,
-                    LoopMode::Track => LoopMode::Queue,
-                    LoopMode::Queue => LoopMode::Off,
-                },
+            Action::LoopOff => Control::Loop {
+                mode: LoopMode::Off,
             },
+            Action::LoopTrack => Control::Loop {
+                mode: LoopMode::Track,
+            },
+            Action::LoopQueue => Control::Loop {
+                mode: LoopMode::Queue,
+            },
+            Action::SeekBack | Action::SeekForward => {
+                let (track, at) = self
+                    .queue
+                    .current()
+                    .zip(self.queue.position())
+                    .ok_or(StatusCode::PRECONDITION_FAILED)?;
+                let target = if button == Action::SeekBack {
+                    at.saturating_sub(SEEK_BACK)
+                } else {
+                    at.saturating_add(SEEK_FORWARD)
+                };
+                match u16::try_from(target.as_secs()) {
+                    Ok(seconds) if target < track.duration => Control::Seek { seconds },
+                    _ => Control::Skip,
+                }
+            }
             Action::Favorite => {
                 let track = self
                     .queue
@@ -438,14 +480,22 @@ impl Session {
                     .ok_or(StatusCode::PRECONDITION_FAILED)?;
                 return Ok(Json(json!({"recording_mbid": track.recording_mbid})).into_response());
             }
-            Action::Queue => {
-                let queue = self.queue.upcoming();
-                let count = queue.len();
-                let upcoming = queue
-                    .take(5)
-                    .map(|track| &track.recording_mbid)
-                    .collect::<Vec<_>>();
-                return Ok(Json(json!({"count": count, "upcoming": upcoming})).into_response());
+            Action::Queue if playing => {
+                self.queue_page = self.queue_page.map_or(Some(1), |_| None);
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            Action::QueuePrev | Action::QueueNext | Action::QueueLast if playing => {
+                let pages = self.queue_pages();
+                let page = self
+                    .queue_page
+                    .ok_or(StatusCode::PRECONDITION_FAILED)?
+                    .min(pages);
+                self.queue_page = Some(match button {
+                    Action::QueuePrev => page.saturating_sub(1).max(1),
+                    Action::QueueNext => (page + 1).min(pages),
+                    _ => pages,
+                });
+                return Ok(StatusCode::NO_CONTENT.into_response());
             }
             _ => return Err(StatusCode::PRECONDITION_FAILED),
         };
@@ -455,6 +505,7 @@ impl Session {
 
     fn stop(&mut self) {
         self.stopped = true;
+        self.queue_page = None;
         self.pick = None;
         self.attribution = None;
         self.pending_start_play.store(0, Ordering::Relaxed);
@@ -464,6 +515,9 @@ impl Session {
     }
 
     fn changed_track(&mut self) {
+        if self.queue.current().is_none() {
+            self.queue_page = None;
+        }
         self.attribution = None;
         self.accept_current();
         self.discard_frames();
@@ -932,7 +986,12 @@ async fn control(
                         Control::Status
                             | Control::Stop
                             | Control::Card {
-                                button: Action::Stop | Action::Favorite | Action::Queue,
+                                button: Action::Stop
+                                    | Action::Favorite
+                                    | Action::Queue
+                                    | Action::QueuePrev
+                                    | Action::QueueNext
+                                    | Action::QueueLast,
                                 ..
                             }
                     )

@@ -346,7 +346,9 @@ class MusicDeployTest(unittest.TestCase):
                     return contextlib.nullcontext()
                 raise urllib.error.HTTPError(request.full_url, status, "x", {}, io.BytesIO(body.encode()))
             return urlopen
-        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
+        # Production reads use the read-only probe token, never the staging deploy token (#3051).
+        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40,
+               "CLOUDFLARE_API_TOKEN": "t" * 40}
         cases = [(404, '{"errors":[{"code":10007}]}', True), (200, "{}", False),
                  (404, '{"errors":[{"code":10000}]}', False), (404, '{"errors":[{"code":10007},{"code":1}]}', False)]
         for status, body, expected in cases:
@@ -362,10 +364,23 @@ class MusicDeployTest(unittest.TestCase):
         with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", other_account), \
                 self.assertRaises(music.Refused):
             music.production_absent()  # no two-bot-next-production here: the wrong account
-        for token in ("", "t" * 40 + "\n", "Bearer " + "t" * 40):
-            with mock.patch.dict("os.environ", {**env, "CLOUDFLARE_API_TOKEN": token}), self.assertRaises(music.Refused):
+        for token in ("", "p" * 40 + "\n", "Bearer " + "p" * 40):
+            with mock.patch.dict("os.environ", {**env, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": token}), \
+                    self.assertRaises(music.Refused):
                 music.production_absent()
-        with mock.patch.dict("os.environ", {"CLOUDFLARE_ACCOUNT_ID": "", "CLOUDFLARE_API_TOKEN": ""}), self.assertRaises(music.Refused):
+        # The staging deploy token alone must not authorize a production read.
+        only_staging = {k: v for k, v in env.items() if k != "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN"}
+        with mock.patch.dict("os.environ", only_staging, clear=True), self.assertRaises(music.Refused):
+            music.production_absent()
+        seen = []
+        def record(request):
+            seen.append(request.get_header("Authorization"))
+            return contextlib.nullcontext()
+        with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", record):
+            music.production_absent()
+        self.assertEqual(seen, ["Bearer " + "p" * 40] * 2)
+        with mock.patch.dict("os.environ", {"CLOUDFLARE_ACCOUNT_ID": "", "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": ""},
+                             clear=True), self.assertRaises(music.Refused):
             music.production_absent()
 
     def test_the_cloudflare_client_never_follows_a_redirect(self):

@@ -17,6 +17,9 @@ const RANGE_BUDGET: Duration = Duration::from_secs(15);
 const RANGE_BACKOFF_MS: [u64; 3] = [100, 200, 400];
 const LEASE_TTL: u64 = 45;
 const FIXED_LEASE_TTL: u64 = 900;
+/// A fixed grant is replaced this early so a throttled replacement can retry.
+const RETRY_LEAD: u64 = 30;
+const RETRY_CAP: u32 = 3;
 
 #[cfg(feature = "fixture")]
 #[path = "fixtures/transport.rs"]
@@ -201,6 +204,8 @@ struct Play {
     track: String,
     #[serde(skip)]
     heartbeat_at: u64,
+    #[serde(skip)]
+    throttled: u32,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -217,6 +222,12 @@ impl Play {
 
     fn fixed(&self) -> bool {
         matches!(self.heartbeat_interval_secs, Heartbeat::Fixed(()))
+    }
+
+    /// The latest start of a request that still finishes before either expiry.
+    fn latest_start(&self) -> u64 {
+        let deadline = self.expires_at.min(self.lease_expires_at);
+        deadline.saturating_sub(TIMEOUT + 1)
     }
 }
 
@@ -331,7 +342,12 @@ impl Playback {
             return Err(Error::Contract);
         }
         play.track = track.into();
-        play.heartbeat_at = heartbeat_at;
+        play.heartbeat_at = if play.fixed() {
+            let usable = play.latest_start().saturating_sub(time);
+            time + usable - usable.min(RETRY_LEAD).min(usable / 2)
+        } else {
+            heartbeat_at
+        };
         self.play = Some(play);
         self.uncertain = None;
         Ok(())
@@ -344,7 +360,7 @@ impl Playback {
         }
         let mut play = self.play.take().ok_or(Error::Closed)?;
         let heartbeat = match play.heartbeat_interval_secs {
-            Heartbeat::Fixed(()) => return self.issue(&play.track, None).await,
+            Heartbeat::Fixed(()) => return self.replace(play).await,
             Heartbeat::Interval(seconds) => seconds,
         };
         self.fence(Some(play.receipt()));
@@ -368,6 +384,28 @@ impl Playback {
         self.play = Some(play);
         self.uncertain = None;
         Ok(())
+    }
+
+    /// Replace a service-account grant. NNTune throttling keeps the current
+    /// grant and retries with backoff that ends before either expiry; any other
+    /// failure, or throttling past that window, ends playback.
+    async fn replace(&mut self, mut play: Play) -> Result<(), Error> {
+        let track = play.track.clone();
+        match self.issue(&track, None).await {
+            Err(Error::Busy) => {
+                let backoff = 1u64 << play.throttled.min(RETRY_CAP);
+                let time = now();
+                let retry_at = (time + backoff).min(play.latest_start());
+                if retry_at <= time {
+                    return Err(Error::Busy);
+                }
+                play.throttled += 1;
+                play.heartbeat_at = retry_at;
+                self.play = Some(play);
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     fn fence(&mut self, receipt: Option<Value>) {

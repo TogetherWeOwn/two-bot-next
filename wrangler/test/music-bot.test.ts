@@ -322,7 +322,7 @@ test("similar autoplay uses the private catalogue and holds admission through th
   const commit = () => new Request("https://music.internal/autoplay/similar", {
     method: "POST", body: JSON.stringify({ switch_revision: 7, queue_revision: 9, recording_mbid, duration_ms: 1000 }),
   });
-  instance.env.CATALOGUE = { getByName: () => ({ sameArtist: async (seed: string) => {
+  instance.env.CATALOGUE = { getByName: () => ({ similar: async (seed: string) => {
     assert.equal(seed, recording_mbid);
     lookupCount++;
     return similar;
@@ -480,16 +480,14 @@ test("player launches publish and control cover, placeholder, and text-only card
       return new Response(null, { status: 204 });
     } }) });
     const publish = async (revision: number, toggle: "pause" | "play") => {
-      const { components } = JSON.parse(fixture);
+      // The ids stay as the Rust builder wrote them; only the session's marker and revision change.
+      const { components } = JSON.parse(fixture.replaceAll("twm:k3v9q2m7x4c8b1n5z6w0:41:", `twm:${marker}:${revision}:`)
+        .replace(`:${revision}:pause`, `:${revision}:${toggle}`));
       const parts = components[0].components;
       if (artwork) parts[1].accessory.media.url = artwork;
       else parts.splice(1, 1, ...parts[1].components);
-      const actions = [["previous", toggle, "skip", "stop", "queue"], ["shuffle", "loop", "favorite"]];
       const rows = parts.filter((part: { type: number }) => part.type === 1);
-      const ids = actions.map((row) => row.map((action) => `twm:${marker}:${revision}:${action}`));
-      for (const [rowIndex, row] of rows.entries()) {
-        for (const [buttonIndex, button] of row.components.entries()) button.custom_id = ids[rowIndex]![buttonIndex];
-      }
+      const ids = rows.map((row: { components: { custom_id: string }[] }) => row.components.map((button) => button.custom_id));
       rows[0].components[1].label = toggle === "pause" ? "Pause" : "Play";
       const create = revision === 1;
       const response = await instance.publishCard(3, key, new Request("http://music.internal/card", {

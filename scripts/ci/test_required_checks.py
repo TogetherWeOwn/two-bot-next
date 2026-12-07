@@ -137,8 +137,8 @@ class RequiredChecksReportTests(unittest.TestCase):
         for job in ("job-inputs", "container-inputs", "supply-chain", "check", "rust-tests",
                     "coverage-plan", "coverage-shard", "patch-coverage",
                     "ignored-db-stores", "ignored-db-runtime", "worker",
-                    "parity-docs", "community-db",
-                    "moderation-db", "fuzz-compile",
+                    "parity-docs",
+                    "fuzz-compile",
                     "nextest"):
             self.assertIn(job, agg["needs"], job)
         # Advisory image smoke remains off the image-build critical path.
@@ -147,8 +147,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         body = "\n".join(step.get("run", "") for step in agg["steps"])
         for marker in ("JOB_INPUTS_RESULT", "CONTAINER_INPUTS_RESULT", "SUPPLY_CHAIN_RESULT",
                        "CHECK_RESULT", "WORKER_RESULT", "PARITY_DOCS_RESULT",
-                       "COMMUNITY_DB_RESULT",
-                       "MODERATION_DB_RESULT", "RUST_TESTS_RESULT",
+                       "RUST_TESTS_RESULT",
                        "COVERAGE_PLAN_RESULT", "COVERAGE_SHARD_RESULT",
                        "PATCH_COVERAGE_RESULT",
                        "IGNORED_DB_STORES_RESULT", "IGNORED_DB_RUNTIME_RESULT",
@@ -513,8 +512,8 @@ class RequiredChecksReportTests(unittest.TestCase):
     REUSE_SKIPPED = {job: "skipped" for job in (
         "rust-tests", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
         "coverage-build", "coverage-archive-shard",
-        "ignored-db-runtime", "self-role-store", "community-db", "tickets-postgres",
-        "moderation-db", "parity-docs", "supply-chain", "fuzz-compile", "nextest",
+        "ignored-db-runtime", "self-role-store", "tickets-postgres",
+        "parity-docs", "supply-chain", "fuzz-compile", "nextest",
         "db-compatibility", "check", "audio-receive")}
 
     def test_reuse_attests_only_a_main_push_with_a_complete_tree_record(self):
@@ -732,7 +731,6 @@ class RequiredChecksReportTests(unittest.TestCase):
         gated = {"rust-tests", "coverage-plan", "coverage-shard", "patch-coverage",
                  "coverage-build", "coverage-archive-shard",
                  "ignored-db-stores", "ignored-db-runtime",
-                 "community-db", "moderation-db",
                  "parity-docs", "supply-chain", "fuzz-compile", "nextest", "db-compatibility"}
         for name in AGGREGATORS:
             with self.subTest(aggregator=name):

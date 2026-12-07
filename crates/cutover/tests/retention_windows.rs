@@ -85,8 +85,8 @@
 use sqlx::PgPool;
 use two_bot_cutover::retention::{
     cancel_guild_purge, fulfill_user_deletion, handle_guild_delete, request_user_deletion,
-    run_moderation_retention, run_retention, DeletionReceipt, RetentionMode, RetentionReport,
-    V12Cutover,
+    run_moderation_retention, run_retention, DeletionReceipt, ModerationSweep, RetentionMode,
+    RetentionReport, V12Cutover,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -399,6 +399,106 @@ async fn cancelled_guild_purge_keeps_guild_rows() {
         count(pool, "SELECT count(*) FROM member_levels").await,
         1,
         "the rejoined guild's aggregates must survive"
+    );
+    db.close().await.unwrap();
+}
+
+/// Block until a backend of this test database waits on a lock while running a
+/// statement that starts with `prefix`.
+async fn wait_for_lock_wait(pool: &PgPool, prefix: &'static str) {
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND query LIKE $1 || '%')",
+        )
+        .bind(prefix)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no backend waited on a lock in `{prefix}`");
+}
+
+/// A rejoin ordered before the drain's deletes cancels the purge even while its
+/// queue DELETE waits behind the Execute pass's table lock; a rejoin after the
+/// commit changes nothing already purged. The pass's 5 s `lock_timeout` and the
+/// fixture pool's 5 s `statement_timeout` bound how long the test may hold the
+/// pass before releasing it.
+#[tokio::test]
+async fn rejoin_during_held_execute_pass_fences_the_purge() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::query("INSERT INTO members (guild_id, member_id) VALUES ($1, $2)")
+        .bind(GONE_GUILD)
+        .bind(MEMBER)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO presence_probe (guild_id, observed_at, approximate_presence_count, bot_floor)
+         VALUES ($1, to_char(now() - interval '31 days', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), 10, NULL)",
+    )
+    .bind(GUILD_A)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(handle_guild_delete(pool, GONE_GUILD, None).await.unwrap());
+
+    // Hold the pass: its presence DELETE waits on this row lock after the
+    // pass has already taken its table locks.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM presence_probe WHERE guild_id = $1 FOR UPDATE")
+        .bind(GUILD_A)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let pass_pool = pool.clone();
+    let pass = tokio::spawn(async move { run_retention(&pass_pool, RetentionMode::Execute).await });
+    wait_for_lock_wait(pool, "DELETE FROM presence_probe").await;
+    let rejoin_pool = pool.clone();
+    let rejoin = tokio::spawn(async move { cancel_guild_purge(&rejoin_pool, GONE_GUILD).await });
+    wait_for_lock_wait(pool, "DELETE FROM retention_guild_purge_queue").await;
+    holder.rollback().await.unwrap();
+
+    let report = pass.await.unwrap().unwrap();
+    assert!(
+        rejoin.await.unwrap().unwrap(),
+        "the rejoin must still dequeue the guild after the pass"
+    );
+    assert_eq!(report.guild_rows_purged, 0, "got {report:?}");
+    assert_eq!(report.guild_purges_failed, 0, "got {report:?}");
+    assert_eq!(
+        count(
+            pool,
+            "SELECT count(*) FROM members WHERE guild_id = '333333333333333333'"
+        )
+        .await,
+        1,
+        "a rejoin ordered before the drain must leave every guild row intact"
+    );
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM retention_guild_purge_queue").await,
+        0
+    );
+
+    // Rejoin after commit: a purge already committed is not undone.
+    assert!(handle_guild_delete(pool, GONE_GUILD, None).await.unwrap());
+    let report = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert!(report.guild_rows_purged > 0, "got {report:?}");
+    assert!(!cancel_guild_purge(pool, GONE_GUILD).await.unwrap());
+    assert_eq!(
+        count(
+            pool,
+            "SELECT count(*) FROM members WHERE guild_id = '333333333333333333'"
+        )
+        .await,
+        0,
+        "a rejoin after commit changes nothing already purged"
     );
     db.close().await.unwrap();
 }
@@ -1111,6 +1211,112 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
     db.close().await.unwrap();
 }
 
+/// Privacy Policy Version 11 promised 30 days for raw voice-state records, so
+/// voice join, leave and move audit rows collected before v12 expire on the
+/// raw voice window. Post-v12 voice rows, other kinds and moderation actions
+/// keep their own windows.
+#[tokio::test]
+async fn pre_v12_voice_boundary_audit_rows_expire_on_the_raw_voice_window() {
+    use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+    use two_bot_cutover::retention::run_retention_with_cutover;
+
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let now = OffsetDateTime::now_utc();
+    // (cutover days ago, rows as (entry, kind, age days), survivors)
+    type Rows = [(&'static str, &'static str, i32)];
+    let scenarios: [(Option<i64>, &Rows, &[&str]); 3] = [
+        (
+            Some(10),
+            &[
+                ("join-35", "voice_join", 35),
+                ("leave-29", "voice_leave", 29),
+                ("move-35", "voice_move", 35),
+                // Occurred before the cutover but was inserted after it: the
+                // earlier of the two timestamps picks the cohort.
+                ("backfilled-35", "voice_join", 35),
+                ("edit-35", "message_edit", 35),
+                ("edit-46", "message_edit", 46),
+                ("moderation-35", "moderation_action", 35),
+            ],
+            &["edit-35", "leave-29", "moderation-35"],
+        ),
+        (
+            Some(40),
+            &[
+                ("post-join-35", "voice_join", 35),
+                ("pre-join-41", "voice_join", 41),
+                ("pre-leave-41", "voice_leave", 41),
+                ("pre-move-41", "voice_move", 41),
+            ],
+            &["post-join-35"],
+        ),
+        // Inactive v12 keeps the v11 policy for every voice boundary.
+        (
+            None,
+            &[
+                ("join-35", "voice_join", 35),
+                ("leave-29", "voice_leave", 29),
+                ("edit-35", "message_edit", 35),
+            ],
+            &["edit-35", "leave-29"],
+        ),
+    ];
+    for (cutover_days, rows, survivors) in scenarios {
+        sqlx::query("DELETE FROM operational_audit_log")
+            .execute(pool)
+            .await
+            .unwrap();
+        for (entry, kind, age_days) in rows {
+            sqlx::query(
+                "INSERT INTO operational_audit_log
+                   (entry_id, event_kind, guild_id, occurred_at, actor_id, target_id, metadata_json, created_at)
+                 VALUES ($1, $2, $3, now() - make_interval(days => $4), $5, $5, '{}',
+                         now() - make_interval(days => $4))",
+            )
+            .bind(entry)
+            .bind(kind)
+            .bind(GUILD_A)
+            .bind(age_days)
+            .bind(MEMBER)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "UPDATE operational_audit_log SET created_at = now() WHERE entry_id = 'backfilled-35'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let setting =
+            cutover_days.map(|days| (now - Duration::days(days)).format(&Rfc3339).unwrap());
+        let cutover = V12Cutover::from_setting(setting.as_deref());
+        let expected_deleted = (rows.len() - survivors.len()) as u64;
+        let dry = run_retention_with_cutover(pool, RetentionMode::DryRun, cutover)
+            .await
+            .unwrap();
+        assert_eq!(
+            dry.audit_cache_deleted, expected_deleted,
+            "{cutover_days:?}"
+        );
+        let live = run_retention_with_cutover(pool, RetentionMode::Execute, cutover)
+            .await
+            .unwrap();
+        assert_eq!(
+            live.audit_cache_deleted, expected_deleted,
+            "{cutover_days:?}"
+        );
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT entry_id FROM operational_audit_log ORDER BY entry_id")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, survivors, "{cutover_days:?}");
+    }
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn v12_cutover_preserves_each_legacy_window_until_publication() {
     use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
@@ -1203,7 +1409,7 @@ async fn moderation_records_expire_after_three_years_with_live_fences_preserved(
             run_moderation_retention(pool, RetentionMode::Execute, cutover)
                 .await
                 .unwrap(),
-            0,
+            ModerationSweep::default(),
             "moderation expiry must stay inactive for {setting:?}"
         );
     }
@@ -1212,6 +1418,7 @@ async fn moderation_records_expire_after_three_years_with_live_fences_preserved(
         run_moderation_retention(pool, RetentionMode::DryRun, active)
             .await
             .unwrap()
+            .expired
             > 0
     );
     assert_eq!(
@@ -1244,5 +1451,85 @@ async fn moderation_records_expire_after_three_years_with_live_fences_preserved(
         };
         assert_eq!(survivors, expected, "{table}");
     }
+    db.close().await.unwrap();
+}
+
+/// Age counts from the later of creation and completion, and a timestamp that
+/// cannot be parsed is counted and skipped without rolling back other expiry.
+#[tokio::test]
+async fn moderation_expiry_ages_from_completion_and_skips_unparsable_timestamps() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::raw_sql(
+        "INSERT INTO containment_events (audit_entry_id, guild_id, action, weight, occurred_at, state, reason, created_at)
+         SELECT id, 'g', 'fixture', 1, now()::text, 'observe', 'test', now()::text
+         FROM unnest(ARRAY['recent', 'old', 'bad-cooldown', 'bad-start']) AS id;
+         INSERT INTO containment_incidents (id, guild_id, executor_id, trigger_audit_entry_id, heat, state, started_at, completed_at, cooldown_until)
+         VALUES
+          ('recent', 'g', '1', 'recent', 1, 'contained', (now() - interval '40 months')::text, (now() - interval '1 month')::text, NULL),
+          ('old', 'g', '1', 'old', 1, 'contained', (now() - interval '40 months')::text, (now() - interval '38 months')::text, NULL),
+          ('bad-cooldown', 'g', '1', 'bad-cooldown', 1, 'contained', (now() - interval '40 months')::text, NULL, 'not-a-time'),
+          ('bad-start', 'g', '1', 'bad-start', 1, 'contained', 'garbage', NULL, NULL);
+         INSERT INTO moderation_scheduled_unbans (request_id, guild_id, user_id, execute_at, reason, state, created_at, completed_at)
+         VALUES
+          ('job-recent', 'g', '1', now(), 'test', 'done', now() - interval '40 months', now() - interval '1 month'),
+          ('job-old', 'g', '2', now(), 'test', 'done', now() - interval '40 months', now() - interval '38 months'),
+          ('job-open', 'g', '3', now(), 'test', 'cancelled', now() - interval '40 months', NULL);
+         INSERT INTO automod_processed_messages (guild_id, message_id, user_id, processed_at)
+         VALUES
+          ('g', 'old', '1', (now() - interval '40 months')::text),
+          ('g', 'bad', '1', 'garbage'),
+          ('g', 'recent', '1', now()::text);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let active = V12Cutover::from_setting(Some("2020-01-01T00:00:00Z"));
+    let expected = ModerationSweep {
+        expired: 4,
+        unparsable: 3,
+    };
+    assert_eq!(
+        run_moderation_retention(pool, RetentionMode::DryRun, active)
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM containment_incidents").await,
+        4
+    );
+    assert_eq!(
+        run_moderation_retention(pool, RetentionMode::Execute, active)
+            .await
+            .unwrap(),
+        expected
+    );
+    for (sql, survivors) in [
+        (
+            "SELECT id FROM containment_incidents ORDER BY id",
+            vec!["bad-cooldown", "bad-start", "recent"],
+        ),
+        (
+            "SELECT request_id FROM moderation_scheduled_unbans ORDER BY request_id",
+            vec!["job-recent"],
+        ),
+        (
+            "SELECT message_id FROM automod_processed_messages ORDER BY message_id",
+            vec!["bad", "recent"],
+        ),
+    ] {
+        let rows: Vec<String> = sqlx::query_scalar(sql).fetch_all(pool).await.unwrap();
+        assert_eq!(rows, survivors, "{sql}");
+    }
+    assert_eq!(
+        run_moderation_retention(pool, RetentionMode::Execute, active)
+            .await
+            .unwrap(),
+        ModerationSweep {
+            expired: 0,
+            unparsable: 3,
+        }
+    );
     db.close().await.unwrap();
 }

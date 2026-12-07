@@ -10,7 +10,7 @@ validation (push to main always selects everything) never lose coverage.
 
 Job map (each a pure function of the changed paths):
 - ``rust``: the ``check`` aggregator's cargo suite plus the coverage and
-  ``community-db`` jobs.
+  Rust test jobs.
 - ``worker``: the ``worker check`` job (npm typecheck/tests plus the offline
   script verifications it runs).
 - ``worker-drift-only``: on an affected-only run, use the standalone
@@ -349,8 +349,9 @@ COMMAND_REFERENCE_SOURCE = "crates/core/tests/reference_docs.rs"
 SBOM_TEST_IGNORE_RULES = tuple(f"{tree}/*.rs" for tree in SBOM_TEST_TREES) + (f"!{COMMAND_REFERENCE_SOURCE}",)
 # Audited scan boundary: the reusable job reads Cargo.lock in isolation,
 # scans the two Docker images, and reads the native Dockerfile for metadata.
-# Re-audit that boundary before updating the blob for scanner changes.
-SBOM_WORKFLOW_BLOB = "9508df905e2667213501d6c1ff4ba6432fd27521"
+# Re-audit that boundary before updating the blob for scanner changes. The
+# Boat-only PyYAML install step does not touch the scan inputs.
+SBOM_WORKFLOW_BLOB = "8e71ea2a69da115c7fbf61e85e593d74836a9aab"
 
 # deploy/ is image-safe but its readers are unverified: fail closed.
 FAIL_CLOSED_PREFIXES = (

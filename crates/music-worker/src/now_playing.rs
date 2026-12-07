@@ -12,7 +12,7 @@ use std::{
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::future::join_all;
 use music_core::{
-    card::{render, Accent, Art, Card, Emoji, Placeholder, Source, Status, Track},
+    card::{render, Accent, Art, Card, Emoji, Placeholder, QueuePage, Source, Status, Track},
     card_message::retry_create,
     queue::{LoopMode, Track as Queued},
 };
@@ -24,6 +24,7 @@ use tokio::time::{sleep, sleep_until, Instant};
 pub struct CardConfig {
     marker: String,
     placeholder: Option<Placeholder>,
+    channel: Option<NonZeroU64>,
     cover: AtomicBool,
     assets: Value,
 }
@@ -39,6 +40,7 @@ impl CardConfig {
             return None;
         }
         let placeholder = env("MUSIC_PLACEHOLDER_IMAGE_URL").and_then(|url| Placeholder::new(&url));
+        let channel = env("MUSIC_CHANNEL_ID").and_then(|id| id.parse().ok());
         let assets = env("MUSIC_CARD_EMOJIS")
             .and_then(|inventory| serde_json::from_str(&inventory).ok())
             .unwrap_or_default();
@@ -46,6 +48,7 @@ impl CardConfig {
         Some(Arc::new(Self {
             marker,
             placeholder,
+            channel,
             cover,
             assets,
         }))
@@ -84,7 +87,12 @@ pub struct View {
     pub position: Duration,
     pub terminal: bool,
     pub play: u64,
+    pub seeks: u64,
     pub upcoming: Vec<Queued>,
+    /// `(page, pages)` while the queue view is open; `upcoming` then holds that page.
+    pub queue_page: Option<(usize, usize)>,
+    /// Every song waiting, including those beyond the visible `upcoming` rows.
+    pub queued: usize,
     pub shuffle: bool,
     pub loop_mode: LoopMode,
     pub quality: Option<AudioQuality>,
@@ -93,6 +101,8 @@ pub struct View {
 impl View {
     fn same_playback(&self, other: &Self) -> bool {
         self.play == other.play
+            && self.seeks == other.seeks
+            && self.queue_page.map(|(page, _)| page) == other.queue_page.map(|(page, _)| page)
             && self.status == other.status
             && self.track == other.track
             && self.favorites == other.favorites
@@ -126,7 +136,6 @@ fn payload(
         artists: text("artist").unwrap_or(""),
         album: text("release"),
         year,
-        number: positive_number(&data["track_no"]).map(|number| (number, None)),
         duration: track.duration,
         art,
         cover_dominant_color: text("cover_dominant_color"),
@@ -144,11 +153,20 @@ fn payload(
         .upcoming
         .iter()
         .map(|track| {
-            lookup(track)
-                .and_then(|row| row["title"].as_str())
-                .unwrap_or("Unknown track")
+            let row = lookup(track);
+            let field = |name| row.and_then(|row| row[name].as_str());
+            let mut line = match field("artist").filter(|artist| !artist.is_empty()) {
+                Some(artist) => format!("{} — {artist}", field("title").unwrap_or("Unknown track")),
+                None => field("title").unwrap_or("Unknown track").to_owned(),
+            };
+            if view.queue_page.is_some() {
+                let seconds = track.duration.as_secs();
+                line += &format!(" · {}:{:02}", seconds / 60, seconds % 60);
+            }
+            line
         })
         .collect();
+    let upcoming: Vec<_> = upcoming.iter().map(String::as_str).collect();
     let quality = view.quality.map_or_else(String::new, |format| {
         let rate = format!("{:.3}", f64::from(format.sample_rate) / 1000.0);
         let rate = rate.trim_end_matches('0').trim_end_matches('.');
@@ -167,7 +185,13 @@ fn payload(
         accent,
         track,
         ends_at,
+        channel: config.channel.map(NonZeroU64::get),
+        song: view.play,
+        more: view.queued.saturating_sub(upcoming.len()),
         up_next: &upcoming,
+        queue: view
+            .queue_page
+            .map(|(page, pages)| QueuePage { page, pages }),
         shuffle: view.shuffle,
         loop_mode: view.loop_mode,
         resumable: view.track.is_some(),
@@ -355,7 +379,9 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 || posted.as_ref().is_none_or(|last| {
                     last.needs_prompt_edit(&current, accent)
                         || (now >= last.queue_edit_at
-                            && (current.upcoming != last.view.upcoming || metadata_changed))
+                            && (current.upcoming != last.view.upcoming
+                                || current.queued != last.view.queued
+                                || metadata_changed))
                 })
             {
                 revision += 1;
@@ -442,6 +468,7 @@ async fn playback_edits(
     ];
     let config = CardConfig::from_env(&|key| match key {
         "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
+        "MUSIC_CHANNEL_ID" => Some("4242".into()),
         "MUSIC_CARD_ACCENT" => Some("cover".into()),
         "MUSIC_PLACEHOLDER_IMAGE_URL" => placeholder.map(str::to_owned),
         "MUSIC_CARD_EMOJIS" => Some(r#"{"nt_playing":{"id":"1","animated":true},"nt_playing_still":{"id":"2","animated":false}}"#.into()),
@@ -487,6 +514,9 @@ async fn playback_edits(
                 terminal,
                 position: Duration::ZERO,
                 play: 1,
+                seeks: 0,
+                queued: usize::from(updated),
+                queue_page: None,
                 track: (!terminal).then(|| Queued {
                     recording_mbid: MBID.into(),
                     duration: Duration::from_secs(60),
@@ -521,14 +551,10 @@ async fn playback_edits(
     assert_eq!(sent.len(), cases.len());
     let first = sent[0]["body"].to_string();
     assert!(first.contains("2001"));
-    assert!(first.contains("Track 7"));
-    assert!(first.contains("Shuffle: off"));
-    assert!(first.contains("Loop: off"));
-    assert!(!first.contains("Up next"));
+    assert!(first.contains("<#4242>") && first.contains("Song `01` in this session"));
+    assert!(!first.contains("UP NEXT"));
     let updated = sent[1]["body"].to_string();
-    for text in ["Next fixture", "Shuffle: on", "Loop: track"] {
-        assert!(updated.contains(text), "{text}");
-    }
+    assert!(updated.contains("`02` Next fixture"), "{updated}");
     let updated_parts = sent[1]["body"]["components"][0]["components"]
         .as_array()
         .unwrap();
@@ -537,7 +563,10 @@ async fn playback_edits(
     } else {
         &updated_parts[3]
     };
-    assert_eq!(quality["content"], r"FLAC 24\-bit/44\.1 kHz → Opus 96 kbps");
+    assert!(quality["content"]
+        .as_str()
+        .unwrap()
+        .ends_with("`FLAC 24-bit/44.1 kHz → Opus 96 kbps`"));
     for (index, (update, (status, indicator, label))) in sent.iter().zip(cases).enumerate() {
         assert_eq!(update["create"], json!(index == 0));
         let body = &update["body"];
@@ -560,13 +589,19 @@ async fn playback_edits(
         } else {
             "play"
         };
-        let controls = &parts[parts.len() - 2..];
+        let controls: Vec<_> = parts.iter().filter(|part| part["type"] == 1).collect();
         assert_eq!(controls[0]["components"][1]["label"], label);
+        assert_eq!(controls.len(), if stopped { 2 } else { 3 });
+        let shuffle = controls.last().unwrap()["components"][0]["style"].as_u64();
+        assert_eq!(shuffle, Some(if index > 0 && !stopped { 3 } else { 2 }));
         let marker = update["marker"].as_str().unwrap();
-        for (row, actions) in controls.iter().zip([
-            &["previous", toggle, "skip", "stop", "queue"][..],
-            &["shuffle", "loop", "favorite"],
-        ]) {
+        let main = ["previous", toggle, "skip", "stop", "queue"];
+        let menu = (!stopped).then_some(&["options"][..]);
+        let layout = [Some(&main[..]), menu]
+            .into_iter()
+            .flatten()
+            .chain([&["shuffle", "favorite", "browse", "settings"][..]]);
+        for (row, actions) in controls.iter().zip(layout) {
             assert_eq!(row["type"], 1);
             assert_eq!(row["components"].as_array().unwrap().len(), actions.len());
             for (button, action) in row["components"].as_array().unwrap().iter().zip(actions) {
@@ -636,6 +671,9 @@ mod edit_budget_tests {
             position: Duration::ZERO,
             terminal: false,
             play: 1,
+            seeks: 0,
+            queued: usize::from(upcoming.is_some()),
+            queue_page: None,
             upcoming: upcoming.into_iter().map(track).collect(),
             shuffle: false,
             loop_mode: LoopMode::Off,
@@ -727,7 +765,7 @@ mod edit_budget_tests {
         assert!(sent[0].1.contains(r#""label":"Pause""#));
         assert!(sent[1].1.contains(r#""label":"Play""#));
         assert!(sent[1].1.contains("Queue alpha"));
-        assert!(sent[2].1.contains("Shuffle: on") && sent[2].1.contains("Loop: track"));
+        assert!(sent[2].1.contains(r#""style":3"#) && sent[2].1.contains("Current setting"));
         assert!(sent[2].1.contains("Requester fixture"));
         assert!(!sent[3].1.contains("Requester fixture"));
     }

@@ -38,6 +38,11 @@ ROOT = Path(__file__).resolve().parents[2]
 # Cache-restore policy for every Rust lane (#2955): job-inputs decides it
 # case-sensitively in the shell; restores consume only that output.
 TRUSTED_CACHE_SCOPE = "needs.job-inputs.outputs.trusted-cache == 'true'"
+# Single conjuncts a cache restore may add ahead of the trusted-scope guard.
+CACHE_RESTORE_PREFIXES = (
+    "needs.job-inputs.outputs.rust != 'false'",
+    "github.job != 'coverage-archive-shard'",
+)
 _HISTORY_SPEC = importlib.util.spec_from_file_location(
     "synthetic_alert_history", ROOT / "scripts/synthetic_alert_history.py")
 _HISTORY_MODULE = importlib.util.module_from_spec(_HISTORY_SPEC)
@@ -58,8 +63,8 @@ JOB_INVENTORY = {
     "codeql.yml": {"analyze"},
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
-    "check.yml": {"check", "audio-receive", "moderation-db", "parity-docs", "job-inputs", "container-inputs", "container",
-                  "community-db", "worker", "supply-chain", "ci-ok", "ci-evidence",
+    "check.yml": {"check", "audio-receive", "parity-docs", "job-inputs", "container-inputs", "container",
+                  "worker", "supply-chain", "ci-ok", "ci-evidence",
                   # `check` is now the lint lane; the test steps it used to
                   # carry run in these parallel lanes, all gated by ci-ok.
                   # The HARD patch-coverage measurement is sharded: the plan
@@ -95,6 +100,7 @@ JOB_INVENTORY = {
     "staging-migrate.yml": {"plan", "claim", "apply"},
     "staging-migrate-reviewed.yml": {"authorize", "plan", "apply"},
     "production-migrate.yml": {"plan", "claim", "apply"},
+    "production-statbot-backfill.yml": {"guard", "backfill"},
     "deploy-production-recovery.yml": {"fence", "inverse", "restore"},
     "deploy-production-interrupted.yml": {"admit", "database", "restart"},
     # On-demand staging automatic recovery proof plus the manual Worker-only drill.
@@ -177,10 +183,10 @@ JOB_INVENTORY = {
 # Reusable-workflow calls are allowed only to these non-deploy workflows.
 # TOG-10893 registers the read-only sbom.yml calls alongside the benchmark one.
 REUSABLE_CALLS = {("nightly.yml", "pipeline-benchmark"): "./.github/workflows/pipeline-benchmark.yml",
-                   ("deploy-production.yml", "soak"): "$/.github/workflows/staging-soak.yml",
+                   ("deploy-production.yml", "soak"): "./.github/workflows/staging-soak.yml",
                    ("deploy-production.yml", "release-recover"): "./.github/workflows/deploy-production-recovery.yml",
                    ("deploy-production.yml", "release-reconcile"): "./.github/workflows/deploy-production-interrupted.yml",
-                   (STAGING_SOAK, "voice"): "$/.github/workflows/voice-synthetic.yml",
+                   (STAGING_SOAK, "voice"): "./.github/workflows/voice-synthetic.yml",
                    ("check.yml", "supply-chain"): "./.github/workflows/sbom.yml",
                    ("release.yml", "release-sbom"): "./.github/workflows/sbom.yml",
                    # After every staging deploy; its failure fails deploy-staging (promotion gate).
@@ -259,8 +265,8 @@ DEPLOY_MARKERS = (
 # edit is a reviewed policy change; its invariants are asserted separately.
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
-    "deploy-music-production.yml": "21cee900138cb30ab71e96fb2dc52aeffe01adbc73a9d9c70b181100e2940de3",
-    "deploy-music-staging.yml": "0c2981bd970569653f06679e895b925faa7a6109d6dc215aa77319be006c98d6",
+    "deploy-music-production.yml": "bc41444e38fa1be12a4e498f222445c28c7dbc664ceb5e14b8c48af84198e17b",
+    "deploy-music-staging.yml": "e67e61981b7e62e8107745d19a36dd46069e9931cffda63cc129286dd304efe9",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -825,10 +831,11 @@ def production_error_rate_gate_errors(workflow, name="deploy-production.yml"):
 def staging_error_rate_gate_errors(workflows):
     """The error-rate promotion gate is dispatch-gated rehearsal plus live plumbing.
 
-    The input has exactly three pinned dispatch-only readers: run identity,
-    soak hold, and error-rate gate. The first two distinguish expected-red
-    proofs and prevent interrupting an observation window; only the gate
-    judges the rehearsal firing. It scrapes live staging /ops/metrics otherwise,
+    The input has exactly six pinned dispatch-only readers: run identity,
+    soak hold, admission, prepare, error-rate gate and preview exclusion. The
+    first two distinguish expected-red proofs and prevent interrupting an
+    observation window; admission only tolerates an inert main advance for a
+    pinned expected-red rehearsal; only the gate judges the rehearsal firing. It scrapes live staging /ops/metrics otherwise,
     failing the stage so auto-rollback runs. The scrape token is optional
     (absent means a recorded skip, pinned in the gate script's tests); the
     rehearsal path needs no secret. No production input/binding may carry it.
@@ -851,8 +858,8 @@ def staging_error_rate_gate_errors(workflows):
                 errors.append(f"{name}: error-rate gate marker {marker} outside deploy-staging/deploy-production")
     staging = workflows.get("deploy-staging.yml") or {}
     text = str(staging)
-    if text.count("inputs.inject_error_rate_spike") != 5:
-        errors.append("deploy-staging.yml: rehearsal input belongs only to identity, hold, prepare, error gate and preview exclusion")
+    if text.count("inputs.inject_error_rate_spike") != 6:
+        errors.append("deploy-staging.yml: rehearsal input belongs only to identity, hold, admission, prepare, error gate and preview exclusion")
     if staging.get("run-name") != REHEARSAL_RUN_NAME:
         errors.append("deploy-staging.yml: rehearsal identity must be pinned to the dispatch-only switch")
     hold = ((staging.get("jobs") or {}).get("soak-hold") or {}).get("steps") or []
@@ -2049,7 +2056,7 @@ def production_migrate_errors(workflow):
 ROLLBACK_DRILL_ENV = {
     "STAGING_WORKER_URL": "${{ vars.STAGING_WORKER_URL }}",
     "OWNERSHIP_CONTROL_TOKEN": "${{ secrets.STAGING_OWNERSHIP_CONTROL_TOKEN }}",
-    "CLOUDFLARE_API_TOKEN": "${{ secrets.CLOUDFLARE_API_TOKEN }}",
+    "CLOUDFLARE_API_TOKEN": "${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}",
     "CLOUDFLARE_ACCOUNT_ID": "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}",
     "TARGET_VERSION": "${{ inputs.target_version }}",
     "STAGING_USE_RECEIPT": "${{ runner.temp }}/staging-worker-drill-use.ndjson",
@@ -2217,7 +2224,7 @@ CONTAINER_DRILL_ENV = {
     "STAGING_USE_RECEIPT": "${{ runner.temp }}/staging-container-drill-use.ndjson",
     "STAGING_WORKER_URL": "${{ vars.STAGING_WORKER_URL }}",
     "OWNERSHIP_CONTROL_TOKEN": "${{ secrets.STAGING_OWNERSHIP_CONTROL_TOKEN }}",
-    "CLOUDFLARE_API_TOKEN": "${{ secrets.CLOUDFLARE_API_TOKEN }}",
+    "CLOUDFLARE_API_TOKEN": "${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}",
     "CLOUDFLARE_ACCOUNT_ID": "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}",
     "BACKOUT_SOURCE_SHA": "${{ inputs.backout_source_sha }}",
     "BACKOUT_BUILD_ID": "${{ inputs.backout_build_id }}",
@@ -2956,7 +2963,7 @@ GRADUAL_PROOF_WITH = {
     "worker-name": GRADUAL_PROOF_WORKER,
     "version-tag": "${{ inputs.candidate_tag }}",
     "domain": "${{ inputs.domain }}",
-    "api-token": "${{ secrets.CLOUDFLARE_API_TOKEN }}",
+    "api-token": "${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}",
     "account-id": "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}",
     "allow-indexable": "false",
     "error-rate-gate": "true",
@@ -3093,7 +3100,7 @@ def gradual_promote_proof_errors(workflow):
             or "two-bot-next-gradual-proof.*.*.workers.dev" not in guard_run:
         errors.append(f"{name}:proof: workers.dev may appear only in the guard domain pattern")
     secrets = set(re.findall(r"secrets\.([a-z0-9_]+)", text))
-    if secrets != {"cloudflare_api_token", "cloudflare_account_id"}:
+    if secrets != {"staging_cloudflare_api_token", "cloudflare_account_id"}:
         errors.append(f"{name}:proof: must read only the staging Cloudflare pair")
     return errors
 
@@ -3347,7 +3354,7 @@ def production_errors(workflow):
     jobs = workflow.get("jobs", {})
     production, guard = jobs.get("production", {}), jobs.get("guard", {})
     soak, recheck = jobs.get("soak", {}), jobs.get("recheck", {})
-    if soak.get("uses") == "$/.github/workflows/staging-soak.yml":
+    if soak.get("uses") == "./.github/workflows/staging-soak.yml":
         soak = soak_view({**load_workflows(), name: workflow})
     needs = production.get("needs")
     needs = [needs] if isinstance(needs, str) else (needs or [])
@@ -5061,6 +5068,9 @@ def scheduled_binding_audit_errors(workflows):
 # Environment-scoped (no repository-scope copy), so a job may read it only
 # from inside one of these Environments.
 CLOUDFLARE_ENVIRONMENTS = ("staging", "production")
+STAGING_ONLY_CLOUDFLARE_SECRETS = (
+    "secrets.STAGING_CLOUDFLARE_API_TOKEN", "secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN",
+)
 
 
 def cloudflare_environment_errors(workflows):
@@ -5083,13 +5093,29 @@ def cloudflare_environment_errors(workflows):
                     and job.get("uses") == REUSABLE_CALLS[name, job_id]
                     and job.get("secrets") == PRODUCTION_RECOVERY_SECRET_BINDINGS):
                 references = {key: value for key, value in job.items() if key != "secrets"}
-            text = str(references)
-            if "secrets.CLOUDFLARE_API_TOKEN" not in text \
-                    and "secrets.CLOUDFLARE_ACCOUNT_ID" not in text:
-                continue
+            # The workflow-level `env` reaches every job, so scan it with each job.
+            text = str((references, workflow.get("env")))
             environment = job.get("environment")
             if isinstance(environment, dict):
                 environment = environment.get("name")
+            # #3051: the staging Environment holds a token scoped to the staging
+            # Workers (STAGING_CLOUDFLARE_API_TOKEN) and a read-only production
+            # metadata probe; the account-wide deploy token never reaches staging.
+            # GitHub resolves secret names case-insensitively, and `secrets[...]` or
+            # `toJSON(secrets)` reach any secret without naming it, so match on the
+            # lowered text and reject dynamic access outright.
+            text = re.sub(r"\s|\\n", "", text.lower())
+            if "secrets[" in text or "tojson(secrets" in text:
+                errors.append(f"{name}:{job_id}: dynamic secret access hides which secret a job reads")
+            if environment == "staging" and "secrets.cloudflare_api_token" in text:
+                errors.append(f"{name}:{job_id}: staging jobs must use STAGING_CLOUDFLARE_API_TOKEN, "
+                              "never the production deploy token")
+            if environment != "staging" and any(secret.lower() in text for secret in STAGING_ONLY_CLOUDFLARE_SECRETS):
+                errors.append(f"{name}:{job_id}: the staging Cloudflare tokens are readable only "
+                              "from the staging environment")
+            if "secrets.cloudflare_api_token" not in text \
+                    and "secrets.cloudflare_account_id" not in text:
+                continue
             if environment not in CLOUDFLARE_ENVIRONMENTS:
                 errors.append(f"{name}:{job_id}: Cloudflare secrets are Environment-scoped; "
                               "the job must declare the staging or production environment")
@@ -5382,6 +5408,11 @@ def workflow_policy_errors(workflows):
             # Environment binding.
             errors.extend(staging_ownership_status_errors(workflow))
             continue
+        if name == "production-statbot-backfill.yml":
+            graph = hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest()
+            if graph != "dd9b304b5e3f34d19065752f478dd5d4dd07787d890f5cadfaede059d5116822":
+                errors.append(f"{name}: reviewed backfill protection graph changed")
+            continue
         if name == "production-ownership-status.yml":
             contract = Path(__file__).parent / "fixtures/production_ownership_status_workflow.json"
             if workflow != json.loads(contract.read_text()):
@@ -5389,7 +5420,7 @@ def workflow_policy_errors(workflows):
             continue
         if name == "staging-ownership-reconcile.yml":
             graph = hashlib.sha256(json.dumps(workflow, sort_keys=True).encode()).hexdigest()
-            if graph != "2e90e9e11533c985b239820e91ffb2cfab50f6ec5b4dd1bce0e45835575877f8":
+            if graph != "2a7b6606efe3ad00f2fa64d0f5c67fa2256f9ffe07af9c1e33b414d474792d59":
                 errors.append(f"{name}: protected staging handoff graph changed")
             continue
         for job_id, job in jobs.items():
@@ -5435,8 +5466,7 @@ def workflow_policy_errors(workflows):
 # the policy's scope. The deployment schema gate has a separate trixie pin.
 BOOKWORM_JOBS = {
     "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
-                  "ignored-db-runtime", "moderation-db",
-                  "community-db", "fuzz-compile"),
+                  "ignored-db-runtime", "fuzz-compile"),
     "reusable-rust-nextest.yml": ("nextest",),
     "pipeline-benchmark.yml": ("benchmark",),
 }
@@ -5893,7 +5923,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue({"**/*.rs", "**/*.ts", ".github/workflows/codeql.yml"}
                         .issubset(workflow["on"]["push"]["paths"]))
         job = workflow["jobs"]["analyze"]
-        self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main' && vars.CODEQL_ADVANCED_SETUP == 'true'")
         self.assertEqual(job["name"], "Analyze (${{ matrix.language }})")
         self.assertEqual(job["strategy"]["matrix"], {"language": ["javascript-typescript", "rust"]})
         analysis = job["steps"][-1]
@@ -5936,8 +5966,8 @@ class WorkflowTests(unittest.TestCase):
         # check and its mutants: deleting scope must not delete its oracle.
         self.assertEqual(BOOKWORM_JOBS, {
             "check.yml": ("check", "rust-tests", "coverage-shard", "ignored-db-stores",
-                          "ignored-db-runtime", "moderation-db",
-                          "community-db", "fuzz-compile"),
+                          "ignored-db-runtime",
+                          "fuzz-compile",),
             "reusable-rust-nextest.yml": ("nextest",),
             "pipeline-benchmark.yml": ("benchmark",),
         })
@@ -6878,30 +6908,216 @@ class WorkflowTests(unittest.TestCase):
                     [],
                 )
 
-    def test_community_db_bootstrap_is_ready_before_cargo(self):
-        job = self.workflows["check.yml"]["jobs"]["community-db"]
-        service = job["services"]["agent-testdb"]
-        self.assertNotIn("ports", service)
-        self.assertEqual(service["env"], {
-            "POSTGRES_USER": "agent_test",
-            "POSTGRES_DB": "two_bot_test_ci",
-            "POSTGRES_HOST_AUTH_METHOD": "trust",
-        })
+    def test_custom_command_db_targets_run_once_in_required_sweeps(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        stores = jobs["ignored-db-stores"]
+        shards = [jobs["coverage-shard"], jobs["coverage-archive-shard"]]
+        targets = {
+            "two-bot-core": ("crates/core", ["custom_command_store", "automation_transfer"]),
+            "two-bot-discord": ("crates/discord", [
+                "custom_command_runtime", "custom_command_uncertain_delivery_acceptance"]),
+        }
+        names = [name for _, group in targets.values() for name in group]
+        for job_id, job in self.workflows["check.yml"]["jobs"].items():
+            for step in job.get("steps", []):
+                for target in names:
+                    with self.subTest(job=job_id, target=target):
+                        self.assertNotRegex(step.get("run", ""), rf"--test\s+{target}\b")
+
+        # Both coverage routes replay the same legs on the same disposable
+        # service, with the CI opt-ins the fixtures need for the loopback host.
+        stores_db = stores["services"]["agent-testdb"]
+        for shard in shards:
+            self.assertIn("coverage-plan", shard["needs"])
+            self.assertEqual(shard["steps"], shards[0]["steps"])
+            env = shard["env"] if "TWO_CUSTOM_COMMAND_TEST_CI" in shard.get("env", {}) \
+                else shard["container"]["env"]
+            for key in ("TWO_CUSTOM_COMMAND_TEST_CI", "TWO_AUTOMATION_TRANSFER_TEST_CI"):
+                self.assertEqual(env[key], "1")
+            db = shard["services"]["agent-testdb"]
+            self.assertNotIn("ports", db)
+            self.assertEqual(db["image"], stores_db["image"])
+            for key in ("POSTGRES_USER", "POSTGRES_DB", "POSTGRES_HOST_AUTH_METHOD"):
+                self.assertEqual(db["env"][key], stores_db["env"][key])
+        self.assertIn("coverage-shard", jobs["ci-ok"]["needs"])
+
+        # The non-ignored sweep runs the unignored tests and sweep-ignored runs
+        # the rest; together they match the removed --include-ignored runs.
+        [legs] = [step for step in shards[0]["steps"] if step.get("id") == "legs"]
+        sweeps = {}
+        for leg, mode in (("sweep-nonignored", []), ("sweep-ignored", ["--ignored", "--test-threads=1"])):
+            [block] = re.findall(rf"^if selected {leg}; then\n(.*?)\nfi$",
+                                 legs["run"], re.MULTILINE | re.DOTALL)
+            [command] = shell_logical_lines(block.strip())
+            cargo, _, libtest = command.partition(" -- ")
+            self.assertEqual(shlex.split(cargo)[:6], [
+                "test_run", "$COV", "llvm-cov", "--workspace", "--lib", "--bins"])
+            self.assertIn("--tests", shlex.split(cargo))
+            self.assertIn("two-bot-core/db", shlex.split(cargo))
+            args = shlex.split(libtest)
+            self.assertEqual(args[:len(mode)], mode)
+            skips = args[len(mode):]
+            self.assertEqual(len(skips) % 2, 0)
+            self.assertTrue(all(arg == "--skip" for arg in skips[::2]), skips)
+            sweeps[leg] = skips[1::2]
+
+        # The bot enables the Discord DB feature, so the workspace sweep compiles
+        # both cfg(feature = "db") Discord targets without a dedicated leg.
+        bot = tomllib.loads((ROOT / "crates/bot/Cargo.toml").read_text())
+        self.assertIn("db", bot["dependencies"]["two-bot-discord"]["features"])
+        # Attributes may sit on either side of the test attribute.
+        test_fn = (r"(?m)^((?:#\[[^\n]*\]\n)*#\[(?:tokio::)?test(?:\([^\n]*\))?\]\n"
+                   r"(?:#\[[^\n]*\]\n)*)(?:async )?fn (\w+)\(")
+        for crate_dir, group in targets.values():
+            manifest = tomllib.loads((ROOT / crate_dir / "Cargo.toml").read_text())
+            registered = {target["name"]: target["path"] for target in manifest["test"]}
+            for target in group:
+                with self.subTest(target=target):
+                    self.assertEqual(registered[target], f"tests/{target}.rs")
+                    source = (ROOT / crate_dir / registered[target]).read_text()
+                    self.assertTrue(source.startswith('#![cfg(feature = "db")]'))
+                    tests = re.findall(test_fn, source)
+                    for path, module in re.findall(r'#\[path = "([^"]+)"\]\nmod (\w+);', source):
+                        nested = (ROOT / crate_dir / "tests" / path).read_text()
+                        tests += [(attrs, f"{module}::{name}")
+                                  for attrs, name in re.findall(test_fn, nested)]
+                    self.assertTrue(any("#[ignore" in attrs for attrs, _ in tests))
+                    for attrs, name in tests:
+                        leg = "sweep-ignored" if "#[ignore" in attrs else "sweep-nonignored"
+                        self.assertEqual([skip for skip in sweeps[leg] if skip in name], [], name)
+
+    def test_community_store_tests_and_clippy_use_required_lanes(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        self.assertNotIn("community-db", jobs)
+        lint = next(step for step in jobs["check"]["steps"]
+                    if step.get("name") == "channel moderation store clippy")
+        self.assertEqual(lint["if"], "needs.job-inputs.outputs.rust != 'false'")
+        self.assertEqual(shlex.split(lint["run"]), [
+            "cargo", "clippy", "-p", "two-bot-core", "--features", "db",
+            "--all-targets", "--locked", "--", "-D", "warnings",
+        ])
+
+        coverage = next(step for step in jobs["coverage-shard"]["steps"]
+                        if step.get("id") == "legs")
         self.assertEqual(
-            job["env"]["TWO_TEST_DATABASE_URL"],
+            coverage["env"]["TWO_TEST_DATABASE_URL"],
             "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci",
         )
-        # TCP excludes the entrypoint's temporary socket-only server. A SQL
-        # connection also proves that the actual bootstrap database exists.
-        self.assertIn(
-            '--health-cmd "psql -X -w -h 127.0.0.1 -U agent_test '
-            '-d two_bot_test_ci -Atqc \'SELECT 1\'"',
-            service["options"],
+        self.assertIn("steps.verify_disposable_postgres.outcome == 'success'", coverage["if"])
+        sweep = coverage["run"].split("if selected sweep-nonignored; then\n", 1)[1].split("\nfi", 1)[0]
+        [sweep_command] = shell_logical_lines(sweep)
+        command, filters = sweep_command.split(" -- ", 1)
+        self.assertIn('test_run "$COV" llvm-cov --workspace --lib --bins --tests', command)
+        self.assertIn("--features two-bot-core/db --locked --no-fail-fast", command)
+        args = shlex.split(filters)
+        self.assertNotIn("--ignored", args)
+        skips = [
+            args[index + 1] if arg == "--skip" else arg.removeprefix("--skip=")
+            for index, arg in enumerate(args)
+            if arg == "--skip" or arg.startswith("--skip=")
+        ]
+
+        stores = "\n".join(step.get("run", "") for step in jobs["ignored-db-stores"]["steps"])
+        for suite in ("community_store", "presence_store", "game_activity_store", "inactivity_store"):
+            source = (ROOT / f"crates/core/src/{suite}.rs").read_text(encoding="utf-8")
+            ignored = {
+                _match_fn_name(source, _skip_trivia(source, mark.start()))
+                for mark in IGNORE_MARK.finditer(source)
+            }
+            self.assertNotIn(None, ignored, suite)
+            for name in sorted(ignored):
+                self.assertIn(f"--lib {suite}::tests::{name} -- --ignored", stores)
+
+            marks = list(re.finditer(r"^[ \t]*#\[(?:(?:::)?tokio::)?test\b", source, re.MULTILINE))
+            self.assertTrue(marks, f"no test attributes found in {suite}")
+            for mark in marks:
+                name = _match_fn_name(source, _skip_trivia(source, mark.start()))
+                self.assertIsNotNone(name, f"unrecognized test declaration in {suite}")
+                if name in ignored:
+                    continue
+                test_path = f"{suite}::tests::{name}"
+                for skip in skips:
+                    self.assertNotIn(skip, test_path, f"nonignored sweep excludes {test_path}")
+
+    def test_raw_retention_acceptance_runs_only_in_required_disposable_sweep(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        stores = jobs["ignored-db-stores"]
+        coverage = jobs["coverage-shard"]
+        archive = jobs["coverage-archive-shard"]
+        targets = {"retention_raw_expiry", "retention_raw_expiry_bounds",
+                   "retention_guarded_purge_raw_expiry"}
+        for job in (stores, coverage):
+            for step in job["steps"]:
+                for target in targets:
+                    self.assertNotRegex(step.get("run", ""), rf"--test\s+{target}\b")
+
+        # PRs run every sweep partition on coverage shards. Pushes move two
+        # partitions to archive shards that share the same steps and services.
+        self.assertEqual(coverage["if"], stores["if"])
+        self.assertEqual(jobs["coverage-plan"]["if"], coverage["if"])
+        self.assertEqual(
+            coverage["strategy"]["matrix"],
+            "${{ fromJSON(inputs.coverage_archive_baseline && needs.coverage-plan.outputs.matrix"
+            " || needs.coverage-plan.outputs.local-matrix) }}",
         )
-        self.assertNotRegex(
-            "\n".join(step.get("run", "") for step in job["steps"]),
-            r"\b(?:apt-get|createdb)\b",
-        )
+        self.assertEqual(archive["strategy"]["matrix"],
+                         "${{ fromJSON(needs.coverage-plan.outputs.archive-matrix) }}")
+        self.assertEqual(archive["steps"], coverage["steps"])
+        self.assertEqual(archive["services"], coverage["services"])
+        [aggregate] = [step for step in jobs["ci-ok"]["steps"] if step.get("id") == "aggregate"]
+        for job_id, env in (("coverage-shard", "COVERAGE_SHARD_RESULT"),
+                            ("coverage-archive-shard", "COVERAGE_ARCHIVE_SHARD_RESULT")):
+            self.assertIn(job_id, jobs["ci-ok"]["needs"])
+            self.assertEqual(aggregate["env"][env], f"${{{{ needs.{job_id}.result }}}}")
+            self.assertIn(f'("{job_id}", "{env}", ', aggregate["run"])
+
+        # The removed stores step used this exact disposable database.
+        [legs] = [step for step in coverage["steps"] if step.get("id") == "legs"]
+        self.assertEqual(legs["env"]["TWO_TEST_DATABASE_URL"],
+                         "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci")
+        self.assertEqual(coverage["services"]["agent-testdb"]["image"],
+                         stores["services"]["agent-testdb"]["image"])
+        steps_by_id = {step["id"]: step for step in coverage["steps"] if "id" in step}
+        self.assertIn("createdb -h agent-testdb -U agent_test two_bot_test_ci",
+                      steps_by_id["prepare_test_databases"]["run"])
+        for step_id in ("prepare_test_databases", "verify_disposable_postgres"):
+            self.assertIn(f"steps.{step_id}.outcome == 'success'", legs["if"])
+
+        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+        self.assertIn("crates/cutover", workspace["members"])
+        manifest = tomllib.loads((ROOT / "crates/cutover/Cargo.toml").read_text())
+        registered = {target["name"]: target["path"] for target in manifest["test"]}
+        [block] = re.findall(r"^if selected sweep-nonignored; then\n(.*?)\nfi$",
+                             legs["run"], re.MULTILINE | re.DOTALL)
+        [command] = shell_logical_lines(block.strip())
+        cargo, _, libtest = command.partition(" -- ")
+        self.assertEqual(shlex.split(cargo), [
+            "test_run", "$COV", "llvm-cov", "--workspace", "--lib", "--bins", "--tests",
+            "--features", "two-bot-core/db", "--locked", "--no-fail-fast", "--no-report",
+        ])
+        # Only skip pairs follow the separator: a bare filter or --ignored
+        # could silently drop these non-ignored acceptance tests.
+        args = shlex.split(libtest)
+        self.assertEqual(len(args) % 2, 0)
+        self.assertTrue(all(arg == "--skip" for arg in args[::2]), args)
+        for target in sorted(targets):
+            with self.subTest(target=target):
+                path = ROOT / "crates/cutover" / registered[target]
+                source = path.read_text()
+                tests = re.findall(r"(?m)^#\[(?:tokio::)?test(?:\([^\n]*\))?\]\n"
+                                   r"(?:#\[[^\n]*\]\n)*(?:async )?fn (\w+)\(", source)
+                self.assertTrue(tests)
+                self.assertNotRegex(source, r"(?m)^#\[[^\n]*\bignore\b")
+                self.assertEqual(
+                    [(name, skip) for name in tests for skip in args[1::2] if skip in name], [])
+                # The URL read panics when unset, so a pass proves Postgres ran.
+                # Two targets read it in a `#[path]` support module.
+                texts = [source] + [(path.parent / support).read_text() for support in
+                                    re.findall(r'(?m)^#\[path = "([^"]+)"\]', source)]
+                self.assertTrue(any(
+                    re.search(r'std::env::var\("TWO_TEST_DATABASE_URL"\)\s*\.expect\(', text)
+                    for text in texts
+                ))
 
     def test_runtime_postgres_wal_budget_is_bounded(self):
         # Keep the broader runtime-lane budget from main; the smaller target is
@@ -7091,7 +7307,7 @@ class WorkflowTests(unittest.TestCase):
         sweeps = ["sweep-nonignored", "sweep-ignored"]
         required_db_legs = [
             "core-feeds_store", "core-stream_live_store", "core-member_moderation_db",
-            "core-channel_moderation",
+            "core-channel_moderation", "discord-internal_events",
             "discord-channel_moderation_runtime", "discord-internal_channel_moderation",
             "discord-mutation_429_proves_no_effect_channel",
         ]
@@ -7651,6 +7867,14 @@ class WorkflowTests(unittest.TestCase):
         )
         # Neither a --test target nor a name filter may re-add the duplicate.
         self.assertNotRegex(store_commands, rf"\b(?:{'|'.join(suites)})\b|--test[=\s]+['\"]?\*")
+        # A package-wide discord run (no named --test, or --tests/--all-targets)
+        # would also repeat both suites without naming them.
+        for command in shell_logical_lines(store_commands):
+            if "-p two-bot-discord" not in command:
+                continue
+            with self.subTest(stores_command=command):
+                self.assertNotRegex(command, r"--(?:tests|all-targets)\b")
+                self.assertRegex(command, r"--test[=\s]+[\w-]+|--lib\b")
 
         coverage = jobs["coverage-shard"]
         service = coverage["services"]["agent-testdb"]
@@ -7699,6 +7923,78 @@ class WorkflowTests(unittest.TestCase):
                     self.assertFalse([skip for skip in skips if skip_blocks_test(skip, name)])
             executed += len(names)
         self.assertGreaterEqual(executed, 50)
+
+    def test_internal_member_db_regressions_route_through_the_coverage_sweeps(self):
+        suites = ("internal_member_store", "internal_member_moderation")
+        jobs = self.workflows["check.yml"]["jobs"]
+        store_commands = "\n".join(
+            step.get("run", "") for step in jobs["ignored-db-stores"]["steps"]
+        )
+        # Neither a --test target nor a name filter may re-add the duplicate.
+        self.assertNotRegex(store_commands, rf"\b(?:{'|'.join(suites)})\b|--test[=\s]+['\"]?\*")
+        # A package-wide discord run (no named --test, or --tests/--all-targets)
+        # would also repeat both suites without naming them.
+        for command in shell_logical_lines(store_commands):
+            if "-p two-bot-discord" not in command:
+                continue
+            with self.subTest(stores_command=command):
+                self.assertNotRegex(command, r"--(?:tests|all-targets)\b")
+                self.assertRegex(command, r"--test[=\s]+[\w-]+|--lib\b")
+
+        coverage = jobs["coverage-shard"]
+        steps = coverage["steps"]
+        legs = next(index for index, step in enumerate(steps) if step.get("id") == "legs")
+        # The sweep and the removed steps used one disposable bootstrap URL.
+        self.assertEqual(
+            steps[legs]["env"]["TWO_TEST_DATABASE_URL"],
+            "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci",
+        )
+        lines = shell_logical_lines(steps[legs]["run"])
+
+        def skips_after(marker, prefix):
+            start = lines.index(marker)
+            [command] = lines[start + 1:lines.index("fi", start)]
+            self.assertTrue(command.startswith(prefix), command)
+            tail = shlex.split(command[len(prefix):])
+            # Only bare `--skip NAME` pairs may follow: no filters or other forms.
+            self.assertEqual(tail[::2], ["--skip"] * len(tail[1::2]))
+            self.assertEqual(len(tail) % 2, 0, tail)
+            return tail[1::2]
+
+        run_prefix = (
+            'test_run "$COV" llvm-cov --workspace --lib --bins --tests '
+            "--features two-bot-core/db --locked --no-fail-fast --no-report --"
+        )
+        ignored_skips = skips_after(
+            "if selected sweep-ignored; then",
+            run_prefix + " --ignored --test-threads=1",
+        )
+        plain_skips = skips_after("if selected sweep-nonignored; then", run_prefix)
+        # The bot crate enables the discord `db` feature these suites require.
+        self.assertRegex(
+            (ROOT / "crates/bot/Cargo.toml").read_text(),
+            r'(?m)^two-bot-discord\s*=\s*\{[^\n]*features\s*=\s*\[[^\]]*"db"',
+        )
+        executed = 0
+        for suite in suites:
+            [path] = ROOT.glob(f"crates/*/tests/{suite}.rs")
+            source = path.read_text(encoding="utf-8")
+            self.assertIn('#![cfg(feature = "db")]', source)
+            ignored = set(ignored_test_names(suite))
+            tests = set(re.findall(
+                r"#\[(?:tokio::)?test[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub )?(?:async )?fn (\w+)",
+                source,
+            ))
+            self.assertLessEqual(ignored, tests)
+            for name in sorted(tests):
+                skips = ignored_skips if name in ignored else plain_skips
+                with self.subTest(suite=suite, test=name):
+                    # These integration binaries list bare names, so cargo's
+                    # substring `--skip` matches only when the token is inside.
+                    self.assertFalse([skip for skip in skips if skip in name])
+            executed += len(tests)
+        # 8 store tests plus 14 moderation tests, 11 of them offline.
+        self.assertEqual(executed, 22)
 
     def test_coverage_shard_ignored_sweep_skips_tests_that_cannot_pass_there(self):
         # The ignored sweep gates through test_run, and the flake ledger reads
@@ -7982,7 +8278,7 @@ class WorkflowTests(unittest.TestCase):
                         touched += 1
                     rewritten.append(line)
                 candidate["run"] = "\n".join(rewritten)
-        self.assertEqual(touched, 2)
+        self.assertEqual(touched, 1)
         runs = [
             line
             for job in jobs.values() for candidate in job.get("steps", [])
@@ -7994,7 +8290,7 @@ class WorkflowTests(unittest.TestCase):
             re.findall(r"--skip (\S+)", line) for line in runs
             if target.search(line) and re.search(r"--(?:include-)?ignored\b", line)
         ]
-        self.assertEqual(len(gates), 2)
+        self.assertEqual(len(gates), 1)
         self.assertTrue(all(qualified in skips for skips in gates))
         self.assertFalse(
             any(
@@ -8083,6 +8379,85 @@ class WorkflowTests(unittest.TestCase):
         # coverage-archive-shard replays the coverage-shard legs.
         self.assertEqual(dedicated, [("coverage-shard", command), ("coverage-archive-shard", command)])
 
+    def test_internal_events_has_one_required_dedicated_check_route(self):
+        jobs = self.workflows["check.yml"]["jobs"]
+        routes = [
+            (job_id, step)
+            for job_id, job in jobs.items()
+            for step in job.get("steps", [])
+            for command in shell_logical_lines(step.get("run", ""))
+            if re.search(r"--test[ =]internal_events\b", command)
+        ]
+        # The archive shard reuses the coverage-shard steps; only its matrix differs.
+        self.assertEqual([job_id for job_id, _ in routes], ["coverage-shard", "coverage-archive-shard"])
+        self.assertEqual(jobs["coverage-archive-shard"]["steps"], jobs["coverage-shard"]["steps"])
+        step = routes[0][1]
+        self.assertEqual(step["name"], "Patch coverage legs (shard instrumented run, no report)")
+        self.assertNotIn("continue-on-error", step)
+        for job_id, result_var in (("coverage-shard", "COVERAGE_SHARD_RESULT"),
+                                   ("coverage-archive-shard", "COVERAGE_ARCHIVE_SHARD_RESULT")):
+            self.assertNotIn("continue-on-error", jobs[job_id])
+            self.assertIn(job_id, jobs["ci-ok"]["needs"])
+            self.assertEqual(
+                jobs["ci-ok"]["steps"][0]["env"][result_var],
+                f"${{{{ needs.{job_id}.result }}}}",
+            )
+        # Archive shards take only fixed sweep partitions, so the leg never runs there.
+        plan = jobs["coverage-plan"]["steps"][-1]["run"]
+        archive = re.search(r'archive = \[entry for entry in include if entry\["legs"\] in \((.*?)\)\]',
+                            plan, re.S)
+        self.assertIsNotNone(archive)
+        tokens = " ".join(re.findall(r'"([^"]*)"', archive.group(1))).split()
+        self.assertTrue(tokens)
+        self.assertTrue(all(token.startswith("sweep-") for token in tokens), tokens)
+
+    def test_internal_events_coverage_leg_runs_serially_with_guarded_url_and_fails_closed(self):
+        job = self.workflows["check.yml"]["jobs"]["coverage-shard"]
+        step = next(
+            step for step in job["steps"]
+            if step.get("name") == "Patch coverage legs (shard instrumented run, no report)"
+        )
+        run = step["run"]
+        wrapper = run[run.index("cov_run() {"):run.index("# Main sweep")]
+        block = run[run.index("if selected_any discord-internal_events"):
+                    run.index("if selected cutover-raid_list_db; then")]
+        target_url = "postgres://agent_test:@agent-testdb:5432/agent_test"
+        command = (
+            "llvm-cov --no-report -p two-bot-discord --features db --locked "
+            "--test internal_events -- --include-ignored --test-threads=1 "
+            "--skip regenerate_reference_docs"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            stub = Path(directory) / "cargo-llvm-cov"
+            stub.write_text(
+                '#!/bin/bash\nprintf "%s\\t%s\\n" "$TWO_TEST_DATABASE_URL" "$*"\n'
+                'exit "$COV_STATUS"\n'
+            )
+            stub.chmod(0o755)
+            for legs, status, selected in (
+                ("core-feeds_store", "0", False),
+                ("cutover-raid_list_db", "0", False),
+                ("discord-internal_events", "0", True),
+                ("core-feeds_store discord-internal_events", "23", True),
+            ):
+                with self.subTest(legs=legs, status=status):
+                    result = subprocess.run(
+                        ["bash", "-c", "set -euo pipefail\n" + wrapper + block
+                         + 'printf "after internal_events\\n"'],
+                        env=dict(os.environ, COV=str(stub), COV_STATUS=status, SHARD_LEGS=legs,
+                                 TWO_TEST_DATABASE_URL="postgres://agent_test:@agent-testdb:5432/two_bot_test_ci"),
+                        capture_output=True, text=True, check=False, timeout=15,
+                    )
+                    expected = [f"{target_url}\t{command}"] if selected else []
+                    if status == "0":
+                        expected.append("after internal_events")
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stderr, "")
+                    else:
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn("patch coverage measurement failed", result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), expected)
+
     def test_cutover_db_targets_have_no_duplicate_required_lane(self):
         jobs = self.workflows["check.yml"]["jobs"]
         cutover_targets = (
@@ -8127,25 +8502,45 @@ class WorkflowTests(unittest.TestCase):
                     for step in job.get("steps", []):
                         self.assertNotRegex(step.get("run", ""), rf"--test[ =]+{target}\b")
 
-    def test_moderation_db_keeps_audit_suppression_and_clippy_without_duplicate(self):
+    def test_audit_suppression_runs_in_the_ignored_sweep_and_clippy_in_check(self):
         jobs = self.workflows["check.yml"]["jobs"]
-        job = jobs["moderation-db"]
-        rust_selected = "needs.job-inputs.outputs.rust != 'false'"
-        self.assertEqual(job["if"], rust_selected)
-        self.assertEqual(job["env"]["MEMBER_TESTDB"], "agent-testdb")
-        self.assertIn("agent-testdb", job["services"])
-        clippy, audit = job["steps"][-2:]
-        self.assertEqual(clippy["if"], rust_selected)
-        self.assertEqual(audit["if"], rust_selected)
-        self.assertEqual(clippy["run"],
-                         "cargo clippy -p two-bot-core --all-targets --features db --locked -- -D warnings")
-        self.assertEqual(audit["run"],
-                         "cargo test -p two-bot-core --features db --locked "
-                         "--test member_audit_suppression_db -- --ignored")
-        for job_id, other_job in jobs.items():
-            if job_id not in {"coverage-shard", "coverage-archive-shard"}:
-                for step in other_job.get("steps", []):
-                    self.assertNotRegex(step.get("run", ""), r"--test\s+member_moderation_db\b", job_id)
+        # The standalone job repeated `check`'s DB-feature Clippy and ran one
+        # test the ignored sweep already passes.
+        self.assertNotIn("moderation-db", jobs)
+        self.assertNotIn("moderation-db", jobs["ci-ok"]["needs"])
+        clippy = "cargo clippy -p two-bot-core --features db --all-targets --locked -- -D warnings"
+        self.assertEqual(
+            [step["run"] for step in jobs["check"]["steps"] if step.get("run") == clippy],
+            [clippy],
+        )
+        self.assertEqual(jobs["check"]["steps"][
+            next(i for i, s in enumerate(jobs["check"]["steps"]) if s.get("run") == clippy)
+        ]["if"], "needs.job-inputs.outputs.rust != 'false'")
+        for job_id, job in jobs.items():
+            if job_id in {"coverage-shard", "coverage-archive-shard"}:
+                continue
+            for step in job.get("steps", []):
+                self.assertNotRegex(
+                    step.get("run", ""),
+                    r"--test\s+member_(?:audit_suppression|moderation)_db\b", job_id)
+        # The sweep must still reach the ignored test: no skip may block it, and
+        # it needs the disposable endpoint exported before the sweep runs.
+        names = ignored_test_names("member_audit_suppression_db")
+        self.assertEqual(names, ["postgres_completion_loss_suppresses_redundant_in_progress_audit"])
+        step = next(
+            step for step in jobs["coverage-shard"]["steps"]
+            if step.get("name") == "Patch coverage legs (shard instrumented run, no report)"
+        )
+        lines = shell_logical_lines(step["run"])
+        sweep = lines.index("if selected sweep-ignored; then")
+        [command] = lines[sweep + 1:lines.index("fi", sweep)]
+        # The test binary needs the db feature and the ignored tests selected.
+        self.assertIn("--features two-bot-core/db", command)
+        self.assertIn("-- --ignored", command)
+        skips = re.findall(r"--skip (\S+)", command)
+        for name in names:
+            self.assertFalse([skip for skip in skips if skip_blocks_test(skip, name)])
+        self.assertLess(lines.index("export MEMBER_TESTDB=agent-testdb"), sweep)
 
     def test_ignored_feeds_store_has_one_ci_route(self):
         names = ignored_test_names("feeds_store")
@@ -8421,7 +8816,7 @@ class WorkflowTests(unittest.TestCase):
             "check.yml": (TRUSTED_CACHE_SCOPE, (
                 "check", "rust-tests", "coverage-shard", "ignored-db-stores",
                 "coverage-build", "coverage-archive-shard",
-                "ignored-db-runtime", "moderation-db", "community-db", "fuzz-compile",
+                "ignored-db-runtime", "fuzz-compile",
             )),
             "reusable-rust-nextest.yml": (
                 "!(github.ref == 'refs/heads/main' && (github.event_name == 'push' "
@@ -8436,9 +8831,10 @@ class WorkflowTests(unittest.TestCase):
                         continue
                     restore_jobs.append(job_id)
                     with self.subTest(workflow=name, job=job_id):
-                        condition = str(step.get("if", ""))
-                        self.assertTrue(condition == guard or condition.endswith(" && " + guard),
-                                        condition)
+                        # Exact forms only: a looser suffix match would pass
+                        # `x || y && guard`, which restores the cache when x holds.
+                        self.assertIn(str(step.get("if", "")), {
+                            guard, *(f"{prefix} && {guard}" for prefix in CACHE_RESTORE_PREFIXES)})
             self.assertCountEqual(restore_jobs, expected_jobs, name)
         jobs = self.workflows["check.yml"]["jobs"]
         self.assertEqual(jobs["nextest"]["with"]["trusted-cache"],
@@ -9659,6 +10055,36 @@ for (const optIn of ["false", "true"]) {
                 next(iter(w["check.yml"]["jobs"].values()))
                 .setdefault("env", {}).__setitem__(
                     "T", "${{ secrets.CLOUDFLARE_API_TOKEN }}"),
+            # #3051: staging uses a token scoped to the staging Workers.
+            "staging reads the account-wide deploy token": lambda w:
+                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
+                    "T", "${{ secrets.CLOUDFLARE_API_TOKEN }}"),
+            "staging reads the deploy token by a lowercase name": lambda w:
+                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
+                    "T", "${{ secrets.cloudflare_api_token }}"),
+            "staging reads the deploy token by index": lambda w:
+                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
+                    "T", "${{ secrets['CLOUDFLARE_API_TOKEN'] }}"),
+            "staging dumps every secret": lambda w:
+                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
+                    "T", "${{ toJSON(secrets) }}"),
+            "staging reads the deploy token from the workflow env": lambda w:
+                w["deploy-staging.yml"].__setitem__("env", {"T": "${{ secrets.CLOUDFLARE_API_TOKEN }}"}),
+            "staging reads the deploy token through padded brackets": lambda w:
+                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
+                    "T", "${{ secrets ['CLOUDFLARE_API_TOKEN'] }}"),
+            "staging dumps every secret through padded toJSON": lambda w:
+                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
+                    "T", "${{ toJson (secrets) }}"),
+            "staging reads the deploy token through a spaced dot": lambda w:
+                w["deploy-staging.yml"]["jobs"]["deploy"].setdefault("env", {}).__setitem__(
+                    "T", "${{ secrets . CLOUDFLARE_API_TOKEN }}"),
+            "production reads the staging-scoped token": lambda w:
+                w["deploy-production.yml"]["jobs"]["production"].setdefault("env", {}).__setitem__(
+                    "T", "${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}"),
+            "a non-staging job reads the production probe token": lambda w:
+                next(iter(w["check.yml"]["jobs"].values())).setdefault("env", {}).__setitem__(
+                    "T", "${{ secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN }}"),
         }
         for label, mutate in mutations.items():
             with self.subTest(label):
@@ -10237,33 +10663,110 @@ for (const optIn of ["false", "true"]) {
 
         steps = self.workflows["deploy-staging.yml"]["jobs"]["deploy"]["steps"]
         sha_step = next(s for s in steps if s.get("name") == "Deploy SHA must be exact and reachable from main")
+        # The only tolerated advance leaves every path but crates/ and docs/ identical (top-anchored: the job runs from wrangler/).
         git = '''git() {
             case "$*" in
                 'rev-parse HEAD') printf '%s\n' "$SOURCE_SHA" ;;
                 'rev-parse FETCH_HEAD') printf '%s\n' "$MAIN_TIP" ;;
                 'fetch origin main') return "$FETCH_STATUS" ;;
+                "diff --quiet $GITHUB_SHA $MAIN_TIP -- :(top) :(top,exclude)crates :(top,exclude)docs") return "$DIFF_STATUS" ;;
+                "merge-base --is-ancestor $GITHUB_SHA $MAIN_TIP") return "$ANCESTOR_STATUS" ;;
                 config*|'merge-base --is-ancestor '*) return 0 ;;
                 *) return 2 ;;
             esac
         }\n'''
         tip, prior = "a" * 40, "b" * 40
-        for source, workflow, recovery, fetch, allowed in (
-            (tip, tip, "false", "0", True),       # current ordinary deploy
-            (prior, prior, "false", "0", False), # main advanced in the queue
-            (prior, tip, "false", "0", False),   # qualification pin raced dispatch
-            (prior, tip, "true", "0", True),      # explicit prior-main recovery
-            (prior, prior, "true", "0", False),   # recovery still uses current workflow
-            (prior, tip, "true", "2", False),     # fresh main lookup failed
+        # (source, workflow head, recovery, rehearsal, fetch, tooling diff, ancestor, allowed)
+        for source, workflow, recovery, rehearsal, fetch, diff, ancestor, allowed in (
+            (tip, tip, "false", "false", "0", "1", "0", True),       # current ordinary deploy
+            (prior, prior, "false", "false", "0", "0", "0", False),  # main advanced in the queue
+            (prior, tip, "false", "false", "0", "0", "0", False),    # qualification pin raced dispatch
+            (prior, tip, "true", "false", "0", "0", "0", True),      # explicit prior-main recovery
+            (prior, prior, "true", "false", "0", "0", "0", False),   # recovery still uses current workflow
+            (prior, tip, "true", "false", "2", "0", "0", False),     # fresh main lookup failed
+            (prior, prior, "true", "true", "0", "0", "0", True),     # rehearsal: main advanced without tooling changes
+            (prior, prior, "true", "true", "0", "1", "0", False),    # rehearsal: tooling changed, fresh dispatch
+            (prior, prior, "true", "true", "0", "0", "1", False),    # rehearsal: head is not an ancestor of main
+            (prior, prior, "true", "true", "0", "128", "0", False),  # rehearsal: diff unreadable fails closed
+            (prior, prior, "false", "true", "0", "0", "0", False),   # rehearsal switch alone needs the recovery pin
+            (tip, prior, "false", "true", "0", "0", "0", False),     # stale head without recovery stays refused
+            (prior, prior, "true", "true", "2", "0", "0", False),    # rehearsal: fresh main lookup failed
         ):
-            with self.subTest(source=source, workflow=workflow, recovery=recovery, fetch=fetch):
+            with self.subTest(source=source, workflow=workflow, recovery=recovery, rehearsal=rehearsal,
+                              fetch=fetch, diff=diff, ancestor=ancestor):
                 result = subprocess.run(
                     ["bash", "-e", "-c", git + sha_step["run"]], capture_output=True, text=True, timeout=10,
                     env={"GITHUB_WORKSPACE": ".", "GITHUB_ENV": "/dev/stdout", "WORKFLOW_REF": "refs/heads/main",
                          "SOURCE_SHA": source, "GITHUB_SHA": workflow, "MAIN_TIP": tip,
-                         "RECOVER_PRIOR_SHA": recovery, "FETCH_STATUS": fetch},
+                         "RECOVER_PRIOR_SHA": recovery, "ROLLBACK_REHEARSAL": rehearsal,
+                         "FETCH_STATUS": fetch, "DIFF_STATUS": diff, "ANCESTOR_STATUS": ancestor},
                 )
                 self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
                 self.assertEqual(f"DEPLOY_SHA={source}" in result.stdout, allowed)
+                if allowed and workflow != tip:
+                    self.assertIn("Main advanced in the queue without changing deploy tooling", result.stdout)
+                if not allowed and fetch == "0":
+                    self.assertIn("Staging dispatch superseded by main" if workflow != tip
+                                  else "Prior-main pins require recover_prior_sha", result.stderr)
+
+    def test_rehearsal_admission_diffs_the_whole_tree_from_the_wrangler_directory(self):
+        """Real git, run from wrangler/ like the job: only crates/ and docs/ may advance."""
+        import subprocess
+        import tempfile
+
+        deploy = self.workflows["deploy-staging.yml"]["jobs"]["deploy"]
+        admit = next(s for s in deploy["steps"] if s.get("name") == "Deploy SHA must be exact and reachable from main")["run"]
+        self.assertEqual(deploy["defaults"]["run"]["working-directory"], "wrangler")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(root / "gitconfig"),
+                   "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+            def git(cwd, *args):
+                return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True,
+                                      text=True, timeout=30).stdout.strip()
+
+            origin, work = root / "origin", root / "work"
+            origin.mkdir()
+            git(origin, "init", "-b", "main")
+            names = ("wrangler/w", "scripts/s", ".github/g", "crates/c", "docs/d", "Dockerfile", "Cargo.lock")
+            for name in names:
+                (origin / name).parent.mkdir(parents=True, exist_ok=True)
+                (origin / name).write_text("base\n")
+            git(origin, "add", "-A")
+            git(origin, "commit", "-m", "base")
+            head = git(origin, "rev-parse", "HEAD")
+            git(root, "clone", str(origin), str(work))
+            git(work, "checkout", "--detach", head)
+
+            def admit_with(rehearsal):
+                return subprocess.run(
+                    ["bash", "-e", "-c", admit], cwd=work / "wrangler", capture_output=True, text=True, timeout=30,
+                    env=env | {"GITHUB_WORKSPACE": str(work), "GITHUB_ENV": str(root / "env"), "GITHUB_SHA": head,
+                               "SOURCE_SHA": head, "WORKFLOW_REF": "refs/heads/main", "RECOVER_PRIOR_SHA": "true",
+                               "ROLLBACK_REHEARSAL": rehearsal})
+
+            def advance(name):
+                (origin / name).write_text("changed\n")
+                git(origin, "commit", "-qam", f"change {name}")
+
+            self.assertEqual(admit_with("true").returncode, 0)  # head is still main
+            advance("crates/c")
+            advance("docs/d")
+            ok = admit_with("true")
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("Main advanced in the queue without changing deploy tooling", ok.stdout)
+            self.assertNotEqual(admit_with("false").returncode, 0)  # a normal dispatch is still superseded
+            for name in names:
+                if name.startswith(("crates/", "docs/")):
+                    continue
+                with self.subTest(changed=name):
+                    advance(name)
+                    refused = admit_with("true")
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn("Staging dispatch superseded by main", refused.stderr)
+                    git(origin, "reset", "-q", "--hard", "HEAD~1")
 
     def test_deploy_identity_follows_the_pin(self):
         staging = self.workflows["deploy-staging.yml"]
@@ -10554,10 +11057,10 @@ for (const optIn of ["false", "true"]) {
                                           ("check.yml", "supply-chain"): "./.github/workflows/sbom.yml",
                                           ("release.yml", "release-sbom"): "./.github/workflows/sbom.yml",
                                           ("deploy-staging.yml", "voice-synthetic"): "./.github/workflows/voice-synthetic.yml",
-                                          ("deploy-production.yml", "soak"): "$/.github/workflows/staging-soak.yml",
+                                          ("deploy-production.yml", "soak"): "./.github/workflows/staging-soak.yml",
                                           ("deploy-production.yml", "release-recover"): "./.github/workflows/deploy-production-recovery.yml",
                                           ("deploy-production.yml", "release-reconcile"): "./.github/workflows/deploy-production-interrupted.yml",
-                                          (STAGING_SOAK, "voice"): "$/.github/workflows/voice-synthetic.yml",
+                                          (STAGING_SOAK, "voice"): "./.github/workflows/voice-synthetic.yml",
                                           ("voice-rest-measurement.yml", "voice-first"): "./.github/workflows/voice-synthetic.yml",
                                           ("voice-rest-measurement.yml", "voice-second"): "./.github/workflows/voice-synthetic.yml",
                                           ("deploy-staging.yml", "help-embed-synthetic"): "./.github/workflows/help-embed-synthetic.yml",
@@ -12671,7 +13174,6 @@ for (const optIn of ["false", "true"]) {
             "check", "rust-tests", "coverage-plan", "coverage-shard",
             "coverage-archive-shard",
             "ignored-db-stores", "ignored-db-runtime",
-            "moderation-db", "community-db",
             "fuzz-compile",
         })
         for job_id, steps in installers.items():
@@ -12916,8 +13418,8 @@ for (const optIn of ["false", "true"]) {
                     )
 
     def test_runner_must_be_explicit_standard_public_hosted(self):
-        job_id = "ci-evidence"
-        self.assertTrue(runner_allowed(job_id, self.workflows["check.yml"]["jobs"][job_id]["runs-on"]))
+        job_id = "capture-budget"
+        self.assertTrue(runner_allowed(job_id, self.workflows["pipeline-benchmark.yml"]["jobs"][job_id]["runs-on"]))
         for runs_on in (LEGACY_ROUTED_RUNNER.format(job=job_id), IMAGE_SMOKE_RUNNER,
                         "ubuntu-latest-16-cores", ["ubuntu-latest"], ["self-hosted"],
                         "${{ vars.CI_OVERFLOW_RUNNER }}", "${{ matrix.runner }}"):
@@ -13159,6 +13661,73 @@ for (const optIn of ["false", "true"]) {
                 ("main artifact or credential job", {"github.event_name": "push",
                                                      "github.ref": "refs/heads/main"}, PUBLIC_RUNNER),
             ))
+
+    def test_pr_ci_jobs_follow_the_boat_switch(self):
+        # Every job in a pull_request, merge_group or push workflow, and in the
+        # local workflows they call, reads CI_HEAVY_RUNNER with the trusted
+        # same-repository guard. Workflows listed here stay on GitHub-hosted
+        # runners. Boat's overflow replay skips only fully switched workflows.
+        github_only = {
+            "supply-chain.yml": "PR lint, gitleaks and size gates stay on GitHub",
+            "codeql.yml": "security scanning on push and schedule",
+            "staging-migrate-reviewed.yml": "holds staging migration credentials",
+            "pipeline-benchmark.yml": "timings compare a GitHub-hosted baseline",
+            "pr-evidence.yml": "T0 evidence publisher; its runner changes under T0 review",
+        }
+        # Org reusable calls run the central workflow's own runner; the replay
+        # treats them as neutral. Any new external call must be listed here.
+        neutral_calls = {("review-rules.yml", "review-rules"), ("test-guard.yml", "test-guard")}
+        triggers = {"pull_request", "merge_group", "push"}
+        pr_ci = {name for name, workflow in self.workflows.items() if triggers & set(workflow["on"])}
+        self.assertLessEqual(set(github_only), pr_ci, "remove allowlisted workflows that no longer run PR CI")
+        switched = pr_ci - set(github_only)
+        for name in sorted(switched):
+            for job in self.workflows[name]["jobs"].values():
+                target = job.get("uses", "")
+                if target.startswith("./.github/workflows/"):
+                    switched.add(target.removeprefix("./.github/workflows/"))
+        self.assertTrue({"check.yml", "sbom.yml", "reusable-rust-nextest.yml", "mutation.yml",
+                         "ci-speed.yml"} <= switched)
+        repository = "TogetherWeOwn/two-bot-next"
+        defaults = {
+            "github.event_name": "pull_request",
+            "github.event.pull_request.head.repo.full_name": repository,
+            "github.event.pull_request.base.ref": "main",
+            "github.base_ref": "main",
+            "github.ref": "refs/pull/42/merge",
+            "github.ref_protected": False,
+            "vars.CI_BLACKSMITH_2VCPU": "",
+            "vars.CI_BLACKSMITH_HEAVY": "",
+            "inputs.allow_blacksmith": True,
+        }
+        main = {"github.ref": "refs/heads/main", "github.ref_protected": True,
+                "github.event.pull_request.head.repo.full_name": "", "github.event.pull_request.base.ref": ""}
+        off_cases = tuple(
+            (f"{event} with {label or 'unset'} switch",
+             {"vars.CI_HEAVY_RUNNER": label, **({} if event == "pull_request" else {**main, "github.event_name": event})},
+             PUBLIC_RUNNER)
+            for label in (PUBLIC_RUNNER, "") for event in
+            ("pull_request", "merge_group", "push", "schedule", "workflow_dispatch"))
+        on_cases = (
+            ("trusted same-repository PR", {"vars.CI_HEAVY_RUNNER": "boat"}, "boat"),
+            ("fork PR", {"vars.CI_HEAVY_RUNNER": "boat",
+                         "github.event.pull_request.head.repo.full_name": "fork/two-bot-next"}, PUBLIC_RUNNER),
+            ("untrusted actor", {"vars.CI_HEAVY_RUNNER": "boat", "github.actor": "contributor"}, PUBLIC_RUNNER),
+            ("merge queue", {**main, "github.event_name": "merge_group", "vars.CI_HEAVY_RUNNER": "boat"}, PUBLIC_RUNNER),
+        )
+        for name in sorted(switched):
+            for job_id, job in self.workflows[name]["jobs"].items():
+                with self.subTest(workflow=name, job=job_id):
+                    self.assertNotIn("${{", job.get("name", job_id), "required check names stay literal")
+                    if "uses" in job:
+                        if not job["uses"].startswith("./.github/workflows/"):
+                            self.assertIn((name, job_id), neutral_calls)
+                        continue
+                    runs_on = job["runs-on"]
+                    self.assertIsInstance(runs_on, str)
+                    self.assertIn("vars.CI_HEAVY_RUNNER == 'boat'", runs_on)
+                    self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", runs_on)
+                    self.assert_runner_cases(runs_on, defaults, off_cases + on_cases)
 
     def test_heavy_blacksmith_fallback_requires_main_and_budget(self):
         label = "blacksmith-2vcpu-ubuntu-2404"
@@ -13839,6 +14408,9 @@ for (const optIn of ["false", "true"]) {
                         expected = {"contents": "read", "actions": "read", "checks": "read", "deployments": "write"}
                     elif (name, job_id) == ("deploy-production.yml", "guard"):
                         expected = {"contents": "read", "actions": "read", "checks": "read"}
+                    elif (name, job_id) == ("production-statbot-backfill.yml", "guard"):
+                        # Read the Environment and branch policies without checking out code.
+                        expected = {"actions": "read"}
                     elif (name, job_id) == ("deploy-music-production.yml", "guard"):
                         # SHA on main, its check.yml verdict and the Environment protection.
                         expected = {"contents": "read", "actions": "read", "checks": "read"}

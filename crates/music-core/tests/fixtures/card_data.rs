@@ -4,8 +4,26 @@ use std::time::Duration;
 use music_core::card::*;
 use music_core::queue::LoopMode;
 
-pub const ACTIONS: [&str; 9] = [
-    "previous", "play", "pause", "skip", "stop", "queue", "shuffle", "loop", "favorite",
+pub const ACTIONS: [&str; 19] = [
+    "previous",
+    "play",
+    "pause",
+    "skip",
+    "stop",
+    "queue",
+    "queue_prev",
+    "queue_next",
+    "queue_last",
+    "history",
+    "shuffle",
+    "loop_off",
+    "loop_track",
+    "loop_queue",
+    "seek_back",
+    "seek_forward",
+    "favorite",
+    "browse",
+    "settings",
 ];
 pub const COVER: &str = "https://img.nntune.example/v1/art/9f3c?w=600&sig=a%2Bb";
 /// An opted-in name with Markdown and a bidi override.
@@ -20,27 +38,12 @@ pub const UNESCAPED: [&str; 7] = [
     "\u{2028}",
     "\u{202e}",
 ];
-/// Shuffle and loop states with their expected labels and provisioned glyphs.
-pub type Mode = (bool, LoopMode, [&'static str; 2], [Option<&'static str>; 2]);
+/// Shuffle and loop states: the shuffle glyph and the loop option marked as current.
+pub type Mode = (bool, LoopMode, Option<&'static str>, &'static str);
 pub const MODES: [Mode; 3] = [
-    (
-        true,
-        LoopMode::Track,
-        ["Shuffle: on", "Loop: track"],
-        [Some("nt_shuffle_on"), Some("nt_loop_track")],
-    ),
-    (
-        false,
-        LoopMode::Queue,
-        ["Shuffle: off", "Loop: queue"],
-        [None, Some("nt_loop_queue")],
-    ),
-    (
-        false,
-        LoopMode::Off,
-        ["Shuffle: off", "Loop: off"],
-        [None, None],
-    ),
+    (true, LoopMode::Track, Some("nt_shuffle_on"), "loop_track"),
+    (false, LoopMode::Queue, Some("nt_shuffle_off"), "loop_queue"),
+    (false, LoopMode::Off, Some("nt_shuffle_off"), "loop_off"),
 ];
 /// Allowed Components V2 child types per parent (0 is the message itself).
 pub fn allowed(parent: u64) -> &'static [u64] {
@@ -48,11 +51,12 @@ pub fn allowed(parent: u64) -> &'static [u64] {
         0 => &[17],
         17 => &[1, 9, 10, 14],
         9 => &[10],
-        1 => &[2],
+        1 => &[2, 3],
         _ => &[],
     }
 }
-pub const PLAYING_STATUS: &str = "<a:nt_playing:9001> Playing · ends <t:1800000245:R>";
+pub const PLAYING_STATUS: &str =
+    "<a:nt_playing:9001> **Playing** in <#481516234000000001> · ends <t:1800000245:R>";
 /// Image values NNTune must never return: each is a contract failure.
 pub const MALFORMED: [&str; 30] = [
     "",
@@ -98,7 +102,6 @@ pub fn track(art: Art<'static>, source: Source<'static>) -> Option<Track<'static
         artists: "1. The Example\u{2028}& Friend\u{202e}",
         album: Some("Long Roads"),
         year: Some(2024),
-        number: Some((3, Some(11))),
         duration: Duration::from_secs(4 * 60 + 5),
         art,
         cover_dominant_color: None,

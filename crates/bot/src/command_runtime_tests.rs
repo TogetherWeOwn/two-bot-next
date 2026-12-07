@@ -6183,7 +6183,7 @@ fn production_router_matches_composed_production_wiring() {
                         // Equal absence is not conformance: both constructors
                         // must register the dedicated handler while enabled.
                         for (name, router) in [("composed", &real), ("seam", &seam)] {
-                            assert!(router.handler_for(&HandlerId::EventTools).is_none());
+                            assert!(router.handler_for(&HandlerId::EventTools).is_some());
                             assert_eq!(
                                 router.handler_for(&HandlerId::Giveaway).map(|h| h.id()),
                                 automations.then_some(HandlerId::Giveaway),
@@ -13421,6 +13421,119 @@ fn privacy_request_interaction_in(
     interaction
 }
 
+/// Run one `/privacy` deletion verb through its flow with the production
+/// subscriber; return the reply text and the `interaction_completed` line.
+async fn privacy_deletion_flow(
+    runtime: &CommandRuntime,
+    mock: &MockRest,
+    interaction: &Interaction,
+) -> (String, serde_json::Value) {
+    let capture = crate::logging::Capture::default();
+    let _default =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+    let before = mock.requests().len();
+    two_bot_discord::flow::in_interaction_flow(interaction, runtime.on_interaction(interaction))
+        .await;
+    let requests = mock.requests();
+    assert!(requests.len() > before, "no reply");
+    let body: serde_json::Value =
+        serde_json::from_slice(&requests[requests.len() - 1].body).unwrap_or_default();
+    let content = body["data"]["content"]
+        .as_str()
+        .or_else(|| body["content"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let completed: Vec<_> = capture
+        .lines()
+        .into_iter()
+        .filter(|line| line["msg"] == "interaction_completed")
+        .collect();
+    assert_eq!(completed.len(), 1, "exactly one completion line");
+    (content, completed[0].clone())
+}
+
+const PRIVACY_FLOW_GUILD: u64 = 100000000000000441;
+const PRIVACY_FLOW_MEMBER: u64 = 100000000000000442;
+
+fn privacy_flow_runtime(pool: PgPool, origin: String) -> Arc<CommandRuntime> {
+    let mut privacy_gates = gates(false, false);
+    privacy_gates.configured_guild = Some(PRIVACY_FLOW_GUILD);
+    CommandRuntime::new(
+        pool,
+        executor_at(origin),
+        router_with_commands(privacy_gates),
+        PRIVACY_FLOW_GUILD,
+        false,
+    )
+}
+
+/// A deletion store outage (not a refusal) shows the flow's exact `Ref:` and
+/// completes `failed` with the bounded `privacy_store` class, for the request,
+/// status and receipt verbs.
+#[tokio::test]
+async fn privacy_deletion_store_outage_in_a_flow_shows_its_reference() {
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
+        .expect("lazy pool");
+    pool.close().await;
+    let runtime = privacy_flow_runtime(pool, origin);
+    for (subcommand, request_id) in [
+        ("delete", None),
+        ("deletion-status", Some("del-0123")),
+        ("deletion-receipt", Some("del-0123")),
+    ] {
+        let interaction = privacy_request_interaction_in(
+            PRIVACY_FLOW_GUILD,
+            PRIVACY_FLOW_MEMBER,
+            subcommand,
+            request_id,
+        );
+        let reference = two_bot_core::reference::Reference::from_snowflake(interaction.id.get());
+        let (content, completed) = privacy_deletion_flow(&runtime, &mock, &interaction).await;
+        assert!(
+            content.ends_with(&format!("\n-# Ref: {reference}")),
+            "{subcommand}: {content:?}"
+        );
+        assert_eq!(completed["outcome"], "failed", "{subcommand}");
+        assert_eq!(completed["error_class"], "privacy_store", "{subcommand}");
+        assert_eq!(completed["ref"], reference.to_string(), "{subcommand}");
+    }
+    mock.shutdown().await;
+}
+
+/// A deletion status or receipt refusal (`InvalidArgument`: unknown or unsettled
+/// request) uses
+/// the same retry copy as an outage but is the member's own state, so the reply
+/// carries no `Ref:` and the flow completes `ok`.
+#[tokio::test]
+#[ignore = "requires disposable agent-testdb and mock REST only"]
+async fn privacy_deletion_refusals_in_a_flow_carry_no_reference() {
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test bootstrap URL");
+    let db =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("migrated test database; no credential fallback");
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let runtime = privacy_flow_runtime(db.pool().clone(), origin);
+    for subcommand in ["deletion-status", "deletion-receipt"] {
+        let interaction = privacy_request_interaction_in(
+            PRIVACY_FLOW_GUILD,
+            PRIVACY_FLOW_MEMBER,
+            subcommand,
+            Some("del-unknown"),
+        );
+        let (content, completed) = privacy_deletion_flow(&runtime, &mock, &interaction).await;
+        assert_eq!(
+            content, "Privacy command failed; try again.",
+            "{subcommand}"
+        );
+        assert_eq!(completed["outcome"], "ok", "{subcommand}");
+    }
+    mock.shutdown().await;
+    db.close().await.expect("drop own disposable database");
+}
+
 #[test]
 fn privacy_action_decodes_known_analytics_and_deletion_subcommands() {
     assert_eq!(
@@ -14389,6 +14502,134 @@ async fn cross_channel_replaced_self_role_gets_expired_reply() {
     mock.shutdown().await;
 }
 
+/// A `/music` invocation carrying the command ID Discord confirmed.
+fn music_invocation(interaction_id: u64, command_id: u64) -> Interaction {
+    let mut invocation = slash("music", Some(CHANNEL), Vec::new());
+    invocation.id = Id::new(interaction_id);
+    let Some(InteractionData::ApplicationCommand(command)) = invocation.data.as_mut() else {
+        unreachable!();
+    };
+    command.id = Id::new(command_id);
+    invocation
+}
+
+/// A guild receipt with built-in `/music` at `music_id`, or none when retired.
+fn music_receipt(
+    defs: &[two_bot_core::CommandDefinition],
+    music_id: Option<u64>,
+) -> Vec<twilight_model::application::command::Command> {
+    let mut receipt = two_bot_discord::publish_commands(defs);
+    receipt.retain(|command| music_id.is_some() || command.name != "music");
+    for command in &mut receipt {
+        if command.name == "music" {
+            command.id = music_id.map(Id::new);
+        }
+    }
+    receipt
+}
+
+#[tokio::test]
+async fn music_ingress_decision_survives_a_republication() {
+    let gates = gates(true, false);
+    let router = router_with_commands(gates);
+    router.enable_music(false);
+    let defs = router.publish_set(&[]).expect("guild registry");
+    let body = |receipt| RestResponse {
+        body: Some(serde_json::to_string(&receipt).expect("registry receipt")),
+        ..RestResponse::status(200)
+    };
+    // The first receipt confirms `/music` as 9002; the republication reissues
+    // it as 9004, retiring the ID the member already invoked.
+    let (mock, origin) = MockRest::start_script(vec![
+        body(music_receipt(&defs, Some(9002))),
+        body(music_receipt(&defs, Some(9004))),
+    ])
+    .await;
+    let runtime = runtime_without_db(gates, true, origin);
+    runtime.router().enable_music(false);
+    runtime
+        .publish_registry_checked(Some(1111))
+        .await
+        .expect("first publication");
+
+    let in_flight = music_invocation(5001, 9002);
+    assert!(runtime.dispatch(&interaction_event(in_flight.clone())));
+    assert!(runtime.music_yielded(&in_flight));
+
+    runtime
+        .publish_registry_checked(Some(1111))
+        .await
+        .expect("republication");
+    // The live registry no longer owns the old ID, but the decision made at
+    // ingress still reaches the observer, so the member gets one answer.
+    assert!(!runtime.music_owns_interaction(&in_flight));
+    assert!(runtime.music_yielded(&in_flight));
+    // Nothing is yielded retroactively: a late arrival on the retired ID is not.
+    let late = music_invocation(5002, 9002);
+    assert!(!runtime.yield_to_music(&late));
+    assert!(!runtime.music_yielded(&late));
+    let fresh = music_invocation(5003, 9004);
+    assert!(runtime.yield_to_music(&fresh) && runtime.music_yielded(&fresh));
+    // The shared dispatcher never answered the yielded interaction.
+    assert_eq!(mock.requests().len(), 2);
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn music_ingress_decisions_hold_while_the_registry_flips_underneath() {
+    let gates = gates(true, false);
+    let router = router_with_commands(gates);
+    router.enable_music(false);
+    let defs = router.publish_set(&[]).expect("guild registry");
+    let (mock, origin) = MockRest::start_script(vec![RestResponse {
+        body: Some(
+            serde_json::to_string(&music_receipt(&defs, Some(9002))).expect("registry receipt"),
+        ),
+        ..RestResponse::status(200)
+    }])
+    .await;
+    let runtime = runtime_without_db(gates, true, origin);
+    runtime.router().enable_music(false);
+    runtime
+        .publish_registry_checked(Some(1111))
+        .await
+        .expect("publication");
+    let identities = runtime.executor().command_identities();
+    let owned = music_receipt(&defs, Some(9002));
+    let retired = music_receipt(&defs, None);
+    let flips = std::sync::atomic::AtomicBool::new(true);
+    let mut decisions = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while flips.load(Ordering::Relaxed) {
+                for receipt in [&retired, &owned] {
+                    identities.replace_guild(1111, GUILD, receipt).unwrap();
+                }
+            }
+            identities.replace_guild(1111, GUILD, &retired).unwrap();
+        });
+        for id in 7000..7200 {
+            let invocation = music_invocation(id, 9002);
+            decisions.push((invocation.clone(), runtime.yield_to_music(&invocation)));
+        }
+        flips.store(false, Ordering::Relaxed);
+    });
+    // Pin both outcomes so the assertion cannot pass vacuously.
+    let (retired_ping, owned_ping) = (music_invocation(7300, 9002), music_invocation(7301, 9002));
+    identities.replace_guild(1111, GUILD, &retired).unwrap();
+    decisions.push((retired_ping.clone(), runtime.yield_to_music(&retired_ping)));
+    identities.replace_guild(1111, GUILD, &owned).unwrap();
+    decisions.push((owned_ping.clone(), runtime.yield_to_music(&owned_ping)));
+    identities.replace_guild(1111, GUILD, &retired).unwrap();
+    assert!(!decisions[decisions.len() - 2].1 && decisions[decisions.len() - 1].1);
+    // The registry ends retired, yet every ingress decision stands unchanged.
+    for (invocation, decision) in &decisions {
+        assert!(!runtime.music_owns_interaction(invocation));
+        assert_eq!(runtime.music_yielded(invocation), *decision);
+    }
+    mock.shutdown().await;
+}
+
 #[tokio::test]
 async fn music_slash_and_autocomplete_require_a_successful_registry_receipt() {
     let gates = gates(true, false);
@@ -14461,6 +14702,52 @@ async fn music_slash_and_autocomplete_require_a_successful_registry_receipt() {
 }
 
 #[tokio::test]
+async fn music_stays_unowned_while_the_gate_is_off_even_with_a_confirmed_receipt() {
+    // Music never enabled: a stored receipt naming the built-in `/music` ID
+    // must not make the runtime (or the voice sink) answer it.
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let runtime = runtime_without_db(gates(true, false), true, origin);
+    let mut receipt = two_bot_discord::publish_commands(&two_bot_core::commands::music_commands());
+    receipt[0].id = Some(Id::new(9002));
+    runtime
+        .executor()
+        .command_identities()
+        .replace_guild(1111, GUILD, &receipt)
+        .unwrap();
+    for suggest in [false, true] {
+        let mut invocation = slash("music", Some(CHANNEL), Vec::new());
+        if suggest {
+            invocation.kind = InteractionType::ApplicationCommandAutocomplete;
+        }
+        let Some(InteractionData::ApplicationCommand(command)) = invocation.data.as_mut() else {
+            unreachable!();
+        };
+        (command.id, command.guild_id) = (Id::new(9002), Some(Id::new(GUILD)));
+        // Pin the precondition: the receipt does confirm `/music`, so only
+        // the closed gate can explain the refusal below.
+        assert_eq!(
+            runtime
+                .executor()
+                .command_identities()
+                .confirmed_name(&invocation)
+                .as_deref(),
+            Some("music"),
+            "autocomplete {suggest}"
+        );
+        assert_eq!(
+            (
+                runtime.music_owns_interaction(&invocation),
+                runtime.voice_owns_interaction(&invocation),
+            ),
+            (false, false),
+            "autocomplete {suggest}"
+        );
+    }
+    assert!(mock.requests().is_empty());
+    mock.shutdown().await;
+}
+
+#[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
     use crate::guild_event_tools::execute;
@@ -14484,9 +14771,10 @@ async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
         from_member(interaction, 4444, Permissions::MANAGE_EVENTS)
     };
     let slot = || option("slot", Integer(1));
-    let run = async |verb, options| execute(GUILD, &db.pool, &command(verb, options)).await;
-    let mut router = router_with_commands(gates(false, false));
-    crate::command_runtime::register_event_tools_for_test(&mut router);
+    let run =
+        async |verb, options| execute(GUILD, &db.pool, &rest, &command(verb, options), 0).await;
+    let router = router_with_commands(gates(false, false));
+    router.enable_event_tools();
     router.confirm_optional_command_publication(&router.publish_set(&[]).unwrap());
     let runtime = Arc::new(CommandRuntime::new(
         db.pool.clone(),
@@ -14499,7 +14787,7 @@ async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
         "save",
         vec![slot(), option("title", Text("Games @everyone".into()))],
     );
-    assert!(execute(GUILD + 1, &db.pool, &save).await.is_err());
+    assert!(execute(GUILD + 1, &db.pool, &rest, &save, 0).await.is_err());
     let expired = Instant::now()
         - Duration::from_millis(two_bot_discord::executor::RECEIPT_ADMISSION_BUDGET_MS);
     let event = interaction_event(save.clone());
@@ -14549,6 +14837,139 @@ async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
     assert!(run("reminder", vec![option("minutes", Integer(75))])
         .await
         .is_err());
+    mock.shutdown().await;
+    db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the explicit agent-testdb/CI test URL"]
+async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
+    use crate::guild_event_tools::execute;
+    use two_bot_core::guild_event_tools::COMMAND;
+    use CommandOptionValue::{Channel, Integer, String as Text, SubCommand};
+
+    let db = TestDb::new().await;
+    sqlx::query(
+        "INSERT INTO members (guild_id, member_id, joined_at) VALUES ($1, '4444', '2014-12-01')",
+    )
+    .bind(GUILD_S)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let at = "2027-01-30T20:00:00Z";
+    let response = serde_json::json!({
+        "id": "9001", "guild_id": GUILD_S, "channel_id": CHANNEL_S,
+        "name": "Games", "scheduled_start_time": at,
+        "scheduled_end_time": "2027-01-30T21:00:00Z", "status": 1,
+    });
+    let mut unmirrored = response.clone();
+    unmirrored["id"] = serde_json::json!("9002");
+    unmirrored["name"] = serde_json::json!("Unmirrored");
+    let (mock, origin) = MockRest::start_script(vec![
+        RestResponse {
+            body: Some(r#"{"retry_after":0.001}"#.into()),
+            ..RestResponse::status(429)
+        },
+        RestResponse::status(403),
+        RestResponse {
+            body: Some(response.to_string()),
+            ..RestResponse::status(201)
+        },
+        RestResponse {
+            body: Some(unmirrored.to_string()),
+            ..RestResponse::status(201)
+        },
+        RestResponse::status(201),
+    ])
+    .await;
+    let rest = executor_at(origin);
+    let command = |verb, options| {
+        let options = vec![option(verb, SubCommand(options))];
+        let interaction = slash(COMMAND, Some(CHANNEL), options);
+        from_member(interaction, 4444, Permissions::MANAGE_EVENTS)
+    };
+    let slot = || option("slot", Integer(1));
+    let run =
+        async |verb, options| execute(GUILD, &db.pool, &rest, &command(verb, options), 0).await;
+    run("save", vec![slot(), option("title", Text("Games".into()))])
+        .await
+        .unwrap();
+    let schedule = |permissions: Permissions| {
+        let mut interaction = command(
+            "schedule",
+            vec![
+                slot(),
+                option("channel", Channel(Id::new(CHANNEL))),
+                option("at", Text(at.into())),
+            ],
+        );
+        if let Some(InteractionData::ApplicationCommand(data)) = &mut interaction.data {
+            data.resolved = Some(
+                serde_json::from_value(serde_json::json!({
+                    "channels": { (CHANNEL_S): {
+                        "id": CHANNEL_S, "name": "Games", "type": 2,
+                        "permissions": permissions.bits().to_string(),
+                    }}
+                }))
+                .unwrap(),
+            );
+        }
+        interaction
+    };
+    let connect = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
+    let now = 1_798_761_600_000; // 2027-01-01 UTC
+    let submit =
+        async |interaction: &Interaction| execute(GUILD, &db.pool, &rest, interaction, now).await;
+    assert!(submit(&schedule(connect)).await.is_err());
+    assert!(mock.requests().is_empty());
+    let allowed = schedule(connect | Permissions::CREATE_EVENTS);
+    for _ in 0..2 {
+        assert_eq!(
+            submit(&allowed).await,
+            Err("Event creation was refused. Try again shortly.")
+        );
+    }
+    let receipt = submit(&allowed).await.unwrap();
+    assert!(receipt.ends_with("/9001"));
+    let mut retry = allowed.clone();
+    retry.id = Id::new(7000);
+    assert_eq!(submit(&retry).await.unwrap(), receipt);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    let path = format!("/api/v10/guilds/{GUILD}/scheduled-events");
+    assert_eq!(requests[2].path, path);
+    let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "name": "Games", "entity_type": 2, "channel_id": CHANNEL_S, "privacy_level": 2,
+            "scheduled_start_time": "2027-01-30T20:00:00.000Z",
+            "scheduled_end_time": "2027-01-30T21:00:00.000Z",
+        })
+    );
+    sqlx::query("ALTER TABLE scheduled_events ADD CHECK (name <> 'Unmirrored')")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    run(
+        "save",
+        vec![slot(), option("title", Text("Unmirrored".into()))],
+    )
+    .await
+    .unwrap();
+    for interaction in [&allowed, &retry] {
+        assert!(submit(interaction).await.unwrap().ends_with("/9002"));
+    }
+    let save_options = || vec![slot(), option("title", Text("A new event".into()))];
+    run("save", save_options()).await.unwrap();
+    for interaction in [&allowed, &retry] {
+        assert!(submit(interaction)
+            .await
+            .expect_err("unconfirmed event")
+            .contains("Check Discord Events"));
+    }
+    assert_eq!(mock.requests().len(), 5);
+
     mock.shutdown().await;
     db.close().await;
 }

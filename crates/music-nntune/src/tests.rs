@@ -302,3 +302,138 @@ fn retry_after_accepts_http_dates_and_bounds_overflowing_delays() {
         Some(Duration::from_secs(u64::MAX))
     );
 }
+
+type Reply = Result<(u16, String), Error>;
+type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
+fn grant(n: u64, track: &str, ttl: u64) -> Reply {
+    let body = json!({
+        "play_id": format!("fixed-{n}"),
+        "lease_epoch": n,
+        "grant": format!("grant-{n}"),
+        "stream_url": format!("https://stream.nntune.com/play/{track}"),
+        "expires_at": now() + ttl,
+        "lease_expires_at": now() + ttl,
+        "heartbeat_interval_secs": null,
+    });
+    Ok((200, body.to_string()))
+}
+
+/// Scripted fixed-account client; `seen` records each request's path and bearer.
+fn scripted(replies: Vec<Reply>) -> (Arc<Client>, Seen) {
+    let seen = Seen::default();
+    let (log, replies) = (seen.clone(), Mutex::new(replies.into_iter()));
+    let mut client = Client::new("https://api.nntune.com", "ntk_fixture_only")
+        .and_then(|client| client.with_stream("https://stream.nntune.com", None))
+        .and_then(|client| client.with_session_id("0123456789abcdef0123456789abcdef"))
+        .unwrap();
+    client.capture = Some(Box::new(move |request| {
+        let bearer = request.headers()[header::AUTHORIZATION].to_str().unwrap();
+        log.lock()
+            .unwrap()
+            .push((request.url().path().into(), bearer.into()));
+        let (status, body) = replies.lock().unwrap().next().expect("unscripted")?;
+        let mut reply = http::Response::builder().status(status);
+        if request.url().host_str() == Some("stream.nntune.com") {
+            reply = reply.header("content-range", "bytes 0-3/4");
+        }
+        Ok(reply.body(body).unwrap().into())
+    }));
+    (Arc::new(client), seen)
+}
+
+#[tokio::test]
+async fn throttled_fixed_replacement_keeps_the_grant_and_retries_before_expiry() {
+    let track = replay::load().canary_queue().start_next().unwrap().clone();
+    let id = track.recording_mbid.clone();
+    let throttle = || Ok((429, String::new()));
+    let (client, seen) = scripted(vec![
+        grant(1, &id, 40),
+        throttle(),
+        Ok((206, "fLaC".into())),
+        throttle(),
+        grant(2, &id, 40),
+        Ok((206, "fLaC".into())),
+    ]);
+    let mut playback = Playback::new(client);
+    playback.advance(&track).await.unwrap();
+    let first_wake = playback.wake_at().unwrap();
+    assert!(first_wake < playback.play.as_ref().unwrap().latest_start());
+    let due = |playback: &mut Playback| playback.play.as_mut().unwrap().heartbeat_at = 0;
+    let flac = (b"fLaC".to_vec(), 4);
+
+    due(&mut playback);
+    playback.maintain().await.unwrap();
+    let play = playback.play.as_ref().unwrap();
+    let (retry_at, latest) = (play.heartbeat_at, play.latest_start());
+    assert!((now() + 1..=latest).contains(&retry_at) && play.grant == "grant-1");
+    playback.maintain().await.unwrap();
+    assert_eq!(playback.read(0).await.unwrap(), flac);
+
+    due(&mut playback);
+    playback.maintain().await.unwrap();
+    assert_eq!(playback.play.as_ref().unwrap().throttled, 2);
+    due(&mut playback);
+    playback.maintain().await.unwrap();
+    assert_eq!(playback.play.as_ref().unwrap().grant, "grant-2");
+    assert_eq!(playback.play.as_ref().unwrap().throttled, 0);
+    assert_eq!(playback.read(0).await.unwrap(), flac);
+    let seen = seen.lock().unwrap();
+    let paths: Vec<_> = seen.iter().map(|(path, _)| path.as_str()).collect();
+    let plays = "/v1/plays";
+    let stream = format!("/play/{id}");
+    assert_eq!(paths, [plays, plays, &stream, plays, plays, &stream]);
+    assert_eq!(seen[2].1, "Bearer grant-1");
+    assert_eq!(seen[5].1, "Bearer grant-2");
+}
+
+#[tokio::test]
+async fn fixed_replacement_fails_closed_once_it_cannot_retry_before_expiry() {
+    let track = replay::load().canary_queue().start_next().unwrap().clone();
+    let id = track.recording_mbid.clone();
+    let cases: [(u64, Reply, Error); 6] = [
+        // Throttled after the lease expired, or too late to finish before it.
+        (0, Ok((429, String::new())), Error::Busy),
+        (TIMEOUT, Ok((429, String::new())), Error::Busy),
+        (TIMEOUT + 1, Ok((429, String::new())), Error::Busy),
+        // Server errors and ambiguous transport failures are never retried.
+        (
+            40,
+            Ok((503, String::new())),
+            Error::Status(StatusCode::SERVICE_UNAVAILABLE),
+        ),
+        (
+            40,
+            Ok((500, String::new())),
+            Error::Status(StatusCode::INTERNAL_SERVER_ERROR),
+        ),
+        (40, Err(Error::Transport), Error::Transport),
+    ];
+    for (remaining, reply, expected) in cases {
+        let (client, seen) = scripted(vec![grant(1, &id, 40), reply]);
+        let mut playback = Playback::new(client);
+        playback.advance(&track).await.unwrap();
+        let play = playback.play.as_mut().unwrap();
+        play.heartbeat_at = 0;
+        play.lease_expires_at = now() + remaining;
+        assert_eq!(playback.maintain().await, Err(expected), "{remaining}");
+        assert!(playback.play.is_none() && playback.wake_at().is_none());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(playback.read(0).await, Err(Error::Closed));
+    }
+}
+
+#[test]
+fn nntune_client_logs_nothing() {
+    let source = include_str!("lib.rs").split("#[cfg(test)]").next().unwrap();
+    for sink in [
+        "tracing",
+        "log::",
+        "println!",
+        "eprintln!",
+        "dbg!",
+        "write!",
+    ] {
+        assert!(!source.contains(sink), "{sink}");
+    }
+}

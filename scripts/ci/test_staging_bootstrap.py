@@ -195,16 +195,18 @@ class StagingBootstrapTests(unittest.TestCase):
             "running": False, "startup_guard": True,
         })
 
-    def test_reviewed_forward_verify_requires_verified_mode(self):
+    def test_reviewed_forward_verify_accepts_bootstrap_and_verified_modes_only(self):
         env, evidence = self.forward_fixture()
         env.update(GITHUB_SHA="f" * 40, REVIEWED_SOURCE=SOURCE)
         with patch.object(bootstrap, "Client", return_value=self), patch.object(bootstrap, "read_ownership", return_value=self.state):
             self.assertEqual(bootstrap.main(["verify"], env), 0)
         self.assertEqual(json.loads(evidence.read_text())["source_sha"], SOURCE)
-        with patch.object(bootstrap, "Client") as client, redirect_stderr(StringIO()) as stderr:
-            self.assertEqual(bootstrap.main(["verify"], dict(env, RECOVERY_MODE="bootstrap")), 1)
+        with patch.object(bootstrap, "Client", return_value=self), patch.object(bootstrap, "read_ownership", return_value=self.state):
+            self.assertEqual(bootstrap.main(["verify"], dict(env, RECOVERY_MODE="bootstrap")), 0)
+        self.assertEqual(json.loads(evidence.read_text())["source_sha"], SOURCE)
+        with patch.object(bootstrap, "Client") as client, redirect_stderr(StringIO()):
+            self.assertEqual(bootstrap.main(["verify"], dict(env, RECOVERY_MODE="standard")), 1)
         client.assert_not_called()
-        self.assertIn("reviewed_source_requires_verified_recovery", stderr.getvalue())
 
     def test_forward_verify_refuses_when_slow_provider_exhausts_deadline(self):
         env, evidence = self.forward_fixture()

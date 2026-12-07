@@ -912,6 +912,11 @@ mod tests {
         }
         let writers = statbot_capture_writers(&shard, required).unwrap();
         let connected = readiness_report(GatewayState::Connected, true);
+        // Fresh writers are inactive until each commits a batch.
+        assert!(!statbot_capture_ready(&connected, Some(&writers)));
+        writers[0].committed();
+        assert!(!statbot_capture_ready(&connected, Some(&writers)));
+        writers[1].committed();
         assert!(statbot_capture_ready(&connected, Some(&writers)));
         assert!(!statbot_capture_ready(
             &readiness_report(GatewayState::Armed, true),
