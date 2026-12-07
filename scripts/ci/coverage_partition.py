@@ -90,11 +90,13 @@ def completed(results):
 
     Ignored tests are recorded as ``ignored [: <reason>] <name>``, and a reason
     may span lines, so only ``ok`` records count. Any ``failed`` record fails.
+    ``--report-time`` appends `` <0.000s>`` to a record; the suffix is not part
+    of the name.
     """
     lines = results.splitlines()
     if any(line.startswith("failed") for line in lines):
         raise ValueError("libtest result log records a failed test")
-    return sorted({match[1] for line in lines if (match := re.fullmatch(r"ok (\S+)", line))})
+    return sorted({match[1] for line in lines if (match := re.fullmatch(r"ok (\S+)(?: <\d+\.\d{3}s>)?", line))})
 
 
 def runnable(final, chosen, args):

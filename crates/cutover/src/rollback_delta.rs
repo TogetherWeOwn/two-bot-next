@@ -369,11 +369,11 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     },
     TableSpec {
         table: "voice_command_roles",
-        measure: TableMeasure::Unmeasurable("no timestamp column; configuration is replaced wholesale (see PgVoiceConfigStore::apply)", DISPOSITION_ACCEPT_WITH_REASON),
+        measure: TableMeasure::Unmeasurable("no timestamp column; legacy table nothing writes since #1934 (the gate's store is voice_access_controls)", DISPOSITION_ACCEPT_WITH_REASON),
     },
     TableSpec {
         table: "voice_command_role_members",
-        measure: TableMeasure::Unmeasurable("no timestamp column; configuration is replaced wholesale (see PgVoiceConfigStore::apply)", DISPOSITION_ACCEPT_WITH_REASON),
+        measure: TableMeasure::Unmeasurable("no timestamp column; legacy table nothing writes since #1934 (the gate's store is voice_access_controls)", DISPOSITION_ACCEPT_WITH_REASON),
     },
     TableSpec {
         table: "voice_logging_settings",

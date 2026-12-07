@@ -368,7 +368,7 @@ async fn protected_preview_checks_the_cursor_and_leaves_expired_history_untouche
                 "--guild=10000000000000010",
                 "--channel=20",
                 "--max-rows=1",
-                "--before=1",
+                "--before=3",
                 "--expected-cursor",
                 checkpoint,
             ]);

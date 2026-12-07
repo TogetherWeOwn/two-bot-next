@@ -349,8 +349,9 @@ COMMAND_REFERENCE_SOURCE = "crates/core/tests/reference_docs.rs"
 SBOM_TEST_IGNORE_RULES = tuple(f"{tree}/*.rs" for tree in SBOM_TEST_TREES) + (f"!{COMMAND_REFERENCE_SOURCE}",)
 # Audited scan boundary: the reusable job reads Cargo.lock in isolation,
 # scans the two Docker images, and reads the native Dockerfile for metadata.
-# Re-audit that boundary before updating the blob for scanner changes.
-SBOM_WORKFLOW_BLOB = "9508df905e2667213501d6c1ff4ba6432fd27521"
+# Re-audit that boundary before updating the blob for scanner changes. The
+# Boat-only PyYAML install step does not touch the scan inputs.
+SBOM_WORKFLOW_BLOB = "8e71ea2a69da115c7fbf61e85e593d74836a9aab"
 
 # deploy/ is image-safe but its readers are unverified: fail closed.
 FAIL_CLOSED_PREFIXES = (

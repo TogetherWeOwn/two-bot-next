@@ -1021,6 +1021,8 @@ struct Http {
     /// reorders sent (sorted by channel id).
     reorder_errors: Mutex<VecDeque<RoomHttpError>>,
     reorders: Mutex<Vec<Vec<(u64, u64)>>>,
+    /// Real wall-clock stall inside each reorder, simulating a slow runner.
+    reorder_wall_stall: Mutex<Option<Duration>>,
     /// When set, a created channel reports the position it was created at.
     echo_positions: Mutex<bool>,
 }
@@ -1066,6 +1068,7 @@ impl Http {
             republish_calls: AtomicUsize::new(0),
             reorder_errors: Mutex::new(VecDeque::new()),
             reorders: Mutex::new(Vec::new()),
+            reorder_wall_stall: Mutex::new(None),
             echo_positions: Mutex::new(false),
             slow_renames: Mutex::new(None),
             slow_status: Mutex::new(None),
@@ -1238,6 +1241,10 @@ impl RoomWrites for Http {
         let mut sorted = positions.to_vec();
         sorted.sort_unstable();
         self.reorders.lock().unwrap().push(sorted);
+        let stall = *self.reorder_wall_stall.lock().unwrap();
+        if let Some(stall) = stall {
+            std::thread::sleep(stall);
+        }
         match self.reorder_errors.lock().unwrap().pop_front() {
             Some(error) => Err(error),
             None => Ok(()),
@@ -16306,6 +16313,39 @@ async fn a_respace_429_holds_the_route_while_joins_flow() {
     assert_eq!(live.channels[&501].position, Some(50));
     assert_eq!(live.channels[&502].position, Some(66));
     assert_eq!(worker.queue.pending_counts(GUILD), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_respace_429_retry_deadline_ignores_real_wall_time() {
+    // Root cause of the intermittent `a_respace_429_holds_the_route_while_joins_flow`:
+    // the retry deadline added real elapsed time to the paused actor clock, so a
+    // slow runner pushed it past the dispatch window. A 60 ms wall stall inside
+    // the 429'd PATCH must not move the deadline off `4 + 100` virtual ms.
+    let (live, store, http, _) = two_creator_worker_parts(2, 3);
+    http.reorder_errors
+        .lock()
+        .unwrap()
+        .push_back(RoomHttpError::RateLimited {
+            retry_after_ms: 100,
+            global: false,
+        });
+    *http.reorder_wall_stall.lock().unwrap() = Some(Duration::from_millis(60));
+    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
+    join_creator(&mut worker, MEMBER, CREATOR);
+    dispatch(&mut worker, 0).await;
+    join_creator(&mut worker, MEMBER + 1, 210);
+    dispatch(&mut worker, 1).await;
+    dispatch(&mut worker, 2).await;
+    let mut created = worker.live.read_state().channels[&501].clone();
+    created.position = Some(3);
+    worker.live.upsert_channel(created);
+    dispatch(&mut worker, 3).await;
+    dispatch(&mut worker, 4).await;
+    assert_eq!(worker.http.reorders.lock().unwrap().len(), 1);
+    for now in 104..108 {
+        worker.dispatch_one(now).await;
+    }
+    assert_eq!(worker.http.reorders.lock().unwrap().len(), 2);
 }
 
 #[tokio::test(start_paused = true)]

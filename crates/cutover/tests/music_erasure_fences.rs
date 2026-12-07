@@ -225,10 +225,10 @@ async fn playlist_repository_scopes_access_redacts_names_and_preserves_track_ord
     assert!(!format!("{saved:#?}").contains(&name));
     assert!(list(B).await.is_empty());
     let id = saved[0].id;
-    let lookup = async |guild, owner| playlist_tracks(pool, guild, owner, id).await.unwrap();
-    assert_eq!(lookup(GUILD, A).await, Some(tracks.to_vec()));
-    assert_eq!(lookup(GUILD, B).await, None);
-    assert_eq!(lookup(OTHER_GUILD, A).await, None);
+    let lookup = async |guild, owner| playlist_tracks(pool, guild, owner, at, id).await.unwrap();
+    assert_eq!(lookup(GUILD, A).await, Ok(Some(tracks.to_vec())));
+    assert_eq!(lookup(GUILD, B).await, Ok(None));
+    assert_eq!(lookup(OTHER_GUILD, A).await, Err(WriteRefusal::NotMember));
     let rename = || PlaylistWrite::Rename(id, PLAYLIST.into());
     assert!(!mutate(B, rename()).await.unwrap().unwrap());
     assert!(!mutate(B, PlaylistWrite::Delete(id)).await.unwrap().unwrap());
@@ -243,7 +243,7 @@ async fn playlist_repository_scopes_access_redacts_names_and_preserves_track_ord
     assert!(save_playlist(pool, A, at).await.unwrap());
     let mut expected = tracks.to_vec();
     expected.push(SONG.into());
-    assert_eq!(lookup(GUILD, A).await, Some(expected));
+    assert_eq!(lookup(GUILD, A).await, Ok(Some(expected)));
     assert!(mutate(A, PlaylistWrite::Delete(id)).await.unwrap().unwrap());
     assert!(list(A).await.is_empty());
 }

@@ -77,7 +77,7 @@
               "style": 2,
               "label": "Queue",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:queue",
-              "disabled": false
+              "disabled": true
             }
           ]
         },

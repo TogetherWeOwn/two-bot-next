@@ -491,7 +491,11 @@ async fn runtime_surfaces_deferred_overdue_and_completes_after_replay_fence_sett
         let before = snapshot(pool).await;
         let (result, logs) = tick_with_cutover(pool, RetentionMode::Execute, cutover).await;
         result.unwrap();
-        assert!(logs.contains("moderation_retention_failed"));
+        assert!(
+            !logs.contains("moderation_retention_failed"),
+            "a malformed timestamp is skipped, not a sweep failure"
+        );
+        assert!(logs.contains("moderation_retention") && logs.contains("unparsable=1"));
         let report = report_line(&logs);
         assert!(
             report.starts_with("WARN "),

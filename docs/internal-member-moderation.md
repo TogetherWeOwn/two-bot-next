@@ -69,4 +69,6 @@ TWO_TEST_DATABASE_URL=postgres://agent_test@agent-testdb:5432/agent_test \
   --test internal_member_moderation -- --include-ignored
 ```
 
-CI runs the suite against its existing disposable service container.
+The required coverage sweeps run the suite once against the disposable service
+container: the offline cases in the non-ignored sweep and the ignored database
+cases in the serial ignored sweep. The stores job no longer repeats it.

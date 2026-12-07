@@ -258,9 +258,9 @@ def verify_catalogue(env: str, sha: str, repo: str) -> None:
         raise Refused("catalogue counts or digests differ")
 
 
-def cloudflare_request(path: str) -> urllib.request.Request:
+def cloudflare_request(path: str, token_variable: str = "CLOUDFLARE_API_TOKEN") -> urllib.request.Request:
     account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
-    token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
+    token = os.environ.get(token_variable, "")
     # A malformed token could echo into a header error; only a plain token is used.
     if not re.fullmatch(r"[0-9a-f]{32}", account) or not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", token):
         raise Refused("Cloudflare account and token are required for deployment readback")
@@ -268,8 +268,14 @@ def cloudflare_request(path: str) -> urllib.request.Request:
                                   headers={"Authorization": f"Bearer {token}", "Cache-Control": "no-cache"})
 
 
+# The staging deploy token is scoped to the staging Workers only (#3051), so
+# it cannot read the production scripts. Production metadata checks use their
+# own read-only token.
+PRODUCTION_PROBE_TOKEN = "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN"
+
+
 def settings_request(name: str) -> urllib.request.Request:
-    return cloudflare_request(f"/workers/scripts/{name}/settings")
+    return cloudflare_request(f"/workers/scripts/{name}/settings", PRODUCTION_PROBE_TOKEN)
 
 
 def cloudflare_evidence(path: str) -> dict:

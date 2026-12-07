@@ -1,5 +1,5 @@
 import { readback } from "./autoplay.ts";
-import { SNOWFLAKE, type MusicEnv } from "./guild.ts";
+import type { MusicEnv } from "./guild.ts";
 import type { Press } from "./interactions.ts";
 import { listenMetadata } from "./listen.ts";
 
@@ -69,8 +69,7 @@ export async function historyPage(env: MusicEnv, guild: string, control: NonNull
     const metadata = await listenMetadata(env, row.recording_mbid).catch(() => undefined);
     const title = trackTitle(metadata?.track.track_name ?? "");
     const source = row.source === "radio" ? "Community Radio · from a member’s favorites"
-      : row.source === "similar" ? "Autoplay"
-        : SNOWFLAKE.test(row.requester_user_id ?? "") ? `<@${row.requester_user_id}>` : "";
+      : row.source === "similar" ? "Autoplay" : "";
     return `${title}\n${String(first + index + 1).padStart(2, "0")}${source && `・${source}`}`;
   }));
   if (!signal.aborted) return {
