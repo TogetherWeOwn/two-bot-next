@@ -703,7 +703,7 @@ const INTERACTION_ACK_PHASES: [&str; 2] = ["receipt_to_callback", "callback_to_c
 const INTERACTION_ACK_PHASE_COUNT: usize =
     InteractionCommandKind::ALL.len() * INTERACTION_ACK_PHASES.len();
 /// Space reserved for component outcome samples in the scrape budget test.
-pub const COMPONENT_OUTCOME_SCRAPE_RESERVE: usize = 6 * 1024;
+pub const COMPONENT_OUTCOME_SCRAPE_RESERVE: usize = 5632;
 const INTERACTION_OUTCOMES: [&str; 3] = ["handled", "errored", "missed_3s_deadline"];
 
 /// Interaction kinds sampled by the shared command runtime.
@@ -3375,6 +3375,7 @@ mod tests {
             for &command in crate::interaction_scope::builtin_commands() {
                 slash.insert(command, [u64::MAX; 3]);
             }
+            values.send_admission_blocked = [u64::MAX; SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len()];
         }
         let with_outcomes = full.len() + (metrics.render(None).len() - without_outcomes);
         assert!(
