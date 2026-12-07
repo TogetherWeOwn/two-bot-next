@@ -9,7 +9,13 @@ pub const MARKER: &str = "k3v9q2m7x4c8b1n5z6w0";
 pub const REVISION: u64 = 41;
 pub const PLACEHOLDER: &str = "https://cdn.example.test/music/placeholder.png";
 pub const QUALITY: &str = "FLAC 24-bit/96 kHz → Opus 384 kbps";
-pub const UP_NEXT: [&str; 4] = ["Second Song", "Third *Song*", "Fourth Song", "Fifth Song"];
+pub const MEMBER: u64 = 123456789012345678;
+pub const UP_NEXT: [(&str, Option<u64>); 4] = [
+    ("Second Song", Some(MEMBER)),
+    ("Third *Song*", None),
+    ("Fourth Song", None),
+    ("Fifth Song", None),
+];
 
 pub fn emoji(name: &str) -> Option<Emoji> {
     let id = match name {

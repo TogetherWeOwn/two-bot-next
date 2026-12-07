@@ -485,7 +485,8 @@ async fn autoplay_reserves_live_queue_and_waits_for_matching_confirmation() {
                 Err(StatusCode::CONFLICT)
             }
         );
-        let expected = (order == "reserved").then(|| show_name.then(|| "canary".to_owned()));
+        let expected =
+            (order == "reserved").then(|| show_name.then(|| REQUESTER.parse::<u64>().unwrap()));
         assert_eq!(shared.lock().unwrap().attribution, expected);
         if order != "stopped" {
             assert_eq!(enqueue.await.unwrap().status(), 204);
