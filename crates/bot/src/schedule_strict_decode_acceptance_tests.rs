@@ -335,7 +335,8 @@ async fn schedule_create_strict_decode_refuses_before_any_store_read() {
 #[tokio::test]
 async fn schedule_create_missing_body_keeps_validation_refusal_before_store_read() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
-    let runtime = runtime_without_db(gates(true, true), true, origin);
+    // The refusal's audit write gives up after a second, not 30 s.
+    let runtime = runtime_with_failing_store(gates(true, true), true, origin);
 
     runtime
         .on_interaction(&slash("schedule", Some(CHANNEL), vec![valid_in_minutes()]))
