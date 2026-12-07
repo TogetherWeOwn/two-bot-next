@@ -111,8 +111,7 @@ class ReviewedStagingTests(unittest.TestCase):
                                          "per_page": ["100"], "page": ["1"]})
                 return {"total_count": 1, "workflow_runs": [deepcopy(run)]}
             if re.fullmatch(rf"actions/runs/{run['id']}/attempts/[0-9]+/jobs", path):
-                jobs = [deepcopy(self.jobs[name]) for name in qualification.CHECKS[workflow]]
-                return {"total_count": len(jobs), "jobs": jobs}
+                return {"total_count": 2, "jobs": [deepcopy(self.jobs[name]) for name in qualification.CHECKS[workflow]]}
         if path == f"commits/{self.source}/check-runs":
             return {"check_runs": [deepcopy(self.checks[query["check_name"][0]])]}
         self.fail(f"unexpected API route {route}")
@@ -128,7 +127,26 @@ class ReviewedStagingTests(unittest.TestCase):
                          (self.source, self.workflow, self.tip))
         self.assertEqual(proof["plan"]["artifact_id"], 17)
         self.assertEqual(proof["recovery_pair"], self.inputs["recovery_pair"])
-        self.assertEqual(proof["checks"]["check.yml"], {"run_id": 51, "attempt": 1})
+        self.assertEqual(proof["checks"]["ci.yml"], {"run_id": 51, "attempt": 1})
+
+    def test_bootstrap_baseline_for_the_reviewed_source_takes_no_pair(self):
+        pair = self.inputs["recovery_pair"]
+        self.env.update(RECOVERY_MODE="bootstrap", RECOVERY_PAIR="")
+        self.inputs.update(recovery_mode="bootstrap", recovery_pair="")
+        proof = self.authorize()
+        self.assertEqual((proof["source_sha"], proof["recovery_pair"]), (self.source, ""))
+        del self.inputs["recovery_pair"]
+        self.assertEqual(self.authorize()["recovery_pair"], "")
+        for mode, env_pair, input_pair, reason in (
+                ("bootstrap", pair, pair, "reviewed_inputs_invalid"),
+                ("bootstrap", "", pair, "clean_verified_recovery"),
+                ("verified", "", "", "reviewed_inputs_invalid"),
+                ("standard", "", "", "reviewed_inputs_invalid")):
+            with self.subTest(mode=mode, pair=bool(env_pair)):
+                self.env.update(RECOVERY_MODE=mode, RECOVERY_PAIR=env_pair)
+                self.inputs.update(recovery_mode=mode, recovery_pair=input_pair)
+                with self.assertRaisesRegex(GateError, reason):
+                    self.authorize()
 
     def test_refuses_changed_workflow_off_main_source_or_newer_staging(self):
         gates = ("wrangler/scripts/ownership-control.mjs", "wrangler/src/alert-rules.ts",
@@ -178,14 +196,14 @@ class ReviewedStagingTests(unittest.TestCase):
             self.fresh["target_fingerprint"] = "0" * 64
             self.authorize()
         self.fresh = fresh
-        self.checks["ci-ok"]["app"]["id"] = 99
+        self.checks["Check"]["app"]["id"] = 99
         with self.assertRaisesRegex(GateError, "candidate_check_unproved"):
             self.authorize()
-        self.checks["ci-ok"]["app"]["id"] = 15368
-        self.jobs["ci-ok"]["run_attempt"] = 2
+        self.checks["Check"]["app"]["id"] = 15368
+        self.jobs["Check"]["run_attempt"] = 2
         with self.assertRaisesRegex(GateError, "candidate_check_job_unproved"):
             self.authorize()
-        self.jobs["ci-ok"]["run_attempt"] = 1
-        self.ci["check.yml"]["conclusion"] = "failure"
+        self.jobs["Check"]["run_attempt"] = 1
+        self.ci["ci.yml"]["conclusion"] = "failure"
         with self.assertRaisesRegex(GateError, "candidate_ci_unproved"):
             self.authorize()

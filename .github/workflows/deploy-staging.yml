@@ -96,7 +96,7 @@ jobs:
     permissions:
       contents: read # the minimal-grants test requires an explicit grant; the job uses no token
     # Runner routing: explicit standard GitHub-hosted ubuntu-latest; see the
-    # note on `check` in check.yml.
+    # note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -152,7 +152,7 @@ jobs:
       recovery_plan: ${{ steps.recovery-plan.outputs.plan }}
     environment: staging-migrate-plan
     # Runner routing: explicit standard GitHub-hosted ubuntu-latest; see the
-    # note on `check` in check.yml.
+    # note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
@@ -247,7 +247,7 @@ jobs:
     needs: soak-hold
     environment: staging-migrate-plan
     # Runner routing: explicit standard GitHub-hosted ubuntu-latest; see the
-    # note on `check` in check.yml.
+    # note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
@@ -309,7 +309,7 @@ jobs:
       deployments: write # derive the deploy ID from today's staging Deployments, then record this one
       actions: read # authenticate exact-source workflow runs, jobs and read-only plan artifact
       checks: read # bind the exact-source check runs to their workflow attempts
-    # Runner routing: see the note on `check` in check.yml.
+    # Runner routing: see the note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     # TOG-11143: STAGING_OWNERSHIP_CONTROL_TOKEN is a `staging` environment
     # secret (TOG-12030); the job must declare the environment to read it.
@@ -405,6 +405,7 @@ jobs:
           VOICE_SYNTHETIC_REQUIRED: ${{ vars.VOICE_SYNTHETIC_REQUIRED }}
         run: |
           set -euo pipefail
+          # shellcheck disable=SC2155 # set -e plus the rev-parse output check downstream
           export FETCHED_MAIN_SHA="$(git rev-parse FETCH_HEAD)"
           mkdir -p "$ROLLOUT_DIR"
           python3 ../tooling/scripts/staging_qualification.py
@@ -673,6 +674,7 @@ jobs:
           STAGING_USE_RECEIPT: ${{ env.ROLLOUT_DIR }}/staging-use.jsonl
         run: |
           set -euo pipefail
+          # shellcheck disable=SC2155 # carried as-is from the old deploy-staging
           export STAGING_USE_DEPLOYMENT="$(python3 -c 'import json,os;print(json.load(open(os.environ["ROLLOUT_DIR"]+"/receipt.json"))["worker_version"])')"
           node ../tooling/wrangler/scripts/staging-use-pipeline.mjs begin
       - name: Verify exact new rollout and serving Worker/container readiness
@@ -844,7 +846,7 @@ jobs:
     environment: staging
     permissions:
       contents: read
-    # Runner routing: see the note on `check` in check.yml.
+    # Runner routing: see the note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -927,7 +929,7 @@ jobs:
     permissions:
       contents: read # the minimal-grants test requires an explicit grant; the job uses no token
     # Runner routing: explicit standard GitHub-hosted ubuntu-latest; see the
-    # note on `check` in check.yml.
+    # note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

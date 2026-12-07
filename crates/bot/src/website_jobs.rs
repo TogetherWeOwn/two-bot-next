@@ -301,6 +301,18 @@ pub(crate) fn admission_pool_with_tls(url: &str, tls: TlsPolicy) -> Result<PgPoo
     })
 }
 
+/// Test double: a `LocalOnly` admission pool that gives up on a refused port
+/// after a second instead of the production acquire bound.
+#[cfg(test)]
+pub(crate) fn refused_admission_pool(url: &str) -> Result<PgPool, &'static str> {
+    let pool = admission_pool_with_tls(url, TlsPolicy::LocalOnly)?;
+    Ok(pool
+        .options()
+        .clone()
+        .acquire_timeout(Duration::from_secs(1))
+        .connect_lazy_with((*pool.connect_options()).clone()))
+}
+
 fn admission_pool(url: &str) -> Result<PgPool, String> {
     let tls =
         admission_tls_policy_from_env().map_err(|_| "invalid admission authority".to_owned())?;

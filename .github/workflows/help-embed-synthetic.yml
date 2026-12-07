@@ -162,7 +162,7 @@ jobs:
       contents: read
     if: github.ref == 'refs/heads/main' && (!inputs.deploy_staging_call || github.run_attempt == 1)
     environment: voice-synthetic
-    # Runner routing: see the note on `check` in check.yml.
+    # Runner routing: see the note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
