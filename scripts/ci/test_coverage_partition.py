@@ -27,7 +27,6 @@ def load(name, path):
 runner = load("coverage_partition", "scripts/ci/coverage_partition.py")
 planner = load("plan_coverage_shards", "scripts/ci/plan-coverage-shards.py")
 merge = load("merge_coverage_shards", "scripts/ci/merge-coverage-shards.py")
-tree_reuse = load("tree_reuse", "scripts/ci/tree_reuse.py")
 
 # A libtest stand-in: --list (FAKE_SILENT_LIST drops the summary), --exact, --ignored, substring
 # --skip, --logfile and positional filters; executed tests go to $FAKE_LOG.
@@ -268,7 +267,7 @@ class PlannerExecutionTests(unittest.TestCase):
                 self.assertEqual(outputs["legs"].split(), full_legs)
                 self.assertEqual(int(outputs["expected-shards"]), 4 if is_pr else 11)
                 if is_pr:
-                    self.assertEqual(len(shards), tree_reuse.PR_SHARDS)
+                    self.assertEqual(len(shards), 4)
                 merge.check_leg_tokens(entry["legs"] for entry in shards)
 
     def test_full_plan_splits_both_sweeps_into_paired_partitions(self):

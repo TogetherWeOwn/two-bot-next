@@ -619,8 +619,6 @@ def main(argv=None):
     parser.add_argument("--event", default="pull_request")
     parser.add_argument("--ref", default="refs/pull/1/merge")
     parser.add_argument("--output")
-    # A ready PR's head is the tree-reuse source for main (see
-    # scripts/ci/tree_reuse.py), so it measures the same full set as main.
     parser.add_argument("--full", action="store_true",
                         help="run every leg (a ready PR head or another full-suite run)")
     args = parser.parse_args(argv)

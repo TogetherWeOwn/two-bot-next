@@ -131,27 +131,8 @@ class CheckerMutationTests(unittest.TestCase):
             with self.subTest(mutated=mutated):
                 self.assertTrue(violations(mutated, "check.yml"))
 
-    def test_pr_gate_blacksmith_route_rejects_unapproved_jobs_and_missing_guards(self):
-        self.assertEqual(violations(workflow("ci-ok", BOAT_MAIN_OR_PR_GATE_RUNNER), "check.yml"), [])
-        self.assertTrue(violations(workflow("ci-ok", PUBLIC_RUNNER), "check.yml"))
-        self.assertTrue(violations(workflow("container", PR_GATE_RUNNER), "check.yml"))
-        self.assertTrue(violations(workflow("gitleaks", PR_GATE_RUNNER), "nightly.yml"))
-        for guard in ("github.event_name == 'pull_request'",
-                      "github.event.pull_request.head.repo.full_name == github.repository",
-                      "vars.CI_BLACKSMITH_2VCPU == 'blacksmith-2vcpu-ubuntu-2404'"):
-            with self.subTest(guard=guard):
-                self.assertTrue(violations(workflow("gitleaks", PR_GATE_RUNNER.replace(guard, "true")),
-                                           "supply-chain.yml"))
-
     def test_canonical_job_passes(self):
         self.assertEqual(violations(workflow("build", PUBLIC_RUNNER)), [])
-
-    def test_runner_alias_must_resolve_to_the_job_specific_pin(self):
-        source = workflow("coverage-plan", "&gate >-\n      " + BOAT_MAIN_OR_PR_GATE_RUNNER,
-                          "  ci-ok:\n    runs-on: *gate\n    steps:\n      - run: true\n")
-        self.assertEqual(violations(source, "check.yml"), [])
-        self.assertTrue(violations(source.replace("*gate", "*missing"), "check.yml"))
-        self.assertTrue(violations(source.replace("ci-ok:", "build:"), "check.yml"))
 
     def test_reusable_workflow_call_needs_no_runner(self):
         text = workflow("build", PUBLIC_RUNNER, "  bench:\n    uses: ./.github/workflows/b.yml\n")

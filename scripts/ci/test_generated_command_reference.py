@@ -387,7 +387,7 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
         self.assertTrue(direct or wrapped,
                         "offline structural pins alone are not generator execution evidence")
         for step in direct + wrapped:
-            self.assertFalse(step.get("continue-on-error"), "mutation failures must reach ci-ok")
+            self.assertFalse(step.get("continue-on-error"), "mutation failures must fail the job")
         if wrapped:
             module = load_script("generate_command_reference")
             for battery_status in (0, 1):

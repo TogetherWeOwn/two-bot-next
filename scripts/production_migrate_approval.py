@@ -10,8 +10,7 @@ from urllib.parse import urlencode
 
 from ci.production_migrate_claim import DECIMAL, REPOSITORY, SHA40, SHA256, WORKFLOW_PATH, Refused, build_claim
 from rollback_proof import ProofError, moment, run_identity
-from staging_migrate_approval import MAX_REVIEW_AGE, api_get, digest_json, load_document
-from staging_migrate_reviewed import APP_BOT_ID, APP_ID
+from staging_migrate_approval import APP_BOT_ID, APP_ID, MAX_REVIEW_AGE, api_get, digest_json, load_document
 from staging_recovery_status import authenticated_plan, github
 from staging_rollout import GateError, mapping, require, sequence
 

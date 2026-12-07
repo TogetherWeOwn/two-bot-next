@@ -10,8 +10,7 @@ that main head, described under Measured sample image.
   The baseline used `rust:1.94-trixie`; only the builder row now records the
   Rust 1.99 tag and digest. Runtime, layer, SBOM and size notes below are measured on a CI-built
   main-head sample, not the cutover candidate and not the baseline estimate.
-- Source files: `Dockerfile`, `.github/workflows/sbom.yml`,
-  `docs/supply-chain.md`, `scripts/container-smoke.py`, `.trivyignore.yaml`
+- Source files: `Dockerfile`, `scripts/container-smoke.py`, `.trivyignore.yaml`
 - Method: files above plus a CI-built sample image of main head (build logs,
   `supply-chain` artifact, saved `image.tar`). No image was built or pulled
   offline for this note.
@@ -172,8 +171,8 @@ or the current PR diff.
   trial measurements remain historical evidence, not a separate build path.
 - Runtime is Debian 13 distroless (`base-nossl-debian13:nonroot` selected,
   `cc-debian13:nonroot` in the measured sample); the older Bookworm
-  notes and conditional dispositions in `docs/supply-chain.md` do not carry
-  over. Automated Docker updates track both pinned references; the unversioned
+  notes and conditional dispositions from the removed image-scan gate do not
+  carry over. Automated Docker updates track both pinned references; the unversioned
   `nonroot` tag needs a manual digest refresh if no bump arrives after a
   Debian point release.
 - Trust data is the base image's own `ca-certificates` bundle. The measured

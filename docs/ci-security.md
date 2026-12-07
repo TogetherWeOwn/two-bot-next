@@ -1,169 +1,20 @@
 # CI security gates
 
-The existing `check`, `pr-lint`, and `gitleaks` names remain unchanged. The
-`check` job also runs the offline source-gate fixtures, source snowflake gate,
-CODEOWNERS verification, and **zizmor 1.30.1**. zizmor is installed from its pinned
-binary wheel without dependencies and runs with `--offline --strict-collection`;
-it needs no GitHub token. All workflows default to `permissions: {}` and declare
-job-specific grants. Every checkout sets `persist-credentials: false`.
-The [public-hosted runner contract](#public-hosted-runner-contract) covers explicit
-standard Ubuntu selections, compatibility evidence and qualification limits.
-
-Untrusted PR metadata and selector event names travel through environment
-variables, never interpolated into shell source. The deploy job does not restore
-caches from PR checks. The two inline Python metadata guards use supported Bash
-steps with isolated Python (`python3 -I -`) and quoted heredocs, preserving their
-base-branch gate provenance without importing modules from the PR checkout.
-Explicit job names match their previous jobs-API identities; permission comments
-explain the existing grants without changing their values.
-
-For the advisory `pr-evidence` check, follow the maintainer procedure and
-registration criteria in [Exact-head CI evidence](../CONTRIBUTING.md#exact-head-ci-evidence).
-
-### Rehearse a same-head description edit
-
-On a task draft, capture `GET /pulls/{number}` before a description-only edit
-while the advisory check is green. Retain the matching workflow run attempt
-(`GET /actions/runs/{run_id}/attempts/{attempt}`) and its jobs response
-(`GET /actions/runs/{run_id}/attempts/{attempt}/jobs`). A job may omit
-`run_attempt` on the first attempt. Reruns require an explicit match to
-exclude jobs from earlier attempts.
-After the edit, capture the PR again and keep the later advisory run attempt
-and jobs response triggered by that edit. Use the Actions job
-log to confirm the reason if `Verify and publish evidence` fails. Keep each
-description stable through its run and capture. Restore a valid description
-after the rehearsal and confirm the resulting advisory run succeeds.
-
-Use a same-repository draft against a stable base SHA. A moved base or a run
-without the PR in its associations makes the comparison unavailable.
-Save each set of REST response objects in a local JSON file under the keys
-`pr`, `run` and `jobs`. Omit both `run` and `jobs` in the current capture if the
-edit has no run receipt yet. The files contain PR descriptions. Keep them out
-of the repository and retain only the run and job links and the reported results.
-
-```sh
-python3 -B scripts/ci/rehearse_pr_evidence.py pr before.json current.json
-python3 -B scripts/ci/rehearse_pr_evidence.py group checks-requested.json
-```
-
-The PR report distinguishes a failed verification step in the current advisory
-run (`current_advisory=failure`) from a prior passing run paired with a different
-description at the same head (`prior_hosted=stale_green`). Both can appear in
-one report. A workflow failure after verification passed reports
-`current_advisory=failed_after_verification`. Exit status is 0 for current
-advisory success, 1 for a reported failure, and 2 for unavailable or unmatched
-evidence. The advisory job publishes no description digest. The comparison relies
-on the operator pairing each stable description with its run and job. GitHub can retain the
-earlier successful result on the same head, so the receipt cannot establish
-freshness at merge time.
-
-The group command accepts the `merge_group.checks_requested` webhook payload
-and returns `merge_group=unavailable` with exit status 2 under the membership
-contract below. Required registration still needs hosted evidence of complete
-group membership and enforcement of a current description at merge time, then
-the qualification runs listed in [Exact-head CI evidence](../CONTRIBUTING.md#exact-head-ci-evidence).
-
-### Merge-group evidence and PR membership
-
-GitHub supports `merge_group: checks_requested` for protected ruleset
-workflows. The event identifies a synthetic group commit and ref. The
-`merge_group` object has `head_sha`, `head_ref`, `base_sha`, `base_ref` and
-`head_commit`, with no member list or per-PR head SHAs. GitHub documents
-that the group includes changes from PRs ahead of the named entry. Its
-two-PR example shows the temporary branch for PR #2 containing both PRs.
-The queue ref's PR number and the group's base and head SHAs therefore
-cannot supply all the PR identities the verifier needs.
-[Ruleset events][ruleset-events] · [Webhook schema][group-schema] ·
-[Merge queue behavior][queue-behavior]
-
-GraphQL `Repository.mergeQueue(branch:)` exposes the current queue.
-`MergeQueue.entries` exposes each entry's position, PR, and nullable base
-and head commits. The schema describes those commits at entry scope and
-provides no documented mapping from the event's group SHA to the complete
-set of entries and their PR heads. Queue positions can change as groups
-are rebuilt. The REST commit-to-PR endpoint promises commit associations,
-and `GET /pulls/{number}` can refresh an already identified PR. Neither
-supplies that mapping. For example, the archived run below has an empty
-`pull_requests` array in the workflow-run API, while the commit-to-PR
-lookup for its group SHA returned #1861. That PR's recorded merge commit
-equals the group SHA. Those responses provide no proof of the full group
-membership at check time.
-[GraphQL queue entries][queue-entry] · [Commit associations][commit-pulls] ·
-[PR details][pr-details] · [Archived run][archived-group] ·
-[Run API response][archived-run-api] · [Commit lookup][archived-commit-pulls] ·
-[Merged PR metadata][archived-pr]
-
-The advisory `pr-evidence` workflow subscribes to PR events and pushes to
-`main`. Main pushes share one group that keeps the running verifier replay and
-only the most recently queued push. Each replay that runs checks out its push SHA.
-PR events continue to use per-PR concurrency.
-
-The verifier refuses `merge_group` in verify mode before publishing
-evidence. A future adapter needs a supported source that binds the exact
-group to every PR number and queued PR head SHA. Confirm each PR's
-current base ref matches the protected target. Pass the target repository
-(`base.repo.full_name`, including for fork PRs), PR number, current PR base
-SHA and group-bound PR head SHA to `evaluate_current`. Before use, recheck
-membership and each target ref and call `matches_current` for every verdict.
-Missing or ambiguous membership, or a changed member snapshot at the final
-read, must refuse the whole group. Even with that mapping, a PR description
-can change after the last read without changing a commit SHA. The
-documented merge API precondition pins the PR head SHA, and GitHub documents
-no group invalidation on same-head description edits. Keep the advisory
-edit procedure in force.
-[PR merge API][merge-api] · [Exact-head CI evidence](../CONTRIBUTING.md#exact-head-ci-evidence)
-
-#### Validate in a disposable queue
-
-1. Use an already-provisioned disposable repository with no deploy or
-   release workflows and an isolated queue that can build two groups
-   concurrently. Start with two drafts with synthetic descriptions that
-   each add a distinct marker file. Confirm both markers are absent
-   from the fixture target branch. GitHub blocks draft merges, so mark
-   the PRs ready before queueing them in order. Use an existing required
-   check that passes on the PR heads and stays pending on group SHAs
-   to prevent merging once the PRs are ready. Leave that check pending and
-   collect the observations before the queue's status-check timeout.
-   [Draft PR behavior][draft-prs]
-2. From a trusted recorder, capture the group base and head refs and SHAs
-   for each `checks_requested` delivery. The group for the second PR
-   should contain both fixture PRs while the first remains ahead of it.
-   Inspect the commit tree at that group's exact head SHA and confirm
-   both marker files have their expected contents before interpreting
-   the API results. Compare both fixture PRs to the candidate API's
-   result for that SHA. Read all queue-entry pages and collect each
-   entry's position, base and head OIDs, PR number and PR head OID.
-   Also read the REST workflow-run associations, commit-to-PR associations
-   and current metadata for each known fixture PR. Record the response
-   status, identity fields and description digest. Keep the raw bodies,
-   actor data and credentials out of the capture.
-3. Edit only the first PR's description. Check whether the group SHA and
-   deliveries change, and compare both PR metadata snapshots. Then dequeue
-   the first PR and repeat the lookup for the original and replacement
-   group SHAs. A missing, partial or ambiguous membership response, or a
-   changed snapshot, is a refusal case. A matching sample documents observed
-   behavior. Require a documented binding before relying on it as a gate.
-   Remove both fixture PRs from the queue and close them.
-
-[ruleset-events]: https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#supported-event-triggers
-[group-schema]: https://docs.github.com/en/webhooks/webhook-events-and-payloads?apiVersion=2022-11-28#merge_group
-[queue-behavior]: https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue#how-merge-queues-work
-[queue-entry]: https://docs.github.com/en/graphql/reference/pulls#object-mergequeueentry
-[commit-pulls]: https://docs.github.com/en/rest/commits/commits?apiVersion=2022-11-28#list-pull-requests-associated-with-a-commit
-[pr-details]: https://docs.github.com/en/rest/pulls/pulls?apiVersion=2022-11-28#get-a-pull-request
-[archived-group]: https://github.com/TogetherWeOwn/two-bot-next/actions/runs/40761465005
-[archived-run-api]: https://api.github.com/repos/TogetherWeOwn/two-bot-next/actions/runs/40761465005
-[archived-commit-pulls]: https://api.github.com/repos/TogetherWeOwn/two-bot-next/commits/76b048e3b39c757742e0f7d0af9ce2c425354dfb/pulls
-[archived-pr]: https://api.github.com/repos/TogetherWeOwn/two-bot-next/pulls/1861
-[merge-api]: https://docs.github.com/en/rest/pulls/pulls?apiVersion=2022-11-28#merge-a-pull-request
-[draft-prs]: https://docs.github.com/en/pull-requests/reference/pull-requests#draft-pull-requests
+`ci.yml` has one required check, `Check`, an aggregate over every other job.
+`Lint` runs rustfmt, clippy, rustdoc, cargo-deny and the `Secret<T>` Debug guard
+(`scripts/check-secret-debug.py`). `ci.yml` grants `contents: read` at workflow
+scope and every checkout in it sets `persist-credentials: false`; the deploy
+workflows default to `permissions: {}` and declare job-specific grants. Other
+workflows (for example `pr-limits.yml`) carry their own permissions and checkout
+settings. Untrusted PR metadata travels through environment variables, never interpolated
+into shell source. The [public-hosted runner contract](#public-hosted-runner-contract)
+covers runner selection.
 
 ## Audio-receive policy
 
 Only `crates/music-audio` and `music-worker` may use crates.io `opusic-sys = "=0.7.9"`,
 `opusic-c = "=1.6.1"`. The music worker alone links the send-only libdave bindings. Songbird and davey stay banned workspace-wide.
-The required `audio receive privacy` job skips ELF inspection until the worker has a binary target.
-It checks the locked Linux release or the `/music-worker` entrypoint copied from the built image.
+No `ci.yml` job runs the ELF inspection now. It checks the locked Linux release or the `/music-worker` entrypoint copied from the built image.
 Link bundled Opus statically. Run `python3 scripts/ci/check_audio_receive.py --music-worker-binary PATH`
 on the unstripped executable before copying the same bytes into the runtime image.
 
@@ -181,112 +32,12 @@ No workspace source and no worker ELF may name the libdave decryptor (`daveDecry
 Inbound datagrams are read into a 75-byte buffer: enough to recognize control traffic, so at most 75 bytes of any media are copied.
 The product promise remains "never listens to, receives, records or transcribes anyone's voice".
 
-## CodeQL on main and pull requests
+## CodeQL
 
-The `CodeQL` workflow analyzes Rust and JavaScript/TypeScript on main when
-scanner inputs change and on the weekly schedule. Maintainers can dispatch it
-on main to refresh the baseline. The `Analyze (rust)` and
-`Analyze (javascript-typescript)` jobs upload results to GitHub code scanning.
-Its jobs run only while the repository variable `CODEQL_ADVANCED_SETUP` is
-`true`. GitHub rejects advanced uploads while default setup is on, so the
-variable stays unset until the switch below. Default setup scans main and pull
-requests until then. Switching off default setup ends its Actions, Python, and
-C/C++ CodeQL coverage on main and pull requests.
-
-The dispatcher sends each ready PR head targeting main to `scan.yml` on the
-protected main branch of `TogetherWeOwn/two-bot-codeql-control`. Its scanner
-checks out the exact head and runs Rust build scripts and procedural macros in
-an isolated sandbox. Once enabled, a separate publisher job verifies the scan
-artifact, uploads both analyses, and posts `Trusted CodeQL` on that same head
-through the `two-ops-codeql-publisher` GitHub App (App ID `6067693`).
-
-To recover a failed scan or cover an open PR whose current head has no run,
-dispatch `scan.yml` on the control repository's main branch with the PR number
-as `pr` and the full current SHA as `head_sha`. Resolve findings through security
-triage. The App check blocks on error-level and high-or-higher security results.
-It honors the reviewed Rust fixture dismissals only while the matching source
-blob is unchanged. GitHub code scanning receives every result.
-
-### Switch from default setup
-
-1. Before applying the change, save the live `protect-main` ruleset, default
-   setup settings, and control publisher state. Record the UTC start time and
-   choose a clean, ready PR with a fixed head and green ordinary required checks.
-2. Add the required `Trusted CodeQL` check to `protect-main`. Read back its
-   context and `integration_id: 6067693`. Verify that both native `CodeQL`
-   rules, their thresholds, and the other required rules remain in force.
-3. Disable GitHub default setup and verify it returns `not-configured`. GitHub
-   rejects advanced CodeQL uploads while default setup is active. Set this
-   repository's variable `CODEQL_ADVANCED_SETUP` and the control repository
-   variable `CODEQL_PUBLISHER_ENABLED` to `true` and read both back. Dispatch
-   `CodeQL` on main and confirm both `/language:*` analyses upload. Dispatch
-   missing runs for ready PRs, including the selected proof PR.
-4. On the proof PR's current head, confirm GitHub processed both SARIF uploads
-   and lists the `/language:rust` and `/language:javascript-typescript`
-   analyses. Confirm that GitHub reports a successful `Trusted CodeQL` check
-   on the same SHA from App `6067693` and that the PR is eligible to merge
-   under both native `CodeQL` rules. Record the full SHA and the control run,
-   analysis, and check links. Roll back if any proof fails or is incomplete
-   after 30 minutes from the start of the switch.
-
-### Restore default setup
-
-1. Disable the control publisher and verify the repository variable is off.
-   Delete this repository's `CODEQL_ADVANCED_SETUP` variable so the `CodeQL`
-   workflow stops before default setup returns.
-2. Restore the prior `protect-main` ruleset using the snapshot taken immediately
-   before the switch. Check for unrelated ruleset changes before restoring and
-   preserve them. Read back the live ruleset and verify that the cutover
-   binding is removed and both native `CodeQL` rules still apply.
-3. Re-enable GitHub default setup with the saved settings. Verify it returns
-   `configured` and that a current PR receives and passes the default CodeQL
-   checks on its current head. Record the setting and ruleset readbacks,
-   publisher state, UTC time, and PR check links in the cutover log.
-
-## Recover a failed default CodeQL upload during rollback
-
-Use this maintainer checklist when GitHub's default CodeQL run on a PR has
-completed with a runner or results-upload failure.
-
-1. Open the failed run and its job logs. Record the run URL, attempt, full
-   head SHA, affected languages and failing step. Confirm the job output
-   identifies a runner or upload service error, such as a server error while
-   uploading SARIF. Check GitHub Status for related degradation. Treat the
-   failed upload as incomplete scan evidence. If GitHub reports a security
-   finding, follow the normal security triage. If the failure is ambiguous,
-   stop and investigate before using this checklist.
-2. Read the open PR's `head.sha`, head repository and branch in the GitHub
-   REST API. Check the actual remote branch tip and `refs/pull/<number>/head`
-   with `git ls-remote`, using the head repository for the branch and the
-   base repository for the PR ref. Require both refs, the PR metadata and the
-   failed run to agree on the full SHA and verify the run belongs to this PR.
-   Stop on a mismatch. Once the run is terminal and the affected service has
-   recovered, check whether GitHub accepts a manual rerun of that run. If
-   accepted, use the original SHA and the new attempt in step 4. Record an
-   explicit run-level refusal before considering a fresh head. Resolve
-   permission, quota or transient API errors through their normal paths.
-3. If GitHub refuses the rerun and the failure is confirmed infrastructure-only,
-   the branch maintainer may make one normal fast-forward on the existing PR
-   branch. Prepare an empty commit whose sole parent is the failed head. Verify
-   both commit tree IDs match, then re-read the PR and both remote refs
-   immediately before pushing. Proceed only while the incident is clear and
-   all three still point to the failed head. Stop if the push is rejected.
-4. After a same-head rerun, verify the branch, PR metadata and
-   `refs/pull/<number>/head` still show the original SHA. After a fast-forward,
-   verify all three show the child SHA. Stop if they disagree or the PR ref
-   stays stale. Require a completed, passing default CodeQL scan for this PR
-   ref and exact SHA. Check the current attempt of the rerun or replacement
-   scan and its jobs for every required language. Confirm GitHub shows the
-   required code scanning results on that head. Record the run and job links
-   with the full SHA and keep the PR blocked if any required check is missing
-   or failing on that head.
-5. Before protected squash, follow the existing
-   [review policy](../CONTRIBUTING.md#independent-review). Reuse prior review
-   only when the reviewed PR diff is unchanged, including any effect of a
-   base change, and record both SHAs and why the review still applies. Check
-   all [required checks](../CONTRIBUTING.md#required-checks) and
-   [production merge evidence](../CONTRIBUTING.md#production-merge-evidence)
-   for the exact head you intend to merge.
+CodeQL runs through GitHub's default setup, not a repository workflow, and both
+the org and repository rulesets require its code-scanning results at
+`high_or_higher`. The former advanced-setup `CodeQL` workflow and its
+`Trusted CodeQL` check no longer exist.
 
 ## Staging deployment
 
@@ -497,55 +248,17 @@ to `main` runs it (`push` on `main`, plus `workflow_dispatch` to redeploy
 approval step. See [production-deploy.md](production-deploy.md) for the full
 job breakdown and the automatic rollback on a failed readiness check.
 
-`supply-chain.yml` holds the required `pr-lint` and `gitleaks` jobs (main #187).
-The permitted same-repo reusable calls are the `pipeline-benchmark` call in
-`nightly.yml` and the read-only SBOM inventory calls (`supply-chain` in
-`check.yml`, `release-sbom` in `release.yml`, both to `sbom.yml`, TOG-10893);
-each caller grants `contents: read`. Under a default-deny top
-level, a called workflow can only narrow the caller's grant.
+Same-repo reusable calls (`staging-soak.yml`, `voice-synthetic.yml`) use a
+`./.github/workflows/` path at the caller's commit, and each caller grants only
+what the called workflow needs. Under a default-deny top level, a called
+workflow can only narrow the caller's grant.
 
 Environment settings, secrets, branch protection, and deployments are not
 modified by this code change. An inaccessible environment API response is not
 proof of protection or proof of absence. Never create/substitute credentials to
 resolve such a response.
 
-## Source snowflakes
-
-The first command includes the [offline workflow fixtures](#offline-enforcement).
-
-```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v
-python3 scripts/ci/check-src-snowflakes.py
-python3 scripts/ci/verify-codeowners.py
-```
-
-The snowflake gate scans `crates/*/src/**/*.rs` alongside `src/**/*.rs` for decimal literals/strings with
-17–20 digits, including numeric separators and raw strings. Comments and exact
-`#[cfg(test)]` inline modules are excluded. External test modules must start with
-an explicit `#![cfg(test)]`; filenames alone do not exempt source. Integration-test
-fixtures under `crates/*/tests` are not production source. A production item after a test module
-is still scanned. This is a lexical guard, not a Rust constant-expression
-interpreter: computed, encoded, and non-decimal values still need code review.
-
-`scripts/ci/snowflakes-allowlist.json` pins **31 existing occurrences**, each by
-path, value, and full source line with a reason. This is a compatibility baseline,
-not a claim that existing source is ID-free:
-
-- 24 frozen onboarding catalog/parity constants and destinations already shipped
-  on main. Replacing these would change public constants and role/channel
-  routing; runtime wiring receives per-guild configured IDs.
-- Five backup preflight identity/guild pins, which reject incorrect bot identity
-  and unsafe live-guild operations. Removing safety pins is not a lint fix.
-- Two cutover constants: the live-guild refusal sentinel and the legacy staging
-  soak fixture.
-
-There are no file-wide or value-wide exceptions. A new use, duplicate, changed
-value/line, or stale allowance fails the gate. Any baseline reduction or expansion
-requires a justified reviewed change; never encode/move literals merely to hide
-from the gate. Existing compatibility data should be removed only with a
-separately verified runtime/config migration.
-
-## Console macros and ownership
+## Console macros
 
 All six Cargo packages inherit workspace Clippy `print_stdout = "deny"` and
 `dbg_macro = "deny"`. Only the nine cutover operator binary modules and the bot
@@ -555,11 +268,6 @@ macros remain denied even in CLI code. Runtime/library code uses tracing.
 Regression fixtures verify every package inherits the lint policy and the
 stdout exception paths remain CLI-only. CI Clippy provides compilation-based
 enforcement; those offline configuration fixtures are not a replacement for it.
-
-CODEOWNERS verification requires a non-empty repository-wide `*` rule, validates
-owner syntax, rejects unsupported patterns, and rejects later ownership-erasing
-rules. It verifies offline coverage, not GitHub account/team write access or
-branch protection. The existing advisory ownership policy is unchanged.
 
 ## Static audit exceptions
 
@@ -577,175 +285,21 @@ are preserved until those callers migrate.
 
 ## Public-hosted runner contract
 
-The runner policy fixtures pin the permitted Boat and Blacksmith routes.
-Eligible jobs in `check.yml`, the reusable SBOM workflow and the read-only
-release jobs use Boat when `CI_HEAVY_RUNNER` selects `boat` for a first-attempt
-push, schedule or dispatch on protected `main` in the public repository.
-The switch follows GitHub-hosted queue depth. Each job keeps its existing
-fallback when the switch is off or its trust checks fail.
-
-Both the original and triggering actors must be `Rick7C2`, `togetherweown[bot]`
-or `two-ops-two-bot-next[bot]`, and Boat's public-repository allowlist must also
-authorize them. GitHub retains the original actor on a rerun and may report a
-different triggering actor. Reruns, off-main refs, fork PRs and off-list actors
-use the existing fallback. Merge groups also use their existing fallback
-because the event cannot identify the head repository of each included PR.
-The `rust-tests` job keeps its same-repository PR guard and runs only on the
-weekly schedule and manual dispatch. A Boat limit can delay or refuse an
-assigned job even after the queue switch changes.
-
-Every `check.yml` job, including the reusable Nextest and SBOM image jobs,
-and every job in `ci-speed.yml` and `mutation.yml` also
-uses Boat for first-attempt PRs from the same repository into `main` when both
-actors are trusted and the switch is on. Other PRs use each job's existing
-fallback. Every job in these workflows reads the switch, so the Boat overflow
-replay skips them. Merge-queue runs, reruns, stacked PRs and the main-push
-`container` and Nextest jobs still use their GitHub fallback by design. The
-org reusable calls in `review-rules.yml` and `test-guard.yml` keep the central
-workflow's runner, which the replay treats as neutral. `supply-chain.yml`, `codeql.yml`,
-`staging-migrate-reviewed.yml`, `pipeline-benchmark.yml` and the T0
-`pr-evidence.yml` stay on GitHub;
-`test_pr_ci_jobs_follow_the_boat_switch` pins both lists. Boat's
-[base image](https://docs.boat.dev/machines/tools.md) does not list PyYAML, so
-the SBOM image job installs it on non-GitHub runners before its fixtures.
-
-The `ignored-db-runtime` job (`ignored db (runtime)`) can use the 2 vCPU
-Blacksmith runner through `CI_BLACKSMITH_2VCPU` as an existing non-PR fallback.
-It uses `ubuntu-latest` when the variable is unset, set to Ubuntu by the cutoff,
-or set to an unapproved size.
-The cutoff estimates cycle usage and reserves headroom before routing new jobs.
-GitHub merge-group events lack the source repositories of all member PRs.
-Verify queue trust before enabling the merge queue with Blacksmith routing.
-
-The heavy-job pilot requires the repository variable `CI_BLACKSMITH_HEAVY=true`
-and the account cutoff variable `CI_BLACKSMITH_2VCPU=blacksmith-2vcpu-ubuntu-2404`.
-Fuzz compilation and the CI SBOM jobs can use this route on `main` pushes,
-schedules and dispatches when the Boat route does not apply. Only
-`check.yml` opts into this fallback. The SBOM verifier uses the scan
-job's runner type because the Docker image store determines whether an image ID
-is a config or manifest digest. Release attachment, main image builds and
-protected staging and production jobs use GitHub runners. Container smoke
-can use Boat on eligible same-repository PRs. Delete the repo variable to turn
-the Blacksmith pilot off while preserving the account-wide cutoff.
-
-Boat is trusted to build and verify release SBOMs on eligible main runs.
-
-The pipeline benchmark uses GitHub runners for PR, nightly and ordinary manual
-runs so the committed latency baseline uses the same runner class. A main-branch
-dispatch with `blacksmith_probe=true` collects timings on Blacksmith when both
-switches permit it and omits the hosted-baseline comparison. Check the actual
-runner label before using a probe result because a closed cutoff falls back to
-GitHub runners.
-
-Fuzz and coverage compilation use sccache on the trusted cache scope. PRs
-into `main` can restore compiler outputs. Only `main` writes them. A failed
-startup probe leaves the compiler unwrapped. The runtime image, Worker npm
-downloads and benchmark Cargo cache also save only on `main`. The SBOM image
-scan builds without a shared cache.
-
-This contract is for a **public repository**. GitHub's
-[standard runner specification](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories)
-lists public `ubuntu-latest` x64 as 4 CPUs, 16 GB RAM and 14 GB SSD, with free
-standard-runner usage. This is not a larger-runner selection or permission to
-buy overflow. Verify repository visibility before execution and merge. A future
-private conversion requires fresh runner, network and cost qualification
-**before** running workflows; these definitions would otherwise consume private
-hosted minutes. The offline fixtures cannot observe repository visibility.
-
-### Compatibility and limits
-
-[Boat CI](https://docs.boat.dev/ci.md#github-actions-runners-runs-on-boat) starts
-a fresh Linux VM for each job and deletes it when the job ends. It supports job
-and service containers, cache and artifact actions. The `boat` label selects
-4 vCPU, 8 GB RAM and 4 GB swap. Boat supports writing the GitHub Actions cache. GitHub still scopes caches
-written by PR jobs to their PR merge refs. Main pushes and dispatches of the
-reusable `nextest` job stay on GitHub-hosted runners and skip the Cargo Actions
-cache restore because they can receive shared R2 cache credentials.
-
-[Blacksmith's 2 vCPU Ubuntu runner](https://docs.blacksmith.sh/blacksmith-runners/overview#x64-runners)
-provides an ephemeral VM with 8 GB of RAM and 80 GB of disk. The runtime database
-job keeps its 60-minute timeout, pinned disposable PostgreSQL service and
-job-private Docker network.
-
-GitHub's [service-container contract](https://docs.github.com/en/actions/concepts/use-cases/about-service-containers)
-supports Linux job/service containers on hosted Ubuntu. Container jobs reach
-services through job-private Docker networks and service DNS; they do not need
-published host ports. The existing disposable Postgres services keep that
-isolation, their memory/tmpfs/health limits and guarded test URLs. Root inside
-job containers remains available for package installation and loopback test
-forwarding. Host-level Docker/BuildKit jobs retain `linux/amd64`; Worker jobs
-install Node explicitly. No persistent host cache or private runner mount is
-required by these jobs.
-
-Hosted disk is finite and CPU timing is variable: the existing disk-floor
-check, build/job timeouts, benchmark thresholds and concurrency limits remain
-in force. Cached builds are optimizations, not a requirement for a particular
-machine. A disk, memory or duration failure is an unresolved qualification,
-not permission to omit tests, relax a threshold or select a paid runner.
-
-### Existing execution evidence
-
-Read back on 2026-11-04: the jobs below completed on `ubuntu-latest` with runner
-group `GitHub Actions`. These are **historical compatibility evidence**, not
-runs of this change, proof of future network availability, or release approval.
-A workflow-level success alone is insufficient: skipped jobs do not qualify.
-
-| Job family | Existing successful hosted jobs |
-| --- | --- |
-| Rust, nextest, coverage, disposable Postgres, Worker Node, Docker/BuildKit and SBOM | [check run](https://github.com/TogetherWeOwn/two-bot-next/actions/runs/41765306074) includes successful selected lanes, coverage shards, container smoke, image scan and SBOM verification |
-| Nightly and benchmark | [nightly run](https://github.com/TogetherWeOwn/two-bot-next/actions/runs/41759826693) includes guarded suites, partitions, docs and benchmark; [standalone benchmark](https://github.com/TogetherWeOwn/two-bot-next/actions/runs/41470381075) also succeeded |
-| Bounded fuzz smoke | [vote-kick](https://github.com/TogetherWeOwn/two-bot-next/actions/runs/38454021749) and [Helix token](https://github.com/TogetherWeOwn/two-bot-next/actions/runs/38968322463) smoke jobs succeeded |
-| Staging deploy and synthetics | [staging run](https://github.com/TogetherWeOwn/two-bot-next/actions/runs/41700522944) includes schema/role gates, deploy, user-flow/help/voice synthetics and immutable-artifact certification |
-| Production promotion | [production run](https://github.com/TogetherWeOwn/two-bot-next/actions/runs/41699655458) includes successful schema/role gates, soak/evidence/recheck and deploy/readyz, not just a skip receipt |
-| Migration plan, claim and apply | [staging migration](https://github.com/TogetherWeOwn/two-bot-next/actions/runs/41375889399) and [production migration](https://github.com/TogetherWeOwn/two-bot-next/actions/runs/41493082701) each ran all three jobs successfully |
-| Manual read-only operation | [staging ownership status](https://github.com/TogetherWeOwn/two-bot-next/actions/runs/39173020313) executed successfully |
-
-These executions demonstrate hosted access to the configured endpoints and
-credentials used by those jobs at those times. They do not establish every
-manual drill/recovery/census branch, every credential's present validity, or
-access to an optional deployment-notification webhook. Standard hosted IPs can
-change; an endpoint requiring a fixed IP or private network needs an explicit
-technical prerequisite, not a silent self-hosted/paid fallback. No live
-production dispatch or credentialed probe is part of runner qualification here.
-The split nightly legs retain the same container, six-partition inventory,
-fail-closed receipt aggregate and event-specific budgets. Bounded staging
-startup/cleanup jobs retain their exact-SHA readiness, finite-use grants,
-native expiry and failure/cancellation cleanup. Their Node/HTTPS runner needs
-are unchanged, but the historical runs above do not qualify those newer paths.
-Current-head CI and independent reviews remain required; production merge and
-any subsequent production exercise retain their separate release approval.
-
-### Offline enforcement
-
-`scripts/test-runner-routing.py` checks every tracked workflow definition,
-rejecting dormant routing, unapproved selectors, nonstandard runner labels,
-and misplaced runner keys. It also pins the size gate's reusable runner input.
-The parsed
-workflow suite, supply-chain, production deploy, channel CI and staging
-ownership fixtures also pin the direct hosted contract while retaining their
-other isolation and behavior assertions.
-
-Use Node.js 22 on `PATH` for `test_workflows.py`, matching the hosted check.
-The offline manual rollback drill fixture loads the Node helpers from the
-sparse file set.
-
-```sh
-python3 scripts/test-runner-routing.py
-python3 -m unittest discover -s scripts/ci -p 'test_workflows.py' -v
-python3 scripts/test-supply-chain.py
-python3 scripts/test-deploy-production.py
-python3 -m unittest discover -s scripts -p 'test_channel_ci.py' -v
-python3 -m unittest discover -s scripts -p 'test_staging_ownership_status.py' -v
-```
+Every `ci.yml` job runs on `ubuntu-latest` unless the repository variable
+`CI_HEAVY_RUNNER` is `boat` and the run is a first attempt on protected `main`
+or a same-repository PR into `main`, started by `Rick7C2`,
+`togetherweown[bot]` or `two-ops-two-bot-next[bot]` (both the original and the
+triggering actor). Reruns, forks, other refs and other actors fall back to
+`ubuntu-latest`. The `worker` job also has a fallback: a same-repository PR
+(including reruns and any actor) uses `blacksmith-2vcpu-ubuntu-2404` when
+`CI_BLACKSMITH_2VCPU` has that value. The `lint` and `worker` runner
+expressions in [`ci.yml`](../.github/workflows/ci.yml) are the source of truth.
+A runner limit can delay or refuse a job even when the route is allowed.
 
 ## Native Rust setup
 
-Rust setup in `check.yml`, `nightly.yml`, `pipeline-benchmark.yml`,
-`reusable-rust-nextest.yml` and the two fuzz smoke
-workflows executes `.github/scripts/install-rust-toolchain.sh` with an exact
-`RUST_TOOLCHAIN` and explicit `RUST_COMPONENTS`. Other workflows retain their
-pinned Rust setup action. Stable lanes match `rust-toolchain.toml`;
-the libFuzzer lanes retain `nightly-2026-10-01` and `rust-src`. Native setup
+Rust setup in `ci.yml` executes `.github/scripts/install-rust-toolchain.sh` with an exact
+`RUST_TOOLCHAIN` and explicit `RUST_COMPONENTS`, matching `rust-toolchain.toml`. Native setup
 installs the minimal profile without self-update, selects the same default, and
 verifies the explicit toolchain. Existing fail-closed retry steps and their
 conditions remain. No migrated lane requested extra targets or a directory
