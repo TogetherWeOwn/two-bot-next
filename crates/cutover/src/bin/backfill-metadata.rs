@@ -151,7 +151,7 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if mode == "dry-run" || page.is_empty() {
         // An empty page under the stored cursor means the channel start was reached.
-        let exhausted = page.is_empty() && cursor.is_some() && before == cursor;
+        let exhausted = page.is_empty() && cursor == Some(before);
         return write_history_summary(format_args!(
             "{mode}: {} source rows, no history writes. Stored cursor: {}.",
             page.len(),
