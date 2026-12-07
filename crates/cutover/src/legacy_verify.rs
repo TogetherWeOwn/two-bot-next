@@ -407,10 +407,7 @@ mod tests {
     #[test]
     fn json_marker_properties_remain_literal_objects() {
         let normalize = |s: &str| canonical_json(s).unwrap();
-        for key in [
-            "$serde_json::private::Number",
-            "$serde_json::private::RawValue",
-        ] {
+        for key in ["$serde_json::private::Number"] {
             let numeric = format!(r#"{{"{key}":"123"}}"#);
             let nonnumeric = format!(r#"{{"{key}":"not a number"}}"#);
             assert_eq!(normalize(&numeric), numeric);
@@ -423,6 +420,18 @@ mod tests {
                 normalize(&format!(r#"{{"a":1,"z":[{numeric},{nonnumeric}]}}"#))
             );
             assert_ne!(normalize(&format!(r#"[{numeric}]"#)), normalize("[123]"));
+        }
+    }
+
+    #[test]
+    fn raw_value_marker_property_is_refused() {
+        // serde_json 1.0.157 (RUSTSEC-2026-0649) refuses to read an object with this
+        // key into a RawValue, so the verifier fails closed instead of misparsing it.
+        for text in [
+            r#"{"$serde_json::private::RawValue":"123"}"#,
+            r#"[{"$serde_json::private::RawValue":"123"}]"#,
+        ] {
+            assert!(matches!(canonical_json(text), Err(VerifyError::Json(_))));
         }
     }
 
