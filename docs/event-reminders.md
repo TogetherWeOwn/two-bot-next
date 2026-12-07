@@ -35,6 +35,18 @@ Discord lookup. A mirror update after dispatch admission cannot recall a message
 already in flight. As with other mirrored event views, a Discord cancellation
 not yet observed by the poller is not known locally.
 
+## Event host tools
+
+`/event-tools` is off by default and requires `TWO_EVENT_TOOLS=1` at boot.
+Hosts with Manage Events can `save`, `show` and `delete` from 20 shared template
+slots. `schedule` creates a one-hour event in a voice channel where the host can
+create events. Use a time with an offset or `Z`.
+Repeating a confirmed request returns its event link. An uncertain request keeps
+its original attempt, so check Discord Events before trying again.
+
+`/event-tools reminder` shows the lead time. Supply 5–120 minutes to change it.
+Writes require current membership and pause while the server is queued for deletion.
+
 ## Failure and restart behavior
 
 This is a best-effort reminder, not a delivery guarantee. Each guild/event gets

@@ -12,12 +12,13 @@ use twilight_model::{
 use two_bot_core::metrics::{self, ChannelActivityDropReason, Metrics};
 use two_bot_cutover::{privacy::lock_analytics_settings, retention::ANALYTICS_RAW_RETENTION_DAYS};
 
-use crate::event_capture::{CaptureHealth, CaptureWriter};
+use crate::event_capture::{CaptureHealth, CaptureLoss, CaptureWriter};
 
 type Snowflake = Id<GenericMarker>;
 const QUEUE: usize = 2_048;
 const BATCH: usize = 128;
 const BATCH_LINGER: Duration = Duration::from_secs(1);
+const PROBE_RETRY: Duration = Duration::from_secs(5);
 const MAX_THREADS: usize = 1_000;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -114,7 +115,7 @@ impl Capture {
         let guild = Snowflake::new_checked(guild)?;
         let (sender, receiver) = mpsc::channel(QUEUE);
         let metrics = metrics::global();
-        let health = CaptureHealth::new();
+        let health = CaptureHealth::new("channel_activity");
         let writer = CaptureWriter(health.clone());
         let task = tokio::spawn(write_batches(
             pool,
@@ -158,7 +159,7 @@ impl Capture {
                 }
             }
             Err(error) => {
-                self.health.invalidate();
+                self.health.invalidate(CaptureLoss::from(&error));
                 let reason = match error {
                     TrySendError::Full(()) => ChannelActivityDropReason::QueueFull,
                     TrySendError::Closed(()) => ChannelActivityDropReason::QueueClosed,
@@ -252,16 +253,29 @@ async fn write_batches(
     writer: CaptureWriter,
 ) {
     let mut rows = Vec::with_capacity(BATCH);
+    // Prove the write path with an empty committed batch, so a quiet guild is
+    // active at startup. A failed probe loses nothing: retry until traffic.
+    while writer.0.pending() && receiver.is_empty() && !receiver.is_closed() {
+        let probe = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &[])).await;
+        if matches!(probe, Ok(Ok(()))) {
+            writer.0.committed();
+        } else {
+            tokio::time::sleep(PROBE_RETRY).await;
+        }
+    }
     while receive_batch(&mut receiver, &mut rows).await {
         let result = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &rows)).await;
-        if !matches!(result, Ok(Ok(()))) {
-            writer.0.invalidate();
+        if matches!(result, Ok(Ok(()))) {
+            writer.0.committed();
+        } else {
+            writer.0.invalidate(CaptureLoss::WriteFailed);
             metrics
                 .channel_activity_drop(ChannelActivityDropReason::WriteFailed, rows.len() as u64);
             metrics.db_error("other");
         }
         rows.clear();
     }
+    writer.0.retire();
 }
 
 async fn receive_batch(receiver: &mut mpsc::Receiver<Row>, rows: &mut Vec<Row>) -> bool {
@@ -330,6 +344,7 @@ async fn insert(pool: &PgPool, guild: &str, rows: &[Row]) -> Result<(), sqlx::Er
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event_capture::{invalidation, tracing_capture};
     use futures_util::FutureExt;
     use serde_json::{json, Value};
     use std::pin::pin;
@@ -360,7 +375,7 @@ mod tests {
                 guild,
                 sender,
                 metrics: metrics::global(),
-                health: CaptureHealth::new(),
+                health: CaptureHealth::new("channel_activity"),
             },
             receiver,
         )
@@ -433,8 +448,11 @@ mod tests {
     #[tokio::test]
     async fn capture_drops_count_rejected_and_failed_rows_by_reason() {
         static DROP_METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::default);
+        let logs = tracing_capture::Capture::default();
+        let guard = tracing::subscriber::set_default(logs.subscriber());
         let (mut capture, receiver) = queue(2);
         capture.metrics = &DROP_METRICS;
+        capture.health.committed();
         enqueue(&capture, 0..1);
         assert!(capture.health().healthy());
         let thread_sync = json!({"d": {"guild_id": GUILD, "threads": [
@@ -452,6 +470,10 @@ mod tests {
         assert!(!capture.health().healthy());
         drop(receiver);
         enqueue(&capture, 2..3);
+        assert!(
+            invalidation(&logs, USER).contains(r#"writer="channel_activity" reason="queue_full""#)
+        );
+        drop(guard);
 
         let url =
             std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
@@ -459,7 +481,11 @@ mod tests {
         let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
             .await
             .unwrap();
+        let logs = tracing_capture::Capture::default();
+        let guard = tracing::subscriber::set_default(logs.subscriber());
         let (capture, receiver) = queue(QUEUE);
+        let health = capture.health();
+        health.committed();
         enqueue(&capture, 0..3);
         let writer = CaptureWriter(capture.health());
         drop(capture);
@@ -472,6 +498,10 @@ mod tests {
         )
         .await;
         db.close().await.unwrap();
+        assert!(!health.healthy());
+        // The failed batch, not the writer's later exit, invalidated capture.
+        assert!(invalidation(&logs, USER).contains(r#"reason="write_failed""#));
+        drop(guard);
 
         let text = DROP_METRICS.render(None);
         let samples: Vec<_> = text
@@ -527,6 +557,15 @@ mod tests {
                 _ => {}
             }
             let (capture, worker) = start();
+            // A quiet writer activates from its empty startup commit alone.
+            let health = capture.health();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !health.healthy() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("startup commit");
             for (index, (kind, data)) in frames.iter().enumerate() {
                 let mut data = data.clone();
                 if *kind == Kind::MessageCreate && data.get("timestamp").is_none() {
@@ -545,6 +584,7 @@ mod tests {
             }
             drop(capture);
             worker.await.unwrap();
+            assert!(!health.healthy());
             let counts: Vec<(String, i64)> = sqlx::query_as("SELECT channel_id, count(*) FROM event_store GROUP BY channel_id ORDER BY channel_id")
                 .fetch_all(&pool).await.unwrap();
             assert_eq!(

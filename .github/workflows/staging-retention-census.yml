@@ -35,7 +35,7 @@ jobs:
     # cannot read it.
     if: github.ref == 'refs/heads/main'
     environment: staging-migrate-plan
-    # Runner routing: see the note on `check` in check.yml. The script needs
+    # Runner routing: see the note on the heavy runner in ci.yml. The script needs
     # `psql`, which GitHub-hosted runners ship.
     runs-on: ubuntu-latest
     timeout-minutes: 30

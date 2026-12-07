@@ -261,6 +261,7 @@ ALWAYS_ON_LEGS = [
     "cutover-legacy_verify_db",
     "cutover-legacy_tls_fence",
     "cutover-staging_migrate_db",
+    "discord-internal_events",
     "cutover-raid_list_db",
     "cutover-reengagement_list_db",
     "cutover-game_activity_report_db",

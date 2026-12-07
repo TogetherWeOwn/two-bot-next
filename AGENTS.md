@@ -1,132 +1,122 @@
-# AGENTS.md
+# two-bot-next
 
-Together We Own runs this public Rust Discord bot with a live gateway, a shared
-Postgres database and signed internal actions. Read [CONSTRAINTS.md](CONSTRAINTS.md)
-before editing and follow [SECURITY.md](SECURITY.md) for credentials and private
-vulnerability reporting.
+two-bot-next is the Together We Own Discord bot (Owen), written in Rust and run as one always-on Cloudflare Container (`lite`) behind a Worker and Durable Object in `wrangler/`. The Rust workspace is in `crates/` (Twilight gateway and REST in `crates/discord`, the executable service in `crates/bot`, framework-free domain logic in `crates/core`, stores in `crates/store`, the music worker in `crates/music-*`). It shares its PlanetScale Postgres schema contract with two-web-next. Deploy, admission and rollback tooling the workflows run lives in `scripts/` and `.github/scripts/`. Durable decisions are the ADRs in `docs/adr/`; on-call starts at `docs/runbook.md`.
 
-## Find context
 
-- Use the [docs map](docs/README.md) and [architecture](README.md#architecture) to
-  find the sections your task needs. For a handoff, start at [the repo snapshot](docs/handoff.md).
-- Search for the symbol or heading before reading a large file. Reuse earlier
-  excerpts while the file is unchanged. For CI, read the failed job and the
-  relevant diagnostic lines, and use the T3 PR watch for status changes.
-- Index new docs in `docs/README.md`. Run `git diff --check` and
-  `python3 scripts/check_docs_index.py --json` for docs changes. After rebasing a
-  docs change, use `python3 scripts/check_docs_index.py --dedupe --json` and
-  verify GitHub reports the PR mergeable even if local `git merge-tree` is clean.
+## What makes two-bot-next special?
 
-## Production facts
+- **The live bot stays up.** Owen is always on in the TWO server; a change that risks the gateway connection, readiness or rollback waits until it is safe.
+- **Members' data stays private.** Credentials stay in `Secret<T>`, logs never echo them, and the shared schema stays compatible with two-web-next.
+- **One server.** Owen serves the Together We Own Discord server only; it is not a bot for other servers.
+- **Cheap to run.** One `lite` Container; a cost improvement that is worth doing is done now, even when today's saving is small.
+- **Measured.** Alerts, readiness and deploy-to-PR correlation tell us what changed and when.
 
-Read before cost, performance or deploy work. `t3-prodfacts` checks the citations
-against `main`. Update a fact in the same PR as its cited config.
+## A note from Ricky
 
-- One always-on Cloudflare Container (`lite`, ENAM/US) behind a Worker and Durable Object. [`wrangler/wrangler.toml:1`] `one always-on Container behind a` [`wrangler/wrangler.toml:212`] `instance_type = "lite"` [`wrangler/wrangler.toml:213`] `max_instances = 1` [`wrangler/wrangler.toml:216`] `regions = ["ENAM"]`
-- The root Dockerfile builds the release bot for a distroless runtime. [`wrangler/wrangler.toml:210`] `image = "../Dockerfile"` [`Dockerfile:57`] `RUN cargo rustc --release --locked --package two-bot --bin two-bot` [`Dockerfile:87`] `FROM gcr.io/distroless/base-nossl-debian13:nonroot`
-- The container reaches PlanetScale Postgres (`two_bot`, AWS us-east-1) directly via sqlx and the `DATABASE_URL` Worker secret. [`.github/workflows/production-migrate.yml:6`] `PlanetScale main` [`wrangler/wrangler.toml:51`] `AWS us-east-1` [`wrangler/wrangler.toml:4`] `Secrets (DISCORD_TOKEN, DATABASE_URL) are set as Worker secrets` [`crates/sqlx/Cargo.toml:19`] `"postgres",`
-- Staging and production use PlanetScale Postgres. The bot shares its schema contract with two-web-next. [`README.md:46`] `PlanetScale in production and staging` [`README.md:46`] `the bot and two-web-next use the shared database` [`docs/staging-rollout-gate.md:924`] `pg.psdb.cloud`
-- The Worker declares no D1, KV, R2 or Hyperdrive. Durable Object SQLite holds operational state, including readiness, alerts, the ownership fence and staging lifecycle. Preserve it. [`wrangler/src/index.ts:466`] `const READINESS_KEY = "two-bot:readiness";` [`wrangler/wrangler.toml`] !`d1_databases` [`wrangler/wrangler.toml`] !`kv_namespaces` [`wrangler/wrangler.toml`] !`r2_buckets` [`wrangler/wrangler.toml`] !`[[hyperdrive]]` [`wrangler/wrangler.toml:225`] `storage = "sqlite"`
-- `go.two.gg` uses the `REDIRECT_MAPPINGS_JSON` snapshot when the optional `REDIRECT_DB` Hyperdrive binding is absent. [`wrangler/wrangler.toml:66`] `created by the Operator, not declared here yet` [`wrangler/src/redirect-store.ts:13`] `Unbound, the Worker serves from`
-- Keepalive keeps the container running and billed around the clock. Bot traffic drives Postgres load. [`wrangler/wrangler.toml:79`] `never lets the instance sleep` [`wrangler/wrangler.toml:235`] `KEEPALIVE_SECONDS = "60"`
-- Staging verifies the tested runtime archive for current sources. Production deploy triggers on staging completion on main, a daily schedule or dispatch. Automatic promotion and blank-SHA dispatch select the latest successful staging commit. Automatic promotion requires a 30-minute soak. Explicit SHAs and rollback select their own target. The workflow applies schema, role and regression gates and renders the Worker config. [`wrangler/wrangler.toml:85`] `Staging deploys by manual dispatch of deploy-staging.yml.` [`wrangler/wrangler.toml:87`] `verified staging builds automatically` [`.github/workflows/check.yml:3598`] `Publish tested main runtime image` [`.github/workflows/deploy-staging.yml:424`] `Admit the tested main CI runtime archive` [`.github/workflows/deploy-production.yml:60`] `workflows: [deploy-staging]` [`.github/workflows/deploy-production.yml:10`] `the commit of the latest successful deploy-staging` [`.github/workflows/deploy-production.yml:12`] `after a 30-minute soak past the staging-green time` [`.github/workflows/deploy-production.yml:67`] `cron: "42 7 * * *"` [`.github/workflows/deploy-production.yml:1995`] `--config wrangler.toml --out "$config"`
-- Staging (TWO Staging) and production (TogetherWeOwn) each define the Container and Durable Object. Staging deploys by dispatch. [`wrangler/wrangler.toml:142`] `TWO_GUILD_NAME = "TWO Staging"` [`wrangler/wrangler.toml:236`] `TWO_GUILD_NAME = "TogetherWeOwn"` [`.github/workflows/deploy-staging.yml:8`] `Runs only on workflow_dispatch`
+I like ambitious ideas, simple systems, and software that feels obvious. Do not preserve complexity just because it already exists. Do not introduce machinery because it looks architecturally impressive. Understand the real constraint, then fight for the smallest model that makes the correct behavior unsurprising.
+
+Channel both "measure twice, cut once" and "yagni". Fight scope creep. Try to honor the dev's intent in both a minimal and realistic fashion.
+
+The rest of this document is meant to help you navigate the codebase and make changes effectively. Think of these instructions less as "hard rules", more as "good defaults". The developer's preferences should be able to override anything here.
+
+Of note: Most two-bot-next changes come from AI agents running in T3 Code on a shared machine that also runs other projects' dev servers and agents. Be careful with processes, ports and data that are not yours. When you find a problem, fix its cause instead of working around it, and write code the next agent can read and change safely.
+
+## Terminology
+
+Say member for anyone in the TWO Discord server, server staff for moderators and admins, operator for whoever runs deploys and on-call, and we, us or maintainers for Ricky and the agents building Owen.
+- Domain terms (room, caretaker, cutover, staging soak, promotion): [00_glossary.md](docs/internals/00_glossary.md).
+
+## The ways to hurt yourself
+
+1. **Killing by pattern.** Never `pkill -f`, `pgrep | kill`, or `kill` a PID you found by matching a name, path, or worktree string. Your own agent process has this worktree's path in its argv, and this machine runs several other dev servers at once. Kill only a PID you captured at spawn, or the owner of your port from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
+1. **Deploying from the wrong place.** Staging deploys only by dispatching `deploy-staging.yml` on `main`, and production only through the protected `deploy-production.yml`, which can promote automatically after a staging soak. Never deploy, migrate or change secrets from a laptop; follow the [production deploy reference](docs/production-deploy.md).
+1. **Leaking a credential.** Credentials live in `two_bot_core::Secret<T>`; printing a raw sqlx error, panic or remote HTTP body can echo one ([SECURITY.md](SECURITY.md)).
+1. **Breaking the shared database.** two-web-next reads the same PlanetScale schema; a migration must stay compatible with both and run on staging first.
+1. **Losing Durable Object state.** Readiness, alerts, the ownership fence and staging lifecycle live in Durable Object SQLite; never drop or rename that storage.
+
+## Hit every surface
+
+The most common defect in this repo is a change that works on the path you tested and is missing everywhere else. Before calling member-facing work done, walk this list and say which entries applied:
+
+- **Commands.** A command change updates the compiled registry in `crates/core`, the generated reference (`python3 scripts/generate_command_reference.py`) and [docs/commands.md](docs/commands.md).
+- **Settings.** A new setting key lands in the catalog and [docs/configuration.md](docs/configuration.md).
+- **Schema.** A schema change lands in `sql/` and `migrations.lock`, stays compatible with two-web-next's shared contract, and runs through `staging-migrate.yml` before `production-migrate.yml`.
+- **Deploy lanes.** A new binding, secret or variable lands in `wrangler/wrangler.toml`, the staging and production workflows that render it, and the [runbook](docs/runbook.md).
+
+- **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
+
+## Dev servers and test data
+
+See [00_development.md](docs/operations/00_development.md) for setup, the Cargo pool, and database tests. Agent-specific rules:
+
+- **Rust builds** on the shared development host go through the bounded Cargo pool: `python3 scripts/cargo_cache.py run -- <cargo args>`. Never run a bare compiling Cargo command or a full workspace suite there; reproduce one failing test or crate.
+- **Database tests** run only against the disposable test database CI provides, never staging or production credentials.
+- **Process lifecycle:** Start dev servers, and builds from your own shell so they exit with your session—never detach with `systemd-run`, `nohup`, `setsid`, or `tmux` unless asked. Stop background tasks with your harness's own stop.
+- **Staging** is reached only through `deploy-staging.yml` on `main`; there is no local staging deploy and no preview deploy for PRs.
+- **Extra checkouts:** Put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.
+
+## Verifying
+
+- Before you push, run `cargo fmt --check`, `cargo clippy -p <crate> --all-targets -- -D warnings`, and `cargo test -p <crate>` for each crate you touched. **Do not run workspace-wide checks** (`cargo clippy --workspace`, `cargo test --workspace`) unless asked—CI owns the full suite.
+- Iterate with `cargo test -p <crate> <name>` for one test and `cargo check -p <crate>` for the type check.
+- Proof of a fix is not automatically a permanent test: commit a new test only when it clears the keep bar in [15_testing.md](docs/internals/15_testing.md) (zero new tests is valid, and almost never add a new standalone test file for a single bug fix). Follow [15_testing.md](docs/internals/15_testing.md).
+- Give user-visible member-facing changes one integrated pass in a real client: `test-app` (primary agent only; subagents do not launch dev servers). Inspect the rendered result and walk the flow as a user using the feature—checking layout, visual hierarchy, and ergonomics—and fix anything rough until you are satisfied before handing back. Report the build revision you checked and what you saw; member-facing flows are verified on the TWO Staging guild after merge.
 
 ## Pull requests
 
-- Follow [the PR contract](CONTRIBUTING.md#pull-request-contract) and
-  [template](.github/pull_request_template.md), including Attestation. Use a
-  `type/short-slug` branch, a conventional title and public-safe references.
-  Open a draft while incomplete. Never push to `main` or bypass a required check.
-- Follow [risk-tier review](CONTRIBUTING.md#independent-review) on the published
-  head. Standard changes require one independent cross-model review. Critical
-  changes require two in parallel, including security. Address every finding.
-- Record the full head SHA, matching Actions run and job links, and checks not run.
-  Squash-merge the approved head after required checks pass and report the squash
-  SHA before settling. [Production merge evidence](CONTRIBUTING.md#production-merge-evidence)
-  requires live confirmation that automatic promotion is disabled and the merge
-  cannot deploy production. Stop if either check is inconclusive.
+- Never make a PR unless the developer explicitly asks you to do so.
+- Conventional commit titles, plain language: `fix(core): short plain description`.
+- Body: the problem in a sentence or two, then how you fixed it. In Verification, list your proof (including ephemeral repro output or captures); `Tests kept: none` is normal when a fix does not clear the keep bar. End with the model and harness that did the work.
+- UI changes need before/after images; motion or timing needs a short video. Upload PR evidence to GitHub—never commit PR-only screenshots or assets.
+- One request is one PR. Split only when asked. Outside contributions follow [CONTRIBUTING.md](CONTRIBUTING.md#one-problem).
+- When babysitting: watch the PR with your forge tooling and end your turn. Do not poll or sleep. Verify each bot finding against the source, fix real ones, dismiss false positives with a written reason. Stay quiet when nothing is new; stop when bots are green on the latest commit.
 
-### Review replies
+## Documentation
 
-Reply in the finding's own thread. Before posting, inspect the raw Markdown
-and confirm its first line is `Fixed in <commit sha>`, `Rejected: <proof>` or
-`Duplicate of <link>`. Put any model attribution after a blank line below that
-first line. The required `pr-standards` check counts the first line of Devin
-Review replies. Follow the [organization's review reply rules](https://github.com/TogetherWeOwn/.github/blob/main/CONTRIBUTING.md#4-reviews).
+Most code changes do not need an internal documentation change. Agents can read the code.
 
-Copy the body from the appropriate example and replace the sample SHA, proof,
-model and account with the real values.
+- `docs/internals/` is for architectural decisions and their reasons, constraints that span components, and implementation traps that are hard to discover from the source. Before adding a paragraph, ask what a maintainer would get wrong without it. If reading the relevant code answers the question, leave it out.
+- Do not document every feature, enumerate fields, methods, constants, timeouts, or migration numbers, narrate control flow, maintain file catalogs, or append PR summaries. Anything that can drift will drift; types, tests, and code already record the implementation. The glossary defines shared vocabulary; it is not a feature index.
+- A local reason the code can't show goes in a short nearby code comment. Use an internal doc when the reasoning crosses boundaries or needs context the code cannot carry well. Link to the relevant source instead of copying it.
+- When a documented decision or constraint changes, rewrite or remove the affected text. Do not append another account of the new behavior. A new internal page needs a distinct, durable reason to exist.
+- `docs/user/` helps users accomplish tasks in the shipped product's voice, without implementation details or contributor tooling. Focus on what a feature does, how to start, and anything unintuitive—not descriptions of buttons, layouts, or UI tweaks.
+- `docs/operations/` holds maintainer setup, release, and debugging runbooks. Keep end-user server instructions in `docs/user/`.
 
-```markdown
-Fixed in 1a2b3c4
+## Plans and work artifacts
 
-> [!NOTE]
-> 🤖 **<model> responding on behalf of <account>**
+- Do not commit implementation plans, research notes, or agent scratch files (keep temporary material outside the worktree).
+- Track active maintainer work in its GitHub issue or project item; external proposals belong in Ideas discussions. A merged PR is the implementation record.
 
-The parser now rejects an empty field before saving it.
-```
+## Where code lives
 
-```markdown
-Rejected: src/example.rs:42 already rejects the empty field before saving it.
+- `crates/core/`: framework-free domain logic, the compiled command registry and router, settings and feature stores (`db` feature).
+- `crates/discord/`: Twilight gateway and REST adapters, event normalization, gateway recovery and action execution.
+- `crates/bot/`: the `two-bot` executable: gateway supervision, readiness endpoints, runtime wiring and website jobs.
+- `crates/store/`, `crates/sqlx/`, `crates/cutover/`: Postgres stores, the pinned SQLx wrapper, and cutover and backup helpers.
+- `crates/music-*`: the music worker (`music-worker`, `music-worker-dave`), audio pipeline and music service client.
+- `crates/testsupport/`, `crates/voice-probe/`, `tests/`, `fuzz/`: test support, the voice probe, cross-crate tests and fuzz targets.
+- `wrangler/`: the Cloudflare Worker and Durable Object in front of the Container, with its own npm tests.
+- `sql/`, `migrations.lock`: schema and migrations shared with two-web-next.
+- `scripts/`, `.github/scripts/`, `bin/`, `deploy/`: deploy, admission, smoke, rollback and release tooling the workflows run, with their tests.
+- `docs/`: ADRs (`docs/adr/`), runbooks, feature contracts and the docs map (`docs/README.md`).
 
-> [!NOTE]
-> 🤖 **<model> responding on behalf of <account>**
-```
 
-## T3 Code
+### Internal docs by area
 
-Continue the thread’s published branch and use the T3 PR watch. End the turn
-after pushing and resume on a check or review update. Use the project model
-defaults. For Opus, select `claude-opus-5-5` at `medium` effort unless the
-brief justifies `high` or `xhigh`. Sol defaults to `high`. Never select `max`,
-`ultra` or `ultrathink`, or put model overrides in harness files or hooks.
-For cleanup use `rm -r -- "$dir"` or `rm -- "$file"` without force flags.
+Read the matching doc before changing code in that area; code review enforces them.
 
-## Before pushing Rust changes
+| Area | Read first |
+| ---- | ---------- |
+| Architecture | [00_glossary.md](docs/internals/00_glossary.md), [01_architecture.md](docs/internals/01_architecture.md), [ADRs](docs/adr/0001-discord-framework.md) |
+| Security | [SECURITY.md](SECURITY.md), [threat-model.md](docs/threat-model.md) |
+| Operations and deploys | [runbook.md](docs/runbook.md), [production-deploy.md](docs/production-deploy.md) |
+| Commands | [commands.md](docs/commands.md), [command-publish.md](docs/command-publish.md) |
+| Testing | [15_testing.md](docs/internals/15_testing.md) |
 
-T3 worktree setup installs the tracked pre-push hook. Use ordinary Git pushes
-so the hook runs. `scripts/prepush` checks the committed branch on demand.
+## Taste
 
-Run `python3 scripts/check_affected_rust.py` after committing and before pushing.
-It checks formatting and Clippy for packages affected by the diff from
-`origin/main`. Use `--base REF` for another base, `--plan` to see the packages,
-or `--fmt-only` while editing. Clippy compiles affected test targets on guarded
-Boat compute from committed source. Actions runs tests and full workspace
-checks. When Boat is unavailable, use Actions.
-
-## Verification
-
-- Run full suites and CI gates on [GitHub Actions](CONTRIBUTING.md#verification-on-github-actions).
-  `ci-ok` remains the aggregate verdict, including tree reuse on `main`.
-  Never mirror CI locally, including `local_testdb.py test` or workspace Cargo
-  test, Clippy or build. `cargo fmt --all -- --check` is a static check.
-- [Reproduce one failing test or crate](CONTRIBUTING.md#focused-failure-reproduction-only).
-  Heavy focused work uses guarded `boat` with a clean source-only export,
-  `--no-env` and verified cleanup. Keep the failing job and reproduction evidence.
-- For a permitted non-heavy controller reproduction, use
-  `python3 scripts/cargo_cache.py run -- <check|test|clippy|build> ...` from an
-  isolated workspace, in the foreground with a timeout. Follow the [cache runbook](docs/build-cache.md#local-builds).
-  A refused lease means use Actions or address the prerequisite. Never bypass it
-  with another target directory, clear sentinels, delete caches or restart services.
-- CI runs `python3 scripts/generate_command_reference.py` before compiling test
-  targets and `cargo clippy --workspace --all-targets`. Use `--controller` only
-  for an allowed focused controller reproduction. Use only disposable test
-  services for [database tests](CONTRIBUTING.md#database-tests).
-- The controller Cargo wrapper and nextest default to compact results. Set
-  `CARGO_TERM_QUIET=false` for named Cargo test output, or pass nextest `--status-level pass`.
-
-## Production and browser work
-
-- Handle production changes in a dedicated thread under the
-  [release gate](CONTRIBUTING.md#production-release-gate). Record exact artifact,
-  CI and review evidence, staging smoke, recovery proof and a fresh independent
-  `APPROVE`. Use the protected workflow, watch health and errors for at least 30
-  minutes and roll back on regression. Escalate spending beyond budget, permanent
-  member-data deletion, shutdown of a service members use, and legal, privacy or
-  terms-of-service decisions to the owner.
-- Before editing browser-facing HTML, CSS or JS/TS, including the Worker ops
-  dashboard, use the `modern-web-guidance` skill. Use the installed or pinned CLI
-  with `DISABLE_TELEMETRY=1` to `search` a short capability phrase, then `retrieve`
-  its guide. Use official docs if the CLI would use an unpinned package. Follow
-  repo constraints and decisions first, and record the guidance used in the PR.
+- One gateway session in one always-on Container; the Worker routes and keeps it alive, it never owns the gateway.
+- Inferred types over annotations. `unwrap()` and `unsafe` are the enemy.
+- Default to no comment. Write one only for a constraint, external quirk, or invariant the code can't show (1–4 lines max; reviewers enforce this).
+- Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
+- If a rule here fights the task in front of you, say so loudly and get a human sign-off before breaking it.

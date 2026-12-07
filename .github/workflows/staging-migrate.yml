@@ -79,7 +79,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     environment: staging-migrate-plan
     # Runner routing: explicit standard GitHub-hosted ubuntu-latest; see the
-    # note on `check` in check.yml.
+    # note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
@@ -232,7 +232,7 @@ jobs:
     needs: [plan, claim]
     environment: staging-migrate-apply
     # Runner routing: explicit standard GitHub-hosted ubuntu-latest; see the
-    # note on `check` in check.yml.
+    # note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:

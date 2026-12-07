@@ -459,7 +459,7 @@ pre-dispatch check does not lock `main`. A mismatch is not qualification.
 `main` with the full reviewed `sha`, `recovery_mode=verified`, the approved
 stopped `recovery_pair` and `reviewed_plan=<run-id>@sha256:<archive-digest>` for
 the exact source's protected read-only plan. Use a fresh attempt and existing
-staging approval and holds. Leave recovery-pin, fault, fence and AutoMod switches off.
+staging approval and holds. `bootstrap` takes this `sha` and plan, no pair. Leave recovery-pin, fault, fence and AutoMod switches off.
 
 Under the staging lock, the deploy job checks both SHAs against protected main,
 exact push CI, the plan against the fresh schema projection, the stopped pair

@@ -7,7 +7,11 @@ legs, the `coverage-shard` matrix runs them alongside per-shard disposable
 Postgres services, and `patch-coverage` merges and gates — rather than the
 lint-only `check` lane. The two workspace sweeps each run as ten exact-name
 libtest partitions, one per sweep shard; the merge fails unless every
-partition of each sweep reported once.
+partition of each sweep reported once. In a full run two of those shards replay
+one shared instrumented build (`coverage-build` and `coverage-archive-shard`, see
+the CI lanes section of [CONTRIBUTING.md](../CONTRIBUTING.md)); the
+`coverage_archive_baseline` dispatch input restores per-shard compilation for
+comparison.
 
 Check's `job-inputs` job uses the selector from the PR event's base commit.
 It verifies the tested merge commit and classifies a single diff against the

@@ -27,7 +27,7 @@ jobs:
     if: github.ref == 'refs/heads/main' && !inputs.inventory && inputs.plan_run_id == ''
     permissions:
       contents: read # checkout only; the read authenticates with `staging` environment secrets
-    # Runner routing: see the note on `check` in check.yml.
+    # Runner routing: see the note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     environment: staging
     timeout-minutes: 10

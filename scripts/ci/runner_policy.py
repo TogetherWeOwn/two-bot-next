@@ -86,7 +86,7 @@ BENCHMARK_RUNNER = (
 )
 CHECK_PR_GATES = {
     "check", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
-    "moderation-db", "parity-docs", "job-inputs", "db-compatibility",
+    "parity-docs", "job-inputs", "db-compatibility",
     "container-inputs",
     "worker", "ci-ok",
 }
@@ -94,7 +94,7 @@ SUPPLY_CHAIN_PR_GATES = {"pr-lint", "gitleaks"}
 CHECK_HEAVY_PR_JOBS = {
     "audio-receive", "check", "coverage-shard", "patch-coverage", "ignored-db-stores",
     "coverage-build", "coverage-archive-shard",
-    "moderation-db", "db-compatibility", "worker",
+    "db-compatibility", "worker",
 }
 # Light PR gates keep the Blacksmith fallback when the Boat switch is off.
 BOAT_MAIN_OR_PR_GATE_RUNNER = (

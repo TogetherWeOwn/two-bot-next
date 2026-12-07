@@ -1,5 +1,6 @@
 """Offline contracts for the coverage partition runner, planner layout and legs step."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -68,7 +69,10 @@ class RunnerUnitTests(unittest.TestCase):
     def test_result_log_counts_only_passed_records_and_rejects_failures(self):
         log = "ok b\nignored a\nignored: needs a db\nand a second line c\nok d\n"
         self.assertEqual(runner.completed(log), ["b", "d"])
-        for bad in ("failed a\n", "ok b\nfailed: boom a\n"):
+        # libtest's --report-time suffix is not part of the name; other text is.
+        self.assertEqual(runner.completed("ok b <0.000s>\nok a::c <12.345s>\n"), ["a::c", "b"])
+        self.assertEqual(runner.completed("ok b <fast>\nok c <1.2s>\nok d <0.000s> extra\n"), [])
+        for bad in ("failed a\n", "ok b\nfailed: boom a\n", "ok b <0.000s>\nfailed c <0.000s>\n"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 runner.completed(bad)
 
@@ -135,6 +139,13 @@ class RunnerExecutionTests(unittest.TestCase):
                 # Every partition records the same inventory line for the binary.
                 [record] = records
                 self.assertRegex(record, r"^fake-libtest\t\d+\t[0-9a-f]{64}\n$")
+                # The record names the whole listing under the same arguments.
+                listed = subprocess.run([str(self.binary), *args, "--list"], capture_output=True,
+                                        text=True, check=True).stdout.splitlines()
+                names = sorted(line[:-len(": test")] for line in listed if line.endswith(": test"))
+                self.assertEqual(
+                    record, f"fake-libtest\t{len(names)}\t"
+                            f"{hashlib.sha256(chr(10).join(names).encode()).hexdigest()}\n")
 
     def test_substring_skip_still_applies_before_exact_selection(self):
         # "two" skips a::two and a::two_more; exact filters must not revive them.
