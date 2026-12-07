@@ -2,18 +2,24 @@
 
 use std::{
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use music_core::queue::Track;
 use reqwest::{header, RequestBuilder, Response, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
+use tokio::time::{sleep, timeout_at, Instant as TokioInstant};
 
 const RANGE: u64 = 4 * 1024 * 1024;
 const TIMEOUT: u64 = 10;
+const RANGE_BUDGET: Duration = Duration::from_secs(15);
+const RANGE_BACKOFF_MS: [u64; 3] = [100, 200, 400];
 const LEASE_TTL: u64 = 45;
 const FIXED_LEASE_TTL: u64 = 900;
+/// A fixed grant is replaced this early so a throttled replacement can retry.
+const RETRY_LEAD: u64 = 30;
+const RETRY_CAP: u32 = 3;
 
 #[cfg(feature = "fixture")]
 #[path = "fixtures/transport.rs"]
@@ -198,6 +204,8 @@ struct Play {
     track: String,
     #[serde(skip)]
     heartbeat_at: u64,
+    #[serde(skip)]
+    throttled: u32,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -214,6 +222,12 @@ impl Play {
 
     fn fixed(&self) -> bool {
         matches!(self.heartbeat_interval_secs, Heartbeat::Fixed(()))
+    }
+
+    /// The latest start of a request that still finishes before either expiry.
+    fn latest_start(&self) -> u64 {
+        let deadline = self.expires_at.min(self.lease_expires_at);
+        deadline.saturating_sub(TIMEOUT + 1)
     }
 }
 
@@ -328,7 +342,12 @@ impl Playback {
             return Err(Error::Contract);
         }
         play.track = track.into();
-        play.heartbeat_at = heartbeat_at;
+        play.heartbeat_at = if play.fixed() {
+            let usable = play.latest_start().saturating_sub(time);
+            time + usable - usable.min(RETRY_LEAD).min(usable / 2)
+        } else {
+            heartbeat_at
+        };
         self.play = Some(play);
         self.uncertain = None;
         Ok(())
@@ -341,7 +360,7 @@ impl Playback {
         }
         let mut play = self.play.take().ok_or(Error::Closed)?;
         let heartbeat = match play.heartbeat_interval_secs {
-            Heartbeat::Fixed(()) => return self.issue(&play.track, None).await,
+            Heartbeat::Fixed(()) => return self.replace(play).await,
             Heartbeat::Interval(seconds) => seconds,
         };
         self.fence(Some(play.receipt()));
@@ -365,6 +384,28 @@ impl Playback {
         self.play = Some(play);
         self.uncertain = None;
         Ok(())
+    }
+
+    /// Replace a service-account grant. NNTune throttling keeps the current
+    /// grant and retries with backoff that ends before either expiry; any other
+    /// failure, or throttling past that window, ends playback.
+    async fn replace(&mut self, mut play: Play) -> Result<(), Error> {
+        let track = play.track.clone();
+        match self.issue(&track, None).await {
+            Err(Error::Busy) => {
+                let backoff = 1u64 << play.throttled.min(RETRY_CAP);
+                let time = now();
+                let retry_at = (time + backoff).min(play.latest_start());
+                if retry_at <= time {
+                    return Err(Error::Busy);
+                }
+                play.throttled += 1;
+                play.heartbeat_at = retry_at;
+                self.play = Some(play);
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     fn fence(&mut self, receipt: Option<Value>) {
@@ -404,36 +445,98 @@ impl Playback {
         self.maintain().await?;
         let play = self.play.as_ref().ok_or(Error::Closed)?;
         let end = offset.saturating_add(RANGE - 1);
+        let expires = Duration::from_secs(play.expires_at.min(play.lease_expires_at));
+        let since_epoch = UNIX_EPOCH.elapsed().unwrap_or_default();
+        let deadline = TokioInstant::now() + RANGE_BUDGET.min(expires.saturating_sub(since_epoch));
         let client = &self.client;
-        let request = client
-            .http
-            .get(&play.stream_url)
-            .bearer_auth(&play.grant)
-            .header(header::RANGE, format!("bytes={offset}-{end}"));
-        let response = client.send(request).await?;
-        let range = response.headers().get(header::CONTENT_RANGE);
-        let (bounds, total) = range
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("bytes ")?.split_once('/'))
-            .ok_or(Error::Contract)?;
-        let total: u64 = total.parse().map_err(|_| Error::Contract)?;
-        let status = response.status();
-        if status == StatusCode::RANGE_NOT_SATISFIABLE && bounds == "*" && offset >= total {
-            return Ok((Vec::new(), total));
+        let range = format!("bytes={offset}-{end}");
+        let mut backoffs = RANGE_BACKOFF_MS.into_iter();
+        // Keep the entire read on this play, including its validated stream URL and grant.
+        // The deadline covers requests, body reads, and backoff.
+        loop {
+            if TokioInstant::now() >= deadline {
+                return Err(Error::Transport);
+            }
+            let request = client
+                .http
+                .get(&play.stream_url)
+                .bearer_auth(&play.grant)
+                .header(header::RANGE, range.as_str());
+            let mut after = None;
+            let result = timeout_at(deadline, async {
+                let response = client.send(request).await?;
+                let status = response.status();
+                if matches!(
+                    status,
+                    StatusCode::REQUEST_TIMEOUT
+                        | StatusCode::TOO_MANY_REQUESTS
+                        | StatusCode::INTERNAL_SERVER_ERROR
+                        | StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT
+                ) {
+                    after = retry_after(response.headers(), SystemTime::now());
+                    return Err(Error::Status(status));
+                }
+                checked_range(response, offset, end).await
+            })
+            .await
+            .map_err(|_| Error::Transport)?;
+            let error = match result {
+                Err(error @ (Error::Transport | Error::Status(_))) => error,
+                complete => return complete,
+            };
+            let Some(backoff) = backoffs.next() else {
+                return Err(error);
+            };
+            let wait = after.unwrap_or(Duration::from_millis(backoff));
+            if wait >= deadline.saturating_duration_since(TokioInstant::now()) {
+                return Err(error);
+            }
+            sleep(wait).await;
         }
-        let end = end.min(total.saturating_sub(1));
-        if status != StatusCode::PARTIAL_CONTENT
-            || total <= offset
-            || bounds != format!("{offset}-{end}")
-        {
-            return Err(Error::Contract);
-        }
-        let size = (end - offset + 1) as usize;
-        let range = (bounded(response, size).await?, total);
-        (range.0.len() == size)
-            .then_some(range)
-            .ok_or(Error::Contract)
     }
+}
+
+fn retry_after(headers: &header::HeaderMap, received_at: SystemTime) -> Option<Duration> {
+    let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+    }
+    let at = httpdate::parse_http_date(value).ok()?;
+    Some(at.duration_since(received_at).unwrap_or_default())
+}
+
+async fn checked_range(response: Response, offset: u64, end: u64) -> Result<(Vec<u8>, u64), Error> {
+    let mut ranges = response
+        .headers()
+        .get_all(header::CONTENT_RANGE)
+        .into_iter();
+    let (bounds, total) = ranges
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("bytes ")?.split_once('/'))
+        .ok_or(Error::Contract)?;
+    if ranges.next().is_some() || !total.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Error::Contract);
+    }
+    let total: u64 = total.parse().map_err(|_| Error::Contract)?;
+    let status = response.status();
+    if status == StatusCode::RANGE_NOT_SATISFIABLE && bounds == "*" && offset >= total {
+        return Ok((Vec::new(), total));
+    }
+    let end = end.min(total.saturating_sub(1));
+    if status != StatusCode::PARTIAL_CONTENT
+        || total <= offset
+        || bounds != format!("{offset}-{end}")
+    {
+        return Err(Error::Contract);
+    }
+    let size = (end - offset + 1) as usize;
+    let range = (bounded(response, size).await?, total);
+    (range.0.len() == size)
+        .then_some(range)
+        .ok_or(Error::Contract)
 }
 
 #[cfg(test)]

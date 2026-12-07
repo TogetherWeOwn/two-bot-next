@@ -32,6 +32,7 @@ pub enum LoopMode {
 #[derive(Debug, Eq, PartialEq)]
 pub enum AddError {
     TrackLength,
+    AlreadyQueued,
     MemberCap,
 }
 
@@ -84,6 +85,9 @@ impl Queue {
         requested_at_ms: Option<u64>,
     ) -> Result<(), AddError> {
         self.check_length(&track)?;
+        if self.has_pending_request(requester, &track.recording_mbid) {
+            return Err(AddError::AlreadyQueued);
+        }
         if self.request_count(requester) >= self.limits.per_member {
             return Err(AddError::MemberCap);
         }
@@ -100,6 +104,16 @@ impl Queue {
         }
         self.bump();
         Ok(())
+    }
+
+    pub fn has_pending_request(&self, requester: u64, recording_mbid: &str) -> bool {
+        self.upcoming.iter().any(|entry| {
+            entry.requester == Some(requester)
+                && entry
+                    .track
+                    .recording_mbid
+                    .eq_ignore_ascii_case(recording_mbid)
+        })
     }
 
     pub(crate) fn check_length(&self, track: &Track) -> Result<(), AddError> {

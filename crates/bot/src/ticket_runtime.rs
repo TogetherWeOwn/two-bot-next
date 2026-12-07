@@ -2081,6 +2081,10 @@ mod claim_close_truth_acceptance_tests;
 mod failure_class_tests;
 
 #[cfg(test)]
+#[path = "ticket_failure_marker_flow_tests.rs"]
+mod failure_marker_flow_tests;
+
+#[cfg(test)]
 #[path = "ticket_cursor_budget_acceptance_tests.rs"]
 mod cursor_budget_acceptance_tests;
 

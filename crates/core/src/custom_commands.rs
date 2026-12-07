@@ -343,10 +343,14 @@ pub fn builtin_command_names() -> HashSet<String> {
 pub const KEPT_ON_MAINTENANCE: &[&str] = &["myroom", "music", "stats"];
 
 /// Names a custom command may not be *written* under: every builtin plus the
-/// voice-room and assistant sets, plus the dark routed names (see
+/// voice-room and assistant sets, the lobby-beacon controls (`/quiet`,
+/// `/lobby-note`), plus the dark routed names (see
 /// [`super::router::DARK_RESERVED_NAMES`]). The voice sink dispatches by name,
 /// so a custom command named `setup` or `export` would reach the voice handlers
 /// the moment `TWO_VOICE` turns on, even if it was created while voice was off.
+/// The beacon controls follow the same rule: a row saved as `quiet` while
+/// beacons are off would be hidden, and its name routed to the built-in, the
+/// moment they turn on.
 /// A custom row under a dark name would validate yet never publish (the router
 /// withholds it while dispatch shadows the name), so writes refuse those too.
 /// This guards writes only (`/command`, imports). Dispatch keeps
@@ -364,6 +368,11 @@ pub fn reserved_command_names() -> HashSet<String> {
     );
     names.extend(
         super::commands::MUSIC_COMMANDS
+            .iter()
+            .map(ToString::to_string),
+    );
+    names.extend(
+        super::commands::LOBBY_BEACON_COMMANDS
             .iter()
             .map(ToString::to_string),
     );
@@ -1807,6 +1816,44 @@ mod tests {
     }
 
     #[test]
+    fn put_validation_refuses_lobby_beacon_names_while_beacons_are_off() {
+        // `/quiet` and `/lobby-note` publish only once beacons turn on, but a
+        // row saved under either name while they are off would be hidden and
+        // routed to the built-in then. Writes refuse the names regardless of
+        // the gate; the dispatch set stays free of them so a stored row that
+        // predates the reservation keeps running while beacons are off.
+        let router = crate::router::InteractionRouter::new(crate::router::RouterGates {
+            scorecard: true,
+            automations: true,
+            announcements: true,
+            moderation: true,
+            voice: true,
+            voice_assistant: true,
+            configured_guild: crate::TWO_GUILD_ID.parse().ok(),
+            tickets: false,
+            self_roles: false,
+            onboarding_picker: false,
+            session_picker: false,
+        });
+        let published = router.publish_set(&[]).expect("publish set");
+        assert!(published
+            .iter()
+            .all(|def| !crate::commands::LOBBY_BEACON_COMMANDS.contains(&def.name.as_str())));
+        let reserved = reserved_command_names();
+        let dispatch = builtin_command_names();
+        for name in crate::commands::LOBBY_BEACON_COMMANDS {
+            let mut input = put_input(name);
+            input.text_trigger = None;
+            assert_eq!(
+                validate_put_input(&input, &reserved),
+                Err(CommandError::ReservedName((*name).to_owned())),
+                "{name} reserved"
+            );
+            assert!(!dispatch.contains(*name), "{name} stays out of dispatch");
+        }
+    }
+
+    #[test]
     fn dispatch_reservation_stays_free_of_voice_names() {
         // Only writes reserve voice names. A stored row under one keeps running
         // while voice is off, so dispatch must not treat the name as builtin.
@@ -1860,18 +1907,25 @@ mod tests {
         let published: HashSet<_> = definitions.iter().map(|def| def.name.clone()).collect();
         // `templateassistant`, `lockdown-preview`, and `automod-preview` are
         // unpublished until their slices land, but the names stay squatted:
-        // reservations cover the publish set plus those held names and
-        // `music` and `stats`. Capacity math counts only the publishable set, so unused
+        // reservations cover the publish set plus those held names, `music`,
+        // `stats` and the lobby-beacon controls (unpublished while beacons
+        // are off). Capacity math counts only the publishable set, so unused
         // slots keep accepting custom commands; the held names rejoin the
         // budget when published.
         assert!(published.is_subset(&reserved));
-        assert_eq!(reserved.len(), published.len() + 6);
+        assert_eq!(reserved.len(), published.len() + 8);
         assert!(reserved.contains("mod-preflight") && !published.contains("mod-preflight"));
         assert!(reserved.contains("music") && !published.contains("music"));
         assert!(reserved.contains("stats") && !published.contains("stats"));
         assert!(reserved.contains("templateassistant"));
         assert!(reserved.contains("lockdown-preview"));
         assert!(reserved.contains("automod-preview"));
+        for name in crate::commands::LOBBY_BEACON_COMMANDS {
+            assert!(
+                reserved.contains(*name) && !published.contains(*name),
+                "{name}"
+            );
+        }
         assert!(!published.contains("templateassistant"));
         assert!(!published.contains("lockdown-preview"));
         assert!(!published.contains("automod-preview"));

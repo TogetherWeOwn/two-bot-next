@@ -1,5 +1,6 @@
 """Offline contracts for the coverage partition runner, planner layout and legs step."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -68,7 +69,10 @@ class RunnerUnitTests(unittest.TestCase):
     def test_result_log_counts_only_passed_records_and_rejects_failures(self):
         log = "ok b\nignored a\nignored: needs a db\nand a second line c\nok d\n"
         self.assertEqual(runner.completed(log), ["b", "d"])
-        for bad in ("failed a\n", "ok b\nfailed: boom a\n"):
+        # libtest's --report-time suffix is not part of the name; other text is.
+        self.assertEqual(runner.completed("ok b <0.000s>\nok a::c <12.345s>\n"), ["a::c", "b"])
+        self.assertEqual(runner.completed("ok b <fast>\nok c <1.2s>\nok d <0.000s> extra\n"), [])
+        for bad in ("failed a\n", "ok b\nfailed: boom a\n", "ok b <0.000s>\nfailed c <0.000s>\n"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 runner.completed(bad)
 
@@ -135,6 +139,13 @@ class RunnerExecutionTests(unittest.TestCase):
                 # Every partition records the same inventory line for the binary.
                 [record] = records
                 self.assertRegex(record, r"^fake-libtest\t\d+\t[0-9a-f]{64}\n$")
+                # The record names the whole listing under the same arguments.
+                listed = subprocess.run([str(self.binary), *args, "--list"], capture_output=True,
+                                        text=True, check=True).stdout.splitlines()
+                names = sorted(line[:-len(": test")] for line in listed if line.endswith(": test"))
+                self.assertEqual(
+                    record, f"fake-libtest\t{len(names)}\t"
+                            f"{hashlib.sha256(chr(10).join(names).encode()).hexdigest()}\n")
 
     def test_substring_skip_still_applies_before_exact_selection(self):
         # "two" skips a::two and a::two_more; exact filters must not revive them.
@@ -333,6 +344,9 @@ class LegsStepTests(unittest.TestCase):
                         'printf "database=%s\\n" "$TWO_TEST_DATABASE_URL"\n'
                         'if [ "${TRACE_TEST_DATABASE:-}" = 1 ]; then '
                         'printf "test_database=%s\\n" "$TEST_DATABASE_URL"; fi\n'
+                        'if [ "${REPORT_PG_ENV:-}" = 1 ]; then '
+                        'printf "libpq=%s/%s/%s\\n" "${PGPASSWORD-unset}" "${PGPASSFILE-unset}" '
+                        '"${PGOPTIONS-unset}"; fi\n'
                         'if [ "${TWO_COV_SKIP_MEMBER_MODERATION_DB:-}" = 1 ]; then echo skip-moderation; fi\n'
                         '[[ " $* " != *" --test ${FAIL_TARGET:-} "* ]]'),
             }
@@ -413,6 +427,34 @@ class LegsStepTests(unittest.TestCase):
                     "database=postgres://agent_test@agent-testdb:5432/agent_test",
                 ])
                 self.assertEqual(run.returncode, int(bool(failure)), run.stderr)
+
+    def test_discord_channel_legs_preserve_runtime_settings_and_fail_closed(self):
+        for target in (
+            "channel_moderation_runtime",
+            "internal_channel_moderation",
+            "mutation_429_proves_no_effect_channel",
+        ):
+            command = (
+                f"llvm-cov --no-report -p two-bot-discord --features db --locked --test {target} "
+                "-- --include-ignored --test-threads=1 --skip regenerate_reference_docs"
+            )
+            # Only the shared-router step cleared inherited libpq settings.
+            pg_env = {}
+            expected = ["database=postgres://agent_test@agent-testdb:5432/agent_test"]
+            if target == "channel_moderation_runtime":
+                pg_env = dict(REPORT_PG_ENV="1", PGPASSWORD="fixture",
+                              PGPASSFILE="fixture", PGOPTIONS="fixture")
+                expected.append("libpq=unset/unset/unset")
+            for failure in ("", target):
+                with self.subTest(target=target, fail=bool(failure)):
+                    run, calls = self.run_step(
+                        f"discord-{target}", FAIL_TARGET=failure, **pg_env,
+                    )
+                    self.assertEqual([(part, args) for part, _, args in calls], [("", command)])
+                    self.assertEqual(run.stdout.splitlines(), expected)
+                    self.assertEqual(run.returncode, int(bool(failure)), run.stderr)
+                    if failure:
+                        self.assertIn("patch coverage measurement failed", run.stderr)
 
     def test_partitioned_shard_runs_only_its_sweep_partitions(self):
         run, calls = self.run_step("sweep-nonignored:1/6 sweep-ignored:4/6")

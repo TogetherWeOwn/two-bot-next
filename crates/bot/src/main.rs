@@ -63,6 +63,7 @@ mod game_night;
 mod gateway;
 mod gateway_capture;
 mod gateway_lifecycle_capture;
+mod guild_event_tools;
 #[cfg(test)]
 mod slow_burn_ticket_tests;
 // Supervised reconnect runner: test-only until the gateway loop adopts it,
@@ -1151,9 +1152,8 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     // unless TWO_MUSIC=1; the tap refuses non-staging guilds.
                     let music = runtime.as_ref().and_then(|runtime| {
                         let dispatcher = Arc::clone(runtime);
-                        let owns = Arc::new(move |interaction: &_| {
-                            dispatcher.music_owns_interaction(interaction)
-                        });
+                        let owns =
+                            Arc::new(move |interaction: &_| dispatcher.music_yielded(interaction));
                         let music = two_bot::music_commands::from_env(
                             guild_id,
                             token.clone(),

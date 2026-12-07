@@ -1,0 +1,25 @@
+# Architecture
+
+two-bot-next runs the Together We Own Discord bot as one always-on Cloudflare Container.
+The durable decisions live in the [architecture decision records](../adr/0001-discord-framework.md)
+and the [README](../../README.md#architecture) has the crate map.
+
+## Boundaries
+
+- **One gateway session.** The Rust process in the singleton `lite` Container owns the
+  Discord gateway connection; the Worker and Durable Object in `wrangler/` route HTTP,
+  keep the Container alive and hold operational state (readiness, alerts, the ownership
+  fence, staging lifecycle) in Durable Object SQLite. Preserve that state.
+- **Domain logic is framework-free.** `crates/core` holds commands, settings and stores
+  behind interfaces; Twilight stays in `crates/discord`.
+- **Shared database contract.** The bot and two-web-next share PlanetScale Postgres; a
+  schema change stays compatible with both and runs through the staging migration first.
+- **Secrets** are held in `two_bot_core::Secret<T>` and exposed only at the transport
+  boundary ([SECURITY.md](../../SECURITY.md)).
+- **Deploys** admit only the runtime image CI built and tested on `main`; production
+  promotes a staging-qualified commit ([production deploy reference](../production-deploy.md)).
+
+## Trust boundaries
+
+The [threat model](../threat-model.md) and [command wiring security](../command-wiring-security.md)
+cover Discord permissions, signed internal actions, the shared database and public-repo hygiene.

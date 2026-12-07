@@ -15,7 +15,7 @@ on:
         type: choice
         options: [staging, production, drain, catalogue-staging, catalogue-production]
       sha:
-        description: "Full 40-hex commit on main with green ci-ok and worker check (drain: the SHA production already serves)"
+        description: "Full 40-hex commit on main with green Check and worker check (drain: the SHA production already serves)"
         required: true
         type: string
       expected_catalogue:
@@ -41,8 +41,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read # compare API: ancestry of the SHA on main
-      actions: read # check.yml runs and the Environment's protection
-      checks: read # `ci-ok` and `worker check` on the SHA
+      actions: read # ci.yml runs and the Environment's protection
+      checks: read # `Check` and `worker check` on the SHA
     outputs:
       sha: ${{ steps.guard.outputs.sha }}
       ci_run: ${{ steps.guard.outputs.ci_run }}
@@ -62,7 +62,7 @@ jobs:
 
           repo, sha, action = os.environ["GITHUB_REPOSITORY"], os.environ["SHA"], os.environ["ACTION"]
           ACTIONS_APP_ID = 15368  # only GitHub Actions may vouch for a check run
-          REQUIRED_CHECKS = ("ci-ok", "worker check")
+          REQUIRED_CHECKS = ("Check", "worker check")
 
           def refuse(reason):
               print(f"::error::Refusing music {action}: {reason}")
@@ -107,39 +107,39 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                   out.write(f"sha={sha}\n")
               sys.exit(0)
-          # The latest push run of check.yml on the SHA, at its latest attempt.
-          runs = api(f"repos/{repo}/actions/workflows/check.yml/runs?head_sha={sha}&event=push&per_page=100",
-                     "check.yml runs").get("workflow_runs") or []
+          # The latest push run of ci.yml on the SHA, at its latest attempt.
+          runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&per_page=100",
+                     "ci.yml runs").get("workflow_runs") or []
           runs = [run for run in runs if run.get("head_sha") == sha and run.get("event") == "push"]
           if not runs:
-              refuse(f"check.yml has no push run on {sha}")
+              refuse(f"ci.yml has no push run on {sha}")
           if any(type(run.get(key)) is not int for run in runs for key in ("id", "run_number")):
-              refuse(f"check.yml has no verifiable latest run on {sha}")
+              refuse(f"ci.yml has no verifiable latest run on {sha}")
           newest = max(runs, key=lambda run: (run["run_number"], run["id"]))
-          current = api(f"repos/{repo}/actions/runs/{newest['id']}", "the latest check.yml attempt")
+          current = api(f"repos/{repo}/actions/runs/{newest['id']}", "the latest ci.yml attempt")
           if current.get("head_sha") != sha or current.get("status") != "completed" or current.get("conclusion") != "success":
-              refuse(f"the latest check.yml attempt on {sha} is not a completed success")
+              refuse(f"the latest ci.yml attempt on {sha} is not a completed success")
           suite, attempt = current.get("check_suite_id"), current.get("run_attempt")
           if type(suite) is not int or type(attempt) is not int or attempt < 1:
-              refuse("could not verify the latest check.yml attempt; failing closed")
+              refuse("could not verify the latest ci.yml attempt; failing closed")
           # Bind each required check to a job of exactly this attempt (as
           # deploy-production.yml does), so an older attempt's green cannot count.
           jobs = []
           for page in range(1, 11):
               batch = api(f"repos/{repo}/actions/runs/{current['id']}/attempts/{attempt}/jobs?per_page=100&page={page}",
-                          "the latest check.yml attempt's jobs").get("jobs")
+                          "the latest ci.yml attempt's jobs").get("jobs")
               if not isinstance(batch, list):
-                  refuse("could not enumerate the check.yml jobs; failing closed")
+                  refuse("could not enumerate the ci.yml jobs; failing closed")
               jobs += batch
               if len(batch) < 100:
                   break
           else:
-              refuse("could not enumerate the check.yml jobs; failing closed")
+              refuse("could not enumerate the ci.yml jobs; failing closed")
           for name in REQUIRED_CHECKS:
               selected = [job for job in jobs if job.get("name") == name]
               if len(selected) != 1 or selected[0].get("run_attempt") != attempt or selected[0].get("head_sha") != sha \
                       or selected[0].get("conclusion") != "success" or not selected[0].get("check_run_url"):
-                  refuse(f"`{name}` has no successful job in the latest check.yml attempt on {sha}")
+                  refuse(f"`{name}` has no successful job in the latest ci.yml attempt on {sha}")
               check_path = str(selected[0]["check_run_url"]).removeprefix("https://api.github.com/")
               if not re.fullmatch(rf"repos/{re.escape(repo)}/check-runs/[1-9][0-9]*", check_path):
                   refuse(f"`{name}` has no verifiable check run")
@@ -180,12 +180,11 @@ jobs:
           node-version: 22
       # Cloudflare secrets reach only the steps below; install scripts never run.
       - run: npm ci --ignore-scripts
-      - &catalogue_probe
-        name: Verify the served catalogue
+      - name: Verify the served catalogue
         if: startsWith(inputs.action, 'catalogue-')
         env:
           GH_TOKEN: ${{ github.token }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           MUSIC_CATALOGUE_HMAC: ${{ secrets.MUSIC_CATALOGUE_HMAC }}
           MUSIC_CATALOGUE_ORIGIN: ${{ vars.MUSIC_CATALOGUE_ORIGIN }}
@@ -210,13 +209,15 @@ jobs:
               exit 1
             fi
           fi
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?head_sha=$SHA&event=push&per_page=100" \
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&per_page=100" \
             --jq '[.workflow_runs[] | select(.head_sha == env.SHA)] | max_by(.run_number) | [.id, .run_attempt, .status, .conclusion] | @tsv')
           test "$latest" = "$CI_RUN"$'\t'"$CI_ATTEMPT"$'\t'completed$'\t'success
       - name: Deploy
         if: inputs.action == 'staging'
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
+          # Read-only production metadata for `qualify`; the staging deploy token cannot see production.
+          PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           MUSIC_LYRICS: ${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
         run: |
@@ -249,7 +250,7 @@ jobs:
       - name: Verify the served version
         if: inputs.action == 'staging'
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
@@ -289,7 +290,18 @@ jobs:
           node-version: 22
       # Cloudflare secrets reach only the steps below; install scripts never run.
       - run: npm ci --ignore-scripts
-      - *catalogue_probe
+      - name: Verify the served catalogue
+        if: startsWith(inputs.action, 'catalogue-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MUSIC_CATALOGUE_HMAC: ${{ secrets.MUSIC_CATALOGUE_HMAC }}
+          MUSIC_CATALOGUE_ORIGIN: ${{ vars.MUSIC_CATALOGUE_ORIGIN }}
+          EXPECTED_CATALOGUE: ${{ inputs.expected_catalogue }}
+        run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          python3 scripts/music-deploy.py catalogue --env "$TARGET" --sha "$SHA" --repo "$GITHUB_REPOSITORY"
       - name: Staging first and single-deployment handoff
         if: inputs.action == 'production'
         env:
@@ -314,7 +326,7 @@ jobs:
           CI_ATTEMPT: ${{ needs.guard.outputs.ci_attempt }}
         run: |
           set -euo pipefail
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?head_sha=$SHA&event=push&per_page=100" \
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&per_page=100" \
             --jq '[.workflow_runs[] | select(.head_sha == env.SHA)] | max_by(.run_number) | [.id, .run_attempt, .status, .conclusion] | @tsv')
           test "$latest" = "$CI_RUN"$'\t'"$CI_ATTEMPT"$'\t'completed$'\t'success
       - name: Deploy

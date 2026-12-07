@@ -11,7 +11,7 @@ import unittest
 
 from ci.runner_policy import (
     IGNORED_DB_RUNTIME_RUNNER, PR_GATE_RUNNER, PR_SIZE_GATE_RUNNER_INPUT,
-    PUBLIC_RUNNER, expected_runner, with_boat_main,
+    BOAT_MAIN_OR_PR_GATE_RUNNER, PUBLIC_RUNNER, expected_runner,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -132,7 +132,7 @@ class CheckerMutationTests(unittest.TestCase):
                 self.assertTrue(violations(mutated, "check.yml"))
 
     def test_pr_gate_blacksmith_route_rejects_unapproved_jobs_and_missing_guards(self):
-        self.assertEqual(violations(workflow("ci-ok", with_boat_main(PR_GATE_RUNNER)), "check.yml"), [])
+        self.assertEqual(violations(workflow("ci-ok", BOAT_MAIN_OR_PR_GATE_RUNNER), "check.yml"), [])
         self.assertTrue(violations(workflow("ci-ok", PUBLIC_RUNNER), "check.yml"))
         self.assertTrue(violations(workflow("container", PR_GATE_RUNNER), "check.yml"))
         self.assertTrue(violations(workflow("gitleaks", PR_GATE_RUNNER), "nightly.yml"))
@@ -147,7 +147,7 @@ class CheckerMutationTests(unittest.TestCase):
         self.assertEqual(violations(workflow("build", PUBLIC_RUNNER)), [])
 
     def test_runner_alias_must_resolve_to_the_job_specific_pin(self):
-        source = workflow("coverage-plan", "&gate >-\n      " + with_boat_main(PR_GATE_RUNNER),
+        source = workflow("coverage-plan", "&gate >-\n      " + BOAT_MAIN_OR_PR_GATE_RUNNER,
                           "  ci-ok:\n    runs-on: *gate\n    steps:\n      - run: true\n")
         self.assertEqual(violations(source, "check.yml"), [])
         self.assertTrue(violations(source.replace("*gate", "*missing"), "check.yml"))

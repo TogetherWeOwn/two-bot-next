@@ -316,6 +316,13 @@ step summary.
 
 ## Retention and explicit exceptions
 
+Event tools store host-written templates and reminder timing as server settings.
+Hosts can delete individual templates. Scheduling keeps a request digest and any
+confirmed Discord event ID to prevent duplicate events. The next scheduling
+attempt drops records older than 366 days. Guild purge removes the settings and
+scheduling records. See
+[event host tools](event-reminders.md#event-host-tools).
+
 The retention module (`two-bot-cutover::retention`, migration `0438`)
 applies rolling retention windows. The legacy settings use 30 days for raw
 presence and voice, and 45 days for the audit-log cache. The 72-hour receipt target
@@ -458,7 +465,9 @@ With `V12_EFFECTIVE_AT` missing, invalid, or in the future, the legacy rules
 apply. Once active, rows expire past their new window or, for pre-cutover
 records, their old window. Periods use UTC calendar months. Replays use the
 original capture time. Operational Discord audit entries use the earlier of
-occurrence and insertion for cohort. Other operational log kinds keep 45 days.
+occurrence and insertion for cohort. Voice join, leave and move audit entries
+collected before the cutover, or while it is inactive, expire after 30 days like
+raw voice records. Other operational log kinds keep 45 days.
 
 Once v12 takes effect, moderation history expires after three calendar years.
 The sweep preserves active enforcement and recovery guards and processes up

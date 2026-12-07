@@ -90,9 +90,9 @@ class RuntimeImageTests(unittest.TestCase):
 
     def test_build_context_for_the_loaded_digest(self):
         self.admit()
-        self.evidence.assert_called_once_with(SHA, self.api, workflow="check.yml",
+        self.evidence.assert_called_once_with(SHA, self.api, workflow="ci.yml",
                                               path=runtime.CHECK_PATH, event="push",
-                                              checks=("ci-ok", "container smoke"))
+                                              checks=("Check", "container smoke"))
         self.download.assert_called_once_with(ARTIFACT + "/zip")
         self.assertEqual(self.docker.call_args.args,
                          ("image", "tag", IMAGE, "127.0.0.1:1/two-bot-runtime:" + "b" * 64))

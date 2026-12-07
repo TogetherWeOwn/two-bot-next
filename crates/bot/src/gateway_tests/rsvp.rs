@@ -108,7 +108,7 @@ fn runtime(db: &TestDb, rest: &MockRest) -> Arc<InteractionRuntime> {
 }
 
 async fn spawn(db: &TestDb, url: &str, rest: &MockRest) -> JoinHandle<Result<(), sqlx::Error>> {
-    spawn_with_shutdown(db, url, rest, None).await
+    spawn_with_shutdown(db, url, rest, None, false).await
 }
 
 async fn spawn_with_shutdown(
@@ -116,11 +116,16 @@ async fn spawn_with_shutdown(
     url: &str,
     rest: &MockRest,
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    event_tools: bool,
 ) -> JoinHandle<Result<(), sqlx::Error>> {
     ensure_crypto_provider();
     let saved = load_boot_session(&db.store).await.unwrap();
     let shard =
         crate::gateway::build_shard(TOKEN.into(), Intents::empty(), saved.as_ref(), Some(url));
+    let router = crate::command_runtime::router_with_commands(gates());
+    if event_tools {
+        router.enable_event_tools();
+    }
     tokio::spawn(run_shard(
         shard,
         Arc::new(build_pipeline(db.store.milestones().await.unwrap(), None)),
@@ -131,7 +136,7 @@ async fn spawn_with_shutdown(
         Some(crate::command_runtime::CommandRuntime::new(
             db.pool.clone(),
             ActionExecutor::with_proxy(TOKEN.into(), Some(rest.origin())).unwrap(),
-            crate::command_runtime::router_with_commands(gates()),
+            router,
             GUILD.parse().unwrap(),
             true,
         )),
@@ -180,7 +185,7 @@ pub(super) async fn connect_with_shutdown_and_heartbeat(
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let runner = spawn_with_shutdown(db, &url, rest, shutdown).await;
+    let runner = spawn_with_shutdown(db, &url, rest, shutdown, false).await;
     let (socket, _) = listener.accept().await.unwrap();
     let (_, mut ws) = ServerBuilder::new().accept(socket).await.unwrap();
     ws.send(Message::text(
@@ -801,7 +806,7 @@ async fn resumed_startup_publishes_full_registry_without_ready() {
         ScriptedResponse::status(500),
     )
     .await;
-    let runner = spawn(&db, &gateway.url, &rest).await;
+    let runner = spawn_with_shutdown(&db, &gateway.url, &rest, None, true).await;
     assert_eq!(gateway.authentication().await["op"], 6);
     wait_sequence(&db.store, 3).await;
     let requests = rest.requests();
@@ -826,10 +831,9 @@ async fn resumed_startup_publishes_full_registry_without_ready() {
             .count(),
         1
     );
-    assert_eq!(
-        names.len(),
-        runtime(&db, &rest).router.publish_set(&[]).unwrap().len()
-    );
+    let router = crate::command_runtime::router_with_commands(gates());
+    assert_eq!(names.len(), router.publish_set(&[]).unwrap().len() + 1);
+    assert!(names.contains(&two_bot_core::guild_event_tools::COMMAND));
     assert_eq!(
         names.iter().filter(|name| **name == "attendance").count(),
         1

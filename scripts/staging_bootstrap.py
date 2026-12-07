@@ -118,7 +118,6 @@ def main(argv, env):
                 "recovery_requires_current_main_or_reviewed_source")
         mode, fingerprint = env.get("RECOVERY_MODE"), env.get("RECOVERY_FINGERPRINT")
         require(mode in ("bootstrap", "verified") and matches(HEX64, fingerprint), "recovery_plan_unavailable")
-        require(not reviewed or mode == "verified", "reviewed_source_requires_verified_recovery")
         token, account = env.get("OWNERSHIP_CONTROL_TOKEN", ""), env.get("CLOUDFLARE_ACCOUNT_ID")
         require(env.get("STAGING_WORKER_URL") in (ORIGIN, ORIGIN + "/") and 32 <= len(token) <= 4096,
                 "recovery_control_unavailable")
