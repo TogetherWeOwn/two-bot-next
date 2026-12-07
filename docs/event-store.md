@@ -162,6 +162,14 @@ the query. The read uses the shortest raw retention window for all cohorts
 and stores no derived rows. It excludes opted-out accounts and pending
 erasures, and filters older captures for completed erasures.
 
+When the protected history import has stored daily totals, `/stats` appends an
+**Imported history** section: the message total, the number of distinct UTC days and the
+first and last day. These totals are older than the live window and carry no member or
+message identifier, so opt-outs and erasure leave them in place. They disappear while
+guild activity analytics is off or a guild purge is queued. A failed read omits the section
+and keeps the live report. A section that never appears after an applied page means the
+page wrote no totals, such as a page of recent messages only.
+
 ## Operations
 
 ### Sizing telemetry

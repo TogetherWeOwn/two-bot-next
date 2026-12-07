@@ -166,3 +166,69 @@ async fn rolls_up_retained_events_and_reflects_privacy_changes() {
     assert!(report.voice_channels.is_empty());
     fixture.close().await.expect("drop disposable database");
 }
+
+#[tokio::test]
+async fn history_reports_anonymous_daily_totals_for_one_guild() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+        return;
+    };
+    let fixture = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+        .await
+        .expect("disposable database");
+    let pool = fixture.pool();
+    let guild = 100_000_000_000_000_001;
+    assert_eq!(
+        history(pool, guild).await.expect("empty"),
+        History::default()
+    );
+
+    sqlx::query(
+        "INSERT INTO backfill_metadata_daily_counts
+             (guild_id, channel_id, day, message_count, updated_at)
+         VALUES ($1, '20', '2026-01-02', 3, now()), ($1, '20', '2026-01-05', 4, now()),
+                ($1, '21', '2026-01-05', 5, now()), ('100000000000000002', '20', '2025-12-01', 99, now())",
+    )
+    .bind(guild.to_string())
+    .execute(pool)
+    .await
+    .expect("imported totals");
+    let found = history(pool, guild).await.expect("history");
+    assert_eq!(
+        (found.messages, found.days),
+        (12, 2),
+        "distinct days across channels, other guilds excluded"
+    );
+    assert_eq!(
+        (found.first_day.as_deref(), found.last_day.as_deref()),
+        (Some("2026-01-02"), Some("2026-01-05"))
+    );
+
+    let db = CutoverDb::from_pool(pool.clone());
+    privacy::opt_out_member(&db, &guild.to_string(), "200000000000000001", "fixture")
+        .await
+        .expect("opt out");
+    assert_eq!(history(pool, guild).await.expect("after opt-out"), found);
+
+    privacy::set_analytics_settings(&db, &guild.to_string(), true, false, true)
+        .await
+        .expect("switch off activity");
+    assert_eq!(
+        history(pool, guild).await.expect("activity off"),
+        History::default()
+    );
+    privacy::set_analytics_settings(&db, &guild.to_string(), true, true, true)
+        .await
+        .expect("switch activity back on");
+    assert_eq!(history(pool, guild).await.expect("activity on"), found);
+    sqlx::query("INSERT INTO retention_guild_purge_queue (guild_id) VALUES ($1)")
+        .bind(guild.to_string())
+        .execute(pool)
+        .await
+        .expect("queue guild purge");
+    assert_eq!(
+        history(pool, guild).await.expect("purge queued"),
+        History::default()
+    );
+    fixture.close().await.expect("drop disposable database");
+}
