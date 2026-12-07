@@ -229,9 +229,7 @@ The staging-migrate gate refuses-or-fails loudly by this contract:
    `staging-migrate failed: ledger unreadable after apply`.
 3. **CI amplification (the #406 lesson):** both `plan` and `apply` Run
    steps use `shell: bash` plus `set -o pipefail`, so a piped refusal or
-   failure fails the job instead of reporting green through `tee`. Pinned
-   by `scripts/ci/test_workflows.py` (`staging_migrate_errors`); verified
-   offline on this branch: 13 tests OK.
+   failure fails the job instead of reporting green through `tee`.
 4. **Observed refusal receipt (staging path, real run):**
    `staging-migrate` run 37134899975 (2026-10-03, `workflow_dispatch`,
    source `8854bfb5`) completed `success` while its log reads

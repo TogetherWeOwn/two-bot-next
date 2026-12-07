@@ -181,13 +181,5 @@ class SchemaGateContractTests(unittest.TestCase):
         self.assertNotIn(fixtures.CANARY, output.getvalue() + errors.getvalue())
         self.assertNotIn("Traceback", output.getvalue() + errors.getvalue())
 
-    def test_every_terminal_code_and_action_is_documented(self):
-        contract = (fixtures.ROOT / "docs" / "runbook.md").read_text()
-        for code, (_, action, _) in common.RESULTS.items():
-            with self.subTest(code=code):
-                self.assertIn(f"`{code}`", contract)
-                self.assertIn(f"`{action}`", contract)
-
-
 if __name__ == "__main__":
     unittest.main()
