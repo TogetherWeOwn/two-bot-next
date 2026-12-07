@@ -4,7 +4,7 @@ import { LEGACY_SETTINGS, SETTINGS_ROUTE, SNOWFLAKE, type GuildMusic } from "./g
 import { interaction, type InteractionEnv } from "./interactions.ts";
 import { notifyOps } from "./ops-alert.ts";
 import { isSmoke, smoke, type SmokeEnv } from "./staging.ts";
-import { nntuneApi, type NntuneEnv } from "./nntune.ts";
+import { MBID, nntuneApi, requestTrack, searchTracks, type NntuneEnv } from "./nntune.ts";
 import { withRequestId } from "../worker-request-id.ts";
 
 export { MusicBot } from "./bot.ts";
@@ -28,7 +28,6 @@ const RETRY = 60 * 1000;
 const CATALOGUE_PAGE_SIZE = 100;
 const MAX_CATALOGUE_PAGES = 10_000;
 const COVERAGE_WINDOW = 10 * 60 * 1000;
-const MBID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_QUERY_CHARS = 160;
 const CURSOR = /^[\x21-\x7e]{1,2048}$/;
 const MAX_LABELS = 8; // per kind, per recording
@@ -43,6 +42,7 @@ function route({ url, method }: Request) {
   // Member-typed text travels only in the signed body, never the URL that logs record.
   if (method !== "POST" || target.href.includes("?")) return;
   if (target.pathname === "/internal/search") return "search";
+  if (target.pathname === "/internal/request") return "request";
   if (target.pathname === "/internal/catalogue/sync") return "sync";
   if (target.pathname === LEGACY_SETTINGS || target.pathname === SETTINGS_ROUTE) return "settings";
   if (target.pathname === PLAY_ROUTE) return "play";
@@ -82,7 +82,7 @@ export class MusicControl extends WorkerEntrypoint<Env> {
   override fetch(request: Request) {
     const action = route(request);
     if (!action) return new Response(null, { status: 404 });
-    if (action === "search" || action === "sync") return this.env.CATALOGUE.getByName("nntune").fetch(request);
+    if (action === "search" || action === "sync" || action === "request") return this.env.CATALOGUE.getByName("nntune").fetch(request);
     // One deployment serves one guild, so its settings live in that guild's object.
     const guild = this.env.MUSIC_GUILD_ID ?? "";
     if (!SNOWFLAKE.test(guild)) return new Response(null, { status: 503 });
@@ -109,6 +109,17 @@ function searchBody(body: Uint8Array, now: number): { q: string; expires: number
     if (Number.isSafeInteger(expires) && (expires as number) > 0 && (expires as number) <= now + MAX_SEARCH_TTL_MS) {
       return { q, expires: expires as number };
     }
+  } catch { /* malformed */ }
+}
+
+/** A `{"mbid": "...", "expires_at_ms": <unix ms>}` request body, with the same expiry rule as a search. */
+function requestBody(body: Uint8Array, now: number): { mbid: string; expires: number } | undefined {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).sort().join() !== "expires_at_ms,mbid") return;
+    const { mbid, expires_at_ms: expires } = parsed as { mbid: unknown; expires_at_ms: unknown };
+    if (typeof mbid === "string" && MBID.test(mbid) && Number.isSafeInteger(expires) && (expires as number) > 0
+      && (expires as number) <= now + MAX_SEARCH_TTL_MS) return { mbid: mbid.toLowerCase(), expires: expires as number };
   } catch { /* malformed */ }
 }
 
@@ -310,7 +321,7 @@ export class Catalogue extends DurableObject<Env> {
   async fetch(request: Request) {
     if (coverageRequest(request)) return this.#coverage(request);
     const action = route(request);
-    if (action !== "search" && action !== "sync") return new Response(null, { status: 404 });
+    if (action !== "search" && action !== "sync" && action !== "request") return new Response(null, { status: 404 });
     const signed = await verifiedNonce(request, this.env.MUSIC_CONTROL_HMAC, Math.floor(Date.now() / 1000));
     const claimed = signed && claimNonce(this.ctx.storage, signed);
     if (!claimed) return new Response(null, { status: 401 });
@@ -319,12 +330,15 @@ export class Catalogue extends DurableObject<Env> {
       if (!this.syncing) await this.schedule(0);
       return new Response(null, { status: 202 });
     }
+    if (action === "request") return this.#request(signed.body);
     const search = searchBody(signed.body, Date.now());
     if (search === undefined) return new Response(null, { status: 400 });
     if (!this.syncing && await this.ctx.storage.getAlarm() === null) await this.schedule(0);
     // Checked last before ranking, so work queued behind the input gate after
     // its caller stopped waiting costs no ranking.
     if (Date.now() >= search.expires) return new Response(null, { status: 408 });
+    const live = await this.#live(search);
+    if (live) return live;
     const { published, synced } = this.#state();
     // The final page sets synced in the same transaction that publishes the slot.
     if (synced === 0) return new Response(null, { status: 503, headers: { "cache-control": "no-store" } });
@@ -336,6 +350,35 @@ export class Catalogue extends DurableObject<Env> {
       tokens.map((token) => `"${token}"*`).join(" AND "),
     ).toArray() : [];
     return new Response(fitted(results), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
+  }
+
+  /**
+   * NNTune's live search covers the whole MusicBrainz catalogue and says which tracks are playable. The local
+   * index answers only when NNTune is down (5xx, 429, unreachable), so playback search keeps working.
+   */
+  async #live({ q, expires }: { q: string; expires: number }) {
+    const query = [...q.trim()].slice(0, 100).join("");
+    const headers = { "content-type": "application/json", "cache-control": "no-store" };
+    if ([...query].length < 2) return new Response("[]", { headers });
+    // Keep a third of the member's wait for the local index to answer if NNTune stalls.
+    const result = await searchTracks(this.env, query, Math.max(1, (expires - Date.now()) * 0.7));
+    if (result.status === "transient") {
+      console.warn("music_search_fallback");
+      return;
+    }
+    if (result.status === "refused") return new Response(null, { status: 502, headers: { "cache-control": "no-store" } });
+    return new Response(fitted(result.tracks), { headers });
+  }
+
+  async #request(body: Uint8Array) {
+    const request = requestBody(body, Date.now());
+    const headers = { "cache-control": "no-store" };
+    if (!request) return new Response(null, { status: 400, headers });
+    if (Date.now() >= request.expires) return new Response(null, { status: 408, headers });
+    const result = await requestTrack(this.env, "recording", request.mbid, Math.max(1, request.expires - Date.now()));
+    if (result.status === "ok") return Response.json({ outcome: result.outcome, title: result.title, artist: result.artist_name }, { headers });
+    const refusal = { plan_limit: 402, forbidden: 403, conflict: 409, unavailable: 502 }[result.status];
+    return new Response(null, { status: refusal, headers });
   }
 
   async #coverage(request: Request) {

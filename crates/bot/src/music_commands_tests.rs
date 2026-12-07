@@ -620,6 +620,226 @@ async fn autocomplete_offers_only_valid_local_ids_with_bounded_names() {
     assert!(choices[0].value == id && sent.kind == ApplicationCommandAutocompleteResult);
 }
 
+/// Finds `songs`, answers each request as scripted and logs the IDs asked for; it can't play.
+struct Asks(
+    Vec<Song>,
+    Result<Requested, ControlError>,
+    Mutex<Vec<String>>,
+);
+
+impl MusicControl for Asks {
+    fn search<'a>(&'a self, _: &'a str, _: Instant) -> Pending<'a, Vec<Song>> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+    fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
+        Box::pin(async { Ok(Reply::Done) })
+    }
+    fn request<'a>(&'a self, mbid: &'a str) -> Pending<'a, Requested> {
+        self.2.lock().unwrap().push(mbid.to_owned());
+        Box::pin(async { self.1.clone() })
+    }
+}
+
+fn missing(mbid: &str, title: &str) -> Song {
+    Song {
+        available: false,
+        ..song(mbid, title)
+    }
+}
+
+const OTHER: &str = "11111111-2222-4333-8444-555555555555";
+
+async fn said_to(music: Arc<dyn MusicControl>, kind: u8, name: &str, song: &str) -> Sent {
+    let option = json!({"name": "song", "type": 3, "value": song, "focused": kind == 4});
+    let sub = json!({"name": name, "type": 1, "options": [option]});
+    let replies = answer(music, Replies::default(), (Some(20), kind), sub).await;
+    let sent = replies.0.lock().unwrap().pop().expect("one reply");
+    sent
+}
+
+#[tokio::test]
+async fn autocomplete_offers_a_request_for_songs_nntune_lacks_only_where_asked() {
+    let songs = vec![song(MBID, "Have"), missing(OTHER, "Lack")];
+    let asks = || {
+        Arc::new(Asks(
+            songs.clone(),
+            Err(ControlError::Unavailable),
+            Mutex::default(),
+        ))
+    };
+    let names = |sent: Sent| -> Vec<(String, CommandOptionChoiceValue)> {
+        let choices = sent.data.unwrap().choices.unwrap();
+        choices.into_iter().map(|c| (c.name, c.value)).collect()
+    };
+    let value = |text: &str| CommandOptionChoiceValue::String(text.to_owned());
+    let have = ("Have — Artist".to_owned(), value(MBID));
+    let lack = (
+        "Request: Lack — Artist".to_owned(),
+        value(&format!("request:{OTHER}")),
+    );
+    for name in ["play", "play-next"] {
+        assert_eq!(
+            names(said_to(asks(), 4, name, "x").await),
+            [have.clone(), lack.clone()]
+        );
+    }
+    assert_eq!(
+        names(said_to(asks(), 4, "remove-favorite", "x").await),
+        [have]
+    );
+}
+
+#[tokio::test]
+async fn play_text_skips_songs_nntune_lacks_and_says_when_none_can_play() {
+    let asks = |songs| {
+        Arc::new(Asks(
+            songs,
+            Err(ControlError::Unavailable),
+            Mutex::default(),
+        ))
+    };
+    let said = |music: Arc<Asks>| async move {
+        text(&said_to(music, 2, "play", "good song").await).to_owned()
+    };
+    let music = asks(vec![missing(OTHER, "Lack"), song(MBID, "Have")]);
+    assert_eq!(said(Arc::clone(&music)).await, "Added to the queue.");
+    assert!(music.2.lock().unwrap().is_empty(), "playing never requests");
+    let music = asks(vec![missing(OTHER, "Lack")]);
+    assert_eq!(
+        said(Arc::clone(&music)).await,
+        "That song isn't available yet. Pick it from the suggestions to request it."
+    );
+    assert!(
+        music.2.lock().unwrap().is_empty(),
+        "free text never requests"
+    );
+}
+
+#[tokio::test]
+async fn a_request_choice_asks_for_the_song_and_answers_in_plain_words() {
+    let answer = |outcome| {
+        Ok(Requested::Accepted(RequestAnswer {
+            outcome,
+            title: "Lack*".into(),
+            artist: "Artist".into(),
+        }))
+    };
+    for (result, expected) in [
+        (
+            answer(RequestOutcome::Created),
+            "Requested Lack\\* — Artist. You can play it once it's added.",
+        ),
+        (
+            answer(RequestOutcome::Joined),
+            "Joined the request for Lack\\* — Artist.",
+        ),
+        (
+            answer(RequestOutcome::AlreadyRequested),
+            "You've already requested Lack\\* — Artist.",
+        ),
+        (Ok(Requested::LimitReached), "Request limit reached."),
+        (
+            Ok(Requested::NotAllowed),
+            "You're not allowed to request songs.",
+        ),
+        (
+            Ok(Requested::Conflict),
+            "That song is already available, or couldn't be found.",
+        ),
+        (
+            Err(ControlError::Unavailable),
+            "Couldn't confirm the request. Try again later.",
+        ),
+    ] {
+        for name in ["play", "play-next"] {
+            let music = Arc::new(Asks(Vec::new(), result.clone(), Mutex::default()));
+            let sent = said_to(
+                Arc::clone(&music) as _,
+                2,
+                name,
+                &format!("request:{OTHER}"),
+            )
+            .await;
+            assert_eq!(text(&sent), expected);
+            assert_eq!(
+                *music.2.lock().unwrap(),
+                [OTHER],
+                "only the recording ID is sent"
+            );
+        }
+    }
+    // Anything but a recording ID after the prefix is searched like any other text.
+    let music = Arc::new(Asks(
+        Vec::new(),
+        Err(ControlError::Unavailable),
+        Mutex::default(),
+    ));
+    let sent = said_to(Arc::clone(&music) as _, 2, "play", "request:not-an-id").await;
+    assert_eq!(text(&sent), "No song matches that search.");
+    assert!(music.2.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn request_calls_sign_the_recording_and_map_each_status() {
+    let accepted = r#"{"outcome":"joined","title":"Lack","artist":"Artist"}"#;
+    let (music, served) = serve("200 OK", accepted.to_owned()).await;
+    let answer = RequestAnswer {
+        outcome: RequestOutcome::Joined,
+        title: "Lack".into(),
+        artist: "Artist".into(),
+    };
+    assert_eq!(
+        music.request(&OTHER.to_uppercase()).await,
+        Ok(Requested::Accepted(answer))
+    );
+    let request = served.await.unwrap();
+    assert!(request.starts_with("POST /internal/request HTTP/1.1\r\n"));
+    assert!(request.contains("x-music-signature: "));
+    let body: Json = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["mbid"], OTHER);
+    assert_eq!(
+        body.as_object().unwrap().len(),
+        2,
+        "mbid and expires_at_ms only"
+    );
+    assert!(body["expires_at_ms"].is_u64());
+    for (status, expected) in [
+        ("402 Payment Required", Ok(Requested::LimitReached)),
+        ("403 Forbidden", Ok(Requested::NotAllowed)),
+        ("409 Conflict", Ok(Requested::Conflict)),
+        ("503 Service Unavailable", Err(ControlError::Unavailable)),
+        ("401 Unauthorized", Err(ControlError::Unavailable)),
+    ] {
+        let (music, _served) = serve(status, String::new()).await;
+        assert_eq!(music.request(OTHER).await, expected, "{status}");
+    }
+    for body in [
+        "{",
+        r#"{"outcome":"queued","title":"T","artist":"A"}"#,
+        r#"{"outcome":"created","title":"T","artist":"A","x":1}"#,
+    ] {
+        let (music, _served) = serve("200 OK", body.to_owned()).await;
+        assert_eq!(
+            music.request(OTHER).await,
+            Err(ControlError::Unavailable),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn search_rows_say_whether_nntune_can_play_them() {
+    let rows = r#"[{"mbid":"a","title":"T","artist":"A","release":"R","available":false},
+        {"mbid":"b","title":"T","artist":"A","release":"R","available":true},
+        {"mbid":"c","title":"T","artist":"A","release":"R"}]"#;
+    let (music, _served) = serve("200 OK", rows.to_owned()).await;
+    let songs = music.search("x", soon()).await.unwrap();
+    assert_eq!(
+        songs.iter().map(|song| song.available).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+}
+
 /// Records how long each search may wait, and finds nothing.
 #[derive(Default)]
 struct Waits(Mutex<Vec<Duration>>);
