@@ -24,7 +24,7 @@ manifests = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(manifests)
 
 ROOT = Path(__file__).resolve().parents[1]
-CHECK_YML = ROOT / ".github/workflows/check.yml"
+CHECK_YML = ROOT / ".github/workflows/ci.yml"
 
 # Minimal synthetic tree: two package targets plus the root manifest.
 SYNTHETIC_MANIFEST = """\

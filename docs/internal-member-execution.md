@@ -85,7 +85,8 @@ as the existing core store suite. It accepts only `agent-testdb:5432`, user
 `agent_test`, explicit empty password, and a pre-created `two_bot_test_*` bootstrap
 database. Each test creates, migrates and removes its own disposable database;
 the bootstrap is never modified. URL overrides and ambient libpq configuration
-are refused. CI explicitly invokes the ignored tests.
+are refused. The required serial ignored coverage sweep invokes the ignored tests once;
+the stores job no longer repeats them.
 
 On the controller, use the bounded build-cache wrapper:
 

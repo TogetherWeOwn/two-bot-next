@@ -89,7 +89,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
           switch (new URL(request.url).pathname) {
             case "/fixture-schedule": return Response.json(this.delay);
             case "/fixture-ranks": return Response.json(this.ranks);
-            case "/fixture-similar": return Response.json(this.sameArtist(new URL(request.url).searchParams.get("seed")));
+            case "/fixture-similar": return Response.json(this.similar(new URL(request.url).searchParams.get("seed")));
             case "/fixture-legacy-page": return Response.json(this.sql.exec("UPDATE state SET cursor = cursor").toArray());
             case "/fixture-legacy-publish": return Response.json(this.sql.exec("UPDATE state SET published = 1 - published, cursor = NULL").toArray());
             case "/fixture-probes": return Response.json(this.probes);
@@ -104,6 +104,7 @@ test("signed local search publishes complete cursor snapshots and sends only pag
             case "/fixture-corrupt-cursor": // a stored cursor no NNTune page could have produced
               this.sql.exec("UPDATE state SET cursor = 'bad cursor'");
               this.sql.exec("UPDATE artist_state SET cursor = 'bad cursor'");
+              this.sql.exec("UPDATE similar_state SET cursor = 'bad cursor'");
               return Response.json(this.sql.exec("INSERT OR IGNORE INTO cursors VALUES ('bad cursor')").toArray());
             case "/release/catalogue":
               this.probes++;
@@ -147,7 +148,9 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   const arrivals: number[] = []; // when each control call reached the Worker, before its Durable Object
   let gateEnteredAt = 0; // when the Durable Object last reached a held gate
   const [seed] = fixtures.first.items;
-  const related = { ...seed, mbid: "10000000-0000-4000-8000-000000000003", title: "Another Song", artist: "Alias", artist_credit: [] };
+  const related = { ...seed, mbid: "10000000-0000-4000-8000-000000000003", title: "Another Song", artist: "Alias", artist_credit: [],
+    // Malformed optional fields are dropped without failing the page.
+    release_group_mbid: "not-an-mbid", genres: "jazz", tags: [1, null, ""] };
   const firstPublication = [fixtures.first, { ...fixtures.last, items: [...fixtures.last.items, related] }];
   let pages = [fixtures.first];
   const pair = { NNTUNE_ACCESS_CLIENT_ID: "access-id.fixture", NNTUNE_ACCESS_CLIENT_SECRET: "access-secret-fixture" };
@@ -245,8 +248,17 @@ test("signed local search publishes complete cursor snapshots and sends only pag
   await mf.setOptions(options("\n// reload with cursor persisted"));
   await assertWarming(await search("rain"));
   assert.equal(await step(), 6 * 60 * 60 * 1000);
-  assert.deepEqual(await similar(seed.mbid), { artist_mbid: seed.artist_mbid, recordings: [seed.mbid, related.mbid] });
-  assert.equal(await similar(fixtures.last.items[0].mbid), null);
+  const [group, last] = [seed.release_group_mbid, fixtures.last.items[0]];
+  const none = { artist_mbid: null, recordings: [], release_group_mbid: null, release_group_recordings: [], genres: [], tags: [], label_recordings: [] };
+  for (let n = 0; n < 5; n++) { // the random label window never changes a small label's recordings
+    assert.deepEqual(await similar(seed.mbid), { artist_mbid: seed.artist_mbid, recordings: [seed.mbid, related.mbid],
+      release_group_mbid: group, release_group_recordings: [seed.mbid, last.mbid], genres: ["cafe", "jazz"], tags: ["live"],
+      label_recordings: [seed.mbid, last.mbid] });
+  }
+  // Without an artist, the release group and tags still serve; without any optional field, only the artist does.
+  assert.deepEqual(await similar(last.mbid), { ...none, release_group_mbid: group, release_group_recordings: [seed.mbid, last.mbid],
+    tags: ["live"], label_recordings: [seed.mbid, last.mbid] });
+  assert.deepEqual(await similar(related.mbid), { ...none, artist_mbid: seed.artist_mbid, recordings: [seed.mbid, related.mbid] });
   assert.equal(await similar("invalid"), null);
   const match = await search("cafe koji");
   assert.equal(match.status, 200);

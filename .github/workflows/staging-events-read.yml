@@ -46,7 +46,7 @@ jobs:
     # workflow edited on another branch cannot read them.
     if: github.ref == 'refs/heads/main'
     environment: staging-events-read
-    # Runner routing: see the note on `check` in check.yml. The script needs
+    # Runner routing: see the note on the heavy runner in ci.yml. The script needs
     # `psql`, which GitHub-hosted runners ship.
     runs-on: ubuntu-latest
     timeout-minutes: 5

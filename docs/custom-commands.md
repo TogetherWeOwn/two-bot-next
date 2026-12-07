@@ -392,8 +392,8 @@ connections; dereference transactions as `&mut *tx`:
 https://docs.rs/sqlx/0.9.0/sqlx/trait.Executor.html
 
 Transport-level runtime fixtures are in
-`crates/discord/tests/custom_command_runtime.rs`; hosted CI runs them explicitly
-with `--features db --test custom_command_runtime -- --include-ignored`. They
+`crates/discord/tests/custom_command_runtime.rs`; hosted CI runs them in the
+required coverage sweeps, which cover both ignored and unignored tests. They
 use the loopback mock REST double and a single testdb connection with session-local
 `pg_temp` tables. Unlike the store-only fixture, those tables survive service
 commits and disappear when the pool closes. No application credentials are read.

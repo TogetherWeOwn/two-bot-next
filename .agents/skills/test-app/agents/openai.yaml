@@ -1,0 +1,4 @@
+interface:
+  display_name: "two-bot-next Testing"
+  short_description: "Verify a bot change on the staging guild"
+  default_prompt: "Use $test-app to verify the affected command or event on the TWO Staging guild."

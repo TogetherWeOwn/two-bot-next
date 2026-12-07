@@ -128,7 +128,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         // timer pass or a backed-off edit rather than restoring stale copy.
         let response = ballot.response();
         let data = response.data.expect("ballot body");
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let result = self
             .http
             .edit_component_message(
