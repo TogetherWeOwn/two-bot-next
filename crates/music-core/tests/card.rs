@@ -148,6 +148,15 @@ fn layouts_match_fixtures_and_discord_limits() {
 }
 
 #[test]
+fn refused_stopped_card_replaces_the_idle_hint_with_the_notice() {
+    let mut card = card(Status::Stopped, None);
+    card.refused = true;
+    let rendered = render(&card);
+    validate(&rendered.body, REVISION);
+    assert_eq!(parts(&rendered.body)[1]["content"], REFUSED);
+}
+
+#[test]
 fn absent_art_and_placeholder_use_the_text_only_fixture() {
     let request = Source::Request {
         position: 3,

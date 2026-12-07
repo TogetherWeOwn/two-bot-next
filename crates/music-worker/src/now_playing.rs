@@ -123,7 +123,7 @@ fn payload(
     year: Option<u16>,
     accent: Accent,
     rev: u64,
-    create: bool,
+    refused: bool,
 ) -> Value {
     let lookup = |track: &Queued| {
         metadata
@@ -207,6 +207,7 @@ fn payload(
         loop_mode: view.loop_mode,
         resumable: view.track.is_some(),
         quality: &quality,
+        refused,
         placeholder: config.placeholder.as_ref(),
         emoji: &|name| config.emoji(name),
     };
@@ -219,7 +220,7 @@ fn payload(
         ..card
     })
     .body;
-    json!({ "marker": config.marker, "create": create && !view.terminal, "opened_ms": view.opened_ms,
+    json!({ "marker": config.marker, "opened_ms": view.opened_ms,
         "fallback": (fallback != rendered.body).then_some(fallback), "body": rendered.body })
 }
 
@@ -321,7 +322,9 @@ pub async fn publish<F: Future<Output = Delivery>>(
     let mut revision = 0u64;
     let mut retry_delivery = false;
     while let Some(mut current) = view() {
-        if first.is_none() && current.track.is_none() {
+        // A refusal before the first card still posts its notice.
+        let refused = current.terminal && client.refused().is_some();
+        if first.is_none() && current.track.is_none() && !refused {
             if current.terminal {
                 return;
             }
@@ -403,9 +406,11 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 revision += 1;
                 let now = now.into_std();
                 let create = posted.is_none() && retry_create(Some(*first.get_or_insert(now)), now);
-                let update = payload(
-                    &config, &current, &metadata, release.1, accent, revision, create,
+                let mut update = payload(
+                    &config, &current, &metadata, release.1, accent, revision, refused,
                 );
+                // Only the refusal notice creates a card for a terminal view.
+                update["create"] = json!(create && (!current.terminal || refused));
                 let delivery = send(update, revision, current.play).await;
                 if current.terminal {
                     return;
@@ -445,6 +450,67 @@ fn placeholder_configuration_still_requires_a_valid_marker() {
             _ => None,
         })
         .is_none());
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn refusal_before_the_first_card_posts_one_notice_card() {
+    for refused in [true, false] {
+        let config = CardConfig::from_env(&|key| {
+            (key == "MUSIC_CARD_MARKER").then(|| "abcdefghij0123456789".into())
+        })
+        .unwrap();
+        let status: u16 = if refused { 403 } else { 503 };
+        let client = Client::new("https://api.nntune.com", "ntk_fixture")
+            .unwrap()
+            .with_fixture(move |_| {
+                let response = axum::http::Response::builder().status(status);
+                Ok(reqwest::Response::from(response.body(Vec::new()).unwrap()))
+            });
+        let client = Arc::new(client);
+        let track = Queued {
+            recording_mbid: "10000000-0000-4000-8000-000000000001".into(),
+            duration: Duration::from_secs(1),
+        };
+        let start = music_nntune::Playback::new(client.clone())
+            .advance(&track)
+            .await;
+        assert!(start.is_err());
+        let sent = std::cell::RefCell::new(Vec::new());
+        let view = || View {
+            favorites: None,
+            requester: None,
+            status: Status::Stopped,
+            track: None,
+            position: Duration::ZERO,
+            terminal: true,
+            play: 0,
+            seeks: 0,
+            queued: 0,
+            queue_page: None,
+            opened_ms: 0,
+            upcoming: Vec::new(),
+            shuffle: false,
+            loop_mode: LoopMode::Off,
+            quality: None,
+        };
+        publish(
+            config,
+            client,
+            || Some(view()),
+            |body, _, _| {
+                sent.borrow_mut().push(body);
+                std::future::ready(Delivery::Delivered)
+            },
+        )
+        .await;
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), usize::from(refused));
+        if let Some(card) = sent.first() {
+            assert_eq!(card["create"], true);
+            assert!(card["body"].to_string().contains(music_core::card::REFUSED));
+        }
     }
 }
 
