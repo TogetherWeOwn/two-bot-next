@@ -8,7 +8,8 @@
 # message "music qualify run <id>", which deploy-music-production's staging-first
 # check never accepts, so production promotion still needs that workflow's own
 # staging upload.
-# For the Phase 12 rehearsal, arm all three players for four fixture voice rooms.
+# For the Phase 12 rehearsal, arm a three-slot pool and verify reception in
+# two staffed rooms while testing capacity and lease reuse across four rooms.
 name: deploy-music-staging
 run-name: music qualify ${{ github.sha }} (${{ inputs.saturation_channels != '' && 'saturation' || format('{0} joins', inputs.joins) }})
 
@@ -68,7 +69,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           MUSIC_BOT_TOKEN_1: ${{ secrets.MUSIC_STAGING_S1_TOKEN }}
           MUSIC_BOT_TOKEN_2: ${{ secrets.MUSIC_STAGING_S2_TOKEN }}
-          MUSIC_BOT_TOKEN_3: ${{ inputs.saturation_channels != '' && secrets.MUSIC_STAGING_S3_TOKEN || 'disarmed' }}
+          POOL3_RESERVED01_TOKEN: ${{ inputs.saturation_channels != '' && secrets.MUSIC_STAGING_RESERVED01_TOKEN || '' }}
+          POOL3_S3_TOKEN: ${{ inputs.saturation_channels != '' && secrets.MUSIC_STAGING_S3_TOKEN || '' }}
           MUSIC_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
           MUSIC_SMOKE_CHANNEL_ID: ${{ inputs.channel_id }}
           SATURATION_CHANNELS: ${{ inputs.saturation_channels }}
@@ -83,16 +85,22 @@ jobs:
           if (( JOINS > 50 )); then echo "::error::joins must be 1 to 50"; exit 1; fi
           if ! [[ "$MUSIC_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ && "$MUSIC_SMOKE_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
           if [[ -z "$MUSIC_BOT_TOKEN_1" || -z "$MUSIC_BOT_TOKEN_2" ]]; then exit 1; fi
-          player_1=$MUSIC_BOT_TOKEN_1 player_2=$MUSIC_BOT_TOKEN_2 player_3=$MUSIC_BOT_TOKEN_3
-          unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2 MUSIC_BOT_TOKEN_3
+          player_1=$MUSIC_BOT_TOKEN_1 player_2=$MUSIC_BOT_TOKEN_2
+          unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2
+          reserved01_token=$POOL3_RESERVED01_TOKEN s3_listener_token=$POOL3_S3_TOKEN
+          unset POOL3_RESERVED01_TOKEN POOL3_S3_TOKEN
           pool=1
           if [[ -n "$SATURATION_CHANNELS" ]]; then
-            if [[ "$JOINS" != 1 || -z "$player_3" || "$player_3" == disarmed ]] ||
+            if [[ "$JOINS" != 1 ]] ||
                ! [[ "$SATURATION_CHANNELS" =~ ^[1-9][0-9]{16,19}(,[1-9][0-9]{16,19}){2}$ ]]; then
-              echo "::error::saturation needs joins=1, S3 and three additional staging voice IDs"; exit 1
+              echo "::error::saturation needs joins=1 and three additional staging voice IDs"; exit 1
             fi
             MUSIC_SMOKE_CHANNEL_ID+=",$SATURATION_CHANNELS"
             if [[ $(tr ',' '\n' <<< "$MUSIC_SMOKE_CHANNEL_ID" | sort -u | wc -l) != 4 ]]; then exit 1; fi
+            if [[ -z "$reserved01_token" || -z "$s3_listener_token" ]]; then
+              echo "::error::saturation needs Reserved01 and S3 listener credentials"; exit 1
+            fi
+            IFS=, read -r -a rooms <<< "$MUSIC_SMOKE_CHANNEL_ID"
             pool=3
           else
             listener_token=$player_2
@@ -112,22 +120,30 @@ jobs:
           MUSIC_SMOKE_AUTH=$(openssl rand -hex 32)
           echo "::add-mask::$MUSIC_SMOKE_AUTH"
           export MUSIC_SMOKE_AUTH
-          # Keep the key and qualification inside the job's timeout.
-          minutes=115
-          if [[ "$pool" == 3 ]]; then minutes=20; fi
-          deadline=$(( $(date +%s) + minutes * 60 ))
-          # A one-room join keeps S2 off Cloudflare and uses it as the runner's listener.
-          MUSIC_BOT_TOKEN_1=$player_1 MUSIC_BOT_TOKEN_2=$player_2 MUSIC_BOT_TOKEN_3=$player_3 \
+          deadline=$(( $(date +%s) + 115 * 60 ))
+          # Slot 3 exercises contention without starting Discord playback.
+          # S3 stays on the runner as a listener for slot 2.
+          MUSIC_BOT_TOKEN_1=$player_1 MUSIC_BOT_TOKEN_2=$player_2 MUSIC_BOT_TOKEN_3=disarmed \
             jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1, MUSIC_BOT_TOKEN_2, MUSIC_BOT_TOKEN_3, MUSIC_GUILD_ID, MUSIC_SMOKE_CHANNEL_ID}' > "$scratch/secrets.json"
+          identify_bot() {
+            printf 'header = "Authorization: Bot %s"\n' "$1" | \
+              curl --config - --silent --fail --max-time 10 https://discord.com/api/v10/users/@me 2> /dev/null | \
+              jq -er 'select(.bot == true) | .id | select(test("^[1-9][0-9]{16,19}$"))'
+          }
+          player_1_id=$(identify_bot "$player_1")
           if [[ "$pool" == 1 ]]; then
             # The listener counts only media from S1's own announced SSRC.
-            MUSIC_LISTEN_FOR=$(printf 'header = "Authorization: Bot %s"\n' "$player_1" | \
-              curl --config - --silent --fail --max-time 10 https://discord.com/api/v10/users/@me 2> /dev/null | jq -er '.id')
-            if ! [[ "$MUSIC_LISTEN_FOR" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
-            export MUSIC_LISTEN_FOR
-            docker build --quiet --file ../crates/music-worker/Dockerfile --tag two-music-listener .. > /dev/null
+            export MUSIC_LISTEN_FOR="$player_1_id"
+          else
+            player_2_id=$(identify_bot "$player_2")
+            reserved01_id=$(identify_bot "$reserved01_token")
+            s3_listener_id=$(identify_bot "$s3_listener_token")
+            if [[ $(printf '%s\n' "$player_1_id" "$player_2_id" "$reserved01_id" "$s3_listener_id" | sort -u | wc -l) != 4 ]]; then
+              echo "::error::saturation needs four distinct bot identities"; exit 1
+            fi
           fi
-          unset player_1 player_2 player_3
+          docker build --quiet --file ../crates/music-worker/Dockerfile --tag two-music-listener .. > /dev/null
+          unset player_1 player_2
           # workers.dev is on only for this armed upload; the disarm upload uses
           # the committed config, which turns it off again.
           python3 - <<'PY'
@@ -138,6 +154,17 @@ jobs:
           section = section.replace("\nworkers_dev = false\n", "\nworkers_dev = true\n")
           Path("music.qualify.toml").write_text(f"{head}\n[env.staging]\n{section}\n[env.production]\n{rest}")
           PY
+          # Start the saturation key's lifetime after the receiver build. It
+          # needs time for the platform upload, listener joins and the probe.
+          if [[ "$pool" == 3 ]]; then
+            voice_status=$(printf 'header = "Authorization: Bot %s"\n' "$s3_listener_token" | \
+              curl --config - --silent --max-time 10 --max-filesize 4096 --output "$scratch/s3-voice" \
+                --write-out '%{http_code}' "https://discord.com/api/v10/guilds/$MUSIC_GUILD_ID/voice-states/@me")
+            if [[ "$voice_status" != 404 ]] || ! jq -e '.code == 10065' "$scratch/s3-voice" > /dev/null; then
+              echo "::error::S3 is in voice or its idle state could not be verified"; exit 1
+            fi
+            deadline=$(( $(date +%s) + 30 * 60 ))
+          fi
           echo "uploaded=true" >> "$GITHUB_OUTPUT"
           npx --no-install wrangler deploy --config music.qualify.toml --env staging --keep-vars --containers-rollout=immediate \
             --secrets-file "$scratch/secrets.json" --var "MUSIC_POOL_SIZE:$pool" --var "MUSIC_SMOKE_EXPIRES_AT:$(( deadline * 1000 ))" \
@@ -158,11 +185,34 @@ jobs:
           done
           sleep 15
           if [[ "$pool" == 3 ]]; then
+            trap 'docker stop --time 15 music-listener-1 music-listener-2 > /dev/null 2>&1 || true; docker rm music-listener-1 music-listener-2 > /dev/null 2>&1 || true; rm -r -- "$scratch"' EXIT
+            start_pool_listener() {
+              MUSIC_DISCORD_TOKEN=$1 MUSIC_CHANNEL_ID=$2 MUSIC_LISTEN_FOR=$3 MUSIC_ROLE=listen \
+                MUSIC_LISTEN_SECONDS=$(( deadline - $(date +%s) )) docker run --detach --name "music-listener-$4" --network host \
+                --env MUSIC_DISCORD_TOKEN --env MUSIC_ROLE --env MUSIC_GUILD_ID --env MUSIC_CHANNEL_ID --env MUSIC_LISTEN_SECONDS --env MUSIC_LISTEN_FOR \
+                two-music-listener > /dev/null
+            }
+            start_pool_listener "$reserved01_token" "${rooms[0]}" "$player_1_id" 1
+            start_pool_listener "$s3_listener_token" "${rooms[1]}" "$player_2_id" 2
+            unset reserved01_token s3_listener_token
+            for slot in 1 2; do
+              for (( try = 1; ; try++ )); do
+                if [[ $(docker inspect --format '{{.State.Running}}' "music-listener-$slot") == true &&
+                      $(docker logs "music-listener-$slot" 2> /dev/null | grep -c '"music listener ready"') -gt 0 ]]; then break; fi
+                if (( try >= 12 )); then echo "::error::listener $slot never joined its room"; exit 1; fi
+                sleep 5
+              done
+            done
             status=$(printf 'header = "Authorization: Bearer %s"\n' "$MUSIC_SMOKE_AUTH" | \
               curl --config - --silent --max-time 420 --max-filesize 8192 --output "$scratch/receipt" \
-                --write-out '%{http_code}' --request POST "https://$worker/smoke" 2> /dev/null)
+                --write-out '%{http_code}' --request POST "https://$worker/smoke?receive=2" 2> /dev/null)
             echo "saturation: HTTP $status"
-            python3 ../scripts/ci/music_gate.py saturation "$status" < "$scratch/receipt" | tee -a "$GITHUB_STEP_SUMMARY"
+            for slot in 1 2; do
+              docker stop --time 15 "music-listener-$slot" > /dev/null
+              docker logs "music-listener-$slot" 2> /dev/null | grep '^{"listener"' | head -c 1025 > "$scratch/listener-$slot"
+            done
+            python3 ../scripts/ci/music_gate.py saturation "$status" "${rooms[0]}" "$scratch/listener-1" \
+              "${rooms[1]}" "$scratch/listener-2" < "$scratch/receipt" | tee -a "$GITHUB_STEP_SUMMARY"
             exit
           fi
           # Real playback always has a listener, and DAVE keys a group only once a second

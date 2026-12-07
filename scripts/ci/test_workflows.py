@@ -266,7 +266,7 @@ DEPLOY_MARKERS = (
 # The staging-only qualification upload (deploy-music-staging.yml) is pinned the same way.
 MUSIC_GRAPHS = {
     "deploy-music-production.yml": "bc41444e38fa1be12a4e498f222445c28c7dbc664ceb5e14b8c48af84198e17b",
-    "deploy-music-staging.yml": "e67e61981b7e62e8107745d19a36dd46069e9931cffda63cc129286dd304efe9",
+    "deploy-music-staging.yml": "5427379eb95c929e7f40d6d0e31418e4deda7684050137c974f1e78948c0adb4",
 }
 PRODUCTION_RECOVERY_GRAPH = "21e0c934d0cb40745d6753f336080b8e91f1f5497b83410906883d5c5f5371f1"
 PRODUCTION_INTERRUPTED_GRAPH = "e1d6eaeb8149e6a183834eff3a26e19b9aca0434feb9942fddc2a1e356e5e53d"
@@ -11045,11 +11045,18 @@ python3() { printf 'guard %s\\n' "$*"; return "$GUARD_STATUS"; }
         self.assertIn('--var "MUSIC_POOL_SIZE:$pool"', deploys[0]["run"])
         self.assertIn('player_2=disarmed', deploys[0]["run"])
         self.assertIn('music_gate.py saturation "$status"', deploys[0]["run"])
-        self.assertIn("secrets.MUSIC_STAGING_S3_TOKEN", deploys[0]["env"]["MUSIC_BOT_TOKEN_3"])
+        saturation = deploys[0]["run"]
+        self.assertIn("secrets.MUSIC_STAGING_RESERVED01_TOKEN", deploys[0]["env"]["POOL3_RESERVED01_TOKEN"])
+        self.assertIn("secrets.MUSIC_STAGING_S3_TOKEN", deploys[0]["env"]["POOL3_S3_TOKEN"])
+        self.assertNotIn("MUSIC_BOT_TOKEN_3", deploys[0]["env"])
+        self.assertIn('MUSIC_BOT_TOKEN_3=disarmed', saturation)
+        self.assertLess(saturation.index(".code == 10065"), saturation.index("wrangler deploy"))
+        self.assertLess(saturation.index('start_pool_listener "$s3_listener_token"'), saturation.index("/smoke?receive=2"))
+        self.assertIn('"${rooms[1]}" "$scratch/listener-2" < "$scratch/receipt"', saturation)
         self.assertLess(deploys[0]["run"].index('grep -c \'"music listener ready"\') -gt 0 ]] && break'), deploys[0]["run"].index("for (( join = 1;"))
         self.assertIn('music_gate.py "$JOINS" "$scratch/listener"', deploys[0]["run"])
         armed = deploys[0]["run"]
-        self.assertLess(armed.index("unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2 MUSIC_BOT_TOKEN_3"), armed.index("held=$(gh api"))
+        self.assertLess(armed.index("unset MUSIC_BOT_TOKEN_1 MUSIC_BOT_TOKEN_2"), armed.index("held=$(gh api"))
         join_loop = armed.split("for (( join = 1;", 1)[1]
         before_post = join_loop.split("do\n", 1)[1].split(': > "$scratch/receipt"', 1)[0]
         for running in ("true", "false"):
