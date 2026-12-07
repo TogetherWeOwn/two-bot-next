@@ -29,6 +29,11 @@ class Findings(unittest.TestCase):
         self.assertEqual(self.kinds("ALTER TABLE t RENAME TO u;"), [("drop", "t")])
         self.assertEqual(self.kinds("ALTER TABLE t ADD COLUMN c TEXT NOT NULL;"), [("not-null", "c")])
 
+    def test_unkeyworded_drop_and_column_tightening(self):
+        self.assertEqual(self.kinds("ALTER TABLE t DROP legacy;"), [("drop", "legacy")])
+        self.assertEqual(self.kinds("ALTER TABLE t ALTER COLUMN a SET NOT NULL;"), [("drop", "a")])
+        self.assertEqual(self.kinds("ALTER TABLE t ALTER COLUMN a TYPE TEXT;"), [("drop", "a")])
+
     def test_safe_statements(self):
         for sql in (
             "CREATE TABLE t (id BIGINT NOT NULL, name TEXT NOT NULL);",
@@ -38,6 +43,8 @@ class Findings(unittest.TestCase):
             "ALTER TABLE t ADD CONSTRAINT k CHECK (a IS NOT NULL);",
             "-- DROP TABLE commented;\nCREATE INDEX i ON t (a);",
             "ALTER TABLE t DROP CONSTRAINT k;",
+            "ALTER TABLE t ALTER COLUMN a DROP NOT NULL;",
+            "ALTER TABLE t ALTER COLUMN a SET DEFAULT 1;",
         ):
             self.assertEqual(self.kinds(sql), [], sql)
 

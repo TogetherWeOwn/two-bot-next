@@ -59,6 +59,12 @@ class DeployProduction(unittest.TestCase):
                      "production-soak", "release_plan", "allow_unstaged"):
             self.assertNotIn(gone, text)
 
+    def test_rollback_runs_in_its_own_job_so_a_timeout_cannot_skip_it(self):
+        jobs = self.workflow["jobs"]
+        self.assertEqual(jobs["rollback"]["needs"], "deploy")
+        self.assertNotIn("Roll back", " ".join(step.get("name", "") for step in self.deploy["steps"]))
+        self.assertIn("cancelled", jobs["rollback"]["if"])
+
     def test_migrations_apply_before_the_deploy_job(self):
         jobs = self.workflow["jobs"]
         self.assertIn("migrate_apply", jobs["deploy"]["needs"])
@@ -71,7 +77,9 @@ class Previews(unittest.TestCase):
     def test_preview_deploys_only_labeled_same_repository_prs_one_at_a_time(self):
         workflow = load("deploy-preview.yml")
         self.assertEqual(set(workflow["on"]), {"pull_request"})
-        self.assertEqual(workflow["concurrency"], {"group": "two-bot-preview", "cancel-in-progress": False})
+        self.assertNotIn("concurrency", workflow, "a workflow-level group would queue unlabeled PR events and drop a pending teardown")
+        self.assertEqual(workflow["jobs"]["deploy_preview"]["concurrency"],
+                         {"group": "two-bot-preview", "cancel-in-progress": False})
         condition = workflow["jobs"]["deploy_preview"]["if"]
         self.assertIn("head.repo.full_name == github.repository", condition)
         self.assertIn("'preview'", condition)

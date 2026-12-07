@@ -110,7 +110,14 @@ label waits behind the first.
 
 Removing the label or closing the PR runs `deploy-preview-cleanup.yml`, which
 redeploys `main` to staging — skipped while another open PR still carries the
-`preview` label, so staging is not pulled out from under it.
+`preview` label, so staging is not pulled out from under it. It restores the
+code only: the gateway stays with the last preview's ownership record until the
+next preview takes it over.
+
+The `staging` Environment's branch policy must allow `main` and
+`refs/pull/*/merge` for previews to run; the music deploy guard accepts exactly
+that pair. The preview job runs the PR's own code with staging secrets, so see
+[ci-security.md](ci-security.md#staging-deployment) for what that exposes.
 
 Staging database migrations for a preview still go through `staging-migrate.yml`
 (unchanged); the preview workflow itself only deploys the Worker and

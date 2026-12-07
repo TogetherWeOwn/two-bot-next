@@ -16,16 +16,17 @@ permissions:
   contents: read
   pull-requests: read
 
-concurrency:
-  group: two-bot-preview
-  cancel-in-progress: false
-
 jobs:
   deploy_preview:
     name: Deploy preview
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       contains(github.event.pull_request.labels.*.name, 'preview')
+    # Job-level so unlabeled PR events never take the group's pending slot,
+    # which would cancel a queued teardown from deploy-preview-cleanup.yml.
+    concurrency:
+      group: two-bot-preview
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:

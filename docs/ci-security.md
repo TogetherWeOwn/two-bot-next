@@ -348,6 +348,15 @@ production Worker script read or write. `scripts/staging_token_boundary.py`
 is the live negative test (production Workers must answer 403, staging 200);
 run it after any re-scope.
 
+Previews run the PR's own code with the `staging` Environment's secrets, so
+that Environment allows `main` and `refs/pull/*/merge`. Anyone who can push a
+branch can therefore use `STAGING_CLOUDFLARE_API_TOKEN` and the other staging
+secrets, and the Containers/Cloudchamber grant is account-wide: this token can
+still list (and, by the same grant, change) the production container
+application, which receives `DATABASE_URL` and `DISCORD_TOKEN`. Keep push
+access to trusted people and agents only; the label gates the deploy, not the
+code.
+
 There is no staging schema-drift gate or staging rollback drill workflow
 anymore. `staging-migrate.yml` still plans/applies staging migrations
 on its own dispatch (unchanged); nothing gates a Worker deploy to staging on

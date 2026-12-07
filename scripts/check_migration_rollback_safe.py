@@ -5,13 +5,17 @@ Every merge to main deploys production, and its migrations apply first, so
 the release still serving must keep working on the new schema. For each
 migration file ADDED since --base this refuses:
 
-* DROP TABLE, DROP COLUMN, RENAME COLUMN, and RENAME TO (a table rename) of a
-  name the base source (what is live) still uses outside the migration files;
+* DROP TABLE, DROP [COLUMN], RENAME COLUMN, RENAME TO (a table rename),
+  ALTER COLUMN ... TYPE and ALTER COLUMN ... SET NOT NULL of a name the base
+  source (what is live) still uses outside the migration files;
 * ADD COLUMN ... NOT NULL without a DEFAULT (old code cannot fill it).
 
 A name the base source no longer mentions was released unused, so dropping
 it is the contract step. Generic names that other code legitimately uses can
 be acknowledged in the migration with `-- rollback-safe-drop: <name>`.
+
+Only this repository's source is searched: a column that two-web-next still
+reads needs the same expand/contract care, which this check cannot see.
 """
 
 import argparse
@@ -27,7 +31,9 @@ IDENT = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)'
 QUALIFIED = rf"{IDENT}(?:\s*\.\s*{IDENT})*"
 DROP_TABLE = re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
 ALTER_TABLE = re.compile(rf"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?({QUALIFIED})\s+(.*)", re.I | re.S)
-DROP_COLUMN = re.compile(rf"\bDROP\s+COLUMN\s+(?:IF\s+EXISTS\s+)?({IDENT})", re.I)
+DROP_COLUMN = re.compile(
+    rf"\bDROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?!(?:CONSTRAINT|DEFAULT|NOT|IDENTITY|EXPRESSION)\b)({IDENT})", re.I)
+TIGHTEN_COLUMN = re.compile(rf"\bALTER\s+(?:COLUMN\s+)?({IDENT})\s+(?:SET\s+DATA\s+TYPE|TYPE|SET\s+NOT\s+NULL)\b", re.I)
 RENAME_COLUMN = re.compile(rf"\bRENAME\s+(?:COLUMN\s+)?({IDENT})\s+TO\s+{IDENT}", re.I)
 RENAME_TABLE = re.compile(r"^\s*RENAME\s+TO\b", re.I)
 ADD_COLUMN = re.compile(rf"\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?({IDENT})\s+(.*)", re.I | re.S)
@@ -75,7 +81,7 @@ def findings(sql):
         for clause in split_clauses(alter.group(2)):
             if RENAME_TABLE.match(clause):
                 found.append(("drop", table))
-            for pattern in (DROP_COLUMN, RENAME_COLUMN):
+            for pattern in (DROP_COLUMN, RENAME_COLUMN, TIGHTEN_COLUMN):
                 column = pattern.search(clause)
                 if column:
                     found.append(("drop", bare(column.group(1))))
@@ -122,7 +128,7 @@ def main(argv=None):
                 problems.append(f"{path}: new NOT NULL column {name!r} has no DEFAULT; "
                                 "add it nullable or with a default, backfill, then tighten in a later release")
             elif name not in acknowledged and used_in_base(base, name):
-                problems.append(f"{path}: drops or renames {name!r}, which the live release still uses; "
+                problems.append(f"{path}: drops, renames or tightens {name!r}, which the live release still uses; "
                                 "release the code change first, then drop it in a later release "
                                 "(or add `-- rollback-safe-drop: " + name + "` if the name only matches unrelated code)")
     for problem in problems:
