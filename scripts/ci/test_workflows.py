@@ -109,29 +109,8 @@ JOB_INVENTORY = {
 }
 # Reusable-workflow calls are allowed only to these non-deploy workflows.
 # TOG-10893 registers the read-only sbom.yml calls alongside the benchmark one.
-REUSABLE_CALLS = {("nightly.yml", "pipeline-benchmark"): "./.github/workflows/pipeline-benchmark.yml",
-                   ("deploy-production.yml", "soak"): "./.github/workflows/staging-soak.yml",
-                   ("deploy-production.yml", "release-recover"): "./.github/workflows/deploy-production-recovery.yml",
-                   ("deploy-production.yml", "release-reconcile"): "./.github/workflows/deploy-production-interrupted.yml",
-                   (STAGING_SOAK, "voice"): "./.github/workflows/voice-synthetic.yml",
-                   ("check.yml", "supply-chain"): "./.github/workflows/sbom.yml",
-                   ("release.yml", "release-sbom"): "./.github/workflows/sbom.yml",
-                   # After every staging deploy; its failure fails deploy-staging (promotion gate).
-                   ("deploy-staging.yml", "voice-synthetic"): "./.github/workflows/voice-synthetic.yml",
-                   **{(MEASUREMENT, job): MEASUREMENT_TARGET for job in MEASUREMENT_CALLS},
-                   # After every staging deploy; its failure fails deploy-staging (promotion gate).
-                   ("deploy-staging.yml", "help-embed-synthetic"): "./.github/workflows/help-embed-synthetic.yml",
-                   # SDLC separation gate: org reusable, warn mode, pinned SHA.
-                   ("test-guard.yml", "test-guard"): "TogetherWeOwn/.github/.github/workflows/test-guard.yml@8059ac2b121b63443db656b1e10e927b8af8133c",
-                   # Read-only shadow engine, pinned to the published central merge commit.
-                   ("review-rules.yml", "review-rules"): "TogetherWeOwn/.github/.github/workflows/review-rules.yml@8059ac2b121b63443db656b1e10e927b8af8133c",
-                   # SDLC 2.3 CI speed pilot, promoted: required check.yml
-                   # caller to the shared nextest lane (local path until
-                   # the central move).
-                   ("check.yml", "nextest"): "./.github/workflows/reusable-rust-nextest.yml",
-                   # Both PR-size reusables use the same reviewed org squash.
-                   ("supply-chain.yml", "pr-size-gate"): f"TogetherWeOwn/.github/.github/workflows/pr-size-gate.yml@{PR_SIZE_ORG_SHA}",
-                   ("pr-size.yml", "pr-size-weekly"): f"TogetherWeOwn/.github/.github/workflows/pr-size-weekly.yml@{PR_SIZE_ORG_SHA}"}
+REUSABLE_CALLS = {
+    **{(MEASUREMENT, job): MEASUREMENT_TARGET for job in MEASUREMENT_CALLS}}
 # The combined job runs on PR events and numbered manual dispatches. The
 # weekly tally runs on schedule and blank dispatches.
 PR_SIZE_JOB_IF = "github.event.pull_request.number || github.event_name == 'workflow_dispatch'"
@@ -5997,6 +5976,23 @@ class WorkflowTests(unittest.TestCase):
                             ValueError, r"discovery\.rs: discovered 1 of 2 ignored test functions",
                         ):
                             ignored_test_names("discovery")
+
+    def test_backfill_quarantine_matches_rust_sources(self):
+        current = {}
+        for suite in BACKFILL_QUARANTINE_SUITES:
+            current.update(ignored_test_reasons(suite))
+        self.assertEqual(backfill_quarantine_errors(BACKFILL_QUARANTINE, current), [])
+
+    def test_staging_migrate_source_checkout_does_not_persist_credentials(self):
+        steps = self.workflows["staging-migrate.yml"]["jobs"]["apply"]["steps"]
+        source = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")
+                      and s.get("with", {}).get("ref") == "${{ inputs.source_sha }}")
+        self.assertEqual(source["with"]["persist-credentials"], "false")
+
+    def test_pr_size_runs_are_serialized_per_pull_request(self):
+        concurrency = self.workflows["pr-size.yml"]["concurrency"]
+        self.assertEqual(concurrency["group"], "pr-size-${{ github.event.pull_request.number }}")
+        self.assertEqual(concurrency["cancel-in-progress"], "true")
 
     def test_backfill_quarantine_tripwire_reports_growth_shrinkage_and_untracked(self):
         pinned = {"alpha": "TOG-1", "beta": "TOG-2"}
