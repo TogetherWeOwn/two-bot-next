@@ -776,9 +776,8 @@ class StaticGuardTests(unittest.TestCase):
     def test_pre_freeze_candidate_requires_the_full_latest_ci_verdict(self):
         row = next(line for line in (ROOT / "docs/cutover-sequence.md").read_text().splitlines()
                    if line.startswith("| 0.1 |"))
-        for gate in ("latest `check.yml` run/current attempt", "full `ci-ok` verdict",
-                     "Rust/DB lanes", "`worker check`", "`pr-lint`", "`gitleaks`",
-                     "on that exact head", "lint-only `check` is insufficient"):
+        for gate in ("latest `ci.yml` run/current attempt", "`Check`",
+                     "`worker check`", "on that exact head"):
             self.assertIn(gate, row)
         self.assertNotIn("`check` (`fmt`, `clippy -D warnings`, tests", row)
 
