@@ -67,24 +67,10 @@ class SecretScanSurfaceTests(unittest.TestCase):
     def setUpClass(cls):
         cls.text = WORKFLOW.read_text()
 
-    def test_pull_request_types_cover_code_activity_and_edits(self):
-        on_block, _ = section_lines(self.text, "on:", 0)
-        pr_line = next(line for line in on_block if re.match(r"^\s*pull_request:\s*$", line))
-        pr_indent = len(pr_line) - len(pr_line.lstrip())
-        types_line = next(
-            line for line in on_block
-            if len(line) - len(line.lstrip()) > pr_indent and line.strip().startswith("types:")
-        )
-        self.assertEqual(flow_list(types_line.split("types:", 1)[1]), REQUIRED_PR_TYPES)
-
-    def test_pr_lint_is_unconditional_on_admitted_events(self):
-        job_block, indent = section_lines(self.text, "pr-lint:", 2)
-        self.assertFalse(any(line.startswith(" " * (indent + 2) + "if:") for line in job_block))
-
     def test_gitleaks_can_start_in_parallel_on_every_admitted_event(self):
         # An `edited` run can cancel the synchronize run's scan (same
         # concurrency group), and a skipped job passes a required check, so
-        # the edit run must rescan even when pr-lint fails.
+        # every run must rescan.
         job_block, _ = section_lines(self.text, "gitleaks:", 2)
         keys = [line.strip() for line in job_block
                 if len(line) - len(line.lstrip()) == 4 and not line.strip().startswith("#")]

@@ -733,7 +733,7 @@ branch protection. The existing advisory ownership policy is unchanged.
 ## Static audit exceptions
 
 Both commit-parser consumers stage the reviewed manifest and lockfile from
-`scripts/fixtures/commit-parser/` into their own `RUNNER_TEMP` directories and run
+the commit-parser fixture directory into their own `RUNNER_TEMP` directories and run
 `npm ci --ignore-scripts --no-audit --no-fund`. The fixture pins `release-please`
 17.9.0, and transitive registry tarballs carry integrity hashes. The fixture
 has no lifecycle scripts or application dependencies, and the PR-lint sparse
