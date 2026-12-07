@@ -10080,7 +10080,7 @@ for (const optIn of ["false", "true"]) {
             "production loses its environment": lambda w:
                 w["deploy-production.yml"]["jobs"]["production"].pop("environment"),
             "a non-environment job reads the pair": lambda w:
-                next(iter(w["check.yml"]["jobs"].values()))
+                next(iter(w["ci.yml"]["jobs"].values()))
                 .setdefault("env", {}).__setitem__(
                     "T", "${{ secrets.CLOUDFLARE_API_TOKEN }}"),
             # #3051: staging uses a token scoped to the staging Workers.
@@ -10111,7 +10111,7 @@ for (const optIn of ["false", "true"]) {
                 w["deploy-production.yml"]["jobs"]["production"].setdefault("env", {}).__setitem__(
                     "T", "${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}"),
             "a non-staging job reads the production probe token": lambda w:
-                next(iter(w["check.yml"]["jobs"].values())).setdefault("env", {}).__setitem__(
+                next(iter(w["ci.yml"]["jobs"].values())).setdefault("env", {}).__setitem__(
                     "T", "${{ secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN }}"),
         }
         deploy, dynamic = "staging jobs must use", "dynamic secret access"
