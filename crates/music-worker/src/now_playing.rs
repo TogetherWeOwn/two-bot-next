@@ -471,6 +471,7 @@ async fn refusal_before_the_first_card_posts_one_notice_card() {
             play: 0,
             seeks: 0,
             queued: 0,
+            queue_page: None,
             upcoming: Vec::new(),
             shuffle: false,
             loop_mode: LoopMode::Off,
