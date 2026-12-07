@@ -43,9 +43,7 @@ cross-run DB or layer cache cannot make the gate pass. Scanner errors also
 fail; no `continue-on-error` or blanket `ignore-unfixed` is allowed. The
 `verify` job validates the handed-off BOMs and retains SBOMs and JSON findings
 in the `supply-chain` Actions artifact for 14 days, including on a
-vulnerability failure. A selected scan that failed, was cancelled, or
-skipped unexpectedly fails the merge check, so scan failure cannot leave it
-green.
+vulnerability failure.
 
 ## Selection (selector is authoritative)
 
