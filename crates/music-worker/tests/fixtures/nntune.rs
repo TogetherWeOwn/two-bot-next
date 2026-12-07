@@ -15,6 +15,7 @@ use tokio::sync::Notify;
 use two_bot_music_audio::RangeReader;
 
 const MBID: &str = "10000000-0000-4000-8000-000000000001";
+const SESSION_ID: &str = "0123456789abcdef0123456789abcdef";
 const FLAC: &[u8] = include_bytes!("../../../music-audio/tests/fixtures/tone-44100.flac");
 
 #[derive(Clone)]
@@ -63,9 +64,26 @@ pub fn track() -> Track {
 }
 
 pub fn playback(audio: Audio) -> (Arc<Client>, Arc<Notify>, Arc<AtomicUsize>) {
+    playback_with_range(move || {
+        Response::builder()
+            .status(206)
+            .header(
+                "content-range",
+                format!("bytes 0-{}/{}", audio.0.len() - 1, audio.0.len()),
+            )
+            .body(audio.0.to_vec())
+            .unwrap()
+    })
+}
+
+pub fn playback_with_range(
+    range: impl Fn() -> Response<Vec<u8>> + Send + Sync + 'static,
+) -> (Arc<Client>, Arc<Notify>, Arc<AtomicUsize>) {
     let beat = Arc::new(Notify::new());
     let ended = Arc::new(AtomicUsize::new(0));
-    let client = Client::new("https://api.nntune.com", "ntk_fixture").unwrap();
+    let client = Client::new("https://api.nntune.com", "ntk_fixture")
+        .and_then(|client| client.with_session_id(SESSION_ID))
+        .unwrap();
     let notify = beat.clone();
     let count = ended.clone();
     let client = client.with_fixture(move |request| {
@@ -81,12 +99,13 @@ pub fn playback(audio: Audio) -> (Arc<Client>, Arc<Notify>, Arc<AtomicUsize>) {
                 Response::new(json!({"lease": "active", "lease_epoch": 1, "lease_expires_at": now + 45}).to_string().into_bytes())
             }
             "/v1/plays/fixture-play/end" => {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert_eq!(body, json!({"session_id": SESSION_ID, "lease_epoch": 1}));
                 count.fetch_add(1, Ordering::Relaxed);
                 Response::new(json!({"lease": "released", "lease_epoch": 1}).to_string().into_bytes())
             }
-            path if path == format!("/play/{MBID}") => Response::builder().status(206)
-                .header("content-range", format!("bytes 0-{}/{}", audio.0.len() - 1, audio.0.len()))
-                .body(audio.0.to_vec()).unwrap(),
+            path if path == format!("/play/{MBID}") => range(),
             _ => return Err(Error::Contract),
         };
         Ok(reqwest::Response::from(response))

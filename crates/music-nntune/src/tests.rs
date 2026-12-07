@@ -141,3 +141,299 @@ async fn fixed_grants_are_replaced_on_the_same_session_without_heartbeat_or_end(
     next.stop().await.unwrap();
     assert_eq!(issues.load(Ordering::Relaxed), 3);
 }
+
+async fn range_playback(replies: Vec<Result<Response, Error>>) -> (Playback, Arc<AtomicU64>) {
+    let tape = replay::load();
+    let track = tape.canary_queue().start_next().unwrap().clone();
+    let grant = Mutex::new(Some(tape.requests[0].clone()));
+    let replies = Mutex::new(replies.into_iter());
+    let attempts = Arc::new(AtomicU64::new(0));
+    let count = attempts.clone();
+    let mut client = Client::new("https://api.nntune.com", "ntk_fixture_only")
+        .and_then(|client| client.with_stream("https://stream.nntune.com", None))
+        .unwrap();
+    let stream = format!("https://stream.nntune.com/play/{}", tape.track);
+    client.capture = Some(Box::new(move |request| {
+        if request.url().path() == "/v1/plays" {
+            return Ok(grant.lock().unwrap().take().unwrap().response().unwrap());
+        }
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(request.url().as_str(), stream);
+        assert_eq!(request.headers()[header::RANGE], "bytes=3-4194306");
+        assert_eq!(
+            request.headers()[header::AUTHORIZATION],
+            "Bearer fixture_grant"
+        );
+        assert!(request.headers()[header::AUTHORIZATION].is_sensitive());
+        count.fetch_add(1, Ordering::Relaxed);
+        replies
+            .lock()
+            .unwrap()
+            .next()
+            .expect("unexpected range GET")
+    }));
+    let mut play = Playback::new(Arc::new(client));
+    play.advance(&track).await.unwrap();
+    (play, attempts)
+}
+
+fn range_reply(status: u16, headers: &[(&str, &str)], body: &'static str) -> Response {
+    let mut response = http::Response::builder().status(status);
+    for (name, value) in headers {
+        response = response.header(*name, *value);
+    }
+    response.body(body).unwrap().into()
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_failures_retry_the_same_range_and_honor_retry_after() {
+    let (mut play, attempts) = range_playback(vec![
+        Err(Error::Transport),
+        Ok(range_reply(503, &[("retry-after", "2")], "")),
+        Ok(range_reply(429, &[("retry-after", "invalid")], "")),
+        Ok(range_reply(
+            206,
+            &[("content-range", "bytes 3-6/7")],
+            "FLAC",
+        )),
+    ])
+    .await;
+    let start = TokioInstant::now();
+    assert_eq!(play.read(3).await, Ok((b"FLAC".to_vec(), 7)));
+    assert_eq!(attempts.load(Ordering::Relaxed), 4);
+    assert!((2500..2520).contains(&start.elapsed().as_millis()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_ranges_and_permanent_errors_are_not_retried() {
+    for (status, range, body) in [
+        (206, "bytes 2-6/7", "FLACC"),
+        (206, "bytes 3-5/7", "FLA"),
+        (206, "bytes 3-6/7", "FLA"),
+        (206, "bytes 3-6/7", "FLACC"),
+        (206, "bytes 3-6/*", "FLAC"),
+        (206, "bytes 3-6/+7", "FLAC"),
+        (416, "bytes */7", ""),
+        (200, "bytes 3-6/7", "FLAC"),
+        (401, "", ""),
+        (403, "", ""),
+        (404, "", ""),
+        (501, "", ""),
+    ] {
+        let response = range_reply(
+            status,
+            &[("content-range", range), ("retry-after", "0")],
+            body,
+        );
+        let (mut play, attempts) = range_playback(vec![Ok(response)]).await;
+        assert_eq!(play.read(3).await, Err(Error::Contract), "{status} {range}");
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
+    let duplicate = range_reply(
+        206,
+        &[
+            ("content-range", "bytes 3-6/7"),
+            ("content-range", "bytes 0-6/7"),
+        ],
+        "FLAC",
+    );
+    let (mut play, _) = range_playback(vec![Ok(duplicate)]).await;
+    assert_eq!(play.read(3).await, Err(Error::Contract));
+
+    let eof = range_reply(416, &[("content-range", "bytes */3")], "");
+    let (mut play, attempts) = range_playback(vec![Ok(eof)]).await;
+    assert_eq!(play.read(3).await, Ok((Vec::new(), 3)));
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_transport_failures_stop_after_three_retries() {
+    let (mut play, attempts) =
+        range_playback((0..4).map(|_| Err(Error::Transport)).collect()).await;
+    let start = TokioInstant::now();
+    assert_eq!(play.read(3).await, Err(Error::Transport));
+    assert_eq!(attempts.load(Ordering::Relaxed), 4);
+    assert!((700..720).contains(&start.elapsed().as_millis()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_after_must_fit_the_remaining_range_and_play_budgets() {
+    let (mut play, attempts) = range_playback(vec![
+        Ok(range_reply(503, &[("retry-after", "14")], "")),
+        Ok(range_reply(503, &[("retry-after", "2")], "")),
+    ])
+    .await;
+    let start = TokioInstant::now();
+    let unavailable = Err(Error::Status(StatusCode::SERVICE_UNAVAILABLE));
+    assert_eq!(play.read(3).await, unavailable);
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    assert!((14_000..14_020).contains(&start.elapsed().as_millis()));
+
+    let (mut play, attempts) =
+        range_playback(vec![Ok(range_reply(503, &[("retry-after", "6")], ""))]).await;
+    play.play.as_mut().unwrap().lease_expires_at = now() + 5;
+    let start = TokioInstant::now();
+    assert_eq!(play.read(3).await, unavailable);
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[test]
+fn retry_after_accepts_http_dates_and_bounds_overflowing_delays() {
+    let response_date = UNIX_EPOCH + Duration::from_secs(784_111_777);
+    let delay = Duration::from_secs(2);
+    let mut headers = header::HeaderMap::new();
+    headers.insert(
+        header::RETRY_AFTER,
+        header::HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
+    );
+    assert_eq!(retry_after(&headers, response_date - delay), Some(delay));
+    assert_eq!(
+        retry_after(&headers, response_date + delay),
+        Some(Duration::ZERO)
+    );
+    headers.insert(
+        header::RETRY_AFTER,
+        header::HeaderValue::from_str(&(u128::from(u64::MAX) + 1).to_string())
+            .expect("overflowing delay is a valid header"),
+    );
+    assert_eq!(
+        retry_after(&headers, response_date),
+        Some(Duration::from_secs(u64::MAX))
+    );
+}
+
+type Reply = Result<(u16, String), Error>;
+type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
+fn grant(n: u64, track: &str, ttl: u64) -> Reply {
+    let body = json!({
+        "play_id": format!("fixed-{n}"),
+        "lease_epoch": n,
+        "grant": format!("grant-{n}"),
+        "stream_url": format!("https://stream.nntune.com/play/{track}"),
+        "expires_at": now() + ttl,
+        "lease_expires_at": now() + ttl,
+        "heartbeat_interval_secs": null,
+    });
+    Ok((200, body.to_string()))
+}
+
+/// Scripted fixed-account client; `seen` records each request's path and bearer.
+fn scripted(replies: Vec<Reply>) -> (Arc<Client>, Seen) {
+    let seen = Seen::default();
+    let (log, replies) = (seen.clone(), Mutex::new(replies.into_iter()));
+    let mut client = Client::new("https://api.nntune.com", "ntk_fixture_only")
+        .and_then(|client| client.with_stream("https://stream.nntune.com", None))
+        .and_then(|client| client.with_session_id("0123456789abcdef0123456789abcdef"))
+        .unwrap();
+    client.capture = Some(Box::new(move |request| {
+        let bearer = request.headers()[header::AUTHORIZATION].to_str().unwrap();
+        log.lock()
+            .unwrap()
+            .push((request.url().path().into(), bearer.into()));
+        let (status, body) = replies.lock().unwrap().next().expect("unscripted")?;
+        let mut reply = http::Response::builder().status(status);
+        if request.url().host_str() == Some("stream.nntune.com") {
+            reply = reply.header("content-range", "bytes 0-3/4");
+        }
+        Ok(reply.body(body).unwrap().into())
+    }));
+    (Arc::new(client), seen)
+}
+
+#[tokio::test]
+async fn throttled_fixed_replacement_keeps_the_grant_and_retries_before_expiry() {
+    let track = replay::load().canary_queue().start_next().unwrap().clone();
+    let id = track.recording_mbid.clone();
+    let throttle = || Ok((429, String::new()));
+    let (client, seen) = scripted(vec![
+        grant(1, &id, 40),
+        throttle(),
+        Ok((206, "fLaC".into())),
+        throttle(),
+        grant(2, &id, 40),
+        Ok((206, "fLaC".into())),
+    ]);
+    let mut playback = Playback::new(client);
+    playback.advance(&track).await.unwrap();
+    let first_wake = playback.wake_at().unwrap();
+    assert!(first_wake < playback.play.as_ref().unwrap().latest_start());
+    let due = |playback: &mut Playback| playback.play.as_mut().unwrap().heartbeat_at = 0;
+    let flac = (b"fLaC".to_vec(), 4);
+
+    due(&mut playback);
+    playback.maintain().await.unwrap();
+    let play = playback.play.as_ref().unwrap();
+    let (retry_at, latest) = (play.heartbeat_at, play.latest_start());
+    assert!((now() + 1..=latest).contains(&retry_at) && play.grant == "grant-1");
+    playback.maintain().await.unwrap();
+    assert_eq!(playback.read(0).await.unwrap(), flac);
+
+    due(&mut playback);
+    playback.maintain().await.unwrap();
+    assert_eq!(playback.play.as_ref().unwrap().throttled, 2);
+    due(&mut playback);
+    playback.maintain().await.unwrap();
+    assert_eq!(playback.play.as_ref().unwrap().grant, "grant-2");
+    assert_eq!(playback.play.as_ref().unwrap().throttled, 0);
+    assert_eq!(playback.read(0).await.unwrap(), flac);
+    let seen = seen.lock().unwrap();
+    let paths: Vec<_> = seen.iter().map(|(path, _)| path.as_str()).collect();
+    let plays = "/v1/plays";
+    let stream = format!("/play/{id}");
+    assert_eq!(paths, [plays, plays, &stream, plays, plays, &stream]);
+    assert_eq!(seen[2].1, "Bearer grant-1");
+    assert_eq!(seen[5].1, "Bearer grant-2");
+}
+
+#[tokio::test]
+async fn fixed_replacement_fails_closed_once_it_cannot_retry_before_expiry() {
+    let track = replay::load().canary_queue().start_next().unwrap().clone();
+    let id = track.recording_mbid.clone();
+    let cases: [(u64, Reply, Error); 6] = [
+        // Throttled after the lease expired, or too late to finish before it.
+        (0, Ok((429, String::new())), Error::Busy),
+        (TIMEOUT, Ok((429, String::new())), Error::Busy),
+        (TIMEOUT + 1, Ok((429, String::new())), Error::Busy),
+        // Server errors and ambiguous transport failures are never retried.
+        (
+            40,
+            Ok((503, String::new())),
+            Error::Status(StatusCode::SERVICE_UNAVAILABLE),
+        ),
+        (
+            40,
+            Ok((500, String::new())),
+            Error::Status(StatusCode::INTERNAL_SERVER_ERROR),
+        ),
+        (40, Err(Error::Transport), Error::Transport),
+    ];
+    for (remaining, reply, expected) in cases {
+        let (client, seen) = scripted(vec![grant(1, &id, 40), reply]);
+        let mut playback = Playback::new(client);
+        playback.advance(&track).await.unwrap();
+        let play = playback.play.as_mut().unwrap();
+        play.heartbeat_at = 0;
+        play.lease_expires_at = now() + remaining;
+        assert_eq!(playback.maintain().await, Err(expected), "{remaining}");
+        assert!(playback.play.is_none() && playback.wake_at().is_none());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(playback.read(0).await, Err(Error::Closed));
+    }
+}
+
+#[test]
+fn nntune_client_logs_nothing() {
+    let source = include_str!("lib.rs").split("#[cfg(test)]").next().unwrap();
+    for sink in [
+        "tracing",
+        "log::",
+        "println!",
+        "eprintln!",
+        "dbg!",
+        "write!",
+    ] {
+        assert!(!source.contains(sink), "{sink}");
+    }
+}

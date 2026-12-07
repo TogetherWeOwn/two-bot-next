@@ -488,7 +488,7 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
     assert_eq!(
         legacy_rows(pool, GUILD_ID).await?,
         Vec::new(),
-        "lifted restrictions leave the legacy mirror"
+        "apply never writes the retired legacy tables"
     );
     assert_eq!(
         store.snapshot(42).await?,
@@ -521,25 +521,13 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
     store.apply(GUILD, &config, &restore_expected).await?;
     let before = store.snapshot(GUILD).await?;
     assert_eq!(before, config);
-    // Apply mirrors the restrictions into the legacy tables, so the previous
-    // binary's `/export` shows the same after a backout.
-    let mirrored: Vec<(String, Option<String>)> = config
-        .settings
-        .command_roles
-        .iter()
-        .flat_map(|restriction| {
-            let roles: Vec<Option<String>> = if restriction.role_ids.is_empty() {
-                vec![None]
-            } else {
-                restriction.role_ids.iter().cloned().map(Some).collect()
-            };
-            roles
-                .into_iter()
-                .map(move |role| (restriction.command.clone(), role))
-        })
-        .collect();
-    assert!(!mirrored.is_empty(), "fixture restricts a command");
-    assert_eq!(legacy_rows(pool, GUILD_ID).await?, mirrored);
+    // The fixture restricts a command, and that restriction lives only in the
+    // gate's store: apply writes nothing to the retired legacy tables (#1934).
+    assert!(
+        !config.settings.command_roles.is_empty(),
+        "fixture restricts a command"
+    );
+    assert_eq!(legacy_rows(pool, GUILD_ID).await?, Vec::new());
     let rows_before = config_rows(pool, GUILD_ID).await?;
     let mut bad_creator = alternate(&config);
     bad_creator.creators[0].first_number = 0; // CHECK first_room_number >= 1

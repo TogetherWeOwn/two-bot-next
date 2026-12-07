@@ -942,10 +942,14 @@ impl OnboardingRuntime {
             return Ok(());
         }
         let from_start = component_id(interaction) == Some(START_BUTTON_ID);
-        let kind = match (from_start, config.gates.mode) {
-            (true, OnboardingMode::Session) => Some(PickerKind::Session),
-            (true, OnboardingMode::Legacy | OnboardingMode::Anchor) => Some(PickerKind::Games),
-            (false, _) => reopen_kind(interaction),
+        let default_kind = match config.gates.mode {
+            OnboardingMode::Session => PickerKind::Session,
+            OnboardingMode::Legacy | OnboardingMode::Anchor => PickerKind::Games,
+        };
+        let kind = if from_start {
+            Some(default_kind)
+        } else {
+            reopen_kind(interaction, default_kind)
         };
         let Some(kind) = kind else {
             return self
@@ -1478,15 +1482,17 @@ impl OnboardingRuntime {
     }
 }
 
-/// Extract the `kind` option of a `/reopen` slash invocation. `None` covers
-/// a missing option, a non-string value and an unknown kind: all three get
-/// the same private guidance naming both valid choices.
-fn reopen_kind(interaction: &Interaction) -> Option<PickerKind> {
+/// Use the mode's picker for a bare slash invocation and refuse malformed options.
+fn reopen_kind(interaction: &Interaction, default_kind: PickerKind) -> Option<PickerKind> {
     let InteractionData::ApplicationCommand(data) = interaction.data.as_ref()? else {
         return None;
     };
-    let value = data.options.iter().find(|option| option.name == "kind")?;
-    match &value.value {
+    let option = match data.options.as_slice() {
+        [] => return Some(default_kind),
+        [option] if option.name == "kind" => option,
+        _ => return None,
+    };
+    match &option.value {
         CommandOptionValue::String(kind) if kind == "games" => Some(PickerKind::Games),
         CommandOptionValue::String(kind) if kind == "session" => Some(PickerKind::Session),
         _ => None,

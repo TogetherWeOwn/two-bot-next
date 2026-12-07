@@ -112,7 +112,7 @@ use two_bot_core::{
         OverwriteTarget as TextOverwriteTarget, TextChannelPlan, VoiceRoomFacts,
         DEFAULT_TEXT_CHANNEL_NAME, MAX_TEXT_CHANNEL_NAME_CHARS,
     },
-    voice_utilities::{invite_render, is_valid_invite_code, myroom_render, ping_render},
+    voice_utilities::{invite_render, is_valid_invite_code, myroom_render, ping_render, MyRoom},
     voice_vote_kick::{
         VoteBallot, VoteCancellation, VoteClock, VoteKickCore, VoteKickError, VoteKickRef,
         VoteKickStatus, VoteKickUpdate, VoteProgress, VoteRoomFacts,
@@ -3979,15 +3979,15 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         rooms
     }
 
-    /// The member's currently owned live rooms for `/myroom`, as channel
-    /// references in channel order. `None` unless live evidence is
+    /// The member's currently owned live rooms for `/myroom`, in channel
+    /// order with capacity facts. `None` unless live evidence is
     /// authoritative (gateway connected, snapshot ready, worker not halted),
     /// matching `kick_room_of`: a disconnected or just-loaded worker may
     /// track rooms Discord no longer has, so it must not call them live.
     /// Ownership is the current `owner_id`, never the original creator; a
     /// channel absent from this one live snapshot (already deleted on
-    /// Discord) is excluded. Channel references only — no privacy label or
-    /// ACL classification is part of this read.
+    /// Discord) is excluded. Each connected account occupies one seat, so the
+    /// count includes bots and members with unknown identity.
     /// An empty list can include a joinable creator from the same snapshot.
     /// Pure in-memory read: no store, queue or Discord touch.
     fn live_myrooms(&self, member: Snowflake) -> Option<MyRoomsReply> {
@@ -3995,23 +3995,37 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         if !live.ready || self.halted {
             return None;
         }
-        let mut rooms: Vec<Snowflake> = self
+        let mut rooms: BTreeMap<_, _> = self
             .rooms
             .iter()
-            .filter(|(channel, room)| {
-                room.owner_id == member && live.channels.contains_key(channel)
+            .filter(|(_, room)| room.owner_id == member)
+            .filter_map(|(&channel_id, _)| {
+                let channel = live.channels.get(&channel_id)?;
+                let room = MyRoom {
+                    channel_id,
+                    connected: 0,
+                    user_limit: channel.user_limit,
+                };
+                Some((channel_id, room))
             })
-            .map(|(channel, _)| *channel)
             .collect();
-        rooms.sort_unstable();
-        let creator_lobby = if rooms.is_empty() && may_create_room(&self.access) {
-            self.joinable_creator_lobby(&live, member)
-        } else {
-            None
-        };
+        if rooms.is_empty() {
+            let creator_lobby = may_create_room(&self.access)
+                .then(|| self.joinable_creator_lobby(&live, member))
+                .flatten();
+            return Some(MyRoomsReply {
+                rooms: Vec::new(),
+                creator_lobby,
+            });
+        }
+        for state in live.members.values() {
+            if let Some(room) = state.channel_id.and_then(|id| rooms.get_mut(&id)) {
+                room.connected += 1;
+            }
+        }
         Some(MyRoomsReply {
-            rooms,
-            creator_lobby,
+            rooms: rooms.into_values().collect(),
+            creator_lobby: None,
         })
     }
 
@@ -6043,7 +6057,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             }
             return self.dispatch_voice_status(now_ms).await;
         };
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         match action.action.clone() {
             RoomAction::CreateRoom {
                 name,
@@ -7371,7 +7385,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         companion: TextCompanion,
         plan: &TextChannelPlan,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         let text_channel_id = companion.text_channel_id;
         match self.store.add_companion(&companion).await {
@@ -7503,7 +7517,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         member_id: Snowflake,
         grant: bool,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         let known = self
             .companions
@@ -7762,7 +7776,10 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
     }
 }
 
-fn elapsed_ms(now_ms: u64, started: Instant) -> u64 {
+/// Actor clock at the moment a write answered. `started` is a tokio instant so
+/// a paused-time test advances it only with virtual time: a std instant leaks
+/// real wall time into the retry deadline and makes a slow runner miss it.
+fn elapsed_ms(now_ms: u64, started: tokio::time::Instant) -> u64 {
     now_ms.saturating_add(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
 }
 
@@ -8141,8 +8158,8 @@ enum ActorCommand {
         decision: JoinDecisionCommand,
         reply: oneshot::Sender<JoinReply>,
     },
-    /// Read-only `/myroom`: the member's currently owned live room channel
-    /// references and an eligible creator lobby for an empty list.
+    /// Read-only `/myroom`: capacity for the member's currently owned live
+    /// rooms and an eligible creator lobby for an empty list.
     /// Answered from live worker state only; never touches the store.
     MyRooms {
         member: Snowflake,
@@ -8150,11 +8167,11 @@ enum ActorCommand {
     },
 }
 
-/// One `/myroom` worker answer: owned live channel references in channel
+/// One `/myroom` worker answer: owned live rooms with capacity in channel
 /// order, or one eligible creator lobby when the caller owns no live room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MyRoomsReply {
-    pub rooms: Vec<Snowflake>,
+    pub rooms: Vec<MyRoom>,
     pub creator_lobby: Option<Snowflake>,
 }
 

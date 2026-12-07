@@ -21,6 +21,27 @@ mod website_event_age_acceptance_tests;
 
 const HOME_RANK_FIXTURE: &str = "prospect=11,member=12,soldier=13,veteran=14,legend=15";
 
+#[test]
+fn rank_deadlines_follow_every_tenth_counter_deadline() {
+    for sample in [0, 1_296, u64::MAX] {
+        let [(counter_kind, counter, counter_offset), (rank_kind, rank, rank_offset), (events_kind, events, events_offset)] =
+            website_tick_schedules(sample, 2_500);
+        assert!(matches!(counter_kind, Kind::Counter));
+        assert!(matches!(rank_kind, Kind::Rank));
+        assert!(matches!(events_kind, Kind::Events));
+        assert_eq!(counter, Duration::from_millis(LIVE_COUNTER_INTERVAL_MS));
+        assert_eq!(rank, Duration::from_millis(RANK_SNAPSHOT_INTERVAL_MS));
+        assert_eq!(events, Duration::from_millis(SCHEDULED_EVENTS_INTERVAL_MS));
+        assert_eq!(events_offset, Duration::from_millis(2_500));
+        assert!(rank_offset <= Duration::from_secs(5));
+        for tick in 0..144 {
+            let counter_deadline = counter_offset + counter * (tick * 10);
+            let rank_deadline = rank_offset + rank * tick;
+            assert_eq!(rank_deadline - counter_deadline, Duration::from_secs(1));
+        }
+    }
+}
+
 fn renamed_home_rank_roles() -> Value {
     json!({"id": LIVE_GUILD_ID, "roles": [
         {"id": "11", "name": "Prospect", "managed": false},
@@ -126,12 +147,12 @@ async fn home_rank_tick_publishes_renamed_roles_and_refuses_nonnested_roster() {
             .bind(LIVE_GUILD_ID).bind((9100 + index).to_string()).bind(start).execute(pool).await.unwrap();
     }
 
+    let mut first_page: Vec<_> = (1..1000).map(|id| member(id, true, &[])).collect();
+    first_page.push(member(1000, false, &["11", "12", "13", "14", "15"]));
     let mock = MockRest::start(
         vec![
-            ScriptedResponse::json(
-                200,
-                json!([member(1000, false, &["11", "12", "13", "14", "15"])]),
-            ),
+            ScriptedResponse::json(200, json!(first_page)),
+            ScriptedResponse::json(200, json!([member(1001, false, &[])])),
             ScriptedResponse::json(200, renamed_home_rank_roles()),
             ScriptedResponse::json(200, json!([member(1000, false, &["15"])])),
             ScriptedResponse::json(200, renamed_home_rank_roles()),
@@ -140,21 +161,23 @@ async fn home_rank_tick_publishes_renamed_roles_and_refuses_nonnested_roster() {
     )
     .await;
     let rest = executor(&mock);
-    let observation = Mutex::new(());
+    let observation = ObservationLane::default();
     let (_shutdown, receiver) = watch::channel(false);
     let config = RankLadderConfig::for_guild(LIVE_GUILD_ID, Some(HOME_RANK_FIXTURE), true);
 
-    snapshot_once(
-        Kind::Rank,
-        pool,
-        &rest,
-        LIVE_GUILD_ID,
-        &observation,
-        &receiver,
-        config,
-    )
-    .await
-    .unwrap();
+    let (counter, rank) = tokio::join!(
+        biased;
+        run_once(Kind::Counter, pool, &rest, LIVE_GUILD_ID, &observation, &receiver, false),
+        snapshot_once(Kind::Rank, pool, &rest, LIVE_GUILD_ID, &observation, &receiver, config),
+    );
+    counter.unwrap();
+    rank.unwrap();
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3, "one two-page scan and one guild read");
+    assert_eq!(
+        discord_route(&requests[2].path),
+        format!("/guilds/{LIVE_GUILD_ID}")
+    );
     let read = || {
         sqlx::query_as::<_, (String, i32, String)>(
         "SELECT s.rank_key, s.member_count, s.snapshot_at FROM rank_snapshots s JOIN rank_ladder r USING (rank_key) WHERE s.guild_id=$1 AND s.rank_key='legend' AND r.role_id='15'",
@@ -178,7 +201,16 @@ async fn home_rank_tick_publishes_renamed_roles_and_refuses_nonnested_roster() {
     );
     assert_eq!(read().await.unwrap(), before);
     let requests = mock.requests();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
+    let member_route = format!("/guilds/{LIVE_GUILD_ID}/members");
+    for (index, after) in [(0, "after=0"), (1, "after=1000"), (3, "after=0")] {
+        let path = &requests[index].path;
+        assert_eq!(discord_route(path), member_route);
+        let (_, query) = path.split_once('?').unwrap();
+        let mut params: Vec<_> = query.split('&').collect();
+        params.sort_unstable();
+        assert_eq!(params, [after, "limit=1000"]);
+    }
     assert!(requests.iter().all(|request| request.method == "GET"));
     mock.shutdown().await;
     fixture
@@ -326,7 +358,7 @@ async fn tick(
     pool: &PgPool,
     rest: &ActionExecutor,
     guild: &str,
-    observation: &Mutex<()>,
+    observation: &ObservationLane,
 ) -> Result<(), ErrorClass> {
     // Tests exercise the permitted path by default; the refused-identity path
     // goes through `tick_gated` with the real fence decision.
@@ -338,7 +370,7 @@ async fn tick_gated(
     pool: &PgPool,
     rest: &ActionExecutor,
     guild: &str,
-    observation: &Mutex<()>,
+    observation: &ObservationLane,
     rank_heal: bool,
 ) -> Result<(), ErrorClass> {
     let (_stop, shutdown) = watch::channel(false);
@@ -665,7 +697,7 @@ async fn three_website_ticks_publish_rows_and_fail_closed() {
     let pool = fixture.pool().clone();
     apply_web_contract(&pool).await.unwrap();
     let guild = "2222";
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
 
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let rest = governed_executor(
@@ -703,7 +735,6 @@ async fn three_website_ticks_publish_rows_and_fail_closed() {
     ]});
     let mock = MockRest::start(
         vec![
-            ScriptedResponse::json(200, members.clone()),
             ScriptedResponse::json(200, members),
             ScriptedResponse::json(200, roles.clone()),
             ScriptedResponse::json(200, json!([event()])),
@@ -806,7 +837,7 @@ async fn three_website_ticks_publish_rows_and_fail_closed() {
         .await
         .unwrap();
     assert_eq!(rows, 0, "valid empty response clears mirror");
-    assert_eq!(mock.requests().len(), 8);
+    assert_eq!(mock.requests().len(), 7);
     // The production constructor joins the same lane even for a mock proxy.
     let guarded = governed_executor(
         "synthetic-job-test-token",
@@ -837,7 +868,7 @@ async fn three_website_ticks_publish_rows_and_fail_closed() {
         .await,
         Err(ErrorClass::Rest)
     );
-    assert_eq!(mock.requests().len(), 8, "held job must not reach HTTP");
+    assert_eq!(mock.requests().len(), 7, "held job must not reach HTTP");
     mock.shutdown().await;
     for query in [
         "SELECT human_member_count_at FROM guild_counters WHERE guild_id=$1",
@@ -1272,7 +1303,7 @@ fn rank_tick_self_heals_non_cumulative_ladder_and_publishes() {
                 {"id":"14","name":"Veteran","position":4},
                 {"id":"15","name":"Legend","position":5},
             ]});
-            let observation = Arc::new(Mutex::new(()));
+            let observation = Arc::new(ObservationLane::default());
             // A genuinely invalid ladder still fails closed: Legend missing,
             // nothing granted, nothing published. This control stays on the
             // scripted queue and runs before the freshness assertions.
@@ -1473,7 +1504,7 @@ fn rank_tick_refused_identity_sends_no_put() {
                 ScriptedResponse::status(500),
             )
             .await;
-            let observation = Arc::new(Mutex::new(()));
+            let observation = Arc::new(ObservationLane::default());
             assert_eq!(
                 tick_gated(Kind::Rank, &pool, &executor(&mock), guild, &observation, false).await,
                 Err(ErrorClass::Configuration)
@@ -1522,7 +1553,7 @@ async fn concurrent_publications_keep_newest_counter(pool: &PgPool, roles: Value
         ScriptedResponse::status(500),
     )
     .await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let rank = {
         let pool = pool.clone();
         let rest = executor(&mock);
@@ -1706,7 +1737,7 @@ async fn rank_tick_missing_rung_names_the_rung_and_writes_nothing() {
         ScriptedResponse::status(500),
     )
     .await;
-    let observation = Mutex::new(());
+    let observation = ObservationLane::default();
     let case = "rank-tick-missing-rung";
     let outcome = tick(Kind::Rank, &pool, &executor(&mock), guild, &observation)
         .instrument(tracing::info_span!("rank_diagnostic", capture_case = case))
@@ -1857,7 +1888,7 @@ async fn rank_tick_wrong_identity_with_nested_roles_fails_closed() {
         panic!("unexpected mock Discord route: {} {route}", request.method);
     })
     .await;
-    let observation = Arc::new(Mutex::new(()));
+    let observation = Arc::new(ObservationLane::default());
     let outcome = tick(Kind::Rank, &pool, &executor(&mock), guild, &observation).await;
     assert!(outcome.is_err(), "misbound nested evidence fails closed");
     let requests = mock.requests();
@@ -1974,7 +2005,7 @@ async fn run_events_tick_raw(wire: Vec<u8>) -> (Result<(), ErrorClass>, usize) {
         &pool,
         &executor(&mock),
         "2222",
-        &Mutex::new(()),
+        &ObservationLane::default(),
         &shutdown,
         false,
     )

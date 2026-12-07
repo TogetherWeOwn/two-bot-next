@@ -258,12 +258,20 @@ production drill record.
 
 ## Automatic promotion
 
-A green staging commit reaches production with nobody dispatching it. The
-workflow starts on every completed `deploy-staging` run and every completed
-`check` run on `main`, and once daily as a backstop (a missed trigger, an
-expired hold, an incident pause). Staging and CI finish in either order on the
-same commit (on 10-20 staging went green ~23 minutes before CI, and 12 promotions
-in a row refused), so whichever finishes last promotes and the earlier one skips.
+Keep `PRODUCTION_AUTO_PROMOTE_DISABLED=true` while Statbot capture is live.
+Dispatch `statbot capture budget` while the staged release commit is the head
+of protected `main`. After the run and its `capture-budget` job succeed on
+attempt 1, dispatch `deploy-production` from protected `main` with the full
+release `sha`, `enable_statbot_capture=true`, and the numeric run ID as
+`statbot_budget_run_id`. Keep the other
+inputs at their defaults, including `takeover=true` and `cutover_hold=false`.
+The protected rollback restores the pinned Worker version and container image
+together, including their capture bindings.
+
+While Statbot capture is off, a green staging commit reaches production
+unprompted. The workflow starts on every completed `deploy-staging` run on
+`main`, and daily as a backstop for a missed trigger, expired hold or incident
+pause. Staging admits the tested CI image before deploying current source.
 An automatic run is exactly the empty-`sha` manual dispatch — the commit of
 the latest successful staging deploy — with takeover on, so the owned probes
 can certify it. Every guard still applies to it, including the exact-SHA staging
@@ -273,12 +281,9 @@ promotes (see [the synthetic runbook](synthetic-user-flow.md#promotion-prerequis
 These skips keep it green while deploying nothing:
 
 - the triggering staging run did not succeed (`staging-not-green`);
-- the triggering `check` run did not succeed (`ci-not-green`) or was not a
-  push to `main` (`ci-not-push`);
-- CI finished on a commit that is not the latest successful staging deploy
-  (`staging-pending`): the staging completion promotes it;
-- `check.yml` is still running on the target (`ci-pending`): its completion
-  promotes it (a completed red CI still refuses);
+- the current `check.yml` attempt is still running on the target
+  (`ci-pending`); the daily backstop retries and a completed red CI still
+  refuses;
 - the dedicated automatic-promotion disable is set (see below);
 - the hold variable is still in the future (see below);
 - the target is already live: production `/readyz` already reports the SHA;
@@ -295,18 +300,12 @@ job, emits a warning, and uploads the JSON artifact
 the job exposes `outcome` and `reason` outputs too. Watchers must inspect this
 named job/check (or its receipt), not count successful workflow runs as
 successful deploys. For example, the jobs API for a run shows a completed
-`production promotion skipped (staging-pending)` check when CI finished first;
-that is a deferral, not a rollout. Alert on repeated deferrals without a newer
+`production promotion skipped (ci-pending)` check when a new CI attempt
+started during staging. Alert on repeated deferrals without a newer
 verified production revision; `live` and `older-than-live` are intentional
 no-ops. These markers do not waive gates or turn a failed gate green. An actual
 rollout still needs the successful `production` job, immutable promotion
 evidence and a matching live `/readyz` revision.
-
-Both completion triggers are necessary: removing `check` loses the wake when
-staging finishes first; removing `deploy-staging` loses it when CI finishes
-first. A `ci-pending` or `staging-pending` run alone does not establish a
-promotion deadlock. Inspect the later completion's run and its gates before
-changing trigger routing. No staging-poll retry loop is needed.
 
 Otherwise the `soak` job takes the canonical `staging-lifecycle` lock,
 acquires a 40-minute run/attempt grant for the guarded SHA and proves readiness
@@ -382,8 +381,7 @@ Non-expiring disable: the repository variable
 `PRODUCTION_AUTO_PROMOTE_DISABLED` is the durable replacement for an
 expiry-only hold. Only the exact value `true` disables automatic promotion;
 any other value (including unset/empty) is off. With it set, an automatic
-run that otherwise passes the guard — both the `workflow_run` completions
-(`deploy-staging`, `check`) and the daily schedule backstop — skips green
+run that otherwise passes the guard skips green
 before the soak with reason `auto-promote-disabled` (a guard refusal stays
 red and deploys nothing, as before), and the pre-deploy `recheck` re-reads
 it after the gates/soak so a disable set before that checkpoint still
@@ -1087,17 +1085,13 @@ accepted observation, the refusal names the last wait class in fixed vocabulary 
 rollout from an application-config lag. A different same-SHA build still refuses.
 The production event ID is not restamped into the image.
 
-Rollback and explicitly authorized live-SHA recovery remain independent of
-artifact retention. Only live-SHA recovery builds a fresh image. Its rendered
-config sets `image_vars` on the production container: `BOT_BUILD_REVISION` is
-the guarded 40-character lowercase hexadecimal SHA, `BOT_BUILD_ID` is
-`<run id>-<run attempt>`: exactly two non-empty decimal components, each at most
-20 digits and 64 characters total, and `BOT_DEPLOY_ID` is the deploy ID
-`YYYY.MM.DD.N+sha7` (see below). Wrangler passes all three to `docker build` as
-build arguments, the Rust binary compiles them in, and `/readyz` reports them as
-`build_revision`, `build_id` and `deploy_id`. No value is secret. The SHA comes from the
-guard, not `GITHUB_SHA`: a dispatch runs on the head of `main`, which can be
-newer than the commit being deployed.
+Live-SHA recovery uses the verified main CI runtime archive for the guarded
+SHA and stamps this run's `build_id` and `deploy_id` in the image. Recovery
+builds from source through `image_vars` if the SHA predates the archive
+producer or the verified attempt's archive is missing or expired. Any other
+archive verification failure stops recovery. If a partial rerun omitted
+`container smoke`, rerun all jobs on the same main push before dispatching.
+Rollback uses its existing production snapshot and digest.
 
 Production renders its own config instead of calling `staging_rollout.py
 prepare`. That path also snapshots the staging Cloudflare application and
@@ -1121,6 +1115,12 @@ equals this run's `<run id>-<run attempt>`, **and** its `deploy_id` equals this
 run's deploy ID: the build ID and deploy ID prove the intended container serves,
 not a previous build of the same SHA still draining. Rollback mode checks the revision
 only, because the serving version was built by an older run.
+The `/readyz` field `statbot_capture_active` requires a ready gateway and both
+configured capture writers to have committed a batch in this process and lost none
+since. Each writer commits an empty batch at startup, so a quiet guild is active
+without member traffic once the database accepts writes. A drained or aborted
+writer, a queue overflow, a closed queue or a failed write makes it inactive
+until the next restart.
 
 | `/readyz` answer | Result |
 |---|---|
@@ -1190,7 +1190,15 @@ and `sha` set to the full 40-character lowercase candidate commit.
    child run ID; a missing ID refuses without redispatch or guessing "latest".
 2. Waits up to 70 minutes for that run, including queue time. The initial
    lookup of the exact child run can retry twice on HTTP 404, 500, 502, 503
-   or 504, with delays of 5 and 10 seconds. A timeout does
+   or 504, with delays of 5 and 10 seconds. Every later read (polling, jobs,
+   artifacts) repeats twice, with the same delays, on HTTP 500, 502, 503, 504
+   or a request that got no HTTP answer, then fails `github_request_transient_failure`
+   (`github_transport_failure` when the wrapper's own pipe or 45-second limit trips); other
+   statuses fail `github_request_failed_no_retry` at once. The dispatch is
+   never repeated. The child's admission step refuses a queued proof only when `main`
+   advanced past the workflow head with a change outside `crates/` and `docs/`
+   (`Staging dispatch superseded by main`): queue time behind a normal staging
+   deploy alone does not fail it. A timeout does
    not cancel the child: inspect the exact `child_run_id` in the wrapper log
    and its staging outcome without redispatching. The snapshot, deploy and
    rollout readiness steps must pass, the injected error-rate gate must fail,
@@ -1444,10 +1452,12 @@ satisfy the staging-first check, so promotion still needs a `staging` action upl
 | `staging` | Uploads the SHA to `two-music-staging`. Default to pool 0 with public routing disabled. Set `staging_interactions` to enable pool 2 and its signed Discord interactions on the staging Workers.dev hostname while production has never held the shared apps. |
 | `production` | Staging must serve the SHA from a successful first-attempt `staging` run of this workflow. Before arming a production pool, the guard requires that staging version to serve pool 0 and checks Cloudflare for a current stopped record for every known staging player. Then uploads the SHA to `two-music-production`. |
 | `drain` | Production must already serve the SHA, uploaded by a `production` or `drain` run of this workflow (even one that failed after uploading), so drain never ships new code. CI is not rechecked, so a later CI rerun cannot block rollback. Redeploys it with `MUSIC_POOL_SIZE` 0: renewals are refused and every identity's container exits. Confirm in Cloudflare that every music container has exited. |
+| `catalogue-staging`, `catalogue-production` | Compares the music service's intended fingerprint with a fresh, complete service-account sweep and the published search index on the serving SHA. Records the three counts and digests. |
 
-Production ships dormant: `MUSIC_POOL_SIZE = "0"` is committed, and two-bot's
-`TWO_MUSIC_ENABLED = "0"` is required in `[env.production.vars]` by
-`check-env-bindings.py`. Production secrets (`MUSIC_CONTROL_HMAC`,
+The initial active production pool has one player. Two-bot declares
+`TWO_MUSIC_ENABLED` in `[env.production.vars]`. `check-env-bindings.py`
+requires the production `MusicControl` service binding when Music is enabled.
+Production secrets (`MUSIC_CONTROL_HMAC`,
 `NNTUNE_API_KEY`, `NNTUNE_API_BASE`, `NNTUNE_ACCESS_CLIENT_ID`,
 `NNTUNE_ACCESS_CLIENT_SECRET`, `NNTUNE_STREAM_ORIGIN`, `MUSIC_GUILD_ID`, `MUSIC_BOT_TOKEN_n`,
 `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n`) are Worker secrets. A production deploy
@@ -1470,7 +1480,7 @@ and before its qualifying upload. After the last write, dispatch
 production) for the SHA that should be served, and confirm it verifies that
 SHA at 100% before any promotion or drain. If the Worker must stay drained,
 that SHA must commit `MUSIC_POOL_SIZE = "0"`: `production` serves the
-committed pool, so re-uploading a drained SHA that commits 3 restores pool 3.
+committed pool, so re-uploading a drained SHA with a nonzero pool restores it.
 
 | Secret | Value |
 |---|---|
@@ -1478,18 +1488,30 @@ committed pool, so re-uploading a drained SHA that commits 3 restores pool 3.
 | `MUSIC_STAGING_RESERVED01_TOKEN`, `MUSIC_STAGING_S3_TOKEN` | Protected `staging` Environment secrets for the two saturation listeners. The qualification runner verifies S3 is out of voice before arming, keeps both tokens off the Worker, and checks for a positive DAVE receive count from the allocated player in each of the first two rooms. The third and fourth rooms exercise capacity and slot reuse. |
 | `LISTENBRAINZ_TOKEN` | Optional token for the community ListenBrainz account. Leave it unset to disable now-playing and public play history. |
 | `MUSIC_GUILD_ID` | The guild of that environment (`MUSIC_STAGING_GUILD_ID` for staging). |
+| `MUSIC_PLACEHOLDER_IMAGE_URL` | Approved HTTPS fallback artwork. The playback card requires this slot even when the music service returns a track cover. |
 | `MUSIC_CONTROL_HMAC` | 64 lowercase hex characters, the same value on two-bot of that environment. Two-bot's music routes turn on only when it also has `TWO_MUSIC_ENABLED = "1"` and the `MUSIC_CONTROL` binding, so the key alone changes nothing. |
-| `NNTUNE_API_BASE` | `https://nntune.com` |
-| `NNTUNE_ACCESS_CLIENT_ID`, `NNTUNE_ACCESS_CLIENT_SECRET` | NNTune's Cloudflare Access service token for the music bot. NNTune's API sits behind Access until launch, so a call without the pair gets a 302 to the Access login page. Set both or neither. Blank or whitespace values are refused. |
-| `NNTUNE_STREAM_ORIGIN` | NNTune's stream Worker origin, `https://stream.nntune.com`. It is separate from the API origin. |
-| `NNTUNE_API_KEY` | The NNTune service-account key (`ntk_…`). NNTune issues it. Until it is set, catalogue sync fails closed and retries every minute. |
+| `MUSIC_CATALOGUE_HMAC` | 64 lowercase hex characters, shared with the matching protected GitHub Environment. Set it before the SHA-tagged upload used for coverage. |
+| `NNTUNE_API_BASE` | The music service's API origin. |
+| `NNTUNE_ACCESS_CLIENT_ID`, `NNTUNE_ACCESS_CLIENT_SECRET` | The music service's Cloudflare Access service token for the music bot. Its API sits behind Access until launch, so a call without the pair gets a 302 to the Access login page. Set both or neither. Blank or whitespace values are refused. |
+| `NNTUNE_STREAM_ORIGIN` | The music service's stream Worker origin. It is separate from the API origin. |
+| `NNTUNE_API_KEY` | The music service's service-account key (`ntk_…`). The music service issues it. Until it is set, catalogue sync fails closed and retries every minute. |
 
-NNTune delivers its values (key, Access pair, API base and stream origin) to
+The music service delivers its values (key, Access pair, API base and stream origin) to
 the operator secure store; copy them into these slots unchanged. A playback
-container receives the NNTune variables only when the whole set is present
+container receives the music service variables only when the whole set is present
 and valid, otherwise none of them, so fixture playback never runs with a
-partial credential. NNTune's default plan allows three concurrent streams and
+partial credential. The music service's default plan allows three concurrent streams and
 no billing, which matches the largest pool (`MUSIC_POOL_SIZE` 3).
+
+**Catalogue coverage.** Set `MUSIC_CATALOGUE_ORIGIN` to the Worker HTTPS origin
+in each protected Environment. Use distinct `MUSIC_CATALOGUE_HMAC` keys for staging
+and production, set before uploading the SHA that will serve the probe.
+Rehearse on staging Workers.dev while `staging_interactions` is enabled. The probe
+works at pool zero and needs a fresh full sweep and index scan within 590 seconds.
+
+Dispatch from protected main with the serving `sha` and the music service's independent
+`expected_catalogue` as `count:sha256`. Count unique playable recording MBIDs and
+hash their sorted lowercase ASCII, each followed by LF. Retain the passing run.
 
 For a staging playback proof, install the staging secrets first and use the
 same `MUSIC_CONTROL_HMAC` on `two-bot-next-staging`. Deploy the staging
@@ -1505,33 +1527,56 @@ Clear the Discord endpoint URLs when handing off the apps.
 
 1. `production-migrate.yml` for the music migration, then reapply the role
    plan; `two-bot db roles verify` must read 0.
-2. `deploy-music-production.yml` `staging`, then `production`, with one SHA:
-   the dormant music Worker exists before two-bot binds to it. Invite the three
-   apps to the production guild; set the production Worker secrets and its
-   public route (custom domain, not in the checked-in config). Leave the
-   Interactions Endpoint URLs on staging: with pool 0, `/interactions/<n>`
-   answers 404, so Discord's validation PING would fail.
-3. A reviewed two-bot change adds the production `MUSIC_CONTROL` binding;
-   `deploy-production.yml` ships it with `TWO_MUSIC_ENABLED = "0"`.
-4. Confirm the NNTune production prerequisites, the published privacy page and
-   the production `MusicBot` container config (a reviewed change).
+2. Qualify Discord playback and controls against the production music service in staging
+   while production has no Music Worker and the source pool remains zero.
+   Drain staging and verify current stopped records for every known player.
+   If Cloudflare has lost a player's record, repeat the protected rehearsal
+   and drain while staging can still arm.
+3. Keep the two-bot Music flag off while provisioning the dormant production
+   Music Worker. With staging disarmed, use `deploy-music-production.yml`
+   `staging` then `production` at the same reviewed pool-zero SHA.
+4. Confirm identity 1's guild install. Set the production Worker secrets and
+   public route, and verify the music service's production prerequisites. Set the
+   Discord interaction endpoint after the production pool is armed.
+   Coordinate privacy publication in the same release window.
 5. Hand the apps over with staging `MUSIC_POOL_SIZE` 0 and staging routing
-   disabled. The promotion guard matches Cloudflare instance readback to the
-   serving staging `MusicBot` namespace. Confirm stopped records after the
-   protected playback rehearsal while staging can still arm the players. If
-   Cloudflare has lost a player's record, repeat the protected rehearsal and
-   drain while staging can still arm. Keep production at pool 0 until every
-   known player has a stopped record.
-6. Activate in two reviewed changes. First, production `MUSIC_POOL_SIZE = "3"`
-   via `staging` then `production` with one SHA; point the Interactions
-   Endpoint URLs at the production route (Discord PINGs each). Second,
-   `TWO_MUSIC_ENABLED = "1"` (the checker changes with it) via
-   `deploy-production.yml`; the first playback must start its container, else
-   roll back. Watch for 30 minutes.
+   disabled. Clear the staging Discord interaction endpoints. The promotion
+   guard matches current stopped records to every known player in the serving
+   staging `MusicBot` namespace. Keep production at pool 0 until those
+   records pass on the exact staging upload used for promotion.
+6. Activate in two reviewed changes. First, deploy the production container and
+   `MUSIC_POOL_SIZE = "1"` through `staging` then `production` using the same
+   SHA. Point identity 1's Interactions Endpoint URL at the production route
+   and confirm the Discord validation PING. Verify that the preceding bot
+   release is serving with Music off and that both production Workers have
+   the matching Music signing key. Then merge the production `MUSIC_CONTROL`
+   binding and `TWO_MUSIC_ENABLED = "1"` and deploy through
+   `deploy-production.yml`. Find an admitted track and verify that playback
+   starts the container and reaches the guild. Watch for at least 30 minutes
+   and through the first runs of scheduled work. Roll back on a regression.
 
-**First-launch rollback:** roll two-bot back to its version with
-`TWO_MUSIC_ENABLED = "0"`, run `drain` on the live music SHA, then commit
-`MUSIC_POOL_SIZE = "0"`. The three app identities stay provisioned.
+Run `catalogue-production` on the serving Music SHA and retain the three counts
+and digests. Search for a new ingest and confirm audible playback in the guild.
+
+**First-launch rollback:** verify `PRODUCTION_AUTO_PROMOTE_DISABLED=true`
+before dispatching the rollback and set it to `true` if needed. Restore the
+two-bot version with `TWO_MUSIC_ENABLED = "0"`, run `drain` on the live Music
+SHA, and confirm the player has exited. Keep automatic promotion disabled and
+hold explicit forward deploys until `main` again declares
+`TWO_MUSIC_ENABLED = "0"` and `MUSIC_POOL_SIZE = "0"`. Identity 1 stays
+provisioned for a later rollout.
+
+**Lyrics activation.** Set `TWO_MUSIC_LYRICS_ENABLED` only at the GitHub
+Environment level for `staging` or `production`. The protected Music and
+two-bot uploads pass `0` unless that setting is `1`. The Lyrics button and
+`/music lyrics` also require a build that includes the lyrics views and
+forwards the setting to the bot container. After qualifying that build and
+verifying the music service's production lyrics endpoint, set the variable to `1` for
+the intended Environment and deploy both Workers through their protected
+workflows, with the Music Worker first. Explicit dispatches can reuse qualified
+source SHAs when the protected workflows admit them. Record the setting and
+both serving version IDs. If a redeploy fails, use the protected recovery path
+and verify both effective flags before closing out.
 
 ## 48-hour watch log (TOG-9699)
 

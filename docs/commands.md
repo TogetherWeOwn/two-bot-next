@@ -61,6 +61,9 @@ Use `/help` in Discord for this server's last confirmed publication and
 `/help command:rank` for one published command. Help is private and does not run
 the selected command or guarantee that the caller is authorized to use it.
 
+In TWO, `/next-event` privately links the first event you can open from the next
+five in the mirror after checking Discord's schedule, membership and channel access.
+
 The [staging E2E matrix](staging-e2e-command-matrix.md) and saved publication JSON
 fixtures remain independent authored contracts. Neither a generated reference nor
 those offline expectations claim a live staging observation.

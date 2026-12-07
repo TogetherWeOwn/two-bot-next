@@ -1,4 +1,10 @@
-# Docs map
+# two-bot-next docs
+
+## Using Owen
+
+- [User guide](./user/README.md)
+- [Install](./user/install.md)
+- [FAQ](./user/faq.md)
 
 ## References
 
@@ -20,7 +26,7 @@
 ## Operations
 
 - [Handoff](handoff.md)
-- [Current state](plans/current-state-2026-11.md)
+- [Status](plans/current-state-2026-11.md)
 - [Runbook](runbook.md)
 - [Observability](runbook-observability.md)
 - [Metrics](metrics.md)
@@ -31,12 +37,13 @@
 - [Capture](deferred-capture-poison.md)
 - [Backups](backup.md)
 - [Backfill](backfill-runbook.md)
+- [Statbot](statbot.md)
 - [Deploy preflight](preflight.md)
-- [Prod deploy](production-deploy.md)
+- [Deploy](production-deploy.md)
 - [Releases](releases.md)
-- [Gradual promote](gradual-promote-caller.md)
+- [Promote](gradual-promote-caller.md)
 - [Logging](logging.md)
-- [Log volume guard](log-volume-guard.md)
+- [Log volume](log-volume-guard.md)
 - [Event catalog](observability-event-catalog.md)
 - [Pool gauge](pool-gauge-ownership.md)
 - [Ops dashboard](ops-dashboard.md)
@@ -305,3 +312,28 @@
 - [Threat model](threat-model.md)
 - [Wiring gates](command-wiring-security.md)
 - [Rejection telemetry](rejection-telemetry.md)
+
+
+---
+
+## Working on two-bot-next
+
+Start with the [development runbook](./operations/00_development.md),
+[contribution policy](../CONTRIBUTING.md), and [trademark policy](../TRADEMARK.md).
+
+Internal docs preserve architectural decisions, trust boundaries, conventions, and cross-cutting
+traps that the source alone does not explain. Most code changes do not need an internal
+documentation update. Follow the [documentation rules](../AGENTS.md#documentation) before adding
+anything.
+
+### Internals (in reading order)
+
+- [00 · Glossary](./internals/00_glossary.md)
+- [01 · Architecture](./internals/01_architecture.md)
+- [15 · Testing](./internals/15_testing.md)
+- [17 · Scripts](./internals/17_scripts.md)
+
+### Runbooks
+
+- [00 · Development and local builds](./operations/00_development.md)
+- [03 · Release](./operations/03_release.md)

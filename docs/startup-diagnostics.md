@@ -112,6 +112,17 @@ fresh `run_id`, so one run's events share a `run_id` and a start-to-ready time i
 events per query: keep windows under a few minutes around a deploy. Lines logged before
 the JSON format (`logging.md`) arrive as one ANSI-coloured text message each.
 
+`startup_phase_finished` lines report `duration_ms` for feature, checkpoint and voice
+pool opens, voice lobby state, boot checkpoint and funnel state, custom-command
+context, and onboarding identity. Timers cover attempts that return an error. Read
+the failure class for the outcome. The row staging feature-pool timer includes
+its lane migrations.
+Pool opens overlap, as do the checkpoint and funnel reads with Discord context setup.
+Use the timestamps and `run_id` to locate time on the startup path instead of adding
+all durations. For cold resume, measure from `http_listening` to `cold resume
+committed; requesting voice snapshot via identify`. The later `ready` event marks the
+fresh Identify checkpoint and should be measured separately.
+
 ## Gateway bootstrap and the send lane
 
 After a start, `custom_commands_init_failed` or `gateway_runtime_failed` within

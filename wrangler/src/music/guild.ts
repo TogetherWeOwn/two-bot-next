@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
+import type { Catalogue } from "./index.ts";
 import { cardMessage, MARKER, sendCard, addLyricsButton, type CardResult, type CardUpdate } from "./card.ts";
 import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
@@ -8,13 +9,16 @@ import { fetchLyrics, fetchLyricsForDisplay, followLyrics, lyricPage, lyricsEnab
 import { listenMetadata, playbackUuid, type PlaybackReport } from "./listen.ts";
 import { hasListenBrainzToken, Scrobbler } from "./scrobbler.ts";
 import { SNOWFLAKE } from "./discord-ids.ts";
-import type { DiscordFollowups } from "./discord-followups.ts";
+import { notifyOps } from "./ops-alert.ts";
+import type { DiscordFollowups, FollowupOutcome } from "./discord-followups.ts";
 import { canManageQueue, historyPage, historyRequest, queueComponents, queueControl, trackTitle } from "./history.ts";
 
 export { SNOWFLAKE } from "./discord-ids.ts";
 
 export interface MusicEnv extends LyricsEnv {
   DISCORD_FOLLOWUPS: Service<DiscordFollowups>;
+  CATALOGUE: DurableObjectNamespace<Catalogue>;
+  MUSIC_SIMILAR_AUTOPLAY?: string;
   LISTENBRAINZ_TOKEN?: string;
   MUSIC_HISTORY?: string;
   MUSIC_DJ_ROLE_ID?: string;
@@ -44,14 +48,34 @@ type Card = {
   message: string | null; ended: number; failures: number; cursor: string | null; scan: number | null; alerted: number; proofs: number;
 };
 
-/** A cleanup failure with a fixed reason code, safe to log. */
-class CleanupError extends Error {}
+/** A cleanup failure with a fixed reason code, safe to log; a 429 carries its Retry-After in ms (0 when malformed). */
+class CleanupError extends Error {
+  readonly retryAfter: number | undefined;
+  constructor(reason: string, retryAfter?: number) {
+    super(reason);
+    this.retryAfter = retryAfter;
+  }
+}
 function fail(reason: string): never {
   throw new CleanupError(reason);
+}
+// A Retry-After longer than this is malformed: the existing backoff applies instead.
+const MAX_RETRY_AFTER_S = 24 * 60 * 60;
+/** Discord's Retry-After as ms: decimal seconds, positive and at most a day; otherwise undefined. */
+export function retryAfterMs(header: string | null): number | undefined {
+  if (header === null || !/^\d{1,6}(?:\.\d{1,3})?$/.test(header)) return undefined;
+  const seconds = Number(header);
+  return seconds > 0 && seconds <= MAX_RETRY_AFTER_S ? Math.ceil(seconds * 1000) : undefined;
+}
+/** Fails `<label>_429` with Discord's valid Retry-After, or 0 so the existing backoff applies. Consumes the body. */
+async function rateLimited(label: string, response: Response): Promise<never> {
+  await response.body?.cancel();
+  throw new CleanupError(`${label}_429`, retryAfterMs(response.headers.get("retry-after")) ?? 0);
 }
 export const SETTINGS_ROUTE = "/internal/settings/v2";
 export const LEGACY_SETTINGS = "/internal/settings";
 type AutoplayMode = "off" | "similar" | "radio";
+type ActiveAutoplay = Exclude<AutoplayMode, "off">;
 // Preserve the two legacy switch values. Older Workers also read 2 as disabled.
 const AUTOPLAY_SETTING = { off: 0, radio: 1, similar: 2 } as const;
 export type MusicSettings = {
@@ -87,6 +111,8 @@ export const ENDED = "This player has ended.";
 export const STALE = "This card is out of date. Use the newest one.";
 export const NOT_LISTENING = "Join the player's voice channel to use its controls.";
 export const UNAVAILABLE = "The player couldn't take that right now. Try again.";
+export const HISTORY_OFF = "History isn't turned on for this server yet.";
+export const DJ_ONLY = "Only a DJ, server manager, or sole listener can manage the queue.";
 
 export function poolSize(env: MusicEnv): number {
   return /^[0-3]$/.test(env.MUSIC_POOL_SIZE ?? "") ? Number(env.MUSIC_POOL_SIZE) : 0;
@@ -117,7 +143,7 @@ function snowflakeAt(time: number): string {
 }
 
 // A card button's custom_id, as `Control::parse` in music-core card_message.rs accepts it.
-const CONTROL = /^twm:([a-z0-9]{20}):(\d{1,20}):(?:previous|play|pause|skip|stop|queue|shuffle|loop|favorite)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):(\d{1,20}):(?:previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|browse|settings)$/;
 const MAX_REVISION = 2n ** 64n - 1n; // a u64
 
 /** True when a component tree has a card button (type 2) for `marker`. */
@@ -431,10 +457,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const now = Date.now();
     if (!this.#claimPress(press, now)) return null;
     const button = control(press.customId);
-    const queue = queueControl(press.customId) ?? (button?.action === "queue" && this.env.MUSIC_HISTORY === "1"
-      ? { marker: button.marker, card: press.message, action: "q1" } : undefined);
+    const queue = queueControl(press.customId);
     const marker = queue?.marker ?? button?.marker, message = queue?.card ?? press.message;
-    if (!marker || (queue && this.env.MUSIC_HISTORY !== "1")) return ENDED;
+    if (!marker) return ENDED;
+    if (queue && this.env.MUSIC_HISTORY !== "1" && queue.action !== "reverse_queue" && queue.action !== "clear_queue") return HISTORY_OFF;
     const live = (epoch?: number) => this.#rows<Slot & { card_message: string | null }>(
       `SELECT slots.*, cards.message AS card_message FROM slots
        LEFT JOIN cards ON cards.identity = slots.identity AND cards.epoch = slots.epoch AND cards.marker = ? AND cards.ended IS NULL
@@ -483,7 +509,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     }
     if (action !== "clear_history" && action !== "clear_queue" && action !== "reverse_queue") return UNAVAILABLE;
     const mutate = async () => {
-      if (!await canManageQueue(this.env, press, signal)) return "Only a DJ, server manager, or sole listener can manage the queue.";
+      if (!await canManageQueue(this.env, press, signal)) return DJ_ONLY;
       if (signal.aborted || !isLiveCard(epoch)) return ENDED;
       const cutoff = Date.now() * 1_000;
       const response = action === "clear_history" ? await historyRequest(this.env, guild, { action: "clear" }, signal)
@@ -509,19 +535,36 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return now < press.until && this.#rows("INSERT INTO presses VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING id", press.id, press.until).length === 1;
   }
 
-  /** Start an ephemeral view only for a live card and a member in its voice channel. */
-  async lyricView(press: Press, token: string): Promise<void> {
+  /** Report the initial ephemeral edit to the HTTP caller while the live view continues here. */
+  async lyricView(press: Press, token: string): Promise<FollowupOutcome | undefined> {
     const { guild, identity, channel, user, message } = press;
     const app = this.env[`MUSIC_BOT_APP_${identity}`];
     if (!app || !lyricsEnabled(this.env) || !this.#claimPress(press)) return;
-    const edit = (text: string, initial = true) => this.env.DISCORD_FOLLOWUPS.editLyrics(app, token, text, initial);
     const marker = press.customId.split(":")[1] ?? "";
     const [slot] = this.#rows<Slot>(`SELECT slots.* FROM slots JOIN cards USING (identity, epoch, channel)
       WHERE identity = ? AND channel = ? AND marker = ? AND message = ? AND ended IS NULL
       AND expires > ? AND stopping = 0 AND identity <= ?`, identity, channel, marker, message, Date.now(), poolSize(this.env));
-    if (!slot) { await edit(ENDED); return; }
     const key = `${identity}:${user}`;
-    if (this.#lyricViews.has(key) || this.#lyricViews.size >= 8) { await edit(LYRICS_UNAVAILABLE); return; }
+    let settleInitial: (outcome: FollowupOutcome | undefined) => void = () => {};
+    const first = new Promise<FollowupOutcome | undefined>((resolve) => { settleInitial = resolve; });
+    const edit = async (text: string, initial: boolean) => {
+      if (!initial) return this.env.DISCORD_FOLLOWUPS.editLyrics(app, token, text, false);
+      try {
+        const outcome = await this.env.DISCORD_FOLLOWUPS.editLyricsOutcome(app, token, text);
+        settleInitial(outcome);
+        return outcome === "success";
+      } catch {
+        settleInitial("rpc_failure");
+        throw new Error("lyrics follow-up RPC failed");
+      }
+    };
+    // A playback failure before the first edit makes the fallback the initial delivery.
+    // Later fallbacks preserve the first result already reported to the caller.
+    const fallback = () => edit(LYRICS_UNAVAILABLE, true).catch(() => false);
+    if (!slot || this.#lyricViews.has(key) || this.#lyricViews.size >= 8) {
+      await edit(slot ? LYRICS_UNAVAILABLE : ENDED, true).catch(fallback);
+      return first;
+    }
     this.#lyricViews.add(key);
     this.ctx.waitUntil((async () => {
       const bot = this.#bot(identity);
@@ -532,11 +575,16 @@ export class GuildMusic extends DurableObject<MusicEnv> {
           identity, room.epoch, Date.now(), poolSize(this.env));
         return live ? readPosition(await bot.lyricPosition(room, Math.min(live.expires!, Date.now() + 2_500))) : null;
       }, edit, press.until + 9 * MINUTE); // End one minute before Discord's 15-minute token expiry.
-    })().catch(() => edit(LYRICS_UNAVAILABLE).catch(() => false)).finally(() => this.#lyricViews.delete(key)));
+    })().catch(fallback).finally(() => {
+      settleInitial(undefined);
+      this.#lyricViews.delete(key);
+    }));
+    return first;
   }
 
   async #play(body: Uint8Array): Promise<Response> {
-    const reply = (status: number) => new Response(null, { status, headers: { "cache-control": "no-store" } });
+    const headers = { "cache-control": "no-store" };
+    const reply = (status: number) => new Response(null, { status, headers });
     let data;
     try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)); }
     catch { return reply(400); }
@@ -550,19 +598,31 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         || requested_at_ms > Date.now() + 5_000))
       || !Number.isSafeInteger(expires) || expires > Date.now() + PLAY_WINDOW_MS) return reply(400);
     if (expires <= Date.now()) return reply(408);
-    if (!poolSize(this.env) || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
+    const pool = poolSize(this.env);
+    if (!pool || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
     try {
       const metadata = await listenMetadata(this.env, recording);
       const duration = metadata?.durationMs;
       if (duration === undefined || !Number.isSafeInteger(duration) || duration <= 0 || duration > 20 * MINUTE) return reply(422);
       if (expires <= Date.now()) return reply(408);
       const grant = await this.lease(guild, channel);
-      if ("busy" in grant) return reply(409);
+      if ("busy" in grant) {
+        // Confirm capacity after allocation: expired, stopping and draining leases can also deny a grant.
+        const now = Date.now();
+        const { occupied } = this.sql.exec<{ occupied: number }>(
+          `SELECT count(*) AS occupied FROM slots WHERE identity <= ? AND channel IS NOT NULL
+             AND expires > ? AND stopping = 0 AND NOT EXISTS (SELECT 1 FROM slots WHERE channel = ?)`,
+          pool, now, channel).one();
+        // The relay strips 4xx bodies. Only 204 acknowledges an enqueue.
+        if (occupied === pool && expires > now) return Response.json({ kind: "pool_busy" }, { headers });
+        return reply(409);
+      }
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE identity = ? AND channel = ? AND epoch = ? AND expires > ? AND stopping = 0",
         grant.identity, channel, grant.epoch, Date.now());
       if (!slot) return reply(409);
-      return reply(await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration,
-        Math.min(expires, slot.expires!), play_next, requested_at_ms));
+      const result = await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration,
+        Math.min(expires, slot.expires!), play_next, requested_at_ms);
+      return result === "already_queued" ? Response.json({ kind: result }, { headers }) : reply(result);
     } catch { return reply(503); }
   }
 
@@ -586,7 +646,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       if (typeof guild !== "string" || typeof channel !== "string" || !SNOWFLAKE.test(channel)
         || typeof member !== "string" || !SNOWFLAKE.test(member) || !command
         || (action === "queue" || lyrics ? !Number.isSafeInteger(page) || page < 1 || page > 100 : page !== undefined)
-        || !Number.isSafeInteger(expires) || expires > Date.now() + SESSION_WINDOW_MS) return reject(400);
+        || !Number.isSafeInteger(expires) || expires > Date.now() + SESSION_WINDOW_MS
+        || command.action === "remove_mine" && command.invoked_at_ms >= expires) return reject(400);
       if (expires <= Date.now()) return reject(408);
       this.#bind(guild);
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE channel = ?", channel);
@@ -671,22 +732,22 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       autoplay_mode, accent: row.accent };
   }
 
-  autoplayRevision(identity: number, epoch: number): number | null {
-    return this.#autoplayRevision(identity, epoch, Date.now() + 1);
+  autoplayRevision(identity: number, epoch: number, mode: ActiveAutoplay = "radio"): number | null {
+    return this.#autoplayRevision(identity, epoch, Date.now() + 1, mode);
   }
 
-  #autoplayRevision(identity: number, epoch: number, expires: number): number | null {
+  #autoplayRevision(identity: number, epoch: number, expires: number, mode: ActiveAutoplay): number | null {
+    if (mode !== "radio" && (mode !== "similar" || this.env.MUSIC_SIMILAR_AUTOPLAY !== "1")) return null;
     if (!this.#rows("SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires >= ? AND identity <= ?",
       identity, epoch, expires, poolSize(this.env)).length) return null;
-    // Similar has no candidates until the local catalogue picker is wired.
-    return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = ?", AUTOPLAY_SETTING.radio)[0]?.revision ?? null;
+    return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = ?", AUTOPLAY_SETTING[mode])[0]?.revision ?? null;
   }
 
-  admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string): number | null {
+  admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string, mode: ActiveAutoplay = "radio"): number | null {
     this.#bind(guild);
     const expires = Date.now() + AUTOPLAY_TURN_MS;
     if (typeof attempt !== "string" || !/^[0-9a-f]{32}$/.test(attempt) || typeof revision !== "number"
-      || this.#autoplayRevision(identity, epoch, expires) !== revision || this.#switchWriters || this.#autoplayTurn()) return null;
+      || this.#autoplayRevision(identity, epoch, expires, mode) !== revision || this.#switchWriters || this.#autoplayTurn()) return null;
     this.sql.exec("INSERT OR REPLACE INTO autoplay_turn VALUES (1, ?, ?, ?, ?)", identity, epoch, attempt, expires);
     return expires;
   }
@@ -788,7 +849,15 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", now + retryDelay(card.failures + 1, now - card.ended), card.marker);
     }
     await this.#arm();
-    for (const card of cards) await this.#cleanCard(card, now);
+    // A rate-limited identity waits out Discord's Retry-After before its next request.
+    const limited = new Map<number, number>();
+    for (const card of cards) {
+      const until = limited.get(card.identity);
+      if (until === undefined) {
+        const limit = await this.#cleanCard(card, now);
+        if (limit !== undefined) limited.set(card.identity, limit);
+      } else this.sql.exec("UPDATE cards SET due = max(due, ?) WHERE marker = ?", until, card.marker);
+    }
   }
 
   /**
@@ -796,7 +865,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
    * user in the channel carrying the exact marker, scanning history from the
    * create boundary to the scan's start.
    */
-  async #cleanCard(card: Card, now: number) {
+  /** Returns when a rate-limited identity may next call Discord, or undefined if it was not rate limited. */
+  async #cleanCard(card: Card, now: number): Promise<number | undefined> {
     const token = this.env[`MUSIC_BOT_TOKEN_${card.identity}`];
     try {
       if (!token) fail("unconfigured");
@@ -807,6 +877,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         const response = await discord(token, `/channels/${card.channel}/messages/${id}`, "DELETE");
         if (response.status === 204) return;
         // Already gone only on Discord's Unknown Message or Unknown Channel; any other 404 is retried.
+        if (response.status === 429) await rateLimited("delete", response);
         if (!await gone(response, UNKNOWN_MESSAGE, UNKNOWN_CHANNEL)) fail(`delete_${response.status}`);
       };
       if (card.message) {
@@ -863,8 +934,16 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         console.error(JSON.stringify({ event: "music_card_cleanup_exhausted", failures, state: card.state,
           reason: error instanceof CleanupError ? error.message : "unexpected" }));
       }
+      // A valid Retry-After, counted from the 429's arrival, only ever extends the backoff; malformed timing keeps it.
+      const wait = error instanceof CleanupError ? error.retryAfter : undefined;
+      const limit = wait === undefined ? undefined : Date.now() + wait;
       this.sql.exec("UPDATE cards SET failures = ?, alerted = ?, due = ? WHERE marker = ?",
-        failures, Number(exhausted || card.alerted === 1), now + retryDelay(failures, now - card.ended), card.marker);
+        failures, Number(exhausted || card.alerted === 1), Math.max(now + retryDelay(failures, now - card.ended), limit ?? 0), card.marker);
+      // After the retry is recorded: a refused alert never holds up cleanup. An undelivered one is reported again on the next daily retry.
+      if (exhausted && !card.alerted && !await notifyOps(this.env, "music_card_cleanup_exhausted")) {
+        this.sql.exec("UPDATE cards SET alerted = 0 WHERE marker = ?", card.marker);
+      }
+      return limit;
     }
   }
 
@@ -872,6 +951,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   async #read(token: string, path: string, label: string, ...gones: number[]): Promise<unknown> {
     const response = await discord(token, path);
     if (response.status !== 200) {
+      if (response.status === 429) await rateLimited(label, response);
       if (await gone(response, ...gones)) return GONE;
       fail(`${label}_${response.status}`);
     }
@@ -889,9 +969,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const read = await this.#read(token, `/channels/${channel}`, "channel", UNKNOWN_CHANNEL);
     if (read === GONE) return null;
     const target = read as Record<string, unknown>;
-    const [server, member] = await Promise.all([
-      this.#read(token, `/guilds/${guild}`, "guild"), this.#read(token, `/guilds/${guild}/members/${self}`, "member"),
-    ]) as [Record<string, unknown>, Record<string, unknown>];
+    // One at a time, so a 429's Retry-After is never lost behind the other read's failure.
+    const server = await this.#read(token, `/guilds/${guild}`, "guild") as Record<string, unknown>;
+    const member = await this.#read(token, `/guilds/${guild}/members/${self}`, "member") as Record<string, unknown>;
     try {
       if (target.guild_id !== guild) return false;
       if (server.owner_id === self) return true;
@@ -920,7 +1000,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     }
   }
 
-  #retire(marker: string) {
+  #retire(marker: string): undefined {
     this.sql.exec("DELETE FROM cards WHERE marker = ?", marker);
   }
 

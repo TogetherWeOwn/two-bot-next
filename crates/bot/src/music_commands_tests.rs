@@ -196,6 +196,265 @@ fn text(sent: &Sent) -> &str {
     data.and_then(|data| data.content.as_deref()).unwrap_or("")
 }
 
+fn playlist_sub(group: &str, action: &str, options: Json) -> Json {
+    json!({"name": group, "type": 2, "options": [
+        {"name": action, "type": 1, "options": options}
+    ]})
+}
+
+#[test]
+fn playlist_commands_require_exact_shapes_and_redact_names() {
+    let commands = commands(Arc::new(Stalled));
+    let name = json!({"name": "name", "type": 3, "value": "private name sentinel"});
+    let add = playlist_sub("add", "song", json!([name]));
+    let accept = |kind, guild, sub| {
+        commands.accept(&interaction(kind, guild, "music", sub), &cache(Some(20)))
+    };
+    let Some(Job::Playlist(10, 7, Ok(command @ PlaylistCommand::AddSong(..)))) =
+        accept(2, "10", add.clone())
+    else {
+        panic!("expected an authorized add");
+    };
+    assert!(!format!("{command:?} {command:#?}").contains("private name sentinel"));
+    let blank = json!([{"name":"name","type":3,"value":"   "}]);
+    let invalid = accept(2, "10", playlist_sub("add", "song", blank));
+    assert!(matches!(invalid, Some(Job::Playlist(10, 7, Err(_)))));
+    assert!(accept(2, "11", add.clone()).is_none());
+    assert!(accept(4, "10", add).is_none());
+    let forged = json!([{"name":"owner","type":3,"value":"8"}]);
+    assert!(accept(2, "10", playlist_sub("playlist", "list", forged)).is_none());
+    assert!(accept(2, "10", playlist_sub("add", "song", json!([name, name]))).is_none());
+    let rows: Vec<_> = (1..=100)
+        .map(|id| music_member::Playlist {
+            id,
+            name: Secret::new("🎶*".repeat(50)),
+        })
+        .collect();
+    let first = playlist_page(&rows, 1);
+    assert!(first.encode_utf16().count() < 2000);
+    assert!(first.contains(&"🎶\\*".repeat(50)));
+    assert!(!first.contains("`9`"));
+    assert!(playlist_page(&rows, 13).contains("`100`"));
+}
+
+/// Answers each control from a script, in order, then fails.
+struct Script(Mutex<std::collections::VecDeque<Reply>>);
+
+impl MusicControl for Script {
+    fn search<'a>(&'a self, _: &'a str, _: Instant) -> Pending<'a, Vec<Song>> {
+        Box::pin(async { Err(ControlError::Unavailable) })
+    }
+    fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
+        let next = self.0.lock().unwrap().pop_front();
+        Box::pin(async { next.ok_or(ControlError::Unavailable) })
+    }
+}
+
+#[tokio::test]
+async fn playlist_play_and_saves_send_only_recording_ids() {
+    let commands = commands(Arc::new(Stalled));
+    let id = json!([{"name":"id","type":3,"value":"103"}]);
+    let name = json!([{"name":"name","type":3,"value":"private name sentinel"}]);
+    let accept = |voice, sub| commands.accept(&interaction(2, "10", "music", sub), &cache(voice));
+    let away = "Join a voice channel first.";
+    let play = playlist_sub("playlist", "play", id);
+    assert!(matches!(accept(None, play.clone()), Some(Job::Playlist(10, 7, Err(m))) if m == away));
+    let queue = playlist_sub("add", "queue", name.clone());
+    assert!(matches!(accept(None, queue), Some(Job::Playlist(10, 7, Err(m))) if m == away));
+    let played = accept(Some(20), play);
+    assert!(matches!(
+        played,
+        Some(Job::Playlist(10, 7, Ok(PlaylistCommand::Play(_, 103))))
+    ));
+    let history = playlist_sub("add", "history", name);
+    assert!(
+        matches!(accept(None, history.clone()), Some(Job::Playlist(10, 7, Err(m))) if m == away)
+    );
+    let Some(Job::Playlist(10, 7, Ok(history @ PlaylistCommand::AddHistory(_)))) =
+        accept(Some(20), history)
+    else {
+        panic!("expected a history save from a listener");
+    };
+    assert!(!format!("{history:?}").contains("sentinel"));
+
+    let fake = Fake::default();
+    let at = Invocation {
+        guild_id: 10,
+        channel_id: 20,
+        member_id: 7,
+        ..Invocation::default()
+    };
+    let mut tracks = vec![MBID.to_owned(); 12];
+    tracks[0] = "not a recording".into();
+    let queued = queue_playlist(&fake, &at, tracks).await;
+    assert_eq!(queued, "Queued 10 of 12 songs from your playlist.");
+    let calls = std::mem::take(&mut *fake.2.lock().unwrap());
+    assert_eq!(calls.len(), PLAYLIST_PLAY_MAX);
+    assert!(calls
+        .iter()
+        .all(|call| *call == (at.clone(), Control::Play(MBID.into()))));
+    assert_eq!(
+        queue_playlist(&fake, &at, Vec::new()).await,
+        "That playlist is empty."
+    );
+    let busy = Fake(Vec::new(), Some(Reply::PoolBusy), Mutex::default());
+    let busy = queue_playlist(&busy, &at, vec![MBID.into()]).await;
+    assert!(busy.starts_with("All music slots are busy"));
+    let partial = Script(Mutex::new(vec![Reply::Done; 3].into()));
+    let five = vec![MBID.to_owned(); 5];
+    let partial = queue_playlist(&partial, &at, five.clone()).await;
+    assert_eq!(partial, "Queued 3 of 5 songs from your playlist.");
+    let filled = Script(Mutex::new(vec![Reply::Done, Reply::PoolBusy].into()));
+    let filled = queue_playlist(&filled, &at, five).await;
+    assert_eq!(filled, "Queued 1 of 5 songs from your playlist.");
+
+    let other = "1b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+    let page = |page, pages, ids: &[&str]| Reply::Queue {
+        page,
+        pages,
+        songs: ids.iter().map(|id| song(id, "title")).collect(),
+    };
+    let now = || Reply::NowPlaying(Some(song(MBID, "now")));
+    let script = |replies: Vec<Reply>| Script(Mutex::new(replies.into()));
+    let full = script(vec![
+        now(),
+        page(1, 2, &[other]),
+        page(2, 2, &[MBID, "bad"]),
+    ]);
+    assert_eq!(
+        queued_recordings(&full, &at).await.unwrap(),
+        [MBID, other, MBID]
+    );
+    let idle = script(vec![Reply::NowPlaying(None)]);
+    assert!(queued_recordings(&idle, &at).await.unwrap().is_empty());
+    let cut = script(vec![now(), page(1, 2, &[other])]);
+    assert!(queued_recordings(&cut, &at).await.is_err());
+
+    let entry = |id: &str, played_at_us| music_history::HistoryEntry {
+        recording_mbid: id.into(),
+        requester_user_id: Some("8".into()),
+        played_at_us,
+        source: "queue".into(),
+    };
+    let newest_first = vec![entry(MBID, 3), entry(other, 2), entry(MBID, 1)];
+    assert_eq!(history_recordings(newest_first), [MBID, other]);
+}
+
+#[tokio::test]
+async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_recording() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert_ne!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        return;
+    };
+    let db =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .unwrap();
+    let pool = db.pool();
+    sqlx::raw_sql(
+        "INSERT INTO members (guild_id, member_id, joined_at) VALUES ('10', '7', now() - interval '1 minute');
+         INSERT INTO music_playlists (id, guild_id, owner_user_id, name) OVERRIDING SYSTEM VALUE VALUES
+         (101, '10', '8', 'other owner'), (102, '11', '7', 'other guild'),
+         (103, '10', '7', 'private *mix*')",
+    )
+    .execute(pool).await.unwrap();
+    let request = json!({"kind":"now_playing", "song":{
+        "mbid": MBID, "title":"catalogue title", "artist":"catalogue artist"
+    }});
+    let (mut music, served) = serve("200 OK", request.to_string()).await;
+    music.member_store = Some(pool.clone());
+    let music = Arc::new(music);
+    let run = |sub, channel| {
+        let music = Arc::clone(&music);
+        async move {
+            let replies = answer(music, Replies::default(), (channel, 2), sub).await;
+            assert_eq!(replies.1.lock().unwrap().join(","), "defer,complete");
+            text(&replies.0.into_inner().unwrap()[0]).to_owned()
+        }
+    };
+    let id = |id: i64| json!({"name":"id","type":3,"value":id.to_string()});
+    let name = |value| json!({"name":"name","type":3,"value":value});
+    let add = playlist_sub("add", "song", json!([name("private *mix*")]));
+    let list = playlist_sub("playlist", "list", json!([]));
+    assert_eq!(run(add.clone(), None).await, "Join a voice channel first.");
+    assert_eq!(
+        run(add.clone(), Some(20)).await,
+        "Song saved to your playlist."
+    );
+    let wire = served.await.unwrap();
+    assert!(wire.starts_with("POST /internal/session/control HTTP/1.1"));
+    let sent: Json = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(
+        sent,
+        json!({"action":"np", "guild_id":"10", "member_id":"7",
+        "channel_id":"20", "expires_at_ms":sent["expires_at_ms"]})
+    );
+    let at = fresh_id().parse().unwrap();
+    let tracks = music_member::playlist_tracks(pool, "10", "7", at, 103);
+    assert_eq!(tracks.await.unwrap(), Ok(Some(vec![MBID.to_owned()])));
+    let play = |value| playlist_sub("playlist", "play", json!([id(value)]));
+    for foreign in [101, 102, i64::MAX] {
+        assert_eq!(run(play(foreign), Some(20)).await, "Playlist unavailable.");
+    }
+    let listed = run(list.clone(), None).await;
+    assert!(listed.contains("`103` · private \\*mix\\*"));
+    assert!(!listed.contains("other"));
+    let rename = |value| playlist_sub("playlist", "rename", json!([id(value), name("renamed")]));
+    let delete = |value| playlist_sub("playlist", "delete", json!([id(value)]));
+    for foreign in [101, 102, i64::MAX] {
+        assert_eq!(
+            run(rename(foreign), None).await,
+            "Playlist unavailable or the new name is already in use."
+        );
+        assert_eq!(run(delete(foreign), None).await, "Playlist unavailable.");
+    }
+    assert_eq!(run(rename(103), None).await, "Playlist renamed.");
+    assert!(run(list.clone(), None).await.contains("`103` · renamed"));
+    assert_eq!(run(delete(103), None).await, "Playlist deleted.");
+    let (mut denied, received) = serve("403 Forbidden", String::new()).await;
+    denied.member_store = Some(pool.clone());
+    let reply = answer(Arc::new(denied), Replies::default(), (Some(20), 2), add).await;
+    assert!(text(&reply.0.lock().unwrap()[0]).starts_with("Couldn't confirm the playlist request."));
+    received.await.unwrap();
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM music_playlists ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(names, ["other owner", "other guild"]);
+    sqlx::query(
+        "INSERT INTO music_play_history (guild_id, recording_mbid, requester_user_id, played_at, source)
+         VALUES ('10', $1::uuid, '8', now(), 'queue'),
+                ('11', '1b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0', NULL, now(), 'radio')",
+    )
+    .bind(MBID)
+    .execute(pool).await.unwrap();
+    let history = playlist_sub("add", "history", json!([name("from history")]));
+    assert_eq!(
+        run(history.clone(), None).await,
+        "Join a voice channel first."
+    );
+    assert_eq!(
+        run(history, Some(20)).await,
+        "Recent plays saved to your playlist."
+    );
+    let saved: Vec<String> = sqlx::query_scalar(
+        "SELECT i.recording_mbid::text FROM music_playlist_items i
+         JOIN music_playlists p ON p.id = i.playlist_id
+         WHERE p.guild_id = '10' AND p.owner_user_id = '7' AND p.name = 'from history'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(saved, [MBID]);
+    sqlx::raw_sql("INSERT INTO music_playlists (guild_id, owner_user_id, name) VALUES ('10', '7', 'pending erasure');
+        INSERT INTO retention_deletion_requests (request_id, guild_id, user_id) VALUES ('playlist-test', '10', '7');")
+        .execute(pool).await.unwrap();
+    assert!(run(list, None)
+        .await
+        .starts_with("Couldn't confirm the playlist request."));
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn favorite_removal_changes_only_the_invokers_saved_tracks() {
     let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
@@ -435,6 +694,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
         ("pause", "Paused."),
         ("resume", "Resumed."),
         ("stop", stopped),
+        ("remove-mine", "Your pending requests are cleared."),
     ] {
         assert_eq!(said(name, Json::Null, None).await, done);
     }
@@ -482,6 +742,7 @@ async fn music_controls_sign_the_discord_options() {
             vec![position("from", 6)],
             json!({"action":"remove","from":6}),
         ),
+        ("remove-mine", vec![], json!({"action":"remove_mine"})),
         (
             "move",
             vec![position("to", 1), position("from", 6)],
@@ -554,8 +815,21 @@ async fn music_controls_sign_the_discord_options() {
         assert!(headers.starts_with(&format!("POST /internal/session/{route} HTTP/1.1")));
         assert!(headers.contains("x-music-signature:"));
         let mut body: Json = serde_json::from_str(body).unwrap();
-        for field in ["guild_id", "channel_id", "member_id", "expires_at_ms"] {
-            assert!(body.as_object_mut().unwrap().remove(field).is_some());
+        let fields = body.as_object_mut().unwrap();
+        for (field, value) in [("guild_id", "10"), ("channel_id", "20"), ("member_id", "7")] {
+            assert_eq!(fields.remove(field), Some(json!(value)));
+        }
+        let expires_at_ms = fields
+            .remove("expires_at_ms")
+            .and_then(|expires| expires.as_u64())
+            .unwrap();
+        if name == "remove-mine" {
+            let invoked_at_ms = fields
+                .remove("invoked_at_ms")
+                .and_then(|invoked| invoked.as_u64())
+                .unwrap();
+            assert_eq!(invoked_at_ms, requested_at_ms);
+            assert!(invoked_at_ms < expires_at_ms);
         }
         assert_eq!(body, expected);
     }
@@ -646,6 +920,44 @@ async fn reservation_requires_matching_attempt_echo() {
 }
 
 #[tokio::test]
+async fn pending_duplicate_replies_privately_to_play_and_play_next() {
+    for (name, next) in [("play", false), ("play-next", true)] {
+        let (music, served) = serve("200 OK", r#"{"kind":"already_queued"}"#.to_owned()).await;
+        let commands = commands(Arc::new(music));
+        let sub = json!({"name": name, "type": 1,
+            "options": [{"name": "song", "type": 3, "value": MBID}]});
+        let interaction = interaction(2, "10", "music", sub);
+        let job = commands.accept(&interaction, &cache(Some(20))).unwrap();
+        let discord = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = RoomHttp::for_loopback_test(discord.local_addr().unwrap().port()).unwrap();
+        let posted = tokio::spawn(async move {
+            let ack = "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n";
+            let (defer, _) = exchange_open(&discord, ack).await;
+            let (edit, _) = exchange_open(&discord, ack).await;
+            (defer, edit)
+        });
+        MusicCommands::run(commands.music, Arc::new(http), interaction, job).await;
+
+        let request = served.await.unwrap();
+        assert!(request.starts_with("POST /internal/session/play HTTP/1.1\r\n"));
+        let body: Json = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["play_next"].as_bool(), next.then_some(true));
+        let (defer, edit) = tokio::time::timeout(Duration::from_secs(5), posted)
+            .await
+            .expect("Discord received the defer and original response edit")
+            .unwrap();
+        assert!(defer.starts_with("POST /api/v10/interactions/"));
+        let defer: Json = serde_json::from_str(defer.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(defer["type"], 5);
+        assert_eq!(defer["data"]["flags"], 64);
+        assert!(edit.starts_with("PATCH /api/v10/webhooks/2/token/messages/@original "));
+        let edit: Json = serde_json::from_str(edit.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(edit["content"], "Already in your queue");
+        assert_eq!(edit["allowed_mentions"]["parse"], json!([]));
+    }
+}
+
+#[tokio::test]
 async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueue_confirmation() {
     let at = Invocation {
         guild_id: 10,
@@ -654,11 +966,26 @@ async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueu
         roles: vec![40],
         requested_at_ms: None,
     };
-    for (status, expected) in [
-        ("204 No Content", Ok(Reply::Done)),
-        ("200 OK", Err(ControlError::Unavailable)),
+    for (status, reply, expected) in [
+        ("204 No Content", "", Ok(Reply::Done)),
+        ("200 OK", "", Err(ControlError::Unavailable)),
+        (
+            "409 Conflict",
+            r#"{"kind":"already_queued"}"#,
+            Err(ControlError::Unavailable),
+        ),
+        (
+            "200 OK",
+            r#"{"kind":"unknown_marker"}"#,
+            Err(ControlError::Unavailable),
+        ),
+        (
+            "200 OK",
+            r#"{"kind":"already_queued","member_id":"30"}"#,
+            Err(ControlError::Unavailable),
+        ),
     ] {
-        let (music, served) = serve(status, String::new()).await;
+        let (music, served) = serve(status, reply.to_owned()).await;
         let request = Control::Play("ABCDEF00-0000-4000-8000-000000000001".to_owned());
         assert_eq!(music.control(at.clone(), request).await, expected);
         let wire = served.await.unwrap();
@@ -682,6 +1009,78 @@ async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueu
                 "member_id": at.member_id.to_string(), "recording_mbid": "abcdef00-0000-4000-8000-000000000001",
             })
         );
+    }
+}
+
+#[tokio::test]
+async fn full_pool_replies_privately_to_play_and_play_next() {
+    for (name, next) in [("play", false), ("play-next", true)] {
+        let (music, served) = serve("200 OK", r#"{"kind":"pool_busy"}"#.to_owned()).await;
+        let commands = commands(Arc::new(music));
+        let sub = json!({"name": name, "type": 1,
+            "options": [{"name": "song", "type": 3, "value": MBID}]});
+        let interaction = interaction(2, "10", "music", sub);
+        let job = commands.accept(&interaction, &cache(Some(20))).unwrap();
+        let discord = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = RoomHttp::for_loopback_test(discord.local_addr().unwrap().port()).unwrap();
+        let posted = tokio::spawn(async move {
+            let ack = "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n";
+            let (defer, _) = exchange_open(&discord, ack).await;
+            let (edit, _) = exchange_open(&discord, ack).await;
+            (defer, edit)
+        });
+        MusicCommands::run(commands.music, Arc::new(http), interaction, job).await;
+
+        let request = served.await.unwrap();
+        assert!(request.starts_with("POST /internal/session/play HTTP/1.1\r\n"));
+        let body: Json = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["play_next"].as_bool(), next.then_some(true));
+
+        let (defer, edit) = tokio::time::timeout(Duration::from_secs(5), posted)
+            .await
+            .expect("Discord received both the defer and original response edit")
+            .unwrap();
+        assert!(defer.starts_with("POST /api/v10/interactions/"));
+        let defer: Json = serde_json::from_str(defer.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(defer["type"], 5);
+        assert_eq!(defer["data"]["flags"], 64);
+        assert!(edit.starts_with("PATCH /api/v10/webhooks/2/token/messages/@original "));
+        let edit: Json = serde_json::from_str(edit.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            edit["content"],
+            "All music slots are busy. Try again in a moment."
+        );
+        assert_eq!(edit["allowed_mentions"]["parse"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn play_conflicts_and_upstream_failures_keep_their_existing_messages() {
+    let at = Invocation {
+        guild_id: 10,
+        channel_id: 20,
+        member_id: 7,
+        ..Invocation::default()
+    };
+    for (control, expected) in [
+        (Control::Play(MBID.into()), UNAVAILABLE),
+        (
+            Control::PlayNext(MBID.into()),
+            "Couldn't confirm the queue change. Check the queue before trying again.",
+        ),
+    ] {
+        for (status, body) in [
+            ("409 Conflict", ""),
+            ("409 Conflict", r#"{"kind":"pool_busy"}"#),
+            ("503 Service Unavailable", ""),
+            ("422 Unprocessable Content", ""),
+            ("200 OK", r#"{"kind":"unknown__"}"#),
+            ("200 OK", r#"{"kind":"pool_busy","channel":"20"}"#),
+        ] {
+            let (music, served) = serve(status, body.to_owned()).await;
+            assert_eq!(execute(&music, at.clone(), control.clone()).await, expected);
+            served.await.unwrap();
+        }
     }
 }
 
@@ -710,6 +1109,20 @@ async fn signed_player_controls_require_acknowledgment_and_match_the_readback_ki
             Ok(Reply::Done),
         ),
         (Control::Skip, "skip", "204 No Content", "", Ok(Reply::Done)),
+        (
+            Control::Stop,
+            "stop",
+            "200 OK",
+            r#"{"kind":"pool_busy"}"#,
+            Err(ControlError::Unavailable),
+        ),
+        (
+            Control::Stop,
+            "stop",
+            "200 OK",
+            r#"{"kind":"already_queued"}"#,
+            Err(ControlError::Unavailable),
+        ),
         (
             Control::Stop,
             "stop",
@@ -765,26 +1178,33 @@ async fn serve_raw(
     reply: String,
     hold: Duration,
 ) -> (SignedMusic, tokio::task::JoinHandle<String>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = hex::encode(rand::random::<[u8; 32]>());
     let mut music = SignedMusic::new(&key).unwrap();
     music.origin = format!("http://{}", listener.local_addr().unwrap());
     let served = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        // Read the whole request: headers, then `content-length` body bytes.
-        let (mut request, mut chunk) = (Vec::new(), [0; 4096]);
-        while !complete(&request) {
-            match socket.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => request.extend_from_slice(&chunk[..read]),
-            }
-        }
-        let _ = socket.write_all(reply.as_bytes()).await;
+        let (request, _socket) = exchange_open(&listener, &reply).await;
         tokio::time::sleep(hold).await;
-        String::from_utf8_lossy(&request).into_owned()
+        request
     });
     (music, served)
+}
+
+async fn exchange_open(
+    listener: &tokio::net::TcpListener,
+    reply: &str,
+) -> (String, tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut request, mut chunk) = (Vec::new(), [0; 4096]);
+    while !complete(&request) {
+        match socket.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    }
+    let _ = socket.write_all(reply.as_bytes()).await;
+    (String::from_utf8_lossy(&request).into_owned(), socket)
 }
 
 #[tokio::test]

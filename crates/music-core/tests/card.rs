@@ -41,6 +41,16 @@ fn validate(body: &Value, revision: u64) {
                 assert!(!content.trim().is_empty(), "empty Text Display");
                 chars += content.chars().count();
             }
+            3 => {
+                let manage = text("custom_id") == format!("{marker}manage");
+                assert!(manage || text("custom_id") == format!("{marker}options"));
+                let values = node["options"].as_array().unwrap();
+                assert!((1..=25).contains(&values.len()));
+                assert!(values.iter().all(|o| {
+                    let value = o["value"].as_str().unwrap();
+                    ACTIONS.contains(&value) || (manage && MANAGE.contains(&value))
+                }));
+            }
             11 | 14 | 17 => {}
             other => panic!("unexpected component {other}"),
         }
@@ -66,7 +76,38 @@ fn parts(body: &Value) -> &Vec<Value> {
 }
 
 fn toggle(body: &Value) -> &Value {
-    &parts(body).iter().rev().nth(1).unwrap()["components"][1]
+    &parts(body).iter().find(|part| part["type"] == 1).unwrap()["components"][1]
+}
+
+const MANAGE: [&str; 3] = ["reverse_queue", "clear_queue", "clear_history"];
+
+#[test]
+fn queue_view_pages_in_place_and_keeps_the_controls() {
+    let mut card = card(Status::Playing, track(Art::Returned(COVER), Source::Queue));
+    card.queue = Some(QueuePage { page: 1, pages: 3 });
+    let first = render(&card).body;
+    validate(&first, REVISION);
+    snapshot("card_queue_first", &first);
+    let text = first.to_string();
+    assert!(text.contains("Manage queue") && text.contains("page 1/3") && text.contains("▶"));
+    let disabled = |body: &Value, label: &str| {
+        let mut found = None;
+        walk(body, 0, &mut |n| {
+            if n["label"] == label {
+                found = Some(n["disabled"] == true);
+            }
+        });
+        found.unwrap()
+    };
+    assert!(disabled(&first, "Previous") && !disabled(&first, "Next"));
+    card.queue = Some(QueuePage { page: 3, pages: 3 });
+    let last = render(&card).body;
+    validate(&last, REVISION);
+    assert!(
+        !last.to_string().contains("▶"),
+        "the playing row is page one only"
+    );
+    assert!(!disabled(&last, "Previous") && disabled(&last, "Last page"));
 }
 
 #[test]
@@ -93,6 +134,20 @@ fn layouts_match_fixtures_and_discord_limits() {
         let text = rendered.body.to_string();
         assert!(UNESCAPED.iter().all(|raw| !text.contains(raw)), "{text}");
     }
+}
+
+#[test]
+fn absent_art_and_placeholder_use_the_text_only_fixture() {
+    let mut card = card(Status::Playing, track(Art::Absent, Source::Queue));
+    card.placeholder = None;
+    card.accent = Accent::Cover;
+    card.track.as_mut().unwrap().cover_dominant_color = Some("#9090d0");
+    let rendered = render(&card);
+    validate(&rendered.body, REVISION);
+    assert!(!rendered.art_contract_failure);
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/card_playing_malformed.json")).unwrap();
+    assert_eq!(rendered.body, expected);
 }
 
 #[test]
@@ -129,20 +184,27 @@ fn one_edit_swaps_play_pause_status_and_accent() {
     assert_eq!(paused["components"][0]["accent_color"], IDLE_ACCENT);
     let status = |body| parts(body)[0]["content"].clone();
     assert_eq!(status(&playing), PLAYING_STATUS);
-    assert_eq!(status(&paused), "<:nt_playing_still:9002> Paused");
+    assert_eq!(
+        status(&paused),
+        "<:nt_playing_still:9002> **Paused** in <#481516234000000001>"
+    );
     let id = |body| toggle(body)["custom_id"].as_str().unwrap().to_owned();
     assert_eq!(id(&playing), format!("twm:{MARKER}:{REVISION}:pause"));
     assert_eq!(id(&paused), format!("twm:{MARKER}:{}:play", REVISION + 1));
     assert_eq!(toggle(&paused)["emoji"]["name"], "nt_play");
-    for (shuffle, mode, labels, glyphs) in MODES {
+    for (shuffle, mode, glyph, current) in MODES {
         (card.shuffle, card.loop_mode) = (shuffle, mode);
         let body = render(&card).body;
         validate(&body, REVISION + 1);
         let row = &parts(&body).last().unwrap()["components"];
-        for i in 0..2 {
-            assert_eq!(row[i]["label"], labels[i]);
-            assert_eq!(row[i]["emoji"]["name"].as_str(), glyphs[i]);
-        }
+        assert_eq!(row[0]["label"], "Shuffle");
+        assert_eq!(row[0]["style"], if shuffle { 3 } else { 2 });
+        assert_eq!(row[0]["emoji"]["name"].as_str(), glyph);
+        let menu = &parts(&body)[parts(&body).len() - 2]["components"][0];
+        let marked = |o: &&Value| o["description"] == "Current setting";
+        let options = menu["options"].as_array().unwrap();
+        assert_eq!(options.iter().filter(marked).count(), 1);
+        assert_eq!(options.iter().find(marked).unwrap()["value"], current);
     }
     card.status = Status::Stopped;
     assert_eq!(toggle(&render(&card).body)["disabled"], false);
@@ -167,7 +229,7 @@ fn cover_accent_clamps_lightness_and_keeps_playback_status() {
     assert_eq!(accent(&paused), Some(0x8282CA));
     assert_eq!(
         parts(&paused)[0]["content"],
-        "<:nt_playing_still:9002> Paused"
+        "<:nt_playing_still:9002> **Paused** in <#481516234000000001>"
     );
     assert_eq!(toggle(&paused)["label"], "Play");
 

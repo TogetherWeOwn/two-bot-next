@@ -8,7 +8,21 @@ use serde_json::{json, Value};
 
 fn button(body: &Value, row: usize, index: usize) -> Value {
     let rows = body["components"][0]["components"].as_array().unwrap();
-    rows[rows.len() - 2 + row]["components"][index].clone()
+    let mut rows = rows.iter().filter(|part| part["type"] == 1);
+    rows.nth(row).unwrap()["components"][index].clone()
+}
+
+/// The action's wire name: `LoopOff` is `loop_off`.
+fn wire(action: Action) -> String {
+    let name = format!("{action:?}");
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
 }
 
 #[test]
@@ -38,29 +52,42 @@ fn markers_are_random_and_controls_round_trip() {
     // Every rendered button parses back to its own action name, so a renamed or added button
     // that the parser does not know fails here.
     let body = render(&card).body;
-    let rows = &body["components"][0]["components"].as_array().unwrap();
-    for button in rows
-        .iter()
-        .rev()
-        .take(2)
-        .flat_map(|row| row["components"].as_array().unwrap())
-    {
-        let id = button["custom_id"].as_str().unwrap();
-        let control = Control::parse(id).unwrap();
-        assert_eq!(
-            id,
-            format!(
-                "twm:{MARKER}:{REVISION}:{}",
-                format!("{:?}", control.action).to_lowercase()
-            )
-        );
+    let rows = body["components"][0]["components"].as_array().unwrap();
+    for row in rows.iter().filter(|part| part["type"] == 1) {
+        for control in row["components"].as_array().unwrap() {
+            let ids = match control["type"].as_u64().unwrap() {
+                2 => vec![control["custom_id"].as_str().unwrap().to_owned()],
+                _ => control["options"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|option| {
+                        format!(
+                            "twm:{MARKER}:{REVISION}:{}",
+                            option["value"].as_str().unwrap()
+                        )
+                    })
+                    .collect(),
+            };
+            // Browse and Settings are answered by the Worker and have no container action.
+            for id in ids
+                .iter()
+                .filter(|id| !id.ends_with(":browse") && !id.ends_with(":settings"))
+            {
+                let parsed = Control::parse(id).unwrap_or_else(|| panic!("{id}"));
+                assert_eq!(
+                    id,
+                    &format!("twm:{MARKER}:{REVISION}:{}", wire(parsed.action))
+                );
+            }
+        }
     }
     // The music Worker's interactions.ts decodes the same fixture, so both parsers agree.
     let fixture: Value = serde_json::from_str(include_str!("fixtures/controls.json")).unwrap();
     for case in fixture["valid"].as_array().unwrap() {
         let id = case[0].as_str().unwrap();
         let c = Control::parse(id).unwrap_or_else(|| panic!("{id}"));
-        let action = format!("{:?}", c.action).to_lowercase();
+        let action = wire(c.action);
         assert_eq!(&json!([id, c.marker, c.revision.to_string(), action]), case);
     }
     for id in fixture["invalid"].as_array().unwrap() {

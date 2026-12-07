@@ -1,10 +1,11 @@
 use std::{
+    future::Future,
     num::NonZeroU64,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -16,9 +17,12 @@ use axum::{
     Json, Router,
 };
 use futures_util::FutureExt;
-use music_core::card::Status;
-use music_core::card_message::Action;
-use music_core::queue::{Limits, LoopMode, Queue, Track};
+use music_core::queue::{AddError, Limits, LoopMode, Queue, Track};
+use music_core::{
+    card::Status,
+    card_message::Action,
+    occupancy::{Action as OccupancyAction, EmptyMode, Occupancy, Presence},
+};
 use music_nntune::Client;
 use music_worker::playback::AudioQuality;
 use music_worker::{
@@ -41,6 +45,8 @@ use crate::now_playing::{self, CardConfig, Delivery, View};
 const IDLE: Duration = Duration::from_secs(300);
 const MAX_TRACK_LENGTH: Duration = Duration::from_secs(20 * 60);
 const MAX_UPCOMING: usize = 100;
+const SEEK_BACK: Duration = Duration::from_secs(10);
+const SEEK_FORWARD: Duration = Duration::from_secs(30);
 const SESSION: &str = "x-music-session";
 
 #[path = "session_autoplay.rs"]
@@ -75,6 +81,11 @@ enum Control {
     ReserveAutoplay {
         confirmation: Confirmation,
     },
+    CommitSimilar {
+        queue_revision: u64,
+        recording_mbid: String,
+        duration_ms: u64,
+    },
     Enqueue {
         recording_mbid: String,
         duration_ms: u64,
@@ -94,6 +105,10 @@ enum Control {
     Remove {
         from: u8,
     },
+    RemoveMine {
+        requester: String,
+        invoked_at_ms: u64,
+    },
     Move {
         from: u8,
         to: u8,
@@ -107,10 +122,24 @@ enum Control {
     Status,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Applied {
+    Done,
+    AlreadyQueued,
+}
+
 struct Job {
     frames: Option<mpsc::Receiver<Vec<u8>>>,
     done: JoinHandle<Result<(), Failure>>,
     quality: Arc<OnceLock<AudioQuality>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoomStatus {
+    presence: Presence,
+    stay_247: bool,
+    pause_when_empty: bool,
 }
 
 struct Session {
@@ -118,10 +147,16 @@ struct Session {
     pick: Option<Pick>,
     attribution: Option<Option<String>>,
     paused: bool,
+    room_hold: bool,
+    stay_247: bool,
     stopped: bool,
     activity: Instant,
+    started_at: SystemTime,
     job: Option<Job>,
     play: u64,
+    seeks: u64,
+    /// The open page of the in-place queue view, or the player.
+    queue_page: Option<usize>,
     published_card: Option<(u64, u64)>,
     start_to_audio: Option<StartToAudio>,
     // Zero means no play is waiting for its first successful send.
@@ -129,9 +164,35 @@ struct Session {
 }
 
 impl Session {
+    fn is_paused(&self) -> bool {
+        self.paused || self.room_hold
+    }
+
+    fn occupancy(&mut self, action: OccupancyAction) {
+        match action {
+            OccupancyAction::Hold => self.room_hold = true,
+            OccupancyAction::Release => self.room_hold = false,
+            OccupancyAction::Park => self.discard_frames(),
+            OccupancyAction::End(_) => self.stop(),
+            OccupancyAction::Check(_) => {}
+        }
+    }
+
+    fn queue_pages(&self) -> usize {
+        self.queue
+            .upcoming()
+            .len()
+            .div_ceil(music_core::card::QUEUE_PAGE)
+            .max(1)
+    }
+
     fn card_view(&self) -> View {
         let track = self.queue.current().cloned();
-        let status = match (self.stopped || track.is_none(), self.paused) {
+        let page = self
+            .queue_page
+            .filter(|_| track.is_some())
+            .map(|page| page.min(self.queue_pages()));
+        let status = match (self.stopped || track.is_none(), self.is_paused()) {
             (true, _) => Status::Stopped,
             (false, true) => Status::Paused,
             (false, false) => Status::Playing,
@@ -142,11 +203,15 @@ impl Session {
             terminal: self.stopped,
             position: self.queue.position().unwrap_or_default(),
             play: self.play,
+            seeks: self.seeks,
+            queued: self.queue.upcoming().len(),
             favorites: self.attribution.clone(),
+            queue_page: page.map(|page| (page, self.queue_pages())),
             upcoming: self
                 .queue
                 .upcoming()
-                .take(music_core::card::UP_NEXT)
+                .skip(page.map_or(0, |page| (page - 1) * music_core::card::QUEUE_PAGE))
+                .take(page.map_or(music_core::card::UP_NEXT, |_| music_core::card::QUEUE_PAGE))
                 .cloned()
                 .collect(),
             shuffle: self.queue.shuffle_enabled(),
@@ -167,12 +232,17 @@ impl Session {
                 fair: true,
             }),
             paused: false,
+            room_hold: false,
+            stay_247: false,
             pick: None,
             attribution: None,
             stopped: false,
             activity: Instant::now(),
+            started_at: SystemTime::now(),
             job: None,
             play: 0,
+            seeks: 0,
+            queue_page: None,
             published_card: None,
             start_to_audio: None,
             pending_start_play: Arc::new(AtomicU64::new(0)),
@@ -230,7 +300,7 @@ impl Session {
         Ok(())
     }
 
-    fn apply(&mut self, command: Control) -> Result<(), StatusCode> {
+    fn apply(&mut self, command: Control) -> Result<Applied, StatusCode> {
         let index = |position: u8| {
             position
                 .checked_sub(1)
@@ -253,12 +323,23 @@ impl Session {
                     duration: Duration::from_millis(duration_ms),
                 };
                 music_nntune::recording_id(&track).map_err(|_| StatusCode::BAD_REQUEST)?;
-                if self.queue.upcoming().len() >= MAX_UPCOMING {
+                if self.queue.upcoming().len() >= MAX_UPCOMING
+                    && !self
+                        .queue
+                        .has_pending_request(requester.get(), &track.recording_mbid)
+                {
                     return Err(StatusCode::CONFLICT);
                 }
-                self.queue
+                match self
+                    .queue
                     .add_requested(requester.get(), track, play_next, requested_at_ms)
-                    .map_err(|_| StatusCode::CONFLICT)?;
+                {
+                    Ok(()) => {}
+                    Err(AddError::AlreadyQueued) => return Ok(Applied::AlreadyQueued),
+                    Err(AddError::TrackLength | AddError::MemberCap) => {
+                        return Err(StatusCode::CONFLICT);
+                    }
+                }
                 if self.queue.start_next().is_some() {
                     self.accept_current();
                 }
@@ -279,6 +360,7 @@ impl Session {
                 {
                     return Err(StatusCode::CONFLICT);
                 }
+                self.seeks += 1;
                 self.discard_frames();
             }
             Control::Previous => {
@@ -293,6 +375,24 @@ impl Session {
                     .remove(index(from)?)
                     .ok_or(StatusCode::CONFLICT)?;
             }
+            Control::RemoveMine {
+                requester,
+                invoked_at_ms,
+            } => {
+                let requester = requester
+                    .parse::<NonZeroU64>()
+                    .map_err(|_| StatusCode::BAD_REQUEST)?;
+                // A signed command can reach the guild after it has replaced the player.
+                let invoked_at = Duration::from_millis(invoked_at_ms);
+                if self
+                    .started_at
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(true, |started_at| invoked_at <= started_at)
+                {
+                    return Err(StatusCode::CONFLICT);
+                }
+                self.queue.remove_requester(requester.get());
+            }
             Control::Move { from, to } => {
                 self.queue
                     .move_track(index(from)?, index(to)?)
@@ -302,13 +402,31 @@ impl Session {
             Control::ReverseQueue => self.queue.reverse(),
             Control::ClearQueue => self.queue.clear(),
             Control::Loop { mode } => self.queue.set_loop(mode),
-            Control::Status => return Ok(()),
+            Control::Status => return Ok(Applied::Done),
             Control::Card { .. } | Control::ReserveAutoplay { .. } => {
                 return Err(StatusCode::BAD_REQUEST)
             }
+            Control::CommitSimilar {
+                queue_revision,
+                recording_mbid,
+                duration_ms,
+            } => {
+                let track = Track {
+                    recording_mbid,
+                    duration: Duration::from_millis(duration_ms),
+                };
+                music_nntune::recording_id(&track).map_err(|_| StatusCode::BAD_REQUEST)?;
+                if self.autoplay_revision() != Some(queue_revision)
+                    || self.queue.commit_autoplay(queue_revision, track).is_none()
+                {
+                    return Err(StatusCode::CONFLICT);
+                }
+                self.accept_current();
+                self.attribution = None;
+            }
         }
         self.activity = Instant::now();
-        Ok(())
+        Ok(Applied::Done)
     }
 
     fn card_command(&mut self, revision: &str, button: Action) -> Result<Response, StatusCode> {
@@ -330,13 +448,31 @@ impl Session {
                 self.activity = Instant::now();
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
-            Action::Loop => Control::Loop {
-                mode: match self.queue.loop_mode() {
-                    LoopMode::Off => LoopMode::Track,
-                    LoopMode::Track => LoopMode::Queue,
-                    LoopMode::Queue => LoopMode::Off,
-                },
+            Action::LoopOff => Control::Loop {
+                mode: LoopMode::Off,
             },
+            Action::LoopTrack => Control::Loop {
+                mode: LoopMode::Track,
+            },
+            Action::LoopQueue => Control::Loop {
+                mode: LoopMode::Queue,
+            },
+            Action::SeekBack | Action::SeekForward => {
+                let (track, at) = self
+                    .queue
+                    .current()
+                    .zip(self.queue.position())
+                    .ok_or(StatusCode::PRECONDITION_FAILED)?;
+                let target = if button == Action::SeekBack {
+                    at.saturating_sub(SEEK_BACK)
+                } else {
+                    at.saturating_add(SEEK_FORWARD)
+                };
+                match u16::try_from(target.as_secs()) {
+                    Ok(seconds) if target < track.duration => Control::Seek { seconds },
+                    _ => Control::Skip,
+                }
+            }
             Action::Favorite => {
                 let track = self
                     .queue
@@ -344,14 +480,22 @@ impl Session {
                     .ok_or(StatusCode::PRECONDITION_FAILED)?;
                 return Ok(Json(json!({"recording_mbid": track.recording_mbid})).into_response());
             }
-            Action::Queue => {
-                let queue = self.queue.upcoming();
-                let count = queue.len();
-                let upcoming = queue
-                    .take(5)
-                    .map(|track| &track.recording_mbid)
-                    .collect::<Vec<_>>();
-                return Ok(Json(json!({"count": count, "upcoming": upcoming})).into_response());
+            Action::Queue if playing => {
+                self.queue_page = self.queue_page.map_or(Some(1), |_| None);
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            Action::QueuePrev | Action::QueueNext | Action::QueueLast if playing => {
+                let pages = self.queue_pages();
+                let page = self
+                    .queue_page
+                    .ok_or(StatusCode::PRECONDITION_FAILED)?
+                    .min(pages);
+                self.queue_page = Some(match button {
+                    Action::QueuePrev => page.saturating_sub(1).max(1),
+                    Action::QueueNext => (page + 1).min(pages),
+                    _ => pages,
+                });
+                return Ok(StatusCode::NO_CONTENT.into_response());
             }
             _ => return Err(StatusCode::PRECONDITION_FAILED),
         };
@@ -361,6 +505,7 @@ impl Session {
 
     fn stop(&mut self) {
         self.stopped = true;
+        self.queue_page = None;
         self.pick = None;
         self.attribution = None;
         self.pending_start_play.store(0, Ordering::Relaxed);
@@ -370,27 +515,37 @@ impl Session {
     }
 
     fn changed_track(&mut self) {
+        if self.queue.current().is_none() {
+            self.queue_page = None;
+        }
         self.attribution = None;
         self.accept_current();
         self.discard_frames();
     }
 
     fn discard_frames(&mut self) {
+        // Closing the reader ends the play lease. Frame waits for cleanup
+        // before it can open another stream at the queue position.
         if let Some(job) = &mut self.job {
             job.frames = None;
         }
     }
 
     fn frame(&mut self, client: &Arc<Client>, runtime: &tokio::runtime::Handle) -> Frame {
-        if self.stopped || self.activity.elapsed() >= IDLE {
+        let idle = self.activity.elapsed() >= IDLE;
+        if self.stopped || (!self.stay_247 && idle) {
             self.stop();
             return Frame::End;
+        }
+        let paused = self.is_paused();
+        if paused && idle {
+            self.discard_frames();
         }
         if let Some(job) = &mut self.job {
             let packet = job
                 .frames
                 .as_mut()
-                .filter(|_| !self.paused)
+                .filter(|_| !paused)
                 .and_then(|frames| frames.try_recv().ok());
             if let Some(packet) = packet {
                 self.activity = Instant::now();
@@ -418,7 +573,7 @@ impl Session {
             }
             self.job = None;
         }
-        if self.paused {
+        if paused {
             return Frame::Idle;
         }
         if let Some(track) = self.queue.current().cloned() {
@@ -712,6 +867,49 @@ impl Shared {
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     }
 
+    async fn reconcile_room<F>(&self, lease: u64, mut check_room: impl FnMut() -> F)
+    where
+        F: Future<Output = Option<RoomStatus>> + Send,
+    {
+        let start = TurnDeadline::now();
+        let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut room = Occupancy::start(lease, 0);
+        let mut action = room.signal_empty(0);
+        loop {
+            match action.take() {
+                Some(OccupancyAction::Check(check)) => {
+                    let mut presence = Presence::Unverifiable;
+                    if let Some(status) = check_room().await {
+                        let Ok(mut session) = self.lock() else { return };
+                        if session.stay_247 != status.stay_247 {
+                            session.activity = Instant::now();
+                            session.stay_247 = status.stay_247;
+                        }
+                        room.set_empty_mode(match (status.stay_247, status.pause_when_empty) {
+                            (false, _) => EmptyMode::Leave,
+                            (true, true) => EmptyMode::Pause,
+                            (true, false) => EmptyMode::Play,
+                        });
+                        presence = status.presence;
+                    }
+                    action = room.answer(now(), check, presence);
+                    continue;
+                }
+                Some(action) => {
+                    let Ok(mut session) = self.lock() else { return };
+                    session.occupancy(action);
+                    if session.autoplay_revision().is_some() {
+                        self.autoplay_ready.notify_one();
+                    }
+                }
+                None => {}
+            }
+            let Some(wake) = room.next_wake() else { return };
+            tokio::time::sleep_until(start + Duration::from_millis(wake)).await;
+            action = room.tick(now());
+        }
+    }
+
     fn playback_frame(
         &self,
         client: &Arc<Client>,
@@ -771,6 +969,9 @@ async fn control(
         shared.lock()?.reserve(&confirmation)?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
+    if matches!(command, Control::CommitSimilar { .. }) && expires.is_none() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let mut session = loop {
         let settled = shared.settled.notified();
         tokio::pin!(settled);
@@ -785,7 +986,12 @@ async fn control(
                         Control::Status
                             | Control::Stop
                             | Control::Card {
-                                button: Action::Stop | Action::Favorite | Action::Queue,
+                                button: Action::Stop
+                                    | Action::Favorite
+                                    | Action::Queue
+                                    | Action::QueuePrev
+                                    | Action::QueueNext
+                                    | Action::QueueLast,
                                 ..
                             }
                     )
@@ -810,7 +1016,7 @@ async fn control(
         return Ok(Json(json!({
             "current": session.queue.current().map(|track| &track.recording_mbid),
             "position_ms": session.queue.position().map(|position| position.as_millis()),
-            "paused": session.paused,
+            "paused": session.is_paused(),
             "queue_revision": session.queue.autoplay_revision(),
             "upcoming": session.queue.upcoming().map(|track| &track.recording_mbid).collect::<Vec<_>>(),
         })).into_response());
@@ -819,7 +1025,13 @@ async fn control(
     let response = if let Control::Card { revision, button } = command {
         session.card_command(&revision, button)?
     } else {
-        session.apply(command)?;
+        if session.apply(command)? == Applied::AlreadyQueued {
+            return Ok((
+                StatusCode::OK,
+                [("x-music-enqueue-result", "already_queued")],
+            )
+                .into_response());
+        }
         StatusCode::NO_CONTENT.into_response()
     };
     let after = session.autoplay_revision();
@@ -849,6 +1061,11 @@ pub async fn serve(
     };
     let guild = id("MUSIC_GUILD_ID")?;
     let channel = id("MUSIC_CHANNEL_ID")?;
+    let lease = epoch
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .ok_or(Failure::Config)?;
     let token = Secret::new(required("MUSIC_DISCORD_TOKEN")?);
     let mut credential =
         HeaderValue::from_str(&required("MUSIC_HEARTBEAT_KEY")?).map_err(|_| Failure::Config)?;
@@ -942,6 +1159,16 @@ pub async fn serve(
         }
         let state = shared.clone();
         let client = Arc::new(client);
+        let occupancy = shared.reconcile_room(lease, || {
+            let request = http
+                .post("https://music.internal/occupancy")
+                .header(SESSION, shared.key.expose().clone())
+                .header("x-music-epoch", epoch.clone());
+            async move {
+                let response = request.send().await.ok()?.error_for_status().ok()?;
+                autoplay::decode(response, 256).await
+            }
+        });
         let autoplay = tokio::spawn(shared.clone().run_autoplay(client.clone()));
         let publisher = cards.clone().map(|config| {
             let shared = shared.clone();
@@ -1009,7 +1236,7 @@ pub async fn serve(
         });
         tokio::select! {
             result = &mut voice => tracing::info!(result = ?result.unwrap_or(Err(Failure::Gateway)), "music transport ended"),
-            () = &mut beats => {
+            () = async { tokio::select! { () = &mut beats => {}, () = occupancy => {} } } => {
                 if let Ok(mut session) = shared.session.lock() { session.stop(); }
                 let _ = voice.await;
             }
@@ -1085,4 +1312,43 @@ async fn stop_ends_playback_and_idle_listener() {
     assert_eq!(status, 204);
     assert!(result.is_ok());
     assert!(fixture::failed_stream_leaves_no_job().await);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn parked_play_releases_the_slot_and_resumes_at_its_saved_position() {
+    let (mut session, client, ended) = fixture::player();
+    session.stay_247 = true;
+    assert!(matches!(
+        fixture::next_frame(&mut session, &client).await,
+        Frame::Audio(_)
+    ));
+    let position = session.queue.position().unwrap();
+    let runtime = tokio::runtime::Handle::current();
+    session.occupancy(OccupancyAction::Hold);
+    session.activity = Instant::now() - IDLE;
+    assert!(matches!(session.frame(&client, &runtime), Frame::Idle));
+    session.occupancy(OccupancyAction::Park);
+    assert_eq!(fixture::join_stream(&mut session, &ended).await, 1);
+    assert_eq!(session.queue.position(), Some(position));
+    assert!(matches!(session.frame(&client, &runtime), Frame::Idle));
+    assert!(session.job.is_none());
+
+    session.apply(Control::Pause).unwrap();
+    session.occupancy(OccupancyAction::Release);
+    assert!(session.is_paused());
+    session.apply(Control::Resume).unwrap();
+    assert!(matches!(
+        fixture::next_frame(&mut session, &client).await,
+        Frame::Audio(_)
+    ));
+    assert_eq!(
+        session.queue.position(),
+        Some(position + Duration::from_millis(20))
+    );
+    session.apply(Control::Pause).unwrap();
+    session.activity = Instant::now() - IDLE;
+    assert!(matches!(session.frame(&client, &runtime), Frame::Idle));
+    assert_eq!(fixture::join_stream(&mut session, &ended).await, 2);
+    assert!(session.queue.current().is_some());
 }

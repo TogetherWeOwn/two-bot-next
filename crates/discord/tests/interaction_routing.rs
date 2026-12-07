@@ -277,6 +277,7 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
     let _permission_audit_guard = PERMISSION_AUDIT_LOCK.lock().unwrap();
     let mut router = InteractionRouter::new(all_on());
     router.enable_mod_preflight(PREFLIGHT_APP_ID);
+    router.enable_home_stats(PREFLIGHT_APP_ID);
     let audit = PermissionAudit::default();
     let restricted: Vec<_> = COMMAND_PERMISSIONS
         .iter()
@@ -286,18 +287,18 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
     // command-clone, command-disable, command-enable, command-edit, giveaway
     // and welcome-preview, plus purge-preview, channel-inspect, lockdown-preview,
     // automod-preview, lfg-edit, lfg-list, feed-inspect, game-mix, tempban-list
-    // moderation-recent, and mod-preflight. Discord defaults never replace any runtime
+    // moderation-recent, mod-preflight, and stats. Discord defaults never replace any runtime
     // permission gate.
     assert_eq!(
         restricted.len(),
-        43,
-        "23 legacy restricted rows plus twenty Next-only management commands"
+        44,
+        "23 legacy restricted rows plus 21 Next-only management commands"
     );
     tracing::subscriber::with_default(audit.clone(), || {
         for row in &restricted {
-            // game-mix alone accepts Administrator as an alternative, so its
+            // These staff reads accept Administrator as an alternative, so the
             // hostile complement must lack both staff bits to remain denied.
-            let missing_bits = if row.command == "game-mix" {
+            let missing_bits = if matches!(row.command, "game-mix" | "stats") {
                 !(32 | 8)
             } else {
                 !row.required_permissions
@@ -369,7 +370,7 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
         // The slash helper builds member permissions via
         // Permissions::from_bits_truncate, so unknown high bits never reach
         // the audit path; pin the truncated decimal, not the raw !bits.
-        let missing_bits = if row.command == "game-mix" {
+        let missing_bits = if matches!(row.command, "game-mix" | "stats") {
             !(32 | 8)
         } else {
             !row.required_permissions
@@ -387,12 +388,13 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
 fn twilight_publication_permissions_equal_the_runtime_matrix() {
     use two_bot_core::command_permissions::{command_permission, COMMAND_PERMISSIONS};
 
-    assert_eq!(COMMAND_PERMISSIONS.len(), 53);
+    assert_eq!(COMMAND_PERMISSIONS.len(), 55);
     let mut router = InteractionRouter::new(all_on());
     router.enable_mod_preflight(PREFLIGHT_APP_ID);
+    router.enable_home_stats(PREFLIGHT_APP_ID);
     let defs = router.publish_set(&[]).unwrap();
     let commands = publish_commands(&defs);
-    assert_eq!(commands.len(), 48);
+    assert_eq!(commands.len(), 50);
     for command in commands {
         let row = command_permission(&command.name).unwrap();
         assert_eq!(
@@ -1148,7 +1150,7 @@ async fn followup_requires_a_valid_message_identity_without_retrying() {
 #[tokio::test]
 async fn publish_sends_the_complete_merged_set_once() {
     // Publish-once against the mock double through the real bulk-set
-    // endpoint: one request, all 48 names, no partial view.
+    // endpoint: one request, all 49 names, no partial view.
     let router = InteractionRouter::new(all_on());
     let defs = router
         .publish_set(&[CustomCommand {
@@ -1159,8 +1161,8 @@ async fn publish_sends_the_complete_merged_set_once() {
         .expect("full set assembles");
     assert_eq!(
         defs.len(),
-        48,
-        "7 core + 27 feature + 9 moderation mutations + 4 reads + 1 custom"
+        49,
+        "7 core + 27 feature + 9 moderation mutations + 4 reads + next-event + 1 custom"
     );
     let commands = publish_commands(&defs);
 
@@ -1192,7 +1194,7 @@ async fn publish_sends_the_complete_merged_set_once() {
         .iter()
         .map(|c| c["name"].as_str().expect("command has a name"))
         .collect();
-    assert_eq!(names.len(), 48, "no partial view");
+    assert_eq!(names.len(), 49, "no partial view");
     assert_eq!(
         names.iter().filter(|name| **name == "tempban-list").count(),
         1
@@ -1208,6 +1210,7 @@ async fn publish_sends_the_complete_merged_set_once() {
         "rank",
         "leaderboard",
         "help",
+        "next-event",
         "privacy",
         "reopen",
         "welcome-preview",

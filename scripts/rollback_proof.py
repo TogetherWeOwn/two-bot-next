@@ -58,6 +58,13 @@ class ChildRunReadUnavailable(ProofError):
     """The first exact child lookup received a retryable HTTP status."""
 
 
+# A read-only GET that hit a GitHub 5xx or a transport fault can be repeated;
+# a POST dispatch never is. Only the numeric status is ever classified.
+TRANSIENT_STATUS = frozenset((b"500", b"502", b"503", b"504"))
+TRANSIENT_CODES = frozenset(("github_transport_failure", "github_request_transient_failure"))
+READ_RETRY_DELAYS = (5, 10)
+
+
 def require(condition, code):
     if not condition:
         raise ProofError(code)
@@ -67,7 +74,7 @@ def unique_object(pairs):
     return _unique_json_object(pairs, error=ProofError, message="duplicate_json_key")
 
 
-def gh(path, *, body=None, binary=False, first_child_read=False):
+def gh(path, *, body=None, binary=False, first_child_read=False, classify=False):
     args = ["gh", "api", "--method", "POST" if body is not None else "GET",
             "-H", "X-GitHub-Api-Version: 2026-03-10", path]
     if first_child_read:
@@ -80,6 +87,7 @@ def gh(path, *, body=None, binary=False, first_child_read=False):
     # starting the readers. Drain BOTH output pipes, bounding bytes as received.
     require(len(payload) <= 4096, "github_request_too_large")
     output = bytearray()
+    errors = bytearray()
     try:
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as child:
@@ -104,6 +112,9 @@ def gh(path, *, body=None, binary=False, first_child_read=False):
                             require(sizes[stream] <= MAX_BYTES, "github_response_too_large")
                             if stream == "stdout":
                                 output.extend(chunk)
+                            else:
+                                errors.extend(chunk)
+                                del errors[:-4096]  # keep the tail: gh ends with the status
                 child.wait(timeout=max(0.001, deadline - time.monotonic()))
             finally:
                 if child.poll() is None:
@@ -122,6 +133,15 @@ def gh(path, *, body=None, binary=False, first_child_read=False):
             raise ChildRunReadUnavailable("child_run_read_unavailable")
         if child.returncode == 0:
             require(code == b"200", "child_run_read_invalid_http_status")
+    if child.returncode and classify:
+        # gh ends a failed request with "gh: <message> (HTTP nnn)" or, for a
+        # body without a message, "gh: HTTP nnn". Classify only the final
+        # line's three-digit status, never its text. No status at all means
+        # gh never got a response (connection refused, reset, DNS).
+        lines = bytes(errors).strip().splitlines()
+        status = re.search(rb"HTTP ([1-5][0-9]{2})\)?$", lines[-1].strip()) if lines else None
+        if status is None or status[1] in TRANSIENT_STATUS:
+            raise ProofError("github_request_transient_failure")
     require(child.returncode == 0, "github_request_failed_no_retry")
     if binary:
         return bytes(output)
@@ -129,6 +149,23 @@ def gh(path, *, body=None, binary=False, first_child_read=False):
         return decode_legacy_json(output, object_pairs_hook=unique_object)
     except (ValueError, RecursionError):
         raise ProofError("github_invalid_json") from None
+
+
+def read(path, *, binary=False, sleep=None):
+    """GET `path`, repeating a transient GitHub 5xx or transport fault twice.
+
+    The proof makes dozens of reads over up to 70 minutes; one 502 must not
+    discard a child that restored staging. Anything else fails at once, and
+    the fixed code of the last failure is the one reported."""
+    sleep = time.sleep if sleep is None else sleep
+    for delay in READ_RETRY_DELAYS:
+        try:
+            return gh(path, binary=binary, classify=True)
+        except ProofError as error:
+            if str(error) not in TRANSIENT_CODES:
+                raise
+            sleep(delay)
+    return gh(path, binary=binary, classify=True)
 
 
 def moment(raw):
@@ -150,14 +187,14 @@ def run_identity(run, workflow, event):
 
 
 def artifact_files(run_id, name):
-    listing = gh(f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100")
+    listing = read(f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100")
     require(listing.get("total_count", 101) <= 100, "artifact_listing_truncated")
     matches = [row for row in listing.get("artifacts", []) if row.get("name") == name]
     require(len(matches) == 1, "artifact_missing_or_ambiguous")
     artifact = matches[0]
     require(not artifact.get("expired") and type(artifact.get("id")) is int
             and 0 < artifact.get("size_in_bytes", 0) <= MAX_BYTES, "artifact_invalid")
-    archive = gh(f"repos/{REPO}/actions/artifacts/{artifact['id']}/zip", binary=True)
+    archive = read(f"repos/{REPO}/actions/artifacts/{artifact['id']}/zip", binary=True)
     try:
         with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
             items = bundle.infolist()
@@ -299,9 +336,9 @@ def prove(*, requested_sha, on_dispatch=None, sleep=None, clock=time.monotonic):
             break
         require(clock() < deadline, "staging_run_timeout_inspect_child_no_redispatch")
         sleep(30)
-        run = gh(path)
+        run = read(path, sleep=sleep)
     require(run.get("conclusion") == "failure", "child_must_remain_red")
-    jobs = gh(f"repos/{REPO}/actions/runs/{run_id}/attempts/1/jobs?per_page=100")
+    jobs = read(f"repos/{REPO}/actions/runs/{run_id}/attempts/1/jobs?per_page=100", sleep=sleep)
     require(jobs.get("total_count", 101) <= 100, "jobs_listing_truncated")
     deploy = [job for job in jobs.get("jobs", []) if job.get("name") == "wrangler deploy + intended rollout gate"]
     require(len(deploy) == 1, "staging_deploy_job_missing")
@@ -323,8 +360,8 @@ def prove(*, requested_sha, on_dispatch=None, sleep=None, clock=time.monotonic):
 
 def check_freshness(*, now=None):
     now = now or datetime.now(timezone.utc)
-    runs = gh(f"repos/{REPO}/actions/workflows/staging-rollback-drill.yml/runs"
-              "?branch=main&event=schedule&per_page=1").get("workflow_runs") or []
+    runs = read(f"repos/{REPO}/actions/workflows/staging-rollback-drill.yml/runs"
+                "?branch=main&event=schedule&per_page=1").get("workflow_runs") or []
     require(len(runs) == 1, "daily_proof_missing")
     run = runs[0]
     run_identity(run, PROOF_WORKFLOW, "schedule")

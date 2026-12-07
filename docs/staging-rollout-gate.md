@@ -459,7 +459,7 @@ pre-dispatch check does not lock `main`. A mismatch is not qualification.
 `main` with the full reviewed `sha`, `recovery_mode=verified`, the approved
 stopped `recovery_pair` and `reviewed_plan=<run-id>@sha256:<archive-digest>` for
 the exact source's protected read-only plan. Use a fresh attempt and existing
-staging approval and holds. Leave recovery-pin, fault, fence and AutoMod switches off.
+staging approval and holds. `bootstrap` takes this `sha` and plan, no pair. Leave recovery-pin, fault, fence and AutoMod switches off.
 
 Under the staging lock, the deploy job checks both SHAs against protected main,
 exact push CI, the plan against the fresh schema projection, the stopped pair
@@ -475,7 +475,12 @@ Production selects the serving SHA with the same latest-outcome, soak and immuta
 **Queued staging work:** Every holder uses `queue: max` and preserves the
 running holder. The queue is bounded; admission order is not a freshness check.
 After acquiring the lock, `deploy-staging` rechecks the fetched main tip before
-changing staging. A superseded workflow head fails red on the default path. A stale repeat can
+changing staging. A superseded workflow head fails red on the default path. The one
+exception is the expected-red rollback proof (`inject_error_rate_spike` with
+`recover_prior_sha`): it restores the prior pair and cannot become staging
+history, so it keeps its workflow head when `main` advanced only under `crates/`
+or `docs/`. A change to any other path, a non-ancestor head or an unreadable
+diff still needs a fresh dispatch. A stale repeat can
 become the newest outcome for the still-serving SHA and block promotion even
 with an older green run. Do not skip that failure; qualify current `main`
 with a fresh dispatch only if the match above holds. To intentionally recover a
@@ -630,6 +635,8 @@ merge or an unverified deployment is not `t0`.
    retained for 30 days. For a current source, wait for the full check to
    finish before dispatching. If a partial rerun omitted the producer, rerun
    all jobs on that same push so the latest attempt publishes its own archive.
+   An authorized prior-source pin can use its guarded source build when the
+   authenticated attempt inventory shows the archive is absent or expired.
    The deploy fails before any staging mutation if admission fails.
 2. Snapshot the existing application named `two-bot-next-twobotcontainer-staging`,
    its Durable Object namespace and rollout IDs. An absent or ambiguous

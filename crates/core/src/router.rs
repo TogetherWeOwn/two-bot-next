@@ -62,10 +62,15 @@ use std::sync::OnceLock;
 use super::activation::{assert_activation_permitted, LiveCapability};
 use super::automod_preview::automod_preview_definition;
 use super::automod_runtime::{AutomodRuntime, STAGING_GUILD_ID};
+use super::backup::guild_config::{
+    LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID, STAGING_BOT_APPLICATION_ID, TWO_STAGING_GUILD_ID,
+};
 use super::command_permissions::command_permission;
 use super::commands::{
-    core_commands, merge_registry, CommandDefinition, CustomCommand, MergedRegistry, RegistryError,
-    GUILD_COMMAND_LIMIT, MUSIC_COMMANDS, PERM_MODERATE_MEMBERS,
+    core_commands, merge_registry, next_event_command, CommandDefinition, CommandOption,
+    CommandOptionType, CustomCommand, MergedRegistry, RegistryError, GUILD_COMMAND_LIMIT,
+    MUSIC_COMMANDS, NEXT_EVENT_COMMAND, PERM_ADMINISTRATOR, PERM_MANAGE_EVENTS,
+    PERM_MODERATE_MEMBERS,
 };
 use super::feature_commands::{
     announcement_commands, automation_commands, scorecard_attendance_command, FeatureGates,
@@ -155,12 +160,15 @@ pub const DARK_RESERVED_NAMES: &[&str] =
 pub enum HandlerId {
     Rank,
     Leaderboard,
+    NextEvent,
     Help,
     Privacy,
     Reopen,
     WelcomePreview,
     GameMix,
     GamePrice,
+    EventTools,
+    HomeStats,
     ScorecardAttendance,
     AutomationAdmin,
     AutomationCustom,
@@ -480,10 +488,12 @@ pub struct InteractionRouter {
     mod_preflight_application: Option<u64>,
     lobby_beacon: OnceLock<()>,
     music: OnceLock<bool>,
-    /// A saved custom `/music` keeps its name; the built-in waits for it.
-    music_taken: AtomicBool,
+    music_published: AtomicBool,
+    home_stats: OnceLock<()>,
     game_price: OnceLock<()>,
+    event_tools: OnceLock<()>,
     game_price_published: AtomicBool,
+    event_tools_published: AtomicBool,
     handlers: HashMap<HandlerId, Box<dyn InteractionHandler>>,
 }
 
@@ -511,9 +521,12 @@ impl InteractionRouter {
             mod_preflight_application: None,
             lobby_beacon: OnceLock::new(),
             music: OnceLock::new(),
-            music_taken: AtomicBool::new(false),
+            music_published: AtomicBool::new(false),
+            home_stats: OnceLock::new(),
             game_price: OnceLock::new(),
+            event_tools: OnceLock::new(),
             game_price_published: AtomicBool::new(false),
+            event_tools_published: AtomicBool::new(false),
             handlers: HashMap::new(),
         }
     }
@@ -585,10 +598,38 @@ impl InteractionRouter {
         let _ = self.music.set(lyrics);
     }
 
+    /// With capture running, publish the overview only for TWO's own bot identities.
+    pub fn enable_home_stats(&self, application_id: u64) {
+        let guild = self.gates.configured_guild.map(|id| id.to_string());
+        let application = application_id.to_string();
+        if matches!(
+            (guild.as_deref(), application.as_str()),
+            (Some(LIVE_GUILD_ID), LIVE_BOT_APPLICATION_ID)
+                | (Some(TWO_STAGING_GUILD_ID), STAGING_BOT_APPLICATION_ID)
+        ) {
+            let _ = self.home_stats.set(());
+        }
+    }
+
+    #[must_use]
+    pub fn home_stats_enabled(&self) -> bool {
+        self.home_stats.get().is_some()
+    }
+
+    /// A saved custom `/music` can share the name, so confirm the built-in
+    /// definition only after Discord accepts the complete registry.
+    pub fn confirm_music_publication(&self, defs: &[CommandDefinition]) {
+        let published = self.music.get().is_some_and(|&lyrics| {
+            crate::commands::music_commands_with_lyrics(lyrics)
+                .iter()
+                .any(|command| defs.contains(command))
+        });
+        self.music_published.store(published, Release);
+    }
+
     #[must_use]
     pub fn music_owns_command(&self, name: &str) -> bool {
-        let taken = self.music_taken.load(Acquire);
-        self.music.get().is_some() && !taken && MUSIC_COMMANDS.contains(&name)
+        MUSIC_COMMANDS.contains(&name) && self.music_published.load(Acquire)
     }
 
     /// Add /game-price to the optional guild registry.
@@ -602,15 +643,26 @@ impl InteractionRouter {
     }
 
     /// Update routing only after Discord accepts the complete registry.
-    pub fn confirm_game_price_publication(&self, defs: &[CommandDefinition]) {
+    pub fn confirm_optional_command_publication(&self, defs: &[CommandDefinition]) {
         let published =
             self.game_price_enabled() && defs.contains(&crate::commands::game_price_command());
         self.game_price_published.store(published, Release);
+        self.event_tools_published
+            .store(defs.contains(&crate::guild_event_tools::command()), Release);
     }
 
     #[must_use]
     pub fn game_price_owns_command(&self, name: &str) -> bool {
         name == crate::commands::GAME_PRICE_COMMAND && self.game_price_published.load(Acquire)
+    }
+
+    #[must_use]
+    pub fn event_tools_owns_command(&self, name: &str) -> bool {
+        name == crate::guild_event_tools::COMMAND && self.event_tools_published.load(Acquire)
+    }
+
+    pub fn enable_event_tools(&self) {
+        let _ = self.event_tools.set(());
     }
 
     /// Register a feature slice's handler (test stubs here; real slices in
@@ -696,8 +748,13 @@ impl InteractionRouter {
             HandlerId::Reopen,
             HandlerId::WelcomePreview,
             HandlerId::GameMix,
+            HandlerId::HomeStats,
+            HandlerId::EventTools,
         ] {
             register(id);
+        }
+        if next_event_guild(gates.configured_guild) {
+            register(HandlerId::NextEvent);
         }
         if member_present {
             register(HandlerId::TempbanList);
@@ -816,6 +873,19 @@ impl InteractionRouter {
         // names stay free for custom commands.
         if self.gates.voice && voice_command_names().contains(ctx.name) {
             return SlashOutcome::Ignore;
+        }
+        if self.event_tools_owns_command(ctx.name) {
+            if !self.guild_ok(ctx.guild_id) {
+                return SlashOutcome::Ignore;
+            }
+            if ctx.actor_permissions.unwrap_or(0) & (PERM_MANAGE_EVENTS | PERM_ADMINISTRATOR) == 0 {
+                return SlashOutcome::Refuse {
+                    refusal: RouterRefusal::ManageEventsRequired,
+                };
+            }
+            return SlashOutcome::Handled {
+                handler: HandlerId::EventTools,
+            };
         }
         // The assistant has no handler yet and stays unpublished until its
         // slice lands. Keep the explicit unknown-command reply in every gate
@@ -978,6 +1048,11 @@ impl InteractionRouter {
                 gate: RowGate::Always,
                 permission_refusal: None,
             },
+            NEXT_EVENT_COMMAND => Row {
+                handler: HandlerId::NextEvent,
+                gate: RowGate::Always,
+                permission_refusal: None,
+            },
             // Next-only discovery surface: always on, open to
             // everyone, answered from the live publish set.
             "help" => Row {
@@ -1012,6 +1087,11 @@ impl InteractionRouter {
             },
             "game-mix" => Row {
                 handler: HandlerId::GameMix,
+                gate: RowGate::Always,
+                permission_refusal: Some(RouterRefusal::ManageServerRequired),
+            },
+            "stats" if self.home_stats_enabled() => Row {
+                handler: HandlerId::HomeStats,
                 gate: RowGate::Always,
                 permission_refusal: Some(RouterRefusal::ManageServerRequired),
             },
@@ -1102,7 +1182,9 @@ impl InteractionRouter {
             _ => return None,
         };
 
-        if !self.guild_ok(guild_id) {
+        if !self.guild_ok(guild_id)
+            || (row.handler == HandlerId::NextEvent && !next_event_guild(guild_id))
+        {
             return Some(SlashOutcome::Ignore);
         }
         let pilot_enabled =
@@ -1225,6 +1307,7 @@ impl InteractionRouter {
     fn all_builtin_names() -> HashSet<String> {
         core_commands()
             .iter()
+            .chain(std::iter::once(&next_event_command()))
             .chain(std::iter::once(&scorecard_attendance_command()))
             .chain(automation_commands().iter())
             .chain(announcement_commands().iter())
@@ -1248,6 +1331,9 @@ impl InteractionRouter {
         }
         if self.music.get().is_some() {
             reserved.extend(MUSIC_COMMANDS.iter().map(ToString::to_string));
+        }
+        if self.home_stats_enabled() {
+            reserved.insert("stats".to_owned());
         }
         if self.lobby_beacon.get().is_some() {
             reserved.extend(
@@ -1374,7 +1460,10 @@ impl InteractionRouter {
         custom: &[CustomCommand],
         withhold_builtin: Option<&str>,
     ) -> Result<MergedRegistry, RegistryError> {
-        let mut extra: Vec<Vec<CommandDefinition>> = Vec::with_capacity(6);
+        let mut extra: Vec<Vec<CommandDefinition>> = Vec::with_capacity(7);
+        if next_event_guild(self.gates.configured_guild) {
+            extra.push(vec![next_event_command()]);
+        }
         if self.gates.scorecard {
             extra.push(vec![scorecard_attendance_command()]);
         }
@@ -1388,12 +1477,18 @@ impl InteractionRouter {
             let mut lfg = Vec::new();
             for definition in announcement_commands() {
                 if definition.name == "lfg-list" {
+                    let mut options = definition.options.clone();
+                    options.push(CommandOption::new(
+                        crate::lfg_list::UPCOMING_OPTION,
+                        "Only show games with an upcoming start",
+                        CommandOptionType::Boolean,
+                    ));
                     lfg.push(
                         CommandDefinition::new(
                             crate::lfg_list::PILOT_COMMAND,
                             "Find open games in this channel",
                         )
-                        .options(definition.options.clone()),
+                        .options(options),
                     );
                 }
                 if !self.gates.announcements
@@ -1428,7 +1523,6 @@ impl InteractionRouter {
         let mut reserved = self.reserved_names();
         let music = |name: &String| MUSIC_COMMANDS.contains(&name.as_str());
         let music_taken = self.gates.automations && custom.iter().any(|cmd| music(&cmd.name));
-        self.music_taken.store(music_taken, Release);
         if music_taken {
             reserved.retain(|name| !music(name));
         }
@@ -1476,8 +1570,29 @@ impl InteractionRouter {
                 .permissions(PERM_MODERATE_MEMBERS),
             );
         }
+        let event_tools_selected = self.event_tools.get().is_some()
+            && self.gates.configured_guild.is_some()
+            && self.handlers.contains_key(&HandlerId::EventTools)
+            && merged.commands.len() < GUILD_COMMAND_LIMIT
+            && !custom
+                .iter()
+                .any(|cmd| cmd.name == crate::guild_event_tools::COMMAND);
+        if event_tools_selected {
+            merged.commands.push(crate::guild_event_tools::command());
+        }
+        if self.home_stats_enabled() && merged.commands.len() < GUILD_COMMAND_LIMIT {
+            merged.commands.push(crate::commands::home_stats_command());
+        }
         Ok(merged)
     }
+}
+
+/// Staging uses the same command with its own guild-scoped mirror and REST reads.
+#[must_use]
+pub fn next_event_guild(guild_id: Option<u64>) -> bool {
+    guild_id.is_some_and(|id| {
+        LIVE_GUILD_ID.parse::<u64>() == Ok(id) || STAGING_GUILD_ID.parse::<u64>() == Ok(id)
+    })
 }
 
 #[cfg(test)]
@@ -1525,6 +1640,58 @@ mod tests {
         fn id(&self) -> HandlerId {
             self.0
         }
+    }
+
+    #[test]
+    fn event_tools_publication_and_routing_require_the_home_guild_and_host_permissions() {
+        let mut router = InteractionRouter::new(all_on());
+        let name = crate::guild_event_tools::COMMAND;
+        let publishes = |router: &InteractionRouter| {
+            let commands = router.publish_set(&[]).expect("command registry");
+            router.confirm_optional_command_publication(&commands);
+            commands.iter().any(|command| command.name == name)
+        };
+        assert!(!publishes(&router));
+        router.register(Box::new(Stub(HandlerId::EventTools)));
+        assert!(!publishes(&router));
+        router.enable_event_tools();
+        assert!(publishes(&router));
+        for permission in [PERM_MANAGE_EVENTS, PERM_ADMINISTRATOR] {
+            assert_eq!(
+                router.route_slash(&ctx(name, Some(GUILD), Some(permission))),
+                SlashOutcome::Handled {
+                    handler: HandlerId::EventTools
+                }
+            );
+        }
+        assert_eq!(
+            router.route_slash(&ctx(name, Some(GUILD + 1), Some(PERM_ADMINISTRATOR))),
+            SlashOutcome::Ignore
+        );
+        assert_eq!(
+            router.route_slash(&ctx(name, Some(GUILD), None)),
+            SlashOutcome::Refuse {
+                refusal: RouterRefusal::ManageEventsRequired
+            }
+        );
+        let custom = CustomCommand {
+            name: name.to_owned(),
+            description: "Custom event tools".to_owned(),
+            enabled: true,
+        };
+        let commands = router.publish_set(&[custom]).expect("custom registry");
+        assert!(router.event_tools_owns_command(name));
+        router.confirm_optional_command_publication(&commands);
+        assert!(!router.event_tools_owns_command(name));
+        assert_eq!(
+            router.route_slash(&SlashContext {
+                custom_row: Some(true),
+                ..ctx(name, Some(GUILD), None)
+            }),
+            SlashOutcome::Handled {
+                handler: HandlerId::AutomationCustom
+            }
+        );
     }
 
     #[test]
@@ -2194,7 +2361,7 @@ mod tests {
     fn custom_commands_follow_the_automation_gate() {
         let r = router();
         let custom = |row| SlashContext {
-            name: "faq",
+            name: "stats",
             guild_id: Some(GUILD),
             actor_permissions: Some(0),
             custom_row: row,
@@ -2859,7 +3026,7 @@ mod tests {
         router.enable_game_price();
         assert_eq!(router.route_slash(&slash), SlashOutcome::Unknown);
         let published = router.publish_set(&[]).expect("registry");
-        router.confirm_game_price_publication(&published);
+        router.confirm_optional_command_publication(&published);
         let row = published
             .iter()
             .find(|row| row.name == name)
@@ -2892,14 +3059,14 @@ mod tests {
             .all(|row| row.name != name));
         let published = router.publish_set(&[saved]).expect("registry");
         assert!(router.game_price_owns_command(name));
-        router.confirm_game_price_publication(&published);
+        router.confirm_optional_command_publication(&published);
         let row = published
             .iter()
             .find(|row| row.name == name)
             .expect("saved command");
         assert_eq!(row.description, "Saved command");
         assert!(!router.game_price_owns_command(name));
-        router.confirm_game_price_publication(&router.publish_set(&[]).expect("spare slot"));
+        router.confirm_optional_command_publication(&router.publish_set(&[]).expect("spare slot"));
         let rows: Vec<_> = (0..GUILD_COMMAND_LIMIT - published.len() + 1)
             .map(|i| CustomCommand {
                 name: format!("custom-{i}"),
@@ -2911,30 +3078,35 @@ mod tests {
         assert_eq!(full.len(), GUILD_COMMAND_LIMIT);
         assert!(full.iter().all(|row| row.name != name));
         assert!(router.game_price_owns_command(name));
-        router.confirm_game_price_publication(&full);
+        router.confirm_optional_command_publication(&full);
         assert_eq!(router.route_slash(&slash), SlashOutcome::Unknown);
     }
 
     #[test]
     fn music_publishes_with_autocomplete_and_yields_only_once_enabled() {
         let router = InteractionRouter::new(all_on());
-        let music = |router: &InteractionRouter| {
-            let set = router.publish_set(&[]).expect("registry");
-            set.into_iter().find(|command| command.name == "music")
-        };
-        assert!(music(&router).is_none());
+        let disabled = router.publish_set(&[]).expect("registry");
+        assert!(disabled.iter().all(|command| command.name != "music"));
+        router.confirm_music_publication(&crate::commands::music_commands());
         assert!(!router.music_owns_command("music"));
         router.enable_music(true);
-        let options = music(&router).expect("published").options;
+        let published = router.publish_set(&[]).expect("registry");
+        let options = &published
+            .iter()
+            .find(|command| command.name == "music")
+            .expect("built-in music")
+            .options;
         let play = &options[0];
         assert!(play.options[0].autocomplete && play.options[0].max_length == Some(160));
         assert!(options.iter().any(|option| option.name == "lyrics"));
+        assert!(!router.music_owns_command("music"));
+        router.confirm_music_publication(&published);
         assert!(router.music_owns_command("music"));
         assert!(matches!(
             router.route_slash(&ctx("music", Some(GUILD), None)),
             SlashOutcome::Ignore
         ));
-        let builtins = router.publish_set(&[]).expect("registry").len() - 1;
+        let builtins = published.len() - 1;
         let rows = |count: usize| -> Vec<CustomCommand> {
             let row = |i| CustomCommand {
                 name: format!("c{i}"),
@@ -2947,22 +3119,30 @@ mod tests {
             .publish_set(&rows(GUILD_COMMAND_LIMIT - builtins))
             .expect("full");
         assert!(full.len() == GUILD_COMMAND_LIMIT && full.iter().all(|c| c.name != "music"));
+        assert!(router.music_owns_command("music"));
+        router.confirm_music_publication(&full);
+        assert!(!router.music_owns_command("music"));
         let spare = router
             .publish_set(&rows(GUILD_COMMAND_LIMIT - builtins - 1))
             .expect("spare");
         assert_eq!(spare.last().map(|c| c.name.as_str()), Some("music"));
+        router.confirm_music_publication(&spare);
         // A saved custom `/music` keeps its slot and dispatch, even when full.
         let mut saved = rows(GUILD_COMMAND_LIMIT - builtins);
         saved[0].name = "music".into();
         let kept = router.publish_set(&saved).expect("kept");
         let music_rows: Vec<_> = kept.iter().filter(|c| c.name == "music").collect();
         assert_eq!((kept.len(), music_rows.len()), (GUILD_COMMAND_LIMIT, 1));
+        assert!(router.music_owns_command("music"));
+        router.confirm_music_publication(&kept);
         assert!(music_rows[0].description == "c" && !router.music_owns_command("music"));
         assert!(!matches!(
             router.route_slash(&ctx("music", Some(GUILD), None)),
             SlashOutcome::Ignore
         ));
-        router.publish_set(&[]).expect("freed");
+        let freed = router.publish_set(&[]).expect("freed");
+        assert!(!router.music_owns_command("music"));
+        router.confirm_music_publication(&freed);
         assert!(router.music_owns_command("music"));
     }
 

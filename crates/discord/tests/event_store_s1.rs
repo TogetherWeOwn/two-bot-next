@@ -20,10 +20,8 @@
 //! - Privacy tripwire: a fixture carrying a body / custom-status text leaves
 //!   no such text persisted anywhere in the table.
 //!
-//! Routing: these tests run in the `ignored db (stores)` CI lane and are
-//! skipped in the nightly broad sweep to avoid a double run. DB tests run
-//! only against the disposable test database (`TestDatabase` refuses
-//! anything but agent-testdb), never staging or production.
+//! The non-ignored coverage sweep runs these tests. The database fixtures
+//! require the disposable agent-testdb service.
 #![cfg(feature = "db")]
 
 use serde_json::{json, Value};
@@ -188,8 +186,6 @@ async fn assert_no_json_columns(pool: &PgPool) {
 
 /// S1 AC 1: append-only insert with minimal fields (ids + timestamps +
 /// enums), and no body / custom-text column or field anywhere.
-///
-/// Runs in the `ignored db (stores)` CI lane against the disposable test database.
 #[tokio::test]
 async fn event_store_s1_append_only_insert_uses_minimal_fields() {
     let db = TestDb::new().await;
@@ -228,8 +224,6 @@ async fn event_store_s1_append_only_insert_uses_minimal_fields() {
 
 /// S1 AC 2: duplicate delivery with the same `dedup_key` inserts once
 /// (resume-safe, `ON CONFLICT DO NOTHING`).
-///
-/// Runs in the `ignored db (stores)` CI lane against the disposable test database.
 #[tokio::test]
 async fn event_store_s1_duplicate_delivery_inserts_once() {
     let db = TestDb::new().await;
@@ -254,8 +248,6 @@ async fn event_store_s1_duplicate_delivery_inserts_once() {
 
 /// S1 AC 3: an out-of-order / replayed MESSAGE_CREATE fixture does not
 /// duplicate (first-wins on the idempotent key).
-///
-/// Runs in the `ignored db (stores)` CI lane against the disposable test database.
 #[tokio::test]
 async fn event_store_s1_replayed_message_create_does_not_duplicate() {
     let db = TestDb::new().await;
@@ -289,8 +281,6 @@ async fn event_store_s1_replayed_message_create_does_not_duplicate() {
 
 /// S1 AC 4: the consumer lag gauge appears in the `/ops/metrics` exposition
 /// with fixed cardinality (no unbounded labels).
-///
-/// Runs in the `ignored db (stores)` CI lane against the disposable test database.
 #[test]
 fn event_store_s1_consumer_lag_gauge_has_fixed_cardinality() {
     let name = "two_bot_event_store_consumer_lag_seconds";
@@ -341,8 +331,6 @@ fn event_store_s1_consumer_lag_gauge_has_fixed_cardinality() {
 
 /// S1 AC 5 (privacy tripwire): a fixture containing a message body /
 /// custom-status text is rejected or never persisted.
-///
-/// Runs in the `ignored db (stores)` CI lane against the disposable test database.
 #[tokio::test]
 async fn event_store_s1_privacy_tripwire_rejects_body_text() {
     let db = TestDb::new().await;

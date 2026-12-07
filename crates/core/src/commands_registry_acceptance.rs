@@ -14,7 +14,7 @@ fn core_commands_match_legacy_names() {
     assert_eq!(core[6].name, "game-mix");
     // Guild-only, DM off (legacy `setDMPermission(false)`).
     assert!(core.iter().all(|c| !c.dm_permission));
-    // `rank` and `help` have optional selectors, `reopen` a required one;
+    // `rank`, `help` and `reopen` have optional selectors;
     // `leaderboard` has a board choice, `welcome-preview` has a delivery check and
     // `game-mix` takes the three optional browse selectors pinned below.
     // Help stays open to everyone and names are not frozen to builtin choices.
@@ -71,7 +71,7 @@ fn core_commands_match_legacy_names() {
             assert!(option.options.is_empty());
         }
     }
-    // The Next-only `reopen` picker recovery takes one required `kind`
+    // The Next-only `reopen` picker recovery takes one optional `kind`
     // choice (games/session), is open to everyone, and takes no
     // other-member target or role-management option.
     assert_eq!(core[4].description, REOPEN_DESCRIPTION);
@@ -80,7 +80,7 @@ fn core_commands_match_legacy_names() {
     let kind = &core[4].options[0];
     assert_eq!(kind.name, "kind");
     assert_eq!(kind.kind, CommandOptionType::String.as_u8());
-    assert_eq!(kind.required, Some(true));
+    assert!(kind.required.is_none());
     let choices: Vec<(&str, &str)> = kind
         .choices
         .iter()

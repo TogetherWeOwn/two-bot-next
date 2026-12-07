@@ -29,9 +29,9 @@
 //! Run: `cargo test -p two-bot-store --locked --test starboard_store -- --ignored`
 //! with `TEST_DATABASE_URL` pointed at the authorized test database.
 //!
-//! CI: the builder's PR must add `--test starboard_store` to the store
-//! Postgres step in `.github/workflows/check.yml` (this file's `#[ignore]`
-//! tests never run in CI otherwise). Check step line ~1730.
+//! The dedicated CI replay runs the ignored tests serially in the coverage
+//! shard that owns the ignored sweep's base partition. It uses
+//! `TEST_DATABASE_URL=postgres://agent_test@agent-testdb:5432/agent_test`.
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 

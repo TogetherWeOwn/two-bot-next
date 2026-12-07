@@ -5,6 +5,7 @@
 //! against this table before returning a handler. Target-specific checks stay
 //! in moderation policy; dynamic/prefix gates stay in their owning surface.
 
+use crate::commands::NEXT_EVENT_COMMAND;
 use crate::commands::{
     PERM_BAN_MEMBERS, PERM_KICK_MEMBERS, PERM_MANAGE_CHANNELS, PERM_MANAGE_EVENTS,
     PERM_MANAGE_GUILD, PERM_MANAGE_MESSAGES, PERM_MODERATE_MEMBERS,
@@ -47,9 +48,9 @@ impl CommandPermission {
     #[must_use]
     pub fn allows(self, actor_permissions: Option<u64>) -> bool {
         self.required_permissions == 0
-            // This Next-only staff read follows /export's Administrator OR
+            // These staff reads follow /export's Administrator OR
             // Manage Guild contract. Preserve every legacy command's mask.
-            || (self.command == "game-mix"
+            || (matches!(self.command, "game-mix" | "stats")
                 && actor_permissions.is_some_and(|bits| bits & 8 != 0))
             || actor_permissions
                 .is_some_and(|bits| bits & self.required_permissions == self.required_permissions)
@@ -95,17 +96,19 @@ use PolicyHook::{
 /// publication slice), in-place saved-response correction `/command-edit`
 /// (49), management-only `/command-clone` (50), and the Next-only private
 /// automod verdict preview `/automod-preview` (51, dark until its
-/// publication slice) and `/mod-preflight` (52). Only `/game-mix` admits
-/// Administrator alone; legacy masks are unchanged.
-pub const COMMAND_PERMISSIONS: [CommandPermission; 53] = [
+/// publication slice), `/mod-preflight` (52), the staff overview `/stats` (53)
+/// and `/next-event` (54). Only `/game-mix` and `/stats` admit Administrator alone.
+pub const COMMAND_PERMISSIONS: [CommandPermission; 55] = [
     row(1, "rank", BuiltinSlash, 0, None),
     row(2, "leaderboard", BuiltinSlash, 0, None),
+    row(54, NEXT_EVENT_COMMAND, BuiltinSlash, 0, None),
     row(31, "help", BuiltinSlash, 0, None),
     row(32, "privacy", BuiltinSlash, 0, None),
     row(34, "reopen", BuiltinSlash, 0, None),
     row(37, "giveaway", BuiltinSlash, PERM_MANAGE_GUILD, None),
     row(42, "welcome-preview", BuiltinSlash, PERM_MANAGE_GUILD, None),
     row(43, "game-mix", BuiltinSlash, PERM_MANAGE_GUILD, None),
+    row(53, "stats", BuiltinSlash, PERM_MANAGE_GUILD, None),
     row(
         3,
         "ban",

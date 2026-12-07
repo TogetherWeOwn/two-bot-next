@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use chacha20poly1305::aead::rand_core::{OsRng, RngCore};
 use music_core::autoplay::{candidates, Favorite};
+use music_core::similar::{self, CatalogueIndex, Match, Similarity};
 use serde::de::DeserializeOwned;
 
 use super::*;
@@ -25,7 +26,90 @@ struct Candidate {
 #[derive(Deserialize)]
 struct Lookup {
     switch_revision: u64,
-    favorites: Vec<Candidate>,
+    favorites: Option<Vec<Candidate>>,
+    similar: Option<Similar>,
+}
+
+/// The seed's optional similarity keys and the recordings that share each. A Worker that
+/// predates a field omits it, and a catalogue without the data leaves it empty or null.
+#[derive(Deserialize)]
+struct Similar {
+    artist_mbid: Option<String>,
+    #[serde(default)]
+    recordings: Vec<String>,
+    #[serde(default)]
+    release_group_mbid: Option<String>,
+    #[serde(default)]
+    release_group_recordings: Vec<String>,
+    #[serde(default)]
+    genres: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    label_recordings: Vec<String>,
+}
+
+struct SimilarIndex<'a> {
+    artist: Vec<&'a str>,
+    group: Option<&'a str>,
+    genres: Vec<&'a str>,
+    tags: Vec<&'a str>,
+    lookup: &'a Similar,
+}
+
+impl<'a> SimilarIndex<'a> {
+    fn new(lookup: &'a Similar) -> Self {
+        fn names(list: &[String]) -> Vec<&str> {
+            list.iter().map(String::as_str).collect()
+        }
+        Self {
+            artist: lookup.artist_mbid.as_deref().into_iter().collect(),
+            group: lookup.release_group_mbid.as_deref(),
+            genres: names(&lookup.genres),
+            tags: names(&lookup.tags),
+            lookup,
+        }
+    }
+}
+
+impl CatalogueIndex for SimilarIndex<'_> {
+    fn similarity(&self, _: &str) -> Option<Similarity<'_>> {
+        Some(Similarity {
+            artist_mbids: &self.artist,
+            release_group_mbid: self.group,
+            genres: &self.genres,
+            tags: &self.tags,
+        })
+    }
+
+    fn matching_recordings(&self, query: Match<'_>) -> Vec<&str> {
+        let list = match query {
+            Match::Artist(ids) if ids == self.artist.as_slice() => &self.lookup.recordings,
+            Match::ReleaseGroup(id) if self.group == Some(id) => {
+                &self.lookup.release_group_recordings
+            }
+            Match::GenreOrTag { genres, tags }
+                if genres == self.genres.as_slice() && tags == self.tags.as_slice() =>
+            {
+                &self.lookup.label_recordings
+            }
+            _ => return Vec::new(),
+        };
+        list.iter().map(String::as_str).collect()
+    }
+}
+
+async fn playable_track(client: &Client, recording_mbid: &str) -> Option<Track> {
+    let mut track = Track {
+        recording_mbid: recording_mbid.to_owned(),
+        duration: Duration::ZERO,
+    };
+    let metadata = client.track(&track).await.ok()?;
+    track.duration = Duration::from_millis(metadata["duration_ms"].as_u64()?);
+    (metadata["mbid"].as_str() == Some(recording_mbid)
+        && !track.duration.is_zero()
+        && track.duration <= MAX_TRACK_LENGTH)
+        .then_some(track)
 }
 
 #[derive(Deserialize)]
@@ -35,7 +119,10 @@ struct Confirmed {
     display_name: Option<String>,
 }
 
-async fn decode<T: DeserializeOwned>(mut response: reqwest::Response, limit: usize) -> Option<T> {
+pub(super) async fn decode<T: DeserializeOwned>(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Option<T> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
         if body.len() + chunk.len() > limit {
@@ -48,7 +135,7 @@ async fn decode<T: DeserializeOwned>(mut response: reqwest::Response, limit: usi
 
 impl Session {
     pub(super) fn autoplay_revision(&self) -> Option<u64> {
-        if self.stopped || self.paused || self.job.is_some() {
+        if self.stopped || self.is_paused() || self.job.is_some() {
             return None;
         }
         self.queue.autoplay_revision()
@@ -77,8 +164,15 @@ impl Shared {
     }
 
     async fn pick(&self, revision: u64, client: &Client) -> Option<()> {
+        let seed = self
+            .lock()
+            .ok()?
+            .queue
+            .last_played_mbid()
+            .map(str::to_owned);
         let response = self
             .autoplay_request("/candidates")
+            .header("x-music-seed", seed.as_deref().unwrap_or_default())
             .timeout(Duration::from_secs(9))
             .send()
             .await
@@ -86,8 +180,33 @@ impl Shared {
             .error_for_status()
             .ok()?;
         let lookup: Lookup = decode(response, 1024 * 1024).await?;
+        if let Some(found) = &lookup.similar {
+            let index = SimilarIndex::new(found);
+            let recording = {
+                let session = self.lock().ok()?;
+                if session.autoplay_revision() != Some(revision) {
+                    return None;
+                }
+                similar::pick(&index, seed.as_deref()?, &session.queue, &mut rand::rng())?
+            };
+            let track = playable_track(client, recording).await?;
+            self.autoplay_request("/similar")
+                .timeout(Duration::from_secs(6))
+                .json(&json!({
+                    "switch_revision": lookup.switch_revision,
+                    "queue_revision": revision,
+                    "recording_mbid": recording,
+                    "duration_ms": track.duration.as_millis(),
+                }))
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?;
+            return Some(());
+        }
         let mut lists = HashMap::<_, Vec<_>>::new();
-        for row in &lookup.favorites {
+        for row in lookup.favorites.as_ref()? {
             let member = row.user_id.parse::<NonZeroU64>().ok()?.get();
             lists.entry(member).or_default().push(Favorite {
                 member,
@@ -112,24 +231,9 @@ impl Shared {
             if self.lock().ok()?.autoplay_revision() != Some(revision) {
                 break;
             }
-            let mut track = Track {
-                recording_mbid: favorite.recording_mbid.to_owned(),
-                duration: Duration::ZERO,
-            };
-            let Ok(metadata) = client.track(&track).await else {
+            let Some(track) = playable_track(client, favorite.recording_mbid).await else {
                 continue;
             };
-            let Some(duration) = metadata["duration_ms"]
-                .as_u64()
-                .map(Duration::from_millis)
-                .filter(|duration| !duration.is_zero() && *duration <= MAX_TRACK_LENGTH)
-            else {
-                continue;
-            };
-            if metadata["mbid"].as_str() != Some(favorite.recording_mbid) {
-                continue;
-            }
-            track.duration = duration;
             if self
                 .commit_pick(revision, lookup.switch_revision, favorite, track)
                 .await

@@ -32,6 +32,7 @@ pub enum LoopMode {
 #[derive(Debug, Eq, PartialEq)]
 pub enum AddError {
     TrackLength,
+    AlreadyQueued,
     MemberCap,
 }
 
@@ -84,6 +85,9 @@ impl Queue {
         requested_at_ms: Option<u64>,
     ) -> Result<(), AddError> {
         self.check_length(&track)?;
+        if self.has_pending_request(requester, &track.recording_mbid) {
+            return Err(AddError::AlreadyQueued);
+        }
         if self.request_count(requester) >= self.limits.per_member {
             return Err(AddError::MemberCap);
         }
@@ -100,6 +104,16 @@ impl Queue {
         }
         self.bump();
         Ok(())
+    }
+
+    pub fn has_pending_request(&self, requester: u64, recording_mbid: &str) -> bool {
+        self.upcoming.iter().any(|entry| {
+            entry.requester == Some(requester)
+                && entry
+                    .track
+                    .recording_mbid
+                    .eq_ignore_ascii_case(recording_mbid)
+        })
     }
 
     pub(crate) fn check_length(&self, track: &Track) -> Result<(), AddError> {
@@ -167,6 +181,16 @@ impl Queue {
         let entry = self.upcoming.remove(index)?;
         self.bump();
         Some(Arc::unwrap_or_clone(entry.track))
+    }
+
+    /// Remove only this requester's pending entries, keeping the remaining order.
+    pub fn remove_requester(&mut self, requester: u64) {
+        let before = self.upcoming.len();
+        self.upcoming
+            .retain(|entry| entry.requester != Some(requester));
+        if self.upcoming.len() != before {
+            self.bump();
+        }
     }
 
     pub fn move_track(&mut self, from: usize, to: usize) -> Option<()> {
@@ -307,6 +331,10 @@ impl Queue {
 
     pub fn recently_played(&self, recording_mbid: &str) -> bool {
         self.recent.iter().any(|id| id == recording_mbid)
+    }
+
+    pub fn last_played_mbid(&self) -> Option<&str> {
+        self.recent.front().map(String::as_str)
     }
 
     pub fn commit_autoplay(&mut self, revision: u64, track: Track) -> Option<&Track> {

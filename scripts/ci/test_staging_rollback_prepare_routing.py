@@ -93,6 +93,7 @@ class StagingRollbackPrepareTests(unittest.TestCase):
             self.assertIs(rehearsal_flag, True)
             child_env = dict(git_env, SOURCE_SHA=child_inputs["sha"], WORKFLOW_REF=f"refs/heads/{dispatch['ref']}",
                              RECOVER_PRIOR_SHA=str(child_inputs["recover_prior_sha"]).lower(),
+                             ROLLBACK_REHEARSAL=str(child_inputs["inject_error_rate_spike"]).lower(),
                              GITHUB_SHA=workflow_sha, GITHUB_WORKSPACE=str(source), GITHUB_ENV=str(temp / "env"))
             accepted = run(admit, child_env)
             self.assertEqual(accepted.returncode, 0, accepted.stderr)
@@ -100,6 +101,7 @@ class StagingRollbackPrepareTests(unittest.TestCase):
             self.assertEqual((key, sha), ("DEPLOY_SHA", RETAINED_PIN))
             for rejected_env, error in (
                 ({"WORKFLOW_REF": "refs/heads/untrusted"}, "This job must run from main"),
+                # An old workflow head differs from main in tooling, not only crates/docs.
                 ({"GITHUB_SHA": sha}, "Staging dispatch superseded by main"),
                 ({"SOURCE_SHA": workflow_sha}, "Checkout did not land"),
             ):

@@ -227,8 +227,11 @@ The `CodeQL` workflow analyzes Rust and JavaScript/TypeScript on main when
 scanner inputs change and on the weekly schedule. Maintainers can dispatch it
 on main to refresh the baseline. The `Analyze (rust)` and
 `Analyze (javascript-typescript)` jobs upload results to GitHub code scanning.
-Switching off default setup ends its Actions, Python, and C/C++ CodeQL coverage
-on main and pull requests.
+Its jobs run only while the repository variable `CODEQL_ADVANCED_SETUP` is
+`true`. GitHub rejects advanced uploads while default setup is on, so the
+variable stays unset until the switch below. Default setup scans main and pull
+requests until then. Switching off default setup ends its Actions, Python, and
+C/C++ CodeQL coverage on main and pull requests.
 
 The dispatcher sends each ready PR head targeting main to `scan.yml` on the
 protected main branch of `TogetherWeOwn/two-bot-codeql-control`. Its scanner
@@ -253,9 +256,11 @@ blob is unchanged. GitHub code scanning receives every result.
    context and `integration_id: 6067693`. Verify that both native `CodeQL`
    rules, their thresholds, and the other required rules remain in force.
 3. Disable GitHub default setup and verify it returns `not-configured`. GitHub
-   rejects advanced CodeQL uploads while default setup is active. Set the
-   control repository variable `CODEQL_PUBLISHER_ENABLED` to `true` and read it
-   back. Dispatch missing runs for ready PRs, including the selected proof PR.
+   rejects advanced CodeQL uploads while default setup is active. Set this
+   repository's variable `CODEQL_ADVANCED_SETUP` and the control repository
+   variable `CODEQL_PUBLISHER_ENABLED` to `true` and read both back. Dispatch
+   `CodeQL` on main and confirm both `/language:*` analyses upload. Dispatch
+   missing runs for ready PRs, including the selected proof PR.
 4. On the proof PR's current head, confirm GitHub processed both SARIF uploads
    and lists the `/language:rust` and `/language:javascript-typescript`
    analyses. Confirm that GitHub reports a successful `Trusted CodeQL` check
@@ -267,6 +272,8 @@ blob is unchanged. GitHub code scanning receives every result.
 ### Restore default setup
 
 1. Disable the control publisher and verify the repository variable is off.
+   Delete this repository's `CODEQL_ADVANCED_SETUP` variable so the `CodeQL`
+   workflow stops before default setup returns.
 2. Restore the prior `protect-main` ruleset using the snapshot taken immediately
    before the switch. Check for unrelated ruleset changes before restoring and
    preserve them. Read back the live ruleset and verify that the cutover
@@ -362,6 +369,31 @@ environment-scoped with no repository-level fallback:
   repository-scope copies, so only jobs running in those Environments can
   read them. The offline regression rejects any job that references the pair
   without declaring one of those Environments.
+- The `staging` Environment must not hold the account-wide deploy token (#3051;
+  the old secret is deleted from it once the release in flight at merge finishes).
+  Staging jobs read `STAGING_CLOUDFLARE_API_TOKEN`, an account API token whose
+  Worker permission is scoped per script (Individual Workers Editor) to
+  `two-bot-next-staging`, `two-music-staging` and `two-music-followups-staging`,
+  plus account-level Account Settings Read and Containers and Cloudchamber
+  access for the staging rollout.
+  Cloudflare answers 403 for any production Worker script, read or write.
+  Residual risk: Containers and Cloudchamber permissions are account-wide, so
+  this token can still list (and, by the same grant, change) the production
+  container application, which receives `DATABASE_URL` and `DISCORD_TOKEN`.
+  Cloudflare has no per-application scope for them; closing it needs a separate
+  staging account and is tracked in its own issue. The
+  `qualify` check that proves `two-music-production` was never uploaded uses
+  `PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN`, an account token with Workers
+  Metadata Read-Only and nothing else. `scripts/staging_token_boundary.py`
+  is the live negative test (production Workers must answer 403, staging 200;
+  it also reports the container read status as the residual; with the probe
+  token set it also probes every other Worker the account lists); run it
+  with the staging token after any re-scope. A new staging Worker script, including
+  `two-bot-next-gradual-proof` for `gradual-promote-proof`, is not covered until
+  the token's policy lists it, and a Worker's first workers.dev deploy needs the
+  account subdomain read the token lacks. The offline regression
+  rejects a staging job that reads `CLOUDFLARE_API_TOKEN` and any other job
+  that reads either staging-only secret.
 - As an in-file backstop behind the Environment branch policy, each
   `deploy-staging` Environment job (`schema-gate`, `roles-gate`, `deploy`)
   fails closed when its workflow ref is not `main`. The refusal is a step in
@@ -746,11 +778,20 @@ The `rust-tests` job keeps its same-repository PR guard and runs only on the
 weekly schedule and manual dispatch. A Boat limit can delay or refuse an
 assigned job even after the queue switch changes.
 
-Heavy `check.yml` jobs, including the reusable Nextest and SBOM image jobs,
-also use Boat for first-attempt PRs from the same repository into `main` when
-both actors are trusted and the switch is on. Other PRs use `ubuntu-latest`
-for these heavy jobs. The lightweight planning, metadata and verdict jobs
-retain their existing PR routes.
+Every `check.yml` job, including the reusable Nextest and SBOM image jobs,
+and every job in `ci-speed.yml` and `mutation.yml` also
+uses Boat for first-attempt PRs from the same repository into `main` when both
+actors are trusted and the switch is on. Other PRs use each job's existing
+fallback. Every job in these workflows reads the switch, so the Boat overflow
+replay skips them. Merge-queue runs, reruns, stacked PRs and the main-push
+`container` and Nextest jobs still use their GitHub fallback by design. The
+org reusable calls in `review-rules.yml` and `test-guard.yml` keep the central
+workflow's runner, which the replay treats as neutral. `supply-chain.yml`, `codeql.yml`,
+`staging-migrate-reviewed.yml`, `pipeline-benchmark.yml` and the T0
+`pr-evidence.yml` stay on GitHub;
+`test_pr_ci_jobs_follow_the_boat_switch` pins both lists. Boat's
+[base image](https://docs.boat.dev/machines/tools.md) does not list PyYAML, so
+the SBOM image job installs it on non-GitHub runners before its fixtures.
 
 The `ignored-db-runtime` job (`ignored db (runtime)`) can use the 2 vCPU
 Blacksmith runner through `CI_BLACKSMITH_2VCPU` as an existing non-PR fallback.
@@ -787,10 +828,11 @@ switches permit it and omits the hosted-baseline comparison. Check the actual
 runner label before using a probe result because a closed cutoff falls back to
 GitHub runners.
 
-Fuzz compilation uses sccache for Rust compiler outputs on the existing trusted
-cache scope. Each PR's writes stay on its merge ref. A failed cache startup
-probe leaves the compiler unwrapped. The SBOM image scan still builds without
-shared caches, and the benchmark keeps its existing Cargo cache.
+Fuzz and coverage compilation use sccache on the trusted cache scope. PRs
+into `main` can restore compiler outputs. Only `main` writes them. A failed
+startup probe leaves the compiler unwrapped. The runtime image, Worker npm
+downloads and benchmark Cargo cache also save only on `main`. The SBOM image
+scan builds without a shared cache.
 
 This contract is for a **public repository**. GitHub's
 [standard runner specification](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories)

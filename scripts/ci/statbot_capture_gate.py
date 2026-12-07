@@ -47,7 +47,7 @@ def verify_index():
 
 
 def exchanges(report, enabled):
-    flags = {"channel_activity": enabled, "voice_presence": enabled, "member_update": enabled}
+    flags = dict.fromkeys(("channel_activity", "voice_presence", "member_update", "member_lifecycle"), enabled)
     total = report["total"]
     trips = total["db_round_trips"]
     counts = [total[key] for key in ("sqlx_statements", "dispatch_commits", "capture_worker_commits")]

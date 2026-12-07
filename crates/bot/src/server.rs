@@ -15,9 +15,11 @@ use axum::{http::StatusCode, routing::get, Json, Router};
 use tokio::{net::TcpListener, sync::RwLock};
 use tower_http::trace::{MakeSpan, TraceLayer};
 use tracing::{instrument::WithSubscriber, Instrument};
+use twilight_model::gateway::Intents;
+use two_bot::event_capture::CaptureHealth;
 use two_bot_core::{ComponentStatus, HealthReport};
 
-use crate::gateway::GatewayState;
+use crate::gateway::{GatewayState, ShardState};
 use crate::gateway_failure::{FailureSlot, GatewayFailure};
 
 const BUILD_REVISION: &str = match option_env!("BOT_BUILD_REVISION") {
@@ -122,6 +124,7 @@ pub struct SharedState {
     /// the next edge. Shared by `/ops/summary` and `/ops/backfill` through
     /// the cloned state, so the two endpoints never double-log one outage.
     pub ops_snapshot_failed: Arc<AtomicBool>,
+    pub(crate) statbot_capture_writers: Arc<OnceLock<[CaptureHealth; 2]>>,
     pub(crate) privileged_intent_grants:
         Arc<std::sync::OnceLock<crate::preflight::PrivilegedIntentGrants>>,
 }
@@ -137,6 +140,7 @@ impl SharedState {
             music_callback: None,
             gateway_fail_injected: false,
             ops_snapshot_failed: Arc::new(AtomicBool::new(false)),
+            statbot_capture_writers: Arc::default(),
             privileged_intent_grants: Arc::default(),
         }
     }
@@ -330,8 +334,28 @@ pub(crate) struct ReadinessReport {
     pub(crate) build_revision: &'static str,
     pub(crate) build_id: &'static str,
     pub(crate) deploy_id: &'static str,
+    pub(crate) statbot_capture_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) gateway_startup: Option<two_bot_core::metrics::GatewayStartup>,
+}
+
+pub(crate) fn statbot_capture_writers(
+    shard: &ShardState,
+    intents: Intents,
+) -> Option<[CaptureHealth; 2]> {
+    let required = Intents::GUILD_PRESENCES | Intents::GUILD_SCHEDULED_EVENTS;
+    if !intents.contains(required) {
+        return None;
+    }
+    shard.capture_guild?;
+    Some([
+        shard.capture.as_ref()?.health(),
+        shard.channel_activity.as_ref()?.health(),
+    ])
+}
+
+fn statbot_capture_ready(health: &HealthReport, writers: Option<&[CaptureHealth; 2]>) -> bool {
+    health.ready() && writers.is_some_and(|writers| writers.iter().all(CaptureHealth::healthy))
 }
 
 /// Shared readiness computation for `/readyz` and the read-only `/ops`
@@ -357,6 +381,8 @@ pub(crate) async fn readiness(
     .await;
     let (code, health) = with_injected_gateway_failure(code, health, state.gateway_fail_injected);
     let (code, health) = with_token_state(code, health, token_invalid);
+    let statbot_capture_active =
+        statbot_capture_ready(&health, state.statbot_capture_writers.get());
     let (build_id, deploy_id) = deploy_stamp();
     (
         code,
@@ -367,6 +393,7 @@ pub(crate) async fn readiness(
             build_revision: BUILD_REVISION,
             build_id,
             deploy_id,
+            statbot_capture_active,
             gateway_startup: two_bot_core::metrics::global().gateway_startup(),
         },
     )
@@ -740,6 +767,7 @@ mod tests {
             "fixture-header-secret",
             "fixture-encoded-token",
         ];
+        const METRICS_URI: &str = "/metrics?token=fixture-query-secret";
         let cases: [(&str, StatusCode); 17] = [
             (
                 "/readyz?token=fixture-query-secret",
@@ -778,7 +806,7 @@ mod tests {
                 StatusCode::NOT_FOUND,
             ),
             ("/Health", StatusCode::NOT_FOUND),
-            ("/metrics?token=fixture-query-secret", StatusCode::OK),
+            (METRICS_URI, StatusCode::OK),
             // The backfill progress route is signed: a bare read refuses without
             // leaking whether any key exists. The open `/ops/backfill`
             // roll-up stays unauthenticated (see `ops_http`).
@@ -806,7 +834,12 @@ mod tests {
                         .await
                         .unwrap();
                     assert_eq!(response.status(), expected, "request status changed");
-                    let _ = axum::body::to_bytes(response.into_body(), 65536)
+                    let body_limit = if uri == METRICS_URI {
+                        crate::metrics_http::MAX_TEST_SCRAPE_BYTES
+                    } else {
+                        65_536
+                    };
+                    let _ = axum::body::to_bytes(response.into_body(), body_limit)
                         .await
                         .unwrap();
                 }
@@ -858,16 +891,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn statbot_capture_requires_configured_and_running_writers() {
+        let state = state(GatewayState::Connected);
+        let required = Intents::GUILD_PRESENCES | Intents::GUILD_SCHEDULED_EVENTS;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
+            .unwrap();
+        let mut shard = ShardState::from(Arc::clone(&state.gateway));
+        let (_drain, drained) = tokio::sync::watch::channel(false);
+        let (writer, writer_task) =
+            two_bot::event_capture::Capture::start(1, pool.clone(), drained);
+        let (activity, activity_task) =
+            two_bot::channel_activity::Capture::start(pool, 1, Some("1")).unwrap();
+        shard.capture = Some(writer);
+        shard.channel_activity = Some(activity);
+        assert!(statbot_capture_writers(&shard, required).is_none());
+        shard.capture_guild = Some(twilight_model::id::Id::new(1));
+        for intents in [Intents::GUILD_PRESENCES, Intents::GUILD_SCHEDULED_EVENTS] {
+            assert!(statbot_capture_writers(&shard, intents).is_none());
+        }
+        let writers = statbot_capture_writers(&shard, required).unwrap();
+        let connected = readiness_report(GatewayState::Connected, true);
+        // Fresh writers are inactive until each commits a batch.
+        assert!(!statbot_capture_ready(&connected, Some(&writers)));
+        writers[0].committed();
+        assert!(!statbot_capture_ready(&connected, Some(&writers)));
+        writers[1].committed();
+        assert!(statbot_capture_ready(&connected, Some(&writers)));
+        assert!(!statbot_capture_ready(
+            &readiness_report(GatewayState::Armed, true),
+            Some(&writers)
+        ));
+        writer_task.abort();
+        assert!(writer_task.await.unwrap_err().is_cancelled());
+        assert!(!statbot_capture_ready(&connected, Some(&writers)));
+        activity_task.abort();
+        assert!(activity_task.await.unwrap_err().is_cancelled());
+        assert!(!writers[1].healthy());
+    }
+
+    #[tokio::test]
     async fn readyz_reports_fatal_bot_token_while_health_stays_live() {
         let guard = Arc::new(
             two_bot_discord::ratelimit_guard::RateLimitGuard::new(Default::default()).unwrap(),
         );
         guard.observe_status(401, true);
-        let app = router_with_guard(
-            state(GatewayState::Connected),
-            crate::jobs::statuses(&[], true),
-            guard,
-        );
+        let state = state(GatewayState::Connected);
+        let app = router_with_guard(state, crate::jobs::statuses(&[], true), guard);
         let response = app
             .clone()
             .oneshot(
@@ -883,6 +953,7 @@ mod tests {
             .await
             .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["statbot_capture_active"], false);
         assert!(value["components"]
             .as_array()
             .unwrap()

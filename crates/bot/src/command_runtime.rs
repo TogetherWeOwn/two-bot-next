@@ -46,6 +46,7 @@
 //! is deferred when automations enable dynamic commands.
 
 use std::{
+    collections::VecDeque,
     future::Future,
     ops::Deref,
     pin::Pin,
@@ -339,7 +340,16 @@ pub struct CommandRuntime {
     /// Test-only live-settings override: per-instance reader for consumer
     /// acceptance. Production stays `None` and reads the poller snapshot.
     live_override: Mutex<Option<LiveSettings>>,
+    /// Interaction IDs ingress yielded to the `/music` observer. A republication
+    /// can retire or reassign the command between ingress and the ordered
+    /// worker, so the observer follows this one decision instead of re-reading
+    /// the live registry. Bounded; the ordered worker can lag behind a slow
+    /// writer, and autocomplete keystrokes count, so the window is generous.
+    music_yielded: Mutex<VecDeque<u64>>,
 }
+
+/// Recent `/music` yields kept for the observer; far above any ingress backlog.
+const MUSIC_YIELD_WINDOW: usize = 4096;
 
 // Each in-flight LFG execution holds up to two connections of the shared pool;
 // the gateway checkpoint writer must still find one free.
@@ -435,6 +445,7 @@ impl CommandRuntime {
             voice_beacons: Mutex::new(None),
             game_price: OnceLock::new(),
             live_override: Mutex::new(None),
+            music_yielded: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -608,11 +619,19 @@ impl CommandRuntime {
         let runtime = Self::from_gates(
             pool, executor, gates, self_roles, tickets, member, onboarding, activation,
         );
+        crate::home_stats_command::enable(
+            &runtime.interactions.router,
+            activation.application_id(),
+            |name| std::env::var(name).ok(),
+        );
         if let Some(lookup) = two_bot::game_price::PriceLookup::from_settings(
             std::env::var("TWO_GAME_PRICE").ok().as_deref(),
             std::env::var("GAME_DATA_API_KEY").ok(),
         ) {
             runtime.enable_game_price(lookup);
+        }
+        if std::env::var("TWO_EVENT_TOOLS").is_ok_and(|value| value == "1") {
+            runtime.interactions.router.enable_event_tools();
         }
         Some(runtime)
     }
@@ -1169,10 +1188,12 @@ impl CommandRuntime {
         self.tickets.as_ref().and_then(|tickets| tickets.start())
     }
 
+    #[cfg(test)]
     pub(crate) fn voice_owns_interaction(&self, interaction: &Interaction) -> bool {
-        if self.music_owns_interaction(interaction) {
-            return true;
-        }
+        self.music_owns_interaction(interaction) || self.voice_command_owned(interaction)
+    }
+
+    fn voice_command_owned(&self, interaction: &Interaction) -> bool {
         let application_id = self.application_id.load(Ordering::Relaxed);
         if application_id != 0 && interaction.application_id.get() != application_id {
             return false;
@@ -1188,6 +1209,33 @@ impl CommandRuntime {
         let identities = self.executor.command_identities();
         let name = identities.confirmed_name(interaction);
         name.is_some_and(|name| self.interactions.router.music_owns_command(&name))
+    }
+
+    /// Resolve `/music` ownership once, at ingress, and remember the decision
+    /// for the observer. Both consult the live registry, so a republication
+    /// between them could leave a member without a reply (retired ID) or with
+    /// two (ID reassigned to the dispatcher).
+    pub(crate) fn yield_to_music(&self, interaction: &Interaction) -> bool {
+        if !self.music_owns_interaction(interaction) {
+            return false;
+        }
+        let mut yielded = self
+            .music_yielded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if yielded.len() >= MUSIC_YIELD_WINDOW {
+            yielded.pop_front();
+        }
+        yielded.push_back(interaction.id.get());
+        true
+    }
+
+    /// The observer's ownership test: only what ingress yielded, never a re-read.
+    pub(crate) fn music_yielded(&self, interaction: &Interaction) -> bool {
+        self.music_yielded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&interaction.id.get())
     }
 
     /// Admit before spawning, without waiting on SQL/REST in the shard loop.
@@ -1264,7 +1312,8 @@ impl CommandRuntime {
                 // busy callback. Preview picker clicks yield the same way:
                 // onboarding owns their defer and guidance, so a saturated
                 // shared lane must not race it with a competing busy callback.
-                if self.voice_owns_interaction(&interaction)
+                if self.yield_to_music(&interaction)
+                    || self.voice_command_owned(&interaction)
                     || crate::onboarding::owns_welcome_preview(&interaction)
                     || crate::onboarding::is_preview_control(&interaction)
                     || crate::onboarding::is_start_control(&interaction)
@@ -1629,9 +1678,10 @@ impl CommandRuntime {
             .publish_guild_commands(application_id, self.guild_id, &commands)
             .await
             .map_err(|_| RegistrySyncError::Publish)?;
+        self.interactions.router.confirm_music_publication(&defs);
         self.interactions
             .router
-            .confirm_game_price_publication(&defs);
+            .confirm_optional_command_publication(&defs);
         let snapshot: Arc<[two_bot_core::CommandDefinition]> = defs.into();
         *self
             .published_commands
@@ -1962,6 +2012,23 @@ impl CommandRuntime {
             return;
         }
         match name.as_str() {
+            two_bot_core::guild_event_tools::COMMAND => {
+                let reply = crate::guild_event_tools::execute(
+                    self.guild_id,
+                    &self.pool,
+                    &self.executor,
+                    interaction,
+                    now_millis_for_test().max(0) as u64,
+                )
+                .await
+                .unwrap_or_else(str::to_owned);
+                self.finish(interaction, reply).await;
+            }
+            "next-event" => {
+                let reply =
+                    crate::next_event_command::reply(&self.pool, &self.executor, interaction).await;
+                self.finish(interaction, reply).await;
+            }
             "privacy" => {
                 let voice = self
                     .voice_beacons
@@ -1975,6 +2042,11 @@ impl CommandRuntime {
                     voice.as_deref(),
                 )
                 .await;
+            }
+            "stats" => {
+                let report =
+                    crate::home_stats_command::report(&self.pool, self.guild_id, interaction).await;
+                self.finish(interaction, report).await;
             }
             "game-mix" => {
                 let guild_id = self.guild_id.to_string();
@@ -2128,8 +2200,11 @@ impl CommandRuntime {
     /// same map to give their busy replies the original receipt budget.
     fn shared_defer_handler(&self, name: &str, application_id: u64) -> Option<HandlerId> {
         match name {
+            two_bot_core::guild_event_tools::COMMAND => Some(HandlerId::EventTools),
             "privacy" => Some(HandlerId::Privacy),
+            "next-event" => Some(HandlerId::NextEvent),
             "game-mix" => Some(HandlerId::GameMix),
+            "stats" if self.interactions.router.home_stats_enabled() => Some(HandlerId::HomeStats),
             "sticky" | "sticky-remove" | "schedule" | "schedule-remove" | "schedule-list" => {
                 Some(HandlerId::AutomationAdmin)
             }
@@ -3754,6 +3829,9 @@ pub(crate) fn router_with_commands(gates: RouterGates) -> InteractionRouter {
     for id in [HandlerId::Rank, HandlerId::Leaderboard] {
         router.register(Box::new(SliceHandler(id)));
     }
+    if two_bot_core::router::next_event_guild(gates.configured_guild) {
+        router.register(Box::new(SliceHandler(HandlerId::NextEvent)));
+    }
     // `/help` discovery is never activation-fenced either: it renders from
     // the live publish set, so gated-off features simply do not appear.
     router.register(Box::new(SliceHandler(HandlerId::Help)));
@@ -3769,6 +3847,10 @@ pub(crate) fn router_with_commands(gates: RouterGates) -> InteractionRouter {
     // Onboarding ingress owns the preview, including its private refusal.
     router.register(Box::new(SliceHandler(HandlerId::WelcomePreview)));
     router.register(Box::new(SliceHandler(HandlerId::GameMix)));
+    router.register(Box::new(SliceHandler(HandlerId::HomeStats)));
+    // Registered always; publication stays off until `TWO_EVENT_TOOLS=1`
+    // calls `enable_event_tools`, so an unset flag advertises nothing.
+    router.register(Box::new(SliceHandler(HandlerId::EventTools)));
     router
 }
 

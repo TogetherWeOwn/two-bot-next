@@ -423,8 +423,9 @@ class ContainerSmokeTests(unittest.TestCase):
             self.assertNotIn("two-bot:fixture", args)
 
     def test_ci_smoke_is_bound_to_build_output_not_shared_tag(self):
-        workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/check.yml").read_text()
-        job = workflow[workflow.index("\n  container:\n"):workflow.index("\n  community-db:\n")]
+        workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml").read_text()
+        start = workflow.index("\n  container:\n")
+        job = workflow[start:workflow.index("\n  check:\n", start)]
         self.assertNotIn("two-bot:ci", job)
         self.assertIn("IMAGE: two-bot-next:smoke-${{ github.run_id }}-${{ github.run_attempt }}", job)
         self.assertIn("id: build", job)

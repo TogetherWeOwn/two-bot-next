@@ -10,7 +10,7 @@ validation (push to main always selects everything) never lose coverage.
 
 Job map (each a pure function of the changed paths):
 - ``rust``: the ``check`` aggregator's cargo suite plus the coverage and
-  ``community-db`` jobs.
+  Rust test jobs.
 - ``worker``: the ``worker check`` job (npm typecheck/tests plus the offline
   script verifications it runs).
 - ``worker-drift-only``: on an affected-only run, use the standalone
@@ -334,7 +334,7 @@ IMAGE_ONLY_EXACT = frozenset({
 # Both Dockerfiles use COPY . . from the repository root. These offline
 # report inputs are excluded by .dockerignore and have no readers in sbom.yml
 # (lockfile, Trivy config/installer, native component metadata and verifiers).
-# Keep this exact list in the same order as the final .dockerignore exclusions.
+# Keep these lists in the same order as the final .dockerignore rules.
 SBOM_OFFLINE_PATHS = (
     "scripts/soak_evidence.py",
     "scripts/test_soak_evidence.py",
@@ -343,6 +343,15 @@ SBOM_OFFLINE_PATHS = (
     "scripts/fixtures/soak_evidence_sample.jsonl",
     "scripts/fixtures/soak_evidence_sample.summary.json",
 )
+SBOM_TEST_TREES = ("crates/bot/tests", "crates/core/tests", "crates/discord/tests", "crates/store/tests")
+SBOM_TEST_PATH = re.compile(r"(?:" + "|".join(SBOM_TEST_TREES) + r")/[A-Za-z0-9_][A-Za-z0-9_-]*\.rs")
+COMMAND_REFERENCE_SOURCE = "crates/core/tests/reference_docs.rs"
+SBOM_TEST_IGNORE_RULES = tuple(f"{tree}/*.rs" for tree in SBOM_TEST_TREES) + (f"!{COMMAND_REFERENCE_SOURCE}",)
+# Audited scan boundary: the reusable job reads Cargo.lock in isolation,
+# scans the two Docker images, and reads the native Dockerfile for metadata.
+# Re-audit that boundary before updating the blob for scanner changes. The
+# Boat-only PyYAML install step does not touch the scan inputs.
+SBOM_WORKFLOW_BLOB = "8e71ea2a69da115c7fbf61e85e593d74836a9aab"
 
 # deploy/ is image-safe but its readers are unverified: fail closed.
 FAIL_CLOSED_PREFIXES = (
@@ -601,21 +610,37 @@ def offline_sbom_diff(changed, uncertain):
     return bool(changed) and not uncertain and all(path in SBOM_OFFLINE_PATHS for path in changed)
 
 
-def draft_can_defer_sbom(root, base, head, changed, uncertain):
-    if not offline_sbom_diff(changed, uncertain):
+def integration_test_sbom_diff(changed, uncertain):
+    return bool(changed) and not uncertain and all(
+        path != COMMAND_REFERENCE_SOURCE and SBOM_TEST_PATH.fullmatch(path) for path in changed
+    )
+
+
+def draft_can_defer_sbom(root, base, head, merge, changed, uncertain):
+    offline = offline_sbom_diff(changed, uncertain)
+    integration = integration_test_sbom_diff(changed, uncertain)
+    if not (offline or integration):
         return False
     # check.yml tests the merge candidate, but sbom.yml inventories the head.
-    # Compare that exact build source against the event base too.
-    if not offline_sbom_diff(*git_changes(base, head, root)):
+    # Compare each exact tree against the event base. The ordinary candidate
+    # selection above uses the common ancestor and also has to agree.
+    eligible = offline_sbom_diff if offline else integration_test_sbom_diff
+    if not eligible(*git_changes(base, head, root)):
+        return False
+    if integration and not eligible(*git_changes(base, merge, root)):
+        return False
+    if integration and git(root, "ls-tree", "--full-tree", base, "--", ".github/workflows/sbom.yml") != (
+            f"100644 blob {SBOM_WORKFLOW_BLOB}\t.github/workflows/sbom.yml\n"):
         return False
     # A Dockerfile-specific ignore overrides the shared root ignore. Require
     # the exact final exclusions so subsequent negations cannot override them.
-    ignores = git(root, "ls-tree", "-r", base, "--", ".dockerignore",
+    ignores = git(root, "ls-tree", "--full-tree", base, "--", ".dockerignore",
                   "Dockerfile.dockerignore", "crates/music-worker/Dockerfile.dockerignore")
     if not re.fullmatch(r"100644 blob [0-9a-f]{40}\t\.dockerignore\n", ignores):
         return False
     ignore = git(root, "show", f"{base}:.dockerignore", binary=True)
-    return ignore.endswith(("\n" + "\n".join(SBOM_OFFLINE_PATHS) + "\n").encode("ascii"))
+    rules = SBOM_TEST_IGNORE_RULES + SBOM_OFFLINE_PATHS if integration else SBOM_OFFLINE_PATHS
+    return ignore.endswith(("\n" + "\n".join(rules) + "\n").encode("ascii"))
 
 
 def workflow_selection(changed, uncertain):
@@ -666,7 +691,7 @@ def main(argv=None):
         changed, uncertain = git_changes(base, head, args.root)
         jobs = workflow_selection(changed, uncertain)
         if args.pr_draft and draft_can_defer_sbom(
-                args.root, args.base_ref, args.head_ref, changed, uncertain):
+                args.root, args.base_ref, args.head_ref, args.merge_ref, changed, uncertain):
             jobs[SUPPLY] = False
     except subprocess.CalledProcessError as exc:
         # Undecidable diff (shallow clone, missing ref): fail closed.

@@ -218,16 +218,17 @@ async fn playlist_repository_scopes_access_redacts_names_and_preserves_track_ord
     let tracks = [SONG, OTHER_SONG, SONG].map(str::to_owned);
     let change = PlaylistWrite::Append(name.as_str().into(), &tracks);
     let mutate = async |owner, change| write_playlist(pool, GUILD, owner, at, change).await;
+    let list = async |owner| playlists(pool, GUILD, owner, at).await.unwrap().unwrap();
     assert!(mutate(A, change).await.unwrap().unwrap());
-    let saved = playlists(pool, GUILD, A).await.unwrap();
+    let saved = list(A).await;
     assert_eq!(saved[0].name.expose(), &name);
     assert!(!format!("{saved:#?}").contains(&name));
-    assert!(playlists(pool, GUILD, B).await.unwrap().is_empty());
+    assert!(list(B).await.is_empty());
     let id = saved[0].id;
-    let lookup = async |guild, owner| playlist_tracks(pool, guild, owner, id).await.unwrap();
-    assert_eq!(lookup(GUILD, A).await, Some(tracks.to_vec()));
-    assert_eq!(lookup(GUILD, B).await, None);
-    assert_eq!(lookup(OTHER_GUILD, A).await, None);
+    let lookup = async |guild, owner| playlist_tracks(pool, guild, owner, at, id).await.unwrap();
+    assert_eq!(lookup(GUILD, A).await, Ok(Some(tracks.to_vec())));
+    assert_eq!(lookup(GUILD, B).await, Ok(None));
+    assert_eq!(lookup(OTHER_GUILD, A).await, Err(WriteRefusal::NotMember));
     let rename = || PlaylistWrite::Rename(id, PLAYLIST.into());
     assert!(!mutate(B, rename()).await.unwrap().unwrap());
     assert!(!mutate(B, PlaylistWrite::Delete(id)).await.unwrap().unwrap());
@@ -242,9 +243,9 @@ async fn playlist_repository_scopes_access_redacts_names_and_preserves_track_ord
     assert!(save_playlist(pool, A, at).await.unwrap());
     let mut expected = tracks.to_vec();
     expected.push(SONG.into());
-    assert_eq!(lookup(GUILD, A).await, Some(expected));
+    assert_eq!(lookup(GUILD, A).await, Ok(Some(expected)));
     assert!(mutate(A, PlaylistWrite::Delete(id)).await.unwrap().unwrap());
-    assert!(playlists(pool, GUILD, A).await.unwrap().is_empty());
+    assert!(list(A).await.is_empty());
 }
 
 #[tokio::test]

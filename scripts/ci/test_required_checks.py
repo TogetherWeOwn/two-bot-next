@@ -137,8 +137,8 @@ class RequiredChecksReportTests(unittest.TestCase):
         for job in ("job-inputs", "container-inputs", "supply-chain", "check", "rust-tests",
                     "coverage-plan", "coverage-shard", "patch-coverage",
                     "ignored-db-stores", "ignored-db-runtime", "worker",
-                    "parity-docs", "community-db",
-                    "moderation-db", "fuzz-compile",
+                    "parity-docs",
+                    "fuzz-compile",
                     "nextest"):
             self.assertIn(job, agg["needs"], job)
         # Advisory image smoke remains off the image-build critical path.
@@ -147,8 +147,7 @@ class RequiredChecksReportTests(unittest.TestCase):
         body = "\n".join(step.get("run", "") for step in agg["steps"])
         for marker in ("JOB_INPUTS_RESULT", "CONTAINER_INPUTS_RESULT", "SUPPLY_CHAIN_RESULT",
                        "CHECK_RESULT", "WORKER_RESULT", "PARITY_DOCS_RESULT",
-                       "COMMUNITY_DB_RESULT",
-                       "MODERATION_DB_RESULT", "RUST_TESTS_RESULT",
+                       "RUST_TESTS_RESULT",
                        "COVERAGE_PLAN_RESULT", "COVERAGE_SHARD_RESULT",
                        "PATCH_COVERAGE_RESULT",
                        "IGNORED_DB_STORES_RESULT", "IGNORED_DB_RUNTIME_RESULT",
@@ -174,9 +173,11 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertEqual(job.get("env", {}).get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), "1")
         text = str(job)
         install = [step for step in job.get("steps", [])
-                   if step.get("name") == "Install pinned cargo-fuzz"]
+                   if re.search(r"\bcargo\s+install\b[^\n]*\bcargo-fuzz\b", step.get("run", ""))]
         self.assertEqual(len(install), 1)
         self.assertEqual(install[0].get("run"), "cargo install cargo-fuzz --version 0.13.2 --locked")
+        self.assertNotIn("SCCACHE_RECACHE", text)
+        self.assertNotIn("--zero-stats", text)
         self.assertIn("nightly-2026-10-01", text)
         self.assertNotIn("max_total_time", text)
 
@@ -233,9 +234,11 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertIn('if timeout 30s sccache "$stable_rustc" --print cfg', probe["run"])
         self.assertIn('timeout 30s sccache "$nightly_rustc" --print cfg', probe["run"])
         self.assertEqual(restore["if"], start["if"])
-        self.assertTrue(restore["with"]["cache-bin"].startswith(
-            "${{ steps.fuzz_cache_ready.outputs.enabled == 'true' && "
-        ))
+        self.assertEqual(restore["continue-on-error"], "true")
+        self.assertEqual(restore["with"]["cache-bin"],
+                         "${{ steps.fuzz_cache_ready.outputs.enabled == 'true' }}")
+        self.assertEqual(restore["with"]["cache-targets"], "false")
+        self.assertEqual(restore["with"]["save-if"], "${{ github.event_name == 'push' }}")
         self.assertEqual(enable["if"], "steps.fuzz_cache_ready.outputs.enabled == 'true'")
         self.assertIn("RUSTC_WRAPPER=sccache", enable["run"])
         self.assertIn("SCCACHE_IGNORE_SERVER_IO_ERROR=1", enable["run"])
@@ -248,6 +251,40 @@ class RequiredChecksReportTests(unittest.TestCase):
         self.assertLess(steps.index(restore), steps.index(enable))
         self.assertLess(steps.index(enable), steps.index(install))
         self.assertLess(steps.index(install), steps.index(compile_step))
+
+    def test_fuzz_cache_probe_requires_both_compilers(self):
+        steps = self.workflows["check.yml"]["jobs"]["fuzz-compile"]["steps"]
+        probe = next(step for step in steps if step.get("id") == "fuzz_cache_ready")
+        stub = textwrap.dedent("""\
+            rustup() {
+                case "$*" in
+                    "which rustc") echo stable ;;
+                    "which --toolchain nightly-2026-10-01 rustc") echo nightly ;;
+                    *) return 2 ;;
+                esac
+            }
+            sccache() {
+                test "$*" != "$UNAVAILABLE --print cfg"
+            }
+            timeout() {
+                test "$1" = 30s || return 2
+                shift
+                "$@"
+            }
+            """)
+        for unavailable in ("", "stable", "nightly"):
+            with self.subTest(unavailable=unavailable), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                output.touch()
+                run = subprocess.run(
+                    ["bash", "-c", stub + probe["run"]],
+                    env={**os.environ, "GITHUB_OUTPUT": str(output), "UNAVAILABLE": unavailable},
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(output.read_text(), "" if unavailable else "enabled=true\n")
+                if unavailable:
+                    self.assertIn("will compile without sccache", run.stdout)
 
     def test_database_url_fuzz_replay_uses_runtime_sqlx_parser(self):
         def parser_versions(lockfile):
@@ -474,8 +511,9 @@ class RequiredChecksReportTests(unittest.TestCase):
 
     REUSE_SKIPPED = {job: "skipped" for job in (
         "rust-tests", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
-        "ignored-db-runtime", "self-role-store", "community-db", "tickets-postgres",
-        "moderation-db", "parity-docs", "supply-chain", "fuzz-compile", "nextest",
+        "coverage-build", "coverage-archive-shard",
+        "ignored-db-runtime", "self-role-store", "tickets-postgres",
+        "parity-docs", "supply-chain", "fuzz-compile", "nextest",
         "db-compatibility", "check", "audio-receive")}
 
     def test_reuse_attests_only_a_main_push_with_a_complete_tree_record(self):
@@ -691,8 +729,8 @@ class RequiredChecksReportTests(unittest.TestCase):
         # Docs-only PRs: selector-gated jobs skip, always-run selectors and
         # lint still pass. Docs changes continue to select the worker lane.
         gated = {"rust-tests", "coverage-plan", "coverage-shard", "patch-coverage",
+                 "coverage-build", "coverage-archive-shard",
                  "ignored-db-stores", "ignored-db-runtime",
-                 "community-db", "moderation-db",
                  "parity-docs", "supply-chain", "fuzz-compile", "nextest", "db-compatibility"}
         for name in AGGREGATORS:
             with self.subTest(aggregator=name):

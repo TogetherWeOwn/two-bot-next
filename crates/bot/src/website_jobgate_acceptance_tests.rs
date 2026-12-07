@@ -45,9 +45,9 @@
 //! Seams this file depends on (builder: preserve them, or return corrections
 //! to the test author): `MockRest::start`, `start_gated_at`, `requests` and
 //! `shutdown`; `ActionExecutor::with_proxy` and `get_json`;
-//! `admission_pool_with_tls`; the three interval constants; `NAMES`;
-//! `settings_jobs::NAME`; `JobGate::try_acquire` (frozen: the gate itself
-//! must not change).
+//! `admission_pool_with_tls` (via `refused_admission_pool`); the three
+//! interval constants; `NAMES`; `settings_jobs::NAME`; `JobGate::try_acquire`
+//! (frozen: the gate itself must not change).
 //!
 //! The existing `job_gate_is_single_flight` unit test is the
 //! no-`JobGate`-behavior-change pin: it is untouched and must stay green.
@@ -58,6 +58,7 @@
 
 use super::*;
 use serde_json::json;
+use tokio::sync::Mutex;
 use two_bot_core::JobGate;
 
 use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
@@ -131,9 +132,8 @@ fn offline_pool() -> PgPool {
     // Proven `LocalOnly` happy path: lazy, so no socket opens here; the
     // refused loopback connect fails fast on first use (never a hanging
     // unroutable host).
-    admission_pool_with_tls(
+    refused_admission_pool(
         "postgres://fixture:fixture-password@127.0.0.1:1/fixture?sslmode=disable",
-        two_bot_core::database_tls::TlsPolicy::LocalOnly,
     )
     .expect("fixture admission URL builds a lazy pool")
 }
@@ -159,7 +159,7 @@ async fn overlapping_events_ticks_skip_the_second_without_fetch_error_or_queue()
     .await;
     let rest = executor(&mock);
     let pool = offline_pool();
-    let observation = Mutex::new(());
+    let observation = ObservationLane::default();
     let (_stop, shutdown) = watch::channel(false);
     let gate = JobGate::default();
     let order = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
@@ -219,7 +219,7 @@ async fn sequential_events_ticks_each_fetch_after_release() {
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, events_snapshot())).await;
     let rest = executor(&mock);
     let pool = offline_pool();
-    let observation = Mutex::new(());
+    let observation = ObservationLane::default();
     let (_stop, shutdown) = watch::channel(false);
     let gate = JobGate::default();
     let first =

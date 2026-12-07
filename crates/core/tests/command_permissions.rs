@@ -107,26 +107,26 @@ fn documented_legacy_rows_equal_parity_section1() {
     // `/lockdown-preview` (48, unpublished until its publication slice),
     // in-place `/command-edit` (49), plus `/command-clone` (50), and the
     // dark private automod verdict preview `/automod-preview`
-    // (51, unpublished until its publication slice), and /mod-preflight (52).
+    // (51, unpublished until its publication slice), /mod-preflight (52), /stats (53) and /next-event (54).
     // No Next-only row appears in the legacy §1 table above;
     // the registry-equality test below covers every published builtin instead.
-    // 53 entries, including the `/lfg-edit` companion to row 26.
-    assert_eq!(COMMAND_PERMISSIONS.len(), 53);
+    // 55 entries, including the `/lfg-edit` companion to row 26.
+    assert_eq!(COMMAND_PERMISSIONS.len(), 55);
     assert_eq!(
         COMMAND_PERMISSIONS
             .iter()
             .map(|row| row.command)
             .collect::<HashSet<_>>()
             .len(),
-        53
+        55
     );
     assert_eq!(
         COMMAND_PERMISSIONS
             .iter()
             .map(|row| row.parity_row)
             .collect::<HashSet<_>>(),
-        (1..=52).collect::<HashSet<_>>(),
-        "parity rows are contiguous 1..=52"
+        (1..=54).collect::<HashSet<_>>(),
+        "parity rows are contiguous 1..=54"
     );
     for (name, parity_row, required_permissions) in
         [("command-inspect", 33, 1 << 5), ("lfg-list", 38, 1 << 33)]
@@ -240,6 +240,8 @@ fn next_only_read_permission_rows_do_not_become_mutation_policy_hooks() {
         ("lockdown-preview", 48, 16),
         ("automod-preview", 51, 32),
         ("mod-preflight", 52, 1_099_511_627_776),
+        ("stats", 53, 32),
+        ("next-event", 54, 0),
     ] {
         let row = command_permission(name).expect("read has a permission row");
         assert_eq!(row.parity_row, number);
@@ -255,6 +257,7 @@ fn next_only_read_permission_rows_do_not_become_mutation_policy_hooks() {
 #[test]
 fn permission_table_equals_the_complete_published_registry() {
     let router = InteractionRouter::new(all_on());
+    router.enable_home_stats(APP);
     let custom = CustomCommand {
         name: "faq".to_owned(),
         description: "Custom command".to_owned(),
@@ -265,7 +268,7 @@ fn permission_table_equals_the_complete_published_registry() {
         .iter()
         .filter(|row| row.surface == CommandSurface::BuiltinSlash)
         .collect();
-    assert_eq!(builtins.len(), 50);
+    assert_eq!(builtins.len(), 52);
     // Routed-but-unpublished commands stay dark: adjudicated by the router
     // and permission table, absent from the publish set. The publication
     // slice removes the entry here when it ships the definition.
@@ -307,6 +310,7 @@ fn permission_table_equals_the_complete_published_registry() {
 fn every_retained_command_rechecks_resolved_permissions_before_returning_a_handler() {
     let mut router = InteractionRouter::new(all_on());
     router.enable_mod_preflight(APP);
+    router.enable_home_stats(APP);
     for row in COMMAND_PERMISSIONS
         .iter()
         .filter(|row| row.surface == CommandSurface::BuiltinSlash)
@@ -326,11 +330,9 @@ fn every_retained_command_rechecks_resolved_permissions_before_returning_a_handl
             Some(!(row.required_permissions | (1 << 3))),
         ] {
             let outcome = router.route_slash(&ctx(permissions));
-            // Only game-mix accepts Administrator without its advertised bit;
-            // every legacy command retains the same exact-bit runtime check.
-            let game_mix_admin =
-                row.command == "game-mix" && permissions.is_some_and(|bits| bits & (1 << 3) != 0);
-            if row.required_permissions == 0 || game_mix_admin {
+            let staff_admin = matches!(row.command, "game-mix" | "stats")
+                && permissions.is_some_and(|bits| bits & (1 << 3) != 0);
+            if row.required_permissions == 0 || staff_admin {
                 assert!(
                     matches!(outcome, SlashOutcome::Handled { .. }),
                     "{}: {outcome:?}",
@@ -365,6 +367,7 @@ fn every_retained_command_rechecks_resolved_permissions_before_returning_a_handl
 fn every_routed_builtin_name_has_a_permission_row() {
     let mut router = InteractionRouter::new(all_on());
     router.enable_mod_preflight(APP);
+    router.enable_home_stats(APP);
     let published = router.publish_set(&[]).unwrap();
     let mut universe: HashSet<&str> = published
         .iter()
@@ -408,7 +411,35 @@ fn every_routed_builtin_name_has_a_permission_row() {
             other => panic!("{name} is published or retained but does not route: {other:?}"),
         }
     }
-    assert_eq!(routed, 50, "every retained builtin routes");
+    assert_eq!(routed, 52, "every retained builtin routes");
+}
+
+#[test]
+fn next_event_publishes_and_routes_only_in_its_configured_two_guild() {
+    let live = two_bot_core::TWO_GUILD_ID.parse().ok();
+    let handled = SlashOutcome::Handled {
+        handler: HandlerId::NextEvent,
+    };
+    for (configured_guild, enabled) in [(live, true), (Some(GUILD), true), (Some(2222), false)] {
+        let router = InteractionRouter::new(RouterGates {
+            configured_guild,
+            ..all_on()
+        });
+        let published = router.publish_set(&[]).unwrap();
+        let listed = published.iter().any(|def| def.name == "next-event");
+        assert_eq!(listed, enabled);
+        let outcome = router.route_slash(&SlashContext {
+            name: "next-event",
+            guild_id: configured_guild,
+            actor_permissions: None,
+            custom_row: Some(true),
+        });
+        if enabled {
+            assert_eq!(outcome, handled);
+        } else {
+            assert_eq!(outcome, SlashOutcome::Ignore);
+        }
+    }
 }
 
 #[test]

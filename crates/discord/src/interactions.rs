@@ -757,31 +757,25 @@ impl InteractionRuntime {
         interaction: &Interaction,
         command: &str,
     ) -> Result<bool, crate::DiscordError> {
-        use twilight_model::application::interaction::application_command::CommandOptionValue;
-        use two_bot_core::lfg_list::{INVALID_PAGE, UNAVAILABLE};
+        use two_bot_core::lfg_list::UNAVAILABLE;
         let channel_id = crate::channel_moderation::invoking_channel_id(interaction);
         let (Some(guild), Some(channel_id), Some(InteractionData::ApplicationCommand(data))) =
             (interaction.guild_id, channel_id, interaction.data.as_ref())
         else {
             return Ok(false);
         };
-        let cursor = match data.options.as_slice() {
-            [] => Ok(None),
-            [option] if option.name == "cursor" => match &option.value {
-                CommandOptionValue::String(value) => Ok(Some(value.as_str())),
-                _ => Err(INVALID_PAGE),
-            },
-            _ => Err(INVALID_PAGE),
-        };
-        let result = match cursor {
-            Ok(cursor) => tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                crate::lfg_list::list(&self.pool, &guild.to_string(), &channel_id, cursor, command),
-            )
-            .await
-            .unwrap_or(Err(UNAVAILABLE)),
-            Err(error) => Err(error),
-        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            crate::lfg_list::list(
+                &self.pool,
+                &guild.to_string(),
+                &channel_id,
+                &data.options,
+                command,
+            ),
+        )
+        .await
+        .unwrap_or(Err(UNAVAILABLE));
         // A read failure or timeout answers UNAVAILABLE: a member-visible
         // failure. An invalid cursor is a refusal and stays unmarked.
         if result.as_ref().err() == Some(&UNAVAILABLE) {
@@ -1224,6 +1218,7 @@ pub fn command_to_twilight(def: &CommandDefinition) -> Command {
 fn option_to_twilight(opt: &two_bot_core::commands::CommandOption) -> CommandOption {
     let kind = match opt.kind {
         1 => CommandOptionType::SubCommand,
+        2 => CommandOptionType::SubCommandGroup,
         4 => CommandOptionType::Integer,
         5 => CommandOptionType::Boolean,
         6 => CommandOptionType::User,
@@ -1554,7 +1549,7 @@ mod help_response_tests {
     }
 
     #[test]
-    fn music_song_autocomplete_and_bounds_reach_the_publish_boundary() {
+    fn music_options_reach_the_publish_boundary() {
         let music = &two_bot_core::commands::music_commands()[0];
         let wire = serde_json::to_value(option_to_twilight(&music.options[0])).expect("serializes");
         let song = &wire["options"][0];
@@ -1564,5 +1559,12 @@ mod help_response_tests {
         );
         assert_eq!(song["max_length"], 160);
         assert!(wire["options"][0].get("choices").is_none());
+        let options = &music.options;
+        for name in ["playlist", "add"] {
+            let group = options.iter().find(|opt| opt.name == name).expect("group");
+            let wire = serde_json::to_value(option_to_twilight(group)).expect("serializes");
+            assert_eq!(wire["type"], 2);
+            assert_eq!(wire["options"][0]["type"], 1);
+        }
     }
 }

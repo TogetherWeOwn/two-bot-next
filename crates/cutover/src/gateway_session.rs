@@ -209,6 +209,50 @@ pub enum ArmOutcome {
     AlreadyArmed,
 }
 
+/// A failed [`GatewaySessionStore::touch`].
+#[derive(Debug)]
+pub struct TouchError {
+    pub error: sqlx::Error,
+    /// COMMIT may have reached the server before the failure, so the stamp may
+    /// or may not have moved. Otherwise the refresh certainly changed nothing.
+    pub commit_unknown: bool,
+}
+
+impl TouchError {
+    fn before_commit(error: sqlx::Error) -> Self {
+        Self {
+            error,
+            commit_unknown: false,
+        }
+    }
+}
+
+/// Owns a pooled connection for one refresh transaction. Dropping it without
+/// [`Self::release`] (an error, a deadline, a cancelled future) detaches the
+/// connection and drops its socket instead of returning it to the pool: the
+/// pool's on-release ping would flush a COMMIT SQLx had already buffered, and
+/// would hand an open transaction to the next user.
+struct DiscardUnlessReleased(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
+
+impl DiscardUnlessReleased {
+    fn connection(&mut self) -> &mut PgConnection {
+        self.0.as_mut().expect("held until release")
+    }
+
+    /// The transaction ended and was acknowledged: return it to the pool.
+    fn release(mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl Drop for DiscardUnlessReleased {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            drop(connection.detach());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct GatewaySessionStore {
     pool: PgPool,
@@ -244,6 +288,10 @@ impl GatewaySessionStore {
 
     pub fn resume_policy(&self) -> ResumePolicy {
         self.resume_policy
+    }
+
+    pub fn guild_id(&self) -> &str {
+        &self.guild_id
     }
 
     /// Borrow the store's pool for serial lifecycle writes that must commit
@@ -292,41 +340,86 @@ impl GatewaySessionStore {
     /// which may trail reception) so a quiet guild still RESUMEs after a
     /// restart. Runs on the refresh pool, so it never holds the writer's
     /// connection; server-side timeouts bound how long it can hold the row;
-    /// COMMIT is sent only before `deadline` and a dropped future rolls back.
+    /// COMMIT is sent only before `deadline`. The whole refresh is bound by
+    /// `deadline`, and a future dropped or timed out at any point discards its
+    /// connection (an internal guard detaches it) so a COMMIT SQLx had buffered
+    /// is never flushed late. [`TouchError::commit_unknown`] marks a failure
+    /// once COMMIT may have reached the server.
     pub async fn touch(
         &self,
         session: &GatewaySession,
         deadline: std::time::Instant,
-    ) -> Result<bool, sqlx::Error> {
-        let sequence =
-            i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        let pool = self.refresh_pool.as_ref().unwrap_or(&self.pool);
-        let mut tx = pool.begin().await?;
-        sqlx::query(
-            "SELECT set_config('lock_timeout', '500ms', true),
-                    set_config('statement_timeout', '1s', true),
-                    set_config('idle_in_transaction_session_timeout', '2s', true)",
+    ) -> Result<bool, TouchError> {
+        let sequence = i64::try_from(session.sequence)
+            .map_err(|e| TouchError::before_commit(sqlx::Error::Decode(Box::new(e))))?;
+        let commit_sent = std::sync::atomic::AtomicBool::new(false);
+        let deadline_at = tokio::time::Instant::from_std(deadline);
+        match tokio::time::timeout_at(
+            deadline_at,
+            self.touch_row(session, sequence, deadline, &commit_sent),
         )
-        .execute(&mut *tx)
-        .await?;
-        let touched = sqlx::query(
-            "UPDATE gateway_sessions SET updated_at = to_timestamp($5::double precision / 1000)
-             WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq <= $4
-               AND updated_at < to_timestamp($5::double precision / 1000)",
-        )
-        .bind(&self.guild_id)
-        .bind(self.shard_id)
-        .bind(&session.session_id)
-        .bind(sequence)
-        .bind(session.updated_at_ms)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if std::time::Instant::now() >= deadline {
-            tx.rollback().await?;
-            return Err(sqlx::Error::Protocol("refresh past its deadline".into()));
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => Err(TouchError {
+                error: sqlx::Error::Protocol("refresh past its deadline".into()),
+                commit_unknown: commit_sent.load(std::sync::atomic::Ordering::Acquire),
+            }),
         }
-        tx.commit().await?;
+    }
+
+    async fn touch_row(
+        &self,
+        session: &GatewaySession,
+        sequence: i64,
+        deadline: std::time::Instant,
+        commit_sent: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, TouchError> {
+        let pool = self.refresh_pool.as_ref().unwrap_or(&self.pool);
+        let mut held = DiscardUnlessReleased(Some(
+            pool.acquire().await.map_err(TouchError::before_commit)?,
+        ));
+        let touched = {
+            let mut tx = sqlx::Connection::begin(held.connection())
+                .await
+                .map_err(TouchError::before_commit)?;
+            sqlx::query(
+                "SELECT set_config('lock_timeout', '500ms', true),
+                        set_config('statement_timeout', '1s', true),
+                        set_config('idle_in_transaction_session_timeout', '2s', true)",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(TouchError::before_commit)?;
+            let touched = sqlx::query(
+                "UPDATE gateway_sessions SET updated_at = to_timestamp($5::double precision / 1000)
+                 WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq <= $4
+                   AND updated_at < to_timestamp($5::double precision / 1000)",
+            )
+            .bind(&self.guild_id)
+            .bind(self.shard_id)
+            .bind(&session.session_id)
+            .bind(sequence)
+            .bind(session.updated_at_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(TouchError::before_commit)?
+            .rows_affected();
+            if std::time::Instant::now() >= deadline {
+                tx.rollback().await.map_err(TouchError::before_commit)?;
+                held.release();
+                return Err(TouchError::before_commit(sqlx::Error::Protocol(
+                    "refresh past its deadline".into(),
+                )));
+            }
+            commit_sent.store(true, std::sync::atomic::Ordering::Release);
+            tx.commit().await.map_err(|error| TouchError {
+                error,
+                commit_unknown: true,
+            })?;
+            touched
+        };
+        held.release();
         Ok(touched == 1)
     }
 
@@ -955,7 +1048,10 @@ impl GatewaySessionStore {
              VALUES ($1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000))
              ON CONFLICT (guild_id, shard_id) DO UPDATE SET
              session_id = EXCLUDED.session_id, seq = EXCLUDED.seq,
-             resume_url = EXCLUDED.resume_url, updated_at = EXCLUDED.updated_at",
+             resume_url = EXCLUDED.resume_url,
+             updated_at = CASE WHEN gateway_sessions.session_id = EXCLUDED.session_id
+                               THEN GREATEST(gateway_sessions.updated_at, EXCLUDED.updated_at)
+                               ELSE EXCLUDED.updated_at END",
         ).bind(&self.guild_id).bind(self.shard_id).bind(&session.session_id)
             .bind(sequence).bind(self.resume_policy.normalize(&session.resume_url)).bind(session.updated_at_ms)
             .execute(&mut *tx).await?;

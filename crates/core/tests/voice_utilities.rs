@@ -2,7 +2,7 @@
 
 use proptest::prelude::*;
 use two_bot_core::voice_utilities::{
-    invite_render, is_valid_invite_code, myroom_render, ping_render, INVALID_INVITE_CODE,
+    invite_render, is_valid_invite_code, myroom_render, ping_render, MyRoom, INVALID_INVITE_CODE,
     MAX_INVITE_CODE_CHARS, MAX_PING_DISPLAY_MS, MIN_INVITE_CODE_CHARS, MYROOM_EMPTY,
     NO_INVITE_CONFIGURED,
 };
@@ -138,15 +138,45 @@ fn myroom_empty_names_no_room_and_the_next_action() {
 }
 
 #[test]
-fn myroom_lists_each_room_as_a_channel_reference_only() {
-    // Channel references only: no privacy label or ACL classification.
-    let out = myroom_render(&[500, 501], None);
-    assert_eq!(out, "You own 2 live voice rooms:\n<#500>\n<#501>");
+fn myroom_renders_finite_unlimited_and_unknown_limits() {
+    let rooms = [
+        MyRoom {
+            channel_id: 500,
+            connected: 5,
+            user_limit: Some(4),
+        },
+        MyRoom {
+            channel_id: 501,
+            connected: 2,
+            user_limit: Some(0),
+        },
+        MyRoom {
+            channel_id: 502,
+            connected: 1,
+            user_limit: None,
+        },
+    ];
+    let out = myroom_render(&rooms, None);
+    assert_eq!(
+        out,
+        "You own 3 live voice rooms:\n<#500> · 5 connected · 4-seat limit\n\
+         <#501> · 2 connected · Unlimited seats\n<#502> · 1 connected · Seat limit unavailable"
+    );
     assert!(!out.contains("private") && !out.contains("public"));
 }
 
 #[test]
 fn myroom_singular_counts_one_room() {
-    let out = myroom_render(&[502], Some(200));
-    assert_eq!(out, "You own 1 live voice room:\n<#502>");
+    let out = myroom_render(
+        &[MyRoom {
+            channel_id: 502,
+            connected: 0,
+            user_limit: Some(1),
+        }],
+        Some(200),
+    );
+    assert_eq!(
+        out,
+        "You own 1 live voice room:\n<#502> · 0 connected · 1-seat limit"
+    );
 }

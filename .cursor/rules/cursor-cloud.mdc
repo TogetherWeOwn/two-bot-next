@@ -1,0 +1,6 @@
+---
+description: Cloud agent setup
+alwaysApply: true
+---
+
+Install the Rust toolchain from `rust-toolchain.toml` (1.100.0 with rustfmt and clippy), `cmake`, Python 3.11+ and Node 24 for `wrangler/`. Run `cargo fetch --locked` and `npm ci --prefix wrangler`. No secrets are needed for local tests. Database tests need the disposable Postgres service CI provides; reproduce one failing test or crate at a time and let GitHub Actions run the full suites.
