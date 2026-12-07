@@ -69,7 +69,10 @@ bucket for `GUILD_ID` via `DATABASE_URL` and returns only aggregates.
 
 Capture needs `TWO_EVENT_STORE_CHANNEL_ACTIVITY=1` and guild activity enabled.
 Keep capture off until the protected production deploy offers `enable_statbot_capture`. That input
-sets the managed Container's channel, member and voice/presence capture bindings.
+sets the managed Container's channel, member, lifecycle and voice/presence capture bindings.
+The pipeline benchmark replays the lifecycle writer's member joins, message edits and deletes
+with the other three, so the 16-exchange and 20% budgets cover the flags the release enables and
+the busiest lifecycle path. Member leaves and thread, channel and role events are not replayed.
 Use the exact main capture-budget run ID and arm the one-shot IDENTIFY directive
 before initial activation. A later promotion must explicitly retain capture or use
 the protected rollback with the previously pinned capture-off pair.
@@ -123,7 +126,7 @@ requires that index through the read-only migration-plan login and a successful
 960-event capture replay on disposable PostgreSQL for the exact staged source revision.
 The capture-on profile must stay at or below
 16 logical SQL exchanges per event and within 20% of the capture-off profile.
-The replay covers the message, voice, presence and member-update writers.
+The replay covers the message, edit and delete, voice, presence, member-update and member-join writers.
 
 The backup restorer refuses archives whose analytics rows conflict with
 their own suppression entries. It rolls back the restore.
@@ -158,6 +161,14 @@ its input rows, failing the whole report if a bound is exceeded. The
 the query. The read uses the shortest raw retention window for all cohorts
 and stores no derived rows. It excludes opted-out accounts and pending
 erasures, and filters older captures for completed erasures.
+
+When the protected history import has stored daily totals, `/stats` appends an
+**Imported history** section: the message total, the number of distinct UTC days and the
+first and last day. These totals are older than the live window and carry no member or
+message identifier, so opt-outs and erasure leave them in place. They disappear while
+guild activity analytics is off or a guild purge is queued. A failed read omits the section
+and keeps the live report. A section that never appears after an applied page means the
+page wrote no totals, such as a page of recent messages only.
 
 ## Operations
 
