@@ -173,7 +173,6 @@ pub(crate) struct CounterRoster {
 }
 
 impl CounterRoster {
-    /// No member change since the scan, and the reconcile is not yet due.
     fn is_current(&self, guild: &str, now: Instant, generation: u64) -> bool {
         self.guild == guild
             && self.generation == generation
@@ -210,6 +209,7 @@ impl Default for ObservationLane {
 /// Page the roster, stamping the watch generation first so a member change
 /// during the scan leaves the result stale. `None`: truncated at the budget.
 async fn scan_roster(
+    kind: Kind,
     rest: &ActionExecutor,
     guild: &str,
     lane: &ObservationLane,
@@ -224,7 +224,15 @@ async fn scan_roster(
             members,
         })),
         RosterScan::Truncated => {
-            tracing::warn!("roster truncated at the page budget; publication skipped");
+            let job = if matches!(kind, Kind::Counter) {
+                "counter"
+            } else {
+                "rank"
+            };
+            tracing::warn!(
+                job,
+                "roster truncated at the page budget; publication skipped"
+            );
             Ok(None)
         }
     }
@@ -1401,7 +1409,7 @@ async fn snapshot_once(
         Some(previous) if previous.is_current(guild, Instant::now(), current_generation) => {
             previous
         }
-        _ => match scan_roster(rest, guild, observation).await? {
+        _ => match scan_roster(kind, rest, guild, observation).await? {
             Some(scanned) => scanned,
             None => return Ok(()),
         },
@@ -1429,7 +1437,7 @@ async fn snapshot_once(
     if !snapshot.nested {
         // Freshness before grants: a reused roster can be minutes old.
         if observed.started_at.elapsed() > MAX_SHARED_ROSTER_AGE {
-            observed = match scan_roster(rest, guild, observation).await? {
+            observed = match scan_roster(kind, rest, guild, observation).await? {
                 Some(scanned) => scanned,
                 None => return Ok(()),
             };

@@ -1,8 +1,6 @@
-//! Change signal for the website counter/rank roster scans. The gateway bumps
-//! the generation on a member add/update/remove for the guild and on a possible
-//! gap (new session, sequence jump); a roster scanned at generation `g` is current while it stays `g`.
-//! Scans read it before their first page request, so a mid-scan change leaves
-//! that scan stale.
+//! Change signal for the website roster scans: the gateway bumps it on a member
+//! add/update/remove and on a possible gap. A scan stamps it before its first
+//! page request, so a change mid-scan leaves that scan stale.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

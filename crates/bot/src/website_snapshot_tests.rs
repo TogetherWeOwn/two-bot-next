@@ -742,6 +742,7 @@ async fn stop_during_fetch_discards_snapshot_results_without_post_shutdown_publi
         ),
         (Kind::Events, vec![ScriptedResponse::status(403)], 1),
     ] {
+        observation.watch.mark_dirty();
         let (mock, gate) = MockRest::start_gated(script, ScriptedResponse::status(403)).await;
         let (stop, shutdown) = watch::channel(false);
         let mut attempt = {

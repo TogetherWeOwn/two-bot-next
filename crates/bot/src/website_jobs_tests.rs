@@ -186,6 +186,7 @@ async fn home_rank_tick_publishes_renamed_roles_and_refuses_nonnested_roster() {
     let before = read().await.unwrap();
     assert_eq!((&*before.0, before.1), ("legend", 1));
 
+    observation.watch.mark_dirty(); // a member changed in Discord
     assert_eq!(
         snapshot_once(
             Kind::Rank,
@@ -1568,6 +1569,7 @@ async fn concurrent_publications_keep_newest_counter(pool: &PgPool, roles: Value
     })
     .await
     .unwrap();
+    observation.watch.mark_dirty(); // a member joined while rank waits
     let mut counter = {
         let pool = pool.clone();
         let rest = executor(&mock);

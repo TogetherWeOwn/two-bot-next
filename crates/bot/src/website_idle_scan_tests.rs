@@ -15,10 +15,6 @@ const PAGE: &str = "/api/v10/guilds/2222/members?";
 
 type Truth = Arc<StdMutex<Vec<(u64, bool, Vec<&'static str>)>>>;
 
-fn watch_leak() -> &'static RosterWatch {
-    Box::leak(Box::new(RosterWatch::default()))
-}
-
 /// Members 1..=12; every tenth is a bot, and id 7 is a raid-window joiner.
 fn truth() -> Truth {
     Arc::new(StdMutex::new(
@@ -26,7 +22,6 @@ fn truth() -> Truth {
     ))
 }
 
-/// Discord double over `truth`.
 async fn discord(truth: &Truth) -> MockRest {
     let truth = Arc::clone(truth);
     MockRest::with_responder(move |request: &RestRequest| {
@@ -96,7 +91,6 @@ async fn count(db: &TestDatabase) -> i32 {
         .unwrap()
 }
 
-/// Pretend `by` has passed since the lane's roster was scanned.
 async fn age(lane: &ObservationLane, by: Duration) {
     if let Some(roster) = lane.lock().await.as_mut() {
         roster.started_at -= by;
@@ -106,10 +100,10 @@ async fn age(lane: &ObservationLane, by: Duration) {
 #[tokio::test]
 async fn idle_counter_replay_matches_a_scan_every_tick() {
     let Some(db) = database().await else { return };
-    let (watch, truth) = (watch_leak(), truth());
+    let truth = truth();
     let (idle, full) = (discord(&truth).await, discord(&truth).await);
     let (idle_rest, full_rest) = (rest(&idle), rest(&full));
-    let lane = ObservationLane::with_watch(None, watch);
+    let lane = ObservationLane::default();
     let minute = Duration::from_secs(60);
     type Change = fn(&mut Vec<(u64, bool, Vec<&'static str>)>);
     let timeline: [(Option<Change>, Duration, bool); 11] = [
@@ -128,14 +122,14 @@ async fn idle_counter_replay_matches_a_scan_every_tick() {
     for (index, (change, wait, scan)) in timeline.into_iter().enumerate() {
         if let Some(change) = change {
             change(&mut truth.lock().unwrap());
-            watch.mark_dirty();
+            lane.watch.mark_dirty();
         }
         age(&lane, wait).await;
         let before = scans(&idle);
         tick(Kind::Counter, &db, &idle_rest, &lane).await;
         assert_eq!(scans(&idle) - before, usize::from(scan), "step {index}");
         let reused = count(&db).await;
-        let full_lane = ObservationLane::with_watch(None, watch);
+        let full_lane = ObservationLane::default();
         tick(Kind::Counter, &db, &full_rest, &full_lane).await;
         assert_eq!(reused, count(&db).await, "step {index}");
     }
@@ -150,7 +144,7 @@ const _: () = assert!(24 * 60 * 60 / ROSTER_RECONCILE_INTERVAL.as_secs() <= 96);
 #[tokio::test]
 async fn rank_rescans_a_stale_roster_before_deciding_to_grant() {
     let Some(db) = database().await else { return };
-    let (watch, truth) = (watch_leak(), truth());
+    let truth = truth();
     truth.lock().unwrap()[2].2 = vec!["11", "12"];
     let mock = discord(&truth).await;
     let stale = RosterMember {
@@ -161,10 +155,10 @@ async fn rank_rescans_a_stale_roster_before_deciding_to_grant() {
     let seeded = CounterRoster {
         guild: GUILD.to_owned(),
         started_at: Instant::now() - MAX_SHARED_ROSTER_AGE - Duration::from_secs(1),
-        generation: watch.generation(),
+        generation: 0,
         members: vec![stale],
     };
-    let lane = ObservationLane::with_watch(Some(seeded), watch);
+    let lane = ObservationLane::with_watch(Some(seeded), Box::leak(Box::default()));
     tick(Kind::Rank, &db, &rest(&mock), &lane).await;
     assert_eq!(scans(&mock), 1);
     assert!(mock.requests().iter().all(|r| r.method == "GET"));
