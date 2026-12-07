@@ -407,20 +407,19 @@ mod tests {
     #[test]
     fn json_marker_properties_remain_literal_objects() {
         let normalize = |s: &str| canonical_json(s).unwrap();
-        for key in ["$serde_json::private::Number"] {
-            let numeric = format!(r#"{{"{key}":"123"}}"#);
-            let nonnumeric = format!(r#"{{"{key}":"not a number"}}"#);
-            assert_eq!(normalize(&numeric), numeric);
-            assert_eq!(normalize(&nonnumeric), nonnumeric);
-            assert_ne!(normalize(&numeric), normalize("123"));
-            assert_ne!(normalize(&numeric), normalize(r#""123""#));
-            assert_ne!(normalize(&numeric), normalize(&nonnumeric));
-            assert_eq!(
-                normalize(&format!(r#"{{"z":[{numeric},{nonnumeric}],"a":1.00}}"#)),
-                normalize(&format!(r#"{{"a":1,"z":[{numeric},{nonnumeric}]}}"#))
-            );
-            assert_ne!(normalize(&format!(r#"[{numeric}]"#)), normalize("[123]"));
-        }
+        let key = "$serde_json::private::Number";
+        let numeric = format!(r#"{{"{key}":"123"}}"#);
+        let nonnumeric = format!(r#"{{"{key}":"not a number"}}"#);
+        assert_eq!(normalize(&numeric), numeric);
+        assert_eq!(normalize(&nonnumeric), nonnumeric);
+        assert_ne!(normalize(&numeric), normalize("123"));
+        assert_ne!(normalize(&numeric), normalize(r#""123""#));
+        assert_ne!(normalize(&numeric), normalize(&nonnumeric));
+        assert_eq!(
+            normalize(&format!(r#"{{"z":[{numeric},{nonnumeric}],"a":1.00}}"#)),
+            normalize(&format!(r#"{{"a":1,"z":[{numeric},{nonnumeric}]}}"#))
+        );
+        assert_ne!(normalize(&format!(r#"[{numeric}]"#)), normalize("[123]"));
     }
 
     #[test]
