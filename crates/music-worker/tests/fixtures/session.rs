@@ -145,10 +145,9 @@ async fn card_controls_apply_only_to_the_displayed_playback() {
         post(&router, KEY, &enqueue_body()).await.unwrap().status(),
         204
     );
-    assert_eq!(
-        read(send("queue").await.unwrap()).await,
-        json!({"count": 1, "upcoming": [RECORDING]})
-    );
+    assert_eq!(send("queue").await.unwrap().status(), 204);
+    assert_eq!(shared.lock().unwrap().card_view().queue_page, Some((1, 1)));
+    assert_eq!(send("queue").await.unwrap().status(), 204);
     assert!(!shared.lock().unwrap().card_view().shuffle);
     for enabled in [true, false] {
         assert_eq!(send("shuffle").await.unwrap().status(), 204);
@@ -654,6 +653,102 @@ async fn similar_uses_last_fifty_and_yields_to_an_enqueue_in_flight() {
             current.recording_mbid,
             if enqueue { RECORDING } else { &recordings[0] }
         );
+        task.abort();
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn similar_uses_the_first_tier_with_an_eligible_recording_and_tolerates_absent_fields() {
+    let id = |n: u32| format!("10000000-0000-4000-8000-{n:012}");
+    let (seed, artist, group, label) = (id(1), id(2), id(3), id(4));
+    let (artist_mbid, group_mbid) = (
+        "20000000-0000-4000-8000-000000000001",
+        "40000000-0000-4000-8000-000000000001",
+    );
+    let all = json!({
+        "artist_mbid": artist_mbid, "recordings": [seed, artist],
+        "release_group_mbid": group_mbid, "release_group_recordings": [seed, group],
+        "genres": ["jazz"], "tags": ["live"], "label_recordings": [seed, label],
+    });
+    let cases = [
+        // The artist tier wins while it has an eligible recording.
+        (all, Some(&artist)),
+        // Only the seed shares the artist, so the release group serves.
+        (
+            json!({ "artist_mbid": artist_mbid, "recordings": [seed], "release_group_mbid": group_mbid,
+            "release_group_recordings": [seed, group], "label_recordings": [seed, label] }),
+            Some(&group),
+        ),
+        // No artist or group: genres and tags serve.
+        (
+            json!({ "artist_mbid": null, "genres": ["jazz"], "label_recordings": [seed, label] }),
+            Some(&label),
+        ),
+        (
+            json!({ "artist_mbid": null, "tags": ["live"], "label_recordings": [seed, label] }),
+            Some(&label),
+        ),
+        // A Worker that predates the optional fields still serves the artist tier.
+        (
+            json!({ "artist_mbid": artist_mbid, "recordings": [seed, artist] }),
+            Some(&artist),
+        ),
+        // A catalogue that supplies nothing yields no pick.
+        (
+            json!({ "artist_mbid": null, "release_group_mbid": null, "genres": [], "tags": [] }),
+            None,
+        ),
+    ];
+    for (similar, expected) in cases {
+        let mut session = Session::new();
+        let track = Track {
+            recording_mbid: seed.clone(),
+            duration: Duration::from_secs(1),
+        };
+        session.queue.add(1, track, false).unwrap();
+        session.queue.start_next();
+        session.queue.finish();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/autoplay", listener.local_addr().unwrap());
+        let shared = Arc::new(shared(session, endpoint));
+        let (sent, mut committed) = mpsc::unbounded_channel();
+        let callback = Router::new()
+            .route(
+                "/autoplay/candidates",
+                axum::routing::post(move || async move {
+                    Json(json!({"switch_revision": 8, "similar": similar}))
+                }),
+            )
+            .route(
+                "/autoplay/similar",
+                axum::routing::post(move |Json(body): Json<serde_json::Value>| async move {
+                    sent.send(body["recording_mbid"].as_str().unwrap().to_owned())
+                        .unwrap();
+                    StatusCode::NO_CONTENT
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, callback).await.unwrap() });
+        let client = Client::new("https://api.nntune.com", "ntk_fixture")
+            .unwrap()
+            .with_fixture(|request| {
+                let mbid = request
+                    .url()
+                    .path()
+                    .trim_start_matches("/v1/tracks/")
+                    .to_owned();
+                Ok(reqwest::Response::from(axum::http::Response::new(
+                    json!({"mbid": mbid, "duration_ms": 1000}).to_string(),
+                )))
+            });
+        let task = tokio::spawn(shared.clone().run_autoplay(Arc::new(client)));
+        shared.autoplay_ready.notify_one();
+        let picked = timeout(
+            Duration::from_millis(if expected.is_some() { 3000 } else { 300 }),
+            committed.recv(),
+        )
+        .await;
+        assert_eq!(picked.ok().flatten().as_ref(), expected);
         task.abort();
         server.abort();
     }
@@ -1271,4 +1366,37 @@ async fn card_seek_buttons_move_inside_the_track_and_skip_past_its_end() {
         shared.lock().unwrap().queue.position().unwrap().as_secs(),
         0
     );
+}
+
+#[tokio::test]
+async fn card_queue_view_pages_in_place_and_closes() {
+    let shared = Arc::new(shared(Session::new(), String::new()));
+    let router = app(shared.clone());
+    for n in 0..8 {
+        let id = format!("10000000-0000-4000-8000-{n:012x}");
+        let body = enqueue_body().replace(RECORDING, &id);
+        post(&router, KEY, &body).await.unwrap();
+    }
+    shared.lock().unwrap().published_card = Some((9, 1));
+    let press = |button| {
+        let body = json!({"action": "card", "button": button, "revision": "9"}).to_string();
+        post(&router, KEY, &body)
+    };
+    let page = || shared.lock().unwrap().card_view().queue_page;
+    assert_eq!(page(), None);
+    assert_eq!(press("queue_next").await.unwrap().status(), 412);
+    assert_eq!(press("queue").await.unwrap().status(), 204);
+    assert_eq!(page(), Some((1, 2)));
+    assert_eq!(shared.lock().unwrap().card_view().upcoming.len(), 5);
+    assert_eq!(press("queue_next").await.unwrap().status(), 204);
+    assert_eq!(page(), Some((2, 2)));
+    assert_eq!(shared.lock().unwrap().card_view().upcoming.len(), 2);
+    press("queue_next").await.unwrap();
+    assert_eq!(page(), Some((2, 2)));
+    assert_eq!(press("queue_prev").await.unwrap().status(), 204);
+    assert_eq!(page(), Some((1, 2)));
+    press("queue_last").await.unwrap();
+    assert_eq!(page(), Some((2, 2)));
+    press("queue").await.unwrap();
+    assert_eq!(page(), None);
 }

@@ -21,22 +21,41 @@ use crate::{
 const JOIN_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long Discord may take to confirm a leave.
 const LEAVE_DEADLINE: Duration = Duration::from_secs(2);
+/// Join commands one `play` call may send. The first join, one voice resume and
+/// one retry draw on this one budget, so a flapping link cannot multiply joins.
+const JOIN_BUDGET: u8 = 3;
 
 const EVENTS: EventTypeFlags = EventTypeFlags::RESUMED
     .union(EventTypeFlags::READY)
     .union(EventTypeFlags::VOICE_STATE_UPDATE)
     .union(EventTypeFlags::VOICE_SERVER_UPDATE);
 
+/// Install aws-lc-rs as the process-wide rustls provider, once.
+///
+/// `ConfigBuilder::new` builds Twilight's TLS connector, so the provider must
+/// exist before it runs: with an ambiguous provider choice, construction would
+/// panic ahead of any later install. A provider installed earlier is kept.
+pub fn install_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+}
+
 /// The shard settings: voice-state events only, on Discord's gateway.
 /// Only unit tests route a shard elsewhere, through `play_with`.
 pub fn config(token: &Secret<String>) -> ConfigBuilder {
+    install_provider();
     ConfigBuilder::new(token.expose().clone(), Intents::GUILD_VOICE_STATES)
 }
 
 /// Play a finite sequence of already encoded 20 ms frames in one voice channel.
 ///
-/// Every step is time-bounded; let the future finish. Dropping it after the
-/// join skips the leave.
+/// Every step is time-bounded and the call sends at most `JOIN_BUDGET` joins.
+/// If the future is dropped after the join, its shard moves to a task on the
+/// current runtime that still leaves. A runtime that ends with the call, like
+/// the worker's `block_on`, cancels that task, so let the future finish. After
+/// an unconfirmed leave, wait about two seconds before the next call for the
+/// same bot and guild: the owner's late leave could pull the new session out.
 pub async fn play(
     token: &Secret<String>,
     guild: u64,
@@ -102,12 +121,47 @@ impl Link {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Target {
     guild: Id<GuildMarker>,
     channel: Id<ChannelMarker>,
     user: Id<UserMarker>,
     /// The listener joins undeafened (and muted) so Discord forwards it the player's audio.
     listening: bool,
+}
+
+/// The join commands a `play` call has left.
+struct Joins(Cell<u8>);
+
+impl Joins {
+    fn left(&self) -> bool {
+        self.0.get() > 0
+    }
+
+    fn spend(&self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+/// Owns the shard. Dropping it while the bot may be in the channel hands the
+/// shard to a task that finishes the leave, so a cancelled `play` is not stranded in voice.
+struct Owner {
+    link: Option<Link>,
+    /// Set from the first join until a leave is confirmed.
+    joined: Option<Target>,
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let (Some(mut link), Some(target)) = (self.link.take(), self.joined.take()) else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                leave(&mut link, &target).await;
+            });
+        }
+    }
 }
 
 impl Target {
@@ -164,10 +218,19 @@ async fn run_with(
 ) -> Result<usize, Failure> {
     let guild = Id::new_checked(guild).ok_or(Failure::Config)?;
     let channel = Id::new_checked(channel).ok_or(Failure::Config)?;
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let mut link = Link {
-        shard: Shard::with_config(ShardId::ONE, config),
-        ended: false,
+    let mut owner = Owner {
+        link: Some(Link {
+            shard: Shard::with_config(ShardId::ONE, config),
+            ended: false,
+        }),
+        joined: None,
+    };
+    let Owner {
+        link: Some(link),
+        joined,
+    } = &mut owner
+    else {
+        return Err(Failure::Gateway);
     };
     let ready = async {
         loop {
@@ -185,38 +248,56 @@ async fn run_with(
         user,
         listening: matches!(role, Role::Listen(..)),
     };
+    let joins = Joins(Cell::new(JOIN_BUDGET));
     let mut retried = false;
     loop {
         if matches!(&role, Role::Listen(stop, _) if *stop.borrow()) {
             return Ok(0);
         }
         // Every attempt starts with one join and fresh credentials.
+        joins.spend();
+        *joined = Some(target);
         link.shard.command(&target.state(Some(channel)));
         // Only an attempt whose credentials both arrived may be retried: after a
         // partial exchange, a late server update could pair with the next join.
         let (result, confirmed, paired) =
-            match timeout(JOIN_DEADLINE, credentials(&mut link, &target)).await {
+            match timeout(JOIN_DEADLINE, credentials(link, &target)).await {
                 Ok(Ok(join)) => {
                     let (result, confirmed) =
-                        session(&mut link, &target, &join, &mut next, role.clone(), stats).await;
+                        session(link, &target, &join, &joins, &mut next, role.clone(), stats).await;
                     (result, confirmed, true)
                 }
                 Ok(Err(failure)) => (Err(failure), false, false),
                 Err(_) => (Err(Failure::Timeout), false, false),
             };
         // Every exit after a join leaves; only a confirmed leave is evidence.
-        let confirmed = confirmed || leave(&mut link, &target).await;
+        // An unconfirmed leave gets one more try here: the drop task cannot be relied on, because
+        // a caller's runtime that ends with this call cancels it.
+        let confirmed = confirmed || leave(link, &target).await || leave(link, &target).await;
+        if confirmed {
+            *joined = None;
+        }
         // A failed attempt stays unobserved after a retry.
         stats.unobserved |= result.is_err() || !confirmed;
         let retryable = matches!(
             result,
             Err(Failure::Socket | Failure::Dave | Failure::Timeout)
         );
-        if retryable && paired && confirmed && !retried && replayable {
+        if retryable && paired && confirmed && !retried && replayable && joins.left() {
             retried = true;
             continue;
         }
-        return result;
+        // Without a confirmed leave the bot may still be in voice, which outranks any other
+        // outcome. On a runtime that keeps running, `owner` also tries again on drop.
+        if !confirmed {
+            // The receipt names only `Leave`, so keep the outcome it replaces.
+            tracing::warn!(outcome = ?result, "music leave unconfirmed");
+        }
+        return if confirmed {
+            result
+        } else {
+            Err(Failure::Leave)
+        };
     }
 }
 
@@ -260,6 +341,7 @@ async fn session(
     link: &mut Link,
     target: &Target,
     join: &Join,
+    joins: &Joins,
     next: &mut impl FnMut(usize) -> Frame,
     role: Role,
     stats: &mut Stats,
@@ -268,6 +350,13 @@ async fn session(
     let leaving = Cell::new(false);
     let (left, departure) = tokio::sync::watch::channel(false);
     let mut play = Box::pin(voice::run(join, next, role, stats, departure, |rejoin| {
+        // A voice resume rejoins the channel, so it spends the same budget as a join.
+        if rejoin {
+            if !joins.left() {
+                return Err(Failure::Socket);
+            }
+            joins.spend();
+        }
         leaving.set(!rejoin);
         let channel = rejoin.then_some(target.channel);
         sender

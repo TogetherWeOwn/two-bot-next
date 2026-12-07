@@ -289,7 +289,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         channel_id: Snowflake,
         user_limit: u32,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         let ack = self.limit_acks.remove(&action.id);
         // The generation and channel revision fence the post-write cache

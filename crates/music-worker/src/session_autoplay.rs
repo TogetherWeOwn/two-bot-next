@@ -27,37 +27,75 @@ struct Candidate {
 struct Lookup {
     switch_revision: u64,
     favorites: Option<Vec<Candidate>>,
-    similar: Option<SameArtist>,
+    similar: Option<Similar>,
 }
 
+/// The seed's optional similarity keys and the recordings that share each. A Worker that
+/// predates a field omits it, and a catalogue without the data leaves it empty or null.
 #[derive(Deserialize)]
-struct SameArtist {
-    artist_mbid: String,
+struct Similar {
+    artist_mbid: Option<String>,
+    #[serde(default)]
     recordings: Vec<String>,
+    #[serde(default)]
+    release_group_mbid: Option<String>,
+    #[serde(default)]
+    release_group_recordings: Vec<String>,
+    #[serde(default)]
+    genres: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    label_recordings: Vec<String>,
 }
 
-struct ArtistIndex<'a> {
-    artist: [&'a str; 1],
-    recordings: &'a [String],
+struct SimilarIndex<'a> {
+    artist: Vec<&'a str>,
+    group: Option<&'a str>,
+    genres: Vec<&'a str>,
+    tags: Vec<&'a str>,
+    lookup: &'a Similar,
 }
 
-impl CatalogueIndex for ArtistIndex<'_> {
+impl<'a> SimilarIndex<'a> {
+    fn new(lookup: &'a Similar) -> Self {
+        fn names(list: &[String]) -> Vec<&str> {
+            list.iter().map(String::as_str).collect()
+        }
+        Self {
+            artist: lookup.artist_mbid.as_deref().into_iter().collect(),
+            group: lookup.release_group_mbid.as_deref(),
+            genres: names(&lookup.genres),
+            tags: names(&lookup.tags),
+            lookup,
+        }
+    }
+}
+
+impl CatalogueIndex for SimilarIndex<'_> {
     fn similarity(&self, _: &str) -> Option<Similarity<'_>> {
         Some(Similarity {
             artist_mbids: &self.artist,
-            release_group_mbid: None,
-            genres: &[],
-            tags: &[],
+            release_group_mbid: self.group,
+            genres: &self.genres,
+            tags: &self.tags,
         })
     }
 
     fn matching_recordings(&self, query: Match<'_>) -> Vec<&str> {
-        match query {
-            Match::Artist(ids) if ids == self.artist.as_slice() => {
-                self.recordings.iter().map(String::as_str).collect()
+        let list = match query {
+            Match::Artist(ids) if ids == self.artist.as_slice() => &self.lookup.recordings,
+            Match::ReleaseGroup(id) if self.group == Some(id) => {
+                &self.lookup.release_group_recordings
             }
-            _ => Vec::new(),
-        }
+            Match::GenreOrTag { genres, tags }
+                if genres == self.genres.as_slice() && tags == self.tags.as_slice() =>
+            {
+                &self.lookup.label_recordings
+            }
+            _ => return Vec::new(),
+        };
+        list.iter().map(String::as_str).collect()
     }
 }
 
@@ -142,11 +180,8 @@ impl Shared {
             .error_for_status()
             .ok()?;
         let lookup: Lookup = decode(response, 1024 * 1024).await?;
-        if let Some(same_artist) = lookup.similar {
-            let index = ArtistIndex {
-                artist: [&same_artist.artist_mbid],
-                recordings: &same_artist.recordings,
-            };
+        if let Some(found) = &lookup.similar {
+            let index = SimilarIndex::new(found);
             let recording = {
                 let session = self.lock().ok()?;
                 if session.autoplay_revision() != Some(revision) {

@@ -1347,7 +1347,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         channel_id: Snowflake,
         custom_name: Option<String>,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         if !self.rooms.contains_key(&channel_id)
             || self.custom_names.get(&channel_id) != custom_name.as_ref()

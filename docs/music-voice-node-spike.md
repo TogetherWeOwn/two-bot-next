@@ -252,13 +252,13 @@ verifies pool 0 after the attempt, including on failure.
 
 `/music play` sends a signed recording MBID and the caller's guild, channel
 and member IDs to `POST /internal/session/play`. The guild object validates
-the recording and its duration with NNTune before it leases a player. Only
-the recording MBID goes to NNTune. The player checks the caller's current
+the recording and its duration with the music service before it leases a player. Only
+the recording MBID goes to the music service. The player checks the caller's current
 Discord voice channel after any cold start. It receives the requester ID for
 the in-memory queue cap and refuses commands past their signed deadline.
 Pause, resume, skip, stop, seek, previous, now playing and queue use the same voice and epoch
 checks over `POST /internal/session/control`. They never start a player. Queue
-pages contain up to five upcoming songs. NNTune receives only the recording
+pages contain up to five upcoming songs. The music service receives only the recording
 MBIDs for that page or the current song.
 
 `/music play-next` shares the ten-track member cap, including the playing track,
@@ -380,7 +380,7 @@ python3 scripts/provision_music_emojis.py "$application_id" --apply assets/music
 The [reviewed exports](../assets/music-emojis/) are transparent 128 × 128 PNGs
 plus the animated `nt_playing.gif`, up to 256 KiB each. The GIF moves three
 bars on a fixed baseline and starts on the still indicator's pose. The
-[stencils](../assets/music-emojis/stencils.svg) use NNTune's 24-unit transport
+[stencils](../assets/music-emojis/stencils.svg) use the music service's 24-unit transport
 glyphs, round linework and periwinkle accent. Rebuild them with
 `python3 scripts/export_music_emojis.py` using FFmpeg with librsvg and Pillow.
 The tool checks the token's application, creates only missing assets
@@ -449,14 +449,18 @@ publishers refresh the guild accent on their next 30-second heartbeat.
   every create attempt for that marker has an outcome; while any attempt is
   ambiguous, leave the record unresolved.
 - Failures back off from 2 min to 4 h, then retry daily (the daily sweep).
-  After 24 h one `music_card_cleanup_exhausted` error is logged; the two-music
-  deploy config must route it to ops before music is enabled.
+  After 24 h one `music_card_cleanup_exhausted` error is logged and reported
+  to ops (an undelivered report repeats on the card's next daily retry). A catalogue with no refresh for 24 h reports `music_catalogue_stale`
+  the same way (retried every 6 h). two-music sends a signed
+  `/internal/music/ops-alert` callback over its `TWO_BOT` binding carrying only
+  the event and guild ID. two-bot posts one fixed message per event and guild
+  per window (24 h and 6 h) when `OPS_ALERT_FORWARDING=on`.
 - Guild settings include `stay_247` (off), `pause_when_empty` (on),
   `autoplay_mode` (`off`, `similar` or `radio`, default `off`), and card accent
   (`state` or `cover`, default `state`). An existing enabled favorites switch
   carries over as Community Radio. Similar has no candidates until its local
   catalogue picker is wired.
-- The Rust card renderer can take that accent choice and NNTune's optional
+- The Rust card renderer can take that accent choice and the music service's optional
   `cover_dominant_color` alongside the track's artwork. It clamps HSL lightness
   to 35–65% and uses the color only when it reaches 3:1 contrast on both Discord
   reference surfaces. Missing or invalid artwork or color uses the playback

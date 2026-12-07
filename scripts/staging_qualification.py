@@ -17,7 +17,8 @@ from worker_container_rollback import SHA, VERSION_ID
 WORKFLOW = ".github/workflows/deploy-staging.yml"
 PLAN = re.compile(r"([1-9][0-9]{0,19})@(sha256:[a-f0-9]{64})")
 PAIR = re.compile(VERSION_ID.pattern + r"@sha256:[0-9a-f]{64}")
-CHECKS = {"check.yml": ("ci-ok", "worker check"), "supply-chain.yml": ("pr-lint", "gitleaks")}
+# ci.yml (repo blueprint): `Check` is the aggregate verdict over every CI job.
+CHECKS = {"ci.yml": ("Check", "worker check")}
 # The error-rate gate imports these Worker modules directly.
 TRUSTED_PATHS = (".github/workflows", ".github/scripts", "scripts", "wrangler/scripts",
                  "wrangler/src/alert-rules.ts", "wrangler/src/metrics-scrape.ts")
@@ -105,17 +106,20 @@ def check_evidence(source, api):
 def authorize(env, inputs, fresh_plan, lockfile, api=github, git=check_git):
     source, workflow, tip = (env.get(key) for key in ("SOURCE_SHA", "GITHUB_SHA", "FETCHED_MAIN_SHA"))
     plan = PLAN.fullmatch(env.get("REVIEWED_PLAN", ""))
-    pair = env.get("RECOVERY_PAIR")
-    require(plan and matches(PAIR, pair) and all(matches(SHA, sha) for sha in (source, workflow, tip)),
+    mode, pair = env.get("RECOVERY_MODE"), env.get("RECOVERY_PAIR", "")
+    # A bootstrap run has no predecessor pair: it creates the stopped baseline
+    # that a later verified run pins. Verified mode requires the pinned pair.
+    require(plan and (matches(PAIR, pair) if mode == "verified" else mode == "bootstrap" and pair == "")
+            and all(matches(SHA, sha) for sha in (source, workflow, tip)),
             "reviewed_inputs_invalid")
     require(env.get("GITHUB_REPOSITORY") == REPO and env.get("GITHUB_REPOSITORY_ID") == "1396224242"
             and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and env.get("GITHUB_RUN_ATTEMPT") == "1"
             and env.get("GITHUB_REF") == "refs/heads/main" and env.get("GITHUB_REF_PROTECTED") == "true"
             and env.get("GITHUB_WORKFLOW_REF") == f"{REPO}/{WORKFLOW}@refs/heads/main"
             and env.get("GITHUB_WORKFLOW_SHA") == workflow, "untrusted_reviewed_dispatch")
-    require(env.get("RECOVERY_MODE") == inputs.get("recovery_mode") == "verified"
+    require(mode == inputs.get("recovery_mode") and mode in ("verified", "bootstrap")
             and inputs.get("sha") == source and inputs.get("reviewed_plan") == plan[0]
-            and inputs.get("recovery_pair") == pair and env.get("VOICE_SYNTHETIC_REQUIRED") != "false"
+            and (inputs.get("recovery_pair") or "") == pair and env.get("VOICE_SYNTHETIC_REQUIRED") != "false"
             and all(inputs.get(key, "false") == "false" for key in INCOMPATIBLE_INPUTS),
             "reviewed_source_requires_clean_verified_recovery")
     packages = mapping(lockfile.get("packages"))

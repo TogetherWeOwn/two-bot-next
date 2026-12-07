@@ -322,7 +322,7 @@ test("similar autoplay uses the private catalogue and holds admission through th
   const commit = () => new Request("https://music.internal/autoplay/similar", {
     method: "POST", body: JSON.stringify({ switch_revision: 7, queue_revision: 9, recording_mbid, duration_ms: 1000 }),
   });
-  instance.env.CATALOGUE = { getByName: () => ({ sameArtist: async (seed: string) => {
+  instance.env.CATALOGUE = { getByName: () => ({ similar: async (seed: string) => {
     assert.equal(seed, recording_mbid);
     lookupCount++;
     return similar;

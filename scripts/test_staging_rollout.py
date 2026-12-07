@@ -1099,7 +1099,7 @@ class DeploymentWiringTests(unittest.TestCase):
 
     def test_required_worker_ci_runs_this_offline_suite(self):
         root = Path(__file__).resolve().parent.parent
-        source = (root / ".github" / "workflows" / "check.yml").read_text()
+        source = (root / ".github" / "workflows" / "ci.yml").read_text()
         worker = source.split("  worker:\n", 1)[1]
         self.assertIn("name: worker check", worker)
         steps = re.split(r"(?m)^      - ", worker)[1:]

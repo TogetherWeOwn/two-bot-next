@@ -46,6 +46,7 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         song: 3,
         more: 7,
         up_next: &UP_NEXT,
+        queue: None,
         shuffle: false,
         loop_mode: LoopMode::Off,
         resumable: true,

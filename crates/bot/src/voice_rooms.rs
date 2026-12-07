@@ -6057,7 +6057,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             }
             return self.dispatch_voice_status(now_ms).await;
         };
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         match action.action.clone() {
             RoomAction::CreateRoom {
                 name,
@@ -7385,7 +7385,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         companion: TextCompanion,
         plan: &TextChannelPlan,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         let text_channel_id = companion.text_channel_id;
         match self.store.add_companion(&companion).await {
@@ -7517,7 +7517,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         member_id: Snowflake,
         grant: bool,
         now_ms: u64,
-        started: Instant,
+        started: tokio::time::Instant,
     ) {
         let known = self
             .companions
@@ -7776,7 +7776,10 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
     }
 }
 
-fn elapsed_ms(now_ms: u64, started: Instant) -> u64 {
+/// Actor clock at the moment a write answered. `started` is a tokio instant so
+/// a paused-time test advances it only with virtual time: a std instant leaks
+/// real wall time into the retry deadline and makes a slow runner miss it.
+fn elapsed_ms(now_ms: u64, started: tokio::time::Instant) -> u64 {
     now_ms.saturating_add(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
 }
 

@@ -19,7 +19,7 @@ from staging_recovery_status import REPOSITORY_ID, github
 from staging_rollout import GateError
 
 MAX_ARCHIVE = 64 * 1024 * 1024
-CHECK_PATH = ".github/workflows/check.yml"
+CHECK_PATH = ".github/workflows/ci.yml"
 PRODUCER = "scripts/deploy_runtime_image.py"
 
 
@@ -37,8 +37,8 @@ def require_current_attempt(api, run_path, attempt, sha):
 
 def select(args, api):
     evidence = workflow_evidence(
-        args.sha, api, workflow="check.yml", path=CHECK_PATH, event="push",
-        checks=("ci-ok", "container smoke"),
+        args.sha, api, workflow="ci.yml", path=CHECK_PATH, event="push",
+        checks=("Check", "container smoke"),
     )
     run_id, attempt = evidence["run_id"], evidence["attempt"]
     run_path = f"actions/runs/{run_id}"

@@ -195,9 +195,13 @@ pub fn parse_import_document(
                     };
                     return Err(ImportParseError::UnsupportedVersion(rendered));
                 }
+                // Only an absent, `null` or empty-array `schedules` is a
+                // commands-only bundle. Any other value, a malformed
+                // non-array included, fails before planning so a bundle that
+                // claims schedules never applies its commands alone.
                 let has_schedules = map.get("schedules").is_some_and(|schedules| {
                     !schedules.is_null()
-                        && schedules.as_array().is_some_and(|list| !list.is_empty())
+                        && !schedules.as_array().is_some_and(|list| list.is_empty())
                 });
                 if has_schedules {
                     return Err(ImportParseError::SchedulesNotSupported);
@@ -442,6 +446,41 @@ mod tests {
 
     fn parse(body: &serde_json::Value) -> ParsedImport {
         parse_import_document(body, max_import_entries()).expect("test body parses")
+    }
+
+    #[test]
+    fn an_edited_music_row_needs_overwrite_and_a_fresh_one_stays_reserved() {
+        // `music` is kept on maintenance, so a saved row converges, but an
+        // edit still replaces it (overwrite required). A guild with no such
+        // row refuses the name as reserved whatever the overwrite mode.
+        let rows = vec![stored("music", "m", None)];
+        let mut body = serde_json::to_value(export_document(&rows)).expect("serializes");
+        body["commands"][0]["template"] = json!("edited");
+        let parsed = parse(&body);
+        let blocked = diff_import(&rows, &parsed, &builtins(), false).expect("diff plans");
+        assert!(blocked.to_update.is_empty() && blocked.to_create.is_empty());
+        assert_eq!(
+            blocked.rejected,
+            [ImportRejection {
+                name: "music".to_owned(),
+                code: "would_overwrite".to_owned(),
+            }]
+        );
+        let allowed = diff_import(&rows, &parsed, &builtins(), true).expect("diff plans");
+        assert_eq!(allowed.to_update, ["music"]);
+        assert!(allowed.rejected.is_empty(), "{:?}", allowed.rejected);
+        for overwrite in [false, true] {
+            let fresh = diff_import(&[], &parsed, &builtins(), overwrite).expect("diff plans");
+            assert!(fresh.to_create.is_empty() && fresh.to_update.is_empty());
+            assert_eq!(
+                fresh.rejected,
+                [ImportRejection {
+                    name: "music".to_owned(),
+                    code: "reserved_name".to_owned(),
+                }],
+                "overwrite {overwrite}"
+            );
+        }
     }
 
     #[test]
@@ -693,6 +732,30 @@ mod tests {
             ),
             Err(ImportParseError::SchedulesNotSupported)
         );
+        // A malformed `schedules` is refused, not ignored: only absent, null
+        // or an empty array leaves a commands-only bundle.
+        for schedules in [
+            json!("x"),
+            json!(5),
+            json!(true),
+            json!({}),
+            json!({"a": 1}),
+        ] {
+            assert_eq!(
+                parse_import_document(
+                    &json!({"version": 1, "commands": [{"name": "faq", "template": "a"}], "schedules": schedules}),
+                    max_import_entries()
+                ),
+                Err(ImportParseError::SchedulesNotSupported),
+                "{schedules}"
+            );
+        }
+        for schedules in [json!(null), json!([])] {
+            let parsed = parse(
+                &json!({"version": 1, "commands": [{"name": "faq", "template": "a"}], "schedules": schedules}),
+            );
+            assert_eq!(parsed.entries.len(), 1);
+        }
         assert!(matches!(
             parse_import_document(&json!([{"command": "faq", "response": "a"}]), 0),
             Err(ImportParseError::TooManyEntries { .. })

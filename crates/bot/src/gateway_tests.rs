@@ -29,6 +29,7 @@ use crate::gateway::{
 };
 
 mod backpressure_acceptance;
+mod checkpoint_refresh_safety;
 mod checkpoint_touch;
 mod commands;
 mod custom_composition;
