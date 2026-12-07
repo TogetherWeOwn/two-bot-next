@@ -7,7 +7,7 @@
       "contents": "read",
       "actions": "read"
     },
-    "uses": "$/.github/workflows/staging-soak.yml",
+    "uses": "./.github/workflows/staging-soak.yml",
     "with": {
       "sha": "${{ needs.guard.outputs.sha }}",
       "auto": "${{ needs.guard.outputs.auto }}",
@@ -151,7 +151,7 @@
         "permissions": {
           "contents": "read"
         },
-        "uses": "$/.github/workflows/voice-synthetic.yml",
+        "uses": "./.github/workflows/voice-synthetic.yml",
         "with": {
           "artifact_invocation": "soak",
           "deploy_staging_call": "true",

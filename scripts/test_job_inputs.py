@@ -896,6 +896,39 @@ class GitCandidateSelectionTests(unittest.TestCase):
                 for lane in (inputs.MIGRATIONS, inputs.DB_COMPAT):
                     self.assertEqual(plan[lane], expected, lane)
 
+    def test_full_plan_runs_nextest_only_for_its_own_inputs(self):
+        # A ready, up-to-date PR keeps the full plan; that plan leaves the
+        # nextest lane off unless the PR changes one of the lane's inputs.
+        selector = self.root / "scripts/job-inputs.py"
+        selector.parent.mkdir()
+        selector.write_text((ROOT / "scripts/job-inputs.py").read_text())
+        base = self.commit("trusted base selector")
+        for relative, expected in ((".config/nextest.toml", "true"),
+                                   ("crates/core/src/lib.rs", "false")):
+            with self.subTest(path=relative):
+                self.git("switch", "-q", "--detach", base)
+                path = self.root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture\n")
+                head = self.commit("change one input")
+                self.git("switch", "-q", "--detach", base)
+                self.git("merge", "-q", "--no-ff", head, "-m", "candidate")
+                merge = self.git("rev-parse", "HEAD")
+                plan = self.select_jobs(base, head, merge, FULL_SUITE="true", PR_DRAFT="false")
+                self.assertEqual(plan["full-suite"], "true")
+                self.assertEqual(plan[RUST], "true")
+                self.assertEqual(plan[inputs.NEXTEST], expected)
+        # Non-PR events never consult the selector, so the lane stays off.
+        plan = self.select_jobs(base, base, base, EVENT_NAME="push", FULL_SUITE="true")
+        self.assertEqual(plan[inputs.NEXTEST], "false")
+        # A base selector that cannot verify the diff keeps the lane.
+        self.git("switch", "-q", "--detach", base)
+        selector.write_text("raise SystemExit('broken base selector')\n")
+        broken = self.commit("broken base selector")
+        plan = self.select_jobs(broken, broken, broken, FULL_SUITE="true", PR_DRAFT="false")
+        self.assertEqual(plan["full-suite"], "true")
+        self.assertEqual(plan[inputs.NEXTEST], "true")
+
     def test_database_proof_binds_base_only_migration_to_candidate(self):
         guide = self.root / "guide.md"
         guide.write_text("original")

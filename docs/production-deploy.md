@@ -259,11 +259,11 @@ production drill record.
 ## Automatic promotion
 
 Keep `PRODUCTION_AUTO_PROMOTE_DISABLED=true` while Statbot capture is live.
-Dispatch `pipeline benchmark` with `statbot_capture=true` while the staged
-release commit is the head of protected `main`. After the run and its
-`capture-budget` job succeed on attempt 1, dispatch `deploy-production` from
-protected `main` with the full release `sha`, `enable_statbot_capture=true`,
-and the numeric benchmark run ID as `statbot_budget_run_id`. Keep the other
+Dispatch `statbot capture budget` while the staged release commit is the head
+of protected `main`. After the run and its `capture-budget` job succeed on
+attempt 1, dispatch `deploy-production` from protected `main` with the full
+release `sha`, `enable_statbot_capture=true`, and the numeric run ID as
+`statbot_budget_run_id`. Keep the other
 inputs at their defaults, including `takeover=true` and `cutover_hold=false`.
 The protected rollback restores the pinned Worker version and container image
 together, including their capture bindings.
@@ -1452,7 +1452,7 @@ satisfy the staging-first check, so promotion still needs a `staging` action upl
 | `staging` | Uploads the SHA to `two-music-staging`. Default to pool 0 with public routing disabled. Set `staging_interactions` to enable pool 2 and its signed Discord interactions on the staging Workers.dev hostname while production has never held the shared apps. |
 | `production` | Staging must serve the SHA from a successful first-attempt `staging` run of this workflow. Before arming a production pool, the guard requires that staging version to serve pool 0 and checks Cloudflare for a current stopped record for every known staging player. Then uploads the SHA to `two-music-production`. |
 | `drain` | Production must already serve the SHA, uploaded by a `production` or `drain` run of this workflow (even one that failed after uploading), so drain never ships new code. CI is not rechecked, so a later CI rerun cannot block rollback. Redeploys it with `MUSIC_POOL_SIZE` 0: renewals are refused and every identity's container exits. Confirm in Cloudflare that every music container has exited. |
-| `catalogue-staging`, `catalogue-production` | Compares NNTune's intended fingerprint with a fresh, complete service-account sweep and the published search index on the serving SHA. Records the three counts and digests. |
+| `catalogue-staging`, `catalogue-production` | Compares the music service's intended fingerprint with a fresh, complete service-account sweep and the published search index on the serving SHA. Records the three counts and digests. |
 
 The initial active production pool has one player. Two-bot declares
 `TWO_MUSIC_ENABLED` in `[env.production.vars]`. `check-env-bindings.py`
@@ -1487,19 +1487,19 @@ committed pool, so re-uploading a drained SHA with a nonzero pool restores it.
 | `MUSIC_BOT_TOKEN_n`, `MUSIC_BOT_APP_n`, `MUSIC_BOT_PUBKEY_n` | Bot token, application ID and interactions public key of pool identity `n`. The staging qualification uses `MUSIC_STAGING_S1_TOKEN` for a one-room Worker and `MUSIC_STAGING_S2_TOKEN` on its listener. Saturation uploads all three tokens, including `MUSIC_STAGING_S3_TOKEN`, from the `staging` Environment. Disarm overwrites all three Worker tokens with `disarmed`. Restore the real tokens before a later staging phase. |
 | `LISTENBRAINZ_TOKEN` | Optional token for the community ListenBrainz account. Leave it unset to disable now-playing and public play history. |
 | `MUSIC_GUILD_ID` | The guild of that environment (`MUSIC_STAGING_GUILD_ID` for staging). |
-| `MUSIC_PLACEHOLDER_IMAGE_URL` | Approved HTTPS fallback artwork. The playback card requires this slot even when NNTune returns a track cover. |
+| `MUSIC_PLACEHOLDER_IMAGE_URL` | Approved HTTPS fallback artwork. The playback card requires this slot even when the music service returns a track cover. |
 | `MUSIC_CONTROL_HMAC` | 64 lowercase hex characters, the same value on two-bot of that environment. Two-bot's music routes turn on only when it also has `TWO_MUSIC_ENABLED = "1"` and the `MUSIC_CONTROL` binding, so the key alone changes nothing. |
 | `MUSIC_CATALOGUE_HMAC` | 64 lowercase hex characters, shared with the matching protected GitHub Environment. Set it before the SHA-tagged upload used for coverage. |
-| `NNTUNE_API_BASE` | `https://nntune.com` |
-| `NNTUNE_ACCESS_CLIENT_ID`, `NNTUNE_ACCESS_CLIENT_SECRET` | NNTune's Cloudflare Access service token for the music bot. NNTune's API sits behind Access until launch, so a call without the pair gets a 302 to the Access login page. Set both or neither. Blank or whitespace values are refused. |
-| `NNTUNE_STREAM_ORIGIN` | NNTune's stream Worker origin, `https://stream.nntune.com`. It is separate from the API origin. |
-| `NNTUNE_API_KEY` | The NNTune service-account key (`ntk_…`). NNTune issues it. Until it is set, catalogue sync fails closed and retries every minute. |
+| `NNTUNE_API_BASE` | The music service's API origin. |
+| `NNTUNE_ACCESS_CLIENT_ID`, `NNTUNE_ACCESS_CLIENT_SECRET` | The music service's Cloudflare Access service token for the music bot. Its API sits behind Access until launch, so a call without the pair gets a 302 to the Access login page. Set both or neither. Blank or whitespace values are refused. |
+| `NNTUNE_STREAM_ORIGIN` | The music service's stream Worker origin. It is separate from the API origin. |
+| `NNTUNE_API_KEY` | The music service's service-account key (`ntk_…`). The music service issues it. Until it is set, catalogue sync fails closed and retries every minute. |
 
-NNTune delivers its values (key, Access pair, API base and stream origin) to
+The music service delivers its values (key, Access pair, API base and stream origin) to
 the operator secure store; copy them into these slots unchanged. A playback
-container receives the NNTune variables only when the whole set is present
+container receives the music service variables only when the whole set is present
 and valid, otherwise none of them, so fixture playback never runs with a
-partial credential. NNTune's default plan allows three concurrent streams and
+partial credential. The music service's default plan allows three concurrent streams and
 no billing, which matches the largest pool (`MUSIC_POOL_SIZE` 3).
 
 **Catalogue coverage.** Set `MUSIC_CATALOGUE_ORIGIN` to the Worker HTTPS origin
@@ -1508,7 +1508,7 @@ and production, set before uploading the SHA that will serve the probe.
 Rehearse on staging Workers.dev while `staging_interactions` is enabled. The probe
 works at pool zero and needs a fresh full sweep and index scan within 590 seconds.
 
-Dispatch from protected main with the serving `sha` and NNTune's independent
+Dispatch from protected main with the serving `sha` and the music service's independent
 `expected_catalogue` as `count:sha256`. Count unique playable recording MBIDs and
 hash their sorted lowercase ASCII, each followed by LF. Retain the passing run.
 
@@ -1526,7 +1526,7 @@ Clear the Discord endpoint URLs when handing off the apps.
 
 1. `production-migrate.yml` for the music migration, then reapply the role
    plan; `two-bot db roles verify` must read 0.
-2. Qualify Discord playback and controls against production NNTune in staging
+2. Qualify Discord playback and controls against the production music service in staging
    while production has no Music Worker and the source pool remains zero.
    Drain staging and verify current stopped records for every known player.
    If Cloudflare has lost a player's record, repeat the protected rehearsal
@@ -1535,7 +1535,7 @@ Clear the Discord endpoint URLs when handing off the apps.
    Music Worker. With staging disarmed, use `deploy-music-production.yml`
    `staging` then `production` at the same reviewed pool-zero SHA.
 4. Confirm identity 1's guild install. Set the production Worker secrets and
-   public route, and verify the NNTune production prerequisites. Set the
+   public route, and verify the music service's production prerequisites. Set the
    Discord interaction endpoint after the production pool is armed.
    Coordinate privacy publication in the same release window.
 5. Hand the apps over with staging `MUSIC_POOL_SIZE` 0 and staging routing
@@ -1570,7 +1570,7 @@ Environment level for `staging` or `production`. The protected Music and
 two-bot uploads pass `0` unless that setting is `1`. The Lyrics button and
 `/music lyrics` also require a build that includes the lyrics views and
 forwards the setting to the bot container. After qualifying that build and
-verifying the NNTune production lyrics endpoint, set the variable to `1` for
+verifying the music service's production lyrics endpoint, set the variable to `1` for
 the intended Environment and deploy both Workers through their protected
 workflows, with the Music Worker first. Explicit dispatches can reuse qualified
 source SHAs when the protected workflows admit them. Record the setting and
