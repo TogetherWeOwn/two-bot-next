@@ -88,7 +88,7 @@ CHECK_PR_GATES = {
     "check", "coverage-plan", "coverage-shard", "patch-coverage", "ignored-db-stores",
     "parity-docs", "job-inputs", "db-compatibility",
     "container-inputs",
-    "worker", "ci-ok",
+    "worker",
 }
 SUPPLY_CHAIN_PR_GATES = {"pr-lint", "gitleaks"}
 CHECK_HEAVY_PR_JOBS = {

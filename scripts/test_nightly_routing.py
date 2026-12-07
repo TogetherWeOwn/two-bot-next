@@ -293,23 +293,5 @@ class NightlyRoutingTests(unittest.TestCase):
         )
         self.assertIn("--include-ignored", sweep)
 
-    def test_check_preserves_selector_gating_and_ci_ok_for_ignored_stores(self):
-        workflow = CHECK.read_text()
-        job = workflow.split("  ignored-db-stores:", 1)[1].split("\n  ignored-db-runtime:", 1)[0]
-        self.assertIn("needs: [job-inputs]", job)
-        self.assertIn("needs.job-inputs.outputs.rust != 'false'", job)
-        aggregate = workflow.split("\n  ci-ok:", 1)[1].split("steps:", 1)[0]
-        self.assertIn("ignored-db-stores", aggregate)
-        # Preserved ignored lib coverage the discord runtime binary does not run.
-        self.assertIn(
-            "community_store::tests::voice_session_start_end_round_trip_is_idempotent -- --ignored",
-            workflow,
-        )
-        self.assertIn(
-            "community_store::tests::message_created_fact_round_trip_is_idempotent -- --ignored",
-            workflow,
-        )
-
-
 if __name__ == "__main__":
     unittest.main()

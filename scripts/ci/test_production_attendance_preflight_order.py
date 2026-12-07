@@ -21,8 +21,7 @@ import production_release as release
 import production_release_preflight as preflight
 from production_migrate_approval import stable_plan
 from production_release_ledgers import CUTOVER, STORE
-from staging_migrate_approval import digest_json
-from staging_migrate_reviewed import APP_ID
+from staging_migrate_approval import APP_ID, digest_json
 from staging_rollout import GateError
 
 

@@ -305,7 +305,6 @@
 - [Properties](property-tests.md)
 - [Pipeline](pipeline-benchmark.md)
 - [Unwrap backlog](unwrap-backlog.md)
-- [Image supply chain](supply-chain.md)
 - [Distroless](distroless-evaluation.md)
 - [Threat model](threat-model.md)
 - [Wiring gates](command-wiring-security.md)

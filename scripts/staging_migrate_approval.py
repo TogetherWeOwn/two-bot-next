@@ -16,6 +16,7 @@ from staging_recovery_status import PLAN_WORKFLOW, authenticated_plan
 from staging_rollout import GateError, mapping, require, sequence
 
 REPO = "TogetherWeOwn/two-bot-next"
+APP_ID, APP_BOT_ID = 4685085, 319968614
 ENVIRONMENT = "staging-migrate-apply"
 POLICY = f"environments/{ENVIRONMENT}"
 APPROVE = "approve-staging-migration sha256:"

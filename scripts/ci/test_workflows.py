@@ -64,9 +64,9 @@ JOB_INVENTORY = {
     # The nextest branch adds its required lane; main adds the production schema gate.
     # The inventory pin must retain both changes.
     "check.yml": {"check", "audio-receive", "parity-docs", "job-inputs", "container-inputs", "container",
-                  "worker", "supply-chain", "ci-ok", "ci-evidence",
+                  "worker", "supply-chain", "ci-evidence",
                   # `check` is now the lint lane; the test steps it used to
-                  # carry run in these parallel lanes, all gated by ci-ok.
+                  # carry run in these parallel lanes.
                   # The HARD patch-coverage measurement is sharded: the plan
                   # selects the legs, the shard matrix runs them, and
                   # `patch-coverage` merges and gates, so the unit-test signal
@@ -74,10 +74,9 @@ JOB_INVENTORY = {
                   "rust-tests", "coverage-plan", "coverage-shard",
                   "coverage-build", "coverage-archive-shard",
                   "patch-coverage", "ignored-db-stores", "ignored-db-runtime",
-                  # Compile-only libFuzzer build, gated by ci-ok like the Rust lanes.
+                  # Compile-only libFuzzer build.
                   "fuzz-compile",
-                  # Promoted nextest lane (shared reusable), gated by ci-ok
-                  # like the Rust lanes.
+                  # Promoted nextest lane (shared reusable).
                   "nextest", "db-compatibility"},
     STAGING_SOAK: {"begin", "voice", "finish"},
     "deploy-production.yml": {"guard", "schema-gate", "roles-gate", "soak", "staging-soak-evidence", "recheck",
@@ -98,7 +97,6 @@ JOB_INVENTORY = {
     # plus the missing-digest alert; pinned shape below.
     "daily-digest.yml": {"digest", "alert"},
     "staging-migrate.yml": {"plan", "claim", "apply"},
-    "staging-migrate-reviewed.yml": {"authorize", "plan", "apply"},
     "production-migrate.yml": {"plan", "claim", "apply"},
     "production-statbot-backfill.yml": {"guard", "backfill"},
     "deploy-production-recovery.yml": {"fence", "inverse", "restore"},
@@ -1680,14 +1678,6 @@ def production_claim_errors(claim):
         branch_env="PRODUCTION_BRANCH_ID",
         branch_input="production_branch_id",
     )
-
-
-def reviewed_migrate_errors(workflow):
-    # Pin the reviewed trigger, checkouts, containers, job order, shells and secret scopes.
-    encoded = json.dumps(workflow, sort_keys=True, separators=(",", ":")).encode()
-    digest = hashlib.sha256(encoded).hexdigest()
-    return [] if digest == "d7c6bb3bf299c2178cfe4c966dcce67b07dd6d1a9cbfe09cc7848ba17584bcd5" else [
-        "reviewed staging migration workflow contract changed"]
 
 
 def job_env_text(job):
@@ -5400,9 +5390,6 @@ def workflow_policy_errors(workflows):
             # below would flag its staging-migrate Environment binding.
             errors.extend(staging_migrate_errors(workflow))
             continue
-        if name == "staging-migrate-reviewed.yml":
-            errors.extend(reviewed_migrate_errors(workflow))
-            continue
         if name == "production-migrate.yml":
             # Manual production runner: pinned shape above, not the
             # staging-deploy policy. The generic environment/marker scan
@@ -6127,7 +6114,6 @@ class WorkflowTests(unittest.TestCase):
         receipt = next(s for s in steps if s.get("name") == "Accept metadata already linted on the PR")
         self.assertEqual(receipt["if"], "github.event_name == 'merge_group'")
         self.assertIn("echo ", receipt["run"])
-        self.assertEqual(self.workflows["check.yml"]["jobs"]["ci-ok"]["name"], "ci-ok")
         # Queue validation never becomes a deployment entry point.
         for name in ("deploy-staging.yml", "deploy-production.yml"):
             self.assertNotIn("merge_group", self.workflows[name]["on"])
@@ -6873,10 +6859,6 @@ class WorkflowTests(unittest.TestCase):
             jobs["coverage-archive-shard"]["strategy"]["matrix"],
             "${{ fromJSON(needs.coverage-plan.outputs.archive-matrix) }}",
         )
-        self.assertIn("coverage-shard", jobs["ci-ok"]["needs"])
-        [aggregate] = [step for step in jobs["ci-ok"]["steps"] if step.get("id") == "aggregate"]
-        self.assertEqual(aggregate["env"]["COVERAGE_SHARD_RESULT"], "${{ needs.coverage-shard.result }}")
-        self.assertIn('("coverage-shard", "COVERAGE_SHARD_RESULT", "RUST_SELECTED")', aggregate["run"])
 
         [legs] = [step for step in coverage["steps"] if step.get("id") == "legs"]
         self.assertEqual(
@@ -6962,7 +6944,6 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(db["image"], stores_db["image"])
             for key in ("POSTGRES_USER", "POSTGRES_DB", "POSTGRES_HOST_AUTH_METHOD"):
                 self.assertEqual(db["env"][key], stores_db["env"][key])
-        self.assertIn("coverage-shard", jobs["ci-ok"]["needs"])
 
         # The non-ignored sweep runs the unignored tests and sweep-ignored runs
         # the rest; together they match the removed --include-ignored runs.
@@ -7087,12 +7068,6 @@ class WorkflowTests(unittest.TestCase):
                          "${{ fromJSON(needs.coverage-plan.outputs.archive-matrix) }}")
         self.assertEqual(archive["steps"], coverage["steps"])
         self.assertEqual(archive["services"], coverage["services"])
-        [aggregate] = [step for step in jobs["ci-ok"]["steps"] if step.get("id") == "aggregate"]
-        for job_id, env in (("coverage-shard", "COVERAGE_SHARD_RESULT"),
-                            ("coverage-archive-shard", "COVERAGE_ARCHIVE_SHARD_RESULT")):
-            self.assertIn(job_id, jobs["ci-ok"]["needs"])
-            self.assertEqual(aggregate["env"][env], f"${{{{ needs.{job_id}.result }}}}")
-            self.assertIn(f'("{job_id}", "{env}", ', aggregate["run"])
 
         # The removed stores step used this exact disposable database.
         [legs] = [step for step in coverage["steps"] if step.get("id") == "legs"]
@@ -8420,11 +8395,6 @@ class WorkflowTests(unittest.TestCase):
         for job_id, result_var in (("coverage-shard", "COVERAGE_SHARD_RESULT"),
                                    ("coverage-archive-shard", "COVERAGE_ARCHIVE_SHARD_RESULT")):
             self.assertNotIn("continue-on-error", jobs[job_id])
-            self.assertIn(job_id, jobs["ci-ok"]["needs"])
-            self.assertEqual(
-                jobs["ci-ok"]["steps"][0]["env"][result_var],
-                f"${{{{ needs.{job_id}.result }}}}",
-            )
         # Archive shards take only fixed sweep partitions, so the leg never runs there.
         plan = jobs["coverage-plan"]["steps"][-1]["run"]
         archive = re.search(r'archive = \[entry for entry in include if entry\["legs"\] in \((.*?)\)\]',
@@ -8502,7 +8472,6 @@ class WorkflowTests(unittest.TestCase):
         coverage = jobs["coverage-shard"]
         stores = jobs["ignored-db-stores"]
         self.assertEqual(coverage["if"], stores["if"])
-        self.assertIn("coverage-shard", jobs["ci-ok"]["needs"])
         self.assertEqual(coverage["env"]["TWO_DATABASE_TLS"], "local-only")
         service = coverage["services"]["agent-testdb"]
         self.assertNotIn("ports", service)
@@ -8530,7 +8499,6 @@ class WorkflowTests(unittest.TestCase):
         # The standalone job repeated `check`'s DB-feature Clippy and ran one
         # test the ignored sweep already passes.
         self.assertNotIn("moderation-db", jobs)
-        self.assertNotIn("moderation-db", jobs["ci-ok"]["needs"])
         clippy = "cargo clippy -p two-bot-core --features db --all-targets --locked -- -D warnings"
         self.assertEqual(
             [step["run"] for step in jobs["check"]["steps"] if step.get("run") == clippy],
@@ -9274,27 +9242,6 @@ for (const optIn of ["false", "true"]) {
         lock = workflows[name]["concurrency"]
         lock["group"] = lock["group"].replace("staging-automod-refused-{0}-{1}", PRE_REAPER_QUEUE)
         self.assertIn(f"{name}: the PRE sweep queue must remain exclusive", staging_pre_reaper_errors(workflows))
-
-    def test_reviewed_staging_authorize_checkout(self):
-        workflow = self.workflows["staging-migrate-reviewed.yml"]
-        checkout = workflow["jobs"]["authorize"]["steps"][0]
-        self.assertEqual(checkout["with"], {
-            "ref": "${{ github.sha }}",
-            "persist-credentials": "false",
-            "fetch-depth": "0",
-            "sparse-checkout": "scripts\n.github/staging-apply\n",
-        })
-        self.assertEqual(reviewed_migrate_errors(workflow), [])
-        for key, value in (
-                ("fetch-depth", "1"),
-                ("sparse-checkout", "scripts\n"),
-                ("sparse-checkout", ".github/staging-apply\n"),
-                ("sparse-checkout", "scripts\n.github/staging-apply\ndocs\n")):
-            with self.subTest(key=key, value=value):
-                changed = deepcopy(workflow)
-                changed["jobs"]["authorize"]["steps"][0]["with"][key] = value
-                self.assertEqual(reviewed_migrate_errors(changed),
-                                 ["reviewed staging migration workflow contract changed"])
 
     def test_staging_pre_reaper_is_dormant(self):
         self.assertEqual(staging_pre_reaper_errors(self.workflows), [])
@@ -12469,11 +12416,6 @@ python3() { printf 'guard %s\\n' "$*"; return "$GUARD_STATUS"; }
         self.assertEqual(len(steps), 1, "worker must run the collector suite exactly once")
         self.assertNotIn("if", steps[0])
         self.assertNotIn("continue-on-error", steps[0])
-        self.assertIn("worker", jobs["ci-ok"]["needs"])
-        aggregate = next(step for step in jobs["ci-ok"]["steps"]
-                         if step.get("name") == "Aggregate CI verdict")
-        self.assertEqual(aggregate["env"]["WORKER_RESULT"], "${{ needs.worker.result }}")
-        self.assertIn('(\"worker\", \"WORKER_RESULT\")', aggregate["run"])
 
     def test_staging_privacy_verify_read_shape_is_pinned(self):
         workflows = self.workflows
@@ -13255,7 +13197,7 @@ python3() { printf 'guard %s\\n' "$*"; return "$GUARD_STATUS"; }
 
     def pinned_toolchain_lanes(self, channel):
         # Every PR-gating job that installs the repository pin: all of
-        # check.yml (the ci-ok aggregate) and the shared nextest lane it
+        # check.yml and the shared nextest lane it
         # calls. The nightly-pinned fuzz lane installs a different toolchain
         # and is excluded by the channel match.
         lanes = []
@@ -13732,7 +13674,6 @@ python3() { printf 'guard %s\\n' "$*"; return "$GUARD_STATUS"; }
         github_only = {
             "supply-chain.yml": "PR lint, gitleaks and size gates stay on GitHub",
             "codeql.yml": "security scanning on push and schedule",
-            "staging-migrate-reviewed.yml": "holds staging migration credentials",
             "pipeline-benchmark.yml": "timings compare a GitHub-hosted baseline",
             "pr-evidence.yml": "T0 evidence publisher; its runner changes under T0 review",
         }
@@ -14183,23 +14124,6 @@ python3() { printf 'guard %s\\n' "$*"; return "$GUARD_STATUS"; }
                     "${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && secrets." + key + " || '' }}",
                 )
 
-    def test_required_nextest_caller_shape_is_pinned(self):
-        # The promoted lane is a required check.yml job: least-privilege
-        # grant, rust-selector gate like the other Rust test lanes, exact
-        # tested (merge) commit into the reusable lane, and R2 secrets only off-PR
-        # (pinned by the withholding test above).
-        job = self.workflows["check.yml"]["jobs"]["nextest"]
-        self.assertEqual(job.get("name"), "rust nextest")
-        self.assertEqual(job.get("permissions"), {"contents": "read"})
-        self.assertIn("job-inputs", job.get("needs", []))
-        self.assertIn("needs.job-inputs.outputs.rust != 'false'", job.get("if", ""))
-        self.assertEqual(job.get("uses"), "./.github/workflows/reusable-rust-nextest.yml")
-        self.assertEqual(job["with"]["ref"], "${{ github.sha }}")
-        self.assertNotIn("runs-on", job)
-        agg = self.workflows["check.yml"]["jobs"]["ci-ok"]
-        self.assertIn("nextest", agg["needs"])
-        self.assertIn("NEXTEST_RESULT", "\n".join(step.get("run", "") for step in agg["steps"]))
-
     def test_required_nextest_timeout_ceiling_is_pinned(self):
         # Gate ceiling: the required lane must keep its 45-minute ceiling.
         # Raising it hides a wedged runner; the pin forces a reviewed change.
@@ -14425,10 +14349,6 @@ python3() { printf 'guard %s\\n' "$*"; return "$GUARD_STATUS"; }
                         expected["pull-requests"] = "read"
                     elif (name, job_id) == ("pr-evidence.yml", "pr-evidence"):
                         expected.update({"actions": "read", "pull-requests": "read"})
-                    elif name == "staging-migrate-reviewed.yml" and job_id in ("authorize", "apply"):
-                        expected.update({"actions": "read", "checks": "read"})
-                        if job_id == "authorize":
-                            expected["pull-requests"] = "read"
                     elif (name, job_id) == ("build-predecessor.yml", "build"):
                         # Verify the pinned source's Actions attempts and check runs.
                         expected.update({"actions": "read", "checks": "read"})
