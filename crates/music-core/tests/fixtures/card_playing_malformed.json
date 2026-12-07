@@ -10,7 +10,7 @@
       "components": [
         {
           "type": 10,
-          "content": "<a:nt_playing:9001> **Playing** in <#481516234000000001> · ends <t:1800000245:R>"
+          "content": "<a:nt_playing:9001> **Playing** in <#481516234000000001> · ends <t:1800000245:R>\n-# `03`・<@123456789012345678>"
         },
         {
           "type": 10,
@@ -29,7 +29,7 @@
         },
         {
           "type": 10,
-          "content": "**UP NEXT**\n`04` Second Song\n`05` Third \\*Song\\*\n`06` Fourth Song\n+ 7 more · press Queue"
+          "content": "**UP NEXT**\n`04`・<@123456789012345678> Second Song\n`05` Third \\*Song\\*\n`06` Fourth Song\n+ 7 more · press Queue"
         },
         {
           "type": 14

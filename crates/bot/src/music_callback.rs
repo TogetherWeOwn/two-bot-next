@@ -37,6 +37,7 @@ use crate::gateway::GatewayState;
 
 const PATH: &str = "/internal/music/channel-members";
 const HUMANS: &str = "/internal/music/humans-present";
+const REQUESTERS: &str = "/internal/music/requesters";
 const FAVORITES: &str = "/internal/music/favorites-for";
 const FAVORITE: &str = "/internal/music/favorite";
 const CONFIRM: &str = "/internal/music/confirm";
@@ -79,6 +80,14 @@ struct Roster {
 struct Favorites {
     guild_id: String,
     user_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Requesters {
+    guild_id: String,
+    user_ids: Vec<String>,
+    opened_ms: i64,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +256,7 @@ pub(crate) fn router(
         .route(PATH, post(handle))
         .route(HUMANS, post(handle))
         .route(FAVORITES, post(handle))
+        .route(REQUESTERS, post(handle))
         .route(FAVORITE, post(handle))
         .route(CONFIRM, post(handle))
         .route(HISTORY, post(handle))
@@ -281,7 +291,7 @@ async fn serve(
     let path = parts.uri.path();
     let limit = match path {
         FAVORITES => 24 * 1024,
-        CONFIRM => 384,
+        CONFIRM | REQUESTERS => 384,
         HISTORY => 512,
         _ => 256,
     };
@@ -303,7 +313,7 @@ async fn serve(
     if path != PATH && path != HUMANS {
         return tokio::time::timeout(
             DB_BUDGET,
-            member_data(readback, pool, path, &bytes, &parts.headers),
+            member_data(readback, pool, path, &bytes, &parts.headers, now),
         )
         .await
         .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
@@ -333,10 +343,30 @@ async fn member_data(
     path: &str,
     bytes: &[u8],
     headers: &HeaderMap,
+    now: u64,
 ) -> Result<Response, StatusCode> {
     use StatusCode as Code;
     if path == HISTORY {
         return history(readback.guild, pool, bytes).await;
+    }
+    if path == REQUESTERS {
+        let input: Requesters = serde_json::from_slice(bytes).map_err(|_| Code::BAD_REQUEST)?;
+        if snowflake(&input.guild_id) != Some(readback.guild)
+            || input.user_ids.len() > 5
+            || input.user_ids.iter().any(|id| snowflake(id).is_none())
+            || !(1..=now.saturating_add(1_000) as i64).contains(&input.opened_ms)
+        {
+            return Err(Code::BAD_REQUEST);
+        }
+        let visible = music_member::visible_requesters(
+            pool.ok_or(Code::SERVICE_UNAVAILABLE)?,
+            &input.guild_id,
+            &input.user_ids,
+            input.opened_ms,
+        )
+        .await
+        .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+        return Ok(Json(visible).into_response());
     }
     if path == FAVORITE {
         let input: Favorite = serde_json::from_slice(bytes).map_err(|_| Code::BAD_REQUEST)?;
@@ -624,6 +654,42 @@ mod tests {
             *version
         );
         assert_eq!(status(stale).await, StatusCode::CONFLICT);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn signed_requester_display_checks_pending_and_fulfilled_erasure() {
+        use two_bot_cutover::{
+            deletion_intake::request_member_deletion, retention::fulfill_user_deletion,
+        };
+
+        let Some(db) = fixture::database().await else {
+            return;
+        };
+        let pool = db.pool();
+        let guild = "100000000000000001";
+        let member = "200000000000000001";
+        let other = "200000000000000002";
+        let key = rand::random();
+        let reader = Readback::new(guild.parse().unwrap(), key, Arc::default());
+        let app = router(
+            Some(Arc::new(reader)),
+            Arc::new(RwLock::new(GatewayState::Connected)),
+            Some(pool.clone()),
+        );
+        let body = json!({"guild_id":guild,"user_ids":[member,other],"opened_ms":UNIX_EPOCH.elapsed().unwrap().as_millis()}).to_string();
+        let visible = || async {
+            let req = fixture::signed(REQUESTERS, body.clone(), &key, rand::random());
+            fixture::json_response(app.clone().oneshot(req).await.unwrap()).await
+        };
+        assert_eq!(visible().await, json!([member, other]));
+        let request_id = request_member_deletion(pool, guild, member, "300")
+            .await
+            .unwrap()
+            .request_id;
+        assert_eq!(visible().await, json!([other]));
+        fulfill_user_deletion(pool, &request_id).await.unwrap();
+        assert_eq!(visible().await, json!([other]));
         db.close().await.unwrap();
     }
 

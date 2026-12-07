@@ -160,7 +160,15 @@ impl Dave {
                 {
                     return Err(Failure::Dave);
                 }
-                if session.advance(op == 30, mls).map_err(|_| Failure::Dave)? {
+                let applied = session.advance(op == 30, mls).map_err(|_| {
+                    if op == 30 {
+                        // libdave refused the welcome, including a ratchet tree over the
+                        // node limit of the pinned MLS++ build: drop the voice session.
+                        tracing::warn!("music dave welcome refused");
+                    }
+                    Failure::Dave
+                })?;
+                if applied {
                     self.proposals = 0;
                     if id != 0 {
                         let ready = self.prepare(id)?;

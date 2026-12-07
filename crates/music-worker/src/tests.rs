@@ -161,6 +161,33 @@ async fn discovery_fails_a_reply_queued_at_expiry() {
     assert!(matches!(late, Err(Failure::Socket)));
 }
 
+/// Everything the closure logs, as text.
+fn capture_log(run: impl FnOnce()) -> String {
+    use std::sync::{Arc, Mutex};
+
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(data)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let capture = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || Capture(capture.clone()))
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    let bytes = output.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
 #[test]
 fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
     let mut dave = e2ee::Dave::default();
@@ -258,8 +285,18 @@ fn dave_keys_through_the_fixture_session_and_follows_transitions() {
     assert!(dave.ready());
     assert!(matches!(dave.binary(29, &[0, 9, 2]), Err(Failure::Dave)));
     assert!(matches!(dave.binary(29, &[0]), Err(Failure::Protocol)));
-    // An established group refuses a welcome.
-    assert!(matches!(dave.binary(30, &[0, 9, 1]), Err(Failure::Dave)));
+    // An established group refuses a welcome, and the session closes with one
+    // fixed log line that carries none of the welcome.
+    let logged = capture_log(|| {
+        assert!(matches!(dave.binary(30, &[0, 9, 1]), Err(Failure::Dave)));
+    });
+    assert!(logged.contains("music dave welcome refused"), "{logged}");
+    assert!(!logged.contains("[0, 9, 1]"), "{logged}");
+    // A refused commit stays out of that line.
+    assert!(!capture_log(|| {
+        assert!(matches!(dave.binary(29, &[0, 9, 2]), Err(Failure::Dave)));
+    })
+    .contains("welcome"));
     // A nonzero transition pauses audio until op 22 names the same transition.
     assert!(dave.binary(27, &[1]).unwrap().is_some());
     let ready = dave.binary(29, &[0, 7, 1]).unwrap().unwrap();
