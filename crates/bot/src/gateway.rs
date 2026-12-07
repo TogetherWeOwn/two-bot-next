@@ -878,15 +878,24 @@ struct CheckpointLiveness {
     /// Discord accepted the current connection's IDENTIFY or RESUME.
     confirmed: std::sync::atomic::AtomicBool,
     in_flight: std::sync::atomic::AtomicBool,
-    /// Last completed refresh or durable cursor advance (the saved stamp at boot).
+    /// `clock` milliseconds of the last refresh attempt that may have moved
+    /// the stamp (acknowledged, or COMMIT outcome unknown) or durable cursor
+    /// advance. Seeded at boot from the saved stamp's age, so the admission
+    /// bound is monotonic and a forward wall-clock step cannot admit an early
+    /// extra write.
     last_refresh_ms: std::sync::atomic::AtomicI64,
+    /// The runner owns the refresh task: it is spawned, cancelled and joined
+    /// here, never detached.
+    refresh: std::sync::Mutex<RefreshSlot>,
+    refresh_cancel: tokio::sync::watch::Sender<bool>,
     /// Reception passed a dispatch whose checkpoint the ordered writer skips
     /// (presence updates), so the durable sequence trails the shard's.
     trailing: std::sync::atomic::AtomicBool,
     /// Reception saw a sequence gap since the last committing work: an
     /// advance would move the cursor past dispatches the writer never got.
     gapped: std::sync::atomic::AtomicBool,
-    /// Monotonic clock for the advance throttle; wall time only stamps rows.
+    /// Monotonic clock for the advance and refresh throttles; wall time only
+    /// stamps rows.
     clock: std::time::Instant,
     /// `clock` milliseconds at the last queued cursor advance.
     last_advance_ms: std::sync::atomic::AtomicI64,
@@ -906,13 +915,18 @@ struct CheckpointLiveness {
 
 impl CheckpointLiveness {
     fn new(saved: Option<&GatewaySession>) -> Arc<Self> {
-        let stamped = saved.map_or_else(two_bot_core::funnel::now_millis_for_test, |saved| {
-            saved.updated_at_ms
+        // A saved stamp in the future (clock step) counts as fresh now.
+        let stamp_age_ms = saved.map_or(0, |saved| {
+            two_bot_core::funnel::now_millis_for_test()
+                .saturating_sub(saved.updated_at_ms)
+                .max(0)
         });
         Arc::new(Self {
             confirmed: std::sync::atomic::AtomicBool::new(false),
             in_flight: std::sync::atomic::AtomicBool::new(false),
-            last_refresh_ms: std::sync::atomic::AtomicI64::new(stamped),
+            last_refresh_ms: std::sync::atomic::AtomicI64::new(stamp_age_ms.saturating_neg()),
+            refresh: std::sync::Mutex::new(RefreshSlot::default()),
+            refresh_cancel: tokio::sync::watch::channel(false).0,
             trailing: std::sync::atomic::AtomicBool::new(false),
             gapped: std::sync::atomic::AtomicBool::new(false),
             clock: std::time::Instant::now(),
@@ -1027,27 +1041,49 @@ impl CheckpointLiveness {
             .then_some(cursor)
     }
 
+    /// Milliseconds on the monotonic `clock`.
+    fn elapsed_ms(&self) -> i64 {
+        i64::try_from(self.clock.elapsed().as_millis()).unwrap_or(i64::MAX)
+    }
+
     /// Best effort: a miss only risks one fresh IDENTIFY on the next restart.
-    fn spawn_refresh(self: &Arc<Self>, store: GatewaySessionStore, touched: GatewaySession) {
-        if self.in_flight.swap(true, Ordering::AcqRel) {
+    /// `admitted_ms` is `clock` time at admission. A refused spawn (closed
+    /// runner or one already in flight) changes nothing.
+    fn spawn_refresh(
+        self: &Arc<Self>,
+        store: GatewaySessionStore,
+        touched: GatewaySession,
+        admitted_ms: i64,
+    ) {
+        let mut slot = self.refresh.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.closed || self.in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
         // Clears `in_flight` even if the task panics or is never polled.
         let guard = RefreshInFlight(Arc::clone(self));
-        tokio::spawn(async move {
+        let mut cancelled = self.refresh_cancel.subscribe();
+        slot.task = Some(tokio::spawn(async move {
             let liveness = &guard.0;
             let deadline = tokio::time::Instant::now() + CHECKPOINT_TOUCH_IO_MAX;
-            let attempt =
-                tokio::time::timeout_at(deadline, store.touch(&touched, deadline.into_std())).await;
-            let reason = match attempt {
-                Ok(Ok(_)) => None,
-                Ok(Err(_)) => Some("database"),
-                Err(_) => Some("deadline"),
+            // `touch` bounds the whole refresh by the deadline, and dropping it
+            // at any point (cancel included) discards its connection without
+            // flushing a buffered COMMIT.
+            let attempt = tokio::select! {
+                biased;
+                _ = cancelled.wait_for(|cancelled| *cancelled) => return,
+                attempt = store.touch(&touched, deadline.into_std()) => attempt,
             };
-            if reason.is_none() {
+            let reason = match &attempt {
+                Ok(_) => None,
+                Err(failure) if failure.commit_unknown => Some("commit_unknown"),
+                Err(_) => Some("database"),
+            };
+            // A refresh that may have committed counts against the interval
+            // like an acknowledged one: no retry on the very next ACK.
+            if attempt.as_ref().map_or_else(|f| f.commit_unknown, |_| true) {
                 liveness
                     .last_refresh_ms
-                    .fetch_max(touched.updated_at_ms, Ordering::AcqRel);
+                    .fetch_max(admitted_ms, Ordering::AcqRel);
             }
             if let Some(reason) = reason {
                 warn!(
@@ -1055,7 +1091,60 @@ impl CheckpointLiveness {
                     reason, "gateway checkpoint refresh failed; a later heartbeat retries"
                 );
             }
-        });
+        }));
+    }
+
+    /// The writer committed a cursor advance that also refreshed the stamp.
+    fn refreshed_now(&self) {
+        self.last_refresh_ms
+            .fetch_max(self.elapsed_ms(), Ordering::AcqRel);
+    }
+
+    /// Stop admitting refreshes, cancel the one in flight and wait for it, so
+    /// none outlives the runner. Idempotent. The refresh bounds itself to
+    /// `CHECKPOINT_TOUCH_IO_MAX`; the abort is a last resort.
+    async fn stop_refresh(&self) {
+        let task = self.close_refresh();
+        if let Some(task) = task {
+            let abort = task.abort_handle();
+            if tokio::time::timeout(CHECKPOINT_TOUCH_IO_MAX * 2, task)
+                .await
+                .is_err()
+            {
+                abort.abort();
+            }
+        }
+    }
+
+    fn close_refresh(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let task = {
+            let mut slot = self.refresh.lock().unwrap_or_else(|e| e.into_inner());
+            slot.closed = true;
+            slot.task.take()
+        };
+        self.refresh_cancel.send_replace(true);
+        task
+    }
+}
+
+/// Runner-owned refresh task. `closed` is set under the same lock that
+/// registers a task, so none starts after the shard stopped.
+#[derive(Default)]
+struct RefreshSlot {
+    closed: bool,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Closes the refresh on every runner exit, including `?` returns and panics;
+/// the normal path joins it earlier through `stop_refresh`. An aborted task
+/// is still safe: dropping a refresh discards its connection.
+struct RefreshOwner(Arc<CheckpointLiveness>);
+
+impl Drop for RefreshOwner {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.close_refresh() {
+            task.abort();
+        }
     }
 }
 
@@ -2096,6 +2185,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let receive_voice = voice.clone();
     let receive_liveness = CheckpointLiveness::new(saved.as_ref());
     let shutdown_liveness = Arc::clone(&receive_liveness);
+    let _refresh_owner = RefreshOwner(Arc::clone(&receive_liveness));
     let writer_liveness = Arc::clone(&receive_liveness);
     let shutdown_store = store.clone();
     let receive_refresh_store = store.clone();
@@ -2280,6 +2370,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         // also moves with uncommitted presence updates.
                         if header.op == 11 && liveness.confirmed.load(Ordering::Acquire) {
                             let now_ms = two_bot_core::funnel::now_millis_for_test();
+                            let elapsed_ms = liveness.elapsed_ms();
                             let live = session_snapshot(&shard);
                             // Discord refused every production cold RESUME on
                             // 2026-12-01/02 (op 9) whose committed sequence had
@@ -2296,7 +2387,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 }) {
                                     // A peer's unsolicited ACKs cannot buy more than
                                     // one queued write per interval (monotonic).
-                                    let elapsed_ms = i64::try_from(liveness.clock.elapsed().as_millis()).unwrap_or(i64::MAX);
                                     if two_bot_core::gateway_session::checkpoint_advance_due(liveness.last_advance_ms.load(Ordering::Acquire), elapsed_ms)
                                         && liveness.trailing.swap(false, Ordering::AcqRel)
                                     {
@@ -2307,9 +2397,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                             if let Some(saved) = received.as_ref().filter(|saved| {
                                 live.as_ref().is_some_and(|live| live.id() == saved.session_id)
-                                    && two_bot_core::gateway_session::checkpoint_touch_due(liveness.last_refresh_ms.load(Ordering::Acquire), now_ms)
+                                    && two_bot_core::gateway_session::checkpoint_touch_due(liveness.last_refresh_ms.load(Ordering::Acquire), elapsed_ms)
                             }) {
-                                liveness.spawn_refresh(refresh_store.clone(), GatewaySession { updated_at_ms: now_ms, ..saved.clone() });
+                                liveness.spawn_refresh(refresh_store.clone(), GatewaySession { updated_at_ms: now_ms, ..saved.clone() }, elapsed_ms);
                             }
                         }
                         if header.op != 0 { continue; }
@@ -2713,9 +2803,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         Ok(true) => {
                             // An acknowledged advance already refreshed the
                             // stamp. Avoid a separate touch on the next ACK.
-                            writer_liveness
-                                .last_refresh_ms
-                                .fetch_max(cursor.updated_at_ms, Ordering::AcqRel);
+                            writer_liveness.refreshed_now();
                         }
                         Err(_) => {
                             two_bot_core::metrics::global().checkpoint_failure("commit");
@@ -2955,6 +3043,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
             result
         }
     };
+    // No refresh may start or finish after the writer drained: cancel and join
+    // it before the final cursor write, on success and fatal exit alike.
+    shutdown_liveness.stop_refresh().await;
     if writer_drained_cleanly
         && result.is_ok()
         && error.lock().expect("gateway error lock").is_none()
@@ -6199,5 +6290,99 @@ mod shutdown_cursor_tests {
             liveness.take_shutdown_cursor().map(|c| c.sequence),
             Some(45)
         );
+    }
+}
+
+#[cfg(test)]
+mod refresh_ownership_tests {
+    use super::*;
+    use two_bot_core::gateway_session::{checkpoint_touch_due, CHECKPOINT_TOUCH_AFTER_MS};
+
+    fn saved(age_ms: i64) -> GatewaySession {
+        GatewaySession {
+            session_id: "a".into(),
+            sequence: 42,
+            resume_url: "wss://gateway.discord.gg".into(),
+            updated_at_ms: two_bot_core::funnel::now_millis_for_test() - age_ms,
+        }
+    }
+
+    /// A pool whose server accepts the socket and never speaks, so a refresh
+    /// hangs in its handshake until the runner cancels it.
+    async fn silent_store() -> (GatewaySessionStore, tokio::net::TcpListener) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("silent server");
+        let url = format!(
+            "postgres://agent_test@127.0.0.1:{}/agent_test",
+            listener.local_addr().expect("address").port()
+        );
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(30))
+            .connect_lazy(&url)
+            .expect("lazy pool");
+        (GatewaySessionStore::new(pool, "1".into(), 0), listener)
+    }
+
+    #[test]
+    fn refresh_admission_is_monotonic_and_seeded_from_the_saved_stamp_age() {
+        // A stamp one second short of due: due after a second of monotonic
+        // time, whatever the wall clock does in between.
+        let age = CHECKPOINT_TOUCH_AFTER_MS - 1_000;
+        let liveness = CheckpointLiveness::new(Some(&saved(age)));
+        let last = liveness.last_refresh_ms.load(Ordering::Acquire);
+        assert!((-age - 1_000..=-age).contains(&last), "seeded from age");
+        assert!(!checkpoint_touch_due(last, 0));
+        assert!(checkpoint_touch_due(last, 2_000));
+
+        // No saved stamp, or one from the future, starts a fresh interval.
+        for fresh in [None, Some(saved(-3_600_000))] {
+            let liveness = CheckpointLiveness::new(fresh.as_ref());
+            let last = liveness.last_refresh_ms.load(Ordering::Acquire);
+            assert_eq!(last, 0, "fresh interval");
+            assert!(!checkpoint_touch_due(last, CHECKPOINT_TOUCH_AFTER_MS - 1));
+            assert!(checkpoint_touch_due(last, CHECKPOINT_TOUCH_AFTER_MS));
+        }
+
+        // Writer-side advance that refreshed the stamp counts against the interval.
+        let liveness = CheckpointLiveness::new(None);
+        liveness.refreshed_now();
+        assert!(liveness.last_refresh_ms.load(Ordering::Acquire) >= 0);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_runner_admits_no_refresh() {
+        let (store, _server) = silent_store().await;
+        let liveness = CheckpointLiveness::new(None);
+        liveness.stop_refresh().await;
+        liveness.spawn_refresh(store, saved(0), 0);
+        assert!(liveness.refresh.lock().unwrap().task.is_none(), "no task");
+        assert!(!liveness.in_flight.load(Ordering::Acquire), "not in flight");
+    }
+
+    #[tokio::test]
+    async fn stopping_the_runner_cancels_and_joins_the_refresh_in_flight() {
+        let (store, _server) = silent_store().await;
+        let liveness = CheckpointLiveness::new(None);
+        liveness.spawn_refresh(store.clone(), saved(0), 7);
+        assert!(liveness.in_flight.load(Ordering::Acquire));
+        // A second ACK while one is in flight is refused, not queued.
+        liveness.spawn_refresh(store, saved(0), 8);
+
+        let started = std::time::Instant::now();
+        liveness.stop_refresh().await;
+        assert!(
+            started.elapsed() < CHECKPOINT_TOUCH_IO_MAX,
+            "cancelled promptly instead of waiting out its deadline"
+        );
+        assert!(
+            !liveness.in_flight.load(Ordering::Acquire),
+            "the task finished before stop returned"
+        );
+        assert!(
+            liveness.last_refresh_ms.load(Ordering::Acquire) <= 0,
+            "a cancelled attempt does not count against the interval"
+        );
+        liveness.stop_refresh().await;
     }
 }
