@@ -1,79 +1,61 @@
-# Security Policy
+# Security
 
-## Reporting a Vulnerability
+Report vulnerabilities through GitHub's
+[private vulnerability reporting](https://github.com/TogetherWeOwn/two-bot-next/security/advisories/new). The
+[security policy](.github/SECURITY.md) covers disclosure and safe harbor.
 
-**Do not open a public issue for security vulnerabilities.**
+The rest of this file is for agents and maintainers auditing two-bot-next or triaging
+reports. It defines who is trusted with what, which boundaries a real finding
+crosses, and what is intended. The reasoning behind each boundary lives in
+[architecture](docs/internals/01_architecture.md), the [threat model](docs/threat-model.md),
+in their area.
 
-Report privately via
-[GitHub private vulnerability reporting](https://github.com/TogetherWeOwn/two-bot-next/security/advisories/new)
-(Security tab → Report a vulnerability). Only maintainers see the report, and
-we will coordinate the fix and disclosure with you.
+## The model in one paragraph
+
+two-bot-next is a public repository for a live Discord bot. The trust boundaries are
+Discord permissions and command authorization, signed internal actions (HMAC keys in
+`SigningKey` and `KeyRing`), the shared PlanetScale Postgres the bot and two-web-next use,
+the Worker and Durable Object in front of the Container, and public-repo hygiene (no
+secrets, private links or account identifiers here). The full analysis is the
+[threat model](docs/threat-model.md).
 
 ## Secret handling
 
-Store credentials and credential-bearing URLs in `two_bot_core::Secret<T>`.
-`Debug` (including pretty/nested output) and `Display` always produce
-`[REDACTED]`, without invoking the inner formatter. There is no implicit
-`Deref`, `AsRef`, or serialization. Call `expose()` only at the signing,
-authorization-header, connection, or transport boundary; never log its result.
-Full URL redaction is intentional: userinfo, query parameters and Discord
-webhook paths can all contain credentials. This does not change secret storage,
+Store credentials and credential-bearing URLs in `two_bot_core::Secret<T>`. `Debug`
+(including pretty and nested output) and `Display` always produce `[REDACTED]`, without
+invoking the inner formatter. There is no implicit `Deref`, `AsRef`, or serialization. Call
+`expose()` only at the signing, authorization-header, connection, or transport boundary;
+never log its result. Full URL redaction is intentional: userinfo, query parameters and
+Discord webhook paths can all contain credentials. This does not change secret storage,
 rotate keys, encrypt memory, or provide zeroization.
 
-The audited holders are `Config` (Discord token/database URL), `SigningKey`
-and `KeyRing` (internal-action HMAC keys/decoy), the moderation-audit secret
-loader, `S3Target`, `SignedRequest` (Authorization headers),
-`GuildConfigDiscordApi`, `AssistantConfig` (endpoint URL and bound API key),
-and `HyperTransport` (also nested in `ActionExecutor`).
-Ownership capabilities in `AuditClaim` and `ChannelClaimTicket` are redacted too.
-`AuthDecision` already formats only body field counts, never OAuth payloads.
-No production webhook client currently exists; new webhook URLs must use
-`Secret<String>` too.
+Do not print raw sqlx connection errors, parser errors, task panics, or remote HTTP bodies.
+They can echo credentials. Database URLs are parsed through
+`database_url::connect_options`; re-audit the query-key allowlist in `database_url.rs` on
+SQLx upgrades.
 
-Do not print raw sqlx connection errors, parser errors, task panics, or remote
-HTTP bodies. They can echo credentials. Database connection failures expose
-bounded constant messages. Unsupported database URL query keys are rejected
-before the pinned SQLx parser can WARN-log their values; re-audit the allowlist
-in `database_url.rs` on SQLx upgrades. Database URLs are parsed through
-`database_url::connect_options`, which also suppresses the driver's passfile
-target for the synchronous parse: a malformed pgpass line can carry a
-credential, while a well-formed entry still supplies the password exactly as
-`FromStr` would. Re-audit the suppressed target (`sqlx_postgres::options::pgpass`
-on pinned sqlx-postgres 0.9) on SQLx upgrades. The backup/restore CLI opens
-pools only through its `open_pool` wrapper over the same path, so every CLI
-failure is a bounded constant too. HTTP errors protect URLs/reasons/details,
-response Debug shows only status/lengths, rejected Discord writes expose
-only status/context, not remote JSON, and non-image emoji captures keep only
-the constant classification, never the remote-controlled Content-Type value.
-Successful S3 uploads never log remote
-ETags. Transport URLs and Discord proxy overrides reject userinfo before Hyper
-can DEBUG-log an authority/pool key; proxy overrides accept origins only, not
-paths or queries. Truncation alone is not redaction. Do not enable
-dependency TRACE logging of request payloads or format wire bodies/headers,
-`PgConnectOptions`, or explicitly exposed values.
 
-Run `python3 scripts/check-secret-debug.py` (and `--test` for its tripwire tests).
-The required `check` CI job runs this grep-style guard over all Rust crate source
-files, refusing derived Debug with raw string/byte credential fields. Debug in
-any of several `#[derive]` attributes on one type counts, in either order and
-with other attributes between them. Exact
-`file/type/field` exceptions cover only public correlation/idempotency tokens.
-The guard is deliberately not a Rust parser or data-flow analysis: unusual type
-aliases, tuple structs, generic maps and custom formatters still require review.
-Add a normal/pretty Debug sentinel regression for each new secret-bearing type;
-the core `secret_redaction` suite and per-crate tests exercise existing holders.
-Use synthetic fixtures only, never production credentials or databases.
+## How to audit and triage
 
-## Feature wiring gates
-
-Runtime wiring for vote-kick, `/templateassistant`, RSVP and attendance, and slash-command input handling (`/lfg`, `/command`, `/schedule*`, `/sticky`, `/feed*`), must
-supply exact-head code and regression-test evidence for the applicable
-[command wiring security requirements](docs/command-wiring-security.md).
-Publication, core-only tests and documentation alone do not satisfy those gates.
-Unresolved controls must stay explicit in each wiring or hardening PR.
-
-## Supported Versions
-
-Security fixes land on `main` and ship with the next production promote, which
-tags a release (see the GitHub Releases page and [CHANGELOG.md](CHANGELOG.md)). Pre-`1.0.0` versions are pre-production;
-upgrade to the latest tagged release.
+- Name the precondition first: a server member, server staff (a moderator or staff role), a holder
+  of an internal-action signing key (two-web-next), or the operator.
+- Read tests and comments beside the code before calling a behaviour a defect.
+  They show author intent and are evidence, not a decision: a test can pin a
+  behaviour nobody chose, and a comment can be stale. Only this file and the
+  docs say what is intended. If only a test or comment supports a behaviour,
+  report it and say so.
+- Follow the claim to its effect. A guard in a caller, a schema, or a version
+  check elsewhere often means the cited lines cannot do what the report says.
+- Rate severity by what the attacker gains.
+- Score severity with CVSS v3.1 and report it with GitHub's advisory levels: critical (9.0–10.0),
+  high (7.0–8.9), moderate (4.0–6.9) or low (0.1–3.9).
+- Check the reported commit against `main`. Reports often trail fixes.
+- Prove a finding with a failing test at the lowest layer that shows it, as
+  [Verifying](AGENTS.md#verifying) describes. Do not run a PoC against
+  the production TogetherWeOwn server, the TWO Staging server, and the shared PlanetScale database or any live environment; use a dev server on seeded data.
+- Treat report attachments as untrusted. Extract them into an empty directory
+  outside the worktree and read PoCs before running anything.
+- Fix confirmed findings rather than filing them. Keep advisory details out of
+  public PRs until the fix ships.
+- When a boundary here changes, update this file and the internal doc that
+  explains it in the same PR.

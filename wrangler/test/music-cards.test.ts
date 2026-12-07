@@ -16,7 +16,7 @@ const DAY = 24 * HOUR;
 type Call = { method: string; path: string; auth: string | null; body?: Record<string, unknown> };
 type Reply = (call: Call) => Response | Promise<Response>;
 
-function setup(t: TestContext, reply: Reply, db = new DatabaseSync(":memory:")) {
+function setup(t: TestContext, reply: Reply, db = new DatabaseSync(":memory:"), extra: Record<string, unknown> = {}) {
   t.after(() => db.isOpen && db.close());
   const time = { now: 1_800_000_000_000 };
   t.mock.method(Date, "now", () => time.now);
@@ -42,6 +42,7 @@ function setup(t: TestContext, reply: Reply, db = new DatabaseSync(":memory:")) 
     MUSIC_POOL_SIZE: "2", MUSIC_GUILD_ID: GUILD, MUSIC_BOT_TOKEN_1: "token-one", MUSIC_BOT_APP_1: BOT,
     GUILD_MUSIC: { idFromName: (name: string) => ({ name }) },
     MUSIC_BOT: { getByName: () => ({ stopAndConfirm: async () => true }) },
+    ...extra,
   } as unknown as MusicEnv;
   const id = { equals: (other: { name: string }) => other.name === GUILD };
   const make = () => new GuildMusic({ storage, id } as unknown as DurableObjectState, env);
@@ -367,6 +368,49 @@ test("failed cleanups back off, alert once after 24 h with a fixed reason and ke
   await fire();
   await drain(); // then readable marker scans find no other copy
   assert.deepEqual(cards(), []);
+});
+
+test("the exhausted cleanup alert reaches ops once, after the retry is recorded, and a refusal never stops cleanup", async (t) => {
+  const seen: unknown[] = [];
+  const rows: unknown[] = [];
+  let outcome: () => Response = () => new Response(null, { status: 204 });
+  const holder: { cards?: () => unknown } = {};
+  const TWO_BOT = { fetch: async (request: Request) => {
+    rows.push(holder.cards!());
+    seen.push(await request.json());
+    return outcome();
+  } };
+  const reply = discord((call) => {
+    if (call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}`) return Response.json(card(ID, BOT, MARKER));
+    if (call.method === "DELETE") return new Response(null, { status: 500 });
+    if (history(call)) return Response.json([]);
+  });
+  const { fire, cards, state, time, ended } = setup(t, reply, undefined, { TWO_BOT, MUSIC_CONTROL_HMAC: "ab".repeat(32) });
+  holder.cards = cards;
+  t.mock.method(console, "error", () => {});
+  t.mock.method(console, "warn", () => {});
+  await ended(ID);
+  const endedAt = time.now;
+  for (let attempt = 0; attempt < 9; attempt++) { time.now = state.alarm!; await fire(); }
+  assert.deepEqual(seen, []);
+  outcome = () => { throw Error("two-bot is unreachable"); };
+  time.now = endedAt + DAY;
+  await fire();
+  // The alert carries no card, channel or member data, and the retry was already recorded.
+  assert.deepEqual(seen, [{ event: "music_card_cleanup_exhausted", guild: GUILD }]);
+  const [recorded] = rows[0] as { failures: number; alerted: number; due: number }[];
+  assert.deepEqual([recorded!.failures, recorded!.alerted], [10, 1]);
+  assert.ok(recorded!.due > time.now, JSON.stringify([recorded, time.now]));
+  // The refused alert is not lost: the card is reported again on its next daily retry.
+  assert.deepEqual(cards().map((row) => [row.failures, row.alerted]), [[10, 0]]);
+  outcome = () => new Response(null, { status: 204 });
+  time.now = state.alarm!;
+  await fire();
+  assert.equal(seen.length, 2);
+  assert.deepEqual(cards().map((row) => [row.failures, row.alerted]), [[11, 1]]);
+  time.now = state.alarm!;
+  await fire();
+  assert.equal(seen.length, 2);
 });
 
 test("an identity without a token keeps its card record and retries", async (t) => {

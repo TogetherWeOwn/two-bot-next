@@ -26,10 +26,8 @@
 //! and on the definitive fact. Loopback REST only; the database is
 //! agent-testdb or the credential-free CI Postgres service.
 //!
-//! NOTE (builder): this target carries `#[ignore]` database tests, so the
-//! combined PR must route it explicitly in `check.yml`
-//! (`--test custom_command_uncertain_delivery_acceptance -- --include-ignored`
-//! in the ignored runtime lane) to satisfy the test-inventory gate.
+//! The required `sweep-ignored` CI leg runs the `#[ignore]` database tests,
+//! which satisfies the test-inventory gate.
 
 #[allow(dead_code)]
 mod common;

@@ -10,9 +10,10 @@
 //!
 //! Targets, all test files only (no production code-path changes):
 //!
-//! 1. `alive.rs`: three 10 ms polls (`wait_http`, `checkpoint`, first-boot
-//!    events tick) each under the STEP deadline, plus a 200 ms post-ready
-//!    settle window that polls liveness on a 10 ms backoff before SIGTERM.
+//! 1. `alive.rs`: four 10 ms polls (`wait_http`, `checkpoint`, first-boot
+//!    events tick, `claim_child_send_lane`) each under the STEP deadline, plus
+//!    a 200 ms post-ready settle window that polls liveness on a 10 ms backoff
+//!    before SIGTERM.
 //! 2. `ops_backfill.rs`: 20 ms blocking backoff in the `spawn_bot_at` health
 //!    poll under its 15 s deadline (`spawn_bot` only owns the port lease).
 //! 3. `preflight.rs`: the 429 / `retry_after` lane-hold tests, sleep-free;
@@ -763,6 +764,13 @@ fn alive_polling_uses_bounded_backoff_under_deadline() {
     let probes = function_body(ALIVE, "strict_boot_probes");
     assert_startup_probe(&probes);
 
+    let claim_lane = function_body(ALIVE, "claim_child_send_lane");
+    assert_loop_inside_step_timeout(
+        &claim_lane,
+        "claim_child_send_lane must poll inside its STEP deadline",
+        10,
+    );
+
     let lifecycle = function_body(ALIVE, "lifecycle");
     let events_tick = source_between(
         &lifecycle,
@@ -809,7 +817,7 @@ fn alive_polling_uses_bounded_backoff_under_deadline() {
     assert_settle_window(&settle);
     assert_settle_ungated(&lifecycle);
 
-    assert_sleep_inventory(ALIVE, 5, "alive.rs sleep inventory");
+    assert_sleep_inventory(ALIVE, 6, "alive.rs sleep inventory");
     assert_no_code_contains(
         ALIVE,
         "yield_now",
@@ -1019,14 +1027,14 @@ fn polling_guard_rejects_missing_or_unbounded_site_backoffs() {
 
     // A stray long sleep outside every named poll loop breaks the
     // whole-file inventory even though each named site still passes.
-    assert_sleep_inventory(ALIVE, 5, "alive.rs sleep inventory");
+    assert_sleep_inventory(ALIVE, 6, "alive.rs sleep inventory");
     let stray_long_sleep = ALIVE.replacen(
         "bot.assert_alive();",
         "sleep(Duration::from_secs(5)).await;\n            bot.assert_alive();",
         1,
     );
     assert!(std::panic::catch_unwind(|| {
-        assert_sleep_inventory(&stray_long_sleep, 5, "alive.rs sleep inventory");
+        assert_sleep_inventory(&stray_long_sleep, 6, "alive.rs sleep inventory");
     })
     .is_err());
     let spaced_stray_sleep = ALIVE.replacen(
@@ -1035,7 +1043,7 @@ fn polling_guard_rejects_missing_or_unbounded_site_backoffs() {
         1,
     );
     assert!(std::panic::catch_unwind(|| {
-        assert_sleep_inventory(&spaced_stray_sleep, 5, "alive.rs sleep inventory");
+        assert_sleep_inventory(&spaced_stray_sleep, 6, "alive.rs sleep inventory");
     })
     .is_err());
     let stray_sleep_until = ALIVE.replacen(
@@ -1044,7 +1052,7 @@ fn polling_guard_rejects_missing_or_unbounded_site_backoffs() {
         1,
     );
     assert!(std::panic::catch_unwind(|| {
-        assert_sleep_inventory(&stray_sleep_until, 5, "alive.rs sleep inventory");
+        assert_sleep_inventory(&stray_sleep_until, 6, "alive.rs sleep inventory");
     })
     .is_err());
 }

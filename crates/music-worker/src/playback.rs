@@ -81,6 +81,9 @@ pub(crate) async fn play_fixture_with(
     .unwrap_or((Err(Failure::Gateway), None))
 }
 
+/// The longest qualification listen: two hours, above the staging job's 115-minute listen window.
+const MAX_LISTEN_SECONDS: u64 = 2 * 60 * 60;
+
 /// The qualification listener: joins `MUSIC_CHANNEL_ID` as a silent DAVE
 /// member so each player join has a group to key with. It leaves after
 /// `MUSIC_LISTEN_SECONDS` or on SIGTERM, whichever comes first. Only media
@@ -112,9 +115,17 @@ pub(crate) async fn listen_with(
             .ok_or(Failure::Config)
     };
     let prepared = (|| {
+        // A zero or runaway duration is not a qualification run.
         let seconds = number("MUSIC_LISTEN_SECONDS")?;
+        if !(1..=MAX_LISTEN_SECONDS).contains(&seconds) {
+            return Err(Failure::Config);
+        }
         let token = Secret::new(env("MUSIC_DISCORD_TOKEN").ok_or(Failure::Config)?);
+        // No user has ID 0, so it would count nothing and still pass for a listener.
         let player = number("MUSIC_LISTEN_FOR")?;
+        if player == 0 {
+            return Err(Failure::Config);
+        }
         let target = (
             number("MUSIC_GUILD_ID")?,
             number("MUSIC_CHANNEL_ID")?,
@@ -149,10 +160,12 @@ pub(crate) async fn listen_with(
                     listen(&token, guild, channel, stop, player, &mut stats).await
                 })
             });
-        (
-            result,
-            (result.is_ok() && !stats.unobserved).then_some(stats),
-        )
+        // An unconfirmed leave or cut-short count is no measurement: say so instead of reporting ok.
+        let result = match result {
+            Ok(_) if stats.unobserved => Err(Failure::Unobserved),
+            other => other,
+        };
+        (result, result.is_ok().then_some(stats))
     })
     .await
     .unwrap_or((Err(Failure::Gateway), None))
