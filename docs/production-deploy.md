@@ -1195,10 +1195,9 @@ and `sha` set to the full 40-character lowercase candidate commit.
    or a request that got no HTTP answer, then fails `github_request_transient_failure`
    (`github_transport_failure` when the wrapper's own pipe or 45-second limit trips); other
    statuses fail `github_request_failed_no_retry` at once. The dispatch is
-   never repeated. The child's admission step refuses a queued proof only when `main`
-   advanced past the workflow head with a change outside `crates/` and `docs/`
-   (`Staging dispatch superseded by main`): queue time behind a normal staging
-   deploy alone does not fail it. A timeout does
+   never repeated. The child's admission step judges the queued proof against
+   its pinned workflow head and source, never `main`'s moving tip: queue time
+   behind a normal staging deploy or a merge to `main` does not fail it. A timeout does
    not cancel the child: inspect the exact `child_run_id` in the wrapper log
    and its staging outcome without redispatching. The snapshot, deploy and
    rollout readiness steps must pass, the injected error-rate gate must fail,
