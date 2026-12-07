@@ -917,6 +917,23 @@ mod tests {
         crate::admission_test_support::run_probe("preflight::tests::admission_query_guard_child");
     }
 
+    #[test]
+    fn admission_query_guard_child() {
+        if std::env::var_os("ADMISSION_BOOTSTRAP_PROBE").is_none() {
+            return;
+        }
+        crate::admission_test_support::capture_probe(async {
+            let error = admission_transport(
+                "fixture-token".to_owned(),
+                Some("http://127.0.0.1:1".to_owned()),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(error.detail, "runtime admission authority unavailable");
+        });
+    }
+
     /// Threat-model F6: the shared admission fence (same helper as the website
     /// jobs) refuses plaintext, unverified and wrong-host URLs with fixed
     /// strings, and the `LocalOnly` happy path builds a lazy pool with no

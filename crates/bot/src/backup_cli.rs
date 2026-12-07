@@ -1745,6 +1745,22 @@ mod tests {
         crate::admission_test_support::run_probe("backup_cli::tests::admission_query_guard_child");
     }
 
+    #[test]
+    fn admission_query_guard_child() {
+        if std::env::var_os("ADMISSION_BOOTSTRAP_PROBE").is_none() {
+            return;
+        }
+        crate::admission_test_support::capture_probe(async {
+            let error = super::governed_guild_config_api(
+                "fixture-token".to_owned(),
+                "fixture-guild".to_owned(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error, "Discord admission authority unavailable");
+        });
+    }
+
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1893,6 +1909,38 @@ mod tests {
         for text in [stdout, stderr] {
             assert!(!text.contains("fixture"));
         }
+    }
+
+    /// Child-process probe for the admission pool's TLS fence: a remote
+    /// `sslmode=disable` URL must fail as the same redacted authority error,
+    /// with no URL part in the error or the logs. Runs only when
+    /// `ADMISSION_BOOTSTRAP_PROBE` is set (see the parent test above).
+    #[test]
+    fn tls_admission_guard_child() {
+        if std::env::var_os("ADMISSION_BOOTSTRAP_PROBE").is_none() {
+            return;
+        }
+        let capture = crate::tracing_capture::Capture::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let error = super::governed_guild_config_api(
+                    "fixture-token".to_owned(),
+                    "fixture-guild".to_owned(),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error, "Discord admission authority unavailable");
+                assert!(!error.contains("fixture"));
+                tracing::warn!("capture remains active");
+            });
+        });
+        let text = capture.text();
+        assert!(text.contains("capture remains active"));
+        assert!(!text.contains("fixture"), "TLS refusal reached logs");
     }
 
     fn strings(args: &[&str]) -> Vec<String> {
