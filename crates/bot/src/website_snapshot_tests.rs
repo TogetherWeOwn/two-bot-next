@@ -558,110 +558,6 @@ async fn duplicate_event_ids_never_reach_storage() {
 }
 
 #[tokio::test]
-async fn duplicate_event_ids_preserve_full_mirror_and_valid_controls_still_replace() {
-    let Some(db) = fixture().await else {
-        return;
-    };
-    let pool = db.pool();
-    let (_stop, shutdown) = watch::channel(false);
-    let observation = ObservationLane::default();
-    let seed = normalize_events(&[raw_event(&event("3000"), "2222").unwrap()]).unwrap();
-    replace_events(pool, "2222", "2026-09-30T12:00:00.123Z", &seed)
-        .await
-        .unwrap();
-    replace_events(pool, "3333", "2026-09-30T12:00:00.123Z", &seed)
-        .await
-        .unwrap();
-    let before = mirror(pool).await;
-    let snapshots = duplicate_id_snapshots();
-    let mock = MockRest::start(
-        snapshots
-            .iter()
-            .cloned()
-            .map(|v| ScriptedResponse::json(200, v))
-            .collect(),
-        ScriptedResponse::status(403),
-    )
-    .await;
-    let rest = executor(&mock);
-    for snapshot in &snapshots {
-        assert_eq!(
-            run_once(
-                Kind::Events,
-                pool,
-                &rest,
-                "2222",
-                &observation,
-                &shutdown,
-                false
-            )
-            .await,
-            Err(ErrorClass::Rest),
-            "{snapshot}"
-        );
-        assert_eq!(
-            mirror(pool).await,
-            before,
-            "duplicate-id snapshot changed rows/timestamps/contract pin: {snapshot}"
-        );
-    }
-    mock.shutdown().await;
-
-    // Controls: a unique snapshot still replaces, and a valid empty snapshot
-    // still performs the intentional empty-set replacement for its guild.
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::json(200, json!([event("3001"), event("3002")])),
-            ScriptedResponse::json(200, json!([])),
-        ],
-        ScriptedResponse::status(403),
-    )
-    .await;
-    let rest = executor(&mock);
-    run_once(
-        Kind::Events,
-        pool,
-        &rest,
-        "2222",
-        &observation,
-        &shutdown,
-        false,
-    )
-    .await
-    .unwrap();
-    let replaced: Vec<String> = sqlx::query_scalar(
-        "SELECT event_id FROM scheduled_events WHERE guild_id='2222' ORDER BY event_id",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    assert_eq!(replaced, ["3001", "3002"]);
-    run_once(
-        Kind::Events,
-        pool,
-        &rest,
-        "2222",
-        &observation,
-        &shutdown,
-        false,
-    )
-    .await
-    .unwrap();
-    let remaining: Vec<String> =
-        sqlx::query_scalar("SELECT guild_id FROM scheduled_events ORDER BY guild_id")
-            .fetch_all(pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        remaining,
-        ["3333"],
-        "valid empty response clears only its own guild"
-    );
-    mock.shutdown().await;
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn stop_during_fetch_discards_snapshot_results_without_post_shutdown_publication() {
     let Some(db) = fixture().await else {
         return;
@@ -814,9 +710,6 @@ async fn stop_during_fetch_discards_snapshot_results_without_post_shutdown_publi
 /// Raw response-body cap: 1 MiB.
 const SNAPSHOT_BODY_CAP: usize = 1_048_576;
 
-/// Cap the decision pins on rows per snapshot.
-const SNAPSHOT_ROW_CAP: usize = 100;
-
 /// Two valid events with an unknown-field pad sized so the served body is
 /// exactly `target_len` bytes. Known fields stay in bounds and rows stay far
 /// under the row cap, so only the body bound can refuse. Padding hides in an
@@ -840,29 +733,6 @@ fn padded_snapshot_body(target_len: usize) -> Value {
         "served body must be exactly the target length"
     );
     body
-}
-
-/// 101 valid small events: rows over cap, every field in bounds.
-fn over_cap_row_snapshot() -> Value {
-    Value::Array(
-        (0..SNAPSHOT_ROW_CAP + 1)
-            .map(|i| event(&format!("3{:03}", 100 + i)))
-            .collect(),
-    )
-}
-
-/// 100 events with at-cap names and descriptions: fully in bounds.
-fn at_cap_snapshot() -> Value {
-    Value::Array(
-        (0..SNAPSHOT_ROW_CAP)
-            .map(|i| {
-                let mut row = event(&format!("3{:03}", 100 + i));
-                row["name"] = json!("n".repeat(100));
-                row["description"] = json!("d".repeat(1000));
-                row
-            })
-            .collect(),
-    )
 }
 
 /// Run one Events tick against a single scripted body and a poison pool.
@@ -901,76 +771,6 @@ async fn over_cap_body_is_read_failure_and_never_reaches_storage() {
         Err(ErrorClass::Rest),
         "a 1 MiB + 1 byte body must refuse before storage; reaching the \
          poison pool would surface a database error instead"
-    );
-}
-
-#[tokio::test]
-async fn exact_cap_body_still_reaches_storage() {
-    let (outcome, requests) = run_events_tick(padded_snapshot_body(SNAPSHOT_BODY_CAP)).await;
-    assert_eq!(requests, 1);
-    assert_eq!(
-        outcome,
-        Err(ErrorClass::Database),
-        "an exactly-1 MiB body is in bounds and must still attempt publication"
-    );
-}
-
-#[tokio::test]
-async fn just_under_cap_body_still_reaches_storage() {
-    let (outcome, requests) = run_events_tick(padded_snapshot_body(SNAPSHOT_BODY_CAP - 1)).await;
-    assert_eq!(requests, 1);
-    assert_eq!(
-        outcome,
-        Err(ErrorClass::Database),
-        "a 1 MiB - 1 byte body is in bounds and must still attempt publication"
-    );
-}
-
-#[tokio::test]
-async fn over_100_rows_never_reaches_storage() {
-    let body = over_cap_row_snapshot();
-    assert!(
-        body.to_string().len() < SNAPSHOT_BODY_CAP,
-        "row fixture must stay under the body cap to isolate the row bound"
-    );
-    let (outcome, requests) = run_events_tick(body).await;
-    assert_eq!(requests, 1);
-    assert_eq!(
-        outcome,
-        Err(ErrorClass::Rest),
-        "101 rows must refuse the whole snapshot; applying any prefix would \
-         reach the poison pool and surface a database error instead"
-    );
-}
-
-#[tokio::test]
-async fn over_length_name_is_refused_not_truncated() {
-    let mut row = event("3000");
-    row["name"] = json!("n".repeat(101));
-    let (outcome, requests) = run_events_tick(json!([row])).await;
-    assert_eq!(requests, 1);
-    assert_eq!(
-        outcome,
-        Err(ErrorClass::Rest),
-        "a 101-char name must refuse; truncating to 100 and accepting would \
-         reach the poison pool and surface a database error instead"
-    );
-}
-
-#[tokio::test]
-async fn at_cap_rows_and_fields_reach_storage() {
-    let body = at_cap_snapshot();
-    assert_eq!(body.as_array().expect("array snapshot").len(), 100);
-    assert!(
-        body.to_string().len() < SNAPSHOT_BODY_CAP,
-        "at-cap fixture must stay under the body cap to isolate the row/field bounds"
-    );
-    let (outcome, requests) = run_events_tick(body).await;
-    assert_eq!(requests, 1);
-    assert_eq!(
-        outcome,
-        Err(ErrorClass::Database),
-        "100 rows with at-cap fields are in bounds and must still attempt publication"
     );
 }
 

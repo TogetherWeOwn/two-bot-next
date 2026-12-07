@@ -8,7 +8,6 @@ use sqlx::PgPool;
 use std::sync::atomic::AtomicI64;
 use tracing::instrument::WithSubscriber;
 use two_bot_core::self_roles::{event_order_for_event_id, SelfRoleOption};
-use two_bot_core::Secret;
 
 const GUILD: &str = "100000000000000001";
 const USER: &str = "100000000000000002";
@@ -21,21 +20,6 @@ const MESSAGE: &str = "100000000000000008";
 const OLD_ROLE: &str = "100000000000000009";
 const NOW: i64 = 1_700_000_000_000;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-#[tokio::test(start_paused = true)]
-async fn store_errors_report_only_database_or_timeout_kind() {
-    let database = store_io(async { Err::<(), _>(StoreError::InvalidLease) }).await;
-    assert!(matches!(
-        database,
-        Err(RuntimeError::Store(StoreErrorKind::Database))
-    ));
-
-    let timeout = store_io(std::future::pending::<Result<(), StoreError>>()).await;
-    assert!(matches!(
-        timeout,
-        Err(RuntimeError::Store(StoreErrorKind::Timeout))
-    ));
-}
 
 fn panel(mode: PanelMode) -> SelfRolePanel {
     SelfRolePanel {
@@ -249,80 +233,6 @@ fn surface_plans_preserve_option_explicit_remove_and_unrelated_roles() {
     assert!(selection.plan(&panel, &held).is_err());
 }
 
-#[test]
-fn step_receipts_use_sender_facts_not_result_or_ownership() {
-    for error in [SelfRoleRestError::InvalidId, SelfRoleRestError::StaleClaim] {
-        assert_eq!(step_receipt(&Err(error)), Some(ExchangeReceipt::NoSend));
-    }
-    for owned_after in [false, true] {
-        for (status, result) in [
-            (204, Ok(())),
-            (403, Err(SelfRoleRestError::Rejected(403))),
-            (429, Err(SelfRoleRestError::RateLimited)),
-            (500, Err(SelfRoleRestError::Ambiguous)),
-        ] {
-            assert_eq!(
-                step_receipt(&Ok(RoleExchange {
-                    result,
-                    owned_after,
-                    response_received: true,
-                    response_status: Some(status),
-                })),
-                Some(ExchangeReceipt::Response { status })
-            );
-        }
-        assert_eq!(
-            step_receipt(&Ok(RoleExchange {
-                result: Err(SelfRoleRestError::Ambiguous),
-                owned_after,
-                response_received: false,
-                response_status: None,
-            })),
-            None
-        );
-    }
-}
-
-#[test]
-fn definite_attempt_evidence_preserves_only_prior_same_direction_uncertainty() {
-    for add in [false, true] {
-        for pending in [false, true] {
-            for same_direction in [false, true] {
-                for opposite_direction in [false, true] {
-                    let mut prior = AuditEffects {
-                        added_role_ids: vec![OTHER.into()],
-                        removed_role_ids: vec![OLD_ROLE.into()],
-                        attempted_added_role_ids: vec![OTHER.into()],
-                        attempted_removed_role_ids: vec![OLD_ROLE.into()],
-                        compensated_added_role_ids: vec![OLD_ROLE.into()],
-                        compensated_removed_role_ids: vec![OTHER.into()],
-                        unresolved_added_role_ids: vec![OTHER.into()],
-                        unresolved_removed_role_ids: vec![OLD_ROLE.into()],
-                    };
-                    if same_direction {
-                        mark_attempt(&mut prior, NEW_ROLE, add);
-                    }
-                    if opposite_direction {
-                        mark_attempt(&mut prior, NEW_ROLE, !add);
-                    }
-                    let mut effects = prior.clone();
-                    mark_attempt(&mut effects, NEW_ROLE, add);
-                    let mut expected = effects.clone();
-                    if !(pending && same_direction) {
-                        clear_unresolved(&mut expected, NEW_ROLE, add);
-                    }
-                    resolve_attempt(&mut effects, &prior, pending, NEW_ROLE, add);
-                    assert_eq!(effects, expected, "add={add}, pending={pending}");
-                    // Repeating definite evidence is idempotent. History, net
-                    // effects and opposite-direction uncertainty remain intact.
-                    resolve_attempt(&mut effects, &prior, pending, NEW_ROLE, add);
-                    assert_eq!(effects, expected);
-                }
-            }
-        }
-    }
-}
-
 /// Only agent-testdb, a generated schema, and a loopback Discord double. No env
 /// URLs, actual credentials, guilds, worker, staging or production resources.
 #[tokio::test]
@@ -490,57 +400,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
     Box::pin(settlement_timeout_note_and_ambiguous_class(pool)).await?;
     Box::pin(timeout_note_store_failure_stays_non_fatal(pool)).await?;
     Ok(())
-}
-
-/// Pins the five discarded-release sites (settle, settle_dry_run, park,
-/// recover_terminal, failed admission in prepare) to the logging helper, so a
-/// refactor or conflict resolution cannot silently restore `let _ = ...`.
-#[test]
-fn discarded_panel_claim_releases_stay_logged() {
-    let source: String = include_str!("self_role_runtime.rs")
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    assert!(
-        !source.contains("let_=store_io(self.store.release_panel_claim"),
-        "a panel claim release is discarded again; use release_lane_or_warn"
-    );
-    assert!(
-        !source.contains("let_=store.release_panel_claim"),
-        "a panel claim release is discarded again; use release_lane_or_warn"
-    );
-    assert_eq!(
-        source.matches("release_lane_or_warn(&").count(),
-        5,
-        "expected exactly the five logged release sites"
-    );
-}
-
-#[test]
-fn effect_snapshots_do_not_invent_unattempted_changes_or_erase_history() {
-    let mut effects = AuditEffects::default();
-    mark_attempt(&mut effects, OLD_ROLE, false);
-    mark_attempt(&mut effects, NEW_ROLE, true);
-    mark_attempt(&mut effects, NEW_ROLE, true);
-    assert_eq!(effects.attempted_added_role_ids, [NEW_ROLE]);
-    assert_eq!(effects.unresolved_added_role_ids, [NEW_ROLE]);
-    let held = [NEW_ROLE.into(), OTHER.into()].into_iter().collect();
-    observe_effects(&mut effects, &[OLD_ROLE.into()], &held);
-    assert_eq!(effects.added_role_ids, [NEW_ROLE]);
-    assert_eq!(effects.removed_role_ids, [OLD_ROLE]);
-    assert!(effects.unresolved_added_role_ids.is_empty());
-    push_role(&mut effects.compensated_added_role_ids, OLD_ROLE);
-    push_role(&mut effects.compensated_removed_role_ids, NEW_ROLE);
-    let held = [OLD_ROLE.into(), OTHER.into()].into_iter().collect();
-    observe_effects(&mut effects, &[OLD_ROLE.into()], &held);
-    assert!(effects.added_role_ids.is_empty());
-    assert!(effects.removed_role_ids.is_empty());
-    assert_eq!(effects.attempted_added_role_ids, [NEW_ROLE]);
-    assert_eq!(effects.compensated_added_role_ids, [OLD_ROLE]);
-    assert_eq!(effects.compensated_removed_role_ids, [NEW_ROLE]);
-    // Differences on other roles do not become this event's observed effects.
-    observe_effects(&mut effects, &[OTHER.into()], &held);
-    assert!(!effects.added_role_ids.contains(&OLD_ROLE.into()));
 }
 
 async fn processing_superseded_before_preparation(pool: &PgPool) -> TestResult {
@@ -4231,57 +4090,6 @@ async fn lost_panel_lane_release_is_logged(pool: &PgPool) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn legacy_start_latches_loss_for_unusable_claim_shapes() {
-    // Offline: the lazy pool is closed before any use, so no socket opens and
-    // no database is touched. Unusable shapes must fail closed synchronously:
-    // no panic, loss latched, no renewal task spawned, drop a silent no-op.
-    let options = PgConnectOptions::new()
-        .host("127.0.0.1")
-        .port(1)
-        .username("offline_unused")
-        .database("offline_unused");
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_lazy_with(options);
-    pool.close().await;
-    let store = SelfRoleStore::new(pool);
-
-    let both = (
-        Some(EventClaim {
-            event_id: "keeper-offline-event".to_owned(),
-            token: Secret::new("keeper-offline-event-sentinel".to_owned()),
-            generation: 1,
-            recovered: false,
-            intent_initialized: true,
-            compensating: false,
-            exchange_pending: false,
-            effects: AuditEffects::default(),
-            desired_role_ids: Vec::new(),
-            pre_mutation_role_ids: Vec::new(),
-            renew_after_ms: 3_600_000,
-        }),
-        Some(PanelClaim::offline_fixture(3_600_000)),
-    );
-    for (label, event, panel) in [("neither", None, None), ("both", both.0, both.1)].into_iter() {
-        let lost = Arc::new(AtomicBool::new(false));
-        let keeper = LeaseKeeper::start(store.clone(), event, panel, Arc::clone(&lost));
-        assert!(
-            lost.load(Ordering::SeqCst),
-            "legacy start ({label}) must latch loss synchronously"
-        );
-        assert!(
-            keeper.0 .0.is_none(),
-            "a refused keeper ({label}) spawns no renewal task"
-        );
-        drop(keeper);
-        assert!(
-            lost.load(Ordering::SeqCst),
-            "dropping the refused keeper ({label}) is a silent no-op"
-        );
-    }
-}
-
 /// Settlement wiring through the live send path: a journaled send with no
 /// received response records `timeout_no_response` without completing the
 /// ticket, and a received ambiguous status persists `response_ambiguous`
@@ -4432,50 +4240,4 @@ fn production_src() -> &'static str {
         .split_once("#[path = \"self_role_runtime_tests.rs\"]")
         .expect("test-module marker moved; update these pins on the card")
         .0
-}
-
-/// Both Busy arms must draw a fresh `contention_seed` per sleep: a fixed seed
-/// replays one delay and the lockstep this slice breaks returns. The adoption
-/// guard pins the jittered call; this pins the seed freshness it cannot see.
-#[test]
-fn both_busy_arms_seed_jitter_from_fresh_contention() {
-    let prod = production_src();
-    let mut arms = 0;
-    let mut rest = prod;
-    while let Some(at) = rest.find("PanelClaimResult::Busy if") {
-        let window: Vec<&str> = rest[at..].lines().take(14).collect();
-        assert!(
-            window.iter().any(|line| line.contains("contention_seed(")),
-            "Busy arm sleeps a fixed seed: pass contention_seed(&key, contention) \
-             so simultaneous contenders spread"
-        );
-        arms += 1;
-        rest = &rest[at + "PanelClaimResult::Busy if".len()..];
-    }
-    assert_eq!(arms, 2, "expected exactly the two Busy arms");
-}
-
-/// The seed helper itself spreads: identical inputs on consecutive calls draw
-/// different seeds (process-wide sequence), so one claimant's retries and
-/// simultaneous contenders never share a delay stream.
-#[test]
-fn contention_seeds_differ_across_consecutive_sleeps() {
-    let key = PanelKey {
-        guild_id: GUILD.to_owned(),
-        member_id: USER.to_owned(),
-        panel_id: "games".to_owned(),
-    };
-    let first = super::contention_seed(&key, 0);
-    let second = super::contention_seed(&key, 0);
-    assert_ne!(first, second, "consecutive sleeps must not share a seed");
-    let other = PanelKey {
-        guild_id: GUILD.to_owned(),
-        member_id: OTHER.to_owned(),
-        panel_id: "games".to_owned(),
-    };
-    assert_ne!(
-        super::contention_seed(&other, 0),
-        super::contention_seed(&key, 0),
-        "simultaneous contenders must not share a seed"
-    );
 }

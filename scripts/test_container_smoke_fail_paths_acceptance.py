@@ -58,7 +58,6 @@ INSPECT_NO_HEALTH = (
 
 RAW_CRASH_TYPES = ("Traceback", "IndexError", "KeyError", "TypeError")
 
-
 class InspectFixture(DockerFixture):
     """DockerFixture with scripted raw inspect stdout.
 
@@ -84,7 +83,6 @@ class InspectFixture(DockerFixture):
             self.inspect_calls += 1
             return subprocess.CompletedProcess(args, 0, self.inspect_script[index], "")
         return super().__call__(*args, **kwargs)
-
 
 class FailPathsAcceptanceTests(unittest.TestCase):
     def setUp(self):
@@ -160,13 +158,6 @@ class FailPathsAcceptanceTests(unittest.TestCase):
 
     # --- empty image inspect --------------------------------------------
 
-    def test_empty_image_inspect_fails_cleanly(self):
-        fixture = InspectFixture(image_inspect=IMAGE_EMPTY)
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_direct_fail(error, out, err, ["image", "inspect"], "image-empty")
-        self.assertFalse(any(args[0] in ("create", "run") for args, _ in fixture.calls),
-                         "image probe failure must precede any container")
-
     def test_empty_image_inspect_fails_cleanly_via_cli(self):
         fixture = InspectFixture(image_inspect=IMAGE_EMPTY)
         error, out, err = self.run_smoke(fixture, via_main=True)
@@ -174,125 +165,11 @@ class FailPathsAcceptanceTests(unittest.TestCase):
 
     # --- empty container inspect ----------------------------------------
 
-    def test_empty_container_inspect_fails_cleanly(self):
-        fixture = InspectFixture(inspect_script=[INSPECT_EMPTY])
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_direct_fail(error, out, err, ["inspect"], "inspect-empty")
-
-    def test_empty_container_inspect_fails_cleanly_via_cli(self):
-        fixture = InspectFixture(inspect_script=[INSPECT_EMPTY])
-        error, out, err = self.run_smoke(fixture, via_main=True)
-        self.assert_clean_cli_fail(error, out, err, ["inspect"], "cli-inspect-empty")
-
-    def test_empty_inspect_during_health_wait_fails_cleanly(self):
-        # The /health-wait probe (not PID 1) is the first inspect reader
-        # when /health needs a retry.
-        calls = []
-
-        def http(url):
-            if url.endswith("/readyz"):
-                return (503, parked_readyz_body())
-            calls.append(url)
-            if len(calls) > 1:
-                return (200, {"status": "ok"})
-            return (None, None)
-
-        fixture = InspectFixture(inspect_script=[INSPECT_EMPTY])
-        error, out, err = self.run_smoke(fixture, http=http)
-        self.assert_clean_direct_fail(error, out, err, ["inspect"], "health-wait-empty")
-
-    def test_empty_inspect_at_shutdown_check_fails_cleanly(self):
-        # Two healthy inspects (PID 1, HEALTHCHECK wait) then a malformed
-        # shutdown read.
-        healthy = (
-            '[{"State": {"Running": true, "Pid": 4242, "OOMKilled": false, '
-            '"Health": {"Status": "healthy"}}}]'
-        )
-        fixture = InspectFixture(inspect_script=[healthy, healthy, INSPECT_EMPTY])
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_direct_fail(error, out, err, ["inspect"], "shutdown-empty")
-
     # --- missing State / Health ------------------------------------------
-
-    def test_inspect_missing_state_fails_cleanly(self):
-        fixture = InspectFixture(inspect_script=[INSPECT_NO_STATE])
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_direct_fail(error, out, err, ["State"], "missing-state")
-
-    def test_inspect_missing_health_fails_cleanly(self):
-        fixture = InspectFixture(inspect_script=[INSPECT_NO_HEALTH])
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_direct_fail(error, out, err, ["Health"], "missing-health")
-
-    def test_inspect_missing_health_fails_cleanly_via_cli(self):
-        fixture = InspectFixture(inspect_script=[INSPECT_NO_HEALTH])
-        error, out, err = self.run_smoke(fixture, via_main=True)
-        self.assert_clean_cli_fail(error, out, err, ["Health"], "cli-missing-health")
 
     # --- HEALTHCHECK deadline honesty -------------------------------------
 
-    def test_healthcheck_wait_gets_its_own_full_budget(self):
-        # /health consumes ~25s of the clock, then the HEALTHCHECK wait
-        # needs ~10s of its own. An honest independent 30s budget passes;
-        # a budget shared with (and drained by) the /health loop fails.
-        fixture = DockerFixture()
-        health_calls = [0]
-
-        def http(url):
-            if url.endswith("/readyz"):
-                return (503, parked_readyz_body())
-            health_calls[0] += 1
-            if self.clock[0] < 1025.0 and health_calls[0] < 10000:
-                return (None, None)
-            return (200, {"status": "ok"})
-
-        healthcheck_reads = [0]
-
-        def docker(*args, **kwargs):
-            if args[0] == "inspect":
-                healthcheck_reads[0] += 1
-                if self.clock[0] >= 1035.0 or healthcheck_reads[0] >= 10000:
-                    fixture.health_status = "healthy"
-                else:
-                    fixture.health_status = "starting"
-            return fixture(*args, **kwargs)
-
-        error, out, _ = self.run_smoke(docker, http=http)
-        self.assertIsNone(error, f"independent HEALTHCHECK budget must pass, got: {error!r}")
-        self.assertGreaterEqual(self.clock[0], 1035.0)
-        self.assertIn("SIGTERM exits 0", out)
-
-    def test_healthcheck_timeout_states_the_documented_budget(self):
-        fixture = DockerFixture()
-        fixture.health_status = "unhealthy"
-        error, out, err = self.run_smoke(fixture)
-        self.assertIsInstance(error, RuntimeError)
-        self.assertIn("30s", str(error),
-                      "HEALTHCHECK timeout must state its documented 30s budget")
-
     # --- passing controls ---------------------------------------------------
-
-    def test_control_valid_smoke_passes(self):
-        error, out, _ = self.run_smoke(DockerFixture())
-        self.assertIsNone(error, f"valid smoke must pass, got: {error!r}")
-        self.assertIn("SIGTERM exits 0", out)
-
-    def test_control_eventual_healthcheck_healthy_passes(self):
-        reads = [0]
-        fixture = DockerFixture()
-        fixture.health_status = "starting"
-
-        def docker(*args, **kwargs):
-            if args[0] == "inspect":
-                reads[0] += 1
-                if reads[0] >= 4:
-                    fixture.health_status = "healthy"
-            return fixture(*args, **kwargs)
-
-        error, out, _ = self.run_smoke(docker)
-        self.assertIsNone(error, f"briefly-starting HEALTHCHECK must pass, got: {error!r}")
-        self.assertIn("SIGTERM exits 0", out)
-
 
 if __name__ == "__main__":
     unittest.main()

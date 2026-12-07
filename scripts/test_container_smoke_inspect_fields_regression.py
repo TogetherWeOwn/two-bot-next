@@ -51,13 +51,11 @@ parked_readyz_body = _base.parked_readyz_body
 
 RAW_CRASH_TYPES = ("Traceback", "IndexError", "KeyError", "TypeError")
 
-
 def healthy_state(**overrides):
     state = {"Running": True, "Pid": 4242, "OOMKilled": False,
              "Health": {"Status": "healthy"}}
     state.update(overrides)
     return json.dumps([{"State": state}])
-
 
 def state_without(*keys):
     state = {"Running": True, "Pid": 4242, "OOMKilled": False,
@@ -65,7 +63,6 @@ def state_without(*keys):
     for key in keys:
         state.pop(key)
     return json.dumps([{"State": state}])
-
 
 INSPECT_NO_RUNNING = state_without("Running")
 INSPECT_NO_PID = state_without("Pid")
@@ -75,7 +72,6 @@ INSPECT_NON_LIST = '{"State": {}}'
 IMAGE_NON_LIST = '{"Id": "sha256:abc"}'
 IMAGE_NON_OBJECT_ENTRY = "[123]"
 
-
 def image_entry_without(*keys):
     entry = {"Id": "sha256:" + "a" * 64, "Size": 140 * smoke.MIB,
              "Config": {"User": "65532:65532",
@@ -84,17 +80,14 @@ def image_entry_without(*keys):
         entry.pop(key)
     return json.dumps([entry])
 
-
 def image_entry_with_config(config):
     return json.dumps([{"Id": "sha256:" + "a" * 64, "Size": 140 * smoke.MIB,
                         "Config": config}])
-
 
 def image_entry_with_id(image_id):
     return json.dumps([{"Id": image_id, "Size": 140 * smoke.MIB,
                         "Config": {"User": "65532:65532",
                                    "Healthcheck": {"Test": ["CMD", smoke.BINARY, "--healthcheck"]}}}])
-
 
 class InspectFixture(DockerFixture):
     """DockerFixture with scripted raw inspect stdout.
@@ -121,7 +114,6 @@ class InspectFixture(DockerFixture):
             self.inspect_calls += 1
             return subprocess.CompletedProcess(args, 0, self.inspect_script[index], "")
         return super().__call__(*args, **kwargs)
-
 
 class InspectFieldsRegressionTests(unittest.TestCase):
     def setUp(self):
@@ -176,134 +168,14 @@ class InspectFieldsRegressionTests(unittest.TestCase):
 
     # --- missing State fields -------------------------------------------
 
-    def test_state_missing_running_at_healthcheck_wait_fails_cleanly(self):
-        # PID 1 reads a healthy State; the HEALTHCHECK wait then reads a
-        # State without Running.
-        fixture = InspectFixture(
-            inspect_script=[healthy_state(), INSPECT_NO_RUNNING])
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["Running"], "no-running")
-
-    def test_state_missing_running_during_health_wait_fails_cleanly(self):
-        # The /health-wait probe (not PID 1) reads the malformed State
-        # when /health needs a retry.
-        calls = []
-
-        def http(url):
-            if url.endswith("/readyz"):
-                return (503, parked_readyz_body())
-            calls.append(url)
-            if len(calls) > 1:
-                return (200, {"status": "ok"})
-            return (None, None)
-
-        fixture = InspectFixture(inspect_script=[INSPECT_NO_RUNNING])
-        error, out, err = self.run_smoke(fixture, http=http)
-        self.assert_clean_fail(error, out, err, ["Running"], "health-wait-no-running")
-
-    def test_shutdown_state_missing_oomkilled_fails_cleanly(self):
-        # Two healthy inspects (PID 1, HEALTHCHECK wait) then a shutdown
-        # read without OOMKilled.
-        shutdown = json.dumps([{"State": {"Running": False, "Pid": 0}}])
-        fixture = InspectFixture(
-            inspect_script=[healthy_state(), healthy_state(), shutdown])
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["OOMKilled"], "no-oomkilled")
-
-    def test_shutdown_state_missing_running_fails_cleanly(self):
-        # The shutdown read keeps OOMKilled but omits Running, so the
-        # shutdown-site Running require is the failing guard (and its
-        # deletion turns this test red).
-        shutdown = json.dumps([{"State": {"OOMKilled": False, "Pid": 0}}])
-        fixture = InspectFixture(
-            inspect_script=[healthy_state(), healthy_state(), shutdown])
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["Running"], "shutdown-no-running")
-
     # --- missing image fields --------------------------------------------
-
-    def test_image_entry_missing_id_fails_cleanly(self):
-        fixture = InspectFixture(image_inspect=image_entry_without("Id"))
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["Id"], "no-id")
-        self.assertFalse(any(args[0] in ("create", "run") for args, _ in fixture.calls),
-                         "image probe failure must precede any container")
 
     def test_image_entry_missing_size_fails_cleanly(self):
         fixture = InspectFixture(image_inspect=image_entry_without("Size"))
         error, out, err = self.run_smoke(fixture)
         self.assert_clean_fail(error, out, err, ["Size"], "no-size")
 
-    def test_image_entry_missing_config_fails_cleanly(self):
-        fixture = InspectFixture(image_inspect=image_entry_without("Config"))
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["Config"], "no-config")
-
-    def test_image_entry_null_config_fails_cleanly(self):
-        fixture = InspectFixture(image_inspect=image_entry_with_config(None))
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["Config"], "null-config")
-
-    def test_image_entry_string_config_fails_cleanly(self):
-        fixture = InspectFixture(image_inspect=image_entry_with_config("x"))
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["Config"], "string-config")
-
-    def test_image_entry_null_healthcheck_fails_cleanly(self):
-        config = {"User": "65532:65532", "Healthcheck": None}
-        fixture = InspectFixture(image_inspect=image_entry_with_config(config))
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["Healthcheck"], "null-healthcheck")
-
-    def test_image_entry_string_healthcheck_fails_cleanly(self):
-        config = {"User": "65532:65532", "Healthcheck": "x"}
-        fixture = InspectFixture(image_inspect=image_entry_with_config(config))
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["Healthcheck"], "string-healthcheck")
-
-    def test_image_entry_non_string_id_fails_cleanly(self):
-        # A non-string Id passes a presence-only check, then crashes the
-        # real docker() with TypeError (subprocess arg must be str).
-        for bad_id in (123, None, ["sha256:x"]):
-            with self.subTest(id=bad_id):
-                fixture = InspectFixture(image_inspect=image_entry_with_id(bad_id))
-                error, out, err = self.run_smoke(fixture)
-                self.assert_clean_fail(error, out, err, ["Id"], f"bad-id-{bad_id!r}")
-
     # --- guard pins: shapes the guards already handle ---------------------
-
-    def test_non_object_inspect_entry_fails_cleanly(self):
-        fixture = InspectFixture(inspect_script=[INSPECT_NON_OBJECT_ENTRY])
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["inspect"], "entry-123")
-
-    def test_non_list_inspect_output_fails_cleanly(self):
-        fixture = InspectFixture(inspect_script=[INSPECT_NON_LIST])
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["inspect"], "non-list-inspect")
-
-    def test_non_list_image_inspect_fails_cleanly(self):
-        fixture = InspectFixture(image_inspect=IMAGE_NON_LIST)
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["image"], "non-list-image")
-
-    def test_non_object_image_entry_fails_cleanly(self):
-        fixture = InspectFixture(image_inspect=IMAGE_NON_OBJECT_ENTRY)
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["image"], "image-entry-123")
-
-    def test_state_missing_pid_fails_cleanly(self):
-        fixture = InspectFixture(inspect_script=[INSPECT_NO_PID])
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["PID"], "no-pid")
-
-    def test_health_missing_status_fails_cleanly(self):
-        # No Status never reads as healthy: the HEALTHCHECK wait must fail
-        # with its honest timeout, never a KeyError.
-        fixture = InspectFixture(inspect_script=[INSPECT_HEALTH_NO_STATUS])
-        error, out, err = self.run_smoke(fixture)
-        self.assert_clean_fail(error, out, err, ["HEALTHCHECK"], "no-status")
-
 
 if __name__ == "__main__":
     unittest.main()

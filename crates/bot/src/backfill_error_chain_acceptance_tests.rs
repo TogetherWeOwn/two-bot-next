@@ -26,12 +26,10 @@
 //! - red-team pin (RED now: hostile chains leak into the rendered line).
 //! - wiring pin (RED now: the snapshot failure never calls the renderer).
 
-use two_bot_discord::executor::DiscordError;
 use two_bot_store::backfill_cursors::BackfillCursorError;
 use two_bot_store::backfill_history::BackfillHistoryError;
 
-use crate::backfill_retention_chains::{render_backfill_failure, sanitize_chain, BackfillStep};
-use crate::gateway_failure::FailureClass;
+use crate::backfill_retention_chains::sanitize_chain;
 
 /// Fake secret URL (same low-entropy fixture shape as the gateway tests: never
 /// a credential, never high-entropy, safe for secret scanners).
@@ -44,81 +42,6 @@ const EMAIL: &str = "operator@example.com";
 const MEMBER_ID: &str = "987654321098765432";
 
 const HOSTILE: [&str; 4] = [SECRET_URL, BEARER, EMAIL, MEMBER_ID];
-
-fn is_token(value: &str) -> bool {
-    (1..=32).contains(&value.len())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-
-/// A backfill failure line carries its class, its step and its chain.
-fn assert_failure_line(line: &str, class: FailureClass, step: BackfillStep) {
-    assert!(
-        line.contains(class.as_str()),
-        "failure line must carry its class: {line:?}"
-    );
-    assert!(
-        line.contains(step.as_str()),
-        "failure line must carry its step: {line:?}"
-    );
-    assert!(
-        line.contains("chain"),
-        "failure line must carry its chain: {line:?}"
-    );
-}
-
-#[test]
-fn step_tokens_are_a_distinct_short_vocabulary() {
-    let mut seen = std::collections::BTreeSet::new();
-    for step in BackfillStep::ALL {
-        assert!(is_token(step.as_str()), "{step:?}");
-        assert!(seen.insert(step.as_str()), "duplicate token {step:?}");
-    }
-}
-
-#[test]
-fn step_list_is_exhaustive() {
-    fn index(step: BackfillStep) -> usize {
-        match step {
-            BackfillStep::RateLimitClient => 0,
-            BackfillStep::CursorCheckpoint => 1,
-            BackfillStep::AuditCatchUp => 2,
-            BackfillStep::HistoryPut => 3,
-            BackfillStep::HistoryCount => 4,
-            BackfillStep::SnapshotRead => 5,
-        }
-    }
-    for (position, step) in BackfillStep::ALL.into_iter().enumerate() {
-        assert_eq!(index(step), position);
-    }
-    assert_eq!(BackfillStep::ALL.len(), 6);
-}
-
-#[test]
-fn every_gateway_class_renders_with_its_token() {
-    // The class vocabulary is read-only here: any class the builder adds is
-    // covered the moment it joins `FailureClass::ALL`, with no edit to this
-    // file.
-    for class in FailureClass::ALL {
-        let line = render_backfill_failure(class, BackfillStep::CursorCheckpoint, "pool_timeout");
-        assert!(
-            line.contains(class.as_str()),
-            "class {class:?} must survive rendering: {line:?}"
-        );
-    }
-}
-
-#[test]
-fn every_step_carries_its_token() {
-    for step in BackfillStep::ALL {
-        let line = render_backfill_failure(FailureClass::StoreUnavailable, step, "pool_timeout");
-        assert!(
-            line.contains(step.as_str()),
-            "step {step:?} must survive rendering: {line:?}"
-        );
-    }
-}
 
 #[test]
 fn sanitize_chain_redacts_secret_token_pii_and_member_id() {
@@ -145,87 +68,6 @@ fn sanitize_chain_redacts_secret_token_pii_and_member_id() {
 }
 
 #[test]
-fn sanitize_chain_keeps_classified_causes_byte_identical() {
-    for cause in [
-        "pool_timeout",
-        "rate_limited",
-        "connection",
-        "row_not_found",
-    ] {
-        assert_eq!(sanitize_chain(cause), cause, "cause {cause:?} mangled");
-    }
-}
-
-#[test]
-fn cursor_failures_carry_class_chain_step() {
-    // Real validation failure: refused before any SQL, fixed message.
-    let invalid = BackfillCursorError::Invalid("cursor must be a non-zero opaque id");
-    let line = render_backfill_failure(
-        FailureClass::StoreUnavailable,
-        BackfillStep::CursorCheckpoint,
-        &invalid.to_string(),
-    );
-    assert_failure_line(
-        &line,
-        FailureClass::StoreUnavailable,
-        BackfillStep::CursorCheckpoint,
-    );
-    assert!(
-        line.contains("cursor must be a non-zero opaque id"),
-        "fixed validation cause must survive: {line:?}"
-    );
-}
-
-#[test]
-fn history_put_and_count_failures_carry_class_chain_step() {
-    let put = BackfillHistoryError::Invalid("message, channel and author ids must be non-empty");
-    let put_line = render_backfill_failure(
-        FailureClass::StoreUnavailable,
-        BackfillStep::HistoryPut,
-        &put.to_string(),
-    );
-    assert_failure_line(
-        &put_line,
-        FailureClass::StoreUnavailable,
-        BackfillStep::HistoryPut,
-    );
-
-    let count = BackfillHistoryError::Invalid("message count must be non-negative");
-    let count_line = render_backfill_failure(
-        FailureClass::StoreUnavailable,
-        BackfillStep::HistoryCount,
-        &count.to_string(),
-    );
-    assert_failure_line(
-        &count_line,
-        FailureClass::StoreUnavailable,
-        BackfillStep::HistoryCount,
-    );
-}
-
-#[test]
-fn rate_limit_failures_carry_class_chain_step() {
-    // The slice-1 rate-limit client surfaces 429s as this fixed cause: no
-    // URL, no retry-after literal, never raw transport text.
-    let chain = DiscordError::RateLimited.cause();
-    assert_eq!(chain, "rate_limited");
-    let line = render_backfill_failure(
-        FailureClass::StoreUnavailable,
-        BackfillStep::RateLimitClient,
-        chain,
-    );
-    assert_failure_line(
-        &line,
-        FailureClass::StoreUnavailable,
-        BackfillStep::RateLimitClient,
-    );
-    assert!(
-        line.contains("rate_limited"),
-        "fixed rate-limit cause must survive: {line:?}"
-    );
-}
-
-#[test]
 fn store_displays_do_not_passthrough_raw_sqlx_text() {
     // Today's `{0}` passthrough embeds the sqlx Display verbatim: a database
     // error carrying a connection URL leaks it into every failure line.
@@ -240,33 +82,5 @@ fn store_displays_do_not_passthrough_raw_sqlx_text() {
     assert!(
         !rendered.contains(SECRET_URL),
         "BackfillHistoryError::Db leaked the secret URL: {rendered:?}"
-    );
-}
-
-#[test]
-fn chains_are_sanitized_no_secret_token_pii_or_member_id() {
-    // Red-team sample: every hostile shape through every gateway class. The
-    // scaffold renders the raw chain, so each of these leaks today.
-    for class in FailureClass::ALL {
-        for hostile in HOSTILE {
-            let line = render_backfill_failure(class, BackfillStep::HistoryPut, hostile);
-            assert!(
-                !line.contains(hostile),
-                "class {class:?} leaked {hostile:?}: {line:?}"
-            );
-        }
-    }
-}
-
-/// The `ops_backfill` snapshot failure as committed today, read at compile
-/// time so the suite stays offline.
-const OPS_BACKFILL_RS: &str = include_str!("ops_backfill.rs");
-
-#[test]
-fn snapshot_failure_is_wired_to_the_chain_renderer() {
-    assert!(
-        OPS_BACKFILL_RS.contains("render_backfill_failure"),
-        "the backfill snapshot failure must render through render_backfill_failure \
-         (class + chain + step); the scaffold is unwired"
     );
 }

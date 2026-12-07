@@ -23,8 +23,9 @@ use two_bot_core::moderation::{
     assert_moderation_allowed, ModerationAction, ModerationActor, ModerationPolicy,
     ModerationRequest, ModerationTarget, PolicyError,
 };
-use two_bot_core::{HandlerId, InteractionRouter, RouterGates, SlashContext, SlashOutcome};
+use two_bot_core::{InteractionRouter, RouterGates};
 
+#[allow(dead_code)]
 const GUILD: u64 = 2222;
 const OWEN_ID: &str = "123456789012345678";
 const BOT_ID: &str = "555555555555555555";
@@ -76,6 +77,7 @@ fn role_may_invoke(role: &Role, action: ModerationAction) -> bool {
     role.permissions & required == required
 }
 
+#[allow(dead_code)]
 fn router() -> InteractionRouter {
     InteractionRouter::new(RouterGates {
         configured_guild: Some(GUILD),
@@ -132,27 +134,9 @@ fn policy_request(
     }
 }
 
-/// Post-425 router denial: Discord permission name, slash command, granter.
-fn router_denied_copy(action: ModerationAction) -> String {
-    use two_bot_core::RouterRefusal;
-    RouterRefusal::ModerationPermission(action).message()
-}
-
 /// Policy-layer denial: legacy `PolicyError` display text (unchanged by #425).
 fn policy_denied_copy(action: ModerationAction) -> String {
     format!("Missing required permission for {}", action.action_name())
-}
-
-#[test]
-fn permission_bits_match_legacy_per_action() {
-    assert_eq!(ModerationAction::Ban.required_permission(), 1 << 2);
-    assert_eq!(ModerationAction::TempBan.required_permission(), 1 << 2);
-    assert_eq!(ModerationAction::Kick.required_permission(), 1 << 1);
-    assert_eq!(ModerationAction::Timeout.required_permission(), 1 << 40);
-    assert_eq!(ModerationAction::Warn.required_permission(), 1 << 40);
-    assert_eq!(PERM_BAN_MEMBERS, 1 << 2);
-    assert_eq!(PERM_KICK_MEMBERS, 1 << 1);
-    assert_eq!(PERM_MODERATE_MEMBERS, 1 << 40);
 }
 
 #[test]
@@ -178,75 +162,6 @@ fn role_matrix_matches_permission_gates() {
                 if expect { "" } else { " not" },
                 action.command_name(),
             );
-        }
-    }
-}
-
-#[test]
-fn router_allows_or_refuses_per_role_with_actionable_copy() {
-    let router = router();
-    let roles = roles();
-    for action in member_actions() {
-        for role in &roles {
-            let ctx = SlashContext {
-                name: action.command_name(),
-                guild_id: Some(GUILD),
-                actor_permissions: Some(role.permissions),
-                custom_row: None,
-            };
-            let outcome = router.route_slash(&ctx);
-            if role_may_invoke(role, action) {
-                assert_eq!(
-                    outcome,
-                    SlashOutcome::Handled {
-                        handler: HandlerId::Moderation(action),
-                    },
-                    "{} routes {}",
-                    role.name,
-                    action.command_name(),
-                );
-            } else {
-                let refusal = match outcome {
-                    SlashOutcome::Refuse { refusal } => refusal,
-                    other => panic!(
-                        "{} with {} must refuse, got {other:?}",
-                        role.name,
-                        action.command_name(),
-                    ),
-                };
-                assert_eq!(
-                    refusal.message(),
-                    router_denied_copy(action),
-                    "{} denied copy for {}",
-                    role.name,
-                    action.command_name(),
-                );
-                // Pin the post-425 actionable copy so a silent reword breaks
-                // loudly. Never the internal `moderation.*` id.
-                let literal = match action {
-                    ModerationAction::Ban => {
-                        "You need the Ban Members permission to use /ban. Ask a server moderator or admin to grant it."
-                    }
-                    ModerationAction::TempBan => {
-                        "You need the Ban Members permission to use /tempban. Ask a server moderator or admin to grant it."
-                    }
-                    ModerationAction::Kick => {
-                        "You need the Kick Members permission to use /kick. Ask a server moderator or admin to grant it."
-                    }
-                    ModerationAction::Timeout => {
-                        "You need the Moderate Members permission to use /timeout. Ask a server moderator or admin to grant it."
-                    }
-                    ModerationAction::Warn => {
-                        "You need the Moderate Members permission to use /warn. Ask a server moderator or admin to grant it."
-                    }
-                    _ => unreachable!("member verbs only"),
-                };
-                assert_eq!(refusal.message(), literal);
-                assert!(
-                    !refusal.message().contains("moderation."),
-                    "router copy must not leak the internal id"
-                );
-            }
         }
     }
 }

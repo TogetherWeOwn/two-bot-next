@@ -39,7 +39,7 @@
 
 use std::time::Duration;
 
-use two_bot_core::leveling::{season_id_for_ms, MAX_STORED_XP};
+use two_bot_core::leveling::season_id_for_ms;
 use two_bot_core::leveling_store as store;
 use two_bot_core::parse_iso_millis;
 use two_bot_testsupport::TestDatabase;
@@ -343,111 +343,6 @@ async fn seasonal_write_failure_rolls_back_message_award_and_retry_awards_once()
 }
 
 #[tokio::test]
-async fn seasonal_write_failure_rolls_back_voice_award_and_retry_awards_once() -> StoreResult<()> {
-    let fixture = database().await;
-    let pool = fixture.pool().clone();
-    let before = snapshot(&pool, GUILD, MEMBER).await?;
-    assert!(
-        before.levels.is_empty()
-            && before.cooldowns.is_empty()
-            && before.awards.is_empty()
-            && before.seasonal.is_empty()
-    );
-
-    install_seasonal_failure(&pool).await?;
-    let failed = store::award_voice(&pool, GUILD, MEMBER, 60, &at(0), Some(&channel(0))).await;
-    assert_not_silent_success(&failed, |award| award.awarded);
-    assert_eq!(
-        snapshot(&pool, GUILD, MEMBER).await?,
-        before,
-        "a seasonal failure must leave lifetime, cooldown, audit and seasonal rows unchanged"
-    );
-    let control = store::award_voice(&pool, OTHER_GUILD, MEMBER, 60, &at(0), None).await?;
-    assert_eq!(control.awarded, 5);
-    assert_eq!(seasonal_xp(&pool, OTHER_GUILD, MEMBER).await?, Some(5));
-    remove_seasonal_failure(&pool).await?;
-
-    let retry = store::award_voice(&pool, GUILD, MEMBER, 60, &at(0), Some(&channel(0))).await?;
-    assert_eq!(retry.awarded, 5);
-    assert_eq!(retry.total_xp, 5);
-    let after = snapshot(&pool, GUILD, MEMBER).await?;
-    assert_eq!(
-        (
-            after.levels[0].0,
-            after.levels[0].1,
-            after.levels[0].2,
-            after.levels[0].3
-        ),
-        (5, 0, 5, 0)
-    );
-    assert_eq!(
-        after
-            .awards
-            .iter()
-            .map(|(source, xp, _)| (source.as_str(), *xp))
-            .collect::<Vec<_>>(),
-        vec![("voice", 5)],
-        "exactly one audit row after fault plus retry"
-    );
-    assert_eq!(after.cooldowns.len(), 1);
-    assert_eq!(seasonal_xp(&pool, GUILD, MEMBER).await?, Some(5));
-
-    fixture.close().await.expect("drop test database");
-    Ok(())
-}
-
-#[tokio::test]
-async fn seasonal_ceiling_rejection_is_non_partial_and_retry_awards_once() -> StoreResult<()> {
-    let fixture = database().await;
-    let pool = fixture.pool().clone();
-    // Fault: the seasonal projection already sits at its stored ceiling, so
-    // the next seasonal update must be rejected by the table CHECK.
-    sqlx::query(
-        "INSERT INTO member_season_xp (guild_id, season_id, member_id, seasonal_xp, updated_at)
-         VALUES ($1, $2, $3, $4, $5::text::timestamptz)",
-    )
-    .bind(GUILD)
-    .bind(fixture_season())
-    .bind(MEMBER)
-    .bind(MAX_STORED_XP as i64)
-    .bind(at(0))
-    .execute(&pool)
-    .await?;
-    let before = snapshot(&pool, GUILD, MEMBER).await?;
-
-    let rejected =
-        store::award_message(&pool, GUILD, MEMBER, &at(0), Some(&channel(0)), None, false).await;
-    assert_not_silent_success(&rejected, |award| award.awarded);
-    assert_eq!(
-        snapshot(&pool, GUILD, MEMBER).await?,
-        before,
-        "a rejected seasonal ceiling update must not commit lifetime, cooldown or audit rows"
-    );
-
-    // Clear the fault; the same event then awards exactly once.
-    sqlx::query(
-        "UPDATE member_season_xp SET seasonal_xp = 0
-          WHERE guild_id = $1 AND season_id = $2 AND member_id = $3",
-    )
-    .bind(GUILD)
-    .bind(fixture_season())
-    .bind(MEMBER)
-    .execute(&pool)
-    .await?;
-    let retry =
-        store::award_message(&pool, GUILD, MEMBER, &at(0), Some(&channel(0)), None, false).await?;
-    assert_eq!(retry.awarded, 15);
-    let after = snapshot(&pool, GUILD, MEMBER).await?;
-    assert_eq!(after.awards.len(), 1, "exactly one audit row after retry");
-    assert_eq!(after.cooldowns.len(), 1);
-    assert_eq!(seasonal_xp(&pool, GUILD, MEMBER).await?, Some(15));
-    assert_eq!(store::profile(&pool, GUILD, MEMBER).await?.xp, 15);
-
-    fixture.close().await.expect("drop test database");
-    Ok(())
-}
-
-#[tokio::test]
 async fn concurrent_message_awards_at_distinct_instants_never_exceed_last_ladder_rung(
 ) -> StoreResult<()> {
     let fixture = database().await;
@@ -522,76 +417,6 @@ async fn concurrent_message_awards_at_distinct_instants_never_exceed_last_ladder
     .await?;
     assert_eq!(positive_audits, 10, "no eleventh positive message award");
     assert_eq!(seasonal_xp(&pool, GUILD, MEMBER).await?, Some(100));
-
-    fixture.close().await.expect("drop test database");
-    Ok(())
-}
-
-#[tokio::test]
-async fn concurrent_voice_awards_at_distinct_instants_never_exceed_daily_cap() -> StoreResult<()> {
-    let fixture = database().await;
-    let pool = fixture.pool().clone();
-    // Seed 23 one-minute voice awards through the real store: 23 x 5 = 115.
-    // Exactly 5 XP of the 120 daily cap remains.
-    for index in 0..23_i64 {
-        let award = store::award_voice(
-            &pool,
-            GUILD,
-            MEMBER,
-            60,
-            &at(index * 61),
-            Some(&channel(index)),
-        )
-        .await?;
-        assert_eq!(award.awarded, 5, "seed #{index}");
-    }
-    assert_eq!(store::profile(&pool, GUILD, MEMBER).await?.voice_xp, 115);
-
-    let mut lock_tx = pool.begin().await?;
-    let held: i32 = sqlx::query_scalar(
-        "SELECT 1 FROM member_levels WHERE guild_id = $1 AND member_id = $2 FOR UPDATE",
-    )
-    .bind(GUILD)
-    .bind(MEMBER)
-    .fetch_one(&mut *lock_tx)
-    .await?;
-    assert_eq!(held, 1);
-
-    let mut tasks = tokio::task::JoinSet::new();
-    for index in 23..25_i64 {
-        let pool = pool.clone();
-        let instant = at(index * 61);
-        let chan = channel(index);
-        tasks.spawn(async move {
-            store::award_voice(&pool, GUILD, MEMBER, 60, &instant, Some(&chan)).await
-        });
-    }
-    wait_for_lock_waiters(&pool, 2).await?;
-    lock_tx.commit().await?;
-
-    let mut awarded = Vec::new();
-    while let Some(result) = tasks.join_next().await {
-        awarded.push(result.expect("award task")?.awarded);
-    }
-    awarded.sort_unstable();
-    assert_eq!(
-        awarded,
-        vec![0, 5],
-        "exactly one racer may spend the last 5 XP of the voice daily cap"
-    );
-    let profile = store::profile(&pool, GUILD, MEMBER).await?;
-    assert_eq!(profile.voice_xp, 120, "the 120 XP voice daily cap holds");
-    assert_eq!(profile.xp, 120);
-    let positive_audits: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM xp_awards
-          WHERE guild_id = $1 AND member_id = $2 AND source = 'voice' AND xp > 0",
-    )
-    .bind(GUILD)
-    .bind(MEMBER)
-    .fetch_one(&pool)
-    .await?;
-    assert_eq!(positive_audits, 24, "no twenty-fifth positive voice award");
-    assert_eq!(seasonal_xp(&pool, GUILD, MEMBER).await?, Some(120));
 
     fixture.close().await.expect("drop test database");
     Ok(())

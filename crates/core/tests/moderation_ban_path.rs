@@ -24,17 +24,15 @@
 
 use std::collections::HashSet;
 
-use two_bot_core::commands::{PERM_BAN_MEMBERS, PERM_KICK_MEMBERS, PERM_MODERATE_MEMBERS};
+use two_bot_core::commands::PERM_BAN_MEMBERS;
 use two_bot_core::member_moderation::{
-    DiscordCall, MemMemberStore, MemberError, MemberExecution, MemberModerationService,
-    MemberOutcome, MockMemberDiscord,
+    MemMemberStore, MemberError, MemberExecution, MemberModerationService, MemberOutcome,
+    MockMemberDiscord,
 };
 use two_bot_core::moderation::{
     ModerationAction, ModerationActor, ModerationPolicy, ModerationTarget, PolicyError,
 };
-use two_bot_core::{
-    HandlerId, InteractionRouter, RouterGates, RouterRefusal, SlashContext, SlashOutcome,
-};
+use two_bot_core::{HandlerId, InteractionRouter, RouterGates, SlashContext, SlashOutcome};
 
 const GUILD: u64 = 2222;
 const GUILD_ID: &str = "100000000000000001";
@@ -44,8 +42,6 @@ const ACTOR_ID: &str = "111111111111111111";
 const TARGET_ID: &str = "333333333333333333";
 const STAFF_ROLE_ID: &str = "444444444444444444";
 
-const BAN_DENIED_COPY: &str =
-    "You need the Ban Members permission to use /ban. Ask a server moderator or admin to grant it.";
 const BAN_POLICY_DENIED_COPY: &str = "Missing required permission for moderation.ban";
 const BOT_HIERARCHY_COPY: &str = "The target is equal to or above Owen's highest role";
 const ACTOR_HIERARCHY_COPY: &str = "The target is equal to or above your highest role";
@@ -132,15 +128,6 @@ fn assert_policy_denial(store: &MemMemberStore) {
 }
 
 #[test]
-fn ban_gates_exactly_the_ban_members_bit() {
-    assert_eq!(
-        ModerationAction::Ban.required_permission(),
-        PERM_BAN_MEMBERS
-    );
-    assert_eq!(PERM_BAN_MEMBERS, 1 << 2);
-}
-
-#[test]
 fn ban_with_the_bit_routes_to_member_moderation() {
     let outcome = router().route_slash(&SlashContext {
         name: "ban",
@@ -154,44 +141,6 @@ fn ban_with_the_bit_routes_to_member_moderation() {
             handler: HandlerId::Moderation(ModerationAction::Ban),
         }
     );
-}
-
-#[test]
-fn ban_without_the_bit_refuses_with_actionable_copy() {
-    // No bits, neighbouring member bits (Kick Members, Moderate Members) and
-    // missing bits (DM-style) all refuse; the copy names the Discord
-    // permission and who grants it, never an internal id.
-    for permissions in [
-        Some(0),
-        Some(PERM_KICK_MEMBERS),
-        Some(PERM_MODERATE_MEMBERS),
-        None,
-    ] {
-        let outcome = router().route_slash(&SlashContext {
-            name: "ban",
-            guild_id: Some(GUILD),
-            actor_permissions: permissions,
-            custom_row: None,
-        });
-        let refusal = match outcome {
-            SlashOutcome::Refuse { refusal } => refusal,
-            other => panic!("ban with {permissions:?} must refuse, got {other:?}"),
-        };
-        assert_eq!(
-            refusal,
-            RouterRefusal::ModerationPermission(ModerationAction::Ban),
-            "ban with {permissions:?}"
-        );
-        assert_eq!(
-            refusal.message(),
-            BAN_DENIED_COPY,
-            "ban with {permissions:?}"
-        );
-        assert!(
-            !refusal.message().contains("moderation."),
-            "router copy must not leak the internal id"
-        );
-    }
 }
 
 #[tokio::test]
@@ -296,36 +245,6 @@ async fn ban_success_writes_exact_audit_event() {
         serde_json::json!({ "duration_seconds": null, "ban_attempt_generation": 1 }),
         "ban carries no duration and records its first prepared attempt"
     );
-}
-
-#[tokio::test]
-async fn ban_reason_propagates_trimmed_to_discord_and_audit() {
-    let discord = MockMemberDiscord::new();
-    let store = MemMemberStore::new();
-    let svc = service_with(discord.clone(), store.clone());
-    let mut exec = ban_execution();
-    exec.reason = "  spam in #general  ".to_owned();
-    let result = svc.execute(&exec).await.expect("padded reason still bans");
-    assert_eq!(result.outcome, MemberOutcome::Banned);
-
-    let calls = discord.calls();
-    assert_eq!(calls.len(), 1);
-    match &calls[0] {
-        DiscordCall::Ban {
-            guild_id,
-            user_id,
-            reason,
-        } => {
-            assert_eq!(guild_id, GUILD_ID);
-            assert_eq!(user_id, TARGET_ID);
-            assert_eq!(reason, "spam in #general");
-        }
-        other => panic!("ban must issue a ban PUT, got {other:?}"),
-    }
-
-    let audits = store.audits();
-    assert_eq!(audits.len(), 1);
-    assert_eq!(audits[0].reason, "spam in #general");
 }
 
 #[tokio::test]

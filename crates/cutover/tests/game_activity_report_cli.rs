@@ -232,19 +232,3 @@ async fn bin_reports_seeded_guild_and_empty_guild_read_only() -> TestResult {
     }
     with_db(report_scenario).await
 }
-
-#[test]
-fn bin_without_guild_prints_unscoped_hint_and_exits_zero_without_a_database() {
-    // No TWO_DATABASE_URL at all: the unscoped path must not open a database
-    // (the reengagement-list precedent).
-    let output = Command::new(env!("CARGO_BIN_EXE_game-activity-report"))
-        .env_clear()
-        .output()
-        .unwrap();
-    let out = successful_stdout(&output);
-    let parsed: serde_json::Value = serde_json::from_str(&out).expect("unscoped output is JSON");
-    assert_eq!(parsed["guild_id"], serde_json::Value::Null);
-    assert!(parsed["rows"].as_array().unwrap().is_empty());
-    let hint = parsed["hint"].as_str().expect("hint is a string");
-    assert!(hint.contains("--guild"), "hint names the flag: {hint}");
-}

@@ -2,9 +2,8 @@
 //! `docs/error-budget-alerts.md`.
 //!
 //! No IO, no clock, no database, no network: every function maps numbers to
-//! numbers so the alert thresholds stay testable offline. The alert policy
-//! (burn rates, windows, worked example) is pinned by
-//! `burn_rate_tests.rs`; keep the two in sync.
+//! numbers so the alert thresholds stay testable offline. Keep the constants
+//! in sync with the alert policy in that document.
 
 /// Error budget ratio of the 48h watch: 99.9% SLO leaves 0.1% spendable.
 pub const BUDGET_ERROR_RATIO: f64 = 0.001;

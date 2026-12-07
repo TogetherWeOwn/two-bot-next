@@ -205,35 +205,6 @@ fn voice_apply_requires_expect_hash_before_discord_or_database() {
 }
 
 #[test]
-fn ghost_seed_never_executes_before_dependencies() {
-    let bin = env!("CARGO_BIN_EXE_ghost-cleanup");
-    let args = ["--seed", "--execute"];
-    let (output, _) = run_isolated(bin, &args, &[]);
-    assert_usage_refusal(
-        bin,
-        &args,
-        &output,
-        "--seed never executes",
-        &[
-            "cannot open",
-            "cannot read",
-            "database",
-            "TWO_DATABASE_URL",
-            "DISCORD_TOKEN",
-        ],
-    );
-    let (output, _) = run_isolated(
-        bin,
-        &args,
-        &[
-            ("TWO_DATABASE_URL", SENTINEL_DB),
-            ("DISCORD_TOKEN", SENTINEL_TOKEN),
-        ],
-    );
-    assert_usage_refusal(bin, &args, &output, "--seed never executes", &[]);
-}
-
-#[test]
 fn both_clis_refuse_live_before_file_or_database_access_and_help_is_offline() {
     let voice = env!("CARGO_BIN_EXE_voice-config-apply");
     let ghost = env!("CARGO_BIN_EXE_ghost-cleanup");

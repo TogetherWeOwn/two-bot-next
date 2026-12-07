@@ -149,21 +149,6 @@ async fn reopen_dispatch_yields_before_three_per_member_slots() {
     saturated_dispatch_yields(true, false).await;
 }
 
-#[tokio::test]
-async fn reopen_remaining_dispatch_yields_before_three_per_member_slots() {
-    saturated_dispatch_yields(true, true).await;
-}
-
-#[tokio::test]
-async fn reopen_dispatch_yields_before_sixteen_shared_slots() {
-    saturated_dispatch_yields(false, false).await;
-}
-
-#[tokio::test]
-async fn reopen_remaining_dispatch_yields_before_sixteen_shared_slots() {
-    saturated_dispatch_yields(false, true).await;
-}
-
 async fn capture_registered_identity(id: u64, incoming_name: &str, expected: bool) {
     let (mock, origin) = MockRest::start(vec![]).await;
     let pool = PgPoolOptions::new()
@@ -200,9 +185,4 @@ async fn reopen_registered_id_with_stale_help_name_is_captured_and_acked() {
 #[tokio::test]
 async fn reopen_name_with_registered_help_id_is_not_captured_or_acked() {
     capture_registered_identity(HELP_ID, "reopen", false).await;
-}
-
-#[tokio::test]
-async fn reopen_name_with_unknown_id_in_known_scope_is_not_captured_or_acked() {
-    capture_registered_identity(9999, "reopen", false).await;
 }

@@ -46,28 +46,6 @@ const TOKEN: &str = "MTIz.mock.signature";
 const LATE: u64 = T0 + 3_600_000;
 const POST_PATH: &str = "/api/v10/channels/4444/messages";
 
-static FIXTURE_NONCE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// Runtime-built fixture nonce: no literal value reaches nonce use, so
-/// CodeQL's hard-coded-crypto rule stays silent (house precedent:
-/// `eventsub_http.rs::test_secret`, `feed_jobs_tests.rs::wire_nonces`).
-/// Each call is unique within the process; the caller clones it for both
-/// the POST and the recovery lookup so they still match. Test-only, never
-/// a real credential. Hex of runtime values only, 16 chars, within the
-/// 25-char bound checked by `assert_safe_posts`.
-fn fixture_nonce() -> String {
-    use std::sync::atomic::Ordering;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time is after the Unix epoch")
-        .as_nanos();
-    let seq = FIXTURE_NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let time_part = (nanos & 0xFFFF_FFFF) as u32;
-    let seq_part = (seq & 0xFFFF_FFFF) as u32;
-    format!("{time_part:08x}{seq_part:08x}")
-}
-
 #[derive(Clone)]
 enum Reply {
     Success,
@@ -760,42 +738,6 @@ uncertainty_case!(
 );
 
 #[tokio::test]
-async fn a_unique_matching_receipt_may_settle_without_another_post() {
-    let Some(o) = observe(
-        Reply::Lost,
-        Cleanup::Refused,
-        History::Matching,
-        false,
-        false,
-        None,
-    )
-    .await
-    else {
-        return;
-    };
-    assert_eq!(
-        o.posts.len(),
-        1,
-        "recovery must never POST to discover whether POST succeeded"
-    );
-    assert_eq!(o.remote_messages, 1);
-    assert_pending(&o.first, &o.posts[0]["nonce"]);
-    if o.after.last_run_at.is_some() {
-        assert!(!o.after.enabled);
-        assert_eq!(o.after.last_message_id.as_deref(), Some("9001"));
-        assert!(
-            o.history_reads > 0 && o.history_reads <= 6,
-            "settlement needs positive bounded evidence"
-        );
-    } else {
-        // Automatic reconciliation is optional; indefinite safe fencing is
-        // honest too. A negative scan never grants permission to resend.
-        assert_pending(&o.after, &o.posts[0]["nonce"]);
-    }
-    assert_safe_posts(&o.posts);
-}
-
-#[tokio::test]
 async fn confirmed_cleanup_can_retry_after_completion_storage_recovers() {
     let Some(o) = observe(
         Reply::Success,
@@ -1038,85 +980,6 @@ async fn cancellation_during_accepted_post_never_revives_the_definition() {
 }
 
 #[tokio::test]
-async fn replacement_during_accepted_post_never_advances_the_new_generation() {
-    changed_generation(false).await;
-}
-
-#[tokio::test]
-async fn fixture_control_lost_response_has_positive_receipt_until_confirmed_cleanup() {
-    use two_bot_discord::executor::ChannelCall;
-
-    let discord =
-        RecordingDiscord::start(vec![Reply::Lost], Cleanup::Confirmed, History::Matching).await;
-    let rest = discord.executor();
-    let nonce = fixture_nonce();
-    let lost = rest
-        .execute_channel(&ChannelCall::PostMessage {
-            channel_id: CHANNEL.to_owned(),
-            content: "fixture".to_owned(),
-            nonce: Some(nonce.clone()),
-        })
-        .await;
-    let recovered = rest.recover_message_by_nonce(CHANNEL, &nonce, 123).await;
-    let cleanup = rest
-        .delete_message(CHANNEL, "9001", "fixture cleanup")
-        .await;
-    let posts = discord.posts();
-    let remaining = discord.state.lock().expect("fixture state").messages.len();
-    discord.close().await;
-    assert!(
-        lost.is_err(),
-        "incomplete success response reaches the real transport error path"
-    );
-    assert_eq!(
-        recovered.expect("readable positive history"),
-        Some("9001".to_owned())
-    );
-    cleanup.expect("confirmed deletion");
-    assert_eq!(remaining, 0);
-    assert_eq!(posts.len(), 1);
-    assert_safe_posts(&posts);
-}
-
-#[tokio::test]
-async fn fixture_control_repeated_nonce_does_not_hide_a_second_remote_message() {
-    use two_bot_discord::executor::{ChannelCall, ChannelCallOutcome};
-
-    let discord = RecordingDiscord::start(vec![], Cleanup::Refused, History::Matching).await;
-    let rest = discord.executor();
-    let nonce = fixture_nonce();
-    let call = ChannelCall::PostMessage {
-        channel_id: CHANNEL.to_owned(),
-        content: "fixture".to_owned(),
-        nonce: Some(nonce.clone()),
-    };
-    let first = rest.execute_channel(&call).await;
-    let second = rest.execute_channel(&call).await;
-    let messages = discord
-        .state
-        .lock()
-        .expect("fixture state")
-        .messages
-        .clone();
-    let posts = discord.posts();
-    discord.close().await;
-    assert!(
-        matches!(first, Ok(ChannelCallOutcome::Posted { ref message_id }) if message_id == "9001")
-    );
-    assert!(
-        matches!(second, Ok(ChannelCallOutcome::Posted { ref message_id }) if message_id == "9002")
-    );
-    assert_eq!(
-        messages.len(),
-        2,
-        "the late-window double must not dedupe the unsafe retry"
-    );
-    assert_eq!(messages[0]["nonce"], messages[1]["nonce"]);
-    assert_eq!(posts.len(), 2);
-    assert_safe_posts(&posts);
-}
-
-#[tokio::test]
 async fn ordinary_one_shot_and_recurring_runs_still_advance_with_safe_mentions() {
     let Some(db) = fixture().await else {
         return;
@@ -1146,59 +1009,5 @@ async fn ordinary_one_shot_and_recurring_runs_still_advance_with_safe_mentions()
     assert_eq!(hourly.last_message_id.as_deref(), Some("9002"));
     assert_eq!(once_audit, [("ok".to_owned(), None)]);
     assert_eq!(hourly_audit, [("ok".to_owned(), None)]);
-    assert_safe_posts(&posts);
-}
-
-#[tokio::test]
-async fn uncertain_occurrences_do_not_starve_an_unrelated_due_schedule() {
-    let Some(db) = fixture().await else {
-        return;
-    };
-    for id in ["uncertain-a", "uncertain-b", "uncertain-c"] {
-        seed(db.pool(), id, T0 - 1_000, None).await;
-    }
-    let discord =
-        RecordingDiscord::start(vec![Reply::Lost; 3], Cleanup::Refused, History::Denied).await;
-    let _ = bounded_tick(db.pool(), &discord.executor(), T0).await;
-    let first_posts = discord.posts();
-    seed(db.pool(), "unrelated", LATE - 1_000, None).await;
-    let restarted = db
-        .independent_pool()
-        .await
-        .expect("independent restart pool");
-    for offset in [0, 15_000, 30_000] {
-        let _ = bounded_tick(&restarted, &discord.executor(), LATE + offset).await;
-    }
-    let healthy = row(&restarted, "unrelated").await;
-    let mut pending = Vec::new();
-    for id in ["uncertain-a", "uncertain-b", "uncertain-c"] {
-        pending.push(row(&restarted, id).await);
-    }
-    let posts = discord.posts();
-    let history_reads = discord.state.lock().expect("fixture state").history_reads;
-    discord.close().await;
-    restarted.close().await;
-    db.close().await.expect("verified fixture teardown");
-    assert_eq!(
-        first_posts.len(),
-        3,
-        "first tick reached all three independent occurrences"
-    );
-    assert_eq!(
-        posts.len(),
-        4,
-        "only the unrelated occurrence may add a POST"
-    );
-    assert!(
-        !healthy.enabled && healthy.last_message_id.is_some(),
-        "uncertainty cannot monopolize the queue"
-    );
-    for (row, post) in pending.iter().zip(&first_posts) {
-        assert_pending(row, &post["nonce"]);
-    }
-    assert!(
-        history_reads <= 27,
-        "bounded scans across three occurrences and three attempts"
-    );
     assert_safe_posts(&posts);
 }

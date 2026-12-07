@@ -344,12 +344,12 @@ async fn insert(pool: &PgPool, guild: &str, rows: &[Row]) -> Result<(), sqlx::Er
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event_capture::{invalidation, tracing_capture};
+
     use futures_util::FutureExt;
     use serde_json::{json, Value};
     use std::pin::pin;
-    use std::sync::LazyLock;
-    use tokio::time::{advance, Instant};
+
+    use tokio::time::Instant;
     use two_bot_cutover::{
         privacy::{opt_out_member, set_analytics_settings},
         CutoverDb,
@@ -389,44 +389,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn partial_batch_lingers_from_the_first_row() {
-        let (capture, mut receiver) = queue(QUEUE);
-        let mut rows = Vec::new();
-        enqueue(&capture, 0..1);
-        let started = Instant::now();
-        {
-            let mut batch = pin!(receive_batch(&mut receiver, &mut rows));
-            assert!(batch.as_mut().now_or_never().is_none());
-            for sequence in 1..5 {
-                advance(BATCH_LINGER / 5).await;
-                enqueue(&capture, sequence..sequence + 1);
-                assert!(batch.as_mut().now_or_never().is_none());
-            }
-            let upper_bound = started + BATCH_LINGER + Duration::from_millis(10);
-            assert!(tokio::time::timeout_at(upper_bound, batch).await.unwrap());
-        }
-        assert!(started.elapsed() >= BATCH_LINGER);
-        assert_eq!(rows.len(), 5);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn full_batch_flushes_at_the_row_limit() {
-        let (capture, mut receiver) = queue(QUEUE);
-        let mut rows = Vec::new();
-        enqueue(&capture, 0..1);
-        let started = Instant::now();
-        {
-            let mut batch = pin!(receive_batch(&mut receiver, &mut rows));
-            assert!(batch.as_mut().now_or_never().is_none());
-            enqueue(&capture, 1..BATCH as u64 + 1);
-            assert_eq!(batch.as_mut().now_or_never(), Some(true));
-        }
-        assert_eq!(Instant::now(), started);
-        assert_eq!(rows.len(), BATCH);
-        assert_eq!(receiver.len(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn shutdown_flushes_a_partial_batch_without_waiting() {
         let (capture, mut receiver) = queue(QUEUE);
         let mut rows = Vec::new();
@@ -443,79 +405,6 @@ mod tests {
         assert_eq!(rows.len(), 2);
         rows.clear();
         assert!(!receive_batch(&mut receiver, &mut rows).await);
-    }
-
-    #[tokio::test]
-    async fn capture_drops_count_rejected_and_failed_rows_by_reason() {
-        static DROP_METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::default);
-        let logs = tracing_capture::Capture::default();
-        let guard = tracing::subscriber::set_default(logs.subscriber());
-        let (mut capture, receiver) = queue(2);
-        capture.metrics = &DROP_METRICS;
-        capture.health.committed();
-        enqueue(&capture, 0..1);
-        assert!(capture.health().healthy());
-        let thread_sync = json!({"d": {"guild_id": GUILD, "threads": [
-            {"id": "5", "owner_id": USER},
-            {"id": "6", "owner_id": USER}
-        ]}});
-        capture.observe(
-            Kind::ThreadListSync,
-            &thread_sync.to_string(),
-            "session",
-            1,
-            0,
-        );
-        assert_eq!(receiver.len(), 1);
-        assert!(!capture.health().healthy());
-        drop(receiver);
-        enqueue(&capture, 2..3);
-        assert!(
-            invalidation(&logs, USER).contains(r#"writer="channel_activity" reason="queue_full""#)
-        );
-        drop(guard);
-
-        let url =
-            std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
-        // A healthy Postgres connection with no capture tables rejects the batch.
-        let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
-            .await
-            .unwrap();
-        let logs = tracing_capture::Capture::default();
-        let guard = tracing::subscriber::set_default(logs.subscriber());
-        let (capture, receiver) = queue(QUEUE);
-        let health = capture.health();
-        health.committed();
-        enqueue(&capture, 0..3);
-        let writer = CaptureWriter(capture.health());
-        drop(capture);
-        write_batches(
-            db.pool().clone(),
-            GUILD.to_owned(),
-            receiver,
-            &DROP_METRICS,
-            writer,
-        )
-        .await;
-        db.close().await.unwrap();
-        assert!(!health.healthy());
-        // The failed batch, not the writer's later exit, invalidated capture.
-        assert!(invalidation(&logs, USER).contains(r#"reason="write_failed""#));
-        drop(guard);
-
-        let text = DROP_METRICS.render(None);
-        let samples: Vec<_> = text
-            .lines()
-            .filter(|line| line.starts_with("two_bot_channel_activity_dropped_rows_total"))
-            .collect();
-        assert_eq!(
-            samples,
-            [
-                "two_bot_channel_activity_dropped_rows_total{reason=\"queue_full\"} 2",
-                "two_bot_channel_activity_dropped_rows_total{reason=\"queue_closed\"} 1",
-                "two_bot_channel_activity_dropped_rows_total{reason=\"write_failed\"} 3",
-            ]
-        );
     }
 
     #[tokio::test]

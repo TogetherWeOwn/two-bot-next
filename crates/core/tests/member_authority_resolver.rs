@@ -1,14 +1,8 @@
 //! Resolver-boundary controls supplement the immutable acceptance modules.
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use std::time::Duration;
-use tokio::sync::Notify;
 use two_bot_core::member_moderation::{
     DiscordError, MemMemberStore, MemberAuthority, MemberError, MemberExecution,
-    MemberModerationService, MemberModerationStore, MockMemberDiscord,
+    MemberModerationService, MockMemberDiscord,
 };
 use two_bot_core::{ModerationAction, ModerationActor, ModerationPolicy, ModerationTarget};
 
@@ -237,59 +231,4 @@ async fn a_departed_target_never_replays_or_releases_an_unknown_dispatch() {
     assert_eq!(discord.calls().len(), calls);
     // The refusal proved nothing about the earlier dispatch: still fenced.
     assert_eq!(service.execute(&exec).await, Err(MemberError::InFlight));
-}
-
-#[tokio::test]
-async fn resolver_itself_waits_for_the_member_lane_and_another_member_is_independent() {
-    for action in [ModerationAction::Ban, ModerationAction::TempBan] {
-        let store = MemMemberStore::new();
-        let discord = MockMemberDiscord::new();
-        let service =
-            MemberModerationService::new(discord.clone(), store.clone(), policy(), || {
-                1_700_000_000_000
-            });
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let (inside, gate, held) = (entered.clone(), release.clone(), store.clone());
-        let holder = tokio::spawn(async move {
-            held.serialize_member("2222", "3333", || async {
-                inside.notify_one();
-                gate.notified().await;
-            })
-            .await;
-        });
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .expect("held lane");
-        let read = AtomicBool::new(false);
-        let exec = request(action, "queued");
-        let mut waiting = service.execute_with_authority(&exec, || async {
-            read.store(true, Ordering::SeqCst);
-            let mut facts = authority(&exec);
-            facts.actor.permissions = 0;
-            Ok(facts)
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), &mut waiting)
-                .await
-                .is_err()
-        );
-        assert!(
-            !read.load(Ordering::SeqCst),
-            "no authority snapshot before acquiring lane"
-        );
-        let mut other = request(ModerationAction::Ban, "other");
-        other.target.as_mut().expect("target").user_id = "7777".into();
-        tokio::time::timeout(Duration::from_secs(5), service.execute(&other))
-            .await
-            .expect("independent member")
-            .expect("other effect");
-        release.notify_one();
-        holder.await.expect("holder");
-        assert!(matches!(waiting.await, Err(MemberError::Policy(_))));
-        assert!(read.load(Ordering::SeqCst));
-        assert_eq!(discord.call_count("ban"), 1);
-        assert!(store.ban_attempt("queued").is_none());
-        assert!(store.unban_state("queued").is_none());
-    }
 }

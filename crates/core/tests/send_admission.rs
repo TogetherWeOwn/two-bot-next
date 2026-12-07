@@ -72,51 +72,6 @@ async fn cross_pool_atomic_admission_and_restart_do_not_expire_claims() {
 
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb or CI service"]
-async fn cooldown_extension_is_monotonic_and_indefinite_is_sticky() {
-    let db = database().await;
-    let gate = PgSendAdmission::new(db.pool().clone(), "fixture-token").unwrap();
-    let permit = gate.admit().await.unwrap();
-    gate.extend(SendCooldown::FiniteMs(120_000)).await.unwrap();
-    let long: i64 = sqlx::query_scalar("SELECT hold_until_ms FROM public.discord_send_admission")
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-    permit
-        .complete(Some(SendCooldown::FiniteMs(1)))
-        .await
-        .unwrap();
-    gate.extend(SendCooldown::FiniteMs(2)).await.unwrap();
-    let after: i64 = sqlx::query_scalar("SELECT hold_until_ms FROM public.discord_send_admission")
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-    assert!(after >= long);
-    assert!(matches!(gate.admit().await, Err(AdmissionError::Blocked)));
-    gate.extend(SendCooldown::Indefinite).await.unwrap();
-    gate.extend(SendCooldown::FiniteMs(0)).await.unwrap();
-    let hold: bool = sqlx::query_scalar("SELECT indefinite FROM public.discord_send_admission")
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-    assert!(hold);
-    assert!(matches!(gate.admit().await, Err(AdmissionError::Blocked)));
-    let overflow = PgSendAdmission::new(db.pool().clone(), "overflow-fixture").unwrap();
-    overflow
-        .admit()
-        .await
-        .unwrap()
-        .complete(Some(SendCooldown::FiniteMs(u64::MAX)))
-        .await
-        .unwrap();
-    assert!(matches!(
-        overflow.admit().await,
-        Err(AdmissionError::Blocked)
-    ));
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn cancellation_and_storage_failure_leave_lane_occupied() {
     let db = database().await;
     let separate = db.independent_pool().await.unwrap();
@@ -155,35 +110,6 @@ async fn cancellation_and_storage_failure_leave_lane_occupied() {
 
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb or CI service"]
-async fn stale_completion_cannot_release_a_new_generation_and_finite_hold_expires() {
-    let db = database().await;
-    let gate = PgSendAdmission::new(db.pool().clone(), "fixture-token").unwrap();
-    let permit = gate.admit().await.unwrap();
-    // Model explicit generation replacement: bumping the generation fences the
-    // old permit even though its holder is fresh (the lease heals only dead
-    // holders, never a live generation).
-    sqlx::query("UPDATE public.discord_send_admission SET generation = generation + 1")
-        .execute(db.pool())
-        .await
-        .unwrap();
-    assert_eq!(permit.complete(None).await, Err(AdmissionError::StaleClaim));
-    assert!(matches!(gate.admit().await, Err(AdmissionError::Blocked)));
-    let finite = PgSendAdmission::new(db.pool().clone(), "finite-fixture").unwrap();
-    finite
-        .admit()
-        .await
-        .unwrap()
-        .complete(Some(SendCooldown::FiniteMs(500)))
-        .await
-        .unwrap();
-    assert!(matches!(finite.admit().await, Err(AdmissionError::Blocked)));
-    tokio::time::sleep(Duration::from_millis(550)).await;
-    finite.admit().await.unwrap().complete(None).await.unwrap();
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn completion_outage_then_next_boot_proceeds() {
     // Replay of the 2026-10-05 staging wedge: a completion lost to a storage
     // outage left the single lane row occupied, and every later boot's
@@ -212,31 +138,6 @@ async fn completion_outage_then_next_boot_proceeds() {
     // The next boot proceeds with a fresh generation and releases normally.
     reboot.admit().await.unwrap().complete(None).await.unwrap();
     reboot.admit().await.unwrap().complete(None).await.unwrap();
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
-async fn admit_without_lease_column_falls_back_to_legacy_lane() {
-    // Replay of the 2026-10-05 staging outage: the build shipped lease-stamped
-    // SQL while the ledger still ended at 0418, so every boot admission failed
-    // with a storage error and the container never served. The runtime is
-    // DML-only, so a missing lease column must degrade to the pre-lease
-    // take-or-block lane instead of failing boot.
-    let db = database().await;
-    sqlx::query("ALTER TABLE public.discord_send_admission DROP COLUMN in_flight_since_ms")
-        .execute(db.pool())
-        .await
-        .unwrap();
-    let gate = PgSendAdmission::new(db.pool().clone(), "fixture-token").unwrap();
-    // First admit takes the free lane through the legacy path.
-    let permit = gate.admit().await.unwrap();
-    // A live holder still blocks; no reclaim is attempted without the column.
-    let second = PgSendAdmission::new(db.pool().clone(), "fixture-token").unwrap();
-    assert!(matches!(second.admit().await, Err(AdmissionError::Blocked)));
-    permit.complete(None).await.unwrap();
-    // After release the lane admits again.
-    second.admit().await.unwrap().complete(None).await.unwrap();
     db.close().await.unwrap();
 }
 

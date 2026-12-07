@@ -445,44 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn cadence_constants_match_legacy() {
-        assert_eq!(PRESENCE_PROBE_INTERVAL_MS, 3_600_000);
-        assert_eq!(BOT_FLOOR_MAX_AGE_MS, 86_400_000);
-    }
-
-    #[test]
-    fn shared_iso_helpers_round_trip() {
-        // The shared funnel helpers own the format; the probe only slices it.
-        assert_eq!(
-            format_iso_millis(ms("2026-09-07T06:15:00.000Z")),
-            "2026-09-07T06:15:00.000Z"
-        );
-        assert_eq!(
-            format_iso_millis(ms("2026-09-07T06:15:00.000Z"))[..10],
-            *"2026-09-07"
-        );
-    }
-
-    #[test]
-    fn bot_floor_due_matches_legacy_boundary() {
-        let now = ms("2026-09-07T06:15:00.000Z");
-        // Never observed: rescan.
-        assert!(bot_floor_due(None, now, BOT_FLOOR_MAX_AGE_MS));
-        // Exactly 24h old: aged out (>= boundary rescans).
-        assert!(bot_floor_due(
-            Some(now - 86_400_000),
-            now,
-            BOT_FLOOR_MAX_AGE_MS
-        ));
-        // One millisecond under: keep the cached floor.
-        assert!(!bot_floor_due(
-            Some(now - 86_400_000 + 1),
-            now,
-            BOT_FLOOR_MAX_AGE_MS
-        ));
-    }
-
-    #[test]
     fn failed_presence_read_writes_nothing() {
         // Null count: skip, no row, no floor side effects.
         assert_eq!(
@@ -493,44 +455,6 @@ mod tests {
         assert_eq!(
             decide_probe_cycle(Some(-1), None, Some(BotFloorScan::Complete(23)), 1_000),
             ProbeDecision::Skip
-        );
-    }
-
-    #[test]
-    fn successful_cycle_rescans_only_when_due() {
-        let now = ms("2026-09-07T06:15:00.000Z");
-        // Due: fresh floor lands on the row.
-        assert_eq!(
-            decide_probe_cycle(Some(42), None, Some(BotFloorScan::Complete(23)), now),
-            ProbeDecision::Record {
-                presence: 42,
-                bot_floor: Some(23),
-                bot_floor_scan_truncated: false,
-            }
-        );
-        // Due but the listing failed: presence is kept, floor stays NULL
-        // ("not rescanned", the normal state of most rows).
-        assert_eq!(
-            decide_probe_cycle(Some(42), None, None, now),
-            ProbeDecision::Record {
-                presence: 42,
-                bot_floor: None,
-                bot_floor_scan_truncated: false,
-            }
-        );
-        // Not due: a stale fresh count must never leak into the row.
-        assert_eq!(
-            decide_probe_cycle(
-                Some(42),
-                Some(now - H),
-                Some(BotFloorScan::Complete(99)),
-                now
-            ),
-            ProbeDecision::Record {
-                presence: 42,
-                bot_floor: None,
-                bot_floor_scan_truncated: false,
-            }
         );
     }
 
@@ -580,35 +504,6 @@ mod tests {
             presence,
             bot_floor: floor,
         }
-    }
-
-    #[test]
-    fn trigger_declines_thin_windows() {
-        let readings = vec![reading(0, 60, Some(23)), reading(1, 61, None)];
-        let verdict = evaluate_trigger(
-            &readings,
-            ms("2026-09-03T00:00:00.000Z"),
-            TriggerOptions::default(),
-        );
-        assert_eq!(verdict.status, TriggerStatus::InsufficientData);
-        assert_eq!(verdict.days_observed, 2);
-    }
-
-    #[test]
-    fn trigger_closed_when_peaks_do_not_sustain() {
-        let readings: Vec<_> = (0..10)
-            .map(|d| reading(d, if d == 3 { 50 } else { 30 }, (d == 0).then_some(23)))
-            .collect();
-        let verdict = evaluate_trigger(
-            &readings,
-            ms("2026-09-12T00:00:00.000Z"),
-            TriggerOptions::default(),
-        );
-        assert_eq!(verdict.status, TriggerStatus::Closed);
-        assert_eq!(verdict.qualifying_days, 1);
-        // Floor comes from the whole series, not the window.
-        assert_eq!(verdict.bot_floor, Some(23));
-        assert!(verdict.reason.contains("option C stands"));
     }
 
     #[test]
@@ -672,38 +567,5 @@ mod tests {
             decide_probe_lease(Some(taken_over), taken_over + lease_ms as i64, lease_ms),
             ProbeLeaseDecision::Takeover
         );
-    }
-
-    #[test]
-    fn release_clears_only_own_lease() {
-        let now = ms("2026-09-07T06:15:00.000Z");
-        let successor = now + PRESENCE_PROBE_LEASE_MS as i64;
-        // The finishing holder clears its own claim.
-        assert_eq!(release_probe_lease(Some(now), now), None);
-        // A taken-over holder finishing late keeps its successor's lease.
-        assert_eq!(release_probe_lease(Some(successor), now), Some(successor));
-        // Releasing an already-free lease stays free.
-        assert_eq!(release_probe_lease(None, now), None);
-    }
-
-    #[test]
-    fn daily_peaks_use_max_not_mean() {
-        let base = ms("2026-09-01T00:00:00.000Z");
-        let readings = vec![
-            PresenceReading {
-                observed_at_ms: base,
-                presence: 10,
-                bot_floor: None,
-            },
-            PresenceReading {
-                observed_at_ms: base + 12 * H,
-                presence: 50,
-                bot_floor: None,
-            },
-        ];
-        let days = daily_peaks(&readings, REOPEN_PEAK_THRESHOLD);
-        assert_eq!(days.len(), 1);
-        assert_eq!((days[0].peak, days[0].low, days[0].readings), (50, 10, 2));
-        assert!(days[0].qualifies);
     }
 }

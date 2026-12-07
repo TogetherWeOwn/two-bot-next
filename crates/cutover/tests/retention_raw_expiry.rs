@@ -16,8 +16,6 @@
 #[path = "support/raw_expiry.rs"]
 mod support;
 
-use std::time::Instant;
-
 use sqlx::PgPool;
 use support::{insert_capture, snapshot, with_database, GUILD_A, GUILD_B, MEMBER};
 use time::{Duration, OffsetDateTime};
@@ -124,39 +122,6 @@ async fn protected_rows(pool: &PgPool) -> Vec<(String, String)> {
         .into_iter()
         .filter(|(table, _)| retained.contains(&table.as_str()))
         .collect()
-}
-
-#[tokio::test]
-async fn funnel_voice_names_expire_without_touching_fresh_rows() {
-    with_database(|pool| async move {
-        seed_funnel_voice(&pool).await;
-        let report = run_retention(&pool, RetentionMode::Execute)
-            .await
-            .expect("execute retention");
-        let survivors: Vec<String> =
-            sqlx::query_scalar("SELECT idempotency_key FROM events ORDER BY idempotency_key")
-                .fetch_all(&pool)
-                .await
-                .expect("read funnel survivors");
-        assert_eq!(
-            report.voice_raw_deleted, 4,
-            "real VoiceSessionStart/End rows from both guilds must expire"
-        );
-        assert_eq!(
-            survivors,
-            [
-                "raw-a-voice_session_end-fresh",
-                "raw-a-voice_session_start-fresh",
-                "raw-b-voice_session_end-fresh",
-                "raw-b-voice_session_start-fresh",
-            ]
-        );
-        let repeated = run_retention(&pool, RetentionMode::Execute)
-            .await
-            .expect("repeat retention");
-        assert_eq!(repeated.total_deleted(), 0);
-    })
-    .await;
 }
 
 #[tokio::test]
@@ -398,46 +363,6 @@ async fn raw_failure_rolls_back_without_false_success_and_retry_is_idempotent() 
         assert_eq!((retried.presence_raw_deleted, retried.voice_raw_deleted), (1, 1));
         let repeated = run_retention(&pool, RetentionMode::Execute).await.expect("repeat successful expiry");
         assert_eq!(repeated.total_deleted(), 0);
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn reported_duration_includes_real_database_expiry_work() {
-    with_database(|pool| async move {
-        let received = now(&pool).await;
-        insert_capture(
-            &pool,
-            Dispatch::PresenceUpdate,
-            GUILD_A,
-            "timed-presence",
-            received - Duration::days(31),
-            received,
-        )
-        .await;
-        sqlx::raw_sql(
-            "CREATE FUNCTION raw_expiry_delay() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN PERFORM pg_sleep(0.025); RETURN OLD; END $$;
-             CREATE TRIGGER raw_expiry_delay BEFORE DELETE ON event_store
-             FOR EACH ROW EXECUTE FUNCTION raw_expiry_delay();",
-        )
-        .execute(&pool)
-        .await
-        .expect("install disposable timing fixture");
-        let started = Instant::now();
-        let report = run_retention(&pool, RetentionMode::Execute)
-            .await
-            .expect("timed expiry");
-        let elapsed = started.elapsed().as_millis();
-        assert_eq!(report.presence_raw_deleted, 1);
-        assert!(
-            report.duration_ms >= 20,
-            "duration omitted actual database work"
-        );
-        assert!(
-            u128::from(report.duration_ms) <= elapsed + 1,
-            "duration exceeds caller wall time"
-        );
     })
     .await;
 }

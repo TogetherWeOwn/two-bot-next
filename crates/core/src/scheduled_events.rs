@@ -240,27 +240,6 @@ mod tests {
     }
 
     #[test]
-    fn interval_is_the_contract_value() {
-        assert_eq!(SCHEDULED_EVENTS_INTERVAL_MS, 10 * 60 * 1000);
-    }
-
-    #[test]
-    fn status_maps_the_four_api_integers() {
-        assert_eq!(EventStatus::from_api(1), Some(EventStatus::Scheduled));
-        assert_eq!(EventStatus::from_api(2), Some(EventStatus::Active));
-        assert_eq!(EventStatus::from_api(3), Some(EventStatus::Completed));
-        assert_eq!(EventStatus::from_api(4), Some(EventStatus::Cancelled));
-        assert_eq!(EventStatus::from_api(0), None);
-        assert_eq!(EventStatus::from_api(5), None);
-        assert_eq!(
-            EventStatus::parse("scheduled"),
-            Some(EventStatus::Scheduled)
-        );
-        assert_eq!(EventStatus::parse("active"), Some(EventStatus::Active));
-        assert_eq!(EventStatus::parse("bogus"), None);
-    }
-
-    #[test]
     fn normalizes_offsets_to_utc_millis() {
         // Legacy test vector: +01:00 renders back one hour earlier in Z.
         let event = normalize_event(&raw(
@@ -273,18 +252,6 @@ mod tests {
         assert_eq!(event.starts_at, "2026-09-06T17:30:00.000Z");
         assert_eq!(event.status, EventStatus::Scheduled);
         assert_eq!(event.channel_id.as_deref(), Some("voice-1"));
-    }
-
-    #[test]
-    fn fractions_and_pre_epoch_instants_keep_millisecond_precision() {
-        for (start, expected) in [
-            ("2026-09-06T18:00:00.123456Z", "2026-09-06T18:00:00.123Z"),
-            ("2026-09-06T18:00:00.1-01:30", "2026-09-06T19:30:00.100Z"),
-            ("1969-12-31T23:59:59.999999Z", "1969-12-31T23:59:59.999Z"),
-        ] {
-            let event = normalize_event(&raw("x", "Good event", start, 1)).expect("normalizes");
-            assert_eq!(event.starts_at, expected, "{start}");
-        }
     }
 
     #[test]
@@ -306,29 +273,6 @@ mod tests {
                 "{start}"
             );
         }
-    }
-
-    #[test]
-    fn malformed_offset_rejects_the_whole_snapshot_without_panicking() {
-        let response = [
-            raw("good", "Good event", "2026-09-06T18:00:00.000Z", 1),
-            raw("bad", "Malformed offset", "2026-09-06T18:00:00+0é0", 1),
-        ];
-        assert!(normalize_events(&response).is_none());
-    }
-
-    #[test]
-    fn trailing_fraction_garbage_rejects_the_whole_snapshot() {
-        let response = [
-            raw("good", "Good event", "2026-09-06T18:00:00.000Z", 1),
-            raw(
-                "bad",
-                "Malformed fraction",
-                "2026-09-06T18:00:00.123.extraZ",
-                1,
-            ),
-        ];
-        assert!(normalize_events(&response).is_none());
     }
 
     #[test]

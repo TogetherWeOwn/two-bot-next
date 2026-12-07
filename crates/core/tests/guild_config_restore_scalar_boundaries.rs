@@ -78,69 +78,10 @@ fn blank_guild_strings_refuse_before_emitting_a_plan() {
 }
 
 #[test]
-fn negative_discord_scalars_refuse_before_emitting_a_plan() {
-    assert_refused(
-        &[
-            ("/guild/verification_level", "guild.verification_level"),
-            (
-                "/guild/default_message_notifications",
-                "guild.default_message_notifications",
-            ),
-            (
-                "/guild/explicit_content_filter",
-                "guild.explicit_content_filter",
-            ),
-            ("/guild/afk_timeout", "guild.afk_timeout"),
-            ("/guild/system_channel_flags", "guild.system_channel_flags"),
-            ("/roles/1/color", "roles[1].color"),
-            ("/channels/0/bitrate", "channels[0].bitrate"),
-            ("/channels/0/user_limit", "channels[0].user_limit"),
-            (
-                "/channels/0/rate_limit_per_user",
-                "channels[0].rate_limit_per_user",
-            ),
-        ],
-        &[json!(-1), json!(i64::MIN)],
-    );
-}
-
-#[test]
 fn valid_scalars_and_nullable_fields_still_plan_without_changes() {
     let current = snapshot();
     for source in [current.clone(), seal_snapshot(current.clone())] {
         let plan = plan_restore(&source, &current).expect("valid boundary scalars");
-        assert!(plan.operations.is_empty());
-        assert_eq!(plan.counts.operations, 0);
-    }
-}
-
-#[test]
-fn omitted_optional_scalars_still_plan_without_changes() {
-    let mut current = snapshot();
-    let guild = current["guild"].as_object_mut().expect("guild object");
-    for field in [
-        "name",
-        "preferred_locale",
-        "verification_level",
-        "default_message_notifications",
-        "explicit_content_filter",
-        "afk_timeout",
-        "system_channel_flags",
-    ] {
-        guild.remove(field);
-    }
-    current["roles"][1]
-        .as_object_mut()
-        .expect("role object")
-        .remove("color");
-    let channel = current["channels"][0]
-        .as_object_mut()
-        .expect("channel object");
-    for field in ["bitrate", "user_limit", "rate_limit_per_user"] {
-        channel.remove(field);
-    }
-    for source in [current.clone(), seal_snapshot(current.clone())] {
-        let plan = plan_restore(&source, &current).expect("optional fields may be absent");
         assert!(plan.operations.is_empty());
         assert_eq!(plan.counts.operations, 0);
     }

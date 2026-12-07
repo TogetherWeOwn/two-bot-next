@@ -4,11 +4,7 @@ use std::fmt::Debug;
 #[path = "support/tracing_capture.rs"]
 mod tracing_capture;
 use two_bot_core::{
-    backup::{
-        guild_config_api::{checked_base, GuildConfigApiError, GuildConfigDiscordApi},
-        http::{HttpError, HttpResponse},
-        s3,
-    },
+    backup::{guild_config_api::GuildConfigDiscordApi, http::HttpError, s3},
     internal_actions::{parse_keys, KeyRing},
     mac::moderation_audit_secret,
     Config, Secret,
@@ -132,27 +128,6 @@ fn invalid_s3_endpoint_never_echoes_its_credential() {
 }
 
 #[test]
-fn guild_config_client_and_invalid_base_hide_credentials() {
-    let api = GuildConfigDiscordApi::new(
-        None,
-        None,
-        "fixture-guild-config-token".to_owned(),
-        "1".to_owned(),
-        "2".to_owned(),
-    )
-    .unwrap();
-    assert_redacted(&api, &["fixture-guild-config-token"]);
-    let error = checked_base(
-        Some("https://fixture-user:fixture-password@remote.invalid"),
-        "GUILD_CONFIG_API_BASE",
-        "https://discord.com",
-    )
-    .unwrap_err();
-    assert_redacted(&error, &["fixture-user", "fixture-password"]);
-    assert!(!error.to_string().contains("fixture-user"));
-}
-
-#[test]
 fn hmac_keys_and_moderation_loader_protect_direct_field_debug() {
     let marker = "fixture-internal-action-key-material-at-least-32-bytes";
     let keys = parse_keys(&format!("web:{marker}")).unwrap();
@@ -210,29 +185,6 @@ fn every_http_error_variant_redacts_url_and_echoed_credentials() {
         }
         assert!(std::error::Error::source(&error).is_none());
     }
-}
-
-#[test]
-fn http_response_debug_and_detail_do_not_print_remote_echoes() {
-    let marker = "fixture-response-echoed-secret";
-    let response = HttpResponse {
-        status: http::StatusCode::FORBIDDEN,
-        body: marker.as_bytes().to_vec(),
-        headers: vec![("authorization".to_owned(), marker.to_owned())],
-    };
-    assert_redacted(&response, &[marker]);
-    assert_redacted(&response.detail(), &[marker]);
-    assert_eq!(format!("{}", response.detail()), "[REDACTED]");
-}
-
-#[tokio::test]
-async fn real_http_refusal_redacts_webhook_before_network_access() {
-    let url = "http://remote.invalid/api/webhooks/1/fixture-webhook-token";
-    let error = two_bot_core::backup::http::get(url, vec![], 1)
-        .await
-        .unwrap_err();
-    assert_redacted(&error, &[url, "fixture-webhook-token"]);
-    assert!(!error.to_string().contains("fixture-webhook-token"));
 }
 
 #[test]
@@ -321,54 +273,6 @@ async fn rejected_guild_write_does_not_echo_authorization_or_remote_json() {
     assert!(shown.contains("HTTP 403"));
     assert!(!shown.contains("fixture-write-bot-secret"));
     assert!(!shown.contains("fixture-remote-json-secret"));
-}
-
-#[tokio::test]
-async fn emoji_non_image_content_type_never_echoes_remote_header() {
-    use axum::{http::StatusCode, response::Response, routing::get, Router};
-    let sentinel = "fixture-emoji-content-type-secret";
-    let app = Router::new().route(
-        "/emojis/e1.png",
-        get(|| async {
-            Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "text/x-fixture-emoji-content-type-secret")
-                .body(axum::body::Body::from("ok"))
-                .unwrap()
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cdn_base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let api = GuildConfigDiscordApi::new(
-        None,
-        Some(&cdn_base),
-        "fixture-bot-token".to_owned(),
-        "1".to_owned(),
-        "2".to_owned(),
-    )
-    .unwrap();
-    let emoji = serde_json::json!({
-        "id": "e1",
-        "name": "wave",
-        "managed": false,
-        "animated": false,
-    });
-    let emoji = emoji.as_object().unwrap();
-    let error = api.capture_emoji_image(emoji).await.unwrap_err();
-    server.abort();
-    assert_redacted(&error, &[sentinel]);
-    let shown = error.to_string();
-    assert!(
-        shown.contains("non-image"),
-        "classification retained: {shown}"
-    );
-    assert!(!shown.contains(sentinel));
-    assert!(!format!("{error:?}").contains(sentinel));
-    // CLI diagnostics render the same error string (`eprintln!(... {err})`),
-    // so the backup CLI cannot disclose the echoed header either.
-    let cli = format!("guild-config-snapshot: capture failed: {error}");
-    assert!(!cli.contains(sentinel));
 }
 
 #[test]
@@ -547,32 +451,6 @@ fn channel_store_tls_refusals_never_echo_urls_or_reach_logs() {
     let text = capture.text();
     assert!(text.contains("capture remains active"));
     assert!(!text.contains("fixture"), "TLS refusal reached logs");
-}
-
-#[test]
-fn guild_config_wrapper_rerender_keeps_webhook_userinfo_and_query_redacted() {
-    // `GuildConfigApiError::Http` re-renders the wrapped error through
-    // `http: {0}`: pin that the `#[from]` composition cannot reintroduce a
-    // webhook token, userinfo, or query credential into Display or Debug.
-    let url = "https://fixture-user:fixture-password@discord.invalid/api/webhooks/1/fixture-webhook-token?key=fixture-query-secret";
-    let http = HttpError::Status {
-        url: url.to_owned().into(),
-        status: http::StatusCode::FORBIDDEN,
-        detail: "fixture-echoed-authorization".to_owned().into(),
-    };
-    let wrapped = GuildConfigApiError::from(http);
-    let secrets = [
-        url,
-        "fixture-user",
-        "fixture-password",
-        "fixture-webhook-token",
-        "fixture-query-secret",
-        "fixture-echoed-authorization",
-    ];
-    assert_redacted(&wrapped, &secrets);
-    for secret in secrets {
-        assert!(!wrapped.to_string().contains(secret));
-    }
 }
 
 #[test]

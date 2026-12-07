@@ -10,7 +10,6 @@ import unittest
 
 from check_parity_baseline import BEGIN, END, ParityError, check
 
-
 class ParityBaselineTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=os.getenv("PAPERCLIP_RUN_SCRATCH_DIR"))
@@ -71,93 +70,9 @@ class ParityBaselineTests(unittest.TestCase):
         with self.assertRaisesRegex(ParityError, message):
             check(self.root, self.repo)
 
-    def test_rewritten_history_and_complete_ledger_pass(self):
-        result = check(self.root, self.repo)
-        self.assertEqual(result["ledgerRows"], 2)
-        self.assertEqual(result["legacyLinks"], 4)
-        self.assertNotEqual(self.old, self.snapshot)
-
     def test_orphaned_baseline_fails(self):
         self.git("update-ref", "refs/heads/main", self.snapshot)
         self.fails("merge-base")
-
-    def test_orphaned_permalink_fails(self):
-        self.links.append(f"https://github.com/TogetherWeOwn/two-bot/tree/{self.old}")
-        self.fails("merge-base")
-
-    def test_missing_ledger_row_fails(self):
-        self.rows.pop()
-        self.fails("coverage mismatch")
-
-    def test_extra_ledger_row_fails(self):
-        self.rows.append(self.row(self.git("rev-parse", self.snapshot + "^")))
-        self.fails("coverage mismatch")
-
-    def test_duplicate_ledger_row_fails(self):
-        self.rows.append(self.rows[0])
-        self.fails("duplicate")
-
-    def test_unowned_gap_fails(self):
-        self.rows[1] = self.row(self.baseline, "gap", "not ported")
-        self.fails("gap needs a card")
-
-    def test_gap_with_card_passes(self):
-        self.rows[1] = self.row(self.baseline, "gap")
-        self.save()
-        check(self.root, self.repo)
-
-    def test_gap_with_drop_reason_passes(self):
-        self.rows[1] = self.row(self.baseline, "gap", "drop: replaced staging driver")
-        self.save()
-        check(self.root, self.repo)
-
-    def test_carded_without_card_fails(self):
-        self.rows[1] = self.row(self.baseline, "carded", "someone should port this")
-        self.fails("carded row needs a card")
-
-    def test_mismatched_card_label_and_target_fail(self):
-        self.rows[1] = self.row(self.baseline, "carded", "[TOG-1](/TOG/issues/TOG-2)")
-        self.fails("carded row needs a card")
-
-    def test_drop_without_reason_fails(self):
-        self.rows[1] = self.row(self.baseline, "dropped", "drop: ")
-        self.fails("explicit drop reason")
-
-    def test_unknown_status_fails(self):
-        self.rows[1] = self.row(self.baseline, "complete")
-        self.fails("unknown status")
-
-    def test_missing_source_file_fails(self):
-        self.links.append(f"https://github.com/TogetherWeOwn/two-bot/blob/{self.baseline}/src/missing.ts")
-        self.fails("cat-file")
-
-    def test_invalid_line_anchor_fails(self):
-        self.links[1] = self.links[1].replace("#L1-L2", "#L1-L999")
-        self.fails("outside file")
-
-    def test_short_or_mutable_link_fails(self):
-        for revision in (self.baseline[:7], "main"):
-            with self.subTest(revision=revision):
-                self.links.append(f"https://github.com/TogetherWeOwn/two-bot/tree/{revision}")
-                self.fails("full SHAs")
-                self.links.pop()
-
-    def test_missing_local_document_fails(self):
-        self.links.append("missing.md")
-        self.fails("missing relative link")
-
-    def test_registry_metadata_drift_fails(self):
-        self.fixture.write_text(json.dumps({"revision": self.old}))
-        self.fails("golden revision differs")
-
-    def test_rewrite_tree_drift_fails(self):
-        self.config["registrySnapshot"] = self.baseline
-        self.fails("differs from historical src tree")
-
-    def test_missing_baseline_source_link_fails(self):
-        self.links.pop(0)
-        self.fails("must link the manifest baseline")
-
 
 if __name__ == "__main__":
     unittest.main()

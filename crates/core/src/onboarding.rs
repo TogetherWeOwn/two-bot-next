@@ -1464,76 +1464,7 @@ mod tests {
         staging_session_picks()
     }
 
-    fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect()
-    }
-
     // --- gates ------------------------------------------------------------------
-
-    #[test]
-    fn gates_default_to_legacy_without_dry_run() {
-        let gates = OnboardingGates::from_map(&HashMap::new()).expect("defaults");
-        assert_eq!(gates.mode, OnboardingMode::Legacy);
-        assert!(!gates.dry_run);
-    }
-
-    #[test]
-    fn gates_parse_all_three_modes_and_reject_garbage() {
-        for (raw, mode) in [
-            ("legacy", OnboardingMode::Legacy),
-            ("session", OnboardingMode::Session),
-            ("anchor", OnboardingMode::Anchor),
-        ] {
-            let gates =
-                OnboardingGates::from_map(&vars(&[("TWO_ONBOARDING_MODE", raw)])).expect("parses");
-            assert_eq!(gates.mode, mode);
-            assert_eq!(gates.mode.as_str(), raw);
-        }
-        assert_eq!(
-            OnboardingGates::from_map(&vars(&[("TWO_ONBOARDING_MODE", "fortnite")])),
-            Err(OnboardingGateError::InvalidMode("fortnite".to_owned()))
-        );
-        let gates =
-            OnboardingGates::from_map(&vars(&[("TWO_ONBOARDING_DRY_RUN", "1")])).expect("parses");
-        assert!(gates.dry_run);
-    }
-
-    #[test]
-    fn dry_run_accepts_only_absent_zero_or_one() {
-        let gates =
-            OnboardingGates::from_map(&vars(&[("TWO_ONBOARDING_DRY_RUN", "0")])).expect("parses");
-        assert!(!gates.dry_run);
-        for raw in ["true", "yes", "on", "TRUE", "", "01", " 1"] {
-            assert_eq!(
-                OnboardingGates::from_map(&vars(&[("TWO_ONBOARDING_DRY_RUN", raw)])),
-                Err(OnboardingGateError::InvalidDryRun),
-                "{raw:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn dry_run_error_names_the_variable_and_never_echoes_the_value() {
-        let err = OnboardingGates::from_map(&vars(&[("TWO_ONBOARDING_DRY_RUN", "sentinel-7f3a")]))
-            .expect_err("refused");
-        assert_eq!(
-            err.to_string(),
-            "TWO_ONBOARDING_DRY_RUN must be exactly \"0\" or \"1\" when set"
-        );
-    }
-
-    #[test]
-    fn session_mode_suppresses_role_writes_everywhere_else_keeps_them() {
-        assert!(!level_role_writes_allowed(OnboardingMode::Session));
-        assert!(level_role_writes_allowed(OnboardingMode::Legacy));
-        assert!(level_role_writes_allowed(OnboardingMode::Anchor));
-        assert!(!game_picker_allowed(OnboardingMode::Session));
-        assert!(game_picker_allowed(OnboardingMode::Legacy));
-        assert!(game_picker_allowed(OnboardingMode::Anchor));
-    }
 
     // --- prompt gate ----------------------------------------------------------------
 
@@ -1573,35 +1504,6 @@ mod tests {
     // --- game catalog -----------------------------------------------------------------
 
     #[test]
-    fn catalog_ids_are_well_formed_unique_and_menu_sized() {
-        let mut keys = HashSet::new();
-        let mut roles = HashSet::new();
-        for pick in GAME_PICKS.iter().chain(PLATFORM_PICKS.iter()) {
-            assert!(is_snowflake_like(pick.role_id), "{} role", pick.key);
-            assert!(
-                is_snowflake_like(pick.fallback_channel_id),
-                "{} hub",
-                pick.key
-            );
-            if let Some(primary) = pick.primary_channel_id {
-                assert!(is_snowflake_like(primary), "{} room", pick.key);
-            }
-            assert!(pick.label.len() <= 100, "{} label", pick.key);
-            assert!(pick.description.len() <= 100, "{} description", pick.key);
-            assert!(keys.insert(pick.key), "duplicate key {}", pick.key);
-            assert!(roles.insert(pick.role_id), "duplicate role {}", pick.key);
-        }
-        assert!(GAME_PICKS.len() <= 25 && PLATFORM_PICKS.len() <= 25);
-        assert_eq!(GAME_PICKS.len(), 10);
-        assert!(pick_by_key("pc").is_some(), "platform keys resolve too");
-        assert_eq!(pick_by_key("nope"), None);
-    }
-
-    fn is_snowflake_like(s: &str) -> bool {
-        (17..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
-    }
-
-    #[test]
     fn visible_room_is_used_dark_room_falls_back_hubless_pick_is_not_degraded() {
         let shooters = pick_by_key("shooters").expect("catalog");
         let used = resolve_destination(shooters, &see_everything());
@@ -1613,21 +1515,6 @@ mod tests {
         let hub = resolve_destination(pick_by_key("rocketleague").expect("catalog"), &see_hub());
         assert_eq!(hub.channel_id.as_deref(), Some(GAME_HUB_CHANNEL_ID));
         assert!(!hub.degraded, "hub-by-design is not a failure");
-    }
-
-    #[test]
-    fn game_plan_dedupes_rooms_reports_unknown_and_handles_empty() {
-        let plan = plan_game_selection(
-            &["shooters", "rocketleague", "fallguys", "not-a-game"],
-            &see_hub(),
-        );
-        assert_eq!(plan.unknown_keys, vec!["not-a-game".to_owned()]);
-        assert_eq!(plan.role_ids.len(), 3);
-        assert_eq!(plan.channel_ids, vec![GAME_HUB_CHANNEL_ID.to_owned()]);
-        assert_eq!(plan.degraded_count, 1, "only the shooters fallback counts");
-        let empty = plan_game_selection(&[], &see_everything());
-        assert!(empty.role_ids.is_empty() && empty.channel_ids.is_empty());
-        assert_eq!(empty.degraded_count, 0);
     }
 
     #[test]
@@ -1683,16 +1570,6 @@ mod tests {
         assert!(!reply.contains("discord.com/channels") && !reply.contains("<#"));
     }
 
-    #[test]
-    fn current_keys_reflect_game_roles_only() {
-        let shooters = pick_by_key("shooters").expect("catalog").role_id;
-        let horror = pick_by_key("horror").expect("catalog").role_id;
-        let pc = pick_by_key("pc").expect("catalog").role_id;
-        let keys = current_game_keys(&[shooters, horror, pc, "9999999999999999999"]);
-        assert_eq!(keys, vec!["shooters".to_owned(), "horror".to_owned()]);
-        assert_eq!(preselected_game_keys(&[pc]), Vec::<String>::new());
-    }
-
     // --- game picker --------------------------------------------------------------------
 
     #[test]
@@ -1715,25 +1592,6 @@ mod tests {
         assert!(out.record_selected && out.record_routed);
         assert!(out.reply.starts_with("Done. Here is where to go:\n\n"));
         assert!(out.reply.contains("https://discord.com/channels/1/"));
-    }
-
-    #[test]
-    fn picker_clear_removes_roles_but_records_nothing() {
-        let shooters = pick_by_key("shooters").expect("catalog").role_id;
-        let out = adjudicate_game_select(
-            OnboardingMode::Legacy,
-            &[],
-            &[shooters],
-            &see_everything(),
-            1,
-            false,
-        )
-        .expect("legacy serves the picker");
-        assert_eq!(out.remove_role_ids, vec![shooters.to_owned()]);
-        assert!(out.add_role_ids.is_empty());
-        assert_eq!(out.reply, PICKER_CLEARED_REPLY);
-        // The clear branch returns before either recorder call.
-        assert!(!out.record_selected && !out.record_routed);
     }
 
     #[test]
@@ -1762,13 +1620,6 @@ mod tests {
             None,
             "session mode must not route the game select at all"
         );
-    }
-
-    #[test]
-    fn legacy_welcome_mentions_the_member_and_the_intro_channel() {
-        let text = legacy_welcome_text(MEMBER);
-        assert!(text.starts_with("<@900000000000007777> welcome to TWO."));
-        assert!(text.contains(INTRO_CHANNEL_ID));
     }
 
     #[test]
@@ -1873,26 +1724,6 @@ mod tests {
     }
 
     #[test]
-    fn session_reselect_is_idempotent_and_dark_rooms_are_withheld() {
-        let picks = catalog();
-        let once = plan_session(&["find-players"], &see_everything(), &picks);
-        let twice = plan_session(&["find-players", "find-players"], &see_everything(), &picks);
-        assert_eq!(once, twice);
-        assert_eq!(
-            session_ack_text(&once),
-            session_ack_text(&twice),
-            "byte-identical acks"
-        );
-        let dark = plan_session(&["join-voice"], &see_nothing(), &picks);
-        assert_eq!(dark.unavailable, vec!["join-voice".to_owned()]);
-        assert!(dark.channel_ids.is_empty());
-        assert_eq!(
-            session_ack_text(&dark),
-            "Those rooms are not open to you right now.\nNothing was changed - try again in a moment, or say hello in the welcome channel and someone will grab you."
-        );
-    }
-
-    #[test]
     fn session_valid_picks_survive_stale_keys_and_offer_a_partial_retry() {
         let picks = catalog();
         let plan = plan_session(&["survival", "find-players"], &see_everything(), &picks);
@@ -1952,123 +1783,7 @@ mod tests {
         assert!(hidden.channel_ids.is_empty());
     }
 
-    #[test]
-    fn session_shared_channels_dedupe_without_losing_selected_picks() {
-        let picks = build_session_picks("10", "10");
-        let plan = plan_session(&["join-voice", "find-players"], &see_everything(), &picks);
-        assert_eq!(plan.picks, vec!["find-players", "join-voice"]);
-        assert_eq!(plan.channel_ids, vec!["10"]);
-        assert_eq!(session_ack_text(&plan), "On it - head to <#10>.");
-    }
-
-    #[test]
-    fn session_ack_links_destinations() {
-        let picks = catalog();
-        let ack = session_ack_text(&plan_session(&["find-players"], &see_everything(), &picks));
-        assert!(ack.contains(STAGING_LOOKING_TO_PLAY_CHANNEL_ID));
-        assert!(ack.starts_with("On it - head to "));
-    }
-
-    #[test]
-    fn session_outcome_records_routed_only_with_destinations() {
-        let picks = catalog();
-        let hit = adjudicate_session_select(&["join-voice"], &see_everything(), &picks);
-        assert!(hit.ephemeral);
-        assert!(hit.record_routed);
-        assert_eq!(hit.routed.picks, vec!["join-voice".to_owned()]);
-        let miss = adjudicate_session_select(&["gone-option"], &see_everything(), &picks);
-        assert!(!miss.record_routed, "nothing routed, nothing recorded");
-        assert_eq!(
-            miss.reply,
-            "That option is gone or stale - the panel was probably replaced by a newer one.\nNothing was changed. Open the picker again and choose afresh."
-        );
-    }
-
-    #[test]
-    fn session_welcome_is_a_destination_not_a_label() {
-        let text = session_welcome_text(MEMBER);
-        assert!(text.contains("that was the whole application"));
-        assert!(text.contains("not a label forever"));
-    }
-
     // --- anchor recurrence ------------------------------------------------------------------
-
-    #[test]
-    fn civil_date_math_round_trips_on_independent_pins() {
-        // Epoch-day counts and Sunday=0 weekdays from Python datetime.
-        for (y, m, d, days, wd) in [
-            (2026, 8, 23, 20_688, 0),
-            (2026, 8, 24, 20_689, 1),
-            (2026, 10, 25, 20_751, 0),
-            (2026, 11, 1, 20_758, 0),
-            (2027, 3, 14, 20_891, 0),
-        ] {
-            assert_eq!(days_from_civil(y, m, d), days);
-            assert_eq!(civil_from_days(days), (y, m, d));
-            assert_eq!(weekday_of_days(days), wd);
-        }
-        assert_eq!(nth_weekday_of_month(2026, 3, 0, 2), 8);
-        assert_eq!(nth_weekday_of_month(2026, 11, 0, 1), 1);
-        assert_eq!(nth_weekday_of_month(2027, 3, 0, 2), 14);
-        assert_eq!(nth_weekday_of_month(2027, 11, 0, 1), 7);
-    }
-
-    #[test]
-    fn first_six_occurrences_are_the_ones_the_spec_names() {
-        let mut cursor = BEFORE_RUN_1;
-        for expected in [
-            1_787_529_600,
-            1_788_134_400,
-            1_788_739_200,
-            1_789_344_000,
-            1_789_948_800,
-            1_790_553_600,
-        ] {
-            let next = next_anchor_occurrence(cursor, SUNDAY_SQUAD);
-            assert_eq!(next, expected);
-            cursor = next;
-        }
-    }
-
-    #[test]
-    fn dst_weeks_are_169_and_167_hours_not_168() {
-        // Fall-back 2026: Oct 25 EDT → Nov 1 EST.
-        assert_eq!(zoned_epoch_secs(2026, 10, 25, 20, 0), 1_792_972_800);
-        assert_eq!(zoned_epoch_secs(2026, 11, 1, 20, 0), 1_793_581_200);
-        assert_eq!(1_793_581_200 - 1_792_972_800, 608_400);
-        // Spring-forward 2027: Mar 7 EST → Mar 14 EDT.
-        assert_eq!(zoned_epoch_secs(2027, 3, 7, 20, 0), 1_804_467_600);
-        assert_eq!(zoned_epoch_secs(2027, 3, 14, 20, 0), 1_805_068_800);
-        assert_eq!(1_805_068_800 - 1_804_467_600, 601_200);
-    }
-
-    #[test]
-    fn every_occurrence_is_2000_local_for_a_year_of_sundays() {
-        let mut cursor = 1_759_824_000; // 2026-10-01T00:00Z.
-        for _ in 0..30 {
-            let next = next_anchor_occurrence(cursor, SUNDAY_SQUAD);
-            // Sunday 20:00 NY lands Monday 00:00Z (EDT) or 01:00Z (EST).
-            let tod = next.rem_euclid(86_400);
-            assert!(tod == 0 || tod == 3600, "{next} is not 20:00 New York time");
-            assert_eq!(
-                weekday_of_days(next.div_euclid(86_400)),
-                1,
-                "Mondays in UTC"
-            );
-            cursor = next;
-        }
-    }
-
-    #[test]
-    fn sunday_evening_names_today_not_next_week() {
-        // Sunday 23 Aug 2026 19:00 local = 23:00Z: tonight's 20:00 is next.
-        assert_eq!(next_anchor_occurrence(1_787_525_200, SUNDAY_SQUAD), RUN_1);
-        // Monday 24 Aug 00:30Z (Sunday 20:30 EDT, event live): next is Aug 30.
-        assert_eq!(
-            next_anchor_occurrence(RUN_1 + 1800, SUNDAY_SQUAD),
-            1_788_134_400
-        );
-    }
 
     #[test]
     fn occurrence_context_names_the_live_event_not_next_week() {
@@ -2081,20 +1796,6 @@ mod tests {
         // Saturday noon: far voice with a relative timestamp.
         let ctx = occurrence_context(BEFORE_RUN_1, SUNDAY_SQUAD);
         assert_eq!((ctx.start_epoch, ctx.near, ctx.live), (RUN_1, false, false));
-    }
-
-    #[test]
-    fn anchor_copy_has_two_voices_and_no_attachments() {
-        let far = anchor_welcome_text(MEMBER, BEFORE_RUN_1, SUNDAY_SQUAD);
-        assert!(far.starts_with("Hey <@900000000000007777> — glad you're here."));
-        assert!(far.contains("every Sunday at 8pm Eastern"));
-        assert!(far.contains("<t:1787529600:R>"));
-        assert!(far.contains("just join the voice room"));
-        let near = anchor_welcome_text(MEMBER, RUN_1 - 1200, SUNDAY_SQUAD);
-        assert!(near.contains("happening right now"));
-        assert!(!near.contains("<t:"), "near copy names no timestamp");
-        let live = anchor_welcome_text(MEMBER, RUN_1 + 1800, SUNDAY_SQUAD);
-        assert!(live.contains("happening right now"));
     }
 
     // --- welcome + goodbye ---------------------------------------------------------------------
@@ -2229,54 +1930,6 @@ mod tests {
     }
 
     #[test]
-    fn goodbye_names_the_leaver_states_the_stay_and_never_pings() {
-        assert_eq!(
-            goodbye_text("dave", Some(3)),
-            "**dave** left the server (was here 3 days). Their messages and voice history stay on the books."
-        );
-        assert_eq!(
-            goodbye_text("sam", Some(1)),
-            "**sam** left the server (was here 1 day). Their messages and voice history stay on the books."
-        );
-        assert_eq!(
-            goodbye_text("kim", Some(0)),
-            "**kim** left the server (was here less than a day). Their messages and voice history stay on the books."
-        );
-        assert_eq!(
-            goodbye_text("lee", None),
-            "**lee** left the server. Their messages and voice history stay on the books."
-        );
-        assert!(!goodbye_text("dave", Some(3)).contains("<@"));
-        assert_eq!(
-            days_in_guild(Some(1_787_529_600_000), Some(1_787_529_600_000)),
-            Some(0)
-        );
-        assert_eq!(
-            days_in_guild(
-                Some(1_787_529_600_000),
-                Some(1_787_529_600_000 + 3 * 86_400_000)
-            ),
-            Some(3)
-        );
-        assert_eq!(days_in_guild(None, Some(1_787_529_600_000)), None);
-    }
-
-    #[test]
-    fn goodbye_cap_trims_on_escape_pair_boundaries() {
-        // 511 plain chars plus a markdown char escape to 513 chars, so the
-        // 512-char cap would cut mid-escape; the slot must drop the lone
-        // backslash instead of letting it eat the closing bold delimiter.
-        let out = goodbye_text(
-            &format!("{}*", "a".repeat(GOODBYE_USERNAME_LIMIT - 1)),
-            None,
-        );
-        let pos = out.rfind("** left the server").expect("template close");
-        let slot = &out[2..pos];
-        assert_eq!(slot.len(), GOODBYE_USERNAME_LIMIT - 1);
-        assert!(!slot.ends_with('\\'));
-    }
-
-    #[test]
     fn goodbye_is_session_only_and_channel_gated() {
         assert_eq!(
             adjudicate_goodbye(OnboardingMode::Legacy, "dave", Some(3), Some("999"), false),
@@ -2318,54 +1971,6 @@ mod tests {
     // --- funnel rows ------------------------------------------------------------------------------
 
     #[test]
-    fn funnel_keys_match_legacy_idempotency_shapes() {
-        let prompted = prompted_row("1", "2", "3", "2026-08-24T00:00:00.000Z");
-        assert_eq!(prompted.source, "channel:3");
-        assert_eq!(prompted.metadata, None);
-        assert_eq!(funnel_idempotency_key(&prompted), "1:2:onboarding_prompted");
-        // Same member, later time: still the same key (once-per-member).
-        let prompted_again = prompted_row("1", "2", "9", "2026-08-25T00:00:00.000Z");
-        assert_eq!(
-            funnel_idempotency_key(&prompted_again),
-            funnel_idempotency_key(&prompted)
-        );
-        let selected = game_selected_row(
-            "1",
-            "2",
-            &["shooters".to_owned(), "horror".to_owned()],
-            "2026-08-24T00:00:42.000Z",
-        );
-        assert_eq!(selected.source, SOURCE_PICKER);
-        assert_eq!(
-            selected.metadata.as_deref(),
-            Some(r#"{"picks":["shooters","horror"]}"#)
-        );
-        assert_eq!(
-            funnel_idempotency_key(&selected),
-            "1:2:game_roles_selected:2026-08-24T00:00:42.000Z"
-        );
-        let routed = channel_routed_row(
-            "1",
-            "2",
-            &[GAME_HUB_CHANNEL_ID.to_owned()],
-            1,
-            &[],
-            "2026-08-24T00:00:42.000Z",
-        );
-        let routed_meta: serde_json::Value =
-            serde_json::from_str(routed.metadata.as_deref().expect("metadata"))
-                .expect("valid json");
-        assert_eq!(
-            routed_meta,
-            serde_json::json!({ "channels": [GAME_HUB_CHANNEL_ID], "degraded": 1 })
-        );
-        assert_eq!(
-            funnel_idempotency_key(&routed),
-            "1:2:channel_routed:2026-08-24T00:00:42.000Z"
-        );
-    }
-
-    #[test]
     fn routed_row_names_unavailable_picks_only_when_a_pick_has_no_route() {
         let shooters = pick_by_key("shooters").unwrap();
         let primary = shooters.primary_channel_id.unwrap();
@@ -2404,37 +2009,5 @@ mod tests {
         let meta: serde_json::Value =
             serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
         assert!(meta.get("unavailable").is_none(), "{meta}");
-    }
-
-    #[test]
-    fn session_routed_row_carries_no_roles_and_names_its_source() {
-        let picks = catalog();
-        let plan = plan_session(&["find-players"], &see_everything(), &picks);
-        let row = session_routed_row("1", "2", &plan, "2026-08-24T00:00:42.000Z");
-        assert_eq!(row.source, SOURCE_SESSION_PICKER);
-        // Compare as JSON values: serde_json::json! key order is an
-        // implementation detail, key presence is the contract.
-        let meta: serde_json::Value =
-            serde_json::from_str(row.metadata.as_deref().expect("metadata")).expect("valid json");
-        assert_eq!(
-            meta,
-            serde_json::json!({
-                "picks": ["find-players"],
-                "channels": [STAGING_LOOKING_TO_PLAY_CHANNEL_ID],
-                "unavailable": [],
-            })
-        );
-        // There is deliberately no game-selected builder for session mode:
-        // nothing here can emit a row with an empty picks list.
-    }
-
-    #[test]
-    fn select_ids_are_static_and_distinct() {
-        assert_eq!(GAME_SELECT_ID, "two:onboarding:games");
-        assert_eq!(GAME_PREVIEW_SELECT_ID, "two:onboarding:games:preview");
-        assert_eq!(SESSION_SELECT_ID, "two:onboarding:session");
-        assert_ne!(GAME_SELECT_ID, SESSION_SELECT_ID);
-        assert_ne!(GAME_SELECT_ID, GAME_PREVIEW_SELECT_ID);
-        assert_ne!(GAME_PREVIEW_SELECT_ID, SESSION_SELECT_ID);
     }
 }

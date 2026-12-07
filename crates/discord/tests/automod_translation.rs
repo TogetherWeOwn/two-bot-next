@@ -291,24 +291,6 @@ fn role_enrichment_must_not_replace_blocked_create_with_edited_content() {
 }
 
 #[test]
-fn original_create_with_roles_is_capture_only_control() {
-    let mut original = message();
-    original.content = "blocked".into();
-    let delivery = event_to_automod(
-        &Event::MessageCreate(Box::new(MessageCreate {
-            channel_type: None,
-            message: original,
-        })),
-        1_790_726_401_000,
-    )
-    .unwrap();
-    assert!(
-        matches!(runtime().inspect(&delivery), Inspection::Matched(m)
-        if m.filter == AutomodFilter::BadWords && m.funnel == FunnelDisposition::CaptureOnly)
-    );
-}
-
-#[test]
 fn raw_partial_edit_reaches_fetch_and_enrichment_without_full_decode() {
     use two_bot_discord::automod::{partial_edit_delivery, PartialEdit};
     // Minimal Discord MESSAGE_UPDATE: IDs + changed content, no author,

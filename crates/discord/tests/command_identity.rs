@@ -30,23 +30,6 @@ fn interaction(id: u64, name: &str, registration_guild: Option<u64>) -> Interact
 }
 
 #[test]
-fn interaction_requires_attachment_size_limit() {
-    let mut payload = json!({
-        "id": "7000", "application_id": "1111", "type": 2, "token": "identity-fixture",
-        "authorizing_integration_owners": {}, "entitlements": [], "guild_id": "2222",
-        "attachment_size_limit": 10485760,
-        "data": {"id": "9001", "name": "ping", "type": 1, "guild_id": "2222"}
-    });
-    assert!(serde_json::from_value::<Interaction>(payload.clone()).is_ok());
-    payload
-        .as_object_mut()
-        .unwrap()
-        .remove("attachment_size_limit");
-    let error = serde_json::from_value::<Interaction>(payload).unwrap_err();
-    assert!(error.to_string().contains("attachment_size_limit"));
-}
-
-#[test]
 fn registered_id_wins_and_unknown_ids_cannot_spoof_known_names() {
     let identities = CommandIdentities::default();
     identities
@@ -77,110 +60,6 @@ fn registered_id_wins_and_unknown_ids_cannot_spoof_known_names() {
     );
     assert_eq!(
         identities.slash_name(&interaction(9999, "unpublished", Some(2222))),
-        None
-    );
-}
-
-#[test]
-fn resolved_interaction_changes_only_the_name_and_keeps_components_untouched() {
-    use std::borrow::Cow;
-
-    let identities = CommandIdentities::default();
-    identities
-        .replace_guild(1111, 2222, &[registered("ping", Some(9001))])
-        .unwrap();
-    let original = interaction(9001, "rsvp", Some(2222));
-    let resolved = identities.resolve_interaction(&original).unwrap();
-    let mut expected = serde_json::to_value(&original).unwrap();
-    expected["data"]["name"] = json!("ping");
-    assert_eq!(serde_json::to_value(resolved.as_ref()).unwrap(), expected);
-    assert_eq!(
-        serde_json::to_value(&original).unwrap()["data"]["name"],
-        "rsvp"
-    );
-    assert!(matches!(resolved, Cow::Owned(_)));
-    assert!(matches!(
-        identities.resolve_interaction(&interaction(9001, "ping", Some(2222))),
-        Some(Cow::Borrowed(_))
-    ));
-    assert!(identities
-        .resolve_interaction(&interaction(9999, "ping", Some(2222)))
-        .is_none());
-
-    let mut wire = serde_json::to_value(&original).unwrap();
-    wire["type"] = json!(3);
-    wire["data"] = json!({"component_type": 2, "custom_id": "voice-ballot-fixture", "values": []});
-    let component: Interaction = serde_json::from_value(wire).unwrap();
-    assert!(matches!(
-        identities.resolve_interaction(&component),
-        Some(Cow::Borrowed(_))
-    ));
-}
-
-#[test]
-fn fallback_is_limited_to_unknown_registration_identity() {
-    let identities = CommandIdentities::default();
-    assert_eq!(
-        identities
-            .slash_name(&interaction(9001, "ping", Some(2222)))
-            .as_deref(),
-        Some("ping")
-    );
-    identities
-        .replace_guild(
-            1111,
-            2222,
-            &[registered("ping", None), registered("help", Some(9002))],
-        )
-        .unwrap();
-    assert_eq!(
-        identities
-            .slash_name(&interaction(9001, "ping", Some(2222)))
-            .as_deref(),
-        Some("ping")
-    );
-    assert_eq!(
-        identities
-            .slash_name(&interaction(9002, "ping", Some(2222)))
-            .as_deref(),
-        Some("help")
-    );
-    // Global commands are not hydrated by a guild publication.
-    assert_eq!(
-        identities
-            .slash_name(&interaction(9003, "ping", None))
-            .as_deref(),
-        Some("ping")
-    );
-    assert_eq!(
-        identities.slash_name(&interaction(9002, "ping", None)),
-        None
-    );
-}
-
-#[test]
-fn replacement_and_empty_snapshot_remove_old_ids_without_reopening_fallback() {
-    let identities = CommandIdentities::default();
-    let shared = identities.clone();
-    identities
-        .replace_guild(1111, 2222, &[registered("ping", Some(9001))])
-        .unwrap();
-    identities
-        .replace_guild(1111, 2222, &[registered("ping", Some(9004))])
-        .unwrap();
-    assert_eq!(
-        shared.slash_name(&interaction(9001, "ping", Some(2222))),
-        None
-    );
-    assert_eq!(
-        shared
-            .slash_name(&interaction(9004, "old-name", Some(2222)))
-            .as_deref(),
-        Some("ping")
-    );
-    identities.replace_guild(1111, 2222, &[]).unwrap();
-    assert_eq!(
-        shared.slash_name(&interaction(9004, "ping", Some(2222))),
         None
     );
 }

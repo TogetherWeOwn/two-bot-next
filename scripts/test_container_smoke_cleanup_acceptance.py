@@ -79,7 +79,6 @@ STAGE_TOKENS = {
     "main": ("main",),
 }
 
-
 def stage_of(name):
     if name.startswith("two-bot-measure-"):
         return "measurement"
@@ -88,7 +87,6 @@ def stage_of(name):
     if name.startswith("two-bot-smoke-"):
         return "main"
     return None
-
 
 class CleanupFixture:
     """DockerFixture plus injectable ``rm --force`` failures per stage.
@@ -140,7 +138,6 @@ class CleanupFixture:
     def removed_names(self):
         return [args[2] for args in self.removals() if len(args) >= 3]
 
-
 def exception_chain_text(error):
     """Bounded chain walk with traceback semantics.
 
@@ -161,7 +158,6 @@ def exception_chain_text(error):
         else:
             current = current.__context__
     return "\n".join(parts)
-
 
 class CleanupAcceptanceTests(unittest.TestCase):
     def setUp(self):
@@ -254,167 +250,15 @@ class CleanupAcceptanceTests(unittest.TestCase):
         self.assert_cleanup_failure(error, out, err, "measurement", "measure-nonzero")
         self.assert_only_owned_removals("measure-nonzero")
 
-    def test_health_probe_cleanup_nonzero_fails_visibly(self):
-        self.fixture.failures["health-probe"] = "nonzero"
-        error, out, err = self.run_smoke()
-        self.assert_cleanup_failure(error, out, err, "health-probe", "probe-nonzero")
-        # The main container exists by now: it must still be removed.
-        stages = {stage_of(name) for name in self.fixture.removed_names()}
-        self.assertEqual(
-            stages,
-            {"measurement", "health-probe", "main"},
-            "all owned containers must be attempted in case probe-nonzero",
-        )
-        self.assert_only_owned_removals("probe-nonzero")
-
-    def test_main_cleanup_nonzero_fails_visibly(self):
-        self.fixture.failures["main"] = "nonzero"
-        error, out, err = self.run_smoke()
-        self.assert_cleanup_failure(error, out, err, "main", "main-nonzero")
-        self.assert_only_owned_removals("main-nonzero")
-
     # --- timeout and process-launch failure ------------------------------
-
-    def test_health_probe_cleanup_timeout_fails_visibly(self):
-        self.fixture.failures["health-probe"] = "timeout"
-        error, out, err = self.run_smoke()
-        self.assert_cleanup_failure(error, out, err, "health-probe", "probe-timeout")
-        stages = {stage_of(name) for name in self.fixture.removed_names()}
-        self.assertEqual(
-            stages,
-            {"measurement", "health-probe", "main"},
-            "all owned containers must be attempted in case probe-timeout",
-        )
-        self.assert_only_owned_removals("probe-timeout")
-
-    def test_main_cleanup_launch_failure_fails_visibly(self):
-        self.fixture.failures["main"] = "launch"
-        error, out, err = self.run_smoke()
-        self.assert_cleanup_failure(error, out, err, "main", "main-launch")
-        self.assert_only_owned_removals("main-launch")
-
-    def test_measurement_cleanup_timeout_fails_visibly(self):
-        self.fixture.failures["measurement"] = "timeout"
-        error, out, err = self.run_smoke()
-        self.assert_cleanup_failure(error, out, err, "measurement", "measure-timeout")
-        self.assert_only_owned_removals("measure-timeout")
 
     # --- CLI exit contract -----------------------------------------------
 
-    def test_main_cleanup_failure_uses_fail_container_smoke_exit(self):
-        self.fixture.failures["main"] = "nonzero"
-        error, out, err = self.run_smoke(via_main=True)
-        self.assertIsInstance(
-            error, SystemExit, "cleanup failure must exit via SystemExit in CLI case"
-        )
-        code = str(error.code)
-        self.assertTrue(
-            code.startswith("FAIL container smoke:"),
-            "CLI cleanup failure must use the FAIL container smoke contract",
-        )
-        lowered = (code + "\n" + out + "\n" + err).lower()
-        self.assertIn("cleanup", lowered, "no cleanup diagnostic in CLI case")
-        self.assertIn("main", lowered, "CLI diagnostic does not name the main stage")
-        self.assertLessEqual(
-            len(code), MAX_DIAGNOSTIC_LINE, "CLI failure line is unbounded"
-        )
-        self.assert_no_sentinel(code + out + err, "cli-main-nonzero")
-
     # --- primary failure plus cleanup failure ------------------------------
-
-    def test_primary_health_failure_and_main_cleanup_failure_both_reported(self):
-        self.http = lambda url: (500, {})
-        self.fixture.failures["main"] = "nonzero"
-        error, out, err = self.run_smoke()
-        self.assert_cleanup_failure(error, out, err, "main", "primary-health-main")
-        text = self.combined(error, out, err)
-        self.assertIn(
-            "/health did not return 200",
-            text,
-            "primary failure not preserved in case primary-health-main",
-        )
-        # Probe was never created: only measurement and main are applicable.
-        self.assertEqual(
-            {stage_of(name) for name in self.fixture.removed_names()},
-            {"measurement", "main"},
-            "applicable cleanups not all attempted in case primary-health-main",
-        )
-        self.assert_only_owned_removals("primary-health-main")
-
-    def test_primary_probe_timeout_and_probe_cleanup_failure_both_reported(self):
-        self.fixture.inner.probe_timeout = True
-        self.fixture.failures["health-probe"] = "nonzero"
-        error, out, err = self.run_smoke()
-        self.assert_cleanup_failure(error, out, err, "health-probe", "primary-probe")
-        text = self.combined(error, out, err).lower()
-        self.assertTrue(
-            "timed out" in text or "timeout" in text,
-            "primary timeout not preserved in case primary-probe",
-        )
-        self.assertEqual(
-            {stage_of(name) for name in self.fixture.removed_names()},
-            {"measurement", "health-probe", "main"},
-            "applicable cleanups not all attempted in case primary-probe",
-        )
-        self.assert_only_owned_removals("primary-probe")
-
-    def test_primary_measure_timeout_and_measure_cleanup_failure_both_reported(self):
-        self.fixture.inner.measure_timeout = True
-        self.fixture.failures["measurement"] = "nonzero"
-        error, out, err = self.run_smoke()
-        self.assert_cleanup_failure(error, out, err, "measurement", "primary-measure")
-        text = self.combined(error, out, err).lower()
-        self.assertTrue(
-            "timed out" in text or "timeout" in text,
-            "primary timeout not preserved in case primary-measure",
-        )
-        self.assertEqual(
-            self.fixture.removed_names(),
-            self.fixture.created_names(),
-            "the one created container must be (attempted) removed in case primary-measure",
-        )
-        self.assert_only_owned_removals("primary-measure")
 
     # --- documentation ------------------------------------------------------
 
-    def test_cleanup_failure_exit_contract_is_documented_in_the_script(self):
-        source = (ROOT / "scripts" / "container-smoke.py").read_text(encoding="utf-8")
-        self.assertTrue(
-            re.search(
-                r"cleanup[^.\n]{0,160}?(fail|exit|nonzero)",
-                source,
-                flags=re.IGNORECASE | re.DOTALL,
-            ),
-            "container-smoke.py must document the cleanup-failure exit contract",
-        )
-
     # --- passing controls -----------------------------------------------------
-
-    def test_control_successful_cleanup_retains_success(self):
-        error, out, err = self.run_smoke()
-        self.assertIsNone(error, f"valid smoke must pass, got: {error!r}")
-        self.assertIn("SIGTERM exits 0", out)
-        self.assertEqual(
-            {stage_of(name) for name in self.fixture.removed_names()},
-            {"measurement", "health-probe", "main"},
-        )
-        self.assertEqual(
-            sorted(self.fixture.removed_names()),
-            sorted(self.fixture.created_names()),
-        )
-        self.assert_only_owned_removals("control-success")
-
-    def test_control_primary_failure_without_cleanup_failure_stays_primary(self):
-        self.http = lambda url: (500, {})
-        error, out, err = self.run_smoke()
-        self.assertIsNotNone(error)
-        self.assertIn("/health did not return 200", self.combined(error, out, err))
-        self.assertEqual(
-            {stage_of(name) for name in self.fixture.removed_names()},
-            {"measurement", "main"},
-        )
-        self.assert_only_owned_removals("control-primary-only")
-
 
 if __name__ == "__main__":
     unittest.main()

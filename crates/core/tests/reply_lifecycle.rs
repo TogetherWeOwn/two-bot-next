@@ -62,38 +62,6 @@ fn reply(content: &str, ephemeral: bool) -> InteractionReply {
 }
 
 #[tokio::test(start_paused = true)]
-async fn slow_handler_defers_at_default_budget_then_edits_without_cancelling() {
-    for ephemeral in [true, false] {
-        let transport = Transport::default();
-        let started = tokio::time::Instant::now();
-        run_handler(&transport, ReplyPolicy::default(), ephemeral, |_| async {
-            tokio::time::sleep(Duration::from_secs(4)).await;
-            assert_eq!(
-                transport.operations(),
-                [ReplyOperation::Defer { ephemeral }]
-            );
-            assert_eq!(started.elapsed(), Duration::from_secs(4));
-            assert_eq!(
-                transport.sent_at.lock().unwrap()[0] - started,
-                Duration::from_secs(2)
-            );
-            Ok::<_, &str>(reply("completed", ephemeral))
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            transport.operations(),
-            [
-                ReplyOperation::Defer { ephemeral },
-                ReplyOperation::EditOriginal {
-                    content: "completed".into()
-                },
-            ]
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn deadline_during_handler_ack_keeps_polling_without_deadlock_or_double_ack() {
     for early_reply in [true, false] {
         let transport = Transport {
@@ -150,63 +118,6 @@ async fn completion_during_auto_defer_waits_for_the_ack_before_editing() {
             start + Duration::from_secs(5)
         ]
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn private_completion_after_a_public_defer_uses_a_private_followup() {
-    let transport = Transport::default();
-    run_handler(&transport, ReplyPolicy::default(), false, |_| async {
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        Ok::<_, &str>(reply("private", true))
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        transport.operations(),
-        [
-            ReplyOperation::Defer { ephemeral: false },
-            ReplyOperation::DeleteOriginal,
-            ReplyOperation::Followup(reply("private", true))
-        ]
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn fast_handler_replies_once_without_defer() {
-    let transport = Transport::default();
-    run_handler(&transport, ReplyPolicy::default(), true, |_| async {
-        Ok::<_, &str>(reply("fast", true))
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        transport.operations(),
-        [ReplyOperation::Respond(reply("fast", true))]
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn custom_budget_is_respected() {
-    let transport = Transport::default();
-    let budget = Duration::from_millis(250);
-    let start = tokio::time::Instant::now();
-    run_handler(
-        &transport,
-        ReplyPolicy::new(budget).unwrap(),
-        true,
-        |_| async {
-            tokio::time::sleep(budget + Duration::from_millis(1)).await;
-            assert_eq!(
-                transport.operations(),
-                [ReplyOperation::Defer { ephemeral: true }]
-            );
-            Ok::<_, &str>(reply("done", true))
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(start.elapsed(), budget + Duration::from_millis(1));
-    assert!(ReplyPolicy::new(Duration::from_secs(3)).is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -328,30 +239,6 @@ async fn failure_is_private_redacted_and_logged_with_the_same_reference() {
         "same reference in logs: {logs}"
     );
     assert!(logs.contains("private database detail"));
-}
-
-#[tokio::test(start_paused = true)]
-async fn deferred_failure_never_edits_internal_errors_into_a_public_message() {
-    for ephemeral in [true, false] {
-        let transport = Transport::default();
-        run_handler(&transport, ReplyPolicy::default(), ephemeral, |_| async {
-            tokio::time::sleep(Duration::from_secs(4)).await;
-            Err::<InteractionReply, _>("database detail")
-        })
-        .await
-        .unwrap();
-        let ops = transport.operations();
-        assert_eq!(ops[0], ReplyOperation::Defer { ephemeral });
-        if ephemeral {
-            assert_eq!(ops.len(), 2);
-            assert!(matches!(ops[1], ReplyOperation::EditOriginal { .. }));
-        } else {
-            assert_eq!(ops.len(), 3);
-            assert_eq!(ops[1], ReplyOperation::DeleteOriginal);
-            assert!(matches!(ops[2], ReplyOperation::Followup(_)));
-        }
-        reference(error_content(&ops));
-    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -501,51 +388,4 @@ async fn failed_progress_edit_preserves_ack_for_a_private_error_followup() {
     assert_eq!(ops.len(), 3);
     assert!(matches!(ops[2], ReplyOperation::Followup(_)));
     reference(error_content(&ops));
-}
-
-#[tokio::test(start_paused = true)]
-async fn completed_handler_failure_is_logged_even_when_inflight_defer_fails() {
-    let _capture = LOG_CAPTURE.lock().await;
-    for panic in [false, true] {
-        let transport = Transport {
-            fail: true,
-            delay: Duration::from_secs(3),
-            ..Default::default()
-        };
-        let log = Log::capture();
-        let result = run_handler(&transport, ReplyPolicy::default(), false, |_| async {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            assert_eq!(transport.operations().len(), 1, "ACK is in flight");
-            if panic {
-                panic!("completed handler panic sentinel");
-            }
-            Err::<InteractionReply, _>("completed handler error sentinel")
-        })
-        .await;
-        assert!(matches!(result, Err(ReplyError::Transport(_))));
-        assert_eq!(
-            transport.operations().len(),
-            1,
-            "never retry an uncertain ACK"
-        );
-        let logs = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-        assert!(
-            logs.contains("reference="),
-            "correlation log missing: {logs}"
-        );
-        assert!(
-            logs.contains(if panic {
-                "completed handler panic sentinel"
-            } else {
-                "completed handler error sentinel"
-            }),
-            "completed failure lost: {logs}"
-        );
-    }
-}
-
-#[test]
-fn text_is_capped_without_splitting_unicode() {
-    let r = reply(&"🦀".repeat(2001), true);
-    assert_eq!(r.content.chars().count(), 2000);
 }

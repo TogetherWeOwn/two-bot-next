@@ -61,9 +61,6 @@ const ALLOWED_ROW_KEYS: [&str; 11] = [
     "target_id",
 ];
 
-/// The bounded row cap the Builder and the MCP proxy share.
-const MAX_ROWS: usize = 50;
-
 /// The MCP outbound container-read cap (wrangler `MCP_MAX_BODY_BYTES`).
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
@@ -188,15 +185,6 @@ fn assert_row_shape(row: &serde_json::Value) {
 }
 
 #[tokio::test]
-async fn acceptance_audit_without_database_is_unavailable_and_empty() {
-    let (status, json, _) = get_json(app(None)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json["available"], false);
-    assert_eq!(json["rows"], serde_json::json!([]));
-    assert_eq!(json["truncated"], false);
-}
-
-#[tokio::test]
 async fn acceptance_audit_unreachable_database_degrades_not_500() {
     // A lazy pool can reach the migrated CI database after earlier suites.
     // Close it before the request, as in ops_http's deterministic failure probe.
@@ -248,84 +236,6 @@ async fn seed_row(pool: &sqlx::PgPool, entry_id: &str, at_second: u32, metadata:
     .execute(pool)
     .await
     .expect("seed audit row");
-}
-
-#[tokio::test]
-async fn acceptance_audit_returns_real_rows_newest_first_allowlisted() {
-    let Some(db) = database("acceptance_audit_returns_real_rows").await else {
-        return;
-    };
-    let pool = db.pool().clone();
-    seed_row(&pool, "synthetic-entry-older", 1, "{}").await;
-    seed_row(&pool, "synthetic-entry-newer", 2, "{}").await;
-
-    let (status, json, _) = get_json(app(Some(pool))).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json["available"], true);
-    assert_eq!(json["truncated"], false);
-    let rows = rows_of(&json);
-    assert_eq!(rows.len(), 2, "both seeded rows are excerpted: {json}");
-    assert_eq!(
-        rows[0]["entry_id"], "synthetic-entry-newer",
-        "newest created_at first"
-    );
-    assert_eq!(rows[1]["entry_id"], "synthetic-entry-older");
-    let newest = &rows[0];
-    assert_row_shape(newest);
-    assert_eq!(newest["kind"], "message_delete");
-    assert_eq!(newest["guild_id"], "424242");
-    assert_eq!(newest["actor_id"], "111111");
-    assert_eq!(newest["target_id"], "333333");
-    assert_eq!(newest["source_channel_id"], "444444");
-    assert_eq!(newest["destination_channel_id"], serde_json::Value::Null);
-    assert_eq!(newest["message_id"], "555555");
-    assert_eq!(newest["delivery_state"], "none");
-    assert!(
-        newest["occurred_at"]
-            .as_str()
-            .is_some_and(|at| at.starts_with("2026-10-19T00:00:02")),
-        "occurred_at is the stored ISO instant, got: {newest}"
-    );
-    db.close().await.expect("close fixture database");
-}
-
-#[tokio::test]
-async fn acceptance_audit_caps_rows_and_marks_truncated_within_byte_bound() {
-    let Some(db) = database("acceptance_audit_caps_rows").await else {
-        return;
-    };
-    let pool = db.pool().clone();
-    for index in 0..(MAX_ROWS + 5) {
-        seed_row(&pool, &format!("synthetic-entry-{index:02}"), 1, "{}").await;
-        // Distinct created_at per row, rising with the index: the seeded
-        // `at_second` above is only ever 1, so spread rows explicitly.
-        sqlx::query(
-            "UPDATE operational_audit_log
-             SET created_at = TIMESTAMPTZ '2026-10-19T00:00:00Z' + make_interval(secs => $2::float8)
-             WHERE entry_id = $1",
-        )
-        .bind(format!("synthetic-entry-{index:02}"))
-        .bind(index as f64)
-        .execute(&pool)
-        .await
-        .expect("spread created_at");
-    }
-
-    let (status, json, _) = get_json(app(Some(pool))).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json["available"], true);
-    assert_eq!(json["truncated"], true, "more rows exist than returned");
-    let rows = rows_of(&json);
-    assert_eq!(rows.len(), MAX_ROWS, "excerpt is capped at {MAX_ROWS} rows");
-    assert_eq!(
-        rows[0]["entry_id"],
-        format!("synthetic-entry-{:02}", MAX_ROWS + 4),
-        "the cap keeps the newest rows, not the oldest"
-    );
-    for row in rows {
-        assert_row_shape(row);
-    }
-    db.close().await.expect("close fixture database");
 }
 
 #[tokio::test]

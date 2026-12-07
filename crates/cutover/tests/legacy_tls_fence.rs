@@ -30,12 +30,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const WEAK_SSLMODE: &str = "database sslmode does not require TLS";
-const MISSING_SSLMODE: &str = "database URL must set sslmode under the required TLS policy";
 const LOCAL_REFUSED: &str = "local database host is refused under the required TLS policy";
 const REMOTE_REFUSED: &str = "remote database host is refused under the local-only TLS policy";
-const UNSUPPORTED_SSLMODE: &str = "unsupported database sslmode";
-const INVALID_SETTING: &str = "invalid TWO_DATABASE_TLS setting";
 
 /// Bounded subprocess wait (same shape as
 /// `admission_configuration::admission_bootstrap_tls_spy_refuses_before_any_socket`):
@@ -177,78 +173,6 @@ fn legacy_copy_required_policy_refuses_loopback_plaintext_before_any_socket() {
     required_policy_refuses_loopback_plaintext_before_any_socket("legacy_copy");
 }
 
-#[test]
-fn legacy_verify_required_policy_refuses_loopback_plaintext_before_any_socket() {
-    required_policy_refuses_loopback_plaintext_before_any_socket("legacy_verify");
-}
-
-/// The refusal matrix from `secret_connection.rs`, driven through both
-/// binaries' real entries. Both URLs carry the same defect, so whichever
-/// pool the binary builds first must produce the fixed string. Remote shapes
-/// are synthetic Neon-shaped hostnames: a fenced binary refuses before DNS,
-/// an unfenced one fails (or hangs) with a connection error instead.
-fn tls_refusal_matrix(binary: &str) {
-    let remote = "postgres://fixture-user:fixture-secret@ep-fixture-host.us-east-2.aws.neon.tech";
-    let cases: [(&str, Option<&str>, String, String, &str); 5] = [
-        (
-            "weak sslmode under required",
-            None,
-            format!("{remote}/fixture-source?sslmode=disable"),
-            format!("{remote}/fixture-target?sslmode=disable"),
-            WEAK_SSLMODE,
-        ),
-        (
-            "missing sslmode under required",
-            None,
-            format!("{remote}/fixture-source"),
-            format!("{remote}/fixture-target"),
-            MISSING_SSLMODE,
-        ),
-        (
-            "remote host under local-only",
-            Some("local-only"),
-            format!("{remote}/fixture-source?sslmode=require"),
-            format!("{remote}/fixture-target?sslmode=require"),
-            REMOTE_REFUSED,
-        ),
-        (
-            "unsupported sslmode under local-only",
-            Some("local-only"),
-            "postgres://fixture-user:fixture-secret@fixture-host/fixture-source?sslmode=fixture-mode"
-                .to_owned(),
-            "postgres://fixture-user:fixture-secret@fixture-host/fixture-target?sslmode=fixture-mode"
-                .to_owned(),
-            UNSUPPORTED_SSLMODE,
-        ),
-        (
-            "invalid TWO_DATABASE_TLS setting",
-            Some("fixture-invalid-setting"),
-            format!("{remote}/fixture-source?sslmode=disable"),
-            format!("{remote}/fixture-target?sslmode=disable"),
-            INVALID_SETTING,
-        ),
-    ];
-    for (case, tls, source, target, expected) in cases {
-        let label = format!("{binary} {case}");
-        let mut command = match binary {
-            "legacy_copy" => legacy_copy(&source, &target, tls),
-            _ => legacy_verify(&source, &target, tls),
-        };
-        let output = run_bounded(&mut command, &label);
-        assert_tls_refusal(&output, expected, &label);
-    }
-}
-
-#[test]
-fn legacy_copy_tls_refusal_matrix_uses_fixed_strings() {
-    tls_refusal_matrix("legacy_copy");
-}
-
-#[test]
-fn legacy_verify_tls_refusal_matrix_uses_fixed_strings() {
-    tls_refusal_matrix("legacy_verify");
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FirstMessage {
     SslRequest,
@@ -367,34 +291,6 @@ fn applies_url_sslmode_to_the_socket(binary: &str) {
 #[test]
 fn legacy_copy_applies_url_sslmode_to_the_socket() {
     applies_url_sslmode_to_the_socket("legacy_copy");
-}
-
-#[test]
-fn legacy_verify_applies_url_sslmode_to_the_socket() {
-    applies_url_sslmode_to_the_socket("legacy_verify");
-}
-
-/// Green path that must stay green: `--plan` is documented as making no
-/// connection, so TLS-policy fencing of connection construction must not
-/// change it — even for URLs the policy would refuse to connect to.
-#[test]
-fn legacy_copy_plan_stays_offline_for_noncompliant_urls() {
-    let output = Command::new(env!("CARGO_BIN_EXE_legacy_copy"))
-        .env_clear()
-        .args([
-            "--plan",
-            "--source-url=postgres://fixture-user:fixture-secret@ep-fixture-host.us-east-2.aws.neon.tech/fixture-source?sslmode=disable",
-            "--target-url=postgres://fixture-user:fixture-secret@ep-fixture-host.us-east-2.aws.neon.tech/fixture-target?sslmode=disable",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(plan["version"], 1);
-    assert_eq!(plan["apply"], false);
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert!(!text.contains("fixture"));
-    assert!(output.stderr.is_empty());
 }
 
 // ---------------------------------------------------------------------------

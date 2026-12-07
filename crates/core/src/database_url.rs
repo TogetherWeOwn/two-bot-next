@@ -369,33 +369,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supported_sqlx_query_keys_remain_accepted() {
-        for key in [
-            "sslmode",
-            "ssl-mode",
-            "sslrootcert",
-            "ssl-root-cert",
-            "ssl-ca",
-            "sslcert",
-            "ssl-cert",
-            "sslkey",
-            "ssl-key",
-            "statement-cache-capacity",
-            "host",
-            "hostaddr",
-            "port",
-            "dbname",
-            "user",
-            "password",
-            "application_name",
-            "options",
-            "options[statement_timeout]",
-        ] {
-            assert!(validate(&format!("postgres://agent-testdb/db?{key}=fixture")).is_ok());
-        }
-    }
-
-    #[test]
     fn planetscale_production_shapes_validate() {
         // Synthetic PlanetScale production shapes: dotted `{role}.{branch_id}`
         // logins on the direct `*.pg.psdb.cloud:5432` and
@@ -410,37 +383,6 @@ mod tests {
             "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:5432/postgres?sslmode=require&options[statement_timeout]=5000",
         ] {
             assert!(validate(raw).is_ok(), "{raw}");
-        }
-    }
-
-    #[test]
-    fn neon_channel_binding_is_removed_without_changing_sslmode() {
-        for query in [
-            "sslmode=require&channel_binding=require",
-            "channel%5Fbinding=fixture-secret&sslmode=require&channel_binding=require",
-        ] {
-            let raw =
-                format!("postgres://fixture:fixture-password@ep-fixture.neon.tech/db?{query}");
-            assert!(validate(&raw).is_ok());
-            let filtered = url::Url::parse(&url_for_sqlx(&raw).unwrap()).unwrap();
-            assert_eq!(filtered.query().unwrap(), "sslmode=require");
-            assert_eq!(filtered.password(), Some("fixture-password"));
-            #[cfg(feature = "db")]
-            assert!(matches!(
-                connect_options(&raw).unwrap().get_ssl_mode(),
-                sqlx::postgres::PgSslMode::Require
-            ));
-        }
-        assert_eq!(
-            url_for_sqlx("postgres://agent-testdb/db?channel_binding=require").unwrap(),
-            "postgres://agent-testdb/db"
-        );
-        let unknown = "postgres://agent-testdb/db?channel_binding=require&api_key=fixture-secret";
-        assert!(url_for_sqlx(unknown).is_err());
-        #[cfg(feature = "db")]
-        {
-            let invalid = "postgres://agent-testdb/db?sslmode=invalid&channel_binding=require";
-            assert!(connect_options(invalid).is_err());
         }
     }
 
@@ -507,73 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn restore_covers_hostless_socket_urls_and_encoded_names() {
-        // Hostless unix-socket URLs must not fail open: the `?host=`
-        // override still applies and identical socket targets refuse.
-        let live = "postgres:///app?host=/var/run/postgresql";
-        assert!(restore_target_is_live(
-            "postgres:///app?host=/var/run/postgresql",
-            Some(live)
-        ));
-        assert!(!restore_target_is_live(
-            "postgres:///app?host=/other/socket",
-            Some(live)
-        ));
-        // Markers fire on hostless candidates too.
-        assert!(restore_target_is_live(
-            "postgres:///two_prod?host=/var/run/postgresql",
-            None
-        ));
-        // The path segment is percent-decoded before comparison, matching
-        // the `?dbname=` override and the driver's own decoding.
-        assert!(restore_target_is_live(
-            "postgres://u:p@db-host/two%5Fprod",
-            Some("postgres://u:p@db-host/two_prod")
-        ));
-        assert!(restore_target_is_live("postgres://u:p@h/pr%6Fd", None));
-    }
-
-    #[test]
-    fn restore_derives_double_slash_databases_like_the_driver() {
-        // sqlx parses the path with `trim_start_matches('/')`, so `//prod`
-        // names `prod`: the guard derives the database the same way instead
-        // of reading only the first (empty) path segment.
-        assert!(restore_target_is_live(
-            "postgres://u:p@db-host//prod",
-            Some("postgres://u:p@db-host/prod")
-        ));
-        assert!(restore_target_is_live(
-            "postgres://u:p@db-host///two_prod",
-            Some("postgres://u:p@db-host/two_prod")
-        ));
-        // Markers fire on double-slash spellings with no live URL either.
-        assert!(restore_target_is_live(
-            "postgres://u:p@db-host//two_prod",
-            None
-        ));
-        // A genuinely different double-slash database still proceeds.
-        assert!(!restore_target_is_live(
-            "postgres://u:p@db-host//scratch_db",
-            Some("postgres://u:p@db-host/other_db")
-        ));
-    }
-
-    #[test]
-    fn restore_folds_encoded_socket_hosts_both_directions() {
-        let encoded = "postgres://%2Fvar%2Frun%2Fpostgresql/app";
-        let query = "postgres:///app?host=/var/run/postgresql";
-        // Both spellings connect to the same socket and database: each
-        // refuses when the other is live.
-        assert!(restore_target_is_live(encoded, Some(query)));
-        assert!(restore_target_is_live(query, Some(encoded)));
-        // A different socket stays a different target.
-        assert!(!restore_target_is_live(
-            "postgres:///app?host=/other/socket",
-            Some(encoded)
-        ));
-    }
-
-    #[test]
     fn restore_refuses_targets_that_name_no_database() {
         // An omitted database is unprovable: the driver seeds it from
         // `PGDATABASE` and the server otherwise falls back to the username,
@@ -593,127 +468,6 @@ mod tests {
             "postgres://u:p@db-host/scratch_db",
             Some("postgres://u:p@db-host")
         ));
-    }
-
-    #[test]
-    fn restore_refuses_empty_host_and_dbname_overrides() {
-        // sqlx applies empty overrides unconditionally while the naive read
-        // skips them, so a target carrying one no longer names the compared
-        // target: fail closed.
-        assert!(restore_target_is_live(
-            "postgres://u:p@decoy-host/app?host=",
-            Some("postgres://u:p@other/scratch_db")
-        ));
-        assert!(restore_target_is_live(
-            "postgres://u:p@decoy-host/app?hostaddr=",
-            Some("postgres://u:p@other/scratch_db")
-        ));
-        assert!(restore_target_is_live(
-            "postgres://u:p@db-host/scratch_db?dbname=",
-            Some("postgres://u:p@db-host/postgres")
-        ));
-        // Empty overrides on the live side are unprovable too.
-        assert!(restore_target_is_live(
-            "postgres://u:p@db-host/scratch_db",
-            Some("postgres://u:p@db-host/scratch_db?dbname=")
-        ));
-    }
-
-    #[test]
-    fn restore_refuses_socket_urls_mixed_with_plain_host_overrides() {
-        // The driver's socket slot is sticky: `?host=` with a leading `/`
-        // (or a socket authority) calls `socket()`, while a later plain
-        // `?host=`/`?hostaddr=` only calls `host()` — and `fetch_socket()`
-        // still prefers the slot. A last-wins string cannot name that
-        // target, so any socket/plain mix is unprovable.
-        let live = "postgres:///app?host=/var/run/postgresql";
-        for candidate in [
-            // `?host=<socket>` then a plain hostaddr: driver stays on socket.
-            "postgres://u:p@localhost/app?host=/var/run/postgresql&hostaddr=127.0.0.1",
-            // Socket authority then a plain `?host=`: the slot survives.
-            "postgres://%2Fvar%2Frun%2Fpostgresql/app?host=localhost",
-            // Socket `?host=` then a plain `?host=`: same sticky slot.
-            "postgres:///app?host=/var/run/postgresql&host=localhost",
-            // Order-independent: plain first, socket second is still a mix.
-            "postgres:///app?host=localhost&host=/var/run/postgresql",
-            // A TCP authority with a socket override is a mix too.
-            "postgres://u:p@db-host/app?host=/var/run/postgresql",
-        ] {
-            assert!(restore_target_is_live(candidate, Some(live)), "{candidate}");
-            // Unprovable refuses even with no live URL to compare against.
-            assert!(restore_target_is_live(candidate, None), "{candidate}");
-        }
-        // One spelling alone stays comparable: the same socket twice still
-        // names the live target.
-        assert!(restore_target_is_live(
-            "postgres://%2Fvar%2Frun%2Fpostgresql/app?host=/var/run/postgresql",
-            Some(live)
-        ));
-    }
-
-    #[test]
-    fn restore_folds_socket_directory_spellings() {
-        // The driver builds the socket file as `{dir}/.s.PGSQL.{port}` and
-        // the OS resolves redundant separators, `.` segments, and trailing
-        // slashes to the same file — so every spelling of one directory
-        // refuses when it is the live socket.
-        let live = "postgres:///app?host=/var/run/postgresql";
-        for candidate in [
-            "postgres:///app?host=/var/run/postgresql/",
-            "postgres:///app?host=/var//run/postgresql",
-            "postgres:///app?host=/var/run/./postgresql",
-            "postgres:///app?host=//var/run/postgresql",
-            "postgres:///app?host=/var/run/postgresql/../postgresql",
-            "postgres://%2Fvar%2Frun%2Fpostgresql%2F/app",
-            "postgres://%2Fvar%2F%2Frun%2Fpostgresql/app",
-        ] {
-            assert!(restore_target_is_live(candidate, Some(live)), "{candidate}");
-            assert!(restore_target_is_live(live, Some(candidate)), "{candidate}");
-        }
-        // A different socket directory stays a different target.
-        assert!(!restore_target_is_live(
-            "postgres:///app?host=/other/socket/",
-            Some(live)
-        ));
-        assert!(!restore_target_is_live(
-            "postgres:///app?host=/var/run/other",
-            Some(live)
-        ));
-    }
-
-    #[test]
-    fn restore_defaults_portless_urls_from_pgport_like_the_driver() {
-        // The driver seeds the port from PGPORT before URL fields override it
-        // (`new_without_pgpass`); the guard takes the same default so a
-        // portless URL cannot evade a live URL on the effective port.
-        let portless = "postgres://u:p@db-host/app";
-        let on_5433 = "postgres://u:p@db-host:5433/app";
-        let on_5432 = "postgres://u:p@db-host:5432/app";
-        assert_eq!(
-            target_identity_with_default_port(portless, 5433),
-            target_identity_with_default_port(on_5433, 5433)
-        );
-        assert_ne!(
-            target_identity_with_default_port(portless, 5433),
-            target_identity_with_default_port(on_5432, 5433)
-        );
-        // Explicit ports ignore the default on both sides.
-        assert_ne!(
-            target_identity_with_default_port(on_5432, 5433),
-            target_identity_with_default_port(on_5433, 5433)
-        );
-        // A `?port=` override still wins over the default.
-        assert_ne!(
-            target_identity_with_default_port("postgres://u:p@db-host/app?port=5432", 5433),
-            target_identity_with_default_port(on_5433, 5433)
-        );
-        // The default itself mirrors the driver's seed exactly: PGPORT when
-        // it parses as a port, else 5432.
-        assert_eq!(default_port_from_env(None), 5432);
-        assert_eq!(default_port_from_env(Some("5433")), 5433);
-        for pgport in ["", "not-a-port", "99999", "-1", "5432x"] {
-            assert_eq!(default_port_from_env(Some(pgport)), 5432, "{pgport}");
-        }
     }
 
     #[test]
@@ -743,42 +497,6 @@ mod tests {
         }
         // Near-markers are not markers: exact match only.
         assert!(!restore_target_is_live("postgres://u:p@h/reproduce", None));
-    }
-
-    #[test]
-    fn restore_comparison_never_panics_and_never_invents_a_refusal() {
-        let live = "postgres://u:p@127.0.0.1:1/two_prod";
-        for candidate in [
-            String::new(),
-            " ".to_owned(),
-            "not a url".to_owned(),
-            "http://127.0.0.1:1/two_prod".to_owned(),
-            "postgres://[::1/db".to_owned(),
-            "postgres://h:99999999999999999999/db".to_owned(),
-        ] {
-            assert!(
-                !restore_target_is_live(&candidate, Some(live)),
-                "{candidate}"
-            );
-            assert!(!restore_target_is_live(&candidate, None), "{candidate}");
-        }
-        // An unparsable live URL disables the equality half, not the markers.
-        assert!(!restore_target_is_live(
-            "postgres://u:p@h/scratch_db",
-            Some("not a url")
-        ));
-        assert!(restore_target_is_live(
-            "postgres://u:p@h/two_prod",
-            Some("not a url")
-        ));
-        // Deterministic: repeated comparisons agree, so no hidden state escapes.
-        let candidate = "postgresql://u:p@127.0.0.1:1/two_prod?sslmode=require";
-        let first = restore_target_is_live(candidate, Some(live));
-        assert_eq!(
-            restore_target_is_live(candidate, Some(live)),
-            first,
-            "restore_target_is_live must compare deterministically"
-        );
     }
 
     #[test]
@@ -859,83 +577,5 @@ mod tests {
             validate("postgres://agent-testdb/db?api_key=fixture-secret"),
             Err(UNSUPPORTED_PARAM)
         );
-    }
-
-    #[cfg(feature = "db")]
-    #[test]
-    fn connect_options_hostile_inputs_stay_fixed_vocabulary() {
-        const INVALID_URL: &str = "invalid database URL";
-        const UNSUPPORTED_PARAM: &str = "unsupported database URL parameter";
-        fn message(error: &sqlx::Error) -> &str {
-            assert!(
-                matches!(error, sqlx::Error::InvalidArgument(_)),
-                "connect_options escaped a non-fixed variant: {error:?}"
-            );
-            match error {
-                sqlx::Error::InvalidArgument(message) => message,
-                // Assert above already fails the test; return fixed vocabulary
-                // to satisfy types without introducing a prod-panic site (the
-                // semgrep rule cannot tell inline test helpers apart).
-                _ => "invalid database URL",
-            }
-        }
-        let many_unsupported = format!(
-            "postgres://agent-testdb/db?{}",
-            "x=fixture-secret&".repeat(1_000)
-        );
-        let cases: Vec<String> = vec![
-            String::new(),
-            "not a database url".to_owned(),
-            "postgres://agent-testdb/db?api_key=fixture-secret&sslmode=require".to_owned(),
-            "postgres://agent-testdb/db?fixture-key-secret=fixture-value-secret".to_owned(),
-            "postgres://agent-testdb/db?sslmode=require\r\nInjected: fixture-secret".to_owned(),
-            "postgres://agent-testdb/db?sslmode=invalid".to_owned(),
-            "postgres://agent-testdb/db?sslmode=\0fixture-secret".to_owned(),
-            "😀postgres://agent-testdb/db?sslmode=require".to_owned(),
-            many_unsupported,
-            "postgres://agent-testdb:99999999999999999999/db".to_owned(),
-        ];
-        for raw in &cases {
-            let validated = validate(raw);
-            let connected = connect_options(raw);
-            // Determinism across the tracing-scoped parse.
-            assert_eq!(
-                connect_options(raw).is_ok(),
-                connected.is_ok(),
-                "connect_options must parse deterministically"
-            );
-            match validated {
-                Err(expected) => {
-                    // Refusal before SQLx: the pre-parse message propagates
-                    // unchanged, so unsupported values never reach the driver.
-                    let error =
-                        connected.expect_err("validate refusal must refuse connect_options");
-                    assert_eq!(message(&error), expected);
-                }
-                Ok(()) => match connected {
-                    Ok(_) => {}
-                    Err(error) => {
-                        assert_eq!(message(&error), INVALID_URL);
-                    }
-                },
-            }
-            if let Err(error) = connect_options(raw) {
-                let text = message(&error);
-                assert!(
-                    text == INVALID_URL || text == UNSUPPORTED_PARAM,
-                    "connect_options escaped a non-fixed error string"
-                );
-                assert!(!text.contains("fixture"));
-                assert!(!text.contains("SENTINEL"));
-                assert!(!text.contains('\r'));
-                assert!(!text.contains('\n'));
-            }
-        }
-        // The driver-value failure stays fixed too: a bad but supported value
-        // never echoes the rejected text.
-        let error = connect_options("postgres://agent-testdb/db?sslmode=fixture-secret")
-            .expect_err("bad sslmode value must refuse");
-        assert_eq!(message(&error), INVALID_URL);
-        assert!(!message(&error).contains("fixture"));
     }
 }

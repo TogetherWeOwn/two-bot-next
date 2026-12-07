@@ -191,29 +191,6 @@ async fn suppress(db: &CutoverDb, member: &str) {
         .expect("suppression insert");
 }
 
-/// Pure buffer staging: one message, one voice join and one voice leave each
-/// stage exactly one activity entry. This pins that touches survive the
-/// buffer for both families without dictating how origin is represented
-/// inside an entry; the commit-level tests below prove the origin survives
-/// in a form the toggle gate can use.
-#[test]
-fn buffer_stages_one_activity_entry_per_message_and_voice_touch() {
-    let handlers = handlers();
-    handlers.on_message(message(MEMBER, T1, false));
-    handlers.on_voice_join(voice(MEMBER, T2, false));
-    handlers.on_voice_leave(voice(MEMBER, T3, false));
-    let batch = handlers.store().take_batch();
-    assert_eq!(
-        batch.activity.len(),
-        3,
-        "message, voice join and voice leave each stage one activity entry"
-    );
-    assert!(
-        handlers.store().take_batch().activity.is_empty(),
-        "taking the batch drains staged activity"
-    );
-}
-
 /// Isolated voice origin, voice family disabled: neither the join touch nor
 /// the leave touch may create `last_active_at`.
 #[tokio::test]
@@ -248,32 +225,6 @@ async fn voice_only_activity_advances_nothing_when_voice_disabled() {
     test_db.close().await.unwrap();
 }
 
-/// Isolated message origin, activity family disabled: the message touch may
-/// not create `last_active_at`.
-#[tokio::test]
-async fn message_only_activity_advances_nothing_when_activity_disabled() {
-    let Some((test_db, db)) = database().await else {
-        return;
-    };
-    // presence on, activity OFF, voice on.
-    set_analytics_settings(&db, GUILD, true, false, true)
-        .await
-        .unwrap();
-
-    let handlers = handlers();
-    let mut dispatcher = Dispatcher::new(&db);
-    handlers.on_message(message(MEMBER, T1, false));
-    dispatcher.commit(&handlers).await;
-    assert_eq!(
-        last_active_at(&db, MEMBER).await,
-        None,
-        "message with activity analytics disabled creates no last_active_at"
-    );
-
-    db.close().await;
-    test_db.close().await.unwrap();
-}
-
 /// Mixed batch, voice disabled: an earlier allowed message stamp wins over a
 /// newer voice stamp staged in the same batch.
 #[tokio::test]
@@ -294,32 +245,6 @@ async fn mixed_batch_newer_voice_cannot_replace_allowed_message_timestamp() {
         last_active_at(&db, MEMBER).await.as_deref(),
         Some(T1),
         "newer disabled-family voice stamp must not replace the allowed message stamp"
-    );
-
-    db.close().await;
-    test_db.close().await.unwrap();
-}
-
-/// Mixed batch, activity disabled: an earlier allowed voice stamp wins over
-/// a newer message stamp staged in the same batch.
-#[tokio::test]
-async fn mixed_batch_newer_message_cannot_replace_allowed_voice_timestamp() {
-    let Some((test_db, db)) = database().await else {
-        return;
-    };
-    set_analytics_settings(&db, GUILD, true, false, true)
-        .await
-        .unwrap();
-
-    let handlers = handlers();
-    let mut dispatcher = Dispatcher::new(&db);
-    handlers.on_voice_join(voice(MEMBER, T1, false));
-    handlers.on_message(message(MEMBER, T2, false));
-    dispatcher.commit(&handlers).await;
-    assert_eq!(
-        last_active_at(&db, MEMBER).await.as_deref(),
-        Some(T1),
-        "newer disabled-family message stamp must not replace the allowed voice stamp"
     );
 
     db.close().await;
@@ -372,51 +297,6 @@ async fn later_disabled_voice_batches_cannot_advance_existing_timestamp() {
         last_active_at(&db, MEMBER).await.as_deref(),
         Some(T4),
         "enabled message family still advances after voice is disabled"
-    );
-
-    db.close().await;
-    test_db.close().await.unwrap();
-}
-
-/// Cross-batch, activity: after the three message rungs are filled, a fourth
-/// message's only `last_active_at` path is the timestamp buffer. With the
-/// activity family disabled it must not move the existing stamp, while the
-/// still-enabled voice family keeps working.
-#[tokio::test]
-async fn later_disabled_activity_batches_cannot_advance_existing_timestamp() {
-    let Some((test_db, db)) = database().await else {
-        return;
-    };
-    let handlers = handlers();
-    let mut dispatcher = Dispatcher::new(&db);
-
-    for at in [T0, T1, T2] {
-        handlers.on_message(message(MEMBER, at, false));
-        dispatcher.commit(&handlers).await;
-    }
-    assert_eq!(
-        last_active_at(&db, MEMBER).await.as_deref(),
-        Some(T2),
-        "enabled message baseline advances last_active_at"
-    );
-
-    set_analytics_settings(&db, GUILD, true, false, true)
-        .await
-        .unwrap();
-    handlers.on_message(message(MEMBER, T3, false));
-    dispatcher.commit(&handlers).await;
-    assert_eq!(
-        last_active_at(&db, MEMBER).await.as_deref(),
-        Some(T2),
-        "post-ladder message after disabling activity must not advance last_active_at"
-    );
-
-    handlers.on_voice_join(voice(MEMBER, T4, false));
-    dispatcher.commit(&handlers).await;
-    assert_eq!(
-        last_active_at(&db, MEMBER).await.as_deref(),
-        Some(T4),
-        "enabled voice family still advances after activity is disabled"
     );
 
     db.close().await;

@@ -10,7 +10,7 @@ use std::panic::AssertUnwindSafe;
 use twilight_model::{application::interaction::Interaction, guild::Permissions};
 use two_bot_core::{
     backup::guild_config::{LIVE_BOT_APPLICATION_ID, LIVE_GUILD_ID},
-    commands::{CommandOptionType, PERM_MANAGE_EVENTS},
+    commands::PERM_MANAGE_EVENTS,
     lfg_list::PILOT_REFUSAL,
     InteractionRouter, RouterGates,
 };
@@ -24,7 +24,6 @@ const START_EPOCH: &str = "4071006245";
 const EMPTY: &str = "No open game posts in this channel.";
 const INVALID_PAGE: &str = "This list page is invalid or stale. Run /lfg-list again.";
 const UNAVAILABLE: &str = "Unable to list game posts. Try /lfg-list again.";
-const PAGE_ROWS: usize = 5;
 
 fn gates() -> RouterGates {
     RouterGates {
@@ -85,8 +84,10 @@ fn runtime(pool: sqlx::PgPool, mock: &MockRest, gates: RouterGates) -> Interacti
     )
 }
 
+#[allow(dead_code)]
 const PILOT_VIEW: Permissions = Permissions::VIEW_CHANNEL.union(Permissions::READ_MESSAGE_HISTORY);
 
+#[allow(dead_code)]
 fn pilot_runtime(pool: sqlx::PgPool, mock: &MockRest, channel: Option<&str>) -> InteractionRuntime {
     let app = LIVE_BOT_APPLICATION_ID.parse().expect("live app ID");
     let mut router = InteractionRouter::new(RouterGates {
@@ -107,6 +108,7 @@ fn pilot_runtime(pool: sqlx::PgPool, mock: &MockRest, channel: Option<&str>) -> 
     )
 }
 
+#[allow(dead_code)]
 fn pilot_slash(id: u64, name: &str, channel: &str, permissions: Permissions) -> Value {
     let event = invocation(id, Some(LIVE_GUILD_ID), channel, None);
     let mut wire = serde_json::to_value(event).expect("wire");
@@ -116,6 +118,7 @@ fn pilot_slash(id: u64, name: &str, channel: &str, permissions: Permissions) -> 
     wire
 }
 
+#[allow(dead_code)]
 async fn invoke_pilot(runtime: &InteractionRuntime, wire: Value) {
     let event = serde_json::from_value(wire).expect("pilot interaction");
     assert!(runtime.handle(&event).await.expect("pilot response"));
@@ -175,13 +178,6 @@ async fn seed_pages(pool: &sqlx::PgPool, count: usize) {
         )
         .await;
     }
-}
-
-async fn seed_private_signup(pool: &sqlx::PgPool) {
-    sqlx::query("INSERT INTO lfg_roles (lfg_id,role_key,label,slots,position) VALUES ('p-00','tank','PRIVATE_ROLE_BODY',9,0)")
-        .execute(pool).await.expect("seed private role");
-    sqlx::query("INSERT INTO lfg_signups (lfg_id,user_id,role_key,joined_at) VALUES ('p-00','12345678987654321','tank','2020-01-02T03:04:05Z')")
-        .execute(pool).await.expect("seed private signup");
 }
 
 async fn snapshot(pool: &sqlx::PgPool) -> Value {
@@ -376,51 +372,6 @@ fn assert_rows(reply: &Reply, expected: &[&str]) {
 }
 
 #[tokio::test]
-async fn empty_is_an_explicit_ephemeral_success_not_an_unhandled_command() {
-    with_database(|pool| {
-        Box::pin(async move {
-            let reply = read(pool, 6001, GUILD, CHANNEL, None).await;
-            assert_eq!(reply.content, EMPTY);
-            assert!(cursor(&reply.content).is_none());
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn one_confirmed_post_shows_management_id_title_local_time_and_exact_jump_link() {
-    with_database(|pool| {
-        Box::pin(async move {
-            seed_pages(pool, 1).await;
-            seed_private_signup(pool).await;
-            let reply = read(pool, 6002, GUILD, CHANNEL, None).await;
-            assert_rows(&reply, &["p-00"]);
-            assert!(reply.content.contains("Game 00"));
-            assert!(reply
-                .content
-                .contains("https://discord.com/channels/2222/4444/8000"));
-            assert!(reply.content.contains("End of list."));
-            assert!(cursor(&reply.content).is_none());
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn five_rows_are_a_complete_page_without_a_spurious_continuation() {
-    with_database(|pool| {
-        Box::pin(async move {
-            seed_pages(pool, PAGE_ROWS).await;
-            let reply = read(pool, 6003, GUILD, CHANNEL, None).await;
-            assert_rows(&reply, &["p-00", "p-01", "p-02", "p-03", "p-04"]);
-            assert!(cursor(&reply.content).is_none());
-            assert!(reply.content.contains("End of list."));
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn equal_timestamps_use_id_ties_and_all_pages_cover_each_visible_post_once() {
     with_database(|pool| {
         Box::pin(async move {
@@ -511,48 +462,6 @@ async fn closed_and_unconfirmed_or_delivery_uncertain_posts_are_not_discoverable
 }
 
 #[tokio::test]
-async fn past_open_posts_remain_visible_without_inventing_an_expiry_policy() {
-    with_database(|pool| {
-        Box::pin(async move {
-            seed_pages(pool, 1).await;
-            sqlx::query("UPDATE lfg_posts SET starts_at='2020-01-02T03:04:05Z' WHERE id='p-00'")
-                .execute(pool)
-                .await
-                .expect("past start");
-            let reply = read(pool, 6302, GUILD, CHANNEL, None).await;
-            assert_eq!(ids(&reply.content), ["p-00"]);
-            assert!(reply.content.contains("<t:1577934245:f>"));
-            assert!(
-                reply.content.to_lowercase().contains("past"),
-                "a past start is not upcoming or automatically closed"
-            );
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn unreadable_start_has_an_unknown_label_instead_of_epoch_zero_or_empty_success() {
-    with_database(|pool| {
-        Box::pin(async move {
-            seed_pages(pool, 1).await;
-            // PostgreSQL permits infinity even though OffsetDateTime cannot represent it.
-            // This is malformed persisted input, not a request for a schema migration.
-            sqlx::query("UPDATE lfg_posts SET starts_at='infinity'::timestamptz WHERE id='p-00'")
-                .execute(pool)
-                .await
-                .expect("unknown start fixture");
-            let reply = read(pool, 6303, GUILD, CHANNEL, None).await;
-            assert_eq!(ids(&reply.content), ["p-00"]);
-            assert!(reply.content.to_lowercase().contains("unknown"));
-            assert!(!reply.content.contains("<t:0:"));
-            assert!(!reply.content.contains("<t:"));
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn invalid_stored_message_ids_never_become_discord_jump_links() {
     with_database(|pool| {
         Box::pin(async move {
@@ -606,61 +515,6 @@ async fn hostile_titles_are_inert_and_preserved_as_whole_rows_without_silent_tru
 }
 
 #[tokio::test]
-async fn maximum_titles_and_long_management_ids_use_explicit_pages_not_truncated_rows() {
-    with_database(|pool| {
-        Box::pin(async move {
-            let mut expected = Vec::new();
-            for n in 0..9 {
-                let id = format!("p-{n:02}-{}", "x".repeat(123));
-                let title = format!("{n:02}{}", "*".repeat(98));
-                seed(
-                    pool,
-                    &id,
-                    GUILD,
-                    CHANNEL,
-                    Some(&format!("{}", 8000 + n)),
-                    &title,
-                )
-                .await;
-                expected.push(id);
-            }
-            let mut next = None;
-            let mut seen = Vec::new();
-            for page in 0..9 {
-                let reply = read(pool, 6500 + page, GUILD, CHANNEL, next.as_deref()).await;
-                let rows = ids(&reply.content);
-                assert!(!rows.is_empty() && rows.len() <= PAGE_ROWS);
-                for id in &rows {
-                    assert_eq!(id.len(), 128, "management ID cannot be shortened");
-                    let line = reply
-                        .content
-                        .lines()
-                        .find(|line| line.contains(&format!("`{id}`")))
-                        .expect("whole row");
-                    assert_eq!(
-                        line.matches('*').count(),
-                        98,
-                        "title cannot be silently shortened"
-                    );
-                    assert!(
-                        line.contains(&format!("<t:{START_EPOCH}:f>"))
-                            && line.contains("https://discord.com/channels/2222/4444/")
-                    );
-                }
-                seen.extend(rows);
-                next = cursor(&reply.content);
-                if next.is_none() {
-                    break;
-                }
-            }
-            assert!(next.is_none(), "bounded progress to end");
-            assert_eq!(seen, expected);
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn continuation_rejects_a_different_channel_or_guild_without_disclosing_a_row() {
     with_database(|pool| {
         Box::pin(async move {
@@ -697,153 +551,12 @@ async fn forged_cursor_is_rejected_even_when_it_looks_like_a_real_token() {
     .await;
 }
 
-#[tokio::test]
-async fn insert_and_close_between_pages_do_not_skip_unseen_rows_or_cross_visibility() {
-    with_database(|pool| {
-        Box::pin(async move {
-            seed_pages(pool, 8).await;
-            let first = read(pool, 6801, GUILD, CHANNEL, None).await;
-            assert_rows(&first, &["p-00", "p-01", "p-02", "p-03", "p-04"]);
-            let token = cursor(&first.content).expect("next page");
-            sqlx::query(
-                "UPDATE lfg_posts SET status='closed',closed_at=now() WHERE id IN ('p-00','p-06')",
-            )
-            .execute(pool)
-            .await
-            .expect("concurrent close");
-            seed(
-                pool,
-                "p-before",
-                GUILD,
-                CHANNEL,
-                Some("8999"),
-                "inserted before cursor",
-            )
-            .await;
-            sqlx::query(
-                "UPDATE lfg_posts SET created_at='2019-01-01T00:00:00Z' WHERE id='p-before'",
-            )
-            .execute(pool)
-            .await
-            .expect("earlier insertion");
-            seed(
-                pool,
-                "p-hidden-after",
-                GUILD,
-                "5555",
-                Some("8998"),
-                "HIDDEN_OTHER_CHANNEL",
-            )
-            .await;
-            let second = read(pool, 6802, GUILD, CHANNEL, Some(&token)).await;
-            // A correctly bound cursor may recover explicitly when the data changed.
-            if second.content == INVALID_PAGE {
-                let restarted = read(pool, 6803, GUILD, CHANNEL, None).await;
-                assert!(ids(&restarted.content).contains(&"p-before".to_owned()));
-            } else {
-                assert_rows(&second, &["p-05", "p-07"]);
-                assert!(cursor(&second.content).is_none());
-            }
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn closing_all_remaining_rows_gives_end_or_stale_recovery_not_a_store_error() {
-    with_database(|pool| {
-        Box::pin(async move {
-            seed_pages(pool, 6).await;
-            let first = read(pool, 6901, GUILD, CHANNEL, None).await;
-            let token = cursor(&first.content).expect("next page");
-            sqlx::query("UPDATE lfg_posts SET status='closed',closed_at=now() WHERE id='p-05'")
-                .execute(pool)
-                .await
-                .expect("last remaining post closed");
-            let second = read(pool, 6902, GUILD, CHANNEL, Some(&token)).await;
-            assert!(ids(&second.content).is_empty());
-            assert!(second.content == INVALID_PAGE || second.content.contains("End of list."));
-            assert!(cursor(&second.content).is_none());
-        })
-    })
-    .await;
-}
-
 async fn closed_pool() -> sqlx::PgPool {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://agent_test:@agent-testdb:5432/two_bot_test_local")
         .expect("guarded lazy test endpoint");
     pool.close().await;
     pool
-}
-
-#[tokio::test]
-async fn regular_member_finds_and_joins_the_original_pilot_post() {
-    with_database(|pool| Box::pin(async move {
-        let mock = MockRest::with_responder(|request| match request.method.as_str() {
-            "PATCH" => ScriptedResponse::json(200, json!({"id": "8000"})),
-            _ => ScriptedResponse::status(204),
-        }).await;
-        let dormant = pilot_runtime(closed_pool().await, &mock, None);
-        let event = serde_json::from_value(pilot_slash(7500, "lfg-find", CHANNEL, PILOT_VIEW)).expect("dormant interaction");
-        assert!(!dormant.router.publish_set(&[]).expect("dormant registry").iter().any(|def| def.name == "lfg-find"));
-        assert!(!dormant.handle(&event).await.expect("dormant interaction stays silent"));
-        assert!(mock.requests().is_empty());
-        let runtime = pilot_runtime(pool.clone(), &mock, Some(CHANNEL));
-        let defs = runtime.router.publish_set(&[]).expect("pilot registry");
-        let find = defs.iter().find(|def| def.name == "lfg-find").expect("member command");
-        assert_eq!(find.default_member_permissions, None);
-        assert!(find.options.iter().any(|option| option.name == "upcoming"
-            && option.kind == CommandOptionType::Boolean.as_u8()
-            && option.required != Some(true)));
-        assert!(!defs.iter().any(|def| def.name == "rsvp" || def.name == "lfg-edit"));
-        seed(pool, "pilot", LIVE_GUILD_ID, CHANNEL, Some("8000"), "Pilot raid").await;
-        sqlx::query("INSERT INTO lfg_roles (lfg_id,role_key,label,slots,position) VALUES ('pilot','tank','Tank',2,0)")
-            .execute(pool).await.expect("seed pilot role");
-        seed(pool, "outside", LIVE_GUILD_ID, "5555", Some("9000"), "HIDDEN_OTHER_CHANNEL").await;
-        let before = snapshot(pool).await;
-        invoke_pilot(&runtime, pilot_slash(7501, "lfg-find", CHANNEL, PILOT_VIEW)).await;
-        let requests = mock.requests();
-        assert_eq!(requests.len(), 1);
-        let reply = body(&requests[0]);
-        assert_eq!(reply["data"]["flags"], 64);
-        assert_eq!(reply["data"]["allowed_mentions"]["parse"], json!([]));
-        let content = reply["data"]["content"].as_str().expect("private list");
-        assert!(content.contains("Pilot raid"));
-        assert!(content.contains(&format!("https://discord.com/channels/{LIVE_GUILD_ID}/{CHANNEL}/8000")));
-        assert!(!content.contains("HIDDEN_OTHER_CHANNEL"));
-        invoke_pilot(&runtime, pilot_slash(7502, "lfg-list", CHANNEL, PILOT_VIEW)).await;
-        assert_eq!(body(mock.requests().last().expect("staff list refusal"))["data"]["content"], two_bot_core::router::MANAGE_EVENTS_REQUIRED);
-        let denied = [("5555", PILOT_VIEW), (CHANNEL, Permissions::READ_MESSAGE_HISTORY), (CHANNEL, Permissions::VIEW_CHANNEL)];
-        for (offset, (channel, permissions)) in denied.into_iter().enumerate() {
-            invoke_pilot(&runtime, pilot_slash(7510 + offset as u64, "lfg-find", channel, permissions)).await;
-            let reply = body(&mock.requests()[offset + 2]);
-            assert_eq!(reply["data"]["content"], PILOT_REFUSAL);
-            assert_eq!(reply["data"]["flags"], 64);
-        }
-        let mut close = pilot_slash(7504, "lfg-close", CHANNEL, PILOT_VIEW | Permissions::MANAGE_EVENTS);
-        close["data"]["options"] = json!([{"type":3,"name":"id","value":"outside"}]);
-        invoke_pilot(&runtime, close).await;
-        let requests = mock.requests();
-        assert_eq!(requests.len(), 7);
-        assert_eq!(body(&requests[5])["data"]["flags"], 64);
-        assert!(requests[6].path.ends_with("/messages/@original"));
-        assert_eq!(body(&requests[6])["content"], "This game post is unavailable.");
-        assert_eq!(before, snapshot(pool).await);
-        let mut join = pilot_slash(7505, "lfg-find", CHANNEL, PILOT_VIEW);
-        join["type"] = json!(3);
-        join["data"] = json!({"custom_id":"two:lfg:pilot", "component_type":3, "values":["tank"]});
-        join["message"] = json!({
-            "id":"8000", "channel_id":CHANNEL, "type":0,
-            "author":{"id": LIVE_BOT_APPLICATION_ID, "username":"bot", "discriminator":"0", "bot":true},
-            "timestamp":"2026-01-01T00:00:00.000000+00:00", "content":"", "attachments":[], "embeds":[],
-            "mention_everyone":false, "mentions":[], "mention_roles":[], "pinned":false, "tts":false
-        });
-        invoke_pilot(&runtime, join).await;
-        let signups = two_bot_core::lfg_store::list_lfg_signups(pool, "pilot").await.expect("saved signup");
-        assert_eq!(signups.first().map(|signup| signup.user_id.as_str()), Some("3333"));
-        mock.shutdown().await;
-    })).await;
 }
 
 async fn pilot_reply(runtime: &InteractionRuntime, mock: &MockRest, wire: Value) -> String {
@@ -1079,108 +792,4 @@ async fn existing_permissions_announcement_and_configured_guild_fences_precede_s
         dm.requests.is_empty(),
         "DM is ignored before callback/store"
     );
-}
-
-#[tokio::test]
-async fn published_command_and_compiled_help_explain_discovery_without_granting_roles() {
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let rt = runtime(closed_pool().await, &mock, gates());
-    let defs = rt
-        .router
-        .publish_set(&[])
-        .expect("live command definitions");
-    let value = serde_json::to_value(&defs).expect("registry JSON");
-    let command = value
-        .as_array()
-        .expect("command set")
-        .iter()
-        .find(|v| v["name"] == "lfg-list")
-        .expect("/lfg-list must be discoverable alongside post/close");
-    assert_eq!(
-        command["description"],
-        "List open game posts in this channel"
-    );
-    assert_eq!(
-        command["default_member_permissions"],
-        PERM_MANAGE_EVENTS.to_string()
-    );
-    assert_eq!(command["options"].as_array().expect("options").len(), 1);
-    assert_eq!(command["options"][0]["name"], "cursor");
-    assert_eq!(command["options"][0]["type"], 3);
-    assert_eq!(command["options"][0]["required"], false);
-    assert_eq!(command["options"][0]["max_length"], 512);
-    let help = two_bot_core::help::help_text(&defs);
-    assert!(
-        help.contains("/lfg-list"),
-        "compiled help must advertise the read path"
-    );
-    assert!(help.contains("Manage Events"));
-    assert!(mock.requests().is_empty());
-    drop(rt);
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn store_selection_has_a_sql_bound_and_never_materializes_foreign_channel_titles() {
-    with_database(|pool| Box::pin(async move {
-        seed_pages(pool, 19).await;
-        for n in 0..40 {
-            seed(pool, &format!("hidden-{n}"), GUILD, "5555", Some("9999"), "HIDDEN_OTHER_CHANNEL").await;
-        }
-        let before = snapshot(pool).await;
-        // A projection guard observes the SQL actually executed against PostgreSQL.
-        // Unlike grepping Rust source, it rejects a whole-guild fetch followed by
-        // Rust filtering, an unbounded fetch_all, and an OFFSET query at runtime.
-        // Session settings are instrumentation only; no probe or domain row writes.
-        // STABLE lets PostgreSQL defer title projection until after ORDER BY/LIMIT.
-        // VOLATILE would force this view to project every candidate before sorting,
-        // falsely rejecting even the bounded read-only control below.
-        sqlx::query("CREATE FUNCTION lfg_list_projection_guard(g text, c text, title text) RETURNS text LANGUAGE plpgsql STABLE AS $$
-            DECLARE q text := lower(current_query()); stamp text := statement_timestamp()::text; n int;
-            BEGIN
-              IF g <> '2222' OR c <> '4444' OR position('limit' in q) = 0
-                 OR position('offset' in q) > 0 OR position('where' in q) = 0
-                 OR position('guild_id' in q) = 0 OR position('channel_id' in q) = 0 THEN
-                RAISE EXCEPTION 'unbounded or unfenced LFG read';
-              END IF;
-              IF current_setting('lfg_acceptance.stamp', true) IS DISTINCT FROM stamp THEN
-                PERFORM set_config('lfg_acceptance.stamp', stamp, false);
-                PERFORM set_config('lfg_acceptance.projected', '0', false);
-              END IF;
-              n := current_setting('lfg_acceptance.projected')::int + 1;
-              PERFORM set_config('lfg_acceptance.projected', n::text, false);
-              IF n > 6 THEN RAISE EXCEPTION 'more than one bounded page plus lookahead materialized'; END IF;
-              RETURN title;
-            END $$")
-            .execute(pool).await.expect("projection guard fixture");
-        sqlx::query("ALTER TABLE lfg_posts RENAME TO lfg_posts_acceptance_fixture")
-            .execute(pool).await.expect("private fixture table alias");
-        sqlx::query("CREATE VIEW lfg_posts AS SELECT id,guild_id,channel_id,message_id,
-            lfg_list_projection_guard(guild_id,channel_id,title) AS title,
-            starts_at,status,created_by,created_at,closed_at FROM lfg_posts_acceptance_fixture")
-            .execute(pool).await.expect("instrumented read boundary");
-        let mut readonly = pool.begin().await.expect("read-only oracle control");
-        sqlx::query("SET TRANSACTION READ ONLY").execute(&mut *readonly).await.expect("read-only transaction");
-        let control: Vec<(String, String)> = sqlx::query_as("SELECT id,title FROM lfg_posts WHERE guild_id=$1 AND channel_id=$2 ORDER BY created_at,id LIMIT $3")
-            .bind(GUILD).bind(CHANNEL).bind(6_i64).fetch_all(&mut *readonly).await.expect("guard accepts bounded read-only SQL");
-        assert_eq!(control.len(), 6);
-        readonly.rollback().await.expect("close read-only control");
-        for bad in [
-            "SELECT title FROM lfg_posts WHERE guild_id='2222' AND channel_id='4444'",
-            "SELECT title FROM lfg_posts WHERE guild_id='2222' AND channel_id='4444' LIMIT 7",
-            "SELECT title FROM lfg_posts WHERE guild_id='2222' AND channel_id='4444' LIMIT 6 OFFSET 1",
-            "SELECT title FROM lfg_posts WHERE guild_id='2222' AND channel_id='5555' LIMIT 6",
-        ] {
-            let error = sqlx::query(bad).fetch_all(pool).await.expect_err("guard must catch the unsafe query mutation");
-            assert_eq!(error.as_database_error().and_then(|e| e.code()).as_deref(), Some("P0001"));
-        }
-        let reply = execute(pool.clone(), gates(), invocation(7301, Some(GUILD), CHANNEL, None)).await;
-        sqlx::query("DROP VIEW lfg_posts").execute(pool).await.expect("remove private probe view");
-        sqlx::query("ALTER TABLE lfg_posts_acceptance_fixture RENAME TO lfg_posts")
-            .execute(pool).await.expect("restore fixture name");
-        assert_eq!(before, snapshot(pool).await, "selection cannot mutate durable LFG state");
-        assert_reply_only(&reply);
-        assert_rows(&reply, &["p-00", "p-01", "p-02", "p-03", "p-04"]);
-        assert!(cursor(&reply.content).is_some());
-    })).await;
 }

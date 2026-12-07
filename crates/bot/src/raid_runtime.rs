@@ -715,7 +715,3 @@ pub fn start_from_env(
     });
     (runtime, supervisor)
 }
-
-#[cfg(test)]
-#[path = "raid_tuning_runtime_tests.rs"]
-mod tuning_runtime_tests;

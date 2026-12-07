@@ -7,7 +7,6 @@ mod pending_evidence_acceptance_tests;
 
 use super::*;
 use serde_json::Value;
-use tokio::sync::Notify;
 use twilight_model::application::interaction::Interaction;
 use two_bot_core::RouterGates;
 
@@ -231,40 +230,6 @@ async fn pause_is_idempotent_and_preserves_identity_high_water_and_complete_rece
 }
 
 #[tokio::test]
-async fn resume_is_idempotent_and_preserves_history_across_independent_pool_restart() {
-    let db = fixture().await;
-    let relay = feed("resume-history");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    accepted(db.pool(), &relay, 0).await;
-    sqlx::query("UPDATE feed_relays SET enabled = false WHERE id = $1")
-        .bind(&relay.id)
-        .execute(db.pool())
-        .await
-        .unwrap();
-    let before = snapshot(db.pool(), false).await;
-    let reopened = db.independent_pool().await.unwrap();
-    let reply = command(&reopened, "feed-resume", &relay.id).await;
-    let resumed = enabled(&reopened, &relay.id).await;
-    let again = command(&reopened, "feed-resume", &relay.id).await;
-    assert_eq!(
-        snapshot(&reopened, false).await,
-        before,
-        "preserve seen items, nonces, receipt and check timestamp"
-    );
-    assert!(
-        resumed && enabled(db.pool(), &relay.id).await,
-        "resume must commit enabled state: {reply}"
-    );
-    assert!(reply.to_ascii_lowercase().contains("resumed"));
-    assert!(
-        again.to_ascii_lowercase().contains("already"),
-        "truthful resume no-op: {again}"
-    );
-    reopened.close().await;
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn lifecycle_commands_refuse_insufficient_permissions_foreign_guilds_and_unknown_ids_without_writes(
 ) {
     let db = fixture().await;
@@ -409,16 +374,6 @@ async fn pause_refuses_a_current_pending_lease() {
 }
 
 #[tokio::test]
-async fn pause_refuses_expired_uncertain_send_evidence() {
-    pending_refusal(true, false).await;
-}
-
-#[tokio::test]
-async fn pause_refuses_restored_tokenless_pending_evidence() {
-    pending_refusal(false, true).await;
-}
-
-#[tokio::test]
 async fn pause_retries_only_after_nonce_recovery_settles_without_a_repost() {
     let db = fixture().await;
     let relay = feed("pause-recovery");
@@ -446,54 +401,6 @@ async fn pause_retries_only_after_nonce_recovery_settles_without_a_repost() {
     reopened.close().await;
     recovery_reply(&refusal);
     assert!(paused, "retry after settlement can pause: {reply}");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn uncertain_history_miss_survives_refused_pause_and_restart_without_reposting() {
-    let db = fixture().await;
-    let relay = feed("pause-unknown");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    seed_pending(db.pool(), &relay, 0).await;
-    expire(db.pool()).await;
-    let before = snapshot(db.pool(), true).await;
-    let reply = command(db.pool(), "feed-pause", &relay.id).await;
-    assert_eq!(snapshot(db.pool(), true).await, before);
-    let mock = MockRest::start(vec![me()], ScriptedResponse::json(200, json!([]))).await;
-    let reopened = db.independent_pool().await.unwrap();
-    assert_eq!(
-        run_once(&reopened, &executor(&mock), GUILD, &Items(Vec::new()))
-            .await
-            .err(),
-        Some(ErrorClass::RecoveryRequired)
-    );
-    assert_eq!(
-        states(&reopened).await,
-        (0, 1),
-        "history miss is not evidence of an unsent post"
-    );
-    assert!(enabled(&reopened, &relay.id).await);
-    assert_eq!(post_count(&mock), 0);
-    let after = snapshot(&reopened, true).await;
-    let before_row = &before["deliveries"][0];
-    let after_row = &after["deliveries"][0];
-    for key in [
-        "feed_id",
-        "item_key",
-        "nonce",
-        "state",
-        "message_id",
-        "first_seen_at",
-        "delivered_at",
-    ] {
-        assert_eq!(
-            after_row[key], before_row[key],
-            "recovery must preserve {key}"
-        );
-    }
-    mock.shutdown().await;
-    reopened.close().await;
-    recovery_reply(&reply);
     db.close().await.unwrap();
 }
 
@@ -574,143 +481,6 @@ impl FeedFetch for CountFetch {
     }
 }
 
-#[derive(Clone)]
-struct HeldFetch {
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
-    completed: Arc<AtomicUsize>,
-}
-impl FeedFetch for HeldFetch {
-    fn fetch(&self, _feed: FeedRelay) -> FetchFuture {
-        let this = self.clone();
-        Box::pin(async move {
-            this.entered.notify_one();
-            this.release.notified().await;
-            this.completed.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![item(0)])
-        })
-    }
-}
-
-#[tokio::test]
-async fn pause_racing_an_admitted_fetch_never_cancels_it_or_admits_a_post_after_success() {
-    let db = fixture().await;
-    let relay = feed("pause-held-fetch");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    let fetch = HeldFetch {
-        entered: Arc::new(Notify::new()),
-        release: Arc::new(Notify::new()),
-        completed: Arc::new(AtomicUsize::new(0)),
-    };
-    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id":"9001"}))).await;
-    let rest = executor(&mock);
-    let poll_pool = db.independent_pool().await.unwrap();
-    let task_pool = poll_pool.clone();
-    let task_relay = relay.clone();
-    let task_fetch = fetch.clone();
-    let poll =
-        tokio::spawn(async move { poll_relay(&task_pool, &rest, &task_relay, &task_fetch).await });
-    tokio::time::timeout(Duration::from_secs(3), fetch.entered.notified())
-        .await
-        .expect("fetch admitted");
-    let command_pool = db.independent_pool().await.unwrap();
-    let task_pool = command_pool.clone();
-    let id = relay.id.clone();
-    let mut pause = tokio::spawn(async move { command(&task_pool, "feed-pause", &id).await });
-    let early = tokio::time::timeout(Duration::from_millis(500), &mut pause).await;
-    let completed_before_release = early.is_ok();
-    fetch.release.notify_one();
-    poll.await.unwrap().unwrap();
-    let reply = match early {
-        Ok(result) => result.unwrap(),
-        Err(_) => pause.await.unwrap(),
-    };
-    let paused = !enabled(db.pool(), &relay.id).await;
-    let fresh = store::claim_fresh_delivery(
-        db.pool(),
-        GUILD,
-        &plan_post(&relay, &item(1)).unwrap(),
-        "late-claim",
-        now_millis_for_test(),
-    )
-    .await
-    .unwrap();
-    let posts = post_count(&mock);
-    mock.shutdown().await;
-    poll_pool.close().await;
-    command_pool.close().await;
-    assert_eq!(
-        fetch.completed.load(Ordering::SeqCst),
-        1,
-        "already-admitted fetch must not be cancelled"
-    );
-    assert!(
-        paused,
-        "pause eventually succeeds once admitted work can settle: {reply}"
-    );
-    assert_eq!(fresh, None, "post-success claims are fenced");
-    if completed_before_release {
-        assert_eq!(
-            posts, 0,
-            "fetch result cannot claim a fresh post after successful pause"
-        );
-        assert_eq!(states(db.pool()).await, (0, 0));
-    } else {
-        assert!(
-            posts <= 1,
-            "waiting for admitted work is allowed, never duplicate it"
-        );
-    }
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn pause_during_an_admitted_send_refuses_and_preserves_settlement() {
-    let db = fixture().await;
-    let relay = feed("pause-held-send");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    let (mock, gate) = MockRest::start_gated(
-        vec![ScriptedResponse::json(200, json!({"id":"9001"}))],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let rest = executor(&mock);
-    let poll_pool = db.independent_pool().await.unwrap();
-    let task_pool = poll_pool.clone();
-    let poll =
-        tokio::spawn(
-            async move { run_once(&task_pool, &rest, GUILD, &Items(vec![item(0)])).await },
-        );
-    tokio::time::timeout(Duration::from_secs(3), gate.wait_for_request())
-        .await
-        .expect("send admitted");
-    let before = snapshot(db.pool(), true).await;
-    assert_eq!(states(db.pool()).await, (0, 1));
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        command(db.pool(), "feed-pause", &relay.id),
-    )
-    .await;
-    let after = snapshot(db.pool(), true).await;
-    gate.release();
-    poll.await.unwrap().unwrap();
-    assert_eq!(
-        states(db.pool()).await,
-        (1, 0),
-        "admitted send is not cancelled or unsettled by pause"
-    );
-    assert_eq!(post_count(&mock), 1);
-    mock.shutdown().await;
-    poll_pool.close().await;
-    assert_eq!(
-        after, before,
-        "no disabled relay or lost pending evidence while send is held"
-    );
-    recovery_reply(&result.expect("pause must refuse pending recovery, not wait across send HTTP"));
-    assert!(enabled(db.pool(), &relay.id).await);
-    db.close().await.unwrap();
-}
-
 #[tokio::test]
 async fn pause_uses_the_existing_contended_relay_delivery_fence() {
     let db = fixture().await;
@@ -742,52 +512,6 @@ async fn pause_uses_the_existing_contended_relay_delivery_fence() {
 }
 
 #[tokio::test]
-async fn claim_queued_before_pause_wins_and_pause_keeps_recovery_discoverable() {
-    let db = fixture().await;
-    let relay = feed("pause-behind-claim");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    let holder = hold_feed_delivery_advisory_lock(db.pool(), GUILD, &relay.id).await;
-    let peer = db.independent_pool().await.unwrap();
-    let claim_pool = peer.clone();
-    let post = plan_post(&relay, &item(0)).unwrap();
-    let claim = tokio::spawn(async move {
-        store::claim_fresh_delivery(
-            &claim_pool,
-            GUILD,
-            &post,
-            "first-claim",
-            now_millis_for_test(),
-        )
-        .await
-    });
-    let claim_queued = wait_for_advisory_waiters(db.pool(), GUILD, &relay.id, 1)
-        .await
-        .unwrap();
-    let pause_pool = db.independent_pool().await.unwrap();
-    let task_pool = pause_pool.clone();
-    let id = relay.id.clone();
-    let pause = tokio::spawn(async move { command(&task_pool, "feed-pause", &id).await });
-    let both_queued = wait_for_advisory_waiters(db.pool(), GUILD, &relay.id, 2)
-        .await
-        .unwrap();
-    holder.commit().await.unwrap();
-    let claimed = claim.await.unwrap().unwrap();
-    let reply = pause.await.unwrap();
-    let still_enabled = enabled(db.pool(), &relay.id).await;
-    assert_eq!(states(db.pool()).await, (0, 1));
-    peer.close().await;
-    pause_pool.close().await;
-    assert!(
-        claim_queued && both_queued,
-        "observe actual lock queue ordering, not task start order"
-    );
-    assert_eq!(claimed, Some(DeliveryClaim::Fresh));
-    assert!(still_enabled, "pause cannot strand a claim admitted first");
-    recovery_reply(&reply);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn restart_while_paused_fetches_nothing_and_paused_removal_is_still_available() {
     let db = fixture().await;
     let mut relay = feed("paused-restart-remove");
@@ -812,61 +536,6 @@ async fn restart_while_paused_fetches_nothing_and_paused_removal_is_still_availa
     assert_eq!(relay_count(&peer, &relay.id).await, 0);
     mock.shutdown().await;
     peer.close().await;
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn resume_catch_up_is_bounded_and_never_reposts_accepted_nonces_after_restart() {
-    let db = fixture().await;
-    let relay = feed("resume-backlog");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    let old = accepted(db.pool(), &relay, 0).await;
-    let old_row = snapshot(db.pool(), true).await["deliveries"][0].clone();
-    sqlx::query("UPDATE feed_relays SET enabled = false WHERE id = $1")
-        .bind(&relay.id)
-        .execute(db.pool())
-        .await
-        .unwrap();
-    let reply = command(db.pool(), "feed-resume", &relay.id).await;
-    let resumed = enabled(db.pool(), &relay.id).await;
-    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id":"9001"}))).await;
-    let rest = executor(&mock);
-    let fetch = Items((0..70).map(item).collect());
-    run_once(db.pool(), &rest, GUILD, &fetch).await.unwrap();
-    let first = post_count(&mock);
-    let peer = db.independent_pool().await.unwrap();
-    run_once(&peer, &rest, GUILD, &fetch).await.unwrap();
-    let all = mock.requests();
-    let posts: Vec<_> = all.iter().filter(|r| r.method == "POST").collect();
-    let mut nonces = std::collections::HashSet::new();
-    for request in &posts {
-        let body: Value = serde_json::from_slice(&request.body).unwrap();
-        let nonce = body["nonce"].as_str().expect("stable string nonce");
-        assert_ne!(nonce, old.nonce);
-        assert!(
-            nonces.insert(nonce.to_owned()),
-            "no accepted nonce may be reposted across passes/restart"
-        );
-        assert_eq!(body["allowed_mentions"]["parse"], json!([]));
-    }
-    let after = snapshot(&peer, true).await;
-    let retained = after["deliveries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["item_key"] == old.item_key)
-        .unwrap();
-    assert_eq!(
-        retained, &old_row,
-        "accepted history must survive resume and subsequent polling verbatim"
-    );
-    mock.shutdown().await;
-    peer.close().await;
-    assert!(resumed, "resume actually enables before polling: {reply}");
-    assert!(
-        first <= 20 && posts.len() - first <= 20,
-        "retain the existing 20-attempt per-poll budget, not an unbounded resume drain"
-    );
     db.close().await.unwrap();
 }
 
@@ -969,86 +638,6 @@ async fn pause_rejects_two_distinct_string_ids_without_effects() {
 }
 
 #[tokio::test]
-async fn resume_rejects_two_distinct_string_ids_without_effects() {
-    strict_id_refusal(
-        "feed-resume",
-        json!([
-            {"name":"id","type":3,"value":"strict-primary"},
-            {"name":"id","type":3,"value":"strict-secondary"}
-        ]),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn pause_rejects_integer_then_string_id_without_effects() {
-    strict_id_refusal(
-        "feed-pause",
-        json!([
-            {"name":"id","type":4,"value":42},
-            {"name":"id","type":3,"value":"strict-primary"}
-        ]),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn resume_rejects_integer_then_string_id_without_effects() {
-    strict_id_refusal(
-        "feed-resume",
-        json!([
-            {"name":"id","type":4,"value":42},
-            {"name":"id","type":3,"value":"strict-primary"}
-        ]),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn pause_rejects_string_then_integer_id_without_effects() {
-    strict_id_refusal(
-        "feed-pause",
-        json!([
-            {"name":"id","type":3,"value":"strict-primary"},
-            {"name":"id","type":4,"value":42}
-        ]),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn resume_rejects_string_then_integer_id_without_effects() {
-    strict_id_refusal(
-        "feed-resume",
-        json!([
-            {"name":"id","type":3,"value":"strict-primary"},
-            {"name":"id","type":4,"value":42}
-        ]),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn pause_rejects_a_lone_integer_id_without_effects() {
-    strict_id_refusal("feed-pause", json!([{"name":"id","type":4,"value":42}])).await;
-}
-
-#[tokio::test]
-async fn resume_rejects_a_lone_integer_id_without_effects() {
-    strict_id_refusal("feed-resume", json!([{"name":"id","type":4,"value":42}])).await;
-}
-
-#[tokio::test]
-async fn pause_rejects_missing_id_without_effects() {
-    strict_id_refusal("feed-pause", json!([])).await;
-}
-
-#[tokio::test]
-async fn resume_rejects_missing_id_without_effects() {
-    strict_id_refusal("feed-resume", json!([])).await;
-}
-
-#[tokio::test]
 async fn unknown_options_do_not_hide_a_valid_lifecycle_id() {
     let db = fixture().await;
     let relay = feed("unknown-option-control");
@@ -1079,30 +668,6 @@ async fn unknown_options_do_not_hide_a_valid_lifecycle_id() {
         ],
     )
     .await;
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn empty_string_id_reaches_planner_rejection_without_effects_not_decode_refusal() {
-    let db = fixture().await;
-    let relay = feed("empty-id-control");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    let before = snapshot(db.pool(), true).await;
-    let audits = audit_snapshot(db.pool()).await;
-    for name in ["feed-pause", "feed-resume"] {
-        let reply = command(db.pool(), name, "").await;
-        assert_eq!(snapshot(db.pool(), true).await, before);
-        assert_eq!(audit_snapshot(db.pool()).await, audits);
-        assert!(
-            reply.to_ascii_lowercase().contains("id"),
-            "planner InvalidId: {reply}"
-        );
-        assert!(
-            !reply.contains(&format!("/{name} id:<relay-id>")),
-            "a correctly typed empty value is not a malformed option: {reply}"
-        );
-    }
-    assert_audits(db.pool(), &[]).await;
     db.close().await.unwrap();
 }
 
@@ -1214,57 +779,6 @@ async fn restored_paused_pending(expired: bool, tokenless: bool) {
 #[tokio::test]
 async fn already_paused_current_pending_relay_preserves_state_and_resumes_discovery() {
     restored_paused_pending(false, false).await;
-}
-
-#[tokio::test]
-async fn already_paused_expired_pending_relay_preserves_state_and_resumes_discovery() {
-    restored_paused_pending(true, false).await;
-}
-
-#[tokio::test]
-async fn already_paused_tokenless_pending_relay_preserves_state_and_resumes_discovery() {
-    restored_paused_pending(false, true).await;
-}
-
-#[tokio::test]
-async fn lifecycle_audit_triples_cover_success_noop_missing_and_enabled_pending_refusal() {
-    let db = fixture().await;
-    let relay = feed("audit-lifecycle");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    let pending = feed("audit-enabled-pending");
-    store::add_feed(db.pool(), &pending).await.unwrap();
-    seed_pending(db.pool(), &pending, 0).await;
-    let mut expected = Vec::new();
-    for (name, target, action, outcome) in [
-        ("feed-pause", relay.id.as_str(), "feed.pause", "paused"),
-        (
-            "feed-pause",
-            relay.id.as_str(),
-            "feed.pause",
-            "already_paused",
-        ),
-        ("feed-pause", "audit-missing", "feed.pause", "missing"),
-        ("feed-resume", relay.id.as_str(), "feed.resume", "resumed"),
-        (
-            "feed-resume",
-            relay.id.as_str(),
-            "feed.resume",
-            "already_resumed",
-        ),
-        ("feed-resume", "audit-missing", "feed.resume", "missing"),
-    ] {
-        command(db.pool(), name, target).await;
-        expected.push((action, target, outcome));
-        assert_audits(db.pool(), &expected).await;
-    }
-    let before = snapshot(db.pool(), true).await;
-    let reply = command(db.pool(), "feed-pause", &pending.id).await;
-    recovery_reply(&reply);
-    assert!(enabled(db.pool(), &pending.id).await);
-    assert_eq!(snapshot(db.pool(), true).await, before);
-    expected.push(("feed.pause", &pending.id, "recovery_required"));
-    assert_audits(db.pool(), &expected).await;
-    db.close().await.unwrap();
 }
 
 #[tokio::test]

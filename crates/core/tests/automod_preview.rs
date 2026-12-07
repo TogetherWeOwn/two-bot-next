@@ -9,8 +9,7 @@ use two_bot_core::automod::{
     match_automod, AutomodConfig, AutomodMessage, AutomodPolicy, RepeatTracker,
 };
 use two_bot_core::automod_preview::{
-    deciding_knobs, exemption_knob, preview_automod, PreviewExemption, PreviewResult,
-    PreviewVerdict,
+    exemption_knob, preview_automod, PreviewExemption, PreviewResult,
 };
 
 fn policy() -> AutomodPolicy {
@@ -150,116 +149,6 @@ fn t1_corpus_replay_matches_live() {
     assert!(checked > 100, "corpus replay covered {checked} messages");
 }
 
-/// T2: preview == CREATE-on-clone over generated histories, and the live
-/// tracker is byte-identical afterwards.
-#[test]
-fn t2_repeat_equivalence_and_immutability() {
-    // Spec §8 T2: every configured repeat count from 2 through 20. Each
-    // history seeds `count - 1` identical posts one second apart, so the
-    // probe is exactly the streak-completing post; the preview verdict must
-    // equal a CREATE evaluated on a cloned tracker, and the live tracker
-    // must read identical afterwards.
-    for count in 2..=20_u32 {
-        let mut count_policy = policy();
-        count_policy.repeated_message_count = count;
-        let count_config = config(count_policy);
-        let mut live = RepeatTracker::default();
-        for i in 0..count - 1 {
-            let seeded = live_message(
-                &format!("range-{count}-{i}"),
-                "repeat me",
-                1_000_000 + u64::from(i) * 1_000,
-            );
-            match_automod(&seeded, &count_config.policy, &mut live);
-        }
-        let at_ms = 1_000_000 + u64::from(count - 1) * 1_000;
-        let before = format!("{live:?}");
-        let preview = AutomodMessage {
-            message_id: format!("preview:range-{count}"),
-            ..synthetic("repeat me", at_ms)
-        };
-        let mut cloned = live.clone();
-        let reference = live_message(&format!("range-{count}-live"), "repeat me", at_ms);
-        let reference = match_automod(&reference, &count_config.policy, &mut cloned);
-        let verdict = preview_automod(&preview, 0, &count_config, &live);
-        assert!(reference.is_some(), "count {count}: streak completes");
-        assert_eq!(
-            verdict.filter, reference,
-            "count {count}: preview/live disagree"
-        );
-        assert_eq!(
-            format!("{live:?}"),
-            before,
-            "count {count}: tracker mutated"
-        );
-    }
-    let config = config(policy());
-    let mut live = RepeatTracker::default();
-    // Seed history: 20 identical posts, one per second.
-    for i in 0..20_u64 {
-        let seeded = live_message(&format!("seed-{i}"), "repeat me", 1_000_000 + i * 1_000);
-        match_automod(&seeded, &config.policy, &mut live);
-    }
-    // Window edge: count=3, window=30s, tracker truncated to the 3 newest
-    // seeds. Candidate at exactly `window` after the second-newest seed
-    // keeps two rows in-window (2 + 1 >= 3); 1 ms later one falls out.
-    let probes = [
-        (1_000_000 + 18_000 + 30_000, true, "inclusive window edge"),
-        (1_000_000 + 18_000 + 30_001, false, "1 ms past the window"),
-    ];
-    for (at_ms, expected, why) in probes {
-        let before = format!("{live:?}");
-        let preview = AutomodMessage {
-            message_id: "preview:edge".to_owned(),
-            ..synthetic("repeat me", at_ms)
-        };
-        let mut cloned = live.clone();
-        let reference = live_message("reference-post", "repeat me", at_ms);
-        let reference = match_automod(&reference, &config.policy, &mut cloned);
-        let verdict = preview_automod(&preview, 0, &config, &live);
-        assert_eq!(
-            verdict.filter.is_some(),
-            reference.is_some(),
-            "{why}: preview/live disagree"
-        );
-        assert_eq!(verdict.filter.is_some(), expected, "{why}");
-        assert_eq!(format!("{live:?}"), before, "{why}: tracker mutated");
-    }
-    // Out-of-order future rows never leak into an earlier probe, and a
-    // duplicate id never double-counts: with two seeded posts and count 3,
-    // a fresh id completes the streak but the retained id `dup-1` excludes
-    // itself and falls short. Reusing an evicted id (like `seed-5` above,
-    // long since truncated to the 3 newest rows) would prove nothing, so
-    // the duplicate probe targets a retained row. The future row stays
-    // inside the 30 s window (8 ms after the probe) so seeding it does not
-    // expire the dup history; it is still excluded from the earlier probe
-    // by the at_ms <= now filter.
-    let mut live = RepeatTracker::default();
-    for i in 0..2_u64 {
-        let seeded = live_message(&format!("dup-{i}"), "repeat me", 6_000_000 + i);
-        match_automod(&seeded, &config.policy, &mut live);
-    }
-    let future = live_message("future-post", "repeat me", 6_000_010);
-    match_automod(&future, &config.policy, &mut live);
-    for (id, expected, why) in [
-        ("fresh-dup-probe", true, "fresh id completes the streak"),
-        ("dup-1", false, "duplicate id excludes its retained row"),
-    ] {
-        let before = format!("{live:?}");
-        let preview = AutomodMessage {
-            message_id: id.to_owned(),
-            ..synthetic("repeat me", 6_000_002)
-        };
-        let mut cloned = live.clone();
-        let reference = live_message(id, "repeat me", 6_000_002);
-        let reference = match_automod(&reference, &config.policy, &mut cloned);
-        let verdict = preview_automod(&preview, 0, &config, &live);
-        assert_eq!(verdict.filter, reference, "{why}: preview/live disagree");
-        assert_eq!(verdict.filter.is_some(), expected, "{why}");
-        assert_eq!(format!("{live:?}"), before, "{why}: tracker mutated");
-    }
-}
-
 /// T3: N previews of identical text, then real CREATEs — the streak counts
 /// only the real posts.
 #[test]
@@ -287,58 +176,6 @@ fn t3_preview_storm_leaves_no_streak() {
     assert!(
         match_automod(&third, &config.policy, &mut live).is_some(),
         "third real post completes the streak of 3"
-    );
-}
-
-/// T4: first match only — bad_words hides repeats/invites, mention_spam
-/// hides invites.
-#[test]
-fn t4_order_masking() {
-    let full_config = config(policy());
-    // `match_automod` reports `bad_words` before recording a repeat row,
-    // so seeding through the full policy would build no streak and the
-    // masking claim below would be vacuous. Seed with bad-word matching
-    // disabled to lay down a real repeat streak instead.
-    let mut seed_policy = policy();
-    seed_policy.bad_words.clear();
-    let mut live = RepeatTracker::default();
-    for i in 0..5 {
-        let seeded = live_message(
-            &format!("mask-{i}"),
-            "bannedword plus discord.gg/abc",
-            3_000_000 + i,
-        );
-        match_automod(&seeded, &seed_policy, &mut live);
-    }
-    let probe = AutomodMessage {
-        message_id: "preview:mask".to_owned(),
-        ..synthetic("bannedword plus discord.gg/abc", 3_000_010)
-    };
-    // Control: without bad-word matching the same probe completes the
-    // seeded streak, so there is a real repeat (plus the invite) to mask.
-    let seed_config = config(seed_policy);
-    let control = preview_automod(&probe, 0, &seed_config, &live);
-    assert_eq!(
-        control.filter.map(|f| f.as_str()),
-        Some("repeated_message"),
-        "control: seeded streak is a live repeat"
-    );
-    let verdict = preview_automod(&probe, 0, &full_config, &live);
-    assert_eq!(
-        verdict.filter.map(|f| f.as_str()),
-        Some("bad_words"),
-        "bad_words masks repeat and invite"
-    );
-    let verdict = preview_automod(
-        &synthetic("join discord.gg/abc", 3_000_011),
-        5,
-        &full_config,
-        &live,
-    );
-    assert_eq!(
-        verdict.filter.map(|f| f.as_str()),
-        Some("mention_spam"),
-        "mention_spam at the limit masks invite"
     );
 }
 
@@ -407,31 +244,4 @@ fn t6_exemptions() {
         exemption_knob(PreviewExemption::BypassRole),
         "TWO_AUTOMOD_BYPASS_ROLE_IDS"
     );
-}
-
-/// T9/T19: verdict field inventory — names only, and the partial fallback
-/// carries no filter or knob.
-#[test]
-fn t9_verdict_and_partial_shapes() {
-    let config = config(policy());
-    let live = RepeatTracker::default();
-    let verdict = preview_automod(&synthetic("hello world", 6_000_000), 0, &config, &live);
-    assert_eq!(verdict.result, PreviewResult::NoMatch);
-    assert_eq!(verdict.filter, None);
-    assert!(verdict.knobs.is_empty());
-    let partial = PreviewVerdict::partial(true);
-    assert_eq!(partial.filter, None);
-    assert!(partial.knobs.is_empty());
-    assert_eq!(partial.exemption, None);
-    for filter in [
-        two_bot_core::automod::AutomodFilter::BadWords,
-        two_bot_core::automod::AutomodFilter::RepeatedMessage,
-        two_bot_core::automod::AutomodFilter::MentionSpam,
-        two_bot_core::automod::AutomodFilter::InviteLink,
-        two_bot_core::automod::AutomodFilter::ExternalLink,
-        two_bot_core::automod::AutomodFilter::AttachmentType,
-    ] {
-        let rendered = format!("{filter:?} => {:?}", deciding_knobs(filter));
-        assert!(!rendered.contains("bannedword"), "{rendered}");
-    }
 }

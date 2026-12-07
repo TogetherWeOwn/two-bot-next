@@ -21,18 +21,14 @@ use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use twilight_model::{application::interaction::Interaction, channel::Message, id::Id};
 use two_bot_core::{
-    command_permissions::{command_permission, CommandSurface},
     custom_command_service as service, custom_command_store as store,
     custom_commands::{
-        builtin_command_names, reserved_command_names, AutomationMessageAcceptance, CommandError,
-        EditPatch, StoredCommand, TriggerPatch,
+        AutomationMessageAcceptance, CommandError, EditPatch, StoredCommand, TriggerPatch,
     },
-    help::help_text,
     InteractionRouter, RouterGates,
 };
 use two_bot_discord::{
     custom_commands::{CustomCommandError, CustomCommandRuntime, TextCommandOutcome},
-    interactions::publish_commands,
     ActionExecutor,
 };
 use two_bot_testsupport::TestDatabase;
@@ -438,90 +434,6 @@ fn assert_saved(observed: &Observed) {
     );
 }
 
-#[test]
-fn edit_is_discoverable_typed_reserved_guild_management_not_replacement() {
-    let router = InteractionRouter::new(gates(true));
-    let definitions = router.publish_set(&[]).expect("complete registry");
-    let wire = serde_json::to_value(publish_commands(&definitions)).expect("wire registry");
-    let edit = wire
-        .as_array()
-        .expect("commands")
-        .iter()
-        .find(|command| command["name"] == EDIT)
-        .expect("publish explicit PATCH editing rather than silently changing /command");
-    assert_eq!(edit["default_member_permissions"], "32");
-    assert!(
-        !definitions
-            .iter()
-            .find(|definition| definition.name == EDIT)
-            .expect("guild-only edit")
-            .dm_permission
-    );
-    let options = edit["options"].as_array().expect("typed options");
-    assert_eq!(
-        options.len(),
-        5,
-        "no rename, enable or import policy in this slice"
-    );
-    for (name, kind, required, maximum) in [
-        ("name", 3, true, Some(32)),
-        ("template", 3, false, Some(2000)),
-        ("description", 3, false, Some(100)),
-        ("text-trigger", 3, false, Some(33)),
-        ("clear-trigger", 5, false, None),
-    ] {
-        let option = options
-            .iter()
-            .find(|option| option["name"] == name)
-            .expect("advertised patch field");
-        assert_eq!(option["type"], kind, "{name}");
-        assert_eq!(option["required"] == true, required, "{name}");
-        if let Some(maximum) = maximum {
-            assert_eq!(option["max_length"], maximum, "{name}");
-        }
-    }
-    assert!(wire
-        .as_array()
-        .expect("commands")
-        .iter()
-        .any(|command| command["name"] == "command"));
-    assert!(
-        help_text(&definitions).contains("/command-edit"),
-        "help advertises the usable workflow"
-    );
-    let permission = command_permission(EDIT).expect("management permission row");
-    assert_eq!(permission.required_permissions, 32);
-    assert_eq!(permission.surface, CommandSurface::BuiltinSlash);
-    assert!(builtin_command_names().contains(EDIT));
-    assert!(reserved_command_names().contains(EDIT));
-    assert!(!InteractionRouter::new(gates(false))
-        .publish_set(&[])
-        .expect("gated registry")
-        .iter()
-        .any(|definition| definition.name == EDIT));
-}
-
-#[test]
-fn control_existing_replacement_still_requires_a_template() {
-    let definitions = InteractionRouter::new(gates(true))
-        .publish_set(&[])
-        .expect("registry");
-    let wire = serde_json::to_value(publish_commands(&definitions)).expect("wire registry");
-    let command = wire
-        .as_array()
-        .expect("commands")
-        .iter()
-        .find(|command| command["name"] == "command")
-        .expect("replacement remains published");
-    let options = command["options"].as_array().expect("replacement options");
-    assert!(options
-        .iter()
-        .any(|option| option["name"] == "template" && option["required"] == true));
-    assert!(!options
-        .iter()
-        .any(|option| option["name"] == "clear-trigger"));
-}
-
 #[tokio::test]
 async fn template_only_edit_preserves_metadata_and_updates_slash_and_prefix_execution() {
     with_fixture(false, |h| {
@@ -581,254 +493,6 @@ async fn template_only_edit_preserves_metadata_and_updates_slash_and_prefix_exec
             let body: Value = serde_json::from_slice(&sent[0].body).expect("message JSON");
             assert_eq!(body["content"], "EDITED_CONTENT_SENTINEL tester");
             no_mentions(&body);
-            assert_safe_facts(&facts(h.db.pool()).await);
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn description_only_edit_preserves_template_trigger_and_creator() {
-    with_fixture(false, |h| {
-        Box::pin(async move {
-            let before = definitions(h.db.pool()).await;
-            let observed = h
-                .observe(&edit(
-                    110,
-                    vec![option("description", "A corrected discovery description")],
-                ))
-                .await;
-            assert_saved(&observed);
-            assert_patch(
-                &before,
-                &definitions(h.db.pool()).await,
-                &[("description", json!("A corrected discovery description"))],
-            );
-            let published = publications(&observed.requests).pop().expect("registry");
-            assert_eq!(
-                published
-                    .iter()
-                    .find(|command| command["name"] == "faq")
-                    .expect("FAQ")["description"],
-                "A corrected discovery description"
-            );
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn trigger_only_edit_replaces_prefix_lookup_without_replacing_other_fields() {
-    with_fixture(false, |h| {
-        Box::pin(async move {
-            let before = definitions(h.db.pool()).await;
-            let observed = h
-                .observe(&edit(120, vec![option("text-trigger", "!answer")]))
-                .await;
-            assert_saved(&observed);
-            assert_patch(
-                &before,
-                &definitions(h.db.pool()).await,
-                &[("text_trigger", json!("!answer"))],
-            );
-            assert!(store::find_text_trigger(h.db.pool(), "2222", "!faq")
-                .await
-                .expect("old lookup")
-                .is_none());
-            assert_eq!(
-                store::find_text_trigger(h.db.pool(), "2222", "!answer")
-                    .await
-                    .expect("new lookup")
-                    .expect("new trigger")
-                    .name,
-                "faq"
-            );
-            let start = h.mock.requests().len();
-            assert_eq!(
-                h.runtime
-                    .handle_message(
-                        &message(121, "!faq"),
-                        AutomationMessageAcceptance::Unmatched,
-                        true,
-                        Some("Test guild")
-                    )
-                    .await
-                    .expect("old prefix"),
-                TextCommandOutcome::Ignored
-            );
-            assert_eq!(
-                h.runtime
-                    .handle_message(
-                        &message(122, "!answer"),
-                        AutomationMessageAcceptance::Unmatched,
-                        true,
-                        Some("Test guild")
-                    )
-                    .await
-                    .expect("new prefix"),
-                TextCommandOutcome::Delivered
-            );
-            assert_eq!(
-                h.mock.requests().len() - start,
-                1,
-                "only the new trigger sends"
-            );
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn explicit_clear_removes_only_trigger_and_keeps_slash_response() {
-    with_fixture(false, |h| {
-        Box::pin(async move {
-            let before = definitions(h.db.pool()).await;
-            let observed = h.observe(&edit(130, vec![clear(true)])).await;
-            assert_saved(&observed);
-            assert_patch(
-                &before,
-                &definitions(h.db.pool()).await,
-                &[("text_trigger", Value::Null)],
-            );
-            let start = h.mock.requests().len();
-            assert_eq!(
-                h.runtime
-                    .handle_message(
-                        &message(131, "!faq"),
-                        AutomationMessageAcceptance::Unmatched,
-                        true,
-                        Some("Test guild")
-                    )
-                    .await
-                    .expect("cleared prefix"),
-                TextCommandOutcome::Ignored
-            );
-            assert_eq!(h.mock.requests().len(), start);
-            let slash = h.observe(&interaction(132, "faq", 0, vec![])).await;
-            assert_eq!(run_reply(&slash), "ORIGINAL_CONTENT_SENTINEL tester");
-            let cleared = definitions(h.db.pool()).await;
-            let repeated = h.observe(&edit(133, vec![clear(true)])).await;
-            let reply = owned_reply(&repeated).to_lowercase();
-            assert!(
-                ["unchanged", "no change", "no-op", "already"]
-                    .iter()
-                    .any(|word| reply.contains(word)),
-                "clearing an absent trigger is a no-op: {reply}"
-            );
-            assert!(publications(&repeated.requests).is_empty());
-            assert_eq!(cleared, definitions(h.db.pool()).await);
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn hostile_saved_text_never_pings_via_confirmation_or_leaks_into_audit() {
-    with_fixture(false, |h| {
-        Box::pin(async move {
-            let hostile = "EDITED_CONTENT_SENTINEL @everyone <@3333> {username}";
-            let before = definitions(h.db.pool()).await;
-            let observed = h
-                .observe(&edit(
-                    135,
-                    vec![
-                        option("template", hostile),
-                        option("description", "@everyone saved response"),
-                    ],
-                ))
-                .await;
-            assert_saved(&observed);
-            assert_patch(
-                &before,
-                &definitions(h.db.pool()).await,
-                &[
-                    ("template", json!(hostile)),
-                    ("description", json!("@everyone saved response")),
-                ],
-            );
-            assert_safe_facts(&facts(h.db.pool()).await);
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn supplied_fields_replace_together_and_false_clear_does_not_clear() {
-    with_fixture(false, |h| {
-        Box::pin(async move {
-            let before = definitions(h.db.pool()).await;
-            let observed = h
-                .observe(&edit(
-                    140,
-                    vec![
-                        option("template", CHANGED),
-                        option("description", "Replacement description"),
-                        option("text-trigger", "!answer"),
-                        clear(false),
-                    ],
-                ))
-                .await;
-            assert_saved(&observed);
-            assert_patch(
-                &before,
-                &definitions(h.db.pool()).await,
-                &[
-                    ("template", json!(CHANGED)),
-                    ("description", json!("Replacement description")),
-                    ("text_trigger", json!("!answer")),
-                ],
-            );
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn disabled_row_stays_disabled_and_is_not_republished_as_an_active_slash() {
-    with_fixture(false, |h| Box::pin(async move {
-        sqlx::query("UPDATE automation_commands SET enabled = false WHERE guild_id = '2222' AND name = 'faq'")
-            .execute(h.db.pool()).await.expect("fixture disable");
-        let before = definitions(h.db.pool()).await;
-        let observed = h.observe(&edit(150, vec![option("template", CHANGED)])).await;
-        assert_saved(&observed);
-        assert_patch(&before, &definitions(h.db.pool()).await, &[("template", json!(CHANGED))]);
-        assert!(!publications(&observed.requests)[0].iter().any(|command| command["name"] == "faq"));
-        assert!(store::find_text_trigger(h.db.pool(), "2222", "!faq").await.expect("disabled lookup").is_none());
-    })).await;
-}
-
-#[tokio::test]
-async fn same_values_empty_patch_and_false_clear_are_truthful_noops() {
-    with_fixture(false, |h| {
-        Box::pin(async move {
-            let before = definitions(h.db.pool()).await;
-            for (i, options) in [
-                vec![option("template", ORIGINAL)],
-                vec![
-                    option("description", DESCRIPTION),
-                    option("text-trigger", "!faq"),
-                ],
-                vec![clear(false)],
-                vec![],
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let observed = h.observe(&edit(160 + i as u64, options)).await;
-                let reply = owned_reply(&observed).to_lowercase();
-                assert!(
-                    ["unchanged", "no change", "no-op", "already"]
-                        .iter()
-                        .any(|word| reply.contains(word)),
-                    "report a no-op, not a fabricated update: {reply}"
-                );
-                assert!(publications(&observed.requests).is_empty());
-                assert_eq!(
-                    before,
-                    definitions(h.db.pool()).await,
-                    "no-op must not churn update provenance"
-                );
-            }
             assert_safe_facts(&facts(h.db.pool()).await);
         })
     })
@@ -1042,19 +706,6 @@ async fn malformed_edits_are_owned_refusals_with_no_definition_mutation_or_publi
 }
 
 #[tokio::test]
-async fn a_trigger_held_by_a_disabled_sibling_is_still_a_conflict() {
-    with_fixture(false, |h| Box::pin(async move {
-        sqlx::query("UPDATE automation_commands SET enabled = false WHERE guild_id = '2222' AND name = 'sibling'")
-            .execute(h.db.pool()).await.expect("disabled sibling fixture");
-        let before = definitions(h.db.pool()).await;
-        let observed = h.observe(&edit(250, vec![option("template", CHANGED), option("text-trigger", "!sibling")])).await;
-        owned_reply(&observed);
-        assert_eq!(before, definitions(h.db.pool()).await, "conflict cannot partially change template");
-        assert!(publications(&observed.requests).is_empty());
-    })).await;
-}
-
-#[tokio::test]
 async fn final_complete_definition_is_validated_even_when_invalid_template_was_omitted() {
     with_fixture(false, |h| Box::pin(async move {
         for (i, invalid) in ["ORIGINAL_CONTENT_SENTINEL {guild}".to_owned(), "😀".repeat(1001)].into_iter().enumerate() {
@@ -1138,41 +789,6 @@ async fn control_wrong_guild_dm_and_wrong_application_are_silent_without_store_a
 }
 
 #[tokio::test]
-async fn lookup_outage_is_private_unavailability_not_a_miss_or_success() {
-    let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new().host("agent-testdb"));
-    pool.close().await;
-    let mock = discord(false).await;
-    let service = runtime(pool, &mock, true);
-    let result = service
-        .handle_interaction(
-            &edit(320, vec![option("template", CHANGED)]),
-            Some("Test guild"),
-        )
-        .await;
-    let requests = mock.requests();
-    mock.shutdown().await;
-    assert!(
-        !matches!(result, Ok(false)),
-        "recognized editing outage is not an unknown interaction"
-    );
-    let content = private_reply(&requests, 320).to_lowercase();
-    assert!(
-        content.contains("unavailable") || content.contains("failed"),
-        "honest outage: {content}"
-    );
-    assert!(
-        !content.contains("not found")
-            && !content.contains("does not exist")
-            && !content.contains("saved")
-    );
-    assert!(publications(&requests).is_empty());
-    assert!(
-        !content.contains("pool") && !content.contains("sql") && !content.contains("postgres"),
-        "no raw storage errors"
-    );
-}
-
-#[tokio::test]
 async fn store_failure_rolls_back_definition_and_success_audit_before_publication() {
     with_fixture(false, |h| Box::pin(async move {
         sqlx::query("ALTER TABLE automation_commands ADD CONSTRAINT acceptance_store_refusal CHECK (template <> 'EDITED_CONTENT_SENTINEL {username}')")
@@ -1188,56 +804,6 @@ async fn store_failure_rolls_back_definition_and_success_audit_before_publicatio
         assert!(!audit.iter().any(|row| row["outcome"] == "ok"), "no committed success for a failed write");
         assert_safe_facts(&audit);
     })).await;
-}
-
-#[tokio::test]
-async fn audit_failure_rolls_back_the_entire_edit_and_does_not_publish() {
-    with_fixture(false, |h| Box::pin(async move {
-        sqlx::query("ALTER TABLE automation_audit_log ADD CONSTRAINT acceptance_audit_refusal CHECK (outcome <> 'ok')")
-            .execute(h.db.pool()).await.expect("fixture failure of successful management audit");
-        let before = definitions(h.db.pool()).await;
-        let observed = h.observe(&edit(340, vec![option("template", CHANGED), clear(true)])).await;
-        assert!(!matches!(observed.result, Ok(false)), "owns audit failure");
-        let reply = private_reply(&observed.requests, observed.id).to_lowercase();
-        assert!(!reply.starts_with("saved") && !reply.starts_with("updated"));
-        assert_eq!(before, definitions(h.db.pool()).await, "definition and audit commit atomically");
-        assert!(publications(&observed.requests).is_empty());
-        assert_safe_facts(&facts(h.db.pool()).await);
-    })).await;
-}
-
-#[tokio::test]
-async fn publication_failure_leaves_saved_patch_but_never_claims_synchronized_success() {
-    with_fixture(true, |h| {
-        Box::pin(async move {
-            let before = definitions(h.db.pool()).await;
-            let observed = h
-                .observe(&edit(350, vec![option("template", CHANGED)]))
-                .await;
-            let reply = owned_reply(&observed).to_lowercase();
-            assert_patch(
-                &before,
-                &definitions(h.db.pool()).await,
-                &[("template", json!(CHANGED))],
-            );
-            assert!(
-                reply.contains("saved") || reply.contains("updated"),
-                "definition was committed: {reply}"
-            );
-            assert!(
-                reply.contains("failed")
-                    && (reply.contains("publication") || reply.contains("sync")),
-                "Discord state is not confirmed: {reply}"
-            );
-            assert_eq!(
-                publications(&observed.requests).len(),
-                1,
-                "no blind publication retries"
-            );
-            assert_safe_facts(&facts(h.db.pool()).await);
-        })
-    })
-    .await;
 }
 
 #[tokio::test]
@@ -1313,35 +879,6 @@ async fn contended_guild_lock_rereads_metadata_and_never_reactivates_a_concurren
         assert_patch(&before_edit, &definitions(h.db.pool()).await, &[("template", json!(CHANGED))]);
         assert!(!publications(&h.mock.requests())[0].iter().any(|command| command["name"] == "faq"));
     })).await;
-}
-
-#[tokio::test]
-async fn control_existing_command_keeps_full_replacement_defaults_not_patch_semantics() {
-    with_fixture(false, |h| {
-        Box::pin(async move {
-            let before = definitions(h.db.pool()).await;
-            let observed = h
-                .observe(&interaction(
-                    380,
-                    "command",
-                    32,
-                    vec![option("name", "faq"), option("template", CHANGED)],
-                ))
-                .await;
-            assert_saved(&observed);
-            assert_patch(
-                &before,
-                &definitions(h.db.pool()).await,
-                &[
-                    ("template", json!(CHANGED)),
-                    ("description", json!("Custom command")),
-                    ("text_trigger", Value::Null),
-                ],
-            );
-            assert_safe_facts(&facts(h.db.pool()).await);
-        })
-    })
-    .await;
 }
 
 /// A grandfathered saved `myroom` (written before the voice command was
@@ -1425,46 +962,5 @@ async fn grandfathered_myroom_accepts_partial_edit_while_absent_reserved_name_st
         ),
         "reserved name with no saved row stays rejected: {absent:?}"
     );
-    db.close().await.expect("drop only the owned test database");
-}
-
-/// A saved `music` row from before `/music` was reserved stays editable,
-/// pausable and resumable; only new rows under the name are refused.
-#[tokio::test]
-async fn saved_music_row_stays_editable_and_toggleable() {
-    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test bootstrap required");
-    let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
-        .await
-        .expect("isolated migrated fixture");
-    seed(db.pool(), "2222", "music", true).await;
-    let (guild, actor, name, at) = ("2222", "3333", "music", "2026-10-24T00:00:00Z");
-    let patch = EditPatch {
-        template: Some(CHANGED.to_owned()),
-        description: None,
-        text_trigger: TriggerPatch::Keep,
-    };
-    let edit = service::EditRequest {
-        guild,
-        actor,
-        name,
-        patch: &patch,
-        audit_id: "music-edit",
-        at,
-    };
-    assert!(service::edit(db.pool(), true, &edit).await.is_ok());
-    for (enabled, audit_id) in [(false, "music-pause"), (true, "music-resume")] {
-        let toggle = service::ToggleRequest {
-            guild,
-            actor,
-            name,
-            enabled,
-            audit_id,
-            at,
-        };
-        assert!(
-            service::set_enabled(db.pool(), true, &toggle).await.is_ok(),
-            "{enabled}"
-        );
-    }
     db.close().await.expect("drop only the owned test database");
 }

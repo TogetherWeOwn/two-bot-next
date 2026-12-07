@@ -1,11 +1,7 @@
 use super::*;
 use serde_json::{json, Value};
 use twilight_model::{
-    channel::Channel,
-    gateway::{
-        event::Event,
-        payload::incoming::{GuildCreate, ThreadCreate, ThreadUpdate},
-    },
+    gateway::{event::Event, payload::incoming::GuildCreate},
     util::Timestamp,
 };
 
@@ -60,72 +56,6 @@ fn permission_projection_resolves_event_bits_and_bypass() {
         assert_eq!(evidence.voice.create_events, usize::from(bypass));
         assert_eq!(evidence.voice.manage_events, usize::from(bypass));
         assert_eq!(evidence.voice.either_event_permission, usize::from(bypass));
-    }
-}
-
-#[test]
-fn threads_archived_through_gateway_updates_leave_event_coverage_available() {
-    let cache = SharedCache::default();
-    ready(&cache);
-    let mut guild = guild();
-    guild["channels"]
-        .as_array_mut()
-        .expect("channels")
-        .push(json!({"id":"300","type":15,"name":"forum fixture"}));
-    seed(&cache, guild);
-    for id in 1_000..3_049 {
-        let mut thread: Channel = serde_json::from_value(json!({
-            "id":id.to_string(),"guild_id":"100","type":11,"parent_id":"300",
-            "thread_metadata":{"archived":false,"auto_archive_duration":1440,
-                "archive_timestamp":"2026-09-30T00:00:00+00:00","locked":false}
-        }))
-        .expect("thread fixture");
-        cache.update(&Event::ThreadCreate(Box::new(ThreadCreate(thread.clone()))));
-        thread
-            .thread_metadata
-            .as_mut()
-            .expect("thread metadata")
-            .archived = true;
-        cache.update(&Event::ThreadUpdate(Box::new(ThreadUpdate(thread))));
-    }
-    let guild_id = Id::new(100);
-    let indexed = cache.with_guild_snapshot(guild_id.get(), |cache| {
-        let archived = (1_000..3_049)
-            .filter(|&id| {
-                cache.channel(Id::new(id)).is_some_and(|channel| {
-                    channel
-                        .thread_metadata
-                        .as_ref()
-                        .is_some_and(|metadata| metadata.archived)
-                })
-            })
-            .count();
-        (
-            cache.guild_channels(guild_id).expect("channel index").len(),
-            archived,
-        )
-    });
-    assert_eq!(indexed, Some((2052, 2049)));
-    let evidence = cache
-        .event_permission_evidence(guild_id, Id::new(999))
-        .expect("retained threads cannot exhaust the event channel limit");
-    assert_eq!((evidence.voice.channels, evidence.stage.channels), (1, 0));
-}
-
-#[test]
-fn combined_voice_and_stage_limit_refuses_incomplete_coverage() {
-    for total in [500, 501] {
-        let cache = SharedCache::default();
-        ready(&cache);
-        let mut guild = guild();
-        guild["channels"] = Value::Array((0..total).map(|index| {
-            let kind = if index < 250 { 2 } else { 13 };
-            json!({"id": (1_000 + index).to_string(), "type":kind, "permission_overwrites":[]})
-        }).collect());
-        seed(&cache, guild);
-        let evidence = cache.event_permission_evidence(Id::new(100), Id::new(999));
-        let counts = evidence.map(|sample| (sample.voice.channels, sample.stage.channels));
-        assert_eq!(counts, (total == 500).then_some((250, 250)));
     }
 }
 

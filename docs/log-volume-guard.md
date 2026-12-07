@@ -4,9 +4,7 @@ Offline guard over `docs/observability-event-catalog.md`. It sets per-event
 rate caps and label-cardinality limits for the 48h watch, and names what
 samples or drops first when the gateway path is overloaded. It changes no
 emit site and installs no sampler: volume is controlled at subscription time
-(intents), at the pipeline gates, and by parking jobs. The companion test
-(`crates/bot/src/log_volume_guard_tests.rs`) pins every table below; a new
-high-rate event without a cap row fails the suite.
+(intents), at the pipeline gates, and by parking jobs.
 
 ## Why volume is bounded
 

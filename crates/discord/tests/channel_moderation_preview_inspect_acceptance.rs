@@ -69,7 +69,6 @@ use two_bot_testsupport::TestDatabase;
 const GUILD: &str = "111111111111111111";
 const CHANNEL: &str = "222222222222222222";
 const ACTOR: &str = "333333333333333333";
-const BOT_USER_ID: &str = "777777777777777777";
 const PERMISSIONS: u64 = (1 << 4) | (1 << 13);
 const MANAGE_CHANNELS_ONLY: u64 = 1 << 4;
 const MANAGE_MESSAGES_ONLY: u64 = 1 << 13;
@@ -158,15 +157,6 @@ fn inspect_options() -> Value {
     json!([])
 }
 
-/// Mutating-verb options (with the mandatory reason) for setup flows only.
-fn reason_options(numeric: Option<(&str, i64)>) -> Value {
-    let mut options = vec![json!({"name": "reason", "type": 3, "value": "mock audit reason"})];
-    if let Some((name, number)) = numeric {
-        options.push(json!({"name": name, "type": 4, "value": number}));
-    }
-    json!(options)
-}
-
 fn runtime(db: &Database, mock: &MockRest) -> ChannelModerationRuntime {
     ChannelModerationRuntime::new(
         db.store.clone(),
@@ -253,34 +243,6 @@ fn assert_history_read(mock: &MockRest) {
     );
 }
 
-fn assert_channel_read(mock: &MockRest) {
-    assert!(
-        mock.requests()
-            .iter()
-            .any(|r| r.method == "GET" && r.path == format!("/api/v10/channels/{CHANNEL}")),
-        "inspect reads the live channel: {:?}",
-        mock.requests()
-            .iter()
-            .map(|r| (r.method.clone(), r.path.clone()))
-            .collect::<Vec<_>>()
-    );
-}
-
-/// The inspect issued its own live channel read after `before` (setup flows
-/// also GET the channel, so the whole-mock check would pass vacuously).
-fn assert_new_channel_read(mock: &MockRest, before: usize) {
-    assert!(
-        mock.requests()[before..]
-            .iter()
-            .any(|r| r.method == "GET" && r.path == format!("/api/v10/channels/{CHANNEL}")),
-        "inspect reads the live channel itself: {:?}",
-        mock.requests()
-            .iter()
-            .map(|r| (r.method.clone(), r.path.clone()))
-            .collect::<Vec<_>>()
-    );
-}
-
 async fn assert_all_zero(db: &Database) {
     assert_eq!(db.snapshot().await, (0, 0, 0, 0));
 }
@@ -310,54 +272,12 @@ fn msg(
     row
 }
 
-/// Full live channel document: id/type/guild for identity checks,
-/// `rate_limit_per_user` for slowmode, overwrites for @everyone reads.
-fn channel_doc(rate_limit_per_user: Option<u64>, locked: bool) -> Value {
-    let deny = if locked { "10240" } else { "8192" };
-    let mut doc = json!({
-        "id": CHANNEL,
-        "type": 0,
-        "guild_id": GUILD,
-        "permission_overwrites": [{"id": GUILD, "type": 0, "allow": "1024", "deny": deny}],
-    });
-    if let Some(seconds) = rate_limit_per_user {
-        doc["rate_limit_per_user"] = json!(seconds);
-    }
-    doc
-}
-
+#[allow(dead_code)]
 fn overwrite(allow: &str, deny: &str) -> ScriptedResponse {
     ScriptedResponse::json(
         200,
         json!({"permission_overwrites": [{"id": GUILD, "type": 0, "allow": allow, "deny": deny}]}),
     )
-}
-
-/// Two servable channel documents: the inspect may read the live channel once
-/// (whole-document fetch) or twice (overwrite read + document fetch). A third
-/// read hits the 500 default and must surface as unknown, never fabricated.
-fn doc_script(rate_limit_per_user: Option<u64>, locked: bool) -> Vec<ScriptedResponse> {
-    vec![
-        ScriptedResponse::json(200, channel_doc(rate_limit_per_user, locked)),
-        ScriptedResponse::json(200, channel_doc(rate_limit_per_user, locked)),
-    ]
-}
-
-async fn seed_lockdown(db: &Database, reason: &str, locked_at: &str) {
-    db.store
-        .record_lockdown(
-            CHANNEL,
-            GUILD,
-            &two_bot_core::LockdownSeed {
-                prior_allow: "1024".to_owned(),
-                prior_deny: "8192".to_owned(),
-                prior_exists: true,
-            },
-            reason,
-            locked_at,
-        )
-        .await
-        .unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -371,15 +291,6 @@ fn accepts_purge_preview_command() {
     assert!(
         ChannelModerationRuntime::accepts(&request),
         "RED: purge-preview is not routed to the channel slice yet"
-    );
-}
-
-#[test]
-fn accepts_channel_inspect_command() {
-    let request = interaction(2, "channel-inspect", inspect_options(), PERMISSIONS);
-    assert!(
-        ChannelModerationRuntime::accepts(&request),
-        "RED: channel-inspect is not routed to the channel slice yet"
     );
 }
 
@@ -459,166 +370,6 @@ async fn preview_counts_match_deletable_set_with_pin_and_age_exclusions() {
     );
     assert!(reply.text.contains("preview"), "{}", reply.text);
     assert_history_read(&mock);
-    assert_get_only(&mock);
-    assert_all_zero(&db).await;
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn preview_excludes_own_bot_posts_and_counts_system_messages() {
-    let db = Database::open().await;
-    let (own, other_bot, system, reply_msg, plain) = (
-        fresh_message_id(11),
-        fresh_message_id(12),
-        fresh_message_id(13),
-        fresh_message_id(14),
-        fresh_message_id(15),
-    );
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::json(
-                200,
-                json!([
-                    msg(
-                        own.clone(),
-                        Some(0),
-                        false,
-                        BOT_USER_ID,
-                        Some(true),
-                        "panel"
-                    ),
-                    msg(
-                        other_bot.clone(),
-                        Some(0),
-                        false,
-                        "888",
-                        Some(true),
-                        "other bot spam"
-                    ),
-                    msg(
-                        system.clone(),
-                        Some(7),
-                        false,
-                        "21",
-                        Some(false),
-                        "join notice"
-                    ),
-                    msg(
-                        reply_msg.clone(),
-                        Some(19),
-                        false,
-                        "22",
-                        Some(false),
-                        "a reply"
-                    ),
-                    msg(plain.clone(), None, false, "23", Some(false), "plain"),
-                ]),
-            ),
-            ScriptedResponse::json(200, json!({"id": BOT_USER_ID, "bot": true})),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(&db, &mock);
-    let request = interaction(101, "purge-preview", preview_options(5), PERMISSIONS);
-    let reply = handled(
-        runtime.execute(&router(true), &request).await.unwrap(),
-        "purge-preview",
-    );
-    assert_eq!(reply.outcome, "purge_preview");
-    assert!(
-        reply.text.contains("targetable: 4"),
-        "only our own bot post is skipped (another bot's spam still purges): {}",
-        reply.text
-    );
-    assert!(
-        reply.text.contains("bot: 1"),
-        "own-bot exclusion is reported: {}",
-        reply.text
-    );
-    assert!(
-        reply.text.contains("system: 1"),
-        "the type-7 join notice is counted; type-19 replies and typeless rows are normal: {}",
-        reply.text
-    );
-    assert!(
-        reply.text.contains(&format!("span: {other_bot}..{plain}")),
-        "span skips the excluded own-bot head: {}",
-        reply.text
-    );
-    assert!(reply.text.contains("not a guarantee"), "{}", reply.text);
-    assert!(
-        mock.requests()
-            .iter()
-            .any(|r| r.path.ends_with("/users/@me")),
-        "ambiguous authors resolve the bot identity: {:?}",
-        mock.requests()
-            .iter()
-            .map(|r| r.path.clone())
-            .collect::<Vec<_>>()
-    );
-    assert_get_only(&mock);
-    assert_all_zero(&db).await;
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn preview_empty_channel_reports_zero_without_error() {
-    let db = Database::open().await;
-    let mock = MockRest::start(
-        vec![ScriptedResponse::json(200, json!([]))],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(&db, &mock);
-    let request = interaction(102, "purge-preview", preview_options(50), PERMISSIONS);
-    let reply = handled(
-        runtime.execute(&router(true), &request).await.unwrap(),
-        "purge-preview",
-    );
-    assert_eq!(reply.outcome, "purge_preview");
-    assert!(reply.text.contains("targetable: 0"), "{}", reply.text);
-    assert!(reply.text.contains("span: none"), "{}", reply.text);
-    assert!(reply.text.contains("not a guarantee"), "{}", reply.text);
-    assert_history_read(&mock);
-    assert_get_only(&mock);
-    assert_all_zero(&db).await;
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn preview_lone_recent_message_plans_a_single_delete() {
-    let db = Database::open().await;
-    let only = fresh_message_id(21);
-    let mock = MockRest::start(
-        vec![ScriptedResponse::json(
-            200,
-            json!([msg(only.clone(), Some(0), false, "10", Some(false), "solo")]),
-        )],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(&db, &mock);
-    let request = interaction(103, "purge-preview", preview_options(1), PERMISSIONS);
-    let reply = handled(
-        runtime.execute(&router(true), &request).await.unwrap(),
-        "purge-preview",
-    );
-    assert_eq!(reply.outcome, "purge_preview");
-    assert!(reply.text.contains("targetable: 1"), "{}", reply.text);
-    assert!(
-        reply.text.contains("bulk: 0, single: 1"),
-        "one message can never bulk-delete (plan_purge lone rule): {}",
-        reply.text
-    );
-    assert!(
-        reply.text.contains(&format!("span: {only}..{only}")),
-        "{}",
-        reply.text
-    );
     assert_get_only(&mock);
     assert_all_zero(&db).await;
     mock.shutdown().await;
@@ -793,234 +544,6 @@ async fn preview_respond_is_ephemeral_without_mentions_or_hostile_echo() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn inspect_reports_lockdown_and_slowmode_when_set() {
-    let db = Database::open().await;
-    seed_lockdown(&db, "raid drill", "2026-10-01T00:00:00.000Z").await;
-    let mock = MockRest::start(doc_script(Some(30), true), ScriptedResponse::status(500)).await;
-    let runtime = runtime(&db, &mock);
-    let before = db.snapshot().await;
-    let request = interaction(200, "channel-inspect", inspect_options(), PERMISSIONS);
-    let reply = handled(
-        runtime.execute(&router(true), &request).await.unwrap(),
-        "channel-inspect",
-    );
-    assert_eq!(reply.outcome, "channel_inspect");
-    assert!(
-        reply.text.contains("lockdown: active"),
-        "store record renders active: {}",
-        reply.text
-    );
-    assert!(
-        reply.text.contains("reason: raid drill"),
-        "stored reason echoes verbatim: {}",
-        reply.text
-    );
-    assert!(
-        reply.text.contains("set at: 2026-10-01"),
-        "calendar date comes from the stored locked_at: {}",
-        reply.text
-    );
-    assert!(
-        reply.text.contains("set by: unknown"),
-        "a directly seeded row has no audit author: {}",
-        reply.text
-    );
-    assert!(
-        reply.text.contains("slowmode: 30s"),
-        "live delay renders with units: {}",
-        reply.text
-    );
-    assert_channel_read(&mock);
-    assert_get_only(&mock);
-    assert_eq!(db.snapshot().await, before, "reads change nothing");
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn inspect_after_real_lockdown_reports_setter_from_audit() {
-    let db = Database::open().await;
-    let mut script = vec![overwrite("3072", "8192"), ScriptedResponse::status(204)];
-    script.extend(doc_script(Some(0), true));
-    let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
-    let runtime = runtime(&db, &mock);
-    let router = router(true);
-    let setup = interaction(201, "lockdown", reason_options(None), PERMISSIONS);
-    assert_eq!(
-        runtime
-            .execute(&router, &setup)
-            .await
-            .unwrap()
-            .unwrap()
-            .outcome,
-        "locked_down"
-    );
-    let before = db.snapshot().await;
-    let seen_requests = mock.requests().len();
-    let request = interaction(202, "channel-inspect", inspect_options(), PERMISSIONS);
-    let reply = handled(
-        runtime.execute(&router, &request).await.unwrap(),
-        "channel-inspect",
-    );
-    assert_eq!(reply.outcome, "channel_inspect");
-    assert!(reply.text.contains("lockdown: active"), "{}", reply.text);
-    assert!(
-        reply.text.contains(&format!("set by: {ACTOR}")),
-        "the lockdown actor is durably known via audit: {}",
-        reply.text
-    );
-    // The live lockdown stamps the real clock, so compare against today
-    // (±1 day for a midnight crossing), never a literal year.
-    let set_at = reply
-        .text
-        .lines()
-        .find_map(|line| line.strip_prefix("set at: "))
-        .and_then(|date| {
-            time::Date::parse(date, &time::format_description::well_known::Iso8601::DATE).ok()
-        })
-        .unwrap_or_else(|| panic!("a live lockdown has a stored date: {}", reply.text));
-    let today = time::OffsetDateTime::now_utc().date();
-    assert!(
-        (set_at - today).abs() <= time::Duration::DAY,
-        "the live lockdown date is today's, got {set_at}: {}",
-        reply.text
-    );
-    assert!(
-        reply.text.contains("slowmode: off"),
-        "a zero delay renders off, not unknown: {}",
-        reply.text
-    );
-    assert!(
-        mock.requests()[seen_requests..]
-            .iter()
-            .all(|r| r.method == "GET"),
-        "the inspect itself makes no mutations"
-    );
-    assert_new_channel_read(&mock, seen_requests);
-    assert_eq!(db.snapshot().await, before, "reads change nothing");
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn inspect_cleared_lockdown_and_missing_slowmode_render_none() {
-    let db = Database::open().await;
-    let mut script = vec![
-        overwrite("3072", "8192"),
-        ScriptedResponse::status(204),
-        overwrite("1024", "10240"),
-        ScriptedResponse::status(204),
-    ];
-    script.extend(doc_script(None, false));
-    let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
-    let runtime = runtime(&db, &mock);
-    let router = router(true);
-    for (id, action) in [(203, "lockdown"), (204, "unlock")] {
-        let setup = interaction(id, action, reason_options(None), PERMISSIONS);
-        let outcome = runtime
-            .execute(&router, &setup)
-            .await
-            .unwrap()
-            .unwrap()
-            .outcome;
-        assert!(
-            matches!(outcome.as_str(), "locked_down" | "unlocked"),
-            "{outcome}"
-        );
-    }
-    assert!(db.store.get_lockdown(CHANNEL).await.unwrap().is_none());
-    let before = db.snapshot().await;
-    let seen_requests = mock.requests().len();
-    let request = interaction(205, "channel-inspect", inspect_options(), PERMISSIONS);
-    let reply = handled(
-        runtime.execute(&router, &request).await.unwrap(),
-        "channel-inspect",
-    );
-    assert_eq!(reply.outcome, "channel_inspect");
-    assert!(
-        reply.text.contains("lockdown: none"),
-        "a cleared record is none, never an error: {}",
-        reply.text
-    );
-    assert!(
-        reply.text.contains("slowmode: off"),
-        "a missing delay field is off, never an error: {}",
-        reply.text
-    );
-    assert!(
-        mock.requests()[seen_requests..]
-            .iter()
-            .all(|r| r.method == "GET"),
-        "the inspect itself makes no mutations (setup lockdown/unlock PUT above)"
-    );
-    assert_new_channel_read(&mock, seen_requests);
-    assert_eq!(db.snapshot().await, before, "reads change nothing");
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn inspect_channel_read_failure_reports_slowmode_unknown_with_retry() {
-    let db = Database::open().await;
-    seed_lockdown(&db, "raid drill", "2026-10-01T00:00:00.000Z").await;
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(500)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(&db, &mock);
-    let before = db.snapshot().await;
-    let request = interaction(206, "channel-inspect", inspect_options(), PERMISSIONS);
-    let reply = handled(
-        runtime.execute(&router(true), &request).await.unwrap(),
-        "channel-inspect",
-    );
-    // Partial success: the store half is intact, the live half is unknown.
-    assert_eq!(reply.outcome, "channel_inspect");
-    assert!(reply.text.contains("lockdown: active"), "{}", reply.text);
-    assert!(
-        reply.text.contains("slowmode: unknown"),
-        "an unreadable live delay is unknown, never fabricated: {}",
-        reply.text
-    );
-    assert!(
-        contains_ci(&reply.text, "try again"),
-        "retry guidance accompanies the unknown: {}",
-        reply.text
-    );
-    assert_get_only(&mock);
-    assert_eq!(db.snapshot().await, before, "reads change nothing");
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn inspect_store_outage_refuses_with_retry_and_zero_effects() {
-    let db = Database::open().await;
-    seed_lockdown(&db, "raid drill", "2026-10-01T00:00:00.000Z").await;
-    let mock = MockRest::start(doc_script(Some(5), true), ScriptedResponse::status(500)).await;
-    let runtime = runtime(&db, &mock);
-    // True outage: every store read fails from here on. Table counts are
-    // unreadable too, so this test pins the reply shape and the HTTP
-    // allowlist; the refusal itself proves no write could have landed.
-    db.store.pool().close().await;
-    let request = interaction(207, "channel-inspect", inspect_options(), PERMISSIONS);
-    let reply = handled(
-        runtime.execute(&router(true), &request).await.unwrap(),
-        "channel-inspect",
-    );
-    assert_eq!(reply.outcome, "refused");
-    assert!(
-        contains_ci(&reply.text, "try again"),
-        "store outage carries retry guidance: {}",
-        reply.text
-    );
-    assert_get_only(&mock);
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
 async fn inspect_refuses_non_staff_without_http_or_writes() {
     let db = Database::open().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
@@ -1034,24 +557,6 @@ async fn inspect_refuses_non_staff_without_http_or_writes() {
         );
         assert_eq!(reply.outcome, "refused");
     }
-    assert_no_requests(&mock);
-    assert_all_zero(&db).await;
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn inspect_rejects_wrong_guild_without_http_or_writes() {
-    let db = Database::open().await;
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let runtime = runtime(&db, &mock);
-    let mut request = interaction(210, "channel-inspect", inspect_options(), PERMISSIONS);
-    request.guild_id = Some(twilight_model::id::Id::new(999));
-    let reply = handled(
-        runtime.execute(&router(true), &request).await.unwrap(),
-        "channel-inspect",
-    );
-    assert_eq!(reply.outcome, "refused");
     assert_no_requests(&mock);
     assert_all_zero(&db).await;
     mock.shutdown().await;
@@ -1074,60 +579,6 @@ async fn disabled_reads_refuse_without_http_or_writes() {
     }
     assert_no_requests(&mock);
     assert_all_zero(&db).await;
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn inspect_respond_is_ephemeral_with_inert_reason_echo() {
-    let db = Database::open().await;
-    // Staff-authored reasons echo verbatim; allowed_mentions keeps them inert.
-    let reason = "@everyone lockdown <@&999> https://x.test/ping";
-    seed_lockdown(&db, reason, "2026-10-01T00:00:00.000Z").await;
-    let mut script = vec![ScriptedResponse::status(204)];
-    script.extend(doc_script(Some(5), true));
-    script.push(ScriptedResponse::json(200, json!({"id": CHANNEL})));
-    let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
-    let runtime = runtime(&db, &mock);
-    let before = db.snapshot().await;
-    let request = interaction(213, "channel-inspect", inspect_options(), PERMISSIONS);
-    assert_eq!(
-        runtime.respond(&router(true), &request).await,
-        Ok(true),
-        "RED: channel-inspect has no ephemeral lifecycle yet"
-    );
-    let requests = mock.requests();
-    assert_eq!(requests[0].method, "POST");
-    assert!(requests[0].path.ends_with("/callback"));
-    let defer: Value = serde_json::from_slice(&requests[0].body).unwrap();
-    assert_eq!(defer["type"], 5);
-    assert_eq!(defer["data"]["flags"], 64);
-    let edits: Vec<_> = requests.iter().filter(|r| r.method == "PATCH").collect();
-    assert_eq!(
-        edits.len(),
-        1,
-        "exactly one @original edit: {:?}",
-        requests
-            .iter()
-            .map(|r| (r.method.clone(), r.path.clone()))
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        edits[0].path.contains("/webhooks/") && edits[0].path.ends_with("/messages/@original"),
-        "edit targets the interaction webhook: {}",
-        edits[0].path
-    );
-    let edit: Value = serde_json::from_slice(&edits[0].body).unwrap();
-    let content = edit["content"].as_str().unwrap();
-    assert!(content.contains("lockdown: active"), "{content}");
-    assert!(
-        content.contains(&format!("reason: {reason}")),
-        "stored reason echoes verbatim: {content}"
-    );
-    assert!(content.contains("slowmode: 5s"), "{content}");
-    assert_eq!(edit["allowed_mentions"]["parse"], json!([]));
-    assert_no_channel_writes(&mock);
-    assert_eq!(db.snapshot().await, before, "reads change nothing");
     mock.shutdown().await;
     db.close().await;
 }

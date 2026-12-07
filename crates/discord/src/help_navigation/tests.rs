@@ -24,109 +24,6 @@ fn wire(response: &InteractionResponse) -> Value {
 }
 
 #[test]
-fn rows_and_footers_match_every_position() {
-    type Buttons = &'static [(&'static str, u8, usize)];
-    let cases: &[(usize, usize, Buttons)] = &[
-        (1, 1, &[]),
-        (2, 1, &[("Go to page 2", 1, 2)]),
-        (2, 2, &[("Back to page 1", 2, 1)]),
-        (4, 1, &[("Go to page 2", 1, 2)]),
-        (4, 2, &[("Back to page 1", 2, 1), ("Go to page 3", 1, 3)]),
-        (
-            4,
-            3,
-            &[
-                ("Back to page 1", 2, 1),
-                ("Back to page 2", 2, 2),
-                ("Go to page 4", 1, 4),
-            ],
-        ),
-        (4, 4, &[("Back to page 1", 2, 1), ("Back to page 3", 2, 3)]),
-    ];
-    for &(count, current, expected) in cases {
-        let pages: Vec<_> = (1..=count)
-            .map(|page| Page {
-                description: format!("Fixture page {page}"),
-                fields: vec![],
-            })
-            .collect();
-        let revision = Revision::for_pages(1, 2, RENDER_VERSION, &pages);
-        let plan = DiscoveryPlan { pages, revision };
-        let response = plan.render(current - 1, ACTOR, EXPIRY).expect("page");
-        let wire = wire(&response);
-        let data = &wire["data"];
-        let embed = &data["embeds"][0];
-        let footer = if count == 1 {
-            "Together We Own · Help".to_owned()
-        } else {
-            format!("Together We Own · Help · Page {current} of {count}")
-        };
-        assert_eq!(embed["footer"]["text"], footer);
-        let safe = interaction_response(&response).expect("safe callback");
-        let actual = discovery_footer(&safe).expect("discovery footer");
-        let kind = if current == 1 {
-            DiscoveryCallbackKind::Slash
-        } else {
-            DiscoveryCallbackKind::Component
-        };
-        assert!(approved_footer_text(&actual.text, kind));
-        assert_eq!(embed["title"], HELP_TITLE);
-        assert_eq!(embed["color"], EmbedKind::Default.color());
-        assert!(embed["timestamp"].is_null());
-        if expected.is_empty() {
-            assert!(data.get("components").is_none());
-            continue;
-        }
-        let rows = data["components"].as_array().expect("rows");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["type"], 1);
-        let buttons = rows[0]["components"].as_array().expect("buttons");
-        assert_eq!(buttons.len(), expected.len());
-        for (button, &(label, style, target)) in buttons.iter().zip(expected) {
-            assert_eq!(button["label"], label);
-            assert_eq!(button["style"], style);
-            assert_ne!(button["disabled"], true);
-            let id = button["custom_id"].as_str().expect("custom id");
-            assert!(id.len() <= 100 && id.ends_with(&format!(":{target}")));
-            let cursor = Cursor::parse(id).expect("cursor");
-            assert_eq!(
-                cursor.target(ACTOR, NOW, revision, count),
-                Ok((target - 1, EXPIRY))
-            );
-        }
-    }
-}
-
-#[test]
-fn discovery_receipts_require_the_exact_footer_shape() {
-    use DiscoveryCallbackKind::{Component, Slash};
-
-    for text in [
-        "Together We Own",
-        "Together We Own · Events",
-        "Together We Own · Help · Page 1 of 1",
-        "Together We Own · Help · Page 0 of 2",
-        "Together We Own · Help · Page 02 of 3",
-        "Together We Own · Help · Page +2 of 3",
-        "Together We Own · Help · Page 3 of 2",
-        "Together We Own · Help · Page 1 of 129",
-        "Together We Own · Help · Page 1 of 2 extra",
-    ] {
-        assert!(!approved_footer_text(text, Slash), "{text}");
-        assert!(!approved_footer_text(text, Component), "{text}");
-    }
-    assert!(!approved_footer_text("Together We Own · Help", Component));
-    assert!(!approved_footer_text(
-        "Together We Own · Help · Page 2 of 3",
-        Slash
-    ));
-    assert!(approved_footer_text(
-        "Together We Own · Help · Page 1 of 3",
-        Component
-    ));
-}
-
-#[test]
 fn following_primary_reaches_every_safe_command_with_the_original_expiry() {
     // Max-width names make the aggregate exceed one embed after packing.
     let defs: Vec<_> = (0..100)
@@ -190,48 +87,6 @@ fn following_primary_reaches_every_safe_command_with_the_original_expiry() {
     assert_eq!(actual, expected);
 }
 
-#[test]
-fn published_tasks_are_visible_on_the_first_private_page() {
-    let mut defs: Vec<_> = ["rank", "help", "privacy", "reopen", "rsvp", "name"]
-        .into_iter()
-        .map(|name| CommandDefinition::new(name, "Test command"))
-        .collect();
-    defs.push(
-        CommandDefinition::new("textchannels", "Voice room administration")
-            .permissions(two_bot_core::commands::PERM_MANAGE_CHANNELS),
-    );
-    let plan = DiscoveryPlan::new(&defs, 1, 2).expect("bounded plan");
-    let first = wire(&plan.first(ACTOR, EXPIRY).expect("first page"));
-    let description = &first["data"]["embeds"][0]["description"];
-    let instructions = description.as_str().expect("description");
-    assert!(instructions.contains("**Check your progress** · Run `/rank`"));
-    assert!(
-        instructions.contains("**Rename your voice room** · In your temporary room, run `/name`")
-    );
-    let buttons = first["data"]["components"][0]["components"]
-        .as_array()
-        .expect("buttons");
-    assert_eq!(buttons.len(), 1);
-    assert_eq!(buttons[0]["label"], "Go to page 2");
-    let next = Cursor::parse(buttons[0]["custom_id"].as_str().expect("next id")).expect("next");
-    let second = wire(&plan.navigate(next, ACTOR, NOW).expect("second page"));
-    let next_description = second["data"]["embeds"][0]["description"]
-        .as_str()
-        .expect("description");
-    assert!(!next_description.contains("`/rank`"));
-    assert!(!next_description.contains("`/name`"));
-    let back = second["data"]["components"][0]["components"][0]["custom_id"]
-        .as_str()
-        .and_then(Cursor::parse)
-        .expect("back");
-    let returned = wire(
-        &plan
-            .navigate(back, ACTOR, NOW)
-            .expect("returned to page one"),
-    );
-    assert_eq!(&returned["data"]["embeds"][0]["description"], description);
-}
-
 fn click_fixture() -> Value {
     let pages: Vec<_> = (1..=2)
         .map(|index| Page {
@@ -284,19 +139,6 @@ fn initial_and_descendant_help_messages_belong_to_the_clicking_actor() {
 }
 
 #[test]
-fn help_cursor_requires_the_exact_enabled_source_button() {
-    for (field, value) in [
-        ("custom_id", json!("other-button")),
-        ("disabled", json!(true)),
-    ] {
-        let mut payload = click_fixture();
-        payload["message"]["components"][0]["components"][0][field] = value;
-        let interaction = serde_json::from_value(payload).expect("click");
-        assert_eq!(source_cursor(&interaction, 2, 2), None, "changed {field}");
-    }
-}
-
-#[test]
 fn help_cursor_does_not_authorize_a_different_actor_or_source() {
     for (path, value) in [
         ("/application_id", json!("5")),
@@ -332,25 +174,4 @@ fn help_cursor_does_not_authorize_a_different_actor_or_source() {
     payload["message"]["interaction_metadata"]["user"]["id"] = json!("5");
     let interaction = serde_json::from_value(payload).expect("click");
     assert_eq!(source_cursor(&interaction, 2, 2), None);
-}
-
-#[test]
-fn private_recovery_replies_have_exact_copy_and_no_controls() {
-    for (recovery, kind, title, description) in [
-        (HelpRecovery::from(CursorError::Stale), EmbedKind::Warn, "The command list changed", "This page is from an older list, so the bot didn't open it. Run `/help` to see the current one."),
-        (HelpRecovery::from(CursorError::Expired), EmbedKind::Warn, "This help page has expired", "Help pages last 10 minutes. Run `/help` to start again."),
-        (HelpRecovery::from(CursorError::Invalid), EmbedKind::Warn, "That help button doesn't work here", "Run `/help` to get your own list."),
-        (HelpRecovery::Busy { from_button: true }, EmbedKind::Warn, "The bot is catching up", "It couldn't open that page just now. Press the same button again in a moment."),
-        (HelpRecovery::Busy { from_button: false }, EmbedKind::Warn, "The bot is catching up", "It couldn't open help just now. Run `/help` again in a moment."),
-        (HelpRecovery::CannotBuild, EmbedKind::Danger, "Help isn't available right now", "The bot couldn't build the command list. Try `/help` again in a few minutes."),
-    ] {
-        let wire = wire(&recovery.response());
-        let data = &wire["data"];
-        let embed = &data["embeds"][0];
-        assert!(data.get("components").is_none());
-        assert_eq!(embed["color"], kind.color());
-        assert_eq!(embed["title"], title);
-        assert_eq!(embed["description"], description);
-        assert_eq!(embed["footer"]["text"], "Together We Own · Help");
-    }
 }

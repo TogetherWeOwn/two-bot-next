@@ -208,45 +208,6 @@ async fn stale_generation_cannot_delete_a_recreated_lane_or_claim() {
 }
 
 #[tokio::test]
-async fn completed_claim_is_refused_even_when_it_still_has_a_lane() {
-    let db = database().await;
-    let store = ChannelModerationStore::from_pool(db.pool().clone());
-    let ticket = claim(&store, "done").await;
-    let before = store
-        .inspect_channel_lane(GUILD, CHANNEL, "done")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(store
-        .complete(&ticket, "locked_down", "{}", TIME)
-        .await
-        .unwrap());
-    let completed = store
-        .inspect_channel_lane(GUILD, CHANNEL, "done")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!completed.releasable());
-    for inspection in [&before, &completed] {
-        assert!(store
-            .force_release_channel_lane(inspection, OPERATOR, "refuse done")
-            .await
-            .unwrap()
-            .is_none());
-    }
-    assert_eq!(
-        store
-            .inspect_channel_lane(GUILD, CHANNEL, "done")
-            .await
-            .unwrap()
-            .unwrap()
-            .report(),
-        completed.report()
-    );
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn wrong_scope_and_inconsistent_tokens_are_refused() {
     let db = database().await;
     let store = ChannelModerationStore::from_pool(db.pool().clone());

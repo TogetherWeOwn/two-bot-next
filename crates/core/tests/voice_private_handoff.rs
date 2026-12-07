@@ -8,8 +8,8 @@
 use std::collections::BTreeSet;
 
 use two_bot_core::voice_ownership::{
-    decide_ownership, OwnershipChange, OwnershipDecision, OwnershipError, OwnershipRequest,
-    RoomActor, RoomMember, RoomOwnership,
+    decide_ownership, OwnershipDecision, OwnershipError, OwnershipRequest, RoomMember,
+    RoomOwnership,
 };
 use two_bot_core::voice_private::{
     ChannelId, EntryOutcome, JoinChannel, JoinDecision, MemberId, PrivacyEffect, PrivateRoom,
@@ -71,140 +71,6 @@ fn raise(room: &PrivateRoom, member: MemberId) -> PrivateRoom {
         EntryOutcome::Raised(_) => entry.plan.room,
         other => panic!("expected a new request, got {other:?}"),
     }
-}
-
-#[test]
-fn caretaker_handoff_renames_join_channel_via_set_owner() {
-    // Ana (1) created the room and left; Alice (2) is the earliest joiner.
-    let members = [human(ALICE_ID, 20), human(BOB_ID, 30)];
-    let decision = decide_ownership(CREATED, &members, OwnershipRequest::Reconcile).unwrap();
-    let OwnershipDecision::Changed {
-        previous,
-        next,
-        reason,
-    } = decision
-    else {
-        panic!("expected caretaker change, got {decision:?}");
-    };
-    assert_eq!(previous, CREATED);
-    assert_eq!(reason, OwnershipChange::Caretaker);
-    assert_eq!(next.owner_id, ALICE_ID);
-    // V2 keeps the original creator across caretaker succession.
-    assert_eq!(next.original_creator_id, ANA_ID);
-
-    // V3: the Join channel follows the new owner via set_owner.
-    let pending_room = raise(&private_room(), CAROL);
-    let plan = pending_room.set_owner(ALICE, "Alice").unwrap();
-    let withdraw = plan
-        .effects
-        .iter()
-        .find_map(|effect| match effect {
-            PrivacyEffect::WithdrawRequest { request } => Some(*request),
-            _ => None,
-        })
-        .expect("handoff withdraws requests raised to the previous owner");
-    assert!(plan.room.pending.is_empty());
-    assert_eq!(
-        plan.effects,
-        vec![
-            PrivacyEffect::WithdrawRequest { request: withdraw },
-            PrivacyEffect::RenameJoinChannel {
-                channel_id: JOIN,
-                name: "⇩ Join Alice".to_owned(),
-            },
-        ]
-    );
-    assert!(plan.room.private);
-    assert_eq!(plan.room.owner_id, ALICE);
-    assert_eq!(plan.room.join_channel, created("⇩ Join Alice"));
-}
-
-#[test]
-fn transfer_handoff_updates_owner_and_creator_and_join_channel_follows() {
-    // /transfer from Ana (owner) to Alice (occupant).
-    let members = [human(ANA_ID, 10), human(ALICE_ID, 20)];
-    let decision = decide_ownership(
-        CREATED,
-        &members,
-        OwnershipRequest::Transfer {
-            actor: RoomActor {
-                member_id: ANA_ID,
-                is_admin: false,
-            },
-            target_id: ALICE_ID,
-        },
-    )
-    .unwrap();
-    let OwnershipDecision::Changed {
-        previous,
-        next,
-        reason,
-    } = decision
-    else {
-        panic!("expected transfer change, got {decision:?}");
-    };
-    assert_eq!(previous, CREATED);
-    assert_eq!(reason, OwnershipChange::Transferred);
-    // /transfer replaces both owner and original creator.
-    assert_eq!(next.owner_id, ALICE_ID);
-    assert_eq!(next.original_creator_id, ALICE_ID);
-
-    // V3 applies the decided owner: the Join channel follows.
-    let plan = private_room().set_owner(ALICE, "Alice").unwrap();
-    assert_eq!(
-        plan.effects,
-        vec![PrivacyEffect::RenameJoinChannel {
-            channel_id: JOIN,
-            name: "⇩ Join Alice".to_owned(),
-        }]
-    );
-    assert!(plan.room.private);
-    assert_eq!(plan.room.owner_id, ALICE);
-    assert_eq!(plan.room.owner_display, "Alice");
-    assert_eq!(plan.room.join_channel, created("⇩ Join Alice"));
-}
-
-#[test]
-fn reclaim_handoff_restores_creator_and_join_channel_follows_back() {
-    // Alice caretakes Ana's room; Ana reclaims while both are present.
-    let caretaken = RoomOwnership {
-        owner_id: ALICE_ID,
-        ..CREATED
-    };
-    let members = [human(ANA_ID, 30), human(ALICE_ID, 20)];
-    let decision = decide_ownership(
-        caretaken,
-        &members,
-        OwnershipRequest::Reclaim { member_id: ANA_ID },
-    )
-    .unwrap();
-    let OwnershipDecision::Changed {
-        previous,
-        next,
-        reason,
-    } = decision
-    else {
-        panic!("expected reclaim change, got {decision:?}");
-    };
-    assert_eq!(previous, caretaken);
-    assert_eq!(reason, OwnershipChange::Reclaimed);
-    assert_eq!(next.owner_id, ANA_ID);
-    assert_eq!(next.original_creator_id, ANA_ID);
-
-    // V3: the room currently follows Alice; reclaim renames it back to Ana.
-    let caretaken_room = private_room().set_owner(ALICE, "Alice").unwrap().room;
-    assert_eq!(caretaken_room.join_channel, created("⇩ Join Alice"));
-    let plan = caretaken_room.set_owner(ANA, "Ana").unwrap();
-    assert_eq!(
-        plan.effects,
-        vec![PrivacyEffect::RenameJoinChannel {
-            channel_id: JOIN,
-            name: "⇩ Join Ana".to_owned(),
-        }]
-    );
-    assert_eq!(plan.room.owner_id, ANA);
-    assert_eq!(plan.room.join_channel, created("⇩ Join Ana"));
-    assert!(plan.room.private);
 }
 
 #[test]

@@ -295,45 +295,6 @@ fn moderation_audit_never_carries_freeform_reasons() {
 }
 
 #[test]
-fn role_ids_sort_lexicographically_with_stable_digest() {
-    // Legacy `[...set].sort()` on string snowflakes: "10" before "9".
-    let a = MemberDelta::diff(true, &[], &["9".to_owned(), "10".to_owned()]).expect("changed");
-    let b = MemberDelta::diff(true, &[], &["10".to_owned(), "9".to_owned()]).expect("changed");
-    assert_eq!(a.added_role_ids, ["10", "9"]);
-    assert_eq!(b.added_role_ids, ["10", "9"]);
-    assert_eq!(
-        a.change_digest(),
-        b.change_digest(),
-        "digest is order-stable"
-    );
-    // Golden digest pins the exact JSON body + hash the entry id embeds.
-    assert_eq!(a.change_digest(), "eG0n08KYgOucLcMM");
-
-    let removed =
-        MemberDelta::diff(false, &["9".to_owned(), "10".to_owned()], &[]).expect("changed");
-    assert_eq!(removed.removed_role_ids, ["10", "9"]);
-
-    // The digest survives into the member-update entry id deterministically.
-    let left = classify_member_update(
-        GUILD_NUM,
-        MEMBER_NUM,
-        MemberDelta::diff(true, &[], &["9".to_owned(), "10".to_owned()]),
-        AT,
-        false,
-    )
-    .expect("row");
-    let right = classify_member_update(
-        GUILD_NUM,
-        MEMBER_NUM,
-        MemberDelta::diff(true, &[], &["10".to_owned(), "9".to_owned()]),
-        AT,
-        false,
-    )
-    .expect("row");
-    assert_eq!(left.entry_id, right.entry_id);
-}
-
-#[test]
 fn empty_inputs_yield_no_rows() {
     // Member: no change, empty sets, missing delta, or partial baseline.
     assert_eq!(

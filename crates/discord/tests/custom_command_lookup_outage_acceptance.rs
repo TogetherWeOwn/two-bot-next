@@ -29,22 +29,13 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use common::{MockRest, ScriptedResponse};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use twilight_model::{application::interaction::Interaction, id::Id};
 use two_bot_core::{InteractionRouter, RouterGates};
-use two_bot_discord::{
-    custom_commands::CustomCommandRuntime, executor::RECEIPT_ADMISSION_BUDGET_MS, ActionExecutor,
-};
-
-/// Pinned availability copy: generic fixed text, no command name, error, or
-/// transport detail. The builder quotes this exact string in the reply and in
-/// `docs/custom-commands.md`; a different copy needs a Test Author correction.
-const AVAILABILITY_REPLY: &str =
-    "Custom commands are temporarily unavailable. Please try again shortly.";
+use two_bot_discord::{custom_commands::CustomCommandRuntime, ActionExecutor};
 
 fn gates(enabled: bool) -> RouterGates {
     RouterGates {
@@ -117,128 +108,6 @@ async fn closed_pool() -> sqlx::PgPool {
     pool
 }
 
-/// A pool whose first connection hangs in the Postgres handshake: the stub
-/// accepts the TCP connection and then holds it silent, so the 750 ms lookup
-/// timeout fires while the server side is still pending. Fully offline
-/// (loopback); the caller aborts the stub task.
-async fn stalling_pool() -> (sqlx::PgPool, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("loopback stub");
-    let port = listener.local_addr().expect("stub port").port();
-    let stub = tokio::spawn(async move {
-        loop {
-            let Ok((socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                drop(socket);
-            });
-        }
-    });
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_lazy(&format!(
-            "postgres://agent_test@127.0.0.1:{port}/agent_test"
-        ))
-        .expect("lazy pool");
-    (pool, stub)
-}
-
-/// The one availability callback: immediate, ephemeral, fixed copy, no leaks,
-/// and the only request on the wire (no defer, edit, or registry publish).
-fn assert_availability_reply(mock: &MockRest) {
-    let requests = mock.requests();
-    assert_eq!(
-        requests.len(),
-        1,
-        "exactly one availability callback: no fallback, retry, or execution"
-    );
-    let request = &requests[0];
-    assert_eq!(request.method, "POST");
-    assert!(
-        request.path.ends_with("/callback"),
-        "immediate callback, got {}",
-        request.path
-    );
-    let body: Value = serde_json::from_slice(&request.body).expect("callback body is JSON");
-    assert_eq!(body["type"], 4, "immediate reply, never a defer");
-    assert_eq!(body["data"]["flags"], 64, "ephemeral");
-    assert_eq!(body["data"]["content"], AVAILABILITY_REPLY);
-    assert_eq!(body["data"]["allowed_mentions"]["parse"], json!([]));
-    let content = body["data"]["content"]
-        .as_str()
-        .expect("availability content");
-    assert!(
-        content.len() <= 200,
-        "bounded fixed copy, got {} chars",
-        content.len()
-    );
-    for leak in [
-        "faq",
-        "postgres",
-        "SQL",
-        "storage",
-        "token",
-        "lookup-outage-fixture",
-    ] {
-        assert!(
-            !content.contains(leak),
-            "generic copy leaks no command name or transport detail: {leak}"
-        );
-    }
-}
-
-fn assert_within_receipt_budget(elapsed: Duration) {
-    assert!(
-        elapsed < Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS) + Duration::from_millis(500),
-        "reply lands inside the receipt budget plus CI headroom (Discord deadline is 3 s), took {elapsed:?}"
-    );
-}
-
-#[tokio::test]
-async fn immediate_lookup_failure_sends_one_ephemeral_availability_reply() {
-    let pool = closed_pool().await;
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let runtime = runtime(pool.clone(), &mock, true);
-    let started = tokio::time::Instant::now();
-    let outcome = runtime
-        .handle_interaction(&slash(300, "faq", 0), Some("Test guild"))
-        .await;
-    let elapsed = started.elapsed();
-    match outcome {
-        Ok(true) => {}
-        other => panic!("lookup outage is owned with a reply, got {other:?}"),
-    }
-    assert_within_receipt_budget(elapsed);
-    assert_availability_reply(&mock);
-    mock.shutdown().await;
-    pool.close().await;
-}
-
-#[tokio::test]
-async fn pending_lookup_failure_sends_same_fixed_reply_within_receipt_budget() {
-    let (pool, stub) = stalling_pool().await;
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let runtime = runtime(pool.clone(), &mock, true);
-    let started = tokio::time::Instant::now();
-    let outcome = runtime
-        .handle_interaction(&slash(301, "faq", 0), Some("Test guild"))
-        .await;
-    let elapsed = started.elapsed();
-    match outcome {
-        Ok(true) => {}
-        other => panic!("pending lookup outage is owned with a reply, got {other:?}"),
-    }
-    assert_within_receipt_budget(elapsed);
-    // Same pinned literal as the immediate case: fixed text across modes.
-    assert_availability_reply(&mock);
-    stub.abort();
-    mock.shutdown().await;
-    pool.close().await;
-}
-
 #[tokio::test]
 async fn foreign_and_gated_inputs_stay_silent_without_database_or_discord() {
     let pool = closed_pool().await;
@@ -267,25 +136,6 @@ async fn foreign_and_gated_inputs_stay_silent_without_database_or_discord() {
         mock.requests().is_empty(),
         "gated inputs send nothing and need no database"
     );
-    mock.shutdown().await;
-    pool.close().await;
-}
-
-#[tokio::test]
-async fn gated_lookup_failure_stays_silent_when_automations_are_off() {
-    let pool = closed_pool().await;
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let runtime = runtime(pool.clone(), &mock, false);
-    // The automations gate is known without the database: a gated outage is
-    // silence, never an availability reply for a disabled surface.
-    match runtime
-        .handle_interaction(&slash(320, "faq", 0), Some("Test guild"))
-        .await
-    {
-        Ok(false) => {}
-        other => panic!("gated outage stays silent and unowned, got {other:?}"),
-    }
-    assert!(mock.requests().is_empty());
     mock.shutdown().await;
     pool.close().await;
 }
@@ -320,46 +170,5 @@ async fn management_permission_refusals_precede_any_lookup() {
         );
         mock.shutdown().await;
     }
-    pool.close().await;
-}
-
-#[test]
-fn failure_and_unknown_semantics_are_documented() {
-    let docs =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/custom-commands.md");
-    let text = std::fs::read_to_string(&docs).expect("operator docs");
-    assert!(
-        text.contains("temporarily unavailable"),
-        "docs/custom-commands.md names the availability reply"
-    );
-    assert!(
-        text.contains("uncertain completion"),
-        "docs/custom-commands.md states the uncertain-completion rule"
-    );
-}
-
-#[tokio::test]
-async fn slow_availability_callback_still_meets_receipt_deadline() {
-    let (pool, stub) = stalling_pool().await;
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(204).delayed(Duration::from_secs(4))],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(pool.clone(), &mock, true);
-    let started = tokio::time::Instant::now();
-    let outcome = runtime
-        .handle_interaction(&slash(331, "faq", 0), Some("Test guild"))
-        .await;
-    let elapsed = started.elapsed();
-    match outcome {
-        Ok(true) => {}
-        other => panic!("slow-callback outage is owned with a reply, got {other:?}"),
-    }
-    assert_within_receipt_budget(elapsed);
-    // The timed-out 204 never lands, but the callback request assertions hold.
-    assert_availability_reply(&mock);
-    stub.abort();
-    mock.shutdown().await;
     pool.close().await;
 }

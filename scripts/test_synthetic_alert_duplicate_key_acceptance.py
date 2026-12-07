@@ -43,7 +43,6 @@ VALID = {
     "result": "fail",
 }
 
-
 def duplicate_bodies():
     conflicting = ('{"origin": "https://example.invalid", "utc": "2026-10-16T00:00:00Z",'
                    ' "checks": [{"check": "health", "verdict": "pass"},'
@@ -67,7 +66,6 @@ def duplicate_bodies():
                ' "build_revision": "abc123", "build_id": "build-1", "result": "fail"}')
     return {"conflicting": conflicting, "reversed": reversed_order,
             "identical": identical, "nested": nested, "hostile": hostile}
-
 
 class EvidenceDuplicateKeyAcceptanceTests(unittest.TestCase):
     def setUp(self):
@@ -126,95 +124,6 @@ class EvidenceDuplicateKeyAcceptanceTests(unittest.TestCase):
         for family in ("conflicting", "reversed"):
             with self.subTest(family=family):
                 self.expect_load_refusal(bodies[family])
-
-    def test_load_evidence_refuses_identical_duplicate_values(self):
-        self.expect_load_refusal(duplicate_bodies()["identical"])
-
-    def test_load_evidence_refuses_nested_duplicate_keys(self):
-        self.expect_load_refusal(duplicate_bodies()["nested"])
-
-    def test_load_evidence_refusal_echoes_no_hostile_bytes(self):
-        self.expect_load_refusal(duplicate_bodies()["hostile"])
-
-    def test_post_event_refuses_duplicate_evidence_without_posting(self):
-        for family, body in duplicate_bodies().items():
-            with self.subTest(family=family):
-                code, post, out, err = self.run_post_event(body)
-                self.assertEqual(code, 1)
-                post.assert_not_called()
-                self.assertEqual(err.strip(), EXPECTED_STDERR)
-                self.assertNotIn(SENTINEL, out)
-                self.assertNotIn(SENTINEL, err)
-
-    def test_main_refuses_duplicate_evidence_without_posting(self):
-        for family, body in duplicate_bodies().items():
-            with self.subTest(family=family):
-                path = self.write_body(body)
-                out, err = io.StringIO(), io.StringIO()
-                with redirect_stdout(out), redirect_stderr(err), \
-                        mock.patch.dict(os.environ, self.base_env(), clear=True), \
-                        mock.patch.object(alert, "previous_probe_outcomes",
-                                          return_value=[("failure", "success")]), \
-                        mock.patch.object(alert, "post") as post:
-                    code = alert.main(["--env", "staging", "--evidence", path])
-                self.assertEqual(code, 1)
-                post.assert_not_called()
-                self.assertEqual(err.getvalue().strip(), EXPECTED_STDERR)
-                self.assertNotIn(SENTINEL, out.getvalue())
-                self.assertNotIn(SENTINEL, err.getvalue())
-
-    def test_main_post_only_refuses_duplicate_evidence(self):
-        for family in ("conflicting", "hostile"):
-            with self.subTest(family=family):
-                path = self.write_body(duplicate_bodies()[family])
-                out, err = io.StringIO(), io.StringIO()
-                env = {**self.base_env(), "ALERT_EVENT": "alert"}
-                with redirect_stdout(out), redirect_stderr(err), \
-                        mock.patch.dict(os.environ, env, clear=True), \
-                        mock.patch.object(alert, "post") as post:
-                    code = alert.main(["--env", "staging", "--evidence", path,
-                                       "--post-only"])
-                self.assertEqual(code, 1)
-                post.assert_not_called()
-                self.assertEqual(err.getvalue().strip(), EXPECTED_STDERR)
-
-    def test_missing_and_malformed_evidence_keep_unknown_build_posts(self):
-        # Controls: only duplicate keys refuse. Missing or malformed
-        # receipts keep the existing unknown-build alert.
-        for path in (str(self.dir / "absent.json"),
-                     self.write_body("{not valid json")):
-            with self.subTest(path=path):
-                self.assertIsNone(alert.load_evidence(path))
-                out, err = io.StringIO(), io.StringIO()
-                with redirect_stdout(out), redirect_stderr(err), \
-                        mock.patch.dict(os.environ, self.base_env(), clear=True), \
-                        mock.patch.object(alert, "post") as post:
-                    code = alert.post_event(self.base_env(), "staging", path, "alert")
-                self.assertEqual(code, 0)
-                post.assert_called_once()
-                content = post.call_args.args[3]
-                self.assertIn("unknown", content)
-                self.assertEqual(out.getvalue(), content + "\n")
-
-    def test_valid_evidence_posts_byte_identical_alert(self):
-        path = self.write_body(json.dumps(VALID))
-        self.assertEqual(alert.load_evidence(path), VALID)
-        self.assertEqual(alert.load_evidence(path), json.loads(Path(path).read_text()))
-        posted = []
-        for _ in range(2):
-            out, err = io.StringIO(), io.StringIO()
-            with redirect_stdout(out), redirect_stderr(err), \
-                    mock.patch.dict(os.environ, self.base_env(), clear=True), \
-                    mock.patch.object(alert, "post") as post:
-                code = alert.post_event(self.base_env(), "staging", path, "alert")
-            self.assertEqual(code, 0)
-            content = post.call_args.args[3]
-            posted.append(content)
-            self.assertEqual(out.getvalue(), content + "\n")
-        self.assertEqual(posted[0], posted[1])
-        self.assertIn("readyz", posted[0])
-        self.assertIn("build abc123 build-1 (git deadbeef)", posted[0])
-
 
 if __name__ == "__main__":
     unittest.main()

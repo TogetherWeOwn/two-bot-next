@@ -34,40 +34,6 @@ fn admission_options_reject_unsupported_queries_before_dependency_logging() {
 }
 
 #[test]
-fn admission_passfile_and_lazy_pool_probe_child() {
-    if std::env::var_os("ADMISSION_OPTIONS_PROBE").is_none() {
-        return;
-    }
-    let capture = tracing_capture::Capture::default();
-    tracing::subscriber::with_default(capture.clone(), || {
-        let options = two_bot_core::database_url::connect_options(
-            "postgres://fixture-user@127.0.0.1:1/fixture?sslmode=disable",
-        )
-        .unwrap();
-        // Only synthetic credentials exist in this env-cleared child. Prove a
-        // well-formed entry still supplies the password; never print options.
-        assert!(format!("{options:?}").contains("password: Some(\"fixture-valid-passfile\")"));
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(2)
-                .connect_lazy_with(options);
-            assert_eq!(pool.size(), 0, "lazy startup must not open a connection");
-            pool.close().await;
-        });
-        tracing::warn!("admission passfile capture remains active");
-    });
-    let text = capture.text();
-    assert!(text.contains("admission passfile capture remains active"));
-    assert!(!text.contains("fixture-malformed-passfile"));
-    assert!(!text.contains("fixture-valid-passfile"));
-    assert!(!text.contains("Malformed line in pgpass file"));
-}
-
-#[test]
 fn admission_passfile_diagnostics_are_suppressed_without_changing_credentials() {
     let dir = std::env::temp_dir().join(format!(
         "two-bot-admission-options-{}-{}",

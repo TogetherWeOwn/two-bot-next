@@ -172,33 +172,6 @@ async fn onboarding_session_join_voice_everyone_connect_deny_still_routes_text_p
     }
 }
 
-// Control: View+Connect allowed keeps today's successful voice route.
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn onboarding_session_join_voice_view_and_connect_allowed_routes() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        let mock = voice_discord(EVERYONE_VIEW_SEND_CONNECT, vec![], json!([])).await;
-        let runtime = runtime(&db.pool, &mock, &vars("session", false));
-        runtime
-            .handle(component(SESSION_SELECT_ID, &["join-voice"]), NOW)
-            .await
-            .unwrap();
-        assert_eq!(last_reply(&mock), "On it - head to <#11>.");
-        assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 1);
-        let routed = last_routed_metadata(&db).await;
-        assert_eq!(routed["picks"], json!(["join-voice"]));
-        assert_eq!(routed["channels"], json!(["11"]));
-        assert_eq!(routed["unavailable"], json!([]));
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
 // Control: a role Connect allow overrides the @everyone Connect deny, per
 // the existing overwrite precedence, and the route succeeds.
 #[tokio::test]

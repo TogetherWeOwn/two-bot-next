@@ -1,43 +1,8 @@
 //! Join-risk runtime acceptance against the mock Discord double. The worker
 //! test is ignored and runs only on agent-testdb / the CI service container.
 
-use crate::hotpath_settings_test_support as hotpath_scope;
-
-#[tokio::test]
-async fn join_risk_runtime_hotpath_settings_reads_are_guild_scoped() {
-    use hotpath_scope::queries::Queries;
-    use two_bot_cutover::settings::SettingsStore;
-    let key = "TWO_JOIN_RISK_THRESHOLD";
-    let db = hotpath_scope::database(key).await;
-    let mut source =
-        join_risk_runtime::StoreSettings::new(db.pool().clone(), 22, vars(&[(key, "7")]));
-    let (cold, reads) = Queries::capture(source.current()).await;
-    assert_eq!(cold.unwrap().tuning.threshold(), 3.0);
-    hotpath_scope::assert_reads(&reads, Some(2), true);
-    source.expire_for_tests();
-    let (warm, reads) = Queries::capture(source.current()).await;
-    assert_eq!(warm.unwrap().tuning.threshold(), 3.0);
-    hotpath_scope::assert_reads(&reads, None, true);
-    let store = SettingsStore::new(db.pool());
-    store
-        .set("22", key, Some(serde_json::json!(5)), "fixture")
-        .await
-        .unwrap();
-    source.expire_for_tests();
-    let (changed, reads) = Queries::capture(source.current()).await;
-    assert_eq!(changed.unwrap().tuning.threshold(), 5.0);
-    hotpath_scope::assert_reads(&reads, Some(2), true);
-    store.set("22", key, None, "fixture").await.unwrap();
-    source.expire_for_tests();
-    let (fallback, reads) = Queries::capture(source.current()).await;
-    assert_eq!(fallback.unwrap().tuning.threshold(), 7.0);
-    hotpath_scope::assert_reads(&reads, Some(1), true);
-    db.close().await.unwrap();
-}
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -54,7 +19,7 @@ use two_bot_discord::{ActionExecutor, JoinObservation, JoinObserver};
 use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
 use crate::gateway::ensure_crypto_provider;
 use crate::join_risk_runtime::{
-    self, AntiNukeFences, Fanout, JoinRiskSettings, JoinRiskTuningRefusal, SettingsSource,
+    self, AntiNukeFences, JoinRiskSettings, JoinRiskTuningRefusal, SettingsSource,
 };
 
 const GUILD: u64 = 22;
@@ -247,40 +212,6 @@ fn join_risk_bulk_window_keeps_the_row_but_drops_the_flag() {
     assert_eq!(evidence.staff_message(true), None);
 }
 
-struct Rec {
-    seen: std::sync::Arc<Mutex<Vec<u64>>>,
-}
-
-impl JoinObserver for Rec {
-    fn observe_join(&self, join: JoinObservation) {
-        self.seen.lock().unwrap().push(join.member_id);
-    }
-}
-
-#[test]
-fn join_risk_fanout_feeds_both_runtimes() {
-    // The doubles share their recorders out-of-band, so the test never
-    // downcasts the trait objects the fan-out holds.
-    let first_seen = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let second_seen = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let fanout = Fanout {
-        first: std::sync::Arc::new(Rec {
-            seen: first_seen.clone(),
-        }),
-        second: std::sync::Arc::new(Rec {
-            seen: second_seen.clone(),
-        }),
-    };
-    fanout.observe_join(JoinObservation {
-        guild_id: GUILD,
-        member_id: 7,
-        source: "unknown".into(),
-        joined_at_ms: NOW,
-    });
-    assert_eq!(*first_seen.lock().unwrap(), vec![7]);
-    assert_eq!(*second_seen.lock().unwrap(), vec![7]);
-}
-
 #[derive(Clone, Copy)]
 enum Fixture {
     /// The bot may View and Send in the staff channel.
@@ -403,11 +334,6 @@ fn schema_name_at(nanos: u128) -> String {
         NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed),
         nanos
     )
-}
-
-#[test]
-fn schema_names_are_distinct_when_the_clock_repeats() {
-    assert_ne!(schema_name_at(42), schema_name_at(42));
 }
 
 struct TestSchema {

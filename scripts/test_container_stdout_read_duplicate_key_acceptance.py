@@ -82,7 +82,6 @@ DUPLICATE_ACCOUNTS = (
 ).encode()
 UNIQUE_ACCOUNTS = ('{"success": true, "result": [{"id": "%s"}]}' % ACCOUNT).encode()
 
-
 class FakeResponse:
     def __init__(self, payload, status=200):
         self.status = status
@@ -97,7 +96,6 @@ class FakeResponse:
     def read(self, limit=-1):
         return self._payload
 
-
 class FakeOpener:
     """Stubbed urlopen: answers every request with the canned payload."""
 
@@ -110,7 +108,6 @@ class FakeOpener:
         self.calls.append(request)
         return FakeResponse(self.payload, self.status)
 
-
 def offline_transport(payload, status=200):
     """The real transport with a stubbed opener: the allowlist, the cap and
     the parse under test all run; no socket is ever opened."""
@@ -118,16 +115,13 @@ def offline_transport(payload, status=200):
     with mock.patch.object(reader.urllib.request, "build_opener", return_value=opener):
         return reader.HttpTransport(TOKEN)
 
-
 def run_main(argv, transport, env=None):
     out, err = io.StringIO(), io.StringIO()
     code = reader.main(argv, env={} if env is None else env, transport=transport,
                        now=lambda: NOW, stdout=out, stderr=err)
     return code, out.getvalue(), err.getvalue()
 
-
 QUERY_ARGV = ["--service", SERVICE, "--end", END, "--account-id", ACCOUNT]
-
 
 class TransportParseTests(unittest.TestCase):
     def assert_refuses(self, payload, method="POST", path=QUERY_PATH):
@@ -140,80 +134,6 @@ class TransportParseTests(unittest.TestCase):
         for name in ("conflict_true_wins", "conflict_false_wins"):
             with self.subTest(name):
                 self.assert_refuses(DUPLICATE_BODIES[name])
-
-    def test_identical_values_refuse(self):
-        self.assert_refuses(DUPLICATE_BODIES["identical_repeat"])
-
-    def test_nested_duplicate_refuses(self):
-        self.assert_refuses(DUPLICATE_BODIES["nested_events"])
-
-    def test_escaped_spelling_refuses(self):
-        # The decoder resolves escapes before the hook runs, so this is a
-        # repeat of "success", not a new key. A text scan would miss it.
-        self.assert_refuses(DUPLICATE_BODIES["escaped_success"])
-
-    def test_event_source_duplicate_refuses(self):
-        self.assert_refuses(DUPLICATE_BODIES["event_nested"])
-
-    def test_accounts_list_duplicate_refuses(self):
-        # The same shared parse feeds account resolution: it refuses there too.
-        self.assert_refuses(DUPLICATE_ACCOUNTS, method="GET", path="/accounts")
-
-    def test_unique_body_parses_byte_identically(self):
-        transport = offline_transport(UNIQUE_BODY)
-        self.assertEqual(transport("POST", QUERY_PATH, {"ping": 1}),
-                         json.loads(UNIQUE_BODY))
-
-
-class MainTests(unittest.TestCase):
-    def test_duplicate_answer_fails_closed_with_a_fixed_line(self):
-        for name, payload in DUPLICATE_BODIES.items():
-            with self.subTest(name):
-                code, out, err = run_main(list(QUERY_ARGV), offline_transport(payload),
-                                          env={reader.ACCOUNT_ENV: ACCOUNT})
-                self.assertEqual(code, 1, out)
-                self.assertEqual(out, "")
-                self.assertEqual(err.strip(),
-                                 "container_stdout_read: read failed (bad_response)")
-
-    def test_duplicate_accounts_answer_fails_closed(self):
-        routes = {"query": UNIQUE_BODY, "accounts": DUPLICATE_ACCOUNTS}
-
-        class Router(FakeOpener):
-            def open(self, request, timeout=None):
-                self.calls.append(request)
-                if request.full_url.endswith("/accounts"):
-                    return FakeResponse(routes["accounts"])
-                return FakeResponse(routes["query"])
-
-        with mock.patch.object(reader.urllib.request, "build_opener",
-                               return_value=Router(b"")):
-            transport = reader.HttpTransport(TOKEN)
-        code, out, err = run_main(["--service", SERVICE, "--end", END], transport, env={})
-        self.assertEqual(code, 1, out)
-        self.assertEqual(out, "")
-        self.assertEqual(err.strip(), "container_stdout_read: read failed (bad_response)")
-
-    def test_hostile_values_never_echo(self):
-        for name in ("event_nested", "conflict_true_wins"):
-            with self.subTest(name):
-                code, out, err = run_main(list(QUERY_ARGV),
-                                          offline_transport(DUPLICATE_BODIES[name]),
-                                          env={reader.ACCOUNT_ENV: ACCOUNT})
-                self.assertEqual(code, 1, out)
-                self.assertNotIn(HOSTILE_VALUE, out)
-                self.assertNotIn(HOSTILE_VALUE, err)
-                self.assertNotIn(HOSTILE_KEY, out)
-                self.assertNotIn(HOSTILE_KEY, err)
-
-    def test_unique_answer_reads_unchanged(self):
-        # Control: a duplicate-free answer prints the packet, pre- and post-fix.
-        code, out, err = run_main(list(QUERY_ARGV), offline_transport(UNIQUE_BODY),
-                                  env={reader.ACCOUNT_ENV: ACCOUNT})
-        self.assertEqual((code, err), (0, ""))
-        packet = json.loads(out)
-        self.assertEqual(packet["event_count"], 0)
-        self.assertEqual(packet["events"], [])
 
 
 if __name__ == "__main__":

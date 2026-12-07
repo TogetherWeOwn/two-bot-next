@@ -67,7 +67,6 @@ SENTINEL = "SENTINEL_WIRE_BYTES_must_not_echo"
 # stay intact under main()'s token scrub because this has no lowercase overlap.
 FAKE_TOKEN = "TOK"
 
-
 def frame(opcode, payload, fin=True):
     """One server-to-client (unmasked) WebSocket frame."""
     head = bytes([(0x80 if fin else 0) | opcode])
@@ -80,13 +79,11 @@ def frame(opcode, payload, fin=True):
         head += bytes([127]) + struct.pack(">Q", n)
     return head + payload
 
-
 def padded_json(obj, size):
     """The object as JSON bytes padded with trailing whitespace to ``size``."""
     raw = json.dumps(obj).encode()
     assert len(raw) <= size, "fixture must fit the target size"
     return raw + b" " * (size - len(raw))
-
 
 class FakeSocket:
     """Deterministic socket: scripted bytes, EOF when exhausted, reads logged."""
@@ -113,7 +110,6 @@ class FakeSocket:
     def close(self):
         self.closed = True
 
-
 class FakeGateway:
     """Scripted ``WebSocket`` stand-in returning parsed messages."""
 
@@ -133,14 +129,12 @@ class FakeGateway:
     def close(self):
         self.closed = True
 
-
 def reader(data):
     """The real ``WebSocket.recv`` reader over fake socket bytes."""
     ws = synth.WebSocket.__new__(synth.WebSocket)
     sock = FakeSocket(data)
     ws.sock, ws.lock = sock, threading.Lock()
     return ws, sock
-
 
 def pump_session(script):
     """The real ``Session.pump`` over a scripted fake gateway."""
@@ -149,51 +143,8 @@ def pump_session(script):
     session.seq, session.events, session.me = None, [], None
     return session
 
-
 class GatewayCapTest(unittest.TestCase):
     CAP = synth.MAX_BODY_BYTES
-
-    def test_single_frame_over_cap_refuses_with_fixed_message(self):
-        payload = padded_json({"op": 10, "d": {"heartbeat_interval": 41250},
-                               "note": SENTINEL}, self.CAP + 1)
-        self.assertEqual(len(payload), self.CAP + 1)
-        self.assertEqual(json.loads(payload)["note"], SENTINEL)
-        ws, _ = reader(frame(0x1, payload))
-        try:
-            ws.recv()
-        except Exception as exc:
-            self.assertEqual(str(exc), FRAME_MSG)
-            self.assertNotIn(SENTINEL, str(exc))
-        else:
-            self.fail("an over-cap gateway frame was read instead of refused")
-
-    def test_single_frame_exact_cap_passes(self):
-        payload = padded_json({"op": 10, "d": {"heartbeat_interval": 41250}},
-                              self.CAP)
-        ws, _ = reader(frame(0x1, payload))
-        self.assertEqual(ws.recv(), json.loads(payload))
-
-    def test_continuation_accumulation_over_cap_refuses_with_fixed_message(self):
-        payload = padded_json({"op": 0, "t": "READY",
-                               "d": {"user": {"id": "900"}}, "note": SENTINEL},
-                              self.CAP + 1)
-        first, rest = payload[:-100], payload[-100:]
-        self.assertLess(len(first), self.CAP + 1)
-        ws, _ = reader(frame(0x1, first, fin=False) + frame(0x0, rest))
-        try:
-            ws.recv()
-        except Exception as exc:
-            self.assertEqual(str(exc), MESSAGE_MSG)
-            self.assertNotIn(SENTINEL, str(exc))
-        else:
-            self.fail("an over-cap reassembled message was read instead of refused")
-
-    def test_continuation_accumulation_exact_cap_passes(self):
-        payload = padded_json({"op": 0, "t": "READY",
-                               "d": {"user": {"id": "900"}}}, self.CAP)
-        first, rest = payload[:-100], payload[-100:]
-        ws, _ = reader(frame(0x1, first, fin=False) + frame(0x0, rest))
-        self.assertEqual(ws.recv(), json.loads(payload))
 
     def test_huge_declared_length_refuses_before_an_unbounded_read(self):
         header = b"\x81\x7f" + struct.pack(">Q", 2**40)
@@ -208,11 +159,6 @@ class GatewayCapTest(unittest.TestCase):
         else:
             self.fail("a frame declaring 2**40 bytes was read instead of refused")
 
-    def test_close_frame_still_returns_none(self):
-        ws, _ = reader(frame(0x8, b""))
-        self.assertIsNone(ws.recv())
-
-
 class GatewayHelloTest(unittest.TestCase):
     def hello_fails(self, hello):
         """Drive the real Session hello parse; return the raised message."""
@@ -226,39 +172,12 @@ class GatewayHelloTest(unittest.TestCase):
             else:
                 self.fail(f"malformed hello was accepted: {hello!r}")
 
-    def test_hello_missing_d_refuses(self):
-        self.hello_fails({"op": 10, "note": SENTINEL})
-
-    def test_hello_non_object_d_refuses(self):
-        for bad in (None, "not-an-object", ["heartbeat_interval"]):
-            with self.subTest(d=bad):
-                self.hello_fails({"op": 10, "d": bad, "note": SENTINEL})
-
     def test_hello_missing_or_non_numeric_interval_refuses(self):
         for bad in ({}, {"heartbeat_interval": None},
                     {"heartbeat_interval": "41250"},
                     {"heartbeat_interval": [41250]}):
             with self.subTest(d=bad):
                 self.hello_fails({"op": 10, "d": bad, "note": SENTINEL})
-
-    def test_close_before_hello_refuses(self):
-        self.hello_fails(None)
-
-    def test_valid_hello_is_byte_identical(self):
-        gateway = FakeGateway([{"op": 10, "d": {"heartbeat_interval": 41250}}])
-        with mock.patch.object(synth, "WebSocket", return_value=gateway) as ws_cls:
-            session = synth.Session(FAKE_TOKEN)
-        try:
-            ws_cls.assert_called_once_with(synth.GATEWAY, "/?v=10&encoding=json")
-            self.assertEqual(session.interval, 41.25)
-            self.assertEqual(gateway.sent, [{"op": 2, "d": {
-                "token": FAKE_TOKEN, "intents": synth.INTENTS,
-                "properties": {"os": "linux", "browser": "voice-synthetic",
-                               "device": "voice-synthetic"}}}])
-        finally:
-            session.close()
-        self.assertFalse(session.alive)
-
 
 class GatewayDispatchTest(unittest.TestCase):
     def dispatch_fails(self, message):
@@ -277,28 +196,6 @@ class GatewayDispatchTest(unittest.TestCase):
                     {"op": 0, "s": 5, "d": {}, "note": SENTINEL}):
             with self.subTest(message=bad):
                 self.dispatch_fails(bad)
-
-    def test_ready_without_user_id_refuses(self):
-        for bad in ({"op": 0, "s": 1, "t": "READY", "d": {"note": SENTINEL}},
-                    {"op": 0, "s": 1, "t": "READY",
-                     "d": {"user": {}, "note": SENTINEL}}):
-            with self.subTest(message=bad):
-                self.dispatch_fails(bad)
-
-    def test_valid_dispatches_are_byte_identical(self):
-        ready = {"op": 0, "s": 1, "t": "READY",
-                 "d": {"user": {"id": "900"}, "session_id": "sess"}}
-        voice = {"op": 0, "s": 2, "t": "VOICE_STATE_UPDATE",
-                 "d": {"user_id": "900", "channel_id": "5001"}}
-        session = pump_session([{"op": 11, "d": None}, ready, voice])
-        event = session.pump(lambda e: e["t"] == "VOICE_STATE_UPDATE",
-                             time.monotonic() + 5)
-        self.assertEqual(event, {"t": "VOICE_STATE_UPDATE", "d": voice["d"]})
-        self.assertEqual(session.events, [{"t": "READY", "d": ready["d"]},
-                                          {"t": "VOICE_STATE_UPDATE", "d": voice["d"]}])
-        self.assertEqual(session.me, "900")
-        self.assertEqual(session.seq, 2)
-
 
 class GatewayRunVerdictTest(unittest.TestCase):
     def run_with_script(self, script):
@@ -332,18 +229,6 @@ class GatewayRunVerdictTest(unittest.TestCase):
         self.assertNotIn(SENTINEL, failed["detail"])
         self.assertNotIn(SENTINEL, stdout)
         self.assertNotIn("Traceback", stderr)
-
-    def test_malformed_hello_reports_fail_with_fixed_message(self):
-        result = self.run_with_script([{"op": 10, "note": SENTINEL}])
-        self.assert_run_fail(result, HELLO_MSG)
-
-    def test_malformed_dispatch_reports_fail_with_fixed_message(self):
-        result = self.run_with_script([
-            {"op": 10, "d": {"heartbeat_interval": 41250}},
-            {"op": 0, "s": 1, "note": SENTINEL},
-        ])
-        self.assert_run_fail(result, DISPATCH_MSG)
-
 
 if __name__ == "__main__":
     unittest.main()

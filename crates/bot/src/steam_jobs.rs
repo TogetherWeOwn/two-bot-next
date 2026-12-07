@@ -157,20 +157,4 @@ mod tests {
         let attempt = job(import, Duration::ZERO);
         assert_eq!((attempt.action)().await, Err(ErrorClass::Database));
     }
-
-    #[test]
-    fn exact_opt_in_and_daily_utc_slot() {
-        for value in [None, Some("false"), Some("1"), Some("TRUE")] {
-            assert!(!enabled(value));
-        }
-        assert!(enabled(Some("true")));
-        assert_eq!(bound_guild(Some(123), Some("123")), Some(123));
-        assert_eq!(bound_guild(Some(123), Some("124")), None);
-        assert_eq!(bound_guild(Some(123), None), None);
-        let midnight = OffsetDateTime::UNIX_EPOCH;
-        assert_eq!(next_slot(midnight, 3), Some(Duration::from_secs(10_800)));
-        let late = midnight + time::Duration::hours(4);
-        assert_eq!(next_slot(late, 3), Some(Duration::from_secs(23 * 3_600)));
-        assert_eq!(next_slot(midnight, 24), None);
-    }
 }

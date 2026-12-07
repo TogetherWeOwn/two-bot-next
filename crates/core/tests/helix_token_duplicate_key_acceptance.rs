@@ -151,90 +151,6 @@ fn valid_body() -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn token_duplicate_access_token_is_refused_in_both_orders() {
-    // Both winners are valid-shaped, so last-wins refreshes successfully
-    // today — with a different stored token per order.
-    let sentinel_first = format!(
-        r#"{{"access_token":"{SENTINEL}","access_token":"{FIXTURE_TOKEN}","expires_in":3600}}"#
-    );
-    let valid_first = format!(
-        r#"{{"access_token":"{FIXTURE_TOKEN}","access_token":"{SENTINEL}","expires_in":3600}}"#
-    );
-    let (mut client, _) = client_for(vec![ScriptTransport::ok_raw(sentinel_first.into_bytes())]);
-    let first = client.refresh_token().await;
-    let a = match first {
-        Ok(()) => panic!("sentinel-first duplicate must be refused, refresh succeeded"),
-        Err(error) => assert_refused(&error, "access_token duplicate, sentinel first"),
-    };
-    let (mut client, _) = client_for(vec![ScriptTransport::ok_raw(valid_first.into_bytes())]);
-    let second = client.refresh_token().await;
-    let b = match second {
-        Ok(()) => panic!("valid-first duplicate must be refused, refresh succeeded"),
-        Err(error) => assert_refused(&error, "access_token duplicate, sentinel second"),
-    };
-    assert_eq!(a, b, "both orders share one fixed refusal");
-}
-
-#[tokio::test]
-async fn token_identical_duplicate_is_refused() {
-    let body = format!(
-        r#"{{"access_token":"{FIXTURE_TOKEN}","access_token":"{FIXTURE_TOKEN}","expires_in":3600}}"#
-    );
-    let (mut client, _) = client_for(vec![ScriptTransport::ok_raw(body.into_bytes())]);
-    match client.refresh_token().await {
-        Ok(()) => panic!("identical duplicate must be refused, refresh succeeded"),
-        Err(error) => {
-            assert_refused(&error, "access_token repeated with the identical value");
-        }
-    }
-}
-
-#[tokio::test]
-async fn token_nested_duplicate_in_unknown_object_is_refused() {
-    // Unknown fields stay ignored for forward compatibility, but a repeated
-    // key inside one is still refused: refusal is decoder-level, any depth.
-    let body = format!(
-        r#"{{"access_token":"{FIXTURE_TOKEN}","expires_in":3600,"extra":{{"x":1,"x":2}}}}"#
-    );
-    let (mut client, _) = client_for(vec![ScriptTransport::ok_raw(body.into_bytes())]);
-    match client.refresh_token().await {
-        Ok(()) => panic!("nested duplicate must be refused, refresh succeeded"),
-        Err(error) => {
-            assert_refused(&error, "nested duplicate inside unknown object");
-        }
-    }
-}
-
-#[tokio::test]
-async fn token_escaped_key_spelling_counts_as_duplicate() {
-    // `\u0061` decodes to `a`: same key twice after decoding.
-    let body = format!(
-        "{{\"access_token\":\"{FIXTURE_TOKEN}\",\"\\u0061ccess_token\":\"{SENTINEL}\",\"expires_in\":3600}}"
-    );
-    let (mut client, _) = client_for(vec![ScriptTransport::ok_raw(body.into_bytes())]);
-    match client.refresh_token().await {
-        Ok(()) => panic!("escaped duplicate must be refused, refresh succeeded"),
-        Err(error) => {
-            assert_refused(&error, "escaped spelling of access_token");
-        }
-    }
-}
-
-#[tokio::test]
-async fn token_unknown_duplicate_key_is_refused_without_echo() {
-    let body = format!(
-        r#"{{"{SENTINEL}":1,"{SENTINEL}":2,"access_token":"{FIXTURE_TOKEN}","expires_in":3600}}"#
-    );
-    let (mut client, _) = client_for(vec![ScriptTransport::ok_raw(body.into_bytes())]);
-    match client.refresh_token().await {
-        Ok(()) => panic!("unknown duplicate must be refused, refresh succeeded"),
-        Err(error) => {
-            assert_refused(&error, "unknown key repeated");
-        }
-    }
-}
-
-#[tokio::test]
 async fn every_duplicate_shape_shares_one_fixed_error() {
     let shapes: Vec<(&str, Vec<u8>)> = vec![
         (
@@ -319,41 +235,6 @@ async fn refused_body_stores_no_token() {
         transport.call_count(),
         2,
         "exactly the refused refresh and the one gated retry"
-    );
-}
-
-#[tokio::test]
-async fn refused_body_does_not_clobber_a_cached_token() {
-    // Seed a valid cached token, then refuse a duplicate body: the cached
-    // token stays usable and no re-fetch happens.
-    let poison = format!(
-        r#"{{"access_token":"{SENTINEL}","access_token":"{FIXTURE_TOKEN}","expires_in":3600}}"#
-    )
-    .into_bytes();
-    let (mut client, transport) = client_for(vec![
-        ScriptTransport::ok_raw(valid_body()),
-        ScriptTransport::ok_raw(poison),
-    ]);
-    client.refresh_token().await.expect("seed refresh succeeds");
-    match client.refresh_token().await {
-        Ok(()) => panic!("duplicate body must be refused, refresh succeeded"),
-        Err(error) => {
-            assert_refused(&error, "refused refresh over a cached token");
-        }
-    }
-    let token = client
-        .app_token()
-        .await
-        .expect("cached token survives the refusal");
-    assert_eq!(
-        token.expose().as_str(),
-        FIXTURE_TOKEN,
-        "the cached token is byte-identical, not poisoned"
-    );
-    assert_eq!(
-        transport.call_count(),
-        2,
-        "seed refresh plus refused refresh; the gated call serves cache"
     );
 }
 

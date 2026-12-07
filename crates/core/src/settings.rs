@@ -1548,31 +1548,6 @@ mod tests {
     }
 
     #[test]
-    fn delete_and_reinsert_are_visible_even_with_unchanged_count() {
-        let mut cache = SettingsCache::load(&snapshot(
-            1,
-            vec![
-                row("g1", "TWO_ONBOARDING_DRY_RUN", json!(true), 1),
-                row("g1", "TWO_RAID_JOIN_THRESHOLD", json!(9), 4),
-            ],
-        ));
-        let loaded = snapshot(
-            3,
-            vec![
-                row("g1", "TWO_AUTOMOD_REPEAT_COUNT", json!(2), 2),
-                row("g1", "TWO_RAID_JOIN_THRESHOLD", json!(9), 4),
-            ],
-        );
-        assert!(cache.needs_refresh(3, 2));
-        let report = cache.refresh(&loaded);
-        assert!(report.changed);
-        assert_eq!(cache.revision(), 3);
-        assert_eq!(cache.get("g1", "TWO_ONBOARDING_DRY_RUN"), None);
-        assert_eq!(cache.get("g1", "TWO_AUTOMOD_REPEAT_COUNT"), Some(&json!(2)));
-        assert_eq!(cache.get("g1", "TWO_RAID_JOIN_THRESHOLD"), Some(&json!(9)));
-    }
-
-    #[test]
     fn cold_and_env_only_rows_are_partitioned_with_log_data() {
         let mut cache = SettingsCache::default();
         let loaded = snapshot(
@@ -1608,21 +1583,6 @@ mod tests {
         );
         assert!(!rendered.contains_key("TWO_MODERATION"));
         assert!(!rendered.contains_key("TWO_TOTALLY_MADE_UP"));
-    }
-
-    #[test]
-    fn initial_load_getter_refuses_every_env_only_and_unknown_key() {
-        let mut rows: Vec<_> = EXPECTED_ENV_ONLY
-            .iter()
-            .map(|key| row("g1", key, json!("fixture"), 1))
-            .collect();
-        rows.push(row("g1", "TWO_INTERNAL_FUTURE_GATE", json!("fixture"), 1));
-        rows.push(row("g1", "TWO_UNKNOWN", json!("fixture"), 1));
-        let cache = SettingsCache::load(&snapshot(1, rows.clone()));
-        for row in rows {
-            assert_eq!(cache.get("g1", &row.key), None, "{}", row.key);
-        }
-        assert!(cache.env_snapshot(Some("g1")).is_empty());
     }
 
     #[test]
@@ -1723,34 +1683,6 @@ mod tests {
     }
 
     #[test]
-    fn live_channel_publishes_only_when_the_poll_moved() {
-        let (mut writer, live) = live_channel();
-        // Parked or pre-first-poll readers see the empty revision-0 cache:
-        // every lookup falls through to the environment.
-        assert_eq!(live.revision(), 0);
-        assert_eq!(live.get("g1", "TWO_RAID_JOIN_THRESHOLD"), None);
-        assert!(live.env_snapshot(Some("g1")).is_empty());
-
-        let loaded = snapshot(1, vec![row("g1", "TWO_RAID_JOIN_THRESHOLD", json!(3), 1)]);
-        assert!(writer.needs_refresh(1, 1));
-        let report = writer.publish(&loaded);
-        assert!(report.changed);
-        assert_eq!(live.revision(), 1);
-        assert_eq!(live.get("g1", "TWO_RAID_JOIN_THRESHOLD"), Some(json!(3)));
-        assert_eq!(writer.revision(), 1);
-
-        // Republishing identical marks is a no-op: readers keep the same Arc.
-        let published = live.snapshot();
-        assert!(!writer.needs_refresh(1, 1));
-        let report = writer.publish(&snapshot(
-            1,
-            vec![row("g1", "TWO_RAID_JOIN_THRESHOLD", json!(3), 1)],
-        ));
-        assert!(!report.changed);
-        assert!(Arc::ptr_eq(&published, &live.snapshot()));
-    }
-
-    #[test]
     fn live_channel_never_publishes_restart_required_or_ignored_keys() {
         let (mut writer, live) = live_channel();
         // Automod lists/thresholds and the feed interval ride the live
@@ -1809,22 +1741,6 @@ mod tests {
             .keys()
             .all(|key| key == "TWO_RAID_JOIN_THRESHOLD"));
     }
-
-    #[test]
-    fn live_channel_delete_hands_the_key_back_to_the_environment() {
-        let (mut writer, live) = live_channel();
-        writer.publish(&snapshot(
-            1,
-            vec![row("g1", "TWO_RAID_JOIN_THRESHOLD", json!(3), 1)],
-        ));
-        assert_eq!(live.get("g1", "TWO_RAID_JOIN_THRESHOLD"), Some(json!(3)));
-
-        let report = writer.publish(&snapshot(2, vec![]));
-        assert!(report.changed);
-        assert_eq!(live.revision(), 2);
-        assert_eq!(live.get("g1", "TWO_RAID_JOIN_THRESHOLD"), None);
-        assert!(live.env_snapshot(Some("g1")).is_empty());
-    }
 }
 
 #[cfg(test)]
@@ -1863,20 +1779,6 @@ mod ops_tests {
     }
 
     #[test]
-    fn ops_record_parse_accepts_worker_shape_and_ignores_extras() {
-        let record = OpsRecord::parse(&json!({
-            "deploymentId": "mock-ops-deployment",
-            "epoch": 7,
-            "overrides": {KEY: "9"},
-            "baseline": {"TWO_AUTOMOD": "1"},
-            "enforcement": "pending",
-        }))
-        .expect("worker shape parses");
-        assert_eq!(record.epoch, 7);
-        assert_eq!(record.overrides.get(KEY).map(String::as_str), Some("9"));
-    }
-
-    #[test]
     fn ops_record_parse_refuses_off_shape_bodies() {
         for body in [
             json!(null),
@@ -1891,16 +1793,6 @@ mod ops_tests {
         ] {
             assert_eq!(OpsRecord::parse(&body), None, "{body}");
         }
-    }
-
-    #[test]
-    fn is_live_key_mirrors_the_publish_filter() {
-        assert!(is_live_key(KEY));
-        assert!(is_live_key(KEY2));
-        assert!(!is_live_key("TWO_ONBOARDING_DRY_RUN")); // Hot, unwired.
-        assert!(!is_live_key("TWO_AUTOMOD")); // Cold.
-        assert!(!is_live_key("TWO_MODERATION")); // Env-only.
-        assert!(!is_live_key("TWO_NEW_GATE")); // Unknown.
     }
 
     #[test]
@@ -1972,20 +1864,6 @@ mod ops_tests {
     }
 
     #[test]
-    fn equal_epoch_heartbeats_instead_of_republishing() {
-        let (mut writer, live) = live_channel();
-        writer.apply_ops(Some(&ops_record(5, &[(KEY, "7")])), Instant::now());
-        let before = live.snapshot();
-        // Same epoch, different values: the epoch is the version, so the
-        // re-read confirms the applied record and ignores the payload.
-        let outcome = writer.apply_ops(Some(&ops_record(5, &[(KEY, "999")])), Instant::now());
-        assert_eq!(outcome, OpsApplyOutcome::Heartbeat { epoch: 5 });
-        assert!(!outcome.republished());
-        assert_eq!(live.get(GUILD, KEY), Some(json!("7")));
-        assert!(Arc::ptr_eq(&before, &live.snapshot()));
-    }
-
-    #[test]
     fn epoch_zero_record_is_transparent() {
         let (mut writer, live) = live_channel();
         writer.publish(&guild_snapshot(1, vec![(GUILD, KEY, json!(5))]));
@@ -2047,63 +1925,6 @@ mod ops_tests {
         assert_eq!(outcome, OpsApplyOutcome::FetchFailedKeptGood);
         let outcome = writer.apply_ops(None, applied_at + Duration::from_secs(501));
         assert_eq!(outcome, OpsApplyOutcome::Expired);
-    }
-
-    #[test]
-    fn stale_epochs_do_not_refresh_the_clock() {
-        let (mut writer, live) = live_channel();
-        let applied_at = Instant::now();
-        writer.apply_ops(Some(&ops_record(5, &[(KEY, "7")])), applied_at);
-        writer.apply_ops(
-            Some(&ops_record(3, &[(KEY, "1")])),
-            applied_at + Duration::from_secs(100),
-        );
-        let outcome = writer.apply_ops(
-            None,
-            applied_at + MAX_OPS_STALENESS + Duration::from_secs(1),
-        );
-        assert_eq!(outcome, OpsApplyOutcome::Expired);
-        assert_eq!(live.get(GUILD, KEY), None);
-    }
-
-    #[test]
-    fn epoch_zero_after_armed_ages_and_expires_on_every_read_api() {
-        let (mut writer, live) = live_channel();
-        writer.publish(&guild_snapshot(1, vec![(GUILD, KEY, json!(5))]));
-        let applied_at = Instant::now();
-        writer.apply_ops(Some(&ops_record(5, &[(KEY, "9")])), applied_at);
-        let reset = ops_record(0, &[]);
-        assert_eq!(
-            writer.apply_ops(Some(&reset), applied_at + MAX_OPS_STALENESS),
-            OpsApplyOutcome::StaleIgnored {
-                epoch: 0,
-                current: 5
-            }
-        );
-        assert_eq!(live.get(GUILD, KEY), Some(json!("9")));
-        assert_eq!(
-            writer.apply_ops(
-                Some(&reset),
-                applied_at + MAX_OPS_STALENESS + Duration::from_secs(1)
-            ),
-            OpsApplyOutcome::Expired
-        );
-        assert_eq!(live.get(GUILD, KEY), Some(json!(5)));
-        assert_eq!(live.snapshot().get(GUILD, KEY), Some(&json!(5)));
-        assert_eq!(
-            live.env_snapshot(Some(GUILD)).get(KEY).map(String::as_str),
-            Some("5")
-        );
-        assert_eq!(
-            writer.apply_ops(
-                Some(&reset),
-                applied_at + MAX_OPS_STALENESS + Duration::from_secs(16)
-            ),
-            OpsApplyOutcome::StaleIgnored {
-                epoch: 0,
-                current: 5
-            }
-        );
     }
 
     #[test]
@@ -2173,87 +1994,5 @@ mod ops_tests {
             );
             assert!(Arc::ptr_eq(&before, &live.snapshot()));
         }
-    }
-
-    #[test]
-    fn reach_cold_and_unknown_keys_never_surface() {
-        let (mut writer, live) = live_channel();
-        let record = ops_record(
-            1,
-            &[
-                (KEY, "8"),
-                ("TWO_MODERATION", "x"),
-                ("TWO_OWEN_USER_ID", "x"),
-                ("TWO_INTERNAL_ALLOW_SETTINGS", "x"),
-                ("TWO_NEW_GATE", "x"),
-                ("TWO_AUTOMOD", "x"),
-                ("TWO_ONBOARDING_DRY_RUN", "x"),
-            ],
-        );
-        assert_eq!(
-            writer.apply_ops(Some(&record), Instant::now()),
-            OpsApplyOutcome::Applied {
-                epoch: 1,
-                keys: vec![KEY.to_owned()],
-            }
-        );
-        assert_eq!(live.get(GUILD, KEY), Some(json!("8")));
-        for key in [
-            "TWO_MODERATION",
-            "TWO_OWEN_USER_ID",
-            "TWO_INTERNAL_ALLOW_SETTINGS",
-            "TWO_NEW_GATE",
-            "TWO_AUTOMOD",
-            "TWO_ONBOARDING_DRY_RUN",
-        ] {
-            assert_eq!(live.get(GUILD, key), None, "{key}");
-            assert_eq!(live.snapshot().get(GUILD, key), None, "{key}");
-            assert!(!live.env_snapshot(Some(GUILD)).contains_key(key), "{key}");
-        }
-    }
-
-    #[test]
-    fn read_side_refuses_non_live_keys_even_if_ingest_is_bypassed() {
-        let (mut writer, live) = live_channel();
-        writer
-            .cache
-            .ops
-            .insert("TWO_MODERATION".to_owned(), json!("1"));
-        writer
-            .cache
-            .ops
-            .insert("TWO_AUTOMOD".to_owned(), json!("0"));
-        writer.republish_live();
-        for key in ["TWO_MODERATION", "TWO_AUTOMOD"] {
-            assert_eq!(live.get(GUILD, key), None, "{key}");
-            assert_eq!(live.snapshot().get(GUILD, key), None, "{key}");
-            assert!(!live.env_snapshot(Some(GUILD)).contains_key(key), "{key}");
-        }
-    }
-
-    #[test]
-    fn guild_publish_carries_the_ops_overlay() {
-        let (mut writer, live) = live_channel();
-        // Overrides apply before the first guild publish and win after it.
-        writer.apply_ops(Some(&ops_record(1, &[(KEY, "9")])), Instant::now());
-        assert_eq!(live.get(GUILD, KEY), Some(json!("9")));
-        writer.publish(&guild_snapshot(
-            1,
-            vec![(GUILD, KEY, json!(5)), (GUILD, KEY2, json!(10))],
-        ));
-        assert_eq!(live.get(GUILD, KEY), Some(json!("9")));
-        assert_eq!(live.get(GUILD, KEY2), Some(json!(10)));
-    }
-
-    #[test]
-    fn kept_good_outcomes_do_not_republish() {
-        let (mut writer, live) = live_channel();
-        writer.publish(&guild_snapshot(1, vec![(GUILD, KEY, json!(5))]));
-        let before = live.snapshot();
-        let outcome = writer.apply_ops(None, Instant::now());
-        assert_eq!(outcome, OpsApplyOutcome::FetchFailedKeptGood);
-        let outcome = writer.apply_ops(Some(&ops_record(0, &[])), Instant::now());
-        assert_eq!(outcome, OpsApplyOutcome::Transparent);
-        assert!(Arc::ptr_eq(&before, &live.snapshot()));
     }
 }

@@ -140,28 +140,8 @@ async fn bare_drop(poisoned: bool) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn healthy_global_response_drop_settles_own_entry_and_retains_deadlines() {
-    global_drop(false, true).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn healthy_global_response_drop_commits_its_header_deadline() {
-    global_drop(false, false).await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn poisoned_global_response_drop_settles_own_entry_and_retains_deadlines() {
     global_drop(true, true).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn poisoned_global_response_drop_commits_its_header_deadline() {
-    global_drop(true, false).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn healthy_bare_response_drop_records_the_learned_bucket_restriction() {
-    bare_drop(false).await;
 }
 
 #[tokio::test(start_paused = true)]

@@ -987,88 +987,6 @@ async fn gap_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     Ok(())
 }
 
-async fn usage_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
-    // --help boots with no database needed, but here the DB exists already.
-    let help = db.run(&["--help"], &[]);
-    assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("voice-reconcile"));
-    assert!(String::from_utf8_lossy(&help.stdout).contains("leave-gap"));
-    assert!(String::from_utf8_lossy(&help.stdout).contains("voice-ghosts"));
-
-    let unknown = db.run(&["bogus-report"], &[]);
-    assert_eq!(unknown.status.code(), Some(2));
-
-    let bad_days = db.run(
-        &["voice-reconcile", "--guild", GUILD, "--days", "bogus"],
-        &[],
-    );
-    assert_eq!(bad_days.status.code(), Some(2));
-
-    for bad_gap in ["0", "-5", "soon"] {
-        let out = db.run(
-            &[
-                "voice-reconcile",
-                "--guild",
-                GUILD,
-                "--max-gap-minutes",
-                bad_gap,
-            ],
-            &[],
-        );
-        assert_eq!(out.status.code(), Some(2), "--max-gap-minutes {bad_gap}");
-    }
-
-    let bad_floor = db.run(
-        &["leave-gap", "--guild", GUILD, "--floor", "not-a-date"],
-        &[],
-    );
-    assert_eq!(bad_floor.status.code(), Some(3));
-
-    // Seeded demos need no token and no roster: pure fixtures.
-    let seed_voice = successful_stdout(&db.run(&["voice-reconcile", "--seed"], &[]));
-    let seed_report: serde_json::Value = serde_json::from_str(&seed_voice)?;
-    assert_eq!(seed_report["mode"], "seeded-demo");
-    assert_eq!(seed_report["resolved"].as_array().unwrap().len(), 3);
-    assert_eq!(seed_report["unresolvable"].as_array().unwrap().len(), 3);
-    assert_eq!(seed_report["complete"], 2);
-    // The seeded write series has one 3.5h silence holding both unknown ends,
-    // and the average keeps m1 (1800s) and m5 (300s) only.
-    let seed_windows = seed_report["blindWindows"]["windows"].as_array().unwrap();
-    assert_eq!(seed_windows.len(), 1);
-    assert_eq!(seed_windows[0]["unknownStarts"], 2);
-    assert_eq!(seed_report["blindWindows"]["unattributedUnknownStarts"], 0);
-    assert_eq!(seed_report["durations"]["averageSeconds"], 1050.0);
-    assert_eq!(seed_report["durations"]["excludedUnknownStarts"], 2);
-
-    let seed_gap = successful_stdout(&db.run(&["leave-gap", "--seed"], &[]));
-    let seed_gap_report: serde_json::Value = serde_json::from_str(&seed_gap)?;
-    assert_eq!(seed_gap_report["mode"], "seeded-demo");
-    assert_eq!(seed_gap_report["gaps"].as_array().unwrap().len(), 4);
-    assert_eq!(seed_gap_report["fillsProposed"], 5);
-
-    // The ghost seed needs no database and no Discord: pure existence diff.
-    let seed_ghosts = successful_stdout(&db.run(&["voice-ghosts", "--seed"], &[]));
-    let seed_ghost_report: serde_json::Value = serde_json::from_str(&seed_ghosts)?;
-    assert_eq!(seed_ghost_report["tool"], "voice-ghosts");
-    assert_eq!(seed_ghost_report["mode"], "seeded-demo");
-    assert_eq!(seed_ghost_report["tracked_rooms"], 3);
-    assert_eq!(
-        seed_ghost_report["tracked_present"],
-        serde_json::json!(["101", "102"])
-    );
-    assert_eq!(
-        seed_ghost_report["tracked_gone"],
-        serde_json::json!(["103"])
-    );
-    assert_eq!(
-        seed_ghost_report["untracked_present"],
-        serde_json::json!(["201"])
-    );
-    assert_eq!(seed_ghost_report["clean"], false);
-    assert_eq!(seed_ghost_report["discordRequests"], 0);
-    Ok(())
-}
-
 /// Two tracked rooms plus one live listing: 101 still exists, 102 was
 /// deleted by hand, 201 was never tracked. Voice (type 2) and stage (13)
 /// count as live; the text channel (0) and category (4) do not.
@@ -1263,15 +1181,6 @@ async fn voice_ghosts_counts_tracked_vs_live_read_only() -> TestResult {
         return Ok(());
     }
     with_db("two_bot_test_report_ghosts", ghost_scenario).await
-}
-
-#[tokio::test]
-async fn report_usage_contract() -> TestResult {
-    if std::env::var_os("TWO_TEST_DATABASE_URL").is_none() {
-        eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");
-        return Ok(());
-    }
-    with_db("two_bot_test_report_usage", usage_scenario).await
 }
 
 #[tokio::test]

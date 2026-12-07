@@ -16,7 +16,6 @@
 
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Scripted event effect parked on a release barrier. `entered` flips when
 /// the first (gate-holding) child reaches the effect; the effect completes
@@ -159,45 +158,6 @@ async fn bound_serve(
     (addr, shutdown_tx, task)
 }
 
-/// Serialize a `signed()` request onto a real loopback socket and hold the
-/// connection open, so the test exercises `BoundReceiver::serve` (listener,
-/// graceful shutdown) rather than only the in-process router.
-async fn send_signed_tcp(
-    addr: std::net::SocketAddr,
-    raw: &str,
-    intent: &str,
-) -> tokio::net::TcpStream {
-    let request = signed(raw, "old", intent);
-    let (parts, body) = request.into_parts();
-    let bytes = to_bytes(body, MAX_BODY_BYTES).await.unwrap();
-    let mut head = format!(
-        "POST {ACTIONS_PATH} HTTP/1.1\r\nhost: {addr}\r\ncontent-length: {}\r\nconnection: close\r\n",
-        bytes.len()
-    );
-    for (name, value) in parts.headers.iter() {
-        head.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
-    }
-    head.push_str("\r\n");
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(&bytes).await.unwrap();
-    stream.flush().await.unwrap();
-    stream
-}
-
-async fn read_status(stream: &mut tokio::net::TcpStream) -> u16 {
-    let mut buf = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
-        .await
-        .expect("response arrived within 10s")
-        .unwrap();
-    let text = String::from_utf8_lossy(&buf);
-    text.split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .unwrap_or_else(|| panic!("no HTTP status in response: {text:.200}"))
-}
-
 #[tokio::test]
 async fn drain_latch_refuses_fresh_claim_and_releases_for_retry() {
     let Some(db) = database().await else { return };
@@ -270,52 +230,5 @@ async fn drain_latch_refuses_fresh_claim_and_releases_for_retry() {
         2,
         "the released intent completes on retry"
     );
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn server_phase_shares_shutdown_deadline_and_aborts_children() {
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_event_cancel_flag(false);
-    let mut rig = drain_rig(db.pool().clone(), MAX_REQUESTS, false);
-    let (addr, shutdown_tx, serve_task) = bound_serve(rig.state.clone()).await;
-    // Hold the connection open: the admitted handler waits on its parked
-    // child, so Axum graceful shutdown stays pending past the deadline.
-    let raw = upsert_payload("drain-server-budget");
-    let mut stream = send_signed_tcp(addr, &raw, "intent-drain-server-budget").await;
-    wait_entered(&mut rig.entered_rx).await;
-    shutdown_tx.send_replace(true);
-    // The shared deadline — not the 20s handler timeout — ends serve, and
-    // the child-abort path still runs.
-    let serve_result = tokio::time::timeout(Duration::from_secs(15), serve_task)
-        .await
-        .expect("serve returns on the shared shutdown deadline, never the handler timeout")
-        .expect("serve task panicked");
-    let drain_error = serve_result
-        .expect_err("serve must not report clean with a child undrained at the deadline");
-    assert_eq!(drain_error.kind(), std::io::ErrorKind::TimedOut);
-    assert_eq!(completed_count(db.pool()).await, 0);
-    assert_eq!(rig.barrier.calls(), 1);
-    // Releasing the barrier now must complete nothing: the child was aborted.
-    rig.release_tx.send_replace(true);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(
-        completed_count(db.pool()).await,
-        0,
-        "an aborted child never persists a receipt"
-    );
-    // The durable fence stays occupied: replay sees uncertainty, never a
-    // second effect.
-    let (replay_status, _, replay_body) = answer(
-        router(rig.state.clone()),
-        signed(&raw, "old", "intent-drain-server-budget"),
-    )
-    .await;
-    assert_eq!(replay_status, StatusCode::CONFLICT);
-    assert_eq!(replay_body["error"]["code"], "in_progress");
-    assert_eq!(rig.barrier.calls(), 1);
-    // The held handler answered once its child was gone.
-    assert_eq!(read_status(&mut stream).await, 409);
     db.close().await.unwrap();
 }

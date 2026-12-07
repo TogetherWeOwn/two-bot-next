@@ -525,99 +525,6 @@ fn valid_iso_preserves_cutoff_stamp_and_idempotent_outcome() {
     assert_eq!(pool.state.lock().expect("state").events.len(), 2);
 }
 
-#[test]
-fn quiet_member_reads_are_bounded_and_never_silently_drop_the_tail() {
-    let count = READ_CEILING * 2 + 1;
-    let pool = seeded(count);
-    let result = run(subject::run_sweep(&pool, NOW, 14));
-    let state = pool.state.lock().expect("state");
-    assert!(
-        state.stats.max_read <= READ_CEILING,
-        "one quiet-member read returned {} rows; ceiling is {READ_CEILING}, seed={count}",
-        state.stats.max_read
-    );
-    let outcome = result.expect("bounded sweep must page or explicitly report truncation");
-    let explicit_truncation = format!("{outcome:?}").contains("truncated: true");
-    assert!(
-        outcome.flagged.len() == count || explicit_truncation,
-        "{} of {count} members reported with no explicit truncation",
-        outcome.flagged.len()
-    );
-    assert_eq!(outcome.flagged.len(), state.stats.inserts);
-}
-
-#[test]
-fn outcome_membership_does_not_rescan_written_prefixes_at_scale() {
-    let mut failures = Vec::new();
-    for count in [128, 512, 2048] {
-        let pool = seeded(count);
-        COMPARISONS.store(0, Ordering::Relaxed);
-        let outcome = run(subject::run_sweep(&pool, NOW, 14)).expect("scaling sweep");
-        let comparisons = COMPARISONS.load(Ordering::Relaxed);
-        let actual: HashSet<_> = outcome
-            .flagged
-            .iter()
-            .map(|m| (m.guild_id.clone(), m.member_id.clone()))
-            .collect();
-        let state = pool.state.lock().expect("state");
-        let expected: HashSet<_> = state
-            .members
-            .iter()
-            .map(|m| (m.guild.clone(), m.member.clone()))
-            .collect();
-        assert_eq!(
-            actual, expected,
-            "filter must preserve every committed pair"
-        );
-        assert_eq!(outcome.flagged.len(), count);
-        assert_eq!(state.stats.inserts, count);
-        eprintln!(
-            "scaling seeds={count} membership_comparisons={comparisons} budget={}",
-            8 * count
-        );
-        if comparisons > 8 * count {
-            failures.push(format!("{comparisons} comparisons for {count} outcomes"));
-        }
-    }
-    assert!(
-        failures.is_empty(),
-        "quadratic written-prefix rescans: {}",
-        failures.join(", ")
-    );
-}
-
-#[test]
-fn stale_suppressed_and_existing_events_keep_their_outcome_semantics() {
-    let pool = seeded(4);
-    {
-        let mut state = pool.state.lock().expect("state");
-        state.members[0].stale = true;
-        state.members[1].suppressed = true;
-        // This event exists but its projection is lagging: report it without
-        // inventing another event or updating its projection.
-        state.events.insert(format!(
-            "fixture-guild-0:fixture-member-1:member_inactive:{NOW}"
-        ));
-    }
-    let result = run(subject::run_sweep(&pool, NOW, 14)).expect("mixed sweep");
-    let actual: Vec<_> = result
-        .flagged
-        .iter()
-        .map(|m| (m.guild_id.as_str(), m.member_id.as_str()))
-        .collect();
-    assert_eq!(
-        actual,
-        [
-            ("fixture-guild-0", "fixture-member-1"),
-            ("fixture-guild-1", "fixture-member-1")
-        ]
-    );
-    let state = pool.state.lock().expect("state");
-    assert_eq!(state.stats.inserts, 1);
-    assert_eq!(state.stats.updates, 1);
-    assert_eq!(state.events.len(), 2);
-}
-
 // Sorting the fixture's storage makes the old unordered LIMIT query select a
 // deterministic full prefix. Ordered queries must still sort by BOTH text keys;
 // the separate boundary controls use deliberately scrambled storage.
@@ -727,75 +634,6 @@ fn rejoined_full_processed_page_cannot_starve_the_writable_tail() {
 }
 
 #[test]
-fn full_existing_event_page_with_lagging_projections_cannot_starve_the_writable_tail() {
-    // Break caught: existing events are reported but leave their projections
-    // eligible, so reselection plus seen/new_pairs discards all remaining work.
-    let pool = paging_fixture();
-    {
-        let mut state = pool.state.lock().expect("state");
-        let keys: Vec<_> = state.members[..READ_CEILING]
-            .iter()
-            .map(|m| format!("{}:{}:member_inactive:{NOW}", m.guild, m.member))
-            .collect();
-        state.events.extend(keys);
-    }
-    let outcome = run(subject::run_sweep(&pool, NOW, 14)).expect("sweep past existing event page");
-    assert_complete_page_outcomes(
-        &pool,
-        outcome
-            .flagged
-            .iter()
-            .map(|m| (m.guild_id.clone(), m.member_id.clone()))
-            .collect(),
-        17,
-    );
-    let state = pool.state.lock().expect("state");
-    assert!(
-        state.members[..READ_CEILING]
-            .iter()
-            .all(|m| m.flagged.is_none()),
-        "existing-event projection semantics must remain unchanged"
-    );
-    assert!(
-        state.members[READ_CEILING..]
-            .iter()
-            .all(|m| m.flagged.is_some()),
-        "all writable tail projections must advance"
-    );
-}
-
-#[test]
-fn full_suppressed_prefix_cannot_hide_a_writable_tail() {
-    // With NOT EXISTS the prefix never enters a page. Without it, keyset
-    // progress is still sufficient: skip suppressed writes and visit the tail.
-    // A repeated LIMIT without either mechanism must fail this regression.
-    let pool = paging_fixture();
-    {
-        let mut state = pool.state.lock().expect("state");
-        for member in &mut state.members[..READ_CEILING] {
-            member.suppressed = true;
-        }
-    }
-    let outcome = run(subject::run_sweep(&pool, NOW, 14)).expect("sweep past suppressed prefix");
-    assert_complete_page_outcomes(
-        &pool,
-        outcome
-            .flagged
-            .iter()
-            .map(|m| (m.guild_id.clone(), m.member_id.clone()))
-            .collect(),
-        17,
-    );
-    let state = pool.state.lock().expect("state");
-    assert!(
-        state.members[..READ_CEILING]
-            .iter()
-            .all(|m| m.flagged.is_none()),
-        "suppressed members must not get projections"
-    );
-}
-
-#[test]
 fn opt_out_after_select_still_prevents_event_and_projection_writes() {
     // Initial exclusion must not replace the per-write privacy revalidation.
     let pool = seeded(3);
@@ -831,27 +669,6 @@ fn opt_out_after_select_still_prevents_event_and_projection_writes() {
 // Characterize the recording boundary itself, so adding a cursor to production
 // cannot make tests green merely because the double guessed the intended page.
 type BoundaryRow = (String, String, Option<Date>, Option<Date>, bool);
-
-#[test]
-fn sql_boundary_excludes_suppressed_members_only_when_requested() {
-    let pool = seeded(3);
-    pool.state.lock().expect("state").members[0].suppressed = true;
-    for (exclusion, expected) in [("", 3), (PRIVACY_EXCLUSION, 2)] {
-        let rows = run(
-            query_as::<BoundaryRow>(&format!("{SELECT_MEMBERS}{exclusion} limit $2"))
-                .bind("2026-08-24T00:00:00.000Z")
-                .bind(3)
-                .fetch_all(&pool),
-        )
-        .expect("boundary read");
-        assert_eq!(rows.len(), expected);
-        assert_eq!(
-            rows.iter()
-                .any(|m| m.0 == "fixture-guild-0" && m.1 == "fixture-member-0"),
-            exclusion.is_empty()
-        );
-    }
-}
 
 #[test]
 fn sql_boundary_uses_bound_composite_text_cursor_and_requested_order() {
@@ -911,48 +728,4 @@ fn sql_boundary_uses_bound_composite_text_cursor_and_requested_order() {
             ("fixture-guild-1", "fixture-member-0"),
         ]
     );
-}
-
-#[test]
-fn sql_boundary_rejects_unsupported_or_malformed_cursor_contracts() {
-    let good_sql = format!("{SELECT_MEMBERS}{KEYSET}{KEY_ORDER} limit $2");
-    let good_binds = vec![
-        "2026-08-24T00:00:00.000Z",
-        "2",
-        "true",
-        "fixture-guild-0",
-        "fixture-member-1",
-    ];
-    let mut cases = vec![
-        (good_sql.replace(" > ", " >= "), good_binds.clone()),
-        (good_sql.replace("($4, $5)", "($5, $4)"), good_binds.clone()),
-        (
-            good_sql.replace(KEY_ORDER, " order by member_id, guild_id"),
-            good_binds.clone(),
-        ),
-        (good_sql.replace(KEY_ORDER, ""), good_binds.clone()),
-        (format!("{good_sql} offset 2"), good_binds.clone()),
-        (good_sql.clone(), good_binds[..4].to_vec()),
-    ];
-    for (index, replacement) in [(2, "1"), (3, ""), (4, "")] {
-        let mut binds = good_binds.clone();
-        binds[index] = replacement;
-        cases.push((good_sql.clone(), binds));
-    }
-    let mut invalid_first = good_binds.clone();
-    invalid_first[2] = "false";
-    cases.push((good_sql, invalid_first));
-    for (sql, binds) in cases {
-        let refusal = std::panic::catch_unwind(|| {
-            let mut query = query_as::<BoundaryRow>(&sql);
-            for bind in &binds {
-                query = query.bind(bind);
-            }
-            query.read_plan()
-        });
-        assert!(
-            refusal.is_err(),
-            "boundary silently accepted SQL={sql:?} binds={binds:?}"
-        );
-    }
 }

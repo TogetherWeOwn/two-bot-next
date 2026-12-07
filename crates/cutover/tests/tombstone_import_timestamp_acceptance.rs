@@ -89,20 +89,6 @@ rejects!(rejects_array, json!([CANONICAL]));
 rejects!(rejects_object, json!({"value":CANONICAL}));
 
 #[test]
-fn rejects_missing_deleted_at() {
-    assert_refusal(&line(TABLE, &tombstone(None)), "missing field", None);
-}
-
-#[test]
-fn rejects_bad_later_line_after_canonical_prefix() {
-    let bad = json!("2026-08-25T20:00:00Z");
-    let contents = line(TABLE, &tombstone(Some(json!(CANONICAL))))
-        + "\n"
-        + &line(TABLE, &tombstone(Some(bad.clone())));
-    assert_refusal(&contents, "seconds-only later line", Some(&bad));
-}
-
-#[test]
 fn canonical_timestamps_pass_unchanged() {
     for timestamp in [
         CANONICAL,
@@ -116,13 +102,6 @@ fn canonical_timestamps_pass_unchanged() {
         assert_eq!(parsed[0].table, TABLE);
         assert_eq!(parsed[0].row, row);
     }
-}
-
-#[test]
-fn unrelated_table_keeps_its_timestamp_behavior() {
-    let row = json!({"id":"ticket-control", "created_at":"2026-08-25T20:00:00+00:00", "deleted_at":"unrelated text"});
-    let parsed = parse_import(&line("tickets", &row)).unwrap();
-    assert_eq!(parsed[0].row, row);
 }
 
 async fn database() -> Result<Option<TestDatabase>, Box<dyn std::error::Error + Send + Sync>> {

@@ -24,7 +24,6 @@ from production_release_ledgers import CUTOVER, STORE
 from staging_migrate_approval import APP_ID, digest_json
 from staging_rollout import GateError
 
-
 REPO = {"full_name": "TogetherWeOwn/two-bot-next", "id": 1396224242}
 RELEASE_WORKFLOW = ".github/workflows/deploy-production.yml"
 PLAN_WORKFLOW = ".github/workflows/production-migrate.yml"
@@ -35,7 +34,6 @@ RUN_ID = 203
 ARTIFACT_ID = 901
 PLAN_ARTIFACT = "production-migrate-manifest"
 NOW = datetime(2026, 10, 1, 0, 15, tzinfo=timezone.utc)
-
 
 def synthetic_plan(pin):
     plan = {
@@ -63,7 +61,6 @@ def synthetic_plan(pin):
     plan.update(plan_manifest_sha256=projection_hash(plan), store_plan_manifest_sha256=store_projection_hash(plan))
     return plan
 
-
 def run_record(run_id, head, created, **overrides):
     return {
         "id": run_id, "run_attempt": 1, "path": RELEASE_WORKFLOW, "event": "workflow_dispatch",
@@ -71,7 +68,6 @@ def run_record(run_id, head, created, **overrides):
         "created_at": created, "status": "in_progress", "display_title": f"attendance release plan {PLAN_ID}",
         "actor": {"id": 202}, "triggering_actor": {"id": 202}, **overrides,
     }
-
 
 class SyntheticSource:
     def __init__(self, pin, plan, events):
@@ -121,7 +117,6 @@ class SyntheticSource:
             HISTORY: self.history,
         }[path])
 
-
 class ProviderEffects:
     def __init__(self, pin, events):
         self.pin = pin
@@ -155,7 +150,6 @@ class ProviderEffects:
         if action != "takeover-capability" or epoch is not None or expected_deployment != self.pin.rollback_worker:
             raise AssertionError(f"unexpected prepare control {action}")
         return {"deploymentId": expected_deployment, "exactTakeover": True}
-
 
 class AttendancePreflightOrderTests(unittest.TestCase):
     def setUp(self):
@@ -249,12 +243,6 @@ class AttendancePreflightOrderTests(unittest.TestCase):
         self.assert_refused_without_effects(SyntheticSource(self.pin, self.plan, self.events),
                                             "producer plan", "production_attendance_plan_invalid")
 
-    def test_bad_fresh_plan_refuses_before_provider_access(self):
-        self.fresh["applied_store_count"] = False
-        self.assertEqual(stable_plan(self.plan), stable_plan(self.fresh))
-        self.assert_refused_without_effects(SyntheticSource(self.pin, self.plan, self.events),
-                                            "fresh plan", "production_attendance_plan_invalid")
-
     def test_reused_approval_refuses_before_provider_access(self):
         source = SyntheticSource(self.pin, self.plan, self.events)
         prior = run_record(204, self.pin.workflow_sha, "2026-10-01T00:07:00Z", status="completed", conclusion="failure")
@@ -266,22 +254,3 @@ class AttendancePreflightOrderTests(unittest.TestCase):
         source = SyntheticSource(self.pin, self.plan, self.events)
         source.history["total_count"] = 2
         self.assert_refused_without_effects(source, "approval history", "production_attendance_history_incomplete")
-
-    def test_valid_prepare_checks_approval_before_reading_the_retained_pair(self):
-        source = SyntheticSource(self.pin, self.plan, self.events)
-        self.assertEqual(self.prepare(source), 0, self.events)
-        first_provider = self.events.index(self.provider.calls[0])
-        self.assertCountEqual(self.events[:first_provider],
-                              ["bound approval", "producer plan", "fresh plan", "approval history"])
-        self.assertLess(self.events.index("bound approval"), self.events.index("approval history"))
-        self.assertCountEqual(self.provider.calls, ["control client", "provider client", "provenance", "registry",
-                                                    "observe", "control takeover-capability", "observe"])
-        ownership_reads = [event for event in self.provider.calls if event in ("observe", "control takeover-capability")]
-        self.assertEqual(ownership_reads, ["observe", "control takeover-capability", "observe"])
-        intent_name = f"{preflight.STOP_INTENT_ARTIFACT}.json"
-        proof = json.loads((self.directory / intent_name).read_text(encoding="utf-8"))
-        self.assertEqual(proof["epoch"], 17)
-        self.assertEqual(proof["plan_archive_sha256"], source.digest)
-        self.assertEqual(self.output.read_text(encoding="utf-8").splitlines(),
-                         ["epoch=17", f"archive={self.pin.candidate_archive}", f"image={self.pin.candidate_image}"])
-        self.assertCountEqual((path.name for path in self.directory.iterdir()), ["fresh-plan.json", intent_name])

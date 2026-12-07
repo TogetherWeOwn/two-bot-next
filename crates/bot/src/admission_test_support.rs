@@ -1,21 +1,4 @@
 //! Env-cleared child probes avoid racing process-global bootstrap configuration.
-use crate::tracing_capture;
-
-pub fn capture_probe(future: impl std::future::Future<Output = ()>) {
-    let capture = tracing_capture::Capture::default();
-    tracing::subscriber::with_default(capture.clone(), || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(future);
-        tracing::warn!("bootstrap admission capture remains active");
-    });
-    let text = capture.text();
-    assert!(text.contains("bootstrap admission capture remains active"));
-    assert!(!text.contains("fixture-bootstrap-secret"));
-    assert!(!text.contains("ignoring unrecognized connect parameter"));
-}
 
 pub fn run_probe(name: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())

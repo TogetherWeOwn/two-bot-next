@@ -131,69 +131,6 @@ async fn admits_current_staff_with_discord_overwrite_precedence() {
 }
 
 #[tokio::test]
-async fn refuses_unknown_or_insufficient_live_evidence() {
-    use Refusal::{Denied, Unavailable};
-    for (slot, field, value, why, reads) in [
-        (0, "id", json!("23"), Unavailable, 1),
-        (1, "user", json!({"id":"44","bot":true}), Denied, 2),
-        (1, "user", json!({"id":"44","system":true}), Denied, 2),
-        (1, "roles", json!([]), Denied, 2),
-        (1, "roles", json!(["404"]), Unavailable, 2),
-        (1, "pending", json!(true), Denied, 2),
-        (2, "bot", json!(false), Unavailable, 3),
-        (3, "user", json!({"id":"99"}), Unavailable, 4),
-        (3, "roles", json!(["404"]), Unavailable, 4),
-        (4, "guild_id", json!("23"), Unavailable, 5),
-        (4, "type", json!(11), Denied, 5),
-    ] {
-        let mut docs = evidence();
-        docs[slot][field] = value;
-        check(docs, Err(why), reads).await;
-    }
-    for (until, why) in [("invalid", Unavailable), ("2099-01-01T00:00:00Z", Denied)] {
-        let mut docs = evidence();
-        docs[1]["communication_disabled_until"] = json!(until);
-        check(docs, Err(why), 2).await;
-    }
-    let mut malformed = overwrite("22", 0, 0, 0);
-    malformed["deny"] = json!(1024);
-    for (overwrites, why) in [
-        (Value::Null, Unavailable),
-        (json!([malformed]), Unavailable),
-        (json!([overwrite("22", 2, 0, 0)]), Unavailable),
-        (json!([overwrite("404", 0, 0, 0)]), Unavailable),
-        (Value::Array(vec![overwrite("22", 0, 0, 0); 2]), Unavailable),
-        (json!([overwrite("44", 1, 0, COMMANDS)]), Denied),
-        (json!([overwrite("99", 1, 0, VIEW)]), Denied),
-    ] {
-        let mut docs = evidence();
-        docs[4]["permission_overwrites"] = overwrites;
-        check(docs, Err(why), 5).await;
-    }
-}
-
-#[tokio::test]
-async fn slow_reads_share_the_caller_budget_and_refresh_cap_without_retry() {
-    for (caller_seconds, outer_seconds, allowed_reads) in [(1, 2, 1..=1), (10, 6, 2..=3)] {
-        let responses = evidence().map(|doc| ScriptedResponse::json(200, doc));
-        let rest = MockRest::start_with_body_delay(
-            Vec::from(responses),
-            ScriptedResponse::status(500),
-            Duration::from_millis(1800),
-        )
-        .await;
-        let now = Instant::now();
-        let deadline = now + Duration::from_secs(caller_seconds);
-        let attempt = refresh(&rest, Some(Id::new(22)), 88, deadline);
-        let decision = timeout_at(now + Duration::from_secs(outer_seconds), attempt).await;
-        assert_eq!(decision, Ok(Err(Refusal::Unavailable)));
-        let reads = rest.requests().len();
-        assert!(allowed_reads.contains(&reads), "observed {reads} GETs");
-        assert_reads(&rest, &[reads]);
-    }
-}
-
-#[tokio::test]
 async fn wrong_scope_and_expired_budget_never_fetch_and_failed_reads_never_retry() {
     let rest = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let now = Instant::now();

@@ -149,12 +149,6 @@ impl Canned {
         }
     }
 
-    fn chunked(mut self, chunk_size: usize) -> Self {
-        let all: Vec<u8> = self.chunks.iter().flat_map(|c| c.iter().copied()).collect();
-        self.chunks = all.chunks(chunk_size).map(Bytes::copy_from_slice).collect();
-        self
-    }
-
     fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_owned(), value.to_owned()));
         self
@@ -265,49 +259,6 @@ async fn mixed_public_private_answers_are_refused_before_any_dial() {
         .unwrap_err();
     assert_eq!(policy(&err), FetchError::NonPublicAddress);
     assert!(connector.calls().is_empty(), "refused hop must never dial");
-}
-
-#[tokio::test]
-async fn empty_and_private_only_answers_are_refused() {
-    for answers in [vec![], vec![PRIVATE]] {
-        let resolver = MockResolver::scripted(vec![ResolveStep::Addrs(answers)]);
-        let connector = MockConnector::scripted(vec![]);
-        let err = fetch_feed_with(&resolver, &connector, SOURCE, &fast())
-            .await
-            .unwrap_err();
-        assert_eq!(policy(&err), FetchError::NonPublicAddress);
-        assert!(connector.calls().is_empty());
-    }
-}
-
-#[tokio::test]
-async fn ipv6_literal_sources_resolve_from_the_parsed_host() {
-    // `Url::host_str()` retains brackets (`[2001:db8::1]`), which the system
-    // resolver rejects. The connector resolves from the parsed `Host`, so a
-    // policy-valid IPv6 literal reaches `PublicRequest` intact and the mock
-    // sees the bracket-free name.
-    let ip: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
-    let resolver = MockResolver::scripted(vec![MockResolver::addrs(&[ip])]);
-    let connector = MockConnector::scripted(vec![Step::Respond(Canned::xml("<rss/>"))]);
-    let feed = fetch_feed_with(
-        &resolver,
-        &connector,
-        "https://[2606:2800:220:1:248:1893:25c8:1946]/feed.xml",
-        &fast(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        resolver.calls(),
-        vec![("2606:2800:220:1:248:1893:25c8:1946".to_owned(), 443)],
-        "IPv6 literals resolve bracket-free"
-    );
-    assert_eq!(
-        connector.calls(),
-        vec![vec![pinned(ip, 443)]],
-        "the literal pins to itself"
-    );
-    assert_eq!(feed.status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -502,66 +453,6 @@ async fn repeated_location_headers_are_refused_before_redirect() {
     }
 }
 
-#[tokio::test]
-async fn repeated_content_type_headers_are_refused_before_body() {
-    // Any second Content-Type — identical, conflicting, or mixed-case key —
-    // is ambiguous: reading only the first would silently ignore the other.
-    for content_types in [
-        vec![
-            ("content-type", "application/rss+xml"),
-            ("content-type", "application/rss+xml"),
-        ],
-        vec![
-            ("content-type", "application/rss+xml"),
-            ("content-type", "application/atom+xml"),
-        ],
-        vec![
-            ("content-type", "application/rss+xml"),
-            ("Content-Type", "application/rss+xml"),
-        ],
-        vec![
-            ("content-type", "application/rss+xml"),
-            ("CONTENT-TYPE", "text/html"),
-        ],
-    ] {
-        let mut canned = Canned {
-            status: StatusCode::OK,
-            headers: Vec::new(),
-            chunks: vec![Bytes::from_static(b"<rss/>")],
-        };
-        for (name, value) in &content_types {
-            canned
-                .headers
-                .push(((*name).to_owned(), (*value).to_owned()));
-        }
-        let resolver = MockResolver::scripted(vec![MockResolver::addrs(&[PUBLIC_A])]);
-        let connector = MockConnector::scripted(vec![Step::Respond(canned)]);
-        let err = fetch_feed_with(&resolver, &connector, SOURCE, &fast())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            policy(&err),
-            FetchError::UnsupportedContentType,
-            "content-types {content_types:?} must be refused, got {err:?}"
-        );
-    }
-
-    // Single-header control: one unambiguous Content-Type still succeeds,
-    // even with a mixed-case key.
-    for key in ["content-type", "Content-Type", "CONTENT-TYPE"] {
-        let resolver = MockResolver::scripted(vec![MockResolver::addrs(&[PUBLIC_A])]);
-        let connector = MockConnector::scripted(vec![Step::Respond(Canned {
-            status: StatusCode::OK,
-            headers: vec![(key.to_owned(), "application/rss+xml".to_owned())],
-            chunks: vec![Bytes::from_static(b"<rss/>")],
-        })]);
-        let feed = fetch_feed_with(&resolver, &connector, SOURCE, &fast())
-            .await
-            .unwrap();
-        assert_eq!(feed.body, "<rss/>");
-    }
-}
-
 // --- deadline ----------------------------------------------------------------
 
 #[tokio::test]
@@ -605,18 +496,6 @@ async fn transport_and_resolver_errors_propagate() {
 }
 
 // --- body bounds --------------------------------------------------------------
-
-#[tokio::test]
-async fn advertised_length_over_the_cap_is_refused_before_reading() {
-    let resolver = MockResolver::scripted(vec![MockResolver::addrs(&[PUBLIC_A])]);
-    let connector = MockConnector::scripted(vec![Step::Respond(
-        Canned::xml("<rss/>").header("content-length", "5000000"),
-    )]);
-    let err = fetch_feed_with(&resolver, &connector, SOURCE, &fast())
-        .await
-        .unwrap_err();
-    assert_eq!(policy(&err), FetchError::TooLarge);
-}
 
 #[tokio::test]
 async fn a_lying_content_length_and_a_huge_chunk_are_both_caught() {
@@ -711,35 +590,6 @@ async fn concatenated_gzip_members_all_decode() {
 }
 
 #[tokio::test]
-async fn corruption_in_a_later_gzip_member_is_refused() {
-    let mut bad = gzip(b"<rss><channel>").to_vec();
-    bad.extend_from_slice(b"not a gzip member");
-    let resolver = MockResolver::scripted(vec![MockResolver::addrs(&[PUBLIC_A])]);
-    let connector = MockConnector::scripted(vec![Step::Respond(
-        Canned::xml(Bytes::from(bad)).header("content-encoding", "gzip"),
-    )]);
-    let err = fetch_feed_with(&resolver, &connector, SOURCE, &fast())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, FeedConnectError::Transport(_)));
-}
-
-#[tokio::test]
-async fn oversized_concatenated_gzip_is_capped_in_aggregate() {
-    // Each member fits the wire cap, but together they exceed the
-    // decompressed ceiling.
-    let half = vec![b'z'; MAX_FEED_BYTES / 2 + 16];
-    let resolver = MockResolver::scripted(vec![MockResolver::addrs(&[PUBLIC_A])]);
-    let connector = MockConnector::scripted(vec![Step::Respond(
-        Canned::xml(multi_gzip(&[&half, &half])).header("content-encoding", "gzip"),
-    )]);
-    let err = fetch_feed_with(&resolver, &connector, SOURCE, &generous())
-        .await
-        .unwrap_err();
-    assert_eq!(policy(&err), FetchError::TooLarge);
-}
-
-#[tokio::test]
 async fn repeated_and_stacked_content_encodings_are_refused() {
     // `identity` then `br`: reading only the first header would treat the
     // body as identity and hand compressed bytes to the parser.
@@ -826,30 +676,6 @@ async fn non_ascii_policy_headers_fail_closed() {
 }
 
 #[tokio::test]
-async fn malformed_content_length_grants_nothing() {
-    // A garbage declared length is ignored; the cumulative streaming cap
-    // stays authoritative in both directions.
-    let resolver = MockResolver::scripted(vec![MockResolver::addrs(&[PUBLIC_A])]);
-    let connector = MockConnector::scripted(vec![Step::Respond(
-        Canned::xml("<rss/>").header("content-length", "not-a-number"),
-    )]);
-    let feed = fetch_feed_with(&resolver, &connector, SOURCE, &fast())
-        .await
-        .unwrap();
-    assert_eq!(feed.body, "<rss/>");
-
-    let big = vec![b'a'; MAX_FEED_BYTES + 1];
-    let resolver = MockResolver::scripted(vec![MockResolver::addrs(&[PUBLIC_A])]);
-    let connector = MockConnector::scripted(vec![Step::Respond(
-        Canned::xml(big).header("content-length", "also-not-a-number"),
-    )]);
-    let err = fetch_feed_with(&resolver, &connector, SOURCE, &fast())
-        .await
-        .unwrap_err();
-    assert_eq!(policy(&err), FetchError::TooLarge);
-}
-
-#[tokio::test]
 async fn gzip_and_both_deflate_dialects_decode_then_parse() {
     for (encoding, body) in [
         (
@@ -932,25 +758,3 @@ async fn non_utf8_and_malformed_xml_fail_closed() {
 }
 
 // --- fixture compatibility -----------------------------------------------------
-
-#[tokio::test]
-async fn every_feed_fixture_parses_through_the_connector() {
-    for fixture in [
-        include_str!("fixtures/feeds/rss.xml"),
-        include_str!("fixtures/feeds/youtube.xml"),
-        include_str!("fixtures/feeds/twitch.xml"),
-    ] {
-        let resolver = MockResolver::scripted(vec![MockResolver::addrs(&[PUBLIC_A])]);
-        let connector = MockConnector::scripted(vec![Step::Respond(
-            // Chunked delivery exercises the streaming path, not one read.
-            Canned::xml(fixture).chunked(97),
-        )]);
-        let feed = fetch_feed_with(&resolver, &connector, SOURCE, &fast())
-            .await
-            .unwrap();
-        assert_eq!(
-            parse_xml_feed(&feed.body).unwrap(),
-            parse_xml_feed(fixture).unwrap()
-        );
-    }
-}

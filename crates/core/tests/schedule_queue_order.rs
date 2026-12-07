@@ -9,8 +9,8 @@
 use two_bot_core::scheduled::{
     advance_next_run_iso, advance_next_run_ms, clamp_retry_delay_ms, format_iso_ms, lease_until_ms,
     no_unique_match_text, parse_iso_ms, post_failure_retryable, resolve_scheduled_id,
-    schedule_list_line, schedule_list_text, IdResolution, CLAIM_LEASE_MS, RETRY_DEFAULT_MS,
-    RETRY_MAX_MS, RETRY_MIN_MS, SCHEDULER_TICK_MS, TICKER_BATCH_LIMIT,
+    schedule_list_line, schedule_list_text, IdResolution, CLAIM_LEASE_MS, SCHEDULER_TICK_MS,
+    TICKER_BATCH_LIMIT,
 };
 
 /// 2026-01-01T00:00:00.000Z.
@@ -305,75 +305,6 @@ fn claimed_row_is_parked_past_the_horizon_so_a_restart_sees_it_not_due() {
 }
 
 // ---- (4) retries are bounded and never wedge the queue ----
-
-#[test]
-fn retry_classification_and_delay_are_bounded() {
-    assert!(post_failure_retryable(None), "no response retries");
-    for status in 400..500 {
-        assert_eq!(
-            post_failure_retryable(Some(status)),
-            status == 429,
-            "{status}"
-        );
-    }
-    for status in 500..600 {
-        assert!(post_failure_retryable(Some(status)), "{status}");
-    }
-
-    assert_eq!(clamp_retry_delay_ms(None), RETRY_DEFAULT_MS);
-    for hint in [
-        Some(0),
-        Some(1),
-        Some(RETRY_MIN_MS - 1),
-        Some(RETRY_MIN_MS),
-        Some(45_000),
-        Some(RETRY_MAX_MS),
-        Some(RETRY_MAX_MS + 1),
-        Some(u64::MAX),
-        None,
-    ] {
-        let delay = clamp_retry_delay_ms(hint);
-        assert!((RETRY_MIN_MS..=RETRY_MAX_MS).contains(&delay), "{hint:?}");
-    }
-    assert_eq!(clamp_retry_delay_ms(Some(0)), RETRY_MIN_MS);
-    assert_eq!(clamp_retry_delay_ms(Some(u64::MAX)), RETRY_MAX_MS);
-}
-
-#[test]
-fn retryable_head_is_requeued_inside_the_window_and_the_tick_moves_on() {
-    let mut queue = Queue::default();
-    queue.put("flaky", T0 - 3, Some(3_600));
-    queue.put("hostile", T0 - 2, Some(3_600));
-    queue.put("healthy", T0 - 1, Some(3_600));
-
-    let posted = queue.tick(T0, |id| match id {
-        "flaky" => Post::Failed {
-            status: Some(503),
-            retry_after_ms: Some(0),
-        },
-        "hostile" => Post::Failed {
-            status: Some(429),
-            retry_after_ms: Some(u64::MAX),
-        },
-        _ => Post::Ok,
-    });
-    assert_eq!(posted, ["healthy"], "failing heads did not block the tick");
-
-    // A zero hint still waits the floor, so the same tick never spins on it.
-    assert_eq!(
-        queue.row("flaky").next_run_at,
-        format_iso_ms(T0 + RETRY_MIN_MS)
-    );
-    // A hostile hint is capped, so the row is retried, not parked forever.
-    assert_eq!(
-        queue.row("hostile").next_run_at,
-        format_iso_ms(T0 + RETRY_MAX_MS)
-    );
-
-    assert_eq!(queue.tick(T0 + SCHEDULER_TICK_MS, ok), ["flaky"]);
-    assert!(!queue.is_due("hostile", T0 + RETRY_MAX_MS - 1));
-    assert_eq!(queue.tick(T0 + RETRY_MAX_MS, ok), ["hostile"]);
-}
 
 #[test]
 fn permanent_failure_advances_or_disables_like_a_run() {

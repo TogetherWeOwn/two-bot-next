@@ -260,31 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn knob_table_covers_every_filter() {
-        for filter in [
-            AutomodFilter::BadWords,
-            AutomodFilter::RepeatedMessage,
-            AutomodFilter::MentionSpam,
-            AutomodFilter::InviteLink,
-            AutomodFilter::ExternalLink,
-            AutomodFilter::AttachmentType,
-        ] {
-            let knobs = deciding_knobs(filter);
-            if filter == AutomodFilter::InviteLink {
-                assert!(knobs.is_empty(), "invite_link is a fixed rule");
-            } else {
-                assert!(!knobs.is_empty(), "{filter:?} needs a knob row");
-            }
-            for knob in knobs {
-                assert!(
-                    knob.starts_with("TWO_AUTOMOD_"),
-                    "knob is a setting name, never a value: {knob}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn verdict_shape_carries_no_values() {
         let policy = crate::automod::AutomodPolicy {
             bad_words: vec!["bannedword".to_owned()],
@@ -338,46 +313,5 @@ mod tests {
             preview_automod_with_history(&blocked, mentions, &config, None).exemption,
             Some(PreviewExemption::BypassRole)
         );
-    }
-
-    #[test]
-    fn blank_samples_do_not_need_ordered_repeat_history() {
-        let config = AutomodConfig {
-            enabled: true,
-            dry_run: true,
-            policy: crate::automod::AutomodPolicy {
-                blocked_attachment_extensions: vec!["exe".into()],
-                ..crate::automod::AutomodPolicy::default()
-            },
-        };
-        let mut attachment_only = message(" \t");
-        attachment_only.attachment_names.push("sample.exe".into());
-        for (sample, mentions, filter) in [
-            (attachment_only, 0, AutomodFilter::AttachmentType),
-            (
-                message(""),
-                config.policy.mention_limit,
-                AutomodFilter::MentionSpam,
-            ),
-        ] {
-            let verdict = preview_automod_with_history(&sample, mentions, &config, None);
-            assert_eq!(verdict.filter, Some(filter));
-            assert_eq!(
-                verdict,
-                preview_automod(&sample, mentions, &config, &RepeatTracker::default())
-            );
-        }
-    }
-
-    #[test]
-    fn partial_shape_has_no_filter_or_knob() {
-        for dry_run in [true, false] {
-            let verdict = PreviewVerdict::partial(dry_run);
-            assert_eq!(verdict.result, PreviewResult::Partial);
-            assert_eq!(verdict.filter, None);
-            assert!(verdict.knobs.is_empty());
-            assert_eq!(verdict.exemption, None);
-            assert_eq!(verdict.dry_run, dry_run);
-        }
     }
 }

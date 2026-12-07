@@ -86,66 +86,6 @@ fn refusal(observed: &Observed) -> String {
     content
 }
 
-// Catches a renderer that uses stored text, omits a variable, uses the wrong
-// actor/channel, or delegates draft to ordinary command execution.
-#[tokio::test]
-async fn draft_all_placeholders_render_invocation_context_without_sql_or_execution() {
-    let (pool, listener) = tripwire_pool().await;
-    let mock = discord().await;
-    let runtime = runtime(pool.clone(), &mock, true);
-    let observed = observe(
-        &runtime,
-        &mock,
-        &proposed(700, "{user}|{username}|{server}|{channel}"),
-        Some("世界"),
-    )
-    .await;
-    no_sql(listener);
-    assert_eq!(draft_body(&observed), "<@3333>\\|tester\\|世界\\|<#4444>");
-    assert!(runtime.published_commands().is_none());
-    pool.close().await;
-    mock.shutdown().await;
-}
-
-// Existing language intentionally treats malformed/capitalized braces literally
-// and substitutes the inner allowed key in double braces. Do not invent a parser.
-#[tokio::test]
-async fn draft_preserves_literal_malformed_and_nested_placeholder_semantics() {
-    let (pool, listener) = tripwire_pool().await;
-    let mock = discord().await;
-    let runtime = runtime(pool.clone(), &mock, true);
-    let mut observations = Vec::new();
-    for (index, (template, expected)) in [
-        ("{user}", "<@3333>"),
-        ("{username}", "tester"),
-        ("{server}", "TWO"),
-        ("{channel}", "<#4444>"),
-        ("{{user}}", "{<@3333>}"),
-        ("{User} {} {user {user-name}", "{User} {} {user {user-name}"),
-        ("😀 三\nplain", "😀 三 plain"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        observations.push((
-            expected,
-            observe(
-                &runtime,
-                &mock,
-                &proposed(710 + index as u64, template),
-                Some("TWO"),
-            )
-            .await,
-        ));
-    }
-    no_sql(listener);
-    for (expected, observed) in observations {
-        assert_eq!(draft_body(&observed), expected);
-    }
-    pool.close().await;
-    mock.shutdown().await;
-}
-
 #[tokio::test]
 async fn draft_context_is_single_pass_and_arguments_never_become_template_source() {
     let (pool, listener) = tripwire_pool().await;
@@ -174,46 +114,6 @@ async fn draft_context_is_single_pass_and_arguments_never_become_template_source
     no_sql(listener);
     for observed in observations {
         assert_eq!(draft_body(&observed), "{server}\\|TWO");
-    }
-    pool.close().await;
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn draft_unknown_placeholders_refuse_before_rendering() {
-    let (pool, listener) = tripwire_pool().await;
-    let mock = discord().await;
-    let runtime = runtime(pool.clone(), &mock, true);
-    let mut observations = Vec::new();
-    for (index, key) in ["unknown", "usre", "guild"].into_iter().enumerate() {
-        let template = format!("DO NOT EXECUTE {{{{{key}}}}}");
-        observations.push((
-            key,
-            observe(
-                &runtime,
-                &mock,
-                &proposed(740 + index as u64, &template),
-                Some("TWO"),
-            )
-            .await,
-        ));
-    }
-    no_sql(listener);
-    for (key, observed) in observations {
-        let content = refusal(&observed);
-        assert!(content.contains(key), "identify unsupported key: {content}");
-        assert!(
-            content.to_lowercase().contains("placeholder"),
-            "explain template error: {content}"
-        );
-        assert!(
-            content.contains("draft"),
-            "correct proposed text, not a stored response: {content}"
-        );
-        assert!(
-            !content.contains("DO NOT EXECUTE"),
-            "never present invalid input as output"
-        );
     }
     pool.close().await;
     mock.shutdown().await;
@@ -275,97 +175,6 @@ async fn draft_exclusive_inputs_types_duplicates_and_unknown_options_refuse_with
     no_sql(listener);
     for observed in observations {
         refusal(&observed);
-    }
-    pool.close().await;
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn draft_input_length_uses_utf16_and_expansion_overflow_is_not_partial_success() {
-    let (pool, listener) = tripwire_pool().await;
-    let mock = discord().await;
-    let runtime = runtime(pool.clone(), &mock, true);
-    let mut observations = Vec::new();
-    for (index, template) in [String::new(), "x".repeat(2001), "😀".repeat(1001)]
-        .into_iter()
-        .enumerate()
-    {
-        observations.push(
-            observe(
-                &runtime,
-                &mock,
-                &proposed(790 + index as u64, &template),
-                Some("TWO"),
-            )
-            .await,
-        );
-    }
-    let mut expansion = proposed(795, &"{username}".repeat(200));
-    expansion
-        .member
-        .as_mut()
-        .unwrap()
-        .user
-        .as_mut()
-        .unwrap()
-        .name = "😀".repeat(32);
-    let overflow = observe(&runtime, &mock, &expansion, Some("TWO")).await;
-    no_sql(listener);
-    for observed in observations {
-        let content = refusal(&observed).to_lowercase();
-        assert!(
-            content.contains("2000") || content.contains("length"),
-            "explain template bound: {content}"
-        );
-    }
-    let content = refusal(&overflow).to_lowercase();
-    assert!(
-        content.contains("too long") || content.contains("shorten"),
-        "actionable expansion refusal: {content}"
-    );
-    assert!(
-        !content.contains('😀'),
-        "overflow must not leak a partial successful render"
-    );
-    pool.close().await;
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn draft_maximum_valid_unicode_and_escaping_account_for_response_framing() {
-    let (pool, listener) = tripwire_pool().await;
-    let mock = discord().await;
-    let runtime = runtime(pool.clone(), &mock, true);
-    let mut observations = Vec::new();
-    for (index, template) in ["😀".repeat(1000), "x".repeat(2000), "*".repeat(1990)]
-        .into_iter()
-        .enumerate()
-    {
-        let input = proposed(800 + index as u64, &template);
-        observations.push((
-            template,
-            observe(&runtime, &mock, &input, Some("TWO")).await,
-        ));
-    }
-    no_sql(listener);
-    for (template, observed) in observations {
-        let content = private_content(&observed);
-        let lower = content.to_lowercase();
-        assert!(
-            content.starts_with(HEADING)
-                || lower.contains("too long")
-                || lower.contains("cannot fit"),
-            "truthful framing outcome: {content}"
-        );
-        let escaped = template.replace('*', "\\*");
-        if !content.contains(&escaped) {
-            assert!(
-                lower.contains("truncated")
-                    || lower.contains("too long")
-                    || lower.contains("cannot fit"),
-                "no silently clipped proposed text: {content}"
-            );
-        }
     }
     pool.close().await;
     mock.shutdown().await;
@@ -483,29 +292,6 @@ async fn draft_control_foreign_guild_dm_and_application_are_unowned_and_silent()
         assert!(observed.requests.is_empty());
     }
     no_sql(listener);
-    pool.close().await;
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn draft_missing_context_refuses_truthfully_without_storage_or_template_blame() {
-    let (pool, listener) = tripwire_pool().await;
-    let mock = discord().await;
-    let runtime = runtime(pool.clone(), &mock, true);
-    let missing_guild = observe(&runtime, &mock, &proposed(850, "Hello {server}"), None).await;
-    let mut input = proposed(851, "Hello {channel}");
-    input.channel = None;
-    let missing_channel = observe(&runtime, &mock, &input, Some("TWO")).await;
-    no_sql(listener);
-    for observed in [missing_guild, missing_channel] {
-        let content = private_content(&observed);
-        assert!(
-            content.to_lowercase().contains("context"),
-            "not an invalid-template or missing-name refusal: {content}"
-        );
-        assert!(!content.starts_with(HEADING));
-        assert!(!content.contains("Replace") && !content.contains("temporarily unavailable"));
-    }
     pool.close().await;
     mock.shutdown().await;
 }

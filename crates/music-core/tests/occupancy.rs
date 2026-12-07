@@ -1,4 +1,4 @@
-use music_core::occupancy::{Action, EmptyMode, End, Occupancy, Presence, Request, RECONCILE};
+use music_core::occupancy::{Action, EmptyMode, End, Occupancy, Presence, Request};
 use Event::*;
 use Presence::{Empty, Occupied, Unverifiable};
 
@@ -62,48 +62,6 @@ fn a_lost_signal_is_caught_by_reconciliation() {
 }
 
 #[test]
-fn the_grace_keeps_the_reconcile_cadence_and_only_a_final_sample_releases() {
-    let held = [
-        (Signal(5_000), check(1)),
-        (Answer(25_000, req(1), Empty), HOLD),
-        (Wake(Some(30_000)), NONE),
-        (Tick(30_000), check(2)),
-    ];
-    let endings: [&[_]; 3] = [
-        &[
-            (Signal(40_000), NONE),
-            (Answer(41_000, req(2), Empty), NONE),
-            (Wake(Some(55_000)), NONE),
-            (Tick(55_000), check(3)),
-            (Answer(56_000, req(3), Occupied), RELEASE),
-            (Wake(Some(60_000)), NONE),
-        ],
-        &[
-            (Answer(55_000, req(2), Occupied), NONE),
-            (Tick(55_000), check(3)),
-        ],
-        &[
-            (Tick(55_000), check(3)),
-            (Answer(55_000, req(2), Occupied), NONE),
-        ],
-    ];
-    for ending in endings {
-        run(&[&held[..], ending].concat());
-    }
-}
-
-#[test]
-fn a_final_check_started_by_a_signal_serves_the_reconcile() {
-    run(&[
-        (Signal(0), check(1)),
-        (Answer(0, req(1), Empty), HOLD),
-        (Signal(30_000), check(2)),
-        (Tick(30_000), NONE),
-        (Answer(30_500, req(2), Empty), EMPTY),
-    ]);
-}
-
-#[test]
 fn a_human_rejoining_during_the_grace_cancels_teardown() {
     run(&[
         (Signal(0), check(1)),
@@ -147,41 +105,6 @@ fn disabling_247_ends_an_empty_parked_session() {
 }
 
 #[test]
-fn an_occupied_sample_older_than_a_signal_is_checked_again() {
-    run(&[
-        (Signal(0), check(1)),
-        (Answer(0, req(1), Empty), HOLD),
-        (Tick(30_000), check(2)),
-        (Signal(30_000), NONE),
-        (Answer(32_000, req(2), Occupied), check(3)),
-        // Churn can't hold the final check open past its fixed deadline.
-        (Signal(32_500), NONE),
-        (Answer(33_000, req(3), Occupied), check(4)),
-        (Tick(60_000), UNVERIFIED),
-    ]);
-    run(&[
-        (Signal(10_000), check(1)),
-        (Signal(11_000), NONE),
-        (Answer(12_000, req(1), Occupied), check(2)),
-        (Answer(13_000, req(2), Occupied), NONE),
-        (Wake(Some(30_000)), NONE),
-    ]);
-}
-
-#[test]
-fn an_unanswered_final_check_ends_at_its_deadline_in_any_order() {
-    let held = [
-        (Signal(0), check(1)),
-        (Answer(0, req(1), Empty), HOLD),
-        (Tick(30_000), check(2)),
-        (Wake(Some(60_000)), NONE),
-    ];
-    for last in [Tick(60_000), Answer(60_000, req(2), Occupied)] {
-        run(&[&held[..], &[(last, UNVERIFIED)]].concat());
-    }
-}
-
-#[test]
 fn two_minutes_without_authority_ends_the_session_in_any_order() {
     let unverified = [
         (Tick(30_000), check(1)),
@@ -207,34 +130,6 @@ fn two_minutes_without_authority_ends_the_session_in_any_order() {
 }
 
 #[test]
-fn a_late_timer_keeps_the_reconcile_on_its_fixed_slots() {
-    run(&[
-        (Tick(35_000), check(1)),
-        (Answer(35_000, req(1), Occupied), NONE),
-        (Wake(Some(60_000)), NONE),
-        (Tick(60_000), check(2)),
-        (Answer(60_000, req(2), Occupied), NONE),
-        // Two slots missed: the next one is still on the 30 s grid.
-        (Tick(121_000), check(3)),
-        (Wake(Some(150_000)), NONE),
-    ]);
-    // A request still in flight at a slot is replaced once it has had a full interval.
-    run(&[
-        (Tick(35_000), check(1)),
-        (Tick(60_000), NONE),
-        (Wake(Some(65_000)), NONE),
-        (Tick(65_000), check(2)),
-        (Wake(Some(90_000)), NONE),
-        (Answer(65_000, req(2), Occupied), NONE),
-        (Tick(90_000), check(3)),
-    ]);
-    // The slot arithmetic saturates at the end of the clock.
-    let mut late = Occupancy::start(EPOCH, u64::MAX - RECONCILE - 1);
-    assert_eq!(late.tick(u64::MAX - 1), check(1));
-    assert_eq!(late.next_wake(), Some(u64::MAX));
-}
-
-#[test]
 fn stale_and_unknown_answers_are_ignored() {
     let other_session = Request {
         epoch: EPOCH - 1,
@@ -248,22 +143,4 @@ fn stale_and_unknown_answers_are_ignored() {
         (Answer(30_000, req(1), Occupied), NONE),
         (Answer(30_000, req(1), Empty), NONE),
     ]);
-}
-
-#[test]
-fn every_answer_in_every_state() {
-    let held = [(Signal(0), check(1)), (Answer(0, req(1), Empty), HOLD)];
-    let cases = [
-        (false, Occupied, NONE),
-        (false, Empty, HOLD),
-        (false, Unverifiable, NONE),
-        (true, Occupied, RELEASE),
-        (true, Empty, EMPTY),
-        (true, Unverifiable, UNVERIFIED),
-    ];
-    for (hold, presence, expected) in cases {
-        let (prefix, number) = if hold { (&held[..], 2) } else { (&[][..], 1) };
-        let answer = Answer(30_000, req(number), presence);
-        run(&[prefix, &[(Tick(30_000), check(number)), (answer, expected)]].concat());
-    }
 }

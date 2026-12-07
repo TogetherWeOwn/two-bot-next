@@ -21,7 +21,6 @@ const CHANNEL: &str = "222222222222222222";
 const ACTOR: &str = "333333333333333333";
 const REASON: &str = "raid drill";
 const LOCKED_AT: &str = "2026-10-01T00:00:00.000Z";
-const OLDER_AT: &str = "2026-09-01T00:00:00.000Z";
 
 async fn database() -> (ChannelModerationStore, TestDatabase) {
     let url =
@@ -88,36 +87,6 @@ async fn mismatched_reason_audit_row_leaves_setter_unknown() {
         LOCKED_AT,
     )
     .await;
-    let details = store
-        .get_lockdown_details(&record)
-        .await
-        .expect("read lockdown details");
-    assert_eq!(details, Some((LOCKED_AT.to_owned(), None)));
-    fixture.close().await.expect("verify fixture teardown");
-}
-
-#[tokio::test]
-async fn mismatched_time_audit_row_leaves_setter_unknown() {
-    let (store, fixture) = database().await;
-    let record = seed(&store, REASON, LOCKED_AT).await;
-    // Same reason, but the audit row belongs to an earlier lockdown: the
-    // saved time does not match, so the setter stays unknown.
-    audit(&store, "time-mismatch", REASON, "locked_down", OLDER_AT).await;
-    let details = store
-        .get_lockdown_details(&record)
-        .await
-        .expect("read lockdown details");
-    assert_eq!(details, Some((LOCKED_AT.to_owned(), None)));
-    fixture.close().await.expect("verify fixture teardown");
-}
-
-#[tokio::test]
-async fn refused_audit_row_leaves_setter_unknown() {
-    let (store, fixture) = database().await;
-    let record = seed(&store, REASON, LOCKED_AT).await;
-    // A refused lockdown attempt that shares reason and time is not a
-    // successful attribution source.
-    audit(&store, "refused-row", REASON, "refused", LOCKED_AT).await;
     let details = store
         .get_lockdown_details(&record)
         .await

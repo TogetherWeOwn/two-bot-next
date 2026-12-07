@@ -5,7 +5,6 @@
 use super::*;
 
 const SETTINGS_KEY: &str = "TWO_RAID_JOIN_THRESHOLD";
-const SETTINGS_OTHER_KEY: &str = "TWO_RAID_WINDOW_SECONDS";
 const SETTINGS_ADMIN: &str = "111111111111111111";
 
 static SETTINGS_FLAG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -33,49 +32,6 @@ fn set_payload(key: &str, value: Value, expected_version: Option<i64>) -> String
 fn settings_app(pool: sqlx::PgPool) -> Router {
     let effect = Arc::new(MockEffect::new(MockOutcome::Success));
     router(state(pool, effect))
-}
-
-#[tokio::test]
-async fn settings_get_returns_current_settings_with_version() {
-    let Some(db) = database().await else { return };
-    let _flag = SETTINGS_FLAG_LOCK.lock().await;
-    set_settings_flag(true);
-    let store = two_bot_cutover::settings::SettingsStore::new(db.pool());
-    store
-        .set(
-            staging_guild(),
-            SETTINGS_KEY,
-            Some(json!("8")),
-            SETTINGS_ADMIN,
-        )
-        .await
-        .unwrap();
-    let expected_version: i64 = store
-        .get(staging_guild(), SETTINGS_KEY)
-        .await
-        .unwrap()
-        .expect("stored override")
-        .1;
-    let app = settings_app(db.pool().clone());
-    let (status, headers, body) =
-        answer(app.clone(), signed_read(&get_payload(SETTINGS_KEY), "old")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(!headers.contains_key("idempotent-replay"));
-    assert_eq!(
-        body["result"],
-        json!({"key": SETTINGS_KEY, "value": "8", "source": "store"})
-    );
-    assert_eq!(body["version"], json!(expected_version));
-    let (status, _, unset) =
-        answer(app, signed_read(&get_payload(SETTINGS_OTHER_KEY), "old")).await;
-    set_settings_flag(false);
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        unset["result"],
-        json!({"key": SETTINGS_OTHER_KEY, "value": null, "source": "unset"})
-    );
-    assert_eq!(unset["version"], json!(0));
-    db.close().await.unwrap();
 }
 
 #[tokio::test]

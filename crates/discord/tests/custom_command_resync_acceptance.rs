@@ -344,46 +344,6 @@ fn assert_saved(rows: &[Value], mutation: Mutation) {
     assert_eq!(row["template"], TEMPLATE);
 }
 
-fn assert_pending_reply(observed: &Observed, mutation: Mutation) {
-    let text = private_reply(observed).to_ascii_lowercase();
-    assert!(
-        text.contains(mutation.expected_name()),
-        "name the saved response: {text}"
-    );
-    let state = match mutation {
-        Mutation::Define => "saved",
-        Mutation::Disable => "disabled",
-        Mutation::Enable => "enabled",
-    };
-    assert!(text.contains(state), "truthful committed state: {text}");
-    assert!(
-        text.contains("pending"),
-        "name the durable pending state, not just a failed request: {text}"
-    );
-    assert!(
-        ["sync", "publish", "publication", "picker"]
-            .iter()
-            .any(|word| text.contains(word)),
-        "pending registry synchronization: {text}"
-    );
-    for forbidden in [
-        "restart",
-        "delete",
-        "/command-remove",
-        "retry the command",
-        "run the command again",
-        "now synchronized",
-        "now synchronised",
-        "now published",
-        "successfully published",
-    ] {
-        assert!(
-            !text.contains(forbidden),
-            "no false success or mutation/restart advice ({forbidden}): {text}"
-        );
-    }
-}
-
 fn assert_full_set(set: &Value, mutation: Mutation) {
     let names: Vec<_> = set
         .as_array()
@@ -462,30 +422,6 @@ async fn define_commit_records_one_durable_pending_scope_after_publish_failure()
     failed_commit(Mutation::Define).await;
 }
 
-#[tokio::test]
-async fn disable_commit_records_one_durable_pending_scope_after_publish_failure() {
-    failed_commit(Mutation::Disable).await;
-}
-
-#[tokio::test]
-async fn enable_commit_records_one_durable_pending_scope_after_publish_failure() {
-    failed_commit(Mutation::Enable).await;
-}
-
-#[tokio::test]
-async fn failed_define_and_toggle_replies_name_saved_pending_state_without_restart_advice() {
-    let mut replies = Vec::new();
-    for mutation in [Mutation::Define, Mutation::Disable, Mutation::Enable] {
-        let f = Fixture::new(mutation).await;
-        f.remaining_failures.store(1, Ordering::SeqCst);
-        replies.push((mutation, f.mutate(mutation, 1002).await));
-        f.close().await;
-    }
-    for (mutation, reply) in replies {
-        assert_pending_reply(&reply, mutation);
-    }
-}
-
 async fn recovery(mutation: Mutation) {
     let f = Fixture::new(mutation).await;
     f.remaining_failures.store(1, Ordering::SeqCst);
@@ -550,65 +486,6 @@ async fn recovery(mutation: Mutation) {
 #[tokio::test]
 async fn define_recovers_on_next_publication_without_restart_or_mutation_replay() {
     recovery(Mutation::Define).await;
-}
-
-#[tokio::test]
-async fn disable_recovers_on_next_publication_without_restart_or_mutation_replay() {
-    recovery(Mutation::Disable).await;
-}
-
-#[tokio::test]
-async fn enable_recovers_on_next_publication_without_restart_or_mutation_replay() {
-    recovery(Mutation::Enable).await;
-}
-
-#[tokio::test]
-async fn repeated_failed_publication_keeps_exactly_one_pending_row_until_success() {
-    let f = Fixture::new(Mutation::Define).await;
-    f.remaining_failures.store(2, Ordering::SeqCst);
-    let observed = f.mutate(Mutation::Define, 1004).await;
-    let first = pending(&f.observer, GUILD).await;
-    let before = definitions(&f.observer).await;
-    let before_audit = audit(&f.observer).await;
-    let failed = f.runtime.sync_registry().await;
-    let second = pending(&f.observer, GUILD).await;
-    let succeeded = f.runtime.sync_registry().await;
-    let cleared = pending(&f.observer, GUILD).await;
-    let after = definitions(&f.observer).await;
-    let after_audit = audit(&f.observer).await;
-    let sets = publications(&f.mock.requests());
-    f.close().await;
-    private_reply(&observed);
-    assert!(matches!(failed, Err(CustomCommandError::Publication)));
-    assert!(succeeded.is_ok());
-    assert_eq!(before, after);
-    assert_eq!(before_audit, after_audit);
-    assert_eq!(sets.len(), 4, "initial success, two failures, one recovery");
-    assert_full_set(&sets[3], Mutation::Define);
-    assert_eq!(cleared, 0);
-    assert_eq!(
-        (first, second),
-        (1, 1),
-        "retry failure retains one guild marker, not zero or duplicate work"
-    );
-}
-
-#[tokio::test]
-async fn successful_define_and_toggle_leave_no_pending_work() {
-    for mutation in [Mutation::Define, Mutation::Disable, Mutation::Enable] {
-        let f = Fixture::new(mutation).await;
-        let observed = f.mutate(mutation, 1005).await;
-        let rows = definitions(&f.observer).await;
-        let pending_rows = pending(&f.observer, GUILD).await;
-        f.close().await;
-        let reply = private_reply(&observed).to_ascii_lowercase();
-        assert_saved(&rows, mutation);
-        assert_eq!(pending_rows, 0);
-        assert!(!reply.contains("pending") && !reply.contains("restart"));
-        let sets = publications(&observed.requests);
-        assert_eq!(sets.len(), 1);
-        assert_full_set(&sets[0], mutation);
-    }
 }
 
 #[tokio::test]

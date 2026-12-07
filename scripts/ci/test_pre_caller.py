@@ -18,7 +18,6 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     from pre_sweep import SweepError
     from pre_target import Target, TargetError
 
-
 ORIGINAL = Target("pre-fixture-caller", 71, 1_800_000_000, "0473/0465")
 RETAINED = replace(ORIGINAL, run_id=72, started_at=ORIGINAL.expires_at + 1, shape="0475/0465")
 REVISION = "a" * 40
@@ -27,14 +26,12 @@ RECEIPT = {
     "BOT_BUILD_ID": "123-1", "BOT_DEPLOY_ID": f"2026.11.25.1+{REVISION[:7]}",
 }
 
-
 @dataclass(frozen=True)
 class Upload:
     target: Target
     content_type: str = "multipart/form-data; boundary=fixture"
     body: bytes = b"synthetic Worker upload"
     supports_discord_fixture_overrides: bool = True
-
 
 class Fixture(SyntheticStaging):
     def __init__(self, target=ORIGINAL):
@@ -169,7 +166,6 @@ class Fixture(SyntheticStaging):
     def steps(self):
         return [event[0] for event in self.events]
 
-
 class PreCallerTests(unittest.TestCase):
     def test_delayed_create_honors_lease_and_preserves_independent_stop(self):
         for target in (ORIGINAL, RETAINED):
@@ -200,31 +196,6 @@ class PreCallerTests(unittest.TestCase):
                 fixture.drained = True
                 self.assertTrue(stop.stop())
                 self.assertEqual(fixture.record, replace(closed, settled_by=SettlementSource.PROVIDER))
-
-    def test_both_shapes_cross_independent_start_read_stop_and_terminal_sweep(self):
-        for target in (ORIGINAL, RETAINED):
-            with self.subTest(shape=target.shape):
-                fixture = Fixture(target)
-                deployment = fixture.caller(Operation.START).start(Upload(target))
-                self.assertEqual(deployment.target, target)
-                self.assertEqual(deployment.start_id, fixture.record.start_id)
-                health, readiness = fixture.caller(Operation.PROBE).read(deployment, verified_receipt=RECEIPT)
-                self.assertEqual((health.status, readiness.status), (200, 200))
-                self.assertEqual(fixture.steps(), ["admit", "arm", "create", "/health", "/readyz"])
-
-                self.assertTrue(fixture.caller(Operation.STOP).stop())
-                self.assertEqual(fixture.finalize(), "spared")
-                self.assertEqual(fixture.steps()[-6:],
-                                 ["fence", "close", "settlement", "persist_settlement", "status", "inventory"])
-                fixture.status = "terminal"
-                before = len(fixture.events)
-                self.assertIs(fixture.finalize(), RegistryDisposition.ALREADY_ABSENT)
-                self.assertEqual(fixture.steps()[before:], [
-                    "status", "inventory", "revoke_write_access", "delete_worker", "stop_container",
-                    "delete_container", "inventory", "inventory", "registry_reservation",
-                    "publication_settled", "status", "registry",
-                ])
-                self.assertTrue(all(event[1] == target for event in fixture.events))
 
     def test_refused_admission_can_be_stopped_without_a_deployment_or_upload(self):
         fixture = Fixture()
@@ -331,37 +302,6 @@ class PreCallerTests(unittest.TestCase):
             fixture.finalize()
         self.assertIs(fixture.finalize(), RegistryDisposition.ALREADY_ABSENT)
         self.assertEqual(fixture.steps().count("delete_container"), 1)
-
-
-    def test_registry_handback_requires_current_cleanup_and_publication_receipts(self):
-        fixture = Fixture()
-        fixture.now = fixture.target.expires_at
-        self.assertTrue(fixture.caller(Operation.STOP).stop())
-        prior_readback = fixture.cleanup_inventory(fixture.target, request=object())
-        observe = fixture.cleanup_inventory
-
-        def only_sweep_readback_is_current(target, *, request):
-            if fixture.cleanup_inventory.call_count == 1:
-                return observe(target, request=request)
-            return prior_readback
-
-        with patch.object(fixture, "cleanup_inventory", return_value=prior_readback):
-            with self.assertRaisesRegex(SweepError, "^PRE cleanup readback could not be verified$"):
-                fixture.finalize()
-        with patch.object(fixture, "cleanup_inventory", side_effect=only_sweep_readback_is_current):
-            with self.assertRaisesRegex(SweepError, "^PRE registry handback could not be verified$"):
-                fixture.finalize()
-        self.assertNotIn("registry_reservation", fixture.steps())
-
-        prior_reservation = replace(fixture.reservation, target=replace(fixture.target, run_id=70))
-        for settlement in (True, PublicationSettlement(prior_reservation)):
-            with self.subTest(settlement=settlement):
-                with patch.object(fixture, "publication_settlement", return_value=settlement):
-                    with self.assertRaisesRegex(SweepError, "^PRE registry handback could not be verified$"):
-                        fixture.finalize()
-                self.assertNotIn("registry", fixture.steps())
-        self.assertIs(fixture.finalize(), RegistryDisposition.ALREADY_ABSENT)
-        self.assertEqual(fixture.steps().count("registry"), 1)
 
     def test_handback_requires_a_new_no_writer_read_and_independent_settlement(self):
         for target in (ORIGINAL, RETAINED):

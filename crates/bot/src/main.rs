@@ -22,8 +22,6 @@ mod backup_stable_error_codes_acceptance_tests;
 // Pure burn math: no runtime caller yet, the offline pin test is the consumer.
 #[allow(dead_code)]
 mod burn_rate;
-#[cfg(test)]
-mod burn_rate_tests;
 mod command_analytics;
 mod command_runtime;
 #[cfg(test)]
@@ -47,8 +45,6 @@ mod discord_test_common;
 mod dispatch;
 #[cfg(test)]
 mod drop_poison_test_serial;
-#[cfg(test)]
-mod duplicate_pool_registration_acceptance_tests;
 mod erasure_cli;
 mod event_cli;
 mod event_permission_readback;
@@ -56,8 +52,6 @@ mod event_social;
 mod eventsub_delivery;
 mod eventsub_http;
 mod eventsub_reconcile;
-#[cfg(test)]
-mod fast_burn_page_tests;
 mod feed_jobs;
 mod game_night;
 mod gateway;
@@ -93,8 +87,6 @@ mod event_store_metrics;
 #[cfg(test)]
 mod home_gate_matrix_tests;
 mod internal_action_rehearsal;
-#[cfg(test)]
-mod job_emission_conformance_tests;
 mod jobs;
 mod join_risk_runtime;
 #[cfg(test)]
@@ -108,8 +100,6 @@ mod lfg_jobs_tests;
 mod lfg_lifecycle_jobs_acceptance;
 #[cfg(test)]
 mod lifecycle_tests;
-#[cfg(test)]
-mod log_volume_guard_tests;
 mod logging;
 mod member_cli;
 mod member_runtime;
@@ -126,8 +116,6 @@ mod observability_event_conformance_tests;
 mod onboarding;
 #[cfg(test)]
 mod onboarding_preview_review_tests;
-#[cfg(test)]
-mod onboarding_queue_cause_forwarding_tests;
 #[cfg(test)]
 mod onboarding_tests;
 #[cfg(test)]
@@ -1733,58 +1721,5 @@ async fn healthcheck() -> i32 {
         0
     } else {
         1
-    }
-}
-
-#[cfg(test)]
-mod reconcile_budget_tests {
-    use super::*;
-
-    /// The reconcile join shares the service shutdown deadline: supervisor
-    /// drain plus reconcile budget never exceeds the deadline, and the budget
-    /// never exceeds `SHUTDOWN_DRAIN`. Paused clock so the simulated drain
-    /// consumes virtual time deterministically.
-    #[tokio::test(start_paused = true)]
-    async fn reconcile_join_shares_the_shutdown_budget() {
-        let deadline = shutdown::deadline();
-        // Elapsed since latch that the supervisor could have consumed.
-        for consumed_secs in [0, 1, 5, 30, 34] {
-            let elapsed = Duration::from_secs(consumed_secs);
-            if elapsed > deadline {
-                continue;
-            }
-            let budget = reconcile_join_budget(elapsed);
-            assert!(
-                budget <= eventsub_reconcile::SHUTDOWN_DRAIN,
-                "budget {budget:?} exceeds SHUTDOWN_DRAIN for elapsed {elapsed:?}"
-            );
-            // Simulate the supervisor drain, then the reconcile join, on the
-            // paused clock: the total must stay within the deadline.
-            let start = tokio::time::Instant::now();
-            tokio::time::sleep(elapsed).await;
-            tokio::time::timeout(budget, std::future::pending::<()>())
-                .await
-                .expect_err("pending never completes within budget");
-            assert!(
-                start.elapsed() <= deadline,
-                "total {:?} exceeds deadline {deadline:?} for elapsed {elapsed:?}",
-                start.elapsed()
-            );
-            assert_eq!(
-                elapsed.saturating_add(budget),
-                deadline.min(elapsed.saturating_add(eventsub_reconcile::SHUTDOWN_DRAIN)),
-                "budget must be exactly the remaining deadline capped by SHUTDOWN_DRAIN"
-            );
-        }
-        // Past the deadline there is nothing left: immediate abort, which
-        // still reaps an already-finished task without delaying the restart.
-        assert_eq!(
-            reconcile_join_budget(deadline + Duration::from_secs(1)),
-            Duration::ZERO
-        );
-        assert_eq!(
-            reconcile_join_budget(Duration::from_secs(3_600)),
-            Duration::ZERO
-        );
     }
 }

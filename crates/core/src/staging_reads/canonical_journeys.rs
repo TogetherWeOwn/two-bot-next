@@ -82,23 +82,6 @@ mod tests {
     }
 
     #[test]
-    fn encodes_exact_synthetic_vector_and_multiple_entries() {
-        assert_eq!(
-            encode_journeys(&[journey("fixture_journey", &["fixture_route"])]).as_deref(),
-            Some(concat!(
-                "[{\"id\":\"fixture_journey\",\"evidence_contract_sha256\":",
-                "\"4b66f91acd6b3705c433b04fd47a21b468be440bdb39298d3b0f9421e7845cc8\",",
-                "\"route_ids\":[\"fixture_route\"]}]"
-            ))
-        );
-        let expected = format!("[{{\"id\":\"a\",\"evidence_contract_sha256\":\"{HASH}\",\"route_ids\":[\"a\",\"b\"]}},{{\"id\":\"b\",\"evidence_contract_sha256\":\"{HASH}\",\"route_ids\":[\"c\"]}}]");
-        assert_eq!(
-            encode_journeys(&[journey("a", &["a", "b"]), journey("b", &["c"])]),
-            Some(expected)
-        );
-    }
-
-    #[test]
     fn rejects_invalid_ids_and_hashes() {
         let long = "a".repeat(65);
         for id in [

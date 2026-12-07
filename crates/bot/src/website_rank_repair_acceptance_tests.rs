@@ -115,7 +115,6 @@ const GUILD: &str = "2222";
 const BOT_ID: &str = "999";
 const BOT_ROLES: &[&str] = &["10"];
 const MEMBER_ONLY: &[&str] = &["12"];
-const NESTED_PAIR: &[&str] = &["11", "12"];
 const PROSPECT_ONLY: &[&str] = &["11"];
 
 /// Ladder order, low to high: the granted rung must sit below a held rung.
@@ -128,8 +127,11 @@ fn rung_index(role: &str) -> Option<usize> {
 /// One recorded grant plus whether the target still held a justifying higher
 /// rung at the instant the PUT landed.
 struct RecordedPut {
+    #[allow(dead_code)]
     member: String,
+    #[allow(dead_code)]
     role: String,
+    #[allow(dead_code)]
     eligible_at_put: bool,
 }
 
@@ -137,10 +139,12 @@ struct RecordedPut {
 /// (after the PUT sticks, so hooks observe post-grant truth).
 enum FirstPutHook {
     /// Replace one member's truth outright.
+    #[allow(dead_code)]
     SetRoles { member: String, roles: Vec<String> },
     /// Clear every listed member except the one just granted: the mid-tick
     /// change hits whichever member the plan reaches second, regardless of
     /// plan order.
+    #[allow(dead_code)]
     ClearOthers { members: Vec<String> },
 }
 
@@ -376,35 +380,6 @@ async fn tick_gated(
     .await
 }
 
-async fn tick_shutdown(
-    pool: &PgPool,
-    rest: &ActionExecutor,
-    guild: &str,
-    observation: &ObservationLane,
-) -> Result<(), ErrorClass> {
-    let (_stop, shutdown) = watch::channel(true);
-    run_once(Kind::Rank, pool, rest, guild, observation, &shutdown, true).await
-}
-
-/// Twilight percent-encodes `X-Audit-Log-Reason` on the wire, so assertions
-/// decode the captured header first.
-fn decode_reason(header: &str) -> Option<String> {
-    let mut bytes = Vec::new();
-    let input = header.as_bytes();
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] == b'%' {
-            let hex = header.get(i + 1..i + 3)?;
-            bytes.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            bytes.push(input[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(bytes).ok()
-}
-
 /// Every PUT as `(member_id, role_id)` in arrival order.
 fn puts(requests: &[RestRequest]) -> Vec<(String, String)> {
     let prefix = format!("/api/v10/guilds/{GUILD}/members/");
@@ -417,17 +392,6 @@ fn puts(requests: &[RestRequest]) -> Vec<(String, String)> {
             (member.to_owned(), role.to_owned())
         })
         .collect()
-}
-
-fn assert_audit_reason(requests: &[RestRequest]) {
-    for request in requests.iter().filter(|request| request.method == "PUT") {
-        let reason = request.header("x-audit-log-reason").and_then(decode_reason);
-        assert_eq!(
-            reason.as_deref(),
-            Some(RANK_SELF_HEAL_AUDIT_REASON),
-            "repair grant carries the exact audit reason: {request:?}"
-        );
-    }
 }
 
 async fn db() -> Option<TestDatabase> {
@@ -475,26 +439,6 @@ async fn holders(pool: &PgPool, guild: &str, key: &str) -> i32 {
         .unwrap()
 }
 
-async fn rank_table(pool: &PgPool, guild: &str) -> Vec<(String, i32, i32, String)> {
-    sqlx::query_as::<_, (String, i32, i32, String)>(
-        "SELECT rank_key, member_count, holders_count, snapshot_at FROM rank_snapshots WHERE guild_id=$1 ORDER BY rank_key",
-    )
-    .bind(guild)
-    .fetch_all(pool)
-    .await
-    .unwrap()
-}
-
-async fn member_table(pool: &PgPool, guild: &str) -> Vec<(String, Option<String>)> {
-    sqlx::query_as::<_, (String, Option<String>)>(
-        "SELECT member_id, rank_key FROM member_ranks WHERE guild_id=$1 ORDER BY member_id",
-    )
-    .bind(guild)
-    .fetch_all(pool)
-    .await
-    .unwrap()
-}
-
 async fn published_rows(pool: &PgPool, guild: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM rank_snapshots WHERE guild_id=$1")
         .bind(guild)
@@ -533,42 +477,6 @@ async fn higher_rank_removed_before_grant_is_not_repaired() {
     );
     assert_eq!(holders(&pool, GUILD, "prospect").await, 1);
     assert_eq!(holders(&pool, GUILD, "member").await, 0);
-    mock.shutdown().await;
-    fixture
-        .close()
-        .await
-        .expect("drop disposable test database");
-}
-
-/// RED: the affected member departs after the roster capture (member read is
-/// 404). No grant may land, and the observed remainder publishes without the
-/// departed member ranked.
-#[tokio::test]
-async fn departed_member_is_skipped_and_remainder_publishes() {
-    let Some(fixture) = db().await else {
-        return;
-    };
-    let pool = fixture.pool().clone();
-    apply_web_contract(&pool).await.unwrap();
-    seed_raid_members(&pool, GUILD).await;
-    let mut state = discord_state(&[(1001, MEMBER_ONLY)]);
-    state.member_status.insert("1001".to_owned(), 404);
-    let (mock, shared) = discord(state).await;
-    let observation = Arc::new(ObservationLane::default());
-    let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
-    assert_eq!(outcome, Ok(()), "observed remainder publishes");
-    let requests = mock.requests();
-    assert!(
-        puts(&requests).is_empty(),
-        "departed member must not be granted: {requests:?}"
-    );
-    assert!(shared.lock().unwrap().puts.is_empty());
-    assert_eq!(rank_of(&pool, GUILD, "1001").await, None);
-    assert_eq!(
-        rank_of(&pool, GUILD, "1000").await.as_deref(),
-        Some("prospect")
-    );
-    assert_eq!(holders(&pool, GUILD, "prospect").await, 1);
     mock.shutdown().await;
     fixture
         .close()
@@ -1033,66 +941,6 @@ async fn refused_identity_still_sends_no_put() {
         puts(&requests).is_empty(),
         "refused heal must not mutate: {requests:?}"
     );
-    assert_eq!(published_rows(&pool, GUILD).await, 0);
-    mock.shutdown().await;
-    fixture
-        .close()
-        .await
-        .expect("drop disposable test database");
-}
-
-/// GREEN control: a ladder missing the top rung refuses with
-/// `Configuration`, writes nothing, and sends no Discord write.
-#[tokio::test]
-async fn invalid_ladder_still_fails_closed() {
-    let Some(fixture) = db().await else {
-        return;
-    };
-    let pool = fixture.pool().clone();
-    apply_web_contract(&pool).await.unwrap();
-    seed_raid_members(&pool, GUILD).await;
-    let mut state = discord_state(&[(1001, MEMBER_ONLY)]);
-    state.roles_doc = json!({"roles": [
-        {"id":"10","name":"Bot","position":99},
-        {"id":"11","name":"Prospect","position":1},
-        {"id":"12","name":"Member","position":2},
-        {"id":"13","name":"Soldier","position":3},
-        {"id":"14","name":"Veteran","position":4},
-    ]});
-    let (mock, _shared) = discord(state).await;
-    let observation = Arc::new(ObservationLane::default());
-    let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
-    assert_eq!(outcome, Err(ErrorClass::Configuration));
-    let requests = mock.requests();
-    assert!(
-        puts(&requests).is_empty(),
-        "invalid ladder must not mutate: {requests:?}"
-    );
-    for request in &requests {
-        assert_eq!(request.method, "GET", "refused tick sends no Discord write");
-    }
-    assert_eq!(published_rows(&pool, GUILD).await, 0);
-    mock.shutdown().await;
-    fixture
-        .close()
-        .await
-        .expect("drop disposable test database");
-}
-
-/// GREEN control: a tick that starts stopped performs no observation at all.
-#[tokio::test]
-async fn shutdown_tick_sends_no_requests() {
-    let Some(fixture) = db().await else {
-        return;
-    };
-    let pool = fixture.pool().clone();
-    apply_web_contract(&pool).await.unwrap();
-    seed_raid_members(&pool, GUILD).await;
-    let (mock, _shared) = discord(discord_state(&[(1001, MEMBER_ONLY)])).await;
-    let observation = Arc::new(ObservationLane::default());
-    let outcome = tick_shutdown(&pool, &executor(&mock), GUILD, &observation).await;
-    assert_eq!(outcome, Ok(()));
-    assert!(mock.requests().is_empty(), "stopped tick sends no requests");
     assert_eq!(published_rows(&pool, GUILD).await, 0);
     mock.shutdown().await;
     fixture

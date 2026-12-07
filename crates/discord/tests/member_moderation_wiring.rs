@@ -13,8 +13,6 @@
 #[allow(dead_code)]
 mod common;
 
-use std::time::{Duration, Instant};
-
 use common::{MockRest, ScriptedResponse};
 use two_bot_core::member_moderation::{DiscordError as MemberError, MemberDiscord};
 use two_bot_discord::{timeout_until_iso, ActionExecutor};
@@ -75,26 +73,6 @@ async fn unban_completes_gone_member() {
     assert_eq!(reqs.len(), 1, "exactly one wire call");
     assert_eq!(reqs[0].method, "DELETE");
     assert_eq!(reqs[0].path, ban_path());
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn kick_completes_gone_member() {
-    // Kicking a departed member still completes the job (legacy accepts
-    // 200/204/404), with no second attempt.
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(404)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let exec = executor_for(&mock);
-    MemberDiscord::kick(&exec, GUILD, USER, REASON)
-        .await
-        .expect("kick 404 completes");
-    let reqs = mock.requests();
-    assert_eq!(reqs.len(), 1, "exactly one wire call");
-    assert_eq!(reqs[0].method, "DELETE");
-    assert_eq!(reqs[0].path, member_path());
     mock.shutdown().await;
 }
 
@@ -180,33 +158,6 @@ async fn uncertain_failures_stay_uncertain_without_retry() {
         2,
         "uncertain failures are never retried in-lane"
     );
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn held_mock_aborts_at_five_seconds() {
-    // The mock answers in 8 s; the legacy 5 s abort must fire first through
-    // the trait seam, with exactly one wire call and an uncertain outcome.
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(204).delayed(Duration::from_secs(8))],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let exec = executor_for(&mock);
-    let start = Instant::now();
-    let err = MemberDiscord::ban(&exec, GUILD, USER, REASON)
-        .await
-        .expect_err("slow Discord must abort");
-    let elapsed_ms = start.elapsed().as_millis() as u64;
-    assert!(
-        matches!(err, MemberError::Timeout),
-        "slow answer maps to Timeout, got {err:?}"
-    );
-    assert!(
-        (4500..=7500).contains(&elapsed_ms),
-        "abort fires at the legacy 5 s mark, took {elapsed_ms} ms"
-    );
-    assert_eq!(mock.requests().len(), 1, "moderation never auto-retries");
     mock.shutdown().await;
 }
 

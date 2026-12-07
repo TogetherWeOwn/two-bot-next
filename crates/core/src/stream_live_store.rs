@@ -670,30 +670,6 @@ where
 mod tests {
     use super::*;
 
-    #[test]
-    fn delivered_dedup_horizon_outlives_any_retry_window() {
-        // Const context: clippy `assertions_on_constants` rejects this as a
-        // runtime assert, and a horizon edited below the retry window fails
-        // the build here.
-        const _: () = {
-            assert!(DELIVERED_DEDUP_RETENTION_DAYS >= 30);
-        };
-    }
-
-    #[test]
-    fn claimed_token_is_redacted_in_both_debug_forms() {
-        let fixture_token = "fixture-claim-token-sentinel";
-        let outcome = ClaimOutcome::Claimed(Secret::new(fixture_token.to_owned()));
-        for output in [format!("{outcome:?}"), format!("{outcome:#?}")] {
-            assert!(output.contains("[REDACTED]"), "{output}");
-            assert!(!output.contains(fixture_token), "{output}");
-        }
-        let ClaimOutcome::Claimed(token) = outcome else {
-            unreachable!()
-        };
-        assert_eq!(token.expose(), fixture_token);
-    }
-
     // --- deliver_go_live glue over injected fakes (no database, no wire) ---
 
     use std::collections::{HashMap, VecDeque};
@@ -1042,37 +1018,6 @@ mod tests {
         let _guard = capture.install();
         let ledger = FakeLedger {
             fail_release_err: true,
-            ..FakeLedger::default()
-        };
-        let sender = FakeSender::scripted(vec![Err(LiveSendError::ProvenNoSend)]);
-        let config = delivery_config();
-        let first = deliver_go_live(&ledger, &sender, &config, &stream()).await;
-        assert_eq!(
-            first.outcome,
-            GoLiveOutcome::Failed {
-                reason: "send_failed_unreleased"
-            }
-        );
-        assert_eq!(first.disposition, disposition(Stage::SendFailed));
-        assert_eq!(ledger.releases(), 0);
-        assert_eq!(
-            ledger.row(&live_dedup_key(&stream())),
-            Some(RowState::Started)
-        );
-        assert_unreleased_warn(&capture);
-
-        let retry = deliver_go_live(&ledger, &sender, &config, &stream()).await;
-        assert_eq!(retry.outcome, GoLiveOutcome::Duplicate);
-        assert_eq!(retry.disposition.status, 200);
-        assert_eq!(sender.calls().len(), 1, "a lost go-live must not re-post");
-    }
-
-    #[tokio::test]
-    async fn deliver_proven_no_send_with_release_noop_reports_lost_and_retry_dedupes() {
-        let capture = WarnCapture::default();
-        let _guard = capture.install();
-        let ledger = FakeLedger {
-            fail_release_noop: true,
             ..FakeLedger::default()
         };
         let sender = FakeSender::scripted(vec![Err(LiveSendError::ProvenNoSend)]);

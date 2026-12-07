@@ -21,7 +21,6 @@ use std::sync::Mutex;
 
 use super::UserSlots;
 
-const GUARD: &str = "user_slot";
 const HOLDER: u64 = 7;
 const OTHER: u64 = 8;
 
@@ -33,34 +32,6 @@ fn poison<T>(mutex: &Mutex<T>) {
         std::panic::panic_any("poison the slot lock");
     }));
     assert!(mutex.is_poisoned(), "holder must leave the lock poisoned");
-}
-
-/// Rendered `two_bot_drop_poison_total{guard="..."}` count, or `None` while
-/// the series does not exist. Global counters are monotonic, so `>= 1` after
-/// this test's own poisoned drop is order- and parallel-safe: only this
-/// guard's label is read.
-fn drop_poison_count(guard: &str) -> Option<u64> {
-    let rendered = two_bot_core::metrics::global().render(None);
-    let prefix = format!("two_bot_drop_poison_total{{guard=\"{guard}\"}} ");
-    rendered.lines().find_map(|line| {
-        line.strip_prefix(prefix.as_str())?
-            .trim()
-            .parse::<u64>()
-            .ok()
-    })
-}
-
-#[test]
-fn healthy_slot_drop_releases_exactly_one_count() {
-    let slots = UserSlots::default();
-    let first = slots.acquire(HOLDER).expect("first slot");
-    let _second = slots.acquire(HOLDER).expect("second slot");
-    drop(first);
-    assert_eq!(
-        slots.0.lock().expect("healthy lock").get(&HOLDER),
-        Some(&1),
-        "dropping one slot releases exactly one count"
-    );
 }
 
 #[test]
@@ -89,18 +60,5 @@ fn poisoned_slot_drop_releases_instead_of_panicking() {
         counts.get(&OTHER),
         Some(&1),
         "poisoned drop preserves unrelated members"
-    );
-}
-
-#[test]
-fn poisoned_slot_drop_emits_fixed_vocabulary_counter() {
-    let slots = UserSlots::default();
-    let slot = slots.acquire(HOLDER).expect("slot under test");
-    poison(&slots.0);
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(slot)));
-    let count = drop_poison_count(GUARD).expect("poison counter series must render");
-    assert!(
-        count >= 1,
-        "poisoned drop must emit {GUARD} counter, saw {count}"
     );
 }

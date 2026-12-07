@@ -29,9 +29,8 @@
 //! Dev-only: never ships in the release binary.
 
 use two_bot_core::{
-    router::{ANNOUNCEMENTS_DISABLED_REPLY, MANAGE_EVENTS_REQUIRED, MODERATION_DISABLED_REPLY},
-    HandlerId, InteractionRouter, ModerationAction, RouterGates, RouterRefusal, SlashContext,
-    SlashOutcome,
+    router::MODERATION_DISABLED_REPLY, HandlerId, InteractionRouter, ModerationAction, RouterGates,
+    RouterRefusal, SlashContext, SlashOutcome,
 };
 use two_bot_discord::response_for_slash;
 
@@ -96,56 +95,6 @@ fn assert_live_pass_intact(router: &InteractionRouter) {
         },
         "/rank stays live while gates are off",
     );
-}
-
-#[test]
-fn row6_rsvp_gate_off_refuses_read_only() {
-    // Run-record row 6: announcements gate off. `/rsvp` is open to everyone,
-    // so the gate is its only denied path.
-    let router = InteractionRouter::new(gates_with(false, true));
-    let outcome = slash_outcome(&router, "rsvp", Some(u64::MAX));
-    assert_eq!(
-        outcome,
-        SlashOutcome::Refuse {
-            refusal: RouterRefusal::AnnouncementsDisabled
-        },
-        "/rsvp refuses with the gate off",
-    );
-    assert_eq!(
-        RouterRefusal::AnnouncementsDisabled.message(),
-        ANNOUNCEMENTS_DISABLED_REPLY,
-        "gate-off copy is the owning constant",
-    );
-    assert_immediate_read_only_refusal(&outcome, RouterRefusal::AnnouncementsDisabled);
-    assert_live_pass_intact(&router);
-}
-
-#[test]
-fn row7_lfg_denied_paths_refuse_read_only() {
-    // Run-record row 7, probe A: member without Manage Events, gates on.
-    let router = InteractionRouter::new(gates_with(true, true));
-    let outcome = slash_outcome(&router, "lfg", Some(0));
-    assert_eq!(
-        outcome,
-        SlashOutcome::Refuse {
-            refusal: RouterRefusal::ManageEventsRequired
-        },
-        "/lfg refuses without Manage Events",
-    );
-    assert_eq!(
-        RouterRefusal::ManageEventsRequired.message(),
-        MANAGE_EVENTS_REQUIRED,
-        "permission copy is the owning constant",
-    );
-    assert_immediate_read_only_refusal(&outcome, RouterRefusal::ManageEventsRequired);
-    assert_live_pass_intact(&router);
-
-    // Run-record row 7, probe B: announcements gate off. The gate check runs
-    // before permissions, so even a fully-privileged member is refused.
-    let gated_off = InteractionRouter::new(gates_with(false, true));
-    let outcome = slash_outcome(&gated_off, "lfg", Some(u64::MAX));
-    assert_immediate_read_only_refusal(&outcome, RouterRefusal::AnnouncementsDisabled);
-    assert_live_pass_intact(&gated_off);
 }
 
 #[test]

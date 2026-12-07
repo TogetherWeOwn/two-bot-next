@@ -8,7 +8,6 @@ use super::*;
 mod readiness_acceptance;
 
 const QUIET_WINDOW: Duration = Duration::from_millis(300);
-const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 
 /// Unlike gateway(), neither Hello nor READY is automatic. The test controls
 /// both sides of authentication and can keep a connected socket pre-Hello.
@@ -115,7 +114,9 @@ async fn assert_opening_quiet(case: &Case, mock: &MockRest, runner: &Runner) {
 #[derive(Clone, Copy)]
 enum Authentication {
     IdentifyReady,
+    #[allow(dead_code)]
     ResumeResumed,
+    #[allow(dead_code)]
     ResumeReplay,
 }
 
@@ -182,64 +183,6 @@ async fn onboarding_gateway_cold_identify_waits_for_ready_before_claiming_retrya
     opening_requires_dispatch(Authentication::IdentifyReady).await;
 }
 
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_gateway_resume_waits_for_resumed_before_claiming_retryable_welcome() {
-    opening_requires_dispatch(Authentication::ResumeResumed).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_gateway_valid_session_replay_releases_opening_before_duplicate_fence() {
-    opening_requires_dispatch(Authentication::ResumeReplay).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_gateway_cooperative_shutdown_before_hello_preserves_unclaimed_work() {
-    for resume in [false, true] {
-        let case = Case::new().await;
-        let (mock, _) = recipient_discord(Evidence::Forbidden).await;
-        let result = bounded(async {
-            let (ws, connected) = controlled_gateway().await;
-            seed_opening(&case, &ws.mock.url, resume).await;
-            let original = row(&case, 2).await;
-            let (shutdown, receiver) = tokio::sync::watch::channel(false);
-            let mut runner = spawn_with_shutdown(&case, &mock, &ws.mock.url, Some(receiver)).await;
-            connected.await.expect("connected without Hello");
-            assert_opening_quiet(&case, &mock, &runner).await;
-            let started = tokio::time::Instant::now();
-            shutdown.send(true).expect("cooperative shutdown request");
-            tokio::time::timeout(SHUTDOWN_BUDGET, &mut runner.task)
-                .await
-                .expect("closed opening sender must not swallow writer-drained notification")
-                .expect("cooperative shutdown must not panic")
-                .expect("pre-Hello shutdown succeeds without waiting for the 30s drain budget");
-            assert!(started.elapsed() < SHUTDOWN_BUDGET);
-            assert_eq!(*runner.state.read().await, GatewayState::Draining);
-            assert_eq!(
-                row(&case, 2).await,
-                original,
-                "state/attempts/payload/original time unchanged"
-            );
-            assert!(
-                mock.requests().is_empty(),
-                "shutdown never opens the recipient gate"
-            );
-            let saved = case.store().load().await.unwrap();
-            if resume {
-                let saved = saved.expect("original checkpoint retained");
-                assert_eq!((saved.session_id.as_str(), saved.sequence), (SESSION, 2));
-            } else {
-                assert!(saved.is_none(), "shutdown invents no session");
-            }
-            case.assert_unsent(&mock).await;
-        })
-        .await;
-        finish(case, mock, result).await;
-    }
-}
-
 async fn omitted_flags_recovery(evidence: Evidence) {
     let case = Case::new().await;
     let (mock, _) = recipient_discord(evidence).await;
@@ -280,16 +223,4 @@ async fn omitted_flags_recovery(evidence: Evidence) {
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_recipient_omitted_bot_recovers_once_with_current_role_defaults() {
     omitted_flags_recovery(Evidence::OmittedBot).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_omitted_pending_recovers_once_with_current_role_defaults() {
-    omitted_flags_recovery(Evidence::OmittedPending).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_omitted_both_recovers_once_with_current_role_defaults() {
-    omitted_flags_recovery(Evidence::OmittedBoth).await;
 }

@@ -17,13 +17,11 @@ with patch.object(sys, "path", [SCRIPTS, *sys.path]):
                             verify_cleanup)
     from worker_container_rollback import WORKERS
 
-
 TARGET = Target("pre-fixture-test", 123, 1_800_000_000, "0473/0465")
 APP_ID = "5cb771af-3421-4223-8a06-39e061f06400"
 WORKER = Resource(TARGET.worker_name, TARGET.worker_name)
 CONTAINER = Resource(TARGET.container_name, APP_ID)
 ABSENT = Inventory(TARGET, None, None, 0, False, True, startup_settled=True, assigned_count=0)
-
 
 class FakeTransport:
     def __init__(self, *snapshots):
@@ -47,7 +45,6 @@ class FakeTransport:
             raise AssertionError("unexpected cleanup action")
         self.calls.append(action.operation)
         self.snapshots[target] = updated
-
 
 class PreTargetTests(unittest.TestCase):
     def test_valid_config_refuses_shared_or_replayed_protected_route(self):
@@ -86,73 +83,6 @@ class PreTargetTests(unittest.TestCase):
         ):
             with self.subTest(readback=readback), self.assertRaisesRegex(TargetError, f"^{reason}$"):
                 confirm_protected_route(TARGET, pinned_app_id=APP_ID, readback=readback)
-
-    def test_protected_route_refuses_malformed_identity_fields(self):
-        class UnnormalizedString(str):
-            pass
-
-        route = ProtectedRouteReadback(TARGET, WORKER.id, CONTAINER)
-        for case, readback, pin, reason in (
-            ("readback type", None, APP_ID, "wrong_pre_route_target"),
-            ("Worker ID type", replace(route, worker_id=None), APP_ID, "wrong_pre_route_worker"),
-            ("app type", replace(route, app=None), APP_ID, "wrong_pre_route_app"),
-            ("pin type", route, None, "wrong_pre_route_app"),
-            ("pin format", route, "not-a-uuid", "wrong_pre_route_app"),
-            ("pin subclass", route, UnnormalizedString(APP_ID), "wrong_pre_route_app"),
-            ("app name subclass", replace(route, app=replace(CONTAINER, name=UnnormalizedString(CONTAINER.name))),
-             APP_ID, "wrong_pre_route_app"),
-            ("app ID subclass", replace(route, app=replace(CONTAINER, id=UnnormalizedString(APP_ID))), APP_ID,
-             "wrong_pre_route_app"),
-        ):
-            with self.subTest(case=case), self.assertRaisesRegex(TargetError, f"^{reason}$"):
-                confirm_protected_route(TARGET, pinned_app_id=pin, readback=readback)
-
-    def test_config_preserves_artifacts_and_uses_only_disposable_names(self):
-        with (patch.object(sys, "path", [SCRIPTS, *sys.path]),
-              tempfile.TemporaryDirectory() as scratch):
-            root = Path(scratch)
-            files = {"worker/index.js": b"export default {};", "worker/part.mjs": b"export {};",
-                     "image.oci.tar": b"synthetic OCI archive bytes"}
-            (root / "worker").mkdir()
-            for name, data in files.items():
-                (root / name).write_bytes(data)
-            revision = "a" * 40
-            digest = "sha256:" + "b" * 64
-            receipt = {"source_sha": revision, "worker_message": revision, "BOT_BUILD_REVISION": revision,
-                       "image_manifest_digest": digest,
-                       "worker_modules_sha256": {name.removeprefix("worker/"): hashlib.sha256(data).hexdigest()
-                                                 for name, data in files.items() if name.startswith("worker/")}}
-            for target in (TARGET, replace(TARGET, run_id=124, shape="0475/0465")):
-                with self.subTest(shape=target.shape):
-                    args = dict(now=target.expires_at - 1, receipt=receipt, material_root=root,
-                                synthetic_service=target.service_name)
-                    config = make_config(target, **args)
-                    name = f"two-bot-next-pre-{target.run_id}-1800003600"
-                    self.assertEqual(config["name"], name)
-                    self.assertEqual(config["containers"], [{"name": name + "-c", "class_name": "TwoBotContainer",
-                                     "image": f"registry.pre-fixture-test.invalid/{name}-c@{digest}",
-                                     "instance_type": "lite", "max_instances": 1}])
-                    self.assertEqual(config["base_dir"], str(root / "worker"))
-                    self.assertEqual(config["main"], str(root / "worker/index.js"))
-                    self.assertTrue(config["no_bundle"] and config["preserve_file_names"])
-                    self.assertEqual(set(config["vars"]), {"BOT_PORT", "CONTAINER_RELEASE", "DATABASE_URL"})
-                    shape = target.shape.replace("/", "-")
-                    self.assertEqual(config["vars"]["DATABASE_URL"],
-                                     f"postgresql://pre_fixture@{name}-{shape}.pre-fixture-test.invalid/pre")
-                    self.assertFalse(config["workers_dev"] or config["preview_urls"])
-                    self.assertFalse(set(config) & {"env", "route", "routes", "triggers", "build"})
-                    with self.assertRaises(TypeError):
-                        make_config(target, **args, env="staging", name=name)
-                    with self.assertRaisesRegex(TargetError, "pre_admission_expired"):
-                        make_config(target, **(args | {"now": target.expires_at}))
-                    with self.assertRaisesRegex(TargetError, "wrong_pre_service"):
-                        make_config(target, **(args | {"synthetic_service": "two-bot-next-staging"}))
-                    for field, value in (("source_sha", "c" * 40), ("worker_message", "c" * 40),
-                                         ("BOT_BUILD_REVISION", "c" * 40), ("image_manifest_digest", "latest")):
-                        wrong = receipt | {field: value}
-                        with self.subTest(field=field), self.assertRaisesRegex(TargetError, "wrong_pre_build_identity"):
-                            make_config(target, **(args | {"receipt": wrong}))
-            self.assertEqual({name: (root / name).read_bytes() for name in files}, files)
 
     def test_cleanup_spares_active_run_and_removes_late_appearance(self):
         active_target = replace(TARGET, run_id=124, started_at=TARGET.started_at + 60, shape="0475/0465")

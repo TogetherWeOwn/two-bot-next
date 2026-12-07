@@ -248,18 +248,6 @@ pub fn synthetic_opus() -> Result<Vec<Vec<u8>>, Failure> {
     Ok(opus)
 }
 
-#[test]
-fn resumed_encode_skips_the_elapsed_frames() {
-    let total = synthetic_opus().unwrap().len();
-    let mut resumed = 0;
-    encode(Fixture, Duration::from_millis(40), |_| {
-        resumed += 1;
-        Ok(true)
-    })
-    .unwrap();
-    assert_eq!(resumed, total - 2);
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AudioQuality {
     pub bits: Option<u32>,

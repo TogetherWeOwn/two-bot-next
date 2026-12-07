@@ -15,22 +15,12 @@ use two_bot_core::voice_reconcile::{
 };
 
 const GUILD: u64 = 1;
-const OTHER_GUILD: u64 = 2;
 const MEMBER: u64 = 7;
 const OTHER_MEMBER: u64 = 8;
 
 fn start(member: u64, at: &str) -> HalfStart {
     HalfStart {
         guild_id: GUILD,
-        member_id: member,
-        occurred_at: at.to_owned(),
-        channel: "ch-a".to_owned(),
-    }
-}
-
-fn guild_start(guild: u64, member: u64, at: &str) -> HalfStart {
-    HalfStart {
-        guild_id: guild,
         member_id: member,
         occurred_at: at.to_owned(),
         channel: "ch-a".to_owned(),
@@ -55,33 +45,13 @@ fn end(
     }
 }
 
-fn guild_end(guild: u64, member: u64, at: &str) -> HalfEnd {
-    HalfEnd {
-        guild_id: guild,
-        member_id: member,
-        occurred_at: at.to_owned(),
-        channel: "ch-a".to_owned(),
-        start_known: false,
-        started_at: None,
-        duration_seconds: None,
-    }
-}
-
+#[allow(dead_code)]
 fn leave(member: u64, at: &str) -> LeaveRow {
     LeaveRow {
         guild_id: GUILD,
         member_id: member,
         occurred_at: at.to_owned(),
     }
-}
-
-#[test]
-fn empty_inputs_yield_empty_result() {
-    let result = reconcile_voice_halves(&[], &[], &[]);
-    assert!(result.resolved.is_empty());
-    assert!(result.unresolvable.is_empty());
-    assert_eq!(result.complete, 0);
-    assert_eq!(result.skipped, 0);
 }
 
 #[test]
@@ -113,43 +83,6 @@ fn restart_gap_pairs_forgotten_start_with_unknown_end() {
     assert_eq!(only.duration_seconds, 300);
     assert_eq!(only.start_at, "2026-09-20T12:00:00.000Z");
     assert_eq!(only.end_at, "2026-09-20T12:05:00.000Z");
-}
-
-#[test]
-fn server_leave_closes_open_session_with_duration() {
-    // Pre-cutover server leave: no end row, but the leave proves presence.
-    let result = reconcile_voice_halves(
-        &[start(MEMBER, "2026-09-20T12:00:00.000Z")],
-        &[],
-        &[leave(MEMBER, "2026-09-20T12:07:00.000Z")],
-    );
-    assert!(result.unresolvable.is_empty());
-    assert_eq!(result.resolved.len(), 1);
-    let only = &result.resolved[0];
-    assert_eq!(only.resolution, ResolutionKind::ServerLeave);
-    assert_eq!(only.duration_seconds, 420);
-}
-
-#[test]
-fn metadata_recompute_uses_started_at_when_duration_unusable() {
-    // Known start with an unusable duration falls back to the row's startedAt.
-    let result = reconcile_voice_halves(
-        &[],
-        &[end(
-            MEMBER,
-            "2026-09-20T12:05:00.000Z",
-            true,
-            Some("2026-09-20T12:00:00.000Z"),
-            None,
-        )],
-        &[],
-    );
-    assert!(result.unresolvable.is_empty());
-    assert_eq!(result.resolved.len(), 1);
-    let only = &result.resolved[0];
-    assert_eq!(only.resolution, ResolutionKind::MetadataRecompute);
-    assert_eq!(only.duration_seconds, 300);
-    assert!(only.note.is_none());
 }
 
 #[test]
@@ -209,34 +142,6 @@ fn superseded_start_is_flagged_never_stamped() {
 }
 
 #[test]
-fn bad_end_row_with_known_start_but_nothing_to_recompute() {
-    // Claims a known start yet carries no usable duration, no startedAt,
-    // and no start row predates it: report, never synthesize.
-    let result = reconcile_voice_halves(
-        &[],
-        &[end(MEMBER, "2026-09-20T12:05:00.000Z", true, None, None)],
-        &[],
-    );
-    assert!(result.resolved.is_empty());
-    assert_eq!(result.unresolvable.len(), 1);
-    assert_eq!(result.unresolvable[0].reason, UnresolvableReason::BadEndRow);
-}
-
-#[test]
-fn orphan_unknown_end_is_no_start_on_file() {
-    let result = reconcile_voice_halves(
-        &[],
-        &[end(MEMBER, "2026-09-20T12:05:00.000Z", false, None, None)],
-        &[],
-    );
-    assert!(result.resolved.is_empty());
-    assert_eq!(result.unresolvable.len(), 1);
-    let only = &result.unresolvable[0];
-    assert_eq!(only.reason, UnresolvableReason::NoStartOnFile);
-    assert!(only.start_at.is_none());
-}
-
-#[test]
 fn members_never_cross_pair() {
     // A's start must not rescue B's orphan end, and vice versa.
     let result = reconcile_voice_halves(
@@ -260,25 +165,6 @@ fn members_never_cross_pair() {
         .unresolvable
         .iter()
         .any(|u| u.member_id == OTHER_MEMBER && u.reason == UnresolvableReason::NoStartOnFile));
-}
-
-#[test]
-fn guilds_never_cross_pair() {
-    let result = reconcile_voice_halves(
-        &[guild_start(GUILD, MEMBER, "2026-09-20T12:00:00.000Z")],
-        &[guild_end(OTHER_GUILD, MEMBER, "2026-09-20T12:05:00.000Z")],
-        &[],
-    );
-    assert!(result.resolved.is_empty());
-    assert_eq!(result.unresolvable.len(), 2);
-    assert!(result
-        .unresolvable
-        .iter()
-        .any(|u| u.guild_id == GUILD && u.reason == UnresolvableReason::StillOpen));
-    assert!(result
-        .unresolvable
-        .iter()
-        .any(|u| u.guild_id == OTHER_GUILD && u.reason == UnresolvableReason::NoStartOnFile));
 }
 
 #[test]

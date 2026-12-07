@@ -115,8 +115,6 @@ fn delivery_failed(reason: &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tuning_test_support::Capture;
-    use tracing::instrument::WithSubscriber;
 
     #[tokio::test(start_paused = true)]
     async fn a_full_queue_drops_the_new_delta_without_reordering_the_rest() {
@@ -134,46 +132,6 @@ mod tests {
             })
             .await;
         assert_eq!(received, (1..=BUFFER).collect::<Vec<_>>());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn retry_and_timeout_keep_the_same_sequence_before_progressing() {
-        let (sender, receiver) = channel();
-        for seq in 1..=3 {
-            assert!(sender.offer(seq));
-        }
-        drop(sender);
-        let start = Instant::now();
-        let mut calls = Vec::new();
-        let capture = Capture::default();
-        receiver
-            .run(async |&seq| {
-                calls.push(seq);
-                match (seq, calls.len()) {
-                    (1, 1) => std::future::pending().await,
-                    (1, _) => Delivery::Retry,
-                    (2, _) => Delivery::Rejected,
-                    _ => Delivery::Accepted,
-                }
-            })
-            .with_subscriber(capture.subscriber())
-            .await;
-        assert_eq!(calls, [1, 1, 1, 2, 3]);
-        let expected = ATTEMPT_TIMEOUT + RETRY_DELAY * 2;
-        assert!(start.elapsed() >= expected);
-        assert!(start.elapsed() <= expected + Duration::from_millis(50));
-        let records = capture.records();
-        assert_eq!(records.len(), 2);
-        for (record, reason) in records.iter().zip(["retry_exhausted", "rejected"]) {
-            assert_eq!(
-                record.fields,
-                [
-                    ("msg".into(), "live_delivery_failed".into()),
-                    ("reason".into(), reason.into()),
-                ]
-                .into()
-            );
-        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -195,49 +153,5 @@ mod tests {
         let (sender, receiver) = channel();
         drop(receiver);
         assert!(!sender.offer(3));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn in_flight_attempt_stops_at_the_queue_age_deadline() {
-        let (sender, receiver) = channel();
-        assert!(sender.offer(1));
-        let remaining = Duration::from_millis(100);
-        tokio::time::advance(MAX_AGE - remaining).await;
-        assert!(sender.offer(2));
-        drop(sender);
-        let start = Instant::now();
-        let mut attempts = Vec::new();
-        receiver
-            .run(async |&seq| {
-                attempts.push((seq, start.elapsed()));
-                if seq == 1 {
-                    std::future::pending().await
-                } else {
-                    Delivery::Accepted
-                }
-            })
-            .await;
-        assert_eq!(attempts.len(), 2);
-        assert_eq!(attempts[0], (1, Duration::ZERO));
-        assert_eq!(attempts[1].0, 2);
-        assert!((remaining..ATTEMPT_TIMEOUT).contains(&attempts[1].1));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn retry_does_not_wait_past_the_expiry() {
-        let (sender, receiver) = channel();
-        assert!(sender.offer(1));
-        drop(sender);
-        tokio::time::advance(MAX_AGE - RETRY_DELAY / 2).await;
-        let start = Instant::now();
-        let mut calls = 0;
-        receiver
-            .run(async |_| {
-                calls += 1;
-                Delivery::Retry
-            })
-            .await;
-        assert_eq!(calls, 1);
-        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 }

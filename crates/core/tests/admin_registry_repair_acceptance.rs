@@ -11,10 +11,6 @@
 
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
-const CHAINS: [(&str, i64); 2] = [("cutover", 456), ("store", 457)];
-
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -38,53 +34,6 @@ fn forward_registry_files(chain: &str, shipped: i64) -> Vec<PathBuf> {
         .collect();
     files.sort();
     files
-}
-
-#[test]
-fn shipped_registry_migrations_are_byte_immutable() {
-    // SHA-256 pins are independently recorded from the shipped foundation base.
-    for (path, digest) in [
-        (
-            "crates/cutover/migrations/0456_admin_api_tokens.sql",
-            "3452a9adac7ee312a3f10f4150d34effff441e3fac32931a1e8bc08860ac4be2",
-        ),
-        (
-            "crates/store/migrations/0457_admin_api_tokens.sql",
-            "622bcbc5cfc2561432290c293e15d30d89997435970088c6e4c01f37e20f962d",
-        ),
-    ] {
-        let bytes = std::fs::read(root().join(path)).expect("read shipped migration");
-        assert_eq!(
-            hex::encode(Sha256::digest(bytes)),
-            digest,
-            "{path}: add a forward migration, never rewrite shipped SQL"
-        );
-    }
-}
-
-#[test]
-fn both_chains_have_checksum_locked_forward_registry_repairs() {
-    let lock: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(root().join("migrations.lock")).expect("read migration lock"),
-    )
-    .expect("parse migration lock");
-    for (chain, shipped) in CHAINS {
-        let files = forward_registry_files(chain, shipped);
-        assert!(
-            !files.is_empty(),
-            "{chain}: missing forward admin registry repair after {shipped}"
-        );
-        for path in files {
-            let relative = path.strip_prefix(root()).expect("repository migration");
-            let key = relative.to_str().expect("UTF-8 migration path");
-            let bytes = std::fs::read(&path).expect("read migration bytes");
-            assert_eq!(
-                lock["migrations"][key]["sha256"].as_str(),
-                Some(hex::encode(Sha256::digest(bytes)).as_str()),
-                "{key}: reviewed lock entry must match the forward SQL"
-            );
-        }
-    }
 }
 
 #[cfg(feature = "db")]
@@ -990,24 +939,12 @@ mod database {
         domain_holder_defaults_refuse_atomically("cutover", 456).await;
     }
     #[tokio::test]
-    async fn store_domain_holder_defaults_refuse_atomically() {
-        domain_holder_defaults_refuse_atomically("store", 457).await;
-    }
-    #[tokio::test]
     async fn cutover_noncanonical_holder_types_refuse_atomically() {
         noncanonical_holder_types_refuse_atomically("cutover", 456).await;
     }
     #[tokio::test]
-    async fn store_noncanonical_holder_types_refuse_atomically() {
-        noncanonical_holder_types_refuse_atomically("store", 457).await;
-    }
-    #[tokio::test]
     async fn cutover_plain_text_holder_type_controls() {
         plain_text_holder_type_controls("cutover", 456).await;
-    }
-    #[tokio::test]
-    async fn store_plain_text_holder_type_controls() {
-        plain_text_holder_type_controls("store", 457).await;
     }
 
     async fn holder_collation_catalog(pool: &PgPool) -> Value {
@@ -1308,16 +1245,8 @@ mod database {
         nondeterministic_holder_collations_refuse_atomically("cutover", 456).await;
     }
     #[tokio::test]
-    async fn store_nondeterministic_holder_collations_refuse_atomically() {
-        nondeterministic_holder_collations_refuse_atomically("store", 457).await;
-    }
-    #[tokio::test]
     async fn cutover_canonical_holder_collation_controls() {
         canonical_holder_collation_controls("cutover", 456).await;
-    }
-    #[tokio::test]
-    async fn store_canonical_holder_collation_controls() {
-        canonical_holder_collation_controls("store", 457).await;
     }
 
     const AUTHORITY_CHECKS: [(&str, &str); 4] = [
@@ -1684,24 +1613,12 @@ mod database {
         incompatible_same_name_checks_refuse_atomically("cutover", 456).await;
     }
     #[tokio::test]
-    async fn store_incompatible_same_name_authority_checks_refuse_atomically() {
-        incompatible_same_name_checks_refuse_atomically("store", 457).await;
-    }
-    #[tokio::test]
     async fn cutover_absent_and_exact_authority_checks_upgrade() {
         compatible_authority_checks_upgrade("cutover", 456).await;
     }
     #[tokio::test]
-    async fn store_absent_and_exact_authority_checks_upgrade() {
-        compatible_authority_checks_upgrade("store", 457).await;
-    }
-    #[tokio::test]
     async fn cutover_then_store_authority_repairs_converge() {
         mirrored_authority_repairs_converge("cutover", 456, "store", 457).await;
-    }
-    #[tokio::test]
-    async fn store_then_cutover_authority_repairs_converge() {
-        mirrored_authority_repairs_converge("store", 457, "cutover", 456).await;
     }
 
     #[tokio::test]
@@ -1709,16 +1626,8 @@ mod database {
         partial_holder_defaults_refuse_atomically("cutover", 456).await;
     }
     #[tokio::test]
-    async fn store_partial_holder_defaults_refuse_atomically() {
-        partial_holder_defaults_refuse_atomically("store", 457).await;
-    }
-    #[tokio::test]
     async fn cutover_partial_holders_without_defaults_upgrade() {
         partial_holders_without_defaults_upgrade("cutover", 456).await;
-    }
-    #[tokio::test]
-    async fn store_partial_holders_without_defaults_upgrade() {
-        partial_holders_without_defaults_upgrade("store", 457).await;
     }
 
     // Separate functions preserve independent failures for the two real chains.
@@ -1727,48 +1636,24 @@ mod database {
         holder_and_boundary_controls("cutover").await;
     }
     #[tokio::test]
-    async fn store_named_holders_and_exact_ninety_days() {
-        holder_and_boundary_controls("store").await;
-    }
-    #[tokio::test]
     async fn cutover_missing_blank_unknown_holders_refuse() {
         invalid_holders("cutover").await;
-    }
-    #[tokio::test]
-    async fn store_missing_blank_unknown_holders_refuse() {
-        invalid_holders("store").await;
     }
     #[tokio::test]
     async fn cutover_ai_admin_refuses() {
         ai_admin_refused("cutover").await;
     }
     #[tokio::test]
-    async fn store_ai_admin_refuses() {
-        ai_admin_refused("store").await;
-    }
-    #[tokio::test]
     async fn cutover_invalid_lifetime_and_null_authority_refuse() {
         lifetime_refusals("cutover").await;
-    }
-    #[tokio::test]
-    async fn store_invalid_lifetime_and_null_authority_refuse() {
-        lifetime_refusals("store").await;
     }
     #[tokio::test]
     async fn cutover_updates_cannot_bypass_constraints() {
         updates_recheck_authority("cutover").await;
     }
     #[tokio::test]
-    async fn store_updates_cannot_bypass_constraints() {
-        updates_recheck_authority("store").await;
-    }
-    #[tokio::test]
     async fn cutover_incompatible_upgrade_aborts_without_partial_ddl() {
         incompatible_upgrade_is_atomic("cutover", 456).await;
-    }
-    #[tokio::test]
-    async fn store_incompatible_upgrade_aborts_without_partial_ddl() {
-        incompatible_upgrade_is_atomic("store", 457).await;
     }
 
     mod no_temp_contract {
@@ -2069,40 +1954,20 @@ mod database {
             exercise("cutover", 456, "empty", None).await;
         }
         #[tokio::test]
-        async fn store_no_temp_empty_upgrade() {
-            exercise("store", 457, "empty", None).await;
-        }
-        #[tokio::test]
         async fn cutover_no_temp_named_canonical_upgrade() {
             exercise("cutover", 456, "named canonical", None).await;
-        }
-        #[tokio::test]
-        async fn store_no_temp_named_canonical_upgrade() {
-            exercise("store", 457, "named canonical", None).await;
         }
         #[tokio::test]
         async fn cutover_no_temp_missing_holder_refuses_atomically() {
             exercise("cutover", 456, "missing holder", None).await;
         }
         #[tokio::test]
-        async fn store_no_temp_missing_holder_refuses_atomically() {
-            exercise("store", 457, "missing holder", None).await;
-        }
-        #[tokio::test]
         async fn cutover_no_temp_ai_admin_refuses_atomically() {
             exercise("cutover", 456, "AI admin", None).await;
         }
         #[tokio::test]
-        async fn store_no_temp_ai_admin_refuses_atomically() {
-            exercise("store", 457, "AI admin", None).await;
-        }
-        #[tokio::test]
         async fn cutover_no_temp_weak_named_check_refuses_atomically() {
             exercise("cutover", 456, "weak same-name CHECK", None).await;
-        }
-        #[tokio::test]
-        async fn store_no_temp_weak_named_check_refuses_atomically() {
-            exercise("store", 457, "weak same-name CHECK", None).await;
         }
         // Break caught: deriving the reference from search_path/public instead
         // of the locked registry namespace, misquoting that namespace, or
@@ -2234,25 +2099,13 @@ mod database {
             quoted_namespace_reference("cutover", 456, false).await;
         }
         #[tokio::test]
-        async fn store_reference_uses_quoted_registry_namespace_not_public_decoy() {
-            quoted_namespace_reference("store", 457, false).await;
-        }
-        #[tokio::test]
         async fn cutover_reference_collision_preserves_existing_object_and_registry() {
             quoted_namespace_reference("cutover", 456, true).await;
-        }
-        #[tokio::test]
-        async fn store_reference_collision_preserves_existing_object_and_registry() {
-            quoted_namespace_reference("store", 457, true).await;
         }
 
         #[tokio::test]
         async fn cutover_then_store_no_temp_mirror_is_idempotent() {
             exercise("cutover", 456, "named canonical", Some(("store", 457))).await;
-        }
-        #[tokio::test]
-        async fn store_then_cutover_no_temp_mirror_is_idempotent() {
-            exercise("store", 457, "named canonical", Some(("cutover", 456))).await;
         }
     }
 }

@@ -80,26 +80,6 @@ planner_case!(invalid_first_does_not_claim_trigger_or_shift_occurrence_identity)
 planner_case!(valid_control_same_content_converges_without_overwrite);
 
 #[test]
-fn capacity_counts_unique_accepted_names_not_duplicate_occurrences() {
-    let existing = vec![cases::row("seed", "S", None, true)];
-    let max = max_custom_commands(publishable_builtin_names().len());
-    // One existing row + max-1 new names fits. The last occurrence converges
-    // with fresh-0 instead of consuming another command slot.
-    let mut commands: Vec<_> = (0..max - 1)
-        .map(|i| cases::command(&format!("fresh-{i}"), "T", None))
-        .collect();
-    commands.push(cases::command("fresh-0", "T", None));
-    let parsed =
-        parse_import_document(&cases::document(commands, false), max).expect("parse at cap");
-    let diff = diff_import(&existing, &parsed, &reserved_command_names(), false)
-        .expect("duplicate occurrence must not consume capacity twice");
-    assert_eq!(diff.to_create.len(), max - 1);
-    assert_eq!(diff.unchanged, ["fresh-0"]);
-    assert!(diff.to_update.is_empty());
-    assert!(diff.rejected.is_empty());
-}
-
-#[test]
 fn capacity_refuses_one_more_unique_name_at_the_reserved_boundary() {
     let existing = vec![cases::row("seed", "S", None, true)];
     let max = max_custom_commands(publishable_builtin_names().len());

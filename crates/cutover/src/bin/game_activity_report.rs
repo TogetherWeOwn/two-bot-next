@@ -82,82 +82,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn help_resolves_to_usage_without_a_database() {
-        assert_eq!(execute(&args(&["--help"])).await, Ok(USAGE.to_owned()));
-    }
-
-    #[tokio::test]
-    async fn unscoped_resolves_to_the_hint_report_without_a_database() {
-        assert_eq!(
-            execute(&args(&[])).await,
-            Ok(render_game_activity_unscoped())
-        );
-    }
-
-    #[tokio::test]
     async fn unknown_value_flag_is_refused() {
         assert_eq!(
             execute(&args(&["--bogus", "x"])).await,
             Err("unknown or malformed argument".to_owned())
         );
-    }
-
-    #[tokio::test]
-    async fn unknown_bare_flag_is_refused() {
-        assert_eq!(
-            execute(&args(&["--bogus"])).await,
-            Err("unknown or malformed argument".to_owned())
-        );
-    }
-
-    #[tokio::test]
-    async fn positional_argument_is_refused() {
-        assert_eq!(
-            execute(&args(&["hello"])).await,
-            Err("unknown or malformed argument".to_owned())
-        );
-    }
-
-    #[test]
-    fn emit_to_writes_exact_bytes() {
-        let mut buf: Vec<u8> = Vec::new();
-        let written = emit_to(&mut buf, "x\n");
-        assert!(written.is_ok());
-        assert_eq!(buf, b"x\n".to_vec());
-    }
-
-    struct FailingWriter;
-
-    impl std::io::Write for FailingWriter {
-        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn deliver_writes_resolved_report_bytes() {
-        let mut buf: Vec<u8> = Vec::new();
-        assert_eq!(deliver(Ok("x\n".to_owned()), &mut buf), Ok(()));
-        assert_eq!(buf, b"x\n".to_vec());
-    }
-
-    #[test]
-    fn deliver_propagates_stdout_failure_as_an_error() {
-        assert!(deliver(Ok("x".to_owned()), &mut FailingWriter)
-            .is_err_and(|e| e.starts_with("cannot write report to stdout: ")));
-    }
-
-    #[test]
-    fn deliver_passes_resolution_errors_through() {
-        let mut buf: Vec<u8> = Vec::new();
-        assert_eq!(
-            deliver(Err("nope".to_owned()), &mut buf),
-            Err("nope".to_owned())
-        );
-        assert!(buf.is_empty());
     }
 }

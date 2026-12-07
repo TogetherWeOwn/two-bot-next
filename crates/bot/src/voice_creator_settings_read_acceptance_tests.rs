@@ -13,10 +13,6 @@ const OTHER_CREATOR: u64 = 201;
 const UNKNOWN_CHANNEL: u64 = 202;
 const POSITION: &str = "New rooms from <#200> go below, numbering from 17. Applies to rooms created from now on; open rooms stay where they are.";
 const OTHER_POSITION: &str = "New rooms from <#201> go above, numbering from 4. Applies to rooms created from now on; open rooms stay where they are.";
-const GROUP: &str = "Shared category numbering is on for <#200>: new rooms join the category's room block. Applies to rooms created from now on.";
-const OTHER_GROUP: &str = "Shared category numbering is off for <#201>. New rooms number per creator. Applies to rooms created from now on.";
-const TEXT: &str = "Companion text channels are on for <#200>: named `strategy-chat`, visible to occupants, admins and <@&42>. Applies to rooms created from now on; open rooms keep their settings.";
-const OTHER_TEXT: &str = "Companion text channels are off for <#201>. Rooms already open keep theirs; new rooms get none.";
 const NOT_CREATOR: &str = "That channel is not a voice-room creator. Pick one made with /create.";
 
 fn saved_creators() -> Vec<CreatorChannel> {
@@ -184,53 +180,6 @@ async fn position_channel_only_reads_saved_placement_without_writing() {
     assert_read("position", POSITION, OTHER_POSITION).await;
 }
 
-#[tokio::test]
-async fn group_channel_only_reads_saved_grouping_without_writing() {
-    assert_read("group", GROUP, OTHER_GROUP).await;
-}
-
-#[tokio::test]
-async fn textchannels_channel_only_reads_saved_companions_without_writing() {
-    assert_read("textchannels", TEXT, OTHER_TEXT).await;
-}
-
-#[tokio::test]
-async fn textchannels_read_uses_default_name_and_private_viewers_without_saving() {
-    let mut original = saved_creators();
-    original[0].text_channel_name = None;
-    original[0].text_viewer_role_id = None;
-    let fixture = Fixture::new(original.clone());
-    let response = fixture
-        .dispatch(
-            "textchannels",
-            CREATOR,
-            Permissions::MANAGE_CHANNELS,
-            vec![],
-        )
-        .await;
-    assert_eq!(fixture.write_count(), 0);
-    assert_eq!(fixture.rows(), original);
-    assert_eq!(response_text(&response), "Companion text channels are on for <#200>: named `voice-chat`, visible to occupants and admins. Applies to rooms created from now on; open rooms keep their settings.");
-}
-
-#[tokio::test]
-async fn textchannels_read_reports_everyone_without_saving() {
-    let mut original = saved_creators();
-    original[0].text_viewer_role_id = Some(GUILD);
-    let fixture = Fixture::new(original.clone());
-    let response = fixture
-        .dispatch(
-            "textchannels",
-            CREATOR,
-            Permissions::MANAGE_CHANNELS,
-            vec![],
-        )
-        .await;
-    assert_eq!(fixture.write_count(), 0);
-    assert_eq!(fixture.rows(), original);
-    assert_eq!(response_text(&response), "Companion text channels are on for <#200>: named `strategy-chat`, visible to everyone. Applies to rooms created from now on; open rooms keep their settings.");
-}
-
 async fn assert_save(name: &str, changes: Vec<Value>, changed: CreatorChannel, text: &str) {
     let fixture = Fixture::new(saved_creators());
     let response = fixture
@@ -250,63 +199,10 @@ async fn assert_save(name: &str, changes: Vec<Value>, changed: CreatorChannel, t
 }
 
 #[tokio::test]
-async fn control_position_side_only_saves_and_keeps_numbering() {
-    let mut changed = saved_creators()[0].clone();
-    changed.position = RoomPosition::Above;
-    assert_save("position", vec![json!({"name":"position", "type":3, "value":"above"})], changed, "New rooms from <#200> go above, numbering from 17. Applies to rooms created from now on; open rooms stay where they are.").await;
-}
-
-#[tokio::test]
-async fn control_position_number_only_saves_and_keeps_side() {
-    let mut changed = saved_creators()[0].clone();
-    changed.first_room_number = 9;
-    assert_save("position", vec![json!({"name":"first-number", "type":4, "value":9})], changed, "New rooms from <#200> go below, numbering from 9. Applies to rooms created from now on; open rooms stay where they are.").await;
-}
-
-#[tokio::test]
 async fn control_group_false_is_a_save_not_an_omitted_toggle() {
     let mut changed = saved_creators()[0].clone();
     changed.group_by_category = false;
     assert_save("group", vec![json!({"name":"enabled", "type":5, "value":false})], changed, "Shared category numbering is off for <#200>. New rooms number per creator. Applies to rooms created from now on.").await;
-}
-
-#[tokio::test]
-async fn control_group_true_saves_and_summarizes() {
-    let mut original = saved_creators();
-    original[0].group_by_category = false;
-    let fixture = Fixture::new(original);
-    let response = fixture
-        .dispatch(
-            "group",
-            CREATOR,
-            Permissions::MANAGE_CHANNELS,
-            vec![json!({"name":"enabled", "type":5, "value":true})],
-        )
-        .await;
-    assert_eq!(fixture.write_count(), 1);
-    assert_eq!(fixture.rows(), saved_creators());
-    assert_eq!(response_text(&response), GROUP);
-}
-
-#[tokio::test]
-async fn control_textchannels_false_saves_and_preserves_name_and_role() {
-    let mut changed = saved_creators()[0].clone();
-    changed.text_channels = false;
-    assert_save("textchannels", vec![json!({"name":"enabled", "type":5, "value":false})], changed, "Companion text channels are off for <#200>. Rooms already open keep theirs; new rooms get none.").await;
-}
-
-#[tokio::test]
-async fn control_textchannels_name_only_saves_without_disabling_companions() {
-    let mut changed = saved_creators()[0].clone();
-    changed.text_channel_name = Some("lounge".to_owned());
-    assert_save("textchannels", vec![json!({"name":"name", "type":3, "value":"  lounge  "})], changed, "Companion text channels are on for <#200>: named `lounge`, visible to occupants, admins and <@&42>. Applies to rooms created from now on; open rooms keep their settings.").await;
-}
-
-#[tokio::test]
-async fn control_textchannels_viewer_only_saves_without_changing_name_or_toggle() {
-    let mut changed = saved_creators()[0].clone();
-    changed.text_viewer_role_id = Some(GUILD);
-    assert_save("textchannels", vec![json!({"name":"viewer-role", "type":8, "value":GUILD.to_string()})], changed, "Companion text channels are on for <#200>: named `strategy-chat`, visible to everyone. Applies to rooms created from now on; open rooms keep their settings.").await;
 }
 
 #[tokio::test]

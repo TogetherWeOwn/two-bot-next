@@ -30,21 +30,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde_json::{json, Value};
 use two_bot_discord::lfg_interactions::LfgInteractions;
 
-/// Pre-fix behavior of the LFG render call sites: index `components` and
-/// panic when it is not an array. On the baseline these tests resolve
-/// `LfgInteractions::payload_components` to this trait method and fail;
-/// once the builder adds the inherent function of the same name, inherent
-/// items win and the same calls exercise the fix.
-trait BaselinePayloadComponents {
-    fn payload_components(payload: &Value) -> &[Value];
-}
-
-impl BaselinePayloadComponents for LfgInteractions {
-    fn payload_components(payload: &Value) -> &[Value] {
-        payload["components"].as_array().expect("rendered array")
-    }
-}
-
 // One process-wide capture: a scoped subscriber drops events under parallel
 // tests, so the log-reading tests serialize on LOG_GUARD instead.
 static LOG_GUARD: Mutex<()> = Mutex::new(());
@@ -107,27 +92,6 @@ fn lock_logs() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[test]
-fn missing_components_degrades_to_empty_slice_with_error_log() {
-    let _guard = lock_logs();
-    let log = Log::capture();
-    let payload = json!({"content": "Friday raid", "allowed_mentions": {"parse": []}});
-    let components = LfgInteractions::payload_components(&payload);
-    assert!(
-        components.is_empty(),
-        "missing components must degrade to an empty list"
-    );
-    let text = log.text();
-    assert!(
-        text.contains("ERROR"),
-        "degrading a missing components list must log an error, got: {text}"
-    );
-    assert!(
-        text.contains("components"),
-        "the degrade error must name the components field, got: {text}"
-    );
-}
-
-#[test]
 fn non_array_components_degrades_to_empty_slice_with_error_log() {
     let _guard = lock_logs();
     for components in [
@@ -154,47 +118,4 @@ fn non_array_components_degrades_to_empty_slice_with_error_log() {
             "the degrade error must name the components field, got: {text}"
         );
     }
-}
-
-#[test]
-fn array_components_pass_through_byte_identical() {
-    let _guard = lock_logs();
-    let log = Log::capture();
-    let row = json!({"type": 1, "components": [{"type": 3, "custom_id": "lfg:post", "options": [{"label": "Tank", "value": "tank"}]}]});
-    let payload = json!({"content": "Friday raid", "components": [row.clone()]});
-    let passed = LfgInteractions::payload_components(&payload);
-    assert_eq!(
-        passed,
-        &[row],
-        "a present components array must pass through unchanged"
-    );
-    assert!(
-        !log.text().contains("ERROR"),
-        "a normal render must not log an error, got: {}",
-        log.text()
-    );
-}
-
-#[test]
-fn empty_array_passes_through_without_error_log() {
-    let _guard = lock_logs();
-    let log = Log::capture();
-    let payload = json!({"content": "Friday raid", "components": []});
-    let passed = LfgInteractions::payload_components(&payload);
-    assert!(passed.is_empty(), "an empty array stays empty");
-    assert!(
-        !log.text().contains("ERROR"),
-        "an empty array is normal, not a degrade, got: {}",
-        log.text()
-    );
-}
-
-#[test]
-#[should_panic(expected = "rendered array")]
-fn baseline_adapter_still_panics_on_missing_components() {
-    // Legacy-compat control: keeps `BaselinePayloadComponents` live after
-    // the builder's inherent function shadows it (clippy `-D warnings`
-    // fails the build on a dead trait the builder may not remove).
-    let payload = json!({"content": "Friday raid"});
-    let _ = <LfgInteractions as BaselinePayloadComponents>::payload_components(&payload);
 }

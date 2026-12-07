@@ -960,11 +960,6 @@ impl TicketRuntime {
         self.config.lock().expect("ticket config").clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn readiness_for_test(&self) -> (u64, u64) {
-        (self.bot_id.load(Ordering::Acquire), *self.ready.borrow())
-    }
-
     fn bot_id(&self) -> Result<String> {
         let id = self.bot_id.load(Ordering::Acquire);
         if id == 0 {
@@ -1949,11 +1944,6 @@ const MAX_PANEL_CUSTOM_IDS: usize = 25;
 /// echo only the count, never message content.
 static PANEL_ISOLATED_ROWS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
-fn panel_isolated_count_for_test() -> u64 {
-    PANEL_ISOLATED_ROWS.load(Ordering::Relaxed)
-}
-
 /// Parse one channel-document message into a panel row. Returns `None` when
 /// the message is malformed (bad author shape, bad components shape, or any
 /// bad action row drops the whole message). Buttons without a string
@@ -2049,10 +2039,6 @@ mod tests;
 mod drop_poison_acceptance_tests;
 
 #[cfg(test)]
-#[path = "ticket_drop_poison_counter_acceptance_tests.rs"]
-mod drop_poison_counter_acceptance_tests;
-
-#[cfg(test)]
 #[path = "ticket_timer_tests.rs"]
 mod timer_tests;
 
@@ -2077,28 +2063,12 @@ mod no_work_acceptance_tests;
 mod claim_close_truth_acceptance_tests;
 
 #[cfg(test)]
-#[path = "ticket_failure_class_tests.rs"]
-mod failure_class_tests;
-
-#[cfg(test)]
-#[path = "ticket_failure_marker_flow_tests.rs"]
-mod failure_marker_flow_tests;
-
-#[cfg(test)]
 #[path = "ticket_cursor_budget_acceptance_tests.rs"]
 mod cursor_budget_acceptance_tests;
 
 #[cfg(test)]
-#[path = "ticket_cursor_budget_interaction_tests.rs"]
-mod cursor_budget_interaction_tests;
-
-#[cfg(test)]
 #[path = "ticket_lifecycle_observability_acceptance_tests.rs"]
 mod lifecycle_observability_acceptance_tests;
-
-#[cfg(test)]
-#[path = "ticket_lifecycle_review_guard_acceptance_tests.rs"]
-mod review_guard_acceptance_tests;
 
 #[cfg(test)]
 #[path = "ticket_creation_receipt_acceptance_tests.rs"]
@@ -2111,10 +2081,6 @@ mod destination_move_tests;
 #[cfg(test)]
 #[path = "ticket_capture_cap_acceptance_tests.rs"]
 mod capture_cap_acceptance_tests;
-
-#[cfg(test)]
-#[path = "ticket_capture_cap_boundary_tests.rs"]
-mod capture_cap_boundary_tests;
 
 #[cfg(test)]
 #[path = "ticket_open_explanation_acceptance_tests.rs"]

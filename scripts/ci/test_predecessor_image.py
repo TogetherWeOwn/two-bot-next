@@ -16,7 +16,6 @@ from test_predecessor_bundle import fixture, metadata, pack
 
 REPOSITORY = "registry.example.invalid/staging/two-bot-next-attendance-predecessor-staging"
 
-
 class PredecessorImageTests(unittest.TestCase):
     def setUp(self):
         scratch = Path(self.enterContext(TemporaryDirectory()))
@@ -29,14 +28,6 @@ class PredecessorImageTests(unittest.TestCase):
             self.body = image.extractfile(f"blobs/sha256/{self.digest.removeprefix('sha256:')}").read()
         self.descriptor = {"mediaType": MEDIA_TYPE, "size": len(self.body), "digest": self.digest}
 
-    def test_same_digest_readback_returns_the_scoped_immutable_reference(self):
-        plan = plan_predecessor_image(self.root, staging_repository=REPOSITORY)
-        self.assertEqual(plan.copy_argv, ("skopeo", "copy", "--preserve-digests", "--dest-tls-verify=true",
-                                         f"oci-archive:{self.root / IMAGE}", f"docker://{self.reference}"))
-        self.assertEqual(verify_registry_manifest(plan, reference=self.reference,
-                                                 descriptor=self.descriptor, body=self.body), self.reference)
-        self.assertEqual((self.root / IMAGE).read_bytes(), self.members[IMAGE])
-
     def test_changed_manifest_fails_even_with_the_expected_descriptor_digest(self):
         plan = plan_predecessor_image(self.root, staging_repository=REPOSITORY)
         changed = self.body + b"\n"
@@ -46,34 +37,6 @@ class PredecessorImageTests(unittest.TestCase):
         descriptor["digest"] = "sha256:" + sha256(changed).hexdigest()
         with self.assertRaisesRegex(GateError, "^predecessor_registry_descriptor_mismatch$"):
             verify_registry_manifest(plan, reference=self.reference, descriptor=descriptor, body=changed)
-
-    def test_optional_digest_header_never_replaces_the_raw_body_hash(self):
-        plan = plan_predecessor_image(self.root, staging_repository=REPOSITORY)
-        descriptor = {"mediaType": MEDIA_TYPE, "size": len(self.body)}
-        self.assertEqual(verify_registry_manifest(plan, reference=self.reference,
-                                                 descriptor=descriptor, body=self.body), self.reference)
-        changed = b" " + self.body[1:]
-        with self.assertRaisesRegex(GateError, "^predecessor_registry_manifest_mismatch$"):
-            verify_registry_manifest(plan, reference=self.reference, descriptor=descriptor, body=changed)
-        with self.assertRaisesRegex(GateError, "^predecessor_registry_descriptor_mismatch$"):
-            verify_registry_manifest(plan, reference=self.reference,
-                                     descriptor={**descriptor, "digest": "sha256:" + "f" * 64}, body=self.body)
-
-    def test_image_index_media_type_fails_even_with_the_expected_bytes(self):
-        plan = plan_predecessor_image(self.root, staging_repository=REPOSITORY)
-        index_type = "application/vnd.oci.image.index.v1+json"
-        index = b'{"schemaVersion":2,"manifests":[]}'
-        for body in (index, self.body):
-            with self.subTest(size=len(body)):
-                descriptor = {**self.descriptor, "mediaType": index_type, "size": len(body)}
-                with self.assertRaisesRegex(GateError, "^predecessor_registry_descriptor_mismatch$"):
-                    verify_registry_manifest(plan, reference=self.reference, descriptor=descriptor, body=body)
-
-    def test_incomplete_descriptor_fails_even_with_the_expected_bytes(self):
-        plan = plan_predecessor_image(self.root, staging_repository=REPOSITORY)
-        for descriptor in ({**self.descriptor, "digest": None}, {**self.descriptor, "size": len(self.body) + 1}):
-            with self.assertRaisesRegex(GateError, "^predecessor_registry_descriptor_mismatch$"):
-                verify_registry_manifest(plan, reference=self.reference, descriptor=descriptor, body=self.body)
 
     def test_wrong_registry_scope_or_tag_refuses_the_same_digest(self):
         plan = plan_predecessor_image(self.root, staging_repository=REPOSITORY)

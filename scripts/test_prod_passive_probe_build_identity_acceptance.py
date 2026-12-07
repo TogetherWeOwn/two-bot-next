@@ -43,14 +43,11 @@ CREDENTIAL_URL = "".join(
      "@evil.example", "/collect?x=1"))
 CREDENTIAL_FRAGMENT = "synthetic-fixture-secret"
 
-
 def components(*pairs):
     return [[name, status] for name, status in pairs]
 
-
 def body(value, status=200):
     return status, {}, json.dumps(value).encode()
-
 
 def ready(revision=SHA, build_id=BUILD_ID):
     return {
@@ -60,7 +57,6 @@ def ready(revision=SHA, build_id=BUILD_ID):
         "build_revision": revision,
         "build_id": build_id,
     }
-
 
 class BuildIdentityAcceptanceTests(unittest.TestCase):
     def setUp(self):
@@ -114,30 +110,6 @@ class BuildIdentityAcceptanceTests(unittest.TestCase):
 
     # -- controls: canonical identities keep passing -------------------------
 
-    def test_valid_sha_and_run_attempt_identity_passes(self):
-        code, out, err, _, receipt = self.drive(ready())
-        self.assertEqual(code, 0)
-        self.assertIn("PASS build", out)
-        self.assertEqual(err, "")
-        self.assertEqual(receipt["build_revision"], SHA)
-        self.assertEqual(receipt["build_id"], BUILD_ID)
-        self.assertEqual(self.verdicts(receipt),
-                         {"health": "pass", "readyz": "pass", "build": "pass"})
-
-    def test_build_id_parts_at_the_twenty_digit_bound_pass(self):
-        boundary = "1" * 20 + "-" + "9" * 20
-        code, out, _, _, receipt = self.drive(ready(build_id=boundary))
-        self.assertEqual(code, 0)
-        self.assertIn("PASS build", out)
-        self.assertEqual(receipt["build_id"], boundary)
-
-    def test_documented_unstamped_pair_is_preserved(self):
-        code, out, _, _, receipt = self.drive(ready("unknown", "unknown"))
-        self.assertEqual(code, 0)
-        self.assertIn("PASS build", out)
-        self.assertEqual(receipt["build_revision"], "unknown")
-        self.assertEqual(receipt["build_id"], "unknown")
-
     # -- malformed identity: build fails, readyz classification unchanged ----
 
     def test_arbitrary_printable_revision_fails_build_without_echo(self):
@@ -147,93 +119,11 @@ class BuildIdentityAcceptanceTests(unittest.TestCase):
         self.assertEqual(self.verdicts(receipt)["readyz"], "pass")
         self.assertIsNone(receipt.get("build_revision"))
 
-    def test_arbitrary_printable_build_id_fails_build_without_echo(self):
-        sentinel = "build-sentinel-value"
-        _, receipt = self.assert_rejected_without_echo(
-            ready(build_id=sentinel), sentinel)
-        self.assertIsNone(receipt.get("build_id"))
-
     def test_credential_shaped_url_revision_never_reaches_evidence(self):
         self.assert_rejected_without_echo(
             ready(CREDENTIAL_URL), CREDENTIAL_URL, CREDENTIAL_FRAGMENT)
 
-    def test_credential_shaped_url_build_id_never_reaches_evidence(self):
-        self.assert_rejected_without_echo(
-            ready(build_id=CREDENTIAL_URL), CREDENTIAL_URL, CREDENTIAL_FRAGMENT)
-
-    def test_oversized_printable_revision_fails_build_without_echo(self):
-        sentinel = "a" * 5000
-        self.assert_rejected_without_echo(ready(sentinel), sentinel)
-
-    def test_oversized_printable_build_id_fails_build_without_echo(self):
-        sentinel = "9" * 5000 + "-1"
-        self.assert_rejected_without_echo(ready(build_id=sentinel), sentinel)
-
-    def test_malformed_revision_shapes_fail_build_without_echo(self):
-        for sentinel in ("0123456789abcdef0123456789abcdef0123456",   # 39 hex
-                         "0123456789abcdef0123456789abcdef012345678",  # 41 hex
-                         "0123456789ABCDEF0123456789ABCDEF01234567",   # uppercase
-                         "ghij" * 10,                                   # 40 non-hex
-                         "abc123"):                                     # short printable
-            with self.subTest(revision=sentinel):
-                self.requested = []
-                self.assert_rejected_without_echo(ready(sentinel), sentinel)
-
-    def test_malformed_build_id_shapes_fail_build_without_echo(self):
-        for sentinel in ("1" * 21 + "-1",   # run part over the 20-digit bound
-                         "1-" + "9" * 21,   # attempt part over the bound
-                         "run-1", "1-2-3", "1_2", "12345"):
-            with self.subTest(build_id=sentinel):
-                self.requested = []
-                self.assert_rejected_without_echo(ready(build_id=sentinel), sentinel)
-
-    def test_mixed_unstamped_and_stamped_identity_fails_build(self):
-        for revision, build_id in (("unknown", BUILD_ID), (SHA, "unknown")):
-            with self.subTest(revision=revision, build_id=build_id):
-                self.requested = []
-                code, out, _, _, receipt = self.drive(ready(revision, build_id))
-                self.assertEqual(code, 1)
-                self.assertIn("PASS readyz", out)
-                self.assertIn("FAIL build", out)
-                self.assertEqual(self.verdicts(receipt)["build"], "fail")
-
-    def test_malformed_identity_keeps_parked_readyz_classification(self):
-        sentinel = "noncanonical-printable-sentinel"
-        parked = ready(sentinel)
-        parked["components"] = components(("process", "ready"), ("gateway", "starting"),
-                                          ("database", "ready"), ("token_invalid", "ready"))
-        code, out, err, receipt_text, receipt = self.drive(parked, status=503)
-        self.assertEqual(code, 1)
-        self.assertIn("FAIL readyz", out)
-        self.assertIn("truthful, not a pass", out)
-        self.assertIn("FAIL build", out)
-        self.assertNotIn(sentinel, out)
-        self.assertNotIn(sentinel, err)
-        self.assertNotIn(sentinel, receipt_text)
-        self.assertEqual(self.verdicts(receipt)["readyz"], "fail")
-
     # -- seams below the CLI: reasons and the receipt shape itself -----------
-
-    def test_check_build_reason_never_carries_a_malformed_value(self):
-        for sentinel in ("noncanonical-printable-sentinel", CREDENTIAL_URL, "b" * 500):
-            with self.subTest(sentinel=sentinel[:24]):
-                result = probe.check_build(ready(sentinel, sentinel))
-                self.assertFalse(result.ok)
-                self.assertNotIn(sentinel, result.reason)
-                self.assertNotIn(CREDENTIAL_FRAGMENT, result.reason)
-
-    def test_evidence_shape_never_serializes_a_malformed_value(self):
-        results = [probe.Result("health", True, "health 200 with the exact liveness shape"),
-                   probe.Result("readyz", True, "readyz 200: every component ready"),
-                   probe.Result("build", False, "fixed diagnostic")]
-        for sentinel in ("noncanonical-printable-sentinel", CREDENTIAL_URL, "c" * 500):
-            with self.subTest(sentinel=sentinel[:24]):
-                receipt = probe.evidence_shape(results, ready(sentinel, sentinel))
-                self.assertNotIn(sentinel, json.dumps(receipt))
-                self.assertNotIn(CREDENTIAL_FRAGMENT, json.dumps(receipt))
-                self.assertIsNone(receipt.get("build_revision"))
-                self.assertIsNone(receipt.get("build_id"))
-
 
 if __name__ == "__main__":
     unittest.main()

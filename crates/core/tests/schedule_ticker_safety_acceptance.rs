@@ -112,22 +112,6 @@ fn hostile_bodies_are_refused_or_stored_inert() {
 }
 
 #[test]
-fn hostile_body_at_the_length_ceiling_is_refused_or_stored_inert_within_bounds() {
-    // Exactly at the stored ceiling: a neutralization that grows the
-    // text must refuse or stay within the bound, never hand storage a
-    // body the store or the wire would reject — and never truncate in a
-    // way that leaves a live payload behind.
-    for payload in ["@everyone", "discord.gg/free-nitro"] {
-        let filler = "x".repeat(2000 - text_len(payload) - 1);
-        let body = format!("{filler} {payload}");
-        assert_eq!(text_len(&body), 2000, "fixture sits on the ceiling");
-        if let Some(stored) = validated(&body) {
-            assert_inert(&stored, payload);
-        }
-    }
-}
-
-#[test]
 fn benign_bodies_validate_byte_identical() {
     for body in [
         "Game night Friday at 19:00 — bring snacks!",

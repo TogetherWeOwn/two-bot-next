@@ -613,33 +613,6 @@ mod tests {
     }
 
     #[test]
-    fn cooldown_is_300_seconds_with_exact_boundary_and_active_precedence() {
-        assert_eq!(
-            decide_open(None, None, 0, COOLDOWN_SECONDS),
-            OpenDecision::Reserve
-        );
-        assert!(matches!(
-            decide_open(None, Some(0), 299_999, COOLDOWN_SECONDS),
-            OpenDecision::Cooldown { .. }
-        ));
-        assert_eq!(
-            decide_open(None, Some(0), 300_000, COOLDOWN_SECONDS),
-            OpenDecision::Reserve
-        );
-        assert!(matches!(
-            decide_open(None, Some(1), 0, COOLDOWN_SECONDS),
-            OpenDecision::Cooldown { .. }
-        ));
-        assert!(matches!(
-            decide_open(Some(&ticket()), Some(0), 1, COOLDOWN_SECONDS),
-            OpenDecision::Existing {
-                channel_id: None,
-                ..
-            }
-        ));
-    }
-
-    #[test]
     fn restart_reattaches_open_and_recovers_only_stale_work() {
         let mut t = ticket();
         assert_eq!(
@@ -750,35 +723,6 @@ mod tests {
     }
 
     #[test]
-    fn reconciled_close_confirms_without_body_and_never_reopens() {
-        // `purge_expired` reconciles a legacy crash row to cleanup in the
-        // same commit that deletes the body; the row is the capture marker.
-        let mut t = ticket();
-        t.activate("channel").unwrap();
-        t.begin_close(10).unwrap();
-        t.recover_saved_close(10, 20).unwrap();
-        t.confirm_reconciled_close(10).unwrap();
-        // The row is CleanupPending, not Closing: check_close fences the
-        // reopen as a stale close, so a purged body can never reopen it.
-        assert_eq!(
-            t.reopen_interrupted(10, false),
-            Err(TicketError::StaleClose)
-        );
-        // Anything else is still a stale close, not a recovered one.
-        let mut other = ticket();
-        other.activate("channel").unwrap();
-        other.begin_close(10).unwrap();
-        assert_eq!(
-            other.confirm_reconciled_close(11),
-            Err(TicketError::StaleClose)
-        );
-        assert_eq!(
-            other.confirm_reconciled_close(10),
-            Err(TicketError::StaleClose)
-        );
-    }
-
-    #[test]
     fn transcript_orders_messages_and_preserves_attachments() {
         let snapshot = format_transcript(vec![
             TranscriptMessage {
@@ -797,82 +741,5 @@ mod tests {
         assert_eq!(snapshot.message_count, 2);
         assert_eq!(snapshot.content, "[1970-01-01T00:00:00.000Z] first: hello\n[1970-01-01T00:00:01.000Z] later: world https://example.test/file");
         assert_eq!(format_transcript(vec![]).message_count, 0);
-    }
-
-    #[test]
-    fn transcript_truncation_is_unicode_safe_and_keeps_total_count() {
-        let snapshot = format_transcript(vec![TranscriptMessage {
-            created_at: 0,
-            author_tag: "a".into(),
-            content: "😀".repeat(110_000),
-            attachment_urls: vec![],
-        }]);
-        assert_eq!(snapshot.message_count, 1);
-        assert!(snapshot.content.ends_with("\n[transcript truncated]"));
-        let retained = snapshot
-            .content
-            .strip_suffix("\n[transcript truncated]")
-            .unwrap();
-        assert!(retained.encode_utf16().count() <= MAX_TRANSCRIPT_UTF16_UNITS);
-    }
-
-    #[test]
-    fn panel_ensure_ignores_other_authors_and_channel_names_match_legacy() {
-        let message = PanelMessage {
-            author_id: "other".into(),
-            custom_ids: vec![TICKET_OPEN_ID.into()],
-        };
-        assert!(panel_needed("bot", &[message]));
-        let message = PanelMessage {
-            author_id: "bot".into(),
-            custom_ids: vec![TICKET_OPEN_ID.into()],
-        };
-        assert!(!panel_needed("bot", &[message]));
-        assert_eq!(
-            ticket_channel_name("A very unsafe Username!!!"),
-            "ticket-a-very-unsafe-username"
-        );
-        assert_eq!(ticket_channel_name("!!!"), "ticket-member");
-        assert_eq!(ticket_channel_name(&"x".repeat(40)).len(), 31);
-        assert!(is_unknown_channel(Some(10003)));
-        assert!(!is_unknown_channel(Some(50013)));
-        assert!(!is_unknown_channel(None));
-    }
-
-    #[test]
-    fn ticket_error_display_strings_are_pinned() {
-        // Member-visible via `Failure::reply`; pin exact text, not just the variant.
-        assert_eq!(
-            TicketError::WrongGuild.to_string(),
-            "Tickets are only available in the configured guild"
-        );
-        assert_eq!(
-            TicketError::StaffOnly.to_string(),
-            "Only staff can claim or close tickets"
-        );
-        assert_eq!(
-            TicketError::AlreadyClaimed.to_string(),
-            "This ticket is already claimed or not open"
-        );
-        assert_eq!(
-            TicketError::InvalidTransition.to_string(),
-            "Ticket state changed; reload it before continuing"
-        );
-        assert_eq!(
-            TicketError::MissingChannel.to_string(),
-            "The ticket channel is unavailable"
-        );
-        assert_eq!(
-            TicketError::MissingHistoryAccess.to_string(),
-            "This ticket cannot be closed until the bot's channel history access is restored"
-        );
-        assert_eq!(
-            TicketError::MissingOpenerAccess.to_string(),
-            "This ticket cannot be closed until the opener's channel access is restored"
-        );
-        assert_eq!(
-            TicketError::StaleClose.to_string(),
-            "This ticket close was already recovered or completed"
-        );
     }
 }

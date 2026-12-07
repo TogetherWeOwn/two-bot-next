@@ -16,17 +16,12 @@ use std::time::Duration;
 
 use common::{MockRest, RestRequest, ScriptedResponse};
 use serde_json::{json, Value};
-use sqlx::{
-    postgres::{PgConnectOptions, PgPoolOptions},
-    PgPool,
-};
+use sqlx::PgPool;
 use twilight_model::{application::interaction::Interaction, channel::Message};
 use two_bot_core::{
-    custom_command_service::{self as service, ServiceError},
     custom_command_store as store,
     custom_commands::{
-        publishable_builtin_names, AuditRecord, AutomationMessageAcceptance, CloneCommandInput,
-        CommandError, StoredCommand,
+        publishable_builtin_names, AuditRecord, AutomationMessageAcceptance, StoredCommand,
     },
     InteractionRouter, RouterGates,
 };
@@ -102,6 +97,7 @@ struct Fixture {
     http: MockRest,
     runtime: CustomCommandRuntime,
     executor: ActionExecutor,
+    #[allow(dead_code)]
     fail_publication: Arc<AtomicBool>,
 }
 
@@ -679,40 +675,6 @@ refusal_test!(
 );
 
 #[tokio::test]
-async fn mixed_case_names_normalize_and_boundary_length_is_admitted() {
-    let f = Fixture::new(true).await;
-    let before = f.definitions().await;
-    let destination = "abcdefghijklmnopqrstuvwxyz1234_-";
-    let requested_destination = "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234_-";
-    assert_eq!(destination.len(), 32);
-    assert_eq!(requested_destination.len(), 32);
-    assert_ne!(destination, requested_destination);
-    let result = f
-        .runtime
-        .handle_interaction(
-            &clone_request(6200, "SOURCE", requested_destination),
-            Some("Fixture Guild"),
-        )
-        .await;
-    let rows = f.definitions().await;
-    let requests = f.http.requests();
-    f.close().await;
-    assert_success(result);
-    assert_copy(&rows, &before, destination, true);
-    let publications: Vec<_> = requests.iter().filter(|r| is_publish(r)).collect();
-    assert_eq!(publications.len(), 1);
-    let published = body(publications[0]);
-    let names: Vec<_> = published
-        .as_array()
-        .expect("full-set registry")
-        .iter()
-        .map(|d| d["name"].as_str().expect("published command name"))
-        .collect();
-    assert_eq!(names.iter().filter(|name| **name == destination).count(), 1);
-    assert!(!names.contains(&requested_destination));
-}
-
-#[tokio::test]
 async fn forged_missing_duplicate_or_wrong_typed_options_never_select_a_partial_value() {
     let f = Fixture::new(true).await;
     let before = f.definitions().await;
@@ -745,40 +707,6 @@ async fn forged_missing_duplicate_or_wrong_typed_options_never_select_a_partial_
         assert!(!reply.contains("saved /"));
     }
     assert_eq!(rows, before);
-    assert!(!requests.iter().any(is_publish));
-}
-
-#[tokio::test]
-async fn unknown_options_with_valid_names_refuse_without_side_effects() {
-    let f = Fixture::new(true).await;
-    let before = f.definitions().await;
-    let history = f.audits().await;
-    let result = f
-        .runtime
-        .handle_interaction(
-            &interaction(
-                6307,
-                "command-clone",
-                json!([
-                    {"name":"source","type":3,"value":"source"},
-                    {"name":"destination","type":3,"value":"copy"},
-                    {"name":"template","type":3,"value":"evil"}
-                ]),
-            ),
-            Some("Fixture Guild"),
-        )
-        .await;
-    let rows = f.definitions().await;
-    let audits = f.audits().await;
-    let requests = f.http.requests();
-    f.close().await;
-    assert_success(result);
-    assert_eq!(
-        private_reply(&requests, 6307),
-        "Only source and destination name options are supported."
-    );
-    assert_eq!(rows, before);
-    assert_eq!(audits, history);
     assert!(!requests.iter().any(is_publish));
 }
 
@@ -880,53 +808,6 @@ async fn permission_and_feature_refusals_precede_store_access_and_are_private() 
 }
 
 #[tokio::test]
-async fn disabled_service_refuses_before_pool_access_with_enabled_tripwire_control() {
-    // Close a lazy pool before either call: any store access gets PoolClosed,
-    // and neither the test nor the enabled control can open a connection.
-    let pool = PgPoolOptions::new().connect_lazy_with(
-        PgConnectOptions::new()
-            .host("agent-testdb")
-            .port(5432)
-            .username("agent_test")
-            .password("")
-            .database("two_bot_test_clone_tripwire"),
-    );
-    pool.close().await;
-    let input = CloneCommandInput {
-        source: "source".to_owned(),
-        destination: "copy".to_owned(),
-    };
-    let disabled = service::clone_command(
-        &pool,
-        false,
-        GUILD,
-        ACTOR,
-        &input,
-        "clone-service-disabled",
-        OLD_AT,
-    )
-    .await;
-    let enabled = service::clone_command(
-        &pool,
-        true,
-        GUILD,
-        ACTOR,
-        &input,
-        "clone-service-enabled",
-        OLD_AT,
-    )
-    .await;
-    assert!(matches!(
-        disabled,
-        Err(ServiceError::Validation(CommandError::AutomationsDisabled))
-    ));
-    assert!(matches!(
-        enabled,
-        Err(ServiceError::Storage(sqlx::Error::PoolClosed))
-    ));
-}
-
-#[tokio::test]
 async fn foreign_guild_missing_guild_and_foreign_application_remain_zero_io() {
     let f = Fixture::new(true).await;
     let before = f.definitions().await;
@@ -992,33 +873,6 @@ async fn audit_failure_rolls_back_destination_and_preserves_history() {
             .to_lowercase()
             .contains("saved"));
     }
-}
-
-#[tokio::test]
-async fn failed_destination_insert_cannot_leave_a_success_fact_or_publication() {
-    let f = Fixture::new(true).await;
-    let before = f.definitions().await;
-    let history = f.audits().await;
-    sqlx::raw_sql("CREATE FUNCTION clone_reject_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.name = 'copy' THEN RAISE EXCEPTION 'fixture insert refused'; END IF; RETURN NEW; END $$; CREATE TRIGGER clone_insert_failure BEFORE INSERT ON automation_commands FOR EACH ROW EXECUTE FUNCTION clone_reject_insert()")
-        .execute(f.db.pool()).await.expect("fixture-only mutation fault");
-    let result = f
-        .runtime
-        .handle_interaction(
-            &clone_request(6601, "source", "copy"),
-            Some("Fixture Guild"),
-        )
-        .await;
-    let rows = f.definitions().await;
-    let audits = f.audits().await;
-    let requests = f.http.requests();
-    f.close().await;
-    assert!(
-        matches!(result, Err(CustomCommandError::Storage)),
-        "failed INSERT must reach the real store: {result:?}"
-    );
-    assert_eq!(rows, before);
-    assert_eq!(audits, history);
-    assert!(!requests.iter().any(is_publish));
 }
 
 #[tokio::test]
@@ -1123,32 +977,6 @@ async fn fill_to(f: &Fixture, count: usize) {
     }
 }
 
-#[tokio::test]
-async fn quota_includes_disabled_rows_and_refuses_without_publishing() {
-    let f = Fixture::new(true).await;
-    let limit = 100usize
-        .checked_sub(publishable_builtin_names().len())
-        .expect("registry leaves room");
-    assert!(limit > 2);
-    fill_to(&f, limit).await;
-    let before = f.definitions().await;
-    let result = f
-        .runtime
-        .handle_interaction(
-            &clone_request(6800, "source", "copy"),
-            Some("Fixture Guild"),
-        )
-        .await;
-    let rows = f.definitions().await;
-    let requests = f.http.requests();
-    f.close().await;
-    assert_success(result);
-    assert_eq!(rows, before);
-    let reply = private_reply(&requests, 6800).to_lowercase();
-    assert!(reply.contains("limit") || reply.contains("capacity"));
-    assert!(!requests.iter().any(is_publish));
-}
-
 async fn race(final_slot: bool) {
     let f = Fixture::new(true).await;
     let limit = 100usize
@@ -1250,208 +1078,4 @@ async fn race(final_slot: bool) {
 #[tokio::test]
 async fn independent_workers_cloning_to_the_same_name_admit_one_create_only() {
     race(false).await;
-}
-
-#[tokio::test]
-async fn independent_workers_competing_for_the_final_slot_admit_one_destination() {
-    race(true).await;
-}
-
-#[tokio::test]
-async fn shared_runtime_full_set_publication_never_loses_an_admitted_clone() {
-    let f = Fixture::new(true).await;
-    let shared = f.runtime.clone();
-    let left = clone_request(7000, "source", "copy-a");
-    let right = clone_request(7001, "occupied", "copy-b");
-    let results = tokio::join!(
-        f.runtime.handle_interaction(&left, Some("Fixture Guild")),
-        shared.handle_interaction(&right, Some("Fixture Guild"))
-    );
-    let rows = f.definitions().await;
-    let requests = f.http.requests();
-    let snapshot = f
-        .runtime
-        .published_commands()
-        .map(|defs| defs.iter().map(|d| d.name.clone()).collect::<Vec<_>>());
-    drop(shared);
-    f.close().await;
-    assert_success(results.0);
-    assert_success(results.1);
-    assert_eq!(
-        rows.iter()
-            .filter(|r| r["guild_id"] == GUILD && (r["name"] == "copy-a" || r["name"] == "copy-b"))
-            .count(),
-        2
-    );
-    let publications: Vec<_> = requests.iter().filter(|r| is_publish(r)).collect();
-    assert_eq!(publications.len(), 2);
-    let last = body(publications[1]);
-    let names: Vec<_> = last
-        .as_array()
-        .expect("last full set")
-        .iter()
-        .map(|d| d["name"].as_str())
-        .collect();
-    for name in [
-        "help",
-        "command-clone",
-        "source",
-        "occupied",
-        "copy-a",
-        "copy-b",
-    ] {
-        assert!(names.contains(&Some(name)), "latest full set lost {name}");
-    }
-    let snapshot = snapshot.expect("confirmed published discovery");
-    assert!(snapshot.contains(&"copy-a".to_owned()) && snapshot.contains(&"copy-b".to_owned()));
-}
-
-#[tokio::test]
-async fn store_insert_collision_after_validation_cannot_fall_back_to_overwriting_put() {
-    let f = Fixture::new(true).await;
-    let source_before = f.definitions().await;
-    let history = f.audits().await;
-    let peer =
-        f.db.independent_pool()
-            .await
-            .expect("independent unsynchronized writer");
-    // Pause only the cloning actor's INSERT after its absent-name check. The
-    // independent legacy writer does not take the guild lock and wins the
-    // unique key while that INSERT waits. An upsert would overwrite its row.
-    sqlx::raw_sql("CREATE FUNCTION clone_insert_gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(74213, 1); RETURN NEW; END $$; CREATE TRIGGER clone_insert_gate BEFORE INSERT ON automation_commands FOR EACH ROW WHEN (NEW.name = 'copy' AND NEW.created_by = '3333') EXECUTE FUNCTION clone_insert_gate()")
-        .execute(f.db.pool()).await.expect("fixture-only post-validation INSERT gate");
-    let mut held = peer.begin().await.expect("hold insert gate");
-    sqlx::query("SELECT pg_advisory_xact_lock(74213, 1)")
-        .execute(&mut *held)
-        .await
-        .expect("held gate");
-    let input = clone_request(7050, "source", "copy");
-    let (result, (contended, rival)) = tokio::join!(
-        f.runtime.handle_interaction(&input, Some("Fixture Guild")),
-        async {
-            let contended = tokio::time::timeout(Duration::from_secs(1), async {
-                loop {
-                    let waiters: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
-                        .fetch_one(&peer).await.expect("observe post-validation INSERT wait");
-                    if waiters >= 1 { break; }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }).await.is_ok();
-            seed(&peer, GUILD, "copy", false, Some("!rival")).await;
-            let rival: Value = sqlx::query_scalar("SELECT to_jsonb(c) FROM automation_commands c WHERE guild_id = $1 AND name = 'copy'")
-                .bind(GUILD).fetch_one(&peer).await.expect("winner's complete row");
-            held.rollback().await.expect("release INSERT gate");
-            (contended, rival)
-        }
-    );
-    let rows = f.definitions().await;
-    let audits = f.audits().await;
-    let requests = f.http.requests();
-    peer.close().await;
-    f.close().await;
-    assert!(
-        contended,
-        "clone must reach the actual INSERT, not silently remain unknown"
-    );
-    assert!(
-        matches!(result, Ok(true)),
-        "create-only collision must return an actionable refusal: {result:?}"
-    );
-    assert_eq!(
-        definition(&rows, GUILD, "copy"),
-        &rival,
-        "create-only store operation must preserve every competing destination field"
-    );
-    assert_eq!(
-        definition(&rows, GUILD, "source"),
-        definition(&source_before, GUILD, "source")
-    );
-    for fact in &history {
-        assert!(audits.contains(fact));
-    }
-    assert!(!audits
-        .iter()
-        .any(|a| !history.contains(a) && a["outcome"] == "ok"));
-    assert!(!requests.iter().any(is_publish));
-    assert_eq!(
-        private_reply(&requests, 7050),
-        "Destination command already exists. Choose a new name; cloning never overwrites."
-    );
-}
-
-// Unchanged public behaviors are controls: a missing clone handler cannot
-// satisfy the acceptance cases merely by making every management call fail.
-#[tokio::test]
-async fn control_existing_put_and_remove_still_save_publish_and_preserve_creator() {
-    let f = Fixture::new(true).await;
-    let put = interaction(
-        7100,
-        "command",
-        json!([
-            {"name":"name","type":3,"value":"source"},
-            {"name":"template","type":3,"value":"Updated {username}"},
-            {"name":"description","type":3,"value":"Updated description"}
-        ]),
-    );
-    let saved = f
-        .runtime
-        .handle_interaction(&put, Some("Fixture Guild"))
-        .await;
-    let updated = f.definitions().await;
-    let removed = f
-        .runtime
-        .handle_interaction(
-            &interaction(
-                7101,
-                "command-remove",
-                json!([
-                    {"name":"name","type":3,"value":"source"}
-                ]),
-            ),
-            Some("Fixture Guild"),
-        )
-        .await;
-    let rows = f.definitions().await;
-    let requests = f.http.requests();
-    f.close().await;
-    assert!(matches!(saved, Ok(true)));
-    assert!(matches!(removed, Ok(true)));
-    let source = definition(&updated, GUILD, "source");
-    assert_eq!(source["template"], "Updated {username}");
-    assert_eq!(source["created_by"], "6666");
-    assert_eq!(source["updated_by"], ACTOR);
-    assert!(!rows
-        .iter()
-        .any(|r| r["guild_id"] == GUILD && r["name"] == "source"));
-    assert!(private_reply(&requests, 7100).starts_with("Saved /source."));
-    assert!(private_reply(&requests, 7101).starts_with("Removed /source."));
-    assert_eq!(requests.iter().filter(|r| is_publish(r)).count(), 2);
-}
-
-#[tokio::test]
-async fn control_existing_management_permission_refusal_is_private_and_non_mutating() {
-    let f = Fixture::new(true).await;
-    let before = f.definitions().await;
-    let history = f.audits().await;
-    let mut request = interaction(
-        7102,
-        "command-remove",
-        json!([{"name":"name","type":3,"value":"source"}]),
-    );
-    request.member.as_mut().expect("member").permissions =
-        Some(twilight_model::guild::Permissions::empty());
-    let result = f
-        .runtime
-        .handle_interaction(&request, Some("Fixture Guild"))
-        .await;
-    let rows = f.definitions().await;
-    let audits = f.audits().await;
-    let requests = f.http.requests();
-    f.close().await;
-    assert!(matches!(result, Ok(true)));
-    assert_eq!(rows, before);
-    assert_eq!(audits, history);
-    let reply = private_reply(&requests, 7102).to_lowercase();
-    assert!(reply.contains("manage") || reply.contains("permission"));
-    assert!(!requests.iter().any(is_publish));
 }

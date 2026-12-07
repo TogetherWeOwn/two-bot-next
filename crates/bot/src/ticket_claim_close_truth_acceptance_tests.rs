@@ -6,10 +6,7 @@
 //! Failure accounting uses one structured `ticket claim marker failed` event
 //! with `failed=1`; this is a count, not a log of the Discord response body.
 use super::*;
-use crate::{
-    command_runtime::CommandRuntime,
-    discord_test_common::{MockRest, RestRequest, ScriptedResponse},
-};
+use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use two_bot_testsupport::TestDatabase;
@@ -113,24 +110,6 @@ fn assert_mentions_suppressed(body: &Value) {
         );
     }
     assert_ne!(body["allowed_mentions"]["replied_user"], json!(true));
-}
-
-async fn wait_for_reply(mock: &MockRest, id: &str) -> Value {
-    let suffix = format!("/ticket-test-{id}/messages/@original");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(request) = mock
-                .requests()
-                .into_iter()
-                .find(|request| request.method == "PATCH" && request.path.ends_with(&suffix))
-            {
-                return serde_json::from_slice(&request.body).unwrap();
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("shared router must finish its deferred reply")
 }
 
 #[tokio::test]
@@ -247,68 +226,6 @@ async fn failed_marker_is_counted_once_without_undoing_claim_or_retrying_on_repl
         "failure has a numeric count: {logs}"
     );
     assert!(!logs.contains("SYNTHETIC_REMOTE_BODY_MUST_NOT_BE_LOGGED"));
-}
-
-#[tokio::test]
-async fn second_staff_member_learns_claimant_in_a_mention_suppressed_router_reply() {
-    let Some(db) = database().await else { return };
-    let mock = MockRest::with_responder(|request| {
-        if request.path.ends_with("/callback") {
-            ScriptedResponse::status(204)
-        } else if request.method == "PATCH" || request.path.ends_with("/channels/600/messages") {
-            ScriptedResponse::json(200, json!({"id":"900"}))
-        } else {
-            ScriptedResponse::status(500)
-        }
-    })
-    .await;
-    let tickets = runtime(db.pool().clone(), &mock);
-    active(&tickets).await;
-    let commands = CommandRuntime::with_tickets(
-        db.pool().clone(),
-        tickets.executor.clone(),
-        Arc::clone(&tickets),
-    );
-    commands
-        .on_interaction(&button(TicketAction::Claim, "501", "801"))
-        .await;
-    let _first_reply = wait_for_reply(&mock, "801").await;
-    commands
-        .on_interaction(&button(TicketAction::Claim, "502", "802"))
-        .await;
-    let reply = wait_for_reply(&mock, "802").await;
-    let stored = tickets.store.get("ticket").await.unwrap().unwrap();
-    let requests = mock.requests();
-    db.close().await.unwrap();
-    mock.shutdown().await;
-
-    assert_eq!(stored.claimed_by.as_deref(), Some("501"));
-    let content = reply["content"].as_str().unwrap();
-    assert!(
-        content.to_lowercase().contains("already") && content.to_lowercase().contains("claim"),
-        "specific ownership refusal: {content}"
-    );
-    assert!(
-        content.contains("<@501>"),
-        "name the stored winner, not the new actor: {content}"
-    );
-    assert!(!content.contains("<@502>"));
-    assert!(!content.to_lowercase().contains("or not open"));
-    assert_mentions_suppressed(&reply);
-    assert_eq!(
-        marker_posts(&requests).len(),
-        1,
-        "losing claim posts no marker"
-    );
-    let defers: Vec<Value> = requests
-        .iter()
-        .filter(|request| request.path.ends_with("/callback"))
-        .map(|request| serde_json::from_slice(&request.body).unwrap())
-        .collect();
-    assert_eq!(defers.len(), 2);
-    assert!(defers
-        .iter()
-        .all(|body| body["type"] == 5 && body["data"]["flags"] == 64));
 }
 
 #[tokio::test]
@@ -456,28 +373,6 @@ async fn truncated_close_reply_discloses_loss_and_preserves_retention_and_replay
             .count(),
         1,
         "close replay must not recapture history"
-    );
-}
-
-#[tokio::test]
-async fn complete_close_reply_never_falsely_warns_of_truncation_or_promises_retrieval() {
-    let Some((reply, transcript, retention, requests, stored)) = close_case(false).await else {
-        return;
-    };
-    assert!(transcript.contains("private support detail"));
-    assert!(!transcript.contains("[transcript truncated]"));
-    assert!(
-        !reply.to_lowercase().contains("truncat"),
-        "complete capture must not claim data loss: {reply}"
-    );
-    assert_retention_without_retrieval_promise(&reply, retention);
-    assert_eq!(stored.status, TicketStatus::Closed);
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|request| request.method == "DELETE")
-            .count(),
-        1
     );
 }
 

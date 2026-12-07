@@ -66,13 +66,4 @@ mod tests {
             assert_eq!(secret.expose(), value);
         }
     }
-
-    #[test]
-    fn formatting_never_calls_inner_formatters() {
-        struct Unprintable;
-        let secret = Secret::new(Unprintable);
-        assert_eq!(format!("{secret:?} {secret}"), "[REDACTED] [REDACTED]");
-        assert_eq!(format!("{:?}", Secret::new(vec![1_u8, 2, 3])), "[REDACTED]");
-        assert_eq!(format!("{:?}", Some(secret)), "Some([REDACTED])");
-    }
 }

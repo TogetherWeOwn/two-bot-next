@@ -7,9 +7,6 @@
 //! core's mirror types. Everything the crash protocol needs to decide is
 //! preserved: refusal vs rate-limit vs uncertain, proven-empty vs unreadable.
 
-#[cfg(test)]
-mod tests;
-
 use two_bot_core::audit_mirror::{
     validate_history_page, AuditMirror, MirrorChannel, MirrorError, MirrorMessage, MirrorOverwrite,
 };

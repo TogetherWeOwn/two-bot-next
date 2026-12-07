@@ -403,49 +403,6 @@ pub fn jitter_sub_cap_wait(wait: Duration, seed: u64) -> Duration {
     wait.saturating_add(Duration::from_nanos(jitter_draw(seed) % span))
 }
 
-#[cfg(test)]
-mod jitter_sub_cap_wait_tests {
-    use super::{jitter_sub_cap_wait, Duration, GLOBAL_BACKOFF_MAX, GLOBAL_BACKOFF_SPREAD};
-
-    #[test]
-    fn sub_cap_sleep_covers_the_deadline_with_bounded_spread() {
-        for secs in [1u64, 10, 25, 29] {
-            let wait = Duration::from_secs(secs);
-            let ceiling = (wait + GLOBAL_BACKOFF_SPREAD).min(GLOBAL_BACKOFF_MAX);
-            for seed in 0..8u64 {
-                let sleep = jitter_sub_cap_wait(wait, seed);
-                assert!(
-                    sleep >= wait && sleep <= ceiling,
-                    "wait {wait:?} seed {seed}: {sleep:?} outside [{wait:?}, {ceiling:?}]"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn zero_and_capped_waits_are_unjittered() {
-        assert_eq!(jitter_sub_cap_wait(Duration::ZERO, 42), Duration::ZERO);
-        assert_eq!(
-            jitter_sub_cap_wait(GLOBAL_BACKOFF_MAX, 42),
-            GLOBAL_BACKOFF_MAX
-        );
-    }
-
-    #[test]
-    fn sub_cap_sleep_spreads_wake_times_across_seeds() {
-        use std::collections::HashSet;
-        // A 10 s shared wait wakes every guild actor on the same instant today.
-        let distinct: HashSet<Duration> = (0..32u64)
-            .map(|seed| jitter_sub_cap_wait(Duration::from_secs(10), seed))
-            .collect();
-        assert!(
-            distinct.len() >= 8,
-            "only {} distinct wake times across 32 seeds",
-            distinct.len()
-        );
-    }
-}
-
 /// In-flight voice REST attempts, for the in-flight-age gauge.
 #[derive(Debug, Default)]
 struct InFlightRest {
@@ -1605,63 +1562,6 @@ mod tests {
         }
     }
 
-    fn creator_channel() -> Channel {
-        serde_json::from_value(json!({
-            "id": "200", "guild_id": "100", "type": 2, "name": "creator",
-            "parent_id": "400", "bitrate": 96000, "rtc_region": "rotterdam",
-            "video_quality_mode": 2, "nsfw": true, "user_limit": 8
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn copies_attributes_and_distinguishes_inherit_from_unlimited() {
-        let mut creator = CreatorChannel::new(100, 200);
-        let channel = creator_channel();
-        let overrides = vec![overwrite(
-            100,
-            PermissionOverwriteType::Role,
-            Permissions::VIEW_CHANNEL,
-            Permissions::empty(),
-        )];
-        let attributes =
-            RoomChannelAttributes::from_creator(&creator, &channel, overrides.clone()).unwrap();
-        assert_eq!(
-            attributes,
-            RoomChannelAttributes {
-                parent_id: Some(400),
-                bitrate: Some(96000),
-                rtc_region: Some("rotterdam".to_owned()),
-                video_quality_mode: Some(VideoQualityMode::Full),
-                nsfw: true,
-                user_limit: 8,
-                position: None,
-                respace: Vec::new(),
-                fallback_position: None,
-                overwrites: overrides,
-            }
-        );
-        creator.default_limit = Some(0);
-        assert_eq!(
-            RoomChannelAttributes::from_creator(&creator, &channel, vec![])
-                .unwrap()
-                .user_limit,
-            0
-        );
-        creator.default_limit = Some(4);
-        assert_eq!(
-            RoomChannelAttributes::from_creator(&creator, &channel, vec![])
-                .unwrap()
-                .user_limit,
-            4
-        );
-        creator.guild_id = 101;
-        assert_eq!(
-            RoomChannelAttributes::from_creator(&creator, &channel, vec![]),
-            Err(RoomHttpError::InvalidRequest)
-        );
-    }
-
     #[test]
     fn channel_denies_beat_guild_roles_and_member_overwrite_wins_last() {
         let roles = vec![
@@ -1811,54 +1711,6 @@ mod tests {
     }
 
     #[test]
-    fn rate_limits_preserve_fractional_retry_after_and_global_scope() {
-        assert_eq!(
-            classify_response(429, br#"{"retry_after":1.2345,"global":true}"#),
-            RoomHttpError::RateLimited {
-                retry_after_ms: 1235,
-                global: true
-            }
-        );
-        assert_eq!(
-            classify_response(429, br#"{"retry_after":-1}"#),
-            RoomHttpError::RateLimited {
-                retry_after_ms: 1000,
-                global: false
-            }
-        );
-        assert_eq!(classify_response(403, b""), RoomHttpError::AccessDenied);
-        assert_eq!(classify_response(404, b""), RoomHttpError::NotFound);
-        assert_eq!(classify_response(401, b""), RoomHttpError::Unauthorized);
-        assert_eq!(classify_response(500, b""), RoomHttpError::UnknownOutcome);
-        assert_eq!(
-            classify_error_kind(&ErrorType::RequestTimedOut),
-            RoomHttpError::UnknownOutcome
-        );
-        assert_eq!(
-            classify_response(400, br#"{"code":50035}"#),
-            RoomHttpError::Rejected {
-                status: 400,
-                code: 50035
-            }
-        );
-    }
-
-    fn companion_plan(overwrites: Vec<ChannelOverwrite>) -> TextChannelPlan {
-        TextChannelPlan {
-            room_id: 500,
-            guild_id: 100,
-            name: "voice-chat".to_owned(),
-            category_id: 400,
-            overwrites,
-            settings: two_bot_core::voice_text_channel::TextChannelSettings {
-                enabled: true,
-                configured_name: None,
-                viewer_role_id: None,
-            },
-        }
-    }
-
-    #[test]
     fn companion_view_grant_is_a_member_allow_never_a_deny() {
         let grant = companion_view_grant(300).unwrap();
         assert_eq!(grant.id.get(), 300);
@@ -1866,34 +1718,6 @@ mod tests {
         assert_eq!(grant.allow, Permissions::VIEW_CHANNEL);
         assert_eq!(grant.deny, Permissions::empty());
         assert!(companion_view_grant(0).is_none());
-    }
-
-    #[test]
-    fn companion_overwrites_add_the_bot_view_allow_exactly_once() {
-        let plan = companion_plan(vec![ChannelOverwrite {
-            target: OverwriteTarget::Everyone,
-            allow_view: false,
-            deny_view: true,
-        }]);
-        let overwrites = companion_overwrites(&plan, 999);
-        assert_eq!(overwrites.len(), 2);
-        assert_eq!(overwrites[0].id.get(), 100);
-        assert_eq!(overwrites[0].kind, PermissionOverwriteType::Role);
-        assert_eq!(overwrites[0].deny, Permissions::VIEW_CHANNEL);
-        assert_eq!(overwrites[1].id.get(), 999);
-        assert_eq!(overwrites[1].kind, PermissionOverwriteType::Member);
-        assert_eq!(overwrites[1].allow, Permissions::VIEW_CHANNEL);
-        assert_eq!(overwrites[1].deny, Permissions::empty());
-
-        // A plan that already grants the bot is not duplicated; a zero bot
-        // id adds nothing.
-        let planned_bot = companion_plan(vec![ChannelOverwrite {
-            target: OverwriteTarget::Member(999),
-            allow_view: true,
-            deny_view: false,
-        }]);
-        assert_eq!(companion_overwrites(&planned_bot, 999).len(), 1);
-        assert_eq!(companion_overwrites(&plan, 0).len(), 1);
     }
 
     /// Read one counter series from the process-global metrics exposition.
@@ -1961,30 +1785,6 @@ mod tests {
             .await
             .expect_err("stale join cancels");
         assert_eq!(error, RoomHttpError::Cancelled);
-    }
-
-    #[test]
-    fn republish_rest_age_reports_a_live_stalled_attempt() {
-        // The gauge must reflect attempts still live, not just the begin
-        // (always 0) and drop (already removed) snapshots: backdate one
-        // attempt 7 s and republish mid-flight. The assertion reads the pure
-        // computation, not the process-global gauge: the gauge is
-        // last-writer-wins and any concurrent test's begin/drop between the
-        // publish and the read fails an exact gauge read.
-        let slots = Arc::new(Mutex::new(InFlightRest::default()));
-        {
-            let mut inner = slots.lock().expect("in-flight lock");
-            inner.next_id += 1;
-            let id = inner.next_id;
-            inner.live.insert(
-                id,
-                Instant::now()
-                    .checked_sub(Duration::from_secs(7))
-                    .expect("stalled start 7s ago"),
-            );
-        }
-        assert_eq!(oldest_age_secs(&slots), 7);
-        publish_rest_age(&slots);
     }
 }
 

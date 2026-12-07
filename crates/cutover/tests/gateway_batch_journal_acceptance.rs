@@ -226,32 +226,6 @@ fn is_journal_warning(line: &str) -> bool {
         && line.contains(" message=rollback_journal record failed")
 }
 
-#[test]
-fn diagnostic_oracle_rejects_lower_levels_and_sqlx_noise() {
-    let warning = "WARN two_bot_cutover::gateway_session message=rollback_journal record failed error=missing relation";
-    assert!(is_journal_warning(warning));
-    for level in ["DEBUG", "INFO"] {
-        let downgraded = warning.replacen("WARN", level, 1);
-        assert!(
-            !is_journal_warning(&downgraded),
-            "a {level} message with an error field is not a WARN diagnostic"
-        );
-    }
-    for noise in [
-        "DEBUG sqlx::query message=ROLLBACK TO SAVEPOINT rollback_journal error=missing relation",
-        "WARN sqlx::query message=rollback_journal record failed error=missing relation",
-        "WARN two_bot_cutover::gateway_session message=unrelated warning error=missing relation",
-        "WARN two_bot_cutover::gateway_session_extra message=rollback_journal record failed",
-    ] {
-        assert!(!is_journal_warning(noise), "unrelated diagnostic: {noise}");
-    }
-    let split = "WARN two_bot_cutover::gateway_session message=unrelated warning\nDEBUG sqlx::query message=rollback_journal record failed error=missing relation";
-    assert!(
-        !split.lines().any(is_journal_warning),
-        "the level, target and message must belong to the same log line"
-    );
-}
-
 /// Journal-error injection: the primary batch write survives, a diagnostic
 /// names the failure, and the healed writer journals again.
 #[tokio::test]

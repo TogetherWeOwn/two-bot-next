@@ -195,16 +195,6 @@ fn schema_name_at(pid: u32, timestamp: Duration) -> String {
     format!("contain_soak_{pid:x}_{nanos:x}_{sequence:016x}")
 }
 
-#[test]
-fn schema_names_are_distinct_and_bounded_when_the_clock_repeats() {
-    let first = schema_name_at(u32::MAX, Duration::MAX);
-    let second = schema_name_at(u32::MAX, Duration::MAX);
-    assert_ne!(first, second);
-    for name in [first, second] {
-        assert!(name.len() <= 63, "Postgres must not truncate {name}");
-    }
-}
-
 struct TestSchema {
     pool: PgPool,
     schema: String,

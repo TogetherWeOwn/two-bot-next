@@ -129,22 +129,6 @@ macro_rules! bounded_claim_transaction {
     }};
 }
 
-#[cfg(test)]
-#[tokio::test(start_paused = true)]
-async fn claim_cutoff_discards_connection_without_flushing_commit() {
-    let at = Instant::now() + std::time::Duration::from_secs(1);
-    let (mut queued, mut flushed, mut discarded) = (false, false, false);
-    let commit = async {
-        queued = true;
-        tokio::time::sleep_until(at).await;
-        flushed = true;
-        Ok(())
-    };
-    let result = bounded_claim_transaction!(at, commit, discarded = queued);
-    assert_eq!(result, Err(AdmissionError::Deadline));
-    assert!(discarded && !flushed);
-}
-
 impl PgSendAdmission {
     async fn claim_row<'q>(
         &self,

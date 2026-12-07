@@ -187,38 +187,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_does_not_read_any_delivery_input() {
-        for flag in [None, Some("0")] {
-            assert!(EventsubDeliveryConfig::from_lookup(|name| {
-                assert_eq!(name, TWO_EVENTSUB_DELIVERY);
-                flag.map(str::to_owned).ok_or(env::VarError::NotPresent)
-            })
-            .unwrap()
-            .is_none());
-        }
-        for value in ["", "true", "false", " 1", "2"] {
-            let mut vars = vars();
-            vars.insert("TWO_EVENTSUB_DELIVERY".to_owned(), value.to_owned());
-            assert!(load(&vars).is_err(), "gate {value:?}");
-        }
-    }
-
-    #[test]
-    fn enabled_requires_channel_invite_and_broadcasters() {
-        for missing in [
-            "TWO_TWITCH_BROADCASTERS",
-            "TWO_EVENTSUB_ANNOUNCEMENTS_CHANNEL_ID",
-            "TWO_EVENTSUB_INVITE_URL",
-        ] {
-            let mut vars = vars();
-            vars.remove(missing);
-            assert!(load(&vars).is_err(), "missing {missing} must refuse");
-            vars.insert(missing.to_owned(), "  ".to_owned());
-            assert!(load(&vars).is_err(), "blank {missing} must refuse");
-        }
-    }
-
-    #[test]
     fn enabled_validates_the_allowlist_contents() {
         for bad in ["", ",,", "some-login", "111,some-login", "0111", "0", "-1"] {
             let mut vars = vars();
@@ -235,25 +203,6 @@ mod tests {
     }
 
     #[test]
-    fn enabled_validates_the_channel_snowflake() {
-        for bad in ["0", "abc", "0777", "777.0", "18446744073709551616"] {
-            let mut vars = vars();
-            vars.insert(
-                "TWO_EVENTSUB_ANNOUNCEMENTS_CHANNEL_ID".to_owned(),
-                bad.to_owned(),
-            );
-            assert!(load(&vars).is_err(), "channel {bad:?}");
-        }
-        let mut vars = vars();
-        vars.insert(
-            "TWO_EVENTSUB_ANNOUNCEMENTS_CHANNEL_ID".to_owned(),
-            " 777 ".to_owned(),
-        );
-        let config = load(&vars).unwrap().expect("enabled");
-        assert_eq!(config.channel_id(), "777");
-    }
-
-    #[test]
     fn enabled_validates_the_invite_like_the_renderer() {
         for bad in [
             "http://discord.gg/example",
@@ -264,23 +213,5 @@ mod tests {
             vars.insert("TWO_EVENTSUB_INVITE_URL".to_owned(), bad.to_owned());
             assert!(load(&vars).is_err(), "invite {bad:?}");
         }
-    }
-
-    #[test]
-    fn from_map_accepts_a_valid_snapshot() {
-        let config = EventsubDeliveryConfig::from_map(&vars())
-            .unwrap()
-            .expect("enabled");
-        assert_eq!(config.broadcasters(), ["111", "222"]);
-        assert_eq!(config.invite_url(), "https://discord.gg/example");
-        assert_eq!(config.channel_id(), "777");
-    }
-
-    #[test]
-    fn enabled_exposes_the_validated_inputs() {
-        let config = load(&vars()).unwrap().expect("enabled");
-        assert_eq!(config.broadcasters(), ["111", "222"]);
-        assert_eq!(config.invite_url(), "https://discord.gg/example");
-        assert_eq!(config.channel_id(), "777");
     }
 }

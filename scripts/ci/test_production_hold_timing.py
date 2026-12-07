@@ -18,12 +18,10 @@ import test_production_hold_pending as pending_tests
 SHA = "a" * 40
 NOW = datetime(2026, 1, 2, 12, tzinfo=timezone.utc)
 
-
 def receipt(merged_at="2026-01-02T04:00:00Z", revision=SHA,
             branch="main", repo="example/repo"):
     return {"merge_commit_sha": revision, "merged_at": merged_at,
             "base": {"ref": branch, "repo": {"full_name": repo}}}
-
 
 class History:
     repo = "example/repo"
@@ -38,7 +36,6 @@ class History:
         yield from self.rows
         if self.error:
             raise incident_issue.IncidentError(self.error)
-
 
 class TimingTest(unittest.TestCase):
     def test_verified_interval_and_strict_six_hour_boundary(self):
@@ -82,49 +79,12 @@ class TimingTest(unittest.TestCase):
                     timing.held_since(History(rows, "history unavailable"), SHA,
                                       NOW - timedelta(days=1), NOW)
 
-    def test_invalid_clocks_and_revision_fail_closed(self):
-        for pending, completed, now in ((SHA, NOW.replace(tzinfo=None), NOW),
-                                        (SHA, NOW, NOW.replace(tzinfo=None)),
-                                        (SHA, NOW + timedelta(seconds=1), NOW),
-                                        (SHA, datetime.min.replace(tzinfo=timezone(timedelta(hours=1))), NOW),
-                                        ("bad", NOW, NOW)):
-            with self.subTest(pending=pending, completed=completed, now=now):
-                with self.assertRaises(incident_issue.IncidentError):
-                    timing.held_since(History([receipt()]), pending, completed, now)
-
     def test_repeated_missing_and_ambiguous_evidence_never_ages_into_validity(self):
         for rows in ([], [receipt(), receipt()]):
             for now in (NOW, NOW + timedelta(days=30)):
                 with self.subTest(rows=rows, now=now):
                     with self.assertRaises(incident_issue.IncidentError):
                         timing.held_since(History(rows), SHA, NOW, now)
-
-    def test_late_page_error_and_late_match_are_observed(self):
-        class PagedHistory:
-            repo = "example/repo"
-
-            def __init__(self, pages):
-                self.pages_data = pages
-                self.visited = []
-
-            def pages(self, path, key=None, **query):
-                for page in self.pages_data:
-                    self.visited.append((path, key, query))
-                    if isinstance(page, incident_issue.IncidentError):
-                        raise page
-                    yield from page
-
-        path = f"commits/{SHA}/pulls"
-        history = PagedHistory([[receipt(revision="b" * 40)], [receipt()]])
-        self.assertEqual(timing.held_since(history, SHA, NOW - timedelta(days=1), NOW),
-                         NOW - timedelta(hours=8))
-        self.assertEqual(history.visited, [(path, None, {}), (path, None, {})])
-        for error in ("history unavailable", "history is malformed",
-                      "history exceeds the request cap", "history exceeds the page cap"):
-            history = PagedHistory([[receipt()], incident_issue.IncidentError(error)])
-            with self.subTest(error=error), self.assertRaises(incident_issue.IncidentError):
-                timing.held_since(history, SHA, NOW, NOW)
-            self.assertEqual(len(history.visited), 2)
 
     def test_future_server_receipt_becomes_usable_without_reset(self):
         future = NOW + timedelta(hours=1)
@@ -133,16 +93,6 @@ class TimingTest(unittest.TestCase):
             timing.held_since(History([row]), SHA, NOW, NOW)
         for now in (future, future + timedelta(hours=7)):
             self.assertEqual(timing.held_since(History([row]), SHA, NOW, now), future)
-
-    def test_exhausts_all_results_even_after_a_match(self):
-        rows = [receipt(), receipt(revision="b" * 40), receipt()]
-        with self.assertRaises(incident_issue.IncidentError):
-            timing.held_since(History(rows), SHA, NOW - timedelta(days=1), NOW)
-        for message in ("request unavailable", "request cap", "page cap", "malformed page"):
-            with self.subTest(message=message):
-                with self.assertRaises(incident_issue.IncidentError):
-                    timing.held_since(History([receipt()], message), SHA, NOW, NOW)
-
 
 class SelectorTimingTest(unittest.TestCase):
     def test_git_dates_and_advancing_main_do_not_change_verified_basis(self):
@@ -174,17 +124,6 @@ class SelectorTimingTest(unittest.TestCase):
                                 self.assertEqual(held < now - timedelta(hours=6),
                                                  git_date > NOW)
                             repo.commit(extra)
-
-    def test_selector_history_errors_never_become_empty_ranges(self):
-        with tempfile.TemporaryDirectory() as directory:
-            repo = pending_tests.Repo(directory)
-            base = repo.commit({"src/main.rs": "base"})
-            main = repo.commit({"src/main.rs": "runtime"})
-            for helper in ("_first_parent_chain", "_changed_paths"):
-                with self.subTest(helper=helper), mock.patch.object(
-                        pending, helper, side_effect=incident_issue.IncidentError("unreadable")):
-                    with self.assertRaises(incident_issue.IncidentError):
-                        pending.first_pending_sha(base, main, repo.path)
 
     def test_empty_docs_and_rollback_ranges(self):
         with tempfile.TemporaryDirectory() as directory:

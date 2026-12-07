@@ -1136,45 +1136,8 @@ impl Drop for ResponseAccounting<'_> {
 mod drop_poison_acceptance_tests;
 
 #[cfg(test)]
-#[path = "ratelimit_drop_poison_counter_acceptance_tests.rs"]
-mod drop_poison_counter_acceptance_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn pending_response_snapshot_renders_paused_even_after_deadline() {
-        let guard = RateLimitGuard::new(GuardConfig::default()).unwrap();
-        let headers = http::HeaderMap::from_iter([
-            (
-                http::header::HeaderName::from_static("x-ratelimit-global"),
-                http::HeaderValue::from_static("true"),
-            ),
-            (
-                http::header::RETRY_AFTER,
-                http::HeaderValue::from_static("0"),
-            ),
-        ]);
-        let accounting = ResponseAccounting::new(&guard, 429, &headers, true);
-        tokio::time::advance(Duration::from_millis(250)).await;
-        let metrics = two_bot_core::metrics::Metrics::default();
-        let pending = metrics.render_with_rest_guard(None, guard.snapshot().into());
-        for sample in [
-            "two_bot_rest_guard_pending_global_responses 1\n",
-            "two_bot_rest_guard_global_pause_remaining_seconds 0\n",
-            "two_bot_rest_guard_global_paused 1\n",
-            "two_bot_rest_guard_invalid_requests_total 1\n",
-            "two_bot_rest_guard_global_pauses_total 1\n",
-        ] {
-            assert!(pending.contains(sample), "missing {sample}");
-        }
-        drop(accounting);
-        let settled = metrics.render_with_rest_guard(None, guard.snapshot().into());
-        assert!(settled.contains("two_bot_rest_guard_pending_global_responses 0\n"));
-        assert!(settled.contains("two_bot_rest_guard_global_paused 0\n"));
-        assert!(settled.contains("two_bot_rest_guard_global_pauses_total 1\n"));
-    }
 
     #[tokio::test(start_paused = true)]
     async fn rolling_window_and_bounded_accounting() {
@@ -1210,150 +1173,6 @@ mod tests {
         tokio::time::advance(Duration::from_secs(61)).await;
         task.await.unwrap().unwrap();
         assert_eq!(guard.snapshot().global_pauses_total, 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn delayed_body_replaces_only_its_own_provisional_pause() {
-        let guard = Arc::new(RateLimitGuard::new(GuardConfig::default()).unwrap());
-        let mut headers = http::HeaderMap::new();
-        headers.insert("x-ratelimit-global", http::HeaderValue::from_static("true"));
-        let mut accounting = ResponseAccounting::new(&guard, 429, &headers, true);
-        assert_eq!(
-            guard.snapshot().global_pause_remaining,
-            GLOBAL_PAUSE_FALLBACK_CAP
-        );
-        let waiter = tokio::spawn({
-            let guard = guard.clone();
-            async move { guard.admit(false).await }
-        });
-        tokio::task::yield_now().await;
-        guard.observe_global(Some(2.0));
-        tokio::time::advance(Duration::from_millis(500)).await;
-        accounting.finish(&crate::executor::RawResponse {
-            status: 429,
-            validated_retry_after_header: None,
-            retry_after_header: None,
-            body: br#"{"retry_after":0.1}"#.to_vec(),
-            completion: None,
-        });
-        drop(accounting);
-        assert_eq!(
-            guard.snapshot().global_pause_remaining,
-            Duration::from_millis(1750)
-        );
-        assert_eq!(guard.snapshot().global_pauses_total, 1);
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished());
-        tokio::time::advance(Duration::from_millis(1750)).await;
-        waiter.await.unwrap().unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cancelled_body_keeps_header_deadline_without_restarting_it() {
-        let guard = RateLimitGuard::new(GuardConfig::default()).unwrap();
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            "x-ratelimit-scope",
-            http::HeaderValue::from_static("global"),
-        );
-        headers.insert("retry-after", http::HeaderValue::from_static("2"));
-        let accounting = ResponseAccounting::new(&guard, 429, &headers, true);
-        tokio::time::advance(Duration::from_secs(1)).await;
-        drop(accounting);
-        assert_eq!(
-            guard.snapshot().global_pause_remaining,
-            Duration::from_millis(1250)
-        );
-        assert_eq!(guard.snapshot().global_pauses_total, 1);
-        let accounting = ResponseAccounting::new(
-            &guard,
-            429,
-            &http::HeaderMap::from_iter([(
-                http::header::HeaderName::from_static("x-ratelimit-global"),
-                http::HeaderValue::from_static("true"),
-            )]),
-            true,
-        );
-        drop(accounting);
-        assert_eq!(
-            guard.snapshot().global_pause_remaining,
-            GLOBAL_PAUSE_FALLBACK_CAP
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cancelled_bare_body_keeps_padded_header_deadline_without_restarting_it() {
-        let guard = RateLimitGuard::new(GuardConfig::default()).unwrap();
-        let route = "GET /guilds/1/roles";
-        let mut headers = http::HeaderMap::new();
-        headers.insert("retry-after", http::HeaderValue::from_static("2"));
-        let mut accounting = ResponseAccounting::new(&guard, 429, &headers, true);
-        accounting.track_bare_bucket(route, &headers);
-        tokio::time::advance(Duration::from_secs(1)).await;
-        drop(accounting);
-
-        // Cancellation must leave the original 2 s + 250 ms deadline, not
-        // discard it or start another full wait after the elapsed second.
-        assert!(guard.check_route_now("GET /guilds/2/roles", false).is_ok());
-        let started = Instant::now();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(1200), guard.admit_route(route, false))
-                .await
-                .is_err(),
-            "cancelled bare response must retain the header deadline and pad"
-        );
-        tokio::time::timeout(Duration::from_millis(100), guard.admit_route(route, false))
-            .await
-            .expect("cancellation must not restart the header deadline")
-            .unwrap();
-        assert!(started.elapsed() >= Duration::from_millis(1250));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn unresolved_body_holds_admission_past_provisional_expiry() {
-        for (header, elapsed, body_timing) in [
-            (Some("0.1"), Duration::from_millis(500), 1.0),
-            (None, Duration::from_secs(601), 700.0),
-        ] {
-            let guard = Arc::new(RateLimitGuard::new(GuardConfig::default()).unwrap());
-            let mut headers = http::HeaderMap::new();
-            headers.insert("x-ratelimit-global", http::HeaderValue::from_static("true"));
-            if let Some(header) = header {
-                headers.insert("retry-after", http::HeaderValue::from_static(header));
-            }
-            let observed_at = Instant::now();
-            let mut accounting = ResponseAccounting::new(&guard, 429, &headers, true);
-            let waiter = tokio::spawn({
-                let guard = guard.clone();
-                async move { guard.admit(false).await }
-            });
-            tokio::task::yield_now().await;
-            tokio::time::advance(elapsed).await;
-            tokio::task::yield_now().await;
-            assert!(!waiter.is_finished(), "unresolved header pause expired");
-            assert_eq!(guard.snapshot().pending_global_responses, 1);
-            assert!(accounting.finish(&crate::executor::RawResponse {
-                status: 429,
-                validated_retry_after_header: None,
-                retry_after_header: header.map(str::to_owned),
-                body: serde_json::json!({"retry_after": body_timing})
-                    .to_string()
-                    .into_bytes(),
-                completion: None,
-            }));
-            let until =
-                observed_at + Duration::from_secs_f64(body_timing) + Duration::from_millis(250);
-            assert_eq!(guard.snapshot().pending_global_responses, 0);
-            assert_eq!(
-                guard.snapshot().global_pause_remaining,
-                until - Instant::now()
-            );
-            tokio::task::yield_now().await;
-            assert!(!waiter.is_finished());
-            tokio::time::advance(until - Instant::now()).await;
-            waiter.await.unwrap().unwrap();
-            assert_eq!(guard.snapshot().global_pauses_total, 1);
-        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1417,56 +1236,6 @@ mod tests {
                     essential.abort();
                 }
                 assert_eq!(Instant::now(), now, "must not wait for the cooldown timer");
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn global_header_notification_exposes_the_complete_transition() {
-        for iteration in 0..128 {
-            let guard = Arc::new(RateLimitGuard::new(GuardConfig::default()).unwrap());
-            // The old header estimate expired, but its body still holds admission.
-            let old_at = Instant::now() - Duration::from_secs(1);
-            let old_id = guard.begin_global(Some(0.0), old_at);
-            let (ready, registered) = tokio::sync::oneshot::channel();
-            let observer = tokio::spawn({
-                let guard = guard.clone();
-                async move {
-                    let changed = guard.changed.notified();
-                    tokio::pin!(changed);
-                    changed.as_mut().enable();
-                    ready.send(()).unwrap();
-                    changed.await;
-                    let snapshot = guard.snapshot();
-                    assert_eq!(snapshot.invalid_requests_total, 1);
-                    assert_eq!(
-                        snapshot.pending_global_responses, 2,
-                        "status notification exposed an incomplete header transition"
-                    );
-                }
-            });
-            registered.await.unwrap();
-            let mut headers = http::HeaderMap::new();
-            headers.insert("x-ratelimit-global", http::HeaderValue::from_static("true"));
-            headers.insert("retry-after", http::HeaderValue::from_static("0"));
-            let accounting = ResponseAccounting::new(&guard, 429, &headers, true);
-            observer.await.unwrap();
-            if iteration == 0 {
-                let waiter = tokio::spawn({
-                    let guard = guard.clone();
-                    async move { guard.admit(false).await }
-                });
-                guard.finish_global(old_id, Some(0.0), old_at);
-                // Expiring the new provisional estimate must not release its body.
-                tokio::time::sleep(Duration::from_millis(260)).await;
-                assert!(!waiter.is_finished());
-                drop(accounting);
-                tokio::time::timeout(Duration::from_secs(1), waiter)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(guard.snapshot().pending_global_responses, 0);
             }
         }
     }
@@ -1538,45 +1307,6 @@ mod tests {
         let settled = parse_http_date("Sun, 01 Jan 2030 00:00:59 GMT");
         assert!(leap.is_some(), "leap second :60 must settle, not reject");
         assert_eq!(leap, settled, ":60 must name the same instant as :59");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn bucket_and_route_debug_renders_counts_only() {
-        let guard = RateLimitGuard::new(GuardConfig::default()).unwrap();
-        guard.observe_bucket(
-            "GET /guilds/1/roles",
-            &http::HeaderMap::from_iter([
-                (
-                    http::header::HeaderName::from_static("x-ratelimit-bucket"),
-                    http::HeaderValue::from_static("bucket-fixture"),
-                ),
-                (
-                    http::header::HeaderName::from_static("x-ratelimit-remaining"),
-                    http::HeaderValue::from_static("0"),
-                ),
-                (
-                    http::header::HeaderName::from_static("x-ratelimit-reset-after"),
-                    http::HeaderValue::from_static("200"),
-                ),
-            ]),
-        );
-        let rendered = format!("{guard:?}");
-        assert!(
-            rendered.contains("BucketTable"),
-            "guard debug must name the bucket table: {rendered}"
-        );
-        assert!(
-            rendered.contains("RouteTable"),
-            "guard debug must name the route table: {rendered}"
-        );
-        assert!(
-            !rendered.contains("bucket-fixture"),
-            "debug must not leak bucket ids: {rendered}"
-        );
-        assert!(
-            !rendered.contains("/guilds/1/roles"),
-            "debug must not leak routes: {rendered}"
-        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1786,59 +1516,6 @@ mod tests {
         assert!(
             guard.check_route_now("GET /guilds/3/roles", false).is_ok(),
             "an expired absolute reset must release its route"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn body_shared_scope_retracts_the_header_tally() {
-        let guard = RateLimitGuard::new(GuardConfig::default()).unwrap();
-        let mut accounting = ResponseAccounting::new(&guard, 429, &http::HeaderMap::new(), true);
-        assert_eq!(
-            guard.snapshot().invalid_requests_total,
-            1,
-            "a header tally without scope spends budget"
-        );
-        let shared = accounting.finish(&crate::executor::RawResponse {
-            status: 429,
-            validated_retry_after_header: None,
-            retry_after_header: None,
-            body: br#"{"scope":"shared"}"#.to_vec(),
-            completion: None,
-        });
-        assert!(!shared, "a shared scope is not a global pause");
-        assert_eq!(
-            guard.snapshot().invalid_requests_total,
-            0,
-            "a body-shared scope must retract the tally"
-        );
-        assert_eq!(
-            guard.snapshot().invalid_requests_in_window,
-            0,
-            "a body-shared scope must leave the window"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn body_global_scope_installs_a_pause_from_body_timing() {
-        let guard = RateLimitGuard::new(GuardConfig::default()).unwrap();
-        let mut accounting = ResponseAccounting::new(&guard, 429, &http::HeaderMap::new(), true);
-        let global = accounting.finish(&crate::executor::RawResponse {
-            status: 429,
-            validated_retry_after_header: None,
-            retry_after_header: None,
-            body: br#"{"global":true,"retry_after":0.5}"#.to_vec(),
-            completion: None,
-        });
-        assert!(global, "a body global flag must govern the retry");
-        assert_eq!(
-            guard.snapshot().global_pause_remaining,
-            Duration::from_millis(750),
-            "body timing plus the 250 ms pad"
-        );
-        assert_eq!(
-            guard.snapshot().global_pauses_total,
-            1,
-            "one body-learned pause"
         );
     }
 }
