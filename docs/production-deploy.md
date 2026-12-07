@@ -61,19 +61,16 @@ accepted; a different SHA needs fresh acceptance. The guard's empty-`sha` mode
 `deploy-staging` run on `main`) is not a release route: that commit can be newer
 than the accepted SHA. The newest `main` commit may not have a qualifying
 staging run. The guard applies every rule below to the selected
-commit and refuses it if its `ci-ok` or `worker check` has not finished green.
+commit and refuses it if its `Check` or `worker check` has not finished green.
 The `sha` input takes a full 40-character
 commit (or an unambiguous 7-40 character hex prefix, which the guard resolves
 to the full commit via the commits API) that is on `main`. That commit needs
-successful, completed `ci-ok` and `worker check` runs from GitHub Actions and
-a successful `deploy-staging` run. `ci-ok` is the
-full verdict over lint, worker checks and every selected Rust/DB test lane;
-a green lint-only `check` job is not enough. On a `main` push, `ci-ok` may
-attest by [tree identity](../CONTRIBUTING.md#tree-identical-reuse-on-main).
-The guard enumerates the `check.yml` push runs for the exact SHA without a
-success filter (a scheduled check run is never release evidence), selects
-the newest run number,
-and requires its **current attempt** to be completed/success. Both `ci-ok` and
+successful, completed `Check` and `worker check` runs from GitHub Actions and
+a successful `deploy-staging` run. `Check` is the aggregate over every `ci.yml`
+job; a single green job is not enough.
+The guard enumerates the `ci.yml` push runs for the exact SHA without a
+success filter, selects the newest run number,
+and requires its **current attempt** to be completed/success. Both `Check` and
 `worker check` must be completed/success jobs in that attempt, with check-run
 URLs, SHA, suite and GitHub Actions App identity bound to those jobs. An older
 green aggregate cannot authorize a newer queued, running, failed or cancelled
@@ -241,7 +238,7 @@ then use the normal protected deploy.
 (the owner's first-response cure), re-serve it without staging history:
 dispatch in deploy mode with `sha` set to the currently live commit,
 `takeover: true` (the default), and `allow_unstaged: true`. The guard still requires the
-SHA on main with green `ci-ok`/`worker check` and the operator's confirmation
+SHA on main with green `Check`/`worker check` and the operator's confirmation
 that the SHA is live; it waives only the staging-history check. Like a
 rollback, it still needs a human Environment reviewer and is refused without
 one even with auto-approve on. Anything else
@@ -281,7 +278,7 @@ promotes (see [the synthetic runbook](synthetic-user-flow.md#promotion-prerequis
 These skips keep it green while deploying nothing:
 
 - the triggering staging run did not succeed (`staging-not-green`);
-- the current `check.yml` attempt is still running on the target
+- the current `ci.yml` attempt is still running on the target
   (`ci-pending`); the daily backstop retries and a completed red CI still
   refuses;
 - the dedicated automatic-promotion disable is set (see below);
@@ -1436,8 +1433,8 @@ Read the variable and the Environment's reviewers again before each dispatch.
 The music control Worker (`wrangler/music.wrangler.toml`) deploys only through
 `deploy-music-production.yml`, a manual dispatch from `main` with one exact
 SHA. Its guard requires the SHA on `main` and main-only `staging` or
-`production` Environments; `staging` and `production` also need green `ci-ok`
-and `worker check` in the latest `check.yml` attempt (drain does not). Every upload is tagged with the SHA, and each job verifies that
+`production` Environments; `staging` and `production` also need green `Check`
+and `worker check` in the latest `ci.yml` attempt (drain does not). Every upload is tagged with the SHA, and each job verifies that
 Cloudflare serves exactly that version at 100%
 (`wrangler/scripts/music-deploy.py`). Reruns are refused; dispatch again.
 Uploads verify the private Discord relay before deploying Music. Keep the

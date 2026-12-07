@@ -1,15 +1,11 @@
 # Untrusted-input fuzz targets
 
 This is a separate `cargo-fuzz` workspace, explicitly excluded from the root
-workspace. Normal `cargo build`, workspace tests/clippy, `check` and cargo-deny
-keep their existing members, dependency lockfile and stable toolchain. The required
-`fuzz-compile` CI job (`check.yml`, gated by `ci-ok`) builds all twenty-five targets
-on pinned nightly `nightly-2026-10-01` + `cargo-fuzz 0.13.2` and then replays
-the `eventsub_delivery`, `helix_token`, `custom_command_template`, `fb_page_events`, `database_url`,
-`feeds_http`, `self_role_custom_id` and `helix_subscription_listing` seed corpora
-once each (`-runs=0`, no fuzzing). The other seventeen targets are compile-only in required CI;
-bounded manual smokes exist for `vote_kick` and `helix_token`. No scheduled
-or continuous fuzz campaign exists.
+workspace. Normal `cargo build`, workspace tests/clippy, `Check` and cargo-deny
+keep their existing members, dependency lockfile and stable toolchain. No
+`ci.yml` job builds these targets: build them by hand on pinned nightly
+`nightly-2026-10-01` + `cargo-fuzz 0.13.2`, and replay a seed corpus with
+`-runs=0` (no fuzzing). No scheduled or continuous fuzz campaign exists.
 
 ## Coverage
 

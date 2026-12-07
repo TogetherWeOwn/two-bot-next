@@ -9,10 +9,6 @@ job-specific grants. Every checkout sets `persist-credentials: false`.
 The [public-hosted runner contract](#public-hosted-runner-contract) covers explicit
 standard Ubuntu selections, compatibility evidence and qualification limits.
 
-The daily digest job holds `contents: write` to tag and publish its release,
-`deployments: read` to resolve the live production commit, and `actions: write`
-to dispatch the SBOM workflow. That workflow keeps script execution read-only;
-only `attach-sbom` holds `contents: write` to upload verified release assets.
 Untrusted PR metadata and selector event names travel through environment
 variables, never interpolated into shell source. The deploy job does not restore
 caches from PR checks. The two inline Python metadata guards use supported Bash
@@ -184,42 +180,6 @@ that open with `#![cfg(test)]` or `#![cfg(debug_assertions)]`, and no release pr
 No workspace source and no worker ELF may name the libdave decryptor (`daveDecryptor*`), so no symbol lookup can reach it.
 Inbound datagrams are read into a 75-byte buffer: enough to recognize control traffic, so at most 75 bytes of any media are copied.
 The product promise remains "never listens to, receives, records or transcribes anyone's voice".
-
-## Recover a missing SBOM handoff on a Check retry
-
-GitHub can retain the image job's earlier success while retrying the verifier.
-The verifier requires `sbom-partial-<run>-<attempt>` from its own attempt.
-**Re-run failed jobs** can repeat this failure. Retry **PR SBOM dry-run / image
-scan and SBOM** to regenerate the handoff and run the verifier, `ci-ok` and
-`ci-evidence` together.
-
-1. The PR maintainer records one retry owner on the PR. The owner confirms
-   the missing handoff in the verifier log and records the PR number, full
-   head SHA, Check run ID and attempt. Save complete single-page responses
-   outside the repo from these GET routes under `repos/TogetherWeOwn/two-bot-next`.
-
-   | File | GET route |
-   | --- | --- |
-   | `pr.json` | `pulls/<pr>` |
-   | `runs.json` | `actions/workflows/check.yml/runs?event=pull_request&head_sha=<sha>&per_page=100` |
-   | `jobs.json` | `actions/runs/<run>/attempts/<attempt>/jobs?per_page=100` |
-   | `artifacts.json` | `actions/runs/<run>/artifacts?per_page=100` |
-
-2. Generate the read-only plan. Resolve other failed or cancelled Check lanes
-   and recapture stale or incomplete responses before using it.
-
-   ```sh
-   python3 -B scripts/plan_sbom_retry.py --pr "$pr" --head "$sha" \
-     --run "$run" --attempt "$attempt" "$snapshot_dir"
-   ```
-
-3. Just before retrying, the retry owner regenerates the plan from fresh
-   responses. Both the branch tip and `refs/pull/<pr>/head` must equal the
-   plan's `head_sha`. Stop on any change or refusal. Open `producer_job_url`,
-   confirm the job name and use **Re-run job** once.
-4. Confirm the producer uploaded `expected_artifact`, the verifier downloaded
-   it and `ci-ok` passed on the pinned head. Record the run, attempt and job
-   links and follow the usual protected merge process.
 
 ## CodeQL on main and pull requests
 
@@ -732,19 +692,10 @@ branch protection. The existing advisory ownership policy is unchanged.
 
 ## Static audit exceptions
 
-Both commit-parser consumers stage the reviewed manifest and lockfile from
-`scripts/fixtures/commit-parser/` into their own `RUNNER_TEMP` directories and run
-`npm ci --ignore-scripts --no-audit --no-fund`. The fixture pins `release-please`
-17.9.0, and transitive registry tarballs carry integrity hashes. The fixture
-has no lifecycle scripts or application dependencies, and the PR-lint sparse
-checkout includes both fixture files. The existing fixture-only `adhoc-packages`
-suppressions and read-only job grants are unchanged. This installation is not a
-dependency audit or an exception for deployment package installation.
-
 `deploy-production.yml` carries two inline suppressions for its automatic
 promotion trigger. `dangerous-triggers` on the `workflow_run` notifier: the
 trigger only wakes the run, and the guard re-resolves the SHA from the API
-and refuses unless it is on `origin/main` with green `ci-ok`, `worker
+and refuses unless it is on `origin/main` with green `Check`, `worker
 check` and a successful `deploy-staging` run, inside the protected
 `production` Environment. `github-env` on the deploy-config render step:
 the only value written is a fixed `$RUNNER_TEMP` path, with no trigger,
@@ -801,13 +752,6 @@ The cutoff estimates cycle usage and reserves headroom before routing new jobs.
 GitHub merge-group events lack the source repositories of all member PRs.
 Verify queue trust before enabling the merge queue with Blacksmith routing.
 
-The lightweight `ci-ok` gates and their dependencies in `check.yml`,
-and `pr-lint`, `gitleaks` and the required size gate in `supply-chain.yml`
-use the same validated 2 vCPU variable on same-repository
-`pull_request` events. The size gate also uses it on same-repository
-`pull_request_review` events. These routes use `ubuntu-latest` for forks,
-missing or unapproved labels, and events outside those PR triggers.
-
 The heavy-job pilot requires the repository variable `CI_BLACKSMITH_HEAVY=true`
 and the account cutoff variable `CI_BLACKSMITH_2VCPU=blacksmith-2vcpu-ubuntu-2404`.
 Fuzz compilation and the CI SBOM jobs can use this route on `main` pushes,
@@ -848,10 +792,7 @@ hosted minutes. The offline fixtures cannot observe repository visibility.
 [Boat CI](https://docs.boat.dev/ci.md#github-actions-runners-runs-on-boat) starts
 a fresh Linux VM for each job and deletes it when the job ends. It supports job
 and service containers, cache and artifact actions. The `boat` label selects
-4 vCPU, 8 GB RAM and 4 GB swap. The `rust-tests` job keeps its existing pinned
-images, service limits, disk guard and 45-minute timeout. `ci-ok` waits for the
-job and requires success whenever it is scheduled and the Rust selector selects
-it. Boat supports writing the GitHub Actions cache. GitHub still scopes caches
+4 vCPU, 8 GB RAM and 4 GB swap. Boat supports writing the GitHub Actions cache. GitHub still scopes caches
 written by PR jobs to their PR merge refs. Main pushes and dispatches of the
 reusable `nextest` job stay on GitHub-hosted runners and skip the Cargo Actions
 cache restore because they can receive shared R2 cache credentials.
@@ -859,7 +800,7 @@ cache restore because they can receive shared R2 cache credentials.
 [Blacksmith's 2 vCPU Ubuntu runner](https://docs.blacksmith.sh/blacksmith-runners/overview#x64-runners)
 provides an ephemeral VM with 8 GB of RAM and 80 GB of disk. The runtime database
 job keeps its 60-minute timeout, pinned disposable PostgreSQL service and
-job-private Docker network. `ci-ok` requires it whenever Rust is selected.
+job-private Docker network.
 
 GitHub's [service-container contract](https://docs.github.com/en/actions/concepts/use-cases/about-service-containers)
 supports Linux job/service containers on hosted Ubuntu. Container jobs reach
