@@ -255,47 +255,13 @@ jobs:
           fi
           echo "CI passed on main for $RELEASE_SHA."
 
-  # Product: two-bot-next deploys staging by manual dispatch of deploy-staging.yml on main,
-  # and production from the protected deploy-production.yml (automatic promotion after a
-  # staging soak, a daily schedule, or dispatch). These two jobs keep the blueprint's order
-  # (no tag before the deploy it describes) by checking those deploys instead of running them.
-  #
-  # A nightly tags main only when deploy-staging.yml succeeded for that exact commit. When
-  # staging has not run it, the job reports so and the release is skipped, not failed.
-  deploy_staging:
-    name: Deploy to staging
-    needs: [preflight, quality, test]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && needs.preflight.outputs.release_channel == 'nightly' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      staged: ${{ steps.staged.outputs.staged }}
-    env:
-      RELEASE_SHA: ${{ needs.preflight.outputs.ref }}
-    steps:
-      - name: Check for a successful staging deploy of the release commit
-        id: staged
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          conclusion="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-staging.yml/runs?branch=main&head_sha=$RELEASE_SHA&per_page=20" \
-            --jq '[.workflow_runs[] | select(.status == "completed")] | sort_by(.run_started_at) | last | .conclusion // "none"')"
-          if [[ "$conclusion" == success ]]; then
-            echo "Staging deploy for $RELEASE_SHA succeeded."
-            echo "staged=true" >>"$GITHUB_OUTPUT"
-          else
-            echo "::notice::deploy-staging.yml has no successful run for $RELEASE_SHA (latest: $conclusion); no nightly tonight."
-            echo "staged=false" >>"$GITHUB_OUTPUT"
-          fi
-
+  # Product: every merge to main deploys production (deploy-production.yml), so a
+  # release only labels what is live. Nightlies tag main's head, which deploys on
+  # its own merge; there is no staging step to wait for.
   # A stable release tags the commit production already serves (its /readyz build revision,
   # or the newest recorded production Deployment, as the old daily digest resolved it).
-  # Promote it first with deploy-production.yml, then dispatch this workflow with channel
-  # stable or push a vYYYY.MMDD.N tag on that commit.
+  # Dispatch this workflow with channel stable, or push a vYYYY.MMDD.N tag, after that
+  # commit's deploy-production.yml run is green.
   deploy_production:
     name: Deploy to production
     needs: [preflight, quality, test]
@@ -331,7 +297,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$LIVE_SHA" != "$RELEASE_SHA" ]]; then
-            echo "Production serves ${LIVE_SHA:-an unknown commit}, not $RELEASE_SHA. Promote it with deploy-production.yml first." >&2
+            echo "Production serves ${LIVE_SHA:-an unknown commit}, not $RELEASE_SHA. Wait for that commit's deploy-production.yml run, or tag the commit production serves." >&2
             exit 1
           fi
           echo "Production serves $RELEASE_SHA."
@@ -340,8 +306,8 @@ jobs:
   # A service has no assets; the release is the tag and its notes.
   release:
     name: Publish GitHub Release
-    needs: [preflight, quality, test, deploy_staging, deploy_production]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && ((needs.deploy_staging.result == 'success' && needs.deploy_staging.outputs.staged == 'true') || needs.deploy_staging.result == 'skipped') && (needs.deploy_production.result == 'success' || needs.deploy_production.result == 'skipped') }}
+    needs: [preflight, quality, test, deploy_production]
+    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && (needs.deploy_production.result == 'success' || needs.deploy_production.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

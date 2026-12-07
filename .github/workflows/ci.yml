@@ -2,12 +2,12 @@ name: CI
 
 # two-bot-next's CI: the blueprint's rust jobs (changes, lint, build, test, Check)
 # carrying the product checks the old check.yml ran, plus `worker check` (the
-# Cloudflare Worker and the offline deploy-tooling suites) and `container smoke`
-# (the runtime image the deploy workflows promote). deploy-staging.yml,
-# deploy-production.yml and deploy-music-production.yml read `Check`,
-# `worker check` and `container smoke` from this workflow's latest push run on
-# main by those exact names (scripts/staging_qualification.py,
-# scripts/deploy_runtime_image.py): renaming a job breaks deploys.
+# Cloudflare Worker and the offline deploy-tooling suites), `container smoke`
+# (the runtime image build) and `migration safety` (new migrations must be
+# expand/contract). deploy-production.yml runs after the merge and does not wait
+# for this workflow; deploy-music-production.yml reads `Check`, `worker check`
+# and `container smoke` from its latest push run on main by those exact names:
+# renaming a job breaks it.
 
 on:
   pull_request:
@@ -699,14 +699,6 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/ci/test_staging_rollback_compatibility.py -v
       - name: Verify protected staging bootstrap (offline fixtures)
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/ci/test_staging_bootstrap.py -v
-      - name: Verify finite staging drill authority (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_drill_use.py -v
-      - name: Verify staging rollback drill (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_rollback_drill.py -v
-      - name: Verify staging rollback drill duplicate-key refusal (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_rollback_drill_duplicate_key_acceptance.py -v
-      - name: Verify staging rollback drill dry-run plan (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_rollback_drill_dryrun_acceptance.py -v
       - name: Verify worker-container rollback (offline fixtures)
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_worker_container_rollback.py -v
       - name: Verify worker-container rollback duplicate-key refusal (offline fixtures)
@@ -719,24 +711,8 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_worker_container_rollback_dry_run_pins.py -v
       - name: Verify production rollback-target preflight (offline fixtures)
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_rollback_target_preflight.py -v
-      - name: Verify promotion regression gate (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_promotion_regression_gate.py -v
-      - name: Verify production post-deploy watch (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_post_deploy_watch.py -v
-      - name: Verify production deploy-notify (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_deploy_notify.py -v
-      - name: Verify staging container backout/restore drill (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_container_drill.py -v
-      - name: Verify staging container drill duplicate-key refusal (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_container_drill_duplicate_key_acceptance.py -v
       - name: Verify staging rollout duplicate-key refusal (offline fixtures)
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_rollout_duplicate_key_acceptance.py -v
-      - name: Verify staging rollback drill duplicate-key refusal (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_rollback_drill_envelope_duplicate_key_acceptance.py -v
-      - name: Verify staging container drill envelope duplicate-key refusal (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_container_drill_envelope_duplicate_key_acceptance.py -v
-      - name: Verify staging container drill dry-run plan (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_container_drill_dryrun_acceptance.py -v
       - name: Verify ownership, voice and release intake (offline Node fixtures)
         # Node's test runner still gives each file its own process. Keep the
         # files serial and explicit so the fast pass runs the same fixtures.
@@ -773,7 +749,7 @@ jobs:
       - name: Verify staging voice smoke (offline fixtures)
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_voice_smoke.py -v
       # Voice synthetic offline suite, only when voice inputs change (owner
-      # policy 2026-10-11). The live run gates promotion after deploy-staging.
+      # policy 2026-10-11).
       - name: Verify staging voice synthetic (offline fixtures)
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_voice_synthetic.py -v
       - name: Verify staging voice synthetic dry-run (offline fixtures)
@@ -843,7 +819,7 @@ jobs:
 
   # Builds the runtime image from Dockerfile, smoke-tests it, and on pushes to
   # main publishes it as the artifact two-bot-runtime-<run>-<attempt> that
-  # deploy-staging.yml promotes (scripts/deploy_runtime_image.py). Keep the job
+  # music deploys use. Keep the job
   # name `container smoke`.
   container:
     name: container smoke
@@ -969,6 +945,25 @@ jobs:
         if: ${{ !cancelled() }}
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_predecessor_execution_boundary.py -v
 
+  # Production deploys on every merge, and its migrations apply before the new
+  # code serves, so the release still live must keep working on the new schema.
+  migration:
+    name: migration safety
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Added migrations are expand/contract and rollback-safe
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 scripts/check_migration_rollback_safe.py --base "$BASE_SHA"
+      - name: Offline fixtures for the migration safety check
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_migration_rollback_safe.py
+
   # Branch protection requires this job by its name, `Check`. It fails when any
   # other job fails, is cancelled, or is skipped without a reason, so splitting
   # or resharding jobs needs no ruleset change. Add every new job to `needs`.
@@ -985,6 +980,7 @@ jobs:
         test,
         worker,
         container,
+        migration,
       ]
     runs-on: ubuntu-latest
     timeout-minutes: 5

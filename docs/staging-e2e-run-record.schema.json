@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/TogetherWeOwn/two-bot-next/blob/main/docs/staging-e2e-run-record.schema.json",
   "title": "staging-e2e-run-record",
-  "description": "Machine-readable record of one staging end-to-end run of two-bot-next: which revision was deployed, which deploy-staging run put it there, which commands were exercised with timings, per-command pass/fail, failure-signature references, tester identity, cleanup result and the QA verdict. Staging only; never production. Failure-signature IDs are opaque references into the separate failure-signature triage runbook, which this schema does not define.",
+  "description": "Machine-readable record of one staging end-to-end run of two-bot-next: which revision was deployed, which deploy run put it there, which commands were exercised with timings, per-command pass/fail, failure-signature references, tester identity, cleanup result and the QA verdict. Staging only; never production. Failure-signature IDs are opaque references into the separate failure-signature triage runbook, which this schema does not define.",
   "type": "object",
   "required": [
     "schema_version",
@@ -66,7 +66,7 @@
       }
     },
     "deployment": {
-      "description": "What revision was under test and which deploy-staging run put it there.",
+      "description": "What revision was under test and which deploy run put it there.",
       "type": "object",
       "required": ["revision", "deploy_staging_run_id"],
       "additionalProperties": false,
@@ -77,7 +77,7 @@
           "pattern": "^[0-9a-f]{40}$"
         },
         "deploy_staging_run_id": {
-          "description": "GitHub Actions run ID of the deploy-staging workflow that deployed the revision (digits only).",
+          "description": "GitHub Actions run ID of the workflow that deployed the revision to staging, for example deploy-preview (digits only).",
           "type": "string",
           "pattern": "^[0-9]+$"
         },

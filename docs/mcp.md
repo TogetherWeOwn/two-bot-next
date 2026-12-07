@@ -179,7 +179,7 @@ proof of stop, and `not-owned` is not proof of idle. A failed or skipped proof
 is never qualification.
 
 This wiring is not activation evidence. The bounded-policy rollout remains
-held by the [staging lifecycle inventory, rollback and acceptance gates](staging-rollout-gate.md#no-always-on-staging-rule-and-activation-hold).
+held by the staging lifecycle inventory, rollback and acceptance gates.
 No dashboard or admin UI duplication: MCP reuses the same container read
 APIs and never adds UI.
 

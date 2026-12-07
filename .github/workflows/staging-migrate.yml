@@ -227,7 +227,7 @@ jobs:
     # Required follow-up (fail-closed deploy gate): migrations create tables
     # but grant nothing. After the apply, the operator reapplies the full role
     # plan (`two-bot db roles plan`) and `two-bot db roles verify` must read
-    # 0; deploy-staging refuses any build while findings remain.
+    # 0; a preview whose code needs a missing grant fails its readiness check.
     if: github.ref == 'refs/heads/main' && inputs.mode == 'apply'
     needs: [plan, claim]
     environment: staging-migrate-apply

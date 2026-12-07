@@ -27,11 +27,14 @@ Companions: [staging-soak.md](staging-soak.md) (lifecycle and acceptance),
 ## Gate 1 — container healthy at a pinned SHA
 
 The staging deployment serves the pinned `main` SHA, and the process answers
-truthfully. A merge does not prove staging deployment or qualification. Consult
-`deploy-staging.yml` at the relevant ref for its triggers. If qualifying evidence
-for the intended SHA is absent, keep the gate closed and promotion held. Follow
-only the separately authorized
-[qualification/recovery procedure](staging-rollout-gate.md#full-window-workflow-and-recovery-semantics).
+truthfully. A merge does not prove staging deployment or qualification.
+**Open question (flagged, not resolved by this edit):** `deploy-staging.yml`,
+the workflow this gate used to verify, is removed; staging is now only
+updated by `deploy-preview.yml`/`deploy-preview-cleanup.yml`, which do not
+track every `main` merge. How to re-verify "staging serves the pinned SHA"
+under that model needs an owner decision before this gate can be used again.
+If qualifying evidence for the intended SHA is absent, keep the gate closed
+and promotion held.
 
 | Check | Verification command | Expected value |
 |---|---|---|

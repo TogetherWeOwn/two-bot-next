@@ -71,7 +71,7 @@ fn read_deploy_stamp(reader: impl Read, revision: &str) -> Option<DeployStamp> {
         .then_some(stamp)
 }
 
-/// Staging rollback-drill injection (docs/staging-rollout-gate.md): when
+/// Staging rollback-drill injection (the drill workflow was removed): when
 /// active, readiness reports the gateway `down` through the real `/readyz`
 /// computation so the deploy gate fails and auto-rolls back. It activates
 /// only under both exact values below — the deployment-environment marker

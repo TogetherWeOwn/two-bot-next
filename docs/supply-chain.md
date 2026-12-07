@@ -43,13 +43,9 @@ cross-run DB or layer cache cannot make the gate pass. Scanner errors also
 fail; no `continue-on-error` or blanket `ignore-unfixed` is allowed. The
 `verify` job validates the handed-off BOMs and retains SBOMs and JSON findings
 in the `supply-chain` Actions artifact for 14 days, including on a
-vulnerability failure. The required `ci-ok` aggregate (`check.yml`, `ci-ok`
-job) accepts a skipped `supply-chain` job only when the selector deselected
-it (`supply=false`); a selected job that failed, was cancelled, or skipped
-unexpectedly fails `ci-ok`, so scan failure cannot leave that merge check
-green.
+vulnerability failure.
 
-## Selection and `ci-ok` (selector is authoritative)
+## Selection (selector is authoritative)
 
 The `supply` output of `scripts/job-inputs.py` (the `job-inputs` job in
 `check.yml`) decides whether the `supply-chain` job runs on a draft, a

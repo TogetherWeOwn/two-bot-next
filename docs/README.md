@@ -252,7 +252,6 @@
 - [Health](staging-health-contract-probe.md)
 - [Claim](staging-migrate-claim.md)
 - [0481 recovery](staging-0481-recovery.md)
-- [Rollout](staging-rollout-gate.md)
 - [PRE hosting](pre-hosting.md)
 - [Slash smoke](staging-slash-smoke.md)
 - [Help](staging-help-embed-smoke.md)
@@ -297,9 +296,7 @@
 
 - [Quality gates](quality-gates.md)
 - [CI security](ci-security.md)
-- [CI speed rollout](ci-speed-rollout.md)
 - [Delivery](dora-metrics.md)
-- [Docs queue](ci-docs-only-queue-note.md)
 - [Subprocess](bounded-subprocess-checks.md)
 - [Build cache](build-cache.md)
 - [Flakes](flake-ledger.md)

@@ -76,12 +76,10 @@ only; see the [build cache](build-cache.md) for permitted controller fallback.
 
 - Snapshot base: `main` at
   `a8ca2c02cfcced654a680853b93655f898bbc51f`.
-- Candidate verification: PR #2027, `ci-ok` run
+- Candidate verification: PR #2027, CI run
   <https://github.com/TogetherWeOwn/two-bot-next/actions/runs/42885988083>
-  (check workflow; ci-ok job
-  `130093576599` passed at head
-  `c0a5e801b47da865fba7c8b799d7aa6abca10f07`). Re-verify at each
-  resubmitted head; the PR link resolves the current head.
+  (passed at head `c0a5e801b47da865fba7c8b799d7aa6abca10f07`). Re-verify at
+  each resubmitted head; the PR link resolves the current head.
 - At snapshot, accepted-spec links, relative targets and the docs
   index were checked with `python3 scripts/check_docs_index.py --json`
   and `git diff --check`.
