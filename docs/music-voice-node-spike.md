@@ -340,6 +340,16 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   The expiry is the first refused millisecond. Both clocks are the host's: a
   bot clock behind the Worker's by more than the wait fails the search closed,
   and an expiry more than 10 s past the Worker's clock gets 400 (#3027).
+- A search is live: the Catalogue asks NNTune's `GET /v1/search?type=track`
+  and returns each row with `available`. A song NNTune lacks is offered as a
+  "Request:" autocomplete choice whose value is `request:<recording ID>`.
+  Choosing it sends `POST /internal/request` (`{"mbid": "...",
+  "expires_at_ms": ...}`) to the Catalogue, which creates the request in
+  NNTune and answers 200 with `outcome`, `title` and `artist`, or the bare
+  status 402 (limit reached), 403 (not allowed), 409 (already available or not
+  found) or 502. Only an NNTune outage (5xx, 429, unreachable) falls back to
+  the local index, whose rows are all playable. Requests count against the bot
+  key's plan, not the member's. Free-text play skips songs NNTune lacks.
 - `/music 247`, `/music autoplay` and `/music accent` require Manage Server or
   Administrator and work outside voice. They send `POST /internal/settings/v2`
   with `guild_id` and one setting. `GuildMusic` verifies the signed change,

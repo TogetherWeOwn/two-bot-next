@@ -174,6 +174,8 @@ test("signed local search publishes complete cursor snapshots and sends only pag
         await gate.release.promise;
         return new Response(null);
       }
+      // Live search is down here, so every search below is answered by the local index.
+      if (new URL(request.url).pathname === "/v1/search") return new Response(null, { status: 503 });
       calls.push(request.url); // recorded before any assertion, so a refused call still counts
       assert.equal(request.method, "GET");
       assert.equal(new URL(request.url).searchParams.get("limit"), "100");

@@ -1,8 +1,9 @@
 //! `/music` commands: two-bot's side of the TWO Music signed control path.
 //!
-//! Search text goes only to the music Worker's local catalogue index, signed
-//! with the shared control envelope and sent over the two-bot Worker's
-//! outbound route. It never goes to NNTune or the public internet.
+//! Search text and song requests go only to the music Worker, signed with the
+//! shared control envelope and sent over the two-bot Worker's outbound route.
+//! The Worker alone talks to NNTune; two-bot never reaches it or the public
+//! internet.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -62,6 +63,11 @@ const PLAY_POOL_BUSY: &[u8] = br#"{"kind":"pool_busy"}"#;
 const PLAY_ALREADY_QUEUED: &[u8] = br#"{"kind":"already_queued"}"#;
 // Matches the Worker ceiling and leaves five seconds for clock skew.
 const _: () = assert!(PLAY_TIMEOUT.as_secs() + 5 <= 50);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+// Matches the Worker's search expiry ceiling and leaves two seconds for clock skew.
+const _: () = assert!(REQUEST_TIMEOUT.as_secs() + 2 <= 10);
+/// Autocomplete value of a song NNTune does not have yet: asking for it sends a request.
+const REQUEST_PREFIX: &str = "request:";
 const SESSION_TIMEOUT: Duration = Duration::from_secs(8);
 // Matches the Worker ceiling and leaves two seconds for clock skew.
 const _: () = assert!(SESSION_TIMEOUT.as_secs() + 2 <= 10);
@@ -72,6 +78,40 @@ pub struct Song {
     pub mbid: String,
     pub title: String,
     pub artist: String,
+    /// Search rows say whether NNTune can play the song; queue rows are always playable.
+    #[serde(default = "playable")]
+    pub available: bool,
+}
+
+const fn playable() -> bool {
+    true
+}
+
+/// The Worker's answer to a request NNTune accepted.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestAnswer {
+    pub outcome: RequestOutcome,
+    pub title: String,
+    pub artist: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestOutcome {
+    Created,
+    Joined,
+    AlreadyRequested,
+}
+
+/// How a song request ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Requested {
+    Accepted(RequestAnswer),
+    LimitReached,
+    NotAllowed,
+    /// The song is already available or can't be found.
+    Conflict,
 }
 
 /// Who asked, and the voice channel they were in when they asked.
@@ -235,6 +275,10 @@ pub trait MusicControl: Send + Sync {
     /// the search once that deadline has passed.
     fn search<'a>(&'a self, query: &'a str, deadline: Instant) -> Pending<'a, Vec<Song>>;
     fn control(&self, at: Invocation, control: Control) -> Pending<'_, Reply>;
+    /// Asks for a song NNTune does not have, by recording ID.
+    fn request<'a>(&'a self, _mbid: &'a str) -> Pending<'a, Requested> {
+        Box::pin(async { Err(ControlError::Unavailable) })
+    }
     /// Applies a staff change the caller already checked for Manage Server.
     fn configure(&self, _guild_id: u64, _setting: Setting) -> Pending<'_, Settings> {
         Box::pin(async { Err(ControlError::Unavailable) })
@@ -523,6 +567,40 @@ impl MusicControl for SignedMusic {
         })
     }
 
+    fn request<'a>(&'a self, mbid: &'a str) -> Pending<'a, Requested> {
+        Box::pin(async move {
+            let expires = expires_at_ms(SystemTime::now(), REQUEST_TIMEOUT)
+                .ok_or(ControlError::Unavailable)?;
+            let request = serde_json::json!({
+                "mbid": mbid.to_ascii_lowercase(), "expires_at_ms": expires,
+            });
+            let request = serde_json::to_vec(&request).map_err(|_| ControlError::Unavailable)?;
+            tokio::time::timeout(REQUEST_TIMEOUT, async {
+                let response = self
+                    .send("/internal/request", request)
+                    .await
+                    .ok_or(ControlError::Unavailable)?;
+                match response.status().as_u16() {
+                    402 => return Ok(Requested::LimitReached),
+                    403 => return Ok(Requested::NotAllowed),
+                    409 => return Ok(Requested::Conflict),
+                    200 => {}
+                    _ => return Err(ControlError::Unavailable),
+                }
+                let body = Limited::new(response.into_body(), MAX_RESPONSE)
+                    .collect()
+                    .await
+                    .map_err(|_| ControlError::Unavailable)?
+                    .to_bytes();
+                serde_json::from_slice(&body)
+                    .map(Requested::Accepted)
+                    .map_err(|_| ControlError::Unavailable)
+            })
+            .await
+            .unwrap_or(Err(ControlError::Unavailable))
+        })
+    }
+
     fn configure(&self, guild_id: u64, setting: Setting) -> Pending<'_, Settings> {
         Box::pin(async move {
             let guild_id = guild_id.to_string();
@@ -690,7 +768,8 @@ impl MusicControl for SignedMusic {
 }
 
 enum Job {
-    Suggest(Option<String>),
+    /// Autocomplete text, and whether songs NNTune lacks are offered as requests.
+    Suggest(Option<String>, bool),
     Run(Option<Invocation>, Control),
     /// A staff change, or `None` when the member lacks Manage Server.
     Configure(Option<Setting>),
@@ -764,12 +843,12 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             Job::Run(..) | Job::Configure(_) | Job::RemoveFavorites(..) | Job::Playlist(..) => {
                 jobs.try_acquire_owned().ok()
             }
-            Job::Suggest(_) => jobs.try_acquire_many_owned(2).ok().map(|mut two| {
+            Job::Suggest(..) => jobs.try_acquire_many_owned(2).ok().map(|mut two| {
                 drop(two.split(1));
                 two
             }),
         };
-        let key = (member.get(), !matches!(job, Job::Suggest(_)));
+        let key = (member.get(), !matches!(job, Job::Suggest(..)));
         let busy = || self.busy.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(permit) = permit.filter(|_| busy().insert(key)) else {
             return;
@@ -848,13 +927,13 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
                 Some(Value::Focused(text, CommandOptionType::String))
                     if matches!(sub.name.as_str(), "play" | "play-next") =>
                 {
-                    Some(Job::Suggest(in_voice.then(|| text.clone())))
+                    Some(Job::Suggest(in_voice.then(|| text.clone()), true))
                 }
                 Some(Value::Focused(text, CommandOptionType::String))
                     if sub.name == "remove-favorite" =>
                 {
                     interaction.member.as_ref()?.user.as_ref()?;
-                    Some(Job::Suggest(Some(text.clone())))
+                    Some(Job::Suggest(Some(text.clone()), false))
                 }
                 _ => None,
             };
@@ -957,7 +1036,7 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
         job: Job,
     ) {
         let job = match job {
-            Job::Suggest(text) => {
+            Job::Suggest(text, requestable) => {
                 let now = tokio::time::Instant::now();
                 let deadline = now + window_left(interaction.id.get(), SystemTime::now());
                 let search = deadline
@@ -972,7 +1051,10 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
                     }
                     _ => Vec::new(),
                 };
-                let choices = songs.into_iter().filter_map(choice).collect();
+                let choices = songs
+                    .into_iter()
+                    .filter_map(|song| choice(song, requestable))
+                    .collect();
                 let response = InteractionResponse {
                     kind: InteractionResponseType::ApplicationCommandAutocompleteResult,
                     data: Some(InteractionResponseData {
@@ -993,7 +1075,7 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             return;
         }
         let text = match job {
-            Job::Suggest(_) => return,
+            Job::Suggest(..) => return,
             Job::Configure(None) => {
                 "Only members with Manage Server can change music settings.".to_owned()
             }
@@ -1145,15 +1227,24 @@ fn history_recordings(rows: Vec<music_history::HistoryEntry>) -> Vec<String> {
         .collect()
 }
 
-fn choice(song: Song) -> Option<CommandOptionChoice> {
-    let name: String = format!("{} — {}", song.title, song.artist)
+/// A playable song's choice plays it; one NNTune lacks is a "Request:" choice, offered only where asked.
+fn choice(song: Song, requestable: bool) -> Option<CommandOptionChoice> {
+    if !is_mbid(&song.mbid) || song.title.trim().is_empty() || !(song.available || requestable) {
+        return None;
+    }
+    let (prefix, value) = if song.available {
+        ("", song.mbid)
+    } else {
+        ("Request: ", format!("{REQUEST_PREFIX}{}", song.mbid))
+    };
+    let name: String = format!("{prefix}{} — {}", song.title, song.artist)
         .chars()
         .take(100)
         .collect();
-    (is_mbid(&song.mbid) && !song.title.trim().is_empty()).then_some(CommandOptionChoice {
+    Some(CommandOptionChoice {
         name,
         name_localizations: None,
-        value: CommandOptionChoiceValue::String(song.mbid),
+        value: CommandOptionChoiceValue::String(value),
     })
 }
 
@@ -1190,6 +1281,33 @@ async fn remove_favorites(
     }
 }
 
+async fn request(music: &dyn MusicControl, mbid: &str) -> String {
+    match music.request(mbid).await {
+        Ok(Requested::Accepted(RequestAnswer {
+            outcome,
+            title,
+            artist,
+        })) => {
+            let song = clipped(&title, &artist, BUDGET);
+            match outcome {
+                RequestOutcome::Created => {
+                    format!("Requested {song}. You can play it once it's added.")
+                }
+                RequestOutcome::Joined => format!("Joined the request for {song}."),
+                RequestOutcome::AlreadyRequested => format!("You've already requested {song}."),
+            }
+        }
+        Ok(Requested::LimitReached) => "Request limit reached.".to_owned(),
+        Ok(Requested::NotAllowed) => "You're not allowed to request songs.".to_owned(),
+        Ok(Requested::Conflict) => {
+            "That song is already available, or couldn't be found.".to_owned()
+        }
+        Err(ControlError::Unavailable) => {
+            unconfirmed("Couldn't confirm the request. Try again later.").to_owned()
+        }
+    }
+}
+
 async fn configure(music: &dyn MusicControl, guild_id: u64, setting: Setting) -> String {
     if music.configure(guild_id, setting).await.is_err() {
         // A late answer may still save it; repeating the change is harmless.
@@ -1216,12 +1334,22 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
         if song.trim().is_empty() {
             return "Name a song to play.".to_owned();
         }
+        if let Some(mbid) = song.strip_prefix(REQUEST_PREFIX).filter(|id| is_mbid(id)) {
+            return request(music, mbid).await;
+        }
         if !is_mbid(song) {
             match music.search(song, Instant::now() + TIMEOUT).await {
-                Ok(songs) => match songs.into_iter().find(|song| is_mbid(&song.mbid)) {
-                    Some(found) => *song = found.mbid,
-                    None => return "No song matches that search.".to_owned(),
-                },
+                Ok(songs) => {
+                    let songs: Vec<_> = songs.into_iter().filter(|s| is_mbid(&s.mbid)).collect();
+                    match songs.iter().find(|song| song.available) {
+                        Some(found) => *song = found.mbid.clone(),
+                        None if songs.is_empty() => return "No song matches that search.".to_owned(),
+                        None => {
+                            return "That song isn't available yet. Pick it from the suggestions to request it."
+                                .to_owned()
+                        }
+                    }
+                }
                 Err(ControlError::Unavailable) => return unconfirmed(UNAVAILABLE).to_owned(),
             }
         }
@@ -1298,7 +1426,11 @@ fn unconfirmed(copy: &'static str) -> &'static str {
 
 /// Escaped `title — artist`, cut to `units` UTF-16 units with an ellipsis.
 fn line(song: &Song, units: usize) -> String {
-    let text = format!("{} — {}", escape(&song.title), escape(&song.artist));
+    clipped(&song.title, &song.artist, units)
+}
+
+fn clipped(title: &str, artist: &str, units: usize) -> String {
+    let text = format!("{} — {}", escape(title), escape(artist));
     if text.encode_utf16().count() <= units {
         return text;
     }

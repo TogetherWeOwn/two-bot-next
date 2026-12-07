@@ -1492,7 +1492,7 @@ committed pool, so re-uploading a drained SHA with a nonzero pool restores it.
 | `NNTUNE_API_BASE` | The music service's API origin. |
 | `NNTUNE_ACCESS_CLIENT_ID`, `NNTUNE_ACCESS_CLIENT_SECRET` | The music service's Cloudflare Access service token for the music bot. Its API sits behind Access until launch, so a call without the pair gets a 302 to the Access login page. Set both or neither. Blank or whitespace values are refused. |
 | `NNTUNE_STREAM_ORIGIN` | The music service's stream Worker origin. It is separate from the API origin. |
-| `NNTUNE_API_KEY` | The music service's service-account key (`ntk_…`). The music service issues it. Until it is set, catalogue sync fails closed and retries every minute. |
+| `NNTUNE_API_KEY` | The music service's service-account key (`ntk_…`). The music service issues it with the scopes `library:read`, `stream:read` and `requests:write`; search and song requests need all three. Until it is set, catalogue sync fails closed and retries every minute. |
 
 The music service delivers its values (key, Access pair, API base and stream origin) to
 the operator secure store; copy them into these slots unchanged. A playback
