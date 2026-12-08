@@ -401,7 +401,7 @@ test("signed playback controls stay on one existing channel and return only boun
   });
   t.mock.method(globalThis, "fetch", async (url: URL) => {
     if (url.pathname === `/v1/tracks/${available[0]}/lyrics`) {
-      return Response.json({ track_id: available[0], synced: null, plain: "Fixture lyric", instrumental: false, source: "LRCLIB", fetched_at: "2026-12-04T23:30:00Z" });
+      return Response.json({ trackId: available[0], source: "lrclib", instrumental: false, synced: false, lines: [], plain: "Fixture lyric" });
     }
     const mbid = url.pathname.split("/").at(-1)!;
     assert.ok(available.includes(mbid));

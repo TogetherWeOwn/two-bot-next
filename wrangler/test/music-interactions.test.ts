@@ -409,8 +409,8 @@ function guild(t: TestContext, voice: () => Response, overrides?: Partial<MusicE
 
 test("GuildMusic follows a live lyrics card, rejects a mismatched message and ignores replay", { timeout: 5_000 }, async (t) => {
   const track = "01234567-abcd-0000-0000-000000000001";
-  const lyrics = { track_id: track, synced: [{ t_ms: 0, text: "Opening" }], plain: null,
-    instrumental: false, source: "LRCLIB", fetched_at: "2026-12-04T23:30:00Z" };
+  const lyrics = { trackId: track, source: "lrclib", instrumental: false, synced: true,
+    lines: [{ tMs: 0, text: "Opening" }], plain: null };
   const playback = () => Response.json({ current: track, position_ms: 0 });
   const edits: string[] = [];
   const { music, lookups, pending } = guild(t, () => Response.json(lyrics), {
@@ -466,8 +466,8 @@ test("a live lyrics takedown replaces the original Discord embed and ends the vi
   let now = start;
   t.mock.method(Date, "now", () => now);
   const track = "01234567-abcd-0000-0000-000000000001";
-  const lyrics = { track_id: track, synced: [{ t_ms: 0, text: "Opening" }], plain: null,
-    instrumental: false, source: "LRCLIB", fetched_at: "2026-12-04T23:30:00Z" };
+  const lyrics = { trackId: track, source: "lrclib", instrumental: false, synced: true,
+    lines: [{ tMs: 0, text: "Opening" }], plain: null };
   const playback = () => Response.json({ current: track, position_ms: now - start });
   let reads = 0;
   const { music, pending } = guild(t, status(500), {
