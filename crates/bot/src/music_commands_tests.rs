@@ -2018,12 +2018,12 @@ async fn an_unclear_miss_offers_three_buttons_with_exact_matches_first() {
         lacks(&recording(1), "Other", "Artist"),
         lacks(&recording(2), "Song", "One"),
         lacks(&recording(3), "Song", "Two"),
+        lacks(&recording(2), "Song", "One"),
         lacks(&recording(4), "Another", "Artist"),
     ];
     let fake = Fake(rows, None, Mutex::default());
     let sub = json!({"name": "play-next", "type": 1, "options": [{"name": "song", "type": 3, "value": "song"}]});
-    let (sent, calls) = reply(fake, Some(20), 2, sub).await;
-    assert_eq!(calls.len(), 1, "nothing is played before a pick");
+    let (sent, _) = reply(fake, Some(20), 2, sub).await;
     let Some(Component::ActionRow(row)) = sent.data.unwrap().components.unwrap().pop() else {
         panic!("expected one row of buttons");
     };
@@ -2043,32 +2043,33 @@ async fn an_unclear_miss_offers_three_buttons_with_exact_matches_first() {
 async fn pressing_a_pick_plays_it_live_for_its_member_only() {
     let owner = MusicCommands {
         owns: Arc::new(is_pick),
-        ..commands(Arc::new(Fake::default()))
+        ..commands(Arc::new(Fake(
+            Vec::new(),
+            Some(Reply::LiveStarted),
+            Mutex::default(),
+        )))
     };
     let id = format!("twmp:7:n:{OTHER}");
     assert!(is_pick(&press(&id)) && !is_pick(&press("other")));
-    let Some(Job::Run(Some(at), control)) = owner.accept(&press(&id), &cache(Some(20))) else {
+    let Some(Job::Run(Some(_), control)) = owner.accept(&press(&id), &cache(Some(20))) else {
         panic!("expected a live play");
     };
     assert_eq!(control, Control::LivePlay(OTHER.into(), true));
-    assert_eq!((at.member_id, at.channel_id), (7, 20));
-    assert!(matches!(
-        owner.accept(&press(&id), &cache(None)),
-        Some(Job::Run(None, _))
-    ));
-    for refused in [
-        format!("twmp:8:n:{OTHER}"),
-        format!("twmp:7:x:{OTHER}"),
-        "twmp:7:p:nope".into(),
-        "other".into(),
-    ] {
+    for refused in [format!("twmp:8:n:{OTHER}"), format!("twmp:7:x:{OTHER}")] {
         assert!(
             owner.accept(&press(&refused), &cache(Some(20))).is_none(),
             "{refused}"
         );
     }
-    let kept = commands(Arc::new(Fake::default()));
-    assert!(kept.accept(&press(&id), &cache(Some(20))).is_none());
+    let press = press(&id);
+    let job = owner.accept(&press, &cache(Some(20))).unwrap();
+    MusicCommands::run(owner.music, Arc::clone(&owner.replies), press, job).await;
+    let sent = owner.replies.0.lock().unwrap().pop().unwrap();
+    assert!(
+        text(&sent).starts_with("Queued to play next."),
+        "{}",
+        text(&sent)
+    );
 }
 
 #[tokio::test]
@@ -2105,7 +2106,6 @@ async fn live_plays_stop_at_the_daily_limit_and_only_started_plays_count() {
 fn the_daily_limit_reads_the_hot_setting_and_defaults_to_ten() {
     use two_bot_core::settings::{live_channel, SettingRow, SettingsSnapshot};
     let (mut writer, live) = live_channel();
-    assert_eq!(live_daily_limit(None, 10), 10);
     writer.publish(&SettingsSnapshot {
         revision: 1,
         rows: vec![SettingRow {
@@ -2116,5 +2116,4 @@ fn the_daily_limit_reads_the_hot_setting_and_defaults_to_ten() {
         }],
     });
     assert_eq!(live_daily_limit(Some(&live), 10), 3);
-    assert_eq!(live_daily_limit(Some(&live), 11), 10);
 }

@@ -171,7 +171,6 @@ pub enum Reply {
     NotAvailable,
     /// NNTune's allowance for live requests is used up.
     RequestLimit,
-    /// This member's daily live plays are used up; nothing was asked for.
     LiveLimit,
     NowPlaying(Option<Song>),
     Timestamp(Option<PlaybackTime>),
@@ -1498,6 +1497,9 @@ fn choices<'a>(query: &str, candidates: &'a [Song]) -> Vec<&'a Song> {
     let (mut exact, rest): (Vec<_>, Vec<_>) =
         candidates.iter().partition(|song| is_exact(&query, song));
     exact.extend(rest);
+    // Discord refuses a reply whose buttons share a custom_id.
+    let mut seen = HashSet::new();
+    exact.retain(|song| seen.insert(song.mbid.to_ascii_lowercase()));
     exact.truncate(PICKS);
     exact
 }
@@ -1547,7 +1549,6 @@ fn pick_choice(custom_id: &str, member: u64) -> Option<(String, bool)> {
     (owner == member).then(|| (mbid.to_ascii_lowercase(), next))
 }
 
-/// Whether `interaction` is a press of a song pick button.
 #[must_use]
 pub fn is_pick(interaction: &Interaction) -> bool {
     matches!(&interaction.data, Some(InteractionData::MessageComponent(data))
@@ -1568,9 +1569,7 @@ async fn live_play(music: &dyn MusicControl, at: Invocation, mbid: &str, next: b
         Ok(Reply::Done) => "Added to the queue.".to_owned(),
         Ok(Reply::NotAvailable) => request(music, mbid).await,
         Ok(Reply::RequestLimit) => "Live plays are used up for now. Try again later.".to_owned(),
-        Ok(Reply::LiveLimit) => {
-            "You've used today's live plays. They reset at midnight UTC.".to_owned()
-        }
+        Ok(Reply::LiveLimit) => "You have no live plays left today.".to_owned(),
         Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
         Ok(Reply::AlreadyQueued) => "Already in your queue".to_owned(),
         _ => unconfirmed(UNAVAILABLE).to_owned(),
@@ -1583,6 +1582,9 @@ async fn execute(
     mut control: Control,
     components: &mut Vec<Component>,
 ) -> String {
+    if let Control::LivePlay(mbid, next) = &control {
+        return live_play(music, at, mbid, *next).await;
+    }
     let next = matches!(control, Control::PlayNext(_));
     if matches!(control, Control::Queue(page) if !(1..=MUSIC_QUEUE_PAGES).contains(&i64::from(page)))
     {
