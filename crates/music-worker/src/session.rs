@@ -197,8 +197,8 @@ struct Session {
     /// Counts row button edits, which redraw the card at once.
     row_edits: u64,
     published_card: Option<(u64, u64)>,
-    /// The queue revision the delivered card was drawn from.
-    published_queue: u64,
+    /// The queue revision and page (0 for the player) the delivered card was drawn from.
+    published_queue: (u64, usize),
     opened: Instant,
     start_to_audio: Option<StartToAudio>,
     // Zero means no play is waiting for its first successful send.
@@ -307,7 +307,7 @@ impl Session {
             queue_page: None,
             row_edits: 0,
             published_card: None,
-            published_queue: 0,
+            published_queue: (0, 0),
             opened: Instant::now(),
             start_to_audio: None,
             pending_start_play: Arc::new(AtomicU64::new(0)),
@@ -506,12 +506,12 @@ impl Session {
         }
         let playing = self.queue.current().is_some();
         if let Some((to_top, row)) = button.queue_row() {
-            // The queue may have moved under the card: never edit a song the member did not see.
+            // The queue or page may have moved under the card: never edit an unseen song.
             let page = self
                 .queue_page
-                .filter(|_| self.published_queue == self.queue.revision())
-                .ok_or(StatusCode::PRECONDITION_FAILED)?
-                .min(self.queue_pages());
+                .map(|page| page.min(self.queue_pages()))
+                .filter(|page| self.published_queue == (self.queue.revision(), *page))
+                .ok_or(StatusCode::PRECONDITION_FAILED)?;
             let from = u8::try_from((page - 1) * music_core::card::QUEUE_PAGE + row + 1)
                 .map_err(|_| StatusCode::CONFLICT)?;
             self.apply(if to_top {

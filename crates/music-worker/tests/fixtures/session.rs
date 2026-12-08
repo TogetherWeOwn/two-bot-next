@@ -119,8 +119,14 @@ fn queue_row_buttons_edit_only_the_queue_the_card_showed() {
         session.queue.add(requester, track.clone(), false).unwrap();
     }
     session.published_card = Some((7, session.play));
-    session.published_queue = session.queue.revision();
+    session.published_queue = (session.queue.revision(), 1);
     session.queue_page = Some(2);
+    assert_eq!(
+        session.card_command("7", Action::Remove1).unwrap_err(),
+        StatusCode::PRECONDITION_FAILED,
+        "the card on screen still shows page one"
+    );
+    session.published_queue.1 = 2;
     let requesters = |s: &Session| s.queue.upcoming_requesters().flatten().collect::<Vec<_>>();
     // Page two, first row: the fifth waiting song moves to the top.
     assert!(session.card_command("7", Action::Top1).is_ok());
@@ -130,7 +136,7 @@ fn queue_row_buttons_edit_only_the_queue_the_card_showed() {
         StatusCode::PRECONDITION_FAILED,
         "the card still shows the order before the move"
     );
-    session.published_queue = session.queue.revision();
+    session.published_queue.0 = session.queue.revision();
     assert!(session.card_command("7", Action::Remove2).is_ok());
     assert_eq!(requesters(&session), [6, 2, 3, 4, 5, 8]);
 

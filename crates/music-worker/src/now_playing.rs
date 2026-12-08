@@ -344,7 +344,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
     config: Arc<CardConfig>,
     client: Arc<Client>,
     view: impl Fn() -> Option<View>,
-    send: impl Fn(Value, u64, (u64, u64)) -> F,
+    send: impl Fn(Value, u64, (u64, (u64, usize))) -> F,
 ) {
     let mut posted: Option<PostedCard> = None;
     let mut metadata = HashMap::new();
@@ -448,7 +448,8 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 );
                 // Only the refusal notice creates a card for a terminal view.
                 update["create"] = json!(create && (!current.terminal || refused));
-                let shown = (current.play, current.queue_revision);
+                let page = current.queue_page.map_or(0, |(page, _)| page);
+                let shown = (current.play, (current.queue_revision, page));
                 let delivery = send(update, revision, shown).await;
                 if current.terminal {
                     return;
@@ -1002,13 +1003,13 @@ mod edit_budget_tests {
         let (attempt_at, revision, play, rejected) = &sent[1];
         assert_eq!(
             (*attempt_at, *revision, *play),
-            (Duration::from_millis(500), 2, (1, 0))
+            (Duration::from_millis(500), 2, (1, (0, 0)))
         );
         assert!(rejected["body"].to_string().contains("Queue alpha"));
         let (retried_at, revision, play, retried) = &sent[2];
         assert_eq!(
             (*retried_at, *revision, *play),
-            (Duration::from_millis(2_500), 3, (1, 0))
+            (Duration::from_millis(2_500), 3, (1, (0, 0)))
         );
         assert_eq!(retried["create"], json!(false));
         let body = retried["body"].to_string();
