@@ -7,6 +7,7 @@ import hmac
 import importlib.util
 import io
 import json
+import re
 import tomllib
 import unittest
 import urllib.error
@@ -441,6 +442,65 @@ class MusicDeployTest(unittest.TestCase):
         self.assertFalse(production["preview_urls"])
         for key in ("durable_objects", "migrations"):
             self.assertEqual(production[key], staging[key])
+
+    def test_release_needed_ships_changed_inputs_and_never_regresses(self):
+        old, newer = "b" * 40, "c" * 40
+        cases = [
+            ("first release", None, lambda a, b: False, lambda a, b: True, True),
+            ("changed inputs", ("production", old), lambda a, b: False, lambda a, b: True, True),
+            ("unrelated merge", ("production", old), lambda a, b: False, lambda a, b: False, False),
+            ("already live", ("production", SHA), lambda a, b: True, lambda a, b: True, False),
+            ("production is newer", ("production", newer), lambda a, b: True, lambda a, b: True, False),
+            ("operator drained", ("drain", old), lambda a, b: False, lambda a, b: True, False),
+        ]
+        for name, base, ancestor, changed, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(music.release_needed(base, SHA, ancestor, changed)[0], expected)
+
+    def test_last_release_is_the_newest_first_attempt_production_or_drain(self):
+        def runs(*rows):
+            out = {"workflow_runs": [{"display_title": title, "created_at": at, "run_attempt": attempt} for title, at, attempt in rows]}
+            return mock.Mock(stdout=json.dumps(out))
+        with mock.patch.object(music.subprocess, "run", return_value=runs(
+                (f"music staging {SHA}", "2026-12-08T05:00:00Z", 1),
+                (f"music production {'1' * 40}", "2026-12-07T05:00:00Z", 1),
+                (f"music drain {'2' * 40}", "2026-12-08T04:00:00Z", 1),
+                (f"music production {'3' * 40}", "2026-12-08T06:00:00Z", 2))):
+            self.assertEqual(music.last_release(REPO), ("drain", "2" * 40))
+        with mock.patch.object(music.subprocess, "run", return_value=runs((f"music staging {SHA}", "2026-12-08T05:00:00Z", 1))):
+            self.assertIsNone(music.last_release(REPO))
+
+    def test_release_inputs_cover_what_the_worker_and_image_build_from(self):
+        root = HERE.parents[1]
+
+        def covered(path):
+            relative = path.relative_to(root).as_posix()
+            return any(relative == item or (item.endswith("/") and relative.startswith(item)) for item in music.RELEASE_INPUTS)
+
+        # Every relative import of the Worker, transitively.
+        pending = [*(root / "wrangler/src/music").glob("*.ts"), root / "wrangler/src/music/index.ts"]
+        seen = set()
+        while pending:
+            source = pending.pop()
+            if source in seen:
+                continue
+            seen.add(source)
+            self.assertTrue(covered(source), f"{source} is imported by the Music Worker but is not a release input")
+            for target in re.findall(r'from "(\.[^"]+)"', source.read_text()):
+                pending.append((source.parent / target).resolve())
+        # Every path dependency of the container's binary, transitively.
+        pending, crates = [root / "crates/music-worker"], set()
+        while pending:
+            crate = pending.pop()
+            if crate in crates:
+                continue
+            crates.add(crate)
+            self.assertTrue(covered(crate / "Cargo.toml"), f"{crate} builds into the Music image but is not a release input")
+            manifest = tomllib.loads((crate / "Cargo.toml").read_text())
+            for table in ("dependencies", "build-dependencies"):
+                for dependency in manifest.get(table, {}).values():
+                    if isinstance(dependency, dict) and "path" in dependency:
+                        pending.append((crate / dependency["path"]).resolve())
 
 
 if __name__ == "__main__":

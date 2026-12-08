@@ -82,10 +82,36 @@ job runs after `deploy` fails, times out or is cancelled, and does nothing when
 production still serves the pre-deploy version. If the rollback job itself
 fails, re-run it (it reads the snapshot its deploy attempt uploaded).
 
+**Recording failures.** Writing the Deployment record and the `deploy / production`
+commit status happens after the gate decided. GitHub 5xx answers are retried, and
+a record that still fails warns instead of failing the job, so a GitHub outage
+never rolls back a healthy deploy.
+
 **Fix forward / redeploy.** There is no SHA or rollback input. To undo a bad
 change, merge a revert PR; it deploys automatically like any other merge. To
 redeploy the current `main` (for example after a transient Cloudflare error),
 run `workflow_dispatch` on `deploy-production.yml` from `main`.
+
+## TWO Music
+
+The Music Worker and its container deploy separately from the bot, through
+`deploy-music-production.yml` (hand-dispatched actions: `staging`, `production`,
+`drain`, `catalogue-*`). A merge to `main` that changes a Music input reaches
+Music production by itself: when CI finishes green on the push,
+`deploy-music-auto.yml` dispatches `staging` and then `production` for that
+SHA, one at a time in that workflow's queue, with every guard and proof there
+unchanged. The inputs are `RELEASE_INPUTS` in `wrangler/scripts/music-deploy.py`.
+A commit is skipped when production already serves it or a newer one, when no
+input changed since production's last release, and after an operator `drain`
+(a hand `production` dispatch resumes). Music has no `/readyz`: a release is
+proven when Cloudflare serves that run's upload, tagged with the SHA, at 100%
+with the committed pool (`music-deploy.py live`). Disable the workflow to stop
+automatic releases. A hand dispatch between the two actions can leave staging on
+another SHA, so `production` refuses; dispatch it again.
+
+A release replaces the container, which ends any song playing: the queue lives
+in the container's memory, so members run `/play` again. Prefer a quiet moment
+for a hand release; the auto path does not wait for one.
 
 ## Migration rules
 

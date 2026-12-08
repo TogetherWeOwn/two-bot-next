@@ -19,6 +19,7 @@ local claim:
             main commits production pool 0
   deploy-followups  upload and verify the private Discord delivery Worker
   catalogue    compare intended, account and published search fingerprints
+  needed    deploy-music-auto: does production still lack a main commit's Music inputs
 
 Run from wrangler/ with Cloudflare credentials in the environment.
 """
@@ -54,6 +55,20 @@ OBJECT_ID = re.compile(r"[0-9a-f]{64}")
 UUID_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CATALOGUE_ROUTE = "/release/catalogue"
 MAX_CATALOGUE_IDS = 1_000_000
+# Everything that can change what a Music release serves: the Worker source it
+# imports, the Worker configs, and the container image's Rust build (its
+# Dockerfile copies the whole repo, so the music-worker path dependencies count).
+# test-music-deploy.py proves the imports and path dependencies stay covered.
+RELEASE_INPUTS = (
+    "wrangler/src/music/", "wrangler/src/request-id.ts", "wrangler/src/worker-request-id.ts",
+    "wrangler/src/security-headers.ts", "wrangler/src/music-bridge.ts",
+    "wrangler/music.wrangler.toml", "wrangler/music-followups.wrangler.toml",
+    "wrangler/package.json", "wrangler/package-lock.json",
+    "crates/music-worker/", "crates/music-core/", "crates/music-nntune/", "crates/music-worker-dave/",
+    "crates/music-audio/", "crates/core/", "crates/voice-probe/",
+    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
+)
+PRODUCTION_TITLE = re.compile(r"music (production|drain) ([0-9a-f]{40})")
 # Reviewed first-launch exit after the protected staging drain. The digest
 # binds the namespace, application, actor and exact UTC transition timestamp.
 # Other inactive records still need a positive stopped observation.
@@ -511,9 +526,48 @@ def proven(version: dict, actions: set[str], sha: str, repo: str) -> str:
     return run_id
 
 
+def release_needed(base: tuple[str, str] | None, sha: str, is_ancestor, changed) -> tuple[bool, str]:
+    """Whether `sha` should reach production by itself, and why not if it should not.
+
+    `base` is the newest successful (action, sha) production-affecting run.
+    A drain is an operator stopping Music, so only a hand-dispatched
+    production run ends it. Never ship an older commit over a newer one.
+    """
+    if base is None:
+        return True, "no earlier production release"
+    action, live = base
+    if action == "drain":
+        return False, f"production was last drained at {live}; dispatch a production run to resume"
+    if live == sha:
+        return False, "production already serves this commit"
+    if is_ancestor(sha, live):
+        return False, f"production serves {live}, which is newer"
+    if not changed(live, sha):
+        return False, f"no Music input changed since {live}"
+    return True, f"Music inputs changed since {live}"
+
+
+def last_release(repo: str) -> tuple[str, str] | None:
+    runs = json.loads(subprocess.run(
+        ["gh", "api", "--method", "GET", f"repos/{repo}/actions/workflows/{Path(WORKFLOW).name}/runs",
+         "-f", "event=workflow_dispatch", "-f", "status=success", "-f", "per_page=100"],
+        check=True, capture_output=True, text=True).stdout).get("workflow_runs")
+    if not isinstance(runs, list):
+        raise Refused("could not read the Music production runs")
+    for run in sorted(runs, key=lambda run: str(run.get("created_at")), reverse=True):
+        match = PRODUCTION_TITLE.fullmatch(str(run.get("display_title")))
+        if match and run.get("run_attempt") == 1:
+            return match.group(1), match.group(2)
+    return None
+
+
+def git_says(*args: str) -> int:
+    return subprocess.run(["git", *args], capture_output=True).returncode
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=["live", "promote", "drain", "qualify", "deploy-followups", "catalogue"])
+    parser.add_argument("check", choices=["live", "promote", "drain", "qualify", "deploy-followups", "catalogue", "needed"])
     parser.add_argument("--env", choices=["staging", "production"], default="production")
     parser.add_argument("--sha", default="")
     parser.add_argument("--repo", default="")
@@ -533,7 +587,16 @@ def main(argv: list[str]) -> int:
             return 0
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")
-        if args.check == "catalogue":
+        if args.check == "needed":
+            # Unreadable history fails toward shipping; the dispatched runs re-check everything.
+            deploy, reason = release_needed(
+                last_release(args.repo), args.sha,
+                lambda old, new: git_says("merge-base", "--is-ancestor", old, new) == 0,
+                lambda old, new: git_says("diff", "--quiet", old, new, "--", *RELEASE_INPUTS) != 0)
+            print(f"{'releasing' if deploy else 'skipping'} {args.sha}: {reason}")
+            with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                out.write(f"deploy={str(deploy).lower()}\n")
+        elif args.check == "catalogue":
             verify_catalogue(args.env, args.sha, args.repo)
         elif args.check == "deploy-followups":
             if not args.run:
