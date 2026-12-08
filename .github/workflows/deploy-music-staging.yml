@@ -102,7 +102,7 @@ jobs:
           # Durable evidence first: production music deploys only through
           # deploy-music-production, which has never run a production or drain action.
           held=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-music-production.yml/runs?per_page=100" \
-            --jq '.workflow_runs[] | select(.display_title | test("^music (production|drain) ")) | .id' | wc -l)
+            --jq '.workflow_runs[] | select(.display_title | test("^music (release|production|drain) ")) | .id' | wc -l)
           if (( held != 0 )); then echo "::error::deploy-music-production has run a production or drain action"; exit 1; fi
           python3 scripts/music-deploy.py qualify
           python3 scripts/music-deploy.py deploy-followups --env staging --sha "$GITHUB_SHA" --run "music qualify run $GITHUB_RUN_ID"

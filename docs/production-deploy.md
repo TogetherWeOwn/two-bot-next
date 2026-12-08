@@ -95,19 +95,24 @@ run `workflow_dispatch` on `deploy-production.yml` from `main`.
 ## TWO Music
 
 The Music Worker and its container deploy separately from the bot, through
-`deploy-music-production.yml` (hand-dispatched actions: `staging`, `production`,
+`deploy-music-production.yml` (actions: `release`, `staging`, `production`,
 `drain`, `catalogue-*`). A merge to `main` that changes a Music input reaches
 Music production by itself: when CI finishes green on the push,
-`deploy-music-auto.yml` dispatches `staging` and then `production` for that
-SHA, one at a time in that workflow's queue, with every guard and proof there
-unchanged. The inputs are `RELEASE_INPUTS` in `wrangler/scripts/music-deploy.py`.
+`deploy-music-auto.yml` dispatches `release` for that SHA. `release` uploads
+staging and then production in one run, which holds the workflow's queue
+throughout, so no other staging upload can replace the build it promotes.
+It refuses a commit older than production's, and any commit after a drain.
+Use `release` for a hand deploy too; separate `staging` and `production`
+dispatches (needed to go back or to resume after a drain) can be split by
+another run, and `production` then refuses. A hand rollback to an older commit
+lasts only until the next merge, which releases `main` again: to stay back,
+merge a revert, or disable `deploy-music-auto.yml` first. The inputs are `RELEASE_INPUTS` in `wrangler/scripts/music-deploy.py`.
 A commit is skipped when production already serves it or a newer one, when no
 input changed since production's last release, and after an operator `drain`
 (a hand `production` dispatch resumes). Music has no `/readyz`: a release is
 proven when Cloudflare serves that run's upload, tagged with the SHA, at 100%
 with the committed pool (`music-deploy.py live`). Disable the workflow to stop
-automatic releases. A hand dispatch between the two actions can leave staging on
-another SHA, so `production` refuses; dispatch it again.
+automatic releases.
 
 A release replaces the container, which ends any song playing: the queue lives
 in the container's memory, so members run `/play` again. Prefer a quiet moment

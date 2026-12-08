@@ -1,8 +1,7 @@
 # A merge to main that changes what TWO Music serves reaches Music production
 # without a hand dispatch. When CI finishes green on a main push, this
-# dispatches deploy-music-production.yml's own `staging` and then `production`
-# actions for that SHA, so every guard, proof and queue there is unchanged and
-# hand dispatches share its FIFO queue. It skips a commit whose Music inputs did
+# dispatches deploy-music-production.yml's `release` action for that SHA, so
+# every guard and proof there applies and hand dispatches share its FIFO queue. It skips a commit whose Music inputs did
 # not change, one older than production, and everything after an operator drain.
 # Disable this workflow to stop automatic Music deploys. Runbook:
 # docs/production-deploy.md ("TWO Music").
@@ -32,40 +31,36 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
-    timeout-minutes: 180 # two dispatched runs, each possibly queued behind hand dispatches
+    timeout-minutes: 180 # the dispatched run may be queued behind hand dispatches
     permissions:
       contents: read
-      actions: write # dispatch deploy-music-production.yml and watch its runs
+      actions: write # dispatch deploy-music-production.yml and watch its run
     env:
       GH_TOKEN: ${{ github.token }}
       SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
+      # main's tooling decides about any green SHA, including one older than this workflow.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Decide whether Music production lacks this commit
         id: needed
         run: python3 wrangler/scripts/music-deploy.py needed --sha "$SHA" --repo "$GITHUB_REPOSITORY"
-      - name: Staging, then production, through the guarded workflow
+      - name: Release through the guarded workflow
         if: steps.needed.outputs.deploy == 'true'
         run: |
           set -euo pipefail
-          dispatch() {
-            local since id=
-            since=$(date -u -d '1 minute ago' +%Y-%m-%dT%H:%M:%SZ)
-            gh workflow run deploy-music-production.yml --ref main -f action="$1" -f sha="$SHA"
-            for _ in $(seq 1 30); do
-              id=$(gh run list --workflow deploy-music-production.yml --event workflow_dispatch --branch main --limit 50 \
-                --json databaseId,displayTitle,createdAt \
-                --jq "[.[] | select(.displayTitle == \"music $1 $SHA\" and .createdAt >= \"$since\")] | min_by(.createdAt) | .databaseId // empty")
-              [ -n "$id" ] && break
-              sleep 10
-            done
-            test -n "$id" || { echo "::error::no music $1 run appeared for $SHA"; exit 1; }
-            echo "music $1 run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id" | tee -a "$GITHUB_STEP_SUMMARY"
-            gh run watch "$id" --interval 30 --exit-status > /dev/null
-          }
-          dispatch staging
-          dispatch production
+          since=$(date -u -d '1 minute ago' +%Y-%m-%dT%H:%M:%SZ)
+          gh workflow run deploy-music-production.yml --ref main -f action=release -f sha="$SHA"
+          id=
+          for _ in $(seq 1 30); do
+            id=$(gh run list --workflow deploy-music-production.yml --event workflow_dispatch --branch main --limit 50 \
+              --json databaseId,displayTitle,createdAt \
+              --jq "[.[] | select(.displayTitle == \"music release $SHA\" and .createdAt >= \"$since\")] | min_by(.createdAt) | .databaseId // empty")
+            [ -n "$id" ] && break
+            sleep 10
+          done
+          test -n "$id" || { echo "::error::no music release run appeared for $SHA"; exit 1; }
+          echo "music release run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh run watch "$id" --interval 30 --exit-status > /dev/null
