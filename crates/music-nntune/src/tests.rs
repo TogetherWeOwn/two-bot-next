@@ -63,7 +63,7 @@ async fn saturated_pool_and_canary_requests() {
         let result = match action.as_str() {
             "advance" | "quarantine_elapsed" => slot.advance(&track).await,
             "heartbeat" | "renew" | "lease_expired" => slot.maintain().await,
-            "read" => slot.read(0).await.map(|range| assert_eq!(range, flac)),
+            "read" => read(slot, 0).await.map(|range| assert_eq!(range, flac)),
             "stop" => slot.stop().await,
             _ => panic!("unknown fixture action"),
         };
@@ -143,6 +143,14 @@ async fn fixed_grants_are_replaced_on_the_same_session_without_heartbeat_or_end(
 }
 
 async fn range_playback(replies: Vec<Result<Response, Error>>) -> (Playback, Arc<AtomicU64>) {
+    resuming_playback(replies, 3).await
+}
+
+/// `range_playback`, with every request after the first starting at `resumed`.
+async fn resuming_playback(
+    replies: Vec<Result<Response, Error>>,
+    resumed: u64,
+) -> (Playback, Arc<AtomicU64>) {
     let tape = replay::load();
     let track = tape.canary_queue().start_next().unwrap().clone();
     let grant = Mutex::new(Some(tape.requests[0].clone()));
@@ -159,13 +167,17 @@ async fn range_playback(replies: Vec<Result<Response, Error>>) -> (Playback, Arc
         }
         assert_eq!(request.method(), reqwest::Method::GET);
         assert_eq!(request.url().as_str(), stream);
-        assert_eq!(request.headers()[header::RANGE], "bytes=3-4194306");
         assert_eq!(
             request.headers()[header::AUTHORIZATION],
             "Bearer fixture_grant"
         );
         assert!(request.headers()[header::AUTHORIZATION].is_sensitive());
-        count.fetch_add(1, Ordering::Relaxed);
+        let from = match count.fetch_add(1, Ordering::Relaxed) {
+            0 => 3,
+            _ => resumed,
+        };
+        let range = format!("bytes={from}-4194306");
+        assert_eq!(request.headers()[header::RANGE], range.as_str());
         replies
             .lock()
             .unwrap()
@@ -175,6 +187,15 @@ async fn range_playback(replies: Vec<Result<Response, Error>>) -> (Playback, Arc
     let mut play = Playback::new(Arc::new(client));
     play.advance(&track).await.unwrap();
     (play, attempts)
+}
+
+async fn read(play: &mut Playback, offset: u64) -> Result<(Vec<u8>, u64), Error> {
+    let mut range = play.range(offset).await?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = range.chunk().await? {
+        bytes.extend(chunk);
+    }
+    Ok((bytes, range.total()))
 }
 
 fn range_reply(status: u16, headers: &[(&str, &str)], body: &'static str) -> Response {
@@ -199,7 +220,7 @@ async fn transient_failures_retry_the_same_range_and_honor_retry_after() {
     ])
     .await;
     let start = TokioInstant::now();
-    assert_eq!(play.read(3).await, Ok((b"FLAC".to_vec(), 7)));
+    assert_eq!(read(&mut play, 3).await, Ok((b"FLAC".to_vec(), 7)));
     assert_eq!(attempts.load(Ordering::Relaxed), 4);
     assert!((2500..2520).contains(&start.elapsed().as_millis()));
 }
@@ -226,7 +247,11 @@ async fn malformed_ranges_and_permanent_errors_are_not_retried() {
             body,
         );
         let (mut play, attempts) = range_playback(vec![Ok(response)]).await;
-        assert_eq!(play.read(3).await, Err(Error::Contract), "{status} {range}");
+        assert_eq!(
+            read(&mut play, 3).await,
+            Err(Error::Contract),
+            "{status} {range}"
+        );
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
     }
     let duplicate = range_reply(
@@ -238,12 +263,50 @@ async fn malformed_ranges_and_permanent_errors_are_not_retried() {
         "FLAC",
     );
     let (mut play, _) = range_playback(vec![Ok(duplicate)]).await;
-    assert_eq!(play.read(3).await, Err(Error::Contract));
+    assert_eq!(read(&mut play, 3).await, Err(Error::Contract));
 
     let eof = range_reply(416, &[("content-range", "bytes */3")], "");
     let (mut play, attempts) = range_playback(vec![Ok(eof)]).await;
-    assert_eq!(play.read(3).await, Ok((Vec::new(), 3)));
+    assert_eq!(read(&mut play, 3).await, Ok((Vec::new(), 3)));
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
+}
+
+struct Arriving(tokio::sync::mpsc::Receiver<std::io::Result<&'static str>>);
+
+impl http_body::Body for Arriving {
+    type Data = &'static [u8];
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::io::Result<http_body::Frame<Self::Data>>>> {
+        self.0
+            .poll_recv(context)
+            .map(|next| next.map(|data| data.map(|data| http_body::Frame::data(data.as_bytes()))))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_is_handed_over_as_it_arrives_and_resumes_where_it_broke() {
+    let (send, body) = tokio::sync::mpsc::channel(2);
+    let arriving = http::Response::builder()
+        .status(206)
+        .header("content-range", "bytes 3-6/7")
+        .body(reqwest::Body::wrap(Arriving(body)))
+        .unwrap();
+    let rest = range_reply(206, &[("content-range", "bytes 5-6/7")], "AC");
+    let (mut play, attempts) = resuming_playback(vec![Ok(arriving.into()), Ok(rest)], 5).await;
+    let mut range = play.range(3).await.unwrap();
+    send.send(Ok("FL")).await.unwrap();
+    assert_eq!(range.chunk().await, Ok(Some(b"FL".to_vec())));
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    send.send(Err(std::io::ErrorKind::ConnectionReset.into()))
+        .await
+        .unwrap();
+    assert_eq!(range.chunk().await, Ok(Some(b"AC".to_vec())));
+    assert_eq!(range.chunk().await, Ok(None));
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -251,7 +314,7 @@ async fn repeated_transport_failures_stop_after_three_retries() {
     let (mut play, attempts) =
         range_playback((0..4).map(|_| Err(Error::Transport)).collect()).await;
     let start = TokioInstant::now();
-    assert_eq!(play.read(3).await, Err(Error::Transport));
+    assert_eq!(read(&mut play, 3).await, Err(Error::Transport));
     assert_eq!(attempts.load(Ordering::Relaxed), 4);
     assert!((700..720).contains(&start.elapsed().as_millis()));
 }
@@ -265,7 +328,7 @@ async fn retry_after_must_fit_the_remaining_range_and_play_budgets() {
     .await;
     let start = TokioInstant::now();
     let unavailable = Err(Error::Status(StatusCode::SERVICE_UNAVAILABLE));
-    assert_eq!(play.read(3).await, unavailable);
+    assert_eq!(read(&mut play, 3).await, unavailable);
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
     assert!((14_000..14_020).contains(&start.elapsed().as_millis()));
 
@@ -273,7 +336,7 @@ async fn retry_after_must_fit_the_remaining_range_and_play_budgets() {
         range_playback(vec![Ok(range_reply(503, &[("retry-after", "6")], ""))]).await;
     play.play.as_mut().unwrap().lease_expires_at = now() + 5;
     let start = TokioInstant::now();
-    assert_eq!(play.read(3).await, unavailable);
+    assert_eq!(read(&mut play, 3).await, unavailable);
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
     assert_eq!(start.elapsed(), Duration::ZERO);
 }
@@ -402,7 +465,7 @@ async fn throttled_fixed_replacement_keeps_the_grant_and_retries_before_expiry()
     let (retry_at, latest) = (play.heartbeat_at, play.latest_start());
     assert!((now() + 1..=latest).contains(&retry_at) && play.grant == "grant-1");
     playback.maintain().await.unwrap();
-    assert_eq!(playback.read(0).await.unwrap(), flac);
+    assert_eq!(read(&mut playback, 0).await.unwrap(), flac);
 
     due(&mut playback);
     playback.maintain().await.unwrap();
@@ -411,7 +474,7 @@ async fn throttled_fixed_replacement_keeps_the_grant_and_retries_before_expiry()
     playback.maintain().await.unwrap();
     assert_eq!(playback.play.as_ref().unwrap().grant, "grant-2");
     assert_eq!(playback.play.as_ref().unwrap().throttled, 0);
-    assert_eq!(playback.read(0).await.unwrap(), flac);
+    assert_eq!(read(&mut playback, 0).await.unwrap(), flac);
     let seen = seen.lock().unwrap();
     let paths: Vec<_> = seen.iter().map(|(path, _)| path.as_str()).collect();
     let plays = "/v1/plays";
@@ -453,7 +516,7 @@ async fn fixed_replacement_fails_closed_once_it_cannot_retry_before_expiry() {
         assert_eq!(playback.maintain().await, Err(expected), "{remaining}");
         assert!(playback.play.is_none() && playback.wake_at().is_none());
         assert_eq!(seen.lock().unwrap().len(), 2);
-        assert_eq!(playback.read(0).await, Err(Error::Closed));
+        assert_eq!(read(&mut playback, 0).await, Err(Error::Closed));
     }
 }
 

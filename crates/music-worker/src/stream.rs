@@ -1,10 +1,13 @@
 use std::{io, sync::Arc, time::Duration};
 
 use music_core::queue::Track;
-use music_nntune::{Client, Playback};
+use music_nntune::{Client, Playback, Range};
 use tokio::{
     runtime::Handle,
-    sync::{mpsc::Sender, Mutex},
+    sync::{
+        mpsc::{unbounded_channel, Sender, UnboundedReceiver},
+        Mutex,
+    },
     time::sleep,
 };
 use two_bot_music_audio::RangeReader;
@@ -17,21 +20,44 @@ use crate::{
 struct Ranges {
     playback: Arc<Mutex<Playback>>,
     output: Sender<Vec<u8>>,
+    /// File offsets of the current range. `bytes` is the part received so far.
     offset: u64,
+    end: u64,
     bytes: Vec<u8>,
+    rest: UnboundedReceiver<Vec<u8>>,
     total: u64,
 }
 
-async fn read_range(
+async fn open_range(
     play: &mut Playback,
     output: &Sender<Vec<u8>>,
     offset: u64,
-) -> io::Result<(Vec<u8>, u64)> {
+) -> io::Result<Range> {
     tokio::select! {
         biased;
         () = output.closed() => Err(io::ErrorKind::BrokenPipe.into()),
-        range = play.read(offset) => range.map_err(|_| io::ErrorKind::Other.into()),
+        range = play.range(offset) => range.map_err(|_| io::ErrorKind::Other.into()),
     }
+}
+
+/// Receives the body at network speed and outside the playback lock, so decoding
+/// starts on its first bytes while heartbeats continue. A failed body closes the
+/// channel early; the channel never holds more than the one range.
+fn receive(mut range: Range) -> UnboundedReceiver<Vec<u8>> {
+    let (send, rest) = unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let chunk = tokio::select! {
+                () = send.closed() => break,
+                chunk = range.chunk() => chunk,
+            };
+            let Ok(Some(chunk)) = chunk else { break };
+            if send.send(chunk).is_err() {
+                break;
+            }
+        }
+    });
+    rest
 }
 
 impl RangeReader for Ranges {
@@ -43,18 +69,32 @@ impl RangeReader for Ranges {
         if offset >= self.total {
             return Ok(0);
         }
-        if !(self.offset..self.offset + self.bytes.len() as u64).contains(&offset) {
-            let (bytes, total) = Handle::current().block_on(async {
+        let runtime = Handle::current();
+        if !(self.offset..self.end).contains(&offset) {
+            let range = runtime.block_on(async {
                 let mut play = self.playback.lock().await;
-                read_range(&mut play, &self.output, offset).await
+                open_range(&mut play, &self.output, offset).await
             })?;
-            if total != self.total {
+            if range.total() != self.total {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             self.offset = offset;
-            self.bytes = bytes;
+            self.end = range.end();
+            self.bytes.clear();
+            self.rest = receive(range);
         }
-        let bytes = &self.bytes[(offset - self.offset) as usize..];
+        let at = (offset - self.offset) as usize;
+        while at >= self.bytes.len() {
+            let chunk = runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    () = self.output.closed() => Err(io::ErrorKind::BrokenPipe),
+                    chunk = self.rest.recv() => chunk.ok_or(io::ErrorKind::Other),
+                }
+            })?;
+            self.bytes.extend(chunk);
+        }
+        let bytes = &self.bytes[at..];
         let count = bytes.len().min(buffer.len());
         buffer[..count].copy_from_slice(&bytes[..count]);
         Ok(count)
@@ -73,10 +113,10 @@ pub fn track(
     let playback = Arc::new(Mutex::new(Playback::new(client.clone())));
     let maintain = async || playback.lock().await.maintain().await;
     let run = || {
-        let (bytes, total) = runtime.block_on(async {
+        let range = runtime.block_on(async {
             let mut play = playback.lock().await;
             play.advance(track).await.map_err(|_| Failure::Audio)?;
-            read_range(&mut play, &output, 0)
+            open_range(&mut play, &output, 0)
                 .await
                 .map_err(|_| Failure::Audio)
         })?;
@@ -84,8 +124,10 @@ pub fn track(
             playback: playback.clone(),
             output: output.clone(),
             offset: 0,
-            bytes,
-            total,
+            end: range.end(),
+            bytes: Vec::new(),
+            total: range.total(),
+            rest: receive(range),
         };
         encode_with_quality(ranges, start, opened, |packet| {
             runtime.block_on(async {
