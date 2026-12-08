@@ -681,7 +681,7 @@ async fn autocomplete_offers_a_request_for_songs_nntune_lacks_only_where_asked()
     let value = |text: &str| CommandOptionChoiceValue::String(text.to_owned());
     let have = ("Have — Artist".to_owned(), value(MBID));
     let lack = (
-        "Request: Lack — Artist".to_owned(),
+        "Lack — Artist".to_owned(),
         value(&format!("request:{OTHER}")),
     );
     for name in ["play", "play-next"] {
@@ -723,57 +723,22 @@ async fn play_text_prefers_songs_nntune_has_and_leaves_an_unclear_miss_to_the_su
 }
 
 #[tokio::test]
-async fn a_request_choice_asks_for_the_song_and_answers_in_plain_words() {
-    let answer = |outcome| {
-        Ok(Requested::Accepted(RequestAnswer {
-            outcome,
-            title: "Lack*".into(),
-            artist: "Artist".into(),
-        }))
-    };
-    for (result, expected) in [
-        (
-            answer(RequestOutcome::Created),
-            "Requested Lack\\* — Artist. You can play it once it's added.",
-        ),
-        (
-            answer(RequestOutcome::Joined),
-            "Joined the request for Lack\\* — Artist.",
-        ),
-        (
-            answer(RequestOutcome::AlreadyRequested),
-            "You've already requested Lack\\* — Artist.",
-        ),
-        (Ok(Requested::LimitReached), "Request limit reached."),
-        (
-            Ok(Requested::NotAllowed),
-            "You're not allowed to request songs.",
-        ),
-        (
-            Ok(Requested::Conflict),
-            "That song is already available, or couldn't be found.",
-        ),
-        (
+async fn a_song_nntune_cannot_source_is_unavailable_and_never_requested() {
+    for name in ["play", "play-next"] {
+        let music = Arc::new(Asks(
+            Vec::new(),
             Err(ControlError::Unavailable),
-            "Couldn't confirm the request. Try again later.",
-        ),
-    ] {
-        for name in ["play", "play-next"] {
-            let music = Arc::new(Asks(Vec::new(), result.clone(), Mutex::default()));
-            let sent = said_to(
-                Arc::clone(&music) as _,
-                2,
-                name,
-                &format!("request:{OTHER}"),
-            )
-            .await;
-            assert_eq!(text(&sent), expected);
-            assert_eq!(
-                *music.2.lock().unwrap(),
-                [OTHER],
-                "only the recording ID is sent"
-            );
-        }
+            Mutex::default(),
+        ));
+        let sent = said_to(
+            Arc::clone(&music) as _,
+            2,
+            name,
+            &format!("request:{OTHER}"),
+        )
+        .await;
+        assert_eq!(text(&sent), "That song isn't available.");
+        assert!(music.2.lock().unwrap().is_empty(), "no allowance is spent");
     }
     // Anything but a recording ID after the prefix is searched like any other text.
     let music = Arc::new(Asks(
@@ -781,9 +746,8 @@ async fn a_request_choice_asks_for_the_song_and_answers_in_plain_words() {
         Err(ControlError::Unavailable),
         Mutex::default(),
     ));
-    let sent = said_to(Arc::clone(&music) as _, 2, "play", "request:not-an-id").await;
+    let sent = said_to(music, 2, "play", "request:not-an-id").await;
     assert_eq!(text(&sent), "No song matches that search.");
-    assert!(music.2.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
