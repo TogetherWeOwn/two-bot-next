@@ -177,6 +177,7 @@ test("missing and instrumental lyrics differ from HTTP and contract failures", a
     Response.json({ error: "lyrics_removed" }, { status: 404 }),
     Response.json({ ...fixture, instrumental: true }),
     Response.json({ ...untimed, plain: null }),
+    Response.json({ error: "lyrics_disabled" }, { status: 404 }),
     new Response(null, { status: 429 }),
     new Response(null, { status: 503 }),
     new Response(null, { status: 304 }),
@@ -191,9 +192,10 @@ test("missing and instrumental lyrics differ from HTTP and contract failures", a
   ];
   t.mock.method(globalThis, "fetch", async () => responses.shift() ?? Promise.reject(Error("transport")));
   for (let i = 0; i < 4; i++) assert.deepEqual(lyricPages(await fetchLyrics(env, ID)), [NO_LYRICS]);
-  for (let i = 0; i < 12; i++) assert.deepEqual(lyricPages(await fetchLyrics(env, ID)), [LYRICS_UNAVAILABLE]);
+  for (let i = 0; i < 13; i++) assert.deepEqual(lyricPages(await fetchLyrics(env, ID)), [LYRICS_UNAVAILABLE]);
   assert.deepEqual(warn.mock.calls.map(({ arguments: args }) => args), [
-    ["music_lyrics_http_error", 503], ["music_lyrics_http_error", 304], ...Array(9).fill(["music_lyrics_response_unavailable"]),
+    ["music_lyrics_disabled"], ["music_lyrics_http_error", 503], ["music_lyrics_http_error", 304],
+    ...Array(9).fill(["music_lyrics_response_unavailable"]),
   ]);
 });
 

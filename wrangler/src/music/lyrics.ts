@@ -98,6 +98,11 @@ export function fetchLyricsForDisplay(env: LyricsEnv, track: string): Promise<Di
         const data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
         if (response.status === 404) {
           if (data?.error === "lyrics_not_found" || data?.error === "lyrics_removed") return { lyrics: NONE };
+          // NNTune's admin switch is off: no lookup ran, so the song may still have lyrics.
+          if (data?.error === "lyrics_disabled") {
+            console.warn("music_lyrics_disabled");
+            return { lyrics: UNAVAILABLE };
+          }
           throw Error("invalid lyrics error response");
         }
         lyrics = decode(data, id);
