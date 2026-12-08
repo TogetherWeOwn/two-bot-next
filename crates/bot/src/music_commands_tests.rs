@@ -1942,6 +1942,7 @@ async fn live_plays_sign_the_live_flag_and_decode_the_worker_kinds() {
         ("live_started", Reply::LiveStarted),
         ("not_available", Reply::NotAvailable),
         ("request_limit", Reply::RequestLimit),
+        ("live_limit", Reply::LiveLimit),
     ] {
         let (music, served) = serve("200 OK", format!(r#"{{"kind":"{kind}"}}"#)).await;
         let live = Control::LivePlay(MBID.to_uppercase(), true);
@@ -1949,6 +1950,7 @@ async fn live_plays_sign_the_live_flag_and_decode_the_worker_kinds() {
         let wire = served.await.unwrap();
         let body: Json = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["live"], true);
+        assert_eq!(body["live_limit"], 10);
         assert_eq!(body["play_next"], true);
         assert_eq!(body["recording_mbid"], MBID);
         assert_eq!(body["requested_at_ms"], 1_800_000_000_000u64);
@@ -2028,6 +2030,13 @@ async fn pressing_a_pick_plays_it_live_for_its_member_only() {
     let press = press(&id);
     let job = owner.accept(&press, &cache(Some(20))).unwrap();
     MusicCommands::run(owner.music, Arc::clone(&owner.replies), press, job).await;
+    // The press empties the buttons before the song is fetched, then the answer lands on the same message.
+    assert_eq!(*owner.replies.1.lock().unwrap(), ["respond", "complete"]);
+    let clear = owner.replies.0.lock().unwrap().remove(0);
+    assert_eq!(clear.kind, InteractionResponseType::UpdateMessage);
+    let clear = clear.data.unwrap();
+    assert_eq!(clear.components, Some(Vec::new()));
+    assert_eq!(clear.content.as_deref(), Some("Getting that song..."));
     let sent = owner.replies.0.lock().unwrap().pop().unwrap();
     assert!(
         text(&sent).starts_with("Queued to play next."),
@@ -2037,33 +2046,26 @@ async fn pressing_a_pick_plays_it_live_for_its_member_only() {
 }
 
 #[tokio::test]
-async fn live_plays_stop_at_the_daily_limit_and_only_started_plays_count() {
+async fn the_daily_limit_goes_to_the_worker_which_keeps_the_count() {
     let at = Invocation {
         member_id: 30,
         ..Invocation::default()
     };
+    let (mut music, served) = serve("200 OK", r#"{"kind":"live_limit"}"#.to_owned()).await;
+    music.live_limit = Arc::new(|_| 5_000);
     let play = Control::LivePlay(MBID.into(), false);
-    let (mut music, _) = serve("200 OK", r#"{"kind":"not_available"}"#.to_owned()).await;
-    music.live_limit = Arc::new(|_| 1);
-    assert_eq!(
-        music.control(at.clone(), play.clone()).await,
-        Ok(Reply::NotAvailable)
-    );
-    assert_eq!(music.live_today.used(unix_secs(), 30), 0);
-    let (mut music, served) = serve("200 OK", r#"{"kind":"live_started"}"#.to_owned()).await;
-    music.live_limit = Arc::new(|_| 1);
-    assert_eq!(
-        music.control(at.clone(), play.clone()).await,
-        Ok(Reply::LiveStarted)
-    );
-    served.await.unwrap();
-    assert_eq!(music.control(at.clone(), play).await, Ok(Reply::LiveLimit));
-    let tomorrow = (unix_secs() / 86_400 + 1) * 86_400;
-    assert_eq!(
-        music.live_today.used(tomorrow, 30),
-        0,
-        "a new UTC day starts clean"
-    );
+    assert_eq!(music.control(at, play).await, Ok(Reply::LiveLimit));
+    let wire = served.await.unwrap();
+    let body: Json = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["live_limit"], 1_000, "the Worker's ceiling");
+}
+
+#[tokio::test]
+async fn a_live_play_the_worker_cannot_start_tells_the_member_to_try_again() {
+    // The Worker answers 503 when NNTune answers 5xx or times out.
+    let (music, _) = serve("503 Service Unavailable", String::new()).await;
+    let at = Invocation::default();
+    assert_eq!(live_play(&music, at, MBID, false).await, LIVE_UNAVAILABLE);
 }
 
 #[test]

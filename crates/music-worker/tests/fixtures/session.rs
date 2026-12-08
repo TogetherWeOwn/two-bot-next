@@ -350,6 +350,68 @@ fn a_live_track_is_fetching_until_its_first_audio_and_carries_its_hint() {
     assert_eq!(Session::new().apply(enqueue), Err(StatusCode::BAD_REQUEST));
 }
 
+/// A song NNTune lacks, as the Worker enqueues it: over the signed control route with a live
+/// hint. The card says it is being fetched until the first audio frame goes out.
+#[tokio::test]
+async fn a_live_enqueue_is_fetching_on_the_card_until_audio_frames_flow() {
+    use std::future::ready;
+
+    let live = Arc::new(shared(Session::new(), String::new()));
+    let app = app(live.clone());
+    let track = nntune::track();
+    let body = json!({
+        "action": "enqueue", "recording_mbid": track.recording_mbid, "duration_ms": 1000,
+        "requester": REQUESTER, "requested_at_ms": 1420070400000_u64,
+        "live": {"title": "Fresh", "artist": "Band", "release": "Album"},
+    });
+    assert_eq!(
+        post(&app, KEY, &body.to_string()).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let config = CardConfig::from_env(&|key| match key {
+        "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
+        "MUSIC_PLACEHOLDER_IMAGE_URL" => Some("https://media.example/placeholder".into()),
+        _ => None,
+    })
+    .unwrap();
+    let (client, _, _) = nntune::playback(nntune::Audio::new(None));
+    let card = || async {
+        let seen = std::cell::RefCell::new(String::new());
+        now_playing::publish(
+            config.clone(),
+            client.clone(),
+            || Some(live.lock().unwrap().card_view()),
+            |body, _, _| {
+                *seen.borrow_mut() = body["body"].to_string();
+                ready(Delivery::End)
+            },
+        )
+        .await;
+        seen.into_inner()
+    };
+    let before = card().await;
+    assert!(before.contains("Getting this track..."), "{before}");
+
+    let runtime = tokio::runtime::Handle::current();
+    let mut frames = 0;
+    timeout(Duration::from_secs(5), async {
+        while frames == 0 {
+            match live.playback_frame(&client, &runtime, None, 0) {
+                Frame::FirstAudio(packet, _) => frames += usize::from(!packet.is_empty()),
+                Frame::Idle => sleep(Duration::from_millis(5)).await,
+                _ => panic!("audio should start with its first frame"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let after = card().await;
+    assert!(!after.contains("Getting this track..."), "{after}");
+    assert!(after.contains("Playing"), "{after}");
+    let more = live.playback_frame(&client, &runtime, None, 1);
+    assert!(matches!(more, Frame::Audio(_) | Frame::Idle));
+}
+
 #[tokio::test]
 async fn private_seek_and_previous_use_the_player_control_protocol() {
     let shared = Arc::new(shared(Session::new(), String::new()));

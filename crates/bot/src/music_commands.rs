@@ -66,6 +66,9 @@ const PLAY_ALREADY_QUEUED: &[u8] = br#"{"kind":"already_queued"}"#;
 const PLAY_LIVE_STARTED: &[u8] = br#"{"kind":"live_started"}"#;
 const PLAY_NOT_AVAILABLE: &[u8] = br#"{"kind":"not_available"}"#;
 const PLAY_REQUEST_LIMIT: &[u8] = br#"{"kind":"request_limit"}"#;
+const PLAY_LIVE_LIMIT: &[u8] = br#"{"kind":"live_limit"}"#;
+/// The most daily live plays the Worker accepts in a request.
+const LIVE_LIMIT_MAX: u32 = 1_000;
 const LIVE_DAILY_LIMIT_KEY: &str = "TWO_MUSIC_LIVE_DAILY_LIMIT";
 /// Button `custom_id` of a pick: `twmp:<member>:<n|p>:<recording>`.
 const PICK_PREFIX: &str = "twmp:";
@@ -171,6 +174,7 @@ pub enum Reply {
     NotAvailable,
     /// NNTune's allowance for live requests is used up.
     RequestLimit,
+    /// The member has started their live plays for the UTC day.
     LiveLimit,
     NowPlaying(Option<Song>),
     Timestamp(Option<PlaybackTime>),
@@ -341,35 +345,10 @@ pub struct SignedMusic {
     client: Client<HttpConnector, Full<Bytes>>,
     member_store: Option<PgPool>,
     live_limit: LiveLimit,
-    live_today: LiveToday,
 }
 
 /// The per-member daily live-play limit for a guild, read on every play.
 pub type LiveLimit = Arc<dyn Fn(u64) -> u32 + Send + Sync>;
-
-/// Live plays started per `(UTC day, member)`. Held in memory: a restart refunds
-/// the day, and NNTune's own allowance still caps the cost.
-#[derive(Default)]
-struct LiveToday(Mutex<HashMap<(u64, u64), u32>>);
-
-impl LiveToday {
-    fn used(&self, now_secs: u64, member: u64) -> u32 {
-        let today = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        today
-            .get(&(now_secs / 86_400, member))
-            .copied()
-            .unwrap_or(0)
-    }
-
-    fn count(&self, now_secs: u64, member: u64) {
-        let (day, mut today) = (
-            now_secs / 86_400,
-            self.0.lock().unwrap_or_else(PoisonError::into_inner),
-        );
-        today.retain(|(started, _), _| *started == day);
-        *today.entry((day, member)).or_default() += 1;
-    }
-}
 
 /// The hot setting's value for `guild`, or the default when it is absent or unreadable.
 #[must_use]
@@ -378,12 +357,6 @@ pub fn live_daily_limit(live: Option<&LiveSettings>, guild: u64) -> u32 {
         .and_then(|value| to_env_string(&value))
         .and_then(|text| text.parse().ok())
         .unwrap_or(MUSIC_LIVE_DAILY_LIMIT_DEFAULT)
-}
-
-fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 impl SignedMusic {
@@ -407,7 +380,6 @@ impl SignedMusic {
                 .build_http(),
             member_store: None,
             live_limit: Arc::new(|_| MUSIC_LIVE_DAILY_LIMIT_DEFAULT),
-            live_today: LiveToday::default(),
         })
     }
 
@@ -719,16 +691,6 @@ impl MusicControl for SignedMusic {
                 control,
                 Control::Play(_) | Control::PlayNext(_) | Control::LivePlay(..)
             );
-            let (limit, used) = match control {
-                Control::LivePlay(..) => (
-                    (self.live_limit)(at.guild_id),
-                    self.live_today.used(unix_secs(), at.member_id),
-                ),
-                _ => (u32::MAX, 0),
-            };
-            if used >= limit {
-                return Ok(Reply::LiveLimit);
-            }
             let (path, budget) = if play {
                 ("/internal/session/play", PLAY_TIMEOUT)
             } else {
@@ -758,6 +720,8 @@ impl MusicControl for SignedMusic {
                 Control::LivePlay(recording, next) => {
                     body["recording_mbid"] = recording.to_ascii_lowercase().into();
                     body["live"] = true.into();
+                    // The Worker keeps each member's day count, so a restart does not refund it.
+                    body["live_limit"] = (self.live_limit)(at.guild_id).min(LIVE_LIMIT_MAX).into();
                     if let Some(requested_at_ms) = at.requested_at_ms {
                         body["requested_at_ms"] = requested_at_ms.into();
                     }
@@ -863,6 +827,7 @@ impl MusicControl for SignedMusic {
                             PLAY_POOL_BUSY,
                             PLAY_ALREADY_QUEUED,
                             PLAY_LIVE_STARTED,
+                            PLAY_LIVE_LIMIT,
                             PLAY_NOT_AVAILABLE,
                             PLAY_REQUEST_LIMIT,
                         ]
@@ -878,10 +843,8 @@ impl MusicControl for SignedMusic {
                         match body.as_ref() {
                             PLAY_POOL_BUSY => Ok(Reply::PoolBusy),
                             PLAY_ALREADY_QUEUED => Ok(Reply::AlreadyQueued),
-                            PLAY_LIVE_STARTED => {
-                                self.live_today.count(unix_secs(), at.member_id);
-                                Ok(Reply::LiveStarted)
-                            }
+                            PLAY_LIVE_STARTED => Ok(Reply::LiveStarted),
+                            PLAY_LIVE_LIMIT => Ok(Reply::LiveLimit),
                             PLAY_NOT_AVAILABLE => Ok(Reply::NotAvailable),
                             PLAY_REQUEST_LIMIT => Ok(Reply::RequestLimit),
                             _ => Err(ControlError::Unavailable),
@@ -1207,7 +1170,22 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             }
             job => job,
         };
-        if replies.defer(&interaction).await.is_err() {
+        // A pick press clears its own buttons at once and says it is working, so a second press finds
+        // nothing to click while the song is fetched; the answer is then written over the same message.
+        let acknowledged = if is_pick(&interaction) {
+            let clear = InteractionResponse {
+                kind: InteractionResponseType::UpdateMessage,
+                data: Some(InteractionResponseData {
+                    content: Some("Getting that song...".into()),
+                    components: Some(Vec::new()),
+                    ..Default::default()
+                }),
+            };
+            replies.respond(&interaction, clear).await
+        } else {
+            replies.defer(&interaction).await
+        };
+        if acknowledged.is_err() {
             return;
         }
         let mut components = Vec::new();
@@ -1545,7 +1523,7 @@ async fn live_play(music: &dyn MusicControl, at: Invocation, mbid: &str, next: b
         Ok(Reply::LiveLimit) => "You have no live plays left today.".to_owned(),
         Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
         Ok(Reply::AlreadyQueued) => "Already in your queue".to_owned(),
-        _ => unconfirmed(UNAVAILABLE).to_owned(),
+        _ => unconfirmed(LIVE_UNAVAILABLE).to_owned(),
     }
 }
 
@@ -1740,6 +1718,7 @@ const BUDGET: usize = 1900;
 const SUGGEST: Duration = Duration::from_secs(1);
 
 const UNAVAILABLE: &str = "Music isn't available right now. Try again later.";
+const LIVE_UNAVAILABLE: &str = "Couldn't get that song right now. Try again in a moment.";
 
 pub type Observer = Arc<dyn Fn(&Event, &DefaultInMemoryCache) + Send + Sync>;
 
