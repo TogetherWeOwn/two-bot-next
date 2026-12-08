@@ -104,7 +104,9 @@ throughout, so no other staging upload can replace the build it promotes.
 It refuses a commit older than production's, and any commit after a drain.
 Use `release` for a hand deploy too; separate `staging` and `production`
 dispatches (needed to go back or to resume after a drain) can be split by
-another run, and `production` then refuses. The inputs are `RELEASE_INPUTS` in `wrangler/scripts/music-deploy.py`.
+another run, and `production` then refuses. A hand rollback to an older commit
+lasts only until the next merge, which releases `main` again: to stay back,
+merge a revert, or disable `deploy-music-auto.yml` first. The inputs are `RELEASE_INPUTS` in `wrangler/scripts/music-deploy.py`.
 A commit is skipped when production already serves it or a newer one, when no
 input changed since production's last release, and after an operator `drain`
 (a hand `production` dispatch resumes). Music has no `/readyz`: a release is
