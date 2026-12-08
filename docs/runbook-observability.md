@@ -110,7 +110,7 @@ launch evidence.
 ### Use the verified deploy output
 
 Use the first attempt of the successful `deploy-music-production` workflow
-dispatched from `main` with the `production` action. Take the full Music source
+dispatched from `main` with the `release` or `production` action. Take the full Music source
 SHA from the dispatch input in the run title. Set `run_id` and `music_sha`
 from that run. The capture command selects the successful `music production`
 job from the run's first attempt.
@@ -137,9 +137,10 @@ rate of 1, Traces enabled at 0.1, and query-string redaction enabled.
 set -euo pipefail
 job_id=$(gh run view "$run_id" -R TogetherWeOwn/two-bot-next --attempt 1 \
   --json workflowName,event,headBranch,conclusion,displayTitle,jobs |
-  jq -er --arg title "music production $music_sha" '
+  jq -er --arg sha "$music_sha" '
     select(.workflowName == "deploy-music-production" and .event == "workflow_dispatch"
-      and .headBranch == "main" and .conclusion == "success" and .displayTitle == $title)
+      and .headBranch == "main" and .conclusion == "success"
+      and (.displayTitle == "music release \($sha)" or .displayTitle == "music production \($sha)"))
     | [.jobs[] | select(.name == "music production" and .conclusion == "success")]
     | select(length == 1) | .[0].databaseId')
 

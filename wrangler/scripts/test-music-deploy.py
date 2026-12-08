@@ -457,6 +457,21 @@ class MusicDeployTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(music.release_needed(base, SHA, ancestor, changed)[0], expected)
 
+    def test_a_release_run_proves_its_own_staging_upload_and_later_ones(self):
+        release = run(display_title=f"music release {SHA}", status="in_progress", conclusion=None)
+        # The run promoting its own staging upload is still in progress.
+        music.require_run(release, "staging", "42", SHA, REPO, current=True)
+        with self.assertRaises(music.Refused):
+            music.require_run(release, "staging", "42", SHA, REPO)
+        # Another run's separate staging upload is never "current".
+        with self.assertRaises(music.Refused):
+            music.require_run(run(), "staging", "42", SHA, REPO, current=True)
+        finished = run(display_title=f"music release {SHA}")
+        music.require_run(finished, "staging", "42", SHA, REPO)
+        music.require_run(finished, "production", "42", SHA, REPO)
+        with self.assertRaises(music.Refused):
+            music.require_run(finished, "drain", "42", SHA, REPO)
+
     def test_last_release_is_the_newest_first_attempt_production_or_drain(self):
         def runs(*rows):
             out = {"workflow_runs": [{"display_title": title, "created_at": at, "run_attempt": attempt} for title, at, attempt in rows]}
