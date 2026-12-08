@@ -6,7 +6,8 @@ const INITIAL_LYRICS_RETRY_MS = [250, 750];
 
 // Contract: an older music worker (or a rollback of it) still sends a card refusal as empty `content` plus a
 // Components V2 card, and this relay deploys first. Remove the empty-content branch once no such worker is live.
-const LEGACY_REFUSAL_FLAGS = 64 | 32_768;
+const COMPONENTS_V2 = 32_768;
+const LEGACY_REFUSAL_FLAGS = 64 | COMPONENTS_V2;
 type Components = readonly object[];
 export type FollowupOutcome = "success" | "discord_refusal" | "rpc_failure";
 
@@ -20,7 +21,8 @@ export async function deliverFollowup(
     for (const delay of [0, ...delays]) {
       if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
       const path = edit ? "/messages/@original" : "";
-      const data = edit ? { embeds: [{ description: content }] }
+      // An edit with components and no text turns the deferred reply into a Components V2 message.
+      const data = edit ? (content ? { embeds: [{ description: content }] } : { flags: COMPONENTS_V2 })
         : content ? { content, flags: 64 } : { flags: LEGACY_REFUSAL_FLAGS };
       const response = await fetch(`https://discord.com/api/v10/webhooks/${application}/${token}${path}`, {
         method: edit ? "PATCH" : "POST", redirect: "manual", signal: AbortSignal.timeout(edit ? 3_000 : 10_000),
@@ -49,12 +51,13 @@ export class DiscordFollowups extends WorkerEntrypoint {
     return deliverFollowup(application, token, content, undefined, false, components);
   }
 
-  async editLyrics(application: string, token: string, description: string, initial: boolean): Promise<boolean> {
-    return await deliverFollowup(application, token, description, initial ? INITIAL_LYRICS_RETRY_MS : [], true) === "success";
+  // `components` arrive with an empty description for a lyrics panel; the music Worker that sends them deploys after this relay.
+  async editLyrics(application: string, token: string, description: string, initial: boolean, components?: Components): Promise<boolean> {
+    return await deliverFollowup(application, token, description, initial ? INITIAL_LYRICS_RETRY_MS : [], true, components) === "success";
   }
 
-  editLyricsOutcome(application: string, token: string, description: string): Promise<FollowupOutcome> {
-    return deliverFollowup(application, token, description, INITIAL_LYRICS_RETRY_MS, true);
+  editLyricsOutcome(application: string, token: string, description: string, components?: Components): Promise<FollowupOutcome> {
+    return deliverFollowup(application, token, description, INITIAL_LYRICS_RETRY_MS, true, components);
   }
 }
 

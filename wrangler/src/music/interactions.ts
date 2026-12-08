@@ -5,14 +5,14 @@ import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 import { validInteractionToken } from "./discord-ids.ts";
 import type { FollowupOutcome } from "./discord-followups.ts";
 import { cardStay247, settingsResponse } from "./settings.ts";
-import { cardAccent, seekPanel } from "./panel.ts";
+import { type CardLook, cardLook, seekPanel } from "./panel.ts";
 
-// Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|queue_first|history|reverse_queue|clear_queue|clear_history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|seek|add_song|lyrics|browse|settings|playlists|toggle_247|unavailable|restore|autoplay|join)$/;
+// Container controls match music-core's parser. Lyrics, Synced lyrics and Seek Controls are handled entirely in this Worker.
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|queue_first|history|reverse_queue|clear_queue|clear_history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|seek|add_song|lyrics|synced_lyrics|browse|settings|playlists|toggle_247|unavailable|restore|autoplay|join)$/;
 // A menu's values are card actions: its `twm:<marker>:<revision>:options` (or `manage`) press becomes one.
 const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)(options|manage)$/;
 const OPTION_ACTIONS = new Map([
-  ["add_song", "add_song"], ["lyrics", "lyrics"], ["synced_lyrics", "lyrics"], ["loop_off", "loop_off"],
+  ["add_song", "add_song"], ["lyrics", "lyrics"], ["synced_lyrics", "synced_lyrics"], ["loop_off", "loop_off"],
   ["loop_queue", "loop_queue"], ["loop_track", "loop_track"], ["stop", "stop"],
   ["autoplay", "unavailable"], ["smart_shuffle", "unavailable"], ["radio", "unavailable"], ["seek", "seek"], ["reconnect", "unavailable"],
   // The previous release's menu entries, for cards still on screen. Remove them a release after.
@@ -40,7 +40,7 @@ export type InteractionEnv = MusicEnv;
 
 /** A verified Discord card button press. */
 export type Press = { id: string; until: number; identity: number; guild: string; channel: string; message: string; user: string;
-  roles: string[]; permissions: string; customId: string };
+  roles: string[]; permissions: string; customId: string; look?: CardLook };
 export type PressResult = string | { message: string } | null;
 
 type InteractionContext = Pick<ExecutionContext, "waitUntil"> & Partial<Pick<ExecutionContext, "tracing">>;
@@ -140,13 +140,14 @@ export async function interaction(
   // Lyrics replies are plain embed or edit text, so they carry the Ref line; card refusals only log it.
   const refusalContent = (content: string) => `${content}\n-# Ref: ${requestId}`;
   if (!pressed) return Response.json({ type: 4, data: { content: refusal(ENDED), flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
-  if (control(pressed.customId)?.action === "lyrics") {
+  const opened = control(pressed.customId);
+  if (opened?.action === "lyrics" || opened?.action === "synced_lyrics") {
     if (!lyricsEnabled(env)) return Response.json({ type: 4, data: { flags: EPHEMERAL,
       embeds: [{ description: refusalContent(LYRICS_UNAVAILABLE) }], allowed_mentions: { parse: [] } } });
     ctx.waitUntil((async () => {
       let outcome: FollowupOutcome | undefined;
       try {
-        outcome = await env.GUILD_MUSIC.getByName(pressed.guild).lyricView(pressed, token, requestId);
+        outcome = await env.GUILD_MUSIC.getByName(pressed.guild).lyricView({ ...pressed, look: cardLook(payload.message) }, token, requestId);
       } catch {
         outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.editLyricsOutcome(application, token, refusalContent(LYRICS_UNAVAILABLE)));
       }
@@ -156,10 +157,9 @@ export async function interaction(
     })());
     return Response.json({ type: 5, data: { flags: EPHEMERAL } });
   }
-  const opened = control(pressed.customId);
   if (opened?.action === "settings") return await settingsResponse(payload, env, identity, until, true).catch(unavailable) ?? unavailable();
   if (opened?.action === "toggle_247") return await cardStay247(payload, env, until).catch(unavailable);
-  if (opened?.action === "seek") return Response.json({ type: 4, data: seekPanel(env, identity, opened.marker, opened.revision, cardAccent(payload.message)) });
+  if (opened?.action === "seek") return Response.json({ type: 4, data: seekPanel(env, identity, opened.marker, opened.revision, cardLook(payload.message).accent) });
   const pointer = INFO[opened?.action ?? ""];
   if (pointer) return Response.json({ type: 4, data: { content: pointer, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   ctx.waitUntil((async () => {

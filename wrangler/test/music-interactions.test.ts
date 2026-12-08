@@ -8,6 +8,7 @@ import { MusicBot } from "../src/music/bot.ts";
 import { ENDED, GuildMusic, LEASE_MS, type MusicEnv, notListening, STALE, UNAVAILABLE } from "../src/music/guild.ts";
 import { DiscordFollowups, deliverFollowup } from "../src/music/discord-followups.ts";
 import { control, interaction, type InteractionEnv, type Press } from "../src/music/interactions.ts";
+import { cardLook, lyricsPanel } from "../src/music/panel.ts";
 import worker from "../src/music/index.ts";
 import { REQUEST_ID_HEADER } from "../src/request-id.ts";
 import emojis from "../src/music/emojis.json" with { type: "json" };
@@ -17,6 +18,7 @@ const [GUILD, CHANNEL, OTHER, USER, APP, MESSAGE, ROLE, PRESS_ID] = ["1000000000
 const ID = "twm:k3v9q2m7x4c8b1n5z6w0:41:pause";
 const MARKER = ID.split(":")[1]!;
 const LYRICS_ID = ID.replace(":pause", ":lyrics");
+const SYNCED_ID = ID.replace(":pause", ":synced_lyrics");
 const REQUEST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const TOKEN = "aW50ZXJhY3Rpb246Zml4dHVyZQ.fixture-token"; // a fixture, not a credential
 const LIVE = Date.now() + 60 * 60_000; // a lease or signature still well within its window
@@ -272,6 +274,10 @@ test("Discord relay retries only a 404", async (t) => {
   assert.deepEqual([method, url], ["PATCH", `https://discord.com/api/v10/webhooks/${APP}/${TOKEN}/messages/@original`]);
   assert.doesNotMatch(String(body), /lrclib/i);
   assert.deepEqual(JSON.parse(String(body)), { embeds: [{ description: "Fixture line" }], allowed_mentions: { parse: [] } });
+  // Components and no text make the deferred reply a Components V2 message.
+  answers.push(204);
+  assert.equal(await new DiscordFollowups({} as ExecutionContext, {}).editLyrics(APP, TOKEN, "", false, card), true);
+  assert.deepEqual(JSON.parse(String(calls.mock.calls.at(-1)!.arguments[1]!.body)), { flags: 32_768, components: card, allowed_mentions: { parse: [] } });
 });
 
 test("Discord relay refuses unsafe path inputs and returns a bounded transport failure", async (t) => {
@@ -503,7 +509,7 @@ test("GuildMusic follows a live lyrics card, rejects a mismatched message and ig
       },
     } as unknown as MusicEnv["DISCORD_FOLLOWUPS"],
   });
-  const press = { ...PRESS, customId: LYRICS_ID };
+  const press = { ...PRESS, customId: SYNCED_ID };
   await music.lease(GUILD, CHANNEL);
   assert.equal(await music.cardBegin(1, 1, MARKER), true);
   await music.cardSettled(1, 1, MARKER, MESSAGE);
@@ -518,6 +524,47 @@ test("GuildMusic follows a live lyrics card, rejects a mismatched message and ig
   await Promise.all(pending);
   assert.deepEqual(edits, [ENDED, "**Now** Opening", "Playback moved on. Press Lyrics on the card for the current song."]);
   assert.equal(lookups.length, 1);
+});
+
+test("a panel borrows its header, cover and colour from the card, and the Lyrics view is one container edit", async (t) => {
+  const fixture = (name: string) => JSON.parse(readFileSync(new URL(`../../crates/music-core/tests/fixtures/${name}.json`, import.meta.url), "utf8"));
+  const look = cardLook(fixture("card_playing"));
+  assert.deepEqual(look, { accent: 855053, cover: "https://img.nntune.example/v1/art/9f3c?w=600&sig=a%2Bb",
+    header: "### Night \\<\\@123\\> Drive \\@everyone \\<t\\:1\\:R\\>\n1\\. The Example & Friend\n-# 4:05" });
+  assert.equal(cardLook(fixture("card_paused_placeholder")).header?.split("\n")[2], "-# 4:05"); // a paused card's "2:34 / 4:05" keeps the length
+  for (const card of [fixture("card_stopped_idle"), fixture("card_ended"), null, { components: "x" }]) assert.equal(cardLook(card).header, undefined);
+  const parts = ["-# Lyrics:", "Opening line"];
+  const [shown] = lyricsPanel({} as MusicEnv, 1, ID, look, parts, true) as { components: { type: number; components?: unknown[] }[] }[];
+  assert.deepEqual(shown!.components.map((part) => part.type), [9, 14, 10, 10, 1]); // section, separator, label, text, seek buttons
+  assert.deepEqual(lyricsPanel({} as MusicEnv, 1, ID, {}, parts, false), [{ type: 17, components: [{ type: 10, content: "-# Lyrics:" }, { type: 10, content: "Opening line" }] }]);
+
+  const track = "01234567-abcd-0000-0000-000000000001";
+  const edits: unknown[][] = [];
+  let body: object = { trackId: track, source: "lrclib", instrumental: false, synced: false, lines: [], plain: "Line one\n*Line two*\n" + "x".repeat(4_000) };
+  const { music, pending } = guild(t, () => Response.json(body), {
+    TWO_MUSIC_LYRICS_ENABLED: "1", MUSIC_BOT_APP_1: APP, NNTUNE_API_BASE: "https://nntune.com", NNTUNE_API_KEY: "ntk_fixture_only",
+    MUSIC_BOT: { getByName: () => ({ command: () => Response.json({ current: track, position_ms: 0, duration_ms: 245_000 }) }) } as unknown as MusicEnv["MUSIC_BOT"],
+    DISCORD_FOLLOWUPS: { editLyricsOutcome: async (...args: unknown[]) => (edits.push(args), "success") } as unknown as MusicEnv["DISCORD_FOLLOWUPS"],
+  });
+  await music.lease(GUILD, CHANNEL);
+  await music.cardBegin(1, 1, MARKER);
+  await music.cardSettled(1, 1, MARKER, MESSAGE);
+  let next = 1n;
+  const open = async () => {
+    edits.length = 0;
+    assert.equal(await music.lyricView({ ...PRESS, id: String(BigInt(PRESS_ID) + next++), customId: LYRICS_ID, look }, TOKEN), "success");
+    await Promise.all(pending.splice(0));
+    const [[, , description, components]] = edits as [[string, string, string, [{ components: { content?: string }[] }]]];
+    assert.equal(description, ""); // a container edit carries no embed text
+    return components[0]!.components;
+  };
+  const long = await open();
+  const text = long[3]!.content!;
+  assert.equal(long[2]!.content, "-# Lyrics:");
+  assert.ok(text.startsWith("Line one\n\\*Line two\\*\n") && text.endsWith("…"));
+  assert.ok(look.header!.length + long[2]!.content!.length + text.length <= 4_000, "the message's text stays within Discord's 4,000");
+  body = { trackId: track, source: "lrclib", instrumental: true, synced: false, lines: [], plain: null };
+  assert.equal((await open())[3]!.content, "No lyrics for this song");
 });
 
 test("GuildMusic returns the initial fallback outcome when playback status fails", async (t) => {
@@ -535,7 +582,7 @@ test("GuildMusic returns the initial fallback outcome when playback status fails
   await music.cardSettled(1, 1, MARKER, MESSAGE);
   assert.equal(await music.lyricView({ ...PRESS, customId: LYRICS_ID }, TOKEN), "discord_refusal");
   await Promise.all(pending);
-  assert.deepEqual(edits, [[APP, TOKEN, "Lyrics unavailable right now"]]);
+  assert.deepEqual(edits, [[APP, TOKEN, "Lyrics unavailable right now", undefined]]);
   assert.deepEqual(lookups, []);
 });
 
@@ -571,7 +618,7 @@ test("a live lyrics takedown replaces the original Discord embed and ends the vi
   await music.lease(GUILD, CHANNEL);
   assert.equal(await music.cardBegin(1, 1, MARKER), true);
   await music.cardSettled(1, 1, MARKER, MESSAGE);
-  await music.lyricView({ ...PRESS, customId: LYRICS_ID }, TOKEN);
+  await music.lyricView({ ...PRESS, customId: SYNCED_ID }, TOKEN);
   assert.equal(pending.length, 1);
   await Promise.all(pending);
   assert.deepEqual(requests, [null, '"fixture"']);
