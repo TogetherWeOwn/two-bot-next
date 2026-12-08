@@ -41,7 +41,10 @@ export function emojiInventory(env: MusicEnv, identity: number): Record<string, 
   if (!app || !SNOWFLAKE.test(app) || mapping.length > 8192) return {};
   try {
     const inventory = JSON.parse(mapping)?.[app];
-    if (inventory && typeof inventory === "object" && !Array.isArray(inventory)) return inventory;
+    if (inventory && typeof inventory === "object" && !Array.isArray(inventory)) {
+      return Object.fromEntries(Object.entries(inventory as Record<string, unknown>)
+        .filter((entry): entry is [string, string] => typeof entry[1] === "string" && SNOWFLAKE.test(entry[1])));
+    }
   } catch { /* use labels */ }
   return {};
 }
