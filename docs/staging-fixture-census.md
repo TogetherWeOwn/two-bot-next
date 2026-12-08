@@ -81,10 +81,8 @@ the pinned staging host/database/branch, `SET ROLE two_bot_migrator_ro`
 before each `READ ONLY` transaction, statement and lock timeouts, and
 fixed-vocabulary failures that never echo psql output. The E/F evidence
 transaction additionally uses `REPEATABLE READ` for a shared snapshot.
-The workflow shape is pinned by `scripts/ci/test_workflows.py`
-(`staging_fixture_census_errors`): dispatch-only with no inputs,
-main-only, the `staging-migrate-plan` environment binding, log only
-with no artifact, and the exact `fixture-scope` command.
+The workflow is dispatch-only with no inputs, main-only, bound to the
+`staging-migrate-plan` environment, and logs only (no artifact).
 
 Do not dispatch until the security review for the fixture queries is
 recorded. The offline suite (`scripts/ci/test_staging_retention_census.py`)
