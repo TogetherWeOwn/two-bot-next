@@ -220,6 +220,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       "CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, autoplay INTEGER NOT NULL, accent TEXT NOT NULL)",
       "INSERT OR IGNORE INTO settings (id, autoplay, accent) VALUES (1, 0, 'state')",
       "CREATE TABLE IF NOT EXISTS autoplay_turn (id INTEGER PRIMARY KEY, identity INTEGER NOT NULL, epoch INTEGER NOT NULL, attempt TEXT NOT NULL, expires INTEGER NOT NULL)",
+      // Live plays started per UTC day and member; only today's rows are kept.
+      "CREATE TABLE IF NOT EXISTS live_plays (day INTEGER NOT NULL, member TEXT NOT NULL, used INTEGER NOT NULL, PRIMARY KEY (day, member))",
     ]) this.sql.exec(ddl);
     if (!this.#rows("SELECT name FROM pragma_table_info('settings') WHERE name = 'revision'").length) {
       this.sql.exec("ALTER TABLE settings ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
@@ -585,6 +587,25 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return first;
   }
 
+  /** Every player holds another channel's live lease, so this channel cannot get one. */
+  #poolFull(pool: number, channel: string): boolean {
+    const { occupied } = this.sql.exec<{ occupied: number }>(
+      `SELECT count(*) AS occupied FROM slots WHERE identity <= ? AND channel IS NOT NULL
+         AND expires > ? AND stopping = 0 AND NOT EXISTS (SELECT 1 FROM slots WHERE channel = ?)`,
+      pool, Date.now(), channel).one();
+    return occupied === pool;
+  }
+
+  #liveUsed(member: string): number {
+    return this.#rows<{ used: number }>("SELECT used FROM live_plays WHERE day = ? AND member = ?", Math.floor(Date.now() / DAY), member)[0]?.used ?? 0;
+  }
+
+  #countLive(member: string) {
+    const day = Math.floor(Date.now() / DAY);
+    this.sql.exec("DELETE FROM live_plays WHERE day < ?", day);
+    this.sql.exec("INSERT INTO live_plays (day, member, used) VALUES (?, ?, 1) ON CONFLICT (day, member) DO UPDATE SET used = used + 1", day, member);
+  }
+
   async #play(body: Uint8Array): Promise<Response> {
     const headers = { "cache-control": "no-store" };
     const reply = (status: number) => new Response(null, { status, headers });
@@ -592,11 +613,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)); }
     catch { return reply(400); }
     const { guild_id: guild, channel_id: channel, member_id: member, recording_mbid: recording, expires_at_ms: expires,
-      play_next = false, live = false, requested_at_ms, ...extra } = data ?? {};
+      play_next = false, live = false, live_limit, requested_at_ms, ...extra } = data ?? {};
     if (typeof guild !== "string" || guild !== this.env.MUSIC_GUILD_ID || !SNOWFLAKE.test(guild)
       || typeof channel !== "string" || !SNOWFLAKE.test(channel) || typeof member !== "string" || !SNOWFLAKE.test(member)
       || typeof recording !== "string" || !RECORDING.test(recording)
       || typeof play_next !== "boolean" || typeof live !== "boolean" || Object.keys(extra).length
+      || (live_limit !== undefined && (!live || !Number.isSafeInteger(live_limit) || live_limit < 0 || live_limit > 1_000))
       || (requested_at_ms !== undefined && (!Number.isSafeInteger(requested_at_ms) || requested_at_ms < Number(DISCORD_EPOCH)
         || requested_at_ms > Date.now() + 5_000))
       || !Number.isSafeInteger(expires) || expires > Date.now() + PLAY_WINDOW_MS) return reply(400);
@@ -607,6 +629,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       let duration: number | undefined;
       let fetching: LiveHint | undefined;
       if (live) {
+        // NNTune charges the request, so a full pool or a spent day is answered before it is made.
+        if (this.#poolFull(pool, channel)) return Response.json({ kind: "pool_busy" }, { headers });
+        if (live_limit !== undefined && this.#liveUsed(member) >= live_limit) return Response.json({ kind: "live_limit" }, { headers });
         // The relay strips 4xx bodies, so a miss or a spent allowance answers as 200 kinds.
         const answer = await requestLive(this.env, recording, Math.min(8_000, expires - Date.now()));
         if (!("track" in answer)) {
@@ -624,13 +649,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       const grant = await this.lease(guild, channel);
       if ("busy" in grant) {
         // Confirm capacity after allocation: expired, stopping and draining leases can also deny a grant.
-        const now = Date.now();
-        const { occupied } = this.sql.exec<{ occupied: number }>(
-          `SELECT count(*) AS occupied FROM slots WHERE identity <= ? AND channel IS NOT NULL
-             AND expires > ? AND stopping = 0 AND NOT EXISTS (SELECT 1 FROM slots WHERE channel = ?)`,
-          pool, now, channel).one();
         // The relay strips 4xx bodies. Only 204 acknowledges an enqueue.
-        if (occupied === pool && expires > now) return Response.json({ kind: "pool_busy" }, { headers });
+        if (this.#poolFull(pool, channel) && expires > Date.now()) return Response.json({ kind: "pool_busy" }, { headers });
         return reply(409);
       }
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE identity = ? AND channel = ? AND epoch = ? AND expires > ? AND stopping = 0",
@@ -638,7 +658,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       if (!slot) return reply(409);
       const result = await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration,
         Math.min(expires, slot.expires!), play_next, requested_at_ms, fetching);
-      if (result === 204 && fetching) return Response.json({ kind: "live_started" }, { headers });
+      if (result === 204 && fetching) {
+        this.#countLive(member);
+        return Response.json({ kind: "live_started" }, { headers });
+      }
       return result === "already_queued" ? Response.json({ kind: result }, { headers }) : reply(result);
     } catch { return reply(503); }
   }

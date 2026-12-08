@@ -28,11 +28,14 @@ function signed(body: string, { target = TARGET, time = NOW, key = KEY } = {}) {
   });
 }
 
-function setup(t: TestContext, overrides: Partial<MusicEnv> = {}, { legacyRadio = false, now = () => NOW * 1000 } = {}) {
-  const db = new DatabaseSync(":memory:");
+function setup(t: TestContext, overrides: Partial<MusicEnv> = {}, { legacyRadio = false, now = () => NOW * 1000, shared = undefined as DatabaseSync | undefined } = {}) {
+  // A `shared` database and its clock belong to the caller, so one fixture can restart the object over the same storage.
+  const db = shared ?? new DatabaseSync(":memory:");
   if (legacyRadio) db.exec("CREATE TABLE settings (id INTEGER PRIMARY KEY, autoplay INTEGER NOT NULL, accent TEXT NOT NULL); INSERT INTO settings VALUES (1, 1, 'cover')");
-  t.after(() => db.close());
-  t.mock.method(Date, "now", now);
+  if (!shared) {
+    t.after(() => db.close());
+    t.mock.method(Date, "now", now);
+  }
   const storage = {
     sql: { exec: (query: string, ...args: (string | number | null)[]) => {
       const rows = db.prepare(query).all(...args);
@@ -102,23 +105,28 @@ function playFixture(t: TestContext) {
   let stopConfirmed = false;
   const enqueue = t.mock.fn((_room: { identity: number; epoch: number }) => enqueueStatus);
   const stop = t.mock.fn((_epoch: number) => stopConfirmed);
-  const music = setup(t, {
+  const database = new DatabaseSync(":memory:");
+  t.after(() => database.close());
+  t.mock.method(Date, "now", () => now);
+  const build = () => setup(t, {
     MUSIC_POOL_SIZE: "2", NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
     NNTUNE_API_KEY: "ntk_fixture", MUSIC_BOT: { getByName: () => ({ enqueue, stopAndConfirm: stop }) } as never,
-  }, { now: () => now });
+  }, { shared: database });
+  let music = build();
   const env = (music as unknown as { env: MusicEnv }).env;
   const control = new MusicControl({} as ExecutionContext, {
     MUSIC_GUILD_ID: GUILD, GUILD_MUSIC: { getByName: () => music },
   } as never);
   const metadata = t.mock.method(globalThis, "fetch", async () =>
     Response.json({ mbid: recording_mbid, title: "Title", artist: "Artist", duration_ms: 1000 }));
-  const play = (channel_id: string, play_next = false, key = KEY, live = false) => {
+  const play = (channel_id: string, play_next = false, key = KEY, live = false, live_limit?: number) => {
     const body = JSON.stringify({ guild_id: GUILD, channel_id, member_id, recording_mbid, play_next, expires_at_ms: now + 50_000,
-      ...(live && { live }) });
+      ...(live && { live }), ...(live_limit !== undefined && { live_limit }) });
     const request = signed(body, { key, target: PLAY_ROUTE, time: Math.floor(now / 1000) });
     return forwardControl(request, control as unknown as Fetcher, "https://two-music.internal");
   };
   return { first, second, third, play, enqueue, stop, env, metadata,
+    restart: () => { music = build(); },
     advance: (ms: number) => { now += ms; },
     setEnqueueStatus: (status: number) => { enqueueStatus = status; },
     confirmStop: () => { stopConfirmed = true; },
@@ -154,6 +162,40 @@ test("a live play asks NNTune first and answers only fixed kinds", async (t) => 
   assert.equal((await play(first, false, KEY, true)).status, 204);
   assert.equal(enqueue.mock.calls[1]!.arguments[7], undefined);
   assert.equal(stop.mock.callCount(), 0);
+});
+
+test("a live play with every player busy never spends an NNTune request", async (t) => {
+  const { first, second, third, play, enqueue, metadata } = playFixture(t);
+  assert.equal((await play(first)).status, 204);
+  assert.equal((await play(second)).status, 204);
+  const requests = () => metadata.mock.calls.filter((call) => String((call.arguments[0] as URL).href).endsWith("/v1/live-requests")).length;
+  const response = await play(third, false, KEY, true);
+  assert.equal(await response.text(), '{"kind":"pool_busy"}');
+  assert.equal(requests(), 0);
+  assert.equal(enqueue.mock.callCount(), 2);
+});
+
+test("a live play stops at the member's daily limit, which survives a restart and resets each UTC day", async (t) => {
+  const { first, play, metadata, restart, advance } = playFixture(t);
+  const mbid = "10000000-0000-4000-8000-000000000001";
+  advance((86_400 - (NOW % 86_400) - 30) * 1000); // thirty seconds before UTC midnight
+  metadata.mock.mockImplementation(async () => Response.json({ status: "live", track: { id: mbid, title: "Title", artist: "Artist", duration_ms: 2000 } }));
+  const kind = async (limit: number) => ((await (await play(first, false, KEY, true, limit)).json()) as { kind: string }).kind;
+  assert.equal(await kind(2), "live_started");
+  assert.equal(await kind(2), "live_started");
+  const asked = metadata.mock.callCount();
+  assert.equal(await kind(2), "live_limit");
+  assert.equal(metadata.mock.callCount(), asked, "a spent day asks NNTune for nothing");
+  restart();
+  assert.equal(await kind(2), "live_limit");
+  assert.equal(await kind(3), "live_started");
+  advance(60_000);
+  assert.equal(await kind(1), "live_started");
+  for (const live_limit of [-1, 1.5, 1001, "2"]) {
+    const response = await play(first, false, KEY, true, live_limit as number);
+    assert.equal(response.status, 400);
+  }
+  assert.equal((await play(first, false, KEY, false, 2)).status, 400, "a limit belongs to a live play");
 });
 
 test("the signed play relay returns only a fixed capacity outcome for a full pool", async (t) => {
