@@ -114,9 +114,14 @@ proven when Cloudflare serves that run's upload, tagged with the SHA, at 100%
 with the committed pool (`music-deploy.py live`). Disable the workflow to stop
 automatic releases.
 
-A release replaces the container, which ends any song playing: the queue lives
-in the container's memory, so members run `/play` again. Prefer a quiet moment
-for a hand release; the auto path does not wait for one.
+A release replaces the container, which interrupts any song playing. The player
+saves its session to the Worker, and the Worker restores it in the same voice
+channel when someone is still listening, without a member command; the log line
+is `music_session_restored`, with the milliseconds since the old player was
+released. A drain (pool 0) discards saves instead. A release whose old image
+cannot save (a rollback past this feature) loses the queue, so members run
+`/play` again. Prefer a quiet moment for a hand release; the auto path does not
+wait for one.
 
 ## Migration rules
 

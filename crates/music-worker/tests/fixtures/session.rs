@@ -1556,3 +1556,70 @@ async fn card_queue_view_pages_in_place_and_closes() {
     press("queue").await.unwrap();
     assert_eq!(page(), None);
 }
+
+#[test]
+fn a_replacement_player_carries_the_queue_order_position_and_pause() {
+    let id = |n: u8| format!("10000000-0000-4000-8000-{n:012x}");
+    let enqueue = |session: &mut Session, n, requester: &str| {
+        let body = json!({"action": "enqueue", "recording_mbid": id(n), "duration_ms": 60_000,
+            "requester": requester, "requested_at_ms": 1420070400000_u64});
+        session
+            .apply(serde_json::from_value(body).unwrap())
+            .unwrap();
+    };
+    let restore = |session: &mut Session, saved: &str| {
+        session
+            .restore(serde_json::from_str(saved).unwrap())
+            .unwrap();
+    };
+    let order = |session: &Session| {
+        session
+            .queue
+            .current()
+            .into_iter()
+            .chain(session.queue.upcoming())
+            .map(|track| track.recording_mbid.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut old = Session::new();
+    old.opened_ms = 1_000;
+    for n in 1..=3 {
+        enqueue(&mut old, n, "987654321098765432");
+    }
+    enqueue(&mut old, 4, REQUESTER);
+    old.apply(Control::Seek { seconds: 42 }).unwrap();
+    old.apply(Control::Loop {
+        mode: LoopMode::Queue,
+    })
+    .unwrap();
+    old.apply(Control::Pause).unwrap();
+    let saved = serde_json::to_string(&old.resume_point().unwrap()).unwrap();
+
+    let mut new = Session::new();
+    restore(&mut new, &saved);
+    // A retried restore adds nothing.
+    restore(&mut new, &saved);
+    assert_eq!(order(&new), order(&old));
+    assert_eq!(new.queue.position(), Some(Duration::from_secs(42)));
+    assert!(new.paused && new.opened_ms == 1_000);
+    assert_eq!(new.queue.loop_mode(), LoopMode::Queue);
+    assert_eq!(
+        new.queue.upcoming_requesters().collect::<Vec<_>>(),
+        old.queue.upcoming_requesters().collect::<Vec<_>>()
+    );
+    // The interrupted song is already in the server's history.
+    let (sender, mut reports) = mpsc::channel(1);
+    let mut reporter = PlaybackReports::new(sender, true);
+    reporter.observe(0, &new, &Frame::Audio(vec![1]));
+    reporter.observe(1, &new, &Frame::Idle);
+    assert!(reports.try_recv().unwrap().history.is_none());
+
+    let mut asked_first = Session::new();
+    enqueue(&mut asked_first, 9, REQUESTER);
+    restore(&mut asked_first, &saved);
+    assert_eq!(order(&asked_first)[0], id(9));
+    assert_eq!(order(&asked_first)[1..], order(&old));
+
+    old.apply(Control::Stop).unwrap();
+    assert!(old.resume_point().is_none());
+}

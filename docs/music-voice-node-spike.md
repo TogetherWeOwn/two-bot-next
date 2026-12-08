@@ -441,6 +441,25 @@ publishers refresh the guild accent on their next 30-second heartbeat.
   verified exit, plus the DO billable-duration measurement, once the staging
   worker image and Container config land.
 
+### Resume after a replacement
+
+A release replaces the container, so the queue must outlive the process. The
+player posts its session to `music.internal/resume` every 5 s and once more on
+SIGTERM. The save is restored only if it outlives its player: a player that
+ends on purpose says `ended`, and a drain discards. Periodic saves also cover a
+crash or a SIGKILL, where no last word is sent.
+
+- New Worker code goes live before the old container is replaced, and either
+  side may be a release older after a rollback. A field added to the save needs
+  a default, and the Worker passes the save through unread.
+- A replaced player says `replaced` after leaving voice, and the Worker ends the
+  lease then rather than waiting for the process to exit.
+- The Worker restores only when two-bot confirms a listener; an unverifiable
+  answer is retried until the save goes stale. A restored session keeps its
+  original open time, so members erased during it stay hidden.
+- A restored song is not recorded in history a second time, and a restore that
+  dies within a minute is not restored again.
+
 ### Card cleanup and guild settings (Phase 5a.1b)
 
 - A live lease records its card's marker with `GuildMusic` before the create
@@ -450,7 +469,8 @@ publishers refresh the guild accent on their next 30-second heartbeat.
   A delivered ended card is the exception: its record also holds up to 10 song
   IDs and lengths (no member data), so it stays 10 minutes for Restore queue,
   Autoplay favorites and Join my voice, or until a new card starts in the
-  channel or one of its buttons succeeds. A card is this bot's message with a `twm:<marker>:<revision>:<action>`
+  channel or one of its buttons succeeds. A session that is about to be restored
+  gets no buttons. A card is this bot's message with a `twm:<marker>:<revision>:<action>`
   button. A recorded ID is deleted only after reading it back as the card.
   Then every copy found in history from the create boundary is deleted. The
   record is retired only after two separate passes that the bot could read

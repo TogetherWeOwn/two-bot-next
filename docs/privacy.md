@@ -32,7 +32,13 @@ are outside this implementation's scope.
   similar or radio) and, when permitted, the queue requester's Discord ID.
   Retention deletes plays older than 90 days, and reads enforce the same limit.
   `/privacy delete`, operator erasure and leaving remove the member's plays.
-  Clear history and guild purge remove the guild's plays. The live queue stays in memory.
+  Clear history and guild purge remove the guild's plays.
+- The live queue is held in the player's memory. So that a release can bring it
+  back, the Music Worker's Durable Object keeps one copy per live session: song
+  IDs and lengths, position, loop, shuffle and pause state, the voice channel ID
+  and requesters' Discord IDs. A playing player overwrites it every 5 seconds.
+  It is deleted when the session ends or the queue has been restored, and no
+  later than about 3 minutes after the player stops saving.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions

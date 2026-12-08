@@ -16,7 +16,7 @@ pub struct Track {
 }
 
 /// What the card shows for a track NNTune is still fetching and cannot describe yet.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct LiveHint {
     pub title: String,
     pub artist: String,
@@ -45,6 +45,65 @@ pub enum AddError {
     TrackLength,
     AlreadyQueued,
     MemberCap,
+}
+
+/// A queue as a replacement player rebuilds it. The next release restores this one's save,
+/// so a field added later needs `#[serde(default)]`.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct SavedQueue {
+    current: Option<SavedEntry>,
+    position_ms: u64,
+    upcoming: Vec<SavedEntry>,
+    loop_mode: LoopMode,
+    shuffle: bool,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct SavedEntry {
+    recording_mbid: String,
+    duration_ms: u64,
+    // A string: the Worker carries the save as JSON, where a snowflake number loses digits.
+    requester: Option<String>,
+    priority: bool,
+    requested_at_ms: Option<u64>,
+    live: Option<LiveHint>,
+}
+
+impl SavedQueue {
+    pub fn recordings(&self) -> impl Iterator<Item = &str> {
+        self.current
+            .iter()
+            .chain(&self.upcoming)
+            .map(|entry| entry.recording_mbid.as_str())
+    }
+}
+
+impl From<&Entry> for SavedEntry {
+    fn from(entry: &Entry) -> Self {
+        Self {
+            recording_mbid: entry.track.recording_mbid.clone(),
+            duration_ms: u64::try_from(entry.track.duration.as_millis()).unwrap_or(u64::MAX),
+            requester: entry.requester.map(|id| id.to_string()),
+            priority: entry.priority,
+            requested_at_ms: entry.requested_at_ms,
+            live: entry.live.as_deref().cloned(),
+        }
+    }
+}
+
+impl From<SavedEntry> for Entry {
+    fn from(saved: SavedEntry) -> Self {
+        Self {
+            track: Arc::new(Track {
+                recording_mbid: saved.recording_mbid,
+                duration: Duration::from_millis(saved.duration_ms),
+            }),
+            requester: saved.requester.and_then(|id| id.parse().ok()),
+            priority: saved.priority,
+            requested_at_ms: saved.requested_at_ms,
+            live: saved.live.map(Arc::new),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -361,6 +420,43 @@ impl Queue {
             self.upcoming.push_front(interrupted);
         }
         Some(self.start(entry))
+    }
+
+    /// Nothing when there is no song to bring back.
+    pub fn save(&self) -> Option<SavedQueue> {
+        (self.current.is_some() || !self.upcoming.is_empty()).then(|| SavedQueue {
+            current: self.current.as_ref().map(SavedEntry::from),
+            position_ms: u64::try_from(self.position.as_millis()).unwrap_or(u64::MAX),
+            upcoming: self.upcoming.iter().map(SavedEntry::from).collect(),
+            loop_mode: self.loop_mode,
+            shuffle: self.shuffle_enabled,
+        })
+    }
+
+    /// Rebuild a saved queue, keeping its order and the playing song's position.
+    /// A song queued before the restore arrived keeps playing, ahead of the saved ones.
+    pub fn restore(&mut self, saved: SavedQueue, max_upcoming: usize) {
+        let entries =
+            |list: Vec<SavedEntry>| list.into_iter().map(Entry::from).collect::<VecDeque<_>>();
+        let current = saved.current.map(Entry::from);
+        let mut upcoming = entries(saved.upcoming);
+        let fits = |entry: &Entry| self.check_length(&entry.track).is_ok();
+        upcoming.retain(fits);
+        let current = current.filter(fits);
+        if self.current.is_some() || !self.upcoming.is_empty() {
+            self.upcoming.extend(current.into_iter().chain(upcoming));
+        } else {
+            self.loop_mode = saved.loop_mode;
+            self.shuffle_enabled = saved.shuffle;
+            self.upcoming = upcoming;
+            if let Some(entry) = current {
+                let position = Duration::from_millis(saved.position_ms).min(entry.track.duration);
+                self.start(entry);
+                self.position = position;
+            }
+        }
+        self.upcoming.truncate(max_upcoming);
+        self.bump();
     }
 
     pub fn autoplay_revision(&self) -> Option<u64> {
