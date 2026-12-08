@@ -6,9 +6,7 @@ name: voice-synthetic
 # creator, owner grants, status line, delete after leaving), so no human has to
 # join to verify temp voice. Staging only; the script refuses any other guild.
 #
-# When it runs:
-#   - when called from voice-rest-measurement.yml;
-#   - by hand.
+# It runs by hand.
 # On pull requests only the offline suite runs, and only when voice inputs
 # change (ci.yml): a PR's code is not on staging yet.
 #

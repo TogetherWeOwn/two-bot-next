@@ -74,11 +74,10 @@ the narrowed read-only page.
   (`crates/bot/src/privacy_command.rs:42`); the staging verify read publishes
   only that label plus `operator:fixture-check` and fails closed on any other
   (`docs/privacy.md:249`).
-- The existing PII-safe read pattern is the `staging-privacy-verify-read`
-  workflow (`.github/workflows/staging-privacy-verify-read.yml`): `COUNT(*)`
-  projections only, plus capped receipt rows under a closed actor allowlist, with
-  member and guild pins never reaching the artifact, log or summary
-  (`docs/privacy.md:209-255`). The dashboard aggregate read (W2) must meet at
+- The PII-safe read pattern to follow is the retired `staging-privacy-verify-read`
+  workflow's: `COUNT(*)` projections only, plus capped receipt rows under a
+  closed actor allowlist, with member and guild pins never reaching the
+  artifact, log or summary. The dashboard aggregate read (W2) must meet at
   least this bar; this proposal goes further — counts only, no actor labels in
   the browser at all.
 
@@ -489,9 +488,8 @@ Cut-ready future slices (each one day or less, none started by this spec):
 | `PV-S5` single-family edit | One toggle edits with two-step confirm, dry-run and CAS retry, passing PV-F03–F05 and PV-F08; other families stay read-only |
 | `PV-S6` residual disclosure | Page copy and runbook link cover every residual and lag bound; PV-F04 interplay fixtures pass on disposable DB |
 
-No-build alternative: keep `/privacy status` plus the operator-runbook
-`staging-privacy-verify-read` counts as the only posture surfaces, and do not
-ship a dashboard page. Choose this if W1/W2/W3 cannot be proved, if any slice
+No-build alternative: keep `/privacy status` as the only posture surface, and
+do not ship a dashboard page. Choose this if W1/W2/W3 cannot be proved, if any slice
 would expose a member ID to reach the browser, or if intent is not recorded.
 
 Bind the CEO intent-alignment request to the exact task-document revision,

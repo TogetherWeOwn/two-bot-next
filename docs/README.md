@@ -248,7 +248,6 @@
 - [Attendance](attendance.md)
 - [E2E matrix](staging-e2e-command-matrix.md)
 - [E2E log](staging-e2e-run-record.md)
-- [Census](staging-fixture-census.md)
 - [Health](staging-health-contract-probe.md)
 - [Claim](staging-migrate-claim.md)
 - [0481 recovery](staging-0481-recovery.md)

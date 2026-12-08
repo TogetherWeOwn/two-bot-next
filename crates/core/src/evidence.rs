@@ -535,7 +535,7 @@ pub struct ExpectedInput {
     pub reason: Option<String>,
 }
 
-/// One sanitized staging row from the staging-events-read workflow:
+/// One sanitized staging row:
 /// `{ordinal, event_type, recorded_at}` where `event_type` is the legacy
 /// wire string (e.g. `member_join`). There are deliberately no idempotency
 /// keys and no guild/member/channel/message IDs here; unknown fields are
@@ -549,7 +549,7 @@ pub struct SanitizedRow {
     pub recorded_at: String,
 }
 
-/// Sanitized rows artifact envelope from the staging-events-read workflow:
+/// Sanitized rows artifact envelope:
 /// `{rows: [...], truncated}`. A bare array is also accepted and reads as
 /// one untruncated row list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

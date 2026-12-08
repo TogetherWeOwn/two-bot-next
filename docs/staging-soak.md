@@ -64,10 +64,10 @@ That check includes the 61st returned truncation witness; the artifact validator
 also checks real, ordered window bounds (at most 15 minutes) and every kept row.
 Rows retain SQL ID order, not chronological order. Zero rows are a valid read,
 not proof of zero loss; more than 60 rows retains `truncated: true` and UNKNOWN
-coverage. The offline acceptance matrix is
-`scripts/test_staging_events_read_acceptance.py`. Passing it proves this bounded
-contract only: it neither authorizes a new live read nor closes the four-family,
-ACTIVE-hour or one-minute-sample evidence gaps above.
+coverage. Passing the offline
+sanitizer tests proves this bounded contract only: it neither authorizes a new
+live read nor closes the four-family, ACTIVE-hour or one-minute-sample evidence
+gaps above.
 
 ## Deployment interruption and recovery gap
 
