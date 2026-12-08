@@ -5466,6 +5466,37 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn accepted_proxy_is_redacted_in_transport_and_twilight_factory_debug() {
+        let _ = two_bot_testsupport::rustls_provider().install_default();
+        let proxy = "https://fixture-proxy-origin.invalid";
+        let admission = never_send_admission("fixture-token");
+        let transport = HyperTransport::with_admission(
+            "fixture-token".to_owned(),
+            Some(proxy.to_owned()),
+            admission.clone(),
+        )
+        .unwrap();
+        let executor = ActionExecutor::with_admission(
+            "fixture-token".to_owned(),
+            Some(proxy.to_owned()),
+            admission,
+        )
+        .unwrap();
+        for shown in [
+            format!("{transport:?}"),
+            format!("{transport:#?}"),
+            format!("{executor:?}"),
+            format!("{executor:#?}"),
+            format!("{:?}", executor.inner),
+            format!("{:#?}", executor.inner),
+        ] {
+            assert!(!shown.contains("fixture-token"));
+            assert!(!shown.contains("fixture-proxy-origin"));
+        }
+        assert!(transport.url("users/@me").starts_with(proxy));
+    }
+
     fn never_send_admission(token: &str) -> Arc<dyn SendAdmission> {
         Arc::new(NeverSendAdmission(TokenKey::for_bot_token(token).unwrap()))
     }

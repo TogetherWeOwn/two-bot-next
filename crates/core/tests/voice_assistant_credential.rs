@@ -450,3 +450,19 @@ fn credential_key_is_declared_env_only_and_never_dashboard_storable() {
         "settings refusal Debug",
     );
 }
+
+#[test]
+fn credential_bearing_endpoint_never_appears_in_debug() {
+    // TA-02 wraps credential-bearing endpoints themselves in `Secret<T>`: a
+    // sentinel carried in the endpoint path must not render. Refusing such
+    // an endpoint outright also satisfies this test.
+    let endpoint = format!("https://example.invalid/{URL_PATH}/v1/chat/completions");
+    let map = vars(&[
+        (ENDPOINT_KEY, &endpoint),
+        (MODEL_KEY, "example-model"),
+        (CREDENTIAL_KEY, CREDENTIAL),
+    ]);
+    if let Some(config) = AssistantConfig::from_map(&map) {
+        assert_debug_clean(&config, &[CREDENTIAL, URL_PATH]);
+    }
+}
