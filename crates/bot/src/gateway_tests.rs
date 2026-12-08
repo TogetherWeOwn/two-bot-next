@@ -796,6 +796,13 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
             "roles":[],"pending":false
         }})
     };
+    let voice = |sequence, channel: Option<&str>| {
+        json!({"op":0,"s":sequence,"t":"VOICE_STATE_UPDATE","d":{
+            "guild_id":"3333","user_id":"87","channel_id":channel,"session_id":"fixture",
+            "deaf":false,"mute":false,"self_deaf":false,"self_mute":false,
+            "self_video":false,"suppress":false
+        }})
+    };
     let mut mock = MockGateway::scripted_with_dispatches(
         false,
         false,
@@ -808,6 +815,8 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
             add(6, GUILD, "83"),
             remove(7, GUILD, "84"),
             update(8, GUILD, "86"),
+            voice(9, Some("900")),
+            voice(10, None),
         ],
     )
     .await;
@@ -820,7 +829,7 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
     .with_subscriber(subscriber)
     .await;
     assert_eq!(mock.authentication().await["op"], 2);
-    wait_sequence(&db.store, 8).await;
+    wait_sequence(&db.store, 10).await;
     wait_connected(&state).await;
     let bots: Vec<(String, String)> =
         sqlx::query_as("SELECT guild_id, member_id FROM members WHERE is_bot ORDER BY member_id")
