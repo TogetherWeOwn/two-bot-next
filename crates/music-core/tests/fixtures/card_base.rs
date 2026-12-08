@@ -17,24 +17,36 @@ pub const UP_NEXT: [(&str, Option<u64>); 4] = [
     ("Fifth Song", None),
 ];
 
-pub fn emoji(name: &str) -> Option<Emoji> {
-    let id = match name {
-        "nt_playing" => 9001,
-        "nt_playing_still" => 9002,
-        "nt_pause" => 9003,
-        "nt_play" => 9004,
-        "nt_previous" => 9005,
-        "nt_skip" => 9006,
-        "nt_shuffle_on" => 9007,
-        "nt_shuffle_off" => 9010,
-        "nt_loop_track" => 9008,
-        "nt_loop_queue" => 9009,
-        _ => return None,
-    };
-    Some(Emoji {
-        id,
-        animated: name == "nt_playing",
-    })
+/// The icons the card asks for, each with the id 9001 plus its place in this list.
+const ICONS: [&str; 21] = [
+    "NowPlaying",
+    "Pause",
+    "Play",
+    "Previous",
+    "SkipNext",
+    "Stop",
+    "Queue",
+    "Shuffle",
+    "LikedSongsAdded",
+    "Browse",
+    "Settings",
+    "LoopSong",
+    "LoopSongEnabled",
+    "LoopQueue",
+    "ToggledOff",
+    "SeekBack10",
+    "SeekForward30",
+    "PageUp",
+    "PageDown",
+    "Delete",
+    "Autoplay",
+];
+
+pub fn emoji(name: &str) -> Option<u64> {
+    ICONS
+        .iter()
+        .position(|icon| *icon == name)
+        .map(|at| 9001 + at as u64)
 }
 
 pub static PLACEHOLDER_IMAGE: LazyLock<Placeholder> =

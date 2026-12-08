@@ -10,7 +10,7 @@
       "components": [
         {
           "type": 10,
-          "content": "<:nt_playing_still:9002> **Nothing playing**"
+          "content": "<:Stop:9006> **Nothing playing**"
         },
         {
           "type": 10,
@@ -36,9 +36,8 @@
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:previous",
               "disabled": false,
               "emoji": {
-                "id": "9005",
-                "name": "nt_previous",
-                "animated": false
+                "id": "9004",
+                "name": "Previous"
               }
             },
             {
@@ -48,9 +47,8 @@
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:play",
               "disabled": true,
               "emoji": {
-                "id": "9004",
-                "name": "nt_play",
-                "animated": false
+                "id": "9003",
+                "name": "Play"
               }
             },
             {
@@ -60,9 +58,8 @@
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:skip",
               "disabled": true,
               "emoji": {
-                "id": "9006",
-                "name": "nt_skip",
-                "animated": false
+                "id": "9005",
+                "name": "SkipNext"
               }
             },
             {
@@ -70,14 +67,22 @@
               "style": 4,
               "label": "Stop",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:stop",
-              "disabled": false
+              "disabled": false,
+              "emoji": {
+                "id": "9006",
+                "name": "Stop"
+              }
             },
             {
               "type": 2,
               "style": 2,
               "label": "Queue",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:queue",
-              "disabled": true
+              "disabled": true,
+              "emoji": {
+                "id": "9007",
+                "name": "Queue"
+              }
             }
           ]
         },
@@ -91,9 +96,8 @@
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:shuffle",
               "disabled": false,
               "emoji": {
-                "id": "9010",
-                "name": "nt_shuffle_off",
-                "animated": false
+                "id": "9008",
+                "name": "Shuffle"
               }
             },
             {
@@ -101,21 +105,33 @@
               "style": 2,
               "label": "Favorite",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:favorite",
-              "disabled": true
+              "disabled": true,
+              "emoji": {
+                "id": "9009",
+                "name": "LikedSongsAdded"
+              }
             },
             {
               "type": 2,
               "style": 2,
               "label": "Browse",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:browse",
-              "disabled": false
+              "disabled": false,
+              "emoji": {
+                "id": "9010",
+                "name": "Browse"
+              }
             },
             {
               "type": 2,
               "style": 2,
               "label": "Settings",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:settings",
-              "disabled": false
+              "disabled": false,
+              "emoji": {
+                "id": "9011",
+                "name": "Settings"
+              }
             }
           ]
         }

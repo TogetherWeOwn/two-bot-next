@@ -17,12 +17,15 @@ DISCORD_API = "https://discord.com/api/v10"
 TOKEN_ENV = "MUSIC_DISCORD_BOT_TOKEN"
 IMAGE_LIMIT = 256 * 1024
 RESPONSE_LIMIT = 1024 * 1024
-ANIMATED = "nt_playing"
+# The card's icon set, one static PNG each in assets/music-emojis. The names are the
+# application emoji names, so Discord's name rule (2-32 of A-Za-z0-9_) applies to each.
 ASSETS = (
-    "nt_previous", "nt_skip", "nt_play", "nt_pause",
-    "nt_shuffle_off", "nt_shuffle_on", "nt_loop_off", "nt_loop_track",
-    "nt_loop_queue", "nt_favorite", "nt_stop", "nt_queue",
-    ANIMATED, "nt_playing_still",
+    "AddSong", "Artist", "Autoplay", "Browse", "Delete", "LikedSongsAdded", "LoopQueue",
+    "LoopSong", "LoopSongEnabled", "Lyrics", "MyLibrary", "NowPlaying", "PageDown", "PageLeft",
+    "PageRight", "PageUp", "Pause", "Play", "PlayNext", "PlaylistCreateNew", "PlaylistOptions",
+    "Previous", "Private", "Public", "Queue", "Radio", "RadioGTA", "RadioGenres", "RadioLive",
+    "ResetBot", "SeekBack10", "SeekForward30", "Settings", "Shuffle", "SkipNext", "SmartShuffle",
+    "SmartShuffledSong", "Stop", "ToggledOff", "ToggledOn", "TopCharts", "Upgrade",
 )
 
 
@@ -67,9 +70,9 @@ def discord_request(token):
 
 def emoji_record(item, name):
     if (not isinstance(item, dict) or item.get("name") != name
-            or not snowflake(item.get("id")) or item.get("animated") is not (name == ANIMATED)):
+            or not snowflake(item.get("id")) or item.get("animated") is not False):
         raise ProvisionError(f"Discord returned an invalid emoji record for {name}.")
-    return {"id": item["id"], "animated": item["animated"]}
+    return item["id"]
 
 
 def inventory(response):
@@ -89,22 +92,16 @@ def inventory(response):
 
 
 def image_data(asset_dir, name):
-    animated = name == ANIMATED
-    suffix = "gif" if animated else "png"
     try:
-        with (asset_dir / f"{name}.{suffix}").open("rb") as file:
+        with (asset_dir / f"{name}.png").open("rb") as file:
             data = read_with_overflow(file, IMAGE_LIMIT)
     except OSError:
-        raise ProvisionError(f"Could not read {name}.{suffix}.") from None
-    if animated:
-        # GIF logical screen dimensions are little-endian.
-        valid = data[:6] in (b"GIF87a", b"GIF89a") and data[6:10] == b"\x80\x00\x80\x00"
-    else:
-        # A PNG starts with IHDR, whose dimensions are big-endian.
-        valid = data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x80\x00\x00\x00\x80")
+        raise ProvisionError(f"Could not read {name}.png.") from None
+    # A PNG starts with IHDR, whose dimensions are big-endian.
+    valid = data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x80\x00\x00\x00\x80")
     if not valid or len(data) > IMAGE_LIMIT:
-        raise ProvisionError(f"{name}.{suffix} must be a 128 × 128 {suffix.upper()} of at most 256 KiB.")
-    return f"data:image/{suffix};base64,{base64.b64encode(data).decode('ascii')}"
+        raise ProvisionError(f"{name}.png must be a 128 × 128 PNG of at most 256 KiB.")
+    return f"data:image/png;base64,{base64.b64encode(data).decode('ascii')}"
 
 
 def provision(application_id, request, asset_dir=None):

@@ -43,12 +43,12 @@ pub const UNESCAPED: [&str; 6] = [
     "\u{2028}",
     "\u{202e}",
 ];
-/// Shuffle and loop states: the shuffle glyph and the loop option marked as current.
-pub type Mode = (bool, LoopMode, Option<&'static str>, &'static str);
+/// Shuffle and loop states: the loop option marked as current and its icon.
+pub type Mode = (bool, LoopMode, &'static str, &'static str);
 pub const MODES: [Mode; 3] = [
-    (true, LoopMode::Track, Some("nt_shuffle_on"), "loop_track"),
-    (false, LoopMode::Queue, Some("nt_shuffle_off"), "loop_queue"),
-    (false, LoopMode::Off, Some("nt_shuffle_off"), "loop_off"),
+    (true, LoopMode::Track, "LoopSongEnabled", "loop_track"),
+    (false, LoopMode::Queue, "LoopQueue", "loop_queue"),
+    (false, LoopMode::Off, "ToggledOff", "loop_off"),
 ];
 /// Allowed Components V2 child types per parent (0 is the message itself).
 pub fn allowed(parent: u64) -> &'static [u64] {
@@ -60,10 +60,8 @@ pub fn allowed(parent: u64) -> &'static [u64] {
         _ => &[],
     }
 }
-pub const PLAYING_STATUS: &str =
-    "<a:nt_playing:9001> **Playing** in <#481516234000000001>\n-# 4:05";
-pub const PAUSED_STATUS: &str =
-    "<:nt_playing_still:9002> **Paused** in <#481516234000000001>\n-# 2:34 / 4:05";
+pub const PLAYING_STATUS: &str = "<:NowPlaying:9001> **Playing** in <#481516234000000001>\n-# 4:05";
+pub const PAUSED_STATUS: &str = "<:Pause:9002> **Paused** in <#481516234000000001>\n-# 2:34 / 4:05";
 /// Image values NNTune must never return: each is a contract failure.
 pub const MALFORMED: [&str; 30] = [
     "",
@@ -98,7 +96,7 @@ pub const MALFORMED: [&str; 30] = [
     "https://img.nntune.example/\u{e9}.png",
 ];
 
-pub fn no_emoji(_: &str) -> Option<Emoji> {
+pub fn no_emoji(_: &str) -> Option<u64> {
     None
 }
 

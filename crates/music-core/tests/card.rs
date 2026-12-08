@@ -246,20 +246,23 @@ fn one_edit_swaps_play_pause_status_and_accent() {
     let id = |body| toggle(body)["custom_id"].as_str().unwrap().to_owned();
     assert_eq!(id(&playing), format!("twm:{MARKER}:{REVISION}:pause"));
     assert_eq!(id(&paused), format!("twm:{MARKER}:{}:play", REVISION + 1));
-    assert_eq!(toggle(&paused)["emoji"]["name"], "nt_play");
-    for (shuffle, mode, glyph, current) in MODES {
+    assert_eq!(toggle(&paused)["emoji"]["name"], "Play");
+    assert_eq!(toggle(&playing)["emoji"]["name"], "Pause");
+    for (shuffle, mode, icon, current) in MODES {
         (card.shuffle, card.loop_mode) = (shuffle, mode);
         let body = render(&card).body;
         validate(&body, REVISION + 1);
         let row = &parts(&body).last().unwrap()["components"];
         assert_eq!(row[0]["label"], "Shuffle");
         assert_eq!(row[0]["style"], if shuffle { 3 } else { 2 });
-        assert_eq!(row[0]["emoji"]["name"].as_str(), glyph);
+        assert_eq!(row[0]["emoji"]["name"], "Shuffle");
         let menu = &parts(&body)[parts(&body).len() - 2]["components"][0];
         let marked = |o: &&Value| o["description"] == "Current setting";
         let options = menu["options"].as_array().unwrap();
         assert_eq!(options.iter().filter(marked).count(), 1);
-        assert_eq!(options.iter().find(marked).unwrap()["value"], current);
+        let current_option = options.iter().find(marked).unwrap();
+        assert_eq!(current_option["value"], current);
+        assert_eq!(current_option["emoji"]["name"], icon);
     }
     card.status = Status::Stopped;
     assert_eq!(toggle(&render(&card).body)["disabled"], false);

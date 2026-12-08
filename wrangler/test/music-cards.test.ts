@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { addLyricsButton, emojiInventory } from "../src/music/card.ts";
 import { ENDED, ENDED_CARD_MS, GuildMusic, NOT_IN_VOICE, SETTLED_MS, STAFF_ONLY, type MusicEnv } from "../src/music/guild.ts";
 
 const GUILD = "100000000000000001";
@@ -598,4 +599,24 @@ test("a rate-limited read defers the identity's other due cards without another 
   assert.deepEqual(calls.map((call) => call.path), ["/users/@me", `/channels/${CHANNEL}/messages/${ID}`]);
   // Both wait out Retry-After; the skipped card records no failure.
   assert.deepEqual(cards().map((row) => [row.failures, row.due]).sort(), [[0, time.now + 10 * MINUTE], [1, time.now + 10 * MINUTE]]);
+});
+
+test("an identity's icons come only from its own application's inventory, and Lyrics gets its icon", () => {
+  const env = { MUSIC_BOT_APP_1: BOT, MUSIC_BOT_APP_2: OTHER_BOT,
+    MUSIC_APPLICATION_EMOJIS: JSON.stringify({ [BOT]: { Lyrics: "111111111111111111", Play: "111111111111111112" }, [OTHER_BOT]: { Lyrics: "222222222222222221" } }) } as unknown as MusicEnv;
+  assert.deepEqual(emojiInventory(env, 1), { Lyrics: "111111111111111111", Play: "111111111111111112" });
+  assert.deepEqual(emojiInventory(env, 2), { Lyrics: "222222222222222221" });
+  assert.deepEqual(emojiInventory(env, 3), {});
+  const broken = { ...env, MUSIC_APPLICATION_EMOJIS: JSON.stringify({ [BOT]: { Lyrics: 7, Play: "0x1", Stop: "111111111111111112" } }) } as unknown as MusicEnv;
+  assert.deepEqual(emojiInventory(broken, 1), { Stop: "111111111111111112" });
+  assert.deepEqual(emojiInventory({ ...env, MUSIC_APPLICATION_EMOJIS: "[" } as MusicEnv, 1), {});
+  const card = () => ({ components: [{ type: 17, components: [{ type: 1, components: [
+    { type: 2, style: 2, label: "Favorite", disabled: false, custom_id: `twm:${MARKER}:7:favorite` }] }] }] });
+  const lyrics = (body: { components: any[] }) => body.components[0].components[0].components[1];
+  const withIcon = card();
+  addLyricsButton(withIcon, MARKER, emojiInventory(env, 1).Lyrics);
+  assert.deepEqual(lyrics(withIcon), { type: 2, style: 2, label: "Lyrics", custom_id: `twm:${MARKER}:7:lyrics`, emoji: { id: "111111111111111111", name: "Lyrics" } });
+  const labelOnly = card();
+  addLyricsButton(labelOnly, MARKER);
+  assert.equal(lyrics(labelOnly).emoji, undefined);
 });

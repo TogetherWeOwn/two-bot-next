@@ -19,7 +19,7 @@ function restorable(value: unknown): value is Restore {
 export type CardResult = { status: number; after?: string };
 
 /** Add Lyrics beside Favorite, the track-only control on the second row. */
-export function addLyricsButton(body: CardBody, marker: string) {
+export function addLyricsButton(body: CardBody, marker: string, emoji?: string) {
   for (const container of body.components as Component[]) {
     if (container?.type !== 17 || !Array.isArray(container.components)) continue;
     for (const row of container.components) {
@@ -27,10 +27,26 @@ export function addLyricsButton(body: CardBody, marker: string) {
       const favorite = row.components.find((button) => button?.type === 2 && button.disabled === false
         && typeof button.custom_id === "string" && button.custom_id.startsWith(`twm:${marker}:`) && button.custom_id.endsWith(":favorite"));
       if (!favorite) continue;
-      row.components.push({ type: 2, style: 2, label: "Lyrics", custom_id: favorite.custom_id!.replace(/:favorite$/, ":lyrics") });
+      row.components.push({ type: 2, style: 2, label: "Lyrics", custom_id: favorite.custom_id!.replace(/:favorite$/, ":lyrics"),
+        ...(emoji ? { emoji: { id: emoji, name: "Lyrics" } } : {}) });
       return;
     }
   }
+}
+
+/** This identity's application emoji ids by icon name. The Euphony icon set is static, so a name maps to one id. */
+export function emojiInventory(env: MusicEnv, identity: number): Record<string, string> {
+  const app = env[`MUSIC_BOT_APP_${identity}`];
+  const mapping = env.MUSIC_APPLICATION_EMOJIS ?? "";
+  if (!app || !SNOWFLAKE.test(app) || mapping.length > 8192) return {};
+  try {
+    const inventory = JSON.parse(mapping)?.[app];
+    if (inventory && typeof inventory === "object" && !Array.isArray(inventory)) {
+      return Object.fromEntries(Object.entries(inventory as Record<string, unknown>)
+        .filter((entry): entry is [string, string] => typeof entry[1] === "string" && SNOWFLAKE.test(entry[1])));
+    }
+  } catch { /* use labels */ }
+  return {};
 }
 
 export function cardEnv(env: MusicEnv, identity: number) {
@@ -39,15 +55,7 @@ export function cardEnv(env: MusicEnv, identity: number) {
   const placeholder = env.MUSIC_PLACEHOLDER_IMAGE_URL;
   const url = placeholder && placeholder.length <= 2048 ? URL.parse(placeholder) : null;
   const marker = Array.from(crypto.getRandomValues(new Uint8Array(10)), (b) => b.toString(16).padStart(2, "0")).join("");
-  const mapping = env.MUSIC_APPLICATION_EMOJIS ?? "";
-  let emojis = "{}";
-  if (mapping.length <= 8192) {
-    try {
-      const inventory = JSON.parse(mapping)?.[app];
-      if (inventory && typeof inventory === "object" && !Array.isArray(inventory)) emojis = JSON.stringify(inventory);
-    } catch { /* use labels */ }
-  }
-  return { MUSIC_CARD_MARKER: marker, MUSIC_CARD_EMOJIS: emojis,
+  return { MUSIC_CARD_MARKER: marker, MUSIC_CARD_EMOJIS: JSON.stringify(emojiInventory(env, identity)),
     ...(placeholder && url?.protocol === "https:" && !url.username && !url.password ? { MUSIC_PLACEHOLDER_IMAGE_URL: placeholder } : {}) };
 }
 

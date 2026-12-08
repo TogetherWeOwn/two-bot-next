@@ -378,37 +378,36 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
 
 ### Application emojis (Phase 8.3)
 
-The card uses a separate emoji inventory per Discord application. Keep each
-inventory with the application ID as staging identities are renamed for
-production. In the approved rollout window, run this once per identity with
-its bot token injected as `MUSIC_DISCORD_BOT_TOKEN`.
+The card's buttons, status line and menus use Euphony's icon set as Discord
+application emojis, one inventory per application, keyed by icon name (`Play`,
+`Pause`, `SkipNext`, `NowPlaying` and so on). Keep each inventory with the
+application ID as staging identities are renamed for production. When an icon
+is added, run this once per identity with its bot token injected as
+`MUSIC_DISCORD_BOT_TOKEN`.
 
 ```sh
 python3 scripts/provision_music_emojis.py "$application_id" --apply assets/music-emojis
 ```
 
-The [reviewed exports](../assets/music-emojis/) are transparent 128 × 128 PNGs
-plus the animated `nt_playing.gif`, up to 256 KiB each. The GIF moves three
-bars on a fixed baseline and starts on the still indicator's pose. The
-[stencils](../assets/music-emojis/stencils.svg) use the music service's 24-unit transport
-glyphs, round linework and periwinkle accent. Rebuild them with
-`python3 scripts/export_music_emojis.py` using FFmpeg with librsvg and Pillow.
-The tool checks the token's application, creates only missing assets
-and verifies the resulting inventory before emitting the app ID, emoji IDs
-and animation flags as JSON. Run one instance at a time for each application.
-If Discord refuses an upload, fix the cause and rerun. The next run inventories
-the application again before deciding what to upload.
+The [icons](../assets/music-emojis/) are static 128 × 128 PNGs. The Euphony
+brand icon and every other piece of Euphony branding stay out. The tool checks
+the token's application, creates only missing icons and verifies the resulting
+inventory before printing `{application_id: {name: id}}` as JSON. Run one instance at a
+time for each application. If Discord refuses an upload, fix the cause and rerun. The
+next run inventories the application again before deciding what to upload.
 
 Omit `--apply` to verify the inventory before rollout. That mode performs
 reads and exits unsuccessfully if the inventory is incomplete or ambiguous.
 The map contains public IDs. Keep the bot token in the credential channel.
 
 Combine the inventories under their application IDs in
-`MUSIC_APPLICATION_EMOJIS`. Set `MUSIC_PLACEHOLDER_IMAGE_URL` to the approved
+`MUSIC_APPLICATION_EMOJIS` in `wrangler/music.wrangler.toml`. Cloudflare caps a
+variable at 5 KB, so ids stay bare strings. Set `MUSIC_PLACEHOLDER_IMAGE_URL` to the approved
 HTTPS fallback artwork for playback cards. If the setting is absent or invalid,
 cards use available track artwork. Tracks without artwork use text and keep the
 same controls. The Worker passes only the selected application's inventory to
-its playback container. A missing inventory uses button labels. Active
+its playback container. A missing inventory uses button labels, and a card
+Discord refuses is resent once with labels and status text only. Active
 publishers refresh the guild accent on their next 30-second heartbeat.
 
 ### Session leases (Phase 5a.1)
