@@ -279,7 +279,11 @@ test("a replaced player's queue comes back in the same channel with no member co
   assert.equal(await send(SAVE), 204);
   assert.equal(await send("replaced"), 204);
   assert.equal(state.alarm, time.now + RESUME_SETTLE_MS);
+  // The replaced session's ended card must not offer the same songs once they are back.
+  const { sql } = music as unknown as { sql: { exec: (query: string, ...values: unknown[]) => { toArray: () => { restore: unknown }[] } } };
+  sql.exec("INSERT INTO cards (marker, identity, epoch, channel, started, state, ended, restore) VALUES ('m', 1, 1, ?, 0, 'sent', 0, '[]')", A);
   await later();
+  assert.equal(sql.exec("SELECT restore FROM cards").toArray()[0].restore, null);
   assert.deepEqual([started, commands], [[1, 2], [["http://music/restore", SAVE]]]);
   assert.deepEqual(await music.lease(GUILD, A), { identity: 1, epoch: 2 });
   await later(10_000);

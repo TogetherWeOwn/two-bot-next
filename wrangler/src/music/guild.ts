@@ -470,18 +470,27 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if ("busy" in grant) return;
     const status = waiting()
       ? await this.#bot(grant.identity).restore({ guild, channel, ...grant }, state, Date.now() + RESUME_ATTEMPT_MS) : 409;
-    // A member stopped the music meanwhile, or this player can never take the save (an older image after a rollback).
-    if (!waiting() || [400, 404, 410].includes(status)) {
+    // A member stopped the music meanwhile, or the player already stopped.
+    if (!waiting() || status === 410) {
       forget();
       if (await this.#bot(grant.identity).stopAndConfirm(grant.epoch)) await this.release(grant.identity, grant.epoch);
       return;
     }
+    // An older image after a rollback never takes the save. The player stays: a member may have queued on it.
+    if (status === 400 || status === 404) return void forget();
     if (status !== 204) return;
     forget();
     const now = Date.now();
     this.sql.exec(`INSERT INTO resume (identity, epoch, channel, saved, restored) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT (identity, epoch) DO UPDATE SET restored = excluded.restored`, grant.identity, grant.epoch, channel, now, now);
+    await this.#retireEndedCard(channel);
     console.log(JSON.stringify({ event: "music_session_restored", after_ms: now - ended }));
+  }
+
+  /** A new session replaces the channel's ended card, which is deleted on the next alarm. */
+  async #retireEndedCard(channel: string) {
+    if (this.#rows("UPDATE cards SET restore = NULL, due = ? WHERE channel = ? AND restore IS NOT NULL AND ended IS NOT NULL RETURNING marker",
+      Date.now(), channel).length) await this.#arm();
   }
 
   /**
@@ -497,9 +506,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const { lease, total } = this.sql.exec<{ lease: number; total: number }>(
       "SELECT count(*) FILTER (WHERE identity = ? AND epoch = ?) AS lease, count(*) AS total FROM cards WHERE marker != ?", identity, epoch, marker).one();
     if (lease >= CARDS_PER_LEASE || total >= CARD_RECORDS) return false;
-    // A new card replaces the channel's ended one, which is deleted on the next alarm.
-    if (this.#rows("UPDATE cards SET restore = NULL, due = ? WHERE channel = ? AND restore IS NOT NULL AND ended IS NOT NULL RETURNING marker",
-      now, slot.channel).length) await this.#arm();
+    await this.#retireEndedCard(slot.channel!);
     // `started` is the first begin, where a history scan starts; `begun` is the latest, which a create may follow.
     this.sql.exec(`INSERT INTO cards (marker, identity, epoch, channel, started, begun, state) VALUES (?, ?, ?, ?, ?, ?, 'unresolved')
       ON CONFLICT (marker) DO UPDATE SET begun = excluded.begun
@@ -675,7 +682,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     // The queue already coming back is what Restore queue would add a second time.
     if (action === "restore" && this.#waiting(channel)) {
       await this.#restoreFirst(channel, Math.min(press.until, now + RESTORE_WAIT_MS));
-      return { message: `Bringing the queue back in <#${channel}>.` };
+      // Still due, or back (which retired this card). A dropped save leaves the card to restore from.
+      if (this.#waiting(channel) || !kept()) return { message: `Bringing the queue back in <#${channel}>.` };
     }
     // Claimed in one synchronous step, so a second press cannot start it twice.
     const card = kept();
