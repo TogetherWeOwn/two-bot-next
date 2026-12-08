@@ -12,7 +12,8 @@ pub const UP_NEXT: usize = 3;
 /// Four rows with their buttons stay inside Discord's 40-component limit.
 pub const QUEUE_PAGE: usize = 4;
 const TEXT_CHARS: usize = 100;
-const IDLE: &str = "Queue something with `/music play`.";
+const IDLE: &str = "Use `/music play` to add more songs to the queue\n\u{200b}";
+const PLAYER_URL: &str = "https://two.gg/";
 pub const REFUSED: &str =
     "Music is unavailable right now: the music service refused access, so playback has stopped.";
 const MARKDOWN: &str = "\\*_~`|><#[]()-+.:@";
@@ -104,6 +105,8 @@ pub struct Card<'a> {
     pub queue: Option<QueuePage>,
     pub shuffle: bool,
     pub loop_mode: LoopMode,
+    /// The ended card holds a queue to put back.
+    pub restorable: bool,
     pub resumable: bool,
     /// NNTune refused the account key; an empty card shows `REFUSED`, not the idle hint.
     pub refused: bool,
@@ -119,39 +122,39 @@ pub struct Rendered {
 }
 
 pub fn render(card: &Card) -> Rendered {
-    if card.ended {
-        return render_ended(card);
-    }
+    let Some(track) = card.track.as_ref().filter(|_| !card.ended) else {
+        let parts = vec![
+            text(if card.refused { REFUSED } else { IDLE }),
+            json!({"type": 1, "components": idle_buttons(card)}),
+            bottom_row(card),
+        ];
+        return Rendered {
+            body: container(parts, None),
+            art_contract_failure: false,
+        };
+    };
     let mut art_contract_failure = false;
-    let mut accent = None;
-    let mut parts = vec![text(&status_line(card))];
-    let mut cover = None;
-    match &card.track {
-        None => parts.push(text(if card.refused { REFUSED } else { IDLE })),
-        Some(track) => {
-            let details = details(track, card.song);
-            let placeholder = card.placeholder.map(|image| image.0.as_str());
-            let image = match track.art {
-                Art::Absent => placeholder,
-                Art::Returned(url) if https(url) => Some(url),
-                Art::Returned(_) => {
-                    art_contract_failure = true;
-                    None
-                }
-            };
-            if card.accent == Accent::Cover {
-                accent = track.cover_dominant_color.and_then(cover_accent);
-            }
-            cover = image;
-            match image {
-                Some(url) => parts.push(section(details, url)),
-                None => parts.extend(details),
-            }
+    let placeholder = card.placeholder.map(|image| image.0.as_str());
+    let image = match track.art {
+        Art::Absent => placeholder,
+        Art::Returned(url) if https(url) => Some(url),
+        Art::Returned(_) => {
+            art_contract_failure = true;
+            None
         }
+    };
+    let accent = match card.accent {
+        Accent::Cover => track.cover_dominant_color.and_then(cover_accent),
+        Accent::Off => None,
+    };
+    if let Some(page) = card.queue {
+        return render_queue(card, page, track, image, accent, art_contract_failure);
     }
-    let queue = card.queue.filter(|_| card.track.is_some());
-    if let (Some(page), Some(track)) = (queue, &card.track) {
-        return render_queue(card, page, track, cover, accent, art_contract_failure);
+    let details = details(track, card.song);
+    let mut parts = vec![text(&status_line(card, track))];
+    match image {
+        Some(url) => parts.push(section(details, url)),
+        None => parts.extend(details),
     }
     if let (Some(at), Status::Paused) = (card.leaves_at, card.status) {
         let room = card
@@ -193,35 +196,18 @@ fn container(parts: Vec<Value>, accent: Option<u32>) -> Value {
     })
 }
 
-fn render_ended(card: &Card) -> Rendered {
-    let button = |action: &str, asset: &str, label: &str, style: u8| {
-        let id = format!("twm:{}:{}:{action}", card.marker, card.revision);
-        let mut button =
-            json!({"type": 2, "style": style, "label": label, "custom_id": id, "disabled": false});
-        if let Some(emoji) = icon(card, asset) {
-            button["emoji"] = emoji;
-        }
-        button
-    };
-    let songs = match card.song {
-        1 => "1 song played".to_owned(),
-        songs => format!("{songs} songs played"),
-    };
-    let room = card
-        .channel
-        .map_or_else(|| "the voice channel".to_owned(), |id| format!("<#{id}>"));
-    let parts = vec![
-        text(&format!("**Session ended** · {songs}")),
-        text(&format!("The bot left {room}.")),
-        json!({"type": 1, "components": [
-            button("restore", "Queue", "Restore queue", 1),
-            button("autoplay", "Autoplay", "Autoplay favorites", 2),
-            button("join", "Play", "Join my voice", 2),
-        ]}),
-    ];
-    Rendered {
-        body: container(parts, None),
-        art_contract_failure: false,
+/// The idle card's buttons: Disconnect while a player is up, what comes next once the session ended.
+fn idle_buttons(card: &Card) -> Vec<Value> {
+    let labelled =
+        |action, icon, label, style| labelled(button(card, action, icon, label, style), label);
+    match (card.ended, card.restorable) {
+        (false, _) => vec![labelled("stop", "Disconnect", "Disconnect bot", 4)],
+        (true, true) => vec![
+            labelled("autoplay", "Autoplay", "Start Autoplay", 1),
+            labelled("restore", "QueueResume", "Restore Queue", 2),
+            labelled("join", "Join", "Join Voice", 1),
+        ],
+        (true, false) => vec![labelled("join", "Join", "Join Voice", 1)],
     }
 }
 
@@ -234,7 +220,7 @@ fn render_queue(
     accent: Option<u32>,
     art_contract_failure: bool,
 ) -> Rendered {
-    let id = |action: &str| format!("twm:{}:{}:{action}", card.marker, card.revision);
+    let id = |action: &str| id(card, action);
     let nav = |action: &str, asset: Option<&str>, label: &str, off: bool| {
         let mut button = json!({"type": 2, "style": 2, "label": label, "custom_id": id(action), "disabled": off});
         if let Some(emoji) = asset.and_then(|asset| icon(card, asset)) {
@@ -332,45 +318,39 @@ fn cover_accent(raw: &str) -> Option<u32> {
         .flatten()
 }
 
-fn status_line(card: &Card) -> String {
-    let (asset, label) = match (card.status, &card.track) {
-        (Status::Playing, _) => ("NowPlaying", "Playing"),
-        (Status::Paused, _) => ("Pause", "Paused"),
-        (Status::Stopped, Some(_)) => ("Stop", "Stopped"),
-        (Status::Stopped, None) => ("Stop", "Nothing playing"),
+fn status_line(card: &Card, track: &Track) -> String {
+    let (asset, label) = match card.status {
+        Status::Playing => ("NowPlaying", "Playing"),
+        Status::Paused => ("Pause", "Paused"),
+        Status::Stopped => ("Stop", "Stopped"),
     };
     let label = format!("**{label}**");
     let mut line = match (card.emoji)(asset) {
         Some(id) => format!("<:{asset}:{id}> {label}"),
         None => label,
     };
-    if let (Some(channel), true) = (card.channel, card.track.is_some()) {
+    if let Some(channel) = card.channel {
         line += &format!(" in <#{channel}>");
     }
-    if let Some(track) = &card.track {
-        let total = format_duration(track.duration);
-        match card.status {
-            Status::Playing => line += &format!("\n-# {total}"),
-            Status::Paused => {
-                let elapsed = format_duration(card.position.min(track.duration));
-                line += &format!("\n-# {elapsed} / {total}");
-            }
-            Status::Stopped => {}
+    let total = format_duration(track.duration);
+    match card.status {
+        Status::Playing => line += &format!("\n-# {total}"),
+        Status::Paused => {
+            let elapsed = format_duration(card.position.min(track.duration));
+            line += &format!("\n-# {elapsed} / {total}");
         }
+        Status::Stopped => {}
     }
-    if let Some(track) = &card.track {
-        let source = match track.source {
-            Source::Queue => return line,
-            Source::Request { position, member } => requester_tag(position, Some(member)),
-            Source::Autoplay => "Autoplay".to_owned(),
-            Source::Favorites => "Community Radio · from a member's favorites".to_owned(),
-            Source::NamedFavorites(member) => {
-                format!("Community Radio · from <@{member}>'s favorites")
-            }
-        };
-        line += &format!("\n-# {source}");
-    }
-    line
+    let source = match track.source {
+        Source::Queue => return line,
+        Source::Request { position, member } => requester_tag(position, Some(member)),
+        Source::Autoplay => "Autoplay".to_owned(),
+        Source::Favorites => "Community Radio · from a member's favorites".to_owned(),
+        Source::NamedFavorites(member) => {
+            format!("Community Radio · from <@{member}>'s favorites")
+        }
+    };
+    line + &format!("\n-# {source}")
 }
 
 fn up_next_row(position: u64, (row, member): &(&str, Option<u64>)) -> String {
@@ -408,12 +388,11 @@ fn icon(card: &Card, name: &str) -> Option<Value> {
 }
 
 fn controls(card: &Card) -> Vec<Value> {
-    let idle = card.track.is_none();
     let toggle = match card.status {
         Status::Playing => ("pause", "Pause", "Pause", false),
         _ => ("play", "Play", "Play", !card.resumable),
     };
-    let id = |action: &str| format!("twm:{}:{}:{action}", card.marker, card.revision);
+    let id = |action: &str| id(card, action);
     let button = |action, asset, label, style, disabled| {
         let mut button =
             json!({"type": 2, "style": style, "label": label, "custom_id": id(action)});
@@ -484,21 +463,48 @@ fn controls(card: &Card) -> Vec<Value> {
     let mut rows = vec![json!({"type": 1, "components": [
         button("previous", "Previous", "Back", 2, false),
         button(toggle.0, toggle.1, toggle.2, 1, toggle.3),
-        button("skip", "SkipNext", "Skip", 2, idle),
+        button("skip", "SkipNext", "Skip", 2, false),
         button("stop", "Stop", "Stop", 4, false),
-        button("queue", "Queue", "Queue", if card.queue.is_some() { 3 } else { 2 }, idle),
+        button("queue", "Queue", "Queue", if card.queue.is_some() { 3 } else { 2 }, false),
     ]})];
-    if !idle {
-        let menu = json!({"type": 3, "custom_id": id("options"), "placeholder": "Player options", "options": options});
-        rows.push(json!({"type": 1, "components": [menu]}));
-    }
+    let menu = json!({"type": 3, "custom_id": id("options"), "placeholder": "Player options", "options": options});
+    rows.push(json!({"type": 1, "components": [menu]}));
     rows.push(json!({"type": 1, "components": [
         button("shuffle", "Shuffle", "Shuffle", shuffle, false),
-        button("favorite", "LikedSongsAdded", "Favorite", 2, idle),
+        button("favorite", "LikedSongsAdded", "Favorite", 2, false),
         button("browse", "Browse", "Browse", 2, false),
         button("settings", "Settings", "Settings", 2, false),
     ]}));
     rows
+}
+
+fn id(card: &Card, action: &str) -> String {
+    format!("twm:{}:{}:{action}", card.marker, card.revision)
+}
+
+/// An icon button; without the icon it shows `label` so it stays usable.
+fn button(card: &Card, action: &str, icon_name: &str, label: &str, style: u8) -> Value {
+    let mut button = json!({"type": 2, "style": style, "custom_id": id(card, action)});
+    match icon(card, icon_name) {
+        Some(emoji) => button["emoji"] = emoji,
+        None => button["label"] = json!(label),
+    }
+    button
+}
+
+fn labelled(mut button: Value, label: &str) -> Value {
+    button["label"] = json!(label);
+    button
+}
+
+fn bottom_row(card: &Card) -> Value {
+    let player = json!({"type": 2, "style": 5, "label": "Player", "url": PLAYER_URL});
+    json!({"type": 1, "components": [
+        labelled(button(card, "playlists", "MyLibrary", "Playlists", 2), "Playlists"),
+        labelled(button(card, "browse", "Browse", "Browse", 2), "Browse"),
+        player,
+        button(card, "settings", "Settings", "Settings", 2),
+    ]})
 }
 
 fn section(details: Vec<Value>, url: &str) -> Value {
@@ -510,22 +516,37 @@ fn text(content: &str) -> Value {
     json!({"type": 10, "content": content})
 }
 
-/// NNTune and member text is data: one line, bounded, bidi controls dropped (they could reorder
-/// the fixed text around a name), Markdown, mentions and timestamps escaped.
-fn clean(value: &str) -> String {
+/// One line of NNTune text: controls become spaces and bidi controls are dropped (they could
+/// reorder the fixed text around a name).
+fn flat(value: &str) -> String {
+    let bidi = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}'..='\u{200f}');
+    let space = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{61c}');
+    value
+        .chars()
+        .filter(|c| !bidi(*c))
+        .map(|c| if space(c) { ' ' } else { c })
+        .collect()
+}
+
+/// Markdown, mentions and timestamps in member and NNTune text stay text.
+fn escape(line: &str) -> String {
     let mut out = String::new();
-    for (i, c) in value.chars().enumerate() {
-        match c {
-            _ if i == TEXT_CHARS => return out + "…",
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}'..='\u{200f}' => {}
-            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{61c}') => {
-                out.push(' ')
-            }
-            c if MARKDOWN.contains(c) => out.extend(['\\', c]),
-            c => out.push(c),
+    for c in line.chars() {
+        if MARKDOWN.contains(c) {
+            out.push('\\');
         }
+        out.push(c);
     }
     out
+}
+
+/// NNTune and member text is data: one line, bounded, escaped.
+fn clean(value: &str) -> String {
+    let line = flat(value);
+    match line.chars().count() > TEXT_CHARS {
+        true => escape(&line.chars().take(TEXT_CHARS).collect::<String>()) + "…",
+        false => escape(&line),
+    }
 }
 
 /// An absolute HTTPS URL with valid DNS labels and only visible ASCII. The raw value is sent

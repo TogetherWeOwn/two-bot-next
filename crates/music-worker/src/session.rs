@@ -221,8 +221,6 @@ struct Session {
     published_queue: (u64, usize),
     opened: Instant,
     joined: bool,
-    /// Songs started, for the ended card. `play` also counts the queue running out.
-    songs: u64,
     /// What the ended card can restore, taken as the session stops.
     restore: Vec<Arc<Track>>,
     start_to_audio: Option<StartToAudio>,
@@ -281,7 +279,6 @@ impl Session {
                 started.unwrap_or_default().as_secs() + idle_at.as_secs()
             }),
             queued: self.queue.upcoming().len(),
-            songs: self.songs,
             restore: self
                 .restore
                 .iter()
@@ -342,7 +339,6 @@ impl Session {
             published_queue: (0, 0),
             opened: Instant::now(),
             joined: false,
-            songs: 0,
             restore: Vec::new(),
             start_to_audio: None,
             pending_start_play: Arc::new(AtomicU64::new(0)),
@@ -360,7 +356,6 @@ impl Session {
             if start.is_some() { self.play } else { 0 },
             Ordering::Relaxed,
         );
-        self.songs += u64::from(start.is_some());
         self.start_to_audio = start;
     }
 

@@ -51,10 +51,10 @@ test("every control on the real Rust card decodes, and Player options values rea
     assert.equal(refused.json.type, 4); // not a card press: answered as an ended player
   }
   assert.equal(presses.length, 0);
-  for (const action of ["browse", "settings"]) {
+  for (const [action, pointer] of [["browse", /\/music /], ["settings", /\/music /], ["playlists", /isn't available/]] as const) {
     const reply = await send(click({ data: { component_type: 2, custom_id: ID.replace(":pause", `:${action}`) } }));
     assert.equal(reply.json.type, 4);
-    assert.match(reply.json.data.content, /\/music /);
+    assert.match(reply.json.data.content, pointer);
   }
   assert.equal(presses.length, 0);
 });

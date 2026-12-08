@@ -680,7 +680,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (channel === null) return NOT_IN_VOICE;
     // `/music autoplay` is Manage Server only.
     if (action === "autoplay" && !(BigInt(press.permissions) & (ADMINISTRATOR | MANAGE_GUILD))) return STAFF_ONLY;
-    // The queue already coming back is what Restore queue would add a second time.
+    // The queue already coming back is what Restore Queue would add a second time.
     if (action === "restore" && this.#waiting(channel)) {
       await this.#restoreFirst(channel, Math.min(press.until, now + RESTORE_WAIT_MS));
       // Still due, or back (which retired this card). A dropped save leaves the card to restore from.

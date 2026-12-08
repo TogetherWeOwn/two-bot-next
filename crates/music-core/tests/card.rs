@@ -30,8 +30,15 @@ fn validate(body: &Value, revision: u64) {
         let children = node["components"].as_array().map_or(0, Vec::len);
         match node["type"].as_u64().unwrap() {
             1 => assert!((1..=5).contains(&children)),
+            2 if node["style"] == 5 => {
+                assert!(node["url"].as_str().unwrap().starts_with("https://"))
+            }
             2 => {
-                assert!(text("label").chars().count() <= 80);
+                // An icon-only button is fine; without its icon the label keeps it usable.
+                assert!(node.get("emoji").is_some() || !text("label").is_empty());
+                assert!(node["label"]
+                    .as_str()
+                    .is_none_or(|label| label.chars().count() <= 80));
                 let id = text("custom_id");
                 assert!(ACTIONS.contains(&id.strip_prefix(&marker).unwrap()), "{id}");
             }
@@ -148,10 +155,12 @@ fn layouts_match_fixtures_and_discord_limits() {
         ("card_paused_placeholder", Status::Paused, placeholder),
         ("card_playing_malformed", Status::Playing, malformed),
         ("card_stopped_idle", Status::Stopped, None),
+        ("card_ended", Status::Stopped, None),
     ];
     for (name, status, track) in cases {
         let mut card = card(status, track);
         card.resumable = status != Status::Stopped;
+        card.ended = name == "card_ended";
         if status == Status::Paused {
             card.emoji = &no_emoji;
         }
@@ -170,12 +179,35 @@ fn layouts_match_fixtures_and_discord_limits() {
 }
 
 #[test]
+fn an_ended_card_offers_restore_only_with_something_to_restore() {
+    let actions = |restorable| {
+        let mut card = card(Status::Stopped, None);
+        (card.ended, card.restorable) = (true, restorable);
+        let body = render(&card).body;
+        validate(&body, REVISION);
+        let row = parts(&body)[1]["components"].as_array().unwrap().clone();
+        let id = |button: &Value| {
+            button["custom_id"]
+                .as_str()
+                .unwrap()
+                .rsplit(':')
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        row.iter().map(id).collect::<Vec<_>>()
+    };
+    assert_eq!(actions(true), ["autoplay", "restore", "join"]);
+    assert_eq!(actions(false), ["join"]);
+}
+
+#[test]
 fn refused_stopped_card_replaces_the_idle_hint_with_the_notice() {
     let mut card = card(Status::Stopped, None);
     card.refused = true;
     let rendered = render(&card);
     validate(&rendered.body, REVISION);
-    assert_eq!(parts(&rendered.body)[1]["content"], REFUSED);
+    assert_eq!(parts(&rendered.body)[0]["content"], REFUSED);
 }
 
 #[test]

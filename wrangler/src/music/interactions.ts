@@ -7,7 +7,7 @@ import type { FollowupOutcome } from "./discord-followups.ts";
 import { type QueueComponents, queueSelection } from "./history.ts";
 
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|lyrics|browse|settings|top[1-4]|remove[1-4]|restore|autoplay|join)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|lyrics|browse|settings|playlists|top[1-4]|remove[1-4]|restore|autoplay|join)$/;
 // The Player options menu's values are card actions: its `twm:<marker>:<revision>:options` press becomes one.
 const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)options$/;
 const OPTION_VALUES = new Set(["favorite", "loop_off", "loop_track", "loop_queue", "seek_back", "seek_forward"]);
@@ -20,8 +20,10 @@ const SKEW_S = 5 * 60;
 const BODY_LIMIT = 64 * 1024;
 const PERMISSIONS = /^(?:0|[1-9]\d{0,19})$/;
 const EPHEMERAL = 64;
+const NOT_YET = "That isn't available in TWO Music yet.";
 // Card buttons that point at a command instead of acting on the player.
 const INFO: Record<string, string> = {
+  playlists: NOT_YET,
   browse: "Find a song with `/music play`: start typing a title or artist.",
   settings: "Server staff set autoplay, 24/7 and the card colour with `/music autoplay`, `/music 247` and `/music accent`.",
 };
