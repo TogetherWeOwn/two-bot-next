@@ -235,6 +235,28 @@ test("a live play stops at the member's daily limit, which survives a restart an
   assert.equal((await play(first, false, KEY, false, 2)).status, 400, "a limit belongs to a live play");
 });
 
+test("overlapping live plays cannot both spend a member's last one, and a failed one spends nothing", async (t) => {
+  const { first, play, metadata } = playFixture(t);
+  const mbid = "10000000-0000-4000-8000-000000000001";
+  const live = { status: "live", track: { id: mbid, title: "Title", artist: "Artist", duration_ms: 2000 } };
+  // NNTune holds every request until the test releases it.
+  const held: ((answer: Response) => void)[] = [];
+  metadata.mock.mockImplementation(() => new Promise<Response>((resolve) => { held.push(resolve); }));
+  const kind = async (response: Response) => response.status === 200 ? ((await response.json()) as { kind: string }).kind : response.status;
+  const overlap = async (answer: () => Response) => {
+    const outcomes = [0, 1].map(async () => kind(await play(first, false, KEY, true, 1)));
+    // The refused play settles without NNTune; before that, give both the chance to ask.
+    await Promise.race([...outcomes, new Promise((resolve) => setTimeout(resolve, 200))]);
+    const asked = held.length;
+    for (const resolve of held.splice(0)) resolve(answer());
+    return { asked, outcomes: (await Promise.all(outcomes)).sort() };
+  };
+  assert.deepEqual(await overlap(() => new Response(null, { status: 503 })), { asked: 1, outcomes: [503, "live_limit"] });
+  assert.deepEqual(await overlap(() => Response.json({ status: "not_available" })), { asked: 1, outcomes: ["live_limit", "not_available"] });
+  assert.deepEqual(await overlap(() => Response.json(live)), { asked: 1, outcomes: ["live_limit", "live_started"] });
+  assert.equal(await kind(await play(first, false, KEY, true, 1)), "live_limit");
+});
+
 test("the signed play relay returns only a fixed capacity outcome for a full pool", async (t) => {
   const { first, second, third, play, enqueue, stop } = playFixture(t);
   assert.equal((await play(first)).status, 204);

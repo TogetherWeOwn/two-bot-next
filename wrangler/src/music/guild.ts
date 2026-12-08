@@ -219,6 +219,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   protected readonly sql = this.ctx.storage.sql;
   readonly #cardWrites = new Set<string>();
   readonly #lyricViews = new Set<string>();
+  // Live plays still in flight, per member. Each holds one of the day's plays, so overlapping requests cannot both take the last.
+  readonly #livePending = new Map<string, number>();
   readonly #scrobbler: Scrobbler;
   #historyTail: Promise<unknown> = Promise.resolve();
   #switchWriters = 0;
@@ -823,13 +825,17 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (expires <= Date.now()) return reply(408);
     const pool = poolSize(this.env);
     if (!pool || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
+    let holding = false;
     try {
       let duration: number | undefined;
       let fetching: LiveHint | undefined;
       if (live) {
         // NNTune charges the request, so a full pool or a spent day is answered before it is made.
         if (this.#poolFull(pool, channel)) return Response.json({ kind: "pool_busy" }, { headers });
-        if (live_limit !== undefined && this.#liveUsed(member) >= live_limit) return Response.json({ kind: "live_limit" }, { headers });
+        const pending = this.#livePending.get(member) ?? 0;
+        if (live_limit !== undefined && this.#liveUsed(member) + pending >= live_limit) return Response.json({ kind: "live_limit" }, { headers });
+        this.#livePending.set(member, pending + 1);
+        holding = true;
         // The relay strips 4xx bodies, so a miss or a spent allowance answers as 200 kinds.
         const answer = await requestLive(this.env, recording, Math.min(LIVE_REQUEST_TIMEOUT_MS, expires - Date.now()));
         if (!("track" in answer)) {
@@ -864,6 +870,13 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       }
       return result === "already_queued" ? Response.json({ kind: result }, { headers }) : reply(result);
     } catch { return reply(503); }
+    finally {
+      if (holding) {
+        const others = this.#livePending.get(member)! - 1;
+        if (others) this.#livePending.set(member, others);
+        else this.#livePending.delete(member);
+      }
+    }
   }
 
   async #command(body: Uint8Array): Promise<Response> {
