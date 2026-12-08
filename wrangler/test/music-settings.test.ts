@@ -179,6 +179,28 @@ test("a live play asks NNTune first and answers only fixed kinds", async (t) => 
   assert.equal(stop.mock.callCount(), 0);
 });
 
+test("a live play keeps NNTune's own answer when it takes up to 15 s", async (t) => {
+  const { first, play, metadata } = playFixture(t);
+  const budgets = new WeakMap<AbortSignal, number>();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const signal = timeout(ms);
+    budgets.set(signal, ms);
+    return signal;
+  });
+  // NNTune answering after `ms`: the call fails if its own deadline is shorter.
+  const answerAfter = (ms: number) => metadata.mock.mockImplementationOnce(async (_url: URL, init: RequestInit) => {
+    if (ms >= budgets.get(init.signal!)!) throw new DOMException("timed out", "TimeoutError");
+    return Response.json({ status: "not_available" });
+  });
+  answerAfter(12_800);
+  const slow = await play(first, false, KEY, true);
+  assert.equal(slow.status, 200);
+  assert.deepEqual(await slow.json(), { kind: "not_available" });
+  answerAfter(15_000);
+  assert.equal((await play(first, false, KEY, true)).status, 503);
+});
+
 test("a live play with every player busy never spends an NNTune request", async (t) => {
   const { first, second, third, play, enqueue, metadata } = playFixture(t);
   assert.equal((await play(first)).status, 204);

@@ -4,7 +4,7 @@ import type { Catalogue } from "./index.ts";
 import { addLyricsButton, cardMessage, MARKER, scrubCard, sendCard, visibleRequesters, type CardResult, type CardUpdate } from "./card.ts";
 import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
-import { type LiveHint, nntuneContainerEnv, requestLive } from "./nntune.ts";
+import { LIVE_REQUEST_TIMEOUT_MS, type LiveHint, nntuneContainerEnv, requestLive } from "./nntune.ts";
 import { fetchLyrics, fetchLyricsForDisplay, followLyrics, lyricPage, lyricsEnabled, readPosition, LYRICS_UNAVAILABLE, type Lyrics, type LyricsEnv } from "./lyrics.ts";
 import { listenMetadata, playbackUuid, type PlaybackReport } from "./listen.ts";
 import { hasListenBrainzToken, Scrobbler } from "./scrobbler.ts";
@@ -633,7 +633,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         if (this.#poolFull(pool, channel)) return Response.json({ kind: "pool_busy" }, { headers });
         if (live_limit !== undefined && this.#liveUsed(member) >= live_limit) return Response.json({ kind: "live_limit" }, { headers });
         // The relay strips 4xx bodies, so a miss or a spent allowance answers as 200 kinds.
-        const answer = await requestLive(this.env, recording, Math.min(8_000, expires - Date.now()));
+        const answer = await requestLive(this.env, recording, Math.min(LIVE_REQUEST_TIMEOUT_MS, expires - Date.now()));
         if (!("track" in answer)) {
           if (answer.status === "unavailable") return reply(503);
           return Response.json({ kind: answer.status === "plan_limit" ? "request_limit" : "not_available" }, { headers });
