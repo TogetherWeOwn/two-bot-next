@@ -816,6 +816,7 @@ async fn failed_post_repair_verification_keeps_prior_snapshot() {
     let mut state = discord_state(&[(1001, MEMBER_ONLY)]);
     state.fail_after_put.insert("1001".to_owned());
     let (mock, _shared) = discord(state).await;
+    observation.watch.mark_dirty();
     let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
     assert!(
         outcome.is_err(),
@@ -873,6 +874,7 @@ async fn non_sticking_grant_keeps_prior_snapshot() {
     let mut state = discord_state(&[(1001, MEMBER_ONLY)]);
     state.puts_stick = false;
     let (mock, _shared) = discord(state).await;
+    observation.watch.mark_dirty();
     let outcome = tick(&pool, &executor(&mock), GUILD, &observation).await;
     assert!(
         outcome.is_err(),

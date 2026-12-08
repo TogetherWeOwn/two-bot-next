@@ -147,6 +147,7 @@ mod retention_error_chain_acceptance_tests;
 mod retention_jobs;
 #[cfg(test)]
 mod retention_runtime_tests;
+mod roster_watch;
 mod schedule_runtime;
 mod scheduled_jobs;
 mod server;
