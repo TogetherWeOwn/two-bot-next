@@ -78,7 +78,7 @@ carry the full `request_id` attribute. Every small plain-text GET error from the
 shows `Ref:` with the response ID; `withRequestId` adds it, so signed POST
 bodies, JSON and larger bodies stay unchanged. `container_probe_failed` logs the
 same `request_id`. Unexpected HTTP exceptions and dashboard polls show `Ref:`
-too, as do Music Lyrics and card refusals; `music_interaction_refused` carries a
+too, as do Music Lyrics; a card refusal shows plain text and logs `music_interaction_refused`, which carries a
 bounded `reason` (`refused` or `rpc_failure`).
 Redirect failure logs and `worker_request_failed` include the full ID and a
 bounded error class. For Music refusals, search for the full ID in
@@ -171,14 +171,16 @@ settings and correlation fields.
 
 ### Join an expired playback card to Logs and Traces
 
-During the live Music watch, click an expired playback card and record the
-`Ref:` value from the ephemeral refusal. Pass that value as `--card-ref` when
-generating the receipt. The script fills in lookup fields from the supplied
-reference. Record the actual matches from the live watch alongside the receipt.
+During the live Music watch, click an expired playback card and note the UTC
+time. The refusal is plain text without a `Ref:`, so read the `request_id` of the
+`music_interaction_refused` entry in the public Worker Logs for that press. Pass
+that value as `--card-ref` when generating the receipt. The script fills in
+lookup fields from the supplied reference. Record the actual matches from the
+live watch alongside the receipt.
 
 | Evidence | Field to record |
 | --- | --- |
-| Discord refusal | The 26-character value after `Ref:` |
+| Discord refusal | The press time, and the 26-character `request_id` of its log entry |
 | Worker response captured by the signed fixture | The matching `x-request-id` |
 | Public Worker Logs | `event = music_interaction_refused` and `request_id = <Ref>` |
 | Public Worker Traces | Ray ID and sampled trace ID from the matching invocation |

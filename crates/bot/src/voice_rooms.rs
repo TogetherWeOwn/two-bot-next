@@ -16025,6 +16025,7 @@ impl InteractionReplies for RoomHttp {
                     interaction.application_id,
                     &interaction.token,
                     embed,
+                    None,
                 )
                 .await;
         }

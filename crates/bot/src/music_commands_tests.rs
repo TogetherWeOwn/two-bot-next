@@ -29,6 +29,9 @@ impl MusicControl for Fake {
         let reply = self.1.clone().unwrap_or(Reply::Done);
         Box::pin(async { Ok(reply) })
     }
+    fn known(&self, mbid: &str) -> Option<Song> {
+        self.0.iter().find(|song| song.mbid == mbid).cloned()
+    }
 }
 
 /// Sent replies, the ordered calls, whether `defer` fails, and a gate `complete` waits on.
@@ -54,6 +57,26 @@ impl InteractionReplies for Replies {
 }
 
 impl MusicReplies for Replies {
+    async fn complete_embed(
+        &self,
+        interaction: &Interaction,
+        embed: Embed,
+        components: Vec<Component>,
+    ) -> Done {
+        self.complete(
+            interaction,
+            Sent {
+                kind: InteractionResponseType::UpdateMessage,
+                data: Some(InteractionResponseData {
+                    embeds: Some(vec![embed]),
+                    components: Some(components),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+    }
+
     async fn complete_lyrics(&self, interaction: &Interaction, embed: Embed) -> Done {
         self.complete(
             interaction,
@@ -191,9 +214,13 @@ fn music_only() -> Owns {
     )
 }
 
+/// The reply's text, or the title of its embed.
 fn text(sent: &Sent) -> &str {
     let data = sent.data.as_ref();
-    data.and_then(|data| data.content.as_deref()).unwrap_or("")
+    let embed = data.and_then(|data| data.embeds.as_ref()?.first()?.title.as_deref());
+    data.and_then(|data| data.content.as_deref())
+        .or(embed)
+        .unwrap_or("")
 }
 
 fn playlist_sub(group: &str, action: &str, options: Json) -> Json {
@@ -256,7 +283,7 @@ async fn playlist_play_and_saves_send_only_recording_ids() {
     let id = json!([{"name":"id","type":3,"value":"103"}]);
     let name = json!([{"name":"name","type":3,"value":"private name sentinel"}]);
     let accept = |voice, sub| commands.accept(&interaction(2, "10", "music", sub), &cache(voice));
-    let away = "Join a voice channel first.";
+    let away = "Please join a voice channel first.";
     let play = playlist_sub("playlist", "play", id);
     assert!(matches!(accept(None, play.clone()), Some(Job::Playlist(10, 7, Err(m))) if m == away));
     let queue = playlist_sub("add", "queue", name.clone());
@@ -376,7 +403,10 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
     let name = |value| json!({"name":"name","type":3,"value":value});
     let add = playlist_sub("add", "song", json!([name("private *mix*")]));
     let list = playlist_sub("playlist", "list", json!([]));
-    assert_eq!(run(add.clone(), None).await, "Join a voice channel first.");
+    assert_eq!(
+        run(add.clone(), None).await,
+        "Please join a voice channel first."
+    );
     assert_eq!(
         run(add.clone(), Some(20)).await,
         "Song saved to your playlist."
@@ -436,7 +466,7 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
     let history = playlist_sub("add", "history", json!([name("from history")]));
     assert_eq!(
         run(history.clone(), None).await,
-        "Join a voice channel first."
+        "Please join a voice channel first."
     );
     assert_eq!(
         run(history, Some(20)).await,
@@ -543,7 +573,7 @@ async fn favorite_removal_changes_only_the_invokers_saved_tracks() {
 #[tokio::test]
 async fn only_this_guild_music_is_owned_and_voice_is_required_first() {
     let (sent, calls) = reply(Fake::default(), None, 2, json!({"name": "skip", "type": 1})).await;
-    assert_eq!(text(&sent), "Join a voice channel first.");
+    assert_eq!(text(&sent), "Please join a voice channel first.");
     assert!(calls.is_empty());
     let commands = commands(Arc::new(Fake::default()));
     for (guild, name) in [("11", "music"), ("10", "kick")] {
@@ -593,7 +623,15 @@ async fn play_text_resolves_the_top_local_match_for_the_member_channel() {
     let option = json!({"name": "song", "type": 3, "value": "good song"});
     let sub = json!({"name": "play", "type": 1, "options": [option]});
     let (sent, calls) = reply(fake, Some(20), 2, sub).await;
-    assert_eq!(text(&sent), "Added to the queue.");
+    let data = sent.data.as_ref().unwrap();
+    let embed = &data.embeds.as_ref().unwrap()[0];
+    assert_eq!(
+        embed.title.as_deref(),
+        Some("Added to queue:\n`Good by Artist`")
+    );
+    assert_eq!(embed.color, Some(65280));
+    assert!(embed.description.is_none() && embed.footer.is_none());
+    assert!(data.content.is_none());
     let (at, control) = &calls[1];
     assert_eq!((at.guild_id, at.channel_id, at.member_id), (10, 20, 7));
     assert_eq!(at.roles, [5]);
@@ -747,7 +785,19 @@ async fn a_song_nntune_cannot_source_is_unavailable_and_never_requested() {
         Mutex::default(),
     ));
     let sent = said_to(music, 2, "play", "request:not-an-id").await;
-    assert_eq!(text(&sent), "No song matches that search.");
+    assert_eq!(text(&sent), "Couldn't find anything for that search");
+    let data = sent.data.as_ref().unwrap();
+    let embed = &data.embeds.as_ref().unwrap()[0];
+    assert_eq!(embed.color, Some(16758079));
+    let [Component::ActionRow(row)] = data.components.as_deref().unwrap() else {
+        panic!("one row of buttons");
+    };
+    let [Component::Button(button)] = row.components.as_slice() else {
+        panic!("one Support button");
+    };
+    assert_eq!(button.label.as_deref(), Some("Support"));
+    assert_eq!(button.style, ButtonStyle::Link);
+    assert_eq!(button.url.as_deref(), Some(SUPPORT_URL));
 }
 
 #[tokio::test]
@@ -959,7 +1009,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
     let unmatched = json!({"name": "song", "type": 3, "value": "zzz"});
     assert_eq!(
         said("play", unmatched, None).await,
-        "No song matches that search."
+        "Couldn't find anything for that search"
     );
 }
 
@@ -1310,7 +1360,7 @@ async fn play_conflicts_and_upstream_failures_keep_their_existing_messages() {
         ] {
             let (music, served) = serve(status, body.to_owned()).await;
             assert_eq!(
-                execute(&music, at.clone(), control.clone(), &mut vec![]).await,
+                execute(&music, at.clone(), control.clone(), &mut Extras::default()).await,
                 expected
             );
             served.await.unwrap();
@@ -1419,7 +1469,7 @@ async fn signed_player_controls_require_acknowledgment_and_match_the_readback_ki
         }
     }
     assert_eq!(
-        execute(&Stalled, at, Control::Skip, &mut vec![]).await,
+        execute(&Stalled, at, Control::Skip, &mut Extras::default()).await,
         "Couldn't confirm the skip. Check what's playing before trying again."
     );
 }
