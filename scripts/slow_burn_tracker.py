@@ -76,7 +76,9 @@ MARKER_RE = re.compile(r"<!-- slow-burn-tracker:last-update=([0-9]{1,19}) -->")
 # 401, never a 403).
 USER_AGENT = "two-bot-next-slow-burn-tracker/1.0"
 TIMEOUT_SECONDS = 6
-MAX_BODY_BYTES = 64 * 1024
+# The exposition grows with every fixed job label; match the Worker's metrics
+# cap (MAX_METRICS_BODY_BYTES in wrangler/src/index.ts).
+MAX_BODY_BYTES = 128 * 1024
 # Plenty for a six-hour ring or 50 ordinary issue rows. Check UTF-8 bytes,
 # not characters, before decoding any cached or subprocess JSON.
 MAX_JSON_BYTES = 1024 * 1024
