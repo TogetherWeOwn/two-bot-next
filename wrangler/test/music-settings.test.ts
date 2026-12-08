@@ -163,6 +163,19 @@ test("a live play asks NNTune first and answers only fixed kinds", async (t) => 
   answer(200, { status: "available", track });
   assert.equal((await play(first, false, KEY, true)).status, 204);
   assert.equal(enqueue.mock.calls[1]!.arguments[7], undefined);
+  // NNTune sends duration_ms: null when it does not know it; the metadata route supplies it.
+  const unknown = { ...track, duration_ms: null };
+  answer(200, { status: "available", track: unknown });
+  // The call after the live request: Once impls registered together would share one call index.
+  const then = (impl: () => Promise<Response>) => metadata.mock.mockImplementationOnce(impl, metadata.mock.callCount() + 1);
+  then(async () => Response.json({ mbid, title: "Title", artist: "Artist", duration_ms: 3000 }));
+  assert.equal((await play(first, false, KEY, true)).status, 204);
+  assert.equal(enqueue.mock.calls[2]!.arguments[3], 3000);
+  answer(200, { status: "live", track: unknown });
+  then(async () => new Response(null, { status: 404 }));
+  assert.equal((await play(first, false, KEY, true)).status, 422, "no duration anywhere plays nothing");
+  answer(200, { status: "live", track: { ...track, duration_ms: 0 } });
+  assert.equal((await play(first, false, KEY, true)).status, 503, "a zero duration is malformed");
   assert.equal(stop.mock.callCount(), 0);
 });
 

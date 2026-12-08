@@ -639,7 +639,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
           return Response.json({ kind: answer.status === "plan_limit" ? "request_limit" : "not_available" }, { headers });
         }
         const { duration_ms, ...hint } = answer.track;
-        duration = duration_ms;
+        duration = duration_ms ?? (await listenMetadata(this.env, recording))?.durationMs;
         if (answer.status === "live") fetching = hint;
       } else {
         duration = (await listenMetadata(this.env, recording))?.durationMs;
