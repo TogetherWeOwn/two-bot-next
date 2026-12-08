@@ -445,9 +445,10 @@ publishers refresh the guild accent on their next 30-second heartbeat.
 
 A release replaces the container, so the queue must outlive the process. The
 player posts its session to `music.internal/resume` every 5 s and once more on
-SIGTERM. The save is restored only if it outlives its player: a player that
-ends on purpose says `ended`, and a drain discards. Periodic saves also cover a
-crash or a SIGKILL, where no last word is sent.
+SIGTERM. A save is restored only when its player says `replaced` or its process
+exits non-zero, so a lost message never brings back a session that ended on
+purpose, and a drain discards. Periodic saves also cover a crash or a SIGKILL,
+where no last word is sent. A lease reaped without an exit is not restored.
 
 - New Worker code goes live before the old container is replaced, and either
   side may be a release older after a rollback. A field added to the save needs
@@ -469,8 +470,8 @@ crash or a SIGKILL, where no last word is sent.
   A delivered ended card is the exception: its record also holds up to 10 song
   IDs and lengths (no member data), so it stays 10 minutes for Restore queue,
   Autoplay favorites and Join my voice, or until a new card starts in the
-  channel or one of its buttons succeeds. A session that is about to be restored
-  gets no buttons. A card is this bot's message with a `twm:<marker>:<revision>:<action>`
+  channel or one of its buttons succeeds. While the channel's
+  queue is coming back, Restore queue only waits for it. A card is this bot's message with a `twm:<marker>:<revision>:<action>`
   button. A recorded ID is deleted only after reading it back as the card.
   Then every copy found in history from the create boundary is deleted. The
   record is retired only after two separate passes that the bot could read

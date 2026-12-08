@@ -1142,7 +1142,7 @@ impl Saves {
         }
     }
 
-    /// A lost "ended" could bring back a session a member stopped, so try again.
+    /// A lost "replaced" costs members their queue, so try again.
     async fn finish(&self, shared: &Shared, outcome: &str) {
         for _ in 0..3 {
             if self.post(shared, &outcome).await {
@@ -1520,10 +1520,6 @@ pub async fn serve(
         if !voice.is_finished() {
             let _ = voice.await;
         }
-        // Sent only after leaving voice: the Worker ends this lease and starts the next player.
-        saves
-            .finish(&shared, if interrupted { "replaced" } else { "ended" })
-            .await;
         let job = shared.session.lock().ok().and_then(|mut s| {
             s.stop();
             s.job.take()
@@ -1536,6 +1532,11 @@ pub async fn serve(
                 let _ = task.await;
             }
         }
+        // Sent after leaving voice and flushing reports: the Worker then ends this lease,
+        // kills this process and starts the next player.
+        saves
+            .finish(&shared, if interrupted { "replaced" } else { "ended" })
+            .await;
         if let Some(job) = job {
             if !matches!(job.done.await, Ok(Ok(()))) {
                 tracing::warn!("music stream cleanup failed");
