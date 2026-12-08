@@ -41,6 +41,10 @@ pub enum Action {
     Remove2,
     Remove3,
     Remove4,
+    /// The ended card's buttons, which the Worker answers: no player is left.
+    Restore,
+    Autoplay,
+    Join,
 }
 
 impl Action {
@@ -60,7 +64,7 @@ impl Action {
     }
 }
 
-const ACTIONS: [(&str, Action); 25] = [
+const ACTIONS: [(&str, Action); 28] = [
     ("previous", Action::Previous),
     ("play", Action::Play),
     ("pause", Action::Pause),
@@ -86,6 +90,9 @@ const ACTIONS: [(&str, Action); 25] = [
     ("remove2", Action::Remove2),
     ("remove3", Action::Remove3),
     ("remove4", Action::Remove4),
+    ("restore", Action::Restore),
+    ("autoplay", Action::Autoplay),
+    ("join", Action::Join),
 ];
 
 /// A fresh random marker for one session's card. Record it durably with the lease before the

@@ -1,6 +1,6 @@
 import { boundedBody } from "./control.ts";
 import { errorCard, ERROR_FLAGS } from "./error-card.ts";
-import { DJ_ONLY, ENDED, HISTORY_OFF, type MusicEnv, NOT_LISTENING, poolSize, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
+import { BUSY, DJ_ONLY, ENDED, HISTORY_OFF, type MusicEnv, NOT_IN_VOICE, NOT_LISTENING, poolSize, SNOWFLAKE, STAFF_ONLY, STALE, UNAVAILABLE } from "./guild.ts";
 import { lyricsEnabled, LYRICS_UNAVAILABLE } from "./lyrics.ts";
 import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 import { validInteractionToken } from "./discord-ids.ts";
@@ -11,9 +11,10 @@ import { type QueueComponents, queueSelection } from "./history.ts";
 const title = (text: string) => new Map([
   [ENDED, "Player ended"], [STALE, "Old card"], [NOT_LISTENING, "Not in voice"],
   [UNAVAILABLE, "Player busy"], [DJ_ONLY, "DJ only"], [HISTORY_OFF, "History off"],
+  [NOT_IN_VOICE, "Not in voice"], [STAFF_ONLY, "Staff only"], [BUSY, "Player busy"],
 ]).get(text) ?? "Music";
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|lyrics|browse|settings|top[1-4]|remove[1-4])$/;
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|lyrics|browse|settings|top[1-4]|remove[1-4]|restore|autoplay|join)$/;
 // The Player options menu's values are card actions: its `twm:<marker>:<revision>:options` press becomes one.
 const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)options$/;
 const OPTION_VALUES = new Set(["favorite", "loop_off", "loop_track", "loop_queue", "seek_back", "seek_forward"]);

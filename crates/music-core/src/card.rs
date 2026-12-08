@@ -100,6 +100,8 @@ pub struct Card<'a> {
     pub accent: Accent,
     pub track: Option<Track<'a>>,
     pub position: Duration,
+    /// The session is over: show what can be done next instead of a player.
+    pub ended: bool,
     /// Unix seconds when a member's pause ends the session; the client counts down.
     pub leaves_at: Option<u64>,
     /// The voice channel the player is in, shown as a mention.
@@ -129,6 +131,9 @@ pub struct Rendered {
 }
 
 pub fn render(card: &Card) -> Rendered {
+    if card.ended {
+        return render_ended(card);
+    }
     let mut art_contract_failure = false;
     let mut accent = match card.status {
         Status::Playing => PLAYING_ACCENT,
@@ -198,6 +203,37 @@ pub fn render(card: &Card) -> Rendered {
     Rendered {
         body,
         art_contract_failure,
+    }
+}
+
+fn render_ended(card: &Card) -> Rendered {
+    let button = |action: &str, label: &str, style: u8| {
+        let id = format!("twm:{}:{}:{action}", card.marker, card.revision);
+        json!({"type": 2, "style": style, "label": label, "custom_id": id, "disabled": false})
+    };
+    let songs = match card.song {
+        1 => "1 song played".to_owned(),
+        songs => format!("{songs} songs played"),
+    };
+    let room = card
+        .channel
+        .map_or_else(|| "the voice channel".to_owned(), |id| format!("<#{id}>"));
+    let parts = [
+        text(&format!("**Session ended** · {songs}")),
+        text(&format!("The bot left {room}.")),
+        json!({"type": 1, "components": [
+            button("restore", "Restore queue", 1),
+            button("autoplay", "Autoplay favorites", 2),
+            button("join", "Join my voice", 2),
+        ]}),
+    ];
+    Rendered {
+        body: json!({
+            "flags": COMPONENTS_V2,
+            "allowed_mentions": {"parse": []},
+            "components": [{"type": 17, "accent_color": IDLE_ACCENT, "components": parts}],
+        }),
+        art_contract_failure: false,
     }
 }
 

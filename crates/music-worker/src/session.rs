@@ -155,6 +155,8 @@ enum Control {
     Loop {
         mode: LoopMode,
     },
+    /// Connect with an empty queue, for the ended card's buttons.
+    Join,
     Status,
 }
 
@@ -200,6 +202,11 @@ struct Session {
     /// The queue revision and page (0 for the player) the delivered card was drawn from.
     published_queue: (u64, usize),
     opened: Instant,
+    joined: bool,
+    /// Songs started, for the ended card. `play` also counts the queue running out.
+    songs: u64,
+    /// What the ended card can restore, taken as the session stops.
+    restore: Vec<Arc<Track>>,
     start_to_audio: Option<StartToAudio>,
     // Zero means no play is waiting for its first successful send.
     pending_start_play: Arc<AtomicU64>,
@@ -256,6 +263,15 @@ impl Session {
                 (self.opened_ms / 1000) as u64 + idle_at.as_secs()
             }),
             queued: self.queue.upcoming().len(),
+            songs: self.songs,
+            restore: self
+                .restore
+                .iter()
+                .map(|track| {
+                    let millis = u64::try_from(track.duration.as_millis()).unwrap_or(u64::MAX);
+                    (track.recording_mbid.clone(), millis)
+                })
+                .collect(),
             favorites: self.attribution,
             opened_ms: self.opened_ms,
             requester: self.queue.current_requester(),
@@ -309,6 +325,9 @@ impl Session {
             published_card: None,
             published_queue: (0, 0),
             opened: Instant::now(),
+            joined: false,
+            songs: 0,
+            restore: Vec::new(),
             start_to_audio: None,
             pending_start_play: Arc::new(AtomicU64::new(0)),
         }
@@ -325,6 +344,7 @@ impl Session {
             if start.is_some() { self.play } else { 0 },
             Ordering::Relaxed,
         );
+        self.songs += u64::from(start.is_some());
         self.start_to_audio = start;
     }
 
@@ -412,6 +432,7 @@ impl Session {
                     self.accept_current();
                 }
             }
+            Control::Join => self.joined = true,
             Control::Pause => self.paused = true,
             Control::Resume => self.paused = false,
             Control::Skip => {
@@ -589,6 +610,9 @@ impl Session {
     }
 
     fn stop(&mut self) {
+        if !self.stopped {
+            self.restore = self.queue.restorable();
+        }
         self.stopped = true;
         self.queue_page = None;
         self.pick = None;
@@ -1113,6 +1137,7 @@ async fn control(
         })).into_response());
     }
     let before = session.autoplay_revision();
+    let joining = matches!(command, Control::Join);
     let response = if let Control::Card { revision, button } = command {
         session.card_command(&revision, button)?
     } else {
@@ -1126,13 +1151,14 @@ async fn control(
         StatusCode::NO_CONTENT.into_response()
     };
     let after = session.autoplay_revision();
-    if after.is_some() && after != before {
+    // A join changes no queue, yet radio must pick for the empty one.
+    if after.is_some() && (after != before || joining) {
         shared.autoplay_ready.notify_one();
     }
     if session.stopped {
         shared.settled.notify_waiters();
     }
-    if session.stopped || session.queue.current().is_some() {
+    if session.stopped || session.joined || session.queue.current().is_some() {
         shared.ready.notify_one();
     }
     Ok(response)
@@ -1244,7 +1270,7 @@ pub async fn serve(
             if !ready {
                 s.stop();
             }
-            s.stopped || s.queue.current().is_none()
+            s.stopped || (s.queue.current().is_none() && !s.joined)
         }) {
             return;
         }

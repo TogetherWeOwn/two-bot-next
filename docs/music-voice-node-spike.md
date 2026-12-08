@@ -447,7 +447,10 @@ publishers refresh the guild accent on their next 30-second heartbeat.
   (`cardBegin`, at most 4 per lease and 256 per guild), then the message ID or
   a definitive failure (`cardSettled`). Records hold no member data.
 - When the lease ends, the alarm deletes the card with that identity's token.
-  A card is this bot's message with a `twm:<marker>:<revision>:<action>`
+  A delivered ended card is the exception: its record also holds up to 10 song
+  IDs and lengths (no member data), so it stays 10 minutes for Restore queue,
+  Autoplay favorites and Join my voice, or until a new card starts in the
+  channel or one of its buttons succeeds. A card is this bot's message with a `twm:<marker>:<revision>:<action>`
   button. A recorded ID is deleted only after reading it back as the card.
   Then every copy found in history from the create boundary is deleted. The
   record is retired only after two separate passes that the bot could read

@@ -108,6 +108,9 @@ pub struct View {
     pub shuffle: bool,
     pub loop_mode: LoopMode,
     pub quality: Option<AudioQuality>,
+    /// Songs started, and the `(recording, milliseconds)` the ended card can restore.
+    pub songs: u64,
+    pub restore: Vec<(String, u64)>,
 }
 
 impl View {
@@ -221,6 +224,8 @@ fn payload(
             format.opus_bitrate / 1000
         )
     });
+    // A refused key keeps its own notice: nothing would play after a button.
+    let ended = view.terminal && !refused;
     let card = Card {
         marker: &config.marker,
         revision: rev,
@@ -229,9 +234,10 @@ fn payload(
         accent,
         track,
         position: view.position,
+        ended,
         leaves_at: view.leaves_at,
         channel: config.channel.map(NonZeroU64::get),
-        song: view.play,
+        song: if ended { view.songs } else { view.play },
         more: view.queued.saturating_sub(upcoming.len()),
         up_next: &upcoming,
         queue: view
@@ -254,8 +260,12 @@ fn payload(
         ..card
     })
     .body;
-    json!({ "marker": config.marker, "opened_ms": view.opened_ms,
-        "fallback": (fallback != rendered.body).then_some(fallback), "body": rendered.body })
+    let mut update = json!({ "marker": config.marker, "opened_ms": view.opened_ms,
+        "fallback": (fallback != rendered.body).then_some(fallback), "body": rendered.body });
+    if ended && !view.restore.is_empty() {
+        update["restore"] = json!(view.restore);
+    }
+    update
 }
 
 fn positive_number(value: &Value) -> Option<u16> {
@@ -529,6 +539,8 @@ async fn refusal_before_the_first_card_posts_one_notice_card() {
             queue_revision: 0,
             row_edits: 0,
             leaves_at: None,
+            songs: 1,
+            restore: Vec::new(),
             queued: 0,
             queue_page: None,
             opened_ms: 0,
@@ -647,6 +659,11 @@ async fn playback_edits(
                 queue_revision: 0,
                 row_edits: 0,
                 leaves_at: None,
+                songs: 1,
+                restore: terminal
+                    .then(|| (MBID.into(), 60_000))
+                    .into_iter()
+                    .collect(),
                 queued: usize::from(updated),
                 queue_page: None,
                 track: (!terminal).then(|| Queued {
@@ -713,6 +730,15 @@ async fn playback_edits(
         let body = &update["body"];
         assert_eq!(body["flags"], 1 << 15);
         assert_eq!(body["allowed_mentions"], json!({"parse": []}));
+        if status == Status::Stopped {
+            // The last edit is the ended card, with what it can restore.
+            let ended = body.to_string();
+            assert!(ended.contains("1 song played") && ended.contains("<#4242>"));
+            assert!(ended.contains(":restore") && ended.contains(":join"));
+            assert_eq!(update["restore"], json!([[MBID, 60_000]]));
+            continue;
+        }
+        assert_eq!(update["restore"], Value::Null);
         let card = &body["components"][0];
         let parts = card["components"].as_array().unwrap();
         let content = parts[0]["content"].as_str().unwrap();
@@ -724,12 +750,10 @@ async fn playback_edits(
         };
         assert!(content.contains(time));
         let image = parts.iter().find(|part| part["type"] == 9);
-        let stopped = status == Status::Stopped;
-        let image_url = (!stopped).then_some(expected_image).flatten();
-        assert_eq!(image.is_some(), image_url.is_some());
+        assert_eq!(image.is_some(), expected_image.is_some());
         assert_eq!(
             image.and_then(|part| part["accessory"]["media"]["url"].as_str()),
-            image_url
+            expected_image
         );
         let toggle = if status == Status::Playing {
             "pause"
@@ -738,16 +762,16 @@ async fn playback_edits(
         };
         let controls: Vec<_> = parts.iter().filter(|part| part["type"] == 1).collect();
         assert_eq!(controls[0]["components"][1]["label"], label);
-        assert_eq!(controls.len(), if stopped { 2 } else { 3 });
+        assert_eq!(controls.len(), 3);
         let shuffle = controls.last().unwrap()["components"][0]["style"].as_u64();
-        assert_eq!(shuffle, Some(if index > 0 && !stopped { 3 } else { 2 }));
+        assert_eq!(shuffle, Some(if index > 0 { 3 } else { 2 }));
         let marker = update["marker"].as_str().unwrap();
         let main = ["previous", toggle, "skip", "stop", "queue"];
-        let menu = (!stopped).then_some(&["options"][..]);
-        let layout = [Some(&main[..]), menu]
-            .into_iter()
-            .flatten()
-            .chain([&["shuffle", "favorite", "browse", "settings"][..]]);
+        let layout = [
+            &main[..],
+            &["options"][..],
+            &["shuffle", "favorite", "browse", "settings"][..],
+        ];
         for (row, actions) in controls.iter().zip(layout) {
             assert_eq!(row["type"], 1);
             assert_eq!(row["components"].as_array().unwrap().len(), actions.len());
@@ -824,6 +848,8 @@ mod edit_budget_tests {
             queue_revision: 0,
             row_edits: 0,
             leaves_at: None,
+            songs: 1,
+            restore: Vec::new(),
             queued: usize::from(upcoming.is_some()),
             queue_page: None,
             upcoming: upcoming.into_iter().map(|id| (track(id), None)).collect(),

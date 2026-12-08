@@ -149,6 +149,34 @@ fn queue_row_buttons_edit_only_the_queue_the_card_showed() {
 }
 
 #[tokio::test]
+async fn a_stopped_session_keeps_its_unplayed_songs_else_the_played_ones() {
+    let mut session = queued_session();
+    session.stop();
+    let unplayed = session.card_view().restore;
+    assert!(!unplayed.is_empty());
+    session.stop();
+    assert_eq!(session.card_view().restore, unplayed, "a second stop");
+
+    let mut session = queued_session();
+    while session.queue.current().is_some() {
+        session.queue.skip();
+    }
+    session.accept_current();
+    session.stop();
+    assert_eq!(session.card_view().restore, unplayed, "all played");
+    assert_eq!(session.card_view().songs, 1, "running out is not a song");
+
+    // A join with nothing queued still starts the voice connection.
+    let shared = Arc::new(shared(Session::new(), String::new()));
+    let router = app(shared.clone());
+    let join = post(&router, KEY, r#"{"action":"join"}"#).await.unwrap();
+    assert_eq!(join.status(), 204);
+    assert!(timeout(Duration::ZERO, shared.ready.notified())
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
 async fn card_controls_apply_only_to_the_displayed_playback() {
     let shared = Arc::new(shared(queued_session(), String::new()));
     let router = app(shared.clone());
