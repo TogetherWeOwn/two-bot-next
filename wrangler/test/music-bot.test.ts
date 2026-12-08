@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { MUSIC_HOST } from "../src/music-bridge.ts";
 import { MusicBot } from "../src/music/bot.ts";
 import { sendCard, type CardUpdate } from "../src/music/card.ts";
+import emojis from "../src/music/emojis.json" with { type: "json" };
 
 const GUILD = "100000000000000001";
 const A = "200000000000000001";
@@ -410,13 +411,13 @@ test("a launch hands its container the complete NNTune configuration", async () 
 });
 
 test("only the chosen application inventory reaches a normal launch, with its guild accent", async () => {
-  const assets = { Play: "1579764554223722597" };
+  const [app, other] = Object.keys(emojis) as [keyof typeof emojis, keyof typeof emojis];
+  const assets = emojis[app];
   for (const qualification of [undefined, true] as const) {
     const fresh = bot(undefined, false, 3, (epoch) => epoch === 4);
     Object.assign(fresh.instance.env, {
-      MUSIC_BOT_APP_1: APP, MUSIC_BOT_APP_2: OTHER_APP,
+      MUSIC_BOT_APP_1: app, MUSIC_BOT_APP_2: other,
       MUSIC_PLACEHOLDER_IMAGE_URL: "https://example.com/art",
-      MUSIC_APPLICATION_EMOJIS: JSON.stringify({ [APP]: assets, [OTHER_APP]: { Stop: "1579764566139871315" } }),
     });
     const guild = fresh.instance.env.GUILD_MUSIC.getByName(GUILD);
     fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "cover" }) }) as never;

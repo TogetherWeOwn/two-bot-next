@@ -401,8 +401,8 @@ reads and exits unsuccessfully if the inventory is incomplete or ambiguous.
 The map contains public IDs. Keep the bot token in the credential channel.
 
 Combine the inventories under their application IDs in
-`MUSIC_APPLICATION_EMOJIS` in `wrangler/music.wrangler.toml`. Cloudflare caps a
-variable at 5 KB, so ids stay bare strings. Set `MUSIC_PLACEHOLDER_IMAGE_URL` to the approved
+`wrangler/src/music/emojis.json`, which the Worker bundles. A variable would hit
+Cloudflare's 5 KB cap. Set `MUSIC_PLACEHOLDER_IMAGE_URL` to the approved
 HTTPS fallback artwork for playback cards. If the setting is absent or invalid,
 cards use available track artwork. Tracks without artwork use text and keep the
 same controls. The Worker passes only the selected application's inventory to

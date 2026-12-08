@@ -33,7 +33,6 @@ export interface MusicEnv extends LyricsEnv {
   MUSIC_CONTROL_HMAC?: string;
   TWO_BOT?: Fetcher;
   MUSIC_PLACEHOLDER_IMAGE_URL?: string;
-  MUSIC_APPLICATION_EMOJIS?: string;
   [token: `MUSIC_BOT_TOKEN_${number}`]: string | undefined;
   /** Each identity's application public key (hex), for its Interactions Endpoint. */
   [key: `MUSIC_BOT_PUBKEY_${number}`]: string | undefined;
