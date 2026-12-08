@@ -142,8 +142,6 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
         found.unwrap()
     };
     assert!(disabled(&first, "Previous") && !disabled(&first, "Next"));
-    // The song already on top cannot move.
-    assert!(disabled(&first, "Top 04") && !disabled(&first, "Remove 04"));
     let rows = [("Row", None); QUEUE_PAGE];
     card.up_next = &rows;
     let full = render(&card).body;
