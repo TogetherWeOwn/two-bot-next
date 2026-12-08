@@ -2034,7 +2034,9 @@ async fn pressing_a_pick_plays_it_live_for_its_member_only() {
     assert_eq!(*owner.replies.1.lock().unwrap(), ["respond", "complete"]);
     let clear = owner.replies.0.lock().unwrap().remove(0);
     assert_eq!(clear.kind, InteractionResponseType::UpdateMessage);
-    assert_eq!(clear.data.unwrap().components, Some(Vec::new()));
+    let clear = clear.data.unwrap();
+    assert_eq!(clear.components, Some(Vec::new()));
+    assert_eq!(clear.content.as_deref(), Some("Getting that song..."));
     let sent = owner.replies.0.lock().unwrap().pop().unwrap();
     assert!(
         text(&sent).starts_with("Queued to play next."),

@@ -1170,12 +1170,13 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             }
             job => job,
         };
-        // A pick press clears its own buttons at once, so a second press finds nothing to click
-        // while the song is fetched; the answer is then written over the same message.
+        // A pick press clears its own buttons at once and says it is working, so a second press finds
+        // nothing to click while the song is fetched; the answer is then written over the same message.
         let acknowledged = if is_pick(&interaction) {
             let clear = InteractionResponse {
                 kind: InteractionResponseType::UpdateMessage,
                 data: Some(InteractionResponseData {
+                    content: Some("Getting that song...".into()),
                     components: Some(Vec::new()),
                     ..Default::default()
                 }),
