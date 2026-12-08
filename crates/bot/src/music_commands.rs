@@ -61,6 +61,9 @@ const QUEUE_PAGE_SIZE: usize = 5;
 const PLAY_TIMEOUT: Duration = Duration::from_secs(45);
 const PLAY_POOL_BUSY: &[u8] = br#"{"kind":"pool_busy"}"#;
 const PLAY_ALREADY_QUEUED: &[u8] = br#"{"kind":"already_queued"}"#;
+const PLAY_LIVE_STARTED: &[u8] = br#"{"kind":"live_started"}"#;
+const PLAY_NOT_AVAILABLE: &[u8] = br#"{"kind":"not_available"}"#;
+const PLAY_REQUEST_LIMIT: &[u8] = br#"{"kind":"request_limit"}"#;
 // Matches the Worker ceiling and leaves five seconds for clock skew.
 const _: () = assert!(PLAY_TIMEOUT.as_secs() + 5 <= 50);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
@@ -128,6 +131,8 @@ pub struct Invocation {
 pub enum Control {
     Play(String),
     PlayNext(String),
+    /// A song NNTune does not have yet, and whether it plays next: play it while NNTune fetches it.
+    LivePlay(String, bool),
     Queue(u32),
     Lyrics(u32),
     NowPlaying,
@@ -139,8 +144,13 @@ pub enum Control {
     Previous,
     Stop,
     Remove(u8),
-    RemoveMine { invoked_at_ms: u64 },
-    Move { from: u8, to: u8 },
+    RemoveMine {
+        invoked_at_ms: u64,
+    },
+    Move {
+        from: u8,
+        to: u8,
+    },
     Shuffle,
     Loop(LoopMode),
 }
@@ -150,6 +160,11 @@ pub enum Reply {
     Done,
     PoolBusy,
     AlreadyQueued,
+    LiveStarted,
+    /// NNTune could not confirm a source for the song.
+    NotAvailable,
+    /// NNTune's allowance for live requests is used up.
+    RequestLimit,
     NowPlaying(Option<Song>),
     Timestamp(Option<PlaybackTime>),
     Queue {
@@ -647,7 +662,10 @@ impl MusicControl for SignedMusic {
 
     fn control(&self, at: Invocation, control: Control) -> Pending<'_, Reply> {
         Box::pin(async move {
-            let play = matches!(control, Control::Play(_) | Control::PlayNext(_));
+            let play = matches!(
+                control,
+                Control::Play(_) | Control::PlayNext(_) | Control::LivePlay(..)
+            );
             let (path, budget) = if play {
                 ("/internal/session/play", PLAY_TIMEOUT)
             } else {
@@ -671,6 +689,16 @@ impl MusicControl for SignedMusic {
                         body["requested_at_ms"] = requested_at_ms.into();
                     }
                     if matches!(control, Control::PlayNext(_)) {
+                        body["play_next"] = true.into();
+                    }
+                }
+                Control::LivePlay(recording, next) => {
+                    body["recording_mbid"] = recording.to_ascii_lowercase().into();
+                    body["live"] = true.into();
+                    if let Some(requested_at_ms) = at.requested_at_ms {
+                        body["requested_at_ms"] = requested_at_ms.into();
+                    }
+                    if *next {
                         body["play_next"] = true.into();
                     }
                 }
@@ -768,7 +796,17 @@ impl MusicControl for SignedMusic {
                 match response.status() {
                     hyper::StatusCode::NO_CONTENT => Ok(Reply::Done),
                     hyper::StatusCode::OK if play => {
-                        let limit = PLAY_POOL_BUSY.len().max(PLAY_ALREADY_QUEUED.len());
+                        let limit = [
+                            PLAY_POOL_BUSY,
+                            PLAY_ALREADY_QUEUED,
+                            PLAY_LIVE_STARTED,
+                            PLAY_NOT_AVAILABLE,
+                            PLAY_REQUEST_LIMIT,
+                        ]
+                        .map(<[u8]>::len)
+                        .into_iter()
+                        .max()
+                        .unwrap_or_default();
                         let body = Limited::new(response.into_body(), limit)
                             .collect()
                             .await
@@ -777,6 +815,9 @@ impl MusicControl for SignedMusic {
                         match body.as_ref() {
                             PLAY_POOL_BUSY => Ok(Reply::PoolBusy),
                             PLAY_ALREADY_QUEUED => Ok(Reply::AlreadyQueued),
+                            PLAY_LIVE_STARTED => Ok(Reply::LiveStarted),
+                            PLAY_NOT_AVAILABLE => Ok(Reply::NotAvailable),
+                            PLAY_REQUEST_LIMIT => Ok(Reply::RequestLimit),
                             _ => Err(ControlError::Unavailable),
                         }
                     }
@@ -1348,7 +1389,54 @@ async fn configure(music: &dyn MusicControl, guild_id: u64, setting: Setting) ->
     .to_owned()
 }
 
+/// Lowercase words only: apostrophes vanish and every other symbol is a space.
+fn normalized(text: &str) -> String {
+    let spaced: String = text
+        .chars()
+        .filter(|ch| !matches!(ch, '\'' | '\u{2019}'))
+        .flat_map(|ch| match ch.is_alphanumeric() {
+            true => ch.to_lowercase().collect::<Vec<_>>(),
+            false => vec![' '],
+        })
+        .collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The one candidate that is exactly what the member typed: its title, or its title with
+/// its artist in either order, ignoring case and punctuation.
+fn confident<'a>(query: &str, candidates: &'a [Song]) -> Option<&'a Song> {
+    let query = normalized(query);
+    let mut exact = candidates.iter().filter(|song| {
+        let (title, artist) = (normalized(&song.title), normalized(&song.artist));
+        query == title
+            || query == format!("{title} {artist}")
+            || query == format!("{artist} {title}")
+    });
+    exact.next().filter(|_| exact.next().is_none())
+}
+
+/// Plays a song NNTune lacks while NNTune fetches it. When NNTune can't confirm a
+/// source for it, the song is requested instead.
+async fn live_play(music: &dyn MusicControl, at: Invocation, mbid: &str, next: bool) -> String {
+    let slow = " It's new to the library, so it may take a few seconds to start.";
+    match music
+        .control(at, Control::LivePlay(mbid.to_owned(), next))
+        .await
+    {
+        Ok(Reply::LiveStarted) if next => format!("Queued to play next.{slow}"),
+        Ok(Reply::LiveStarted) => format!("Added to the queue.{slow}"),
+        Ok(Reply::Done) if next => "Queued to play next.".to_owned(),
+        Ok(Reply::Done) => "Added to the queue.".to_owned(),
+        Ok(Reply::NotAvailable) => request(music, mbid).await,
+        Ok(Reply::RequestLimit) => "Live plays are used up for now. Try again later.".to_owned(),
+        Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
+        Ok(Reply::AlreadyQueued) => "Already in your queue".to_owned(),
+        _ => unconfirmed(UNAVAILABLE).to_owned(),
+    }
+}
+
 async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control) -> String {
+    let next = matches!(control, Control::PlayNext(_));
     if matches!(control, Control::Queue(page) if !(1..=MUSIC_QUEUE_PAGES).contains(&i64::from(page)))
     {
         return format!("Pick a queue page from 1 to {MUSIC_QUEUE_PAGES}.");
@@ -1358,7 +1446,7 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
             return "Name a song to play.".to_owned();
         }
         if let Some(mbid) = song.strip_prefix(REQUEST_PREFIX).filter(|id| is_mbid(id)) {
-            return request(music, mbid).await;
+            return live_play(music, at, mbid, next).await;
         }
         if !is_mbid(song) {
             match music.search(song, Instant::now() + TIMEOUT).await {
@@ -1368,8 +1456,11 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
                         Some(found) => *song = found.mbid.clone(),
                         None if songs.is_empty() => return "No song matches that search.".to_owned(),
                         None => {
-                            return "That song isn't available yet. Pick it from the suggestions to request it."
-                                .to_owned()
+                            return match confident(song, &songs) {
+                                Some(found) => live_play(music, at, &found.mbid, next).await,
+                                None => "That song isn't in the library yet. Pick it from the suggestions to play it."
+                                    .to_owned(),
+                            }
                         }
                     }
                 }
@@ -1380,6 +1471,7 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
     let done = match control {
         Control::Play(_) => "Added to the queue.",
         Control::PlayNext(_) => "Queued to play next.",
+        Control::LivePlay(..) => "",
         Control::Pause => "Paused.",
         Control::Resume => "Resumed.",
         Control::Skip => "Skipped.",
@@ -1450,7 +1542,8 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
                 .collect();
             format!("Queue, page {page} of {pages}{rows}")
         }
-        Ok(Reply::Lyrics(_)) | Err(ControlError::Unavailable) => unconfirmed(failure).to_owned(),
+        Ok(Reply::Lyrics(_) | Reply::LiveStarted | Reply::NotAvailable | Reply::RequestLimit)
+        | Err(ControlError::Unavailable) => unconfirmed(failure).to_owned(),
     }
 }
 
