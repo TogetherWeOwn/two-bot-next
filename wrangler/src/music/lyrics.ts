@@ -2,7 +2,6 @@ import { boundedBody } from "./control.ts";
 import { nntuneApi, type NntuneEnv } from "./nntune.ts";
 
 const TRACK_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
 const MAX_BODY_BYTES = 64 * 1024;
 const REVALIDATE_MS = 60_000;
 // Leave space for mention neutralization within the deferred transport's 2,000-unit cap.
@@ -11,8 +10,8 @@ export const MAX_LYRICS_PAGES = 83; // Escaping can at most double the bounded r
 export const LYRICS_UNAVAILABLE = "Lyrics unavailable right now";
 export const NO_LYRICS = "No lyrics for this song";
 
-type Cue = { t_ms: number; text: string };
-type Found = { kind: "found"; synced: Cue[]; plain: string };
+type Cue = { tMs: number; text: string };
+type Found = { kind: "found"; lines: Cue[]; plain: string };
 export type Lyrics = Found | { kind: "none" } | { kind: "unavailable" };
 type DisplayLyrics = { lyrics: Lyrics; refresh?: { after: number; read: () => Promise<DisplayLyrics> } };
 type ValidatedLyrics = { lyrics: Found; tag: string };
@@ -36,22 +35,22 @@ export function playbackPosition(status: unknown): PlaybackPosition | null {
   return { track: current.toLowerCase(), positionMs };
 }
 
+// The 200 body of NNTune's getTrackLyrics (nntunev2 workers/api/openapi.yaml).
+// Its boolean `synced` only says whether `lines` is non-empty.
 function decode(data: unknown, track: string): Lyrics {
-  const { track_id, synced, plain, instrumental, source, fetched_at } = (data ?? {}) as Record<string, unknown>;
-  if (track_id !== track || source !== "LRCLIB" || typeof instrumental !== "boolean"
-    || typeof fetched_at !== "string" || !RFC3339.test(fetched_at) || !Number.isFinite(Date.parse(fetched_at))
-    || !(plain === null || typeof plain === "string")
-    || !(synced === null || Array.isArray(synced))) throw Error("invalid lyrics response");
+  const { trackId, source, instrumental, lines, plain } = (data ?? {}) as Record<string, unknown>;
+  if (trackId !== track || source !== "lrclib" || typeof instrumental !== "boolean"
+    || !(plain === null || typeof plain === "string") || !Array.isArray(lines)) throw Error("invalid lyrics response");
   const cues: Cue[] = [];
-  for (const cue of synced ?? []) {
-    if (!cue || !Number.isSafeInteger(cue.t_ms) || cue.t_ms < 0 || typeof cue.text !== "string") {
+  for (const cue of lines) {
+    if (!cue || !Number.isSafeInteger(cue.tMs) || cue.tMs < 0 || typeof cue.text !== "string") {
       throw Error("invalid lyrics cue");
     }
-    if (cue.text.trim()) cues.push({ t_ms: cue.t_ms, text: cue.text });
+    if (cue.text.trim()) cues.push({ tMs: cue.tMs, text: cue.text });
   }
-  cues.sort((a, b) => a.t_ms - b.t_ms);
+  cues.sort((a, b) => a.tMs - b.tMs);
   const text = plain?.trim() ?? "";
-  return !instrumental && (text || cues.length) ? { kind: "found", synced: cues, plain: text } : NONE;
+  return !instrumental && (text || cues.length) ? { kind: "found", lines: cues, plain: text } : NONE;
 }
 
 function cooldown(env: LyricsEnv, header: string | null) {
@@ -103,7 +102,7 @@ export function fetchLyricsForDisplay(env: LyricsEnv, track: string): Promise<Di
         }
         lyrics = decode(data, id);
       }
-      if (lyrics.kind !== "found" || !lyrics.synced.length) return { lyrics };
+      if (lyrics.kind !== "found" || !lyrics.lines.length) return { lyrics };
       // Recheck the takedown decision on the same schedule regardless of HTTP freshness.
       const tag = reusableTag(response.headers, validated?.tag);
       return { lyrics, refresh: { after, read: () => read(tag ? { lyrics, tag } : undefined) } };
@@ -134,18 +133,18 @@ function clip(text: string, limit: number): string {
 
 export function lyricPreview(lyrics: Lyrics, positionMs: number): string {
   if (lyrics.kind !== "found") return lyrics.kind === "none" ? NO_LYRICS : LYRICS_UNAVAILABLE;
-  if (!lyrics.synced.length) {
+  if (!lyrics.lines.length) {
     return clip(lyrics.plain.split(/\r?\n/).filter((line) => line.trim()).slice(0, 3).join("\n"), 1_800);
   }
-  const next = lyrics.synced.findIndex((cue) => cue.t_ms > positionMs);
-  const current = lyrics.synced[(next === -1 ? lyrics.synced.length : next) - 1];
+  const next = lyrics.lines.findIndex((cue) => cue.tMs > positionMs);
+  const current = lyrics.lines[(next === -1 ? lyrics.lines.length : next) - 1];
   return [current && `**Now** ${clip(current.text, 880)}`,
-    next >= 0 && `**Next** ${clip(lyrics.synced[next]!.text, 880)}`].filter(Boolean).join("\n");
+    next >= 0 && `**Next** ${clip(lyrics.lines[next]!.text, 880)}`].filter(Boolean).join("\n");
 }
 
 export function lyricPages(lyrics: Lyrics): string[] {
   if (lyrics.kind !== "found") return [lyrics.kind === "none" ? NO_LYRICS : LYRICS_UNAVAILABLE];
-  const text = lyrics.plain || lyrics.synced.map((cue) => cue.text).join("\n");
+  const text = lyrics.plain || lyrics.lines.map((cue) => cue.text).join("\n");
   const pages: string[] = [];
   let page = "";
   for (const char of text) {
@@ -199,7 +198,7 @@ export async function followLyrics(
     const text = positionMs === undefined ? "Playback moved on. Press Lyrics on the card for the current song."
       : lyricPreview(display.lyrics, positionMs);
     if (text !== shown && !await edit(text, shown === undefined)) return;
-    if (positionMs === undefined || display.lyrics.kind !== "found" || !display.lyrics.synced.length) return;
+    if (positionMs === undefined || display.lyrics.kind !== "found" || !display.lyrics.lines.length) return;
     shown = text;
     await wait(1_500);
   }

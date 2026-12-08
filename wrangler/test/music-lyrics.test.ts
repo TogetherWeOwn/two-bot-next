@@ -9,11 +9,13 @@ const ID = track(1);
 const env = { NNTUNE_API_BASE: "https://nntune.com", NNTUNE_API_KEY: "ntk_fixture_only",
   NNTUNE_ACCESS_CLIENT_ID: "fixture-access-id", NNTUNE_ACCESS_CLIENT_SECRET: "fixture-access-secret",
   TWO_MUSIC_LYRICS_ENABLED: "1" };
+// NNTune's 200 body as workers/api/src/lyrics.rs builds it.
 const fixture = {
-  track_id: ID, synced: [{ t_ms: 3400, text: "Second line" }, { t_ms: 1000, text: "First line" }],
-  plain: "Opening\nSecond line\nThird line\nLast line", instrumental: false, source: "LRCLIB",
-  fetched_at: "2026-12-04T23:30:00Z",
+  trackId: ID, source: "lrclib", instrumental: false, synced: true,
+  lines: [{ tMs: 3400, text: "Second line" }, { tMs: 1000, text: "First line" }],
+  plain: "Opening\nSecond line\nThird line\nLast line",
 };
+const untimed = { ...fixture, synced: false, lines: [] };
 
 test("lyrics accept only a recording ID on the configured NNTune origin and never follow a redirect", async (t) => {
   const outbound = t.mock.method(globalThis, "fetch", async (_url: URL, _init: RequestInit) =>
@@ -40,7 +42,7 @@ test("the timed view holds while paused, follows seeks and stops when the track 
   const reads = [1_000, 1_000, 3_400, 0].map((positionMs) => ({ track: ID, positionMs }));
   const edits: [string, boolean][] = [];
   await followLyrics({ track: ID, positionMs: 0 }, async () => ({
-    lyrics: { kind: "found", synced: [...fixture.synced].reverse(), plain: fixture.plain },
+    lyrics: { kind: "found", lines: [...fixture.lines].reverse(), plain: fixture.plain },
   }), async () => reads.shift() ?? { track: track(2), positionMs: 0 },
   async (text, initial) => (edits.push([text, initial]), true), Date.now() + 5_000, async () => {});
   assert.deepEqual(edits, [["**Now** First line\n**Next** Second line", true], ["**Now** Second line", false],
@@ -101,14 +103,14 @@ test("a synced view revalidates once per minute and stops editing when lyrics ar
 });
 
 test("a track change during a plain load or timed refresh never displays those lyrics", async () => {
-  const lyrics = { kind: "found" as const, synced: fixture.synced, plain: fixture.plain };
+  const lyrics = { kind: "found" as const, lines: fixture.lines, plain: fixture.plain };
   for (const timed of [false, true]) {
     const initial = { track: ID, positionMs: 1_000 };
     let current = initial;
     const moved = () => { current = { ...initial, track: track(2) }; return { lyrics }; };
     const edits: string[] = [];
     await followLyrics(initial, async () => timed ? { lyrics, refresh: { after: 0, read: async () => moved() } }
-      : { lyrics: { ...moved().lyrics, synced: [] } }, async () => current,
+      : { lyrics: { ...moved().lyrics, lines: [] } }, async () => current,
     async (text) => (edits.push(text), true), Date.now() + 5_000, async () => {});
     assert.equal(edits.length, timed ? 2 : 1);
     assert.equal(edits.at(-1), "Playback moved on. Press Lyrics on the card for the current song.");
@@ -174,16 +176,16 @@ test("missing and instrumental lyrics differ from HTTP and contract failures", a
     Response.json({ error: "lyrics_not_found" }, { status: 404 }),
     Response.json({ error: "lyrics_removed" }, { status: 404 }),
     Response.json({ ...fixture, instrumental: true }),
-    Response.json({ ...fixture, synced: [], plain: null }),
+    Response.json({ ...untimed, plain: null }),
     new Response(null, { status: 429 }),
     new Response(null, { status: 503 }),
     new Response(null, { status: 304 }),
     Response.json({ error: "unknown_route" }, { status: 404 }),
-    Response.json({ ...fixture, track_id: track(999) }),
+    Response.json({ ...fixture, trackId: track(999) }),
     Response.json({ ...fixture, source: "other" }),
     Response.json({ ...fixture, source: undefined }),
-    Response.json({ ...fixture, fetched_at: "2026-12-04" }),
-    Response.json({ ...fixture, synced: [{ t_ms: -1, text: "Invalid" }] }),
+    Response.json({ ...fixture, lines: null }),
+    Response.json({ ...fixture, lines: [{ tMs: -1, text: "Invalid" }] }),
     Response.json({ ...fixture, plain: "x".repeat(65_536) }),
     new Response("{"),
   ];
@@ -196,8 +198,8 @@ test("missing and instrumental lyrics differ from HTTP and contract failures", a
 });
 
 test("synced previews follow position, and full pages preserve plain or synced-only text", async (t) => {
-  const bodies = [fixture, { ...fixture, plain: null }, { ...fixture, synced: null },
-    { ...fixture, synced: null, plain: "🎵".repeat(1_200) + "\n#<@123> *last*" }];
+  const bodies = [fixture, { ...fixture, plain: null }, untimed,
+    { ...untimed, plain: "🎵".repeat(1_200) + "\n#<@123> *last*" }];
   t.mock.method(globalThis, "fetch", async () => Response.json(bodies.shift()));
   const synced = await fetchLyrics(env, ID.toUpperCase());
   assert.deepEqual(playbackPosition({ current: ID.toUpperCase(), position_ms: 999 }), { track: ID, positionMs: 999 });
@@ -218,7 +220,7 @@ test("synced previews follow position, and full pages preserve plain or synced-o
   for (const requested of [0, NaN, 1.5]) {
     assert.deepEqual(lyricPage(long, requested), { kind: "lyrics", description: pages[0], page: 1, pages: 2 });
   }
-  const largest = lyricPages({ kind: "found", synced: [], plain: "*".repeat(65_536) });
+  const largest = lyricPages({ kind: "found", lines: [], plain: "*".repeat(65_536) });
   assert.ok(largest.length <= MAX_LYRICS_PAGES);
   assert.equal(largest.join(""), "\\*".repeat(65_536));
 });
