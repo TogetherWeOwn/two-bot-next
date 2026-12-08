@@ -716,7 +716,10 @@ impl MusicControl for SignedMusic {
             tokio::time::timeout(budget + TIMEOUT, async {
                 if matches!(
                     control,
-                    Control::NowPlaying | Control::Queue(_) | Control::Lyrics(_) | Control::Timestamp
+                    Control::NowPlaying
+                        | Control::Queue(_)
+                        | Control::Lyrics(_)
+                        | Control::Timestamp
                 ) {
                     let body = self
                         .post(path, body)
