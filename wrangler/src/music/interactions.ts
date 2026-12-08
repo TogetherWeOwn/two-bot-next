@@ -1,18 +1,11 @@
 import { boundedBody } from "./control.ts";
-import { errorCard, ERROR_FLAGS } from "./error-card.ts";
-import { BUSY, DJ_ONLY, ENDED, HISTORY_OFF, type MusicEnv, NOT_IN_VOICE, NOT_LISTENING, poolSize, SNOWFLAKE, STAFF_ONLY, STALE, UNAVAILABLE } from "./guild.ts";
+import { ENDED, type MusicEnv, poolSize, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
 import { lyricsEnabled, LYRICS_UNAVAILABLE } from "./lyrics.ts";
 import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 import { validInteractionToken } from "./discord-ids.ts";
 import type { FollowupOutcome } from "./discord-followups.ts";
 import { type QueueComponents, queueSelection } from "./history.ts";
 
-// Built on use: guild.ts and this module import each other.
-const title = (text: string) => new Map([
-  [ENDED, "Player ended"], [STALE, "Old card"], [NOT_LISTENING, "Not in voice"],
-  [UNAVAILABLE, "Player busy"], [DJ_ONLY, "DJ only"], [HISTORY_OFF, "History off"],
-  [NOT_IN_VOICE, "Not in voice"], [STAFF_ONLY, "Staff only"], [BUSY, "Player busy"],
-]).get(text) ?? "Music";
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
 const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|lyrics|browse|settings|top[1-4]|remove[1-4]|restore|autoplay|join)$/;
 // The Player options menu's values are card actions: its `twm:<marker>:<revision>:options` press becomes one.
@@ -134,11 +127,11 @@ export async function interaction(
   const pressed = press(payload, identity, env.MUSIC_GUILD_ID, (Number(timestamp) + SKEW_S) * 1000);
   const refusal = (text: string, reason = "refused") => {
     console.warn(JSON.stringify({ event: "music_interaction_refused", request_id: requestId, reason }));
-    return errorCard(title(text), text, requestId);
+    return text;
   };
-  // Lyrics replies are plain embed or edit text, so they carry the Ref line.
+  // Lyrics replies are plain embed or edit text, so they carry the Ref line; card refusals only log it.
   const refusalContent = (content: string) => `${content}\n-# Ref: ${requestId}`;
-  if (!pressed) return Response.json({ type: 4, data: { flags: ERROR_FLAGS, components: refusal(ENDED), allowed_mentions: { parse: [] } } });
+  if (!pressed) return Response.json({ type: 4, data: { content: refusal(ENDED), flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   if (control(pressed.customId)?.action === "lyrics") {
     if (!lyricsEnabled(env)) return Response.json({ type: 4, data: { flags: EPHEMERAL,
       embeds: [{ description: refusalContent(LYRICS_UNAVAILABLE) }], allowed_mentions: { parse: [] } } });
@@ -168,7 +161,7 @@ export async function interaction(
       result = UNAVAILABLE;
     }
     if (!result) return;
-    const { message, components } = typeof result === "string" ? { message: "", components: refusal(result, rpcFailed ? "rpc_failure" : "refused") } : result;
+    const { message, components } = typeof result === "string" ? { message: refusal(result, rpcFailed ? "rpc_failure" : "refused"), components: undefined } : result;
     const outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.deliverOutcome(application, token, message, components));
     recordFollowup(ctx, requestId, "card_reply", outcome);
   })());

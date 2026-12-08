@@ -6,9 +6,8 @@ import { test, type TestContext } from "node:test";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { MusicBot } from "../src/music/bot.ts";
-import { ENDED, GuildMusic, LEASE_MS, type MusicEnv, NOT_LISTENING, STALE, UNAVAILABLE } from "../src/music/guild.ts";
+import { ENDED, GuildMusic, LEASE_MS, type MusicEnv, notListening, STALE, UNAVAILABLE } from "../src/music/guild.ts";
 import { DiscordFollowups, deliverFollowup } from "../src/music/discord-followups.ts";
-import { errorCard } from "../src/music/error-card.ts";
 import { queueComponents } from "../src/music/history.ts";
 import { control, interaction, type InteractionEnv, type Press } from "../src/music/interactions.ts";
 import worker from "../src/music/index.ts";
@@ -187,6 +186,13 @@ test("Discord relay retries only a 404", async (t) => {
     assert.equal(await deliverFollowup(APP, TOKEN, ENDED, [1, 1]), delivered);
     assert.equal(calls.mock.callCount(), total);
   }
+  // An older music worker still sends a refusal as empty content plus a Components V2 card.
+  const card = [{ type: 17, components: [{ type: 10, content: "**Old card**" }] }];
+  answers.push(204);
+  assert.equal(await deliverFollowup(APP, TOKEN, "", [], false, card), "success");
+  assert.deepEqual(JSON.parse(String(calls.mock.calls.at(-1)!.arguments[1]!.body)),
+    { flags: 64 | 32_768, components: card, allowed_mentions: { parse: [] } });
+  assert.equal(await deliverFollowup(APP, TOKEN, ""), "rpc_failure");
   answers.push(204);
   assert.equal(await new DiscordFollowups({} as ExecutionContext, {}).editLyrics(APP, TOKEN, "Fixture line", false), true);
   const [url, { method, body }] = calls.mock.calls.at(-1)!.arguments;
@@ -222,13 +228,13 @@ test("signed card presses ACK first and hand results to RPC without a Worker fet
   assert.deepEqual(deliveries, []);
   assert.equal(fetch.mock.callCount(), 0);
   assert.equal((await send(click({ id: "700000000000000009", channel: undefined, channel_id: CHANNEL }), { settle: false })).json.type, 6); // the legacy channel field
-  const refused = await endpoint(t, async () => NOT_LISTENING);
+  const refused = await endpoint(t, async () => notListening(CHANNEL));
   assert.deepEqual(await refused.send(click()), { status: 200, json: { type: 6 } });
-  assert.deepEqual(refused.deliveries, [[APP, TOKEN, "", errorCard("Not in voice", NOT_LISTENING, REQUEST_ID)]]);
+  assert.deepEqual(refused.deliveries, [[APP, TOKEN, `TWO Music is being used in <#${CHANNEL}>, please join to use commands.`]]);
   assert.equal(refused.fetch.mock.callCount(), 0);
   const failed = await endpoint(t, async () => { throw Error("DO reset"); });
   await failed.send(click());
-  assert.deepEqual(failed.deliveries, [[APP, TOKEN, "", errorCard("Player busy", UNAVAILABLE, REQUEST_ID)]]);
+  assert.deepEqual(failed.deliveries, [[APP, TOKEN, UNAVAILABLE]]);
   assert.equal(failed.fetch.mock.callCount(), 0);
   refused.env.DISCORD_FOLLOWUPS.deliverOutcome = async () => { throw Error(`RPC failed for ${TOKEN}`); };
   await refused.send(click());
@@ -381,7 +387,7 @@ test("workerd correlates signed card and Lyrics deliveries in native logs and sp
 
 test("a foreign or malformed press is refused at once without reaching the session", async (t) => {
   const { send, presses } = await endpoint(t);
-  const refusal = { status: 200, json: { type: 4, data: { flags: 64 | 32_768, components: errorCard("Player ended", ENDED, REQUEST_ID), allowed_mentions: { parse: [] } } } };
+  const refusal = { status: 200, json: { type: 4, data: { content: ENDED, flags: 64, allowed_mentions: { parse: [] } } } };
   const member = (user: object, roles: string[], permissions: string) => ({ member: { user: { id: USER, ...user }, roles, permissions } });
   for (const payload of [{ guild_id: "100000000000000002" }, { data: { component_type: 2, custom_id: ID.replace("pause", "Pause") } },
     { data: { component_type: 3, custom_id: ID } }, { type: 2 }, member({ bot: true }, [], "0"), member({}, ["1 OR 1"], "0"),
@@ -549,7 +555,7 @@ test("signed Manage queue dispatch refuses a non-DJ with two humans and keeps hi
   assert.equal(replies.at(-1)?.content, `Queue · 2/2\n6. ${recording_mbid}`);
   for (const action of ["clear_history", "clear_queue"]) {
     assert.equal((await send(select(action))).json.type, 6);
-    assert.match(JSON.stringify(replies.at(-1)?.components), /DJ only.*Only a DJ/);
+    assert.match(replies.at(-1)?.content, /^Only a DJ/);
   }
   assert.deepEqual(callbacks, ["roster", "roster"]);
   assert.deepEqual(commands, []);
@@ -594,7 +600,7 @@ test("without MUSIC_HISTORY, Reverse and Clear queue still work for a manager an
   });
   for (const action of ["reverse_queue", "clear_queue", "clear_history"]) await send(press(action));
   assert.deepEqual(commands, ["reverse_queue", "clear_queue"]);
-  assert.match(JSON.stringify(replies.at(-1)?.components), /History off/);
+  assert.match(replies.at(-1)?.content, /^History isn.t turned on/);
 });
 
 test("GuildMusic forwards a press only from the live session's channel and a listener in it", async (t) => {
@@ -619,12 +625,12 @@ test("GuildMusic forwards a press only from the live session's channel and a lis
   assert.equal(await music.press(fresh({ until: Date.now() })), null); // past its signature window
   assert.deepEqual([forwarded.length, lookups.length], [1, 1]);
   assert.deepEqual(lookups[0], [`https://discord.com/api/v10/guilds/${GUILD}/voice-states/${USER}`, "Bot token-1"]);
-  for (const [code, channel, refusal] of [[200, OTHER, NOT_LISTENING], [404, CHANNEL, NOT_LISTENING], [500, CHANNEL, UNAVAILABLE]] as const) {
+  for (const [code, channel, refusal] of [[200, OTHER, notListening(CHANNEL)], [404, CHANNEL, notListening(CHANNEL)], [500, CHANNEL, UNAVAILABLE]] as const) {
     Object.assign(voice, { status: code, channel });
     assert.equal(await music.press(fresh()), refusal);
   }
   Object.assign(voice, { status: 200, channel: CHANNEL, member: OTHER });
-  assert.equal(await music.press(fresh()), NOT_LISTENING);
+  assert.equal(await music.press(fresh()), notListening(CHANNEL));
   voice.member = USER;
   await assert.rejects(music.press(fresh({ guild: "100000000000000002" })), /invalid guild/);
   // The lease lapses while Discord answers the voice lookup: the old process is never reached.

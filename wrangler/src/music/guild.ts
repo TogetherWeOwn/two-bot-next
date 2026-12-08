@@ -123,13 +123,13 @@ const PAGE_SIZE = 5;
 // Ephemeral refusals for a card press.
 export const ENDED = "This player has ended.";
 export const STALE = "This card is out of date. Use the newest one.";
-export const NOT_LISTENING = "Join the player's voice channel to use its controls.";
+export const notListening = (channel: string) => `TWO Music is being used in <#${channel}>, please join to use commands.`;
 export const UNAVAILABLE = "The player couldn't take that right now. Try again.";
-export const HISTORY_OFF = "History isn't turned on for this server yet.";
-export const DJ_ONLY = "Only a DJ, server manager, or sole listener can manage the queue.";
-export const NOT_IN_VOICE = "Join a voice channel first.";
+const HISTORY_OFF = "History isn't turned on for this server yet.";
+const DJ_ONLY = "Only a DJ, server manager, or sole listener can manage the queue.";
+export const NOT_IN_VOICE = "Please join a voice channel first.";
 export const STAFF_ONLY = "Autoplay is a server setting: only server staff can turn it on.";
-export const BUSY = "Every music player is in use right now.";
+const BUSY = "Every music player is in use right now.";
 // An ended card keeps its buttons this long, or until a new card starts in its channel.
 export const ENDED_CARD_MS = 10 * 60_000;
 // A press is answered within the interaction's background window, cold start included.
@@ -614,7 +614,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!token) return UNAVAILABLE;
     const voice = await this.#voiceChannel(token, press, now);
     if (voice === undefined) return UNAVAILABLE;
-    if (voice !== slot.channel) return NOT_LISTENING;
+    if (voice !== slot.channel) return notListening(press.channel);
     // The lease may have expired or begun stopping during the lookup.
     const current = live(slot.epoch);
     if (!current) return ENDED;

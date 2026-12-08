@@ -837,16 +837,18 @@ impl RoomHttp {
     ) -> Result<(), RoomHttpError> {
         let content = content.chars().take(2000).collect();
         let embed = crate::brand::ephemeral_reply_embed(kind, "Voice", content);
-        self.complete_prebuilt_voice_embed(application, token, &embed)
+        self.complete_prebuilt_voice_embed(application, token, &embed, None)
             .await
     }
 
-    /// Send a classified voice reply built by the command handler.
+    /// Send a classified voice reply built by the command handler, with its
+    /// buttons when it has any.
     pub async fn complete_prebuilt_voice_embed(
         &self,
         application: Id<ApplicationMarker>,
         token: &str,
         embed: &twilight_model::channel::message::Embed,
+        components: Option<&[Component]>,
     ) -> Result<(), RoomHttpError> {
         let mut embed = embed.clone();
         if let Some(description) = &mut embed.description {
@@ -864,13 +866,15 @@ impl RoomHttp {
         let embeds = safe.data.and_then(|data| data.embeds).unwrap_or_default();
         let mentions = AllowedMentions::default();
         let interaction = self.http.interaction(application);
-        let request = interaction
+        let mut update = interaction
             .update_response(token)
             .content(Some(""))
             .embeds(Some(&embeds))
-            .allowed_mentions(Some(&mentions))
-            .try_into_request()
-            .map_err(classify_http_error)?;
+            .allowed_mentions(Some(&mentions));
+        if let Some(components) = components {
+            update = update.components(Some(components));
+        }
+        let request = update.try_into_request().map_err(classify_http_error)?;
         self.send_request(request, || true, false).await?;
         Ok(())
     }

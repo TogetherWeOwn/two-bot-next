@@ -1,12 +1,14 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { SNOWFLAKE, validInteractionToken } from "./discord-ids.ts";
-import { ERROR_FLAGS, type ErrorComponents } from "./error-card.ts";
 import type { QueueComponents } from "./history.ts";
 
 const FOLLOW_UP_RETRY_MS = [250, 750, 2_000];
 const INITIAL_LYRICS_RETRY_MS = [250, 750];
 
-type Components = QueueComponents | ErrorComponents;
+// Contract: an older music worker (or a rollback of it) still sends a card refusal as empty `content` plus a
+// Components V2 card, and this relay deploys first. Remove the empty-content branch once no such worker is live.
+const LEGACY_REFUSAL_FLAGS = 64 | 32_768;
+type Components = QueueComponents | readonly object[];
 export type FollowupOutcome = "success" | "discord_refusal" | "rpc_failure";
 
 /** The only outbound URL containing an interaction token is in the private, untraced Worker. */
@@ -19,9 +21,8 @@ export async function deliverFollowup(
     for (const delay of [0, ...delays]) {
       if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
       const path = edit ? "/messages/@original" : "";
-      // An empty message with components is a Components V2 card, which cannot carry content.
       const data = edit ? { embeds: [{ description: content }] }
-        : content ? { content, flags: 64 } : { flags: ERROR_FLAGS };
+        : content ? { content, flags: 64 } : { flags: LEGACY_REFUSAL_FLAGS };
       const response = await fetch(`https://discord.com/api/v10/webhooks/${application}/${token}${path}`, {
         method: edit ? "PATCH" : "POST", redirect: "manual", signal: AbortSignal.timeout(edit ? 3_000 : 10_000),
         headers: { "content-type": "application/json" },
