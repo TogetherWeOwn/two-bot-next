@@ -21,6 +21,7 @@ function bot(session?: object, running = true, fence?: number, renewed = (epoch:
     settings: async () => ({ accent: "state" }),
     renew: async (identity: number, epoch: number) => (calls.push(`renew ${name} ${identity} ${epoch}`), renewed(epoch)),
     release: async (identity: number, epoch: number) => { calls.push(`release ${name} ${identity} ${epoch}`); },
+    interruptResume: async () => {},
   }) } };
   const put = async (key: string | Record<string, unknown>, value?: unknown) => {
     for (const [k, v] of Object.entries(typeof key === "string" ? { [key]: value } : key)) values.set(k, v);
