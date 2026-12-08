@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { GuildMusic, SETTLED_MS, type MusicEnv } from "../src/music/guild.ts";
+import { ENDED, ENDED_CARD_MS, GuildMusic, NOT_IN_VOICE, SETTLED_MS, STAFF_ONLY, type MusicEnv } from "../src/music/guild.ts";
 
 const GUILD = "100000000000000001";
 const CHANNEL = "200000000000000001";
@@ -122,6 +122,39 @@ test("the next card edit clears erased requester and radio tags without pinging"
   assert.equal((await music.publishCard(1, 1, update())).status, 204);
   assert.ok(!/<@\d/.test(JSON.stringify(calls[2]?.body)), "an unavailable check hides every tag");
   assert.deepEqual(calls.map(({ body }) => body?.allowed_mentions), [{ parse: [] }, { parse: [] }, { parse: [] }]);
+});
+
+test("an ended card keeps its buttons and restores once, only for a member in voice", async (t) => {
+  const USER = "500000000000000001", SONG = "10000000-0000-4000-8000-000000000001";
+  let voice: string | null = null;
+  const enqueued: unknown[] = [];
+  const { music, time, fire, calls } = setup(t, ({ method, path }) => {
+    if (path === `/guilds/${GUILD}/voice-states/${USER}`) {
+      return voice ? Response.json({ user_id: USER, channel_id: voice }) : missing(10065);
+    }
+    return method === "PATCH" ? Response.json(card(ID, BOT, MARKER)) : new Response(null, { status: 500 });
+  }, undefined, {
+    NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
+    MUSIC_BOT: { getByName: () => ({ enqueue: async (...args: unknown[]) => (enqueued.push(args[2]), 204) }) },
+  });
+  await music.lease(GUILD, CHANNEL);
+  await music.cardBegin(1, 1, MARKER);
+  await music.cardSettled(1, 1, MARKER, ID);
+  const body = { components: [{ type: 2, custom_id: `twm:${MARKER}:4:restore` }] };
+  assert.equal((await music.publishCard(1, 1, { marker: MARKER, create: false, body, fallback: null, restore: [[SONG, 1000]] })).status, 204);
+  await music.release(1, 1);
+  time.now += ENDED_CARD_MS - 1;
+  await fire();
+  assert.deepEqual(deletes(calls), []);
+  let presses = 0;
+  const press = (action: string) => music.press({ id: String(++presses), until: time.now + MINUTE, identity: 1, guild: GUILD,
+    channel: CHANNEL, message: ID, user: USER, roles: [], permissions: "0", customId: `twm:${MARKER}:4:${action}` });
+  assert.equal(await press("restore"), NOT_IN_VOICE);
+  voice = CHANNEL;
+  assert.equal(await press("autoplay"), STAFF_ONLY);
+  assert.deepEqual(await press("restore"), { message: `Restored 1 song in <#${CHANNEL}>.` });
+  assert.deepEqual(enqueued, [SONG]);
+  assert.equal(await press("restore"), ENDED);
 });
 
 test("card publishing fences the lease, records the create and edits with one fallback", async (t) => {

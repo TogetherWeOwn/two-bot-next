@@ -27,7 +27,8 @@ type Stored = Session & { key: string; phase: "starting" | "running" | "retiring
 type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string; play_next?: true; requested_at_ms?: number;
   live?: LiveHint };
 type RemoveMine = Extract<PlayerCommand, { action: "remove_mine" }>;
-type ContainerCommand = Enqueue | Exclude<PlayerCommand, RemoveMine> | (RemoveMine & { requester: string });
+type Join = { action: "join" };
+type ContainerCommand = Enqueue | Join | Exclude<PlayerCommand, RemoveMine> | (RemoveMine & { requester: string });
 
 /** Private container traffic, bound to its DO by the platform and to its launch by key and epoch. */
 async function containerRequest(request: Request, env: MusicEnv, ctx: { containerId: string }): Promise<Response> {
@@ -184,16 +185,7 @@ export class MusicBot extends Container<MusicEnv> {
     const token = this.env[`MUSIC_BOT_TOKEN_${identity}`];
     if (!token || ![guild, channel, member].every((id) => typeof id === "string" && SNOWFLAKE.test(id))
       || !Number.isSafeInteger(epoch) || epoch <= 0 || !Number.isSafeInteger(expires)) return 400;
-    const current = await MusicBot.#session(this);
-    if (this.stopped >= epoch || Date.now() >= expires || current && current.epoch !== epoch) return 409;
-    if (!current || this.commandLaunch?.epoch === epoch) {
-      if (!this.commandLaunch) {
-        const ready = this.launch(room, expires).finally(() => { this.commandLaunch = undefined; });
-        this.commandLaunch = { epoch, ready };
-      }
-      if (this.commandLaunch.epoch !== epoch) return 409;
-      await this.commandLaunch.ready;
-    }
+    if (!await MusicBot.#awake(this, room, expires)) return 409;
     const response = await MusicBot.#playerCommand(this, room, member,
       { action: "enqueue", recording_mbid: recording, duration_ms: duration, requester: member,
         ...(requested_at_ms === undefined ? {} : { requested_at_ms }),
@@ -202,6 +194,30 @@ export class MusicBot extends Container<MusicEnv> {
     void response.body?.cancel().catch(() => {});
     if (response.status === 200 && response.headers.get("x-music-enqueue-result") === "already_queued") return "already_queued";
     return [204, 403, 408, 409].includes(response.status) ? response.status : 503;
+  }
+
+  /** Connect this lease's player to voice with nothing queued. */
+  async join(room: Session, member: string, expires: number): Promise<number> {
+    if (!await MusicBot.#awake(this, room, expires)) return 409;
+    const response = await MusicBot.#playerCommand(this, room, member, { action: "join" }, expires);
+    void response.body?.cancel().catch(() => {});
+    return response.status;
+  }
+
+  /** Starts the lease's container once, shared by concurrent callers. False when the epoch is over. */
+  static async #awake(bot: MusicBot, room: Session, expires: number): Promise<boolean> {
+    const { epoch } = room;
+    const current = await MusicBot.#session(bot);
+    if (bot.stopped >= epoch || Date.now() >= expires || current && current.epoch !== epoch) return false;
+    if (!current || bot.commandLaunch?.epoch === epoch) {
+      if (!bot.commandLaunch) {
+        const ready = bot.launch(room, expires).finally(() => { bot.commandLaunch = undefined; });
+        bot.commandLaunch = { epoch, ready };
+      }
+      if (bot.commandLaunch.epoch !== epoch) return false;
+      await bot.commandLaunch.ready;
+    }
+    return true;
   }
 
   /** Control a running lease without starting a stopped container. */
@@ -219,7 +235,7 @@ export class MusicBot extends Container<MusicEnv> {
     return MusicBot.#sendCommand(this, room, { action: "status" }, expires);
   }
 
-  static async #playerCommand(bot: MusicBot, room: Session, member: string, command: PlayerCommand | Enqueue, expires: number): Promise<Response> {
+  static async #playerCommand(bot: MusicBot, room: Session, member: string, command: PlayerCommand | Enqueue | Join, expires: number): Promise<Response> {
     const { guild, channel, epoch, identity } = room;
     const reject = (status: number) => new Response(null, { status });
     const token = bot.env[`MUSIC_BOT_TOKEN_${identity}`];

@@ -6,6 +6,8 @@ use rand::seq::SliceRandom;
 use rand::RngExt;
 
 const RECENT_TRACKS: usize = 50;
+/// What an ended card can bring back: one member's queue limit.
+const RESTORE_TRACKS: usize = 10;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Track {
@@ -63,7 +65,7 @@ pub struct Queue {
     upcoming: VecDeque<Entry>,
     current: Option<Entry>,
     previous: Option<Entry>,
-    recent: VecDeque<String>,
+    recent: VecDeque<Arc<Track>>,
     position: Duration,
 }
 
@@ -366,11 +368,27 @@ impl Queue {
     }
 
     pub fn recently_played(&self, recording_mbid: &str) -> bool {
-        self.recent.iter().any(|id| id == recording_mbid)
+        self.recent
+            .iter()
+            .any(|track| track.recording_mbid == recording_mbid)
     }
 
     pub fn last_played_mbid(&self) -> Option<&str> {
-        self.recent.front().map(String::as_str)
+        self.recent
+            .front()
+            .map(|track| track.recording_mbid.as_str())
+    }
+
+    /// The unplayed songs, else the ones just played, in play order.
+    pub fn restorable(&self) -> Vec<Arc<Track>> {
+        let unplayed = self.current.iter().chain(&self.upcoming);
+        let mut songs: Vec<_> = unplayed.map(|entry| entry.track.clone()).collect();
+        if songs.is_empty() {
+            let played = self.recent.iter().take(RESTORE_TRACKS).rev();
+            songs = played.cloned().collect();
+        }
+        songs.truncate(RESTORE_TRACKS);
+        songs
     }
 
     pub fn commit_autoplay(&mut self, revision: u64, track: Track) -> Option<&Track> {
@@ -392,9 +410,9 @@ impl Queue {
     fn start(&mut self, entry: Entry) -> &Track {
         self.bump();
         let id = &entry.track.recording_mbid;
-        self.recent.retain(|recent| recent != id);
+        self.recent.retain(|recent| &recent.recording_mbid != id);
         self.recent.truncate(RECENT_TRACKS - 1);
-        self.recent.push_front(id.clone());
+        self.recent.push_front(entry.track.clone());
         self.position = Duration::ZERO;
         self.current.insert(entry).track.as_ref()
     }

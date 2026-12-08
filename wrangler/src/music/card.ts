@@ -7,7 +7,15 @@ const COMPONENTS_V2 = 1 << 15;
 const CARD_BYTES = 32 * 1024;
 type CardBody = { components: unknown[] };
 type Component = { type: number; components?: Component[]; custom_id?: string; disabled?: boolean; style?: number; label?: string };
-export type CardUpdate = { marker: string; create: boolean; opened_ms?: number; body: CardBody; fallback: CardBody | null };
+/** `[recording, milliseconds]` songs an ended card can put back. No member IDs. */
+export type Restore = [string, number][];
+export type CardUpdate = { marker: string; create: boolean; opened_ms?: number; body: CardBody; fallback: CardBody | null; restore?: Restore };
+const RESTORABLE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+function restorable(value: unknown): value is Restore {
+  return Array.isArray(value) && value.length > 0 && value.length <= 10 && value.every((song) => Array.isArray(song) && song.length === 2
+    && typeof song[0] === "string" && RESTORABLE.test(song[0]) && Number.isSafeInteger(song[1]) && song[1] > 0 && song[1] <= 20 * 60_000);
+}
 export type CardResult = { status: number; after?: string };
 
 /** Add Lyrics beside Favorite, the track-only control on the second row. */
@@ -51,7 +59,8 @@ export async function cardUpdate(request: Request): Promise<CardUpdate | undefin
     if (typeof update?.marker === "string" && MARKER.test(update.marker) && typeof update.create === "boolean"
       && Array.isArray(update.body?.components) && (update.fallback === null || Array.isArray(update.fallback?.components))) {
       return { marker: update.marker, create: update.create, opened_ms: update.opened_ms, body: { components: update.body.components },
-        fallback: update.fallback && { components: update.fallback.components } };
+        fallback: update.fallback && { components: update.fallback.components },
+        ...(restorable(update.restore) ? { restore: update.restore } : {}) };
     }
   } catch { /* malformed */ }
 }

@@ -12,7 +12,7 @@ import { Catalogue } from "../src/music/index.ts";
 const RPC = new Map<Function, string[]>([
   [Catalogue, ["alarm", "fetch", "similar"]],
   [GuildMusic, ["admitAutoplay", "alarm", "autoplayRevision", "cardBegin", "cardSettled", "fetch", "lease", "lyricView", "press", "publishCard", "release", "renew", "reportPlayback", "settings", "settleAutoplay", "updateSettings"]],
-  [MusicBot, ["command", "confirmAutoplay", "enqueue", "fetch", "heartbeat", "launch", "lyricPosition", "occupancy", "onStop", "press", "publishCard", "receipt", "reportPlayback", "reserveAutoplay", "stopAndConfirm"]],
+  [MusicBot, ["command", "confirmAutoplay", "enqueue", "fetch", "heartbeat", "join", "launch", "lyricPosition", "occupancy", "onStop", "press", "publishCard", "receipt", "reportPlayback", "reserveAutoplay", "stopAndConfirm"]],
 ]);
 
 test("music Durable Objects define only their intended RPC methods", () => {
@@ -26,6 +26,7 @@ test("music Durable Objects define only their intended RPC methods", () => {
 const HELPERS = {
   CATALOGUE: ["state", "schedule", "refresh", "sql", "syncing"],
   GUILD_MUSIC: ["ended", "reap", "arm", "nextDue", "rows", "bind", "bot", "busy", "held", "reapExpired",
+    "voiceChannel", "endedPress",
     "cleanCards", "cleanCard", "read", "canReadHistory", "retire", "botUser", "sql", "botUsers"],
 };
 

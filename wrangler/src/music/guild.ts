@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
 import type { Catalogue } from "./index.ts";
-import { addLyricsButton, cardMessage, MARKER, scrubCard, sendCard, visibleRequesters, type CardResult, type CardUpdate } from "./card.ts";
+import { addLyricsButton, cardMessage, MARKER, scrubCard, sendCard, visibleRequesters, type CardResult, type CardUpdate, type Restore } from "./card.ts";
 import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
 import { type LiveHint, nntuneContainerEnv, requestLive } from "./nntune.ts";
@@ -93,6 +93,7 @@ const CLEANUPS_PER_ALARM = 10;
 const CARDS_PER_LEASE = 4;
 const CARD_RECORDS = 256;
 const ADMINISTRATOR = 1n << 3n;
+const MANAGE_GUILD = 1n << 5n;
 const VIEW_CHANNEL = 1n << 10n;
 const READ_MESSAGE_HISTORY = 1n << 16n;
 const DISCORD_EPOCH = 1_420_070_400_000n;
@@ -113,6 +114,13 @@ export const NOT_LISTENING = "Join the player's voice channel to use its control
 export const UNAVAILABLE = "The player couldn't take that right now. Try again.";
 export const HISTORY_OFF = "History isn't turned on for this server yet.";
 export const DJ_ONLY = "Only a DJ, server manager, or sole listener can manage the queue.";
+export const NOT_IN_VOICE = "Join a voice channel first.";
+export const STAFF_ONLY = "Autoplay is a server setting: only server staff can turn it on.";
+export const BUSY = "Every music player is in use right now.";
+// An ended card keeps its buttons this long, or until a new card starts in its channel.
+export const ENDED_CARD_MS = 10 * 60_000;
+// A press is answered within the interaction's background window, cold start included.
+const ENDED_PRESS_MS = 25_000;
 
 export function poolSize(env: MusicEnv): number {
   return /^[0-3]$/.test(env.MUSIC_POOL_SIZE ?? "") ? Number(env.MUSIC_POOL_SIZE) : 0;
@@ -143,7 +151,7 @@ function snowflakeAt(time: number): string {
 }
 
 // A card button's custom_id, as `Control::parse` in music-core card_message.rs accepts it.
-const CONTROL = /^twm:([a-z0-9]{20}):(\d{1,20}):(?:previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|browse|settings)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):(\d{1,20}):(?:previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|browse|settings|top[1-4]|remove[1-4]|restore|autoplay|join)$/;
 const MAX_REVISION = 2n ** 64n - 1n; // a u64
 
 /** True when a component tree has a card button (type 2) for `marker`. */
@@ -232,7 +240,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       }
     }
     // Card tables from earlier revisions gain later columns in place.
-    for (const [column, type] of [["begun", "INTEGER"], ["proofs", "INTEGER NOT NULL DEFAULT 0"]] as const) {
+    for (const [column, type] of [["begun", "INTEGER"], ["proofs", "INTEGER NOT NULL DEFAULT 0"], ["restore", "TEXT"]] as const) {
       if (!this.#rows("SELECT name FROM pragma_table_info('cards') WHERE name = ?", column).length) {
         this.sql.exec(`ALTER TABLE cards ADD COLUMN ${column} ${type}`);
       }
@@ -365,7 +373,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   #ended(identity: number, epoch: number) {
     const now = Date.now();
     this.sql.exec("UPDATE slots SET channel = NULL, expires = NULL, stopping = 0 WHERE identity = ? AND epoch = ?", identity, epoch);
-    this.sql.exec("UPDATE cards SET ended = ?, due = ? WHERE identity = ? AND epoch = ? AND ended IS NULL", now, now, identity, epoch);
+    this.sql.exec("UPDATE cards SET ended = ?, due = CASE WHEN restore IS NULL THEN ? ELSE ? END WHERE identity = ? AND epoch = ? AND ended IS NULL",
+      now, now, now + ENDED_CARD_MS, identity, epoch);
   }
 
   /**
@@ -381,6 +390,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const { lease, total } = this.sql.exec<{ lease: number; total: number }>(
       "SELECT count(*) FILTER (WHERE identity = ? AND epoch = ?) AS lease, count(*) AS total FROM cards WHERE marker != ?", identity, epoch, marker).one();
     if (lease >= CARDS_PER_LEASE || total >= CARD_RECORDS) return false;
+    // A new card replaces the channel's ended one, which is deleted on the next alarm.
+    if (this.#rows("UPDATE cards SET restore = NULL, due = ? WHERE channel = ? AND restore IS NOT NULL AND ended IS NOT NULL RETURNING marker",
+      now, slot.channel).length) await this.#arm();
     // `started` is the first begin, where a history scan starts; `begun` is the latest, which a create may follow.
     this.sql.exec(`INSERT INTO cards (marker, identity, epoch, channel, started, begun, state) VALUES (?, ?, ?, ?, ?, ?, 'unresolved')
       ON CONFLICT (marker) DO UPDATE SET begun = excluded.begun
@@ -430,6 +442,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         if (fallback) addLyricsButton(fallback, marker);
       }
       const response = await sendCard(token, channel, message, update, live);
+      // Only a delivered ended card keeps its record past the session.
+      if (message && response.ok && update.restore) {
+        this.sql.exec("UPDATE cards SET restore = ? WHERE marker = ? AND identity = ? AND epoch = ?",
+          JSON.stringify(update.restore), marker, identity, epoch);
+      }
       if (message || !response.ok) {
         await response.body?.cancel();
         const after = response.status === 429 ? response.headers.get("retry-after") : null;
@@ -463,6 +480,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const queue = queueControl(press.customId);
     const marker = queue?.marker ?? button?.marker, message = queue?.card ?? press.message;
     if (!marker) return ENDED;
+    if (button?.action === "restore" || button?.action === "autoplay" || button?.action === "join") {
+      return this.#endedPress(press, marker, button.action);
+    }
     if (queue && this.env.MUSIC_HISTORY !== "1" && queue.action !== "reverse_queue" && queue.action !== "clear_queue") return HISTORY_OFF;
     const live = (epoch?: number) => this.#rows<Slot & { card_message: string | null }>(
       `SELECT slots.*, cards.message AS card_message FROM slots
@@ -476,17 +496,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (slot.card_message !== message) return queue ? ENDED : STALE;
     const isLiveCard = (epoch: number) => live(epoch)?.card_message === message;
     if (!token) return UNAVAILABLE;
-    // Fresh from Discord with this identity's own token, never a cache (plan §4.1).
-    const voiceSignal = AbortSignal.timeout(Math.min(10_000, press.until - now));
-    const response = await fetch(`https://discord.com/api/v10/guilds/${press.guild}/voice-states/${press.user}`, {
-      headers: { authorization: `Bot ${token}` }, redirect: "manual", signal: voiceSignal,
-    });
-    if (response.status === 404) return (await response.body?.cancel(), NOT_LISTENING);
-    if (response.status !== 200) return (await response.body?.cancel(), UNAVAILABLE);
-    const bytes = await boundedBody(response, 4096, voiceSignal);
-    if (!bytes) return UNAVAILABLE;
-    const state = bytes && JSON.parse(new TextDecoder().decode(bytes));
-    if (state?.user_id !== press.user || state.channel_id !== slot.channel) return NOT_LISTENING;
+    const voice = await this.#voiceChannel(token, press, now);
+    if (voice === undefined) return UNAVAILABLE;
+    if (voice !== slot.channel) return NOT_LISTENING;
     // The lease may have expired or begun stopping during the lookup.
     const current = live(slot.epoch);
     if (!current) return ENDED;
@@ -523,6 +535,71 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       return { message: action === "clear_history" ? "History cleared." : action === "clear_queue" ? "Queue cleared." : "Queue reversed." };
     };
     return action === "clear_history" ? this.#historyChange(mutate) : mutate();
+  }
+
+  /** The presser's voice channel, null when in none, undefined when Discord cannot say. */
+  async #voiceChannel(token: string, press: Press, now: number): Promise<string | null | undefined> {
+    // Fresh from Discord with this identity's own token, never a cache (plan §4.1).
+    const signal = AbortSignal.timeout(Math.min(10_000, press.until - now));
+    const response = await fetch(`https://discord.com/api/v10/guilds/${press.guild}/voice-states/${press.user}`, {
+      headers: { authorization: `Bot ${token}` }, redirect: "manual", signal,
+    });
+    if (response.status !== 200) return (await response.body?.cancel(), response.status === 404 ? null : undefined);
+    const bytes = await boundedBody(response, 4096, signal);
+    if (!bytes) return;
+    const state = JSON.parse(new TextDecoder().decode(bytes));
+    return state?.user_id === press.user && typeof state.channel_id === "string" && SNOWFLAKE.test(state.channel_id) ? state.channel_id : null;
+  }
+
+  /** An ended card's button: starts a player in the presser's voice channel, with the same rules as the commands. */
+  async #endedPress(press: Press, marker: string, action: "restore" | "autoplay" | "join"): Promise<PressResult> {
+    const kept = () => this.#rows<{ restore: string }>(
+      `SELECT restore FROM cards WHERE marker = ? AND identity = ? AND channel = ? AND message = ?
+        AND ended IS NOT NULL AND restore IS NOT NULL`, marker, press.identity, press.channel, press.message)[0];
+    const token = this.env[`MUSIC_BOT_TOKEN_${press.identity}`];
+    if (!kept()) return ENDED;
+    if (!token || !poolSize(this.env) || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return UNAVAILABLE;
+    const now = Date.now();
+    const channel = await this.#voiceChannel(token, press, now);
+    if (channel === undefined) return UNAVAILABLE;
+    if (channel === null) return NOT_IN_VOICE;
+    // `/music autoplay` is Manage Server only.
+    if (action === "autoplay" && !(BigInt(press.permissions) & (ADMINISTRATOR | MANAGE_GUILD))) return STAFF_ONLY;
+    // Claimed in one synchronous step, so a second press cannot start it twice.
+    const card = kept();
+    if (!card) return ENDED;
+    this.sql.exec("UPDATE cards SET restore = NULL WHERE marker = ?", marker);
+    let done: string | undefined;
+    let refusal = UNAVAILABLE;
+    try {
+      const grant = await this.lease(press.guild, channel);
+      if ("busy" in grant) refusal = BUSY;
+      else {
+        // Before the join, so the new player's first radio pick sees it.
+        if (action === "autoplay") await this.updateSettings(press.guild, { autoplay_mode: "radio" });
+        const room = { guild: press.guild, channel, ...grant }, expires = Date.now() + ENDED_PRESS_MS;
+        const bot = this.#bot(grant.identity);
+        if (action !== "restore") {
+          if (await bot.join(room, press.user, expires) === 204) {
+            done = action === "join" ? `Joined <#${channel}>. Add a song with \`/music play\`.`
+              : `Autoplay is on: playing members' favorites in <#${channel}>.`;
+          }
+        } else {
+          let added = 0;
+          for (const [recording, duration] of JSON.parse(card.restore) as Restore) {
+            const result = await bot.enqueue(room, press.user, recording, duration, expires);
+            if (result === 204) added++;
+            else if (result !== "already_queued") break;
+          }
+          if (added) done = `Restored ${added === 1 ? "1 song" : `${added} songs`} in <#${channel}>.`;
+        }
+      }
+    } catch { /* RPC errors can echo input; the generic refusal stands */ }
+    // A used card is deleted; a failed press keeps its buttons for another try.
+    if (done) this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", Date.now(), marker);
+    else this.sql.exec("UPDATE cards SET restore = ? WHERE marker = ?", card.restore, marker);
+    await this.#arm();
+    return done ? { message: done } : refusal;
   }
 
   #historyChange<T>(run: () => Promise<T>): Promise<T> {
