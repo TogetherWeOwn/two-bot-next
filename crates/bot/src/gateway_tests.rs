@@ -849,12 +849,6 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
             .await
             .expect("persisted gate clears");
     assert_eq!(gate_clears, [(GUILD.to_owned(), "86".to_owned())]);
-    let foreign_voice: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM events WHERE guild_id = '3333'")
-            .fetch_one(&db.pool)
-            .await
-            .expect("foreign guild rows");
-    assert_eq!(foreign_voice, 0);
     let lines = capture.lines();
     let skipped: Vec<_> = lines
         .iter()

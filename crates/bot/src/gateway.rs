@@ -2525,6 +2525,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                     Some(guild) => ("MESSAGE_CREATE", guild, false),
                                     None => return true,
                                 },
+                                Event::InviteCreate(invite) => ("INVITE_CREATE", invite.guild_id, false),
+                                Event::GuildCreate(created) => match created.as_ref() {
+                                    twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) => {
+                                        ("GUILD_CREATE", guild.id, false)
+                                    }
+                                    _ => return true,
+                                },
                                 _ => return true,
                             };
                             if guild.get().to_string() == refresh_store.guild_id() {
@@ -2550,6 +2557,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 tracing::debug!(
                                     dispatch_kind,
                                     source_guild_id = %guild,
+                                    shard = ?shard.id(),
                                     sequence,
                                     "dispatch outside the checkpoint guild skipped"
                                 );
