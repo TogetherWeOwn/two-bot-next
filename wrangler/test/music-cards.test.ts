@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { addLyricsButton, emojiInventory } from "../src/music/card.ts";
+import { emojiInventory } from "../src/music/card.ts";
 import emojis from "../src/music/emojis.json" with { type: "json" };
 import { ENDED, ENDED_CARD_MS, GuildMusic, NOT_IN_VOICE, SETTLED_MS, STAFF_ONLY, type MusicEnv } from "../src/music/guild.ts";
 
@@ -604,7 +604,7 @@ test("a rate-limited read defers the identity's other due cards without another 
   assert.deepEqual(cards().map((row) => [row.failures, row.due]).sort(), [[0, time.now + 10 * MINUTE], [1, time.now + 10 * MINUTE]]);
 });
 
-test("an identity's icons come only from its own application's inventory, and Lyrics gets its icon", () => {
+test("an identity's icons come only from its own application's inventory", () => {
   const [first, second] = Object.keys(emojis) as [string, string];
   const env = { MUSIC_BOT_APP_1: first, MUSIC_BOT_APP_2: second, MUSIC_BOT_APP_3: OTHER_BOT } as unknown as MusicEnv;
   assert.deepEqual(emojiInventory(env, 1), emojis[first as keyof typeof emojis]);
@@ -612,13 +612,4 @@ test("an identity's icons come only from its own application's inventory, and Ly
   assert.notDeepEqual(emojiInventory(env, 1), emojiInventory(env, 2));
   assert.deepEqual(emojiInventory(env, 3), {});
   assert.deepEqual(emojiInventory(env, 4), {});
-  const card = () => ({ components: [{ type: 17, components: [{ type: 1, components: [
-    { type: 2, style: 2, label: "Favorite", disabled: false, custom_id: `twm:${MARKER}:7:favorite` }] }] }] });
-  const lyrics = (body: { components: any[] }) => body.components[0].components[0].components[1];
-  const withIcon = card();
-  addLyricsButton(withIcon, MARKER, emojiInventory(env, 1).Lyrics);
-  assert.deepEqual(lyrics(withIcon), { type: 2, style: 2, label: "Lyrics", custom_id: `twm:${MARKER}:7:lyrics`, emoji: { id: emojiInventory(env, 1).Lyrics, name: "Lyrics" } });
-  const labelOnly = card();
-  addLyricsButton(labelOnly, MARKER);
-  assert.equal(lyrics(labelOnly).emoji, undefined);
 });

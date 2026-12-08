@@ -34,24 +34,37 @@ test("custom_id decoding matches music-core's Control::parse fixture", () => {
 test("every control on the real Rust card decodes, and Player options values reach the container as card actions", async (t) => {
   const card = JSON.parse(readFileSync(new URL("../../crates/music-core/tests/fixtures/card_playing.json", import.meta.url), "utf8"));
   const rows = card.components[0].components.filter((part: { type: number }) => part.type === 1);
-  const buttons = rows.flatMap((row: { components: { type: number; custom_id: string }[] }) => row.components.filter((c) => c.type === 2));
+  const buttons = rows.flatMap((row: { components: { type: number; custom_id?: string }[] }) => row.components.filter((c) => c.type === 2 && c.custom_id));
   const menu = rows.flatMap((row: { components: { type: number }[] }) => row.components).find((c: { type: number }) => c.type === 3);
-  assert.equal(buttons.length, 9);
+  assert.equal(buttons.length, 8);
   for (const { custom_id: id } of buttons) assert.ok(control(id), id);
   const { send, presses } = await endpoint(t);
   const options: { value: string }[] = menu.options;
-  assert.deepEqual(options.map((option) => option.value), ["favorite", "loop_off", "loop_track", "loop_queue", "seek_back", "seek_forward"]);
+  const actions = { loop_queue: "loop_queue", loop_track: "loop_track", stop: "stop" };
+  assert.deepEqual(options.map((option) => option.value), ["add_song", "lyrics", "synced_lyrics", "autoplay", "loop_queue", "smart_shuffle", "radio", "loop_track", "seek", "reconnect", "stop"]);
   for (const { value } of options) {
     const data = { component_type: 3, custom_id: menu.custom_id, values: [value] };
-    assert.deepEqual(await send(click({ data })), { status: 200, json: { type: 6 } });
-    assert.equal(control(presses.pop()!.customId)?.action, value);
+    const reply = await send(click({ data }));
+    const action = actions[value as keyof typeof actions];
+    // Card actions reach the container; Lyrics is flag-gated here; the rest answer with a pointer.
+    assert.deepEqual(reply.json.type, action ? 6 : 4, value);
+    if (action) assert.equal(control(presses.pop()!.customId)?.action, action);
+    else if (value === "add_song") assert.match(reply.json.data.content, /`\/music add song`/);
+    else if (!value.includes("lyrics")) assert.match(reply.json.data.content, /isn't available/);
   }
-  for (const values of [[], ["stop"], ["seek_back", "seek_forward"]]) {
+  const off = { component_type: 3, custom_id: menu.custom_id, values: ["loop_off"] };
+  assert.deepEqual(await send(click({ data: off })), { status: 200, json: { type: 6 } });
+  assert.equal(control(presses.pop()!.customId)?.action, "loop_off");
+  for (const [value, pointer] of [["seek_back", /isn't available/], ["seek_forward", /isn't available/], ["favorite", /`\/music add song`/]] as const) { // entries of the previous release's menu
+    const old = await send(click({ data: { component_type: 3, custom_id: menu.custom_id, values: [value] } }));
+    assert.match(old.json.data.content, pointer);
+  }
+  for (const values of [[], ["nonsense"], ["stop", "loop_off"]]) {
     const refused = await send(click({ data: { component_type: 3, custom_id: menu.custom_id, values } }));
     assert.equal(refused.json.type, 4); // not a card press: answered as an ended player
   }
   assert.equal(presses.length, 0);
-  for (const [action, pointer] of [["browse", /\/music /], ["settings", /\/music /], ["playlists", /isn't available/]] as const) {
+  for (const [action, pointer] of [["browse", /\/music /], ["settings", /\/music /], ["playlists", /`\/music playlist list`/]] as const) {
     const reply = await send(click({ data: { component_type: 2, custom_id: ID.replace(":pause", `:${action}`) } }));
     assert.equal(reply.json.type, 4);
     assert.match(reply.json.data.content, pointer);
@@ -66,7 +79,7 @@ test("the real Rust queue view decodes: paging reaches the container, Manage que
   const menu = all.find((c) => c.type === 3 && c.custom_id.endsWith(":manage"))!;
   assert.deepEqual(menu.options!.map((o) => o.value), ["reverse_queue", "clear_queue", "clear_history"]);
   const { send, presses } = await endpoint(t);
-  for (const { custom_id } of all.filter((c) => c.type === 2)) assert.ok(control(custom_id), custom_id);
+  for (const { custom_id } of all.filter((c) => c.type === 2 && c.custom_id)) assert.ok(control(custom_id), custom_id);
   await send(click({ data: { component_type: 2, custom_id: ID.replace(":pause", ":queue_next") } }));
   assert.equal(control(presses.pop()!.customId)?.action, "queue_next");
   const marker = control(ID)!.marker;

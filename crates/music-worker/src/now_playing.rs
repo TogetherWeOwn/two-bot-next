@@ -219,7 +219,6 @@ fn payload(
         shuffle: view.shuffle,
         loop_mode: view.loop_mode,
         restorable: !view.restore.is_empty(),
-        resumable: view.track.is_some(),
         refused,
         placeholder: config.placeholder.as_ref(),
         emoji: &|name| config.emoji(name),
@@ -561,11 +560,11 @@ async fn playback_edits(
     const MBID: &str = "10000000-0000-4000-8000-000000000001";
     const NEXT: &str = "10000000-0000-4000-8000-000000000002";
     let cases = [
-        (Status::Playing, "<:NowPlaying:1>", "Pause"),
-        (Status::Playing, "<:NowPlaying:1>", "Pause"),
-        (Status::Paused, "<:Pause:2>", "Play"),
-        (Status::Playing, "<:NowPlaying:1>", "Pause"),
-        (Status::Stopped, "<:Stop:3>", "Play"),
+        (Status::Playing, "<:NowPlaying:1>"),
+        (Status::Playing, "<:NowPlaying:1>"),
+        (Status::Paused, "<:Pause:2>"),
+        (Status::Playing, "<:NowPlaying:1>"),
+        (Status::Stopped, "<:Stop:3>"),
     ];
     let config = CardConfig::from_env(&|key| match key {
         "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
@@ -664,7 +663,7 @@ async fn playback_edits(
     assert!(!first.contains("UP NEXT"));
     let updated = sent[1]["body"].to_string();
     assert!(updated.contains("`02`・<@456> Next fixture"), "{updated}");
-    for (index, (update, (status, indicator, label))) in sent.iter().zip(cases).enumerate() {
+    for (index, (update, (status, indicator))) in sent.iter().zip(cases).enumerate() {
         assert_eq!(update["create"], json!(index == 0));
         let body = &update["body"];
         assert_eq!(body["flags"], 1 << 15);
@@ -699,28 +698,29 @@ async fn playback_edits(
             "play"
         };
         let controls: Vec<_> = parts.iter().filter(|part| part["type"] == 1).collect();
-        assert_eq!(controls[0]["components"][1]["label"], label);
         assert_eq!(controls.len(), 3);
-        let shuffle = controls.last().unwrap()["components"][0]["style"].as_u64();
+        let shuffle = controls[0]["components"][0]["style"].as_u64();
         assert_eq!(shuffle, Some(if index > 0 { 3 } else { 2 }));
         let marker = update["marker"].as_str().unwrap();
-        let main = ["previous", toggle, "skip", "stop", "queue"];
         let layout = [
-            &main[..],
+            &["shuffle", "previous", toggle, "skip", "queue"][..],
             &["options"][..],
-            &["shuffle", "favorite", "browse", "settings"][..],
+            &["playlists", "browse", "settings"][..],
         ];
         for (row, actions) in controls.iter().zip(layout) {
-            assert_eq!(row["type"], 1);
-            assert_eq!(row["components"].as_array().unwrap().len(), actions.len());
-            for (button, action) in row["components"].as_array().unwrap().iter().zip(actions) {
-                assert_eq!(
-                    button["custom_id"],
-                    format!("twm:{marker}:{}:{action}", index + 1)
-                );
-            }
+            let ids: Vec<_> = row["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|button| button["custom_id"].as_str())
+                .collect();
+            let expected: Vec<_> = actions
+                .iter()
+                .map(|action| format!("twm:{marker}:{}:{action}", index + 1))
+                .collect();
+            assert_eq!(ids, expected);
         }
-        assert!(!update["fallback"].to_string().contains("NowPlaying"));
+        assert!(!update["fallback"].to_string().contains(r#""emoji""#));
         assert_eq!(card["accent_color"], 0x9090D0);
     }
 }
@@ -898,7 +898,7 @@ mod edit_budget_tests {
         assert!(sent[0].1.contains(r#""label":"Pause""#));
         assert!(sent[1].1.contains(r#""label":"Play""#));
         assert!(sent[1].1.contains("Queue alpha"));
-        assert!(sent[2].1.contains(r#""style":3"#) && sent[2].1.contains("Current setting"));
+        assert!(sent[2].1.contains(r#""style":3"#) && sent[2].1.contains(r#""value":"loop_off""#));
         assert!(sent[2].1.contains("<@7>"));
         assert!(!sent[3].1.contains("<@7>"));
     }

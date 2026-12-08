@@ -7,7 +7,6 @@ export const MARKER = /^[a-z0-9]{20}$/;
 const COMPONENTS_V2 = 1 << 15;
 const CARD_BYTES = 32 * 1024;
 type CardBody = { components: unknown[] };
-type Component = { type: number; components?: Component[]; custom_id?: string; disabled?: boolean; style?: number; label?: string };
 /** `[recording, milliseconds]` songs an ended card can put back. No member IDs. */
 export type Restore = [string, number][];
 export type CardUpdate = { marker: string; create: boolean; opened_ms?: number; body: CardBody; fallback: CardBody | null; restore?: Restore };
@@ -18,22 +17,6 @@ function restorable(value: unknown): value is Restore {
     && typeof song[0] === "string" && RESTORABLE.test(song[0]) && Number.isSafeInteger(song[1]) && song[1] > 0 && song[1] <= 20 * 60_000);
 }
 export type CardResult = { status: number; after?: string };
-
-/** Add Lyrics beside Favorite, the track-only control on the second row. */
-export function addLyricsButton(body: CardBody, marker: string, emoji?: string) {
-  for (const container of body.components as Component[]) {
-    if (container?.type !== 17 || !Array.isArray(container.components)) continue;
-    for (const row of container.components) {
-      if (row?.type !== 1 || !Array.isArray(row.components) || row.components.length >= 5) continue;
-      const favorite = row.components.find((button) => button?.type === 2 && button.disabled === false
-        && typeof button.custom_id === "string" && button.custom_id.startsWith(`twm:${marker}:`) && button.custom_id.endsWith(":favorite"));
-      if (!favorite) continue;
-      row.components.push({ type: 2, style: 2, label: "Lyrics", custom_id: favorite.custom_id!.replace(/:favorite$/, ":lyrics"),
-        ...(emoji ? { emoji: { id: emoji, name: "Lyrics" } } : {}) });
-      return;
-    }
-  }
-}
 
 /** This identity's application emoji ids by icon name. The Euphony icon set is static, so a name maps to one id. */
 export function emojiInventory(env: MusicEnv, identity: number): Record<string, string> {

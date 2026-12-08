@@ -34,7 +34,7 @@
               "style": 2,
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:playlists",
               "emoji": {
-                "id": "9022",
+                "id": "9020",
                 "name": "MyLibrary"
               },
               "label": "Playlists"
@@ -44,7 +44,7 @@
               "style": 2,
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:browse",
               "emoji": {
-                "id": "9010",
+                "id": "9021",
                 "name": "Browse"
               },
               "label": "Browse"
@@ -60,7 +60,7 @@
               "style": 2,
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:settings",
               "emoji": {
-                "id": "9011",
+                "id": "9022",
                 "name": "Settings"
               }
             }

@@ -35,20 +35,26 @@
             {
               "type": 2,
               "style": 2,
-              "label": "Back",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:previous",
-              "disabled": false,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:shuffle",
               "emoji": {
-                "id": "9004",
-                "name": "Previous"
+                "id": "9003",
+                "name": "Shuffle"
               }
             },
             {
               "type": 2,
-              "style": 1,
-              "label": "Pause",
+              "style": 2,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:previous",
+              "emoji": {
+                "id": "9004",
+                "name": "Previous"
+              },
+              "disabled": false
+            },
+            {
+              "type": 2,
+              "style": 2,
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:pause",
-              "disabled": false,
               "emoji": {
                 "id": "9002",
                 "name": "Pause"
@@ -57,31 +63,16 @@
             {
               "type": 2,
               "style": 2,
-              "label": "Skip",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:skip",
-              "disabled": false,
               "emoji": {
-                "id": "9005",
+                "id": "9006",
                 "name": "SkipNext"
               }
             },
             {
               "type": 2,
-              "style": 4,
-              "label": "Stop",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:stop",
-              "disabled": false,
-              "emoji": {
-                "id": "9006",
-                "name": "Stop"
-              }
-            },
-            {
-              "type": 2,
               "style": 2,
-              "label": "Queue",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:queue",
-              "disabled": false,
               "emoji": {
                 "id": "9007",
                 "name": "Queue"
@@ -98,57 +89,91 @@
               "placeholder": "Player options",
               "options": [
                 {
-                  "label": "Add to favorites",
-                  "value": "favorite",
-                  "description": "Save this song to your favorites",
+                  "label": "Add song to playlist",
+                  "value": "add_song",
+                  "emoji": {
+                    "id": "9008",
+                    "name": "AddSong"
+                  }
+                },
+                {
+                  "label": "Lyrics",
+                  "value": "lyrics",
                   "emoji": {
                     "id": "9009",
-                    "name": "LikedSongsAdded"
+                    "name": "Lyrics"
                   }
                 },
                 {
-                  "label": "Loop: off",
-                  "value": "loop_off",
-                  "description": "Current setting",
+                  "label": "Synced lyrics",
+                  "value": "synced_lyrics",
                   "emoji": {
-                    "id": "9015",
-                    "name": "ToggledOff"
+                    "id": "9009",
+                    "name": "Lyrics"
                   }
                 },
                 {
-                  "label": "Loop: track",
-                  "value": "loop_track",
-                  "description": "Repeat this song",
+                  "label": "Autoplay",
+                  "value": "autoplay",
                   "emoji": {
-                    "id": "9012",
-                    "name": "LoopSong"
+                    "id": "9010",
+                    "name": "Autoplay"
                   }
                 },
                 {
-                  "label": "Loop: queue",
+                  "label": "Loop queue",
                   "value": "loop_queue",
-                  "description": "Repeat the whole queue",
                   "emoji": {
-                    "id": "9014",
+                    "id": "9011",
                     "name": "LoopQueue"
                   }
                 },
                 {
-                  "label": "Back 10 seconds",
-                  "value": "seek_back",
-                  "description": "Rewind a little",
+                  "label": "Smart Shuffle",
+                  "value": "smart_shuffle",
                   "emoji": {
-                    "id": "9016",
-                    "name": "SeekBack10"
+                    "id": "9013",
+                    "name": "SmartShuffle"
                   }
                 },
                 {
-                  "label": "Forward 30 seconds",
-                  "value": "seek_forward",
-                  "description": "Skip ahead",
+                  "label": "Start radio: 1. The Example & Friend",
+                  "value": "radio",
+                  "emoji": {
+                    "id": "9014",
+                    "name": "Artist"
+                  }
+                },
+                {
+                  "label": "Loop song",
+                  "value": "loop_track",
+                  "emoji": {
+                    "id": "9015",
+                    "name": "LoopSong"
+                  }
+                },
+                {
+                  "label": "Seek Controls",
+                  "value": "seek",
                   "emoji": {
                     "id": "9017",
                     "name": "SeekForward30"
+                  }
+                },
+                {
+                  "label": "Reconnect",
+                  "value": "reconnect",
+                  "emoji": {
+                    "id": "9018",
+                    "name": "ResetBot"
+                  }
+                },
+                {
+                  "label": "Stop",
+                  "value": "stop",
+                  "emoji": {
+                    "id": "9019",
+                    "name": "Stop"
                   }
                 }
               ]
@@ -161,44 +186,35 @@
             {
               "type": 2,
               "style": 2,
-              "label": "Shuffle",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:shuffle",
-              "disabled": false,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:playlists",
               "emoji": {
-                "id": "9008",
-                "name": "Shuffle"
-              }
+                "id": "9020",
+                "name": "MyLibrary"
+              },
+              "label": "Playlists"
             },
             {
               "type": 2,
               "style": 2,
-              "label": "Favorite",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:favorite",
-              "disabled": false,
-              "emoji": {
-                "id": "9009",
-                "name": "LikedSongsAdded"
-              }
-            },
-            {
-              "type": 2,
-              "style": 2,
-              "label": "Browse",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:browse",
-              "disabled": false,
               "emoji": {
-                "id": "9010",
+                "id": "9021",
                 "name": "Browse"
-              }
+              },
+              "label": "Browse"
+            },
+            {
+              "type": 2,
+              "style": 5,
+              "label": "Player",
+              "url": "https://two.gg/"
             },
             {
               "type": 2,
               "style": 2,
-              "label": "Settings",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:settings",
-              "disabled": false,
               "emoji": {
-                "id": "9011",
+                "id": "9022",
                 "name": "Settings"
               }
             }

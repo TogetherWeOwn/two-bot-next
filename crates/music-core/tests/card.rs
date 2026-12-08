@@ -55,7 +55,10 @@ fn validate(body: &Value, revision: u64) {
                 assert!((1..=25).contains(&values.len()));
                 assert!(values.iter().all(|o| {
                     let value = o["value"].as_str().unwrap();
-                    ACTIONS.contains(&value) || (manage && MANAGE.contains(&value))
+                    assert!(o["label"].as_str().unwrap().chars().count() <= 100);
+                    OPTIONS.contains(&value)
+                        || value == "loop_off"
+                        || (manage && MANAGE.contains(&value))
                 }));
             }
             11 | 14 | 17 => {}
@@ -82,8 +85,22 @@ fn parts(body: &Value) -> &Vec<Value> {
     body["components"][0]["components"].as_array().unwrap()
 }
 
-fn toggle(body: &Value) -> &Value {
-    &parts(body).iter().find(|part| part["type"] == 1).unwrap()["components"][1]
+/// The `index`th component of the player card's `row`th action row.
+fn control(body: &Value, row: usize, index: usize) -> &Value {
+    &parts(body)
+        .iter()
+        .filter(|part| part["type"] == 1)
+        .nth(row)
+        .unwrap()["components"][index]
+}
+
+/// Every Text Display's content, in order. Button and option labels are plain text, not Markdown.
+fn text_of(body: &Value) -> String {
+    let mut lines = Vec::new();
+    walk(body, 0, &mut |node| {
+        lines.extend(node["content"].as_str().map(str::to_owned))
+    });
+    lines.join("\n")
 }
 
 const MANAGE: [&str; 3] = ["reverse_queue", "clear_queue", "clear_history"];
@@ -107,7 +124,7 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
         found.unwrap()
     };
     assert!(disabled(&first, "Previous") && !disabled(&first, "Next"));
-    // The song already on top cannot move; the Worker still has room for its Lyrics button.
+    // The song already on top cannot move.
     assert!(disabled(&first, "Top 04") && !disabled(&first, "Remove 04"));
     let rows = [("Row", None); QUEUE_PAGE];
     card.up_next = &rows;
@@ -159,7 +176,6 @@ fn layouts_match_fixtures_and_discord_limits() {
     ];
     for (name, status, track) in cases {
         let mut card = card(status, track);
-        card.resumable = status != Status::Stopped;
         card.ended = name == "card_ended";
         if status == Status::Paused {
             card.emoji = &no_emoji;
@@ -168,7 +184,7 @@ fn layouts_match_fixtures_and_discord_limits() {
         validate(&rendered.body, REVISION);
         assert_eq!(rendered.art_contract_failure, name.ends_with("malformed"));
         snapshot(name, &rendered.body);
-        let text = rendered.body.to_string();
+        let text = text_of(&rendered.body);
         assert!(UNESCAPED.iter().all(|raw| !text.contains(raw)), "{text}");
     }
     let autoplay = render(&card(Status::Playing, track(Art::Absent, Source::Autoplay))).body;
@@ -258,31 +274,32 @@ fn one_edit_swaps_play_pause_and_status() {
     let status = |body| parts(body)[0]["content"].clone();
     assert_eq!(status(&playing), PLAYING_STATUS);
     assert_eq!(status(&paused), PAUSED_STATUS);
-    let id = |body| toggle(body)["custom_id"].as_str().unwrap().to_owned();
+    let id = |body| {
+        control(body, 0, 2)["custom_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
     assert_eq!(id(&playing), format!("twm:{MARKER}:{REVISION}:pause"));
     assert_eq!(id(&paused), format!("twm:{MARKER}:{}:play", REVISION + 1));
-    assert_eq!(toggle(&paused)["emoji"]["name"], "Play");
-    assert_eq!(toggle(&playing)["emoji"]["name"], "Pause");
-    for (shuffle, mode, icon, current) in MODES {
+    assert_eq!(control(&paused, 0, 2)["emoji"]["name"], "Play");
+    assert_eq!(control(&playing, 0, 2)["emoji"]["name"], "Pause");
+}
+
+#[test]
+fn loop_and_shuffle_show_by_swapping_a_value_and_an_icon() {
+    let mut card = card(Status::Playing, track(Art::Absent, Source::Autoplay));
+    for (shuffle, mode, option, value, icon) in MODES {
         (card.shuffle, card.loop_mode) = (shuffle, mode);
         let body = render(&card).body;
-        validate(&body, REVISION + 1);
-        let row = &parts(&body).last().unwrap()["components"];
-        assert_eq!(row[0]["label"], "Shuffle");
-        assert_eq!(row[0]["style"], if shuffle { 3 } else { 2 });
-        assert_eq!(row[0]["emoji"]["name"], "Shuffle");
-        let menu = &parts(&body)[parts(&body).len() - 2]["components"][0];
-        let marked = |o: &&Value| o["description"] == "Current setting";
-        let options = menu["options"].as_array().unwrap();
-        assert_eq!(options.iter().filter(marked).count(), 1);
-        let current_option = options.iter().find(marked).unwrap();
-        assert_eq!(current_option["value"], current);
-        assert_eq!(current_option["emoji"]["name"], icon);
+        validate(&body, REVISION);
+        assert_eq!(control(&body, 0, 0)["style"], if shuffle { 3 } else { 2 });
+        let swapped = &control(&body, 1, 0)["options"][option];
+        assert_eq!(
+            (swapped["value"].as_str(), swapped["emoji"]["name"].as_str()),
+            (Some(value), Some(icon))
+        );
     }
-    card.status = Status::Stopped;
-    assert_eq!(toggle(&render(&card).body)["disabled"], false);
-    card.resumable = false;
-    assert_eq!(toggle(&render(&card).body)["disabled"], true);
 }
 
 #[test]

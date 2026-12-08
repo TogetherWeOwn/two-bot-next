@@ -7,10 +7,16 @@ import type { FollowupOutcome } from "./discord-followups.ts";
 import { type QueueComponents, queueSelection } from "./history.ts";
 
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|lyrics|browse|settings|playlists|top[1-4]|remove[1-4]|restore|autoplay|join)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|add_song|lyrics|browse|settings|playlists|unavailable|top[1-4]|remove[1-4]|restore|autoplay|join)$/;
 // The Player options menu's values are card actions: its `twm:<marker>:<revision>:options` press becomes one.
 const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)options$/;
-const OPTION_VALUES = new Set(["favorite", "loop_off", "loop_track", "loop_queue", "seek_back", "seek_forward"]);
+const OPTION_ACTIONS = new Map([
+  ["add_song", "add_song"], ["lyrics", "lyrics"], ["synced_lyrics", "lyrics"], ["loop_off", "loop_off"],
+  ["loop_queue", "loop_queue"], ["loop_track", "loop_track"], ["stop", "stop"],
+  ["autoplay", "unavailable"], ["smart_shuffle", "unavailable"], ["radio", "unavailable"], ["seek", "unavailable"], ["reconnect", "unavailable"],
+  // The previous release's menu entries, for cards still on screen. Remove them a release after.
+  ["seek_back", "unavailable"], ["seek_forward", "unavailable"], ["favorite", "add_song"],
+]);
 // The queue view's Manage queue menu and History button ride the queue pages' private DJ-checked path.
 const MANAGE = /^twm:([a-z0-9]{20}):[0-9]+:manage$/;
 const MANAGE_VALUES = new Set(["reverse_queue", "clear_queue", "clear_history"]);
@@ -23,7 +29,9 @@ const EPHEMERAL = 64;
 const NOT_YET = "That isn't available in TWO Music yet.";
 // Card buttons that point at a command instead of acting on the player.
 const INFO: Record<string, string> = {
-  playlists: NOT_YET,
+  unavailable: NOT_YET,
+  playlists: "Use `/music playlist list` to see your playlists.",
+  add_song: "Use `/music add song` to save the current song to a playlist.",
   browse: "Find a song with `/music play`: start typing a title or artist.",
   settings: "Server staff set autoplay, 24/7 and the card colour with `/music autoplay`, `/music 247` and `/music accent`.",
 };
@@ -84,8 +92,8 @@ export function press(payload: Record<string, any>, identity: number, guild: str
   const { member, data, message } = payload, roles: unknown = member?.roles;
   const channel: unknown = payload.channel?.id ?? payload.channel_id; // channel_id is the legacy field
   const option = data?.component_type === 3 && typeof data.custom_id === "string" ? OPTIONS.exec(data.custom_id) : null;
-  const selected = option && Array.isArray(data.values) && data.values.length === 1 && OPTION_VALUES.has(data.values[0])
-    ? `${option[1]}${data.values[0]}` : undefined;
+  const action = option && Array.isArray(data.values) && data.values.length === 1 ? OPTION_ACTIONS.get(data.values[0]) : undefined;
+  const selected = option && action ? `${option[1]}${action}` : undefined;
   const card = typeof message?.id === "string" && SNOWFLAKE.test(message.id) ? message.id : undefined;
   const manage = card && data?.component_type === 3 && typeof data.custom_id === "string" ? MANAGE.exec(data.custom_id) : null;
   const managed = manage && Array.isArray(data.values) && data.values.length === 1 && MANAGE_VALUES.has(data.values[0])
