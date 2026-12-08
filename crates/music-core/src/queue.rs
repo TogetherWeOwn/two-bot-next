@@ -175,6 +175,11 @@ impl Queue {
         self.upcoming.insert(index, entry);
     }
 
+    /// Changes with every queue edit, so a row button can prove what it was drawn from.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn upcoming(&self) -> impl ExactSizeIterator<Item = &Track> {
         self.upcoming.iter().map(|entry| entry.track.as_ref())
     }

@@ -4,7 +4,7 @@ use std::time::Duration;
 use music_core::card::*;
 use music_core::queue::LoopMode;
 
-pub const ACTIONS: [&str; 19] = [
+pub const ACTIONS: [&str; 27] = [
     "previous",
     "play",
     "pause",
@@ -22,6 +22,14 @@ pub const ACTIONS: [&str; 19] = [
     "seek_back",
     "seek_forward",
     "favorite",
+    "top1",
+    "top2",
+    "top3",
+    "top4",
+    "remove1",
+    "remove2",
+    "remove3",
+    "remove4",
     "browse",
     "settings",
 ];

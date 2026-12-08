@@ -13,7 +13,7 @@ const title = (text: string) => new Map([
   [UNAVAILABLE, "Player busy"], [DJ_ONLY, "DJ only"], [HISTORY_OFF, "History off"],
 ]).get(text) ?? "Music";
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|lyrics|browse|settings)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|lyrics|browse|settings|top[1-4]|remove[1-4])$/;
 // The Player options menu's values are card actions: its `twm:<marker>:<revision>:options` press becomes one.
 const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)options$/;
 const OPTION_VALUES = new Set(["favorite", "loop_off", "loop_track", "loop_queue", "seek_back", "seek_forward"]);
