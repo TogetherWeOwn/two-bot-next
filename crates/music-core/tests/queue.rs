@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use music_core::queue::{AddError, Limits, LoopMode, Queue, Track};
+use music_core::queue::{AddError, Limits, LiveHint, LoopMode, Queue, Track};
 use rand::{rngs::StdRng, SeedableRng};
 
 const LENGTH: Duration = Duration::from_secs(60);
@@ -67,12 +67,12 @@ fn pending_duplicates_preserve_order_accounting_and_revision() {
         queue.start_next();
         queue.add(1, track("ahead"), false).unwrap();
         queue
-            .add_requested(1, track("aBc"), false, Some(1))
+            .add_requested(1, track("aBc"), false, Some(1), None)
             .unwrap();
         if retry {
             for next in [false, true] {
                 assert_eq!(
-                    queue.add_requested(1, track("AbC"), next, Some(2)),
+                    queue.add_requested(1, track("AbC"), next, Some(2), None),
                     Err(AddError::AlreadyQueued)
                 );
             }
@@ -204,4 +204,24 @@ fn autoplay_yields_to_requests_and_keeps_fifty_tracks() {
     assert!(!queue.recently_played("0"));
     queue.stop();
     assert!(!queue.recently_played("50"));
+}
+
+#[test]
+fn a_live_hint_belongs_to_the_first_play_only() {
+    let mut queue = queue(true);
+    queue.set_loop(LoopMode::Track);
+    let hint = LiveHint {
+        title: "Title".into(),
+        artist: "Artist".into(),
+        release: None,
+        art_url: None,
+    };
+    queue
+        .add_requested(1, track("live"), false, Some(5), Some(hint.clone()))
+        .unwrap();
+    queue.add(2, track("other"), false).unwrap();
+    assert_eq!(queue.start_next(), Some(&track("live")));
+    assert_eq!(queue.current_live(), Some(&hint));
+    assert_eq!(queue.finish(), Some(&track("live")));
+    assert_eq!(queue.current_live(), None);
 }

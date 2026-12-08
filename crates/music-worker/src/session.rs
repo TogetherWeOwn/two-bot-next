@@ -17,7 +17,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::FutureExt;
-use music_core::queue::{AddError, Limits, LoopMode, Queue, Track};
+use music_core::queue::{AddError, Limits, LiveHint, LoopMode, Queue, Track};
 use music_core::{
     card::Status,
     card_message::Action,
@@ -71,6 +71,41 @@ struct Pick {
     reserved: bool,
 }
 
+/// What NNTune told the Worker about a track it is still fetching.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveTrack {
+    title: String,
+    artist: String,
+    release: Option<String>,
+    art_url: Option<String>,
+}
+
+impl LiveTrack {
+    fn hint(self) -> Result<LiveHint, StatusCode> {
+        const MAX_CHARS: usize = 1024;
+        let fields = [
+            Some(&self.title),
+            Some(&self.artist),
+            self.release.as_ref(),
+            self.art_url.as_ref(),
+        ];
+        if fields
+            .into_iter()
+            .flatten()
+            .any(|text| text.chars().count() > MAX_CHARS)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(LiveHint {
+            title: self.title,
+            artist: self.artist,
+            release: self.release,
+            art_url: self.art_url,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Control {
@@ -93,6 +128,7 @@ enum Control {
         requested_at_ms: Option<u64>,
         #[serde(default)]
         play_next: bool,
+        live: Option<LiveTrack>,
     },
     Pause,
     Resume,
@@ -200,6 +236,8 @@ impl Session {
         };
         View {
             status,
+            live: self.queue.current_live().cloned(),
+            fetching: self.start_to_audio.is_some() && self.queue.current_live().is_some(),
             track,
             terminal: self.stopped,
             position: self.queue.position().unwrap_or_default(),
@@ -217,6 +255,13 @@ impl Session {
                 .zip(self.queue.upcoming_requesters())
                 .skip(page.map_or(0, |page| (page - 1) * music_core::card::QUEUE_PAGE))
                 .take(page.map_or(music_core::card::UP_NEXT, |_| music_core::card::QUEUE_PAGE))
+                .collect(),
+            upcoming_live: self
+                .queue
+                .upcoming_live()
+                .skip(page.map_or(0, |page| (page - 1) * music_core::card::QUEUE_PAGE))
+                .take(page.map_or(music_core::card::UP_NEXT, |_| music_core::card::QUEUE_PAGE))
+                .map(|live| live.cloned())
                 .collect(),
             shuffle: self.queue.shuffle_enabled(),
             loop_mode: self.queue.loop_mode(),
@@ -257,7 +302,9 @@ impl Session {
     fn accept_current(&mut self) {
         self.play += 1;
         let start = self.queue.current().map(|_| {
+            let requested_at = self.queue.current_request().and_then(|(_, at)| at);
             StartToAudio::accepted(Instant::now(), self.play, self.pending_start_play.clone())
+                .requested(requested_at, self.queue.current_live().is_some())
         });
         self.pending_start_play.store(
             if start.is_some() { self.play } else { 0 },
@@ -315,7 +362,9 @@ impl Session {
                 requester,
                 requested_at_ms,
                 play_next,
+                live,
             } => {
+                let live = live.map(LiveTrack::hint).transpose()?;
                 let requester = requester
                     .parse::<NonZeroU64>()
                     .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -331,10 +380,13 @@ impl Session {
                 {
                     return Err(StatusCode::CONFLICT);
                 }
-                match self
-                    .queue
-                    .add_requested(requester.get(), track, play_next, requested_at_ms)
-                {
+                match self.queue.add_requested(
+                    requester.get(),
+                    track,
+                    play_next,
+                    requested_at_ms,
+                    live,
+                ) {
                     Ok(()) => {}
                     Err(AddError::AlreadyQueued) => return Ok(Applied::AlreadyQueued),
                     Err(AddError::TrackLength | AddError::MemberCap) => {
@@ -610,6 +662,7 @@ fn queue_controls_edit_upcoming_tracks_and_share_the_member_cap() {
         requester: requester.to_owned(),
         requested_at_ms: None,
         play_next,
+        live: None,
     };
     for n in 0..10 {
         session.apply(enqueue(n, "1", false)).unwrap();

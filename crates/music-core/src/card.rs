@@ -94,6 +94,8 @@ pub struct Card<'a> {
     pub marker: &'a str,
     pub revision: u64,
     pub status: Status,
+    /// A live track whose first audio has not played yet.
+    pub fetching: bool,
     pub accent: Accent,
     pub track: Option<Track<'a>>,
     pub position: Duration,
@@ -311,6 +313,7 @@ fn relative_luminance(rgb: [u8; 3]) -> f64 {
 
 fn status_line(card: &Card) -> String {
     let (asset, label) = match (card.status, &card.track) {
+        (Status::Playing, Some(_)) if card.fetching => ("nt_playing", "Getting this track..."),
         (Status::Playing, _) => ("nt_playing", "Playing"),
         (Status::Paused, _) => ("nt_playing_still", "Paused"),
         (Status::Stopped, Some(_)) => ("nt_playing_still", "Stopped"),

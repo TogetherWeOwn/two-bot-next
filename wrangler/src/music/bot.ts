@@ -5,7 +5,7 @@ import { control, type Press, type PressResult } from "./interactions.ts";
 import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
 import { lyricsEnabled } from "./lyrics.ts";
 import { autoplayCandidates, eligibleVoice, privateJson, readback } from "./autoplay.ts";
-import { nntuneContainerEnv, nntunePlaybackSession } from "./nntune.ts";
+import { type LiveHint, nntuneContainerEnv, nntunePlaybackSession } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
 import { playbackReport } from "./listen.ts";
 import { hasListenBrainzToken } from "./scrobbler.ts";
@@ -24,7 +24,8 @@ const START_RETRY_MIN_MS = 10_000;
 
 type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true | "saturation" };
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
-type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string; play_next?: true; requested_at_ms?: number };
+type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string; play_next?: true; requested_at_ms?: number;
+  live?: LiveHint };
 type RemoveMine = Extract<PlayerCommand, { action: "remove_mine" }>;
 type ContainerCommand = Enqueue | Exclude<PlayerCommand, RemoveMine> | (RemoveMine & { requester: string });
 
@@ -178,7 +179,7 @@ export class MusicBot extends Container<MusicEnv> {
 
   /** Queue one recording for a live guild lease, sharing a cold start for that epoch. */
   async enqueue(room: Session, member: string, recording: string, duration: number, expires: number, playNext = false,
-    requested_at_ms?: number): Promise<number | "already_queued"> {
+    requested_at_ms?: number, live?: LiveHint): Promise<number | "already_queued"> {
     const { guild, channel, epoch, identity } = room;
     const token = this.env[`MUSIC_BOT_TOKEN_${identity}`];
     if (!token || ![guild, channel, member].every((id) => typeof id === "string" && SNOWFLAKE.test(id))
@@ -196,6 +197,7 @@ export class MusicBot extends Container<MusicEnv> {
     const response = await MusicBot.#playerCommand(this, room, member,
       { action: "enqueue", recording_mbid: recording, duration_ms: duration, requester: member,
         ...(requested_at_ms === undefined ? {} : { requested_at_ms }),
+        ...(live && { live }),
         ...(playNext && { play_next: true }) }, expires);
     void response.body?.cancel().catch(() => {});
     if (response.status === 200 && response.headers.get("x-music-enqueue-result") === "already_queued") return "already_queued";

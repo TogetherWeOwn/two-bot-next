@@ -8,7 +8,10 @@ pub mod stream;
 pub mod udp;
 pub mod voice;
 
-use std::{io, time::Instant};
+use std::{
+    io,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 use serde_json::{json, Value};
 use tokio_websockets::Message;
@@ -63,6 +66,17 @@ impl Stats {
 
 pub fn start_to_audio_ms(accepted: Instant, sent: Instant) -> u64 {
     u64::try_from(sent.duration_since(accepted).as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Milliseconds from a member's request (Unix milliseconds) to the first audio send.
+pub fn play_to_audio_ms(requested_at_ms: u64, sent: SystemTime) -> u64 {
+    let sent = sent
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    u64::try_from(sent)
+        .unwrap_or(u64::MAX)
+        .saturating_sub(requested_at_ms)
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -90,7 +90,7 @@ test("signed play admits one channel lease and passes only track metadata and th
   assert.equal(refused.status, 409);
   assert.equal(await refused.text(), "");
   assert.deepEqual(calls, [false, true, false, true, false].map((next) => [`${GUILD}:1`, {
-    guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next, undefined]));
+    guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next, undefined, undefined]));
 });
 
 function playFixture(t: TestContext) {
@@ -112,8 +112,9 @@ function playFixture(t: TestContext) {
   } as never);
   const metadata = t.mock.method(globalThis, "fetch", async () =>
     Response.json({ mbid: recording_mbid, title: "Title", artist: "Artist", duration_ms: 1000 }));
-  const play = (channel_id: string, play_next = false, key = KEY) => {
-    const body = JSON.stringify({ guild_id: GUILD, channel_id, member_id, recording_mbid, play_next, expires_at_ms: now + 50_000 });
+  const play = (channel_id: string, play_next = false, key = KEY, live = false) => {
+    const body = JSON.stringify({ guild_id: GUILD, channel_id, member_id, recording_mbid, play_next, expires_at_ms: now + 50_000,
+      ...(live && { live }) });
     const request = signed(body, { key, target: PLAY_ROUTE, time: Math.floor(now / 1000) });
     return forwardControl(request, control as unknown as Fetcher, "https://two-music.internal");
   };
@@ -123,6 +124,37 @@ function playFixture(t: TestContext) {
     confirmStop: () => { stopConfirmed = true; },
   };
 }
+
+test("a live play asks NNTune first and answers only fixed kinds", async (t) => {
+  const { first, play, enqueue, stop, metadata } = playFixture(t);
+  const mbid = "10000000-0000-4000-8000-000000000001";
+  const track = { id: mbid, title: "Title", artist: "Artist", album: "Album", art_url: "https://art.example/a", duration_ms: 2000 };
+  const answer = (status: number, body: object = {}) => metadata.mock.mockImplementationOnce(async (url: URL, init: RequestInit) => {
+    assert.equal(url.href, "https://api.nntune.com/v1/live-requests");
+    assert.equal(init.body, JSON.stringify({ mbid }));
+    return Response.json(body, { status });
+  });
+  const kind = async (response: Response) => (assert.equal(response.status, 200), await response.json());
+  answer(200, { status: "not_available" });
+  assert.deepEqual(await kind(await play(first, false, KEY, true)), { kind: "not_available" });
+  answer(404);
+  assert.deepEqual(await kind(await play(first, false, KEY, true)), { kind: "not_available" });
+  answer(402, { error: { code: "plan_limit" } });
+  assert.deepEqual(await kind(await play(first, false, KEY, true)), { kind: "request_limit" });
+  for (const status of [429, 503]) {
+    answer(status);
+    assert.equal((await play(first, false, KEY, true)).status, 503);
+  }
+  assert.equal(enqueue.mock.callCount(), 0);
+  answer(200, { status: "live", request_id: "r", track });
+  assert.deepEqual(await kind(await play(first, false, KEY, true)), { kind: "live_started" });
+  assert.deepEqual(enqueue.mock.calls[0]!.arguments.slice(2, 4), [mbid, 2000]);
+  assert.deepEqual(enqueue.mock.calls[0]!.arguments[7], { title: "Title", artist: "Artist", release: "Album", art_url: "https://art.example/a" });
+  answer(200, { status: "available", track });
+  assert.equal((await play(first, false, KEY, true)).status, 204);
+  assert.equal(enqueue.mock.calls[1]!.arguments[7], undefined);
+  assert.equal(stop.mock.callCount(), 0);
+});
 
 test("the signed play relay returns only a fixed capacity outcome for a full pool", async (t) => {
   const { first, second, third, play, enqueue, stop } = playFixture(t);

@@ -13,6 +13,15 @@ pub struct Track {
     pub duration: Duration,
 }
 
+/// What the card shows for a track NNTune is still fetching and cannot describe yet.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveHint {
+    pub title: String,
+    pub artist: String,
+    pub release: Option<String>,
+    pub art_url: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 pub struct Limits {
     /// Admission cap including the playing track. Previous may restore one entry.
@@ -42,6 +51,7 @@ struct Entry {
     requester: Option<u64>,
     priority: bool,
     requested_at_ms: Option<u64>,
+    live: Option<Arc<LiveHint>>,
 }
 
 /// Live queue. Drop or stop on session teardown.
@@ -74,7 +84,7 @@ impl Queue {
 
     /// Place the track in the next slot when `play_next` is set.
     pub fn add(&mut self, requester: u64, track: Track, play_next: bool) -> Result<(), AddError> {
-        self.add_requested(requester, track, play_next, None)
+        self.add_requested(requester, track, play_next, None, None)
     }
 
     pub fn add_requested(
@@ -83,6 +93,7 @@ impl Queue {
         track: Track,
         play_next: bool,
         requested_at_ms: Option<u64>,
+        live: Option<LiveHint>,
     ) -> Result<(), AddError> {
         self.check_length(&track)?;
         if self.has_pending_request(requester, &track.recording_mbid) {
@@ -96,6 +107,7 @@ impl Queue {
             requester: Some(requester),
             priority: play_next,
             requested_at_ms,
+            live: live.map(Arc::new),
         };
         if play_next {
             self.upcoming.push_front(entry);
@@ -176,8 +188,17 @@ impl Queue {
         Some((entry.requester?, entry.requested_at_ms))
     }
 
+    /// Set while the playing track was queued as a live fetch.
+    pub fn current_live(&self) -> Option<&LiveHint> {
+        self.current.as_ref()?.live.as_deref()
+    }
+
     pub fn current_requester(&self) -> Option<u64> {
         self.current_request().map(|(requester, _)| requester)
+    }
+
+    pub fn upcoming_live(&self) -> impl ExactSizeIterator<Item = Option<&LiveHint>> + '_ {
+        self.upcoming.iter().map(|entry| entry.live.as_deref())
     }
 
     pub fn upcoming_requesters(&self) -> impl ExactSizeIterator<Item = Option<u64>> + '_ {
@@ -291,7 +312,9 @@ impl Queue {
     }
 
     fn advance(&mut self, loop_mode: LoopMode) -> Option<&Track> {
-        if let Some(finished) = self.current.take() {
+        if let Some(mut finished) = self.current.take() {
+            // A replay comes from NNTune's own copy, not the live fetch.
+            finished.live = None;
             if loop_mode == LoopMode::Track
                 && (finished.requester.is_some() || self.upcoming.is_empty())
             {
@@ -357,6 +380,7 @@ impl Queue {
             track: Arc::new(track),
             requester: None,
             requested_at_ms: None,
+            live: None,
         }))
     }
 
