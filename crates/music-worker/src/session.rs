@@ -748,6 +748,19 @@ impl Session {
         if paused {
             return Frame::Idle;
         }
+        self.start_job(client, runtime);
+        Frame::Idle
+    }
+
+    /// Opens the current track's stream without waiting for voice, so NNTune
+    /// play start and first bytes overlap the voice handshake.
+    fn warm(&mut self, client: &Arc<Client>, runtime: &tokio::runtime::Handle) {
+        if self.job.is_none() && !self.stopped && !self.is_paused() {
+            self.start_job(client, runtime);
+        }
+    }
+
+    fn start_job(&mut self, client: &Arc<Client>, runtime: &tokio::runtime::Handle) {
         if let Some(track) = self.queue.current().cloned() {
             let (send, frames) = mpsc::channel(16);
             let client = client.clone();
@@ -765,7 +778,6 @@ impl Session {
                 quality,
             });
         }
-        Frame::Idle
     }
 }
 
@@ -1423,6 +1435,9 @@ pub async fn serve(
         }
         let state = shared.clone();
         let client = Arc::new(client);
+        if let Ok(mut session) = shared.session.lock() {
+            session.warm(&client, &tokio::runtime::Handle::current());
+        }
         let occupancy = shared.reconcile_room(lease, || {
             let request = http
                 .post("https://music.internal/occupancy")
