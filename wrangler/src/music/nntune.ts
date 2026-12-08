@@ -146,7 +146,8 @@ export async function requestTrack(env: NntuneEnv, kind: "recording" | "release"
 }
 
 export type LiveHint = { title: string; artist: string; release?: string; art_url?: string };
-export type LiveTrack = LiveHint & { duration_ms: number };
+/** `duration_ms` is absent when NNTune does not know it yet; the caller asks the metadata route. */
+export type LiveTrack = LiveHint & { duration_ms?: number };
 /** `live` is a fetch in progress, `available` a track the library already has; a missing endpoint reads as `not_available`. */
 export type LiveResult =
   | { status: "live" | "available"; track: LiveTrack }
@@ -164,9 +165,9 @@ export async function requestLive(env: NntuneEnv, mbid: string, timeoutMs = 8_00
   const row = (track ?? {}) as Record<string, unknown>;
   const { id, title, artist, album, art_url, duration_ms } = row;
   if ((status !== "live" && status !== "available") || typeof id !== "string" || id.toLowerCase() !== mbid.toLowerCase()
-    || !text(title) || !title.trim() || !text(artist) || typeof duration_ms !== "number" || !Number.isSafeInteger(duration_ms)
-    || duration_ms <= 0) return { status: "unavailable" };
-  return { status, track: { title, artist, duration_ms,
+    || !text(title) || !title.trim() || !text(artist)
+    || (duration_ms != null && (typeof duration_ms !== "number" || !Number.isSafeInteger(duration_ms) || duration_ms <= 0))) return { status: "unavailable" };
+  return { status, track: { title, artist, ...(duration_ms != null && { duration_ms }),
     ...(text(album) && album ? { release: album } : {}), ...(text(art_url) && art_url ? { art_url } : {}) } };
 }
 
