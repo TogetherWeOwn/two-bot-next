@@ -377,6 +377,7 @@ pub fn music_commands_with_lyrics(enabled: bool) -> Vec<CommandDefinition> {
             )
             .int_range(1, MUSIC_QUEUE_PAGES)]),
             sub("np", "Show the song now playing"),
+            sub("timestamp", "Show the current playback position"),
             sub("pause", "Pause playback"),
             sub("resume", "Resume playback"),
             sub("skip", "Skip the current song"),

@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use axum::http::{HeaderValue, StatusCode};
@@ -153,10 +153,6 @@ fn payload(
             _ => Source::Autoplay,
         },
     });
-    let ends_at = view.track.as_ref().and_then(|track| {
-        let now = UNIX_EPOCH.elapsed().ok()?;
-        Some(now.as_secs() + track.duration.saturating_sub(view.position).as_secs())
-    });
     let upcoming: Vec<_> = view
         .upcoming
         .iter()
@@ -195,7 +191,7 @@ fn payload(
         status: view.status,
         accent,
         track,
-        ends_at,
+        position: view.position,
         channel: config.channel.map(NonZeroU64::get),
         song: view.play,
         more: view.queued.saturating_sub(upcoming.len()),
@@ -596,7 +592,7 @@ async fn playback_edits(
                 opened_ms: 0,
                 status,
                 terminal,
-                position: Duration::ZERO,
+                position: Duration::from_secs(34),
                 play: 1,
                 seeks: 0,
                 queued: usize::from(updated),
@@ -666,6 +662,12 @@ async fn playback_edits(
         let parts = card["components"].as_array().unwrap();
         let content = parts[0]["content"].as_str().unwrap();
         assert!(content.starts_with(indicator));
+        let time = match status {
+            Status::Playing => "\n-# 1:00",
+            Status::Paused => "\n-# 0:34 / 1:00",
+            Status::Stopped => "",
+        };
+        assert!(content.contains(time));
         let image = parts.iter().find(|part| part["type"] == 9);
         let stopped = status == Status::Stopped;
         let image_url = (!stopped).then_some(expected_image).flatten();

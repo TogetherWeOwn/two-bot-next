@@ -208,10 +208,7 @@ fn one_edit_swaps_play_pause_status_and_accent() {
     assert_eq!(paused["components"][0]["accent_color"], IDLE_ACCENT);
     let status = |body| parts(body)[0]["content"].clone();
     assert_eq!(status(&playing), PLAYING_STATUS);
-    assert_eq!(
-        status(&paused),
-        "<:nt_playing_still:9002> **Paused** in <#481516234000000001>"
-    );
+    assert_eq!(status(&paused), PAUSED_STATUS);
     let id = |body| toggle(body)["custom_id"].as_str().unwrap().to_owned();
     assert_eq!(id(&playing), format!("twm:{MARKER}:{REVISION}:pause"));
     assert_eq!(id(&paused), format!("twm:{MARKER}:{}:play", REVISION + 1));
@@ -251,10 +248,7 @@ fn cover_accent_clamps_lightness_and_keeps_playback_status() {
     card.status = Status::Paused;
     let paused = render(&card).body;
     assert_eq!(accent(&paused), Some(0x8282CA));
-    assert_eq!(
-        parts(&paused)[0]["content"],
-        "<:nt_playing_still:9002> **Paused** in <#481516234000000001>"
-    );
+    assert_eq!(parts(&paused)[0]["content"], PAUSED_STATUS);
     assert_eq!(toggle(&paused)["label"], "Play");
 
     card.track.as_mut().unwrap().cover_dominant_color = Some("#FF0000");

@@ -53,7 +53,9 @@ pub fn allowed(parent: u64) -> &'static [u64] {
     }
 }
 pub const PLAYING_STATUS: &str =
-    "<a:nt_playing:9001> **Playing** in <#481516234000000001> · ends <t:1800000245:R>";
+    "<a:nt_playing:9001> **Playing** in <#481516234000000001>\n-# 4:05";
+pub const PAUSED_STATUS: &str =
+    "<:nt_playing_still:9002> **Paused** in <#481516234000000001>\n-# 2:34 / 4:05";
 /// Image values NNTune must never return: each is a contract failure.
 pub const MALFORMED: [&str; 30] = [
     "",

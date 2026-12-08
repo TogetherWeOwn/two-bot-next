@@ -643,7 +643,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       const { guild_id: guild, channel_id: channel, member_id: member, action, page, expires_at_ms: expires, ...extra } =
         data ?? {};
       const lyrics = action === "lyrics";
-      const read = lyrics || action === "np" || action === "queue";
+      const read = lyrics || action === "np" || action === "queue" || action === "timestamp";
       if (lyrics && !lyricsEnabled(this.env)) return reject(404);
       const command = read && !Object.keys(extra).length ? { action: "status" as const } : playerCommand(action, extra);
       if (typeof guild !== "string" || typeof channel !== "string" || !SNOWFLAKE.test(channel)
@@ -654,6 +654,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       if (expires <= Date.now()) return reject(408);
       this.#bind(guild);
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE channel = ?", channel);
+      if (!slot && action === "timestamp") return Response.json({ kind: "timestamp", time: null }, { headers });
       if (!slot) return lyrics ? show({ kind: "none" }, page)
         : read ? this.#sessionReply(action, page, null, [], expires) : reject(404);
       if (slot.expires! <= Date.now() || slot.stopping !== 0 || slot.identity > poolSize(this.env)) return reject(409);
@@ -669,9 +670,16 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         const remaining = until - Date.now();
         const bytes = remaining > 0 ? await boundedBody(response, 8192, AbortSignal.timeout(remaining)) : undefined;
         if (!bytes) return reject(503);
-        const { current, upcoming, requesters, opened_ms } = JSON.parse(new TextDecoder().decode(bytes));
+        const { current, upcoming, requesters, opened_ms, position_ms, duration_ms } = JSON.parse(new TextDecoder().decode(bytes));
         const isRecording = (value: unknown) => typeof value === "string" && RECORDING.test(value);
         if ((current !== null && !isRecording(current)) || !Array.isArray(upcoming) || upcoming.length > 100 || !upcoming.every(isRecording)) return reject(503);
+        if (action === "timestamp") {
+          if (Date.now() >= until) return reject(408);
+          if (current === null) return Response.json({ kind: "timestamp", time: null }, { headers });
+          if (!Number.isSafeInteger(position_ms) || position_ms < 0 || !Number.isSafeInteger(duration_ms)
+            || duration_ms < 1 || duration_ms > 20 * MINUTE || position_ms > duration_ms) return reject(503);
+          return Response.json({ kind: "timestamp", time: { position_ms, duration_ms } }, { headers });
+        }
         const ids = Array.isArray(requesters) && requesters.length === upcoming.length
           && requesters.every((id) => id === null || (typeof id === "string" && SNOWFLAKE.test(id))) ? requesters : [];
         return this.#sessionReply(action, page, current, upcoming, until, guild, opened_ms, ids);

@@ -1021,6 +1021,7 @@ async fn control(
             "opened_ms": session.opened_ms,
             "requesters": session.queue.upcoming_requesters().map(|id| id.map(|id| id.to_string())).collect::<Vec<_>>(),
             "position_ms": session.queue.position().map(|position| position.as_millis()),
+            "duration_ms": session.queue.current().map(|track| track.duration.as_millis()),
             "paused": session.is_paused(),
             "queue_revision": session.queue.autoplay_revision(),
             "upcoming": session.queue.upcoming().map(|track| &track.recording_mbid).collect::<Vec<_>>(),
