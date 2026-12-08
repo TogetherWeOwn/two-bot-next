@@ -742,7 +742,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const key = `${identity}:${user}`;
     let settleInitial: (outcome: FollowupOutcome | undefined) => void = () => {};
     const first = new Promise<FollowupOutcome | undefined>((resolve) => { settleInitial = resolve; });
-    // A string is plain text in an embed (a refusal, or the synced "Now / Next" view); `Shown` is a container panel.
+    // A string is a refusal as plain text in an embed; `Shown` is the container panel.
     const edit = async (view: string | Shown, initial: boolean) => {
       const text = typeof view === "string" ? view : "";
       const panel = typeof view === "string" ? undefined : lyricsPanel(this.env, identity, press.customId, press.look ?? {}, view.parts, view.seek);
@@ -771,15 +771,14 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       const room = { guild, identity, channel, epoch: slot.epoch };
       const response = await bot.command(room, user, { action: "status" }, Math.min(slot.expires!, Date.now() + 5_000));
       const position = await readPosition(response), load = (track: string) => fetchLyricsForDisplay(this.env, track);
-      if (!press.customId.endsWith(":synced_lyrics")) {
-        // The header, the `-# Lyrics:` label and slack share the message's 4,000 units with the lyrics.
-        return void await showLyrics(position, load, edit, PANEL_TEXT_UNITS - (press.look?.header?.length ?? 0) - 32);
-      }
+      // The header, the label and slack share the message's 4,000 units with the lyrics.
+      const limit = PANEL_TEXT_UNITS - (press.look?.header?.length ?? 0) - 32;
+      if (!press.customId.endsWith(":synced_lyrics")) return void await showLyrics(position, load, edit, limit);
       await followLyrics(position, load, async () => {
         const [live] = this.#rows<Slot>("SELECT * FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ? AND identity <= ?",
           identity, room.epoch, Date.now(), poolSize(this.env));
         return live ? readPosition(await bot.lyricPosition(room, Math.min(live.expires!, Date.now() + 2_500))) : null;
-      }, edit, press.until + 9 * MINUTE); // End one minute before Discord's 15-minute token expiry.
+      }, edit, press.until + 9 * MINUTE, limit); // End one minute before Discord's 15-minute token expiry.
     })().catch(fallback).finally(() => {
       settleInitial(undefined);
       this.#lyricViews.delete(key);

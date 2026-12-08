@@ -25,6 +25,8 @@ const LIVE = Date.now() + 60 * 60_000; // a lease or signature still well within
 const PRESS: Press = { id: PRESS_ID, until: LIVE, identity: 1, guild: GUILD, channel: CHANNEL, message: MESSAGE, user: USER, roles: [ROLE], permissions: "8", customId: ID };
 const hex = (bytes: ArrayBuffer) => Buffer.from(bytes).toString("hex");
 const status = (code: number) => () => new Response(null, { status: code });
+/** The text displays of a lyrics panel, in order. */
+const texts = (components: { components: { type: number; content?: string }[] }[]) => components[0]!.components.filter((part) => part.type === 10).map((part) => part.content);
 
 test("custom_id decoding matches music-core's Control::parse fixture", () => {
   const fixture = JSON.parse(readFileSync(new URL("../../crates/music-core/tests/fixtures/controls.json", import.meta.url), "utf8"));
@@ -495,16 +497,16 @@ test("GuildMusic follows a live lyrics card, rejects a mismatched message and ig
   const track = "01234567-abcd-0000-0000-000000000001";
   const lyrics = { trackId: track, source: "lrclib", instrumental: false, synced: true,
     lines: [{ tMs: 0, text: "Opening" }], plain: null };
-  const playback = () => Response.json({ current: track, position_ms: 0 });
-  const edits: string[] = [];
+  const playback = () => Response.json({ current: track, position_ms: 0, duration_ms: 245_000 });
+  const edits: unknown[] = [];
   const { music, lookups, pending } = guild(t, () => Response.json(lyrics), {
     TWO_MUSIC_LYRICS_ENABLED: "1", MUSIC_BOT_APP_1: APP, NNTUNE_API_BASE: "https://nntune.com", NNTUNE_API_KEY: "ntk_fixture_only",
     MUSIC_BOT: { getByName: () => ({ command: playback, lyricPosition: playback }) } as unknown as MusicEnv["MUSIC_BOT"],
     DISCORD_FOLLOWUPS: {
-      editLyricsOutcome: async (_app: string, _token: string, text: string) => (edits.push(text), "success"),
-      editLyrics: async (_app: string, _token: string, text: string, initial: boolean) => {
+      editLyricsOutcome: async (_app: string, _token: string, text: string, panel?: Parameters<typeof texts>[0]) => (edits.push(panel ? texts(panel) : text), "success"),
+      editLyrics: async (_app: string, _token: string, text: string, initial: boolean, panel?: Parameters<typeof texts>[0]) => {
         assert.equal(initial, false);
-        edits.push(text);
+        edits.push(panel ? texts(panel) : text);
         return true;
       },
     } as unknown as MusicEnv["DISCORD_FOLLOWUPS"],
@@ -519,10 +521,10 @@ test("GuildMusic follows a live lyrics card, rejects a mismatched message and ig
   assert.equal(await music.lyricView(press, TOKEN), "success");
   assert.equal(await music.lyricView(press, TOKEN), undefined);
   assert.equal(pending.length, 1);
-  assert.deepEqual(edits, [ENDED, "**Now** Opening"]);
+  assert.deepEqual(edits, [ENDED, ["-# Synced lyrics\n## Opening", `-# 0:00 ${"-".repeat(34)} 4:05`]]);
   await music.release(1, 1);
   await Promise.all(pending);
-  assert.deepEqual(edits, [ENDED, "**Now** Opening", "Playback moved on. Press Lyrics on the card for the current song."]);
+  assert.deepEqual(edits, [ENDED, ["-# Synced lyrics\n## Opening", `-# 0:00 ${"-".repeat(34)} 4:05`], ["-# Synced lyrics", "Playback moved on. Open Synced lyrics again for the current song."]]);
   assert.equal(lookups.length, 1);
 });
 
@@ -586,7 +588,7 @@ test("GuildMusic returns the initial fallback outcome when playback status fails
   assert.deepEqual(lookups, []);
 });
 
-test("a live lyrics takedown replaces the original Discord embed and ends the view", { timeout: 5_000 }, async (t) => {
+test("a live lyrics takedown replaces the synced panel and ends the view", { timeout: 5_000 }, async (t) => {
   const start = Date.now();
   let now = start;
   t.mock.method(Date, "now", () => now);
@@ -622,9 +624,8 @@ test("a live lyrics takedown replaces the original Discord embed and ends the vi
   assert.equal(pending.length, 1);
   await Promise.all(pending);
   assert.deepEqual(requests, [null, '"fixture"']);
-  assert.deepEqual(edits, ["**Now** Opening", "No lyrics for this song"].map((description) => ({
-    embeds: [{ description }], allowed_mentions: { parse: [] },
-  })));
+  assert.deepEqual(edits.map((body: any) => [body.flags, texts(body.components)]), [
+    [32_768, ["-# Synced lyrics\n## Opening"]], [32_768, ["-# Synced lyrics", "No lyrics for this song"]]]);
   assert.equal(reads, 2);
 });
 
