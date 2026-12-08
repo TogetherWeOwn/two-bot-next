@@ -52,6 +52,8 @@ export const RESUME_STALE_MS = 3 * 60_000;
 // A restored player that dies this soon is not restored again.
 const RESUME_AGAIN_MS = 60_000;
 const RESUME_ATTEMPT_MS = 30_000;
+const RESTORE_WAIT_MS = 10_000;
+const ENQUEUE_RESERVE_MS = 20_000;
 export const AUTOPLAY_TURN_MS = 5_000;
 const RESERVE = "/internal/autoplay/reserve";
 type Card = {
@@ -244,7 +246,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       // Live plays started per UTC day and member; earlier days are ignored and cleared on the next counted play.
       "CREATE TABLE IF NOT EXISTS live_plays (day INTEGER NOT NULL, member TEXT NOT NULL, used INTEGER NOT NULL, PRIMARY KEY (day, member))",
       `CREATE TABLE IF NOT EXISTS resume (identity INTEGER NOT NULL, epoch INTEGER NOT NULL, channel TEXT NOT NULL, state TEXT,
-        saved INTEGER NOT NULL, ended INTEGER, due INTEGER, restored INTEGER, PRIMARY KEY (identity, epoch))`,
+        saved INTEGER NOT NULL, interrupted INTEGER, ended INTEGER, due INTEGER, restored INTEGER, PRIMARY KEY (identity, epoch))`,
     ]) this.sql.exec(ddl);
     if (!this.#rows("SELECT name FROM pragma_table_info('settings') WHERE name = 'revision'").length) {
       this.sql.exec("ALTER TABLE settings ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
@@ -388,14 +390,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   #ended(identity: number, epoch: number) {
     const now = Date.now();
     this.sql.exec("UPDATE slots SET channel = NULL, expires = NULL, stopping = 0 WHERE identity = ? AND epoch = ?", identity, epoch);
-    // A save that outlived its player is restored, unless the pool was drained.
-    this.sql.exec(`UPDATE resume SET ended = ?, due = ? WHERE identity = ? AND epoch = ? AND due IS NULL AND state IS NOT NULL
+    // Only an interrupted player's save is restored, so a lost goodbye never brings a session back. A drain restores nothing.
+    this.sql.exec(`UPDATE resume SET ended = ?, due = ? WHERE identity = ? AND epoch = ? AND due IS NULL AND state IS NOT NULL AND interrupted = 1
       AND saved > ? AND coalesce(restored, 0) <= ? AND identity <= ?`,
       now, now + RESUME_SETTLE_MS, identity, epoch, now - RESUME_STALE_MS, now - RESUME_AGAIN_MS, poolSize(this.env));
     this.sql.exec("DELETE FROM resume WHERE identity = ? AND epoch = ? AND due IS NULL", identity, epoch);
-    // A session that is coming back has not ended: its card offers no buttons.
-    this.sql.exec(`UPDATE cards SET restore = NULL WHERE identity = ? AND epoch = ?
-      AND EXISTS (SELECT 1 FROM resume WHERE identity = cards.identity AND epoch = cards.epoch AND due IS NOT NULL)`, identity, epoch);
     this.sql.exec("UPDATE cards SET ended = ?, due = CASE WHEN restore IS NULL THEN ? ELSE ? END WHERE identity = ? AND epoch = ? AND ended IS NULL",
       now, now, now + ENDED_CARD_MS, identity, epoch);
   }
@@ -411,6 +410,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       identity, epoch, slot.channel, state, now);
   }
 
+  /** The player was replaced or died: its save comes back once the lease ends. */
+  async interruptResume(identity: number, epoch: number): Promise<void> {
+    this.sql.exec("UPDATE resume SET interrupted = 1 WHERE identity = ? AND epoch = ?", identity, epoch);
+  }
+
   /** The session ended on its own terms: nothing in its channel comes back. */
   async endResume(identity: number, epoch: number): Promise<void> {
     this.sql.exec("DELETE FROM resume WHERE channel = (SELECT channel FROM slots WHERE identity = ? AND epoch = ?)", identity, epoch);
@@ -424,6 +428,15 @@ export class GuildMusic extends DurableObject<MusicEnv> {
 
   #waiting(channel: string): Resume | undefined {
     return this.#rows<Resume>("SELECT * FROM resume WHERE channel = ? AND due IS NOT NULL ORDER BY ended", channel)[0];
+  }
+
+  /** Lets a queue that is coming back go first, without outwaiting the member's own request. */
+  async #restoreFirst(channel: string, until: number) {
+    const waiting = this.#waiting(channel);
+    if (!waiting || until <= Date.now()) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([this.#restore(waiting), new Promise((resolve) => { timer = setTimeout(resolve, until - Date.now()); })]);
+    clearTimeout(timer);
   }
 
   async #restoreDue(now: number) {
@@ -457,8 +470,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if ("busy" in grant) return;
     const status = waiting()
       ? await this.#bot(grant.identity).restore({ guild, channel, ...grant }, state, Date.now() + RESUME_ATTEMPT_MS) : 409;
-    // A member stopped the music while the replacement was starting.
-    if (!waiting()) {
+    // A member stopped the music meanwhile, or this player can never take the save (an older image after a rollback).
+    if (!waiting() || [400, 404, 410].includes(status)) {
+      forget();
       if (await this.#bot(grant.identity).stopAndConfirm(grant.epoch)) await this.release(grant.identity, grant.epoch);
       return;
     }
@@ -658,6 +672,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (channel === null) return NOT_IN_VOICE;
     // `/music autoplay` is Manage Server only.
     if (action === "autoplay" && !(BigInt(press.permissions) & (ADMINISTRATOR | MANAGE_GUILD))) return STAFF_ONLY;
+    // The queue already coming back is what Restore queue would add a second time.
+    if (action === "restore" && this.#waiting(channel)) {
+      await this.#restoreFirst(channel, Math.min(press.until, now + RESTORE_WAIT_MS));
+      return { message: `Bringing the queue back in <#${channel}>.` };
+    }
     // Claimed in one synchronous step, so a second press cannot start it twice.
     const card = kept();
     if (!card) return ENDED;
@@ -665,9 +684,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     let done: string | undefined;
     let refusal = UNAVAILABLE;
     try {
-      // A queue still coming back goes first, as for /music play.
-      const waiting = this.#waiting(channel);
-      if (waiting) await this.#restore(waiting);
+      await this.#restoreFirst(channel, Math.min(press.until, Date.now() + RESTORE_WAIT_MS));
       const grant = await this.lease(press.guild, channel);
       if ("busy" in grant) refusal = BUSY;
       else {
@@ -818,9 +835,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         duration = (await listenMetadata(this.env, recording))?.durationMs;
       }
       if (duration === undefined || !Number.isSafeInteger(duration) || duration <= 0 || duration > 20 * MINUTE) return reply(422);
-      // A song asked for while the channel's queue is coming back goes behind it.
-      const waiting = this.#waiting(channel);
-      if (waiting) await this.#restore(waiting);
+      // A song asked for while the channel's queue is coming back goes behind it, if there is time left to queue it.
+      await this.#restoreFirst(channel, expires - ENQUEUE_RESERVE_MS);
       if (expires <= Date.now()) return reply(408);
       const grant = await this.lease(guild, channel);
       if ("busy" in grant) {

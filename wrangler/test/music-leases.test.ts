@@ -264,43 +264,52 @@ async function playing(t: TestContext) {
       headers: { "x-music-timestamp": String(at), "x-music-nonce": nonce.toString("hex"), "x-music-signature": mac.digest("hex") },
     }))).status;
   };
-  return { music, internals, room, started, commands, container, send, later, stop, state, time };
+  /** The process exits and the SDK reports it. */
+  const exit = async (exitCode: number) => {
+    container.running = false;
+    await player.onStop({ exitCode });
+  };
+  return { music, internals, room, started, commands, send, exit, later, stop, state, time };
 }
 
 const SAVE = { opened_ms: 1, paused: false, queue: { current: { recording_mbid: "first" }, position_ms: 42_000, upcoming: [] } };
 
 test("a replaced player's queue comes back in the same channel with no member command", async (t) => {
-  const { music, started, commands, send, later, state, time } = await playing(t);
-  // The replaced player's last card edit asks for an ended card with a Restore queue button.
-  const { sql } = music as unknown as { sql: { exec: (query: string, ...values: unknown[]) => { toArray: () => unknown[] } } };
-  sql.exec("INSERT INTO cards (marker, identity, epoch, channel, started, state, restore) VALUES ('m', 1, 1, ?, 0, 'sent', '[]')", A);
+  const { music, started, commands, send, exit, later, state, time } = await playing(t);
   assert.equal(await send(SAVE), 204);
   assert.equal(await send("replaced"), 204);
-  assert.equal(state.alarm, time.now);
-  assert.deepEqual(sql.exec("SELECT restore, due FROM cards").toArray().map((row) => ({ ...row as object })), [{ restore: null, due: time.now }]);
+  assert.equal(state.alarm, time.now + RESUME_SETTLE_MS);
   await later();
   assert.deepEqual([started, commands], [[1, 2], [["http://music/restore", SAVE]]]);
   assert.deepEqual(await music.lease(GUILD, A), { identity: 1, epoch: 2 });
   await later(10_000);
   assert.equal(commands.length, 1, "a restored save is used once");
   await send(SAVE);
-  await send("replaced");
+  await exit(137);
   await later();
   assert.equal(commands.length, 1, "a player that dies right after a restore is left alone");
 });
 
+test("a crashed player's queue comes back too", async (t) => {
+  const { commands, send, exit, later } = await playing(t);
+  await send(SAVE);
+  await exit(137);
+  await later();
+  assert.deepEqual(commands, [["http://music/restore", SAVE]]);
+});
+
 test("a replaced queue stays gone after an ended session, a drain or with nobody listening", async (t) => {
-  for (const reason of ["ended", "nothing queued", "empty channel", "drain", "stale"]) {
+  // "clean exit" is a stop or disconnect whose goodbye never arrived.
+  for (const reason of ["ended", "clean exit", "nothing queued", "empty channel", "drain", "stale"]) {
     await t.test(reason, async (t) => {
-      const { internals, room, commands, container, send, later, music } = await playing(t);
+      const { internals, room, commands, send, exit, later } = await playing(t);
       await send(SAVE);
       if (reason === "ended") await send("ended");
       if (reason === "nothing queued") await send(null);
       if (reason === "empty channel") room.presence = "empty";
       if (reason === "drain") internals.env.MUSIC_POOL_SIZE = "0";
       if (reason === "stale") await later(RESUME_STALE_MS);
-      container.running = false;
-      await music.release(1, 1);
+      await exit(reason === "clean exit" ? 0 : 137);
       await later();
       room.presence = "occupied";
       internals.env.MUSIC_POOL_SIZE = "1";

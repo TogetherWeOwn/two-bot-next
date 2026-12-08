@@ -121,6 +121,8 @@ export class MusicBot extends Container<MusicEnv> {
       nntune.NNTUNE_PLAYBACK_SESSION_ID = await nntunePlaybackSession(nntune.NNTUNE_API_KEY, app, session.guild);
     }
     if ((await bot.ctx.storage.get<number>(FENCE) ?? 0) >= session.epoch || bot.stopped >= session.epoch) throw RangeError("stale epoch");
+    // A runtime that restarts a retired instance by itself must not hold up its replacement.
+    if (!bot.launching && bot.ctx.container?.running && !await MusicBot.#session(bot)) await bot.destroy();
     if (bot.launching || bot.ctx.container?.running) throw Error("previous container still running");
     const key = [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
     const launch = { ...session, key, ...(card ? { cardMarker: card.MUSIC_CARD_MARKER } : {}) };
@@ -251,7 +253,10 @@ export class MusicBot extends Container<MusicEnv> {
     const guild = this.env.GUILD_MUSIC.getByName(session.guild);
     if (save === "ended") await guild.endResume(session.identity, epoch);
     // Retiring here, not on the exit, also covers a platform that restarts the instance by itself.
-    else if (save === "replaced") this.ctx.waitUntil(MusicBot.#retire(this, session));
+    else if (save === "replaced") {
+      await guild.interruptResume(session.identity, epoch);
+      this.ctx.waitUntil(MusicBot.#retire(this, session));
+    }
     else if (save === null) await guild.saveResume(session.identity, epoch, null);
     else if (typeof save === "object" && !Array.isArray(save)) await guild.saveResume(session.identity, epoch, text);
     else return reply(400);
@@ -585,9 +590,14 @@ export class MusicBot extends Container<MusicEnv> {
    * Crash, inactivity stop or destroy of the running process: end its lease once.
    * This SDK hook is also an RPC method, so only an exit the runtime confirms ends the lease.
    */
-  override async onStop() {
+  override async onStop(exit?: { exitCode: number }) {
     if (this.ctx.container?.running) return;
     const session = await MusicBot.#session(this);
-    if (session?.phase === "running") await MusicBot.#end(this, session);
+    if (session?.phase !== "running") return;
+    // A crash or kill the Worker did not ask for leaves a queue worth bringing back; a clean exit does not.
+    if (exit?.exitCode && this.stopped < session.epoch) {
+      await this.env.GUILD_MUSIC.getByName(session.guild).interruptResume(session.identity, session.epoch).catch(() => {});
+    }
+    await MusicBot.#end(this, session);
   }
 }

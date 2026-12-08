@@ -11,7 +11,7 @@ import { Catalogue } from "../src/music/index.ts";
 // to be; every helper is an ECMAScript #private method or an instance field.
 const RPC = new Map<Function, string[]>([
   [Catalogue, ["alarm", "fetch", "similar"]],
-  [GuildMusic, ["admitAutoplay", "alarm", "autoplayRevision", "cardBegin", "cardSettled", "endResume", "fetch", "lease", "lyricView", "press", "publishCard", "release", "renew", "reportPlayback", "saveResume", "settings", "settleAutoplay", "updateSettings"]],
+  [GuildMusic, ["admitAutoplay", "alarm", "autoplayRevision", "cardBegin", "cardSettled", "endResume", "fetch", "interruptResume", "lease", "lyricView", "press", "publishCard", "release", "renew", "reportPlayback", "saveResume", "settings", "settleAutoplay", "updateSettings"]],
   [MusicBot, ["checkpoint", "command", "confirmAutoplay", "enqueue", "fetch", "heartbeat", "join", "launch", "lyricPosition", "occupancy", "onStop", "press", "publishCard", "receipt", "reportPlayback", "reserveAutoplay", "restore", "stopAndConfirm"]],
 ]);
 
