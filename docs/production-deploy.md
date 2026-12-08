@@ -125,7 +125,9 @@ hand release; the auto path does not wait for one.
 
 To revert the resume feature, revert the player change first, let that release
 finish and wait 3 minutes, then revert the Worker change. The Worker code is what
-deletes saves, which hold requester IDs, so reverting it first can strand them.
+deletes saves, which hold requester IDs, so reverting it first can strand them. A
+hand dispatch of a commit older than the Worker change rolls both back at once
+and leaves saves stored until a release with it returns, so keep that short.
 
 ## Migration rules
 
