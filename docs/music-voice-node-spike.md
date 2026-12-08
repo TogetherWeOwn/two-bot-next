@@ -490,12 +490,10 @@ where no last word is sent. A lease reaped without an exit is not restored.
   per window (24 h and 6 h) when `OPS_ALERT_FORWARDING=on`.
 - Guild settings include `stay_247` (off), `pause_when_empty` (on),
   `autoplay_mode` (`off`, `similar` or `radio`, default `off`), and card accent
-  (`state` or `cover`, default `state`). An existing enabled favorites switch
+  (`cover` or `off`, default `cover`; an older `state` value reads as `cover`). An existing enabled favorites switch
   carries over as Community Radio. Similar has no candidates until its local
   catalogue picker is wired.
-- The Rust card renderer can take that accent choice and the music service's optional
-  `cover_dominant_color` alongside the track's artwork. It clamps HSL lightness
-  to 35–65% and uses the color only when it reaches 3:1 contrast on both Discord
-  reference surfaces. Missing or invalid artwork or color uses the playback
-  state color. The playback session owns passing live settings and metadata to
+- The Rust card renderer takes the music service's optional `cover_dominant_color`
+  as the card's accent, exactly as given. With no color, or accent `off`,
+  the card has no accent. The playback session owns passing live settings and metadata to
   the renderer and refreshing active cards after a setting change.

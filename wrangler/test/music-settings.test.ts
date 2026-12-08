@@ -320,11 +320,11 @@ test("a signed staff change is applied once; unsigned, stale and malformed ones 
   const body = JSON.stringify({ guild_id: GUILD, autoplay: true });
   const once = signed(body);
   const replay = once.clone();
-  assert.deepEqual(await (await music.fetch(once)).json(), { autoplay: true, accent: "state" });
+  assert.deepEqual(await (await music.fetch(once)).json(), { autoplay: true, accent: "cover" });
   assert.equal((await music.fetch(replay)).status, 401, "a nonce is claimed once");
-  const cover = await music.fetch(signed(JSON.stringify({ guild_id: GUILD, accent: "cover" })));
-  assert.deepEqual(await cover.json(), { autoplay: true, accent: "cover" });
-  await music.updateSettings(GUILD, { autoplay_mode: "off", accent: "state" });
+  const off = await music.fetch(signed(JSON.stringify({ guild_id: GUILD, accent: "off" })));
+  assert.deepEqual(await off.json(), { autoplay: true, accent: "off" });
+  await music.updateSettings(GUILD, { autoplay_mode: "off", accent: "cover" });
   const refused = [
     [signed(body, { key: Buffer.alloc(32, 8) }), 401],
     [signed(body, { time: NOW - 61 }), 401],
@@ -344,7 +344,7 @@ test("a signed staff change is applied once; unsigned, stale and malformed ones 
   for (const [request, status] of refused) {
     assert.equal((await music.fetch(request)).status, status, `${request.url} ${status}`);
   }
-  assert.deepEqual(await music.settings(), { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "state" });
+  assert.deepEqual(await music.settings(), { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "cover" });
 });
 
 test("signed v2 settings preserve an existing radio preference and reject invalid changes", async (t) => {

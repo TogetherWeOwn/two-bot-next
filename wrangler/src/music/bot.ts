@@ -113,8 +113,8 @@ export class MusicBot extends Container<MusicEnv> {
     if (!token || !SNOWFLAKE.test(session.guild) || !SNOWFLAKE.test(session.channel)) throw RangeError("invalid session");
     const card = session.qualification ? undefined : cardEnv(bot.env, session.identity);
     const accent = card
-      ? await bot.env.GUILD_MUSIC.getByName(session.guild).settings().then((settings) => settings.accent, () => "state" as const)
-      : "state";
+      ? await bot.env.GUILD_MUSIC.getByName(session.guild).settings().then((settings) => settings.accent, () => "cover" as const)
+      : "cover";
     const nntune: Record<string, string> = session.qualification ? {} : nntuneContainerEnv(bot.env);
     const app = bot.env[`MUSIC_BOT_APP_${session.identity}`];
     if (nntune.NNTUNE_API_KEY && app && SNOWFLAKE.test(app)) {
@@ -338,7 +338,7 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   /** Renews the guild lease and the inactivity timer, or stops a container whose lease is gone. */
-  async heartbeat(epoch: number, key: string, accent = false): Promise<boolean | "state" | "cover"> {
+  async heartbeat(epoch: number, key: string, accent = false): Promise<boolean | "cover" | "off"> {
     const session = await MusicBot.#session(this);
     // A beat from an earlier process, or a forged key, never touches the current one.
     if (session?.epoch !== epoch || session.key !== key) return false;

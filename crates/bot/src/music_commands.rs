@@ -1105,7 +1105,7 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             ("autoplay", "off") => Some(Setting::Autoplay(AutoplayMode::Off)),
             ("autoplay", "similar") => Some(Setting::Autoplay(AutoplayMode::Similar)),
             ("autoplay", "radio") => Some(Setting::Autoplay(AutoplayMode::Radio)),
-            ("accent", "state") => Some(Setting::Accent(Accent::State)),
+            ("accent", "off") => Some(Setting::Accent(Accent::Off)),
             ("accent", "cover") => Some(Setting::Accent(Accent::Cover)),
             ("247" | "autoplay" | "accent", _) => return None,
             _ => None,
@@ -1464,7 +1464,7 @@ async fn configure(music: &dyn MusicControl, guild_id: u64, setting: Setting) ->
         Setting::Autoplay(AutoplayMode::Similar) => "Autoplay is set to Similar.",
         Setting::Autoplay(AutoplayMode::Radio) => "Autoplay is set to Community Radio.",
         Setting::Accent(Accent::Cover) => "Card accent is set to cover color.",
-        Setting::Accent(Accent::State) => "Card accent is set to playback state.",
+        Setting::Accent(Accent::Off) => "Card accent is turned off.",
     }
     .to_owned()
 }
