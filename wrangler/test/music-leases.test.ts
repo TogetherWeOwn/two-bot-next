@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { GuildMusic, LEASE_MS, type MusicEnv } from "../src/music/guild.ts";
+import { MusicBot } from "../src/music/bot.ts";
+import { SESSION_ROUTE } from "../src/music/control.ts";
+import { GuildMusic, LEASE_MS, RESUME_SETTLE_MS, RESUME_STALE_MS, type MusicEnv } from "../src/music/guild.ts";
 
 const GUILD = "100000000000000001";
 const [A, B, C] = ["200000000000000001", "200000000000000002", "200000000000000003"];
@@ -16,6 +19,7 @@ function guild(t: TestContext, pool: string, stop: Stop = async () => true, db =
       const rows = db.prepare(query).all(...args);
       return { toArray: () => rows, one: () => rows[0] };
     } },
+    transactionSync: <T>(run: () => T) => run(),
     getAlarm: async () => state.alarm,
     setAlarm: async (at: number) => { state.alarm = at; },
   };
@@ -193,4 +197,132 @@ test("a shrunk pool still holds its old channels, a failed lease stop arms its r
 
   internals.ctx.id = { equals: () => false }; // a second, differently named allocator
   await assert.rejects(music.lease(GUILD, C), /invalid guild/);
+});
+
+/** The real allocator and player objects; only the container, two-bot and the clock are fake. */
+async function playing(t: TestContext) {
+  const time = clock(t);
+  const { music, fire, state } = guild(t, "1");
+  const room = { presence: "occupied" };
+  const started: number[] = [];
+  const commands: [string, unknown][] = [];
+  const values = new Map<string, unknown>();
+  const pending: Promise<unknown>[] = [];
+  const container = {
+    running: false,
+    getTcpPort: () => ({ fetch: async (url: string, init: RequestInit) => {
+      commands.push([url, JSON.parse(String(init.body))]);
+      return new Response(null, { status: 204 });
+    } }),
+  };
+  const internals = music as unknown as { env: MusicEnv };
+  const player = Object.assign(Object.create(MusicBot.prototype), {
+    stopped: 0,
+    env: { MUSIC_BOT_TOKEN_1: "token-1", GUILD_MUSIC: { getByName: () => music } },
+    ctx: { container, waitUntil: (work: Promise<unknown>) => pending.push(work), storage: {
+      get: async (key: string) => values.get(key),
+      put: async (key: string | Record<string, unknown>, value?: unknown) => {
+        for (const [k, v] of Object.entries(typeof key === "string" ? { [key]: value } : key)) values.set(k, v);
+      },
+      delete: async (key: string) => values.delete(key),
+    } },
+    destroy: async () => { container.running = false; },
+    startAndWaitForPorts: async () => {
+      started.push((values.get("session") as { epoch: number }).epoch);
+      container.running = true;
+    },
+  }) as MusicBot;
+  Object.assign(internals.env, {
+    MUSIC_CONTROL_HMAC: "11".repeat(32),
+    TWO_BOT: { fetch: async () => Response.json({ presence: room.presence }) },
+    MUSIC_BOT: { getByName: () => player },
+  });
+  const grant = await music.lease(GUILD, A) as { identity: number; epoch: number };
+  await player.launch({ guild: GUILD, channel: A, ...grant });
+  const send = async (body: unknown) => {
+    const { epoch, key } = values.get("session") as { epoch: number; key: string };
+    const request = new Request("http://music.internal/resume", { method: "POST", body: JSON.stringify(body) });
+    const response = await player.checkpoint(epoch, key, request);
+    await Promise.all(pending.splice(0));
+    return response.status;
+  };
+  const later = async (ms = RESUME_SETTLE_MS) => { time.now += ms; await fire(); };
+  /** two-bot's signed `/music stop` for the channel. */
+  const stop = async () => {
+    const key = Buffer.from("11".repeat(32), "hex"), nonce = randomBytes(16), at = Math.floor(time.now / 1000);
+    const body = JSON.stringify({ guild_id: GUILD, channel_id: A, member_id: "500000000000000001", action: "stop",
+      expires_at_ms: time.now + 5_000 });
+    const number = (value: number) => {
+      const bytes = Buffer.alloc(8);
+      bytes.writeBigUInt64BE(BigInt(value));
+      return bytes;
+    };
+    const mac = createHmac("sha256", key).update("two-music-control-v1\x01");
+    for (const field of ["POST", SESSION_ROUTE]) mac.update(number(Buffer.byteLength(field))).update(field);
+    mac.update(createHash("sha256").update(body).digest()).update(number(at)).update(nonce);
+    return (await music.fetch(new Request(`https://two-music.internal${SESSION_ROUTE}`, { method: "POST", body,
+      headers: { "x-music-timestamp": String(at), "x-music-nonce": nonce.toString("hex"), "x-music-signature": mac.digest("hex") },
+    }))).status;
+  };
+  return { music, internals, room, started, commands, container, send, later, stop, state, time };
+}
+
+const SAVE = { opened_ms: 1, paused: false, queue: { current: { recording_mbid: "first" }, position_ms: 42_000, upcoming: [] } };
+
+test("a replaced player's queue comes back in the same channel with no member command", async (t) => {
+  const { music, started, commands, send, later, state, time } = await playing(t);
+  // The replaced player's last card edit asks for an ended card with a Restore queue button.
+  const { sql } = music as unknown as { sql: { exec: (query: string, ...values: unknown[]) => { toArray: () => unknown[] } } };
+  sql.exec("INSERT INTO cards (marker, identity, epoch, channel, started, state, restore) VALUES ('m', 1, 1, ?, 0, 'sent', '[]')", A);
+  assert.equal(await send(SAVE), 204);
+  assert.equal(await send("replaced"), 204);
+  assert.equal(state.alarm, time.now);
+  assert.deepEqual(sql.exec("SELECT restore, due FROM cards").toArray().map((row) => ({ ...row as object })), [{ restore: null, due: time.now }]);
+  await later();
+  assert.deepEqual([started, commands], [[1, 2], [["http://music/restore", SAVE]]]);
+  assert.deepEqual(await music.lease(GUILD, A), { identity: 1, epoch: 2 });
+  await later(10_000);
+  assert.equal(commands.length, 1, "a restored save is used once");
+  await send(SAVE);
+  await send("replaced");
+  await later();
+  assert.equal(commands.length, 1, "a player that dies right after a restore is left alone");
+});
+
+test("a replaced queue stays gone after an ended session, a drain or with nobody listening", async (t) => {
+  for (const reason of ["ended", "nothing queued", "empty channel", "drain", "stale"]) {
+    await t.test(reason, async (t) => {
+      const { internals, room, commands, container, send, later, music } = await playing(t);
+      await send(SAVE);
+      if (reason === "ended") await send("ended");
+      if (reason === "nothing queued") await send(null);
+      if (reason === "empty channel") room.presence = "empty";
+      if (reason === "drain") internals.env.MUSIC_POOL_SIZE = "0";
+      if (reason === "stale") await later(RESUME_STALE_MS);
+      container.running = false;
+      await music.release(1, 1);
+      await later();
+      room.presence = "occupied";
+      internals.env.MUSIC_POOL_SIZE = "1";
+      await later(10_000);
+      assert.deepEqual(commands, []);
+    });
+  }
+});
+
+test("an unverifiable channel is asked again, and a stop in the meantime cancels the restore", async (t) => {
+  for (const stopped of [false, true]) {
+    await t.test(stopped ? "stopped" : "kept", async (t) => {
+      const { room, commands, send, later, stop } = await playing(t);
+      room.presence = "unverifiable";
+      await send(SAVE);
+      await send("replaced");
+      await later();
+      assert.deepEqual(commands, []);
+      room.presence = "occupied";
+      if (stopped) assert.equal(await stop(), 204);
+      await later(10_000);
+      assert.equal(commands.length, stopped ? 0 : 1);
+    });
+  }
 });

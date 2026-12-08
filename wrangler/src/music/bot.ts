@@ -4,7 +4,7 @@ import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, SNOWFLAKE, STALE, UNAVAILABLE }
 import { control, type Press, type PressResult } from "./interactions.ts";
 import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
 import { lyricsEnabled } from "./lyrics.ts";
-import { autoplayCandidates, eligibleVoice, privateJson, readback } from "./autoplay.ts";
+import { autoplayCandidates, eligibleVoice, humansPresent, privateJson, readback } from "./autoplay.ts";
 import { type LiveHint, nntuneContainerEnv, nntunePlaybackSession } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
 import { playbackReport } from "./listen.ts";
@@ -17,6 +17,8 @@ const FENCE = "fence";
 // Leave time for stop and release within the staging request's 180 s limit.
 const QUALIFICATION_START_MS = 45_000;
 const RECEIPT_MS = 125_000;
+// music-worker session.rs MAX_RESUME_BYTES: a save must fit back into its replacement.
+const RESUME_BYTES = 256 * 1024;
 // A retried cold start needs this long before the enqueue deadline: a realistic start, plus the
 // voice-state read and control request that still follow it. The retry is aborted that much early.
 const START_RETRY_RESERVE_MS = 3_000;
@@ -35,12 +37,13 @@ async function containerRequest(request: Request, env: MusicEnv, ctx: { containe
   const raw = request.headers.get("x-music-epoch") ?? "";
   const key = request.headers.get("x-music-session") ?? "";
   const { pathname, search } = new URL(request.url);
-  if (request.method !== "POST" || search || !["/heartbeat", "/occupancy", "/card", "/listen", "/autoplay", "/autoplay/revision", "/autoplay/candidates", "/autoplay/similar"].includes(pathname)
+  if (request.method !== "POST" || search || !["/heartbeat", "/occupancy", "/card", "/listen", "/resume", "/autoplay", "/autoplay/revision", "/autoplay/candidates", "/autoplay/similar"].includes(pathname)
     || !/^[1-9]\d{0,15}$/.test(raw) || !/^[0-9a-f]{32}$/.test(key)) return new Response(null, { status: 400 });
   const bot = env.MUSIC_BOT.get(env.MUSIC_BOT.idFromString(ctx.containerId));
   if (pathname === "/card") return bot.publishCard(Number(raw), key, request);
   if (pathname === "/listen") return bot.reportPlayback(Number(raw), key, request);
   if (pathname === "/occupancy") return bot.occupancy(Number(raw), key);
+  if (pathname === "/resume") return bot.checkpoint(Number(raw), key, request);
   if (pathname.startsWith("/autoplay")) return bot.confirmAutoplay(Number(raw), key, request);
   const beat = await bot.heartbeat(Number(raw), key, request.headers.get("x-music-card") === "1");
   return new Response(null, { status: beat ? 204 : 409,
@@ -204,6 +207,15 @@ export class MusicBot extends Container<MusicEnv> {
     return response.status;
   }
 
+  /** Hands a replaced player's saved session to this lease's container, starting it if needed. */
+  async restore(room: Session, state: string, expires: number): Promise<number> {
+    if (!await MusicBot.#awake(this, room, expires)) return 409;
+    // Forwarded as text, exactly as the old player wrote it.
+    const response = await MusicBot.#sendCommand(this, room, state, expires);
+    void response.body?.cancel().catch(() => {});
+    return response.status;
+  }
+
   /** Starts the lease's container once, shared by concurrent callers. False when the epoch is over. */
   static async #awake(bot: MusicBot, room: Session, expires: number): Promise<boolean> {
     const { epoch } = room;
@@ -218,6 +230,32 @@ export class MusicBot extends Container<MusicEnv> {
       await bot.commandLaunch.ready;
     }
     return true;
+  }
+
+  /**
+   * The player's save for a replacement: its queue, `null` for nothing to bring back,
+   * "ended" for a session that is over, or "replaced" once it has left voice for good.
+   */
+  async checkpoint(epoch: number, key: string, request: Request): Promise<Response> {
+    const reply = (status: number) => new Response(null, { status });
+    const session = await MusicBot.#session(this);
+    if (session?.epoch !== epoch || session.key !== key || session.phase !== "running" || session.qualification
+      || this.stopped >= epoch) return reply(409);
+    const bytes = await boundedBody(request, RESUME_BYTES, AbortSignal.timeout(2_000));
+    if (!bytes) return reply(400);
+    let text: string, save: unknown;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      save = JSON.parse(text);
+    } catch { return reply(400); }
+    const guild = this.env.GUILD_MUSIC.getByName(session.guild);
+    if (save === "ended") await guild.endResume(session.identity, epoch);
+    // Retiring here, not on the exit, also covers a platform that restarts the instance by itself.
+    else if (save === "replaced") this.ctx.waitUntil(MusicBot.#retire(this, session));
+    else if (save === null) await guild.saveResume(session.identity, epoch, null);
+    else if (typeof save === "object" && !Array.isArray(save)) await guild.saveResume(session.identity, epoch, text);
+    else return reply(400);
+    return reply(204);
   }
 
   /** Control a running lease without starting a stopped container. */
@@ -260,7 +298,8 @@ export class MusicBot extends Container<MusicEnv> {
     return MusicBot.#sendCommand(bot, room, body, expires);
   }
 
-  static async #sendCommand(bot: MusicBot, room: Session, command: ContainerCommand, expires: number): Promise<Response> {
+  /** A string is a saved session for the player's restore route; anything else is a control command. */
+  static async #sendCommand(bot: MusicBot, room: Session, command: ContainerCommand | string, expires: number): Promise<Response> {
     const session = await MusicBot.#session(bot);
     const remaining = expires - Date.now();
     if (!Number.isSafeInteger(expires) || remaining <= 0) return new Response(null, { status: 408 });
@@ -268,10 +307,11 @@ export class MusicBot extends Container<MusicEnv> {
     if (!session || !container?.running || session.phase !== "running" || session.qualification
       || session.epoch !== room.epoch || bot.stopped >= room.epoch || session.identity !== room.identity
       || session.guild !== room.guild || session.channel !== room.channel) return new Response(null, { status: 409 });
-    return container.getTcpPort(bot.defaultPort).fetch("http://music/control", {
+    const saved = typeof command === "string";
+    return container.getTcpPort(bot.defaultPort).fetch(`http://music/${saved ? "restore" : "control"}`, {
       method: "POST", signal: AbortSignal.timeout(remaining),
       headers: { "x-music-session": session.key, "x-music-command-expires": String(expires) },
-      body: JSON.stringify(command),
+      body: saved ? command : JSON.stringify(command),
     });
   }
 
@@ -319,17 +359,7 @@ export class MusicBot extends Container<MusicEnv> {
     const session = await live();
     if (!session) return new Response(null, { status: 409 });
     const guild = this.env.GUILD_MUSIC.getByName(session.guild);
-    const presence = async () => {
-      const callback = this.env.TWO_BOT;
-      if (!callback) return "unverifiable";
-      const target = { guild_id: session.guild, channel_id: session.channel };
-      const response = await readback({ callback, secret: this.env.MUSIC_CONTROL_HMAC ?? "" },
-        "humans-present", target, AbortSignal.timeout(3_000));
-      if (!response.ok) return "unverifiable";
-      const body = await response.json<{ presence: string }>();
-      return body.presence === "occupied" || body.presence === "empty" ? body.presence : "unverifiable";
-    };
-    const [settings, state] = await Promise.all([guild.settings(), presence().catch(() => "unverifiable")]);
+    const [settings, state] = await Promise.all([guild.settings(), humansPresent(this.env, session.guild, session.channel)]);
     if (!await live()) return new Response(null, { status: 409 });
     return privateJson({ stay_247: settings.stay_247, pause_when_empty: settings.pause_when_empty, presence: state });
   }

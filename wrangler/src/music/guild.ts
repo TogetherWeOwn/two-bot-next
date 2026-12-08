@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
 import type { Catalogue } from "./index.ts";
+import { humansPresent } from "./autoplay.ts";
 import { addLyricsButton, cardMessage, MARKER, scrubCard, sendCard, visibleRequesters, type CardResult, type CardUpdate, type Restore } from "./card.ts";
 import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
@@ -41,6 +42,16 @@ export interface MusicEnv extends LyricsEnv {
 
 type Slot = { identity: number; epoch: number; channel: string | null; expires: number | null; stopping: number };
 type AutoplayTurn = { identity: number; epoch: number; attempt: string; expires: number };
+/** A player's save. `due` and `ended` are set once its lease is over and a replacement is wanted. */
+type Resume = { identity: number; epoch: number; channel: string; state: string; ended: number };
+// Lets Discord see the old player leave before the next one joins.
+export const RESUME_SETTLE_MS = 3_000;
+const RESUME_RETRY_MS = 10_000;
+// A save this old when its lease ends, or a restore not done this long after, is dropped.
+export const RESUME_STALE_MS = 3 * 60_000;
+// A restored player that dies this soon is not restored again.
+const RESUME_AGAIN_MS = 60_000;
+const RESUME_ATTEMPT_MS = 30_000;
 export const AUTOPLAY_TURN_MS = 5_000;
 const RESERVE = "/internal/autoplay/reserve";
 type Card = {
@@ -198,7 +209,8 @@ export function retryDelay(failures: number, sinceEnd: number): number {
 
 /**
  * One per guild: the single writer for bot-identity leases and epochs, card
- * cleanup records and the guild's music settings. Holds no member data. An
+ * cleanup records, the guild's music settings and players' saved queues. The
+ * saves are the only member data here (requester IDs), for minutes at most. An
  * identity is reassigned only after its old container's exit is confirmed.
  */
 export class GuildMusic extends DurableObject<MusicEnv> {
@@ -208,6 +220,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   readonly #scrobbler: Scrobbler;
   #historyTail: Promise<unknown> = Promise.resolve();
   #switchWriters = 0;
+  readonly #restoring = new Map<string, Promise<void>>();
 
   constructor(ctx: DurableObjectState, env: MusicEnv) {
     super(ctx, env);
@@ -230,6 +243,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       "CREATE TABLE IF NOT EXISTS autoplay_turn (id INTEGER PRIMARY KEY, identity INTEGER NOT NULL, epoch INTEGER NOT NULL, attempt TEXT NOT NULL, expires INTEGER NOT NULL)",
       // Live plays started per UTC day and member; earlier days are ignored and cleared on the next counted play.
       "CREATE TABLE IF NOT EXISTS live_plays (day INTEGER NOT NULL, member TEXT NOT NULL, used INTEGER NOT NULL, PRIMARY KEY (day, member))",
+      `CREATE TABLE IF NOT EXISTS resume (identity INTEGER NOT NULL, epoch INTEGER NOT NULL, channel TEXT NOT NULL, state TEXT,
+        saved INTEGER NOT NULL, ended INTEGER, due INTEGER, restored INTEGER, PRIMARY KEY (identity, epoch))`,
     ]) this.sql.exec(ddl);
     if (!this.#rows("SELECT name FROM pragma_table_info('settings') WHERE name = 'revision'").length) {
       this.sql.exec("ALTER TABLE settings ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
@@ -373,8 +388,86 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   #ended(identity: number, epoch: number) {
     const now = Date.now();
     this.sql.exec("UPDATE slots SET channel = NULL, expires = NULL, stopping = 0 WHERE identity = ? AND epoch = ?", identity, epoch);
+    // A save that outlived its player is restored, unless the pool was drained.
+    this.sql.exec(`UPDATE resume SET ended = ?, due = ? WHERE identity = ? AND epoch = ? AND due IS NULL AND state IS NOT NULL
+      AND saved > ? AND coalesce(restored, 0) <= ? AND identity <= ?`,
+      now, now + RESUME_SETTLE_MS, identity, epoch, now - RESUME_STALE_MS, now - RESUME_AGAIN_MS, poolSize(this.env));
+    this.sql.exec("DELETE FROM resume WHERE identity = ? AND epoch = ? AND due IS NULL", identity, epoch);
+    // A session that is coming back has not ended: its card offers no buttons.
+    this.sql.exec(`UPDATE cards SET restore = NULL WHERE identity = ? AND epoch = ?
+      AND EXISTS (SELECT 1 FROM resume WHERE identity = cards.identity AND epoch = cards.epoch AND due IS NOT NULL)`, identity, epoch);
     this.sql.exec("UPDATE cards SET ended = ?, due = CASE WHEN restore IS NULL THEN ? ELSE ? END WHERE identity = ? AND epoch = ? AND ended IS NULL",
       now, now, now + ENDED_CARD_MS, identity, epoch);
+  }
+
+  /** A live player's latest save; null when it has no song to bring back. */
+  async saveResume(identity: number, epoch: number, state: string | null): Promise<void> {
+    const now = Date.now();
+    const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ? AND identity <= ?",
+      identity, epoch, now, poolSize(this.env));
+    if (!slot) return;
+    this.sql.exec(`INSERT INTO resume (identity, epoch, channel, state, saved) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (identity, epoch) DO UPDATE SET state = excluded.state, saved = excluded.saved WHERE due IS NULL`,
+      identity, epoch, slot.channel, state, now);
+  }
+
+  /** The session ended on its own terms: nothing in its channel comes back. */
+  async endResume(identity: number, epoch: number): Promise<void> {
+    this.sql.exec("DELETE FROM resume WHERE channel = (SELECT channel FROM slots WHERE identity = ? AND epoch = ?)", identity, epoch);
+  }
+
+  /** Forgets the channel's saves; true if a replacement was still waiting. */
+  #cancelResume(channel: string): boolean {
+    return this.#rows<{ due: number | null }>("DELETE FROM resume WHERE channel = ? RETURNING due", channel)
+      .some((row) => row.due !== null);
+  }
+
+  #waiting(channel: string): Resume | undefined {
+    return this.#rows<Resume>("SELECT * FROM resume WHERE channel = ? AND due IS NOT NULL ORDER BY ended", channel)[0];
+  }
+
+  async #restoreDue(now: number) {
+    this.sql.exec("DELETE FROM resume WHERE (due IS NULL AND saved <= ?) OR ended <= ?", now - RESUME_STALE_MS, now - RESUME_STALE_MS);
+    for (const row of this.#rows<Resume>("SELECT * FROM resume WHERE due <= ?", now)) await this.#restore(row);
+  }
+
+  /** One attempt at a time per save; a failed one stays due and is retried. */
+  #restore(row: Resume): Promise<void> {
+    const id = `${row.identity}:${row.epoch}`;
+    let attempt = this.#restoring.get(id);
+    if (!attempt) {
+      // Claimed before any network wait, so a reset mid-attempt still retries.
+      this.sql.exec("UPDATE resume SET due = ? WHERE identity = ? AND epoch = ?", Date.now() + RESUME_RETRY_MS, row.identity, row.epoch);
+      attempt = this.#tryRestore(row).catch(() => {}).finally(() => this.#restoring.delete(id));
+      this.#restoring.set(id, attempt);
+    }
+    return attempt;
+  }
+
+  async #tryRestore({ identity, epoch, channel, state, ended }: Resume): Promise<void> {
+    const guild = this.env.MUSIC_GUILD_ID!;
+    const forget = () => this.sql.exec("DELETE FROM resume WHERE identity = ? AND epoch = ?", identity, epoch);
+    const waiting = () => this.#rows("SELECT identity FROM resume WHERE identity = ? AND epoch = ?", identity, epoch).length === 1;
+    if (!poolSize(this.env)) return void forget();
+    const presence = await humansPresent(this.env, guild, channel);
+    if (presence === "empty") return void forget();
+    // Unverifiable while two-bot restarts too: wait for a real answer.
+    if (presence !== "occupied" || !waiting()) return;
+    const grant = await this.lease(guild, channel);
+    if ("busy" in grant) return;
+    const status = waiting()
+      ? await this.#bot(grant.identity).restore({ guild, channel, ...grant }, state, Date.now() + RESUME_ATTEMPT_MS) : 409;
+    // A member stopped the music while the replacement was starting.
+    if (!waiting()) {
+      if (await this.#bot(grant.identity).stopAndConfirm(grant.epoch)) await this.release(grant.identity, grant.epoch);
+      return;
+    }
+    if (status !== 204) return;
+    forget();
+    const now = Date.now();
+    this.sql.exec(`INSERT INTO resume (identity, epoch, channel, saved, restored) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (identity, epoch) DO UPDATE SET restored = excluded.restored`, grant.identity, grant.epoch, channel, now, now);
+    console.log(JSON.stringify({ event: "music_session_restored", after_ms: now - ended }));
   }
 
   /**
@@ -572,6 +665,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     let done: string | undefined;
     let refusal = UNAVAILABLE;
     try {
+      // A queue still coming back goes first, as for /music play.
+      const waiting = this.#waiting(channel);
+      if (waiting) await this.#restore(waiting);
       const grant = await this.lease(press.guild, channel);
       if ("busy" in grant) refusal = BUSY;
       else {
@@ -722,6 +818,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         duration = (await listenMetadata(this.env, recording))?.durationMs;
       }
       if (duration === undefined || !Number.isSafeInteger(duration) || duration <= 0 || duration > 20 * MINUTE) return reply(422);
+      // A song asked for while the channel's queue is coming back goes behind it.
+      const waiting = this.#waiting(channel);
+      if (waiting) await this.#restore(waiting);
       if (expires <= Date.now()) return reply(408);
       const grant = await this.lease(guild, channel);
       if ("busy" in grant) {
@@ -767,7 +866,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         || command.action === "remove_mine" && command.invoked_at_ms >= expires) return reject(400);
       if (expires <= Date.now()) return reject(408);
       this.#bind(guild);
+      // A stop while the queue is coming back keeps it from coming back.
+      const cancelled = command.action === "stop" && this.#cancelResume(channel);
       const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE channel = ?", channel);
+      if (cancelled && !slot) return reject(204);
       if (!slot && action === "timestamp") return Response.json({ kind: "timestamp", time: null }, { headers });
       if (!slot) return lyrics ? show({ kind: "none" }, page)
         : read ? this.#sessionReply(action, page, null, [], expires) : reject(404);
@@ -799,6 +901,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         return this.#sessionReply(action, page, current, upcoming, until, guild, opened_ms, ids);
       }
       void response.body?.cancel().catch(() => {});
+      if (cancelled && response.status === 409) return reject(204);
       return reject((response.status === 204 && !read) || [403, 408, 409, 410].includes(response.status) ? response.status : 503);
     } catch (error) { return reject(error instanceof RangeError ? 400 : 503); }
   }
@@ -942,11 +1045,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return stopped;
   }
 
-  /** Earliest pending work: a lease expiry, a stop retry or a card cleanup. */
+  /** Earliest pending work: a lease expiry, a stop retry, a card cleanup, a restore or a stale save. */
   #nextDue(_now: number): number {
     const { due } = this.sql.exec<{ due: number | null }>(
       `SELECT min(due) AS due FROM (SELECT min(CASE WHEN stopping > 0 THEN stopping + ? ELSE expires END) AS due FROM slots WHERE expires IS NOT NULL
-        UNION ALL SELECT min(due) FROM cards WHERE ended IS NOT NULL)`, STOP_CLAIM_MS).one();
+        UNION ALL SELECT min(due) FROM cards WHERE ended IS NOT NULL
+        UNION ALL SELECT min(coalesce(due, saved + ?)) FROM resume)`, STOP_CLAIM_MS, RESUME_STALE_MS).one();
     return due ?? Infinity;
   }
 
@@ -964,7 +1068,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   override async alarm() {
     // Both claim their work before any network wait; cards ended by these reaps run on the next alarm.
     const now = Date.now();
-    await Promise.all([this.#reapExpired(now), this.#cleanCards(now), this.#scrobbler.alarm()]);
+    await Promise.all([this.#reapExpired(now), this.#cleanCards(now), this.#restoreDue(now), this.#scrobbler.alarm()]);
     await this.#arm();
   }
 

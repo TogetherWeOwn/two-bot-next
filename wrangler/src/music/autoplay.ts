@@ -35,6 +35,21 @@ export async function readback({ callback, secret }: Pick<Readback, "callback" |
   return relayControl((forward) => callback.fetch(forward), signed, signal);
 }
 
+/** two-bot's answer for the channel; anything unclear, including a failed call, is "unverifiable". */
+export async function humansPresent(env: { TWO_BOT?: Fetcher; MUSIC_CONTROL_HMAC?: string }, guild_id: string, channel_id: string) {
+  const callback = env.TWO_BOT;
+  if (!callback) return "unverifiable";
+  try {
+    const response = await readback({ callback, secret: env.MUSIC_CONTROL_HMAC ?? "" },
+      "humans-present", { guild_id, channel_id }, AbortSignal.timeout(3_000));
+    if (!response.ok) return "unverifiable";
+    const body = await response.json<{ presence: string }>();
+    return body.presence === "occupied" || body.presence === "empty" ? body.presence : "unverifiable";
+  } catch {
+    return "unverifiable";
+  }
+}
+
 export async function autoplayCandidates(input: Readback, revision: number, live: () => Promise<boolean>) {
   const signal = AbortSignal.timeout(8_000);
   const { guild: guild_id, channel: channel_id } = input.room;
