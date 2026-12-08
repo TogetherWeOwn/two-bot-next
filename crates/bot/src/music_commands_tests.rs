@@ -631,8 +631,15 @@ impl MusicControl for Asks {
     fn search<'a>(&'a self, _: &'a str, _: Instant) -> Pending<'a, Vec<Song>> {
         Box::pin(async { Ok(self.0.clone()) })
     }
-    fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
-        Box::pin(async { Ok(Reply::Done) })
+    fn control(&self, _: Invocation, control: Control) -> Pending<'_, Reply> {
+        let live = matches!(control, Control::LivePlay(..));
+        Box::pin(async move {
+            Ok(if live {
+                Reply::NotAvailable
+            } else {
+                Reply::Done
+            })
+        })
     }
     fn request<'a>(&'a self, mbid: &'a str) -> Pending<'a, Requested> {
         self.2.lock().unwrap().push(mbid.to_owned());
@@ -690,7 +697,7 @@ async fn autocomplete_offers_a_request_for_songs_nntune_lacks_only_where_asked()
 }
 
 #[tokio::test]
-async fn play_text_skips_songs_nntune_lacks_and_says_when_none_can_play() {
+async fn play_text_prefers_songs_nntune_has_and_leaves_an_unclear_miss_to_the_suggestions() {
     let asks = |songs| {
         Arc::new(Asks(
             songs,
@@ -707,11 +714,11 @@ async fn play_text_skips_songs_nntune_lacks_and_says_when_none_can_play() {
     let music = asks(vec![missing(OTHER, "Lack")]);
     assert_eq!(
         said(Arc::clone(&music)).await,
-        "That song isn't available yet. Pick it from the suggestions to request it."
+        "That song isn't in the library yet. Pick it from the suggestions to play it."
     );
     assert!(
         music.2.lock().unwrap().is_empty(),
-        "free text never requests"
+        "free text that is not a clear match never requests"
     );
 }
 
@@ -1892,5 +1899,91 @@ async fn music_failure_in_a_flow_shows_its_reference_and_success_does_not() {
         } else {
             assert_eq!(text(&sent), "Skipped.");
         }
+    }
+}
+
+const THIRD: &str = "22222222-3333-4444-8555-666666666666";
+
+fn lacks(mbid: &str, title: &str, artist: &str) -> Song {
+    Song {
+        artist: artist.into(),
+        ..missing(mbid, title)
+    }
+}
+
+#[test]
+fn only_one_exact_title_or_title_and_artist_match_is_confident() {
+    let rows = [
+        lacks(MBID, "Don't Stop", "Queen"),
+        lacks(OTHER, "Don't Stop", "Other"),
+        lacks(THIRD, "Dont Stop Believin'", "Journey"),
+    ];
+    for query in [
+        "don't stop queen",
+        "Queen - Don't  Stop!",
+        "DONT STOP, Queen",
+    ] {
+        assert_eq!(confident(query, &rows), Some(&rows[0]), "{query}");
+    }
+    assert_eq!(confident("dont stop believin", &rows), Some(&rows[2]));
+    for query in ["dont stop", "don stop", "journey", ""] {
+        assert_eq!(confident(query, &rows), None, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn a_missing_song_plays_live_when_one_candidate_is_clearly_meant() {
+    let rows = || {
+        vec![
+            lacks(OTHER, "Lack", "Artist"),
+            lacks(MBID, "Other", "Artist"),
+        ]
+    };
+    for (name, next) in [("play", false), ("play-next", true)] {
+        let fake = Fake(rows(), Some(Reply::LiveStarted), Mutex::default());
+        let sub = json!({"name": name, "type": 1, "options": [{"name": "song", "type": 3, "value": "lack artist"}]});
+        let (sent, calls) = reply(fake, Some(20), 2, sub).await;
+        assert!(
+            text(&sent).contains("may take a few seconds"),
+            "{}",
+            text(&sent)
+        );
+        let (at, control) = &calls[1];
+        assert_eq!(control, &Control::LivePlay(OTHER.into(), next));
+        assert!(at.requested_at_ms.is_some());
+    }
+    let fake = Fake(rows(), Some(Reply::RequestLimit), Mutex::default());
+    let sub = json!({"name": "play", "type": 1, "options": [{"name": "song", "type": 3, "value": format!("request:{OTHER}")}]});
+    let (sent, calls) = reply(fake, Some(20), 2, sub).await;
+    assert_eq!(
+        text(&sent),
+        "Live plays are used up for now. Try again later."
+    );
+    assert_eq!(calls[0].1, Control::LivePlay(OTHER.into(), false));
+}
+
+#[tokio::test]
+async fn live_plays_sign_the_live_flag_and_decode_the_worker_kinds() {
+    let at = Invocation {
+        guild_id: 10,
+        channel_id: 20,
+        member_id: 30,
+        roles: Vec::new(),
+        requested_at_ms: Some(1_800_000_000_000),
+    };
+    for (kind, expected) in [
+        ("live_started", Reply::LiveStarted),
+        ("not_available", Reply::NotAvailable),
+        ("request_limit", Reply::RequestLimit),
+    ] {
+        let (music, served) = serve("200 OK", format!(r#"{{"kind":"{kind}"}}"#)).await;
+        let live = Control::LivePlay(MBID.to_uppercase(), true);
+        assert_eq!(music.control(at.clone(), live).await, Ok(expected));
+        let wire = served.await.unwrap();
+        let body: Json = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["live"], true);
+        assert_eq!(body["play_next"], true);
+        assert_eq!(body["recording_mbid"], MBID);
+        assert_eq!(body["requested_at_ms"], 1_800_000_000_000u64);
     }
 }
