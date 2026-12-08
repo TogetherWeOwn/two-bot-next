@@ -145,6 +145,31 @@ export async function requestTrack(env: NntuneEnv, kind: "recording" | "release"
   return { status: "ok", outcome, title, artist_name };
 }
 
+export type LiveHint = { title: string; artist: string; release?: string; art_url?: string };
+export type LiveTrack = LiveHint & { duration_ms: number };
+/** `live` is a fetch in progress, `available` a track the library already has; a missing endpoint reads as `not_available`. */
+export type LiveResult =
+  | { status: "live" | "available"; track: LiveTrack }
+  | { status: "not_available" | "plan_limit" | "unavailable" };
+
+/** POST /v1/live-requests: starts a live fetch of one recording, charged to the bot key's allowance. */
+export async function requestLive(env: NntuneEnv, mbid: string, timeoutMs = 8_000): Promise<LiveResult> {
+  const answer = await call(env, "/v1/live-requests", timeoutMs, { body: { mbid } });
+  if (!answer) return { status: "unavailable" };
+  if (answer.status === 402) return { status: "plan_limit" };
+  if (answer.status === 404) return { status: "not_available" };
+  if (answer.status !== 200) return { status: "unavailable" };
+  const { status, track } = answer.json ?? {};
+  if (status === "not_available") return { status };
+  const row = (track ?? {}) as Record<string, unknown>;
+  const { id, title, artist, album, art_url, duration_ms } = row;
+  if ((status !== "live" && status !== "available") || typeof id !== "string" || id.toLowerCase() !== mbid.toLowerCase()
+    || !text(title) || !title.trim() || !text(artist) || typeof duration_ms !== "number" || !Number.isSafeInteger(duration_ms)
+    || duration_ms <= 0) return { status: "unavailable" };
+  return { status, track: { title, artist, duration_ms,
+    ...(text(album) && album ? { release: album } : {}), ...(text(art_url) && art_url ? { art_url } : {}) } };
+}
+
 /** GET /v1/me/track-requests: the key owner's requests and where each stands. */
 export async function listRequests(env: NntuneEnv, timeoutMs = 5_000): Promise<RequestsResult> {
   const answer = await call(env, "/v1/me/track-requests", timeoutMs);

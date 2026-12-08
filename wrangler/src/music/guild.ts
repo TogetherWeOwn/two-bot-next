@@ -4,7 +4,7 @@ import type { Catalogue } from "./index.ts";
 import { addLyricsButton, cardMessage, MARKER, scrubCard, sendCard, visibleRequesters, type CardResult, type CardUpdate } from "./card.ts";
 import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
-import { nntuneContainerEnv } from "./nntune.ts";
+import { type LiveHint, nntuneContainerEnv, requestLive } from "./nntune.ts";
 import { fetchLyrics, fetchLyricsForDisplay, followLyrics, lyricPage, lyricsEnabled, readPosition, LYRICS_UNAVAILABLE, type Lyrics, type LyricsEnv } from "./lyrics.ts";
 import { listenMetadata, playbackUuid, type PlaybackReport } from "./listen.ts";
 import { hasListenBrainzToken, Scrobbler } from "./scrobbler.ts";
@@ -592,11 +592,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)); }
     catch { return reply(400); }
     const { guild_id: guild, channel_id: channel, member_id: member, recording_mbid: recording, expires_at_ms: expires,
-      play_next = false, requested_at_ms, ...extra } = data ?? {};
+      play_next = false, live = false, requested_at_ms, ...extra } = data ?? {};
     if (typeof guild !== "string" || guild !== this.env.MUSIC_GUILD_ID || !SNOWFLAKE.test(guild)
       || typeof channel !== "string" || !SNOWFLAKE.test(channel) || typeof member !== "string" || !SNOWFLAKE.test(member)
       || typeof recording !== "string" || !RECORDING.test(recording)
-      || typeof play_next !== "boolean" || Object.keys(extra).length
+      || typeof play_next !== "boolean" || typeof live !== "boolean" || Object.keys(extra).length
       || (requested_at_ms !== undefined && (!Number.isSafeInteger(requested_at_ms) || requested_at_ms < Number(DISCORD_EPOCH)
         || requested_at_ms > Date.now() + 5_000))
       || !Number.isSafeInteger(expires) || expires > Date.now() + PLAY_WINDOW_MS) return reply(400);
@@ -604,8 +604,21 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const pool = poolSize(this.env);
     if (!pool || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
     try {
-      const metadata = await listenMetadata(this.env, recording);
-      const duration = metadata?.durationMs;
+      let duration: number | undefined;
+      let fetching: LiveHint | undefined;
+      if (live) {
+        // The relay strips 4xx bodies, so a miss or a spent allowance answers as 200 kinds.
+        const answer = await requestLive(this.env, recording, Math.min(8_000, expires - Date.now()));
+        if (!("track" in answer)) {
+          if (answer.status === "unavailable") return reply(503);
+          return Response.json({ kind: answer.status === "plan_limit" ? "request_limit" : "not_available" }, { headers });
+        }
+        const { duration_ms, ...hint } = answer.track;
+        duration = duration_ms;
+        if (answer.status === "live") fetching = hint;
+      } else {
+        duration = (await listenMetadata(this.env, recording))?.durationMs;
+      }
       if (duration === undefined || !Number.isSafeInteger(duration) || duration <= 0 || duration > 20 * MINUTE) return reply(422);
       if (expires <= Date.now()) return reply(408);
       const grant = await this.lease(guild, channel);
@@ -624,7 +637,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         grant.identity, channel, grant.epoch, Date.now());
       if (!slot) return reply(409);
       const result = await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration,
-        Math.min(expires, slot.expires!), play_next, requested_at_ms);
+        Math.min(expires, slot.expires!), play_next, requested_at_ms, fetching);
+      if (result === 204 && fetching) return Response.json({ kind: "live_started" }, { headers });
       return result === "already_queued" ? Response.json({ kind: result }, { headers }) : reply(result);
     } catch { return reply(503); }
   }

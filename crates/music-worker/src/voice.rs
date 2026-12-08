@@ -5,7 +5,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Setup, DAVE readiness and a resume must each let a frame out within this time.
@@ -23,7 +23,7 @@ use two_bot_core::Secret;
 use crate::{
     e2ee::Dave,
     endpoint::{public, voice_url},
-    json_message, start_to_audio_ms,
+    json_message, play_to_audio_ms, start_to_audio_ms,
     udp::{VoiceUdp, MODE},
     Failure, Stats,
 };
@@ -117,6 +117,9 @@ pub struct StartToAudio {
     accepted: Option<Instant>,
     play: u64,
     pending_play: Arc<AtomicU64>,
+    /// Unix milliseconds of the member's request, when this play came from one.
+    requested_at_ms: Option<u64>,
+    live: bool,
 }
 
 impl StartToAudio {
@@ -125,7 +128,17 @@ impl StartToAudio {
             accepted: Some(at),
             play,
             pending_play,
+            requested_at_ms: None,
+            live: false,
         }
+    }
+
+    /// Also log the request-to-first-audio time of a play a member asked for.
+    #[must_use]
+    pub fn requested(mut self, requested_at_ms: Option<u64>, live: bool) -> Self {
+        self.requested_at_ms = requested_at_ms;
+        self.live = live;
+        self
     }
 
     fn sent(mut self, at: Instant) {
@@ -144,6 +157,13 @@ impl StartToAudio {
                 outcome = "sent",
                 start_to_audio_ms = start_to_audio_ms(accepted, at)
             );
+            if let Some(requested) = self.requested_at_ms {
+                tracing::info!(
+                    event = "music_play_to_audio",
+                    play_to_audio_ms = play_to_audio_ms(requested, SystemTime::now()),
+                    live = self.live
+                );
+            }
         }
     }
 }

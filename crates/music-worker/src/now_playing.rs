@@ -14,7 +14,7 @@ use futures_util::future::join_all;
 use music_core::{
     card::{render, Accent, Art, Card, Emoji, Placeholder, QueuePage, Source, Status, Track},
     card_message::retry_create,
-    queue::{LoopMode, Track as Queued},
+    queue::{LiveHint, LoopMode, Track as Queued},
 };
 use music_nntune::{Client, Error};
 use music_worker::playback::AudioQuality;
@@ -92,6 +92,11 @@ pub struct View {
     pub seeks: u64,
     /// Visible rows with the member who requested each.
     pub upcoming: Vec<(Queued, Option<u64>)>,
+    /// What each `upcoming` row shows until NNTune can describe it.
+    pub upcoming_live: Vec<Option<LiveHint>>,
+    /// The playing track's live hint, and whether its first audio is still to come.
+    pub live: Option<LiveHint>,
+    pub fetching: bool,
     /// `(page, pages)` while the queue view is open; `upcoming` then holds that page.
     pub queue_page: Option<(usize, usize)>,
     /// Every song waiting, including those beyond the visible `upcoming` rows.
@@ -107,6 +112,7 @@ impl View {
             && self.seeks == other.seeks
             && self.queue_page.map(|(page, _)| page) == other.queue_page.map(|(page, _)| page)
             && self.status == other.status
+            && self.fetching == other.fetching
             && self.track == other.track
             && self.favorites == other.favorites
             && self.requester == other.requester
@@ -114,6 +120,18 @@ impl View {
             && self.loop_mode == other.loop_mode
             && self.quality == other.quality
     }
+}
+
+/// A live hint in the shape of NNTune's track row, with only the fields it has.
+fn hint_fields(hint: &LiveHint) -> Value {
+    let mut row = json!({"title": hint.title, "artist": hint.artist});
+    if let Some(release) = &hint.release {
+        row["release"] = json!(release);
+    }
+    if let Some(art) = &hint.art_url {
+        row["art_url"] = json!(art);
+    }
+    row
 }
 
 fn payload(
@@ -130,7 +148,13 @@ fn payload(
             .get(&track.recording_mbid)
             .and_then(|row| row.as_ref().ok())
     };
-    let data = view.track.as_ref().and_then(lookup).unwrap_or(&Value::Null);
+    let hinted = view.live.as_ref().map(hint_fields);
+    let data = view
+        .track
+        .as_ref()
+        .and_then(lookup)
+        .or(hinted.as_ref())
+        .unwrap_or(&Value::Null);
     let text = |field: &str| data.get(field).and_then(Value::as_str);
     let art = data.get("art_url").map_or(Art::Absent, |value| {
         Art::Returned(value.as_str().unwrap_or(""))
@@ -156,8 +180,14 @@ fn payload(
     let upcoming: Vec<_> = view
         .upcoming
         .iter()
-        .map(|(track, member)| {
-            let row = lookup(track);
+        .enumerate()
+        .map(|(index, (track, member))| {
+            let hinted = view
+                .upcoming_live
+                .get(index)
+                .and_then(Option::as_ref)
+                .map(hint_fields);
+            let row = lookup(track).or(hinted.as_ref());
             let field = |name| row.and_then(|row| row[name].as_str());
             let mut line = match field("artist").filter(|artist| !artist.is_empty()) {
                 Some(artist) => format!("{} — {artist}", field("title").unwrap_or("Unknown track")),
@@ -189,6 +219,7 @@ fn payload(
         marker: &config.marker,
         revision: rev,
         status: view.status,
+        fetching: view.fetching,
         accent,
         track,
         position: view.position,
@@ -487,6 +518,9 @@ async fn refusal_before_the_first_card_posts_one_notice_card() {
             queue_page: None,
             opened_ms: 0,
             upcoming: Vec::new(),
+            upcoming_live: Vec::new(),
+            live: None,
+            fetching: false,
             shuffle: false,
             loop_mode: LoopMode::Off,
             quality: None,
@@ -613,6 +647,9 @@ async fn playback_edits(
                     })
                     .into_iter()
                     .collect(),
+                upcoming_live: Vec::new(),
+                live: None,
+                fetching: false,
                 loop_mode: if updated {
                     LoopMode::Track
                 } else {
@@ -769,10 +806,48 @@ mod edit_budget_tests {
             queued: usize::from(upcoming.is_some()),
             queue_page: None,
             upcoming: upcoming.into_iter().map(|id| (track(id), None)).collect(),
+            upcoming_live: Vec::new(),
+            live: None,
+            fetching: false,
             shuffle: false,
             loop_mode: LoopMode::Off,
             quality: None,
         }
+    }
+
+    #[test]
+    fn a_live_track_card_falls_back_to_its_hint_and_says_it_is_being_fetched() {
+        let (config, _) = fixture();
+        let hint = |title: &str| LiveHint {
+            title: title.into(),
+            artist: "Band".into(),
+            release: None,
+            art_url: None,
+        };
+        let mut view = playing(Some(2));
+        view.live = Some(hint("Fresh"));
+        view.upcoming_live = vec![Some(hint("Later"))];
+        view.fetching = true;
+        let card = |view: &View| {
+            payload(
+                &config,
+                view,
+                &HashMap::new(),
+                None,
+                Accent::State,
+                1,
+                false,
+            )["body"]
+                .to_string()
+        };
+        let fetching = card(&view);
+        assert!(fetching.contains("Getting this track..."), "{fetching}");
+        assert!(
+            fetching.contains("Fresh") && fetching.contains("Later"),
+            "{fetching}"
+        );
+        view.fetching = false;
+        assert!(!card(&view).contains("Getting this track..."));
     }
 
     #[tokio::test(start_paused = true)]

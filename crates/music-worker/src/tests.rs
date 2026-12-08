@@ -1209,3 +1209,10 @@ async fn fixture_reports_a_missing_setting_as_a_zero_measurement() {
     let invalid = playback::play_fixture(|_| Some("0".into())).await;
     assert!(matches!(invalid, (Err(Failure::Config), None)));
 }
+
+#[test]
+fn play_to_audio_counts_from_the_request_and_never_goes_negative() {
+    let at = |ms| UNIX_EPOCH + std::time::Duration::from_millis(ms);
+    assert_eq!(play_to_audio_ms(1_000, at(5_500)), 4_500);
+    assert_eq!(play_to_audio_ms(9_000, at(5_500)), 0);
+}

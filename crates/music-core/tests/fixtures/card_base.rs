@@ -45,6 +45,7 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         marker: MARKER,
         revision: REVISION,
         status,
+        fetching: false,
         accent: Accent::default(),
         track,
         position: Duration::from_secs(154),

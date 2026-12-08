@@ -323,6 +323,33 @@ async fn idle_queue_edits_wake_autoplay_for_the_new_revision() {
     }
 }
 
+#[test]
+fn a_live_track_is_fetching_until_its_first_audio_and_carries_its_hint() {
+    let mut session = Session::new();
+    let track = nntune::track();
+    let enqueue: Control = serde_json::from_value(json!({
+        "action": "enqueue", "recording_mbid": track.recording_mbid, "duration_ms": 30_000,
+        "requester": REQUESTER, "requested_at_ms": 1_000,
+        "live": {"title": "Fresh", "artist": "Band", "release": "Album"},
+    }))
+    .unwrap();
+    session.apply(enqueue).unwrap();
+    let view = session.card_view();
+    assert!(view.fetching);
+    assert_eq!(
+        view.live.as_ref().map(|hint| hint.title.as_str()),
+        Some("Fresh")
+    );
+    session.start_to_audio = None;
+    assert!(!session.card_view().fetching);
+    let oversized = json!({
+        "action": "enqueue", "recording_mbid": track.recording_mbid, "duration_ms": 30_000,
+        "requester": REQUESTER, "live": {"title": "x".repeat(1025), "artist": "Band"},
+    });
+    let enqueue: Control = serde_json::from_value(oversized).unwrap();
+    assert_eq!(Session::new().apply(enqueue), Err(StatusCode::BAD_REQUEST));
+}
+
 #[tokio::test]
 async fn private_seek_and_previous_use_the_player_control_protocol() {
     let shared = Arc::new(shared(Session::new(), String::new()));
@@ -1128,6 +1155,7 @@ fn card_view_distinguishes_idle_playing_paused_and_stopped() {
             requester: REQUESTER.into(),
             requested_at_ms: None,
             play_next: false,
+            live: None,
         })
         .unwrap();
     assert!(session.queue.seek(Duration::from_millis(300)));
