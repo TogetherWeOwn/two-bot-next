@@ -153,8 +153,11 @@ export type LiveResult =
   | { status: "live" | "available"; track: LiveTrack }
   | { status: "not_available" | "plan_limit" | "unavailable" };
 
+// NNTune has taken 12.8 s to say a song is not available, and giving up on a `live` answer wastes a charged request.
+export const LIVE_REQUEST_TIMEOUT_MS = 15_000;
+
 /** POST /v1/live-requests: starts a live fetch of one recording, charged to the bot key's allowance. */
-export async function requestLive(env: NntuneEnv, mbid: string, timeoutMs = 8_000): Promise<LiveResult> {
+export async function requestLive(env: NntuneEnv, mbid: string, timeoutMs = LIVE_REQUEST_TIMEOUT_MS): Promise<LiveResult> {
   const answer = await call(env, "/v1/live-requests", timeoutMs, { body: { mbid } });
   if (!answer) return { status: "unavailable" };
   if (answer.status === 402) return { status: "plan_limit" };
