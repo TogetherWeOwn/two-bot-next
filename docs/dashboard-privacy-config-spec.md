@@ -71,9 +71,9 @@ the narrowed read-only page.
   (`crates/cutover/src/member_erasure_plan.json:348`).
 - Actor labels carry attribution only, never a subject ID, count, content or
   secret. Member self-serve uses the fixed `member:self-serve` constant
-  (`crates/bot/src/privacy_command.rs:42`); the staging verify read publishes
-  only that label plus `operator:fixture-check` and fails closed on any other
-  (`docs/privacy.md:249`).
+  (`crates/bot/src/privacy_command.rs:42`). The retired staging verify read
+  published only that label plus `operator:fixture-check` and failed closed on
+  any other.
 - The PII-safe read pattern to follow is the retired `staging-privacy-verify-read`
   workflow's: `COUNT(*)` projections only, plus capped receipt rows under a
   closed actor allowlist, with member and guild pins never reaching the

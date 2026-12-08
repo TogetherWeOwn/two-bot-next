@@ -57,17 +57,16 @@ creates a duplicate activation/data/fixture tree.
 
 ### Bounded event-read evidence contract
 
-The existing [processed-event collector](evidence-route.md) strictly parses
-psql CSV and rejects malformed quoting, impossible UTC instants and rows outside
-its inclusive SQL `BETWEEN` window before writing any artifact or step summary.
-That check includes the 61st returned truncation witness; the artifact validator
-also checks real, ordered window bounds (at most 15 minutes) and every kept row.
-Rows retain SQL ID order, not chronological order. Zero rows are a valid read,
-not proof of zero loss; more than 60 rows retains `truncated: true` and UNKNOWN
-coverage. Passing the offline
-sanitizer tests proves this bounded contract only: it neither authorizes a new
-live read nor closes the four-family, ACTIVE-hour or one-minute-sample evidence
-gaps above.
+The retired `staging-events-read` collector strictly parsed psql CSV, rejected
+malformed quoting, impossible UTC instants and rows outside its inclusive SQL
+`BETWEEN` window, and counted the 61st returned row as a truncation witness.
+That workflow and its offline tests are gone, so none of those checks is
+exercised today. What remains is `scripts/sanitize_evidence_rows.py` and its
+tests, which convert operator-pasted rows into the sanitized shape in
+[evidence-route.md](evidence-route.md). Zero rows are a valid read, not proof
+of zero loss; `truncated: true` reads as UNKNOWN coverage. Passing the
+sanitizer tests neither authorizes a new live read nor closes the four-family,
+ACTIVE-hour or one-minute-sample evidence gaps above.
 
 ## Deployment interruption and recovery gap
 
