@@ -3,7 +3,7 @@ import { MUSIC_HOST } from "../music-bridge.ts";
 import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
 import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
-import { lyricsEnabled } from "./lyrics.ts";
+import { lyricsEnabled, readPosition } from "./lyrics.ts";
 import { autoplayCandidates, eligibleVoice, humansPresent, privateJson, readback } from "./autoplay.ts";
 import { type LiveHint, nntuneContainerEnv, nntunePlaybackSession } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
@@ -12,6 +12,7 @@ import { playbackReport } from "./listen.ts";
 import { hasListenBrainzToken } from "./scrobbler.ts";
 
 const SESSION = "session";
+const NOTHING_PLAYING = "Nothing is playing.";
 // The highest epoch ever launched or stopped here; older launches are refused.
 const FENCE = "fence";
 // Leave time for stop and release within the staging request's 180 s limit.
@@ -281,6 +282,26 @@ export class MusicBot extends Container<MusicEnv> {
     return MusicBot.#playerCommand(this, room, member, valid, expires);
   }
 
+  /**
+   * The Seek Controls panel is its own message and outlives card revisions, so its buttons cannot name one. They read the
+   * clock and send the seek control a card press would (music-worker session.rs card_command: 10 s back, 30 s forward, past the end skips).
+   */
+  static async #seek(bot: MusicBot, { guild, channel, epoch, identity }: Session, forward: boolean, expires: number): Promise<PressResult> {
+    const room = { guild, channel, epoch, identity };
+    try {
+      const clock = await readPosition(await MusicBot.#sendCommand(bot, room, { action: "status" }, expires));
+      if (!clock) return NOTHING_PLAYING;
+      if (clock.durationMs === null) return UNAVAILABLE;
+      const target = forward ? clock.positionMs + 30_000 : Math.max(0, clock.positionMs - 10_000);
+      const command: PlayerCommand = target < clock.durationMs ? { action: "seek", seconds: Math.floor(target / 1_000) } : { action: "skip" };
+      const done = await MusicBot.#sendCommand(bot, room, command, expires);
+      void done.body?.cancel().catch(() => {});
+      return done.status === 204 ? null : done.status === 410 ? ENDED : UNAVAILABLE;
+    } catch {
+      return UNAVAILABLE;
+    }
+  }
+
   /** Read the clock of the same running lease after a lyrics view was admitted. */
   async lyricPosition(room: Session, expires: number): Promise<Response> {
     if (!lyricsEnabled(this.env) || expires > Date.now() + 3_000) return new Response(null, { status: 404 });
@@ -429,6 +450,7 @@ export class MusicBot extends Container<MusicEnv> {
       || !container?.running || remaining <= 0) return ENDED;
     if (!button || button.marker !== session.cardMarker) return STALE;
     const signal = AbortSignal.timeout(remaining);
+    if (button.action === "seek_back" || button.action === "seek_forward") return MusicBot.#seek(this, session, button.action === "seek_forward", deadline);
     try {
       // Straight to the running process's port: containerFetch would start a stopped container.
       const response = await container.getTcpPort(this.defaultPort).fetch("http://music/control", {

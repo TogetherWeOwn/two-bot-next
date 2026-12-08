@@ -589,6 +589,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!this.#claimPress(press, now)) return null;
     const button = control(press.customId);
     const marker = button?.marker, message = press.message;
+    // The Seek Controls panel is its own message, so its buttons follow the live card by marker.
+    const onCard = (shown: string | null) => button?.action === "seek_back" || button?.action === "seek_forward" ? shown !== null : shown === message;
     if (!button || !marker) return ENDED;
     if (button.action === "restore" || button.action === "autoplay" || button.action === "join") {
       return this.#endedPress(press, marker, button.action);
@@ -603,7 +605,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const slot = live();
     const token = this.env[`MUSIC_BOT_TOKEN_${press.identity}`];
     if (!slot) return ENDED;
-    if (slot.card_message !== message) return STALE;
+    if (!onCard(slot.card_message)) return STALE;
     const isLiveCard = (epoch: number) => live(epoch)?.card_message === message;
     if (!token) return UNAVAILABLE;
     const voice = await this.#voiceChannel(token, press, now);
@@ -612,7 +614,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     // The lease may have expired or begun stopping during the lookup.
     const current = live(slot.epoch);
     if (!current) return ENDED;
-    if (current.card_message !== message) return STALE;
+    if (!onCard(current.card_message)) return STALE;
     const { action } = button, { guild, channel, identity, user } = press, { epoch } = slot;
     const managing = action === "reverse_queue" || action === "clear_queue" || action === "clear_history";
     if (action !== "history" && !managing) return this.#bot(identity).press(epoch, press, Math.min(press.until, current.expires!));
