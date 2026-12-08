@@ -149,10 +149,12 @@ test("a live play asks NNTune first and answers only fixed kinds", async (t) => 
   assert.deepEqual(await kind(await play(first, false, KEY, true)), { kind: "not_available" });
   answer(402, { error: { code: "plan_limit" } });
   assert.deepEqual(await kind(await play(first, false, KEY, true)), { kind: "request_limit" });
-  for (const status of [429, 503]) {
+  for (const status of [429, 500, 503]) {
     answer(status);
     assert.equal((await play(first, false, KEY, true)).status, 503);
   }
+  metadata.mock.mockImplementationOnce(async () => { throw new DOMException("timed out", "TimeoutError"); });
+  assert.equal((await play(first, false, KEY, true)).status, 503, "an NNTune timeout is the same 503");
   assert.equal(enqueue.mock.callCount(), 0);
   answer(200, { status: "live", request_id: "r", track });
   assert.deepEqual(await kind(await play(first, false, KEY, true)), { kind: "live_started" });
