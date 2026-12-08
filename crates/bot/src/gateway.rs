@@ -2553,14 +2553,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                     sequence,
                                     "member dispatch outside the checkpoint guild"
                                 );
-                            } else {
-                                tracing::debug!(
-                                    dispatch_kind,
-                                    source_guild_id = %guild,
-                                    shard = ?shard.id(),
-                                    sequence,
-                                    "dispatch outside the checkpoint guild skipped"
-                                );
                             }
                             false
                         });
