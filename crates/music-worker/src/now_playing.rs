@@ -12,7 +12,7 @@ use std::{
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::future::join_all;
 use music_core::{
-    card::{render, Accent, Art, Card, Emoji, Placeholder, QueuePage, Source, Status, Track},
+    card::{render, Accent, Art, Card, Placeholder, QueuePage, Source, Status, Track},
     card_message::retry_create,
     queue::{LiveHint, LoopMode, Track as Queued},
 };
@@ -26,7 +26,7 @@ pub struct CardConfig {
     placeholder: Option<Placeholder>,
     channel: Option<NonZeroU64>,
     cover: AtomicBool,
-    assets: Value,
+    assets: HashMap<String, String>,
 }
 
 impl CardConfig {
@@ -54,13 +54,10 @@ impl CardConfig {
         }))
     }
 
-    fn emoji(&self, name: &str) -> Option<Emoji> {
-        let asset = &self.assets[name];
-        let raw = asset["id"].as_str()?;
+    fn emoji(&self, name: &str) -> Option<u64> {
+        let raw = self.assets.get(name)?;
         let id = raw.parse::<NonZeroU64>().ok()?.get();
-        let animated = asset["animated"].as_bool()?;
-        (id.to_string() == raw && animated == (name == "nt_playing"))
-            .then_some(Emoji { id, animated })
+        (id.to_string() == *raw).then_some(id)
     }
 
     pub fn refresh_accent(&self, accent: &HeaderValue) {
@@ -295,6 +292,29 @@ pub fn delivery(status: StatusCode, retry_after: Option<&HeaderValue>) -> Delive
             Delivery::End
         }
         _ => Delivery::Backoff(Duration::from_secs(5)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_well_formed_inventory_id_becomes_an_icon() {
+    let config = |inventory: &'static str| {
+        CardConfig::from_env(&|key| match key {
+            "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
+            "MUSIC_CARD_EMOJIS" => Some(inventory.into()),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let ids = config(r#"{"Play":"1579764554223722597","Pause":"0","Stop":"042"}"#);
+    assert_eq!(ids.emoji("Play"), Some(1579764554223722597));
+    assert_eq!(
+        [ids.emoji("Pause"), ids.emoji("Stop"), ids.emoji("Absent")],
+        [None; 3]
+    );
+    // An inventory that is not a name-to-id map is label-only, never half an icon set.
+    for inventory in [r#"{"Play":"1","Queue":7}"#, "[]", "not json", ""] {
+        assert_eq!(config(inventory).emoji("Play"), None, "{inventory}");
     }
 }
 
@@ -599,20 +619,21 @@ async fn playback_edits(
     const NEXT: &str = "10000000-0000-4000-8000-000000000002";
     const RELEASE: &str = "10000000-0000-4000-8000-000000000003";
     let cases = [
-        (Status::Playing, "<a:nt_playing:1>", "Pause"),
-        (Status::Playing, "<a:nt_playing:1>", "Pause"),
-        (Status::Paused, "<:nt_playing_still:2>", "Play"),
-        (Status::Playing, "<a:nt_playing:1>", "Pause"),
-        (Status::Stopped, "<:nt_playing_still:2>", "Play"),
+        (Status::Playing, "<:NowPlaying:1>", "Pause"),
+        (Status::Playing, "<:NowPlaying:1>", "Pause"),
+        (Status::Paused, "<:Pause:2>", "Play"),
+        (Status::Playing, "<:NowPlaying:1>", "Pause"),
+        (Status::Stopped, "<:Stop:3>", "Play"),
     ];
     let config = CardConfig::from_env(&|key| match key {
         "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
         "MUSIC_CHANNEL_ID" => Some("4242".into()),
         "MUSIC_CARD_ACCENT" => Some("cover".into()),
         "MUSIC_PLACEHOLDER_IMAGE_URL" => placeholder.map(str::to_owned),
-        "MUSIC_CARD_EMOJIS" => Some(r#"{"nt_playing":{"id":"1","animated":true},"nt_playing_still":{"id":"2","animated":false}}"#.into()),
+        "MUSIC_CARD_EMOJIS" => Some(r#"{"NowPlaying":"1","Pause":"2","Stop":"3"}"#.into()),
         _ => None,
-    }).unwrap();
+    })
+    .unwrap();
     let client = Client::new("https://api.nntune.com", "ntk_fixture")
         .unwrap()
         .with_fixture(move |request| {
@@ -782,7 +803,7 @@ async fn playback_edits(
                 );
             }
         }
-        assert!(!update["fallback"].to_string().contains("nt_playing"));
+        assert!(!update["fallback"].to_string().contains("NowPlaying"));
         let expected = match status {
             Status::Playing | Status::Paused if cover.is_some() => 0x8282CA,
             Status::Playing => music_core::card::PLAYING_ACCENT,

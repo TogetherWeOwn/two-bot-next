@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { MusicBot } from "./bot.ts";
 import type { Catalogue } from "./index.ts";
 import { humansPresent } from "./autoplay.ts";
-import { addLyricsButton, cardMessage, MARKER, scrubCard, sendCard, visibleRequesters, type CardResult, type CardUpdate, type Restore } from "./card.ts";
+import { addLyricsButton, cardMessage, emojiInventory, MARKER, scrubCard, sendCard, visibleRequesters, type CardResult, type CardUpdate, type Restore } from "./card.ts";
 import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
 import { LIVE_REQUEST_TIMEOUT_MS, type LiveHint, nntuneContainerEnv, requestLive } from "./nntune.ts";
@@ -554,7 +554,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       await scrubCard(this.env, this.env.MUSIC_GUILD_ID!, update);
       if (!live()) return { status: 409 };
       if (lyricsEnabled(this.env)) {
-        addLyricsButton(body, marker);
+        addLyricsButton(body, marker, emojiInventory(this.env, identity).Lyrics);
         if (fallback) addLyricsButton(fallback, marker);
       }
       const response = await sendCard(token, channel, message, update, live);

@@ -55,12 +55,6 @@ pub enum Source {
     NamedFavorites(u64),
 }
 
-/// A provisioned application emoji for the asset name that was looked up.
-pub struct Emoji {
-    pub id: u64,
-    pub animated: bool,
-}
-
 pub struct Track<'a> {
     pub title: &'a str,
     pub artists: &'a str,
@@ -121,7 +115,8 @@ pub struct Card<'a> {
     /// NNTune refused the account key; an empty card shows `REFUSED`, not the idle hint.
     pub refused: bool,
     pub placeholder: Option<&'a Placeholder>,
-    pub emoji: &'a dyn Fn(&str) -> Option<Emoji>,
+    /// The card's own application emoji id for an icon name, when it was provisioned.
+    pub emoji: &'a dyn Fn(&str) -> Option<u64>,
 }
 
 pub struct Rendered {
@@ -207,9 +202,14 @@ pub fn render(card: &Card) -> Rendered {
 }
 
 fn render_ended(card: &Card) -> Rendered {
-    let button = |action: &str, label: &str, style: u8| {
+    let button = |action: &str, asset: &str, label: &str, style: u8| {
         let id = format!("twm:{}:{}:{action}", card.marker, card.revision);
-        json!({"type": 2, "style": style, "label": label, "custom_id": id, "disabled": false})
+        let mut button =
+            json!({"type": 2, "style": style, "label": label, "custom_id": id, "disabled": false});
+        if let Some(emoji) = icon(card, asset) {
+            button["emoji"] = emoji;
+        }
+        button
     };
     let songs = match card.song {
         1 => "1 song played".to_owned(),
@@ -222,9 +222,9 @@ fn render_ended(card: &Card) -> Rendered {
         text(&format!("**Session ended** · {songs}")),
         text(&format!("The bot left {room}.")),
         json!({"type": 1, "components": [
-            button("restore", "Restore queue", 1),
-            button("autoplay", "Autoplay favorites", 2),
-            button("join", "Join my voice", 2),
+            button("restore", "Queue", "Restore queue", 1),
+            button("autoplay", "Autoplay", "Autoplay favorites", 2),
+            button("join", "Play", "Join my voice", 2),
         ]}),
     ];
     Rendered {
@@ -247,11 +247,21 @@ fn render_queue(
     art_contract_failure: bool,
 ) -> Rendered {
     let id = |action: &str| format!("twm:{}:{}:{action}", card.marker, card.revision);
-    let nav = |action: &str, label: &str, off: bool| json!({"type": 2, "style": 2, "label": label, "custom_id": id(action), "disabled": off});
+    let nav = |action: &str, asset: Option<&str>, label: &str, off: bool| {
+        let mut button = json!({"type": 2, "style": 2, "label": label, "custom_id": id(action), "disabled": off});
+        if let Some(emoji) = asset.and_then(|asset| icon(card, asset)) {
+            button["emoji"] = emoji;
+        }
+        button
+    };
     let (first, last) = (page.page <= 1, page.page >= page.pages);
+    let mut clear = json!({"label": "Clear queue", "value": "clear_queue", "description": "Remove every waiting song"});
+    if let Some(emoji) = icon(card, "Delete") {
+        clear["emoji"] = emoji;
+    }
     let manage = json!({"type": 3, "custom_id": id("manage"), "placeholder": "Manage queue", "options": [
         {"label": "Reverse queue", "value": "reverse_queue", "description": "Play the queue in the opposite order"},
-        {"label": "Clear queue", "value": "clear_queue", "description": "Remove every waiting song"},
+        clear,
         {"label": "Clear history", "value": "clear_history", "description": "Forget this server's played songs"},
     ]});
     let songs = card.more + card.up_next.len() + 1;
@@ -289,10 +299,10 @@ fn render_queue(
     let mut parts = vec![
         json!({"type": 1, "components": [manage]}),
         json!({"type": 1, "components": [
-            nav("history", "History", false),
-            nav("queue_prev", "Previous", first),
-            nav("queue_next", "Next", last),
-            nav("queue_last", "Last page", last),
+            nav("history", None, "History", false),
+            nav("queue_prev", Some("PageUp"), "Previous", first),
+            nav("queue_next", Some("PageDown"), "Next", last),
+            nav("queue_last", None, "Last page", last),
         ]}),
         json!({"type": 14}),
         text(&tag),
@@ -304,12 +314,15 @@ fn render_queue(
     if !lines.is_empty() {
         parts.push(text(&lines.join("\n")));
         // One button per listed song in each row, numbered like the list.
-        for (action, label) in [("top", "Top"), ("remove", "Remove")] {
+        for (action, asset, label) in [
+            ("top", Some("PageUp"), "Top"),
+            ("remove", Some("Delete"), "Remove"),
+        ] {
             let buttons: Vec<_> = (0..lines.len().min(QUEUE_PAGE))
                 .map(|row| {
                     let number = format!("{label} {:02}", start + row as u64);
                     let already = action == "top" && first && row == 0;
-                    nav(&format!("{action}{}", row + 1), &number, already)
+                    nav(&format!("{action}{}", row + 1), asset, &number, already)
                 })
                 .collect();
             parts.push(json!({"type": 1, "components": buttons}));
@@ -377,16 +390,15 @@ fn relative_luminance(rgb: [u8; 3]) -> f64 {
 
 fn status_line(card: &Card) -> String {
     let (asset, label) = match (card.status, &card.track) {
-        (Status::Playing, Some(_)) if card.fetching => ("nt_playing", "Getting this track..."),
-        (Status::Playing, _) => ("nt_playing", "Playing"),
-        (Status::Paused, _) => ("nt_playing_still", "Paused"),
-        (Status::Stopped, Some(_)) => ("nt_playing_still", "Stopped"),
-        (Status::Stopped, None) => ("nt_playing_still", "Nothing playing"),
+        (Status::Playing, Some(_)) if card.fetching => ("NowPlaying", "Getting this track..."),
+        (Status::Playing, _) => ("NowPlaying", "Playing"),
+        (Status::Paused, _) => ("Pause", "Paused"),
+        (Status::Stopped, Some(_)) => ("Stop", "Stopped"),
+        (Status::Stopped, None) => ("Stop", "Nothing playing"),
     };
     let label = format!("**{label}**");
     let mut line = match (card.emoji)(asset) {
-        Some(Emoji { id, animated: true }) => format!("<a:{asset}:{id}> {label}"),
-        Some(Emoji { id, .. }) => format!("<:{asset}:{id}> {label}"),
+        Some(id) => format!("<:{asset}:{id}> {label}"),
         None => label,
     };
     if let (Some(channel), true) = (card.channel, card.track.is_some()) {
@@ -453,72 +465,101 @@ fn details(track: &Track, quality: &str, song: u64) -> Vec<Value> {
     lines.iter().map(|line| text(line)).collect()
 }
 
+/// The partial emoji of a button or menu option, absent when the icon was never provisioned.
+fn icon(card: &Card, name: &str) -> Option<Value> {
+    (card.emoji)(name).map(|id| json!({"id": id.to_string(), "name": name}))
+}
+
 fn controls(card: &Card) -> Vec<Value> {
     let idle = card.track.is_none();
     let toggle = match card.status {
-        Status::Playing => ("pause", "nt_pause", "Pause", false),
-        _ => ("play", "nt_play", "Play", !card.resumable),
+        Status::Playing => ("pause", "Pause", "Pause", false),
+        _ => ("play", "Play", "Play", !card.resumable),
     };
     let id = |action: &str| format!("twm:{}:{}:{action}", card.marker, card.revision);
     let button = |action, asset, label, style, disabled| {
         let mut button =
             json!({"type": 2, "style": style, "label": label, "custom_id": id(action)});
         button["disabled"] = json!(disabled);
-        if let Some(Emoji { id, animated }) = (card.emoji)(asset) {
-            button["emoji"] = json!({"id": id.to_string(), "name": asset, "animated": animated});
+        if let Some(emoji) = icon(card, asset) {
+            button["emoji"] = emoji;
         }
         button
     };
-    let option = |value, label: &str, hint: &str, current: bool| {
+    let option = |value, asset, label: &str, hint: &str, current: bool| {
         let hint = if current { "Current setting" } else { hint };
-        json!({"label": label, "value": value, "description": hint})
+        let mut option = json!({"label": label, "value": value, "description": hint});
+        if let Some(emoji) = icon(card, asset) {
+            option["emoji"] = emoji;
+        }
+        option
     };
     let loops = card.loop_mode;
     let options = [
         option(
             "favorite",
+            "LikedSongsAdded",
             "Add to favorites",
             "Save this song to your favorites",
             false,
         ),
         option(
             "loop_off",
+            "ToggledOff",
             "Loop: off",
             "Play on without repeating",
             loops == LoopMode::Off,
         ),
         option(
             "loop_track",
+            if loops == LoopMode::Track {
+                "LoopSongEnabled"
+            } else {
+                "LoopSong"
+            },
             "Loop: track",
             "Repeat this song",
             loops == LoopMode::Track,
         ),
         option(
             "loop_queue",
+            "LoopQueue",
             "Loop: queue",
             "Repeat the whole queue",
             loops == LoopMode::Queue,
         ),
-        option("seek_back", "Back 10 seconds", "Rewind a little", false),
-        option("seek_forward", "Forward 30 seconds", "Skip ahead", false),
+        option(
+            "seek_back",
+            "SeekBack10",
+            "Back 10 seconds",
+            "Rewind a little",
+            false,
+        ),
+        option(
+            "seek_forward",
+            "SeekForward30",
+            "Forward 30 seconds",
+            "Skip ahead",
+            false,
+        ),
     ];
     let shuffle = if card.shuffle { 3 } else { 2 };
     let mut rows = vec![json!({"type": 1, "components": [
-        button("previous", "nt_previous", "Back", 2, false),
+        button("previous", "Previous", "Back", 2, false),
         button(toggle.0, toggle.1, toggle.2, 1, toggle.3),
-        button("skip", "nt_skip", "Skip", 2, idle),
-        button("stop", "nt_stop", "Stop", 4, false),
-        button("queue", "nt_queue", "Queue", if card.queue.is_some() { 3 } else { 2 }, idle),
+        button("skip", "SkipNext", "Skip", 2, idle),
+        button("stop", "Stop", "Stop", 4, false),
+        button("queue", "Queue", "Queue", if card.queue.is_some() { 3 } else { 2 }, idle),
     ]})];
     if !idle {
         let menu = json!({"type": 3, "custom_id": id("options"), "placeholder": "Player options", "options": options});
         rows.push(json!({"type": 1, "components": [menu]}));
     }
     rows.push(json!({"type": 1, "components": [
-        button("shuffle", if card.shuffle { "nt_shuffle_on" } else { "nt_shuffle_off" }, "Shuffle", shuffle, false),
-        button("favorite", "nt_favorite", "Favorite", 2, idle),
-        button("browse", "nt_browse", "Browse", 2, false),
-        button("settings", "nt_settings", "Settings", 2, false),
+        button("shuffle", "Shuffle", "Shuffle", shuffle, false),
+        button("favorite", "LikedSongsAdded", "Favorite", 2, idle),
+        button("browse", "Browse", "Browse", 2, false),
+        button("settings", "Settings", "Settings", 2, false),
     ]}));
     rows
 }

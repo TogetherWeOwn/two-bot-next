@@ -410,13 +410,13 @@ test("a launch hands its container the complete NNTune configuration", async () 
 });
 
 test("only the chosen application inventory reaches a normal launch, with its guild accent", async () => {
-  const assets = { nt_play: { id: APP, animated: false } };
+  const assets = { Play: "1579764554223722597" };
   for (const qualification of [undefined, true] as const) {
     const fresh = bot(undefined, false, 3, (epoch) => epoch === 4);
     Object.assign(fresh.instance.env, {
       MUSIC_BOT_APP_1: APP, MUSIC_BOT_APP_2: OTHER_APP,
       MUSIC_PLACEHOLDER_IMAGE_URL: "https://example.com/art",
-      MUSIC_APPLICATION_EMOJIS: JSON.stringify({ [APP]: assets, [OTHER_APP]: { nt_stop: { id: OTHER_APP } } }),
+      MUSIC_APPLICATION_EMOJIS: JSON.stringify({ [APP]: assets, [OTHER_APP]: { Stop: "1579764566139871315" } }),
     });
     const guild = fresh.instance.env.GUILD_MUSIC.getByName(GUILD);
     fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "cover" }) }) as never;
