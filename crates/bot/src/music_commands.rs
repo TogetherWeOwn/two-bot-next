@@ -1367,17 +1367,17 @@ fn history_recordings(rows: Vec<music_history::HistoryEntry>) -> Vec<String> {
         .collect()
 }
 
-/// A playable song's choice plays it; one NNTune lacks is a "Request:" choice, offered only where asked.
+/// A song's choice plays it; one NNTune lacks plays live, and is offered only where asked.
 fn choice(song: Song, requestable: bool) -> Option<CommandOptionChoice> {
     if !is_mbid(&song.mbid) || song.title.trim().is_empty() || !(song.available || requestable) {
         return None;
     }
-    let (prefix, value) = if song.available {
-        ("", song.mbid)
+    let value = if song.available {
+        song.mbid
     } else {
-        ("Request: ", format!("{REQUEST_PREFIX}{}", song.mbid))
+        format!("{REQUEST_PREFIX}{}", song.mbid)
     };
-    let name: String = format!("{prefix}{} — {}", song.title, song.artist)
+    let name: String = format!("{} — {}", song.title, song.artist)
         .chars()
         .take(100)
         .collect();
@@ -1417,33 +1417,6 @@ async fn remove_favorites(
         Ok(()) => done,
         Err(ControlError::Unavailable) => {
             unconfirmed("Couldn't confirm that your favorites were updated.")
-        }
-    }
-}
-
-async fn request(music: &dyn MusicControl, mbid: &str) -> String {
-    match music.request(mbid).await {
-        Ok(Requested::Accepted(RequestAnswer {
-            outcome,
-            title,
-            artist,
-        })) => {
-            let song = clipped(&title, &artist, BUDGET);
-            match outcome {
-                RequestOutcome::Created => {
-                    format!("Requested {song}. You can play it once it's added.")
-                }
-                RequestOutcome::Joined => format!("Joined the request for {song}."),
-                RequestOutcome::AlreadyRequested => format!("You've already requested {song}."),
-            }
-        }
-        Ok(Requested::LimitReached) => "Request limit reached.".to_owned(),
-        Ok(Requested::NotAllowed) => "You're not allowed to request songs.".to_owned(),
-        Ok(Requested::Conflict) => {
-            "That song is already available, or couldn't be found.".to_owned()
-        }
-        Err(ControlError::Unavailable) => {
-            unconfirmed("Couldn't confirm the request. Try again later.").to_owned()
         }
     }
 }
@@ -1556,7 +1529,7 @@ pub fn is_pick(interaction: &Interaction) -> bool {
 }
 
 /// Plays a song NNTune lacks while NNTune fetches it. When NNTune can't confirm a
-/// source for it, the song is requested instead.
+/// source for it, nothing plays and nothing is requested.
 async fn live_play(music: &dyn MusicControl, at: Invocation, mbid: &str, next: bool) -> String {
     let slow = " It's new to the library, so it may take a few seconds to start.";
     match music
@@ -1567,7 +1540,7 @@ async fn live_play(music: &dyn MusicControl, at: Invocation, mbid: &str, next: b
         Ok(Reply::LiveStarted) => format!("Added to the queue.{slow}"),
         Ok(Reply::Done) if next => "Queued to play next.".to_owned(),
         Ok(Reply::Done) => "Added to the queue.".to_owned(),
-        Ok(Reply::NotAvailable) => request(music, mbid).await,
+        Ok(Reply::NotAvailable) => "That song isn't available.".to_owned(),
         Ok(Reply::RequestLimit) => "Live plays are used up for now. Try again later.".to_owned(),
         Ok(Reply::LiveLimit) => "You have no live plays left today.".to_owned(),
         Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
