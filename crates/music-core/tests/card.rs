@@ -1,4 +1,7 @@
+use std::time::Duration;
+
 use music_core::card::*;
+use music_core::queue::LoopMode;
 use serde_json::{json, Value};
 #[path = "fixtures/card_base.rs"]
 pub(super) mod base;
@@ -107,7 +110,10 @@ const MANAGE: [&str; 3] = ["reverse_queue", "clear_queue", "clear_history"];
 
 #[test]
 fn queue_view_pages_in_place_and_keeps_the_controls() {
-    let mut card = card(Status::Playing, track(Art::Returned(COVER), Source::Queue));
+    let mut card = card(
+        Status::Playing,
+        track(Art::Returned(COVER), Source::Autoplay),
+    );
     card.queue = Some(QueuePage { page: 1, pages: 3 });
     let first = render(&card).body;
     validate(&first, REVISION);
@@ -133,9 +139,6 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
     let mut parts_used = 0;
     walk(&full, 0, &mut |_| parts_used += 1);
     assert!(parts_used < 40, "{parts_used}");
-    assert!(full["components"][0]["components"]
-        .to_string()
-        .contains("Cover art"));
     card.queue = Some(QueuePage { page: 3, pages: 3 });
     let last = render(&card).body;
     validate(&last, REVISION);
@@ -148,7 +151,7 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
 
 #[test]
 fn only_a_paused_card_counts_down_to_leaving() {
-    let mut card = card(Status::Paused, track(Art::Absent, Source::Queue));
+    let mut card = card(Status::Paused, track(Art::Absent, Source::Autoplay));
     card.leaves_at = Some(1_800_000_000);
     let notice = "<t:1800000000:R> if nobody presses play";
     assert!(render(&card).body.to_string().contains(notice));
@@ -160,13 +163,7 @@ fn only_a_paused_card_counts_down_to_leaving() {
 fn layouts_match_fixtures_and_discord_limits() {
     let named = track(Art::Returned(COVER), Source::NamedFavorites(MEMBER));
     let placeholder = track(Art::Absent, Source::Favorites);
-    let malformed = track(
-        Art::Returned("http://x"),
-        Source::Request {
-            position: 3,
-            member: MEMBER,
-        },
-    );
+    let malformed = track(Art::Returned("http://x"), Source::Request(MEMBER));
     let cases = [
         ("card_playing", Status::Playing, named),
         ("card_paused_placeholder", Status::Paused, placeholder),
@@ -187,11 +184,6 @@ fn layouts_match_fixtures_and_discord_limits() {
         let text = text_of(&rendered.body);
         assert!(UNESCAPED.iter().all(|raw| !text.contains(raw)), "{text}");
     }
-    let autoplay = render(&card(Status::Playing, track(Art::Absent, Source::Autoplay))).body;
-    assert_eq!(
-        parts(&autoplay)[0]["content"],
-        format!("{PLAYING_STATUS}\n-# Autoplay")
-    );
 }
 
 #[test]
@@ -228,11 +220,7 @@ fn refused_stopped_card_replaces_the_idle_hint_with_the_notice() {
 
 #[test]
 fn absent_art_and_placeholder_use_the_text_only_fixture() {
-    let request = Source::Request {
-        position: 3,
-        member: MEMBER,
-    };
-    let mut card = card(Status::Playing, track(Art::Absent, request));
+    let mut card = card(Status::Playing, track(Art::Absent, Source::Request(MEMBER)));
     card.placeholder = None;
     let rendered = render(&card);
     validate(&rendered.body, REVISION);
@@ -245,10 +233,10 @@ fn absent_art_and_placeholder_use_the_text_only_fixture() {
 #[test]
 fn image_urls_are_used_exactly_as_returned() {
     let thumbnail = |art| {
-        let card = card(Status::Playing, track(art, Source::Queue));
+        let card = card(Status::Playing, track(art, Source::Autoplay));
         let rendered = render(&card);
         validate(&rendered.body, REVISION);
-        let url = parts(&rendered.body)[1]["accessory"]["media"]["url"].as_str();
+        let url = parts(&rendered.body)[0]["accessory"]["media"]["url"].as_str();
         (url.map(str::to_owned), rendered.art_contract_failure)
     };
     assert_eq!(thumbnail(Art::Returned(COVER)), (Some(COVER.into()), false));
@@ -264,16 +252,13 @@ fn image_urls_are_used_exactly_as_returned() {
 }
 
 #[test]
-fn one_edit_swaps_play_pause_and_status() {
-    let mut card = card(Status::Playing, track(Art::Absent, Source::Queue));
+fn one_edit_swaps_play_and_pause() {
+    let mut card = card(Status::Playing, track(Art::Absent, Source::Autoplay));
     let playing = render(&card).body;
     card.status = Status::Paused;
     card.revision += 1;
     let paused = render(&card).body;
     validate(&paused, REVISION + 1);
-    let status = |body| parts(body)[0]["content"].clone();
-    assert_eq!(status(&playing), PLAYING_STATUS);
-    assert_eq!(status(&paused), PAUSED_STATUS);
     let id = |body| {
         control(body, 0, 2)["custom_id"]
             .as_str()
@@ -312,9 +297,49 @@ fn the_previous_release_name_for_the_default_accent_still_reads() {
 }
 
 #[test]
+fn the_player_card_follows_its_layout() {
+    let mut long = track(Art::Absent, Source::Autoplay).unwrap();
+    long.title = "Get Lucky (feat. Pharrell Williams and Nile Rodgers)";
+    long.artists = "Daft Punk, Pharrell Williams, Nile Rodgers, Panda Bear";
+    let mut card = card(Status::Paused, Some(long));
+    card.song = 1;
+    card.has_previous = false;
+    card.position = Duration::from_secs(47);
+    let body = render(&card).body;
+    validate(&body, REVISION);
+    let expected = [
+        "## Get Lucky \\(feat\\. Pharrell Williams an...",
+        "Daft Punk, Pharrell Williams, Nile Ro...",
+        "-# 0:47 / 4:05",
+        "-# `01`・Autoplay",
+    ];
+    assert!(text_of(&body).starts_with(&expected.join("\n")));
+    // Previous waits until the session accepts it; the paused toggle is Play, lit.
+    assert_eq!(control(&body, 0, 1)["disabled"], true);
+    assert_eq!(
+        (
+            control(&body, 0, 2)["emoji"]["name"].as_str(),
+            control(&body, 0, 2)["style"].as_u64()
+        ),
+        (Some("Play"), Some(1))
+    );
+    assert_eq!(
+        control(&body, 1, 0)["options"][6]["label"],
+        "Start radio: Daft Punk, Pharrell Williams, Nile Rodgers, Panda Bear"
+    );
+    card.status = Status::Playing;
+    (card.song, card.has_previous) = (2, true);
+    assert!(text_of(&render(&card).body).contains("-# 4:05\n"));
+    assert_eq!(control(&render(&card).body, 0, 1)["disabled"], false);
+    card.loop_mode = LoopMode::Track;
+    let heading = text_of(&render(&card).body);
+    assert!(heading.starts_with("## <:LoopSongEnabled:"), "{heading}");
+}
+
+#[test]
 fn the_cover_colour_is_the_accent_exactly_as_given() {
     let accent = |color: Option<&'static str>, mode| {
-        let mut track = track(Art::Returned(COVER), Source::Queue).unwrap();
+        let mut track = track(Art::Returned(COVER), Source::Autoplay).unwrap();
         track.cover_dominant_color = color;
         let mut card = card(Status::Playing, Some(track));
         card.accent = mode;

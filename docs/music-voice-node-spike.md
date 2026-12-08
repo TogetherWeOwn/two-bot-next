@@ -405,7 +405,7 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
 
 ### Application emojis (Phase 8.3)
 
-The card's buttons, status line and menus use Euphony's icon set as Discord
+The card's buttons and menus use Euphony's icon set as Discord
 application emojis, one inventory per application, keyed by icon name (`Play`,
 `Pause`, `SkipNext`, `NowPlaying` and so on). Keep each inventory with the
 application ID as staging identities are renamed for production. When an icon
@@ -434,7 +434,7 @@ HTTPS fallback artwork for playback cards. If the setting is absent or invalid,
 cards use available track artwork. Tracks without artwork use text and keep the
 same controls. The Worker passes only the selected application's inventory to
 its playback container. A missing inventory uses button labels, and a card
-Discord refuses is resent once with labels and status text only. Active
+Discord refuses is resent once with labels only. Active
 publishers refresh the guild accent on their next 30-second heartbeat.
 
 ### Session leases (Phase 5a.1)
@@ -521,6 +521,6 @@ where no last word is sent. A lease reaped without an exit is not restored.
   carries over as Community Radio. Similar has no candidates until its local
   catalogue picker is wired.
 - The Rust card renderer takes the music service's optional `cover_dominant_color`
-  as the card's accent, exactly as given. With no color, or accent `off`,
+  as the player card's accent, exactly as given. With no color, or accent `off`,
   the card has no accent. The playback session owns passing live settings and metadata to
   the renderer and refreshing active cards after a setting change.

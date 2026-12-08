@@ -102,6 +102,8 @@ pub struct View {
     pub queued: usize,
     pub shuffle: bool,
     pub loop_mode: LoopMode,
+    /// Whether Previous would be accepted now.
+    pub has_previous: bool,
     /// The `(recording, milliseconds)` pairs the ended card can restore.
     pub restore: Vec<(String, u64)>,
 }
@@ -119,6 +121,7 @@ impl View {
             && self.requester == other.requester
             && self.shuffle == other.shuffle
             && self.loop_mode == other.loop_mode
+            && self.has_previous == other.has_previous
     }
 }
 
@@ -162,10 +165,7 @@ fn payload(
         art,
         cover_dominant_color: text("cover_dominant_color"),
         source: match (view.requester, view.favorites) {
-            (Some(member), _) => Source::Request {
-                position: view.play,
-                member,
-            },
+            (Some(member), _) => Source::Request(member),
             (_, Some(None)) => Source::Favorites,
             (_, Some(Some(member))) => Source::NamedFavorites(member),
             _ => Source::Autoplay,
@@ -211,6 +211,7 @@ fn payload(
         leaves_at: view.leaves_at,
         channel: config.channel.map(NonZeroU64::get),
         song: view.play,
+        has_previous: view.has_previous,
         more: view.queued.saturating_sub(upcoming.len()),
         up_next: &upcoming,
         queue: view
@@ -513,6 +514,7 @@ async fn refusal_before_the_first_card_posts_one_notice_card() {
             live: None,
             shuffle: false,
             loop_mode: LoopMode::Off,
+            has_previous: true,
         };
         publish(
             config,
@@ -560,18 +562,18 @@ async fn playback_edits(
     const MBID: &str = "10000000-0000-4000-8000-000000000001";
     const NEXT: &str = "10000000-0000-4000-8000-000000000002";
     let cases = [
-        (Status::Playing, "<:NowPlaying:1>"),
-        (Status::Playing, "<:NowPlaying:1>"),
-        (Status::Paused, "<:Pause:2>"),
-        (Status::Playing, "<:NowPlaying:1>"),
-        (Status::Stopped, "<:Stop:3>"),
+        Status::Playing,
+        Status::Playing,
+        Status::Paused,
+        Status::Playing,
+        Status::Stopped,
     ];
     let config = CardConfig::from_env(&|key| match key {
         "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
         "MUSIC_CHANNEL_ID" => Some("4242".into()),
         "MUSIC_CARD_ACCENT" => Some("cover".into()),
         "MUSIC_PLACEHOLDER_IMAGE_URL" => placeholder.map(str::to_owned),
-        "MUSIC_CARD_EMOJIS" => Some(r#"{"NowPlaying":"1","Pause":"2","Stop":"3"}"#.into()),
+        "MUSIC_CARD_EMOJIS" => Some(r#"{"Pause":"2","LoopSongEnabled":"3"}"#.into()),
         _ => None,
     })
     .unwrap();
@@ -602,7 +604,7 @@ async fn playback_edits(
         Arc::new(client),
         || {
             let index = sent.borrow().len();
-            let status = cases[index].0;
+            let status = cases[index];
             let terminal = status == Status::Stopped;
             let updated = index > 0 && !terminal;
             Some(View {
@@ -647,6 +649,7 @@ async fn playback_edits(
                     LoopMode::Off
                 },
                 shuffle: updated,
+                has_previous: updated,
             })
         },
         |body, _, _| {
@@ -658,12 +661,18 @@ async fn playback_edits(
     let sent = sent.into_inner();
     assert_eq!(sent.len(), cases.len());
     let first = sent[0]["body"].to_string();
-    assert!(first.contains("<#4242>") && first.contains("Song `01` in this session"));
-    assert!(first.contains("`01`・<@123>"), "{first}");
+    assert!(
+        first.contains("## Fixture\\n-# 1:00\\n-# `01`・<@123>"),
+        "{first}"
+    );
     assert!(!first.contains("UP NEXT"));
     let updated = sent[1]["body"].to_string();
     assert!(updated.contains("`02`・<@456> Next fixture"), "{updated}");
-    for (index, (update, (status, indicator))) in sent.iter().zip(cases).enumerate() {
+    assert!(
+        updated.contains("## <:LoopSongEnabled:3> Fixture"),
+        "{updated}"
+    );
+    for (index, (update, status)) in sent.iter().zip(cases).enumerate() {
         assert_eq!(update["create"], json!(index == 0));
         let body = &update["body"];
         assert_eq!(body["flags"], 1 << 15);
@@ -678,14 +687,14 @@ async fn playback_edits(
         assert_eq!(update["restore"], Value::Null);
         let card = &body["components"][0];
         let parts = card["components"].as_array().unwrap();
-        let content = parts[0]["content"].as_str().unwrap();
-        assert!(content.starts_with(indicator));
         let time = match status {
-            Status::Playing => "\n-# 1:00",
-            Status::Paused => "\n-# 0:34 / 1:00",
-            Status::Stopped => "",
+            Status::Paused => "-# 0:34 / 1:00",
+            _ => "-# 1:00\\n",
         };
-        assert!(content.contains(time));
+        let details = parts
+            .iter()
+            .find(|part| part["type"] == 9 || part["type"] == 10);
+        assert!(details.unwrap().to_string().contains(time));
         let image = parts.iter().find(|part| part["type"] == 9);
         assert_eq!(image.is_some(), expected_image.is_some());
         assert_eq!(
@@ -789,6 +798,7 @@ mod edit_budget_tests {
             live: None,
             shuffle: false,
             loop_mode: LoopMode::Off,
+            has_previous: true,
         }
     }
 

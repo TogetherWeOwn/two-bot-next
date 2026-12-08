@@ -398,17 +398,23 @@ impl Queue {
         self.start_next()
     }
 
+    /// Whether [`Queue::previous`] has a song to bring back.
+    pub fn has_previous(&self) -> bool {
+        self.previous.as_ref().is_some_and(|previous| {
+            let requested = previous
+                .requester
+                .is_some_and(|requester| self.request_count(requester) >= self.limits.per_member);
+            !requested
+                || self
+                    .upcoming
+                    .iter()
+                    .any(|queued| Arc::ptr_eq(&queued.track, &previous.track))
+        })
+    }
+
     /// Rewind one track. Resume the interrupted track next, from its start.
     pub fn previous(&mut self) -> Option<&Track> {
-        let previous = self.previous.as_ref()?;
-        if previous
-            .requester
-            .is_some_and(|requester| self.request_count(requester) >= self.limits.per_member)
-            && !self
-                .upcoming
-                .iter()
-                .any(|queued| Arc::ptr_eq(&queued.track, &previous.track))
-        {
+        if !self.has_previous() {
             return None;
         }
         let entry = self.previous.take()?;

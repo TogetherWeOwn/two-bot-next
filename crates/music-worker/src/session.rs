@@ -308,7 +308,13 @@ impl Session {
                 .collect(),
             shuffle: self.queue.shuffle_enabled(),
             loop_mode: self.queue.loop_mode(),
+            has_previous: self.can_go_previous(),
         }
+    }
+
+    /// Whether Previous would be accepted now.
+    fn can_go_previous(&self) -> bool {
+        self.queue.upcoming().len() < MAX_UPCOMING && self.queue.has_previous()
     }
 
     fn new() -> Self {
@@ -505,7 +511,7 @@ impl Session {
                 self.discard_frames();
             }
             Control::Previous => {
-                if self.queue.upcoming().len() >= MAX_UPCOMING || self.queue.previous().is_none() {
+                if !self.can_go_previous() || self.queue.previous().is_none() {
                     return Err(StatusCode::CONFLICT);
                 }
                 self.changed_track();
@@ -630,13 +636,6 @@ impl Session {
                     Ok(seconds) if target < track.duration => Control::Seek { seconds },
                     _ => Control::Skip,
                 }
-            }
-            Action::Favorite => {
-                let track = self
-                    .queue
-                    .current()
-                    .ok_or(StatusCode::PRECONDITION_FAILED)?;
-                return Ok(Json(json!({"recording_mbid": track.recording_mbid})).into_response());
             }
             Action::Queue if playing => {
                 self.queue_page = self.queue_page.map_or(Some(1), |_| None);
@@ -866,6 +865,7 @@ async fn seek_drops_buffered_audio_without_changing_the_play_and_previous_requeu
         done: tokio::spawn(async { Ok(()) }),
     });
     session.apply(Control::Pause).unwrap();
+    assert!(session.card_view().has_previous);
     assert_eq!(
         session.apply(Control::Seek { seconds: 30 }),
         Err(StatusCode::CONFLICT)
@@ -1236,7 +1236,6 @@ async fn control(
                             | Control::Stop
                             | Control::Card {
                                 button: Action::Stop
-                                    | Action::Favorite
                                     | Action::Queue
                                     | Action::QueuePrev
                                     | Action::QueueNext

@@ -11,7 +11,6 @@ import { playbackReport } from "./listen.ts";
 import { hasListenBrainzToken } from "./scrobbler.ts";
 
 const SESSION = "session";
-const RECORDING = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 // The highest epoch ever launched or stopped here; older launches are refused.
 const FENCE = "fence";
 // Leave time for stop and release within the staging request's 180 s limit.
@@ -433,25 +432,11 @@ export class MusicBot extends Container<MusicEnv> {
         headers: { "content-type": "application/json", "x-music-session": session.key, "x-music-command-expires": String(deadline) },
         body: JSON.stringify({ action: "card", revision: button.revision, button: button.action }),
       });
-      const read = button.action === "favorite";
-      if (response.status !== 200 || !read) {
-        void response.body?.cancel().catch(() => {});
-        if (response.status === 412) return STALE;
-        if (response.status === 410) return ENDED;
-        if (response.status === 409 && button.action === "previous") return "The previous track is unavailable.";
-        return response.status === 204 && !read ? null : UNAVAILABLE;
-      }
-      const body = await boundedBody(response, 1024, signal);
-      if (!body) return UNAVAILABLE;
-      const result = JSON.parse(new TextDecoder().decode(body));
-      const recording = result?.recording_mbid;
-      const callback = this.env.TWO_BOT;
-      if (typeof recording !== "string" || !RECORDING.test(recording) || !callback || signal.aborted) return UNAVAILABLE;
-      const saved = await readback({ callback, secret: this.env.MUSIC_CONTROL_HMAC ?? "" }, "favorite", {
-        guild_id: session.guild, user_id: press.user, recording_mbid: recording, interaction_id: press.id, action: "add",
-      }, signal);
-      void saved.body?.cancel().catch(() => {});
-      return saved.status === 204 ? { message: "Saved to your favorites." } : "Couldn't confirm that your favorite was saved.";
+      void response.body?.cancel().catch(() => {});
+      if (response.status === 412) return STALE;
+      if (response.status === 410) return ENDED;
+      if (response.status === 409 && button.action === "previous") return "The previous track is unavailable.";
+      return response.status === 204 ? null : UNAVAILABLE;
     } catch {
       return UNAVAILABLE;
     }

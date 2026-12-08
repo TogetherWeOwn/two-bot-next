@@ -68,13 +68,14 @@ export async function visibleRequesters(env: MusicEnv, guild_id: string, opened_
   } catch { return unavailable(); }
 }
 
-// The renderer escapes metadata and emits attribution only in top-level text displays.
+// The renderer escapes metadata and emits attribution only in text displays, at the top level or in a section.
 const TAG = /(・|from )<@([1-9]\d{0,19})>/g;
 
 export async function scrubCard(env: MusicEnv, guild: string, update: CardUpdate): Promise<void> {
+  const texts = (parts: any[]): any[] => parts.flatMap((part) => part?.type === 10 && typeof part.content === "string" ? [part]
+    : part?.type === 9 && Array.isArray(part.components) ? texts(part.components) : []);
   const text = [update.body, update.fallback].flatMap((body) => body?.components.flatMap((container: any) =>
-    Array.isArray(container?.components) ? container.components.filter((part: any) =>
-      part?.type === 10 && typeof part.content === "string") : []) ?? []);
+    Array.isArray(container?.components) ? texts(container.components) : []) ?? []);
   const ids = text.flatMap(({ content }) => Array.from((content as string).matchAll(TAG), (match) => match[2]!));
   const visible = await visibleRequesters(env, guild, update.opened_ms, ids);
   for (const part of text) {

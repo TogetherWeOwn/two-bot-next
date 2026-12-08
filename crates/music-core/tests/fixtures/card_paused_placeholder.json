@@ -8,27 +8,18 @@
       "type": 17,
       "components": [
         {
-          "type": 10,
-          "content": "**Paused** in <#481516234000000001>\n-# 2:34 / 4:05\n-# Community Radio · from a member's favorites"
-        },
-        {
           "type": 9,
           "components": [
             {
               "type": 10,
-              "content": "### Night \\<\\@123\\> Drive \\@everyone \\<t\\:1\\:R\\>\n1\\. The Example & Friend"
-            },
-            {
-              "type": 10,
-              "content": "Song `03` in this session"
+              "content": "## Night \\<\\@123\\> Drive \\@everyone \\<t\\:1\\:R\\>\n1\\. The Example & Friend\n-# 2:34 / 4:05\n-# `03`・Community Radio · from a member's favorites"
             }
           ],
           "accessory": {
             "type": 11,
             "media": {
               "url": "https://cdn.example.test/music/placeholder.png"
-            },
-            "description": "Cover art"
+            }
           }
         },
         {

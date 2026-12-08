@@ -440,7 +440,7 @@ test("player launches publish and control cover, placeholder, and text-only card
   const placeholder = "https://example.com/placeholder.png";
   const invalid = "http://example.com/placeholder.png";
   const fixture = readFileSync(new URL("../../crates/music-core/tests/fixtures/card_playing.json", import.meta.url), "utf8");
-  const cover = JSON.parse(fixture).components[0].components[1].accessory.media.url as string;
+  const cover = JSON.parse(fixture).components[0].components[0].accessory.media.url as string;
   const message = "300000000000000001";
   const endpoint = `https://discord.com/api/v10/channels/${A}/messages`;
   const writes: { url: string; method: string | undefined; body: ReturnType<typeof JSON.parse> }[] = [];
@@ -486,8 +486,8 @@ test("player launches publish and control cover, placeholder, and text-only card
       const { components } = JSON.parse(fixture.replaceAll("twm:k3v9q2m7x4c8b1n5z6w0:41:", `twm:${marker}:${revision}:`)
         .replace(`:${revision}:pause`, `:${revision}:${toggle}`));
       const parts = components[0].components;
-      if (artwork) parts[1].accessory.media.url = artwork;
-      else parts.splice(1, 1, ...parts[1].components);
+      if (artwork) parts[0].accessory.media.url = artwork;
+      else parts.splice(0, 1, ...parts[0].components);
       const rows = parts.filter((part: { type: number }) => part.type === 1);
       const ids = rows.map((row: { components: { custom_id: string }[] }) => row.components.map((button) => button.custom_id));
       const create = revision === 1;
