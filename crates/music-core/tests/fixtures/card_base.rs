@@ -18,10 +18,9 @@ pub const UP_NEXT: [(&str, Option<u64>); 4] = [
 
 /// The icons the card asks for, each with the id 9001 plus its place in this list.
 const ICONS: [&str; 28] = [
-    "NowPlaying",
-    "Pause",
     "Shuffle",
     "Previous",
+    "Pause",
     "Play",
     "SkipNext",
     "Queue",
@@ -40,6 +39,7 @@ const ICONS: [&str; 28] = [
     "MyLibrary",
     "Browse",
     "Settings",
+    "ToggledOff",
     "Disconnect",
     "Join",
     "QueueResume",
@@ -75,12 +75,11 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         marker: MARKER,
         revision: REVISION,
         status,
-        accent: Accent::default(),
+        accent: Accent::Cover,
         track,
         position: Duration::from_secs(154),
         ended: false,
         leaves_at: None,
-        channel: Some(481_516_234_000_000_001),
         song: 3,
         more: 7,
         up_next: &UP_NEXT,

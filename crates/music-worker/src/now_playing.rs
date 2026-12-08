@@ -23,7 +23,6 @@ use tokio::time::{sleep, sleep_until, Instant};
 pub struct CardConfig {
     marker: String,
     placeholder: Option<Placeholder>,
-    channel: Option<NonZeroU64>,
     cover: AtomicBool,
     assets: HashMap<String, String>,
 }
@@ -39,7 +38,6 @@ impl CardConfig {
             return None;
         }
         let placeholder = env("MUSIC_PLACEHOLDER_IMAGE_URL").and_then(|url| Placeholder::new(&url));
-        let channel = env("MUSIC_CHANNEL_ID").and_then(|id| id.parse().ok());
         let assets = env("MUSIC_CARD_EMOJIS")
             .and_then(|inventory| serde_json::from_str(&inventory).ok())
             .unwrap_or_default();
@@ -47,7 +45,6 @@ impl CardConfig {
         Some(Arc::new(Self {
             marker,
             placeholder,
-            channel,
             cover,
             assets,
         }))
@@ -209,7 +206,6 @@ fn payload(
         position: view.position,
         ended,
         leaves_at: view.leaves_at,
-        channel: config.channel.map(NonZeroU64::get),
         song: view.play,
         has_previous: view.has_previous,
         more: view.queued.saturating_sub(upcoming.len()),
@@ -411,10 +407,11 @@ pub async fn publish<F: Future<Output = Delivery>>(
                     last.needs_prompt_edit(&current, accent)
                         || (now >= last.queue_edit_at
                             && (current.upcoming != last.view.upcoming
-                                // Row buttons only act on the queue they were drawn from.
+                                // Row buttons only act on the queue they were drawn from, and only the
+                                // queue view shows how many songs wait.
                                 || (current.queue_page.is_some()
-                                    && current.queue_revision != last.view.queue_revision)
-                                || current.queued != last.view.queued
+                                    && (current.queue_revision != last.view.queue_revision
+                                        || current.queued != last.view.queued))
                                 || metadata_changed))
                 })
             {
@@ -570,8 +567,6 @@ async fn playback_edits(
     ];
     let config = CardConfig::from_env(&|key| match key {
         "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
-        "MUSIC_CHANNEL_ID" => Some("4242".into()),
-        "MUSIC_CARD_ACCENT" => Some("cover".into()),
         "MUSIC_PLACEHOLDER_IMAGE_URL" => placeholder.map(str::to_owned),
         "MUSIC_CARD_EMOJIS" => Some(r#"{"Pause":"2","LoopSongEnabled":"3"}"#.into()),
         _ => None,
@@ -665,9 +660,7 @@ async fn playback_edits(
         first.contains("## Fixture\\n-# 1:00\\n-# `01`・<@123>"),
         "{first}"
     );
-    assert!(!first.contains("UP NEXT"));
     let updated = sent[1]["body"].to_string();
-    assert!(updated.contains("`02`・<@456> Next fixture"), "{updated}");
     assert!(
         updated.contains("## <:LoopSongEnabled:3> Fixture"),
         "{updated}"
@@ -802,6 +795,13 @@ mod edit_budget_tests {
         }
     }
 
+    fn queue_view(upcoming: Option<u8>) -> View {
+        View {
+            queue_page: Some((1, 1)),
+            ..playing(upcoming)
+        }
+    }
+
     #[test]
     fn a_live_track_card_falls_back_to_its_hint() {
         let (config, _) = fixture();
@@ -814,14 +814,43 @@ mod edit_budget_tests {
         let mut view = playing(Some(2));
         view.live = Some(hint("Fresh"));
         view.upcoming_live = vec![Some(hint("Later"))];
+        view.queue_page = Some((1, 1));
         let card = |view: &View| {
             payload(&config, view, &HashMap::new(), Accent::Off, 1, false)["body"].to_string()
         };
-        let hinted = card(&view);
+        let queue = card(&view);
         assert!(
-            hinted.contains("Fresh") && hinted.contains("Later"),
-            "{hinted}"
+            queue.contains("Fresh") && queue.contains("Later"),
+            "{queue}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_player_card_ignores_changes_to_the_queue_count() {
+        let (config, client) = fixture();
+        let start = Instant::now();
+        let sent = RefCell::new(Vec::new());
+        publish(
+            config,
+            client,
+            || {
+                let millis = start.elapsed().as_millis();
+                if millis >= 12_000 {
+                    return None;
+                }
+                // The player view carries no rows, only the count.
+                Some(View {
+                    upcoming: Vec::new(),
+                    ..playing((millis >= 500).then_some(2))
+                })
+            },
+            |_, revision, _| {
+                sent.borrow_mut().push(revision);
+                ready(Delivery::Delivered)
+            },
+        )
+        .await;
+        assert_eq!(sent.into_inner(), [1]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -841,7 +870,7 @@ mod edit_budget_tests {
                     4_500..5_500 => Some(4),
                     _ => return None,
                 };
-                Some(playing(upcoming))
+                Some(queue_view(upcoming))
             },
             |body, revision, _| {
                 sent.borrow_mut()
@@ -907,7 +936,6 @@ mod edit_budget_tests {
         );
         assert!(sent[0].1.contains(r#""label":"Pause""#));
         assert!(sent[1].1.contains(r#""label":"Play""#));
-        assert!(sent[1].1.contains("Queue alpha"));
         assert!(sent[2].1.contains(r#""style":3"#) && sent[2].1.contains(r#""value":"loop_off""#));
         assert!(sent[2].1.contains("<@7>"));
         assert!(!sent[3].1.contains("<@7>"));
@@ -930,7 +958,7 @@ mod edit_budget_tests {
                     2_500..3_000 => Some(4),
                     _ => return None,
                 };
-                let mut view = playing(upcoming);
+                let mut view = queue_view(upcoming);
                 if (500..1_000).contains(&millis) {
                     view.status = Status::Paused;
                 }
@@ -956,13 +984,13 @@ mod edit_budget_tests {
         let (attempt_at, revision, play, rejected) = &sent[1];
         assert_eq!(
             (*attempt_at, *revision, *play),
-            (Duration::from_millis(500), 2, (1, (0, 0)))
+            (Duration::from_millis(500), 2, (1, (0, 1)))
         );
         assert!(rejected["body"].to_string().contains("Queue alpha"));
         let (retried_at, revision, play, retried) = &sent[2];
         assert_eq!(
             (*retried_at, *revision, *play),
-            (Duration::from_millis(2_500), 3, (1, (0, 0)))
+            (Duration::from_millis(2_500), 3, (1, (0, 1)))
         );
         assert_eq!(retried["create"], json!(false));
         let body = retried["body"].to_string();

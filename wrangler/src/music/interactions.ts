@@ -7,7 +7,7 @@ import type { FollowupOutcome } from "./discord-followups.ts";
 import { type QueueComponents, queueSelection } from "./history.ts";
 
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|add_song|lyrics|browse|settings|playlists|unavailable|top[1-4]|remove[1-4]|restore|autoplay|join)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|add_song|lyrics|browse|settings|playlists|toggle_247|unavailable|top[1-4]|remove[1-4]|restore|autoplay|join)$/;
 // The Player options menu's values are card actions: its `twm:<marker>:<revision>:options` press becomes one.
 const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)options$/;
 const OPTION_ACTIONS = new Map([
@@ -32,6 +32,7 @@ const INFO: Record<string, string> = {
   unavailable: NOT_YET,
   playlists: "Use `/music playlist list` to see your playlists.",
   add_song: "Use `/music add song` to save the current song to a playlist.",
+  toggle_247: "Server staff turn 24/7 mode on or off with `/music 247`.",
   browse: "Find a song with `/music play`: start typing a title or artist.",
   settings: "Server staff set autoplay, 24/7 and the card colour with `/music autoplay`, `/music 247` and `/music accent`.",
 };

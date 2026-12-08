@@ -297,13 +297,13 @@ impl Session {
                 .cloned()
                 .zip(self.queue.upcoming_requesters())
                 .skip(page.map_or(0, |page| (page - 1) * music_core::card::QUEUE_PAGE))
-                .take(page.map_or(music_core::card::UP_NEXT, |_| music_core::card::QUEUE_PAGE))
+                .take(page.map_or(0, |_| music_core::card::QUEUE_PAGE))
                 .collect(),
             upcoming_live: self
                 .queue
                 .upcoming_live()
                 .skip(page.map_or(0, |page| (page - 1) * music_core::card::QUEUE_PAGE))
-                .take(page.map_or(music_core::card::UP_NEXT, |_| music_core::card::QUEUE_PAGE))
+                .take(page.map_or(0, |_| music_core::card::QUEUE_PAGE))
                 .map(|live| live.cloned())
                 .collect(),
             shuffle: self.queue.shuffle_enabled(),

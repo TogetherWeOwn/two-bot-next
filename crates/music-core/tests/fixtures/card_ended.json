@@ -17,6 +17,26 @@
             {
               "type": 2,
               "style": 1,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:autoplay",
+              "emoji": {
+                "id": "9009",
+                "name": "Autoplay"
+              },
+              "label": "Start Autoplay"
+            },
+            {
+              "type": 2,
+              "style": 2,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:restore",
+              "emoji": {
+                "id": "9025",
+                "name": "QueueResume"
+              },
+              "label": "Restore Queue"
+            },
+            {
+              "type": 2,
+              "style": 1,
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:join",
               "emoji": {
                 "id": "9024",
@@ -34,7 +54,7 @@
               "style": 2,
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:playlists",
               "emoji": {
-                "id": "9020",
+                "id": "9019",
                 "name": "MyLibrary"
               },
               "label": "Playlists"
@@ -44,7 +64,7 @@
               "style": 2,
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:browse",
               "emoji": {
-                "id": "9021",
+                "id": "9020",
                 "name": "Browse"
               },
               "label": "Browse"
@@ -60,7 +80,7 @@
               "style": 2,
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:settings",
               "emoji": {
-                "id": "9022",
+                "id": "9021",
                 "name": "Settings"
               }
             }
