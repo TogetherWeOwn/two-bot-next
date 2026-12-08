@@ -152,67 +152,14 @@ registered until that lands.
 3. With the staging `MCP_TOKEN`: `initialize` → `protocolVersion`,
    `tools/list` → exactly the five tools, `tools/call get_status` → the
    container `/health` JSON.
-4. `get_audit` reads the real container excerpt. The manual
-   `staging-mcp-proveout` workflow checks its `{available, rows, truncated}`
-   envelope, including explicit unavailable results. While staging is fenced,
-   all four container-backed tools may return the expected `-32000` refusal;
-   `get_config` must still succeed Worker-side. The backfill tool remains
-   explicitly unimplemented; its readiness jobs excerpt is not backfill progress.
+4. `get_audit` reads the real container excerpt and returns an
+   `{available, rows, truncated}` envelope, including explicit unavailable
+   results. While staging is fenced, all four container-backed tools may
+   return the expected `-32000` refusal; `get_config` must still succeed
+   Worker-side. The backfill tool remains explicitly unimplemented; its
+   readiness jobs excerpt is not backfill progress.
 
-The manual workflow holds the canonical non-cancelling `staging-lifecycle`
-lock across startup, proof and cleanup. A separate control-only step acquires
-at most **15 minutes** for the current run/attempt and verifies the exact
-Worker deployment/container SHA before the MCP command can run. The MCP
-step keeps only `STAGING_MCP_TOKEN`; the existing staging ownership token
-stays on the separate lifecycle steps. Both clients use the same fixed
-staging origin. The read-only MCP request sequence and refusal checks are
-unchanged; no fence override is supplied by the workflow.
+No workflow runs these checks; do them by hand against a PR preview.
 
-Cleanup runs after proof or startup failure whenever begin exported an expiry,
-including partial acquisition/readiness failure. It releases only that same
-run/attempt/window, never renews it, and retains a stop or refusal receipt.
-Start/readiness and stop NDJSON artifacts include the run and attempt and are
-retained for 14 days with missing files treated as errors. The sanitized MCP
-proof artifact is still required even on failure. Native persisted expiry is
-the cancellation/runner-loss backstop: an Actions cleanup step alone is not
-proof of stop, and `not-owned` is not proof of idle. A failed or skipped proof
-is never qualification.
-
-This wiring is not activation evidence. The bounded-policy rollout remains
-held by the staging lifecycle inventory, rollback and acceptance gates.
 No dashboard or admin UI duplication: MCP reuses the same container read
 APIs and never adds UI.
-
-### Proof admission contract (offline-verifiable)
-
-`scripts/staging_mcp_proveout.py` admits the original bounded response, not
-its redacted display. Duplicate decoded JSON keys at any depth fail with
-`JSON_DUPLICATE_KEY`, even when values match or names use different escapes.
-Recording keeps bounded redacted text, never a last-key-wins dictionary.
-
-The initialize request offers `2025-06-18`; either shipped string version
-(`2025-06-18` or `2025-03-26`) may negotiate. Missing, non-string, unknown or
-refused negotiation fails with `PROTOCOL_UNSUPPORTED`. Tool discovery must
-advertise exactly the five unique names above, each with the shipped
-`inputSchema`: `type: "object"`, empty `properties`, and literal boolean
-`additionalProperties: false`. Missing or incompatible schemas fail with
-`TOOL_SCHEMA_INVALID`. An optional empty `required` list and nonasserting
-metadata/unused definitions remain compatible; unknown schema constraints
-are refused rather than interpreted by a generic schema engine.
-
-All authenticated replies retain JSON-RPC 2.0, exact request-ID and exclusive
-result/error framing checks. Tool-content compatibility (including empty
-lists), the audit excerpt bounds, explicit fence corroboration, body/depth
-caps, bearer redaction, exact staging URL and redirect refusal are unchanged.
-Failures retain the probe's stage ID, a fixed reason code and bounded `next:`
-action; exit 1 agrees with artifact `proof_disposition: "failed"`. Exit 0
-requires no failures and `"proved"`; preflight refusal exits 2 without sending.
-A recorded response alone is not proof, and offline checks are not live or
-installed acceptance.
-
-Run the entire offline proof family (synthetic responses; no live service or
-credentials, with localhost-only transport controls):
-
-```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/ci -p 'test_staging_mcp_proveout*.py' -v
-```

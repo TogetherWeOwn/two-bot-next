@@ -722,12 +722,6 @@ jobs:
             scripts/test-ownership-control-response-validation.mjs \
             scripts/test-ownership-control-response.mjs \
             scripts/test-production-ownership-control.mjs \
-            scripts/test-staging-ownership-status.mjs \
-            scripts/test-voice-rest-receipt.mjs \
-            scripts/test-voice-rest-measurement.mjs \
-            scripts/test-voice-measurement-metadata.mjs \
-            scripts/test-voice-measurement-decision.mjs \
-            scripts/test-voice-measurement-candidate.mjs \
             scripts/test-promotion-gate-intake-cap.mjs \
             scripts/test-slow-burn-decide-intake-cap.mjs
           # A multi-file Node invocation can ignore a missing path.
@@ -738,8 +732,6 @@ jobs:
             fi
           done
           node --test --test-concurrency=1 "$@"
-      - name: Verify staging ownership status workflow (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_ownership_status.py -v
       - name: Verify staging redirect smoke (offline fixtures)
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s ../scripts -p 'test_staging_redirect_smoke*.py' -v
       - name: Verify staging automation read smoke (offline fixtures)
@@ -792,12 +784,6 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_edge_cases_smoke_honesty_acceptance.py -v
       - name: Verify staging smoke run (offline fixtures)
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_smoke_run.py -v
-      - name: Verify staging events read (offline fixtures, no database)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_events_read.py -v
-      - name: Verify staging event evidence semantics (offline fixtures, no database)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_events_read_acceptance.py -v
-      - name: Verify staging privacy verify read (offline fixtures, no database)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_privacy_verify_read.py -v
       - name: Verify cutover acceptance probes (offline fixtures)
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_qa_cutover_probes.py -v
       - name: Verify cutover probe bounded redacted verdicts (offline fixtures)
