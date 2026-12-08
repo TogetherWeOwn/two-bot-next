@@ -197,7 +197,7 @@ interaction payloads and raw span attributes out of the evidence.
 ### Reproduce with sanitized fixtures
 
 The offline example uses synthetic deploy lines and public settings with the
-`Ref:` from the [signed relay fixture](../wrangler/test/music-interactions.test.ts).
+request ID from the [signed relay fixture](../wrangler/test/music-interactions.test.ts).
 That fixture uses a supplied request ID, so the example emits a null Ray ID.
 CI runs the Python fixture tests in its offline soak evidence check.
 

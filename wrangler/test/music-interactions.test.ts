@@ -186,6 +186,13 @@ test("Discord relay retries only a 404", async (t) => {
     assert.equal(await deliverFollowup(APP, TOKEN, ENDED, [1, 1]), delivered);
     assert.equal(calls.mock.callCount(), total);
   }
+  // An older music worker still sends a refusal as empty content plus a Components V2 card.
+  const card = [{ type: 17, components: [{ type: 10, content: "**Old card**" }] }];
+  answers.push(204);
+  assert.equal(await deliverFollowup(APP, TOKEN, "", [], false, card), "success");
+  assert.deepEqual(JSON.parse(String(calls.mock.calls.at(-1)!.arguments[1]!.body)),
+    { flags: 64 | 32_768, components: card, allowed_mentions: { parse: [] } });
+  assert.equal(await deliverFollowup(APP, TOKEN, ""), "rpc_failure");
   answers.push(204);
   assert.equal(await new DiscordFollowups({} as ExecutionContext, {}).editLyrics(APP, TOKEN, "Fixture line", false), true);
   const [url, { method, body }] = calls.mock.calls.at(-1)!.arguments;

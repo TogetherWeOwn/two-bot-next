@@ -42,6 +42,7 @@ use two_bot_core::commands::{
     MUSIC_SEEK_MAX_SECONDS,
 };
 use two_bot_core::custom_commands::escape_inspect_text as escape;
+use two_bot_core::message_safety::{text_len, truncate, EMBED_TITLE_LIMIT};
 use two_bot_core::settings::{to_env_string, LiveSettings, MUSIC_LIVE_DAILY_LIMIT_DEFAULT};
 use two_bot_core::Secret;
 use two_bot_cutover::music_history;
@@ -1606,12 +1607,15 @@ fn embed(color: u32, title: String, description: Option<String>) -> Embed {
 }
 
 /// `Added to queue:` over the song in a code span, which a backtick in its name would break.
+/// A long name is cut by UTF-16 units to fit the title limit, closing backtick included.
 fn added(song: &Song) -> Embed {
-    let name: String = format!("{} by {}", song.title, song.artist)
-        .replace('`', "'")
-        .chars()
-        .take(200)
-        .collect();
+    let name = format!("{} by {}", song.title, song.artist).replace('`', "'");
+    let room = EMBED_TITLE_LIMIT - text_len("Added to queue:\n``");
+    let name = if text_len(&name) > room {
+        format!("{}…", truncate(&name, room - 1))
+    } else {
+        name
+    };
     embed(ADDED_COLOR, format!("Added to queue:\n`{name}`"), None)
 }
 

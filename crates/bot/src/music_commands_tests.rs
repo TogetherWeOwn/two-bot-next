@@ -859,6 +859,21 @@ async fn search_rows_say_whether_nntune_can_play_them() {
         songs.iter().map(|song| song.available).collect::<Vec<_>>(),
         [false, true, true]
     );
+    // A play names a song its search returned, and only that one.
+    let known = music.known("b").unwrap();
+    assert_eq!(
+        added(&known).title.as_deref(),
+        Some("Added to queue:\n`T by A`")
+    );
+    assert!(music.known("zzz").is_none());
+}
+
+#[test]
+fn a_long_song_name_keeps_the_closing_backtick_within_the_title_limit() {
+    let long = song(MBID, &"🎵".repeat(300));
+    let title = added(&long).title.unwrap();
+    assert!(text_len(&title) <= EMBED_TITLE_LIMIT);
+    assert!(title.ends_with("…`"));
 }
 
 /// Records how long each search may wait, and finds nothing.

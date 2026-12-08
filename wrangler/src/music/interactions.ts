@@ -129,7 +129,7 @@ export async function interaction(
     console.warn(JSON.stringify({ event: "music_interaction_refused", request_id: requestId, reason }));
     return text;
   };
-  // Lyrics replies are plain embed or edit text, so they carry the Ref line.
+  // Lyrics replies are plain embed or edit text, so they carry the Ref line; card refusals only log it.
   const refusalContent = (content: string) => `${content}\n-# Ref: ${requestId}`;
   if (!pressed) return Response.json({ type: 4, data: { content: refusal(ENDED), flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   if (control(pressed.customId)?.action === "lyrics") {
