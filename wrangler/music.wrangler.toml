@@ -27,8 +27,6 @@ traces = { enabled = true, head_sampling_rate = 1 }
 
 [env.staging.vars]
 MUSIC_HISTORY = "1" # Optional operator var MUSIC_DJ_ROLE_ID is this guild's DJ role snowflake.
-# Public IDs of the control emojis `scripts/provision_music_emojis.py` created for each pool app.
-MUSIC_APPLICATION_EMOJIS = '{"1087892796129685564":{"nt_favorite":{"animated":false,"id":"1579764564646428784"},"nt_loop_off":{"animated":false,"id":"1579764560108322867"},"nt_loop_queue":{"animated":false,"id":"1579764563212111992"},"nt_loop_track":{"animated":false,"id":"1579764561635057694"},"nt_pause":{"animated":false,"id":"1579764555620552744"},"nt_play":{"animated":false,"id":"1579764554223722597"},"nt_playing":{"animated":true,"id":"1579764569746968596"},"nt_playing_still":{"animated":false,"id":"1579764571290468352"},"nt_previous":{"animated":false,"id":"1579764550675472444"},"nt_queue":{"animated":false,"id":"1579764567938961510"},"nt_shuffle_off":{"animated":false,"id":"1579764556832440321"},"nt_shuffle_on":{"animated":false,"id":"1579764558493655171"},"nt_skip":{"animated":false,"id":"1579764552244138006"},"nt_stop":{"animated":false,"id":"1579764566139871315"}}}'
 
 [env.staging.version_metadata]
 binding = "CF_VERSION_METADATA"
