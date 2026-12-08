@@ -3572,10 +3572,11 @@ mod tests {
         // voice.snapshot read adds one env-only key
         // (TWO_INTERNAL_ALLOW_VOICE_SNAPSHOT). The reserved member notification
         // gate adds one env-only key without wiring notification delivery.
+        // The music live-play limit adds one hot key (TWO_MUSIC_LIVE_DAILY_LIMIT).
         // The staging self-move gate adds one env-only key. The event
         // promotion webhook adds its destination and signing key.
         for (class, expected) in [
-            (SettingClass::Hot, 52),
+            (SettingClass::Hot, 53),
             (SettingClass::Cold, 18),
             (SettingClass::EnvOnly, 78),
         ] {

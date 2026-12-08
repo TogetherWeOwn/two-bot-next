@@ -1159,6 +1159,12 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             token.clone(),
                             owns,
                             db.pool().clone(),
+                            Arc::new(|guild| {
+                                two_bot::music_commands::live_daily_limit(
+                                    settings_jobs::live().as_ref(),
+                                    guild,
+                                )
+                            }),
                         );
                         music.inspect(|_| runtime.enable_music())
                     });

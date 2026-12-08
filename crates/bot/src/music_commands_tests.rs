@@ -714,7 +714,7 @@ async fn play_text_prefers_songs_nntune_has_and_leaves_an_unclear_miss_to_the_su
     let music = asks(vec![missing(OTHER, "Lack")]);
     assert_eq!(
         said(Arc::clone(&music)).await,
-        "That song isn't in the library yet. Pick it from the suggestions to play it."
+        "That song isn't in the library yet. Choose the one you meant to play it."
     );
     assert!(
         music.2.lock().unwrap().is_empty(),
@@ -1110,10 +1110,10 @@ async fn boot_wires_music_only_with_the_gate_and_a_lowercase_key() {
         ("TWO_MUSIC_ENABLED", "1"),
         ("MUSIC_CONTROL_HMAC", key.as_str()),
     ]);
-    assert!(from_vars(10, "token".into(), music_only(), None, &on).is_some());
+    assert!(from_vars(10, "token".into(), music_only(), None, ten(), &on).is_some());
     for (gate, key) in [("0", key.as_str()), ("1", upper.as_str())] {
         let vars = HashMap::from([("TWO_MUSIC_ENABLED", gate), ("MUSIC_CONTROL_HMAC", key)]);
-        assert!(from_vars(10, "token".into(), music_only(), None, &vars).is_none());
+        assert!(from_vars(10, "token".into(), music_only(), None, ten(), &vars).is_none());
     }
 }
 
@@ -1345,7 +1345,10 @@ async fn play_conflicts_and_upstream_failures_keep_their_existing_messages() {
             ("200 OK", r#"{"kind":"pool_busy","channel":"20"}"#),
         ] {
             let (music, served) = serve(status, body.to_owned()).await;
-            assert_eq!(execute(&music, at.clone(), control.clone()).await, expected);
+            assert_eq!(
+                execute(&music, at.clone(), control.clone(), &mut vec![]).await,
+                expected
+            );
             served.await.unwrap();
         }
     }
@@ -1452,7 +1455,7 @@ async fn signed_player_controls_require_acknowledgment_and_match_the_readback_ki
         }
     }
     assert_eq!(
-        execute(&Stalled, at, Control::Skip).await,
+        execute(&Stalled, at, Control::Skip, &mut vec![]).await,
         "Couldn't confirm the skip. Check what's playing before trying again."
     );
 }
@@ -1986,4 +1989,132 @@ async fn live_plays_sign_the_live_flag_and_decode_the_worker_kinds() {
         assert_eq!(body["recording_mbid"], MBID);
         assert_eq!(body["requested_at_ms"], 1_800_000_000_000u64);
     }
+}
+
+fn ten() -> LiveLimit {
+    Arc::new(|_| 10)
+}
+
+fn recording(n: u8) -> String {
+    format!("00000000-0000-4000-8000-00000000000{n}")
+}
+
+fn press(custom_id: &str) -> Interaction {
+    let mut value = serde_json::to_value(interaction(
+        2,
+        "10",
+        "music",
+        json!({"name": "skip", "type": 1}),
+    ))
+    .unwrap();
+    value["type"] = 3.into();
+    value["data"] = json!({"custom_id": custom_id, "component_type": 2});
+    serde_json::from_value(value).unwrap()
+}
+
+#[tokio::test]
+async fn an_unclear_miss_offers_three_buttons_with_exact_matches_first() {
+    let rows = vec![
+        lacks(&recording(1), "Other", "Artist"),
+        lacks(&recording(2), "Song", "One"),
+        lacks(&recording(3), "Song", "Two"),
+        lacks(&recording(4), "Another", "Artist"),
+    ];
+    let fake = Fake(rows, None, Mutex::default());
+    let sub = json!({"name": "play-next", "type": 1, "options": [{"name": "song", "type": 3, "value": "song"}]});
+    let (sent, calls) = reply(fake, Some(20), 2, sub).await;
+    assert_eq!(calls.len(), 1, "nothing is played before a pick");
+    let Some(Component::ActionRow(row)) = sent.data.unwrap().components.unwrap().pop() else {
+        panic!("expected one row of buttons");
+    };
+    let ids: Vec<_> = row
+        .components
+        .iter()
+        .map(|button| match button {
+            Component::Button(button) => button.custom_id.clone().unwrap(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let want = [2, 3, 1].map(|n| format!("twmp:7:n:{}", recording(n)));
+    assert_eq!(ids, want);
+}
+
+#[tokio::test]
+async fn pressing_a_pick_plays_it_live_for_its_member_only() {
+    let owner = MusicCommands {
+        owns: Arc::new(is_pick),
+        ..commands(Arc::new(Fake::default()))
+    };
+    let id = format!("twmp:7:n:{OTHER}");
+    assert!(is_pick(&press(&id)) && !is_pick(&press("other")));
+    let Some(Job::Run(Some(at), control)) = owner.accept(&press(&id), &cache(Some(20))) else {
+        panic!("expected a live play");
+    };
+    assert_eq!(control, Control::LivePlay(OTHER.into(), true));
+    assert_eq!((at.member_id, at.channel_id), (7, 20));
+    assert!(matches!(
+        owner.accept(&press(&id), &cache(None)),
+        Some(Job::Run(None, _))
+    ));
+    for refused in [
+        format!("twmp:8:n:{OTHER}"),
+        format!("twmp:7:x:{OTHER}"),
+        "twmp:7:p:nope".into(),
+        "other".into(),
+    ] {
+        assert!(
+            owner.accept(&press(&refused), &cache(Some(20))).is_none(),
+            "{refused}"
+        );
+    }
+    let kept = commands(Arc::new(Fake::default()));
+    assert!(kept.accept(&press(&id), &cache(Some(20))).is_none());
+}
+
+#[tokio::test]
+async fn live_plays_stop_at_the_daily_limit_and_only_started_plays_count() {
+    let at = Invocation {
+        member_id: 30,
+        ..Invocation::default()
+    };
+    let play = Control::LivePlay(MBID.into(), false);
+    let (mut music, _) = serve("200 OK", r#"{"kind":"not_available"}"#.to_owned()).await;
+    music.live_limit = Arc::new(|_| 1);
+    assert_eq!(
+        music.control(at.clone(), play.clone()).await,
+        Ok(Reply::NotAvailable)
+    );
+    assert_eq!(music.live_today.used(unix_secs(), 30), 0);
+    let (mut music, served) = serve("200 OK", r#"{"kind":"live_started"}"#.to_owned()).await;
+    music.live_limit = Arc::new(|_| 1);
+    assert_eq!(
+        music.control(at.clone(), play.clone()).await,
+        Ok(Reply::LiveStarted)
+    );
+    served.await.unwrap();
+    assert_eq!(music.control(at.clone(), play).await, Ok(Reply::LiveLimit));
+    let tomorrow = (unix_secs() / 86_400 + 1) * 86_400;
+    assert_eq!(
+        music.live_today.used(tomorrow, 30),
+        0,
+        "a new UTC day starts clean"
+    );
+}
+
+#[test]
+fn the_daily_limit_reads_the_hot_setting_and_defaults_to_ten() {
+    use two_bot_core::settings::{live_channel, SettingRow, SettingsSnapshot};
+    let (mut writer, live) = live_channel();
+    assert_eq!(live_daily_limit(None, 10), 10);
+    writer.publish(&SettingsSnapshot {
+        revision: 1,
+        rows: vec![SettingRow {
+            guild_id: "10".into(),
+            key: LIVE_DAILY_LIMIT_KEY.into(),
+            value: json!(3),
+            version: 1,
+        }],
+    });
+    assert_eq!(live_daily_limit(Some(&live), 10), 3);
+    assert_eq!(live_daily_limit(Some(&live), 11), 10);
 }

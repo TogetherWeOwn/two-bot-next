@@ -1216,7 +1216,10 @@ impl CommandRuntime {
     /// between them could leave a member without a reply (retired ID) or with
     /// two (ID reassigned to the dispatcher).
     pub(crate) fn yield_to_music(&self, interaction: &Interaction) -> bool {
-        if !self.music_owns_interaction(interaction) {
+        // A song pick button belongs to `/music` while `/music` is published.
+        let pick = two_bot::music_commands::is_pick(interaction)
+            && self.interactions.router.music_owns_command("music");
+        if !pick && !self.music_owns_interaction(interaction) {
             return false;
         }
         let mut yielded = self

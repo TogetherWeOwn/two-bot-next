@@ -83,6 +83,7 @@
   "TWO_HEALTH_BIND_HOST": "Legacy health listener interface; environment-only network bind.",
   "TWO_HEALTH_PORT": "Legacy health listener port; Container uses LISTEN_ADDR instead.",
   "TWO_INACTIVITY_DAYS": "Inactivity horizon used for community nudges.",
+  "TWO_MUSIC_LIVE_DAILY_LIMIT": "Live plays one member may start per UTC day in TWO Music; 0 turns them off.",
   "TWO_INTERNAL_ACTIONS": "Master gate for website-origin internal actions; never dashboard-writable.",
   "TWO_INTERNAL_ALLOW_ADD_MEMBER": "Capability gate for internal member-add actions.",
   "TWO_INTERNAL_ALLOW_AUTOMATIONS": "Capability gate for internal automation actions.",
