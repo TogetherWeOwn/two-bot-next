@@ -100,6 +100,18 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
         found.unwrap()
     };
     assert!(disabled(&first, "Previous") && !disabled(&first, "Next"));
+    // The song already on top cannot move; the Worker still has room for its Lyrics button.
+    assert!(disabled(&first, "Top 04") && !disabled(&first, "Remove 04"));
+    let rows = [("Row", None); QUEUE_PAGE];
+    card.up_next = &rows;
+    let full = render(&card).body;
+    validate(&full, REVISION);
+    let mut parts_used = 0;
+    walk(&full, 0, &mut |_| parts_used += 1);
+    assert!(parts_used < 40, "{parts_used}");
+    assert!(full["components"][0]["components"]
+        .to_string()
+        .contains("Cover art"));
     card.queue = Some(QueuePage { page: 3, pages: 3 });
     let last = render(&card).body;
     validate(&last, REVISION);
@@ -108,6 +120,16 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
         "the playing row is page one only"
     );
     assert!(!disabled(&last, "Previous") && disabled(&last, "Last page"));
+}
+
+#[test]
+fn only_a_paused_card_counts_down_to_leaving() {
+    let mut card = card(Status::Paused, track(Art::Absent, Source::Queue));
+    card.leaves_at = Some(1_800_000_000);
+    let notice = "<t:1800000000:R> if nobody presses play";
+    assert!(render(&card).body.to_string().contains(notice));
+    card.status = Status::Playing;
+    assert!(!render(&card).body.to_string().contains(notice));
 }
 
 #[test]

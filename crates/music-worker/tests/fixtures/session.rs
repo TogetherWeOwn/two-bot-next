@@ -111,6 +111,43 @@ pub(super) fn post(
     app.clone().oneshot(request)
 }
 
+#[test]
+fn queue_row_buttons_edit_only_the_queue_the_card_showed() {
+    let mut session = queued_session();
+    let track = session.queue.current().unwrap().clone();
+    for requester in 2..9 {
+        session.queue.add(requester, track.clone(), false).unwrap();
+    }
+    session.published_card = Some((7, session.play));
+    session.published_queue = (session.queue.revision(), 1);
+    session.queue_page = Some(2);
+    assert_eq!(
+        session.card_command("7", Action::Remove1).unwrap_err(),
+        StatusCode::PRECONDITION_FAILED,
+        "the card on screen still shows page one"
+    );
+    session.published_queue.1 = 2;
+    let requesters = |s: &Session| s.queue.upcoming_requesters().flatten().collect::<Vec<_>>();
+    // Page two, first row: the fifth waiting song moves to the top.
+    assert!(session.card_command("7", Action::Top1).is_ok());
+    assert_eq!(requesters(&session), [6, 2, 3, 4, 5, 7, 8]);
+    assert_eq!(
+        session.card_command("7", Action::Remove1).unwrap_err(),
+        StatusCode::PRECONDITION_FAILED,
+        "the card still shows the order before the move"
+    );
+    session.published_queue.0 = session.queue.revision();
+    assert!(session.card_command("7", Action::Remove2).is_ok());
+    assert_eq!(requesters(&session), [6, 2, 3, 4, 5, 8]);
+
+    session.paused = true;
+    let leaves = session.card_view().leaves_at.unwrap();
+    let remaining = u128::from(leaves) * 1000 - session.opened_ms;
+    assert!((298_000..=302_000).contains(&remaining), "{remaining}");
+    session.stay_247 = true;
+    assert_eq!(session.card_view().leaves_at, None);
+}
+
 #[tokio::test]
 async fn card_controls_apply_only_to_the_displayed_playback() {
     let shared = Arc::new(shared(queued_session(), String::new()));
@@ -1478,10 +1515,10 @@ async fn card_queue_view_pages_in_place_and_closes() {
     assert_eq!(press("queue_next").await.unwrap().status(), 412);
     assert_eq!(press("queue").await.unwrap().status(), 204);
     assert_eq!(page(), Some((1, 2)));
-    assert_eq!(shared.lock().unwrap().card_view().upcoming.len(), 5);
+    assert_eq!(shared.lock().unwrap().card_view().upcoming.len(), 4);
     assert_eq!(press("queue_next").await.unwrap().status(), 204);
     assert_eq!(page(), Some((2, 2)));
-    assert_eq!(shared.lock().unwrap().card_view().upcoming.len(), 2);
+    assert_eq!(shared.lock().unwrap().card_view().upcoming.len(), 3);
     press("queue_next").await.unwrap();
     assert_eq!(page(), Some((2, 2)));
     assert_eq!(press("queue_prev").await.unwrap().status(), 204);

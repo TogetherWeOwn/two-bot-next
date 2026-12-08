@@ -32,9 +32,35 @@ pub enum Action {
     SeekBack,
     SeekForward,
     Favorite,
+    /// The queue view's buttons, numbered by row on the open page.
+    Top1,
+    Top2,
+    Top3,
+    Top4,
+    Remove1,
+    Remove2,
+    Remove3,
+    Remove4,
 }
 
-const ACTIONS: [(&str, Action); 17] = [
+impl Action {
+    /// `(to top, row)` for a queue row button.
+    pub fn queue_row(self) -> Option<(bool, usize)> {
+        Some(match self {
+            Self::Top1 => (true, 0),
+            Self::Top2 => (true, 1),
+            Self::Top3 => (true, 2),
+            Self::Top4 => (true, 3),
+            Self::Remove1 => (false, 0),
+            Self::Remove2 => (false, 1),
+            Self::Remove3 => (false, 2),
+            Self::Remove4 => (false, 3),
+            _ => return None,
+        })
+    }
+}
+
+const ACTIONS: [(&str, Action); 25] = [
     ("previous", Action::Previous),
     ("play", Action::Play),
     ("pause", Action::Pause),
@@ -52,6 +78,14 @@ const ACTIONS: [(&str, Action); 17] = [
     ("seek_back", Action::SeekBack),
     ("seek_forward", Action::SeekForward),
     ("favorite", Action::Favorite),
+    ("top1", Action::Top1),
+    ("top2", Action::Top2),
+    ("top3", Action::Top3),
+    ("top4", Action::Top4),
+    ("remove1", Action::Remove1),
+    ("remove2", Action::Remove2),
+    ("remove3", Action::Remove3),
+    ("remove4", Action::Remove4),
 ];
 
 /// A fresh random marker for one session's card. Record it durably with the lease before the

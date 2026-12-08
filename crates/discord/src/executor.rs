@@ -4298,6 +4298,15 @@ impl ActionExecutor {
                         .command_identities
                         .replace_guild(application_id, guild_id, &published)
                         .map_err(|error| DiscordError::Unavailable(error.to_owned()))?;
+                    // From Discord's receipt: what members can run, checkable without a token.
+                    let music = published.iter().find(|command| command.name == "music");
+                    let subcommands = music.map_or(&[][..], |command| &command.options);
+                    tracing::info!(
+                        msg = "command_registry_published",
+                        count = published.len(),
+                        music_subcommands = subcommands.len(),
+                        music_lyrics = subcommands.iter().any(|option| option.name == "lyrics"),
+                    );
                     return Ok(());
                 }
                 429 => {

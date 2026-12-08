@@ -13,7 +13,8 @@ const DARK_SURFACE: [u8; 3] = [0x31, 0x33, 0x38];
 const COMPONENTS_V2: u32 = 1 << 15;
 pub const UP_NEXT: usize = 3;
 /// Songs per page of the in-place queue view.
-pub const QUEUE_PAGE: usize = 5;
+/// Four rows with their buttons stay inside Discord's 40-component limit.
+pub const QUEUE_PAGE: usize = 4;
 const TEXT_CHARS: usize = 100;
 const IDLE: &str = "Queue something with `/music play`.";
 pub const REFUSED: &str =
@@ -99,6 +100,8 @@ pub struct Card<'a> {
     pub accent: Accent,
     pub track: Option<Track<'a>>,
     pub position: Duration,
+    /// Unix seconds when a member's pause ends the session; the client counts down.
+    pub leaves_at: Option<u64>,
     /// The voice channel the player is in, shown as a mention.
     pub channel: Option<u64>,
     /// This session's song count, starting at one.
@@ -132,6 +135,7 @@ pub fn render(card: &Card) -> Rendered {
         Status::Paused | Status::Stopped => IDLE_ACCENT,
     };
     let mut parts = vec![text(&status_line(card))];
+    let mut cover = None;
     match &card.track {
         None => parts.push(text(if card.refused { REFUSED } else { IDLE })),
         Some(track) => {
@@ -153,6 +157,7 @@ pub fn render(card: &Card) -> Rendered {
                     None
                 }
             };
+            cover = image;
             match image {
                 Some(url) => parts.push(section(details, url)),
                 None => parts.extend(details),
@@ -161,7 +166,15 @@ pub fn render(card: &Card) -> Rendered {
     }
     let queue = card.queue.filter(|_| card.track.is_some());
     if let (Some(page), Some(track)) = (queue, &card.track) {
-        return render_queue(card, page, track, accent, art_contract_failure);
+        return render_queue(card, page, track, cover, accent, art_contract_failure);
+    }
+    if let (Some(at), Status::Paused) = (card.leaves_at, card.status) {
+        let room = card
+            .channel
+            .map_or_else(|| "the voice channel".to_owned(), |id| format!("<#{id}>"));
+        parts.push(text(&format!(
+            "⏸ Paused. Leaves {room} <t:{at}:R> if nobody presses play."
+        )));
     }
     if !card.up_next.is_empty() {
         let titles = card.up_next.iter().take(UP_NEXT).enumerate();
@@ -193,6 +206,7 @@ fn render_queue(
     card: &Card,
     page: QueuePage,
     track: &Track,
+    cover: Option<&str>,
     accent: u32,
     art_contract_failure: bool,
 ) -> Rendered {
@@ -219,7 +233,7 @@ fn render_queue(
     }
     tag += &format!(" · page {}/{}", page.page, page.pages);
     let start = card.song + 1 + ((page.page - 1) * QUEUE_PAGE) as u64;
-    let mut lines = Vec::new();
+    let mut current = None;
     if page.page == 1 {
         let artists = clean(track.artists);
         let by = if artists.is_empty() {
@@ -227,18 +241,15 @@ fn render_queue(
         } else {
             format!(" — {artists}")
         };
-        lines.push(format!(
-            "`{:02}` ▶ **{}**{by}",
-            card.song,
-            clean(track.title)
-        ));
+        let title = clean(track.title);
+        current = Some(text(&format!("`{:02}` ▶ **{title}**{by}", card.song)));
     }
-    lines.extend(
-        card.up_next
-            .iter()
-            .enumerate()
-            .map(|(i, row)| up_next_row(start + i as u64, row)),
-    );
+    let lines: Vec<_> = card
+        .up_next
+        .iter()
+        .enumerate()
+        .map(|(i, row)| up_next_row(start + i as u64, row))
+        .collect();
     let mut parts = vec![
         json!({"type": 1, "components": [manage]}),
         json!({"type": 1, "components": [
@@ -250,7 +261,24 @@ fn render_queue(
         json!({"type": 14}),
         text(&tag),
     ];
-    parts.push(text(&lines.join("\n")));
+    parts.extend(current.map(|line| match cover {
+        Some(url) => section(vec![line], url),
+        None => line,
+    }));
+    if !lines.is_empty() {
+        parts.push(text(&lines.join("\n")));
+        // One button per listed song in each row, numbered like the list.
+        for (action, label) in [("top", "Top"), ("remove", "Remove")] {
+            let buttons: Vec<_> = (0..lines.len().min(QUEUE_PAGE))
+                .map(|row| {
+                    let number = format!("{label} {:02}", start + row as u64);
+                    let already = action == "top" && first && row == 0;
+                    nav(&format!("{action}{}", row + 1), &number, already)
+                })
+                .collect();
+            parts.push(json!({"type": 1, "components": buttons}));
+        }
+    }
     parts.push(json!({"type": 14}));
     parts.extend(controls(card));
     Rendered {

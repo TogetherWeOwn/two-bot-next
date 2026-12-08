@@ -49,6 +49,7 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         accent: Accent::default(),
         track,
         position: Duration::from_secs(154),
+        leaves_at: None,
         channel: Some(481_516_234_000_000_001),
         song: 3,
         more: 7,

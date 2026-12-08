@@ -90,6 +90,10 @@ pub struct View {
     pub terminal: bool,
     pub play: u64,
     pub seeks: u64,
+    pub queue_revision: u64,
+    pub row_edits: u64,
+    /// Unix seconds when a paused session leaves.
+    pub leaves_at: Option<u64>,
     /// Visible rows with the member who requested each.
     pub upcoming: Vec<(Queued, Option<u64>)>,
     /// What each `upcoming` row shows until NNTune can describe it.
@@ -110,6 +114,8 @@ impl View {
     fn same_playback(&self, other: &Self) -> bool {
         self.play == other.play
             && self.seeks == other.seeks
+            && self.row_edits == other.row_edits
+            && self.leaves_at == other.leaves_at
             && self.queue_page.map(|(page, _)| page) == other.queue_page.map(|(page, _)| page)
             && self.status == other.status
             && self.fetching == other.fetching
@@ -223,6 +229,7 @@ fn payload(
         accent,
         track,
         position: view.position,
+        leaves_at: view.leaves_at,
         channel: config.channel.map(NonZeroU64::get),
         song: view.play,
         more: view.queued.saturating_sub(upcoming.len()),
@@ -337,7 +344,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
     config: Arc<CardConfig>,
     client: Arc<Client>,
     view: impl Fn() -> Option<View>,
-    send: impl Fn(Value, u64, u64) -> F,
+    send: impl Fn(Value, u64, (u64, (u64, usize))) -> F,
 ) {
     let mut posted: Option<PostedCard> = None;
     let mut metadata = HashMap::new();
@@ -426,6 +433,9 @@ pub async fn publish<F: Future<Output = Delivery>>(
                     last.needs_prompt_edit(&current, accent)
                         || (now >= last.queue_edit_at
                             && (current.upcoming != last.view.upcoming
+                                // Row buttons only act on the queue they were drawn from.
+                                || (current.queue_page.is_some()
+                                    && current.queue_revision != last.view.queue_revision)
                                 || current.queued != last.view.queued
                                 || metadata_changed))
                 })
@@ -438,7 +448,9 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 );
                 // Only the refusal notice creates a card for a terminal view.
                 update["create"] = json!(create && (!current.terminal || refused));
-                let delivery = send(update, revision, current.play).await;
+                let page = current.queue_page.map_or(0, |(page, _)| page);
+                let shown = (current.play, (current.queue_revision, page));
+                let delivery = send(update, revision, shown).await;
                 if current.terminal {
                     return;
                 }
@@ -514,6 +526,9 @@ async fn refusal_before_the_first_card_posts_one_notice_card() {
             terminal: true,
             play: 0,
             seeks: 0,
+            queue_revision: 0,
+            row_edits: 0,
+            leaves_at: None,
             queued: 0,
             queue_page: None,
             opened_ms: 0,
@@ -629,6 +644,9 @@ async fn playback_edits(
                 position: Duration::from_secs(34),
                 play: 1,
                 seeks: 0,
+                queue_revision: 0,
+                row_edits: 0,
+                leaves_at: None,
                 queued: usize::from(updated),
                 queue_page: None,
                 track: (!terminal).then(|| Queued {
@@ -803,6 +821,9 @@ mod edit_budget_tests {
             terminal: false,
             play: 1,
             seeks: 0,
+            queue_revision: 0,
+            row_edits: 0,
+            leaves_at: None,
             queued: usize::from(upcoming.is_some()),
             queue_page: None,
             upcoming: upcoming.into_iter().map(|id| (track(id), None)).collect(),
@@ -982,13 +1003,13 @@ mod edit_budget_tests {
         let (attempt_at, revision, play, rejected) = &sent[1];
         assert_eq!(
             (*attempt_at, *revision, *play),
-            (Duration::from_millis(500), 2, 1)
+            (Duration::from_millis(500), 2, (1, (0, 0)))
         );
         assert!(rejected["body"].to_string().contains("Queue alpha"));
         let (retried_at, revision, play, retried) = &sent[2];
         assert_eq!(
             (*retried_at, *revision, *play),
-            (Duration::from_millis(2_500), 3, 1)
+            (Duration::from_millis(2_500), 3, (1, (0, 0)))
         );
         assert_eq!(retried["create"], json!(false));
         let body = retried["body"].to_string();
