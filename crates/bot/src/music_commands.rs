@@ -1367,17 +1367,17 @@ fn history_recordings(rows: Vec<music_history::HistoryEntry>) -> Vec<String> {
         .collect()
 }
 
-/// A playable song's choice plays it; one NNTune lacks is a "Request:" choice, offered only where asked.
+/// A song's choice plays it; one NNTune lacks plays live, and is offered only where asked.
 fn choice(song: Song, requestable: bool) -> Option<CommandOptionChoice> {
     if !is_mbid(&song.mbid) || song.title.trim().is_empty() || !(song.available || requestable) {
         return None;
     }
-    let (prefix, value) = if song.available {
-        ("", song.mbid)
+    let value = if song.available {
+        song.mbid
     } else {
-        ("", format!("{REQUEST_PREFIX}{}", song.mbid))
+        format!("{REQUEST_PREFIX}{}", song.mbid)
     };
-    let name: String = format!("{prefix}{} — {}", song.title, song.artist)
+    let name: String = format!("{} — {}", song.title, song.artist)
         .chars()
         .take(100)
         .collect();

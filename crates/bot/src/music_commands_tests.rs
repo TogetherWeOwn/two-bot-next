@@ -665,7 +665,7 @@ async fn said_to(music: Arc<dyn MusicControl>, kind: u8, name: &str, song: &str)
 }
 
 #[tokio::test]
-async fn autocomplete_offers_a_request_for_songs_nntune_lacks_only_where_asked() {
+async fn autocomplete_offers_songs_nntune_lacks_only_where_asked() {
     let songs = vec![song(MBID, "Have"), missing(OTHER, "Lack")];
     let asks = || {
         Arc::new(Asks(
