@@ -2771,6 +2771,7 @@ mod tests {
         })
     }
 
+    use crate::settings::{classify_key, SETTING_CLASSES};
     use std::sync::OnceLock;
 
     // Public cross-implementation fixtures, not runtime caller credentials.

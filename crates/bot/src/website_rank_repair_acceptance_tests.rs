@@ -948,3 +948,55 @@ async fn refused_identity_still_sends_no_put() {
         .await
         .expect("drop disposable test database");
 }
+
+const NESTED_PAIR: &[&str] = &["11", "12"];
+
+fn assert_audit_reason(requests: &[RestRequest]) {
+    for request in requests.iter().filter(|request| request.method == "PUT") {
+        let reason = request.header("x-audit-log-reason").and_then(decode_reason);
+        assert_eq!(
+            reason.as_deref(),
+            Some(RANK_SELF_HEAL_AUDIT_REASON),
+            "repair grant carries the exact audit reason: {request:?}"
+        );
+    }
+}
+
+async fn rank_table(pool: &PgPool, guild: &str) -> Vec<(String, i32, i32, String)> {
+    sqlx::query_as::<_, (String, i32, i32, String)>(
+        "SELECT rank_key, member_count, holders_count, snapshot_at FROM rank_snapshots WHERE guild_id=$1 ORDER BY rank_key",
+    )
+    .bind(guild)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn member_table(pool: &PgPool, guild: &str) -> Vec<(String, Option<String>)> {
+    sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT member_id, rank_key FROM member_ranks WHERE guild_id=$1 ORDER BY member_id",
+    )
+    .bind(guild)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Twilight percent-encodes `X-Audit-Log-Reason` on the wire, so assertions
+/// decode the captured header first.
+fn decode_reason(header: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    let input = header.as_bytes();
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%' {
+            let hex = header.get(i + 1..i + 3)?;
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            bytes.push(input[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}

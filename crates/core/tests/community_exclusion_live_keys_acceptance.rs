@@ -58,7 +58,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use two_bot_core::settings::{
-    live_channel, validate_write, SettingRow, SettingsSnapshot, WriteRefusal,
+    classify_key, is_storable_key, live_channel, validate_write, SettingClass, SettingRow,
+    SettingsSnapshot, WriteRefusal, HOT_WIRED,
 };
 use two_bot_core::{
     classify, ClassifierConfig, ClassifyInput, FactsSink, MemberJoinFact, MessageFact,
