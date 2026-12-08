@@ -25,6 +25,7 @@ use two_bot_core::{
         PanelMode, SafeRefusal, SelfRoleGates, SelfRolePanel, SettledOutcome,
     },
     settings::{to_env_string, LiveSettings, SettingsCache},
+    TWO_GUILD_ID,
 };
 use two_bot_cutover::self_role_store::SelfRoleStore;
 use two_bot_discord::ActionExecutor;
@@ -40,22 +41,56 @@ use crate::{
 pub(crate) const RECOVERY_JOB_NAME: &str = "self_role_recovery";
 const BOOT_IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The approved activation scope: only the pinned TWO Staging guild.
+/// Staging-only scope shared with the member and event services.
 pub(crate) fn staging_allowlist() -> HashSet<String> {
     HashSet::from([TWO_STAGING_GUILD_ID.to_owned()])
 }
 
+struct HomePilot {
+    channel_id: &'static str,
+    message_id: &'static str,
+    role_id: &'static str,
+}
+
+// Set these pins once the dedicated Discord role and panel have been provisioned.
+const HOME_PILOT: Option<HomePilot> = None;
+
+fn catalogue_allowed(
+    guild: &str,
+    panels: &[SelfRolePanel],
+    staging_allowlist: &HashSet<String>,
+    home_pilot: Option<&HomePilot>,
+) -> bool {
+    if guild != TWO_GUILD_ID {
+        return !panels.is_empty() && staging_allowlist.contains(guild);
+    }
+    let (Some(pilot), [panel]) = (home_pilot, panels) else {
+        return false;
+    };
+    let [option] = panel.options.as_slice() else {
+        return false;
+    };
+    panel.id == "community-announcements"
+        && panel.channel_id == pilot.channel_id
+        && panel.message_id == pilot.message_id
+        && panel.mode == PanelMode::Reaction
+        && !panel.exclusive
+        && !panel.color
+        && option.role_id == pilot.role_id
+        && option.role_id != guild
+        && option.permissions == "0"
+        && option.emoji.as_deref() == Some("🔔")
+}
+
 /// The panel catalogue key served from the live settings snapshot. Service
 /// existence stays boot-gated (an empty boot catalogue builds no service);
-/// every dispatch and recovery sweep re-resolves the catalogue, so a stored
-/// catalogue replaces the boot one within one poll while enabling from a
-/// boot-empty deployment needs a restart.
+/// every staging dispatch and recovery sweep re-resolves the catalogue from
+/// live settings. The home pilot uses its protected boot catalogue.
 pub(crate) const PANELS_KEY: &str = "TWO_SELF_ROLE_PANELS";
 
-/// Effective panel catalogue: the live snapshot wins over the boot catalogue,
-/// an absent or unparsable row falls back to boot (a bypassed write guard
-/// must not blank live pickers). A stored empty array resolves to no panels.
-/// Pure for tests via `live`.
+/// A staging snapshot overrides the boot catalogue. An absent or unparsable
+/// row falls back to boot, and a stored empty array resolves to no panels.
+/// The home pilot always uses the boot catalogue.
 pub(crate) fn live_panels_with(
     guild: &str,
     boot: &[SelfRolePanel],
@@ -70,6 +105,9 @@ fn panels_from_snapshot(
     boot: &[SelfRolePanel],
     snapshot: Option<&SettingsCache>,
 ) -> Vec<SelfRolePanel> {
+    if guild == TWO_GUILD_ID {
+        return boot.to_vec();
+    }
     let Some(live) = snapshot else {
         return boot.to_vec();
     };
@@ -129,18 +167,21 @@ pub(crate) struct SelfRoleService {
 }
 
 impl SelfRoleService {
-    /// The caller supplies its approved STAGING allowlist, never event input.
-    /// Empty/denied catalogues do not create a service or register a surface.
+    /// Fixture constructor for the staging catalogue and allowlist.
+    #[cfg(test)]
     pub fn new(
         runtime: SelfRoleRuntime,
         gates: SelfRoleGates,
         staging_allowlist: &HashSet<String>,
     ) -> Option<Self> {
-        if gates.panels.is_empty()
-            || !staging_allowlist.contains(&runtime.guild_id)
-            || !is_snowflake(&runtime.guild_id)
-            || !is_snowflake(&runtime.bot_id)
-        {
+        if !catalogue_allowed(&runtime.guild_id, &gates.panels, staging_allowlist, None) {
+            return None;
+        }
+        Self::from_validated_catalogue(runtime, gates)
+    }
+
+    fn from_validated_catalogue(runtime: SelfRoleRuntime, gates: SelfRoleGates) -> Option<Self> {
+        if !is_snowflake(&runtime.guild_id) || !is_snowflake(&runtime.bot_id) {
             return None;
         }
         Some(Self {
@@ -183,21 +224,26 @@ impl SelfRoleService {
             executor,
             guild_id,
             &staging_allowlist(),
+            HOME_PILOT.as_ref(),
         )
         .await
     }
 
     /// Allowlist and catalogue gates run before the one bot-identity read.
     /// A failed or slow read parks the feature instead of guessing an identity.
-    pub(crate) async fn boot(
+    async fn boot(
         gates: SelfRoleGates,
         store: SelfRoleStore,
         executor: ActionExecutor,
         guild_id: u64,
         staging_allowlist: &HashSet<String>,
+        home_pilot: Option<&HomePilot>,
     ) -> Option<Arc<Self>> {
         let guild_id = guild_id.to_string();
-        if gates.panels.is_empty() || !staging_allowlist.contains(&guild_id) {
+        if !catalogue_allowed(&guild_id, &gates.panels, staging_allowlist, home_pilot) {
+            if guild_id == TWO_GUILD_ID && !gates.panels.is_empty() {
+                warn!("home self-role catalogue does not match pilot pins; self-roles disabled");
+            }
             return None;
         }
         let bot_id =
@@ -215,7 +261,11 @@ impl SelfRoleService {
             guild_id,
             bot_id,
         };
-        Self::new(runtime, gates, staging_allowlist).map(Arc::new)
+        let service = Self::from_validated_catalogue(runtime, gates)?;
+        if service.runtime.guild_id == TWO_GUILD_ID {
+            tracing::info!(dry_run = service.dry_run, "home self-role pilot configured");
+        }
+        Some(Arc::new(service))
     }
 
     /// Test-only per-instance live reader: real component, reaction and
@@ -446,23 +496,29 @@ impl SelfRoleService {
     }
 
     pub async fn handle(&self, input: &SelfRoleInput) -> SelfRoleResult {
-        // Pin the catalogue and revision together. The store rechecks this
-        // revision under the settings writer lock before creating durable work.
-        let snapshot = self.live_source().map(|live| live.snapshot());
+        let home_pilot = self.runtime.guild_id == TWO_GUILD_ID;
+        let snapshot = if home_pilot {
+            None
+        } else {
+            self.live_source().map(|live| live.snapshot())
+        };
         let panels =
             panels_from_snapshot(&self.runtime.guild_id, &self.panels, snapshot.as_deref());
         if !panels.contains(&input.panel) {
             return SelfRoleResult::Ignored;
         }
-        let revision = snapshot.as_ref().map_or(0, |snapshot| snapshot.revision());
-        self.handle_admission(
+        let admission = if home_pilot {
+            // The protected boot catalogue has no live settings revision.
+            self.runtime.prepare(&input.request, &input.panel).await
+        } else {
+            // Recheck the staging catalogue's revision under the settings writer lock.
+            let revision = snapshot.as_ref().map_or(0, |snapshot| snapshot.revision());
             self.runtime
                 .prepare_at_revision(&input.request, &input.panel, revision)
-                .await,
-            &input.panel,
-            &input.request.event_id,
-        )
-        .await
+                .await
+        };
+        self.handle_admission(admission, &input.panel, &input.request.event_id)
+            .await
     }
 
     /// Await the sweep inside the existing supervisor's attempt, not a detached

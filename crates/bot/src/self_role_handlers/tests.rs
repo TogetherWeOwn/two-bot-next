@@ -346,7 +346,7 @@ async fn boot_checks_catalogue_and_staging_guild_before_one_identity_read() {
         dry_run: false,
     };
     assert!(
-        SelfRoleService::boot(empty, lazy_store(), executor(), GUILD, &allowlist)
+        SelfRoleService::boot(empty, lazy_store(), executor(), GUILD, &allowlist, None)
             .await
             .is_none()
     );
@@ -356,7 +356,8 @@ async fn boot_checks_catalogue_and_staging_guild_before_one_identity_read() {
         lazy_store(),
         executor(),
         denied,
-        &allowlist
+        &allowlist,
+        None,
     )
     .await
     .is_none());
@@ -368,6 +369,7 @@ async fn boot_checks_catalogue_and_staging_guild_before_one_identity_read() {
         executor(),
         GUILD,
         &allowlist,
+        None,
     )
     .await
     .expect("approved staging catalogue");
@@ -394,12 +396,206 @@ async fn boot_parks_without_a_verified_bot_identity() {
             lazy_store(),
             executor,
             GUILD,
-            &allowlist
+            &allowlist,
+            None,
         )
         .await
         .is_none());
         assert_eq!(mock.requests().len(), 1);
     }
+}
+
+const FIXTURE_PILOT: HomePilot = HomePilot {
+    channel_id: "100000000000000007",
+    message_id: "100000000000000008",
+    role_id: "100000000000000004",
+};
+
+fn pilot_gates() -> SelfRoleGates {
+    let mut gates = gates(PanelMode::Reaction);
+    let panel = &mut gates.panels[0];
+    panel.id = "community-announcements".into();
+    panel.exclusive = false;
+    panel.options[0].emoji = Some("🔔".into());
+    gates
+}
+
+#[test]
+fn home_catalogue_requires_exact_pilot_scope() {
+    let allows = |gates: &SelfRoleGates, pins| {
+        catalogue_allowed(TWO_GUILD_ID, &gates.panels, &staging_allowlist(), pins)
+    };
+    let gates = pilot_gates();
+    assert!(allows(&gates, Some(&FIXTURE_PILOT)));
+    assert!(!allows(&gates, None));
+
+    let mismatches: [fn(&mut SelfRolePanel); 10] = [
+        |panel| panel.id.push_str("-other"),
+        |panel| panel.channel_id = "100000000000000009".into(),
+        |panel| panel.message_id = "100000000000000009".into(),
+        |panel| panel.mode = PanelMode::Button,
+        |panel| panel.exclusive = true,
+        |panel| panel.color = true,
+        |panel| panel.options[0].role_id = "100000000000000009".into(),
+        |panel| panel.options[0].permissions = "1024".into(),
+        |panel| panel.options[0].emoji = Some("✅".into()),
+        |panel| panel.options.push(panel.options[0].clone()),
+    ];
+    for change in mismatches {
+        let mut wrong = gates.clone();
+        change(&mut wrong.panels[0]);
+        assert!(!allows(&wrong, Some(&FIXTURE_PILOT)), "{wrong:?}");
+    }
+    let everyone = HomePilot {
+        role_id: TWO_GUILD_ID,
+        ..FIXTURE_PILOT
+    };
+    let mut wrong = gates.clone();
+    wrong.panels[0].options[0].role_id = TWO_GUILD_ID.into();
+    assert!(!allows(&wrong, Some(&everyone)));
+    let mut wrong = gates;
+    wrong.panels.push(wrong.panels[0].clone());
+    assert!(!allows(&wrong, Some(&FIXTURE_PILOT)));
+}
+
+#[tokio::test]
+async fn home_pilot_accepts_only_pinned_reactions_despite_live_catalogue() {
+    let mock = MockRest::start(
+        vec![],
+        ScriptedResponse::json(200, json!({"id": BOT.to_string(), "bot": true})),
+    )
+    .await;
+    let executor =
+        || ActionExecutor::with_proxy("fixture-token".into(), Some(mock.origin())).unwrap();
+    let guild_id = TWO_GUILD_ID.parse().unwrap();
+    let staging = staging_allowlist();
+    assert!(SelfRoleService::boot(
+        pilot_gates(),
+        lazy_store(),
+        executor(),
+        guild_id,
+        &staging,
+        None,
+    )
+    .await
+    .is_none());
+    assert!(mock.requests().is_empty());
+    let service = SelfRoleService::boot(
+        pilot_gates(),
+        lazy_store(),
+        executor(),
+        guild_id,
+        &staging,
+        Some(&FIXTURE_PILOT),
+    )
+    .await
+    .expect("pinned home catalogue");
+    assert_eq!(mock.requests().len(), 1);
+
+    let (mut writer, live) = live_channel();
+    writer.publish(&SettingsSnapshot {
+        revision: 1,
+        rows: vec![SettingRow {
+            guild_id: TWO_GUILD_ID.into(),
+            key: PANELS_KEY.into(),
+            value: live_catalogue(),
+            version: 1,
+        }],
+    });
+    service.set_live_settings(live);
+    let mut event = reaction();
+    event.guild_id = Some(Id::new(guild_id));
+    event.emoji = EmojiReactionType::Unicode {
+        name: "🔔".into()
+    };
+    for remove in [false, true] {
+        let input = service
+            .reaction_input(&event, remove)
+            .expect("pinned reaction");
+        assert_eq!(input.panel.options[0].role_id, FIXTURE_PILOT.role_id);
+        assert!(
+            matches!(input.request.selection, Selection::Reaction { remove: selected, .. } if selected == remove)
+        );
+    }
+    let mismatches: [fn(&mut GatewayReaction); 5] = [
+        |event| event.guild_id = Some(Id::new(GUILD)),
+        |event| event.channel_id = Id::new(CHANNEL + 1),
+        |event| event.message_id = Id::new(MESSAGE + 1),
+        |event| event.emoji = EmojiReactionType::Unicode { name: "✅".into() },
+        |event| event.user_id = Id::new(BOT),
+    ];
+    for change in mismatches {
+        let mut wrong = event.clone();
+        change(&mut wrong);
+        assert!(service.reaction_input(&wrong, false).is_none());
+        assert!(service.reaction_input(&wrong, true).is_none());
+    }
+    let mut input = service
+        .reaction_input(&event, false)
+        .expect("pinned reaction");
+    input.panel.options[0].role_id = "222222222222222222".into();
+    assert_eq!(service.handle(&input).await, SelfRoleResult::Ignored);
+    assert_eq!(mock.requests().len(), 1);
+}
+
+pub(crate) async fn home_pilot_admits_with_a_stale_settings_revision(
+    pool: &PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mock = MockRest::start(
+        vec![ScriptedResponse::json(
+            200,
+            json!({"id": BOT.to_string(), "bot": true}),
+        )],
+        ScriptedResponse::status(404),
+    )
+    .await;
+    let executor = ActionExecutor::with_proxy("fixture-token".into(), Some(mock.origin()))?;
+    let guild_id = TWO_GUILD_ID.parse()?;
+    let service = SelfRoleService::boot(
+        pilot_gates(),
+        SelfRoleStore::new(pool.clone()),
+        executor,
+        guild_id,
+        &staging_allowlist(),
+        Some(&FIXTURE_PILOT),
+    )
+    .await
+    .expect("pinned home catalogue");
+    let (mut writer, live) = live_channel();
+    writer.publish(&SettingsSnapshot {
+        revision: 1,
+        rows: vec![],
+    });
+    service.set_live_settings(live);
+    sqlx::query("UPDATE guild_settings_revision SET revision = 2 WHERE singleton = TRUE")
+        .execute(pool)
+        .await?;
+
+    let mut event = reaction();
+    event.guild_id = Some(Id::new(guild_id));
+    event.emoji = EmojiReactionType::Unicode {
+        name: "🔔".into()
+    };
+    let input = service
+        .reaction_input(&event, false)
+        .expect("pinned reaction");
+    // The audit must exist even though the settings cache is behind. The mock
+    // refuses the source message read, so this fixture issues no role writes.
+    assert_eq!(service.handle(&input).await, SelfRoleResult::Pending);
+    let (stored_guild, stored_role): (String, String) =
+        sqlx::query_as("SELECT guild_id, role_id FROM self_role_audit WHERE event_id = $1")
+            .bind(&input.request.event_id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(stored_guild, TWO_GUILD_ID);
+    assert_eq!(stored_role, FIXTURE_PILOT.role_id);
+    assert_eq!(mock.requests().len(), 2);
+    assert_eq!(
+        mock.requests()[1].path,
+        format!("/api/v10/channels/{CHANNEL}/messages/{MESSAGE}")
+    );
+    mock.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]
