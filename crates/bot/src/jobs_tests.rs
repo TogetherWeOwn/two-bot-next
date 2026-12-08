@@ -362,7 +362,8 @@ async fn shutdown_while_waiting_for_status_lock_never_starts_an_attempt() {
 
 /// Covers every registered supervisor name with an independent metrics label:
 /// website/community, audit, scheduled-message, feed, self-role recovery,
-/// the member unban sweep and automod expiry.
+/// the member unban sweep, automod expiry, retention, event social and the
+/// two giveaway tickers.
 #[tokio::test(start_paused = true)]
 async fn every_registered_job_reports_success_in_seconds() {
     let names: Vec<_> = crate::website_jobs::NAMES
@@ -375,7 +376,13 @@ async fn every_registered_job_reports_success_in_seconds() {
             crate::self_role_handlers::RECOVERY_JOB_NAME,
         ])
         .chain(crate::member_runtime::NAMES)
-        .chain([crate::automod_gateway::JOB_NAME])
+        .chain([
+            crate::automod_gateway::JOB_NAME,
+            crate::retention_jobs::NAME,
+            crate::event_social::NAME,
+            crate::giveaway_runtime::REFRESH_JOB,
+            crate::giveaway_runtime::DRAW_JOB,
+        ])
         .collect();
     let status = statuses(&names, false);
     let metrics = Arc::new(Metrics::default());

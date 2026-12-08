@@ -49,8 +49,8 @@ const EXIT_USAGE = 2;
 const EXIT_GATE = 1;
 // Intake cap mirrors the Worker scrape (MAX_METRICS_BODY_BYTES in
 // wrangler/src/index.ts) and the MCP container reads: every sibling
-// reader refuses expositions over 64 KiB.
-const MAX_EXPOSITION_BYTES = 64 * 1024;
+// reader refuses expositions over 128 KiB.
+const MAX_EXPOSITION_BYTES = 128 * 1024;
 // Closed failure vocabulary. Every refusal carries one of these codes plus
 // its fixed next action; receipts and console text never carry remote
 // bodies, URL credentials, the bearer or exception messages.

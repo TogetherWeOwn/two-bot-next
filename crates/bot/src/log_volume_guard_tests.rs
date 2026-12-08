@@ -144,7 +144,7 @@ struct JobCap {
 
 /// One row per `metrics::JOBS` entry, in the same order. The hourly
 /// presence probe parks first; the durable checkpoint marker never sheds.
-const JOB_CAPS: [JobCap; 18] = [
+const JOB_CAPS: [JobCap; 22] = [
     JobCap {
         job: "invite_snapshot",
         shed_order: None,
@@ -211,6 +211,22 @@ const JOB_CAPS: [JobCap; 18] = [
     },
     JobCap {
         job: "voice_heat",
+        shed_order: None,
+    },
+    JobCap {
+        job: "retention",
+        shed_order: None,
+    },
+    JobCap {
+        job: "event_social",
+        shed_order: None,
+    },
+    JobCap {
+        job: "giveaway_countdown",
+        shed_order: None,
+    },
+    JobCap {
+        job: "giveaway_draw",
         shed_order: None,
     },
     JobCap {
@@ -548,6 +564,10 @@ fn job_caps_cover_every_job_label_and_presence_sheds_first() {
                         | "automod_expiry"
                         | "lfg_sweep"
                         | "voice_heat"
+                        | "retention"
+                        | "event_social"
+                        | "giveaway_countdown"
+                        | "giveaway_draw"
                         | "other"
                 ),
                 "{} never sheds; shed it only through its feature flag, not the log guard",
@@ -704,7 +724,7 @@ fn exposition_series_count_matches_the_cardinality_budget() {
         30,
         "route family changed the budget"
     );
-    assert_eq!(metrics::JOBS.len(), 18, "job family changed the budget");
+    assert_eq!(metrics::JOBS.len(), 22, "job family changed the budget");
     assert_eq!(
         metrics::PREFIX_TRIGGER_REFUSED_REASONS.len(),
         2,
@@ -778,7 +798,7 @@ fn exposition_series_count_matches_the_cardinality_budget() {
     assert_eq!(type_headers, 97, "rendered TYPE family count changed");
     let series = text.lines().filter(|line| !line.starts_with('#')).count();
     assert_eq!(
-        series, 868,
+        series, 912,
         "cold-start exposition changed; update the per-family counts in docs/log-volume-guard.md"
     );
 }

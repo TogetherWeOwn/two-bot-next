@@ -118,9 +118,12 @@ async fn fetch_scrape_text(app: &Router) -> String {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 65_536)
-        .await
-        .unwrap();
+    let bytes = axum::body::to_bytes(
+        response.into_body(),
+        crate::metrics_http::MAX_TEST_SCRAPE_BYTES,
+    )
+    .await
+    .unwrap();
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 

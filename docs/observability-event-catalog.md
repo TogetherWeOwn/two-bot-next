@@ -366,7 +366,7 @@ Each label owns independent `two_bot_job_runs_total{job,outcome}`,
 `two_bot_job_consecutive_failures{job}` and
 `two_bot_job_last_error_class{job,class}` series (see the job allowlist
 `JOBS` in `metrics.rs`). Success in one label never clears another label's
-streak. The first four labels below have no `JOB_INTERVAL_SECONDS` cadence
+streak. Every label below except `lfg_sweep` has no `JOB_INTERVAL_SECONDS` cadence
 entry, so staleness tickets via `job_unknown_stale` instead of `job_stale`.
 `lfg_sweep` has a 60-second cadence entry and uses `job_stale`.
 
@@ -378,6 +378,10 @@ entry, so staleness tickets via `job_unknown_stale` instead of `job_stale`.
 | `automod_expiry` | `automod_gateway.rs` (`expiry_job`) | Automod repeat-history expiry tick every 60 s; a gateway without built activation is a no-op success, and real expiry work runs only with the automod gate on; failure-only alerting |
 | `lfg_sweep` | `lfg_jobs.rs` (`register`) | Bounded LFG lifecycle sweep every 60 s under announcement/identity gates; at most 20 candidates, row-local failures continue, and success does not prove every row or message refresh settled; 60 s `job_stale` cadence |
 | `voice_heat` | `voice_snapshot.rs` (`heat::job`) | Private five-minute sampler; shares the retention pool only with execute admission and gateway prerequisites. Gaps still flush completed hours. No new reader access; staleness uses `job_unknown_stale` |
+| `retention` | `retention_jobs.rs` (`job`) | Retention pass every 15 min (`dry_run` or `execute` mode); a database failure aborts the pass and retries next cadence; formerly counted under `other` |
+| `event_social` | `event_social.rs` (`publisher_job`) | Event-social discovery and webhook delivery every 60 s; formerly counted under `other` |
+| `giveaway_countdown` | `giveaway_runtime.rs` (`register`) | Giveaway countdown refresh every 15 s under the automations gate; formerly counted under `other` |
+| `giveaway_draw` | `giveaway_runtime.rs` (`register_draw`) | Giveaway due-scan draw every 15 s under the automations gate; formerly counted under `other` |
 
 ## Alert rules
 
