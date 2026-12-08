@@ -2513,27 +2513,47 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         }
                         received = Some(checkpoint.clone());
                         let event = parsed.map(Event::from).filter(|event| {
-                            let (dispatch_kind, guild) = match event {
-                                Event::MemberAdd(member) => ("GUILD_MEMBER_ADD", member.guild_id),
-                                Event::MemberUpdate(member) => ("GUILD_MEMBER_UPDATE", member.guild_id),
-                                Event::MemberRemove(member) => ("GUILD_MEMBER_REMOVE", member.guild_id),
+                            let (dispatch_kind, guild, member) = match event {
+                                Event::MemberAdd(member) => ("GUILD_MEMBER_ADD", member.guild_id, true),
+                                Event::MemberUpdate(member) => ("GUILD_MEMBER_UPDATE", member.guild_id, true),
+                                Event::MemberRemove(member) => ("GUILD_MEMBER_REMOVE", member.guild_id, true),
+                                Event::VoiceStateUpdate(voice) => match voice.guild_id {
+                                    Some(guild) => ("VOICE_STATE_UPDATE", guild, false),
+                                    None => return true,
+                                },
+                                Event::MessageCreate(message) => match message.guild_id {
+                                    Some(guild) => ("MESSAGE_CREATE", guild, false),
+                                    None => return true,
+                                },
                                 _ => return true,
                             };
                             if guild.get().to_string() == refresh_store.guild_id() {
-                                crate::roster_watch::RosterWatch::global().mark_dirty();
+                                if member {
+                                    crate::roster_watch::RosterWatch::global().mark_dirty();
+                                }
                                 return true;
                             }
-                            // Discord delivers every guild on the shard. Keep this
+                            // Discord delivers every guild on the shard, and the
+                            // checkpoint refuses another guild's effects. Keep this
                             // sequence in the ordered checkpoint stream without
-                            // running member effects against the configured guild.
-                            tracing::warn!(
-                                msg = "gateway_member_dispatch_skipped",
-                                dispatch_kind,
-                                source_guild_id = %guild,
-                                shard = ?shard.id(),
-                                sequence,
-                                "member dispatch outside the checkpoint guild"
-                            );
+                            // running its effects against the configured guild.
+                            if member {
+                                tracing::warn!(
+                                    msg = "gateway_member_dispatch_skipped",
+                                    dispatch_kind,
+                                    source_guild_id = %guild,
+                                    shard = ?shard.id(),
+                                    sequence,
+                                    "member dispatch outside the checkpoint guild"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    dispatch_kind,
+                                    source_guild_id = %guild,
+                                    sequence,
+                                    "dispatch outside the checkpoint guild skipped"
+                                );
+                            }
                             false
                         });
                         let mut dispatch = event.map(|event| {
