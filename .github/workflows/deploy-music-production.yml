@@ -1,6 +1,7 @@
 # The only deploy path for the TWO Music control Worker; the staging,
 # production and drain actions are specified in docs/production-deploy.md
-# ("TWO Music"). Manual dispatch from main, one exact SHA, first attempts only.
+# ("TWO Music"). Dispatch from main, one exact SHA, first attempts only; a green
+# main push is dispatched here by deploy-music-auto.yml, a hand dispatch still works.
 # This workflow never touches two-bot; TWO_MUSIC_ENABLED ships through
 # deploy-production.yml.
 name: deploy-music-production

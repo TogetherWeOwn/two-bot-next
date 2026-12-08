@@ -356,8 +356,11 @@ jobs:
           done
           echo "- /health 200, /readyz 200 with gateway ready on build $SHA" >> "$GITHUB_STEP_SUMMARY"
 
+      # The gate already decided; a GitHub outage while recording must not roll
+      # back a healthy deploy, so these two steps warn instead of failing the job.
       - name: Record the production deployment
         if: always() && steps.deploy.outcome == 'success'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           GATE_OUTCOME: ${{ steps.gate.outcome }}
@@ -372,10 +375,12 @@ jobs:
 
       - name: Publish deploy commit status
         if: always()
+        continue-on-error: true
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         env:
           JOB_STATUS: ${{ job.status }}
         with:
+          retries: 5
           script: |
             const ok = process.env.JOB_STATUS === "success";
             await github.rest.repos.createCommitStatus({
