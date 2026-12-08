@@ -198,8 +198,8 @@ fn five_keys_are_classified_hot_and_hot_wired() {
         assert!(HOT_WIRED.contains(&key), "{key}");
         assert!(is_storable_key(key), "{key}");
     }
-    // 34 wired before this slice, plus these five.
-    assert_eq!(HOT_WIRED.len(), 39, "HOT_WIRED must gain exactly the five");
+    // 34 wired before this slice, plus these five, plus the music live-play limit.
+    assert_eq!(HOT_WIRED.len(), 40, "HOT_WIRED must gain exactly the five");
 }
 
 // ---------------------------------------------------------------------------

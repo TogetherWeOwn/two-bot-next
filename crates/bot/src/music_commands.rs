@@ -31,7 +31,8 @@ use twilight_model::application::interaction::application_command::{
     CommandDataOption, CommandOptionValue as Value,
 };
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
-use twilight_model::channel::message::Embed;
+use twilight_model::channel::message::component::{ActionRow, Button, ButtonStyle};
+use twilight_model::channel::message::{Component, Embed};
 use twilight_model::guild::Permissions;
 use twilight_model::http::interaction::{
     InteractionResponse, InteractionResponseData, InteractionResponseType,
@@ -41,6 +42,7 @@ use two_bot_core::commands::{
     MUSIC_SEEK_MAX_SECONDS,
 };
 use two_bot_core::custom_commands::escape_inspect_text as escape;
+use two_bot_core::settings::{to_env_string, LiveSettings, MUSIC_LIVE_DAILY_LIMIT_DEFAULT};
 use two_bot_core::Secret;
 use two_bot_cutover::music_history;
 use two_bot_cutover::music_member::{self, MusicWrite, PlaylistWrite};
@@ -64,6 +66,10 @@ const PLAY_ALREADY_QUEUED: &[u8] = br#"{"kind":"already_queued"}"#;
 const PLAY_LIVE_STARTED: &[u8] = br#"{"kind":"live_started"}"#;
 const PLAY_NOT_AVAILABLE: &[u8] = br#"{"kind":"not_available"}"#;
 const PLAY_REQUEST_LIMIT: &[u8] = br#"{"kind":"request_limit"}"#;
+const LIVE_DAILY_LIMIT_KEY: &str = "TWO_MUSIC_LIVE_DAILY_LIMIT";
+/// Button `custom_id` of a pick: `twmp:<member>:<n|p>:<recording>`.
+const PICK_PREFIX: &str = "twmp:";
+const PICKS: usize = 3;
 // Matches the Worker ceiling and leaves five seconds for clock skew.
 const _: () = assert!(PLAY_TIMEOUT.as_secs() + 5 <= 50);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
@@ -165,6 +171,7 @@ pub enum Reply {
     NotAvailable,
     /// NNTune's allowance for live requests is used up.
     RequestLimit,
+    LiveLimit,
     NowPlaying(Option<Song>),
     Timestamp(Option<PlaybackTime>),
     Queue {
@@ -333,6 +340,50 @@ pub struct SignedMusic {
     key: Secret<[u8; 32]>,
     client: Client<HttpConnector, Full<Bytes>>,
     member_store: Option<PgPool>,
+    live_limit: LiveLimit,
+    live_today: LiveToday,
+}
+
+/// The per-member daily live-play limit for a guild, read on every play.
+pub type LiveLimit = Arc<dyn Fn(u64) -> u32 + Send + Sync>;
+
+/// Live plays started per `(UTC day, member)`. Held in memory: a restart refunds
+/// the day, and NNTune's own allowance still caps the cost.
+#[derive(Default)]
+struct LiveToday(Mutex<HashMap<(u64, u64), u32>>);
+
+impl LiveToday {
+    fn used(&self, now_secs: u64, member: u64) -> u32 {
+        let today = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        today
+            .get(&(now_secs / 86_400, member))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn count(&self, now_secs: u64, member: u64) {
+        let (day, mut today) = (
+            now_secs / 86_400,
+            self.0.lock().unwrap_or_else(PoisonError::into_inner),
+        );
+        today.retain(|(started, _), _| *started == day);
+        *today.entry((day, member)).or_default() += 1;
+    }
+}
+
+/// The hot setting's value for `guild`, or the default when it is absent or unreadable.
+#[must_use]
+pub fn live_daily_limit(live: Option<&LiveSettings>, guild: u64) -> u32 {
+    live.and_then(|live| live.get(&guild.to_string(), LIVE_DAILY_LIMIT_KEY))
+        .and_then(|value| to_env_string(&value))
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(MUSIC_LIVE_DAILY_LIMIT_DEFAULT)
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 impl SignedMusic {
@@ -355,6 +406,8 @@ impl SignedMusic {
                 .retry_canceled_requests(false)
                 .build_http(),
             member_store: None,
+            live_limit: Arc::new(|_| MUSIC_LIVE_DAILY_LIMIT_DEFAULT),
+            live_today: LiveToday::default(),
         })
     }
 
@@ -666,6 +719,16 @@ impl MusicControl for SignedMusic {
                 control,
                 Control::Play(_) | Control::PlayNext(_) | Control::LivePlay(..)
             );
+            let (limit, used) = match control {
+                Control::LivePlay(..) => (
+                    (self.live_limit)(at.guild_id),
+                    self.live_today.used(unix_secs(), at.member_id),
+                ),
+                _ => (u32::MAX, 0),
+            };
+            if used >= limit {
+                return Ok(Reply::LiveLimit);
+            }
             let (path, budget) = if play {
                 ("/internal/session/play", PLAY_TIMEOUT)
             } else {
@@ -815,7 +878,10 @@ impl MusicControl for SignedMusic {
                         match body.as_ref() {
                             PLAY_POOL_BUSY => Ok(Reply::PoolBusy),
                             PLAY_ALREADY_QUEUED => Ok(Reply::AlreadyQueued),
-                            PLAY_LIVE_STARTED => Ok(Reply::LiveStarted),
+                            PLAY_LIVE_STARTED => {
+                                self.live_today.count(unix_secs(), at.member_id);
+                                Ok(Reply::LiveStarted)
+                            }
                             PLAY_NOT_AVAILABLE => Ok(Reply::NotAvailable),
                             PLAY_REQUEST_LIMIT => Ok(Reply::RequestLimit),
                             _ => Err(ControlError::Unavailable),
@@ -931,14 +997,6 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
         let guild = interaction
             .guild_id
             .filter(|id| id.get() == self.guild_id)?;
-        let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
-            return None;
-        };
-        let one = data.options.len() == 1 && (self.owns)(interaction);
-        let sub = data.options.first().filter(|_| one)?;
-        if sub.name == "lyrics" && !self.lyrics {
-            return None;
-        }
         let invocation = || {
             let member = interaction.member.as_ref()?;
             let member_id = member.user.as_ref()?.id;
@@ -950,6 +1008,20 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
                 requested_at_ms: Some((interaction.id.get() >> 22) + DISCORD_EPOCH_MS),
             })
         };
+        if let Some(InteractionData::MessageComponent(data)) = &interaction.data {
+            let member = interaction.author_id()?;
+            let (mbid, next) = pick_choice(&data.custom_id, member.get())?;
+            return (self.owns)(interaction)
+                .then(|| Job::Run(invocation(), Control::LivePlay(mbid, next)));
+        }
+        let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
+            return None;
+        };
+        let one = data.options.len() == 1 && (self.owns)(interaction);
+        let sub = data.options.first().filter(|_| one)?;
+        if sub.name == "lyrics" && !self.lyrics {
+            return None;
+        }
         if let Value::SubCommandGroup(options) = &sub.value {
             let (InteractionType::ApplicationCommand, [action]) =
                 (interaction.kind, options.as_slice())
@@ -1138,6 +1210,7 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
         if replies.defer(&interaction).await.is_err() {
             return;
         }
+        let mut components = Vec::new();
         let text = match job {
             Job::Suggest(..) => return,
             Job::Configure(None) => {
@@ -1158,7 +1231,9 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
                 return;
             }
             Job::Run(None, _) => "Join a voice channel first.".to_owned(),
-            Job::Run(Some(at), control) => execute(music.as_ref(), at, control).await,
+            Job::Run(Some(at), control) => {
+                execute(music.as_ref(), at, control, &mut components).await
+            }
             Job::RemoveFavorites(guild, member, removal) => {
                 remove_favorites(music.as_ref(), guild, member, interaction.id.get(), removal)
                     .await
@@ -1177,6 +1252,7 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             kind: InteractionResponseType::ChannelMessageWithSource,
             data: Some(InteractionResponseData {
                 content: Some(two_bot_discord::flow::reply_content(&text).into_owned()),
+                components: (!components.is_empty()).then_some(components),
                 ..Default::default()
             }),
         };
@@ -1406,13 +1482,77 @@ fn normalized(text: &str) -> String {
 /// its artist in either order, ignoring case and punctuation.
 fn confident<'a>(query: &str, candidates: &'a [Song]) -> Option<&'a Song> {
     let query = normalized(query);
-    let mut exact = candidates.iter().filter(|song| {
-        let (title, artist) = (normalized(&song.title), normalized(&song.artist));
-        query == title
-            || query == format!("{title} {artist}")
-            || query == format!("{artist} {title}")
-    });
+    let mut exact = candidates.iter().filter(|song| is_exact(&query, song));
     exact.next().filter(|_| exact.next().is_none())
+}
+
+fn is_exact(query: &str, song: &Song) -> bool {
+    let (title, artist) = (normalized(&song.title), normalized(&song.artist));
+    query == title || query == format!("{title} {artist}") || query == format!("{artist} {title}")
+}
+
+/// Up to [`PICKS`] candidates to offer as buttons, exact matches first.
+fn choices<'a>(query: &str, candidates: &'a [Song]) -> Vec<&'a Song> {
+    let query = normalized(query);
+    let (mut exact, rest): (Vec<_>, Vec<_>) =
+        candidates.iter().partition(|song| is_exact(&query, song));
+    exact.extend(rest);
+    // Discord refuses a reply whose buttons share a custom_id.
+    let mut seen = HashSet::new();
+    exact.retain(|song| seen.insert(song.mbid.to_ascii_lowercase()));
+    exact.truncate(PICKS);
+    exact
+}
+
+/// One button per candidate; `custom_id` is `twmp:<member>:<n|p>:<recording>`.
+fn pick_buttons(member: u64, next: bool, songs: &[&Song]) -> Vec<Component> {
+    let buttons = songs
+        .iter()
+        .map(|song| {
+            Component::Button(Button {
+                custom_id: Some(format!(
+                    "{PICK_PREFIX}{member}:{}:{}",
+                    if next { 'n' } else { 'p' },
+                    song.mbid
+                )),
+                label: Some(
+                    format!("{} — {}", song.title, song.artist)
+                        .chars()
+                        .take(80)
+                        .collect(),
+                ),
+                style: ButtonStyle::Secondary,
+                disabled: false,
+                emoji: None,
+                url: None,
+                sku_id: None,
+                id: None,
+            })
+        })
+        .collect();
+    vec![Component::ActionRow(ActionRow {
+        components: buttons,
+        id: None,
+    })]
+}
+
+/// The recording and play-next choice of a pick button the member `member` was shown.
+fn pick_choice(custom_id: &str, member: u64) -> Option<(String, bool)> {
+    let mut parts = custom_id.strip_prefix(PICK_PREFIX)?.splitn(3, ':');
+    let owner: u64 = parts.next()?.parse().ok()?;
+    let next = match parts.next()? {
+        "n" => true,
+        "p" => false,
+        _ => return None,
+    };
+    let mbid = parts.next().filter(|mbid| is_mbid(mbid))?;
+    (owner == member).then(|| (mbid.to_ascii_lowercase(), next))
+}
+
+#[must_use]
+pub fn is_pick(interaction: &Interaction) -> bool {
+    matches!(&interaction.data, Some(InteractionData::MessageComponent(data))
+        if data.custom_id.starts_with(PICK_PREFIX))
 }
 
 /// Plays a song NNTune lacks while NNTune fetches it. When NNTune can't confirm a
@@ -1429,13 +1569,22 @@ async fn live_play(music: &dyn MusicControl, at: Invocation, mbid: &str, next: b
         Ok(Reply::Done) => "Added to the queue.".to_owned(),
         Ok(Reply::NotAvailable) => request(music, mbid).await,
         Ok(Reply::RequestLimit) => "Live plays are used up for now. Try again later.".to_owned(),
+        Ok(Reply::LiveLimit) => "You have no live plays left today.".to_owned(),
         Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
         Ok(Reply::AlreadyQueued) => "Already in your queue".to_owned(),
         _ => unconfirmed(UNAVAILABLE).to_owned(),
     }
 }
 
-async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control) -> String {
+async fn execute(
+    music: &dyn MusicControl,
+    at: Invocation,
+    mut control: Control,
+    components: &mut Vec<Component>,
+) -> String {
+    if let Control::LivePlay(mbid, next) = &control {
+        return live_play(music, at, mbid, *next).await;
+    }
     let next = matches!(control, Control::PlayNext(_));
     if matches!(control, Control::Queue(page) if !(1..=MUSIC_QUEUE_PAGES).contains(&i64::from(page)))
     {
@@ -1454,12 +1603,18 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
                     let songs: Vec<_> = songs.into_iter().filter(|s| is_mbid(&s.mbid)).collect();
                     match songs.iter().find(|song| song.available) {
                         Some(found) => *song = found.mbid.clone(),
-                        None if songs.is_empty() => return "No song matches that search.".to_owned(),
+                        None if songs.is_empty() => {
+                            return "No song matches that search.".to_owned()
+                        }
                         None => {
                             return match confident(song, &songs) {
                                 Some(found) => live_play(music, at, &found.mbid, next).await,
-                                None => "That song isn't in the library yet. Pick it from the suggestions to play it."
-                                    .to_owned(),
+                                None => {
+                                    let picks = choices(song, &songs);
+                                    *components = pick_buttons(at.member_id, next, &picks);
+                                    "That song isn't in the library yet. Choose the one you meant to play it."
+                                        .to_owned()
+                                }
                             }
                         }
                     }
@@ -1542,8 +1697,7 @@ async fn execute(music: &dyn MusicControl, at: Invocation, mut control: Control)
                 .collect();
             format!("Queue, page {page} of {pages}{rows}")
         }
-        Ok(Reply::Lyrics(_) | Reply::LiveStarted | Reply::NotAvailable | Reply::RequestLimit)
-        | Err(ControlError::Unavailable) => unconfirmed(failure).to_owned(),
+        Ok(_) | Err(ControlError::Unavailable) => unconfirmed(failure).to_owned(),
     }
 }
 
@@ -1618,13 +1772,19 @@ pub type Observer = Arc<dyn Fn(&Event, &DefaultInMemoryCache) + Send + Sync>;
 
 /// `/music` handling, only with `TWO_MUSIC_ENABLED=1` and a valid control key.
 #[must_use]
-pub fn from_env(guild_id: u64, token: String, owns: Owns, pool: PgPool) -> Option<Observer> {
+pub fn from_env(
+    guild_id: u64,
+    token: String,
+    owns: Owns,
+    pool: PgPool,
+    live_limit: LiveLimit,
+) -> Option<Observer> {
     let vars: HashMap<String, String> = std::env::vars().collect();
     let vars = vars
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    from_vars(guild_id, token, owns, Some(pool), &vars)
+    from_vars(guild_id, token, owns, Some(pool), live_limit, &vars)
 }
 
 fn from_vars(
@@ -1632,6 +1792,7 @@ fn from_vars(
     token: String,
     owns: Owns,
     pool: Option<PgPool>,
+    live_limit: LiveLimit,
     vars: &HashMap<&str, &str>,
 ) -> Option<Observer> {
     if vars.get("TWO_MUSIC_ENABLED") != Some(&"1") {
@@ -1643,6 +1804,7 @@ fn from_vars(
         return None;
     };
     music.member_store = pool;
+    music.live_limit = live_limit;
     let (music, replies) = (Arc::new(music), Arc::new(replies));
     let commands = MusicCommands {
         guild_id,
