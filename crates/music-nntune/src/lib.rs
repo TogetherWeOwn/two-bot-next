@@ -117,11 +117,6 @@ impl Client {
             .await
     }
 
-    pub async fn release(&self, id: &str) -> Result<Value, Error> {
-        self.api(&format!("/v1/releases/{}", catalogue_id(id)?), None)
-            .await
-    }
-
     /// Use the same opaque session for every playback by one pool identity.
     pub fn with_session_id(mut self, id: &str) -> Result<Self, Error> {
         if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {

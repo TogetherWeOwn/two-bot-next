@@ -389,7 +389,7 @@ async fn idle_queue_edits_wake_autoplay_for_the_new_revision() {
 }
 
 #[test]
-fn a_live_track_is_fetching_until_its_first_audio_and_carries_its_hint() {
+fn a_live_track_carries_its_hint() {
     let mut session = Session::new();
     let track = nntune::track();
     let enqueue: Control = serde_json::from_value(json!({
@@ -400,13 +400,10 @@ fn a_live_track_is_fetching_until_its_first_audio_and_carries_its_hint() {
     .unwrap();
     session.apply(enqueue).unwrap();
     let view = session.card_view();
-    assert!(view.fetching);
     assert_eq!(
         view.live.as_ref().map(|hint| hint.title.as_str()),
         Some("Fresh")
     );
-    session.start_to_audio = None;
-    assert!(!session.card_view().fetching);
     let oversized = json!({
         "action": "enqueue", "recording_mbid": track.recording_mbid, "duration_ms": 30_000,
         "requester": REQUESTER, "live": {"title": "x".repeat(1025), "artist": "Band"},
@@ -416,9 +413,9 @@ fn a_live_track_is_fetching_until_its_first_audio_and_carries_its_hint() {
 }
 
 /// A song NNTune lacks, as the Worker enqueues it: over the signed control route with a live
-/// hint. The card says it is being fetched until the first audio frame goes out.
+/// hint. The card shows that hint until NNTune can describe the song.
 #[tokio::test]
-async fn a_live_enqueue_is_fetching_on_the_card_until_audio_frames_flow() {
+async fn a_live_enqueue_shows_its_hint_on_the_card_until_audio_frames_flow() {
     use std::future::ready;
 
     let live = Arc::new(shared(Session::new(), String::new()));
@@ -455,7 +452,7 @@ async fn a_live_enqueue_is_fetching_on_the_card_until_audio_frames_flow() {
         seen.into_inner()
     };
     let before = card().await;
-    assert!(before.contains("Getting this track..."), "{before}");
+    assert!(before.contains("### Fresh"), "{before}");
 
     let runtime = tokio::runtime::Handle::current();
     let mut frames = 0;
@@ -471,8 +468,10 @@ async fn a_live_enqueue_is_fetching_on_the_card_until_audio_frames_flow() {
     .await
     .unwrap();
     let after = card().await;
-    assert!(!after.contains("Getting this track..."), "{after}");
-    assert!(after.contains("Playing"), "{after}");
+    assert!(
+        after.contains("### Fresh") && after.contains("Playing"),
+        "{after}"
+    );
     let more = live.playback_frame(&client, &runtime, None, 1);
     assert!(matches!(more, Frame::Audio(_) | Frame::Idle));
 }
@@ -941,7 +940,6 @@ async fn playback_sender_posts_track_only_reports_to_the_callback() {
     session.job = Some(Job {
         frames: Some(frames),
         done: tokio::spawn(async { Ok(()) }),
-        quality: Default::default(),
     });
     let shared = shared(session, String::new());
 
@@ -1021,7 +1019,6 @@ pub(super) async fn failed_stream_leaves_no_job() -> bool {
     session.job = Some(Job {
         frames: None,
         done: tokio::spawn(async { Err(Failure::Audio) }),
-        quality: Default::default(),
     });
     matches!(next_frame(&mut session, &client).await, Frame::End)
         && session.job.is_none()
@@ -1150,7 +1147,6 @@ async fn skip_waits_for_cleanup_before_playing_the_next_track() {
     let (release, cleaning) = tokio::sync::oneshot::channel();
     session.job = Some(Job {
         frames: Some(frames),
-        quality: Default::default(),
         done: tokio::spawn(async move {
             cleaning.await.unwrap();
             Ok(())
@@ -1367,10 +1363,9 @@ async fn card_retry_uses_the_latest_accent_and_stops_on_refusal() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn card_retries_track_and_release_metadata_during_the_same_playback() {
+async fn card_retries_track_metadata_during_the_same_playback() {
     use std::{cell::RefCell, future::ready, sync::atomic::AtomicBool};
 
-    const RELEASE: &str = "10000000-0000-4000-8000-000000000003";
     let config = CardConfig::from_env(&|key| match key {
         "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
         "MUSIC_PLACEHOLDER_IMAGE_URL" => Some("https://media.example/placeholder".into()),
@@ -1379,20 +1374,12 @@ async fn card_retries_track_and_release_metadata_during_the_same_playback() {
     .unwrap();
     let session = queued_session();
     let track_fails = AtomicBool::new(true);
-    let release_fails = AtomicBool::new(true);
     let client = Client::new("https://api.nntune.com", "ntk_fixture")
         .unwrap()
         .with_fixture(move |request| {
-            let (fails, data) = if request.url().path() == format!("/v1/tracks/{RECORDING}") {
-                (
-                    &track_fails,
-                    json!({"title": "Recovered title", "track_no": 7, "release_mbid": RELEASE}),
-                )
-            } else {
-                assert_eq!(request.url().path(), format!("/v1/releases/{RELEASE}"));
-                (&release_fails, json!({"release": {"year": 2001}}))
-            };
-            let status = if fails.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            assert_eq!(request.url().path(), format!("/v1/tracks/{RECORDING}"));
+            let data = json!({"title": "Recovered title"});
+            let status = if track_fails.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 StatusCode::TOO_MANY_REQUESTS
             } else {
                 StatusCode::OK
@@ -1412,7 +1399,7 @@ async fn card_retries_track_and_release_metadata_during_the_same_playback() {
         |body, _, _| {
             let mut sent = sent.borrow_mut();
             sent.push((body["body"].to_string(), started.elapsed()));
-            ready(if sent.len() == 3 {
+            ready(if sent.len() == 2 {
                 Delivery::End
             } else {
                 Delivery::Delivered
@@ -1422,25 +1409,20 @@ async fn card_retries_track_and_release_metadata_during_the_same_playback() {
     timeout(Duration::from_secs(20), publication).await.unwrap();
 
     let sent = sent.into_inner();
-    assert_eq!(sent.len(), 3);
+    assert_eq!(sent.len(), 2);
     assert!(sent[0].0.contains("Unknown track"));
     assert!(sent[1].0.contains("Recovered title"));
-    assert!(!sent[1].0.contains("2001"));
-    assert!(sent[2].0.contains("2001"));
-    let retry = Duration::from_secs(5);
-    assert!(sent[1].1 - sent[0].1 >= retry);
-    assert!(sent[2].1 - sent[1].1 >= retry * 2);
+    assert!(sent[1].1 - sent[0].1 >= Duration::from_secs(5));
 }
 
 #[tokio::test(start_paused = true)]
-async fn card_caches_permanent_track_and_release_failures() {
+async fn card_caches_permanent_track_failures() {
     use std::{
         future::ready,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
     const NEXT: &str = "10000000-0000-4000-8000-000000000002";
-    const RELEASE: &str = "10000000-0000-4000-8000-000000000003";
     let config = CardConfig::from_env(&|key| match key {
         "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
         "MUSIC_PLACEHOLDER_IMAGE_URL" => Some("https://media.example/placeholder".into()),
@@ -1458,16 +1440,13 @@ async fn card_caches_permanent_track_and_release_failures() {
         .with_fixture(move |request| {
             observed.fetch_add(1, Ordering::Relaxed);
             if request.url().path() == format!("/v1/tracks/{RECORDING}") {
-                let body = json!({"title": "Current", "release_mbid": RELEASE});
+                let body = json!({"title": "Current"});
                 return Ok(reqwest::Response::from(axum::http::Response::new(
                     body.to_string(),
                 )));
             }
-            if request.url().path() == format!("/v1/tracks/{NEXT}") {
-                return Err(music_nntune::Error::Contract);
-            }
-            assert_eq!(request.url().path(), format!("/v1/releases/{RELEASE}"));
-            Err(music_nntune::Error::Status(StatusCode::NOT_FOUND))
+            assert_eq!(request.url().path(), format!("/v1/tracks/{NEXT}"));
+            Err(music_nntune::Error::Contract)
         });
     let started = tokio::time::Instant::now();
     now_playing::publish(
@@ -1482,7 +1461,7 @@ async fn card_caches_permanent_track_and_release_failures() {
         },
     )
     .await;
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]

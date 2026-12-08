@@ -56,8 +56,6 @@ pub enum Source {
 pub struct Track<'a> {
     pub title: &'a str,
     pub artists: &'a str,
-    pub album: Option<&'a str>,
-    pub year: Option<u16>,
     pub duration: Duration,
     pub art: Art<'a>,
     /// NNTune's optional `cover_dominant_color` for this image revision.
@@ -87,8 +85,6 @@ pub struct Card<'a> {
     pub marker: &'a str,
     pub revision: u64,
     pub status: Status,
-    /// A live track whose first audio has not played yet.
-    pub fetching: bool,
     pub accent: Accent,
     pub track: Option<Track<'a>>,
     pub position: Duration,
@@ -109,7 +105,6 @@ pub struct Card<'a> {
     pub shuffle: bool,
     pub loop_mode: LoopMode,
     pub resumable: bool,
-    pub quality: &'a str,
     /// NNTune refused the account key; an empty card shows `REFUSED`, not the idle hint.
     pub refused: bool,
     pub placeholder: Option<&'a Placeholder>,
@@ -134,7 +129,7 @@ pub fn render(card: &Card) -> Rendered {
     match &card.track {
         None => parts.push(text(if card.refused { REFUSED } else { IDLE })),
         Some(track) => {
-            let details = details(track, card.quality, card.song);
+            let details = details(track, card.song);
             let placeholder = card.placeholder.map(|image| image.0.as_str());
             let image = match track.art {
                 Art::Absent => placeholder,
@@ -339,7 +334,6 @@ fn cover_accent(raw: &str) -> Option<u32> {
 
 fn status_line(card: &Card) -> String {
     let (asset, label) = match (card.status, &card.track) {
-        (Status::Playing, Some(_)) if card.fetching => ("NowPlaying", "Getting this track..."),
         (Status::Playing, _) => ("NowPlaying", "Playing"),
         (Status::Paused, _) => ("Pause", "Paused"),
         (Status::Stopped, Some(_)) => ("Stop", "Stopped"),
@@ -398,20 +392,14 @@ pub fn format_duration(duration: Duration) -> String {
     }
 }
 
-fn details(track: &Track, quality: &str, song: u64) -> Vec<Value> {
-    let mut facts: Vec<String> = track.album.map(clean).into_iter().collect();
-    facts.extend(track.year.map(|year| year.to_string()));
-    // Inline code needs no escaping; backticks and newlines cannot leave it.
-    let quality = quality.replace(['`', '\n', '\r'], "");
-    // A section holds at most three text displays, so the last one carries several lines.
-    let mut last = format!("Song `{song:02}` in this session");
-    if !quality.trim().is_empty() {
-        last += &format!("\n`{}`", quality.trim());
-    }
+fn details(track: &Track, song: u64) -> Vec<Value> {
     let heading = format!("### {}\n{}", clean(track.title), clean(track.artists));
-    let mut lines = vec![heading, facts.join(" · "), last];
-    lines.retain(|line| !line.trim().is_empty());
-    lines.iter().map(|line| text(line)).collect()
+    let lines = [heading, format!("Song `{song:02}` in this session")];
+    lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| text(line))
+        .collect()
 }
 
 /// The partial emoji of a button or menu option, absent when the icon was never provisioned.

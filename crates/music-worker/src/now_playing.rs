@@ -17,7 +17,6 @@ use music_core::{
     queue::{LiveHint, LoopMode, Track as Queued},
 };
 use music_nntune::{Client, Error};
-use music_worker::playback::AudioQuality;
 use serde_json::{json, Value};
 use tokio::time::{sleep, sleep_until, Instant};
 
@@ -97,14 +96,12 @@ pub struct View {
     pub upcoming_live: Vec<Option<LiveHint>>,
     /// The playing track's live hint, and whether its first audio is still to come.
     pub live: Option<LiveHint>,
-    pub fetching: bool,
     /// `(page, pages)` while the queue view is open; `upcoming` then holds that page.
     pub queue_page: Option<(usize, usize)>,
     /// Every song waiting, including those beyond the visible `upcoming` rows.
     pub queued: usize,
     pub shuffle: bool,
     pub loop_mode: LoopMode,
-    pub quality: Option<AudioQuality>,
     /// Songs started, and the `(recording, milliseconds)` the ended card can restore.
     pub songs: u64,
     pub restore: Vec<(String, u64)>,
@@ -118,22 +115,17 @@ impl View {
             && self.leaves_at == other.leaves_at
             && self.queue_page.map(|(page, _)| page) == other.queue_page.map(|(page, _)| page)
             && self.status == other.status
-            && self.fetching == other.fetching
             && self.track == other.track
             && self.favorites == other.favorites
             && self.requester == other.requester
             && self.shuffle == other.shuffle
             && self.loop_mode == other.loop_mode
-            && self.quality == other.quality
     }
 }
 
 /// A live hint in the shape of NNTune's track row, with only the fields it has.
 fn hint_fields(hint: &LiveHint) -> Value {
     let mut row = json!({"title": hint.title, "artist": hint.artist});
-    if let Some(release) = &hint.release {
-        row["release"] = json!(release);
-    }
     if let Some(art) = &hint.art_url {
         row["art_url"] = json!(art);
     }
@@ -144,7 +136,6 @@ fn payload(
     config: &CardConfig,
     view: &View,
     metadata: &HashMap<String, Result<Value, Error>>,
-    year: Option<u16>,
     accent: Accent,
     rev: u64,
     refused: bool,
@@ -168,8 +159,6 @@ fn payload(
     let track = view.track.as_ref().map(|track| Track {
         title: text("title").unwrap_or("Unknown track"),
         artists: text("artist").unwrap_or(""),
-        album: text("release"),
-        year,
         duration: track.duration,
         art,
         cover_dominant_color: text("cover_dominant_color"),
@@ -210,24 +199,12 @@ fn payload(
         .iter()
         .map(|(line, member)| (line.as_str(), *member))
         .collect();
-    let quality = view.quality.map_or_else(String::new, |format| {
-        let rate = format!("{:.3}", f64::from(format.sample_rate) / 1000.0);
-        let rate = rate.trim_end_matches('0').trim_end_matches('.');
-        let bits = format
-            .bits
-            .map_or_else(String::new, |bits| format!("{bits}-bit/"));
-        format!(
-            "FLAC {bits}{rate} kHz → Opus {} kbps",
-            format.opus_bitrate / 1000
-        )
-    });
     // A refused key keeps its own notice: nothing would play after a button.
     let ended = view.terminal && !refused;
     let card = Card {
         marker: &config.marker,
         revision: rev,
         status: view.status,
-        fetching: view.fetching,
         accent,
         track,
         position: view.position,
@@ -243,7 +220,6 @@ fn payload(
         shuffle: view.shuffle,
         loop_mode: view.loop_mode,
         resumable: view.track.is_some(),
-        quality: &quality,
         refused,
         placeholder: config.placeholder.as_ref(),
         emoji: &|name| config.emoji(name),
@@ -263,12 +239,6 @@ fn payload(
         update["restore"] = json!(view.restore);
     }
     update
-}
-
-fn positive_number(value: &Value) -> Option<u16> {
-    u16::try_from(value.as_u64()?)
-        .ok()
-        .filter(|number| *number > 0)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -378,7 +348,6 @@ pub async fn publish<F: Future<Output = Delivery>>(
 ) {
     let mut posted: Option<PostedCard> = None;
     let mut metadata = HashMap::new();
-    let mut release = (None, None);
     let mut retry_at = Instant::now();
     let mut retry_delay = CATALOG_RETRY;
     let mut metadata_changed = false;
@@ -420,31 +389,10 @@ pub async fn publish<F: Future<Output = Delivery>>(
             }))
             .await;
             metadata_changed |= fetched.iter().any(|(_, row)| row.is_ok());
-            let mut failed = fetched
+            let failed = fetched
                 .iter()
                 .any(|(_, row)| row.as_ref().is_err_and(retryable));
             metadata.extend(fetched);
-            let release_id = current
-                .track
-                .as_ref()
-                .and_then(|track| metadata.get(&track.recording_mbid))
-                .and_then(|row| row.as_ref().ok())
-                .and_then(|row| row["release_mbid"].as_str());
-            if release.0.as_deref() != release_id {
-                release = (None, None);
-                if let Some(id) = release_id.filter(|_| retry) {
-                    match client.release(id).await {
-                        Err(error) if retryable(&error) => failed = true,
-                        result => {
-                            let year = result
-                                .ok()
-                                .and_then(|row| positive_number(&row["release"]["year"]));
-                            release = (Some(id.to_owned()), year);
-                            metadata_changed |= year.is_some();
-                        }
-                    }
-                }
-            }
             if failed {
                 retry_at = Instant::now() + retry_delay;
                 retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
@@ -473,9 +421,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 revision += 1;
                 let now = now.into_std();
                 let create = posted.is_none() && retry_create(Some(*first.get_or_insert(now)), now);
-                let mut update = payload(
-                    &config, &current, &metadata, release.1, accent, revision, refused,
-                );
+                let mut update = payload(&config, &current, &metadata, accent, revision, refused);
                 // Only the refusal notice creates a card for a terminal view.
                 update["create"] = json!(create && (!current.terminal || refused));
                 let page = current.queue_page.map_or(0, |(page, _)| page);
@@ -567,10 +513,8 @@ async fn refusal_before_the_first_card_posts_one_notice_card() {
             upcoming: Vec::new(),
             upcoming_live: Vec::new(),
             live: None,
-            fetching: false,
             shuffle: false,
             loop_mode: LoopMode::Off,
-            quality: None,
         };
         publish(
             config,
@@ -617,7 +561,6 @@ async fn playback_edits(
 ) {
     const MBID: &str = "10000000-0000-4000-8000-000000000001";
     const NEXT: &str = "10000000-0000-4000-8000-000000000002";
-    const RELEASE: &str = "10000000-0000-4000-8000-000000000003";
     let cases = [
         (Status::Playing, "<:NowPlaying:1>", "Pause"),
         (Status::Playing, "<:NowPlaying:1>", "Pause"),
@@ -641,8 +584,7 @@ async fn playback_edits(
             let body = match request.url().path() {
                 path if path == format!("/v1/tracks/{MBID}") => {
                     let mut track = json!({
-                        "title": "Fixture", "track_no": 7, "release_mbid": RELEASE,
-                        "cover_dominant_color": "#9090d0",
+                        "title": "Fixture", "cover_dominant_color": "#9090d0",
                     });
                     if let Some(url) = cover {
                         track["art_url"] = json!(url);
@@ -650,10 +592,7 @@ async fn playback_edits(
                     track
                 }
                 path if path == format!("/v1/tracks/{NEXT}") => json!({"title": "Next fixture"}),
-                path => {
-                    assert_eq!(path, format!("/v1/releases/{RELEASE}"));
-                    json!({"release": {"year": 2001}})
-                }
+                path => panic!("unexpected request {path}"),
             };
             Ok(reqwest::Response::from(axum::http::Response::new(
                 body.to_string(),
@@ -705,18 +644,12 @@ async fn playback_edits(
                     .collect(),
                 upcoming_live: Vec::new(),
                 live: None,
-                fetching: false,
                 loop_mode: if updated {
                     LoopMode::Track
                 } else {
                     LoopMode::Off
                 },
                 shuffle: updated,
-                quality: updated.then_some(AudioQuality {
-                    bits: Some(24),
-                    sample_rate: 44_100,
-                    opus_bitrate: 96_000,
-                }),
             })
         },
         |body, _, _| {
@@ -728,24 +661,11 @@ async fn playback_edits(
     let sent = sent.into_inner();
     assert_eq!(sent.len(), cases.len());
     let first = sent[0]["body"].to_string();
-    assert!(first.contains("2001"));
     assert!(first.contains("<#4242>") && first.contains("Song `01` in this session"));
     assert!(first.contains("`01`・<@123>"), "{first}");
     assert!(!first.contains("UP NEXT"));
     let updated = sent[1]["body"].to_string();
     assert!(updated.contains("`02`・<@456> Next fixture"), "{updated}");
-    let updated_parts = sent[1]["body"]["components"][0]["components"]
-        .as_array()
-        .unwrap();
-    let quality = if expected_image.is_some() {
-        &updated_parts[1]["components"][2]
-    } else {
-        &updated_parts[3]
-    };
-    assert!(quality["content"]
-        .as_str()
-        .unwrap()
-        .ends_with("`FLAC 24-bit/44.1 kHz → Opus 96 kbps`"));
     for (index, (update, (status, indicator, label))) in sent.iter().zip(cases).enumerate() {
         assert_eq!(update["create"], json!(index == 0));
         let body = &update["body"];
@@ -871,15 +791,13 @@ mod edit_budget_tests {
             upcoming: upcoming.into_iter().map(|id| (track(id), None)).collect(),
             upcoming_live: Vec::new(),
             live: None,
-            fetching: false,
             shuffle: false,
             loop_mode: LoopMode::Off,
-            quality: None,
         }
     }
 
     #[test]
-    fn a_live_track_card_falls_back_to_its_hint_and_says_it_is_being_fetched() {
+    fn a_live_track_card_falls_back_to_its_hint() {
         let (config, _) = fixture();
         let hint = |title: &str| LiveHint {
             title: title.into(),
@@ -890,18 +808,14 @@ mod edit_budget_tests {
         let mut view = playing(Some(2));
         view.live = Some(hint("Fresh"));
         view.upcoming_live = vec![Some(hint("Later"))];
-        view.fetching = true;
         let card = |view: &View| {
-            payload(&config, view, &HashMap::new(), None, Accent::Off, 1, false)["body"].to_string()
+            payload(&config, view, &HashMap::new(), Accent::Off, 1, false)["body"].to_string()
         };
-        let fetching = card(&view);
-        assert!(fetching.contains("Getting this track..."), "{fetching}");
+        let hinted = card(&view);
         assert!(
-            fetching.contains("Fresh") && fetching.contains("Later"),
-            "{fetching}"
+            hinted.contains("Fresh") && hinted.contains("Later"),
+            "{hinted}"
         );
-        view.fetching = false;
-        assert!(!card(&view).contains("Getting this track..."));
     }
 
     #[tokio::test(start_paused = true)]
