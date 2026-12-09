@@ -726,7 +726,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return change;
   }
 
-  #claimPress(press: Press, now = Date.now()): boolean {
+  #claimPress(press: Pick<Press, "id" | "until" | "guild">, now = Date.now()): boolean {
     this.#bind(press.guild);
     this.sql.exec("DELETE FROM presses WHERE expires <= ?", now);
     // Keep each claim until Discord's signature expires.
@@ -1011,6 +1011,15 @@ export class GuildMusic extends DurableObject<MusicEnv> {
 
   async #waitForTurn(turn: AutoplayTurn) {
     await new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, turn.expires - Date.now())));
+  }
+
+  /**
+   * Flips one switch from its stored value in a single call, so two presses at once both count;
+   * a press delivered twice flips it once.
+   */
+  async toggleSetting(guild: string, setting: "stay_247" | "pause_when_empty" | "small_art", press: Pick<Press, "id" | "until">): Promise<MusicSettings> {
+    if (!this.#claimPress({ ...press, guild })) return this.settings();
+    return this.updateSettings(guild, { [setting]: !(await this.settings())[setting] });
   }
 
   /** A staff change; two-bot checks Manage Server first. No actor is stored. */

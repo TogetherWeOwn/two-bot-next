@@ -77,7 +77,7 @@ test("the card's gear opens Settings; tabs redraw it and only server staff flip 
   const changes: unknown[] = [];
   env.GUILD_MUSIC.getByName = ((name: string) => ({
     settings: async () => (assert.equal(name, GUILD), saved),
-    updateSettings: async (guild: string, change: object) => (changes.push([guild, change]), saved = { ...saved, ...change }),
+    toggleSetting: async (guild: string, setting: keyof typeof saved) => (changes.push([guild, setting]), saved = { ...saved, [setting]: !saved[setting] }),
   })) as unknown as MusicEnv["GUILD_MUSIC"]["getByName"];
   const panel = (json: { data: { components: { components: Record<string, any>[] }[] } }) => {
     const [heading, tabs, , ...rows] = json.data.components[0]!.components;
@@ -101,7 +101,7 @@ test("the card's gear opens Settings; tabs redraw it and only server staff flip 
     assert.equal(flipped.type, 7);
     assert.equal(panel(flipped).rows[0]![2], saved.small_art ? "ToggledOn" : "ToggledOff");
   }
-  assert.deepEqual(changes, [[GUILD, { small_art: false }], [GUILD, { small_art: true }]]);
+  assert.deepEqual(changes, [[GUILD, "small_art"], [GUILD, "small_art"]]);
   for (const refused of [{ data: { component_type: 2, custom_id: "twms:tab:nope" } }, { guild_id: OTHER, data: { component_type: 2, custom_id: "twms:tab:display" } },
     { data: { component_type: 2, custom_id: "twms:toggle:accent" } }]) {
     assert.equal((await send(click(refused))).json.data.content, ENDED);

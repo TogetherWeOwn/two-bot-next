@@ -4,7 +4,7 @@ import { type MusicEnv, type MusicSettings, SNOWFLAKE } from "./guild.ts";
 const EPHEMERAL = 64;
 const SILENT = 1 << 12;
 const COMPONENTS_V2 = 1 << 15;
-const ACCENT = 0xffb63f;
+const ACCENT = 0xffb53f;
 const ADMINISTRATOR = 1n << 3n;
 const MANAGE_GUILD = 1n << 5n;
 const PERMISSIONS = /^(?:0|[1-9]\d{0,19})$/;
@@ -52,7 +52,7 @@ export function settingsPanel(settings: MusicSettings, emoji: Record<string, str
   };
 }
 
-type Guild = { settings(): Promise<MusicSettings>; updateSettings(guild: string, change: Partial<MusicSettings>): Promise<MusicSettings> };
+type Guild = { settings(): Promise<MusicSettings>; toggleSetting(guild: string, setting: Toggle, press: { id: string; until: number }): Promise<MusicSettings> };
 type Panel = { kind: "tab"; tab: Tab } | { kind: "toggle"; setting: Toggle; tab: Tab; staff: boolean };
 
 /** A press on the Settings panel, or undefined when the payload is anything else. */
@@ -64,16 +64,16 @@ function panelPress(payload: Record<string, any>, guild: string | undefined): Pa
   if (kind === "tab") return isTab(name) ? { kind, tab: name } : undefined;
   const tab = toggleTab(name);
   const permissions: unknown = payload.member?.permissions;
-  if (!tab || !SNOWFLAKE.test(payload.member?.user?.id) || typeof permissions !== "string" || !PERMISSIONS.test(permissions)) return;
+  if (!tab || !SNOWFLAKE.test(payload.id) || !SNOWFLAKE.test(payload.member?.user?.id) || typeof permissions !== "string" || !PERMISSIONS.test(permissions)) return;
   const bits = BigInt(permissions);
   return { kind, setting: name as Toggle, tab, staff: (bits & (ADMINISTRATOR | MANAGE_GUILD)) !== 0n };
 }
 
 /**
  * Opens the panel from the card's gear (a new private message), or answers a press on it by
- * redrawing it in place. Undefined when the payload is not the panel's.
+ * redrawing it in place. `until` is when the press's signature expires. Undefined when the payload is not the panel's.
  */
-export async function settingsResponse(payload: Record<string, any>, env: MusicEnv, identity: number, open = false): Promise<Response | undefined> {
+export async function settingsResponse(payload: Record<string, any>, env: MusicEnv, identity: number, until: number, open = false): Promise<Response | undefined> {
   const guildId = env.MUSIC_GUILD_ID;
   const panel = open ? { kind: "tab" as const, tab: FIRST } : panelPress(payload, guildId);
   if (!panel || !guildId) return;
@@ -81,10 +81,7 @@ export async function settingsResponse(payload: Record<string, any>, env: MusicE
     return Response.json({ type: 4, data: { content: STAFF_ONLY, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   }
   const guild = env.GUILD_MUSIC.getByName(guildId) as unknown as Guild;
-  const current = await guild.settings();
-  const settings = panel.kind === "toggle"
-    ? await guild.updateSettings(guildId, { [panel.setting]: !current[panel.setting] })
-    : current;
+  const settings = panel.kind === "toggle" ? await guild.toggleSetting(guildId, panel.setting, { id: payload.id, until }) : await guild.settings();
   const body = settingsPanel(settings, emojiInventory(env, identity), panel.tab);
   return Response.json(open ? { type: 4, data: { ...body, flags: EPHEMERAL | SILENT | COMPONENTS_V2 } } : { type: 7, data: body });
 }

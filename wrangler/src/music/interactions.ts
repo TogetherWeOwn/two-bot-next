@@ -136,9 +136,10 @@ export async function interaction(
   const token: unknown = payload.token;
   if (!validInteractionToken(token)) return new Response(null, { status: 400 });
   const unavailable = () => Response.json({ type: 4, data: { content: UNAVAILABLE, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
-  const panel = await settingsResponse(payload, env, identity).catch(unavailable);
+  const until = (Number(timestamp) + SKEW_S) * 1000;
+  const panel = await settingsResponse(payload, env, identity, until).catch(unavailable);
   if (panel) return panel;
-  const pressed = press(payload, identity, env.MUSIC_GUILD_ID, (Number(timestamp) + SKEW_S) * 1000);
+  const pressed = press(payload, identity, env.MUSIC_GUILD_ID, until);
   const refusal = (text: string, reason = "refused") => {
     console.warn(JSON.stringify({ event: "music_interaction_refused", request_id: requestId, reason }));
     return text;
@@ -162,7 +163,7 @@ export async function interaction(
     })());
     return Response.json({ type: 5, data: { flags: EPHEMERAL } });
   }
-  if (control(pressed.customId)?.action === "settings") return await settingsResponse(payload, env, identity, true).catch(unavailable) ?? unavailable();
+  if (control(pressed.customId)?.action === "settings") return await settingsResponse(payload, env, identity, until, true).catch(unavailable) ?? unavailable();
   const pointer = INFO[control(pressed.customId)?.action ?? ""];
   if (pointer) return Response.json({ type: 4, data: { content: pointer, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   ctx.waitUntil((async () => {

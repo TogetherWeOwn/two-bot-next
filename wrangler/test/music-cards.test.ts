@@ -545,7 +545,9 @@ test("guild music settings default to autoplay off, the cover accent and small a
   await assert.rejects(music.updateSettings(GUILD, { autoplay_mode: "yes" as "off" }), /invalid autoplay/);
   await assert.rejects(music.updateSettings("100000000000000002", { stay_247: false }), /invalid guild/);
   await assert.rejects(music.updateSettings(GUILD, { small_art: 0 as unknown as boolean }), /invalid art size/);
-  await music.updateSettings(GUILD, { small_art: false });
+  const toggle = { id: "100000000000000077", until: Date.now() + 60_000 };
+  assert.equal((await music.toggleSetting(GUILD, "small_art", toggle)).small_art, false);
+  assert.equal((await music.toggleSetting(GUILD, "small_art", toggle)).small_art, false, "a press delivered twice flips once");
   assert.deepEqual(await make().settings(), { ...radio, accent: "off", small_art: false });
 });
 
