@@ -56,7 +56,7 @@ export async function visibleRequesters(env: MusicEnv, guild_id: string, opened_
     console.warn("music_requester_visibility_unavailable");
     return new Set<string>();
   };
-  if (user_ids.length > 5 || user_ids.some((id) => !SNOWFLAKE.test(id))
+  if (user_ids.length > 6 /* a page's six positions */ || user_ids.some((id) => !SNOWFLAKE.test(id))
     || !Number.isSafeInteger(opened_ms) || !env.TWO_BOT || !env.MUSIC_CONTROL_HMAC || expires <= Date.now()) return unavailable();
   try {
     const signal = AbortSignal.timeout(expires - Date.now());

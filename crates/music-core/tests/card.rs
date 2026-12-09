@@ -120,45 +120,86 @@ fn button_for(body: &Value, action: &str) -> Value {
 
 const MANAGE: [&str; 3] = ["reverse_queue", "clear_queue", "clear_history"];
 
+fn rows(positions: std::ops::RangeInclusive<u64>) -> Vec<Row<'static>> {
+    positions
+        .map(|position| Row {
+            position,
+            title: "A Rather Long Song Title That Needs Cutting",
+            artists: "Short",
+            member: (position % 2 == 0).then_some(MEMBER),
+        })
+        .collect()
+}
+
 #[test]
 fn queue_view_pages_in_place_and_keeps_the_controls() {
     let mut card = card(
         Status::Playing,
         track(Art::Returned(COVER), Source::Autoplay),
     );
-    card.queue = Some(QueuePage { page: 1, pages: 3 });
+    let page_rows = rows(4..=6);
+    card.song = 3;
+    card.rows = &page_rows;
+    card.view = View::Queue { page: 1, pages: 3 };
     let first = render(&card).body;
     validate(&first, REVISION);
     snapshot("card_queue_first", &first);
-    let text = first.to_string();
-    assert!(text.contains("Manage queue") && text.contains("page 1/3") && text.contains("▶"));
-    let disabled = |body: &Value, label: &str| {
-        let mut found = None;
-        walk(body, 0, &mut |n| {
-            if n["label"] == label {
-                found = Some(n["disabled"] == true);
-            }
-        });
-        found.unwrap()
-    };
-    assert!(disabled(&first, "Previous") && !disabled(&first, "Next"));
-    let rows = [("Row", None); QUEUE_PAGE];
-    card.up_next = &rows;
-    let full = render(&card).body;
-    validate(&full, REVISION);
-    let mut parts_used = 0;
-    walk(&full, 0, &mut |_| parts_used += 1);
-    assert!(parts_used < 40, "{parts_used}");
-    card.queue = Some(QueuePage { page: 3, pages: 3 });
+    let text = text_of(&first);
+    assert!(
+        text.contains("QUEUE・8 songs") && text.contains("### <:NowPlaying:9034>\u{a0}\u{a0}"),
+        "{text}"
+    );
+    assert!(
+        text.contains("**A Rather Long Song Title Th...** - Short"),
+        "{text}"
+    );
+    assert!(
+        text.contains("-# `04`・<@123456789012345678>") && text.contains("-# `05`\n"),
+        "{text}"
+    );
+    let disabled = |body: &Value, action: &str| button_for(body, action)["disabled"] == true;
+    assert!(
+        disabled(&first, "queue_prev")
+            && !disabled(&first, "queue_next")
+            && !disabled(&first, "queue_last")
+    );
+    card.view = View::Queue { page: 3, pages: 3 };
     let last = render(&card).body;
     validate(&last, REVISION);
     assert!(
-        !last.to_string().contains("▶"),
-        "the playing row is page one only"
+        !text_of(&last).contains("### "),
+        "the playing song is page one only"
     );
-    assert!(!disabled(&last, "Previous") && disabled(&last, "Last page"));
+    assert!(!disabled(&last, "queue_prev") && disabled(&last, "queue_next"));
+    assert_eq!(button_for(&last, "queue_first")["style"], 1);
     // The queue button is lit while the view is open.
     assert_eq!(button_for(&last, "queue")["style"], 3);
+    card.song = 1;
+    let full = rows(2..=6);
+    card.rows = &full;
+    card.view = View::Queue { page: 1, pages: 3 };
+    let mut parts_used = 0;
+    walk(&render(&card).body, 0, &mut |_| parts_used += 1);
+    assert!(parts_used < 40, "{parts_used}");
+}
+
+#[test]
+fn queue_pages_are_groups_of_six_positions_from_the_first_song() {
+    // (playing song, waiting songs, page) -> (pages, listed waiting songs)
+    for ((song, waiting, page), expected) in [
+        ((2, 48, 1), (9, 0..4)),
+        ((2, 48, 2), (9, 4..10)),
+        ((2, 48, 9), (9, 46..48)),
+        ((1, 0, 1), (1, 0..0)),
+        ((6, 3, 1), (2, 0..0)),
+        ((7, 3, 1), (1, 0..3)),
+    ] {
+        assert_eq!(
+            queue_page(song, waiting, page),
+            expected,
+            "{song} {waiting} {page}"
+        );
+    }
 }
 
 #[test]

@@ -239,20 +239,17 @@ impl Session {
         }
     }
 
-    fn queue_pages(&self) -> usize {
-        self.queue
-            .upcoming()
-            .len()
-            .div_ceil(music_core::card::QUEUE_PAGE)
-            .max(1)
+    /// The queue view's page count, and the waiting songs `page` lists.
+    fn queue_window(&self, page: usize) -> (usize, std::ops::Range<usize>) {
+        let song = usize::try_from(self.play).unwrap_or(usize::MAX);
+        music_core::card::queue_page(song, self.queue.upcoming().len(), page)
     }
 
     fn card_view(&self) -> View {
         let track = self.queue.current().cloned();
-        let page = self
-            .queue_page
-            .filter(|_| track.is_some())
-            .map(|page| page.min(self.queue_pages()));
+        let page = self.queue_page.filter(|_| track.is_some());
+        let (pages, rows) = self.queue_window(page.unwrap_or(1));
+        let shown = if page.is_some() { rows } else { 0..0 };
         let status = match (self.stopped || track.is_none(), self.is_paused()) {
             (true, _) => Status::Stopped,
             (false, true) => Status::Paused,
@@ -284,20 +281,20 @@ impl Session {
             favorites: self.attribution,
             opened_ms: self.opened_ms,
             requester: self.queue.current_requester(),
-            queue_page: page.map(|page| (page, self.queue_pages())),
+            queue_page: page.map(|page| (page.min(pages), pages)),
             upcoming: self
                 .queue
                 .upcoming()
                 .cloned()
                 .zip(self.queue.upcoming_requesters())
-                .skip(page.map_or(0, |page| (page - 1) * music_core::card::QUEUE_PAGE))
-                .take(page.map_or(0, |_| music_core::card::QUEUE_PAGE))
+                .skip(shown.start)
+                .take(shown.len())
                 .collect(),
             upcoming_live: self
                 .queue
                 .upcoming_live()
-                .skip(page.map_or(0, |page| (page - 1) * music_core::card::QUEUE_PAGE))
-                .take(page.map_or(0, |_| music_core::card::QUEUE_PAGE))
+                .skip(shown.start)
+                .take(shown.len())
                 .map(|live| live.cloned())
                 .collect(),
             shuffle: self.queue.shuffle_enabled(),
@@ -616,8 +613,10 @@ impl Session {
                 self.queue_page = self.queue_page.map_or(Some(1), |_| None);
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
-            Action::QueuePrev | Action::QueueNext | Action::QueueLast if playing => {
-                let pages = self.queue_pages();
+            Action::QueuePrev | Action::QueueNext | Action::QueueFirst | Action::QueueLast
+                if playing =>
+            {
+                let (pages, _) = self.queue_window(1);
                 let page = self
                     .queue_page
                     .ok_or(StatusCode::PRECONDITION_FAILED)?
@@ -625,6 +624,7 @@ impl Session {
                 self.queue_page = Some(match button {
                     Action::QueuePrev => page.saturating_sub(1).max(1),
                     Action::QueueNext => (page + 1).min(pages),
+                    Action::QueueFirst => 1,
                     _ => pages,
                 });
                 return Ok(StatusCode::NO_CONTENT.into_response());

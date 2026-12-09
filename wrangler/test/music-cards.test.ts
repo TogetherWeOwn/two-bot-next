@@ -111,7 +111,7 @@ test("the next card edit clears erased requester and radio tags without pinging"
     // The player card keeps its tags in the section beside the thumbnail.
     const section = { type: 9, components: [`-# \`03\`・<@${ID}>`, `-# Community Radio · from <@${ID}>'s favorites`].map(text),
       accessory: { type: 11, media: { url: "https://example.com/cover.png" } } };
-    components[0]!.components.push(section as never, text(`**Up next**\n\`01\`・<@${OTHER_BOT}> Track`) as never);
+    components[0]!.components.push(section as never, text(`**Track** - Artist\n-# \`04\`・<@${OTHER_BOT}>`) as never);
     return { marker: MARKER, create: true, opened_ms: time.now, body: { components }, fallback: null };
   };
   await music.lease(GUILD, CHANNEL);

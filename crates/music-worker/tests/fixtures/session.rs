@@ -1385,16 +1385,18 @@ async fn card_queue_view_pages_in_place_and_closes() {
     assert_eq!(press("queue_next").await.unwrap().status(), 412);
     assert_eq!(press("queue").await.unwrap().status(), 204);
     assert_eq!(page(), Some((1, 2)));
-    assert_eq!(shared.lock().unwrap().card_view().upcoming.len(), 4);
+    assert_eq!(shared.lock().unwrap().card_view().upcoming.len(), 5);
     assert_eq!(press("queue_next").await.unwrap().status(), 204);
     assert_eq!(page(), Some((2, 2)));
-    assert_eq!(shared.lock().unwrap().card_view().upcoming.len(), 3);
+    assert_eq!(shared.lock().unwrap().card_view().upcoming.len(), 2);
     press("queue_next").await.unwrap();
     assert_eq!(page(), Some((2, 2)));
     assert_eq!(press("queue_prev").await.unwrap().status(), 204);
     assert_eq!(page(), Some((1, 2)));
     press("queue_last").await.unwrap();
     assert_eq!(page(), Some((2, 2)));
+    press("queue_first").await.unwrap();
+    assert_eq!(page(), Some((1, 2)));
     press("queue").await.unwrap();
     assert_eq!(page(), None);
 }
