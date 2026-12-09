@@ -284,7 +284,7 @@ mod tests {
     /// The voice loop's cadence arm: a 20 ms tick, a pull that may run dry for 100 ms, one send.
     async fn run(cadence: &Cadence, stall_at: Option<usize>) {
         let (mut tick, mut pace, mut dry) =
-            (crate::voice::timer(FRAME), Pace::default(), Dry::default());
+            (crate::voice::frame_timer(), Pace::default(), Dry::default());
         for at in 0..100 {
             let due = tick.tick().await;
             if stall_at == Some(at) {
@@ -339,7 +339,7 @@ mod tests {
             stalled.get(Metric::FramesExpected) - stalled.get(Metric::FramesSent),
             5
         );
-        assert_eq!(stalled.get(Metric::LateSends), 2);
+        assert_eq!(stalled.get(Metric::LateSends), 5);
         assert_eq!(stalled.get(Metric::LateMaxUs), 100_000);
         assert_eq!(stalled.get(Metric::Underruns), 1);
         assert_eq!(stalled.get(Metric::UnderrunUs), 100_000);
@@ -348,7 +348,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_deliberate_break_is_no_dropout() {
         let cadence = Cadence::new();
-        let (mut tick, mut pace) = (crate::voice::timer(FRAME), Pace::default());
+        let (mut tick, mut pace) = (crate::voice::frame_timer(), Pace::default());
         pace.sent(&cadence, tick.tick().await);
         Dry::default().idle(&cadence);
         tokio::time::sleep(Duration::from_secs(5)).await;

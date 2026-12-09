@@ -105,6 +105,18 @@ pub(crate) fn timer(period: Duration) -> time::Interval {
     timer
 }
 
+/// The 20 ms send clock. A late tick is made up with the ticks it missed, so a
+/// stall that is not heard leaves the average at 50 frames a second; `Delay` would
+/// push every later frame back by the stall and lose it for good.
+pub(crate) fn frame_timer() -> time::Interval {
+    let mut timer = timer(Duration::from_millis(20));
+    timer.set_missed_tick_behavior(time::MissedTickBehavior::Burst);
+    timer
+}
+
+/// How far behind the clock may fall before it is restarted instead of bursting.
+const CATCH_UP: Duration = Duration::from_millis(100);
+
 pub enum Frame {
     Audio(Vec<u8>),
     FirstAudio(Vec<u8>, StartToAudio),
@@ -293,7 +305,7 @@ async fn session(
     let mut resumed_once = false;
     let mut heartbeat = timer(Duration::from_secs(45));
     let mut keepalive = timer(Duration::from_secs(2));
-    let mut frame = timer(Duration::from_millis(20));
+    let mut frame = frame_timer();
     let mut pace = Pace::default();
     let mut nonce = 0_u64;
     let mut acknowledged = true;
@@ -483,6 +495,7 @@ async fn session(
             }
             due = frame.tick(), if !listening && !resuming && draining.is_none() && dave.ready() => {
                 stall.as_mut().reset(time::Instant::now() + STALL);
+                if due.elapsed() > CATCH_UP { frame.reset(); }
                 let pulled = time::Instant::now();
                 let frame = if silence == 0 { next(sent) } else { Frame::End };
                 CADENCE.max(Metric::NextMaxUs, pulled.elapsed());
@@ -521,4 +534,26 @@ async fn session(
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_stall_does_not_lose_frames_from_the_send_clock() {
+    async fn sent(mut clock: time::Interval) -> usize {
+        let start = time::Instant::now();
+        let mut sent = 0;
+        while start.elapsed() < Duration::from_secs(10) {
+            let due = clock.tick().await;
+            if due.elapsed() > CATCH_UP {
+                clock.reset();
+            }
+            sent += 1;
+            if sent % 10 == 0 {
+                // A 60 ms stall of the whole container, as steal time causes.
+                time::sleep(Duration::from_millis(60)).await;
+            }
+        }
+        sent
+    }
+    assert!(sent(frame_timer()).await >= 495);
+    assert!(sent(timer(Duration::from_millis(20))).await < 430);
 }
