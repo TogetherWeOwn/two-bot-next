@@ -4,7 +4,7 @@ use std::time::Duration;
 use music_core::card::*;
 use music_core::queue::LoopMode;
 
-pub const ACTIONS: [&str; 27] = [
+pub const ACTIONS: [&str; 31] = [
     "previous",
     "play",
     "pause",
@@ -32,6 +32,10 @@ pub const ACTIONS: [&str; 27] = [
     "remove4",
     "browse",
     "settings",
+    "playlists",
+    "autoplay",
+    "restore",
+    "join",
 ];
 pub const COVER: &str = "https://img.nntune.example/v1/art/9f3c?w=600&sig=a%2Bb";
 /// Raw text that must never reach a card unescaped.

@@ -1,0 +1,72 @@
+{
+  "flags": 32768,
+  "allowed_mentions": {
+    "parse": []
+  },
+  "components": [
+    {
+      "type": 17,
+      "components": [
+        {
+          "type": 10,
+          "content": "Use `/music play` to add more songs to the queue\n​"
+        },
+        {
+          "type": 1,
+          "components": [
+            {
+              "type": 2,
+              "style": 1,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:join",
+              "emoji": {
+                "id": "9024",
+                "name": "Join"
+              },
+              "label": "Join Voice"
+            }
+          ]
+        },
+        {
+          "type": 1,
+          "components": [
+            {
+              "type": 2,
+              "style": 2,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:playlists",
+              "emoji": {
+                "id": "9022",
+                "name": "MyLibrary"
+              },
+              "label": "Playlists"
+            },
+            {
+              "type": 2,
+              "style": 2,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:browse",
+              "emoji": {
+                "id": "9010",
+                "name": "Browse"
+              },
+              "label": "Browse"
+            },
+            {
+              "type": 2,
+              "style": 5,
+              "label": "Player",
+              "url": "https://two.gg/"
+            },
+            {
+              "type": 2,
+              "style": 2,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:settings",
+              "emoji": {
+                "id": "9011",
+                "name": "Settings"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

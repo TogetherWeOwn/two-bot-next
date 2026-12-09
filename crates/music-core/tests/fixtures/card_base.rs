@@ -17,7 +17,7 @@ pub const UP_NEXT: [(&str, Option<u64>); 4] = [
 ];
 
 /// The icons the card asks for, each with the id 9001 plus its place in this list.
-const ICONS: [&str; 21] = [
+const ICONS: [&str; 25] = [
     "NowPlaying",
     "Pause",
     "Play",
@@ -39,6 +39,10 @@ const ICONS: [&str; 21] = [
     "PageDown",
     "Delete",
     "Autoplay",
+    "MyLibrary",
+    "Disconnect",
+    "Join",
+    "QueueResume",
 ];
 
 pub fn emoji(name: &str) -> Option<u64> {
@@ -50,6 +54,18 @@ pub fn emoji(name: &str) -> Option<u64> {
 
 pub static PLACEHOLDER_IMAGE: LazyLock<Placeholder> =
     LazyLock::new(|| Placeholder::new(PLACEHOLDER).unwrap());
+
+/// The smallest live track: no art, no cover colour.
+pub fn live_track() -> Track<'static> {
+    Track {
+        title: "Fixture",
+        artists: "Band",
+        duration: Duration::from_secs(60),
+        art: Art::Absent,
+        cover_dominant_color: None,
+        source: Source::Autoplay,
+    }
+}
 
 pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
     Card {
@@ -68,6 +84,7 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         queue: None,
         shuffle: false,
         loop_mode: LoopMode::Off,
+        restorable: false,
         resumable: true,
         refused: false,
         placeholder: Some(&PLACEHOLDER_IMAGE),

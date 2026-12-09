@@ -164,7 +164,6 @@ async fn a_stopped_session_keeps_its_unplayed_songs_else_the_played_ones() {
     session.accept_current();
     session.stop();
     assert_eq!(session.card_view().restore, unplayed, "all played");
-    assert_eq!(session.card_view().songs, 1, "running out is not a song");
 
     // A join with nothing queued still starts the voice connection.
     let shared = Arc::new(shared(Session::new(), String::new()));

@@ -102,8 +102,7 @@ pub struct View {
     pub queued: usize,
     pub shuffle: bool,
     pub loop_mode: LoopMode,
-    /// Songs started, and the `(recording, milliseconds)` the ended card can restore.
-    pub songs: u64,
+    /// The `(recording, milliseconds)` pairs the ended card can restore.
     pub restore: Vec<(String, u64)>,
 }
 
@@ -211,7 +210,7 @@ fn payload(
         ended,
         leaves_at: view.leaves_at,
         channel: config.channel.map(NonZeroU64::get),
-        song: if ended { view.songs } else { view.play },
+        song: view.play,
         more: view.queued.saturating_sub(upcoming.len()),
         up_next: &upcoming,
         queue: view
@@ -219,6 +218,7 @@ fn payload(
             .map(|(page, pages)| QueuePage { page, pages }),
         shuffle: view.shuffle,
         loop_mode: view.loop_mode,
+        restorable: !view.restore.is_empty(),
         resumable: view.track.is_some(),
         refused,
         placeholder: config.placeholder.as_ref(),
@@ -505,7 +505,6 @@ async fn refusal_before_the_first_card_posts_one_notice_card() {
             queue_revision: 0,
             row_edits: 0,
             leaves_at: None,
-            songs: 1,
             restore: Vec::new(),
             queued: 0,
             queue_page: None,
@@ -619,7 +618,6 @@ async fn playback_edits(
                 queue_revision: 0,
                 row_edits: 0,
                 leaves_at: None,
-                songs: 1,
                 restore: terminal
                     .then(|| (MBID.into(), 60_000))
                     .into_iter()
@@ -674,7 +672,6 @@ async fn playback_edits(
         if status == Status::Stopped {
             // The last edit is the ended card, with what it can restore.
             let ended = body.to_string();
-            assert!(ended.contains("1 song played") && ended.contains("<#4242>"));
             assert!(ended.contains(":restore") && ended.contains(":join"));
             assert_eq!(update["restore"], json!([[MBID, 60_000]]));
             continue;
@@ -784,7 +781,6 @@ mod edit_budget_tests {
             queue_revision: 0,
             row_edits: 0,
             leaves_at: None,
-            songs: 1,
             restore: Vec::new(),
             queued: usize::from(upcoming.is_some()),
             queue_page: None,

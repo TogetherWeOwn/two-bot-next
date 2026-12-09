@@ -32,7 +32,7 @@ fn markers_are_random_and_controls_round_trip() {
     assert!(
         first.len() == 20 && first != second && first.bytes().all(|b| b.is_ascii_alphanumeric())
     );
-    let mut card = card(Status::Playing, None);
+    let mut card = card(Status::Playing, Some(live_track()));
     for (status, action) in [
         (Status::Playing, Action::Pause),
         (Status::Paused, Action::Play),
@@ -126,12 +126,11 @@ fn create_uses_the_card_marker_as_its_nonce() {
 fn recovery_selects_only_this_bots_marked_card_in_the_channel() {
     let created = create(&card(Status::Playing, None)).unwrap().body;
     let mut stopped = card(Status::Stopped, None);
-    (stopped.revision, stopped.resumable) = (99, false);
+    stopped.revision = 99;
     let stopped = render(&stopped).body;
-    let play = button(&stopped, 0, 1);
-    assert_eq!(play["disabled"], true);
+    let disconnect = button(&stopped, 0, 0);
     assert_eq!(
-        Control::parse(play["custom_id"].as_str().unwrap())
+        Control::parse(disconnect["custom_id"].as_str().unwrap())
             .unwrap()
             .marker,
         MARKER
