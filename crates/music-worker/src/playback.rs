@@ -1,14 +1,25 @@
 //! The synthetic qualification playback: a fixture tone, encoded once and
 //! played through the gateway in one voice channel.
 
-use std::{io, time::Duration};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::{
+    signal::unix::{signal, SignalKind},
+    sync::mpsc::error::TryRecvError,
+};
 
 use two_bot_core::Secret;
 use two_bot_music_audio::{OpusEncoder, Playback, RangeReader, FRAME_SAMPLES, MAX_PACKET_BYTES};
 
-use crate::{gateway, Failure, Stats};
+use crate::{
+    cadence::{Dry, CADENCE},
+    gateway,
+    voice::Frame,
+    Failure, Stats,
+};
 
 struct Fixture;
 
@@ -35,9 +46,59 @@ pub type Played = (Result<usize, Failure>, Option<Stats>);
 /// No outer timeout: `gateway::play` bounds every step itself, and dropping it
 /// after the join would skip the leave.
 pub async fn play_fixture(env: impl Fn(&str) -> Option<String>) -> Played {
-    play_fixture_with(env, async |token, guild, channel, opus, stats| {
-        gateway::play(token, guild, channel, opus, stats).await
-    })
+    let soak = env("MUSIC_SOAK_SECONDS")
+        .and_then(|seconds| seconds.parse().ok())
+        .filter(|seconds| *seconds > 0);
+    play_fixture_with(
+        env,
+        async move |token, guild, channel, opus, stats| match soak {
+            Some(seconds) => soak_fixture(token, guild, channel, seconds, stats).await,
+            None => gateway::play(token, guild, channel, opus, stats).await,
+        },
+    )
+    .await
+}
+
+/// Play the fixture on a loop for `seconds` in real time, encoded while it plays
+/// like a streamed track, so decode and encode load the container as they do live.
+async fn soak_fixture(
+    token: &Secret<String>,
+    guild: u64,
+    channel: u64,
+    seconds: u64,
+    stats: &mut Stats,
+) -> Result<usize, Failure> {
+    let (send, mut frames) = tokio::sync::mpsc::channel(16);
+    let end = Instant::now() + Duration::from_secs(seconds);
+    tokio::task::spawn_blocking(move || {
+        encode_with_quality(
+            Fixture,
+            Duration::ZERO,
+            |_| {},
+            true,
+            |packet| Ok(send.blocking_send(packet).is_ok() && Instant::now() < end),
+        )
+    });
+    let mut dry = Dry::default();
+    let next = move |_| match frames.try_recv() {
+        Ok(packet) => {
+            dry.packet(&CADENCE);
+            Frame::Audio(packet)
+        }
+        Err(TryRecvError::Empty) => {
+            dry.empty();
+            Frame::Idle
+        }
+        Err(TryRecvError::Disconnected) => Frame::End,
+    };
+    gateway::run(
+        gateway::config(token).build(),
+        guild,
+        channel,
+        next,
+        stats,
+        false,
+    )
     .await
 }
 
@@ -204,13 +265,15 @@ pub fn encode(
     start: Duration,
     emit: impl FnMut(Vec<u8>) -> Result<bool, Failure>,
 ) -> Result<(), Failure> {
-    encode_with_quality(reader, start, |_| {}, emit)
+    encode_with_quality(reader, start, |_| {}, false, emit)
 }
 
 pub(crate) fn encode_with_quality(
     reader: impl RangeReader + 'static,
     start: Duration,
     opened: impl FnOnce(AudioQuality),
+    // Seek back to the start at the end, so a soak never reopens the decoder.
+    repeat: bool,
     mut emit: impl FnMut(Vec<u8>) -> Result<bool, Failure>,
 ) -> Result<(), Failure> {
     let opus_bitrate = 96_000;
@@ -240,7 +303,13 @@ pub(crate) fn encode_with_quality(
             .map_err(|_| Failure::Audio)?;
         emit(packet[..len].to_vec())
     };
-    while playback.read(&mut chunk).map_err(|_| Failure::Audio)? {
+    while playback.read(&mut chunk).map_err(|_| Failure::Audio)?
+        || repeat
+            && playback
+                .seek(0)
+                .and_then(|()| playback.read(&mut chunk))
+                .map_err(|_| Failure::Audio)?
+    {
         let mut samples = chunk.as_slice();
         while !samples.is_empty() {
             let count = samples.len().min(FRAME_SAMPLES - used);
@@ -271,6 +340,24 @@ fn seek_encodes_only_the_remaining_frames() {
     })
     .unwrap();
     assert_eq!(packets, 5);
+}
+
+#[test]
+fn repeat_loops_the_fixture_until_emit_declines() {
+    let once = synthetic_opus().unwrap().len();
+    let mut packets = 0;
+    encode_with_quality(
+        Fixture,
+        Duration::ZERO,
+        |_| {},
+        true,
+        |_| {
+            packets += 1;
+            Ok(packets < once * 3)
+        },
+    )
+    .unwrap();
+    assert_eq!(packets, once * 3);
 }
 
 #[test]

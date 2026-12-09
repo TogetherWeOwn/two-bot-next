@@ -28,6 +28,11 @@ on:
         description: Three additional TWO Staging voice channel IDs, comma-separated, for the saturation rehearsal
         type: string
         required: false
+      soak_seconds:
+        description: Loop the fixture in real time for this many seconds (1 to 240) and report the send cadence; 0 plays it once
+        type: string
+        default: "0"
+        required: false
 
 permissions: {}
 
@@ -73,6 +78,7 @@ jobs:
           MUSIC_SMOKE_CHANNEL_ID: ${{ inputs.channel_id }}
           SATURATION_CHANNELS: ${{ inputs.saturation_channels }}
           JOINS: ${{ inputs.joins }}
+          SOAK_SECONDS: ${{ inputs.soak_seconds }}
           GH_TOKEN: ${{ github.token }}
           WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/two-music-wrangler.jsonl
         run: |
@@ -81,6 +87,7 @@ jobs:
           # and JOINS must be proven decimal before any arithmetic reads it.
           if ! [[ "$JOINS" =~ ^[1-9][0-9]?$ ]]; then echo "::error::joins must be 1 to 50"; exit 1; fi
           if (( JOINS > 50 )); then echo "::error::joins must be 1 to 50"; exit 1; fi
+          if ! [[ "$SOAK_SECONDS" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( SOAK_SECONDS > 240 )); then echo "::error::soak_seconds must be 0 to 240"; exit 1; fi
           if ! [[ "$MUSIC_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ && "$MUSIC_SMOKE_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
           if [[ -z "$MUSIC_BOT_TOKEN_1" || -z "$MUSIC_BOT_TOKEN_2" ]]; then exit 1; fi
           player_1=$MUSIC_BOT_TOKEN_1 player_2=$MUSIC_BOT_TOKEN_2 player_3=$MUSIC_BOT_TOKEN_3
@@ -140,7 +147,7 @@ jobs:
           PY
           echo "uploaded=true" >> "$GITHUB_OUTPUT"
           npx --no-install wrangler deploy --config music.qualify.toml --env staging --keep-vars --containers-rollout=immediate \
-            --secrets-file "$scratch/secrets.json" --var "MUSIC_POOL_SIZE:$pool" --var "MUSIC_SMOKE_EXPIRES_AT:$(( deadline * 1000 ))" \
+            --secrets-file "$scratch/secrets.json" --var "MUSIC_POOL_SIZE:$pool" --var "MUSIC_SMOKE_EXPIRES_AT:$(( deadline * 1000 ))" --var "MUSIC_SOAK_SECONDS:$SOAK_SECONDS" \
             --tag "$GITHUB_SHA" --message "music qualify run $GITHUB_RUN_ID"
           rm -- "$scratch/secrets.json"
           worker=$(jq -er 'select(.type == "deploy" and .worker_name == "two-music-staging") | .targets[0]' "$WRANGLER_OUTPUT_FILE_PATH")
@@ -187,7 +194,7 @@ jobs:
             : > "$scratch/receipt"
             left=$(( deadline - $(date +%s) ))
             status=$(printf 'header = "Authorization: Bearer %s"\n' "$MUSIC_SMOKE_AUTH" | \
-              curl --config - --silent --max-time $(( left < 180 ? left : 180 )) --max-filesize 4096 --output "$scratch/receipt" \
+              curl --config - --silent --max-time $(( left < 180 + SOAK_SECONDS ? left : 180 + SOAK_SECONDS )) --max-filesize 4096 --output "$scratch/receipt" \
                 --write-out '%{http_code}' --request POST "https://$worker/smoke" 2> /dev/null) || status=000
             # The body travels raw (at most 4 KiB) and only music_gate.py decodes it, strictly;
             # a failed transfer keeps none. Only the gate's typed fields reach the log.
@@ -230,7 +237,7 @@ jobs:
           # staging code never inherits them (launch then fails at Discord login).
           jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed", MUSIC_BOT_TOKEN_3: "disarmed"}' > "$scratch/secrets.json"
           npx --no-install wrangler deploy --config music.wrangler.toml --env staging --keep-vars --containers-rollout=immediate \
-            --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0 \
+            --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0 --var MUSIC_SOAK_SECONDS:0 \
             --tag "$GITHUB_SHA" --message "music qualify run $GITHUB_RUN_ID disarmed"
           python3 scripts/music-deploy.py live --env staging --sha "$GITHUB_SHA" \
             --run "music qualify run $GITHUB_RUN_ID disarmed" --pool 0

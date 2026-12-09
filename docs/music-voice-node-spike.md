@@ -241,6 +241,11 @@ the run summary as numbers only. Dropouts show as `frames_sent` below `frames_ex
 `gap` (send to send, ms), `late_sends` and `underruns` (the output channel ran dry
 unpaused). Causes: `lag` (a 5 ms sleep's lateness on the voice runtime) and `cpu`
 (cgroup throttling, process CPU, VM steal). Silences of 1 s or more count as pauses.
+`soak_seconds` (1 to 240, default 0) on `deploy-music-staging` loops the fixture in
+real time through the production encode path: it is decoded and Opus-encoded live into
+a 16-frame channel, the decoder seeking to the start instead of reopening, so a `lite`
+container carries a track's CPU load. `MusicBot` passes it as `MUSIC_SOAK_SECONDS` and
+widens the receipt wait by the same time.
 
 ## Phase 12 saturation rehearsal
 

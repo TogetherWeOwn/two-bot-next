@@ -17,6 +17,11 @@ const FENCE = "fence";
 // Leave time for stop and release within the staging request's 180 s limit.
 const QUALIFICATION_START_MS = 45_000;
 const RECEIPT_MS = 125_000;
+/** The qualification soak in seconds, at most 240 so it ends inside `sleepAfter`; 0 plays the fixture once. */
+const soakSeconds = (env: MusicEnv) => {
+  const seconds = Number(env.MUSIC_SOAK_SECONDS);
+  return Number.isInteger(seconds) && seconds > 0 && seconds <= 240 ? seconds : 0;
+};
 // music-worker session.rs MAX_RESUME_BYTES: a save must fit back into its replacement.
 const RESUME_BYTES = 256 * 1024;
 // A retried cold start needs this long before the enqueue deadline: a realistic start, plus the
@@ -147,6 +152,7 @@ export class MusicBot extends Container<MusicEnv> {
         ...(!session.qualification && bot.env.MUSIC_HISTORY === "1" ? { MUSIC_HISTORY: "1" } : {}),
         MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
         MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key, MUSIC_IDENTITY: String(session.identity),
+        ...(session.qualification === true && soakSeconds(bot.env) ? { MUSIC_SOAK_SECONDS: String(soakSeconds(bot.env)) } : {}),
         ...nntune,
         ...(session.qualification ? { MUSIC_QUALIFICATION: session.qualification === true ? "1" : session.qualification } : {}),
       } },
@@ -563,7 +569,7 @@ export class MusicBot extends Container<MusicEnv> {
     const container = this.ctx.container;
     if (session?.epoch !== epoch || session.phase !== "running" || this.stopped >= epoch || !container?.running) return null;
     try {
-      const response = await container.getTcpPort(this.defaultPort).fetch("http://music/receipt", { signal: AbortSignal.timeout(RECEIPT_MS) });
+      const response = await container.getTcpPort(this.defaultPort).fetch("http://music/receipt", { signal: AbortSignal.timeout(RECEIPT_MS + soakSeconds(this.env) * 1000) });
       const body = response.headers.get("x-music-epoch") === String(epoch)
         ? await boundedBody(response, 2048) : (await response.body?.cancel(), undefined);
       // Fatal and BOM-preserving: malformed or prefixed text reaches the gate as sent, never repaired.
