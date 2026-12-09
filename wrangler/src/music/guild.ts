@@ -1014,18 +1014,20 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   /**
-   * Flips one switch from its stored value in a single call, so two presses at once both count;
-   * a press delivered twice flips it once.
+   * Flips one switch from its stored value (or sets it `to`) in a single call, so two presses at
+   * once both count; a press delivered twice acts once.
    */
-  async toggleSetting(guild: string, setting: "stay_247" | "pause_when_empty" | "small_art", press: Pick<Press, "id" | "until">): Promise<MusicSettings> {
+  async toggleSetting(guild: string, setting: "stay_247" | "pause_when_empty" | "small_art", press: Pick<Press, "id" | "until">, to?: boolean): Promise<MusicSettings> {
     if (!this.#claimPress({ ...press, guild })) return this.settings();
-    return this.updateSettings(guild, { [setting]: !(await this.settings())[setting] });
+    return this.updateSettings(guild, { [setting]: to ?? !(await this.settings())[setting] });
   }
 
   /** A staff change; two-bot checks Manage Server first. No actor is stored. */
   async updateSettings(guild: string, change: Partial<MusicSettings>): Promise<MusicSettings> {
     this.#bind(guild);
-    const { autoplay_mode, stay_247, pause_when_empty, small_art } = change;
+    const { autoplay_mode, pause_when_empty, small_art } = change;
+    // As in Euphony, pausing when the channel empties keeps the player connected.
+    const stay_247 = pause_when_empty === true ? true : change.stay_247;
     // The previous release's bot still sends `state` for this default. Remove it a release after.
     const accent = (change.accent as string | undefined) === "state" ? "cover" : change.accent;
     if (autoplay_mode !== undefined && autoplay_mode !== "off" && autoplay_mode !== "similar" && autoplay_mode !== "radio") throw RangeError("invalid autoplay");
@@ -1045,6 +1047,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       pause_when_empty = coalesce(?, pause_when_empty), accent = coalesce(?, accent), small_art = coalesce(?, small_art)`,
       mode, mode, stay_247 === undefined ? null : Number(stay_247),
       pause_when_empty === undefined ? null : Number(pause_when_empty), accent ?? null, small_art === undefined ? null : Number(small_art));
+    if ([accent, small_art, stay_247, pause_when_empty].some((value) => value !== undefined)) {
+      const live = this.#rows<{ identity: number; epoch: number }>("SELECT identity, epoch FROM slots WHERE stopping = 0 AND expires > ? AND identity <= ?",
+        Date.now(), poolSize(this.env));
+      // A card that misses this still follows at its next heartbeat.
+      await Promise.all(live.map(({ identity, epoch }) => this.#bot(identity).refreshSettings(epoch).catch(() => {})));
+    }
     return this.settings();
   }
 

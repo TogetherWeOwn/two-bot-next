@@ -52,7 +52,16 @@ export function settingsPanel(settings: MusicSettings, emoji: Record<string, str
   };
 }
 
-type Guild = { settings(): Promise<MusicSettings>; toggleSetting(guild: string, setting: Toggle, press: { id: string; until: number }): Promise<MusicSettings> };
+type Guild = { settings(): Promise<MusicSettings>; toggleSetting(guild: string, setting: Toggle, press: { id: string; until: number }, to?: boolean): Promise<MusicSettings> };
+
+/** Whether a signed press came from server staff; undefined when the member fields are malformed. */
+function staffPress(payload: Record<string, any>): boolean | undefined {
+  const permissions: unknown = payload.member?.permissions;
+  if (!SNOWFLAKE.test(payload.id) || !SNOWFLAKE.test(payload.member?.user?.id) || typeof permissions !== "string" || !PERMISSIONS.test(permissions)) return;
+  return (BigInt(permissions) & (ADMINISTRATOR | MANAGE_GUILD)) !== 0n;
+}
+
+const staffOnly = () => Response.json({ type: 4, data: { content: STAFF_ONLY, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
 type Panel = { kind: "tab"; tab: Tab } | { kind: "toggle"; setting: Toggle; tab: Tab; staff: boolean };
 
 /** A press on the Settings panel, or undefined when the payload is anything else. */
@@ -63,10 +72,9 @@ function panelPress(payload: Record<string, any>, guild: string | undefined): Pa
   const [, kind, name] = match as unknown as [string, "tab" | "toggle", string];
   if (kind === "tab") return isTab(name) ? { kind, tab: name } : undefined;
   const tab = toggleTab(name);
-  const permissions: unknown = payload.member?.permissions;
-  if (!tab || !SNOWFLAKE.test(payload.id) || !SNOWFLAKE.test(payload.member?.user?.id) || typeof permissions !== "string" || !PERMISSIONS.test(permissions)) return;
-  const bits = BigInt(permissions);
-  return { kind, setting: name as Toggle, tab, staff: (bits & (ADMINISTRATOR | MANAGE_GUILD)) !== 0n };
+  const staff = staffPress(payload);
+  if (!tab || staff === undefined) return;
+  return { kind, setting: name as Toggle, tab, staff };
 }
 
 /**
@@ -77,11 +85,19 @@ export async function settingsResponse(payload: Record<string, any>, env: MusicE
   const guildId = env.MUSIC_GUILD_ID;
   const panel = open ? { kind: "tab" as const, tab: FIRST } : panelPress(payload, guildId);
   if (!panel || !guildId) return;
-  if (panel.kind === "toggle" && !panel.staff) {
-    return Response.json({ type: 4, data: { content: STAFF_ONLY, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
-  }
+  if (panel.kind === "toggle" && !panel.staff) return staffOnly();
   const guild = env.GUILD_MUSIC.getByName(guildId) as unknown as Guild;
   const settings = panel.kind === "toggle" ? await guild.toggleSetting(guildId, panel.setting, { id: payload.id, until }) : await guild.settings();
   const body = settingsPanel(settings, emojiInventory(env, identity), panel.tab);
   return Response.json(open ? { type: 4, data: { ...body, flags: EPHEMERAL | SILENT | COMPONENTS_V2 } } : { type: 7, data: body });
+}
+
+/** The paused card's 24/7 button: staff turn 24/7 on, and the player redraws its card once it re-reads the setting. */
+export async function cardStay247(payload: Record<string, any>, env: MusicEnv, until: number): Promise<Response> {
+  const guildId = env.MUSIC_GUILD_ID;
+  const staff = staffPress(payload);
+  if (!staff || !guildId) return staffOnly();
+  const guild = env.GUILD_MUSIC.getByName(guildId) as unknown as Guild;
+  await guild.toggleSetting(guildId, "stay_247", { id: payload.id, until }, true);
+  return Response.json({ type: 6 });
 }

@@ -189,6 +189,8 @@ enum Control {
     /// Connect with an empty queue, for the ended card's buttons.
     Join,
     Status,
+    /// A server setting changed: re-read the card look and the room settings now.
+    Settings,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -593,7 +595,7 @@ impl Session {
             Control::ReverseQueue => self.queue.reverse(),
             Control::ClearQueue => self.queue.clear(),
             Control::Loop { mode } => self.queue.set_loop(mode),
-            Control::Status => return Ok(Applied::Done),
+            Control::Status | Control::Settings => return Ok(Applied::Done),
             Control::Card { .. } | Control::ReserveAutoplay { .. } => {
                 return Err(StatusCode::BAD_REQUEST)
             }
@@ -1083,6 +1085,8 @@ struct Shared {
     autoplay: Autoplay,
     autoplay_ready: Notify,
     settled: Notify,
+    beat_now: Notify,
+    room_now: Notify,
 }
 
 impl Shared {
@@ -1105,16 +1109,9 @@ impl Shared {
                 Some(OccupancyAction::Check(check)) => {
                     let mut presence = Presence::Unverifiable;
                     if let Some(status) = check_room().await {
-                        let Ok(mut session) = self.lock() else { return };
-                        if session.stay_247 != status.stay_247 {
-                            session.activity = Instant::now();
-                            session.stay_247 = status.stay_247;
+                        if self.apply_room_settings(&mut room, &status).is_err() {
+                            return;
                         }
-                        room.set_empty_mode(match (status.stay_247, status.pause_when_empty) {
-                            (false, _) => EmptyMode::Leave,
-                            (true, true) => EmptyMode::Pause,
-                            (true, false) => EmptyMode::Play,
-                        });
                         presence = status.presence;
                     }
                     action = room.answer(now(), check, presence);
@@ -1130,9 +1127,36 @@ impl Shared {
                 None => {}
             }
             let Some(wake) = room.next_wake() else { return };
-            tokio::time::sleep_until(start + Duration::from_millis(wake)).await;
-            action = room.tick(now());
+            tokio::select! {
+                () = tokio::time::sleep_until(start + Duration::from_millis(wake)) => action = room.tick(now()),
+                // Only the settings are read here; presence still follows the reconcile schedule.
+                () = self.room_now.notified() => {
+                    if let Some(status) = check_room().await {
+                        if self.apply_room_settings(&mut room, &status).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    fn apply_room_settings(
+        &self,
+        room: &mut Occupancy,
+        status: &RoomStatus,
+    ) -> Result<(), StatusCode> {
+        let mut session = self.lock()?;
+        if session.stay_247 != status.stay_247 {
+            session.activity = Instant::now();
+            session.stay_247 = status.stay_247;
+        }
+        room.set_empty_mode(match (status.stay_247, status.pause_when_empty) {
+            (false, _) => EmptyMode::Leave,
+            (true, true) => EmptyMode::Pause,
+            (true, false) => EmptyMode::Play,
+        });
+        Ok(())
     }
 
     fn playback_frame(
@@ -1268,6 +1292,11 @@ async fn control(
     .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
     .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     let command = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if matches!(command, Control::Settings) {
+        shared.beat_now.notify_one();
+        shared.room_now.notify_one();
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     if let Control::ReserveAutoplay { confirmation } = command {
         shared.lock()?.reserve(&confirmation)?;
         return Ok(StatusCode::NO_CONTENT.into_response());
@@ -1424,6 +1453,8 @@ pub async fn serve(
         key,
         settled: Notify::new(),
         autoplay_ready: Notify::new(),
+        beat_now: Notify::new(),
+        room_now: Notify::new(),
         autoplay: Autoplay {
             http: http.clone(),
             epoch: epoch.clone(),
@@ -1445,7 +1476,7 @@ pub async fn serve(
     let run = async move {
         let beats = async {
             loop {
-                sleep(Duration::from_secs(30)).await;
+                let _ = timeout(Duration::from_secs(30), shared.beat_now.notified()).await;
                 let result = http
                     .post("https://music.internal/heartbeat")
                     .header("x-music-epoch", epoch.clone())

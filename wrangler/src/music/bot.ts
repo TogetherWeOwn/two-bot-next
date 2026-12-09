@@ -534,6 +534,17 @@ export class MusicBot extends Container<MusicEnv> {
     return new Response(null, { status: 204 });
   }
 
+  /** Asks this epoch's player to read the server's settings now instead of at its next heartbeat and room check. */
+  async refreshSettings(epoch: number): Promise<void> {
+    const session = await MusicBot.#session(this);
+    const container = this.ctx.container;
+    if (session?.epoch !== epoch || session.phase !== "running" || this.stopped >= epoch || !container?.running) return;
+    const response = await container.getTcpPort(this.defaultPort).fetch("http://music/control", {
+      method: "POST", signal: AbortSignal.timeout(1_500), headers: { "x-music-session": session.key }, body: `{"action":"settings"}`,
+    });
+    response.body?.cancel().catch(() => {});
+  }
+
   async reserveAutoplay(epoch: number, body: string, expires: number): Promise<boolean> {
     const session = await MusicBot.#session(this);
     const container = this.ctx.container;

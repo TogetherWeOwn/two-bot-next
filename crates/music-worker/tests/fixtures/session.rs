@@ -92,7 +92,24 @@ fn shared(session: Session, endpoint: String) -> Shared {
         },
         autoplay_ready: Notify::new(),
         settled: Notify::new(),
+        beat_now: Notify::new(),
+        room_now: Notify::new(),
     }
+}
+
+#[tokio::test]
+async fn a_settings_control_wakes_the_heartbeat_and_room_check_without_touching_playback() {
+    let shared = Arc::new(shared(Session::new(), String::new()));
+    let app = app(shared.clone());
+    let response = post(&app, KEY, r#"{"action":"settings"}"#).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    timeout(Duration::from_millis(100), shared.beat_now.notified())
+        .await
+        .unwrap();
+    timeout(Duration::from_millis(100), shared.room_now.notified())
+        .await
+        .unwrap();
+    assert!(shared.lock().unwrap().queue.current().is_none());
 }
 
 pub(super) fn router() -> Router {

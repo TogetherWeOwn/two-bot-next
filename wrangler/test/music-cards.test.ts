@@ -551,6 +551,23 @@ test("guild music settings default to autoplay off, the cover accent and small a
   assert.deepEqual(await make().settings(), { ...radio, accent: "off", small_art: false });
 });
 
+test("a settings change asks each live player to re-read it at once; autoplay and ended players are left alone", async (t) => {
+  const refreshed: [string, number][] = [];
+  const { music } = setup(t, discord(() => undefined), undefined, {
+    MUSIC_BOT: { getByName: (name: string) => ({ refreshSettings: async (epoch: number) => { refreshed.push([name, epoch]); } }) },
+  });
+  const { identity, epoch } = (await music.lease(GUILD, CHANNEL)) as { identity: number; epoch: number };
+  await music.updateSettings(GUILD, { autoplay_mode: "off" });
+  assert.deepEqual(refreshed, []);
+  await music.updateSettings(GUILD, { small_art: false });
+  await music.updateSettings(GUILD, { stay_247: false });
+  assert.deepEqual(refreshed, [[`${GUILD}:${identity}`, epoch], [`${GUILD}:${identity}`, epoch]]);
+  assert.equal((await music.updateSettings(GUILD, { pause_when_empty: true })).stay_247, true, "Auto Pause on turns 24/7 on");
+  await music.release(identity, epoch);
+  await music.updateSettings(GUILD, { small_art: true });
+  assert.equal(refreshed.length, 3);
+});
+
 test("a cleanup 429 waits out a valid Retry-After across a reload, then deletes only the ended card", async (t) => {
   let limit: string | null = "600"; // ten minutes, past the two-minute backoff
   const page = [card(sf(1), OTHER_BOT, MARKER), card(sf(2), BOT, NEWER), card(sf(3), BOT, MARKER)];
