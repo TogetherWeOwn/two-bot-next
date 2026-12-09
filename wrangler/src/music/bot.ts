@@ -146,7 +146,7 @@ export class MusicBot extends Container<MusicEnv> {
         ...(!session.qualification && hasListenBrainzToken(bot.env) ? { MUSIC_SCROBBLE: "1" } : {}),
         ...(!session.qualification && bot.env.MUSIC_HISTORY === "1" ? { MUSIC_HISTORY: "1" } : {}),
         MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
-        MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key,
+        MUSIC_EPOCH: String(session.epoch), MUSIC_HEARTBEAT_KEY: key, MUSIC_IDENTITY: String(session.identity),
         ...nntune,
         ...(session.qualification ? { MUSIC_QUALIFICATION: session.qualification === true ? "1" : session.qualification } : {}),
       } },
@@ -565,7 +565,7 @@ export class MusicBot extends Container<MusicEnv> {
     try {
       const response = await container.getTcpPort(this.defaultPort).fetch("http://music/receipt", { signal: AbortSignal.timeout(RECEIPT_MS) });
       const body = response.headers.get("x-music-epoch") === String(epoch)
-        ? await boundedBody(response, 1024) : (await response.body?.cancel(), undefined);
+        ? await boundedBody(response, 2048) : (await response.body?.cancel(), undefined);
       // Fatal and BOM-preserving: malformed or prefixed text reaches the gate as sent, never repaired.
       return body ? { status: response.status, body: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body) } : null;
     } catch {

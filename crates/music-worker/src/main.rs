@@ -3,6 +3,7 @@ use std::{future::Future, time::Instant};
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::FutureExt;
 use music_worker::{
+    cadence::CADENCE,
     playback::{listen, play_fixture, Played},
     start_to_audio_ms, Failure, LOG_FILTER,
 };
@@ -105,6 +106,7 @@ fn receipt_app(
                 "media_datagrams": stats.map(|stats| stats.media_datagrams),
                 "ssrc": stats.and_then(|stats| stats.ssrc),
                 "start_to_audio_ms": latency,
+                "cadence": CADENCE.snapshot(),
             });
             (status, [("x-music-epoch", epoch)], axum::Json(receipt))
         }),
@@ -203,7 +205,7 @@ mod tests {
             let response = app.oneshot(request).await.unwrap();
             assert_eq!(response.status(), status);
             assert_eq!(response.headers()["x-music-epoch"], epoch);
-            let body = to_bytes(response.into_body(), 256).await.unwrap();
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
             let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(receipt["self_deaf"], true);
             assert_eq!(receipt["opus_frames_sent"], frames);
@@ -213,6 +215,7 @@ mod tests {
             assert_eq!(receipt.get("media_datagrams"), Some(&media));
             assert_eq!(receipt.get("ssrc"), Some(&ssrc));
             assert_eq!(receipt.get("start_to_audio_ms"), Some(&latency));
+            assert!(receipt["cadence"]["gap"]["n"].is_array());
         }
     }
 

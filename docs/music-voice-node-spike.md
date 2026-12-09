@@ -232,6 +232,16 @@ tokens overwritten, workers.dev off) and verifies pool 0; `joins` 0 runs only
 that disarm. Listener ingress proves delivery to a member, not audibility;
 audibility, rekeys and sustained playback still need a person in the channel.
 
+### Send cadence
+
+The player counts its own Opus sends (`crates/music-worker/src/cadence.rs`) in the
+`music_cadence` log event (`cadence` is a JSON string, every 30 s while playing and
+when a voice session ends) and in the receipt's `cadence`, which the gate copies into
+the run summary as numbers only. Dropouts show as `frames_sent` below `frames_expected`,
+`gap` (send to send, ms), `late_sends` and `underruns` (the output channel ran dry
+unpaused). Causes: `lag` (a 5 ms sleep's lateness on the voice runtime) and `cpu`
+(cgroup throttling, process CPU, VM steal). A pause, seek, skip or new track resets the gap clock, so only unplanned silence counts.
+
 ## Phase 12 saturation rehearsal
 
 Dispatch the same workflow with `joins` set to `1`, the first fixture room in

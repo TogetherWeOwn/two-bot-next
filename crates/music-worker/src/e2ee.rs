@@ -4,7 +4,7 @@ use music_worker_dave::Session;
 use serde_json::{json, Value};
 use tokio_websockets::Message;
 
-use crate::{json_message, Failure};
+use crate::{cadence, json_message, Failure};
 
 /// More than any voice channel holds; bounds the recognized-user set.
 const MAX_MEMBERS: usize = 1024;
@@ -95,6 +95,7 @@ impl Dave {
                 }
                 self.transition = None;
                 self.applied = false;
+                cadence::CADENCE.add(cadence::Metric::DaveTransitions, 1);
             }
             24 => {
                 let epoch = data["epoch"].as_u64().ok_or(Failure::Protocol)?;
@@ -103,6 +104,7 @@ impl Dave {
                 }
                 // Epoch 1 starts a new group: discard the old one and offer a fresh key package.
                 if epoch == 1 {
+                    cadence::CADENCE.add(cadence::Metric::DaveResets, 1);
                     let (user, channel, ssrc) = self.identity.ok_or(Failure::Protocol)?;
                     return self.start(user, channel, ssrc).map(Some);
                 }
