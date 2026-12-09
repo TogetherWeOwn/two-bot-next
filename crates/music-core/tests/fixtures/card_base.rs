@@ -9,15 +9,9 @@ pub const MARKER: &str = "k3v9q2m7x4c8b1n5z6w0";
 pub const REVISION: u64 = 41;
 pub const PLACEHOLDER: &str = "https://cdn.example.test/music/placeholder.png";
 pub const MEMBER: u64 = 123456789012345678;
-pub const UP_NEXT: [(&str, Option<u64>); 4] = [
-    ("Second Song", Some(MEMBER)),
-    ("Third *Song*", None),
-    ("Fourth Song", None),
-    ("Fifth Song", None),
-];
 
 /// The icons the card asks for, each with the id 9001 plus its place in this list.
-const ICONS: [&str; 28] = [
+const ICONS: [&str; 34] = [
     "Shuffle",
     "Previous",
     "Pause",
@@ -45,7 +39,13 @@ const ICONS: [&str; 28] = [
     "QueueResume",
     "PageUp",
     "PageDown",
-    "Delete",
+    "PageTop",
+    "PageBottom",
+    "History",
+    "ReverseOrder",
+    "DeleteQueue",
+    "HistoryDelete",
+    "NowPlaying",
 ];
 
 pub fn emoji(name: &str) -> Option<u64> {
@@ -81,9 +81,9 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         ended: false,
         leaves_at: None,
         song: 3,
-        more: 7,
-        up_next: &UP_NEXT,
-        queue: None,
+        queued: 7,
+        view: View::Player,
+        rows: &[],
         shuffle: false,
         loop_mode: LoopMode::Off,
         has_previous: true,

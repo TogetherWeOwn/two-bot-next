@@ -4,7 +4,7 @@ use std::time::Duration;
 use music_core::card::*;
 use music_core::queue::LoopMode;
 
-pub const ACTIONS: [&str; 23] = [
+pub const ACTIONS: [&str; 24] = [
     "previous",
     "play",
     "pause",
@@ -14,6 +14,7 @@ pub const ACTIONS: [&str; 23] = [
     "queue_prev",
     "queue_next",
     "queue_last",
+    "queue_first",
     "history",
     "shuffle",
     "loop_off",

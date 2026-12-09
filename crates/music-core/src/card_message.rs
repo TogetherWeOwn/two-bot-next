@@ -24,6 +24,7 @@ pub enum Action {
     QueuePrev,
     QueueNext,
     QueueLast,
+    QueueFirst,
     History,
     Shuffle,
     LoopOff,
@@ -37,7 +38,7 @@ pub enum Action {
     Join,
 }
 
-const ACTIONS: [(&str, Action); 19] = [
+const ACTIONS: [(&str, Action); 20] = [
     ("previous", Action::Previous),
     ("play", Action::Play),
     ("pause", Action::Pause),
@@ -47,6 +48,7 @@ const ACTIONS: [(&str, Action); 19] = [
     ("queue_prev", Action::QueuePrev),
     ("queue_next", Action::QueueNext),
     ("queue_last", Action::QueueLast),
+    ("queue_first", Action::QueueFirst),
     ("history", Action::History),
     ("shuffle", Action::Shuffle),
     ("loop_off", Action::LoopOff),

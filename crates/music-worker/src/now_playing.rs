@@ -12,7 +12,9 @@ use std::{
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::future::join_all;
 use music_core::{
-    card::{render, Accent, Art, Card, Placeholder, QueuePage, Source, Status, Track},
+    card::{
+        self, render, Accent, Art, Card, Placeholder, Row, Source, Status, Track, View as CardView,
+    },
     card_message::retry_create,
     queue::{LiveHint, LoopMode, Track as Queued},
 };
@@ -165,6 +167,11 @@ fn payload(
             _ => Source::Autoplay,
         },
     });
+    // Row positions continue the song count after the playing song, from the page's first waiting song.
+    let song = usize::try_from(view.play).unwrap_or(usize::MAX);
+    let first = view.queue_page.map_or(0, |(page, _)| {
+        card::queue_page(song, view.queued, page).1.start
+    });
     let upcoming: Vec<_> = view
         .upcoming
         .iter()
@@ -176,21 +183,21 @@ fn payload(
                 .and_then(Option::as_ref)
                 .map(hint_fields);
             let row = lookup(track).or(hinted.as_ref());
-            let field = |name| row.and_then(|row| row[name].as_str());
-            let mut line = match field("artist").filter(|artist| !artist.is_empty()) {
-                Some(artist) => format!("{} — {artist}", field("title").unwrap_or("Unknown track")),
-                None => field("title").unwrap_or("Unknown track").to_owned(),
-            };
-            if view.queue_page.is_some() {
-                let seconds = track.duration.as_secs();
-                line += &format!(" · {}:{:02}", seconds / 60, seconds % 60);
-            }
-            (line, *member)
+            let field = |name| row.and_then(|row| row[name].as_str()).unwrap_or("");
+            let title = Some(field("title")).filter(|title| !title.is_empty());
+            let title = title.unwrap_or("Unknown track").to_owned();
+            let position = view.play + 1 + (first + index) as u64;
+            (position, title, field("artist").to_owned(), *member)
         })
         .collect();
-    let upcoming: Vec<_> = upcoming
+    let rows: Vec<_> = upcoming
         .iter()
-        .map(|(line, member)| (line.as_str(), *member))
+        .map(|(position, title, artists, member)| Row {
+            position: *position,
+            title,
+            artists,
+            member: *member,
+        })
         .collect();
     // A refused key keeps its own notice: nothing would play after a button.
     let ended = view.terminal && !refused;
@@ -205,11 +212,14 @@ fn payload(
         leaves_at: view.leaves_at,
         song: view.play,
         has_previous: view.has_previous,
-        more: view.queued.saturating_sub(upcoming.len()),
-        up_next: &upcoming,
-        queue: view
+        queued: view.queued,
+        view: view
             .queue_page
-            .map(|(page, pages)| QueuePage { page, pages }),
+            .map_or(CardView::Player, |(page, pages)| CardView::Queue {
+                page,
+                pages,
+            }),
+        rows: &rows,
         shuffle: view.shuffle,
         loop_mode: view.loop_mode,
         restorable: !view.restore.is_empty(),

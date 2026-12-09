@@ -352,7 +352,7 @@ async fn member_data(
     if path == REQUESTERS {
         let input: Requesters = serde_json::from_slice(bytes).map_err(|_| Code::BAD_REQUEST)?;
         if snowflake(&input.guild_id) != Some(readback.guild)
-            || input.user_ids.len() > 5
+            || input.user_ids.len() > 6
             || input.user_ids.iter().any(|id| snowflake(id).is_none())
             || !(1..=now.saturating_add(1_000) as i64).contains(&input.opened_ms)
         {
