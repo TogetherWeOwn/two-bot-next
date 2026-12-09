@@ -1,5 +1,6 @@
 //! Outbound DAVE and UDP transport for the music worker.
 
+pub mod cadence;
 pub mod e2ee;
 pub mod endpoint;
 pub mod gateway;

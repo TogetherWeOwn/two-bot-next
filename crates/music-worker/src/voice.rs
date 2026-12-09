@@ -21,6 +21,7 @@ use tokio_websockets::{
 use two_bot_core::Secret;
 
 use crate::{
+    cadence::{Metric, Pace, CADENCE},
     e2ee::Dave,
     endpoint::{public, voice_url},
     json_message, play_to_audio_ms, start_to_audio_ms,
@@ -98,7 +99,7 @@ async fn before<T>(
     }
 }
 
-fn timer(period: Duration) -> time::Interval {
+pub(crate) fn timer(period: Duration) -> time::Interval {
     let mut timer = time::interval_at(time::Instant::now() + period, period);
     timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     timer
@@ -253,6 +254,7 @@ pub async fn run(
     // Self-deafened voice state: true rejoins this channel, false leaves it.
     voice_state: impl Fn(bool) -> Result<(), Failure>,
 ) -> Result<usize, Failure> {
+    let _monitor = matches!(role, Role::Play).then(crate::cadence::monitor);
     let mut draining = None;
     let listen = match role {
         Role::Play => None,
@@ -292,6 +294,7 @@ async fn session(
     let mut heartbeat = timer(Duration::from_secs(45));
     let mut keepalive = timer(Duration::from_secs(2));
     let mut frame = timer(Duration::from_millis(20));
+    let mut pace = Pace::default();
     let mut nonce = 0_u64;
     let mut acknowledged = true;
     let mut sent = 0;
@@ -336,6 +339,7 @@ async fn session(
                         // A stopped listener must not rejoin: skip the resume so the stop branch leaves.
                         if stop.as_ref().is_some_and(|stop| *stop.borrow()) { socket_closed = true; continue; }
                         resumed_once = true;
+                        CADENCE.add(Metric::VoiceResumes, 1);
                         resuming = true;
                         voice_state(true)?;
                         let limit = (!listening && draining.is_none()).then(|| stall.deadline());
@@ -370,6 +374,7 @@ async fn session(
                             // Datagrams before discovery carry no attributed SSRC: only the player's broad count keeps them.
                             let mut early = 0;
                             let (transport, address) = before(limit, VoiceUdp::discover((ready.ip, ready.port).into(), ready.ssrc, &mut early)).await?;
+                            CADENCE.add(Metric::UdpDiscoveries, 1);
                             if !listening { stats.add_media(early); }
                             if !listening { stats.ssrc = Some(ready.ssrc); }
                             udp = Some(transport);
@@ -473,9 +478,11 @@ async fn session(
                 voice_state(false)?;
                 drain.as_mut().reset(time::Instant::now() + Duration::from_secs(5));
             }
-            _ = frame.tick(), if !listening && !resuming && draining.is_none() && dave.ready() => {
+            due = frame.tick(), if !listening && !resuming && draining.is_none() && dave.ready() => {
                 stall.as_mut().reset(time::Instant::now() + STALL);
+                let pulled = time::Instant::now();
                 let frame = if silence == 0 { next(sent) } else { Frame::End };
+                CADENCE.max(Metric::NextMaxUs, pulled.elapsed());
                 let (packet, start) = match frame {
                     Frame::Idle => continue,
                     Frame::Audio(packet) => (packet, None),
@@ -490,7 +497,10 @@ async fn session(
                 if sent == 0 && silence <= 1 {
                     before(limit, send(&mut socket, json_message(5, json!({"speaking": 1, "delay": 0, "ssrc": udp.ssrc})))).await?;
                 }
+                let sealing = time::Instant::now();
                 before(limit, udp.send_opus(dave.active_session()?, &packet)).await?;
+                CADENCE.max(Metric::SealMaxUs, sealing.elapsed());
+                if silence == 0 { pace.sent(&CADENCE, due); }
                 if silence == 0 && (stats.first_audio_sent_at.is_none() || start.is_some()) {
                     let now = Instant::now();
                     stats.first_audio_sent_at.get_or_insert(now);

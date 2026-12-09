@@ -24,7 +24,10 @@ use music_core::{
     occupancy::{Action as OccupancyAction, EmptyMode, Occupancy, Presence},
 };
 use music_nntune::Client;
-use music_worker::playback::AudioQuality;
+use music_worker::{
+    cadence::{Dry, CADENCE},
+    playback::AudioQuality,
+};
 use music_worker::{
     gateway, stream,
     voice::{Frame, StartToAudio},
@@ -209,6 +212,8 @@ struct Session {
     activity: Instant,
     started_at: SystemTime,
     job: Option<Job>,
+    /// Whether the current job's silence is an underrun.
+    dry: Dry,
     play: u64,
     seeks: u64,
     /// The open page of the in-place queue view, or the player.
@@ -338,6 +343,7 @@ impl Session {
             activity: Instant::now(),
             started_at: SystemTime::now(),
             job: None,
+            dry: Dry::default(),
             play: 0,
             seeks: 0,
             queue_page: None,
@@ -712,11 +718,17 @@ impl Session {
             self.discard_frames();
         }
         if let Some(job) = &mut self.job {
-            let packet = job
-                .frames
-                .as_mut()
-                .filter(|_| !paused)
-                .and_then(|frames| frames.try_recv().ok());
+            let packet = job.frames.as_mut().filter(|_| !paused).and_then(|frames| {
+                let packet = frames.try_recv().ok();
+                match packet {
+                    Some(_) => self.dry.packet(&CADENCE),
+                    None => self.dry.empty(),
+                }
+                packet
+            });
+            if paused {
+                self.dry.idle();
+            }
             if let Some(packet) = packet {
                 self.activity = Instant::now();
                 if let Some(position) = self.queue.position() {
@@ -763,6 +775,7 @@ impl Session {
     fn start_job(&mut self, client: &Arc<Client>, runtime: &tokio::runtime::Handle) {
         if let Some(track) = self.queue.current().cloned() {
             let (send, frames) = mpsc::channel(16);
+            self.dry = Dry::default();
             let client = client.clone();
             let start = self.queue.position().unwrap_or_default();
             let quality = Arc::new(OnceLock::new());

@@ -20,6 +20,15 @@ def count(value) -> bool:
     return type(value) is int and value >= 0
 
 
+def numbers(value):
+    """The numbers in a container's cadence summary, and the lists and objects of them; nothing else."""
+    if type(value) in (int, float) or isinstance(value, list) and all(type(n) in (int, float) for n in value):
+        return value
+    if isinstance(value, dict):
+        return {k: n for k, v in value.items() if (n := numbers(v)) is not None}
+    return None
+
+
 def valid_ssrc(value) -> bool:
     return type(value) is int and 0 < value <= 0xFFFFFFFF
 
@@ -96,7 +105,7 @@ def verdict(lines: list, joins: int, listener: dict, heard_ssrcs: set[int] | Non
     # Typed evidence per join; the raw bodies stay out of the log and summary.
     out["receipts"] = [{"join": line.get("join") if type(line.get("join")) is int else None,
                         "status": line.get("status") if line.get("status") in STATUSES else None,
-                        **({k: r[k] for k in ("self_deaf", *COUNTERS, "start_to_audio_ms")}
+                        **({**{k: r[k] for k in ("self_deaf", *COUNTERS, "start_to_audio_ms")}, "cadence": numbers(r.get("cadence"))}
                            if (r := receipt(line)) else {"measured": False})}
                        for line in lines]
     out["listener"] = listener

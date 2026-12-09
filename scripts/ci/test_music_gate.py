@@ -87,6 +87,11 @@ class MusicGateTests(unittest.TestCase):
                 self.assertEqual(verdict["unmeasured"], 1)
                 self.assertEqual(verdict["start_to_audio"]["failures"], 0)
 
+    def test_cadence_reaches_the_summary_as_numbers_only(self):
+        cadence = {"slot": "1", "counters": {"frames_sent": 55}, "gap": {"le_ms": [21], "n": [3, 0], "max_us": 20500}}
+        verdict = summary_for(lines([{**DELIVERED, "cadence": cadence}], {1: "200"}), joins=1)
+        self.assertEqual(verdict["receipts"][0]["cadence"], {k: v for k, v in cadence.items() if k != "slot"})
+
     def test_one_measured_miss_passes_but_two_misses_4017_or_media_fail(self):
         self.assertTrue(gate(lines([DELIVERED] * 50)))
         self.assertTrue(gate(lines([DELIVERED] * 49 + [FAILED])))
