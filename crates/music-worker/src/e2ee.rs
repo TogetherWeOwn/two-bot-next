@@ -75,6 +75,7 @@ impl Dave {
         let package = session.package().map_err(|_| refuse(4))?;
         self.session = Some(session);
         self.transition = None;
+        self.held = None;
         self.applied = false;
         self.proposals = 0;
         Ok(Message::binary([&[26], package.as_slice()].concat()))
