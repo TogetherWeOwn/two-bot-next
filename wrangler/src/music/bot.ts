@@ -7,6 +7,7 @@ import { lyricsEnabled } from "./lyrics.ts";
 import { autoplayCandidates, eligibleVoice, humansPresent, privateJson, readback } from "./autoplay.ts";
 import { type LiveHint, nntuneContainerEnv, nntunePlaybackSession } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
+import type { HistorySong } from "./history.ts";
 import { playbackReport } from "./listen.ts";
 import { hasListenBrainzToken } from "./scrobbler.ts";
 
@@ -417,7 +418,7 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   /** Hands a voice-checked press to this epoch's running process. */
-  async press(epoch: number, press: Press, expires: number): Promise<PressResult> {
+  async press(epoch: number, press: Press, expires: number, history?: HistorySong[]): Promise<PressResult> {
     const session = await MusicBot.#session(this);
     const container = this.ctx.container;
     // A lease that lapsed during the hand-off may not have been reaped yet.
@@ -433,7 +434,7 @@ export class MusicBot extends Container<MusicEnv> {
       const response = await container.getTcpPort(this.defaultPort).fetch("http://music/control", {
         method: "POST", signal,
         headers: { "content-type": "application/json", "x-music-session": session.key, "x-music-command-expires": String(deadline) },
-        body: JSON.stringify({ action: "card", revision: button.revision, button: button.action }),
+        body: JSON.stringify({ action: "card", revision: button.revision, button: button.action, ...(history && { history }) }),
       });
       void response.body?.cancel().catch(() => {});
       if (response.status === 412) return STALE;

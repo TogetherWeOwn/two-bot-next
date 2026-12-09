@@ -4,13 +4,12 @@ import { lyricsEnabled, LYRICS_UNAVAILABLE } from "./lyrics.ts";
 import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 import { validInteractionToken } from "./discord-ids.ts";
 import type { FollowupOutcome } from "./discord-followups.ts";
-import { type QueueComponents, queueSelection } from "./history.ts";
 import { cardStay247, settingsResponse } from "./settings.ts";
 
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|queue_first|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|add_song|lyrics|browse|settings|playlists|toggle_247|unavailable|restore|autoplay|join)$/;
-// The Player options menu's values are card actions: its `twm:<marker>:<revision>:options` press becomes one.
-const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)options$/;
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|queue_first|history|reverse_queue|clear_queue|clear_history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|add_song|lyrics|browse|settings|playlists|toggle_247|unavailable|restore|autoplay|join)$/;
+// A menu's values are card actions: its `twm:<marker>:<revision>:options` (or `manage`) press becomes one.
+const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)(options|manage)$/;
 const OPTION_ACTIONS = new Map([
   ["add_song", "add_song"], ["lyrics", "lyrics"], ["synced_lyrics", "lyrics"], ["loop_off", "loop_off"],
   ["loop_queue", "loop_queue"], ["loop_track", "loop_track"], ["stop", "stop"],
@@ -18,9 +17,7 @@ const OPTION_ACTIONS = new Map([
   // The previous release's menu entries, for cards still on screen. Remove them a release after.
   ["seek_back", "unavailable"], ["seek_forward", "unavailable"], ["favorite", "add_song"],
 ]);
-// The queue view's Manage queue menu and History button ride the queue pages' private DJ-checked path.
-const MANAGE = /^twm:([a-z0-9]{20}):[0-9]+:manage$/;
-const MANAGE_VALUES = new Set(["reverse_queue", "clear_queue", "clear_history"]);
+const MANAGE_ACTIONS = new Map([["reverse_queue", "reverse_queue"], ["clear_queue", "clear_queue"], ["clear_history", "clear_history"]]);
 const U64_MAX = 2n ** 64n - 1n;
 // Discord's timestamp is Unix seconds; a stale signed body is refused as a replay.
 const SKEW_S = 5 * 60;
@@ -43,7 +40,7 @@ export type InteractionEnv = MusicEnv;
 /** A verified Discord card button press. */
 export type Press = { id: string; until: number; identity: number; guild: string; channel: string; message: string; user: string;
   roles: string[]; permissions: string; customId: string };
-export type PressResult = string | { message: string; components?: QueueComponents } | null;
+export type PressResult = string | { message: string } | null;
 
 type InteractionContext = Pick<ExecutionContext, "waitUntil"> & Partial<Pick<ExecutionContext, "tracing">>;
 
@@ -92,15 +89,11 @@ export function press(payload: Record<string, any>, identity: number, guild: str
   const { member, data, message } = payload, roles: unknown = member?.roles;
   const channel: unknown = payload.channel?.id ?? payload.channel_id; // channel_id is the legacy field
   const option = data?.component_type === 3 && typeof data.custom_id === "string" ? OPTIONS.exec(data.custom_id) : null;
-  const action = option && Array.isArray(data.values) && data.values.length === 1 ? OPTION_ACTIONS.get(data.values[0]) : undefined;
+  const actions = option?.[2] === "manage" ? MANAGE_ACTIONS : OPTION_ACTIONS;
+  const action = option && Array.isArray(data.values) && data.values.length === 1 ? actions.get(data.values[0]) : undefined;
   const selected = option && action ? `${option[1]}${action}` : undefined;
-  const card = typeof message?.id === "string" && SNOWFLAKE.test(message.id) ? message.id : undefined;
-  const manage = card && data?.component_type === 3 && typeof data.custom_id === "string" ? MANAGE.exec(data.custom_id) : null;
-  const managed = manage && Array.isArray(data.values) && data.values.length === 1 && MANAGE_VALUES.has(data.values[0])
-    ? `twmq:${manage[1]}:${card}:${data.values[0]}` : undefined;
   const pressed = data?.component_type === 2 && control(data.custom_id);
-  const customId = pressed && pressed.action === "history" && card ? `twmq:${pressed.marker}:${card}:h1`
-    : pressed ? data.custom_id : managed ?? selected ?? queueSelection(data?.custom_id, data?.component_type, data?.values, message?.flags);
+  const customId = pressed ? data.custom_id : selected;
   if (payload.type !== 3 || !customId) return;
   if (!guild || payload.guild_id !== guild || !SNOWFLAKE.test(payload.id) || !SNOWFLAKE.test(String(channel)) || !SNOWFLAKE.test(message?.id)) return;
   if (!SNOWFLAKE.test(member?.user?.id) || member.user.bot === true || !PERMISSIONS.test(member.permissions)) return;
@@ -177,8 +170,8 @@ export async function interaction(
       result = UNAVAILABLE;
     }
     if (!result) return;
-    const { message, components } = typeof result === "string" ? { message: refusal(result, rpcFailed ? "rpc_failure" : "refused"), components: undefined } : result;
-    const outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.deliverOutcome(application, token, message, components));
+    const { message } = typeof result === "string" ? { message: refusal(result, rpcFailed ? "rpc_failure" : "refused") } : result;
+    const outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.deliverOutcome(application, token, message));
     recordFollowup(ctx, requestId, "card_reply", outcome);
   })());
   return Response.json({ type: 6 });

@@ -1475,6 +1475,9 @@ async fn card_history_view_pages_its_songs_and_closes_with_the_queue_view() {
     assert_eq!(view(), (Some((1, 2)), Some(8), 6, 6));
     press("queue_next", None).await.unwrap();
     assert_eq!(view(), (Some((2, 2)), Some(8), 2, 2));
+    // Clearing the history empties the open view.
+    assert_eq!(press("clear_history", None).await.unwrap().status(), 204);
+    assert_eq!(view(), (Some((1, 1)), Some(0), 0, 0));
     // Pressing it again goes back to the queue's first page, dropping the songs.
     assert_eq!(press("history", None).await.unwrap().status(), 204);
     assert_eq!(view().1, None);
