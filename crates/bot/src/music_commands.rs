@@ -50,6 +50,7 @@ use two_bot_cutover::music_member::{self, MusicWrite, PlaylistWrite};
 use two_bot_discord::brand::{ephemeral_reply_embed, EmbedKind};
 use two_bot_discord::voice_rooms::{RoomHttp, RoomHttpError};
 
+use crate::music_choice::choice_name;
 use crate::voice_rooms::InteractionReplies;
 
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T, ControlError>> + Send + 'a>>;
@@ -94,6 +95,12 @@ pub struct Song {
     /// Search rows say whether NNTune can play the song; queue rows are always playable.
     #[serde(default = "playable")]
     pub available: bool,
+    /// Search rows only: the length NNTune knows, in milliseconds.
+    #[serde(default)]
+    pub duration_ms: Option<u32>,
+    /// Search rows only: NNTune marks a song explicit; absent means not marked.
+    #[serde(default)]
+    pub explicit: bool,
 }
 
 const fn playable() -> bool {
@@ -1408,10 +1415,7 @@ fn choice(song: Song, requestable: bool) -> Option<CommandOptionChoice> {
     } else {
         format!("{REQUEST_PREFIX}{}", song.mbid)
     };
-    let name: String = format!("{} — {}", song.title, song.artist)
-        .chars()
-        .take(100)
-        .collect();
+    let name = choice_name(&song.title, &song.artist, song.duration_ms, song.explicit);
     Some(CommandOptionChoice {
         name,
         name_localizations: None,

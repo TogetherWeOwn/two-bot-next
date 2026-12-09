@@ -654,7 +654,7 @@ async fn autocomplete_offers_only_valid_local_ids_with_bounded_names() {
     let choices = sent.data.unwrap().choices.unwrap();
     assert_eq!(removal.data.unwrap().choices.unwrap(), choices);
     let id = CommandOptionChoiceValue::String(MBID.to_owned());
-    assert_eq!((choices.len(), choices[0].name.chars().count()), (1, 100));
+    assert_eq!((choices.len(), choices[0].name.chars().count()), (1, 90));
     assert!(choices[0].value == id && sent.kind == ApplicationCommandAutocompleteResult);
 }
 
@@ -704,7 +704,12 @@ async fn said_to(music: Arc<dyn MusicControl>, kind: u8, name: &str, song: &str)
 
 #[tokio::test]
 async fn autocomplete_offers_songs_nntune_lacks_only_where_asked() {
-    let songs = vec![song(MBID, "Have"), missing(OTHER, "Lack")];
+    let have_song = Song {
+        duration_ms: Some(235_000),
+        explicit: true,
+        ..song(MBID, "Have")
+    };
+    let songs = vec![have_song, missing(OTHER, "Lack")];
     let asks = || {
         Arc::new(Asks(
             songs.clone(),
@@ -717,9 +722,12 @@ async fn autocomplete_offers_songs_nntune_lacks_only_where_asked() {
         choices.into_iter().map(|c| (c.name, c.value)).collect()
     };
     let value = |text: &str| CommandOptionChoiceValue::String(text.to_owned());
-    let have = ("Have — Artist".to_owned(), value(MBID));
+    let have = (
+        "Have \u{a0}\u{1F174}\u{a0} \u{2013} Artist\u{a0} [3:55]".to_owned(),
+        value(MBID),
+    );
     let lack = (
-        "Lack — Artist".to_owned(),
+        "Lack  \u{2013} Artist".to_owned(),
         value(&format!("request:{OTHER}")),
     );
     for name in ["play", "play-next"] {
@@ -852,13 +860,15 @@ async fn request_calls_sign_the_recording_and_map_each_status() {
 async fn search_rows_say_whether_nntune_can_play_them() {
     let rows = r#"[{"mbid":"a","title":"T","artist":"A","release":"R","available":false},
         {"mbid":"b","title":"T","artist":"A","release":"R","available":true},
-        {"mbid":"c","title":"T","artist":"A","release":"R"}]"#;
+        {"mbid":"c","title":"T","artist":"A","release":"R","duration_ms":235000,"explicit":true}]"#;
     let (music, _served) = serve("200 OK", rows.to_owned()).await;
     let songs = music.search("x", soon()).await.unwrap();
     assert_eq!(
         songs.iter().map(|song| song.available).collect::<Vec<_>>(),
         [false, true, true]
     );
+    assert_eq!(songs[2].duration_ms, Some(235_000));
+    assert!(songs[2].explicit && !songs[1].explicit && songs[1].duration_ms.is_none());
     // A play names a song its search returned, and only that one.
     let known = music.known("b").unwrap();
     assert_eq!(

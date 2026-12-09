@@ -69,8 +69,8 @@ test("search asks NNTune for tracks, keeps each playable flag and drops malforme
   const outbound = t.mock.method(globalThis, "fetch", async (_url: URL, _init: RequestInit) =>
     reply(200, { query: "song", artists: [], albums: [], tracks: [track, { ...track, mbid: "x" }, { ...track, available: "yes" }, { ...track, available: true, release: null }] }));
   assert.deepEqual(await searchTracks(full, "song & more", 1_000), { status: "ok", tracks: [
-    { mbid: track.mbid.toLowerCase(), title: "Song", artist: "Artist", release: "Album", available: false },
-    { mbid: track.mbid.toLowerCase(), title: "Song", artist: "Artist", release: "", available: true },
+    { mbid: track.mbid.toLowerCase(), title: "Song", artist: "Artist", release: "Album", available: false, duration_ms: 1000 },
+    { mbid: track.mbid.toLowerCase(), title: "Song", artist: "Artist", release: "", available: true, duration_ms: 1000 },
   ] });
   const [url, init] = outbound.mock.calls[0]!.arguments;
   assert.equal(url.href, "https://nntune.com/v1/search?q=song+%26+more&type=track&limit=25");
@@ -89,6 +89,16 @@ test("search asks NNTune for tracks, keeps each playable flag and drops malforme
     outbound.mock.mockImplementationOnce(async () => response);
     assert.deepEqual(await searchTracks(full, "song", 1_000), { status: "refused" });
   }
+});
+
+test("search carries a track's length and explicit flag and ignores values it cannot trust", async (t) => {
+  const rows = [{ ...track, explicit: true }, { ...track, explicit: "yes", duration_ms: 0 }, { ...track, explicit: false, duration_ms: 1.5 }, { ...track, duration_ms: null }];
+  t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ tracks: rows }), { status: 200 }));
+  const result = await searchTracks(full, "song", 1_000);
+  assert.deepEqual(result.status === "ok" && result.tracks.map(({ duration_ms, explicit }) => ({ duration_ms, explicit })), [
+    { duration_ms: 1000, explicit: true }, { duration_ms: undefined, explicit: undefined },
+    { duration_ms: undefined, explicit: undefined }, { duration_ms: undefined, explicit: undefined },
+  ]);
 });
 
 test("a track request sends only kind and mbid and names every outcome and refusal", async (t) => {

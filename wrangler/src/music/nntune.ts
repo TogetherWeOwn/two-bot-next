@@ -75,7 +75,8 @@ const MAX_BODY_BYTES = 64 * 1024;
 const MAX_TEXT_CHARS = 1024;
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-export type SearchTrack = { mbid: string; title: string; artist: string; release: string; available: boolean };
+/** `duration_ms` and `explicit` are left out when NNTune does not send them. */
+export type SearchTrack = { mbid: string; title: string; artist: string; release: string; available: boolean; duration_ms?: number; explicit?: true };
 /** `transient` is an outage worth falling back from (5xx, 429, unreachable); `refused` is any other answer. */
 export type SearchResult = { status: "ok"; tracks: SearchTrack[] } | { status: "transient" } | { status: "refused" };
 
@@ -117,9 +118,13 @@ async function call(env: NntuneEnv, path: string, timeoutMs: number, init: { que
 const text = (value: unknown): value is string => typeof value === "string" && value.length <= MAX_TEXT_CHARS;
 
 function searchTrack(value: unknown): SearchTrack | undefined {
-  const { mbid, title, artist, release, available } = (value ?? {}) as Record<string, unknown>;
+  const { mbid, title, artist, release, available, duration_ms, explicit } = (value ?? {}) as Record<string, unknown>;
   if (!text(mbid) || !MBID.test(mbid) || !text(title) || !title.trim() || !text(artist) || typeof available !== "boolean") return;
-  return { mbid: mbid.toLowerCase(), title, artist, release: text(release) ? release : "", available };
+  return {
+    mbid: mbid.toLowerCase(), title, artist, release: text(release) ? release : "", available,
+    ...(typeof duration_ms === "number" && Number.isSafeInteger(duration_ms) && duration_ms > 0 && duration_ms <= 0xffff_ffff && { duration_ms }),
+    ...(explicit === true && { explicit }),
+  };
 }
 
 /** GET /v1/search for recordings; the whole MusicBrainz catalogue, each marked playable or requestable. */
