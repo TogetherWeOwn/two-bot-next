@@ -26,7 +26,7 @@ def listener_result(ssrcs, **fields):
     return json.dumps({"listener": value}) + "\n"
 
 
-def summary_for(rows, joins=50, listener=None):
+def summary_for(rows, joins=50, listener=None, soak=None):
     """`listener` is the result file's raw text; by default a listener that heard every join."""
     text = "".join(json.dumps(row) + "\n" for row in rows)
     if listener is None:
@@ -34,8 +34,8 @@ def summary_for(rows, joins=50, listener=None):
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch, "listener")
         path.write_text(listener)
-        result = subprocess.run([sys.executable, str(GATE), str(joins), str(path)], input=text, capture_output=True,
-                                text=True, timeout=30)
+        result = subprocess.run([sys.executable, str(GATE), str(joins), str(path), *([str(soak)] if soak else [])],
+                                input=text, capture_output=True, text=True, timeout=30)
     summary = json.loads(result.stdout)
     if (result.returncode == 0) != summary["pass"]:
         raise AssertionError(result)
@@ -44,6 +44,20 @@ def summary_for(rows, joins=50, listener=None):
 
 def gate(rows, joins=50, listener=None):
     return summary_for(rows, joins, listener)["pass"]
+
+
+def hist(*n, max_us):
+    return {"le_ms": [21, 25, 30, 40, 60, 100, 250], "n": [*n, *[0] * (8 - len(n))], "max_us": max_us}
+
+
+# A 10-minute soak is 30000 frames. Clean: every gap within 25 ms, nothing dry. Dropout: one 120 ms stall.
+CLEAN = {"counters": {"frames_sent": 30000, "frames_expected": 30000, "underruns": 0}, "gap": hist(29000, 990, 9, max_us=30500)}
+DROPOUT = {"counters": {"frames_sent": 29994, "frames_expected": 30000, "underruns": 1},
+           "gap": hist(29000, 990, 3, 0, 1, max_us=120000)}
+
+
+def soaked(cadence=CLEAN, seconds=600):
+    return summary_for(lines([{**DELIVERED, "cadence": cadence}], {1: "200"}), joins=1, soak=seconds)
 
 
 class MusicGateTests(unittest.TestCase):
@@ -91,6 +105,28 @@ class MusicGateTests(unittest.TestCase):
         cadence = {"slot": "1", "counters": {"frames_sent": 55}, "gap": {"le_ms": [21], "n": [3, 0], "max_us": 20500}}
         verdict = summary_for(lines([{**DELIVERED, "cadence": cadence}], {1: "200"}), joins=1)
         self.assertEqual(verdict["receipts"][0]["cadence"], {k: v for k, v in cadence.items() if k != "slot"})
+
+    def test_a_soak_passes_only_a_clean_send_cadence_and_prints_its_numbers(self):
+        clean = soaked()
+        self.assertTrue(clean["pass"])
+        self.assertEqual(clean["soak"]["sender"], {"gaps": 29999, "over_40": 0, "over_100": 0, "over_250": 0, "max_ms": 30.5,
+                                                   "p99_ms": 25, "frames_sent": 30000, "frames_expected": 30000,
+                                                   "underruns": 0, "frames_wanted": 30000, "ok": True})
+        # The same receipt without a soak is judged as before, and a dropout is still a transport pass.
+        self.assertTrue(summary_for(lines([{**DELIVERED, "cadence": DROPOUT}], {1: "200"}), joins=1)["pass"])
+        for name, cadence in {
+            "stall": DROPOUT,
+            "gap above 40 ms": {**CLEAN, "gap": hist(29000, 990, 8, 0, 1, max_us=61000)},
+            "p99 above 25 ms": {**CLEAN, "gap": hist(20000, 5000, 4999, max_us=30000)},
+            "underrun": {**CLEAN, "counters": {**CLEAN["counters"], "underruns": 1}},
+            "frames short of the soak": {**CLEAN, "counters": {**CLEAN["counters"], "frames_sent": 29699, "frames_expected": 29699}},
+            "frames short of expected": {**CLEAN, "counters": {**CLEAN["counters"], "frames_expected": 30400}},
+            "no cadence": {}, "other bounds": {**CLEAN, "gap": {**CLEAN["gap"], "le_ms": [20]}},
+        }.items():
+            with self.subTest(name):
+                self.assertFalse(soaked(cadence)["pass"])
+        self.assertTrue(soaked(CLEAN, seconds=599)["pass"])
+        self.assertFalse(soaked(DROPOUT, seconds=600)["soak"]["sender"]["ok"])
 
     def test_one_measured_miss_passes_but_two_misses_4017_or_media_fail(self):
         self.assertTrue(gate(lines([DELIVERED] * 50)))

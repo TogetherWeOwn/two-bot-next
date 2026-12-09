@@ -16,7 +16,9 @@ local claim:
             drain run of the workflow on main, so drain never ships new code
   qualify   deploy-music-staging may arm staging: Cloudflare answers a
             structured 404/10007 for two-music-production (never uploaded), and
-            main commits production pool 0
+            main commits production pool 0; with --production-holds N, production
+            may be live but must serve (and main commit) a pool of at most N, so
+            staging arms only the identities above it
   deploy-followups  upload and verify the private Discord delivery Worker
   catalogue    compare intended, account and published search fingerprints
   needed    deploy-music-auto: does production still lack a main commit's Music inputs
@@ -462,6 +464,22 @@ def production_absent() -> bool:
         raise Refused("could not reach Cloudflare to prove production absent") from error
 
 
+def production_pool() -> int | None:
+    """The MUSIC_POOL_SIZE the production music Worker serves, from its read-only script settings; None if not 0 to 3."""
+    try:
+        with _open(settings_request("two-music-production")) as response:
+            body = response.read(65537)
+        payload = json.loads(body) if len(body) <= 65536 else None
+    except (OSError, ValueError, RecursionError, HTTPException) as error:
+        raise Refused("could not read the production music pool") from error
+    result = payload.get("result") if isinstance(payload, dict) and payload.get("success") is True else None
+    bindings = result.get("bindings") if isinstance(result, dict) else None
+    # The real Worker always binds MUSIC_BOT; an empty answer is no proof of an empty pool.
+    if not isinstance(bindings, list) or not any(isinstance(b, dict) and b.get("name") == "MUSIC_BOT" for b in bindings):
+        return None
+    return live_pool({"resources": {"bindings": bindings}})
+
+
 def served(env: str, config: str = CONFIG) -> dict:
     version_id = single_version(wrangler(env, "deployments", "status", config=config))
     version = wrangler(env, "versions", "view", version_id, config=config)
@@ -592,17 +610,21 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--repo", default="")
     parser.add_argument("--pool", help="live: also require this served pool size, or the committed one")
     parser.add_argument("--run", help="live: also require this exact upload message")
+    parser.add_argument("--production-holds", type=int, choices=range(4), default=0,
+                        help="qualify: the largest production pool tolerated; staging arms only identities above it")
     args = parser.parse_args(argv)
     try:
         if args.check == "qualify":
-            # The apps are shared: staging may hold them only while production does not.
-            # Pool 0 can precede a production container's exit, so only a production
-            # Worker that was never uploaded proves no production identity is live.
-            if committed_pool(tomllib.loads(Path(CONFIG).read_text()), "production") != 0:
-                raise Refused("main commits a production pool above 0")
+            # The apps are shared: staging may hold only identities production does not serve.
+            # Pool 0 can precede a production container's exit, so with --production-holds 0 only a
+            # production Worker that was never uploaded proves no production identity is live.
+            if committed_pool(tomllib.loads(Path(CONFIG).read_text()), "production") > args.production_holds:
+                raise Refused(f"main commits a production pool above {args.production_holds}")
             if not production_absent():
-                raise Refused("two-music-production exists, so it may hold the shared music apps")
-            print("two-music-production was never uploaded; staging may arm")
+                pool = production_pool() if args.production_holds else None
+                if pool is None or pool > args.production_holds:
+                    raise Refused("two-music-production exists, so it may hold the shared music apps")
+            print(f"production holds at most {args.production_holds} music identities; staging may arm the rest")
             return 0
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")

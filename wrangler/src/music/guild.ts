@@ -27,6 +27,8 @@ export interface MusicEnv extends LyricsEnv {
   MUSIC_BOT: DurableObjectNamespace<MusicBot>;
   /** Active identities 1..K (K <= 3); anything else is an empty pool. */
   MUSIC_POOL_SIZE?: string;
+  /** Seconds the staging qualification loops its fixture instead of playing it once; set only by deploy-music-staging. */
+  MUSIC_SOAK_SECONDS?: string;
   /** The one guild this deployment serves; the pool's credentials never span guilds. */
   MUSIC_GUILD_ID?: string;
   /** two-bot's control key; its signed `/internal/settings` changes land here. */

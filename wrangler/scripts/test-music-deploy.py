@@ -337,6 +337,30 @@ class MusicDeployTest(unittest.TestCase):
                 self.assertEqual(music.main(["qualify"]), code)
                 self.assertEqual(read_production.call_count, int(committed == 0))
 
+    def test_qualify_beside_a_live_production_needs_a_pool_within_what_it_holds(self):
+        def settings(*bindings, success=True, bot=True):
+            bound = [{"name": "MUSIC_BOT", "type": "durable_object_namespace"}] * bot + list(bindings)
+            return contextlib.nullcontext(io.BytesIO(json.dumps({"success": success, "result": {"bindings": bound}}).encode()))
+        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40}
+        # (committed, served settings, --production-holds, exit code): production holds S1 only, so S2 and S3 are free.
+        for committed, served_settings, holds, code in [
+            (1, settings(pool("1")), "1", 0), (1, settings(pool("0")), "1", 0), (1, settings(), "1", 0),
+            (1, settings(bot=False), "1", 1),  # no MUSIC_BOT binding: not the production Worker's answer
+            (1, settings(pool("2")), "1", 1), (1, settings(pool("3")), "1", 1), (1, settings(pool("1"), success=False), "1", 1),
+            (2, settings(pool("1")), "1", 1),  # main already commits more than production holds
+            (1, settings(pool("1")), "0", 1),  # the default still refuses any production Worker
+        ]:
+            with self.subTest(committed=committed, holds=holds, code=code), mock.patch.dict("os.environ", env), \
+                    mock.patch.object(music, "committed_pool", return_value=committed), \
+                    mock.patch.object(music, "production_absent", return_value=False), \
+                    mock.patch.object(music, "_open", return_value=served_settings):
+                self.assertEqual(music.main(["qualify", "--production-holds", holds]), code)
+        unreadable = urllib.error.URLError("down")
+        with mock.patch.dict("os.environ", env), mock.patch.object(music, "committed_pool", return_value=1), \
+                mock.patch.object(music, "production_absent", return_value=False), \
+                mock.patch.object(music, "_open", side_effect=unreadable):
+            self.assertEqual(music.main(["qualify", "--production-holds", "1"]), 1)
+
     def test_only_a_structured_404_10007_proves_production_absent(self):
         def answer(status, body):
             def urlopen(request):
