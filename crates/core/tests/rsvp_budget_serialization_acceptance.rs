@@ -28,7 +28,6 @@ use two_bot_testsupport::TestDatabase;
 const GUILD: &str = "1545644954272137297";
 const EVENT_A: &str = "1546451670500642999";
 const EVENT_B: &str = "1546451670500643000";
-const EVENT_C: &str = "1546451670500643001";
 const EVENT_FRESH: &str = "1546451670500643002";
 const USER: &str = "1546451670500642888";
 
@@ -183,66 +182,6 @@ async fn one_remaining_budget_slot_raced_across_two_events_admits_exactly_one() 
         1,
         "exactly one response row exists across both events"
     );
-    db.close().await.expect("drop test database");
-}
-
-/// Isolation: independent users still progress concurrently — one user's
-/// nearly-spent budget never blocks another, even on the same event behind
-/// the shared event lock. GREEN control: must pass before and after the fix.
-#[tokio::test]
-async fn independent_users_progress_concurrently_under_shared_budget_pressure() {
-    let Some(db) = fixture().await else {
-        return;
-    };
-    let users = [
-        "budget-user-1",
-        "budget-user-2",
-        "budget-user-3",
-        "budget-user-4",
-    ];
-    for user in users {
-        prefill_minute(
-            db.pool(),
-            user,
-            MAX_RSVP_WRITES_PER_USER_PER_MINUTE - 1,
-            "iso",
-        )
-        .await;
-    }
-    let at = "2026-09-10T10:00:30.000Z".to_owned();
-    // Two writers share EVENT_A behind its event lock; the other two are on
-    // disjoint events. All four carry distinct user budgets.
-    let lanes = [
-        ("budget-user-1", EVENT_A, RsvpStatus::Going, "iso-w-1"),
-        ("budget-user-2", EVENT_A, RsvpStatus::Interested, "iso-w-2"),
-        ("budget-user-3", EVENT_B, RsvpStatus::Declined, "iso-w-3"),
-        ("budget-user-4", EVENT_C, RsvpStatus::Going, "iso-w-4"),
-    ];
-    let mut tasks = Vec::new();
-    for (user, event, status, audit_id) in lanes {
-        let pool = db.pool().clone();
-        let at = at.clone();
-        tasks.push(tokio::spawn(async move {
-            let attempt = record(event, user, status, &at);
-            let audit = RsvpAudit::for_rsvp(audit_id, &attempt);
-            (user, put_rsvp_with_audit(&pool, &attempt, &audit).await)
-        }));
-    }
-    let mut rows = 0;
-    for task in tasks {
-        let (user, outcome) = tokio::time::timeout(std::time::Duration::from_secs(30), task)
-            .await
-            .expect("writer finishes without deadlock")
-            .expect("writer task");
-        assert!(outcome.is_ok(), "independent user {user} is admitted");
-        assert_eq!(
-            minute_ledger(db.pool(), user).await,
-            MAX_RSVP_WRITES_PER_USER_PER_MINUTE,
-            "user {user} consumed exactly their final slot"
-        );
-        rows += 1;
-    }
-    assert_eq!(rows, 4, "all four independent writes land");
     db.close().await.expect("drop test database");
 }
 

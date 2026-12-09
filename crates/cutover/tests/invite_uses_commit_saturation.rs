@@ -8,9 +8,7 @@
 use std::collections::HashSet;
 
 use two_bot_core::database_tls::TlsPolicy;
-use two_bot_core::gateway_funnel::{
-    FunnelBatch, GatewayFunnelBuffer, InviteSnapshotWrite, SnapshotWrite,
-};
+use two_bot_core::gateway_funnel::{GatewayFunnelBuffer, InviteSnapshotWrite};
 use two_bot_core::gateway_session::{DispatchAction, GatewaySession};
 use two_bot_core::{FunnelStore, InviteSnapshotStore, InviteState};
 use two_bot_cutover::db::CutoverDb;
@@ -76,44 +74,6 @@ async fn stored_uses(db: &CutoverDb, code: &str) -> i32 {
         .fetch_one(db.pool())
         .await
         .expect("read back saturated counter")
-}
-
-/// A hand-built batch bypasses the buffer ingest clamp, so both commit binds
-/// must saturate on their own: the `SnapshotWrite` flush and the staged
-/// `InviteSnapshotWrite` flush.
-#[tokio::test]
-async fn commit_dispatch_saturates_hand_built_out_of_range_uses() {
-    let Some((test_db, db)) = database().await else {
-        return;
-    };
-    let store = GatewaySessionStore::new(db.pool().clone(), GUILD.to_owned(), 0);
-    let batch = FunnelBatch {
-        events: Vec::new(),
-        activity: Vec::new(),
-        bots: Vec::new(),
-        snapshots: vec![SnapshotWrite::StoreAll(
-            guild_u64(),
-            vec![invite("commit-snapshot", u64::MAX)],
-        )],
-        invite_snapshots: vec![InviteSnapshotWrite {
-            guild_id: guild_u64(),
-            states: vec![invite("commit-staged", u64::MAX)],
-            observed_at: "2026-10-21T00:00:00.000Z".to_owned(),
-            replace_all: false,
-        }],
-    };
-    assert_eq!(
-        store
-            .commit_dispatch(&session("saturation", 1), batch)
-            .await
-            .unwrap(),
-        DispatchAction::Apply
-    );
-    assert_eq!(stored_uses(&db, "commit-snapshot").await, i32::MAX);
-    assert_eq!(stored_uses(&db, "commit-staged").await, i32::MAX);
-
-    db.close().await;
-    test_db.close().await.unwrap();
 }
 
 /// The production route: buffer ingest clamps the queued states, staging

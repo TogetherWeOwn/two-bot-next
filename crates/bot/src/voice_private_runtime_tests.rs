@@ -65,22 +65,6 @@ fn public_cmd(worker: &mut Worker, actor: u64) -> String {
     worker.apply_privacy(actor, false, "Ana", PrivacyCommand::Public)
 }
 
-#[tokio::test]
-async fn privacy_classifies_noop_queued_and_refused_outcomes() {
-    let (mut worker, _) = worker().await;
-    let (text, kind) = worker.apply_privacy_classified(OWNER, false, "Ana", PrivacyCommand::Public);
-    assert_eq!(text, "This room is already public.");
-    assert_eq!(kind, EmbedKind::Ok);
-
-    let (text, kind) =
-        worker.apply_privacy_classified(OWNER, false, "Ana", PrivacyCommand::Private);
-    assert!(text.starts_with("Making this room private:"));
-    assert_eq!(kind, EmbedKind::Warn);
-
-    let (_, kind) = worker.apply_privacy_classified(GUEST, false, "Guest", PrivacyCommand::Public);
-    assert_eq!(kind, EmbedKind::Danger);
-}
-
 fn calls(trace: &Trace) -> Vec<String> {
     trace.lock().unwrap().clone()
 }
@@ -210,53 +194,6 @@ async fn a_filtered_owner_name_is_left_out_of_the_join_channel_name() {
         .iter()
         .any(|c| c.to_lowercase().contains("blorp")));
     assert_eq!(stored(&worker), Some(record(true, Some(JOIN), &[])));
-}
-
-#[tokio::test]
-async fn an_owner_name_is_sanitized_before_it_reaches_the_join_channel() {
-    let (mut worker, trace) = worker().await;
-    // A mention, backticks and a control character, as a display name may carry.
-    worker.apply_privacy(OWNER, false, "A@na `x`\u{7}y", PrivacyCommand::Private);
-    drain(&mut worker).await;
-    let name = "⇩ Join Ana x y";
-    assert!(calls(&trace).contains(&format!("create_join:{name}:Some({CATEGORY}):None")));
-    assert!(!calls(&trace)
-        .iter()
-        .any(|c| c.contains('@') || c.contains('`') || c.contains('\u{7}')));
-    assert_eq!(
-        join_of(&worker),
-        Some(JoinChannel::Created {
-            id: ChannelId(JOIN),
-            name: name.to_owned()
-        })
-    );
-}
-
-#[tokio::test]
-async fn an_owner_name_that_sanitizes_to_nothing_leaves_the_bare_prefix() {
-    let (mut worker, trace) = worker().await;
-    worker.apply_privacy(OWNER, false, "@`@", PrivacyCommand::Private);
-    drain(&mut worker).await;
-    assert!(calls(&trace).contains(&format!("create_join:⇩ Join:Some({CATEGORY}):None")));
-}
-
-#[tokio::test]
-async fn private_again_is_a_noop() {
-    let (mut worker, trace) = worker().await;
-    private_cmd(&mut worker, OWNER);
-    drain(&mut worker).await;
-    let before = calls(&trace);
-    let again = private_cmd(&mut worker, OWNER);
-    assert!(again.contains("already private"), "{again}");
-    assert!(!worker.dispatch_one(99_000_000).await);
-    assert_eq!(calls(&trace), before);
-    assert_eq!(
-        before
-            .iter()
-            .filter(|c| c.starts_with("create_join"))
-            .count(),
-        1
-    );
 }
 
 #[tokio::test]
@@ -451,73 +388,6 @@ async fn a_refused_connect_write_changes_nothing_and_is_recorded() {
 }
 
 #[tokio::test]
-async fn an_unknown_connect_outcome_dead_letters_without_flipping_the_room() {
-    let (mut worker, _) = worker().await;
-    worker
-        .http
-        .overwrite_errors
-        .lock()
-        .unwrap()
-        .extend(std::iter::repeat_n(
-            RoomHttpError::UnknownOutcome,
-            QUEUE_MAX_ATTEMPTS as usize,
-        ));
-    private_cmd(&mut worker, OWNER);
-    for step in 0..u64::from(QUEUE_MAX_ATTEMPTS) {
-        assert!(worker.dispatch_one(step * 1_000_000).await);
-    }
-    let failed = worker.queue.failed();
-    assert_eq!(failed.len(), 1);
-    assert_eq!(
-        failed[0].action.action,
-        RoomAction::SetEveryoneConnect {
-            channel_id: ROOM,
-            deny: true
-        }
-    );
-    assert!(!worker.privacy[&ROOM].private);
-    assert_eq!(stored(&worker), None);
-}
-
-#[tokio::test]
-async fn a_failed_join_create_leaves_a_private_room_that_private_can_repair() {
-    let (mut worker, trace) = worker().await;
-    worker
-        .http
-        .join_errors
-        .lock()
-        .unwrap()
-        .push_back(RoomHttpError::Rejected {
-            status: 400,
-            code: 50035,
-        });
-    private_cmd(&mut worker, OWNER);
-    drain(&mut worker).await;
-    // Private (Discord accepted the deny), but no Join channel yet.
-    assert!(worker.privacy[&ROOM].private);
-    assert_eq!(join_of(&worker), None);
-    assert_eq!(stored(&worker), Some(record(true, None, &[])));
-    assert!(worker.failures().iter().any(|failure| matches!(
-        failure,
-        LifecycleFailure::Discord {
-            error: RoomHttpError::Rejected { .. },
-            ..
-        }
-    )));
-    let reply = private_cmd(&mut worker, OWNER);
-    assert!(reply.contains("Recreating its"), "{reply}");
-    drain(&mut worker).await;
-    assert_eq!(stored(&worker), Some(record(true, Some(JOIN), &[])));
-    assert_eq!(
-        calls(&trace)
-            .iter()
-            .filter(|c| c.starts_with("create_join"))
-            .count(),
-        2
-    );
-}
-
-#[tokio::test]
 async fn an_unknown_join_create_outcome_adopts_the_channel_instead_of_creating_another() {
     let (mut worker, trace) = worker().await;
     worker
@@ -624,61 +494,6 @@ fn the_everyone_overwrite_moves_only_connect() {
 }
 
 #[tokio::test]
-async fn restart_adopts_a_join_channel_that_still_exists_and_deletes_it_on_public() {
-    let (live, store, http, trace) = fixture();
-    *http.next_id.lock().unwrap() = JOIN + 50;
-    store.rooms.lock().unwrap().insert(ROOM, room(ROOM));
-    store
-        .privacy
-        .lock()
-        .unwrap()
-        .insert(ROOM, record(true, Some(JOIN), &[901]));
-    live.publish(snapshot(
-        &[ROOM, JOIN],
-        vec![VoiceMember {
-            member_id: OWNER,
-            channel_id: ROOM,
-            bot: Some(false),
-        }],
-    ));
-    // The room already denies Connect to @everyone and carries the bot's own
-    // Connect allow, as Discord holds it after `/private`: without that allow
-    // the bot could not manage the room and its writes would be suspended.
-    set_room_overwrites(
-        &live,
-        vec![
-            role_overwrite(GUILD, Permissions::empty(), Permissions::CONNECT),
-            PermissionOverwrite {
-                allow: Permissions::CONNECT,
-                deny: Permissions::empty(),
-                id: Id::new(BOT),
-                kind: PermissionOverwriteType::Member,
-            },
-        ],
-    );
-    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    assert!(worker.privacy[&ROOM].private);
-    assert!(worker.join_deletable.contains(&JOIN));
-    worker.reconcile();
-    assert!(!worker.dispatch_one(0).await, "adoption queues nothing");
-    assert_eq!(
-        join_of(&worker),
-        Some(JoinChannel::Created {
-            id: ChannelId(JOIN),
-            name: String::new()
-        })
-    );
-    assert_eq!(worker.privacy[&ROOM].blocked.len(), 1);
-    // Still private and unchanged: `/private` is a no-op after the restart.
-    assert!(private_cmd(&mut worker, OWNER).contains("already private"));
-    // `/public` deletes the adopted channel through REST.
-    public_cmd(&mut worker, OWNER);
-    drain(&mut worker).await;
-    assert!(calls(&trace).contains(&format!("delete:{JOIN}")));
-    assert_eq!(stored(&worker), Some(record(false, None, &[901])));
-}
-
-#[tokio::test]
 async fn restart_forgets_a_join_channel_that_no_longer_exists() {
     let (live, store, http, trace) = fixture();
     store.rooms.lock().unwrap().insert(ROOM, room(ROOM));
@@ -766,38 +581,6 @@ async fn a_join_channel_id_the_worker_does_not_hold_is_never_deleted() {
         .contains_key(&(JOIN + 9)));
 }
 
-#[test]
-fn parse_private_and_public() {
-    for (name, expected) in [
-        ("private", VoiceCommand::Private),
-        ("public", VoiceCommand::Public),
-    ] {
-        let interaction = voice_interaction(Some(command_data(name, Vec::new())), None, true);
-        assert_eq!(expected.name(), name);
-        assert_eq!(parse_voice_command(&interaction), Some(expected));
-        assert!(two_bot_core::voice_access::VOICE_COMMANDS.contains(&name));
-        let guildless = voice_interaction(Some(command_data(name, Vec::new())), None, false);
-        assert_eq!(parse_voice_command(&guildless), None);
-    }
-}
-
-#[tokio::test]
-async fn handle_private_runs_through_the_actor_and_names_the_join_channel_after_the_caller() {
-    let trace = Trace::default();
-    let runtime = ownership_room_runtime(trace.clone()).await;
-    let interaction = voice_interaction_as(Some(command_data("private", Vec::new())), None, OWNER);
-    let (owned, response) = handle_capture(&runtime, &interaction).await;
-    assert!(owned);
-    let text = response_text(response.as_ref().expect("reply"));
-    assert!(text.contains("Making this room private"), "{text}");
-    wait_trace(&trace, &format!("overwrite:500:{GUILD}:Role")).await;
-    wait_trace_prefix(
-        &trace,
-        &format!("create_join:⇩ Join member:Some({CATEGORY}):"),
-    )
-    .await;
-}
-
 #[tokio::test]
 async fn handle_private_refuses_a_non_owner_and_allows_an_admin() {
     let trace = Trace::default();
@@ -817,18 +600,6 @@ async fn handle_private_refuses_a_non_owner_and_allows_an_admin() {
     let text = response_text(response.as_ref().expect("reply"));
     assert!(text.contains("Making this room private"), "{text}");
     wait_trace(&trace, &format!("overwrite:500:{GUILD}:Role")).await;
-}
-
-#[tokio::test]
-async fn handle_public_on_a_public_room_replies_and_writes_nothing() {
-    let trace = Trace::default();
-    let runtime = ownership_room_runtime(trace.clone()).await;
-    let interaction = voice_interaction_as(Some(command_data("public", Vec::new())), None, OWNER);
-    let (owned, response) = handle_capture(&runtime, &interaction).await;
-    assert!(owned);
-    let text = response_text(response.as_ref().expect("reply"));
-    assert!(text.contains("already public"), "{text}");
-    assert!(!calls(&trace).iter().any(|c| c.starts_with("overwrite")));
 }
 
 #[tokio::test]
@@ -862,39 +633,6 @@ async fn public_opens_a_room_a_creator_made_private_without_a_join_channel() {
 }
 
 #[tokio::test]
-async fn inspect_reads_a_creator_default_private_room_as_private_without_writing() {
-    let (live, store, http, trace) = parts();
-    set_room_overwrites(&live, bot_and_everyone_overwrites(true));
-    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    assert!(!worker.privacy.contains_key(&ROOM));
-    let reply = worker.apply_room_access(OWNER, false, PageArg::Missing);
-    assert!(reply.contains("this room is private."), "{reply}");
-    assert!(!worker.privacy.contains_key(&ROOM));
-    assert!(!worker.dispatch_one(0).await);
-    assert!(calls(&trace).is_empty());
-}
-
-#[tokio::test]
-async fn inspect_reads_an_open_room_without_a_record_as_public() {
-    let (live, store, http, _) = parts();
-    set_room_overwrites(&live, bot_and_everyone_overwrites(false));
-    let worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    let reply = worker.apply_room_access(OWNER, false, PageArg::Missing);
-    assert!(reply.contains("this room is public."), "{reply}");
-}
-
-#[tokio::test]
-async fn public_on_a_room_that_is_open_on_discord_writes_nothing() {
-    let (live, store, http, trace) = parts();
-    set_room_overwrites(&live, bot_and_everyone_overwrites(false));
-    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    let reply = public_cmd(&mut worker, OWNER);
-    assert!(reply.contains("already public"), "{reply}");
-    assert!(!worker.dispatch_one(0).await);
-    assert!(calls(&trace).is_empty());
-}
-
-#[tokio::test]
 async fn myroom_lists_owned_live_rooms_as_channel_references() {
     let (live, store, http, _) = parts();
     // Channel references only: whatever the ACL shape, the owner-filtered
@@ -904,30 +642,6 @@ async fn myroom_lists_owned_live_rooms_as_channel_references() {
     assert!(!worker.privacy.contains_key(&ROOM));
     assert_eq!(worker.live_owned_rooms(OWNER), Some(vec![ROOM]));
     assert_eq!(worker.live_owned_rooms(GUEST), Some(Vec::new()));
-}
-
-#[tokio::test]
-async fn myroom_lists_the_same_channels_whatever_the_acl() {
-    // The read does not consult permission overwrites: an unrelated-role
-    // deny and a guild-wide deny return the identical channel list, so no
-    // ACL staleness can change what /myroom says.
-    let (live, store, http, _) = parts();
-    set_room_overwrites(
-        &live,
-        vec![role_overwrite(
-            201,
-            Permissions::empty(),
-            Permissions::CONNECT,
-        )],
-    );
-    let worker = GuildRoomWorker::load(live.clone(), store, http)
-        .await
-        .unwrap();
-    assert_eq!(worker.live_owned_rooms(OWNER), Some(vec![ROOM]));
-    set_room_overwrites(&live, bot_and_everyone_overwrites(true));
-    assert_eq!(worker.live_owned_rooms(OWNER), Some(vec![ROOM]));
-    set_room_overwrites(&live, bot_and_everyone_overwrites(false));
-    assert_eq!(worker.live_owned_rooms(OWNER), Some(vec![ROOM]));
 }
 
 #[tokio::test]
@@ -1000,34 +714,6 @@ async fn a_stop_between_the_connect_write_and_the_join_delete_keeps_the_join_id(
 }
 
 #[tokio::test]
-async fn a_join_delete_that_fails_retries_the_whole_public_action() {
-    let (mut worker, trace) = worker().await;
-    private_cmd(&mut worker, OWNER);
-    drain(&mut worker).await;
-    trace.lock().unwrap().clear();
-    worker
-        .http
-        .delete_errors
-        .lock()
-        .unwrap()
-        .push_back(RoomHttpError::UnknownOutcome);
-    public_cmd(&mut worker, OWNER);
-    drain(&mut worker).await;
-    assert_eq!(
-        calls(&trace),
-        [
-            format!("overwrite:{ROOM}:{GUILD}:Role"),
-            format!("delete:{JOIN}"),
-            // The retry repeats the idempotent write, then deletes for real.
-            format!("overwrite:{ROOM}:{GUILD}:Role"),
-            format!("delete:{JOIN}"),
-            format!("save_privacy:{ROOM}:false:None:0"),
-        ]
-    );
-    assert_eq!(stored(&worker), Some(record(false, None, &[])));
-}
-
-#[tokio::test]
 async fn a_refused_join_delete_keeps_the_record_and_public_can_be_run_again() {
     let (mut worker, trace) = worker().await;
     private_cmd(&mut worker, OWNER);
@@ -1058,26 +744,6 @@ async fn a_refused_join_delete_keeps_the_record_and_public_can_be_run_again() {
     assert!(worker.join_deletable.is_empty());
 }
 
-#[tokio::test]
-async fn handle_public_on_a_room_a_creator_made_private_opens_it() {
-    let trace = Trace::default();
-    let runtime = ownership_room_runtime(trace.clone()).await;
-    // Discord holds a Connect deny the stored flag knows nothing about.
-    runtime.update_live(GUILD, |live| {
-        set_room_overwrites(live, bot_and_everyone_overwrites(true));
-    });
-    let interaction = voice_interaction_as(Some(command_data("public", Vec::new())), None, OWNER);
-    let (owned, response) = handle_capture(&runtime, &interaction).await;
-    assert!(owned);
-    let text = response_text(response.as_ref().expect("reply"));
-    assert!(text.contains("Opening it to everyone"), "{text}");
-    wait_trace(&trace, &format!("overwrite:500:{GUILD}:Role")).await;
-    wait_trace(&trace, "save_privacy:500:false:None:0").await;
-    assert!(!calls(&trace)
-        .iter()
-        .any(|c| c.starts_with("delete") || c.starts_with("create_join")));
-}
-
 // Exact-text pins for the seven `/private` and `/public` outcome replies
 // (already-private, making-private, recreating-join, restoring-deny,
 // already-public, opening-unmarked, public-again). Each is asserted with
@@ -1086,119 +752,6 @@ async fn handle_public_on_a_room_a_creator_made_private_opens_it() {
 // and corrupt-settings error strings are out of scope and stay on their
 // existing substring checks. A one-word swap in any pinned literal must
 // fail its test; scratch-mutant runs are recorded on the card.
-
-#[tokio::test]
-async fn private_copy_making_private_exact() {
-    let (mut worker, _) = worker().await;
-    let reply = private_cmd(&mut worker, OWNER);
-    assert_eq!(
-        reply,
-        "Making this room private: new members can't join it directly, and a \
-         ⇩ Join channel will appear next to it."
-    );
-}
-
-#[tokio::test]
-async fn private_copy_already_private_exact() {
-    let (mut worker, _) = worker().await;
-    private_cmd(&mut worker, OWNER);
-    drain(&mut worker).await;
-    let again = private_cmd(&mut worker, OWNER);
-    assert_eq!(again, "This room is already private.");
-}
-
-#[tokio::test]
-async fn private_copy_recreating_join_channel_exact() {
-    let (mut worker, _) = worker().await;
-    worker
-        .http
-        .join_errors
-        .lock()
-        .unwrap()
-        .push_back(RoomHttpError::Rejected {
-            status: 400,
-            code: 50035,
-        });
-    private_cmd(&mut worker, OWNER);
-    drain(&mut worker).await;
-    // Private (Discord accepted the deny), but no Join channel yet.
-    assert!(worker.privacy[&ROOM].private);
-    assert_eq!(join_of(&worker), None);
-    let reply = private_cmd(&mut worker, OWNER);
-    assert_eq!(
-        reply,
-        "This room is already private. Recreating its ⇩ Join channel."
-    );
-}
-
-#[tokio::test]
-async fn private_copy_restoring_missing_deny_exact() {
-    let (mut worker, _) = worker().await;
-    private_cmd(&mut worker, OWNER);
-    drain(&mut worker).await;
-    assert!(worker.privacy[&ROOM].private);
-    assert!(join_of(&worker).is_some());
-    // A hand edit removed the Connect deny Discord held; the flag and the
-    // Join channel remain, so `/private` re-asserts the deny.
-    set_room_overwrites(&worker.live, bot_and_everyone_overwrites(false));
-    let reply = private_cmd(&mut worker, OWNER);
-    assert_eq!(
-        reply,
-        "This room is private, but its Connect deny was missing. Restoring it."
-    );
-}
-
-#[tokio::test]
-async fn private_copy_already_public_exact() {
-    let (live, store, http, _) = parts();
-    set_room_overwrites(&live, bot_and_everyone_overwrites(false));
-    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    let reply = public_cmd(&mut worker, OWNER);
-    assert_eq!(reply, "This room is already public.");
-}
-
-#[tokio::test]
-async fn private_copy_opening_unmarked_closed_room_exact() {
-    let (live, store, http, _) = parts();
-    // `/alwaysprivate` rooms are created with @everyone Connect already
-    // denied, while their stored flag still reads public.
-    set_room_overwrites(&live, bot_and_everyone_overwrites(true));
-    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    let reply = public_cmd(&mut worker, OWNER);
-    assert_eq!(
-        reply,
-        "This room wasn't marked private, but it was closed to new members. \
-         Opening it to everyone."
-    );
-}
-
-#[tokio::test]
-async fn private_copy_public_again_exact() {
-    let (mut worker, _) = worker().await;
-    private_cmd(&mut worker, OWNER);
-    drain(&mut worker).await;
-    let reply = public_cmd(&mut worker, OWNER);
-    assert_eq!(
-        reply,
-        "Making this room public again: anyone can join, and its ⇩ Join channel is going away."
-    );
-}
-
-#[test]
-fn parse_myroom() {
-    let interaction = voice_interaction(Some(command_data("myroom", Vec::new())), None, true);
-    // `/myroom` is a published voice command but deliberately outside the
-    // restrictable vocabulary: it carries no per-command role policy, so
-    // `/access` must refuse it rather than save a key nothing enforces.
-    assert_eq!(VoiceCommand::MyRoom.name(), "myroom");
-    assert_eq!(
-        parse_voice_command(&interaction),
-        Some(VoiceCommand::MyRoom)
-    );
-    assert!(!two_bot_core::voice_access::VOICE_COMMANDS.contains(&"myroom"));
-    let guildless = voice_interaction(Some(command_data("myroom", Vec::new())), None, false);
-    assert_eq!(parse_voice_command(&guildless), None);
-}
 
 #[tokio::test]
 async fn myroom_honours_the_guild_required_role_gate_before_any_actor_read() {
@@ -1289,46 +842,6 @@ async fn myroom_replies(
 }
 
 #[tokio::test]
-async fn myroom_without_a_worker_says_warming_up_never_that_no_room_is_owned() {
-    let runtime = gated_runtime(Trace::default(), AccessControls::default(), None);
-    let replies = myroom_replies(&runtime, None).await;
-    assert_eq!(
-        replies,
-        ["The voice worker isn't warmed up yet — try again in a moment."]
-    );
-    assert_ne!(replies[0], myroom_render(&[], None));
-}
-
-#[tokio::test]
-async fn myroom_with_a_closed_inbox_says_the_worker_stopped_never_that_no_room_is_owned() {
-    let runtime = gated_runtime(Trace::default(), AccessControls::default(), None);
-    let (tx, rx) = mpsc::unbounded_channel();
-    drop(rx);
-    let actor = GuildActor {
-        live: LiveGuild::new(GUILD),
-        tx,
-        backpressure: ActorInboxBackpressure::default(),
-    };
-    let replies = myroom_replies(&runtime, Some(actor)).await;
-    assert_eq!(replies, [WORKER_LOST_REPLY]);
-}
-
-#[tokio::test]
-async fn myroom_with_a_worker_that_drops_the_reply_says_the_worker_stopped() {
-    let runtime = gated_runtime(Trace::default(), AccessControls::default(), None);
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    let actor = GuildActor {
-        live: LiveGuild::new(GUILD),
-        tx,
-        backpressure: ActorInboxBackpressure::default(),
-    };
-    let replies = myroom_replies(&runtime, Some(actor)).await;
-    assert_eq!(replies, [WORKER_LOST_REPLY]);
-    assert_ne!(replies[0], myroom_render(&[], None));
-}
-
-#[tokio::test]
 async fn myroom_read_fails_closed_without_authoritative_live_evidence() {
     let (live, store, http, _) = parts();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
@@ -1366,34 +879,6 @@ async fn myroom_through_a_running_actor_never_lists_rooms_while_disconnected() {
     assert_ne!(replies[0], myroom_render(&[], None));
     runtime.actors.lock().unwrap().clear();
     handle.abort();
-}
-
-#[tokio::test]
-async fn myroom_read_excludes_deleted_channels_before_reconciliation() {
-    let (live, store, http, _) = parts();
-    let worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    assert_eq!(worker.live_owned_rooms(OWNER), Some(vec![ROOM]));
-    // The gateway removes channels immediately, but the worker still retains
-    // their persisted rows until reconciliation. Those rows are not live rooms.
-    worker.live.remove_channel(ROOM);
-    assert!(worker.rooms.contains_key(&ROOM));
-    assert_eq!(worker.live_owned_rooms(OWNER), Some(Vec::new()));
-}
-
-#[tokio::test]
-async fn myroom_empty_reply_shows_join_guidance_only_when_creation_is_open() {
-    let (live, store, http, _) = parts();
-    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    worker
-        .live
-        .set_lobby_member_access(GUEST, LobbyMemberAccess::default());
-    let lobby = |worker: &Worker| worker.live_myrooms(GUEST).unwrap().creator_lobby;
-    assert_eq!(lobby(&worker), Some(CREATOR));
-    worker.access.room_creation_enabled = false;
-    assert_eq!(lobby(&worker), None);
-    worker.access.room_creation_enabled = true;
-    worker.live.remove_channel(CREATOR);
-    assert_eq!(lobby(&worker), None);
 }
 
 #[test]

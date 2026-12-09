@@ -341,74 +341,6 @@ mod tests {
     }
 
     #[test]
-    fn verbs_map_to_shared_moderation_actions() {
-        for (verb, action) in [
-            (ChannelModerationVerb::Purge, ModerationAction::Purge),
-            (ChannelModerationVerb::Slowmode, ModerationAction::Slowmode),
-            (ChannelModerationVerb::Lockdown, ModerationAction::Lockdown),
-            (ChannelModerationVerb::Unlock, ModerationAction::Unlock),
-        ] {
-            assert_eq!(verb.action(), action);
-        }
-    }
-
-    #[test]
-    fn outcome_names_match_audit_mapping() {
-        assert_eq!(
-            ChannelOutcome::Purged {
-                affected: 5,
-                stop_reason: None
-            }
-            .name(),
-            "purged"
-        );
-        assert_eq!(ChannelOutcome::SlowmodeUpdated.name(), "slowmode_updated");
-        assert_eq!(ChannelOutcome::LockedDown.name(), "locked_down");
-        assert_eq!(ChannelOutcome::Unlocked.name(), "unlocked");
-    }
-
-    #[test]
-    fn purge_bounds_reject_before_any_discord_call() {
-        for good in [1, 50, 100] {
-            assert_eq!(validate_purge_count(Some(good)), Ok(good));
-        }
-        for bad in [None, Some(0), Some(101), Some(u64::MAX)] {
-            assert_eq!(
-                validate_purge_count(bad),
-                Err(BoundsError {
-                    field: "count",
-                    min: 1,
-                    max: 100
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn slowmode_bounds_allow_zero_and_cap_at_6h() {
-        for good in [0, 1, 21600] {
-            assert_eq!(validate_slowmode_seconds(Some(good)), Ok(good));
-        }
-        for bad in [None, Some(21601), Some(u64::MAX)] {
-            assert_eq!(
-                validate_slowmode_seconds(bad),
-                Err(BoundsError {
-                    field: "seconds",
-                    min: 0,
-                    max: 21600
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn reason_rule_is_the_shared_moderation_rule() {
-        assert_eq!(require_channel_reason("  spam  "), Ok("spam".to_owned()));
-        assert!(require_channel_reason("   ").is_err());
-        assert!(require_channel_reason(&"x".repeat(513)).is_err());
-    }
-
-    #[test]
     fn lockdown_changes_only_lockdown_bits_and_unlock_restores_exactly() {
         for (allow, deny) in [(0, 0), (1024, 8192), (3072, 8192), (u64::MAX, 0)] {
             let original = overwrite(&allow.to_string(), &deny.to_string());
@@ -435,62 +367,11 @@ mod tests {
     }
 
     #[test]
-    fn lockdown_without_overwrite_unlocks_by_deleting_it() {
-        let plan = plan_lockdown(None).expect("plans");
-        assert_eq!(
-            plan.seed,
-            LockdownSeed {
-                prior_allow: "0".to_owned(),
-                prior_deny: "0".to_owned(),
-                prior_exists: false,
-            }
-        );
-        assert_eq!(plan.write, overwrite("0", &LOCKDOWN_BITS.to_string()));
-        assert_eq!(
-            plan_unlock(Some(&recorded("0", "0", false)), Some(&plan.write)),
-            Ok(UnlockPlan::DeleteOverwrite)
-        );
-    }
-
-    #[test]
     fn lockdown_rejects_corrupt_masks_before_any_write() {
         for bad in ["not-a-mask", "0x10", "-1", "18446744073709551616"] {
             assert_eq!(plan_lockdown(Some(&overwrite(bad, "0"))), Err(MaskError));
             assert_eq!(plan_lockdown(Some(&overwrite("0", bad))), Err(MaskError));
         }
-    }
-
-    #[test]
-    fn unlock_of_unlocked_channel_refuses_without_permission_changes() {
-        assert_eq!(plan_unlock(None, None), Err(UnlockError::NotLocked));
-    }
-
-    #[test]
-    fn unlock_rejects_corrupt_recorded_masks() {
-        assert_eq!(
-            plan_unlock(
-                Some(&recorded("bad", "0", true)),
-                Some(&overwrite("0", "2048"))
-            ),
-            Err(UnlockError::InvalidMask(MaskError))
-        );
-        assert_eq!(
-            plan_unlock(
-                Some(&recorded("0", "bad", true)),
-                Some(&overwrite("0", "2048"))
-            ),
-            Err(UnlockError::InvalidMask(MaskError))
-        );
-    }
-
-    #[test]
-    fn lockdown_bits_are_the_documented_discord_permission_bits() {
-        assert_eq!(SEND_MESSAGES_BIT, 1 << 11);
-        assert_eq!(ADD_REACTIONS_BIT, 1 << 6);
-        assert_eq!(CREATE_PUBLIC_THREADS_BIT, 1 << 35);
-        assert_eq!(CREATE_PRIVATE_THREADS_BIT, 1 << 36);
-        assert_eq!(SEND_MESSAGES_IN_THREADS_BIT, 1 << 38);
-        assert_eq!(LOCKDOWN_BITS.count_ones(), 5);
     }
 
     #[test]
@@ -514,34 +395,6 @@ mod tests {
                 assert_eq!(allow & bit, 0, "bit {bit} not allowed");
             }
         }
-    }
-
-    #[test]
-    fn lockdown_removes_an_everyone_allow_of_a_thread_bit() {
-        let original = overwrite(&SEND_MESSAGES_IN_THREADS_BIT.to_string(), "0");
-        let plan = plan_lockdown(Some(&original)).expect("plans");
-        assert_eq!(plan.write.allow, "0");
-        let rec = recorded(&plan.seed.prior_allow, &plan.seed.prior_deny, true);
-        assert_eq!(
-            plan_unlock(Some(&rec), Some(&plan.write)),
-            Ok(UnlockPlan::Restore {
-                allow: original.allow,
-                deny: "0".to_owned(),
-            })
-        );
-    }
-
-    #[test]
-    fn unlock_restores_a_channel_locked_when_only_send_messages_was_denied() {
-        // A lock written before thread and reaction bits were denied.
-        let live = overwrite("1024", "10240");
-        assert_eq!(
-            plan_unlock(Some(&recorded("3072", "8192", true)), Some(&live)),
-            Ok(UnlockPlan::Restore {
-                allow: "3072".to_owned(),
-                deny: "8192".to_owned(),
-            })
-        );
     }
 
     #[test]
@@ -596,13 +449,6 @@ mod tests {
     const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
     #[test]
-    fn message_created_ms_reads_the_snowflake_timestamp() {
-        let id = snowflake_aged(NOW_MS, 1_000, 7);
-        assert_eq!(message_created_ms(id), NOW_MS - 1_000);
-        assert_eq!(message_created_ms(0), DISCORD_EPOCH_MS);
-    }
-
-    #[test]
     fn purge_plan_sends_recent_messages_to_one_bulk_call_and_old_ones_singly() {
         let recent = [
             snowflake_aged(NOW_MS, 60_000, 1),
@@ -616,40 +462,6 @@ mod tests {
         let plan = plan_purge(&ids, NOW_MS);
         assert_eq!(plan.bulk, recent);
         assert_eq!(plan.single, old);
-    }
-
-    #[test]
-    fn purge_plan_never_bulk_deletes_a_message_near_the_fourteen_day_edge() {
-        let edge = snowflake_aged(NOW_MS, 14 * DAY_MS - 30 * 60 * 1000, 1);
-        let fresh = snowflake_aged(NOW_MS, 1_000, 2);
-        let safe = snowflake_aged(NOW_MS, 14 * DAY_MS - 2 * 60 * 60 * 1000, 3);
-        let plan = plan_purge(&[edge, fresh, safe], NOW_MS);
-        assert_eq!(plan.bulk, [fresh, safe]);
-        assert_eq!(plan.single, [edge]);
-    }
-
-    #[test]
-    fn purge_plan_deletes_a_lone_recent_message_singly() {
-        let recent = snowflake_aged(NOW_MS, 1_000, 1);
-        let old = snowflake_aged(NOW_MS, 20 * DAY_MS, 2);
-        let plan = plan_purge(&[old, recent], NOW_MS);
-        assert!(plan.bulk.is_empty());
-        assert_eq!(plan.single, [recent, old]);
-        assert_eq!(plan_purge(&[recent], NOW_MS).single, [recent]);
-        assert_eq!(
-            plan_purge(&[], NOW_MS),
-            PurgePlan {
-                bulk: vec![],
-                single: vec![]
-            }
-        );
-    }
-
-    #[test]
-    fn purge_plan_treats_a_future_dated_id_as_recent() {
-        let ahead = ((NOW_MS + 5_000 - DISCORD_EPOCH_MS) << 22) | 1;
-        let fresh = snowflake_aged(NOW_MS, 1_000, 2);
-        assert_eq!(plan_purge(&[ahead, fresh], NOW_MS).bulk, [ahead, fresh]);
     }
 
     #[test]

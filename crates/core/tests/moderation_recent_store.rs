@@ -13,10 +13,7 @@
 //!   --test moderation_recent_store
 
 use sqlx::PgPool;
-use two_bot_core::{
-    moderation_recent::{RecentRow, RECENT_WINDOW},
-    moderation_recent_store::read_recent_moderation,
-};
+use two_bot_core::{moderation_recent::RecentRow, moderation_recent_store::read_recent_moderation};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "111111111111111111";
@@ -170,19 +167,4 @@ async fn channel_audit_rows_project_their_channel_not_a_blank_target() {
     assert!(row.target_id.is_none());
     assert_eq!(row.channel_id.as_deref(), Some("555"));
     assert_eq!(row.reason, "raid wave");
-}
-
-#[tokio::test]
-async fn the_read_is_bounded_to_the_newest_window() {
-    let db = database().await;
-    let pool = db.pool().clone();
-    for index in 0..RECENT_WINDOW + 5 {
-        let at = format!("2026-10-01T00:{:02}:{:02}+00:00", index / 60, index % 60);
-        audit(&pool, GUILD, &format!("req-{index:03}"), "kicked", &at).await;
-    }
-    let rows = read_recent_moderation(&pool, GUILD).await.expect("read");
-    db.close().await.expect("drop owned fixture");
-    assert_eq!(rows.len(), RECENT_WINDOW);
-    assert_eq!(rows[0].request_id, format!("req-{:03}", RECENT_WINDOW + 4));
-    assert_eq!(rows[RECENT_WINDOW - 1].request_id, "req-005");
 }

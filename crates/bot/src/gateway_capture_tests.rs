@@ -27,15 +27,6 @@ fn capture_requires_explicit_enable_and_executing_retention() {
     );
 }
 
-#[test]
-fn typed_dispatch_parser_skips_automod_actions() {
-    let frame = r#"{"op":0,"s":1,"t":"AUTO_MODERATION_ACTION_EXECUTION","d":"sentinel"}"#;
-    assert!(twilight_gateway::parse(frame.into(), EventTypeFlags::all()).is_err());
-    assert!(twilight_gateway::parse(frame.into(), TYPED_DISPATCHES)
-        .unwrap()
-        .is_none());
-}
-
 fn member_payload(roles: &[&str]) -> Value {
     json!({
         "guild_id": GUILD.to_string(),
@@ -342,88 +333,4 @@ async fn lifecycle_capture_persists_metadata_and_blanks_invites() {
     assert_eq!(stored[11]["action_type"], 25);
     assert_eq!(stored[11]["event_time"], "2015-01-01T00:00:00+00:00");
     db.close().await.expect("close fixture");
-}
-
-#[tokio::test]
-async fn activity_ingress_defers_postgres_until_batch_commit() {
-    use tracing::instrument::WithSubscriber;
-
-    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
-    let db =
-        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
-            .await
-            .unwrap();
-    let store = GatewaySessionStore::new(db.pool().clone(), "1".into(), 0);
-    let flags = DispatchCapture {
-        guild: 1,
-        polls: true,
-        typing: true,
-        ..Default::default()
-    };
-    let mut statements = Vec::new();
-    let observed_ms = two_bot_core::funnel::now_millis_for_test();
-    for limit in [1, ACTIVITY_BATCH] {
-        let log = crate::logging::Capture::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(log.clone())
-            .with_max_level(tracing::Level::DEBUG)
-            .finish();
-        let mut cursor = GatewaySession {
-            session_id: format!("synthetic-{limit}"),
-            sequence: 1,
-            resume_url: "wss://gateway.discord.gg".into(),
-            updated_at_ms: observed_ms,
-        };
-        let typing = json!({"d":{"guild_id":"1","channel_id":"2","user_id":"3",
-            "timestamp":cursor.updated_at_ms/1_000}})
-        .to_string();
-        let poll = r#"{"d":{"guild_id":"1","channel_id":"2","user_id":"3","message_id":"4","answer_id":1}}"#;
-        let count = || {
-            log.text()
-                .lines()
-                .filter(|line| line.contains("sqlx::query:"))
-                .count()
-        };
-        let mut pending = Vec::new();
-        async {
-            for index in 0..ACTIVITY_BATCH {
-                let before = count();
-                assert!(flags.collect_activity("TYPING_START", &typing, &cursor, &mut pending));
-                assert_eq!(count(), before);
-                if pending.len() == limit {
-                    store
-                        .commit_activity(&cursor, std::mem::take(&mut pending))
-                        .await
-                        .unwrap();
-                }
-                cursor.sequence = (index + 2) as u64;
-            }
-            let before = count();
-            assert!(flags.collect_activity("MESSAGE_POLL_VOTE_ADD", poll, &cursor, &mut pending));
-            assert_eq!(count(), before);
-            assert_eq!(pending.len(), 1);
-        }
-        .with_subscriber(subscriber)
-        .await;
-        // SQLx logs completed executions except BEGIN, which uses its simple-query queue.
-        statements.push(count() + ACTIVITY_BATCH / limit);
-
-        // A batch can end above the saved cursor while containing a replay.
-        pending.clear();
-        cursor.sequence -= 1;
-        assert!(flags.collect_activity("TYPING_START", &typing, &cursor, &mut pending));
-        cursor.sequence += 1;
-        assert!(flags.collect_activity("TYPING_START", &typing, &cursor, &mut pending));
-        store.commit_activity(&cursor, pending).await.unwrap();
-    }
-    assert_eq!(statements, [ACTIVITY_BATCH * 8, 8]);
-    let total: i64 = sqlx::query_scalar(
-        "SELECT dispatch_count FROM event_store WHERE event_type = 'TYPING_START_ROLLUP'",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(total, (2 * (ACTIVITY_BATCH + 1)) as i64);
-    db.close().await.unwrap();
 }

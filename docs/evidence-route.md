@@ -10,7 +10,7 @@ slash or establish current live coverage.
 
 `crates/core/src/evidence.rs` holds an offline seam. The documented live
 collection example is not current runtime evidence and does not replace the
-existing reviewed read workflow or protected binding; their current application
+existing reviewed read path or protected binding; their current application
 remains **NOT VERIFIED**. Use those existing paths only after their independent
 verification. This page does not authorize a new collector, receipt path,
 origin, overflow path or live fault/dispatch method. The current deployed build,
@@ -87,50 +87,11 @@ channel or substitute credentials.
    `alias, family, UTC` in its ledger. Steps the bot is meant to ignore
    (bot or webhook messages, a fourth message after the ladder is full) are
    declared `excluded` with a reason code.
-2. **Processed (staging DB read, CI route).** Dispatch the manual
-   `staging-events-read` workflow (setup and rollback below) from `main`:
-
-   ```sh
-   gh workflow run staging-events-read.yml --ref main \
-     -f window_start=2026-10-07T14:00:00Z -f window_end=2026-10-07T14:15:00Z
-   ```
-
-   QA (or whoever dispatches) passes only the UTC window. The window must
-   already have ended, `end > start`, and be at most 15 minutes. The fixture
-   member is bound in the environment, never an input, so the public run
-   page never shows it and a dispatch cannot aim the read at another member.
-   The job connects as the read-only role `two_bot_events_ro` and runs one
-   query over the bot's staging `two_bot` database, limited to that member,
-   the pinned TWO Staging guild and the window (`recorded_at` is compared as
-   a timestamp, so the same text works whether the column is the legacy ISO
-   text or `timestamptz`):
-
-   ```sql
-   SELECT event_type,
-          to_char(recorded_at::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
-   FROM events
-   WHERE guild_id = '1545644954272137297'
-     AND member_id = :'member'
-     AND recorded_at::timestamptz BETWEEN :'window_start'::timestamptz AND :'window_end'::timestamptz
-   ORDER BY id
-   LIMIT 61;
-   ```
-
-   Both `BETWEEN` bounds are inclusive. The collector strictly parses psql CSV
-   (including the identity probe) and requires real UTC calendar/clock instants,
-   not just timestamp-shaped strings. Every returned row, including the 61st
-   overflow witness, must fall inside those bounds. Malformed quoting, impossible
-   dates/times, out-of-window rows or unknown event types fail with a bounded
-   fixed-vocabulary read error (exit 1), without writing an artifact or summary
-   or echoing raw rows, member identifiers or database values. Valid quoted CSV
-   and zero rows remain valid. Before publication, `artifact_errors` independently
-   checks real, ordered window bounds (at most 15 minutes) and all kept rows
-   against the same inclusive window. Rows remain in SQL ID order; recorded times
-   need not be chronological. These offline checks establish the evidence
-   contract, not live coverage or soak acceptance.
-
-   The extra row only detects overflow. The run uploads
-   `staging-events-read-<run_id>.json` (14 days, `gh run download <run_id>`):
+2. **Processed (staging DB read).** The `staging-events-read` workflow that
+   produced this artifact was removed with the staging soak, so no CI route
+   reads the staging `events` table today. Any other reviewed route must
+   produce the same sanitized artifact, with no idempotency key, member, guild,
+   source or metadata in it (the repo is public):
 
    ```json
    {"schema_version": 1,
@@ -140,26 +101,18 @@ channel or substitute credentials.
    ```
 
    `rows` holds at most 60 rows in table order; `truncated: true` means more
-   than 60 matched, which reads as UNKNOWN coverage, never zero loss. The
-   idempotency key (it embeds `guild:member`), member, guild, source and
-   metadata are in no artifact, log or step summary: the repo is public. Each
-   row is a committed receipt (`inserted: true`, `received_at =
-   recorded_at`) with an opaque ordinal key; the reconciler supplies no
-   idempotency-key hint for these rows and matches the witnessed event kind
-   and time. The DB cannot show redeliveries, so
-   `duplicate` stays a fixture-only disposition. A refusal (bad window, a
-   binding missing or aimed at another role, database, or host instead of the
-   independently pinned staging endpoint, the live guild, or failed TLS
-   verification) fails the job before any rows are read; a database error
-   prints one fixed phrase, never the client's message. Only the known funnel
-   `event_type` vocabulary is exported; an unknown event type fails closed
-   before the artifact is written.
-3. **Reconcile.** The workflow artifact is already sanitized; pass
-   it directly as `--rows` to `evidence_reconcile`. It contains `rows` and
-   `truncated` alongside its schema version, witnessed window and row count.
-   Do not perform a second database read or expose raw keys. Download the
-   `staging-events-read-<run_id>.json` artifact and set `EVENTS_READ_JSON` to
-   its path. QA supplies
+   than 60 matched, which reads as UNKNOWN coverage, never zero loss. Each row
+   is a committed receipt (`inserted: true`, `received_at = recorded_at`) with
+   an opaque ordinal key; the reconciler supplies no idempotency-key hint for
+   these rows and matches the witnessed event kind and time. The DB cannot show
+   redeliveries, so `duplicate` stays a fixture-only disposition. Only the known
+   funnel `event_type` vocabulary is exported; an unknown event type fails
+   closed before the artifact is written.
+3. **Reconcile.** The artifact is already sanitized; pass it directly as
+   `--rows` to `evidence_reconcile`. It contains `rows` and `truncated`
+   alongside its schema version, witnessed window and row count. Do not
+   perform a second database read or expose raw keys. Set `EVENTS_READ_JSON`
+   to its path. QA supplies
    `qa_expected.json` with the independently witnessed kind for each action,
    not a kind inferred from the observed rows:
 
@@ -225,44 +178,6 @@ channel or substitute credentials.
 
 Offline fixture runs (`cargo test -p two-bot-core --lib evidence`) prove the
 seam, not staging coverage. Only a packet from step 3 is live evidence.
-
-### `staging-events-read` setup and rollback
-
-The workflow (`.github/workflows/staging-events-read.yml`) runs only from
-`main`, in the `staging-events-read` GitHub environment (deployment branches:
-`main` only; no reviewer, because the role is read-only, column-limited and the
-output is row-capped). It has its own non-cancelling concurrency group and a
-5-minute timeout, and it takes `psql` from the hosted runner.
-
-Setup is an Operator step and creates nothing from the workflow itself:
-
-1. On staging `two_bot`, create the login role `two_bot_events_ro`
-   (`default_transaction_read_only = on`, `statement_timeout = '10s'`,
-   connection limit 2) with column-level `SELECT (id, event_type, member_id,
-   guild_id, recorded_at)` on `public.events` and nothing else. Do not grant
-   `SELECT` on `idempotency_key`; this route does not need it and it can contain
-   identity-bearing data.
-2. Create the environment with a `main`-only deployment-branch policy and three
-   environment **secrets**: `TWO_BOT_STAGING_EVENTS_RO_DATABASE_URL` (direct
-   endpoint URL; port omitted or 5432),
-   `STAGING_EVENTS_READ_EXPECTED_HOST` (the independently
-   verified staging endpoint hostname), and `STAGING_FIXTURE_MEMBER_ID` (digits,
-   15-22). Verify the host from the staging provider's control plane; do not
-   derive the pin from the URL secret. The script requires an exact URL-host
-   match and forces libpq `sslmode=verify-full` against the runner's system CA
-   bundle, regardless of a weaker accepted `sslmode` parameter in the URL. The
-   member and host are secrets, not variables, because a step's `env` block
-   prints variable values on the public run page and masks secrets.
-
-The script refuses before connecting unless the login role is
-`two_bot_events_ro`, the database is `two_bot`, the URL host matches the
-independent staging-host pin, and its certificate validates for that hostname.
-After connecting it also checks `current_user` and `current_database()` from the
-server; every statement is a `READ ONLY` transaction with a 10 s timeout.
-
-Rollback: delete the workflow file. The Operator drops the role (`REVOKE` all,
-`DROP OWNED BY two_bot_events_ro; DROP ROLE two_bot_events_ro;`) and deletes the
-environment and its three secrets. Nothing else changes.
 
 ## Reconnect and memory observations
 

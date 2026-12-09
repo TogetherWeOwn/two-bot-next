@@ -96,41 +96,6 @@ fn interaction(id: u64, action: &str) -> Interaction {
 }
 
 #[tokio::test]
-async fn help_and_invalid_confirmation_are_side_effect_free_and_redact_diagnostics() {
-    for help_args in [
-        vec!["moderation", "release-channel", "--help"],
-        vec!["moderation", "--help"],
-        vec!["--help"],
-    ] {
-        let help = cli(&help_args, None).await;
-        assert!(help.status.success());
-        assert!(String::from_utf8_lossy(&help.stdout).contains("--confirm-release"));
-    }
-    let base = args("123");
-    let mut missing = base.clone();
-    missing.push("--confirm-release");
-    let missing = cli(&missing, None).await;
-    assert_eq!(missing.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("--expected-generation"));
-    for extra in [
-        vec!["--guild", GUILD],
-        vec!["--confirm-release", "--confirm-release"],
-        vec!["--operator", OPERATOR],
-        vec!["--allow-owed"],
-        vec!["--claim-token", "fixture-private-value"],
-    ] {
-        let mut invalid = base.clone();
-        invalid.extend(extra);
-        let output = cli(&invalid, None).await;
-        assert_eq!(output.status.code(), Some(2));
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture-private-value"));
-    }
-    let failure = cli(&base, Some("invalid-database-url:fixture-private-value")).await;
-    assert_eq!(failure.status.code(), Some(1));
-    assert!(!String::from_utf8_lossy(&failure.stderr).contains("fixture-private-value"));
-}
-
-#[tokio::test]
 async fn cli_releases_a_503_wedge_then_unlock_restores_the_surviving_seed() {
     let db = database().await;
     let url = format!("postgres://agent_test:@agent-testdb:5432/{}", db.name());

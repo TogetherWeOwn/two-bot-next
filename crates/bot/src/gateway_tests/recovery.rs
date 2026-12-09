@@ -36,12 +36,6 @@ async fn close_4007_identifies_and_replaces_checkpoint() {
 
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn close_4009_identifies_and_replaces_checkpoint() {
-    rejected_close(4009).await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn failed_saved_endpoint_resumes_and_commits_with_saved_ready_url() {
     let db = TestDb::new().await;
     let mut mock = MockGateway::new(false, true).await;

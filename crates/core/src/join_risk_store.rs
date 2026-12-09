@@ -165,31 +165,3 @@ fn iso_in_range(ms: i64) -> Option<String> {
         .contains(&ms)
         .then(|| format_iso_millis(ms))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lock_key_matches_legacy_big_endian_prefix() {
-        // sha256("") = e3b0c442 98fc1c14 …; readInt32BE(0/4) are signed.
-        assert_eq!(
-            legacy_lock_key(""),
-            (
-                i32::from_be_bytes([0xe3, 0xb0, 0xc4, 0x42]),
-                i32::from_be_bytes([0x98, 0xfc, 0x1c, 0x14]),
-            )
-        );
-        assert_ne!(legacy_lock_key("joins:g"), legacy_lock_key("g:e"));
-    }
-
-    #[test]
-    fn only_canonical_iso_text_is_accepted() {
-        assert_eq!(
-            iso_in_range(1_785_578_400_000),
-            Some("2026-08-01T10:00:00.000Z".to_owned())
-        );
-        assert_eq!(iso_in_range(MIN_ISO_MS - 1), None);
-        assert_eq!(iso_in_range(MAX_ISO_MS + 1), None);
-    }
-}

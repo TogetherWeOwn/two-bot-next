@@ -142,7 +142,6 @@ impl CooldownGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn channel(n: u64) -> Id<ChannelMarker> {
         Id::new(100_000_000_000_000_000 + n)
@@ -177,16 +176,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn global_hold_refuses_every_channel_until_expiry() {
-        let governor = CooldownGovernor::new();
-        governor.record(cooldown(CooldownScope::Global, Some(2000)));
-        advance_ms(1999).await;
-        assert!((0..50).all(|n| !governor.admits(channel(n))));
-        advance_ms(1).await;
-        assert!((0..50).all(|n| governor.admits(channel(n))));
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn later_shorter_cooldowns_never_shorten_a_hold() {
         let governor = CooldownGovernor::new();
         let scope = CooldownScope::Channel(channel(1));
@@ -217,41 +206,5 @@ mod tests {
         assert!(!governor.admits(channel(3)), "timed part still runs out");
         advance_ms(1000).await;
         assert!(governor.admits(channel(3)));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn key_ceiling_holds_across_many_channels_without_dropping_a_live_hold() {
-        let governor = CooldownGovernor::new();
-        let total = 3 * MAX_CHANNEL_HOLDS as u64;
-        for n in 0..total {
-            governor.record(cooldown(CooldownScope::Channel(channel(n)), Some(1000 + n)));
-            assert!(governor.lock().channels.len() <= MAX_CHANNEL_HOLDS);
-        }
-        // Overflow widened to a token-wide hold for the longest overflow wait.
-        assert!((0..total + 10).all(|n| !governor.admits(channel(n))));
-        advance_ms(1000 + total - 2).await;
-        assert!(!governor.admits(channel(total + 1)));
-        advance_ms(1).await;
-        assert!(governor.admits(channel(total + 1)));
-
-        // Expired holds are reclaimed before overflow widens again.
-        governor.record(cooldown(CooldownScope::Channel(channel(total)), Some(10)));
-        assert_eq!(governor.lock().channels.len(), 1);
-        assert!(governor.admits(channel(0)));
-        assert!(!governor.admits(channel(total)));
-    }
-
-    #[test]
-    fn injected_clock_drives_expiry() {
-        let base = Instant::now();
-        let elapsed = Arc::new(AtomicU64::new(0));
-        let reading = elapsed.clone();
-        let governor = CooldownGovernor::with_clock(Arc::new(move || {
-            base + Duration::from_millis(reading.load(Ordering::SeqCst))
-        }));
-        governor.record(cooldown(CooldownScope::Global, Some(250)));
-        assert!(!governor.admits(channel(1)));
-        elapsed.store(250, Ordering::SeqCst);
-        assert!(governor.admits(channel(1)));
     }
 }

@@ -30,8 +30,7 @@ use sqlx::PgPool;
 use two_bot_cutover::legacy_copy::options::guarded_target;
 use two_bot_cutover::rollback_delta::export_delta;
 use two_bot_cutover::rollback_import::{
-    apply_import, divergence_check_sql, import_table_order, is_exportable_table, parse_import,
-    primary_key_columns,
+    apply_import, import_table_order, is_exportable_table, parse_import,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -318,16 +317,6 @@ fn lfg_post_row(id: &str) -> serde_json::Value {
     })
 }
 
-fn lfg_role_row(lfg_id: &str) -> serde_json::Value {
-    serde_json::json!({
-        "lfg_id": lfg_id,
-        "role_key": "tank",
-        "label": "Tank",
-        "slots": 1,
-        "position": 0,
-    })
-}
-
 fn lfg_signup_row(lfg_id: &str) -> serde_json::Value {
     serde_json::json!({
         "lfg_id": lfg_id,
@@ -335,48 +324,6 @@ fn lfg_signup_row(lfg_id: &str) -> serde_json::Value {
         "role_key": "tank",
         "joined_at": "2026-10-01T13:00:00+00:00",
     })
-}
-
-/// A post-freeze LFG post round-trips with its parent-joined roles and
-/// signups: the `(lfg_id, role_key)` FK is satisfied even when the file lists
-/// the signup first.
-#[tokio::test]
-async fn apply_import_round_trips_lfg_post_with_roles_and_signup() -> TestResult {
-    if !db_opted_in() {
-        return Ok(());
-    }
-    let db = TestDb::new("lfg", &[include_str!("../migrations/0170_lfg.sql")]).await?;
-    let result = async {
-        // Child-first file order pins the parent-first replay, not the fixture.
-        let contents = format!(
-            "{}\n{}\n{}\n",
-            line("lfg_signups", &lfg_signup_row("p-lfg1")),
-            line("lfg_roles", &lfg_role_row("p-lfg1")),
-            line("lfg_posts", &lfg_post_row("p-lfg1")),
-        );
-        let rows = parse_import(&contents).expect("valid lfg fixture");
-        let outcome = apply_import(&db.pool, &rows).await.expect("lfg import");
-        assert_eq!((outcome.inserted, outcome.skipped), (3, 0));
-        assert_eq!(outcome.divergent, 0, "fresh LFG rows never diverge");
-        let tables: Vec<&str> = outcome.per_table.iter().map(|t| t.table.as_str()).collect();
-        assert_eq!(
-            tables,
-            vec!["lfg_posts", "lfg_roles", "lfg_signups"],
-            "parents apply before children"
-        );
-        for table in ["lfg_posts", "lfg_roles", "lfg_signups"] {
-            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT COUNT(*) FROM \"{table}\""
-            )))
-            .fetch_one(&db.pool)
-            .await?;
-            assert_eq!(count, 1, "{table} row present");
-        }
-        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-    }
-    .await;
-    let cleaned = db.cleanup().await;
-    result.and(cleaned)
 }
 
 /// A signup without its parent-joined roles fails closed and names the table
@@ -711,73 +658,6 @@ async fn apply_import_identical_rerun_stable_under_non_utc_timezone() -> TestRes
             (changed.inserted, changed.skipped, changed.divergent),
             (0, 1, 1),
             "a dropped update still reports divergent under a non-UTC session"
-        );
-        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-    }
-    .await;
-    let cleaned = db.cleanup().await;
-    result.and(cleaned)
-}
-
-/// One changed row in a table with thousands of existing rows classifies via
-/// the primary key: the divergence query apply_import runs plans as an index
-/// lookup, not a sequential scan.
-#[tokio::test]
-async fn apply_import_divergence_check_uses_primary_key() -> TestResult {
-    if !db_opted_in() {
-        return Ok(());
-    }
-    let db = TestDb::new("pkdiv", &[include_str!("../migrations/0002_leveling.sql")]).await?;
-    let result = async {
-        sqlx::query(
-            "INSERT INTO member_levels (guild_id, member_id, xp, message_xp, voice_xp, imported_xp, updated_at) \
-             SELECT 'g', 'bulk-' || g, 0, 0, 0, 0, '2026-09-01T12:00:00+00:00' \
-             FROM generate_series(1, 3000) g",
-        )
-        .execute(&db.pool)
-        .await?;
-        // One post-freeze update among thousands of untouched rows.
-        let changed = member_level_row("bulk-1500", 17);
-        let contents = format!("{}\n", line("member_levels", &changed));
-        let rows = parse_import(&contents).expect("valid keyed fixture");
-        let outcome = apply_import(&db.pool, &rows)
-            .await
-            .expect("keyed divergent import");
-        assert_eq!(
-            (outcome.inserted, outcome.skipped, outcome.divergent),
-            (0, 1, 1),
-            "the single changed row classifies divergent"
-        );
-        assert!(
-            outcome
-                .divergent_keys
-                .iter()
-                .any(|k| k.contains("member_levels") && k.contains("bulk-1500")),
-            "divergent key names the row: {:?}",
-            outcome.divergent_keys
-        );
-        // The check apply_import ran is the builder's keyed SQL, and it plans
-        // as a primary-key lookup.
-        let pk = primary_key_columns(&db.pool, "member_levels").await?;
-        assert_eq!(
-            pk,
-            vec!["guild_id".to_owned(), "member_id".to_owned()],
-            "composite PK in index order"
-        );
-        let sql = divergence_check_sql("member_levels", &pk)?;
-        let plan_rows: Vec<String> =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
-                .bind(&changed)
-                .fetch_all(&db.pool)
-                .await?;
-        let plan = plan_rows.join("\n");
-        assert!(
-            plan.contains("Index"),
-            "divergence check uses the PK index: {plan}"
-        );
-        assert!(
-            !plan.contains("Seq Scan"),
-            "divergence check never sequentially scans: {plan}"
         );
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     }

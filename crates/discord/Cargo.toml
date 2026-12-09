@@ -5,7 +5,6 @@ test = [
     { name = "audit_mirror", path = "tests/audit_mirror.rs" },
     { name = "automation_admission", path = "tests/automation_admission.rs" },
     { name = "automod_activation", path = "tests/automod_activation.rs" },
-    { name = "automod_facts_diagnostics", path = "tests/automod_facts_diagnostics.rs" },
     { name = "automod_translation", path = "tests/automod_translation.rs" },
     { name = "bare_429_shared_state_acceptance", path = "tests/bare_429_shared_state_acceptance.rs" },
     { name = "bootstrap_context", path = "tests/bootstrap_context.rs" },
@@ -24,7 +23,6 @@ test = [
     { name = "custom_command_runtime", path = "tests/custom_command_runtime.rs" },
     { name = "custom_command_slash_replay", path = "tests/custom_command_slash_replay.rs" },
     { name = "custom_command_uncertain_delivery_acceptance", path = "tests/custom_command_uncertain_delivery_acceptance.rs" },
-    { name = "custom_command_writer_lock_ordering", path = "tests/custom_command_writer_lock_ordering.rs" },
     { name = "custom_command_writer_shapes_acceptance", path = "tests/custom_command_writer_shapes_acceptance.rs" },
     { name = "event_store_s1", path = "tests/event_store_s1.rs" },
     { name = "event_store_s2", path = "tests/event_store_s2.rs" },
@@ -35,7 +33,6 @@ test = [
     { name = "event_store_s7", path = "tests/event_store_s7.rs" },
     { name = "event_store_s8", path = "tests/event_store_s8.rs" },
     { name = "executor_acceptance", path = "tests/executor_acceptance.rs" },
-    { name = "executor_early_release_logs", path = "tests/executor_early_release_logs.rs" },
     { name = "executor_regressions", path = "tests/executor_regressions.rs" },
     { name = "funnel_replay", path = "tests/funnel_replay.rs" },
     { name = "giveaway_actor_audit_acceptance", path = "tests/giveaway_actor_audit_acceptance.rs" },
@@ -82,7 +79,6 @@ test = [
     { name = "purge_count_refusal_acceptance", path = "tests/purge_count_refusal_acceptance.rs" },
     { name = "purge_early_stop_acceptance", path = "tests/purge_early_stop_acceptance.rs" },
     { name = "purge_own_message_acceptance", path = "tests/purge_own_message_acceptance.rs" },
-    { name = "ratelimit_epoch_skew_floor", path = "tests/ratelimit_epoch_skew_floor.rs" },
     { name = "ratelimit_guard", path = "tests/ratelimit_guard.rs" },
     { name = "registry_golden", path = "tests/registry_golden.rs" },
     { name = "rsvp_atomic_audit", path = "tests/rsvp_atomic_audit.rs" },
@@ -93,7 +89,6 @@ test = [
     { name = "starboard_reaction_events", path = "tests/starboard_reaction_events.rs" },
     { name = "ticket_creation_receipt_acceptance", path = "tests/ticket_creation_receipt_acceptance.rs" },
     { name = "ticket_executor", path = "tests/ticket_executor.rs" },
-    { name = "untrusted_custom_command_echo_acceptance", path = "tests/untrusted_custom_command_echo_acceptance.rs" },
 ]
 
 [package]

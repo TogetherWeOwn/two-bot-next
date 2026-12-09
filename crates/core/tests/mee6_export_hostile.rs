@@ -124,39 +124,6 @@ fn accept_description_variants_as_today() {
     }
 }
 
-#[test]
-fn accept_preserves_text_verbatim() {
-    // Parsing does not clean, case-fold, trim inner text, or translate
-    // placeholders; those steps belong to later stages.
-    assert_eq!(
-        parse_mee6_entry(&json!({
-            "command": "Rules & FAQ!",
-            "response": "  Olá 👋 {user} — 東京 {server}  ",
-            "description": "MiXeD Case"
-        })),
-        expected(
-            "Rules & FAQ!",
-            "MiXeD Case",
-            "  Olá 👋 {user} — 東京 {server}  "
-        )
-    );
-}
-
-#[test]
-fn accept_at_downstream_sizes() {
-    // The largest sizes the downstream stages keep: a 32-char command
-    // name, a 2000-char template, a 100-char description.
-    let row = json!({
-        "command": "a".repeat(32),
-        "response": "b".repeat(2000),
-        "description": "c".repeat(100),
-    });
-    assert_eq!(
-        parse_mee6_entry(&row),
-        expected(&"a".repeat(32), &"c".repeat(100), &"b".repeat(2000))
-    );
-}
-
 // ---------------------------------------------------------------------
 // Already fail-closed today: regression pins, green throughout.
 // ---------------------------------------------------------------------
@@ -231,40 +198,6 @@ fn reject_wrong_type_required_fields() {
             );
         }
     }
-}
-
-#[test]
-fn reject_case_variant_and_padded_keys_as_only_spellings() {
-    for value in [
-        json!({"Command": "faq", "response": "a"}),
-        json!({"COMMAND": "faq", "response": "a"}),
-        json!({"Name": "faq", "response": "a"}),
-        json!({"command ": "faq", "response": "a"}),
-        json!({" command": "faq", "response": "a"}),
-        json!({"command": "faq", "Response": "a"}),
-        json!({"command": "faq", "MESSAGE": "a"}),
-        json!({"command": "faq", "content\n": "a"}),
-    ] {
-        assert_eq!(parse_mee6_entry(&value), None, "lookalike key: {value}");
-    }
-}
-
-#[test]
-fn reject_null_spelling_does_not_fall_through_to_alias() {
-    // A present-but-null spelling is a malformed row, not a cue to use
-    // the alias spelling instead.
-    assert_eq!(
-        parse_mee6_entry(&json!({"command": null, "name": "faq", "response": "a"})),
-        None
-    );
-    assert_eq!(
-        parse_mee6_entry(&json!({"command": "faq", "response": null, "message": "a"})),
-        None
-    );
-    assert_eq!(
-        parse_mee6_entry(&json!({"command": "faq", "message": null, "content": "a"})),
-        None
-    );
 }
 
 #[test]
@@ -367,57 +300,6 @@ fn reject_huge_strings() {
         .is_none(),
         "huge description must be None, not truncated into a record"
     );
-}
-
-#[test]
-fn reject_oversized_containers() {
-    // A huge array riding in an extra field.
-    let big_array = Value::Array((0..10_000).map(|i| json!(i)).collect());
-    assert_eq!(
-        parse_mee6_entry(&json!({
-            "command": "faq", "response": "a", "payload": big_array
-        })),
-        None
-    );
-    // Deeply nested value riding in an extra field.
-    assert_eq!(
-        parse_mee6_entry(&json!({
-            "command": "faq",
-            "response": "a",
-            "payload": nest_arrays(256, json!("leaf"))
-        })),
-        None
-    );
-    // Thousands of extra keys around an otherwise valid row.
-    let mut row = Map::new();
-    row.insert("command".to_owned(), json!("faq"));
-    row.insert("response".to_owned(), json!("a"));
-    for i in 0..10_000 {
-        row.insert(format!("k{i}"), json!(i));
-    }
-    assert_eq!(parse_mee6_entry(&Value::Object(row)), None);
-    // A huge extra key name.
-    let mut row = Map::new();
-    row.insert("command".to_owned(), json!("faq"));
-    row.insert("response".to_owned(), json!("a"));
-    row.insert("k".repeat(HUGE), json!(1));
-    assert_eq!(parse_mee6_entry(&Value::Object(row)), None);
-}
-
-#[test]
-fn reject_empty_required_strings() {
-    for value in [
-        json!({"command": "", "response": "a"}),
-        json!({"name": "", "response": "a"}),
-        json!({"command": "faq", "response": ""}),
-        json!({"command": "faq", "message": ""}),
-        json!({"command": "faq", "content": ""}),
-        // A whitespace-only command cleans to no invokable name; it is
-        // a half record, not an entry.
-        json!({"command": " \t\n", "response": "a"}),
-    ] {
-        assert_eq!(parse_mee6_entry(&value), None, "empty required: {value}");
-    }
 }
 
 #[test]

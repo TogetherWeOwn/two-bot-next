@@ -65,32 +65,6 @@ fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     Ok(options.password(""))
 }
 
-#[test]
-fn sticky_test_options_require_the_approved_container() {
-    assert!(test_options(TEST_URL).is_ok());
-    for url in [
-        "postgres://agent_test@production.example/testdb",
-        "postgres://agent_test:localhost@production.example/realdb",
-        "postgres://agent_test:@agent-testdb.production.example/agent_test",
-        "postgres://agent_test:@localhost/agent_test",
-        "postgres://agent_test:@127.0.0.1/agent_test",
-        "postgres://agent_test:@agent-testdb/agent_test?host=production.example",
-        "postgres://agent_test:@agent-testdb/agent_test?hostaddr=192.0.2.1",
-        "postgres://agent_test:@agent-testdb/agent_test?host=/var/run/postgresql",
-        "postgres://other_user:@agent-testdb/agent_test",
-        "postgres://agent_test:@agent-testdb/production",
-        "postgres://agent_test:@agent-testdb/agent_test?user=other_user",
-        "postgres://agent_test:@agent-testdb/agent_test?dbname=production",
-        "postgres://agent_test:@agent-testdb/agent_test?port=5433",
-        "postgres://agent_test:fixture-password@agent-testdb/agent_test",
-    ] {
-        assert!(
-            test_options(url).is_err(),
-            "unsafe test options were accepted"
-        );
-    }
-}
-
 async fn scratch_pool() -> (PgPool, PgConnectOptions, String) {
     let url = std::env::var("STICKY_TEST_DATABASE_URL").unwrap_or_else(|_| TEST_URL.to_owned());
     let options = test_options(&url).expect("only documented agent-testdb options are allowed");

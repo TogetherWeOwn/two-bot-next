@@ -4,7 +4,7 @@ use std::time::Duration;
 use music_core::card::*;
 use music_core::queue::LoopMode;
 
-pub const ACTIONS: [&str; 19] = [
+pub const ACTIONS: [&str; 30] = [
     "previous",
     "play",
     "pause",
@@ -21,29 +21,51 @@ pub const ACTIONS: [&str; 19] = [
     "loop_queue",
     "seek_back",
     "seek_forward",
-    "favorite",
+    "top1",
+    "top2",
+    "top3",
+    "top4",
+    "remove1",
+    "remove2",
+    "remove3",
+    "remove4",
     "browse",
     "settings",
+    "playlists",
+    "autoplay",
+    "restore",
+    "join",
+];
+/// The Player options values in Euphony's order; the Worker maps each to a card action.
+pub const OPTIONS: [&str; 11] = [
+    "add_song",
+    "lyrics",
+    "synced_lyrics",
+    "autoplay",
+    "loop_queue",
+    "smart_shuffle",
+    "radio",
+    "loop_track",
+    "seek",
+    "reconnect",
+    "stop",
 ];
 pub const COVER: &str = "https://img.nntune.example/v1/art/9f3c?w=600&sig=a%2Bb";
-/// An opted-in name with Markdown and a bidi override.
-pub const NAME: &str = "Ri_ck*\u{202e}";
 /// Raw text that must never reach a card unescaped.
-pub const UNESCAPED: [&str; 7] = [
+pub const UNESCAPED: [&str; 6] = [
     "1. The",
     "<@123>",
     "<t:1:R>",
     "Third *Song*",
-    "Ri_ck",
     "\u{2028}",
     "\u{202e}",
 ];
-/// Shuffle and loop states: the shuffle glyph and the loop option marked as current.
-pub type Mode = (bool, LoopMode, Option<&'static str>, &'static str);
+/// Shuffle and loop states: the option that swaps, its new value and its icon.
+pub type Mode = (bool, LoopMode, usize, &'static str, &'static str);
 pub const MODES: [Mode; 3] = [
-    (true, LoopMode::Track, Some("nt_shuffle_on"), "loop_track"),
-    (false, LoopMode::Queue, Some("nt_shuffle_off"), "loop_queue"),
-    (false, LoopMode::Off, Some("nt_shuffle_off"), "loop_off"),
+    (true, LoopMode::Track, 7, "loop_off", "LoopSongEnabled"),
+    (false, LoopMode::Queue, 4, "loop_off", "LoopQueueEnabled"),
+    (false, LoopMode::Off, 4, "loop_queue", "LoopQueue"),
 ];
 /// Allowed Components V2 child types per parent (0 is the message itself).
 pub fn allowed(parent: u64) -> &'static [u64] {
@@ -55,8 +77,6 @@ pub fn allowed(parent: u64) -> &'static [u64] {
         _ => &[],
     }
 }
-pub const PLAYING_STATUS: &str =
-    "<a:nt_playing:9001> **Playing** in <#481516234000000001> · ends <t:1800000245:R>";
 /// Image values NNTune must never return: each is a contract failure.
 pub const MALFORMED: [&str; 30] = [
     "",
@@ -91,17 +111,15 @@ pub const MALFORMED: [&str; 30] = [
     "https://img.nntune.example/\u{e9}.png",
 ];
 
-pub fn no_emoji(_: &str) -> Option<Emoji> {
+pub fn no_emoji(_: &str) -> Option<u64> {
     None
 }
 
 /// A track with hostile text, so every snapshot also proves escaping.
-pub fn track(art: Art<'static>, source: Source<'static>) -> Option<Track<'static>> {
+pub fn track(art: Art<'static>, source: Source) -> Option<Track<'static>> {
     Some(Track {
         title: "Night <@123> Drive @everyone <t:1:R>",
         artists: "1. The Example\u{2028}& Friend\u{202e}",
-        album: Some("Long Roads"),
-        year: Some(2024),
         duration: Duration::from_secs(4 * 60 + 5),
         art,
         cover_dominant_color: None,

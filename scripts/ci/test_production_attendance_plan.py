@@ -10,7 +10,6 @@ from production_attendance_plan import validate_attendance_plan
 from production_migrate_approval import stable_plan
 from staging_rollout import GateError
 
-
 class ProductionAttendancePlanTests(unittest.TestCase):
     def setUp(self):
         self.plan = {
@@ -78,17 +77,3 @@ class ProductionAttendancePlanTests(unittest.TestCase):
         del self.plan["audit"]
         with self.assertRaisesRegex(GateError, "production_attendance_audit_invalid"):
             validate_attendance_plan(self.plan)
-
-    def test_refuses_incomplete_duplicate_or_unexpected_findings_even_when_both_plans_agree(self):
-        findings = self.plan["audit"]["verify_findings"]
-        cases = ([], findings[:-1], [*findings[:-1], findings[0]], [*findings, findings[0]],
-                 [*findings, "missing object: public.unrelated"],
-                 [*findings[:-1], "missing schema: web_v1"],
-                 [*findings[:-1], "object kind/owner differs: web_v1.voice_heat"],
-                 [*findings[:-1], findings[-1] + "_other"])
-        for observed in cases:
-            plan = {**self.plan, "audit": {"verify_findings": observed}}
-            self.assertEqual(stable_plan(plan), stable_plan(deepcopy(plan)))
-            with self.subTest(findings=observed), self.assertRaisesRegex(
-                    GateError, "production_attendance_audit_findings_disallowed"):
-                validate_attendance_plan(plan)

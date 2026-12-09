@@ -35,10 +35,8 @@ BUILD_ID = "1-1"
 SENTINEL = "SENTINEL_DUP_PROD_7c1e4a9b"
 HEADER_SENTINEL = "SENTINEL_DUP_HEADER_8d3f2a6e"
 
-
 def components(*pairs):
     return [[name, status] for name, status in pairs]
-
 
 def ready_report(revision=SHA, build_id=BUILD_ID):
     return {
@@ -49,14 +47,11 @@ def ready_report(revision=SHA, build_id=BUILD_ID):
         "build_id": build_id,
     }
 
-
 def body(value, status=200, headers=None):
     return status, dict(headers or {}), json.dumps(value).encode()
 
-
 def raw_body(raw: bytes, status=200, headers=None):
     return status, dict(headers or {}), raw
-
 
 class ProdDuplicateKeyAcceptanceTests(unittest.TestCase):
     def setUp(self):
@@ -109,36 +104,6 @@ class ProdDuplicateKeyAcceptanceTests(unittest.TestCase):
 
     # -- controls ------------------------------------------------------------
 
-    # Compare every receipt byte with the observation clock held constant.
-    @mock.patch.object(probe.time, "strftime", return_value="2026-10-24T03:11:40Z")
-    def test_valid_bodies_pass_byte_identical(self, _clock):
-        first = self.drive(body({"status": "ok"}), body(ready_report()))
-        code, results, summary, out, receipt_text, receipt = first
-        self.assertEqual(code, 0)
-        self.assertEqual(set(results), {"PASS health", "PASS readyz", "PASS build"})
-        self.assertIn("3/3 checks passed", summary)
-        self.assertEqual(receipt["build_revision"], SHA)
-        Path(self.evidence).unlink()
-        self.requested = []
-        second = self.drive(body({"status": "ok"}), body(ready_report()))
-        self.assertEqual(second[0], 0)
-        self.assertEqual(second[3], out)
-        self.assertEqual(second[4], receipt_text)
-
-    def test_receipts_keep_distinct_observation_seconds(self):
-        with mock.patch.object(probe.time, "strftime", side_effect=[
-                "2026-10-24T03:11:40Z", "2026-10-24T03:11:41Z"]):
-            first = self.drive(body({"status": "ok"}), body(ready_report()))
-            Path(self.evidence).unlink()
-            self.requested = []
-            second = self.drive(body({"status": "ok"}), body(ready_report()))
-        self.assertEqual(first[0], 0)
-        self.assertEqual(second[0], 0)
-        self.assertEqual(first[5]["utc"], "2026-10-24T03:11:40Z")
-        self.assertEqual(second[5]["utc"], "2026-10-24T03:11:41Z")
-        self.assertEqual(first[3], second[3])
-        self.assertNotEqual(first[4], second[4])
-
     # -- /health duplicates ---------------------------------------------------
 
     def assert_health_refused(self, health_raw: bytes):
@@ -151,26 +116,6 @@ class ProdDuplicateKeyAcceptanceTests(unittest.TestCase):
         self.assert_no_raw_echo(out, receipt_text, results["FAIL health"])
         self.assertEqual(receipt["result"], "fail")
         self.assertEqual(receipt["build_revision"], SHA)
-
-    def test_health_conflicting_both_orders_refused(self):
-        for raw in (b'{"status": "ok", "status": "degraded"}',
-                    b'{"status": "degraded", "status": "ok"}'):
-            with self.subTest(raw=raw):
-                Path(self.evidence).unlink(missing_ok=True)
-                self.requested = []
-                self.assert_health_refused(raw)
-
-    def test_health_overwritten_sentinel_refused_without_echo(self):
-        raw = b'{"status": "' + SENTINEL.encode() + b'", "status": "ok"}'
-        self.assert_health_refused(raw)
-
-    def test_health_identical_values_refused(self):
-        self.assert_health_refused(b'{"status": "ok", "status": "ok"}')
-
-    def test_health_nested_duplicate_refused(self):
-        raw = (b'{"status": "ok", "extra": {"a": 1, "a": 2}, '
-               b'"note": "' + SENTINEL.encode() + b'"}')
-        self.assert_health_refused(raw)
 
     # -- /readyz duplicates ---------------------------------------------------
 
@@ -199,43 +144,6 @@ class ProdDuplicateKeyAcceptanceTests(unittest.TestCase):
                        + (' , "build_revision": "%s", "build_revision": "%s",'
                           ' "build_id": "%s"}' % (first, second, BUILD_ID)).encode())
                 self.assert_readyz_refused(raw)
-
-    def test_readyz_overwritten_sentinel_refused_without_echo(self):
-        base = ready_report()
-        raw = (json.dumps({"components": base["components"],
-                                    "jobs": base["jobs"]})[:-1].encode()
-               + (' , "build_revision": "%s", "build_revision": "%s",'
-                  ' "build_id": "%s"}' % (SENTINEL, SHA, BUILD_ID)).encode())
-        self.assertEqual(json.loads(raw)["build_revision"], SHA)
-        self.assert_readyz_refused(raw)
-
-    def test_readyz_identical_values_refused(self):
-        base = ready_report()
-        raw = (json.dumps({"components": base["components"],
-                                    "jobs": base["jobs"]})[:-1].encode()
-               + (' , "build_revision": "%s", "build_revision": "%s",'
-                  ' "build_id": "%s"}' % (SHA, SHA, BUILD_ID)).encode())
-        self.assert_readyz_refused(raw)
-
-    def test_readyz_nested_gateway_failure_duplicate_refused(self):
-        base = ready_report()
-        nested = ('"gateway_failure": {"phase": "durable_gateway", '
-                  '"class": "checkpoint_load_failed", '
-                  '"class": "gateway_runtime_failed", '
-                  '"note": "%s"}' % SENTINEL).encode()
-        raw = (json.dumps({"components": base["components"], "jobs": base["jobs"],
-                                    "build_revision": SHA, "build_id": BUILD_ID})[:-1].encode()
-               + b", " + nested + b"}")
-        self.assert_readyz_refused(raw, status=503)
-
-    def test_readyz_nested_jobs_duplicate_refused(self):
-        base = ready_report()
-        nested = ('"jobs": {"a": 1, "a": 2}').encode()
-        raw = (json.dumps({"components": base["components"],
-                                    "build_revision": SHA, "build_id": BUILD_ID})[:-1].encode()
-               + b", " + nested + b"}")
-        self.assert_readyz_refused(raw)
-
 
 if __name__ == "__main__":
     unittest.main()

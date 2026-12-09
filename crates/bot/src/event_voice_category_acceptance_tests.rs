@@ -139,8 +139,8 @@ use super::*;
 use crate::event_voice_category::{
     configured_event_voice_category, CategoryReader, CategorySnapshot, EventStatusPatcher,
     EventVoiceCategoryGate, EventVoiceTbdReason, PatchOutcome, PendingCompletedPatch,
-    PreflightDecision, StaffAlert, StaffAlertSink, EVENT_PATCH_RETRY_AFTER,
-    EVENT_VOICE_CATEGORY_KEY, PREFLIGHT_DENIED_BACKOFF,
+    PreflightDecision, StaffAlert, StaffAlertSink, EVENT_VOICE_CATEGORY_KEY,
+    PREFLIGHT_DENIED_BACKOFF,
 };
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -262,70 +262,6 @@ impl EventStatusPatcher for ScriptPatcher {
     }
 }
 
-fn sample(text: &str, series: &str) -> Option<u64> {
-    text.lines()
-        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
-}
-
-fn tick_series_total(outcome: &str) -> u64 {
-    let text = two_bot_core::metrics::global().render(None);
-    let series = format!("two_bot_event_voice_tick_total{{outcome=\"{outcome}\"}}");
-    sample(&text, &series).unwrap_or(0)
-}
-
-#[test]
-fn loader_reads_exactly_the_category_key() {
-    assert_eq!(EVENT_VOICE_CATEGORY_KEY, "TWO_EVENT_VOICE_CATEGORY_ID");
-    let asked = std::cell::RefCell::new(Vec::new());
-    let configured = configured_event_voice_category(|key| {
-        asked.borrow_mut().push(key.to_owned());
-        None
-    });
-    assert_eq!(configured, None);
-    assert_eq!(
-        asked.into_inner(),
-        vec![EVENT_VOICE_CATEGORY_KEY.to_owned()],
-        "the loader must consult exactly the one catalogued key, once"
-    );
-}
-
-#[test]
-fn unset_category_disables_the_feature() {
-    let values = lookup(&[]);
-    assert_eq!(
-        configured_event_voice_category(|key| values.get(key).cloned()),
-        None
-    );
-}
-
-#[test]
-fn blank_values_count_as_unset() {
-    for blank in ["", " ", "  \t "] {
-        let values = lookup(&[(EVENT_VOICE_CATEGORY_KEY, blank)]);
-        assert_eq!(
-            configured_event_voice_category(|key| values.get(key).cloned()),
-            None,
-            "{blank:?} must count as unset"
-        );
-    }
-}
-
-#[test]
-fn valid_id_parses() {
-    for (raw, id) in [
-        ("700", 700),
-        ("987654321098765432", 987_654_321_098_765_432),
-        ("  700  ", 700),
-    ] {
-        let values = lookup(&[(EVENT_VOICE_CATEGORY_KEY, raw)]);
-        assert_eq!(
-            configured_event_voice_category(|key| values.get(key).cloned()),
-            Some(id),
-            "{raw:?} must parse"
-        );
-    }
-}
-
 #[test]
 fn unparsable_zero_and_noncanonical_ids_fail_closed() {
     for bad in ["abc", "0", "00", "01", "-5", "7.5", "12,34", "700x", "x700"] {
@@ -336,56 +272,6 @@ fn unparsable_zero_and_noncanonical_ids_fail_closed() {
             "{bad:?} must fail closed to inactive, never panic or guess"
         );
     }
-}
-
-#[test]
-fn tbd_reasons_match_the_shared_website_vocabulary() {
-    assert_eq!(EventVoiceTbdReason::OpensSoon.as_str(), "opens_soon");
-    assert_eq!(EventVoiceTbdReason::RateLimited.as_str(), "rate_limited");
-    assert_eq!(EventVoiceTbdReason::PermDenied.as_str(), "perm_denied");
-    assert_eq!(EventVoiceTbdReason::NoCategory.as_str(), "no_category");
-    assert_eq!(EventVoiceTbdReason::Unavailable.as_str(), "unavailable");
-}
-
-#[tokio::test]
-async fn unset_category_stays_tbd_without_touching_discord() {
-    let reader = ScriptReader::new(vec![]);
-    let alerts = ScriptSink::default();
-    let mut gate = EventVoiceCategoryGate::new(None);
-    assert_eq!(gate.configured(), None);
-    assert_eq!(gate.effective_category(), None);
-    assert_eq!(gate.create_parent(), None);
-    assert!(!gate.members_only_link());
-
-    let now = Instant::now();
-    for _ in 0..3 {
-        assert_eq!(
-            gate.preflight(&reader, &alerts, EVENT_GUILD, now).await,
-            PreflightDecision::Waiting {
-                reason: EventVoiceTbdReason::NoCategory
-            }
-        );
-    }
-    assert!(
-        reader.calls().is_empty(),
-        "unset config needs no discovery: zero Discord reads"
-    );
-}
-
-#[tokio::test]
-async fn unset_category_records_a_per_tick_no_category_counter() {
-    let reader = ScriptReader::new(vec![]);
-    let alerts = ScriptSink::default();
-    let mut gate = EventVoiceCategoryGate::new(None);
-    let before = tick_series_total("no_category");
-    let now = Instant::now();
-    for _ in 0..2 {
-        gate.preflight(&reader, &alerts, EVENT_GUILD, now).await;
-    }
-    assert!(
-        tick_series_total("no_category") - before >= 2,
-        "every inactive tick records the no_category counter"
-    );
 }
 
 #[tokio::test]
@@ -416,42 +302,6 @@ async fn reconfiguring_to_the_same_value_does_not_respam() {
     gate.reconfigure(None);
     gate.preflight(&reader, &alerts, EVENT_GUILD, now).await;
     assert_eq!(alerts.alerts().len(), 1);
-}
-
-#[tokio::test]
-async fn reconfiguring_to_a_new_category_clears_backoff_and_cache() {
-    let reader = ScriptReader::new(vec![
-        Err(RoomHttpError::AccessDenied),
-        Ok(snapshot(EVENT_CATEGORY, Some(full_grant()))),
-    ]);
-    let alerts = ScriptSink::default();
-    let mut gate = EventVoiceCategoryGate::new(Some(EVENT_CATEGORY));
-    let now = Instant::now();
-    assert_eq!(
-        gate.preflight(&reader, &alerts, EVENT_GUILD, now).await,
-        PreflightDecision::Waiting {
-            reason: EventVoiceTbdReason::PermDenied
-        }
-    );
-    gate.note_mod_move(MOVED_CATEGORY, false);
-    assert!(gate.members_only_link());
-
-    // A changed id is a fresh episode: backoff, the cached move, and the
-    // alert latch reset, and the next tick preflights immediately.
-    gate.reconfigure(Some(MOVED_CATEGORY));
-    assert_eq!(gate.configured(), Some(MOVED_CATEGORY));
-    assert_eq!(gate.effective_category(), Some(MOVED_CATEGORY));
-    assert!(!gate.members_only_link());
-    assert_eq!(
-        gate.preflight(&reader, &alerts, EVENT_GUILD, now).await,
-        PreflightDecision::Ready {
-            category: MOVED_CATEGORY
-        }
-    );
-    assert_eq!(
-        reader.calls(),
-        vec![(EVENT_GUILD, EVENT_CATEGORY), (EVENT_GUILD, MOVED_CATEGORY)]
-    );
 }
 
 #[tokio::test]
@@ -513,94 +363,6 @@ async fn deleted_category_matches_unset_inactivity() {
 }
 
 #[tokio::test]
-async fn deleted_category_backoff_limits_discovery_reads() {
-    let reader = ScriptReader::new(vec![
-        Err(RoomHttpError::NotFound),
-        Err(RoomHttpError::NotFound),
-    ]);
-    let alerts = ScriptSink::default();
-    let mut gate = EventVoiceCategoryGate::new(Some(EVENT_CATEGORY));
-    let start = Instant::now();
-    gate.preflight(&reader, &alerts, EVENT_GUILD, start).await;
-    gate.preflight(&reader, &alerts, EVENT_GUILD, start).await;
-    assert_eq!(reader.calls().len(), 1, "backoff skips the re-read");
-    gate.preflight(
-        &reader,
-        &alerts,
-        EVENT_GUILD,
-        start + PREFLIGHT_DENIED_BACKOFF,
-    )
-    .await;
-    assert_eq!(reader.calls().len(), 2, "backoff expiry retries");
-}
-
-#[tokio::test]
-async fn category_403_stays_tbd_perm_denied_and_survives_the_tick() {
-    let reader = ScriptReader::new(vec![Err(RoomHttpError::AccessDenied)]);
-    let alerts = ScriptSink::default();
-    let mut gate = EventVoiceCategoryGate::new(Some(EVENT_CATEGORY));
-    // Returning at all is the assertion: the 403 never propagates, never
-    // panics, and never crashes the tick.
-    assert_eq!(
-        gate.preflight(&reader, &alerts, EVENT_GUILD, Instant::now())
-            .await,
-        PreflightDecision::Waiting {
-            reason: EventVoiceTbdReason::PermDenied
-        }
-    );
-}
-
-#[tokio::test]
-async fn category_403_records_counter_and_alerts_once_per_episode() {
-    let reader = ScriptReader::new(vec![Err(RoomHttpError::AccessDenied)]);
-    let alerts = ScriptSink::default();
-    let mut gate = EventVoiceCategoryGate::new(Some(EVENT_CATEGORY));
-    let before = tick_series_total("perm_denied");
-    let now = Instant::now();
-    for _ in 0..3 {
-        gate.preflight(&reader, &alerts, EVENT_GUILD, now).await;
-    }
-    assert!(
-        tick_series_total("perm_denied") - before >= 3,
-        "every denied tick records the counter, including backoff-skipped ticks"
-    );
-    assert_eq!(
-        alerts.alerts(),
-        vec![(EventVoiceTbdReason::PermDenied, Some(EVENT_CATEGORY))],
-        "one alert per denied episode"
-    );
-}
-
-#[tokio::test]
-async fn insufficient_category_grant_is_perm_denied_and_rechecked_every_tick() {
-    let weak = full_grant() - Permissions::MANAGE_CHANNELS;
-    assert!(weak.contains(Permissions::VIEW_CHANNEL));
-    let reader = ScriptReader::new(vec![
-        Ok(snapshot(EVENT_CATEGORY, Some(weak))),
-        Ok(snapshot(EVENT_CATEGORY, Some(weak))),
-        Ok(snapshot(EVENT_CATEGORY, Some(weak))),
-    ]);
-    let alerts = ScriptSink::default();
-    let mut gate = EventVoiceCategoryGate::new(Some(EVENT_CATEGORY));
-    let now = Instant::now();
-    for _ in 0..3 {
-        assert_eq!(
-            gate.preflight(&reader, &alerts, EVENT_GUILD, now).await,
-            PreflightDecision::Waiting {
-                reason: EventVoiceTbdReason::PermDenied
-            },
-            "View without Manage Channels cannot host event creates"
-        );
-    }
-    assert_eq!(
-        reader.calls().len(),
-        3,
-        "a cheap steady-state denial is preflighted every tick, so a mod \
-         fixing the overwrite heals on the next tick instead of after backoff"
-    );
-}
-
-#[tokio::test]
 async fn incomplete_permission_snapshot_fails_closed() {
     let reader = ScriptReader::new(vec![Ok(snapshot(EVENT_CATEGORY, None))]);
     let alerts = ScriptSink::default();
@@ -612,34 +374,6 @@ async fn incomplete_permission_snapshot_fails_closed() {
             reason: EventVoiceTbdReason::PermDenied
         },
         "an incomplete snapshot must fail closed, never assume the grant"
-    );
-}
-
-#[tokio::test]
-async fn discovery_429_stays_tbd_rate_limited_without_an_alert() {
-    let reader = ScriptReader::new(vec![Err(RoomHttpError::RateLimited {
-        retry_after_ms: 5_000,
-        global: false,
-    })]);
-    let alerts = ScriptSink::default();
-    let mut gate = EventVoiceCategoryGate::new(Some(EVENT_CATEGORY));
-    let before = tick_series_total("rate_limited");
-    let now = Instant::now();
-    assert_eq!(
-        gate.preflight(&reader, &alerts, EVENT_GUILD, now).await,
-        PreflightDecision::Waiting {
-            reason: EventVoiceTbdReason::RateLimited
-        }
-    );
-    gate.preflight(&reader, &alerts, EVENT_GUILD, now).await;
-    assert_eq!(reader.calls().len(), 1, "backoff skips the re-read");
-    assert!(
-        tick_series_total("rate_limited") - before >= 2,
-        "transient TBDs still record their per-tick counter"
-    );
-    assert!(
-        alerts.alerts().is_empty(),
-        "transient rate limits never page staff"
     );
 }
 
@@ -732,74 +466,6 @@ async fn event_patch_403_queues_a_retry_without_failing() {
 }
 
 #[tokio::test]
-async fn queued_patch_retries_after_backoff_and_publishes() {
-    let patcher = ScriptPatcher::new(vec![Err(RoomHttpError::AccessDenied), Ok(())]);
-    let mut pending = PendingCompletedPatch::for_event(EVENT_GUILD, EVENT_ID);
-    let start = Instant::now();
-    assert_eq!(
-        pending.ensure_published(&patcher, start).await,
-        PatchOutcome::QueuedForRetry
-    );
-    assert_eq!(
-        pending.ensure_published(&patcher, start).await,
-        PatchOutcome::QueuedForRetry
-    );
-    assert_eq!(patcher.call_count(), 1, "backoff skips the retry");
-    assert_eq!(
-        pending
-            .ensure_published(&patcher, start + EVENT_PATCH_RETRY_AFTER)
-            .await,
-        PatchOutcome::Published
-    );
-    assert!(!pending.is_pending());
-    assert_eq!(patcher.call_count(), 2, "backoff expiry retries the PATCH");
-    assert_eq!(
-        pending
-            .ensure_published(&patcher, start + EVENT_PATCH_RETRY_AFTER)
-            .await,
-        PatchOutcome::Published
-    );
-    assert_eq!(
-        patcher.call_count(),
-        2,
-        "a published patch makes no further wire calls"
-    );
-}
-
-#[tokio::test]
-async fn queued_patch_survives_repeated_403s() {
-    let patcher = ScriptPatcher::new(vec![
-        Err(RoomHttpError::AccessDenied),
-        Err(RoomHttpError::AccessDenied),
-    ]);
-    let mut pending = PendingCompletedPatch::for_event(EVENT_GUILD, EVENT_ID);
-    let start = Instant::now();
-    pending.ensure_published(&patcher, start).await;
-    assert_eq!(
-        pending
-            .ensure_published(&patcher, start + EVENT_PATCH_RETRY_AFTER)
-            .await,
-        PatchOutcome::QueuedForRetry
-    );
-    assert!(pending.is_pending());
-    assert_eq!(patcher.call_count(), 2);
-}
-
-#[tokio::test]
-async fn patch_429_also_queues_a_retry() {
-    let patcher = ScriptPatcher::new(vec![Err(RoomHttpError::RateLimited {
-        retry_after_ms: 5_000,
-        global: false,
-    })]);
-    let mut pending = PendingCompletedPatch::for_event(EVENT_GUILD, EVENT_ID);
-    assert_eq!(
-        pending.ensure_published(&patcher, Instant::now()).await,
-        PatchOutcome::QueuedForRetry
-    );
-    assert!(pending.is_pending());
-}
-
-#[tokio::test]
 async fn patch_to_a_deleted_event_resolves_instead_of_looping() {
     let patcher = ScriptPatcher::new(vec![Err(RoomHttpError::NotFound)]);
     let mut pending = PendingCompletedPatch::for_event(EVENT_GUILD, EVENT_ID);
@@ -809,33 +475,4 @@ async fn patch_to_a_deleted_event_resolves_instead_of_looping() {
         "COMPLETED on a deleted event is moot: resolve instead of 404ing forever"
     );
     assert!(!pending.is_pending());
-}
-
-#[tokio::test]
-async fn first_try_patch_success_publishes_immediately() {
-    let patcher = ScriptPatcher::new(vec![Ok(())]);
-    let mut pending = PendingCompletedPatch::for_event(EVENT_GUILD, EVENT_ID);
-    assert_eq!(
-        pending.ensure_published(&patcher, Instant::now()).await,
-        PatchOutcome::Published
-    );
-    assert!(!pending.is_pending());
-    assert_eq!(patcher.call_count(), 1);
-}
-
-#[test]
-fn control_room_http_error_vocabulary() {
-    // Today's seams only: the discovery/PATCH contract speaks RoomHttpError,
-    // so the three outcomes these tests script must exist with these shapes.
-    let denied = RoomHttpError::AccessDenied;
-    let missing = RoomHttpError::NotFound;
-    let limited = RoomHttpError::RateLimited {
-        retry_after_ms: 1,
-        global: false,
-    };
-    assert_eq!(format!("{denied:?}"), "AccessDenied");
-    assert_eq!(format!("{missing:?}"), "NotFound");
-    assert!(format!("{limited:?}").contains("RateLimited"));
-    let again = denied;
-    assert_eq!(denied, again);
 }

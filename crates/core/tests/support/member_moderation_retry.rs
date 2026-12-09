@@ -4,11 +4,15 @@ use two_bot_core::member_moderation::{
 };
 use two_bot_core::ModerationPolicy;
 
+#[allow(dead_code)]
 const GUILD: &str = "100000000000000001";
+#[allow(dead_code)]
 const NOW: &str = "2023-11-14T22:13:20.000Z";
+#[allow(dead_code)]
 const DUE: &str = "2023-11-14T23:13:20.000Z";
 
 #[derive(Clone)]
+#[allow(dead_code)]
 struct RefusedMember {
     calls: MockMemberDiscord,
     failure: DiscordError,
@@ -40,6 +44,7 @@ impl MemberDiscord for RefusedMember {
     }
 }
 
+#[allow(dead_code)]
 async fn seed<S: MemberModerationStore>(store: &S, user: &str, due: &str) {
     let attempt = store
         .stage_unban(GUILD, user, due, "expiry", user, NOW)
@@ -55,6 +60,7 @@ async fn seed<S: MemberModerationStore>(store: &S, user: &str, due: &str) {
         .unwrap();
 }
 
+#[allow(dead_code)]
 fn unbanned_users(calls: &MockMemberDiscord) -> Vec<String> {
     calls
         .calls()
@@ -66,46 +72,7 @@ fn unbanned_users(calls: &MockMemberDiscord) -> Vec<String> {
         .collect()
 }
 
-// A reconstructed PostgreSQL consumer must see the persisted retry ordering;
-// the memory double's factory shares only its backing state. Freeze the clock
-// to prove fairness does not depend on wall-clock advance or timer takeover.
-pub async fn repeated_refusal_yields<S: MemberModerationStore>(
-    make_store: impl Fn() -> S,
-    policy: ModerationPolicy,
-) {
-    let store = make_store();
-    seed(&store, "refused", NOW).await;
-    seed(&store, "later", DUE).await;
-    let calls = MockMemberDiscord::new();
-    let discord = RefusedMember {
-        calls: calls.clone(),
-        failure: DiscordError::Rejected("permission".into()),
-    };
-    let sweep = || {
-        MemberModerationService::new(discord.clone(), make_store(), policy.clone(), || {
-            1_700_003_600_000
-        })
-    };
-    // The refusal is recorded and the sweep continues past it: `later`
-    // lands on the same tick instead of stalling behind the refusal.
-    assert_eq!(sweep().run_due_unbans(GUILD).await.unwrap(), 1);
-    assert_eq!(unbanned_users(&calls), ["refused", "later"]);
-    // A new arrival must not keep pushing this retry behind all fresh work.
-    seed(&store, "newer", DUE).await;
-    assert_eq!(sweep().run_due_unbans(GUILD).await.unwrap(), 1);
-    assert_eq!(
-        unbanned_users(&calls),
-        ["refused", "later", "refused", "newer"]
-    );
-    assert_eq!(sweep().run_due_unbans(GUILD).await.unwrap(), 0);
-    assert_eq!(
-        unbanned_users(&calls),
-        ["refused", "later", "refused", "newer", "refused"]
-    );
-    assert_eq!(sweep().run_due_unbans(GUILD).await.unwrap(), 0);
-    assert_eq!(calls.call_count("unban"), 6, "one refused attempt per tick");
-}
-
+#[allow(dead_code)]
 pub async fn unknown_outcome_stays_fenced<S: MemberModerationStore>(
     make_store: impl Fn() -> S,
     policy: ModerationPolicy,

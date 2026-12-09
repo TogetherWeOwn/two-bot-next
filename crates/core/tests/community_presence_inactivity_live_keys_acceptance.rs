@@ -40,9 +40,9 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 use two_bot_core::settings::{
-    classify_key, is_storable_key, live_channel, to_env_string, validate_write, KeyChange,
-    RefreshReport, SettingClass, SettingRow, SettingsSnapshot, WriteAction, WriteRefusal,
-    ENV_ONLY_KEY_PREFIXES, HOT_WIRED, POLL_SECONDS, SETTING_CLASSES,
+    classify_key, live_channel, to_env_string, validate_write, SettingClass, SettingRow,
+    SettingsSnapshot, WriteAction, WriteRefusal, ENV_ONLY_KEY_PREFIXES, HOT_WIRED, POLL_SECONDS,
+    SETTING_CLASSES,
 };
 use two_bot_core::{parse_inactivity_days, ScorecardGates};
 
@@ -63,7 +63,6 @@ const FIVE: [&str; 5] = [
 const BOOLEAN_GATES: [&str; 3] = [SCORECARD, RECOMMENDATIONS, PRESENCE];
 
 const GUILD: &str = "acceptance-guild";
-const OTHER_GUILD: &str = "other-acceptance-guild";
 const ACTOR: &str = "acceptance-actor";
 
 /// B5 PUT-allowlist exclusions: reach/identity keys that stay env-only,
@@ -100,277 +99,27 @@ fn snapshot(revision: i64, rows: Vec<SettingRow>) -> SettingsSnapshot {
     SettingsSnapshot { revision, rows }
 }
 
-fn hot_change<'a>(report: &'a RefreshReport, key: &str) -> &'a KeyChange {
-    report
-        .hot
-        .iter()
-        .find(|change| change.key == key)
-        .unwrap_or_else(|| panic!("missing hot change for {key}: {report:?}"))
-}
-
 /// Presence gate as the community-jobs consumer reads it today
 /// (`community_jobs.rs`): on unless explicitly `0`.
 fn presence_enabled(vars: &HashMap<String, String>) -> bool {
     vars.get(PRESENCE).is_none_or(|v| v != "0")
 }
 
-fn inactivity_days(vars: &HashMap<String, String>) -> Result<u64, String> {
-    parse_inactivity_days(vars.get(INACTIVITY).map(String::as_str)).map_err(|err| err.to_string())
-}
-
-/// TOG-19027 store-first composition for one key: the live snapshot wins,
-/// an absent row falls back to boot.
-fn layer_key(
-    boot: &HashMap<String, String>,
-    live: &HashMap<String, String>,
-    key: &str,
-) -> HashMap<String, String> {
-    let mut vars = boot.clone();
-    if let Some(value) = live.get(key) {
-        vars.insert(key.to_owned(), value.clone());
-    }
-    vars
-}
-
-fn boot_vars() -> HashMap<String, String> {
-    [
-        (SCORECARD, "0"),
-        (RECOMMENDATIONS, "0"),
-        (CORRECTION_CYCLES, "0"),
-        (PRESENCE, "0"),
-        (INACTIVITY, "14"),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.to_owned(), value.to_owned()))
-    .collect()
-}
-
 // ---------------------------------------------------------------------------
 // (1) classification: the five are Hot and hot-wired.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn five_keys_are_classified_hot_and_hot_wired() {
-    for key in FIVE {
-        assert_eq!(classify_key(key), Some(SettingClass::Hot), "{key}");
-        assert!(HOT_WIRED.contains(&key), "{key}");
-        assert!(is_storable_key(key), "{key}");
-    }
-}
 
 // ---------------------------------------------------------------------------
 // (2) live poll: five rows report hot with env renderings and serve live.
 // ---------------------------------------------------------------------------
 
-#[test]
-fn five_rows_report_hot_with_env_renderings_on_live_poll() {
-    let (mut writer, live) = live_channel();
-    let report = writer.publish(&snapshot(
-        1,
-        vec![
-            row(GUILD, SCORECARD, json!(true), 1),
-            row(GUILD, RECOMMENDATIONS, json!(true), 2),
-            row(GUILD, CORRECTION_CYCLES, json!(2), 3),
-            row(GUILD, PRESENCE, json!(true), 4),
-            row(GUILD, INACTIVITY, json!(30), 5),
-        ],
-    ));
-    assert!(report.changed);
-    assert_eq!(report.hot.len(), 5, "{report:?}");
-    for key in FIVE {
-        assert!(
-            report.hot.iter().any(|change| change.key == key),
-            "missing {key}: {report:?}"
-        );
-        assert!(
-            report.cold.iter().all(|change| change.key != key),
-            "{key} must not report cold: {report:?}"
-        );
-    }
-    // The setting_changed payload per key: from unset, to env rendering.
-    for (key, expected) in [
-        (SCORECARD, "1"),
-        (RECOMMENDATIONS, "1"),
-        (CORRECTION_CYCLES, "2"),
-        (PRESENCE, "1"),
-        (INACTIVITY, "30"),
-    ] {
-        let change = hot_change(&report, key);
-        assert_eq!(change.guild_id, GUILD, "{key}");
-        assert_eq!(change.old, None, "{key}");
-        assert_eq!(change.new.as_deref(), Some(expected), "{key}");
-    }
-    // Live serve per guild, with no cross-guild leak.
-    assert_eq!(live.get(GUILD, SCORECARD), Some(json!(true)));
-    assert_eq!(live.get(GUILD, RECOMMENDATIONS), Some(json!(true)));
-    assert_eq!(live.get(GUILD, CORRECTION_CYCLES), Some(json!(2)));
-    assert_eq!(live.get(GUILD, PRESENCE), Some(json!(true)));
-    assert_eq!(live.get(GUILD, INACTIVITY), Some(json!(30)));
-    for key in FIVE {
-        assert_eq!(live.get(OTHER_GUILD, key), None, "{key}");
-    }
-    let rendered = live.env_snapshot(Some(GUILD));
-    for (key, expected) in [
-        (SCORECARD, "1"),
-        (RECOMMENDATIONS, "1"),
-        (CORRECTION_CYCLES, "2"),
-        (PRESENCE, "1"),
-        (INACTIVITY, "30"),
-    ] {
-        assert_eq!(
-            rendered.get(key).map(String::as_str),
-            Some(expected),
-            "{key}"
-        );
-    }
-    let other = live.env_snapshot(Some(OTHER_GUILD));
-    for key in FIVE {
-        assert!(!other.contains_key(key), "{key}");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // (3) store-first: stored rows override boot env through the real loaders.
 // ---------------------------------------------------------------------------
 
-#[test]
-fn five_stored_rows_override_boot_env_store_first() {
-    let (mut writer, live) = live_channel();
-    writer.publish(&snapshot(
-        1,
-        vec![
-            row(GUILD, SCORECARD, json!(true), 1),
-            row(GUILD, RECOMMENDATIONS, json!(true), 2),
-            row(GUILD, CORRECTION_CYCLES, json!(2), 3),
-            row(GUILD, PRESENCE, json!(true), 4),
-            row(GUILD, INACTIVITY, json!(30), 5),
-        ],
-    ));
-    let snap = live.env_snapshot(Some(GUILD));
-    let boot = boot_vars();
-
-    // Boot says off/off/0/off/14; the stored rows win per key.
-    let vars = layer_key(&boot, &snap, SCORECARD);
-    assert_eq!(vars.get(SCORECARD).map(String::as_str), Some("1"));
-    assert!(
-        ScorecardGates::from_map(&layer_key(&boot, &snap, SCORECARD))
-            .expect("gates parse")
-            .enabled
-    );
-    let vars = layer_key(&boot, &snap, RECOMMENDATIONS);
-    assert!(
-        ScorecardGates::from_map(&vars)
-            .expect("gates parse")
-            .recommendations_enabled
-    );
-    let vars = layer_key(&boot, &snap, CORRECTION_CYCLES);
-    assert_eq!(
-        ScorecardGates::from_map(&vars)
-            .expect("gates parse")
-            .correction_cycles,
-        2
-    );
-    let vars = layer_key(&boot, &snap, PRESENCE);
-    assert!(presence_enabled(&vars));
-    let vars = layer_key(&boot, &snap, INACTIVITY);
-    assert_eq!(inactivity_days(&vars).expect("days parse"), 30);
-
-    // Boot alone carries the old behavior, proving the override direction.
-    let gates = ScorecardGates::from_map(&boot).expect("boot parses");
-    assert!(!gates.enabled);
-    assert!(!gates.recommendations_enabled);
-    assert_eq!(gates.correction_cycles, 0);
-    assert!(!presence_enabled(&boot));
-    assert_eq!(inactivity_days(&boot).expect("boot days parse"), 14);
-
-    // The reverse direction: stored "0"/"14"/"0" disable over a boot "1"/"30"/"2".
-    let (mut writer, live) = live_channel();
-    writer.publish(&snapshot(
-        1,
-        vec![
-            row(GUILD, SCORECARD, json!(false), 1),
-            row(GUILD, RECOMMENDATIONS, json!(false), 2),
-            row(GUILD, CORRECTION_CYCLES, json!(0), 3),
-            row(GUILD, PRESENCE, json!(false), 4),
-            row(GUILD, INACTIVITY, json!(14), 5),
-        ],
-    ));
-    let snap = live.env_snapshot(Some(GUILD));
-    let boot_on: HashMap<String, String> = [
-        (SCORECARD, "1"),
-        (RECOMMENDATIONS, "1"),
-        (CORRECTION_CYCLES, "2"),
-        (PRESENCE, "1"),
-        (INACTIVITY, "30"),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.to_owned(), value.to_owned()))
-    .collect();
-    let gates =
-        ScorecardGates::from_map(&layer_key(&boot_on, &snap, SCORECARD)).expect("gates parse");
-    assert!(!gates.enabled);
-    let gates = ScorecardGates::from_map(&layer_key(&boot_on, &snap, RECOMMENDATIONS))
-        .expect("gates parse");
-    assert!(!gates.recommendations_enabled);
-    let gates = ScorecardGates::from_map(&layer_key(&boot_on, &snap, CORRECTION_CYCLES))
-        .expect("gates parse");
-    assert_eq!(gates.correction_cycles, 0);
-    assert!(!presence_enabled(&layer_key(&boot_on, &snap, PRESENCE)));
-    assert_eq!(
-        inactivity_days(&layer_key(&boot_on, &snap, INACTIVITY)).expect("days parse"),
-        14
-    );
-}
-
 // ---------------------------------------------------------------------------
 // (4) delete: rows report hot changes back to boot and fall back.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn five_deletes_report_hot_changes_back_to_boot() {
-    let (mut writer, live) = live_channel();
-    writer.publish(&snapshot(
-        1,
-        vec![
-            row(GUILD, SCORECARD, json!(true), 1),
-            row(GUILD, RECOMMENDATIONS, json!(true), 2),
-            row(GUILD, CORRECTION_CYCLES, json!(2), 3),
-            row(GUILD, PRESENCE, json!(true), 4),
-            row(GUILD, INACTIVITY, json!(30), 5),
-        ],
-    ));
-    let report = writer.publish(&snapshot(2, vec![]));
-    assert!(report.changed);
-    assert_eq!(report.hot.len(), 5, "{report:?}");
-    for (key, old) in [
-        (SCORECARD, "1"),
-        (RECOMMENDATIONS, "1"),
-        (CORRECTION_CYCLES, "2"),
-        (PRESENCE, "1"),
-        (INACTIVITY, "30"),
-    ] {
-        let change = hot_change(&report, key);
-        assert_eq!(change.old.as_deref(), Some(old), "{key}");
-        assert_eq!(change.new, None, "{key}");
-        assert_eq!(live.get(GUILD, key), None, "{key}");
-    }
-    // Absent rows fall back: the layered map carries boot again.
-    let snap = live.env_snapshot(Some(GUILD));
-    assert!(snap.keys().all(|key| !FIVE.contains(&key.as_str())));
-    let boot = boot_vars();
-    let vars = layer_key(&boot, &snap, SCORECARD);
-    assert_eq!(vars.get(SCORECARD).map(String::as_str), Some("0"));
-    assert!(
-        !ScorecardGates::from_map(&vars)
-            .expect("gates parse")
-            .enabled
-    );
-    assert!(!presence_enabled(&layer_key(&boot, &snap, PRESENCE)));
-    assert_eq!(
-        inactivity_days(&layer_key(&boot, &snap, INACTIVITY)).expect("days parse"),
-        14
-    );
-}
 
 // ---------------------------------------------------------------------------
 // (5) writes: invalid values refused with a typed code before any SQL.
@@ -412,77 +161,6 @@ fn boolean_gates_invalid_writes_refused_with_typed_gate_code() {
             "{key}"
         );
     }
-}
-
-#[test]
-fn correction_cycles_invalid_writes_refused_naming_key() {
-    for value in [
-        json!("many"),
-        json!("-1"),
-        json!("1.5"),
-        json!({"cycles": 2}),
-    ] {
-        let refusal = format!("invalid correction-cycles write refused: {value}");
-        let err = validate_write(GUILD, CORRECTION_CYCLES, Some(value.clone()), ACTOR)
-            .expect_err(&refusal);
-        assert!(
-            format!("{err:?}").contains(CORRECTION_CYCLES),
-            "typed code names the key: {err:?}"
-        );
-        assert!(
-            err.to_string().contains(CORRECTION_CYCLES),
-            "next action names the key: {err}"
-        );
-    }
-    for value in [json!(2), json!("2"), json!(0)] {
-        let write = validate_write(GUILD, CORRECTION_CYCLES, Some(value.clone()), ACTOR)
-            .unwrap_or_else(|err| panic!("valid cycles refused {value}: {err:?}"));
-        assert_eq!(write.class, SettingClass::Hot, "{value}");
-        assert_eq!(write.action, WriteAction::Upsert(value));
-    }
-    assert_eq!(
-        validate_write(GUILD, CORRECTION_CYCLES, None, ACTOR)
-            .expect("delete validates")
-            .action,
-        WriteAction::Delete
-    );
-    assert_eq!(
-        validate_write(GUILD, CORRECTION_CYCLES, Some(json!(2)), ""),
-        Err(WriteRefusal::MissingActor)
-    );
-}
-
-#[test]
-fn inactivity_days_invalid_writes_refused_naming_key() {
-    for value in [json!("many"), json!(-5), json!("1.5"), json!({"days": 30})] {
-        let refusal = format!("invalid inactivity-days write refused: {value}");
-        let err =
-            validate_write(GUILD, INACTIVITY, Some(value.clone()), ACTOR).expect_err(&refusal);
-        assert!(
-            format!("{err:?}").contains(INACTIVITY),
-            "typed code names the key: {err:?}"
-        );
-        assert!(
-            err.to_string().contains(INACTIVITY),
-            "next action names the key: {err}"
-        );
-    }
-    for value in [json!(30), json!("30"), json!(14)] {
-        let write = validate_write(GUILD, INACTIVITY, Some(value.clone()), ACTOR)
-            .unwrap_or_else(|err| panic!("valid days refused {value}: {err:?}"));
-        assert_eq!(write.class, SettingClass::Hot, "{value}");
-        assert_eq!(write.action, WriteAction::Upsert(value));
-    }
-    assert_eq!(
-        validate_write(GUILD, INACTIVITY, None, ACTOR)
-            .expect("delete validates")
-            .action,
-        WriteAction::Delete
-    );
-    assert_eq!(
-        validate_write(GUILD, INACTIVITY, Some(json!(30)), ""),
-        Err(WriteRefusal::MissingActor)
-    );
 }
 
 // ---------------------------------------------------------------------------

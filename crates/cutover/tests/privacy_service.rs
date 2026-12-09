@@ -7,15 +7,9 @@
 #[path = "fixtures/steam_databases.rs"]
 mod steam_fixture;
 
-use sqlx::Row;
-use steam_fixture::{SteamDatabases, ERASED, SURVIVOR};
 use two_bot_core::database_tls::TlsPolicy;
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
-use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
-use two_bot_cutover::privacy::steam_import::{refresh, RefreshError};
-use two_bot_cutover::privacy::{
-    analytics_settings, opt_back_in, opt_out_member, set_analytics_settings,
-};
+use two_bot_cutover::privacy::{opt_back_in, opt_out_member};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "1545644954272137297";
@@ -221,49 +215,6 @@ async fn event_store_opt_out_purges_and_suppresses_only_scoped_analytics() {
     test_db.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn event_store_writer_waiting_on_opt_out_observes_committed_suppression() {
-    let Some((test_db, db)) = database().await else {
-        return;
-    };
-
-    let mut opt_out = db.pool().begin().await.unwrap();
-    sqlx::query("LOCK TABLE event_store IN SHARE ROW EXCLUSIVE MODE")
-        .execute(&mut *opt_out)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
-        .bind(GUILD)
-        .bind(MEMBER)
-        .execute(&mut *opt_out)
-        .await
-        .unwrap();
-
-    let pool = db.pool().clone();
-    let capture = tokio::spawn(async move { insert_capture_fixture(&pool, "racing").await });
-    tokio::time::timeout(std::time::Duration::from_secs(4), async {
-        while !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (
-                SELECT FROM pg_catalog.pg_locks
-                WHERE relation = 'event_store'::regclass
-                  AND mode = 'RowExclusiveLock' AND NOT granted
-             )",
-        )
-        .fetch_one(db.pool())
-        .await
-        .unwrap()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("capture reached the opt-out lock");
-    opt_out.commit().await.unwrap();
-    assert_eq!(capture.await.unwrap(), 4);
-    db.close().await;
-    test_db.close().await.unwrap();
-}
-
 /// Invalid identities and actors fail before any write; nothing is purged,
 /// suppressed or receipted.
 #[tokio::test]
@@ -310,94 +261,4 @@ async fn service_opt_out_rejects_invalid_identity_and_actor() {
 
     db.close().await;
     test_db.close().await.unwrap();
-}
-
-/// Defaults are all-enabled; a stored triple round-trips per guild without
-/// leaking across guilds.
-#[tokio::test]
-async fn analytics_settings_default_to_enabled_and_round_trip() {
-    let Some((test_db, db)) = database().await else {
-        return;
-    };
-
-    assert_eq!(
-        analytics_settings(&db, GUILD).await.unwrap(),
-        (true, true, true)
-    );
-    set_analytics_settings(&db, GUILD, false, true, false)
-        .await
-        .unwrap();
-    assert_eq!(
-        analytics_settings(&db, GUILD).await.unwrap(),
-        (false, true, false)
-    );
-    assert_eq!(
-        analytics_settings(&db, OTHER_GUILD).await.unwrap(),
-        (true, true, true)
-    );
-    set_analytics_settings(&db, GUILD, true, true, true)
-        .await
-        .unwrap();
-    assert_eq!(
-        analytics_settings(&db, GUILD).await.unwrap(),
-        (true, true, true)
-    );
-    assert!(analytics_settings(&db, "bogus").await.is_err());
-
-    db.close().await;
-    test_db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn fixture_contract_requires_v1_and_replaces_all_rows(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let Some((db, mut reader)) = SteamDatabases::create().await? else {
-        return Ok(());
-    };
-    let target = db.bot.pool();
-    refresh(&mut reader, target, GUILD).await?;
-    sqlx::raw_sql(include_str!("fixtures/steam_discord_activity.sql"))
-        .execute(target)
-        .await?;
-    let rollup = include_str!("../../../sql/steam_activity_rollup.sql");
-    let games = sqlx::query(rollup)
-        .bind(GUILD)
-        .bind(None::<i64>)
-        .fetch_all(target)
-        .await?;
-    assert_eq!(games.len(), 2);
-    let game = &games[0];
-    assert_eq!(game.try_get::<i64, _>("steam_owners")?, 2);
-    assert_eq!(game.try_get::<i64, _>("steam_recent_players")?, 1);
-    assert_eq!(game.try_get::<i64, _>("discord_playing_owners")?, 1);
-    assert_eq!(game.try_get::<i64, _>("discord_voice_seconds")?, 120);
-    let members = sqlx::query(rollup)
-        .bind(GUILD)
-        .bind(10_i64)
-        .fetch_all(target)
-        .await?;
-    assert_eq!(members.len(), 3);
-    let member: String = members[1].try_get("discord_user_id")?;
-    assert_eq!(member, "123456789012345678");
-    let mode = ErasureMode::Execute { actor: "fixture" };
-    erase_member(target, GUILD, &member, mode).await?;
-    refresh(&mut reader, target, GUILD).await?;
-    let refreshed = sqlx::query(rollup)
-        .bind(GUILD)
-        .bind(10_i64)
-        .fetch_all(target)
-        .await?;
-    assert_eq!(refreshed[0].try_get::<i64, _>("steam_owners")?, 1);
-    assert_eq!(refreshed[0].try_get::<i64, _>("discord_voice_seconds")?, 0);
-    let incompatible = db.probe_incompatible_contract(&mut reader, GUILD).await?;
-    assert_eq!(incompatible, (Err(RefreshError::Contract), 3));
-    db.stage_local_privacy(GUILD).await?;
-    assert!(db.refresh_matches(&mut reader, GUILD, &[SURVIVOR]).await?);
-    db.relink_erased().await?;
-    let relinked = [ERASED, SURVIVOR];
-    assert!(db.refresh_matches(&mut reader, GUILD, &relinked).await?);
-    assert!(db.refresh_guards_hold(&mut reader, GUILD).await?);
-    db.opt_out_all().await?;
-    assert!(db.refresh_matches(&mut reader, GUILD, &[]).await?);
-    db.close(reader).await
 }

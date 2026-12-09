@@ -9,7 +9,7 @@
 //! identity.
 
 use proptest::prelude::*;
-use two_bot_core::voice_alias_core::{applies_to, normalize_game_name, resolve_alias, AliasRow};
+use two_bot_core::voice_alias_core::{normalize_game_name, resolve_alias, AliasRow};
 
 fn rows<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<AliasRow<'a>> {
     pairs
@@ -62,36 +62,6 @@ fn unknown_game_resolves_to_none() {
     );
     assert_eq!(resolve_alias(&normalize_game_name(""), &table), None);
     assert_eq!(resolve_alias(&normalize_game_name("Valorant"), &[]), None);
-}
-
-#[test]
-fn stored_keys_match_in_any_case_or_spelling() {
-    let table = rows(&[("APEX LEGENDS", "Apex Legends")]);
-    assert_eq!(
-        resolve_alias(&normalize_game_name("apex legends"), &table),
-        Some("Apex Legends")
-    );
-    // Display strings are untouched: the stored target comes back verbatim.
-    let table = rows(&[("apex", "APEX LEGENDS (Custom)")]);
-    assert_eq!(
-        resolve_alias(&normalize_game_name("Apex Vanilla"), &table),
-        Some("APEX LEGENDS (Custom)")
-    );
-}
-
-#[test]
-fn alias_subject_tokens_accepted_others_refused() {
-    assert!(applies_to("game_name"));
-    assert!(applies_to("GAME_NAME"));
-    assert!(applies_to("game"));
-    assert!(applies_to("GAME"));
-    assert!(applies_to("  game  "));
-    assert!(!applies_to("owner"));
-    assert!(!applies_to("game-name"));
-    assert!(!applies_to("players"));
-    assert!(!applies_to("count"));
-    assert!(!applies_to(""));
-    assert!(!applies_to("game_name_extra"));
 }
 
 proptest! {

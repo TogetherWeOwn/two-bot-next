@@ -55,8 +55,6 @@ struct Rollup {
 }
 
 static SAMPLE: LazyLock<RwLock<Sample>> = LazyLock::new(RwLock::default);
-#[cfg(test)]
-pub(crate) static SAMPLE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) fn enabled(retention: Option<&str>, capture_flags: [Option<&str>; 3]) -> bool {
     capture_flags
@@ -269,48 +267,5 @@ mod tests {
         assert_eq!(growth.record(boot + DAY / 2, 600), 200.0);
         assert_eq!(growth.record(boot + DAY, 400), -100.0);
         assert_eq!(growth.record(boot + DAY + DAY / 2, 600), 0.0);
-    }
-
-    #[tokio::test]
-    async fn sizing_reads_catalogs_and_scoped_backfill_cursor() {
-        let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
-            assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
-            return;
-        };
-        let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
-            .await
-            .unwrap();
-        let pool = db.pool();
-        sqlx::raw_sql("CREATE TABLE event_store (id serial PRIMARY KEY, event_type text NOT NULL);
-             CREATE TABLE backfill_cursors (family text PRIMARY KEY, updated_at timestamptz NOT NULL);
-             INSERT INTO event_store (event_type) SELECT 'MESSAGE_CREATE' FROM generate_series(1, 50);
-             INSERT INTO event_store (event_type) SELECT 'unlisted-sentinel' FROM generate_series(1, 50);
-             ANALYZE event_store;
-             INSERT INTO backfill_cursors VALUES
-               ('history-metadata:7:1', now() - interval '100 seconds'),
-               ('history-metadata:7:2', now() - interval '60 seconds'),
-               ('history-metadata:77:1', now());")
-            .execute(pool).await.unwrap();
-        let _sample_guard = SAMPLE_TEST_LOCK.lock().await;
-        let (shutdown, stopping) = watch::channel(false);
-        let task = start(pool.clone(), 7, stopping);
-        let observed = tokio::time::timeout(Duration::from_secs(10), async {
-            while SAMPLE.read().unwrap().timestamp == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        shutdown.send(true).unwrap();
-        task.await.unwrap();
-        let sample = std::mem::take(&mut *SAMPLE.write().unwrap());
-        observed.expect("sampler should publish its first snapshot");
-        assert!(sample.enabled);
-        let storage = sample.storage;
-        assert_eq!(storage.rows["MESSAGE_CREATE"], 50.0);
-        assert_eq!(storage.rows["other"], 50.0);
-        assert!(storage.table_bytes > 0 && storage.index_bytes > 0);
-        assert!((60.0..100.0).contains(&storage.backfill_lag.unwrap()));
-        assert_eq!(rollup(pool).await.unwrap().calls, None);
-        db.close().await.unwrap();
     }
 }

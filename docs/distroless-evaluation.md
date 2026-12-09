@@ -159,7 +159,7 @@ measured; the selected `base-nossl-debian13` runtime has no profile yet.
 Build-provenance arguments and labels do not alter the runtime. This profile
 remains historical evidence for the `cc` image only. No guard logic changes here; thresholds stay
 where the cutover guard reads them in the
-[production signal thresholds](production-deploy.md#signal-thresholds-budgets-and-rollback-triggers).
+[production signal thresholds](production-deploy.md).
 
 ### Repeatable procedure
 

@@ -23,12 +23,10 @@ queues, scheduled runs, and manual runs use the full applicable plan.
 Migration numbering, checksum and Squawk checks run in `job-inputs` before
 selected suites acquire runners. The prior-revision database proof compares
 the common ancestor with that same PR merge commit. Ordinary Markdown changes
-skip the workflow fixture module except for the CI speed rollout guide that
-module checks.
+skip the workflow fixture module.
 The remaining source-level fixtures, docs checks, and required contexts still
 report. Worker docs and Rust content dependencies retain their existing
-checks. `ci-ok` accepts a skipped lane only after a successful selector
-explicitly deselects it.
+checks. `Check` accepts a skipped job only when `changes` deselected its gate.
 
 - Python intake (HARD) runs in `check` on PRs, merge-queue runs and pushes.
   It compares stdlib intake calls in `scripts/` and `.github/scripts/`

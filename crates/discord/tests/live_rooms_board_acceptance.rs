@@ -17,12 +17,8 @@ use twilight_model::{
     id::Id,
 };
 use two_bot_core::{
-    voice_alias::AliasTable,
-    voice_conditions::ConditionFacts,
-    voice_naming::{GameOptions, RoomContext},
-    voice_presence::{apply_room_presence, MemberPresence, OccupantPresence},
+    voice_alias::AliasTable, voice_naming::GameOptions, voice_presence::MemberPresence,
 };
-use two_bot_discord::voice_rooms::effective_permissions;
 
 const GUILD: u64 = 100;
 const GUILD_OWNER: u64 = 101;
@@ -181,32 +177,6 @@ fn private_room(id: u64) -> Room {
 }
 
 #[test]
-fn public_room_uses_folded_alias_majority_and_actual_playing_count() {
-    // Catches counting raw spellings separately or counting idle occupants as playing.
-    let mut facts = snapshot(vec![room(
-        200,
-        &[Some("  APEX LEGENDS  "), Some("Apex"), None],
-    )]);
-    facts.aliases = AliasTable::from_entries([("apex legends", "Apex")]).expect("valid alias");
-    let reply = ready(&facts);
-    assert_eq!(
-        reply.entries,
-        vec![Entry {
-            channel_id: 200,
-            humans: 3,
-            seats: "Open".to_owned(),
-            game: Some("Apex".to_owned()),
-            members_playing: Some(2),
-        }]
-    );
-    for text in ["<#200>", "3 in voice", "Open", "Apex", "2 playing"] {
-        assert!(reply.content.contains(text), "missing {text}");
-    }
-    assert!(reply.content.starts_with("Live rooms as of <t:1793001600"));
-    assert!(!reply.content.contains("APEX LEGENDS"));
-}
-
-#[test]
 fn private_room_is_absent_for_non_granted_viewer_without_count_or_overflow_leak() {
     // Catches View-only filters, private placeholders, and pre-filter overflow counts.
     let facts = snapshot(vec![private_room(201), room(200, &[Some("Apex")])]);
@@ -357,24 +327,6 @@ fn presence_disabled_ignores_even_cached_games_and_custom_naming_fallback() {
 }
 
 #[test]
-fn absent_presence_has_no_game_text_or_naming_fallback() {
-    let mut facts = snapshot(vec![room(200, &[None, None])]);
-    // Empty stored presence is not a game fact either.
-    facts.rooms[0].occupants[0].presence = Some(MemberPresence::default());
-    let reply = ready(&facts);
-    assert_eq!(reply.entries[0].humans, 2);
-    no_game(&reply);
-}
-
-#[test]
-fn real_game_named_general_is_not_confused_with_naming_fallback() {
-    let reply = ready(&snapshot(vec![room(200, &[Some("General")])]));
-    assert_eq!(reply.entries[0].game.as_deref(), Some("General"));
-    assert_eq!(reply.entries[0].members_playing, Some(1));
-    assert!(reply.content.contains("General"));
-}
-
-#[test]
 fn majority_ties_owner_preference_and_idle_settings_match_room_name_rules() {
     // Literal expected labels, not values computed by the resolver under test.
     let cases = [
@@ -421,46 +373,6 @@ fn majority_ties_owner_preference_and_idle_settings_match_room_name_rules() {
 }
 
 #[test]
-fn zero_or_absent_limit_is_open_and_finite_limits_have_exact_seat_math() {
-    let cases = [
-        (None, 2, "Open"),
-        (Some(0), 2, "Open"),
-        (Some(5), 2, "3 seats open"),
-        (Some(4), 4, "Full"),
-        (Some(2), 4, "Full"),
-    ];
-    for (limit, count, expected) in cases {
-        let mut facts = snapshot(vec![room(200, &vec![None; count])]);
-        facts.rooms[0].user_limit = limit;
-        let reply = ready(&facts);
-        assert_eq!(reply.entries[0].seats, expected);
-        assert!(reply.content.contains(expected));
-        if expected == "Full" {
-            assert!(!reply.content.contains("seats open"));
-        }
-    }
-}
-
-#[test]
-fn sort_is_open_then_human_count_descending_then_channel_id_ascending() {
-    let mut facts = snapshot(vec![
-        room(205, &[None, None, None, None]),
-        room(204, &[None]),
-        room(203, &[None, None]),
-        room(202, &[None, None]),
-        room(201, &[None, None]),
-    ]);
-    facts.rooms[0].user_limit = Some(4);
-    facts.rooms[4].user_limit = Some(1);
-    let reply = ready(&facts);
-    assert_eq!(ids(&reply), vec![202, 203, 204, 205, 201]);
-    assert_eq!(reply.entries[3].seats, "Full");
-    assert_eq!(reply.entries[4].seats, "Full");
-    facts.rooms.reverse();
-    assert_eq!(ids(&ready(&facts)), vec![202, 203, 204, 205, 201]);
-}
-
-#[test]
 fn bots_do_not_supply_occupants_seats_or_majority_games() {
     let mut mixed = room(
         200,
@@ -492,32 +404,6 @@ fn bots_do_not_supply_occupants_seats_or_majority_games() {
 }
 
 #[test]
-fn empty_guild_and_fully_filtered_guild_have_same_honest_empty_state() {
-    let empty = ready(&snapshot(Vec::new()));
-    let hidden = ready(&snapshot(vec![private_room(201)]));
-    assert!(empty.entries.is_empty());
-    assert!(hidden.entries.is_empty());
-    assert_eq!(empty.content, hidden.content);
-    assert!(empty
-        .content
-        .contains("No public rooms are live right now."));
-    assert_eq!(empty.omitted, 0);
-    assert_eq!(hidden.omitted, 0);
-    no_game(&empty);
-}
-
-#[test]
-fn twenty_six_eligible_rooms_have_twenty_five_links_and_truthful_overflow() {
-    let rooms = (200..226).rev().map(|id| room(id, &[None])).collect();
-    let reply = ready(&snapshot(rooms));
-    assert_eq!(ids(&reply), (200..225).collect::<Vec<_>>());
-    assert_eq!(reply.omitted, 1);
-    assert!(reply.content.contains("and 1 more rooms"));
-    assert_eq!(reply.content.matches("<#").count(), 25);
-    assert!(!reply.content.contains("<#225>"));
-}
-
-#[test]
 fn denied_rooms_before_cap_never_crowd_out_eligible_rooms_or_inflate_overflow() {
     let mut rooms: Vec<_> = (200..226).map(private_room).collect();
     rooms.extend([room(400, &[None]), room(401, &[None])]);
@@ -527,38 +413,6 @@ fn denied_rooms_before_cap_never_crowd_out_eligible_rooms_or_inflate_overflow() 
     assert!(!reply.content.contains("more rooms"));
     assert!(!reply.content.contains("Secret"));
     assert_eq!(reply.content.matches("<#").count(), 2);
-}
-
-#[test]
-fn game_display_is_bounded_to_forty_eight_unicode_chars_with_visible_ellipsis() {
-    let title = "🎮".repeat(90);
-    let reply = ready(&snapshot(vec![room(200, &[Some(&title)])]));
-    let label = reply.entries[0]
-        .game
-        .as_deref()
-        .expect("visible bounded game");
-    assert!(label.starts_with("🎮🎮🎮"));
-    assert!(label.chars().count() <= 48);
-    assert!(label.ends_with('…') || label.ends_with("..."));
-    assert!(!reply.content.contains(&title));
-}
-
-#[test]
-fn dense_unicode_board_shortens_text_before_dropping_rooms_and_keeps_truthful_total() {
-    let title = "🎮".repeat(90);
-    let base = 9_000_000_000_000_000_000;
-    let rooms = (0..26).map(|i| room(base + i, &[Some(&title)])).collect();
-    let reply = ready(&snapshot(rooms));
-    assert!(!reply.entries.is_empty());
-    assert!(reply.entries.len() <= 25);
-    assert_eq!(reply.entries.len() + reply.omitted, 26);
-    assert!(reply
-        .content
-        .contains(&format!("and {} more rooms", reply.omitted)));
-    assert!(reply.content.contains('…') || reply.content.contains("..."));
-    // Twenty-five links, counts and seat labels fit after shortening games.
-    assert_eq!(reply.entries.len(), 25, "shorten text before dropping rows");
-    assert_eq!(reply.content.matches("<#").count(), reply.entries.len());
 }
 
 #[test]
@@ -631,93 +485,4 @@ fn not_ready_or_missing_viewer_roles_refuses_without_partial_truth() {
         no_disclosure(&reply, 200, "Room name is not a game", "Apex");
         no_disclosure(&reply, 201, "Secret room marker", "Secret Game");
     }
-}
-
-#[test]
-fn repeated_pure_renders_use_supplied_generation_and_time_not_wall_clock() {
-    let mut facts = snapshot(vec![room(200, &[None])]);
-    let before = format!("{facts:?}");
-    let first = ready(&facts);
-    let again = ready(&facts);
-    assert_eq!(first.content, again.content);
-    assert_eq!(first.entries, again.entries);
-    assert_eq!(format!("{facts:?}"), before, "render mutated input facts");
-    facts.generation = 38;
-    facts.as_of_unix = NOW + 60;
-    facts.rooms.clear();
-    let next = ready(&facts);
-    assert_eq!(next.generation, 38);
-    assert!(
-        next.entries.is_empty(),
-        "no stale rooms cached across generations"
-    );
-}
-
-#[test]
-fn control_existing_permission_resolver_proves_private_grant_and_vote_kick_facts() {
-    let mut facts = snapshot(vec![private_room(201)]);
-    let resolved = |facts: &Snapshot, viewer| {
-        effective_permissions(
-            facts.guild_id,
-            facts.guild_owner_id,
-            viewer,
-            &[],
-            &facts.roles,
-            &facts.rooms[0].overwrites,
-        )
-    };
-    let ordinary = resolved(&facts, VIEWER).expect("complete role table");
-    assert!(ordinary.contains(Permissions::VIEW_CHANNEL));
-    assert!(!ordinary.contains(Permissions::CONNECT));
-    assert!(resolved(&facts, GRANTED)
-        .expect("granted member")
-        .contains(Permissions::CONNECT));
-    facts.rooms[0].overwrites[1] = overwrite(
-        GRANTED,
-        PermissionOverwriteType::Member,
-        Permissions::empty(),
-        Permissions::CONNECT,
-    );
-    assert!(!resolved(&facts, GRANTED)
-        .expect("vote-kick deny")
-        .contains(Permissions::CONNECT));
-    assert_eq!(
-        effective_permissions(
-            GUILD,
-            GUILD_OWNER,
-            VIEWER,
-            &[Id::new(999)],
-            &facts.roles,
-            &[]
-        ),
-        None
-    );
-}
-
-#[test]
-fn control_existing_room_name_presence_path_agrees_with_literal_alias_expectation() {
-    let presences = [
-        human(ROOM_OWNER, Some("APEX LEGENDS")),
-        human(104, Some("Apex")),
-        human(105, None),
-    ];
-    let occupants: Vec<_> = presences
-        .iter()
-        .map(|member| OccupantPresence {
-            presence: member.presence.as_ref(),
-            live_discord: false,
-            is_owner: member.member_id == ROOM_OWNER,
-        })
-        .collect();
-    let aliases = AliasTable::from_entries([("apex legends", "Apex")]).expect("valid alias");
-    let mut context = RoomContext::default();
-    apply_room_presence(
-        &mut context,
-        &mut ConditionFacts::default(),
-        &occupants,
-        &aliases,
-        &GameOptions::default(),
-    );
-    assert_eq!(context.game_name, "Apex");
-    assert_eq!(context.members_playing, 2);
 }

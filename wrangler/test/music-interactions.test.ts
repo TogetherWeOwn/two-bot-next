@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
-import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { MusicBot } from "../src/music/bot.ts";
-import { ENDED, GuildMusic, LEASE_MS, type MusicEnv, NOT_LISTENING, STALE, UNAVAILABLE } from "../src/music/guild.ts";
+import { ENDED, GuildMusic, LEASE_MS, type MusicEnv, notListening, STALE, UNAVAILABLE } from "../src/music/guild.ts";
 import { DiscordFollowups, deliverFollowup } from "../src/music/discord-followups.ts";
-import { errorCard } from "../src/music/error-card.ts";
 import { queueComponents } from "../src/music/history.ts";
 import { control, interaction, type InteractionEnv, type Press } from "../src/music/interactions.ts";
 import worker from "../src/music/index.ts";
@@ -35,27 +33,40 @@ test("custom_id decoding matches music-core's Control::parse fixture", () => {
 test("every control on the real Rust card decodes, and Player options values reach the container as card actions", async (t) => {
   const card = JSON.parse(readFileSync(new URL("../../crates/music-core/tests/fixtures/card_playing.json", import.meta.url), "utf8"));
   const rows = card.components[0].components.filter((part: { type: number }) => part.type === 1);
-  const buttons = rows.flatMap((row: { components: { type: number; custom_id: string }[] }) => row.components.filter((c) => c.type === 2));
+  const buttons = rows.flatMap((row: { components: { type: number; custom_id?: string }[] }) => row.components.filter((c) => c.type === 2 && c.custom_id));
   const menu = rows.flatMap((row: { components: { type: number }[] }) => row.components).find((c: { type: number }) => c.type === 3);
-  assert.equal(buttons.length, 9);
+  assert.equal(buttons.length, 8);
   for (const { custom_id: id } of buttons) assert.ok(control(id), id);
   const { send, presses } = await endpoint(t);
   const options: { value: string }[] = menu.options;
-  assert.deepEqual(options.map((option) => option.value), ["favorite", "loop_off", "loop_track", "loop_queue", "seek_back", "seek_forward"]);
+  const actions = { loop_queue: "loop_queue", loop_track: "loop_track", stop: "stop" };
+  assert.deepEqual(options.map((option) => option.value), ["add_song", "lyrics", "synced_lyrics", "autoplay", "loop_queue", "smart_shuffle", "radio", "loop_track", "seek", "reconnect", "stop"]);
   for (const { value } of options) {
     const data = { component_type: 3, custom_id: menu.custom_id, values: [value] };
-    assert.deepEqual(await send(click({ data })), { status: 200, json: { type: 6 } });
-    assert.equal(control(presses.pop()!.customId)?.action, value);
+    const reply = await send(click({ data }));
+    const action = actions[value as keyof typeof actions];
+    // Card actions reach the container; Lyrics is flag-gated here; the rest answer with a pointer.
+    assert.deepEqual(reply.json.type, action ? 6 : 4, value);
+    if (action) assert.equal(control(presses.pop()!.customId)?.action, action);
+    else if (value === "add_song") assert.match(reply.json.data.content, /`\/music add song`/);
+    else if (!value.includes("lyrics")) assert.match(reply.json.data.content, /isn't available/);
   }
-  for (const values of [[], ["stop"], ["seek_back", "seek_forward"]]) {
+  const off = { component_type: 3, custom_id: menu.custom_id, values: ["loop_off"] };
+  assert.deepEqual(await send(click({ data: off })), { status: 200, json: { type: 6 } });
+  assert.equal(control(presses.pop()!.customId)?.action, "loop_off");
+  for (const [value, pointer] of [["seek_back", /isn't available/], ["seek_forward", /isn't available/], ["favorite", /`\/music add song`/]] as const) { // entries of the previous release's menu
+    const old = await send(click({ data: { component_type: 3, custom_id: menu.custom_id, values: [value] } }));
+    assert.match(old.json.data.content, pointer);
+  }
+  for (const values of [[], ["nonsense"], ["stop", "loop_off"]]) {
     const refused = await send(click({ data: { component_type: 3, custom_id: menu.custom_id, values } }));
     assert.equal(refused.json.type, 4); // not a card press: answered as an ended player
   }
   assert.equal(presses.length, 0);
-  for (const action of ["browse", "settings"]) {
+  for (const [action, pointer] of [["browse", /\/music /], ["settings", /\/music /], ["playlists", /`\/music playlist list`/]] as const) {
     const reply = await send(click({ data: { component_type: 2, custom_id: ID.replace(":pause", `:${action}`) } }));
     assert.equal(reply.json.type, 4);
-    assert.match(reply.json.data.content, /\/music /);
+    assert.match(reply.json.data.content, pointer);
   }
   assert.equal(presses.length, 0);
 });
@@ -67,7 +78,7 @@ test("the real Rust queue view decodes: paging reaches the container, Manage que
   const menu = all.find((c) => c.type === 3 && c.custom_id.endsWith(":manage"))!;
   assert.deepEqual(menu.options!.map((o) => o.value), ["reverse_queue", "clear_queue", "clear_history"]);
   const { send, presses } = await endpoint(t);
-  for (const { custom_id } of all.filter((c) => c.type === 2)) assert.ok(control(custom_id), custom_id);
+  for (const { custom_id } of all.filter((c) => c.type === 2 && c.custom_id)) assert.ok(control(custom_id), custom_id);
   await send(click({ data: { component_type: 2, custom_id: ID.replace(":pause", ":queue_next") } }));
   assert.equal(control(presses.pop()!.customId)?.action, "queue_next");
   const marker = control(ID)!.marker;
@@ -121,7 +132,7 @@ test("Lyrics is flag-gated and defers a private reply before the session reads p
   const payload = click({ data: { component_type: 2, custom_id: LYRICS_ID } });
   const unavailable = (await send(payload)).json;
   assert.deepEqual(unavailable, { type: 4, data: { flags: 64,
-    embeds: [{ description: "Lyrics unavailable right now" }], allowed_mentions: { parse: [] } } });
+    embeds: [{ description: `Lyrics unavailable right now\n-# Ref: ${REQUEST_ID}` }], allowed_mentions: { parse: [] } } });
   assert.doesNotMatch(JSON.stringify(unavailable), /lrclib/i);
   assert.equal(presses.length, 0);
   assert.equal(fetch.mock.callCount(), 0);
@@ -142,7 +153,7 @@ test("signed Lyrics records the fallback delivery when the guild RPC fails", asy
   env.DISCORD_FOLLOWUPS.editLyricsOutcome = sendFallback;
   assert.deepEqual((await send(click({ data: { component_type: 2, custom_id: LYRICS_ID } }), { settle: false })).json,
     { type: 5, data: { flags: 64 } });
-  assert.deepEqual(sendFallback.mock.calls.map((call) => call.arguments), [[APP, TOKEN, "Lyrics unavailable right now"]]);
+  assert.deepEqual(sendFallback.mock.calls.map((call) => call.arguments), [[APP, TOKEN, `Lyrics unavailable right now\n-# Ref: ${REQUEST_ID}`]]);
   assert.equal(info.mock.callCount(), 0);
   delivery.resolve("success");
   await Promise.all(pending);
@@ -187,6 +198,13 @@ test("Discord relay retries only a 404", async (t) => {
     assert.equal(await deliverFollowup(APP, TOKEN, ENDED, [1, 1]), delivered);
     assert.equal(calls.mock.callCount(), total);
   }
+  // An older music worker still sends a refusal as empty content plus a Components V2 card.
+  const card = [{ type: 17, components: [{ type: 10, content: "**Old card**" }] }];
+  answers.push(204);
+  assert.equal(await deliverFollowup(APP, TOKEN, "", [], false, card), "success");
+  assert.deepEqual(JSON.parse(String(calls.mock.calls.at(-1)!.arguments[1]!.body)),
+    { flags: 64 | 32_768, components: card, allowed_mentions: { parse: [] } });
+  assert.equal(await deliverFollowup(APP, TOKEN, ""), "rpc_failure");
   answers.push(204);
   assert.equal(await new DiscordFollowups({} as ExecutionContext, {}).editLyrics(APP, TOKEN, "Fixture line", false), true);
   const [url, { method, body }] = calls.mock.calls.at(-1)!.arguments;
@@ -222,25 +240,26 @@ test("signed card presses ACK first and hand results to RPC without a Worker fet
   assert.deepEqual(deliveries, []);
   assert.equal(fetch.mock.callCount(), 0);
   assert.equal((await send(click({ id: "700000000000000009", channel: undefined, channel_id: CHANNEL }), { settle: false })).json.type, 6); // the legacy channel field
-  const refused = await endpoint(t, async () => NOT_LISTENING);
+  const refused = await endpoint(t, async () => notListening(CHANNEL));
   assert.deepEqual(await refused.send(click()), { status: 200, json: { type: 6 } });
-  assert.deepEqual(refused.deliveries, [[APP, TOKEN, "", errorCard("Not in voice", NOT_LISTENING, REQUEST_ID)]]);
+  assert.deepEqual(refused.deliveries, [[APP, TOKEN, `TWO Music is being used in <#${CHANNEL}>, please join to use commands.`]]);
   assert.equal(refused.fetch.mock.callCount(), 0);
   const failed = await endpoint(t, async () => { throw Error("DO reset"); });
   await failed.send(click());
-  assert.deepEqual(failed.deliveries, [[APP, TOKEN, "", errorCard("Player busy", UNAVAILABLE, REQUEST_ID)]]);
+  assert.deepEqual(failed.deliveries, [[APP, TOKEN, UNAVAILABLE]]);
   assert.equal(failed.fetch.mock.callCount(), 0);
   refused.env.DISCORD_FOLLOWUPS.deliverOutcome = async () => { throw Error(`RPC failed for ${TOKEN}`); };
   await refused.send(click());
-  const saved = await endpoint(t, async () => ({ message: "Saved to your favorites." }));
+  const saved = await endpoint(t, async () => ({ message: "Queued." }));
   await saved.send(click());
-  assert.deepEqual(saved.deliveries, [[APP, TOKEN, "Saved to your favorites."]]);
+  assert.deepEqual(saved.deliveries, [[APP, TOKEN, "Queued."]]);
   assert.equal(saved.fetch.mock.callCount(), 0);
-  const logged = [JSON.stringify({ event: "music_interaction_refused", request_id: REQUEST_ID })];
+  const refusal = (reason: string) => [JSON.stringify({ event: "music_interaction_refused", request_id: REQUEST_ID, reason })];
+  const logged = refusal("refused");
   const outcome = (result: string) => [JSON.stringify({
     event: result === "success" ? "music_followup_outcome" : "music_followup_failed", request_id: REQUEST_ID,
     delivery: "card_reply", outcome: result })];
-  assert.deepEqual(log.mock.calls.map((call) => call.arguments), [logged, logged, logged, outcome("rpc_failure")]);
+  assert.deepEqual(log.mock.calls.map((call) => call.arguments), [logged, refusal("rpc_failure"), logged, outcome("rpc_failure")]);
   assert.deepEqual(info.mock.calls.map((call) => call.arguments), Array(3).fill(outcome("success")));
 });
 
@@ -357,7 +376,7 @@ test("workerd correlates signed card and Lyrics deliveries in native logs and sp
       assert.equal(spanEvents.filter(({ event: entry }) => entry.type === "spanClose").length, 1);
 
       const webhook = `https://discord.com/api/v10/webhooks/${APP}/${token}${lyrics ? "/messages/@original" : ""}`;
-      const body = { ...(lyrics ? { embeds: [{ description: ENDED }] } : { content: message, components, flags: 64 }),
+      const body = { ...(lyrics ? { embeds: [{ description: `${ENDED}\n-# Ref: ${requestId}` }] } : { content: message, components, flags: 64 }),
         allowed_mentions: { parse: [] } };
       assert.deepEqual(deliveries, Array(statuses.length).fill({ url: webhook, body, method: lyrics ? "PATCH" : "POST" }));
       const captured = JSON.stringify(events);
@@ -380,7 +399,7 @@ test("workerd correlates signed card and Lyrics deliveries in native logs and sp
 
 test("a foreign or malformed press is refused at once without reaching the session", async (t) => {
   const { send, presses } = await endpoint(t);
-  const refusal = { status: 200, json: { type: 4, data: { flags: 64 | 32_768, components: errorCard("Player ended", ENDED, REQUEST_ID), allowed_mentions: { parse: [] } } } };
+  const refusal = { status: 200, json: { type: 4, data: { content: ENDED, flags: 64, allowed_mentions: { parse: [] } } } };
   const member = (user: object, roles: string[], permissions: string) => ({ member: { user: { id: USER, ...user }, roles, permissions } });
   for (const payload of [{ guild_id: "100000000000000002" }, { data: { component_type: 2, custom_id: ID.replace("pause", "Pause") } },
     { data: { component_type: 3, custom_id: ID } }, { type: 2 }, member({ bot: true }, [], "0"), member({}, ["1 OR 1"], "0"),
@@ -408,8 +427,8 @@ function guild(t: TestContext, voice: () => Response, overrides?: Partial<MusicE
 
 test("GuildMusic follows a live lyrics card, rejects a mismatched message and ignores replay", { timeout: 5_000 }, async (t) => {
   const track = "01234567-abcd-0000-0000-000000000001";
-  const lyrics = { track_id: track, synced: [{ t_ms: 0, text: "Opening" }], plain: null,
-    instrumental: false, source: "LRCLIB", fetched_at: "2026-12-04T23:30:00Z" };
+  const lyrics = { trackId: track, source: "lrclib", instrumental: false, synced: true,
+    lines: [{ tMs: 0, text: "Opening" }], plain: null };
   const playback = () => Response.json({ current: track, position_ms: 0 });
   const edits: string[] = [];
   const { music, lookups, pending } = guild(t, () => Response.json(lyrics), {
@@ -465,8 +484,8 @@ test("a live lyrics takedown replaces the original Discord embed and ends the vi
   let now = start;
   t.mock.method(Date, "now", () => now);
   const track = "01234567-abcd-0000-0000-000000000001";
-  const lyrics = { track_id: track, synced: [{ t_ms: 0, text: "Opening" }], plain: null,
-    instrumental: false, source: "LRCLIB", fetched_at: "2026-12-04T23:30:00Z" };
+  const lyrics = { trackId: track, source: "lrclib", instrumental: false, synced: true,
+    lines: [{ tMs: 0, text: "Opening" }], plain: null };
   const playback = () => Response.json({ current: track, position_ms: now - start });
   let reads = 0;
   const { music, pending } = guild(t, status(500), {
@@ -548,7 +567,7 @@ test("signed Manage queue dispatch refuses a non-DJ with two humans and keeps hi
   assert.equal(replies.at(-1)?.content, `Queue · 2/2\n6. ${recording_mbid}`);
   for (const action of ["clear_history", "clear_queue"]) {
     assert.equal((await send(select(action))).json.type, 6);
-    assert.match(JSON.stringify(replies.at(-1)?.components), /DJ only.*Only a DJ/);
+    assert.match(replies.at(-1)?.content, /^Only a DJ/);
   }
   assert.deepEqual(callbacks, ["roster", "roster"]);
   assert.deepEqual(commands, []);
@@ -593,7 +612,7 @@ test("without MUSIC_HISTORY, Reverse and Clear queue still work for a manager an
   });
   for (const action of ["reverse_queue", "clear_queue", "clear_history"]) await send(press(action));
   assert.deepEqual(commands, ["reverse_queue", "clear_queue"]);
-  assert.match(JSON.stringify(replies.at(-1)?.components), /History off/);
+  assert.match(replies.at(-1)?.content, /^History isn.t turned on/);
 });
 
 test("GuildMusic forwards a press only from the live session's channel and a listener in it", async (t) => {
@@ -618,12 +637,12 @@ test("GuildMusic forwards a press only from the live session's channel and a lis
   assert.equal(await music.press(fresh({ until: Date.now() })), null); // past its signature window
   assert.deepEqual([forwarded.length, lookups.length], [1, 1]);
   assert.deepEqual(lookups[0], [`https://discord.com/api/v10/guilds/${GUILD}/voice-states/${USER}`, "Bot token-1"]);
-  for (const [code, channel, refusal] of [[200, OTHER, NOT_LISTENING], [404, CHANNEL, NOT_LISTENING], [500, CHANNEL, UNAVAILABLE]] as const) {
+  for (const [code, channel, refusal] of [[200, OTHER, notListening(CHANNEL)], [404, CHANNEL, notListening(CHANNEL)], [500, CHANNEL, UNAVAILABLE]] as const) {
     Object.assign(voice, { status: code, channel });
     assert.equal(await music.press(fresh()), refusal);
   }
   Object.assign(voice, { status: 200, channel: CHANNEL, member: OTHER });
-  assert.equal(await music.press(fresh()), NOT_LISTENING);
+  assert.equal(await music.press(fresh()), notListening(CHANNEL));
   voice.member = USER;
   await assert.rejects(music.press(fresh({ guild: "100000000000000002" })), /invalid guild/);
   // The lease lapses while Discord answers the voice lookup: the old process is never reached.
@@ -670,44 +689,4 @@ test("MusicBot hands a press to its own epoch's running process and bounds the r
   for (const answer of [() => Response.json({ refusal: "[Log in](https://evil.example)" }), () => Response.json({ refusal: "constructor" }),
     () => Response.json({ refusal: "dj", pad: "x".repeat(256) }), () => new Response("not json"), status(500), () => { throw Error("container gone"); },
   ]) assert.equal(await bot(answer).instance.press(3, PRESS, LIVE), UNAVAILABLE);
-});
-
-test("card buttons use the typed player command and Favorite saves the selected track", async () => {
-  const recording = "10000000-0000-4000-8000-000000000001";
-  const playing = bot(() => Response.json({ recording_mbid: recording }));
-  const key = Buffer.alloc(32, 1);
-  const writes: Request[] = [];
-  Object.assign(playing.instance, { env: {
-    MUSIC_CONTROL_HMAC: key.toString("hex"),
-    TWO_BOT: { fetch: async (request: Request) => {
-      writes.push(request);
-      const { pathname, search } = new URL(request.url);
-      const length = (value: number) => {
-        const bytes = Buffer.alloc(8);
-        bytes.writeBigUInt64BE(BigInt(value));
-        return bytes;
-      };
-      const time = Number(request.headers.get("x-music-timestamp"));
-      assert.ok(Math.abs(Math.floor(Date.now() / 1000) - time) <= 60);
-      const nonce = request.headers.get("x-music-nonce") ?? "";
-      assert.match(nonce, /^[0-9a-f]{32}$/);
-      const mac = createHmac("sha256", key).update("two-music-control-v1\x02");
-      for (const field of [request.method, pathname + search]) mac.update(length(Buffer.byteLength(field))).update(field);
-      const digest = createHash("sha256").update(Buffer.from(await request.clone().arrayBuffer())).digest();
-      mac.update(digest).update(length(time)).update(Buffer.from(nonce, "hex"));
-      assert.equal(request.headers.get("x-music-signature"), mac.digest("hex"));
-      return status(204)();
-    } },
-  } });
-  const favorite = { ...PRESS, customId: ID.replace("pause", "favorite") };
-  assert.deepEqual(await playing.instance.press(3, favorite, LIVE), { message: "Saved to your favorites." });
-  assert.equal(writes.length, 1);
-  assert.equal(new URL(writes[0]!.url).pathname, "/internal/music/favorite");
-  assert.deepEqual(await writes[0]!.json(), {
-    guild_id: GUILD, user_id: USER, recording_mbid: recording, interaction_id: PRESS_ID, action: "add",
-  });
-  assert.deepEqual(await playing.sent[0]!.json(), { action: "card", revision: "41", button: "favorite" });
-  Object.assign(playing.instance.env.TWO_BOT!, { fetch: async () => status(409)() });
-  assert.equal(await playing.instance.press(3, favorite, LIVE), "Couldn't confirm that your favorite was saved.");
-  assert.equal(await bot(status(204)).instance.press(3, favorite, LIVE), UNAVAILABLE);
 });

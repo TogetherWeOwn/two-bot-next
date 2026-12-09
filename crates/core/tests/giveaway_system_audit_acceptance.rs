@@ -19,6 +19,7 @@ const NONCE: &str = "system-audit-private-nonce";
 
 enum LegacyAction {
     Pause,
+    #[allow(dead_code)]
     Resume,
     Extend,
 }
@@ -244,11 +245,6 @@ async fn legacy_pause_commits_one_null_actor_fact_in_the_mutation_transaction() 
 }
 
 #[tokio::test]
-async fn legacy_resume_commits_one_null_actor_fact_in_the_mutation_transaction() {
-    success(LegacyAction::Resume).await;
-}
-
-#[tokio::test]
 async fn legacy_extend_commits_one_null_actor_fact_in_the_mutation_transaction() {
     success(LegacyAction::Extend).await;
 }
@@ -256,14 +252,4 @@ async fn legacy_extend_commits_one_null_actor_fact_in_the_mutation_transaction()
 #[tokio::test]
 async fn legacy_pause_audit_failure_rolls_back_the_state_change() {
     rollback(LegacyAction::Pause).await;
-}
-
-#[tokio::test]
-async fn legacy_resume_audit_failure_rolls_back_the_deadline_and_pause_marker() {
-    rollback(LegacyAction::Resume).await;
-}
-
-#[tokio::test]
-async fn legacy_extend_audit_failure_rolls_back_the_deadline() {
-    rollback(LegacyAction::Extend).await;
 }

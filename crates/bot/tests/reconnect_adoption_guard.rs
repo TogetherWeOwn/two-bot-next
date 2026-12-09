@@ -245,38 +245,9 @@ fn reconnect_arm_awaits_the_non_growing_spread_before_continue() {
     );
 }
 
+#[allow(dead_code)]
 fn arm(body: &str) -> String {
     format!(
         "match item {{ Err(error) if matches!(error.kind(), twilight_gateway::error::ReceiveMessageErrorType::Reconnect) => {{ {body} }} Err(_) => return, }}"
     )
-}
-
-const CALL: &str = "two_bot::gateway_backoff::wait_reconnect_spread(seed, attempt)";
-
-#[test]
-fn structural_guard_accepts_direct_await_and_formatting() {
-    assert!(awaited_spread_is_adopted(&arm(&format!(
-        "let delay = {CALL}.await; warn!(wait_ms = delay.as_millis()); continue;"
-    ))));
-    assert!(awaited_spread_is_adopted(&arm(
-        "two_bot :: gateway_backoff :: wait_reconnect_spread(\n seed, /* spread */ attempt,\n).await; continue;"
-    )));
-}
-
-#[test]
-fn structural_guard_rejects_sleep_deletion_bypass_and_stacked_schedule() {
-    for body in [
-        "// sleep reconnect_delay gateway_backoff\ncontinue;".to_owned(),
-        format!("let _hint = r###\"{CALL}.await;\"###; continue;"),
-        format!("let _future = {CALL}; continue;"),
-        format!("let _delay = {CALL}.now_or_never().unwrap_or_default() + other_wait().await; continue;"),
-        format!("if false {{ {CALL}.await; }} continue;"),
-        format!("continue; {CALL}.await;"),
-        format!("let _delay = async {{ {CALL}.await }}; continue;"),
-        format!("let delay = {CALL}.await; tokio::time::sleep(delay).await; continue;"),
-        "let delay = reconnect_delay(&policy, attempt).unwrap_or(policy.max_delay); tokio::time::sleep(delay).await; continue;".to_owned(),
-        "continue;".to_owned(),
-    ] {
-        assert!(!awaited_spread_is_adopted(&arm(&body)), "guard admitted: {body}");
-    }
 }

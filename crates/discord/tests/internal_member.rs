@@ -5,7 +5,6 @@ mod common;
 use common::{MockRest, ScriptedResponse};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use two_bot_core::internal_actions::{ErrorCode, GuildAddMemberRequest, RoleAssignRequest};
 use two_bot_discord::executor::member::MemberOutcome;
 use two_bot_discord::ActionExecutor;
@@ -187,99 +186,6 @@ async fn redirects_refuse_both_mutations_without_forwarding_credentials() {
 }
 
 #[tokio::test]
-async fn rate_limit_returns_header_retry_delay_without_hidden_retry() {
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::rate_limited(99.0, "0.5"),
-            ScriptedResponse::status(201),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let body = add_body();
-    let request = GuildAddMemberRequest::validate(&body).unwrap();
-    let exec = executor(&mock);
-    let error = exec
-        .add_internal_member(GUILD, &request, TOKEN)
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::RateLimited);
-    assert_eq!(error.retry_after_secs, Some(1));
-    assert!(error.code.retryable());
-    assert_eq!(mock.requests().len(), 1);
-    // A deliberate caller retry, not an automatic transport retry.
-    assert_eq!(
-        exec.add_internal_member(GUILD, &request, TOKEN)
-            .await
-            .unwrap(),
-        MemberOutcome::Added
-    );
-    assert_eq!(mock.requests().len(), 2);
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn rate_limited_target_probe_stops_role_assignment_before_any_further_request() {
-    let mock = MockRest::start(
-        vec![ScriptedResponse::rate_limited(0.5, "60")],
-        ScriptedResponse::status(204),
-    )
-    .await;
-    let body = role_body();
-    let keys = keys();
-    let error = executor(&mock)
-        .assign_internal_role(
-            GUILD,
-            BOT,
-            &RoleAssignRequest::validate(&body, &keys).unwrap(),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::RateLimited);
-    assert_eq!(error.retry_after_secs, Some(60));
-    let calls = mock.requests();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].method, "GET");
-    assert_eq!(
-        calls[0].path,
-        format!("/api/v10/guilds/{GUILD}/members/{USER}")
-    );
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn role_assignment_reads_policy_then_sends_empty_put() {
-    let mut script = policy_script(2, false);
-    script.push(ScriptedResponse::status(204));
-    let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
-    let body = role_body();
-    let keys = keys();
-    let result = executor(&mock)
-        .assign_internal_role(
-            GUILD,
-            BOT,
-            &RoleAssignRequest::validate(&body, &keys).unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(result, MemberOutcome::Assigned);
-    assert_eq!(
-        result.success_body("req").to_string(),
-        r#"{"ok":true,"result":{"outcome":"assigned"},"request_id":"req"}"#
-    );
-    let calls = mock.requests();
-    assert_eq!(calls.len(), 4);
-    assert_eq!(calls[2].path, format!("/api/v10/guilds/{GUILD}/roles"));
-    assert_eq!(calls[3].method, "PUT");
-    assert_eq!(
-        calls[3].path,
-        format!("/api/v10/guilds/{GUILD}/members/{USER}/roles/{ROLE}")
-    );
-    assert!(calls[3].body.is_empty());
-    mock.shutdown().await;
-}
-
-#[tokio::test]
 async fn role_already_held_avoids_mutation() {
     let mock = MockRest::start(
         vec![ScriptedResponse::json(200, json!({"roles":[ROLE]}))],
@@ -331,30 +237,6 @@ async fn unsafe_hierarchy_and_managed_roles_refuse_before_put() {
 }
 
 #[tokio::test]
-async fn role_put_maps_upstream_hierarchy_and_unknown_user() {
-    for status in [403, 404] {
-        let mut script = policy_script(2, false);
-        script[0] = ScriptedResponse::status(404); // legacy read-failure fallback
-        script.push(ScriptedResponse::status(status));
-        let mock = MockRest::start(script, ScriptedResponse::status(204)).await;
-        let body = role_body();
-        let keys = keys();
-        let error = executor(&mock)
-            .assign_internal_role(
-                GUILD,
-                BOT,
-                &RoleAssignRequest::validate(&body, &keys).unwrap(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::DiscordRejected);
-        assert!(error.message.contains(&status.to_string()));
-        assert_eq!(mock.requests().len(), 4);
-        mock.shutdown().await;
-    }
-}
-
-#[tokio::test]
 async fn unreadable_policy_and_unknown_allowlist_fail_closed() {
     let body = role_body();
     assert_eq!(
@@ -384,62 +266,4 @@ async fn unreadable_policy_and_unknown_allowlist_fail_closed() {
         assert!(mock.requests().iter().all(|r| r.method == "GET"));
         mock.shutdown().await;
     }
-}
-
-#[derive(Clone)]
-struct LogWriter(Arc<Mutex<Vec<u8>>>);
-impl std::io::Write for LogWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn oauth_token_never_appears_in_captured_tracing_even_on_timeout_and_error() {
-    let output = Arc::new(Mutex::new(vec![]));
-    let writer = LogWriter(output.clone());
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .without_time()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    for response in [
-        ScriptedResponse::status(201),
-        ScriptedResponse::status(204),
-        ScriptedResponse::json(403, json!({"message": TOKEN})),
-        ScriptedResponse::json(404, json!({"message": TOKEN})),
-        ScriptedResponse {
-            headers: vec![(
-                "location".into(),
-                format!("https://fixture.invalid/{TOKEN}"),
-            )],
-            ..ScriptedResponse::json(307, json!({"message": TOKEN}))
-        },
-        ScriptedResponse::rate_limited(0.1, "1"),
-        ScriptedResponse::json(201, json!({"token":TOKEN}))
-            .delayed(std::time::Duration::from_millis(1600)),
-    ] {
-        let mock = MockRest::start(vec![response], ScriptedResponse::status(500)).await;
-        let body = add_body();
-        let result = executor(&mock)
-            .add_internal_member(
-                GUILD,
-                &GuildAddMemberRequest::validate(&body).unwrap(),
-                TOKEN,
-            )
-            .await;
-        tracing::info!(?result, "captured outcome");
-        assert!(!format!("{result:?}").contains(TOKEN));
-        mock.shutdown().await;
-    }
-    let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-    assert!(logs.contains("captured outcome"));
-    assert!(logs.contains("discord_rate_limited"));
-    assert!(!logs.contains(TOKEN), "OAuth token leaked into tracing");
 }

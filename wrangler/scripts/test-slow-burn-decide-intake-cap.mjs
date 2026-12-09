@@ -1,11 +1,11 @@
 // Acceptance tests (protected): the slow-burn decide driver bounds its exposition read.
 //
 // Contract under test: `slow-burn-decide.mjs` reads its `--exposition`
-// file through a 64 KiB bounded read, matching the ring's existing
+// file through a 128 KiB bounded read, matching the ring's existing
 // 1 MiB bounded load:
-// - an exposition of exactly 65536 bytes decides exactly like its
+// - an exposition of exactly 131072 bytes decides exactly like its
 //   unpadded self (same slow/fast/held/slowCovered verdict and ring);
-// - an exposition of 65537 bytes holds: the driver prints the refused
+// - an exposition of 131073 bytes holds: the driver prints the refused
 //   verdict (`held: true`, no fire, no coverage, caller's ring
 //   untouched) and exits 0, exactly like a Worker-refused scrape.
 //
@@ -32,7 +32,7 @@ import test from 'node:test';
 import { parseAlertScrape } from '../src/metrics-scrape.ts';
 import { metricsLines } from '../test/fixtures/metrics.ts';
 
-const CAP = 64 * 1024;
+const CAP = 128 * 1024;
 const DRIVER = fileURLToPath(new URL('./slow-burn-decide.mjs', import.meta.url));
 const NOW = 1_700_000_000;
 
@@ -93,7 +93,7 @@ function decide(text, ring) {
 
 for (const burning of [true, false]) {
   const mode = burning ? 'fire' : 'clear';
-  test(`exact-64 KiB exposition preserves covered ${mode} semantics`, () => {
+  test(`exact-128 KiB exposition preserves covered ${mode} semantics`, () => {
     const { text, ring } = inputs(burning);
     assert.ok(parseAlertScrape(text), 'positive fixture must be Worker-valid');
     const verdict = decide(padTo(text, CAP), ring);

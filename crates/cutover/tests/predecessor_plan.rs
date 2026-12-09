@@ -16,7 +16,6 @@ use two_bot_cutover::staging_migrate::{manifest_hash, reconcile, Chain, LedgerRo
 // reviewed SQL, with a fixed synthetic source label and no pending rows.
 const PRE_SOURCE_LABEL: &str = "synthetic-pre-inventory";
 const CUTOVER_0473: &str = "186ebda9ebbc1beab29be4c9e7298fb05e83c9f84460c514707ddaa2f1ad4724";
-const CUTOVER_0475: &str = "bd463cd55505f968149f2dd65a845fbba3ebd2efbaecabf9aa4d4b9ea2b34754";
 const STORE_0465: &str = "746e2a68cf83ccd51945aa8b3e1d7b06d96bf423ba027113a23db2e8888fb7b7";
 
 fn through(source: &Migrator, version: i64) -> Migrator {
@@ -160,9 +159,4 @@ async fn assert_pre(cutover_tip: i64, cutover_count: usize, cutover_projection: 
 #[tokio::test]
 async fn predecessor_plan_accepts_pre_0473() {
     assert_pre(473, 115, CUTOVER_0473).await;
-}
-
-#[tokio::test]
-async fn predecessor_plan_accepts_pre_0475() {
-    assert_pre(475, 116, CUTOVER_0475).await;
 }

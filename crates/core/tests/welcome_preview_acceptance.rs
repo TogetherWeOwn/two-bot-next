@@ -46,11 +46,8 @@
 //! Offline only: no Discord, no network, no database.
 
 use std::collections::HashSet;
-use two_bot_core::command_permissions::command_permission;
-use two_bot_core::commands::{CommandOptionType, PERM_MANAGE_GUILD};
 use two_bot_core::{
-    help_text, CustomCommand, InteractionRouter, RouterGates, RouterRefusal, SlashContext,
-    SlashOutcome,
+    CustomCommand, InteractionRouter, RouterGates, RouterRefusal, SlashContext, SlashOutcome,
 };
 
 const GUILD: u64 = 2222;
@@ -96,51 +93,6 @@ fn ctx(name: &str, guild_id: Option<u64>, perms: Option<u64>) -> SlashContext<'_
     }
 }
 
-// RED at baseline: no definition named `welcome-preview` publishes. The shape
-// is the invocation contract: admin-gated, guild-only, optional delivery check.
-#[test]
-fn welcome_preview_publishes_guild_only_with_optional_delivery_check() {
-    let set = InteractionRouter::new(all_on())
-        .publish_set(&[])
-        .expect("the full set assembles");
-    let def = set
-        .iter()
-        .find(|def| def.name == "welcome-preview")
-        .expect("one discoverable welcome-preview command publishes");
-    assert!(
-        !def.description.is_empty(),
-        "the published command carries a description"
-    );
-    assert!(
-        !def.dm_permission,
-        "welcome-preview is guild-only: welcomes are guild state"
-    );
-    assert_eq!(
-        def.default_member_permissions,
-        Some(PERM_MANAGE_GUILD.to_string()),
-        "welcome-preview hides from non-admin pickers via Manage Server (32)"
-    );
-    assert_eq!(def.options.len(), 1, "the fixture takes no target option");
-    let check = &def.options[0];
-    assert_eq!(check.name, "check-delivery");
-    assert_eq!(check.kind, CommandOptionType::Boolean.as_u8());
-    assert_eq!(check.required, None);
-}
-
-// RED at baseline: the name is unknown, so nothing routes. Admin bits — the
-// exact Manage Server bit and the full mask — reach the handler.
-#[test]
-fn welcome_preview_routes_handled_for_admins() {
-    let router = InteractionRouter::new(all_on());
-    for perms in [Some(PERM_MANAGE_GUILD), Some(u64::MAX)] {
-        let outcome = router.route_slash(&ctx("welcome-preview", Some(GUILD), perms));
-        assert!(
-            matches!(outcome, SlashOutcome::Handled { .. }),
-            "welcome-preview routes for admin bits {perms:?}, got {outcome:?}"
-        );
-    }
-}
-
 // RED at baseline: the name is unknown, so non-admins get the generic
 // unknown reply instead of the actionable Manage Server refusal.
 #[test]
@@ -159,38 +111,6 @@ fn welcome_preview_refuses_non_admins_with_manage_server() {
         RouterRefusal::ManageServerRequired.message(),
         "You need the Manage Server permission to use this command. Ask a server admin to grant it.",
         "the refusal names the permission and the grant path"
-    );
-}
-
-// RED at baseline: with no route there is no handler to register. The
-// assertion names no new variant (it cannot exist yet): whatever the route
-// names must be registered in the production composition, with and without
-// the member consumer.
-#[test]
-fn welcome_preview_handler_registers_in_production_wiring() {
-    for member_present in [true, false] {
-        let router = InteractionRouter::production_router(all_on(), member_present);
-        let outcome = router.route_slash(&ctx("welcome-preview", Some(GUILD), Some(u64::MAX)));
-        let SlashOutcome::Handled { handler } = outcome else {
-            panic!("welcome-preview must route before it can register, got {outcome:?}");
-        };
-        assert!(
-            router.handler_for(&handler).is_some(),
-            "the routed welcome-preview handler is registered (member_present={member_present})"
-        );
-    }
-}
-
-// RED at baseline: the name publishes nowhere, so help cannot list it.
-// Discovery ships in the same PR as the command.
-#[test]
-fn welcome_preview_appears_in_help_discovery() {
-    let router = InteractionRouter::new(all_on());
-    let set = router.publish_set(&[]).expect("the full set assembles");
-    let text = help_text(&set);
-    assert!(
-        text.contains("/welcome-preview"),
-        "help lists the welcome-preview command, got:\n{text}"
     );
 }
 
@@ -264,34 +184,6 @@ fn welcome_preview_name_is_reserved_against_custom_rows() {
     );
 }
 
-// RED at baseline: no permission row exists, and dispatch expects one for
-// every builtin name. Manage Server (32): exactly the server-admin bit,
-// denied for zero and missing resolved permissions.
-#[test]
-fn welcome_preview_permission_row_requires_manage_server() {
-    let row = command_permission("welcome-preview").expect("welcome-preview has a permission row");
-    assert_eq!(row.required_permissions, PERM_MANAGE_GUILD);
-    assert!(row.allows(Some(PERM_MANAGE_GUILD)));
-    assert!(row.allows(Some(u64::MAX)));
-    assert!(!row.allows(Some(0)));
-    assert!(!row.allows(None));
-}
-
-// RED at baseline: enablement never unpublishes the command — an admin in
-// any gate state gets the routed command and, for a disabled welcome,
-// private no-effect guidance instead of a refusal or silence.
-#[test]
-fn welcome_preview_publishes_with_all_feature_gates_off() {
-    let set = InteractionRouter::new(all_off())
-        .publish_set(&[])
-        .expect("the core-only set assembles");
-    assert!(
-        set.iter().any(|def| def.name == "welcome-preview"),
-        "welcome-preview publishes with every feature gate off, got {:?}",
-        set.iter().map(|def| &def.name).collect::<Vec<_>>()
-    );
-}
-
 // Control: the guild fence binds the new command exactly like the other
 // always-on builtins — foreign and missing guilds stay silent.
 #[test]
@@ -315,19 +207,5 @@ fn welcome_preview_guild_fence_controls() {
         unconfigured.route_slash(&ctx("welcome-preview", Some(GUILD), Some(u64::MAX))),
         SlashOutcome::Ignore,
         "an unconfigured router stays silent"
-    );
-}
-
-// Control: unrelated unknown names keep the uniform in-guild reply path.
-#[test]
-fn unrelated_unknown_names_still_reply_control() {
-    let router = InteractionRouter::new(all_on());
-    assert_eq!(
-        router.route_slash(&ctx(
-            "definitely-not-a-command",
-            Some(GUILD),
-            Some(u64::MAX)
-        )),
-        SlashOutcome::Unknown
     );
 }

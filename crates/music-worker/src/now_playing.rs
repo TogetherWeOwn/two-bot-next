@@ -6,18 +6,17 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::future::join_all;
 use music_core::{
-    card::{render, Accent, Art, Card, Emoji, Placeholder, QueuePage, Source, Status, Track},
+    card::{render, Accent, Art, Card, Placeholder, QueuePage, Source, Status, Track},
     card_message::retry_create,
-    queue::{LoopMode, Track as Queued},
+    queue::{LiveHint, LoopMode, Track as Queued},
 };
 use music_nntune::{Client, Error};
-use music_worker::playback::AudioQuality;
 use serde_json::{json, Value};
 use tokio::time::{sleep, sleep_until, Instant};
 
@@ -26,7 +25,7 @@ pub struct CardConfig {
     placeholder: Option<Placeholder>,
     channel: Option<NonZeroU64>,
     cover: AtomicBool,
-    assets: Value,
+    assets: HashMap<String, String>,
 }
 
 impl CardConfig {
@@ -44,7 +43,7 @@ impl CardConfig {
         let assets = env("MUSIC_CARD_EMOJIS")
             .and_then(|inventory| serde_json::from_str(&inventory).ok())
             .unwrap_or_default();
-        let cover = AtomicBool::new(env("MUSIC_CARD_ACCENT").as_deref() == Some("cover"));
+        let cover = AtomicBool::new(env("MUSIC_CARD_ACCENT").as_deref() != Some("off"));
         Some(Arc::new(Self {
             marker,
             placeholder,
@@ -54,19 +53,16 @@ impl CardConfig {
         }))
     }
 
-    fn emoji(&self, name: &str) -> Option<Emoji> {
-        let asset = &self.assets[name];
-        let raw = asset["id"].as_str()?;
+    fn emoji(&self, name: &str) -> Option<u64> {
+        let raw = self.assets.get(name)?;
         let id = raw.parse::<NonZeroU64>().ok()?.get();
-        let animated = asset["animated"].as_bool()?;
-        (id.to_string() == raw && animated == (name == "nt_playing"))
-            .then_some(Emoji { id, animated })
+        (id.to_string() == *raw).then_some(id)
     }
 
     pub fn refresh_accent(&self, accent: &HeaderValue) {
         match accent.as_bytes() {
             b"cover" => self.cover.store(true, Ordering::Relaxed),
-            b"state" => self.cover.store(false, Ordering::Relaxed),
+            b"off" => self.cover.store(false, Ordering::Relaxed),
             _ => {}
         }
     }
@@ -75,58 +71,89 @@ impl CardConfig {
         if self.cover.load(Ordering::Relaxed) {
             Accent::Cover
         } else {
-            Accent::State
+            Accent::Off
         }
     }
 }
 
 pub struct View {
-    pub favorites: Option<Option<String>>,
+    pub favorites: Option<Option<u64>>,
+    pub requester: Option<u64>,
+    pub opened_ms: u128,
     pub status: Status,
     pub track: Option<Queued>,
     pub position: Duration,
     pub terminal: bool,
     pub play: u64,
     pub seeks: u64,
-    pub upcoming: Vec<Queued>,
+    pub queue_revision: u64,
+    pub row_edits: u64,
+    /// Unix seconds when a paused session leaves.
+    pub leaves_at: Option<u64>,
+    /// Visible rows with the member who requested each.
+    pub upcoming: Vec<(Queued, Option<u64>)>,
+    /// What each `upcoming` row shows until NNTune can describe it.
+    pub upcoming_live: Vec<Option<LiveHint>>,
+    /// The playing track's live hint, and whether its first audio is still to come.
+    pub live: Option<LiveHint>,
     /// `(page, pages)` while the queue view is open; `upcoming` then holds that page.
     pub queue_page: Option<(usize, usize)>,
     /// Every song waiting, including those beyond the visible `upcoming` rows.
     pub queued: usize,
     pub shuffle: bool,
     pub loop_mode: LoopMode,
-    pub quality: Option<AudioQuality>,
+    /// Whether Previous would be accepted now.
+    pub has_previous: bool,
+    /// The `(recording, milliseconds)` pairs the ended card can restore.
+    pub restore: Vec<(String, u64)>,
 }
 
 impl View {
     fn same_playback(&self, other: &Self) -> bool {
         self.play == other.play
             && self.seeks == other.seeks
+            && self.row_edits == other.row_edits
+            && self.leaves_at == other.leaves_at
             && self.queue_page.map(|(page, _)| page) == other.queue_page.map(|(page, _)| page)
             && self.status == other.status
             && self.track == other.track
             && self.favorites == other.favorites
+            && self.requester == other.requester
             && self.shuffle == other.shuffle
             && self.loop_mode == other.loop_mode
-            && self.quality == other.quality
+            && self.has_previous == other.has_previous
     }
+}
+
+/// A live hint in the shape of NNTune's track row, with only the fields it has.
+fn hint_fields(hint: &LiveHint) -> Value {
+    let mut row = json!({"title": hint.title, "artist": hint.artist});
+    if let Some(art) = &hint.art_url {
+        row["art_url"] = json!(art);
+    }
+    row
 }
 
 fn payload(
     config: &CardConfig,
     view: &View,
     metadata: &HashMap<String, Result<Value, Error>>,
-    year: Option<u16>,
     accent: Accent,
     rev: u64,
-    create: bool,
+    refused: bool,
 ) -> Value {
     let lookup = |track: &Queued| {
         metadata
             .get(&track.recording_mbid)
             .and_then(|row| row.as_ref().ok())
     };
-    let data = view.track.as_ref().and_then(lookup).unwrap_or(&Value::Null);
+    let hinted = view.live.as_ref().map(hint_fields);
+    let data = view
+        .track
+        .as_ref()
+        .and_then(lookup)
+        .or(hinted.as_ref())
+        .unwrap_or(&Value::Null);
     let text = |field: &str| data.get(field).and_then(Value::as_str);
     let art = data.get("art_url").map_or(Art::Absent, |value| {
         Art::Returned(value.as_str().unwrap_or(""))
@@ -134,26 +161,27 @@ fn payload(
     let track = view.track.as_ref().map(|track| Track {
         title: text("title").unwrap_or("Unknown track"),
         artists: text("artist").unwrap_or(""),
-        album: text("release"),
-        year,
         duration: track.duration,
         art,
         cover_dominant_color: text("cover_dominant_color"),
-        source: match &view.favorites {
-            None => Source::Queue,
-            Some(None) => Source::Favorites,
-            Some(Some(name)) => Source::NamedFavorites(name),
+        source: match (view.requester, view.favorites) {
+            (Some(member), _) => Source::Request(member),
+            (_, Some(None)) => Source::Favorites,
+            (_, Some(Some(member))) => Source::NamedFavorites(member),
+            _ => Source::Autoplay,
         },
-    });
-    let ends_at = view.track.as_ref().and_then(|track| {
-        let now = UNIX_EPOCH.elapsed().ok()?;
-        Some(now.as_secs() + track.duration.saturating_sub(view.position).as_secs())
     });
     let upcoming: Vec<_> = view
         .upcoming
         .iter()
-        .map(|track| {
-            let row = lookup(track);
+        .enumerate()
+        .map(|(index, (track, member))| {
+            let hinted = view
+                .upcoming_live
+                .get(index)
+                .and_then(Option::as_ref)
+                .map(hint_fields);
+            let row = lookup(track).or(hinted.as_ref());
             let field = |name| row.and_then(|row| row[name].as_str());
             let mut line = match field("artist").filter(|artist| !artist.is_empty()) {
                 Some(artist) => format!("{} — {artist}", field("title").unwrap_or("Unknown track")),
@@ -163,30 +191,27 @@ fn payload(
                 let seconds = track.duration.as_secs();
                 line += &format!(" · {}:{:02}", seconds / 60, seconds % 60);
             }
-            line
+            (line, *member)
         })
         .collect();
-    let upcoming: Vec<_> = upcoming.iter().map(String::as_str).collect();
-    let quality = view.quality.map_or_else(String::new, |format| {
-        let rate = format!("{:.3}", f64::from(format.sample_rate) / 1000.0);
-        let rate = rate.trim_end_matches('0').trim_end_matches('.');
-        let bits = format
-            .bits
-            .map_or_else(String::new, |bits| format!("{bits}-bit/"));
-        format!(
-            "FLAC {bits}{rate} kHz → Opus {} kbps",
-            format.opus_bitrate / 1000
-        )
-    });
+    let upcoming: Vec<_> = upcoming
+        .iter()
+        .map(|(line, member)| (line.as_str(), *member))
+        .collect();
+    // A refused key keeps its own notice: nothing would play after a button.
+    let ended = view.terminal && !refused;
     let card = Card {
         marker: &config.marker,
         revision: rev,
         status: view.status,
         accent,
         track,
-        ends_at,
+        position: view.position,
+        ended,
+        leaves_at: view.leaves_at,
         channel: config.channel.map(NonZeroU64::get),
         song: view.play,
+        has_previous: view.has_previous,
         more: view.queued.saturating_sub(upcoming.len()),
         up_next: &upcoming,
         queue: view
@@ -194,8 +219,8 @@ fn payload(
             .map(|(page, pages)| QueuePage { page, pages }),
         shuffle: view.shuffle,
         loop_mode: view.loop_mode,
-        resumable: view.track.is_some(),
-        quality: &quality,
+        restorable: !view.restore.is_empty(),
+        refused,
         placeholder: config.placeholder.as_ref(),
         emoji: &|name| config.emoji(name),
     };
@@ -208,14 +233,12 @@ fn payload(
         ..card
     })
     .body;
-    json!({ "marker": config.marker, "create": create && !view.terminal,
-        "fallback": (fallback != rendered.body).then_some(fallback), "body": rendered.body })
-}
-
-fn positive_number(value: &Value) -> Option<u16> {
-    u16::try_from(value.as_u64()?)
-        .ok()
-        .filter(|number| *number > 0)
+    let mut update = json!({ "marker": config.marker, "opened_ms": view.opened_ms,
+        "fallback": (fallback != rendered.body).then_some(fallback), "body": rendered.body });
+    if ended && !view.restore.is_empty() {
+        update["restore"] = json!(view.restore);
+    }
+    update
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -239,6 +262,29 @@ pub fn delivery(status: StatusCode, retry_after: Option<&HeaderValue>) -> Delive
             Delivery::End
         }
         _ => Delivery::Backoff(Duration::from_secs(5)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_well_formed_inventory_id_becomes_an_icon() {
+    let config = |inventory: &'static str| {
+        CardConfig::from_env(&|key| match key {
+            "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
+            "MUSIC_CARD_EMOJIS" => Some(inventory.into()),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let ids = config(r#"{"Play":"1579764554223722597","Pause":"0","Stop":"042"}"#);
+    assert_eq!(ids.emoji("Play"), Some(1579764554223722597));
+    assert_eq!(
+        [ids.emoji("Pause"), ids.emoji("Stop"), ids.emoji("Absent")],
+        [None; 3]
+    );
+    // An inventory that is not a name-to-id map is label-only, never half an icon set.
+    for inventory in [r#"{"Play":"1","Queue":7}"#, "[]", "not json", ""] {
+        assert_eq!(config(inventory).emoji("Play"), None, "{inventory}");
     }
 }
 
@@ -298,11 +344,10 @@ pub async fn publish<F: Future<Output = Delivery>>(
     config: Arc<CardConfig>,
     client: Arc<Client>,
     view: impl Fn() -> Option<View>,
-    send: impl Fn(Value, u64, u64) -> F,
+    send: impl Fn(Value, u64, (u64, (u64, usize))) -> F,
 ) {
     let mut posted: Option<PostedCard> = None;
     let mut metadata = HashMap::new();
-    let mut release = (None, None);
     let mut retry_at = Instant::now();
     let mut retry_delay = CATALOG_RETRY;
     let mut metadata_changed = false;
@@ -310,7 +355,9 @@ pub async fn publish<F: Future<Output = Delivery>>(
     let mut revision = 0u64;
     let mut retry_delivery = false;
     while let Some(mut current) = view() {
-        if first.is_none() && current.track.is_none() {
+        // A refusal before the first card still posts its notice.
+        let refused = current.terminal && client.refused().is_some();
+        if first.is_none() && current.track.is_none() && !refused {
             if current.terminal {
                 return;
             }
@@ -325,7 +372,12 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 continue;
             }
             let retry = Instant::now() >= retry_at;
-            let visible = || current.track.iter().chain(&current.upcoming);
+            let visible = || {
+                current
+                    .track
+                    .iter()
+                    .chain(current.upcoming.iter().map(|(track, _)| track))
+            };
             metadata.retain(|id, row: &mut Result<Value, Error>| {
                 (!retry || !row.as_ref().is_err_and(retryable))
                     && visible().any(|track| &track.recording_mbid == id)
@@ -337,31 +389,10 @@ pub async fn publish<F: Future<Output = Delivery>>(
             }))
             .await;
             metadata_changed |= fetched.iter().any(|(_, row)| row.is_ok());
-            let mut failed = fetched
+            let failed = fetched
                 .iter()
                 .any(|(_, row)| row.as_ref().is_err_and(retryable));
             metadata.extend(fetched);
-            let release_id = current
-                .track
-                .as_ref()
-                .and_then(|track| metadata.get(&track.recording_mbid))
-                .and_then(|row| row.as_ref().ok())
-                .and_then(|row| row["release_mbid"].as_str());
-            if release.0.as_deref() != release_id {
-                release = (None, None);
-                if let Some(id) = release_id.filter(|_| retry) {
-                    match client.release(id).await {
-                        Err(error) if retryable(&error) => failed = true,
-                        result => {
-                            let year = result
-                                .ok()
-                                .and_then(|row| positive_number(&row["release"]["year"]));
-                            release = (Some(id.to_owned()), year);
-                            metadata_changed |= year.is_some();
-                        }
-                    }
-                }
-            }
             if failed {
                 retry_at = Instant::now() + retry_delay;
                 retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
@@ -380,6 +411,9 @@ pub async fn publish<F: Future<Output = Delivery>>(
                     last.needs_prompt_edit(&current, accent)
                         || (now >= last.queue_edit_at
                             && (current.upcoming != last.view.upcoming
+                                // Row buttons only act on the queue they were drawn from.
+                                || (current.queue_page.is_some()
+                                    && current.queue_revision != last.view.queue_revision)
                                 || current.queued != last.view.queued
                                 || metadata_changed))
                 })
@@ -387,10 +421,12 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 revision += 1;
                 let now = now.into_std();
                 let create = posted.is_none() && retry_create(Some(*first.get_or_insert(now)), now);
-                let update = payload(
-                    &config, &current, &metadata, release.1, accent, revision, create,
-                );
-                let delivery = send(update, revision, current.play).await;
+                let mut update = payload(&config, &current, &metadata, accent, revision, refused);
+                // Only the refusal notice creates a card for a terminal view.
+                update["create"] = json!(create && (!current.terminal || refused));
+                let page = current.queue_page.map_or(0, |(page, _)| page);
+                let shown = (current.play, (current.queue_revision, page));
+                let delivery = send(update, revision, shown).await;
                 if current.terminal {
                     return;
                 }
@@ -420,15 +456,69 @@ pub async fn publish<F: Future<Output = Delivery>>(
 }
 
 #[cfg(test)]
-#[test]
-fn placeholder_configuration_still_requires_a_valid_marker() {
-    for marker in [None, Some("short"), Some("ABCDEFGHIJ0123456789")] {
-        assert!(CardConfig::from_env(&|key| match key {
-            "MUSIC_CARD_MARKER" => marker.map(str::to_owned),
-            "MUSIC_PLACEHOLDER_IMAGE_URL" => Some("https://media.example/placeholder".into()),
-            _ => None,
+#[tokio::test(start_paused = true)]
+async fn refusal_before_the_first_card_posts_one_notice_card() {
+    for refused in [true, false] {
+        let config = CardConfig::from_env(&|key| {
+            (key == "MUSIC_CARD_MARKER").then(|| "abcdefghij0123456789".into())
         })
-        .is_none());
+        .unwrap();
+        let status: u16 = if refused { 403 } else { 503 };
+        let client = Client::new("https://api.nntune.com", "ntk_fixture")
+            .unwrap()
+            .with_fixture(move |_| {
+                let response = axum::http::Response::builder().status(status);
+                Ok(reqwest::Response::from(response.body(Vec::new()).unwrap()))
+            });
+        let client = Arc::new(client);
+        let track = Queued {
+            recording_mbid: "10000000-0000-4000-8000-000000000001".into(),
+            duration: Duration::from_secs(1),
+        };
+        let start = music_nntune::Playback::new(client.clone())
+            .advance(&track)
+            .await;
+        assert!(start.is_err());
+        let sent = std::cell::RefCell::new(Vec::new());
+        let view = || View {
+            favorites: None,
+            requester: None,
+            status: Status::Stopped,
+            track: None,
+            position: Duration::ZERO,
+            terminal: true,
+            play: 0,
+            seeks: 0,
+            queue_revision: 0,
+            row_edits: 0,
+            leaves_at: None,
+            restore: Vec::new(),
+            queued: 0,
+            queue_page: None,
+            opened_ms: 0,
+            upcoming: Vec::new(),
+            upcoming_live: Vec::new(),
+            live: None,
+            shuffle: false,
+            loop_mode: LoopMode::Off,
+            has_previous: true,
+        };
+        publish(
+            config,
+            client,
+            || Some(view()),
+            |body, _, _| {
+                sent.borrow_mut().push(body);
+                std::future::ready(Delivery::Delivered)
+            },
+        )
+        .await;
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), usize::from(refused));
+        if let Some(card) = sent.first() {
+            assert_eq!(card["create"], true);
+            assert!(card["body"].to_string().contains(music_core::card::REFUSED));
+        }
     }
 }
 
@@ -458,22 +548,22 @@ async fn playback_edits(
 ) {
     const MBID: &str = "10000000-0000-4000-8000-000000000001";
     const NEXT: &str = "10000000-0000-4000-8000-000000000002";
-    const RELEASE: &str = "10000000-0000-4000-8000-000000000003";
     let cases = [
-        (Status::Playing, "<a:nt_playing:1>", "Pause"),
-        (Status::Playing, "<a:nt_playing:1>", "Pause"),
-        (Status::Paused, "<:nt_playing_still:2>", "Play"),
-        (Status::Playing, "<a:nt_playing:1>", "Pause"),
-        (Status::Stopped, "<:nt_playing_still:2>", "Play"),
+        Status::Playing,
+        Status::Playing,
+        Status::Paused,
+        Status::Playing,
+        Status::Stopped,
     ];
     let config = CardConfig::from_env(&|key| match key {
         "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
         "MUSIC_CHANNEL_ID" => Some("4242".into()),
         "MUSIC_CARD_ACCENT" => Some("cover".into()),
         "MUSIC_PLACEHOLDER_IMAGE_URL" => placeholder.map(str::to_owned),
-        "MUSIC_CARD_EMOJIS" => Some(r#"{"nt_playing":{"id":"1","animated":true},"nt_playing_still":{"id":"2","animated":false}}"#.into()),
+        "MUSIC_CARD_EMOJIS" => Some(r#"{"Pause":"2","LoopSongEnabled":"3"}"#.into()),
         _ => None,
-    }).unwrap();
+    })
+    .unwrap();
     let client = Client::new("https://api.nntune.com", "ntk_fixture")
         .unwrap()
         .with_fixture(move |request| {
@@ -481,8 +571,7 @@ async fn playback_edits(
             let body = match request.url().path() {
                 path if path == format!("/v1/tracks/{MBID}") => {
                     let mut track = json!({
-                        "title": "Fixture", "track_no": 7, "release_mbid": RELEASE,
-                        "cover_dominant_color": "#9090d0",
+                        "title": "Fixture", "cover_dominant_color": "#9090d0",
                     });
                     if let Some(url) = cover {
                         track["art_url"] = json!(url);
@@ -490,10 +579,7 @@ async fn playback_edits(
                     track
                 }
                 path if path == format!("/v1/tracks/{NEXT}") => json!({"title": "Next fixture"}),
-                path => {
-                    assert_eq!(path, format!("/v1/releases/{RELEASE}"));
-                    json!({"release": {"year": 2001}})
-                }
+                path => panic!("unexpected request {path}"),
             };
             Ok(reqwest::Response::from(axum::http::Response::new(
                 body.to_string(),
@@ -505,16 +591,25 @@ async fn playback_edits(
         Arc::new(client),
         || {
             let index = sent.borrow().len();
-            let status = cases[index].0;
+            let status = cases[index];
             let terminal = status == Status::Stopped;
             let updated = index > 0 && !terminal;
             Some(View {
                 favorites: None,
+                requester: Some(123),
+                opened_ms: 0,
                 status,
                 terminal,
-                position: Duration::ZERO,
+                position: Duration::from_secs(34),
                 play: 1,
                 seeks: 0,
+                queue_revision: 0,
+                row_edits: 0,
+                leaves_at: None,
+                restore: terminal
+                    .then(|| (MBID.into(), 60_000))
+                    .into_iter()
+                    .collect(),
                 queued: usize::from(updated),
                 queue_page: None,
                 track: (!terminal).then(|| Queued {
@@ -522,23 +617,26 @@ async fn playback_edits(
                     duration: Duration::from_secs(60),
                 }),
                 upcoming: updated
-                    .then(|| Queued {
-                        recording_mbid: NEXT.into(),
-                        duration: Duration::from_secs(60),
+                    .then(|| {
+                        (
+                            Queued {
+                                recording_mbid: NEXT.into(),
+                                duration: Duration::from_secs(60),
+                            },
+                            Some(456),
+                        )
                     })
                     .into_iter()
                     .collect(),
+                upcoming_live: Vec::new(),
+                live: None,
                 loop_mode: if updated {
                     LoopMode::Track
                 } else {
                     LoopMode::Off
                 },
                 shuffle: updated,
-                quality: updated.then_some(AudioQuality {
-                    bits: Some(24),
-                    sample_rate: 44_100,
-                    opus_bitrate: 96_000,
-                }),
+                has_previous: updated,
             })
         },
         |body, _, _| {
@@ -550,39 +648,45 @@ async fn playback_edits(
     let sent = sent.into_inner();
     assert_eq!(sent.len(), cases.len());
     let first = sent[0]["body"].to_string();
-    assert!(first.contains("2001"));
-    assert!(first.contains("<#4242>") && first.contains("Song `01` in this session"));
+    assert!(
+        first.contains("## Fixture\\n-# 1:00\\n-# `01`・<@123>"),
+        "{first}"
+    );
     assert!(!first.contains("UP NEXT"));
     let updated = sent[1]["body"].to_string();
-    assert!(updated.contains("`02` Next fixture"), "{updated}");
-    let updated_parts = sent[1]["body"]["components"][0]["components"]
-        .as_array()
-        .unwrap();
-    let quality = if expected_image.is_some() {
-        &updated_parts[1]["components"][2]
-    } else {
-        &updated_parts[3]
-    };
-    assert!(quality["content"]
-        .as_str()
-        .unwrap()
-        .ends_with("`FLAC 24-bit/44.1 kHz → Opus 96 kbps`"));
-    for (index, (update, (status, indicator, label))) in sent.iter().zip(cases).enumerate() {
+    assert!(updated.contains("`02`・<@456> Next fixture"), "{updated}");
+    assert!(
+        updated.contains("## <:LoopSongEnabled:3> Fixture"),
+        "{updated}"
+    );
+    for (index, (update, status)) in sent.iter().zip(cases).enumerate() {
         assert_eq!(update["create"], json!(index == 0));
         let body = &update["body"];
         assert_eq!(body["flags"], 1 << 15);
         assert_eq!(body["allowed_mentions"], json!({"parse": []}));
+        if status == Status::Stopped {
+            // The last edit is the ended card, with what it can restore.
+            let ended = body.to_string();
+            assert!(ended.contains(":restore") && ended.contains(":join"));
+            assert_eq!(update["restore"], json!([[MBID, 60_000]]));
+            continue;
+        }
+        assert_eq!(update["restore"], Value::Null);
         let card = &body["components"][0];
         let parts = card["components"].as_array().unwrap();
-        let content = parts[0]["content"].as_str().unwrap();
-        assert!(content.starts_with(indicator));
+        let time = match status {
+            Status::Paused => "-# 0:34 / 1:00",
+            _ => "-# 1:00\\n",
+        };
+        let details = parts
+            .iter()
+            .find(|part| part["type"] == 9 || part["type"] == 10);
+        assert!(details.unwrap().to_string().contains(time));
         let image = parts.iter().find(|part| part["type"] == 9);
-        let stopped = status == Status::Stopped;
-        let image_url = (!stopped).then_some(expected_image).flatten();
-        assert_eq!(image.is_some(), image_url.is_some());
+        assert_eq!(image.is_some(), expected_image.is_some());
         assert_eq!(
             image.and_then(|part| part["accessory"]["media"]["url"].as_str()),
-            image_url
+            expected_image
         );
         let toggle = if status == Status::Playing {
             "pause"
@@ -590,34 +694,30 @@ async fn playback_edits(
             "play"
         };
         let controls: Vec<_> = parts.iter().filter(|part| part["type"] == 1).collect();
-        assert_eq!(controls[0]["components"][1]["label"], label);
-        assert_eq!(controls.len(), if stopped { 2 } else { 3 });
-        let shuffle = controls.last().unwrap()["components"][0]["style"].as_u64();
-        assert_eq!(shuffle, Some(if index > 0 && !stopped { 3 } else { 2 }));
+        assert_eq!(controls.len(), 3);
+        let shuffle = controls[0]["components"][0]["style"].as_u64();
+        assert_eq!(shuffle, Some(if index > 0 { 3 } else { 2 }));
         let marker = update["marker"].as_str().unwrap();
-        let main = ["previous", toggle, "skip", "stop", "queue"];
-        let menu = (!stopped).then_some(&["options"][..]);
-        let layout = [Some(&main[..]), menu]
-            .into_iter()
-            .flatten()
-            .chain([&["shuffle", "favorite", "browse", "settings"][..]]);
+        let layout = [
+            &["shuffle", "previous", toggle, "skip", "queue"][..],
+            &["options"][..],
+            &["playlists", "browse", "settings"][..],
+        ];
         for (row, actions) in controls.iter().zip(layout) {
-            assert_eq!(row["type"], 1);
-            assert_eq!(row["components"].as_array().unwrap().len(), actions.len());
-            for (button, action) in row["components"].as_array().unwrap().iter().zip(actions) {
-                assert_eq!(
-                    button["custom_id"],
-                    format!("twm:{marker}:{}:{action}", index + 1)
-                );
-            }
+            let ids: Vec<_> = row["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|button| button["custom_id"].as_str())
+                .collect();
+            let expected: Vec<_> = actions
+                .iter()
+                .map(|action| format!("twm:{marker}:{}:{action}", index + 1))
+                .collect();
+            assert_eq!(ids, expected);
         }
-        assert!(!update["fallback"].to_string().contains("nt_playing"));
-        let expected = match status {
-            Status::Playing | Status::Paused if cover.is_some() => 0x8282CA,
-            Status::Playing => music_core::card::PLAYING_ACCENT,
-            Status::Paused | Status::Stopped => music_core::card::IDLE_ACCENT,
-        };
-        assert_eq!(card["accent_color"], expected);
+        assert!(!update["fallback"].to_string().contains(r#""emoji""#));
+        assert_eq!(card["accent_color"], 0x9090D0);
     }
 }
 
@@ -666,19 +766,49 @@ mod edit_budget_tests {
     fn playing(upcoming: Option<u8>) -> View {
         View {
             favorites: None,
+            requester: None,
+            opened_ms: 0,
             status: Status::Playing,
             track: Some(track(1)),
             position: Duration::ZERO,
             terminal: false,
             play: 1,
             seeks: 0,
+            queue_revision: 0,
+            row_edits: 0,
+            leaves_at: None,
+            restore: Vec::new(),
             queued: usize::from(upcoming.is_some()),
             queue_page: None,
-            upcoming: upcoming.into_iter().map(track).collect(),
+            upcoming: upcoming.into_iter().map(|id| (track(id), None)).collect(),
+            upcoming_live: Vec::new(),
+            live: None,
             shuffle: false,
             loop_mode: LoopMode::Off,
-            quality: None,
+            has_previous: true,
         }
+    }
+
+    #[test]
+    fn a_live_track_card_falls_back_to_its_hint() {
+        let (config, _) = fixture();
+        let hint = |title: &str| LiveHint {
+            title: title.into(),
+            artist: "Band".into(),
+            release: None,
+            art_url: None,
+        };
+        let mut view = playing(Some(2));
+        view.live = Some(hint("Fresh"));
+        view.upcoming_live = vec![Some(hint("Later"))];
+        let card = |view: &View| {
+            payload(&config, view, &HashMap::new(), Accent::Off, 1, false)["body"].to_string()
+        };
+        let hinted = card(&view);
+        assert!(
+            hinted.contains("Fresh") && hinted.contains("Later"),
+            "{hinted}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -733,7 +863,7 @@ mod edit_budget_tests {
                     return None;
                 }
                 let mut view = playing((millis >= 500).then_some(2));
-                view.favorites = Some((millis < 1_500).then(|| "Requester fixture".to_owned()));
+                view.favorites = Some((millis < 1_500).then_some(7));
                 if millis >= 500 {
                     view.status = Status::Paused;
                 }
@@ -765,9 +895,9 @@ mod edit_budget_tests {
         assert!(sent[0].1.contains(r#""label":"Pause""#));
         assert!(sent[1].1.contains(r#""label":"Play""#));
         assert!(sent[1].1.contains("Queue alpha"));
-        assert!(sent[2].1.contains(r#""style":3"#) && sent[2].1.contains("Current setting"));
-        assert!(sent[2].1.contains("Requester fixture"));
-        assert!(!sent[3].1.contains("Requester fixture"));
+        assert!(sent[2].1.contains(r#""style":3"#) && sent[2].1.contains(r#""value":"loop_off""#));
+        assert!(sent[2].1.contains("<@7>"));
+        assert!(!sent[3].1.contains("<@7>"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -813,13 +943,13 @@ mod edit_budget_tests {
         let (attempt_at, revision, play, rejected) = &sent[1];
         assert_eq!(
             (*attempt_at, *revision, *play),
-            (Duration::from_millis(500), 2, 1)
+            (Duration::from_millis(500), 2, (1, (0, 0)))
         );
         assert!(rejected["body"].to_string().contains("Queue alpha"));
         let (retried_at, revision, play, retried) = &sent[2];
         assert_eq!(
             (*retried_at, *revision, *play),
-            (Duration::from_millis(2_500), 3, 1)
+            (Duration::from_millis(2_500), 3, (1, (0, 0)))
         );
         assert_eq!(retried["create"], json!(false));
         let body = retried["body"].to_string();

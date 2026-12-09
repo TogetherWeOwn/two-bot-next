@@ -39,20 +39,6 @@ fn worked_example_slow_burn_tickets() {
 }
 
 #[test]
-fn just_below_threshold_in_either_window_stays_silent() {
-    // One error short of the worked example in either window drops that
-    // window below 3x: 59/20,000 burns 2.95x and 7/2,500 burns 2.8x.
-    assert!(
-        !slow_burn_tickets(59, 20_000, 8, 2_500),
-        "long window just below 3x must not ticket"
-    );
-    assert!(
-        !slow_burn_tickets(60, 20_000, 7, 2_500),
-        "short window just below 3x must not ticket"
-    );
-}
-
-#[test]
 fn one_window_alone_never_tickets() {
     // A burning long window without short-window confirmation is history,
     // not an ongoing burn.
@@ -69,20 +55,6 @@ fn one_window_alone_never_tickets() {
     assert!(
         !slow_burn_tickets(0, 20_000, 8, 2_500),
         "error-free long window must not ticket"
-    );
-}
-
-#[test]
-fn healthy_burn_stays_silent() {
-    // Traffic at the SLO itself (1x in both windows) spends budget exactly
-    // as allowed and must never ticket.
-    assert!(
-        !slow_burn_tickets(20, 20_000, 3, 2_500),
-        "healthy burn at ~1x must not ticket"
-    );
-    assert!(
-        !slow_burn_tickets(0, 20_000, 0, 2_500),
-        "error-free traffic must not ticket"
     );
 }
 

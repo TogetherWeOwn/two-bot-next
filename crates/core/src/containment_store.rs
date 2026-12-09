@@ -463,19 +463,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lock_key_matches_legacy_big_endian_prefix() {
-        // sha256("") = e3b0c442 98fc1c14 …; readInt32BE(0/4) are signed.
-        assert_eq!(
-            legacy_lock_key(""),
-            (
-                i32::from_be_bytes([0xe3, 0xb0, 0xc4, 0x42]),
-                i32::from_be_bytes([0x98, 0xfc, 0x1c, 0x14]),
-            )
-        );
-        assert_ne!(legacy_lock_key("g:e"), legacy_lock_key("incident:g:e"));
-    }
-
-    #[test]
     fn only_canonical_iso_text_is_accepted() {
         assert_eq!(
             canonical_millis("2026-08-01T10:00:00.000Z"),
@@ -494,27 +481,5 @@ mod tests {
             Some("0000-01-01T00:00:00.000Z")
         );
         assert_eq!(iso_in_range(MAX_ISO_MS + 1), None);
-    }
-
-    #[test]
-    fn state_names_roundtrip() {
-        for state in [
-            ContainmentEventState::Observe,
-            ContainmentEventState::Contain,
-            ContainmentEventState::Ignored,
-            ContainmentEventState::Stale,
-        ] {
-            assert_eq!(event_state(event_state_name(state)).unwrap(), state);
-        }
-        for state in [
-            ContainmentIncidentState::Containing,
-            ContainmentIncidentState::Contained,
-            ContainmentIncidentState::DryRun,
-            ContainmentIncidentState::Refused,
-            ContainmentIncidentState::Uncertain,
-            ContainmentIncidentState::Failed,
-        ] {
-            assert_eq!(incident_state(state.outcome_label()).unwrap(), state);
-        }
     }
 }

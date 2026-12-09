@@ -116,7 +116,6 @@ async fn playable_track(client: &Client, recording_mbid: &str) -> Option<Track> 
 struct Confirmed {
     attempt_id: String,
     show_name: bool,
-    display_name: Option<String>,
 }
 
 pub(super) async fn decode<T: DeserializeOwned>(
@@ -301,11 +300,9 @@ impl Shared {
         .flatten();
         let (status, confirmed) = response.unwrap_or((StatusCode::CONFLICT, None));
         let confirmed = confirmed.filter(|body| body.attempt_id == attempt_id);
-        let result = self.lock()?.finish_pick(
-            &attempt_id,
-            confirmed.as_ref().map(|body| body.show_name),
-            confirmed.and_then(|body| body.display_name),
-        );
+        let result = self
+            .lock()?
+            .finish_pick(&attempt_id, confirmed.as_ref().map(|body| body.show_name));
         self.settled.notify_waiters();
         if status == StatusCode::UNPROCESSABLE_ENTITY {
             return Err(status);

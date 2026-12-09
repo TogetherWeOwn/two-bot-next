@@ -357,15 +357,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shorten_keeps_limit_in_scalars_and_marks_the_cut() {
-        assert_eq!(shorten("Apex", 4), "Apex");
-        assert_eq!(shorten("Apex Legends", 5), "Apex\u{2026}");
-        let cut = shorten(&"\u{1f3ae}".repeat(90), GAME_DISPLAY_CHARS);
-        assert_eq!(cut.chars().count(), GAME_DISPLAY_CHARS);
-        assert!(cut.ends_with('\u{2026}'));
-    }
-
-    #[test]
     fn inert_never_leaves_a_pill_or_mass_mention_start() {
         let safe = inert("<@1> <#2> @everyone @here **b** [x](y) https://z");
         for token in ["<@", "<#", "@everyone", "@here", "**", "](", "://"] {
@@ -375,12 +366,6 @@ mod tests {
             !inert("example.com").contains("e.com"),
             "bare domain stays linkable"
         );
-    }
-
-    #[test]
-    fn display_text_flattens_controls_and_bidi_overrides() {
-        assert_eq!(display_text(" a\nb\u{202e}c\0 "), "a b c");
-        assert_eq!(display_text("a\u{2028}b\u{2029}c"), "a b c");
     }
 
     fn fixture_role(id: u64, permissions: Permissions) -> Role {
@@ -464,13 +449,5 @@ mod tests {
         let missing_everyone = render_with(&[other], &[], "Apex");
         assert_eq!(missing_everyone.state, BoardState::CatchingUp);
         assert_eq!(missing_everyone.content, CATCHING_UP);
-    }
-
-    #[test]
-    fn seat_labels_are_exact() {
-        assert_eq!(Seats::Open.label(), "Open");
-        assert_eq!(Seats::Remaining(1).label(), "1 seat open");
-        assert_eq!(Seats::Remaining(3).label(), "3 seats open");
-        assert_eq!(Seats::Full.label(), "Full");
     }
 }

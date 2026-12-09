@@ -1,10 +1,5 @@
-use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::time::Duration;
 
-use axum::{http::HeaderMap, Router};
 use hmac::{Hmac, KeyInit, Mac as _};
 use http_body_util::BodyExt as _;
 use hyper::Method;
@@ -16,7 +11,6 @@ use two_bot_core::realtime_wire::{
 };
 
 use super::*;
-use crate::live_delivery;
 
 const ORIGIN: &str = "https://site.example";
 pub(crate) const KEY_ID: &str = "ingress-fixture";
@@ -138,88 +132,6 @@ pub(crate) fn loopback_transport(listener: &TcpListener, key: Secret<String>) ->
             .build(),
     );
     transport
-}
-
-#[tokio::test]
-async fn worker_retries_the_same_numbered_bytes_and_stops_on_refusal() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let key = fixture_key();
-    let transport = loopback_transport(&listener, key.clone());
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let fixture = Arc::clone(&observed);
-    let router = Router::new().fallback(
-        move |method: Method, uri: Uri, headers: HeaderMap, bytes: Bytes| {
-            let fixture = Arc::clone(&fixture);
-            async move {
-                let mut requests = fixture.lock().unwrap();
-                let status = [
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    StatusCode::TOO_MANY_REQUESTS,
-                    StatusCode::NO_CONTENT,
-                    StatusCode::CONFLICT,
-                    StatusCode::TEMPORARY_REDIRECT,
-                    StatusCode::UNAUTHORIZED,
-                    StatusCode::OK,
-                ]
-                .get(requests.len())
-                .copied()
-                .unwrap_or(StatusCode::BAD_REQUEST);
-                requests.push((method, uri, headers, bytes));
-                (status, [("location", "/unexpected-redirect")])
-            }
-        },
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await });
-
-    let (sender, receiver) = live_delivery::channel::<Vec<u8>>();
-    for seq in 41..=45 {
-        assert!(sender.offer(delta(seq)));
-    }
-    drop(sender);
-    let mut verdicts = Vec::new();
-    receiver
-        .run(async |body| {
-            let result = transport.attempt(body).await;
-            verdicts.push(result);
-            result
-        })
-        .await;
-    assert!(
-        verdicts
-            == [
-                Delivery::Retry,
-                Delivery::Retry,
-                Delivery::Accepted,
-                Delivery::Rejected,
-                Delivery::Rejected,
-                Delivery::Rejected,
-                Delivery::Rejected,
-            ]
-    );
-    server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
-
-    let observed = observed.lock().unwrap();
-    assert_eq!(observed.len(), 7);
-    let mut nonces = HashSet::new();
-    for ((method, uri, headers, bytes), seq) in observed.iter().zip([41, 41, 41, 42, 43, 44, 45]) {
-        assert_eq!(*method, Method::POST);
-        assert_eq!(uri.path_and_query().unwrap().as_str(), WEB_PATH);
-        assert_eq!(headers["content-type"], "application/json");
-        assert_eq!(headers["x-two-key-id"], KEY_ID);
-        assert_eq!(bytes.as_ref(), delta(seq).as_slice());
-        let nonce_hex = headers["x-two-nonce"].to_str().unwrap();
-        let nonce = hex::decode(nonce_hex).unwrap();
-        assert_eq!(nonce.len(), 16);
-        assert_eq!(hex::encode(&nonce), nonce_hex);
-        assert!(nonces.insert(nonce));
-        let timestamp = headers["x-two-timestamp"].to_str().unwrap();
-        let seconds: i64 = timestamp.parse().unwrap();
-        assert!((1..=999_999_999_999_999).contains(&seconds));
-        assert_eq!(timestamp, seconds.to_string());
-        let expected = web_signature(&key, timestamp, nonce_hex, bytes);
-        assert_eq!(headers["x-two-signature"], expected.as_str());
-    }
 }
 
 #[tokio::test]

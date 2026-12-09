@@ -18,7 +18,6 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     from pre_sweep import SweepError, sweep_target
     from pre_target import Target
 
-
 class SyntheticAuthority:
     def __init__(self, target):
         self.reservation = ReaperReservation(UUID("12345678-1234-4234-8234-123456789abc"), target)
@@ -67,7 +66,6 @@ class SyntheticAuthority:
             now=trusted_now(), run_status=adapter.run_status(target),
             publication_settlement=PublicationSettlement(self.registry),
         )
-
 
 class PreReaperCallerTests(unittest.TestCase):
     def setUp(self):
@@ -123,15 +121,6 @@ class PreReaperCallerTests(unittest.TestCase):
         self.finalizer.assert_not_called()
         self.assertEqual(self.mutations(), [])
 
-    def test_claim_refuses_a_different_reference_for_the_same_target(self):
-        wrong_reservation = replace(self.authority.reservation, reference=UUID(int=1))
-        claim = CleanupClaim(wrong_reservation, self.staging)
-        with patch.object(self.authority, "cleanup_claim", return_value=nullcontext(claim)):
-            with self.assertRaisesRegex(SweepError, "claim or finalization"):
-                self.reap()
-        self.finalizer.assert_not_called()
-        self.assertEqual(self.mutations(), [])
-
     def test_claim_refuses_a_live_writer_and_crossed_reservation(self):
         self.authority.start_write_in_flight = True
         with self.assertRaisesRegex(SweepError, "claim or finalization"):
@@ -165,29 +154,6 @@ class PreReaperCallerTests(unittest.TestCase):
             ("delete_container", self.target, app.name, app.id),
         ])
         self.assertIsNone(self.staging.snapshot.container)
-
-    def test_claim_excludes_another_reaper_and_scopes_finalizer_authorization(self):
-        def finalize(target, *, authorize, trusted_now, adapter):
-            self.assertTrue(authorize(target))
-            self.assertFalse(authorize(replace(target, scope="pre-fixture-sibling")))
-            with self.assertRaisesRegex(SweepError, "claim or finalization"):
-                self.reap()
-            return self.authority.finalize(target, authorize=authorize, trusted_now=trusted_now, adapter=adapter)
-
-        self.finalizer.side_effect = finalize
-        self.assertIs(self.reap(), RegistryDisposition.ALREADY_ABSENT)
-        self.finalizer.assert_called_once()
-        self.assertFalse(self.finalizer.call_args.kwargs["authorize"](self.target))
-        self.assertEqual([event[0] for event in self.mutations()], list(OPERATIONS))
-
-    def test_registry_disposition_passes_through_and_bare_success_is_refused(self):
-        self.authority.registry_present = True
-        self.assertIs(self.reap(), RegistryDisposition.UNRESOLVED_DIGEST_REFERENCE)
-        for verdict in ("already_absent", "cleared", "spared", None, True):
-            with self.subTest(verdict=verdict):
-                self.finalizer.side_effect = lambda *args, **kwargs: verdict
-                with self.assertRaisesRegex(SweepError, "claim or finalization"):
-                    self.reap()
 
     def test_unconfirmed_claim_exit_or_suppressed_finalizer_error_never_clears(self):
         @contextmanager

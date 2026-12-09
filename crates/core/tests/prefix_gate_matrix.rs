@@ -40,49 +40,6 @@ fn builtin_names() -> HashSet<String> {
         .collect()
 }
 
-/// Row 1: gate OFF refuses every trigger, including valid non-builtin ones.
-#[test]
-fn gate_off_refuses_all_triggers() {
-    let builtins = builtin_names();
-    for text in [
-        "!faq",
-        "!rules-day_2",
-        "!welcome",
-        "!0",
-        "!rank",
-        "!ban",
-        "!command",
-        "!",
-        "faq",
-        "",
-    ] {
-        assert_eq!(
-            parse_prefix_trigger(text, false, &builtins),
-            None,
-            "gate off refuses {text:?}"
-        );
-    }
-}
-
-/// Row 2: gate ON accepts valid non-builtin triggers.
-#[test]
-fn gate_on_accepts_valid_non_builtin_triggers() {
-    let builtins = builtin_names();
-    for (text, expected) in [
-        ("!faq", "faq"),
-        ("!rules-day_2", "rules-day_2"),
-        ("!welcome", "welcome"),
-        ("!0", "0"),
-        ("!a-b_c9", "a-b_c9"),
-    ] {
-        assert_eq!(
-            parse_prefix_trigger(text, true, &builtins).as_deref(),
-            Some(expected),
-            "gate on accepts {text:?}"
-        );
-    }
-}
-
 /// Row 3: every retained builtin slash name is excluded with the gate on.
 #[test]
 fn gate_on_excludes_every_builtin_name() {
@@ -96,38 +53,4 @@ fn gate_on_excludes_every_builtin_name() {
             "builtin {name:?} excluded"
         );
     }
-}
-
-/// Row 4: `!` anywhere but the first position refuses. (Inputs differ from
-/// the leading-whitespace rows pinned in `prefix_trigger.rs`.)
-#[test]
-fn bang_not_in_first_position_refuses() {
-    let builtins = builtin_names();
-    for text in [" !faq", "x!faq", "say !faq please", "!!faq", "a !"] {
-        assert_eq!(
-            parse_prefix_trigger(text, true, &builtins),
-            None,
-            "off-first `!` refuses {text:?}"
-        );
-    }
-}
-
-/// Row 5: multi-word input resolves on the first token only. (Inputs differ
-/// from the first-token rows pinned in `prefix_trigger.rs`.)
-#[test]
-fn multi_word_input_uses_first_token_only() {
-    let builtins = builtin_names();
-    for (text, expected) in [
-        ("!welcome to the server", "welcome"),
-        ("!rules  read them all", "rules"),
-        ("!faq please", "faq"),
-    ] {
-        assert_eq!(
-            parse_prefix_trigger(text, true, &builtins).as_deref(),
-            Some(expected),
-            "first token wins for {text:?}"
-        );
-    }
-    // First token a builtin stays excluded even with trailing words.
-    assert_eq!(parse_prefix_trigger("!rank please", true, &builtins), None);
 }

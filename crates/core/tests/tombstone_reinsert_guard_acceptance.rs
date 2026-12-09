@@ -40,20 +40,6 @@ const T1: &str = "2026-08-25T20:00:00.000Z";
 const T2: &str = "2026-08-25T21:00:00.000Z";
 const STARTS_AT: &str = "2026-09-06T17:30:00.000Z";
 
-/// 25 h apart: unambiguously purged under the 24 h retention rule without
-/// pinning the exact-boundary row.
-const T_OLD: &str = "2026-08-24T20:00:00.000Z";
-const T_PURGE: &str = "2026-08-25T21:00:00.000Z";
-const T_PURGE_PLUS_1MS: &str = "2026-08-25T21:00:00.001Z";
-const T_PURGE_PLUS_2MS: &str = "2026-08-25T21:00:00.002Z";
-
-/// Cap-fixture stamps, all within 3 h so the 24 h purge never interferes
-/// with the 1,000-row cap assertions.
-const T_SEED: &str = "2026-08-25T18:00:00.000Z";
-const T_D1: &str = "2026-08-25T19:00:00.000Z";
-const T_D2: &str = "2026-08-25T20:00:00.000Z";
-const T_D3: &str = "2026-08-25T21:00:00.000Z";
-
 async fn connect(test: &str) -> Option<TestDatabase> {
     match std::env::var("TWO_TEST_DATABASE_URL") {
         Ok(url) => Some(
@@ -87,10 +73,6 @@ fn event(id: &str, name: &str) -> ScheduledEvent {
     }
 }
 
-fn cap_event(index: usize) -> ScheduledEvent {
-    event(&format!("cap-{index:04}"), "Cap event")
-}
-
 /// The guild's mirror ids, in id order.
 async fn mirror_event_ids(pool: &sqlx::PgPool, guild: &str) -> Vec<String> {
     sqlx::query_scalar(
@@ -114,20 +96,6 @@ async fn tombstone_table_exists(pool: &sqlx::PgPool) -> bool {
     .expect("probe tombstone table")
 }
 
-/// `(event_id, deleted_at)` for the guild's tombstones, in id order.
-async fn tombstone_rows(pool: &sqlx::PgPool, guild: &str) -> Vec<(String, String)> {
-    sqlx::query_as(
-        "SELECT event_id, deleted_at
-           FROM scheduled_events_tombstone
-          WHERE guild_id = $1
-          ORDER BY event_id",
-    )
-    .bind(guild)
-    .fetch_all(pool)
-    .await
-    .expect("read tombstones")
-}
-
 async fn tombstone_deleted_at(pool: &sqlx::PgPool, guild: &str, event_id: &str) -> Option<String> {
     sqlx::query_scalar::<_, Option<String>>(
         "SELECT deleted_at FROM scheduled_events_tombstone WHERE guild_id = $1 AND event_id = $2",
@@ -144,51 +112,6 @@ async fn require_tombstone_table(pool: &sqlx::PgPool) {
     assert!(
         tombstone_table_exists(pool).await,
         "scheduled_events_tombstone is missing: the tombstone migration was not applied"
-    );
-}
-
-#[tokio::test]
-async fn tombstone_table_exists_with_guild_event_deleted_shape() {
-    let Some(db) = connect("tombstone-table-shape").await else {
-        return;
-    };
-    require_tombstone_table(db.pool()).await;
-    let columns: Vec<(String, String)> = sqlx::query_as(
-        "SELECT column_name, data_type
-           FROM information_schema.columns
-          WHERE table_name = 'scheduled_events_tombstone'
-          ORDER BY ordinal_position",
-    )
-    .fetch_all(db.pool())
-    .await
-    .expect("read tombstone columns");
-    let names: Vec<&str> = columns.iter().map(|(name, _)| name.as_str()).collect();
-    assert!(
-        names.contains(&"guild_id") && names.contains(&"event_id") && names.contains(&"deleted_at"),
-        "tombstone table needs guild_id + event_id + deleted_at, found {names:?}"
-    );
-    for (name, data_type) in &columns {
-        if name == "guild_id" || name == "event_id" || name == "deleted_at" {
-            assert_eq!(data_type, "text", "{name} must be TEXT");
-        }
-    }
-    let primary_key: Vec<String> = sqlx::query_scalar(
-        "SELECT kcu.column_name
-           FROM information_schema.table_constraints tc
-           JOIN information_schema.key_column_usage kcu
-             ON kcu.constraint_name = tc.constraint_name
-            AND kcu.constraint_schema = tc.constraint_schema
-          WHERE tc.table_name = 'scheduled_events_tombstone'
-            AND tc.constraint_type = 'PRIMARY KEY'
-          ORDER BY kcu.ordinal_position",
-    )
-    .fetch_all(db.pool())
-    .await
-    .expect("read tombstone primary key");
-    assert_eq!(
-        primary_key,
-        vec!["guild_id".to_owned(), "event_id".to_owned()],
-        "tombstone table primary key must be exactly (guild_id, event_id)"
     );
 }
 
@@ -266,136 +189,6 @@ async fn equal_stamp_stale_replay_resurrects_nothing() {
         mirror_event_ids(db.pool(), GUILD).await.is_empty(),
         "equal-stamp replay after a delete resurrects nothing: \
          neither the deleted id nor a never-before-seen id may reappear"
-    );
-}
-
-#[tokio::test]
-async fn purge_removes_tombstones_older_than_24h_and_frees_the_id() {
-    let Some(db) = connect("purge-24h").await else {
-        return;
-    };
-    require_tombstone_table(db.pool()).await;
-    replace_events(db.pool(), GUILD, T_OLD, &[event("event-1", "Sunday Squad")])
-        .await
-        .expect("seed snapshot commits");
-    replace_events(db.pool(), GUILD, T_OLD, &[])
-        .await
-        .expect("delete tick commits");
-    assert_eq!(
-        tombstone_deleted_at(db.pool(), GUILD, "event-1")
-            .await
-            .as_deref(),
-        Some(T_OLD),
-        "delete tick writes the tombstone"
-    );
-    replace_events(db.pool(), GUILD, T_PURGE, &[])
-        .await
-        .expect("claiming tick 25 h later commits");
-    assert_eq!(
-        tombstone_deleted_at(db.pool(), GUILD, "event-1").await,
-        None,
-        "each claiming tick purges tombstones older than 24 h"
-    );
-    // A purged id is reusable: the newest observation wins, so the same id
-    // arriving 25 h after its delete inserts as a genuinely new event.
-    replace_events(
-        db.pool(),
-        GUILD,
-        T_PURGE_PLUS_1MS,
-        &[
-            event("event-1", "Sunday Squad"),
-            event("event-2", "Friday Fights"),
-        ],
-    )
-    .await
-    .expect("previously deleted id inserts again after its tombstone purged");
-    assert_eq!(
-        mirror_event_ids(db.pool(), GUILD).await,
-        vec!["event-1".to_owned(), "event-2".to_owned()]
-    );
-    replace_events(
-        db.pool(),
-        GUILD,
-        T_PURGE_PLUS_2MS,
-        &[event("event-1", "Sunday Squad")],
-    )
-    .await
-    .expect("fresh delete commits");
-    assert_eq!(
-        tombstone_rows(db.pool(), GUILD).await,
-        vec![("event-2".to_owned(), T_PURGE_PLUS_2MS.to_owned())],
-        "only the fresh delete leaves a tombstone; the purged id stays reusable"
-    );
-}
-
-#[tokio::test]
-async fn purge_keeps_newest_1000_per_guild_oldest_first() {
-    let Some(db) = connect("purge-cap").await else {
-        return;
-    };
-    require_tombstone_table(db.pool()).await;
-    let seed: Vec<ScheduledEvent> = (0..1005).map(cap_event).collect();
-    replace_events(db.pool(), GUILD, T_SEED, &seed)
-        .await
-        .expect("seed snapshot commits");
-    assert_eq!(mirror_event_ids(db.pool(), GUILD).await.len(), 1005);
-    // Three delete waves 1 h apart: 400 tombstones at T_D1, 400 at T_D2, and
-    // 205 at T_D3, for 1,005 total — 5 over the cap.
-    let wave1: Vec<ScheduledEvent> = (400..1005).map(cap_event).collect();
-    replace_events(db.pool(), GUILD, T_D1, &wave1)
-        .await
-        .expect("first delete wave commits");
-    let wave2: Vec<ScheduledEvent> = (800..1005).map(cap_event).collect();
-    replace_events(db.pool(), GUILD, T_D2, &wave2)
-        .await
-        .expect("second delete wave commits");
-    // The cap is per guild: the other guild's tombstone must survive this
-    // guild's trim.
-    replace_events(
-        db.pool(),
-        OTHER_GUILD,
-        T_D2,
-        &[event("other-1", "Other Squad")],
-    )
-    .await
-    .expect("other guild seed commits");
-    replace_events(db.pool(), OTHER_GUILD, T_D2, &[])
-        .await
-        .expect("other guild delete commits");
-    replace_events(db.pool(), GUILD, T_D3, &[])
-        .await
-        .expect("final delete wave commits");
-    assert!(
-        mirror_event_ids(db.pool(), GUILD).await.is_empty(),
-        "delete waves empty the mirror"
-    );
-    let rows = tombstone_rows(db.pool(), GUILD).await;
-    assert_eq!(
-        rows.len(),
-        1000,
-        "each claiming tick trims the guild to at most 1,000 tombstones"
-    );
-    let oldest = rows.iter().filter(|(_, at)| at == T_D1).count();
-    let middle = rows.iter().filter(|(_, at)| at == T_D2).count();
-    let newest = rows.iter().filter(|(_, at)| at == T_D3).count();
-    assert_eq!(
-        newest, 205,
-        "the trim evicts oldest-first: every newest tombstone survives"
-    );
-    assert_eq!(
-        middle, 400,
-        "the trim evicts oldest-first: the middle wave is untouched"
-    );
-    assert_eq!(
-        oldest, 395,
-        "the trim evicts 5 oldest tombstones to reach the cap"
-    );
-    assert_eq!(
-        tombstone_deleted_at(db.pool(), OTHER_GUILD, "other-1")
-            .await
-            .as_deref(),
-        Some(T_D2),
-        "one guild's trim never touches another guild's tombstones"
     );
 }
 

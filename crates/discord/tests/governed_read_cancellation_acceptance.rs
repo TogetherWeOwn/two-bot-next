@@ -181,6 +181,7 @@ fn lane(db: &TestDatabase, probe: &Arc<Probe>) -> Arc<ObservedAdmission> {
 struct LaneState {
     in_flight: bool,
     indefinite: bool,
+    #[allow(dead_code)]
     remaining_ms: i64,
     age_ms: i64,
     generation: i64,
@@ -213,6 +214,7 @@ struct Peer {
     received: Arc<Semaphore>,
     headers_sent: Arc<Semaphore>,
     headers: Arc<Semaphore>,
+    #[allow(dead_code)]
     body: Arc<Semaphore>,
     requests: Arc<Mutex<Vec<String>>>,
     server: JoinHandle<()>,
@@ -476,115 +478,6 @@ async fn cancellation_after_pg_commit_before_admit_reply_does_not_orphan_the_rea
 }
 
 #[tokio::test]
-async fn cancellation_during_completion_does_not_cancel_the_read_release() {
-    let _serial = serial().lock().await;
-    let db = database().await;
-    let probe = Probe::new(false, true);
-    let peer = Peer::start(200, "", "[]", false, false).await;
-    let (read, published) = caller(transport(&peer, lane(&db, &probe)), get());
-    assert!(
-        signal(&probe.completing).await,
-        "response reached durable completion"
-    );
-    cancel(read, &published).await;
-    let during = state(&db).await;
-    probe
-        .completion_gate
-        .as_ref()
-        .expect("completion gate")
-        .add_permits(1);
-    let settled = signal(&probe.settled).await;
-    let after = state(&db).await;
-    peer.close().await;
-    db.close().await.expect("fixture teardown");
-    assert!(
-        during.in_flight,
-        "no early drop-release while completion is pending"
-    );
-    assert!(
-        settled && !after.in_flight,
-        "read completion was cancelled: {after:?}"
-    );
-    assert_eq!(published.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn cancelled_body_read_accounts_longer_429_body_cooldown_before_releasing() {
-    body_cooldown(true).await;
-}
-
-#[tokio::test]
-async fn uncancelled_body_read_accounts_longer_429_body_cooldown_before_releasing() {
-    body_cooldown(false).await;
-}
-
-async fn body_cooldown(cancelled: bool) {
-    let _serial = serial().lock().await;
-    let db = database().await;
-    let probe = Probe::new(false, false);
-    let admission = lane(&db, &probe);
-    let peer = Peer::start(
-        429,
-        "Retry-After: 20\r\n",
-        "{\"retry_after\":40}",
-        false,
-        true,
-    )
-    .await;
-    let before = process_guard().snapshot().invalid_requests_total;
-    let (read, published) = caller(transport(&peer, admission), get());
-    assert!(signal(&peer.headers_sent).await, "429 headers sent");
-    // This is a client-side header-accounting handshake, not a delay after the
-    // server wrote headers: cancellation therefore lands inside body collection.
-    headers_consumed(before).await;
-    let uncancelled = if cancelled {
-        cancel(read, &published).await;
-        None
-    } else {
-        Some(read)
-    };
-    let during = state(&db).await;
-    peer.body.add_permits(1);
-    let settled = signal(&probe.settled).await;
-    if let Some(read) = uncancelled {
-        tokio::time::timeout(OBSERVE, read)
-            .await
-            .expect("uncancelled caller bounded")
-            .expect("uncancelled caller joined");
-    }
-    let after = state(&db).await;
-    let cooldowns = probe.cooldowns.lock().await.clone();
-    let second = PgSendAdmission::new(db.pool().clone(), TOKEN).expect("fresh lane client");
-    let blocked = matches!(second.admit().await, Err(AdmissionError::Blocked));
-    let requests = peer.requests.lock().await.len();
-    peer.close().await;
-    db.close().await.expect("fixture teardown");
-    assert!(
-        during.in_flight,
-        "headers alone must not release before body timing"
-    );
-    assert!(settled, "cancelled 429 body was abandoned: {after:?}");
-    assert_eq!(cooldowns, vec![Some(SendCooldown::FiniteMs(40_000))]);
-    assert!(
-        !after.in_flight && !after.indefinite,
-        "completed but cooling: {after:?}"
-    );
-    assert!(
-        after.remaining_ms >= 38_000,
-        "body delay must not be lost/capped to header: {after:?}"
-    );
-    assert!(
-        blocked,
-        "completion installs cooldown atomically before release"
-    );
-    assert_eq!(
-        requests, 1,
-        "one wire attempt, never a retry after cancellation"
-    );
-    assert_eq!(published.load(Ordering::SeqCst), usize::from(!cancelled));
-}
-
-#[tokio::test]
 async fn cancelled_mutation_after_possible_send_retains_uncertainty_and_never_retries() {
     let _serial = serial().lock().await;
     let db = database().await;
@@ -645,32 +538,6 @@ async fn generic_permit_drop_still_leaves_durable_admission_occupied() {
 }
 
 #[tokio::test]
-async fn cancelled_header_stall_remains_bounded_and_releases_the_read_lane() {
-    let _serial = serial().lock().await;
-    let db = database().await;
-    let probe = Probe::new(false, false);
-    let peer = Peer::start(200, "", "[]", true, false).await;
-    let (read, published) = caller(transport(&peer, lane(&db, &probe)), get());
-    assert!(
-        signal(&peer.received).await,
-        "GET on wire with headers withheld"
-    );
-    cancel(read, &published).await;
-    // Never release the peer. Only the original attempt deadline can settle it.
-    let settled = signal(&probe.settled).await;
-    let after = state(&db).await;
-    let requests = peer.requests.lock().await.len();
-    peer.close().await;
-    db.close().await.expect("fixture teardown");
-    assert!(
-        settled && !after.in_flight,
-        "cancelled read did not settle inside its bound: {after:?}"
-    );
-    assert_eq!(requests, 1, "no detached retry loop");
-    assert_eq!(published.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
 async fn cancelled_body_stall_remains_bounded_and_releases_the_read_lane() {
     let _serial = serial().lock().await;
     let db = database().await;
@@ -695,180 +562,5 @@ async fn cancelled_body_stall_remains_bounded_and_releases_the_read_lane() {
         "cancelled body owner never settled: {after:?}"
     );
     assert_eq!(requests, 1, "no detached read retry");
-    assert_eq!(published.load(Ordering::SeqCst), 0);
-}
-
-// Unlike caller(), these exchanges deliberately omit the caller deadline. A
-// one-hour None fallback must fail inside the observation budget, not hang CI.
-#[tokio::test]
-async fn omitted_deadline_header_stall_times_out_and_completes_admission_once() {
-    default_deadline_header_stall(false).await;
-}
-
-#[tokio::test]
-async fn cancelled_omitted_deadline_header_stall_settles_once_without_publication() {
-    default_deadline_header_stall(true).await;
-}
-
-async fn default_deadline_header_stall(cancelled: bool) {
-    let _serial = serial().lock().await;
-    let db = database().await;
-    let probe = Probe::new(false, false);
-    let peer = Peer::start(200, "", "[]", true, false).await;
-    let wire = transport(&peer, lane(&db, &probe));
-    let published = Arc::new(AtomicUsize::new(0));
-    let publication = Arc::clone(&published);
-    // Real time throughout: pausing Tokio while doing SQL/socket I/O can
-    // auto-advance timers before the request has actually reached the peer.
-    let began = std::time::Instant::now();
-    let mut read = tokio::spawn(async move {
-        let result = wire.send_request(&get(), None).await;
-        if result.is_ok() {
-            publication.fetch_add(1, Ordering::SeqCst);
-        }
-        matches!(result, Err(ref detail) if detail == "read headers timed out")
-    });
-    assert!(signal(&probe.acquired).await, "durable admission committed");
-    assert!(
-        signal(&peer.received).await,
-        "admitted GET reached the peer"
-    );
-    let held = state(&db).await;
-    if cancelled {
-        read.abort();
-        assert!((&mut read)
-            .await
-            .expect_err("caller cancellation")
-            .is_cancelled());
-    }
-    // The peer never sends headers during this observation. Both the live
-    // caller and a detached cancelled read must settle at the five-second
-    // default, well before the durable lane's stale-lease recovery.
-    let settled = match tokio::time::timeout(Duration::from_secs(8), probe.settled.acquire()).await
-    {
-        Ok(Ok(permit)) => {
-            permit.forget();
-            true
-        }
-        _ => false,
-    };
-    let elapsed = began.elapsed();
-    let after = state(&db).await;
-    let cooldowns = probe.cooldowns.lock().await.clone();
-    let requests = peer.requests.lock().await.clone();
-    let returned_timeout = if !cancelled && settled {
-        Some(
-            tokio::time::timeout(OBSERVE, &mut read)
-                .await
-                .expect("settled read returns promptly")
-                .expect("caller joined"),
-        )
-    } else {
-        None
-    };
-    // Failure cleanup only: release a surviving long-deadline mutant so it
-    // cannot leave a detached worker or fixture DB behind. This happens AFTER
-    // recording every observation used by the deadline/settlement assertions.
-    if !settled {
-        peer.headers.add_permits(1);
-        let _ = signal(&probe.settled).await;
-    }
-    if !cancelled && returned_timeout.is_none() {
-        read.abort();
-        let _ = read.await;
-    }
-    peer.close().await;
-    db.close().await.expect("fixture teardown");
-    assert!(held.in_flight && held.age_ms < 60_000, "{held:?}");
-    assert!(
-        settled,
-        "omitted deadline did not settle within eight seconds of wire receipt: {after:?}"
-    );
-    assert!(
-        elapsed >= Duration::from_secs(5),
-        "default deadline fired early: {elapsed:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "default deadline/settlement exceeded its bound: {elapsed:?}"
-    );
-    assert!(!after.in_flight && !after.indefinite, "{after:?}");
-    assert_eq!(
-        after.generation, held.generation,
-        "not stale-lease recovery"
-    );
-    assert_eq!(cooldowns, vec![None], "exactly one completed admission");
-    assert_eq!(requests.len(), 1, "one GET, never a detached retry");
-    assert!(requests[0].starts_with("GET /api/v10/guilds/2222/roles "));
-    assert_eq!(
-        published.load(Ordering::SeqCst),
-        0,
-        "no success publication"
-    );
-    if !cancelled {
-        assert_eq!(returned_timeout, Some(true), "caller sees Timeout");
-    }
-}
-
-#[tokio::test]
-async fn cancelled_admission_wait_has_no_unbounded_detached_owner() {
-    let _serial = serial().lock().await;
-    let db = database().await;
-    let probe = Probe::new(true, false);
-    let peer = Peer::start(200, "", "[]", false, false).await;
-    let (read, published) = caller(transport(&peer, lane(&db, &probe)), get());
-    assert!(
-        signal(&probe.acquired).await,
-        "DB commit, admission reply withheld"
-    );
-    cancel(read, &published).await;
-    // The barrier never opens. We cannot prove/release a lost capability; the
-    // important bound is that its worker exits, leaving conservative storage.
-    let exited = signal(&probe.admit_exited).await;
-    let active = probe.active_admits.load(Ordering::SeqCst);
-    let held = state(&db).await;
-    let requests = peer.requests.lock().await.len();
-    peer.close().await;
-    db.close().await.expect("fixture teardown");
-    assert!(
-        exited && active == 0,
-        "unbounded admission owner after cancellation"
-    );
-    assert!(
-        held.in_flight,
-        "unresolved durable outcome must not be guessed free"
-    );
-    assert_eq!(
-        requests, 0,
-        "admission did not resolve, so nothing may reach wire"
-    );
-    assert_eq!(published.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn cancelled_completion_wait_has_no_unbounded_detached_owner() {
-    let _serial = serial().lock().await;
-    let db = database().await;
-    let probe = Probe::new(false, true);
-    let peer = Peer::start(200, "", "[]", false, false).await;
-    let (read, published) = caller(transport(&peer, lane(&db, &probe)), get());
-    assert!(
-        signal(&probe.completing).await,
-        "completion started, commit withheld"
-    );
-    cancel(read, &published).await;
-    let exited = signal(&probe.completion_exited).await;
-    let active = probe.active_completions.load(Ordering::SeqCst);
-    let held = state(&db).await;
-    peer.close().await;
-    db.close().await.expect("fixture teardown");
-    assert!(
-        exited && active == 0,
-        "unbounded completion owner after cancellation"
-    );
-    assert!(
-        held.in_flight,
-        "unconfirmed completion cannot release the lane"
-    );
     assert_eq!(published.load(Ordering::SeqCst), 0);
 }

@@ -4,7 +4,7 @@ from hashlib import sha256
 
 from production_recovery_takeover import HEX, RUN_ID, SHA, verify_inverse
 from rollback_proof import REPO, run_identity
-from staging_migrate_reviewed import APP_BOT_ID
+from staging_migrate_approval import APP_BOT_ID
 from staging_recovery_status import github, plan_manifest
 from staging_rollout import mapping, require, sequence
 

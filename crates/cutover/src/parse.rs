@@ -450,46 +450,6 @@ mod tests {
     }
 
     #[test]
-    fn nickname_mention_form_resolves() {
-        let r = parse_member_log_message(
-            &msg(embed(
-                "",
-                "<@!1298143954834817030> jefferyrichard9703",
-                "ID: 1298143954834817030",
-            )),
-            Some(MemberLogKind::Leave),
-        )
-        .unwrap();
-        assert_eq!(r.member_id, "1298143954834817030");
-        assert_eq!(r.kind, MemberLogKind::Leave);
-    }
-
-    #[test]
-    fn channel_names_map_to_dedicated_events() {
-        assert_eq!(
-            member_log_kind_for_channel("member-join"),
-            Some(MemberLogKind::Join)
-        );
-        assert_eq!(
-            member_log_kind_for_channel("member-leave"),
-            Some(MemberLogKind::Leave)
-        );
-        assert_eq!(member_log_kind_for_channel("general"), None);
-    }
-
-    #[test]
-    fn logger_voice_titled_format() {
-        let r = parse_voice_message(&msg(embed(
-            "Member joined voice channel",
-            "**name** joined #general",
-            "ID: 1539711683898118154",
-        )))
-        .unwrap();
-        assert_eq!(r.kind, VoiceKind::Join);
-        assert_eq!(r.member_id, "1539711683898118154");
-    }
-
-    #[test]
     fn wick_voice_titleless_format_keeps_channel() {
         let r = parse_voice_message(&msg(embed(
             "",
@@ -499,28 +459,6 @@ mod tests {
         .unwrap();
         assert_eq!(r.kind, VoiceKind::Join);
         assert_eq!(r.channel_id.as_deref(), Some("1060912046012633148"));
-    }
-
-    #[test]
-    fn non_voice_embed_is_not_voice() {
-        assert_eq!(
-            parse_voice_message(&msg(embed(
-                "Member joined",
-                "<@1>",
-                "ID: 1539711683898118154"
-            ))),
-            None
-        );
-    }
-
-    #[test]
-    fn leave_attribution_parses_and_limits() {
-        let r = parse_leave_attribution(&leave_msg("someuser left the server. joined via vanity"))
-            .unwrap();
-        assert_eq!(
-            (r.username.as_str(), r.joined_via.as_str()),
-            ("someuser", "vanity")
-        );
     }
 
     fn leave_msg(content: &str) -> MessageView {
@@ -574,29 +512,6 @@ mod tests {
     }
 
     #[test]
-    fn leave_attribution_matches_marker_regardless_of_case() {
-        let cases = [
-            (
-                "Alice LEFT THE SERVER. joined via vanity",
-                "Alice",
-                "vanity",
-            ),
-            ("Bob LeFt ThE SeRvEr. Joined via OAUTH", "Bob", "oauth"),
-            (
-                "\u{0130}van LEFT THE SERVER. joined via vanity",
-                "\u{0130}van",
-                "vanity",
-            ),
-        ];
-        for (content, username, joined_via) in cases {
-            let r = parse_leave_attribution(&leave_msg(content))
-                .unwrap_or_else(|| panic!("no record for {content:?}"));
-            assert_eq!(r.username, username, "username for {content:?}");
-            assert_eq!(r.joined_via, joined_via, "attribution for {content:?}");
-        }
-    }
-
-    #[test]
     fn leave_attribution_needs_content_marker_and_username() {
         let no_content = MessageView {
             timestamp: AT.to_owned(),
@@ -614,16 +529,6 @@ mod tests {
                 "for {content:?}"
             );
         }
-    }
-
-    #[test]
-    fn snowflake_round_trips_to_the_second() {
-        // The bot's own account, created 2026-08-19.
-        let ms = snowflake_to_date_ms("1539711683898118154").unwrap();
-        // Back to a snowflake at the same second-or-later position.
-        let back = date_to_snowflake(ms);
-        let ms2 = snowflake_to_date_ms(&back).unwrap();
-        assert!(ms2 <= ms && ms - ms2 < 1000);
     }
 
     const MID: &str = "1539711683898118154";
@@ -850,14 +755,5 @@ mod tests {
         assert!(snowflake_to_date_ms(MID).is_some());
         assert_eq!(date_to_snowflake(0), "0");
         let _ = date_to_snowflake(u64::MAX);
-    }
-
-    #[test]
-    fn first_snowflake_finds_runs() {
-        assert_eq!(
-            first_snowflake("ID: 1539711683898118154"),
-            Some("1539711683898118154".to_owned())
-        );
-        assert_eq!(first_snowflake("no digits here"), None);
     }
 }

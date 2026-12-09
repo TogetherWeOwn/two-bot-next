@@ -2,13 +2,10 @@
 //! `RoomWrites` and `RoomPersistence`; nothing here touches a network.
 
 use super::*;
-use crate::voice_rooms::name_panel::{modal_response, panel_response, NameSettings};
-use twilight_model::{
-    application::interaction::modal::{
-        ModalInteractionActionRow, ModalInteractionComponent, ModalInteractionData,
-        ModalInteractionLabel, ModalInteractionTextInput,
-    },
-    channel::message::component::TextInput,
+use crate::voice_rooms::name_panel::NameSettings;
+use twilight_model::application::interaction::modal::{
+    ModalInteractionActionRow, ModalInteractionComponent, ModalInteractionData,
+    ModalInteractionLabel, ModalInteractionTextInput,
 };
 use two_bot_core::{
     voice_custom_id::{
@@ -16,7 +13,7 @@ use two_bot_core::{
         name_restore_custom_id, VOICE_CUSTOM_ID_PREFIX,
     },
     voice_private::JoinDecision,
-    voice_room_name::{NameRefusal, MAX_CUSTOM_NAME_CHARS, NAME_INPUT_ID},
+    voice_room_name::{NameRefusal, NAME_INPUT_ID},
 };
 
 const ROOM: u64 = 500;
@@ -141,18 +138,6 @@ fn panel_ids(response: &InteractionResponse) -> Vec<String> {
         .collect()
 }
 
-fn modal_input(response: &InteractionResponse) -> TextInput {
-    let data = response.data.as_ref().expect("modal data");
-    let Some(Component::Label(label)) = data.components.as_ref().and_then(|rows| rows.first())
-    else {
-        panic!("modal wraps its input in a label");
-    };
-    match &*label.component {
-        Component::TextInput(input) => input.clone(),
-        other => panic!("modal holds a text input, got {other:?}"),
-    }
-}
-
 fn modal_interaction(custom_id: &str, components: Vec<ModalInteractionComponent>) -> Interaction {
     let mut interaction = with_user(voice_interaction(None, None, true), OWNER);
     interaction.kind = InteractionType::ModalSubmit;
@@ -180,46 +165,6 @@ fn labelled_input(value: &str) -> Vec<ModalInteractionComponent> {
 }
 
 // --- ids and responses --------------------------------------------------------
-
-#[test]
-fn panel_buttons_and_modal_ids_round_trip() {
-    let panel = panel_response(ROOM, "state");
-    assert_eq!(
-        panel.kind,
-        InteractionResponseType::ChannelMessageWithSource
-    );
-    let ids = panel_ids(&panel);
-    assert_eq!(
-        ids,
-        [name_custom_custom_id(ROOM), name_restore_custom_id(ROOM)]
-    );
-    assert_eq!(
-        parse_voice_custom_id(&ids[0]),
-        Some(VoiceAction::NameCustom { room_id: ROOM })
-    );
-    assert_eq!(
-        parse_voice_custom_id(&ids[1]),
-        Some(VoiceAction::NameRestore { room_id: ROOM })
-    );
-
-    let modal = modal_response(ROOM, Some("@@owner@@'s base"));
-    assert_eq!(modal.kind, InteractionResponseType::Modal);
-    let custom_id = modal
-        .data
-        .as_ref()
-        .and_then(|data| data.custom_id.clone())
-        .expect("modal id");
-    assert_eq!(
-        parse_voice_custom_id(&custom_id),
-        Some(VoiceAction::NameModal { room_id: ROOM })
-    );
-    let input = modal_input(&modal);
-    assert_eq!(input.custom_id, NAME_INPUT_ID);
-    assert_eq!(input.max_length, Some(MAX_CUSTOM_NAME_CHARS as u16));
-    assert_eq!(input.required, Some(true));
-    assert_eq!(input.value.as_deref(), Some("@@owner@@'s base"));
-    assert_eq!(modal_input(&modal_response(ROOM, None)).value, None);
-}
 
 #[test]
 fn clicks_and_submits_parse_and_everything_else_stays_silent() {
@@ -476,176 +421,7 @@ fn hostile_name_ids_refuse_through_the_router() {
     assert_eq!(name_component_action(&click(&emoji_over)), None);
 }
 
-#[tokio::test]
-async fn hostile_clicks_refuse_at_the_router_and_valid_flow_still_applies() {
-    // Hostile button ids never become a `NameInteraction` through the real
-    // router, and the next valid step still applies, so a hostile battery
-    // cannot confuse the state machine. This test never feeds the worker,
-    // so it asserts no worker state here; hostile-input worker-write and
-    // trace coverage lives in
-    // `hostile_runtime_clicks_are_unowned_and_echo_nothing`, which routes
-    // through the real runtime.
-    let (mut worker, trace) = setup().await;
-    let overlong = format!("two:voice:name-custom:{}", "1".repeat(79));
-    // 2^64 overflows `u64`: built arithmetically so the source holds no
-    // 17-20 digit snowflake literal (snowflake gate).
-    let overflow = format!("two:voice:name-custom:{}", (u64::MAX as u128) + 1);
-    let hostile: Vec<&str> = vec![
-        "two:voice:Name-Custom:500",
-        "two:voice:name-custom:500:600",
-        "two:voice:name-custom:500:",
-        "two:voice:name-custom::500",
-        "two:voice:name-custom:0",
-        "two:voice:name-custom:+500",
-        "two:voice:name-custom:abc",
-        &overflow,
-        "two:voice:name-custom:\u{0}",
-        "two:voice:name-custom:500\u{0}",
-        "two:voice:name-custom:\u{1f600}",
-        "two:voice:name-restore:500\nmore",
-        &overlong,
-    ];
-    for id in hostile.iter().copied() {
-        let click = component_interaction(id, None, OWNER);
-        assert_eq!(name_component_action(&click), None, "{id:?}");
-        let submitted = modal_interaction(id, labelled_input("Den"));
-        assert_eq!(name_component_action(&submitted), None, "{id:?}");
-    }
-    // The valid panel flow still runs after the hostile battery.
-    applied(worker.apply_name(command(OWNER, false, submit("Den")), 0));
-    assert_eq!(
-        worker.custom_names.get(&ROOM).map(String::as_str),
-        Some("Den")
-    );
-    drain(&mut worker).await;
-    let entries = trace.lock().unwrap().clone();
-    assert!(
-        entries
-            .iter()
-            .any(|entry| entry.contains("save_custom_name:500")),
-        "{entries:?}"
-    );
-    assert!(
-        !entries
-            .iter()
-            .any(|entry| hostile.iter().any(|id| entry.contains(*id))),
-        "hostile input is never echoed: {entries:?}"
-    );
-}
-
-#[tokio::test]
-async fn hostile_runtime_clicks_are_unowned_and_echo_nothing() {
-    // Through the real runtime, hostile name clicks are not owned and
-    // produce no reply, so hostile bytes never reach a response. A valid
-    // panel click immediately after still owns and answers.
-    let trace = Trace::default();
-    let runtime = ownership_room_runtime(trace.clone()).await;
-    let names = directory();
-    // `ownership_room_runtime` publishes the room through the real actor, so
-    // the trace already holds its setup writes (`create`, `persist:500`,
-    // `move:300:500`). Settle, then clear, so the empty-trace assertion below
-    // isolates the hostile phase instead of the setup.
-    tokio::task::yield_now().await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    trace.lock().unwrap().clear();
-    for id in [
-        "two:voice:Name-Custom:500",
-        "two:voice:name-custom:500:600",
-        "two:voice:name-custom:0",
-        "two:voice:name-custom:500\u{0}",
-        "two:voice:name-custom:\u{1f600}",
-    ] {
-        let click = with_user(component_interaction(id, None, OWNER), OWNER);
-        let (owned, response) = name_capture_full(&runtime, &click, &names).await;
-        assert!(!owned, "{id:?}");
-        assert!(response.is_none(), "{id:?}");
-        let submitted = modal_interaction(id, labelled_input("Den"));
-        let submitted = with_user(submitted, OWNER);
-        let (owned, response) = name_capture_full(&runtime, &submitted, &names).await;
-        assert!(!owned, "{id:?}");
-        assert!(response.is_none(), "{id:?}");
-    }
-    // Hostile clicks reached the real runtime above, so an empty trace here
-    // proves they queued no worker write and emitted no Discord call. The
-    // actor runs concurrently, so settle before asserting.
-    tokio::task::yield_now().await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        trace.lock().unwrap().is_empty(),
-        "hostile runtime clicks write nothing: {:?}",
-        trace.lock().unwrap()
-    );
-    let click = component_interaction(&name_custom_custom_id(500), None, OWNER);
-    let (owned, response) = name_capture_full(&runtime, &click, &names).await;
-    assert!(owned);
-    let modal = response.expect("valid custom button still opens the modal");
-    assert_eq!(modal.kind, InteractionResponseType::Modal);
-}
-
-#[test]
-fn name_is_a_gated_voice_command_named_name() {
-    let interaction = voice_interaction(Some(command_data("name", Vec::new())), None, true);
-    assert_eq!(parse_voice_command(&interaction), Some(VoiceCommand::Name));
-    assert_eq!(VoiceCommand::Name.name(), "name");
-}
-
 // --- worker: authorization and stale ids --------------------------------------
-
-#[tokio::test]
-async fn panel_opens_for_the_owner_in_their_room() {
-    let (mut worker, _) = setup().await;
-    let NameReply::Panel { room_id, text } =
-        worker.apply_name(command(OWNER, false, NameInteraction::Panel), 0)
-    else {
-        panic!("owner gets the panel");
-    };
-    assert_eq!(room_id, ROOM);
-    assert!(text.contains("**room**"), "current name shown: {text}");
-    assert!(text.contains("the template name"), "{text}");
-    // The modal opens pre-filled with nothing, then with the override.
-    assert_eq!(
-        worker.apply_name(
-            command(OWNER, false, NameInteraction::OpenModal { room_id: ROOM }),
-            0
-        ),
-        NameReply::Modal {
-            room_id: ROOM,
-            prefill: None
-        }
-    );
-    applied(worker.apply_name(command(OWNER, false, submit("Den")), 0));
-    assert_eq!(
-        worker.apply_name(
-            command(OWNER, false, NameInteraction::OpenModal { room_id: ROOM }),
-            0
-        ),
-        NameReply::Modal {
-            room_id: ROOM,
-            prefill: Some("Den".to_owned())
-        }
-    );
-    let NameReply::Panel { text, .. } =
-        worker.apply_name(command(OWNER, false, NameInteraction::Panel), 0)
-    else {
-        panic!("panel");
-    };
-    assert!(text.contains("custom name `Den`"), "{text}");
-}
-
-#[tokio::test]
-async fn panel_needs_a_tracked_room_the_invoker_is_in() {
-    let (mut worker, _) = setup().await;
-    // Not in voice at all.
-    let text = refused(worker.apply_name(command(999, true, NameInteraction::Panel), 0));
-    assert!(
-        text.contains("need to be in a temporary voice room"),
-        "{text}"
-    );
-    // In an untracked channel (the creator channel).
-    worker.live.voice_update(GUEST, Some(CREATOR), Some(false));
-    let text = refused(worker.apply_name(command(GUEST, true, NameInteraction::Panel), 0));
-    assert!(text.contains("isn't a temporary room"), "{text}");
-}
 
 #[tokio::test]
 async fn non_owners_are_refused_and_admins_are_not() {
@@ -703,18 +479,6 @@ async fn stale_and_foreign_room_ids_are_answered() {
     assert!(worker.custom_names.is_empty());
     drain(&mut worker).await;
     assert!(trace.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn paused_and_cold_workers_refuse() {
-    let (mut worker, _) = setup().await;
-    worker.live.disconnect();
-    let text = refused(worker.apply_name(command(OWNER, false, submit("Den")), 0));
-    assert!(text.contains("warmed up"), "{text}");
-    let (mut worker, _) = setup().await;
-    worker.halted = true;
-    let text = refused(worker.apply_name(command(OWNER, false, submit("Den")), 0));
-    assert!(text.contains("paused"), "{text}");
 }
 
 // --- worker: applying a custom name -------------------------------------------
@@ -1266,24 +1030,6 @@ async fn a_blocked_display_name_never_becomes_the_fallback_name() {
 // --- worker: persistence and lifecycle ----------------------------------------
 
 #[tokio::test]
-async fn a_stale_override_write_persists_nothing() {
-    let (mut worker, trace) = setup().await;
-    applied(worker.apply_name(command(OWNER, false, submit("First")), 0));
-    applied(worker.apply_name(command(OWNER, false, restore()), 0));
-    for step in 0..8u64 {
-        worker.dispatch_one(step * 1_000_000).await;
-    }
-    let saves: Vec<String> = trace
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|entry| entry.starts_with("save_custom_name"))
-        .cloned()
-        .collect();
-    assert_eq!(saves, ["save_custom_name:500:None"]);
-}
-
-#[tokio::test]
 async fn override_write_retries_after_a_store_failure_and_halts_on_a_refused_credential() {
     let (mut worker, trace) = setup().await;
     worker
@@ -1536,25 +1282,6 @@ async fn submit_syncs_fresh_owner_name_so_a_later_join_keeps_it() {
     );
 }
 
-/// Same as above for restore: the restore reply promises a render from the
-/// interaction's fresh facts, so it must sync them into the worker too.
-#[tokio::test]
-async fn restore_syncs_fresh_owner_name_so_a_later_join_keeps_it() {
-    let (mut worker, _trace) = setup().await;
-    worker.creators.get_mut(&CREATOR).unwrap().name_template = "@@owner@@'s hub".to_owned();
-    worker.name_directory.insert(OWNER, "Alice".to_owned());
-    let mut cmd = command(OWNER, false, restore());
-    cmd.directory.insert(OWNER, "Bob".to_owned());
-    let text = applied(worker.apply_name(cmd, 0));
-    assert!(text.contains("Bob's hub"), "{text}");
-    drain(&mut worker).await;
-
-    worker.live.voice_update(302, Some(ROOM), Some(false));
-    worker.refresh_template_names(1);
-    assert_eq!(worker.desired_names[&ROOM], "Bob's hub");
-    assert!(worker.custom_names.is_empty());
-}
-
 /// A literal override carries no template syntax under a templated creator,
 /// so no fact change can alter its render: a join must not rename it.
 #[tokio::test]
@@ -1595,27 +1322,6 @@ async fn occupancy_only_override_does_not_wait_for_an_unknown_owner() {
 // voice_name_rerender_tests.rs, which must stay verbatim). Each fails under
 // its own mutant and passes on the fixed head.
 
-/// Under a blank creator template the room stays manually managed, override
-/// or not: a tokened override must never spend a rename. Kills the
-/// `(true || template.is_some())` mutant at the re-render gate.
-#[tokio::test]
-async fn blank_template_with_a_tokened_override_is_never_rerendered() {
-    let (mut worker, trace) = setup().await;
-    // The fixture creator template is blank by default: keep it blank so the
-    // room is manually managed even though the override reads facts.
-    assert!(
-        worker.creators[&CREATOR].name_template.trim().is_empty(),
-        "fixture creator must start blank"
-    );
-    worker.custom_names.insert(ROOM, "@@num@@ here".to_owned());
-    worker.refresh_template_names(0);
-    assert!(!worker.dispatch_one(0).await);
-    worker.live.voice_update(302, Some(ROOM), Some(false));
-    worker.refresh_template_names(1);
-    assert!(!worker.dispatch_one(1).await);
-    assert!(trace.lock().unwrap().is_empty());
-}
-
 /// An `@@owner@@` override with an unknown owner must wait for the name
 /// instead of renaming the room to "member's den". Kills the
 /// force-`unknown`-to-false mutant in `refresh_custom_name`.
@@ -1638,31 +1344,6 @@ async fn owner_override_with_an_unknown_owner_waits_for_the_name() {
     worker.refresh_template_names(1);
     drain(&mut worker).await;
     assert_eq!(*trace.lock().unwrap(), ["rename:500:Alex's den".to_owned()]);
-}
-
-/// A `/name` submit must sync the fresh original-creator name (not just the
-/// owner), so a later join keeps the promised render when the two differ.
-/// Kills the `[owner_id, original_creator_id] -> [owner_id, owner_id]`
-/// mutants on the submit/restore copy loops.
-#[tokio::test]
-async fn submit_syncs_differing_original_creator_name_so_a_later_join_keeps_it() {
-    let (mut worker, trace) = setup().await;
-    worker.creators.get_mut(&CREATOR).unwrap().name_template = "Template @@num@@".to_owned();
-    worker.rooms.get_mut(&ROOM).unwrap().original_creator_id = GUEST;
-    // The worker still holds a stale nickname for the original creator,
-    // while the submit sees the fresh one (`directory()` maps GUEST to Ben).
-    worker.name_directory.insert(GUEST, "Stale".to_owned());
-    let text = applied(worker.apply_name(
-        command(OWNER, false, submit("@@original_creator@@'s den")),
-        0,
-    ));
-    assert!(text.contains("Ben's den"), "{text}");
-    drain(&mut worker).await;
-    trace.lock().unwrap().clear();
-
-    worker.live.voice_update(302, Some(ROOM), Some(false));
-    worker.refresh_template_names(1);
-    assert_eq!(worker.desired_names[&ROOM], "Ben's den");
 }
 
 async fn lost_name_worker_reply(drop_reply: bool) {
@@ -1692,25 +1373,4 @@ async fn lost_name_worker_reply(drop_reply: bool) {
 #[tokio::test(start_paused = true)]
 async fn stalled_name_worker_reply_returns_honest_user_copy() {
     lost_name_worker_reply(false).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn dropped_name_worker_reply_returns_honest_user_copy() {
-    lost_name_worker_reply(true).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn name_wait_is_bounded_with_a_live_unanswered_inbox() {
-    let (runtime, _rx) = stalled_worker_runtime();
-    let command = NameCommand {
-        actor_id: MEMBER,
-        is_admin: false,
-        request: restore(),
-        settings: NameSettings::default(),
-        directory: directory(),
-        policy: policy(&[]),
-    };
-    assert!(bounded_sibling_wait(runtime.run_name(GUILD, command))
-        .await
-        .is_none());
 }

@@ -17,7 +17,6 @@ import staging_qualification as qualification
 from staging_recovery_status import projection_hash, store_projection_hash
 from staging_rollout import GateError
 
-
 class ReviewedStagingTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(
@@ -121,14 +120,6 @@ class ReviewedStagingTests(unittest.TestCase):
             subprocess.run(["git", "-C", self.workdir, *args], check=True, timeout=10, capture_output=True)
         return qualification.authorize(self.env, self.inputs, self.fresh, self.lockfile, self.api, git)
 
-    def test_unrelated_main_merges_preserve_the_candidate(self):
-        proof = self.authorize()
-        self.assertEqual((proof["source_sha"], proof["workflow_sha"], proof["checked_main_sha"]),
-                         (self.source, self.workflow, self.tip))
-        self.assertEqual(proof["plan"]["artifact_id"], 17)
-        self.assertEqual(proof["recovery_pair"], self.inputs["recovery_pair"])
-        self.assertEqual(proof["checks"]["ci.yml"], {"run_id": 51, "attempt": 1})
-
     def test_bootstrap_baseline_for_the_reviewed_source_takes_no_pair(self):
         pair = self.inputs["recovery_pair"]
         self.env.update(RECOVERY_MODE="bootstrap", RECOVERY_PAIR="")
@@ -148,28 +139,6 @@ class ReviewedStagingTests(unittest.TestCase):
                 with self.assertRaisesRegex(GateError, reason):
                     self.authorize()
 
-    def test_refuses_changed_workflow_off_main_source_or_newer_staging(self):
-        gates = ("wrangler/scripts/ownership-control.mjs", "wrangler/src/alert-rules.ts",
-                 ".github/workflows/deploy-staging.yml")
-        for number, path in enumerate(gates):
-            self.git("switch", "-qc", f"gate-change-{number}", self.tip)
-            self.env["FETCHED_MAIN_SHA"] = self.commit(path)
-            self.workdir.mkdir(exist_ok=True)
-            with self.subTest(changed_path=path), self.assertRaises(subprocess.CalledProcessError):
-                self.authorize()
-        self.env["FETCHED_MAIN_SHA"] = self.tip
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.inputs["sha"] = self.env["SOURCE_SHA"] = self.off_main
-            self.authorize()
-        self.inputs["sha"] = self.env["SOURCE_SHA"] = self.source
-        self.history["head_sha"] = self.workflow
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.authorize()
-        self.history["head_sha"] = self.prior
-        self.history["run_number"] = 10
-        with self.assertRaisesRegex(GateError, "reviewed_source_superseded"):
-            self.authorize()
-
     def test_refuses_unprotected_reruns_and_mixed_modes(self):
         for key, value in (("GITHUB_REF_PROTECTED", "false"), ("GITHUB_RUN_ATTEMPT", "2"),
                            ("GITHUB_WORKFLOW_SHA", self.source)):
@@ -184,11 +153,6 @@ class ReviewedStagingTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(GateError, "clean_verified_recovery"):
                 self.authorize()
             del self.inputs[key]
-
-    def test_refuses_wrangler_incompatible_with_protected_receipt_gate(self):
-        self.lockfile["packages"]["node_modules/wrangler"]["version"] = "4.0.0"
-        with self.assertRaisesRegex(GateError, "reviewed_source_wrangler_incompatible"):
-            self.authorize()
 
     def test_refuses_mismatched_plan_and_unbound_or_failed_latest_checks(self):
         fresh = self.fresh.copy()

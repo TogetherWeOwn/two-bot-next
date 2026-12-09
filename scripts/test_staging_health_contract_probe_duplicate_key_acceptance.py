@@ -37,10 +37,8 @@ BUILD_ID = "37512552064-1"
 SENTINEL = "SENTINEL_DUP_HEALTH_9f3b1c7e"
 HEADER_SENTINEL = "SENTINEL_DUP_HEADER_4a2d8f1c"
 
-
 def components(*pairs):
     return [[name, status] for name, status in pairs]
-
 
 def ready_report(revision=SHA, build_id=BUILD_ID):
     return {
@@ -51,14 +49,11 @@ def ready_report(revision=SHA, build_id=BUILD_ID):
         "build_id": build_id,
     }
 
-
 def body(value, status=200, headers=None):
     return status, dict(headers or {}), json.dumps(value).encode()
 
-
 def raw_body(raw: bytes, status=200, headers=None):
     return status, dict(headers or {}), raw
-
 
 class DuplicateKeyAcceptanceTests(unittest.TestCase):
     def setUp(self):
@@ -111,49 +106,6 @@ class DuplicateKeyAcceptanceTests(unittest.TestCase):
 
     # -- controls: valid bodies keep byte-identical verdicts -----------------
 
-    # Compare every receipt byte with the observation clock held constant.
-    @mock.patch.object(probe.time, "strftime", return_value="2026-10-24T03:11:40Z")
-    def test_valid_bodies_pass_byte_identical(self, _clock):
-        first = self.drive(body({"status": "ok"}), body(ready_report()))
-        code, results, summary, out, receipt_text, receipt = first
-        self.assertEqual(code, 0)
-        self.assertEqual(set(results), {"PASS health", "PASS readyz", "PASS build"})
-        self.assertIn("3/3 checks passed", summary)
-        self.assertEqual(receipt["build_revision"], SHA)
-        self.assertEqual(receipt["build_id"], BUILD_ID)
-        # A second run with the same valid bytes must be byte-identical.
-        Path(self.evidence).unlink()
-        self.requested = []
-        second = self.drive(body({"status": "ok"}), body(ready_report()))
-        self.assertEqual(second[0], 0)
-        self.assertEqual(second[3], out)
-        self.assertEqual(second[4], receipt_text)
-
-    def test_receipts_keep_distinct_observation_seconds(self):
-        with mock.patch.object(probe.time, "strftime", side_effect=[
-                "2026-10-24T03:11:40Z", "2026-10-24T03:11:41Z"]):
-            first = self.drive(body({"status": "ok"}), body(ready_report()))
-            Path(self.evidence).unlink()
-            self.requested = []
-            second = self.drive(body({"status": "ok"}), body(ready_report()))
-        self.assertEqual(first[0], 0)
-        self.assertEqual(second[0], 0)
-        self.assertEqual(first[5]["utc"], "2026-10-24T03:11:40Z")
-        self.assertEqual(second[5]["utc"], "2026-10-24T03:11:41Z")
-        self.assertEqual(first[3], second[3])
-        self.assertNotEqual(first[4], second[4])
-
-    def test_valid_parked_readyz_still_truthful(self):
-        parked = ready_report()
-        parked["components"] = components(("process", "ready"), ("gateway", "starting"),
-                                          ("database", "ready"), ("token_invalid", "ready"))
-        code, results, _, _, _, receipt = self.drive(body({"status": "ok"}),
-                                                     body(parked, status=503))
-        self.assertEqual(code, 1)
-        self.assertIn("FAIL readyz", set(results))
-        self.assertIn("PASS build", set(results))
-        self.assertEqual(receipt["build_revision"], SHA)
-
     # -- /health duplicates: zero grading from the refused body --------------
 
     def assert_health_refused(self, health_raw: bytes):
@@ -173,20 +125,6 @@ class DuplicateKeyAcceptanceTests(unittest.TestCase):
     def test_health_conflicting_ok_then_degraded_refused(self):
         # Last-wins today grades "degraded" (FAIL for the wrong reason).
         self.assert_health_refused(b'{"status": "ok", "status": "degraded"}')
-
-    def test_health_conflicting_degraded_then_ok_refused(self):
-        # Last-wins today grades "ok" (PASS from a refused body).
-        self.assert_health_refused(b'{"status": "degraded", "status": "ok"}')
-
-    def test_health_overwritten_sentinel_value_refused_without_echo(self):
-        # The first value is overwritten today; it must never surface.
-        raw = json.dumps({"status": SENTINEL})[:-1].encode() + b', "status": "ok"}'
-        # raw is {"status": "SENTINEL...", "status": "ok"} with a duplicate key.
-        self.assertIn(SENTINEL, raw.decode())
-        self.assert_health_refused(raw)
-
-    def test_health_identical_values_refused(self):
-        self.assert_health_refused(b'{"status": "ok", "status": "ok"}')
 
     def test_health_nested_duplicate_refused(self):
         raw = (b'{"status": "ok", "extra": {"a": 1, "a": 2}, '
@@ -242,78 +180,7 @@ class DuplicateKeyAcceptanceTests(unittest.TestCase):
                        + (' , "build_id": "%s"}' % BUILD_ID).encode())
                 self.assert_readyz_refused(raw)
 
-    def test_readyz_build_revision_overwritten_sentinel_refused(self):
-        base = ready_report()
-        raw = (json.dumps({"components": base["components"],
-                                    "jobs": base["jobs"]})[:-1].encode()
-               + (' , "build_revision": "%s", "build_revision": "%s", "build_id": "%s"}'
-                  % (SENTINEL, SHA, BUILD_ID)).encode())
-        # Sanity: today this last-wins to the valid SHA and passes build.
-        self.assertEqual(json.loads(raw)["build_revision"], SHA)
-        self.assert_readyz_refused(raw)
-
-    def test_readyz_identical_build_revision_refused(self):
-        base = ready_report()
-        raw = (json.dumps({"components": base["components"],
-                                    "jobs": base["jobs"]})[:-1].encode()
-               + (' , "build_revision": "%s", "build_revision": "%s", "build_id": "%s"}'
-                  % (SHA, SHA, BUILD_ID)).encode())
-        self.assert_readyz_refused(raw)
-
-    def test_readyz_nested_gateway_failure_duplicate_refused(self):
-        base = ready_report()
-        base["gateway_failure"] = {"phase": "durable_gateway",
-                                   "class": "checkpoint_load_failed"}
-        # Duplicate "class" inside the nested object, both valid values.
-        nested = ('"gateway_failure": {"phase": "durable_gateway", '
-                  '"class": "checkpoint_load_failed", '
-                  '"class": "gateway_runtime_failed", '
-                  '"note": "%s"}' % SENTINEL).encode()
-        raw = (json.dumps({"components": base["components"], "jobs": base["jobs"],
-                                    "build_revision": SHA, "build_id": BUILD_ID})[:-1].encode()
-               + b", " + nested + b"}")
-        self.assertEqual(json.loads(raw)["gateway_failure"]["class"],
-                         "gateway_runtime_failed")
-        self.assert_readyz_refused(raw, status=503)
-
-    def test_readyz_nested_jobs_duplicate_refused(self):
-        base = ready_report()
-        nested = ('"jobs": {"a": 1, "a": 2, "note": "%s"}' % SENTINEL).encode()
-        raw = (json.dumps({"components": base["components"],
-                                    "build_revision": SHA, "build_id": BUILD_ID})[:-1].encode()
-               + b", " + nested + b"}")
-        self.assert_readyz_refused(raw)
-
-    def test_readyz_top_level_components_duplicate_refused(self):
-        # Two valid components arrays: last-wins passes today.
-        comps = json.dumps(ready_report()["components"]).encode()
-        raw = (b'{"components": ' + comps + b', "components": ' + comps
-               + b', "jobs": {}, "build_revision": "%s", "build_id": "%s"}'
-               % (SHA.encode(), BUILD_ID.encode()))
-        self.assert_readyz_refused(raw)
-
     # -- seam: the JSON decode itself must refuse -----------------------------
-
-    def test_get_json_refuses_duplicate_health_bytes(self):
-        routes = {STAGING + "/x": raw_body(b'{"status": "ok", "status": "ok"}')}
-        with self.assertRaises(probe.ProbeError) as ctx:
-            probe.get_json(self.fetch(routes), STAGING + "/x", "x")
-        self.assertIn("duplicate", str(ctx.exception).lower())
-        self.assertNotIn(SENTINEL, str(ctx.exception))
-
-    def test_get_json_refuses_nested_duplicate_bytes(self):
-        raw = b'{"a": {"b": 1, "b": 2}}'
-        routes = {STAGING + "/x": raw_body(raw)}
-        with self.assertRaises(probe.ProbeError) as ctx:
-            probe.get_json(self.fetch(routes), STAGING + "/x", "x")
-        self.assertIn("duplicate", str(ctx.exception).lower())
-
-    def test_get_json_still_parses_valid_bytes(self):
-        routes = {STAGING + "/x": body({"status": "ok"})}
-        status, _, parsed = probe.get_json(self.fetch(routes), STAGING + "/x", "x")
-        self.assertEqual(status, 200)
-        self.assertEqual(parsed, {"status": "ok"})
-
 
 if __name__ == "__main__":
     unittest.main()

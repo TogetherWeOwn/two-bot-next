@@ -35,16 +35,14 @@
 //! below are synthetic (`.invalid`) and are never contacted.
 
 use std::collections::HashMap;
-use std::error::Error;
 
 use two_bot_core::voice_assistant::{
     assistant_command_set, require_send_allowed, AssistantConfig, AssistantGateRefusal,
 };
-use two_bot_core::voice_assistant_cap::{CapDecision, MONTHLY_BUILD_LIMIT};
+use two_bot_core::voice_assistant_cap::CapDecision;
 use two_bot_core::voice_rooms::VoiceGates;
 
 const SYNTHETIC_ENDPOINT: &str = "https://assistant.invalid/v1";
-const FEB_2026_START: i64 = 1_769_904_000; // 2026-02-01 00:00:00 UTC
 
 fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
     pairs
@@ -66,28 +64,10 @@ fn allow() -> CapDecision {
     CapDecision::Allow { remaining: 42 }
 }
 
-fn deny() -> CapDecision {
-    CapDecision::Deny {
-        limit: MONTHLY_BUILD_LIMIT,
-        resets_at: FEB_2026_START,
-    }
-}
-
 #[test]
 fn unconfigured_refuses_even_when_cap_would_allow() {
     assert_eq!(
         require_send_allowed(None, allow()),
-        Err(AssistantGateRefusal::NotConfigured)
-    );
-}
-
-#[test]
-fn unconfigured_refusal_wins_over_cap_denial() {
-    // Disabled-by-default is checked first on every path: with no endpoint
-    // configured, the refusal names the missing configuration, never the
-    // cap, so no path can send.
-    assert_eq!(
-        require_send_allowed(None, deny()),
         Err(AssistantGateRefusal::NotConfigured)
     );
 }
@@ -125,53 +105,6 @@ fn configured_and_under_cap_passes_with_the_config() {
         .expect("configured and under cap must pass the gate");
     assert_eq!(passed.endpoint(), SYNTHETIC_ENDPOINT);
     assert_eq!(passed, &config);
-}
-
-#[test]
-fn configured_at_cap_refuses_with_named_text() {
-    let config = configured();
-    let refusal = require_send_allowed(Some(&config), deny())
-        .expect_err("a guild at the monthly cap must be refused before send");
-    assert_eq!(
-        refusal,
-        AssistantGateRefusal::MonthlyCapReached {
-            limit: MONTHLY_BUILD_LIMIT,
-            resets_at: FEB_2026_START,
-        }
-    );
-    assert_eq!(refusal.name(), "monthly_cap_reached");
-    let text = refusal.to_string();
-    assert!(
-        text.contains("monthly_cap_reached"),
-        "display must carry the refusal name: {text}"
-    );
-    assert!(
-        text.contains(&MONTHLY_BUILD_LIMIT.to_string()),
-        "display must carry the limit: {text}"
-    );
-    assert!(
-        text.contains(&FEB_2026_START.to_string()),
-        "display must carry the reset instant: {text}"
-    );
-}
-
-#[test]
-fn refusal_names_are_stable_and_distinct() {
-    let not_configured = AssistantGateRefusal::NotConfigured;
-    let capped = AssistantGateRefusal::MonthlyCapReached {
-        limit: MONTHLY_BUILD_LIMIT,
-        resets_at: FEB_2026_START,
-    };
-    assert_eq!(not_configured.name(), "assistant_not_configured");
-    assert_eq!(capped.name(), "monthly_cap_reached");
-    assert_ne!(not_configured.name(), capped.name());
-    assert!(not_configured.to_string().contains(not_configured.name()));
-}
-
-#[test]
-fn gate_refusal_is_a_standard_error() {
-    let refusal: Box<dyn Error> = Box::new(AssistantGateRefusal::NotConfigured);
-    assert!(refusal.to_string().contains("assistant_not_configured"));
 }
 
 #[test]

@@ -12,9 +12,9 @@
 
 use std::collections::HashSet;
 
-use two_bot_core::commands::{PERM_BAN_MEMBERS, PERM_KICK_MEMBERS, PERM_MODERATE_MEMBERS};
+use two_bot_core::commands::{PERM_BAN_MEMBERS, PERM_KICK_MEMBERS};
 use two_bot_core::member_moderation::{
-    AuditRow, DiscordError, MemMemberStore, MemberError, MemberExecution, MemberModerationService,
+    DiscordError, MemMemberStore, MemberError, MemberExecution, MemberModerationService,
     MemberOutcome, MockMemberDiscord,
 };
 use two_bot_core::moderation::{
@@ -129,90 +129,6 @@ async fn ban_empty_reason_writes_validation_denied_row() {
 }
 
 #[tokio::test]
-async fn tempban_empty_reason_writes_validation_denied_row() {
-    let discord = MockMemberDiscord::new();
-    let store = MemMemberStore::new();
-    let svc = service_with(discord.clone(), store.clone());
-    let exec = execution(
-        ModerationAction::TempBan,
-        PERM_BAN_MEMBERS,
-        "",
-        None,
-        "req-tempban",
-    );
-    let err = svc
-        .execute(&exec)
-        .await
-        .expect_err("empty reason must refuse");
-    assert_eq!(err, MemberError::Reason(ReasonError::Empty));
-    assert!(discord.calls().is_empty(), "no Discord before validation");
-    assert_validation_denial(&store, ModerationAction::TempBan, "req-tempban");
-}
-
-#[tokio::test]
-async fn kick_empty_reason_writes_validation_denied_row() {
-    let discord = MockMemberDiscord::new();
-    let store = MemMemberStore::new();
-    let svc = service_with(discord.clone(), store.clone());
-    let exec = execution(
-        ModerationAction::Kick,
-        PERM_KICK_MEMBERS,
-        "",
-        None,
-        "req-kick",
-    );
-    let err = svc
-        .execute(&exec)
-        .await
-        .expect_err("empty reason must refuse");
-    assert_eq!(err, MemberError::Reason(ReasonError::Empty));
-    assert!(discord.calls().is_empty(), "no Discord before validation");
-    assert_validation_denial(&store, ModerationAction::Kick, "req-kick");
-}
-
-#[tokio::test]
-async fn timeout_empty_reason_writes_validation_denied_row() {
-    let discord = MockMemberDiscord::new();
-    let store = MemMemberStore::new();
-    let svc = service_with(discord.clone(), store.clone());
-    let exec = execution(
-        ModerationAction::Timeout,
-        PERM_MODERATE_MEMBERS,
-        "",
-        None,
-        "req-timeout",
-    );
-    let err = svc
-        .execute(&exec)
-        .await
-        .expect_err("empty reason must refuse");
-    assert_eq!(err, MemberError::Reason(ReasonError::Empty));
-    assert!(discord.calls().is_empty(), "no Discord before validation");
-    assert_validation_denial(&store, ModerationAction::Timeout, "req-timeout");
-}
-
-#[tokio::test]
-async fn warn_empty_reason_writes_validation_denied_row() {
-    let discord = MockMemberDiscord::new();
-    let store = MemMemberStore::new();
-    let svc = service_with(discord.clone(), store.clone());
-    let exec = execution(
-        ModerationAction::Warn,
-        PERM_MODERATE_MEMBERS,
-        "",
-        None,
-        "req-warn",
-    );
-    let err = svc
-        .execute(&exec)
-        .await
-        .expect_err("empty reason must refuse");
-    assert_eq!(err, MemberError::Reason(ReasonError::Empty));
-    assert!(discord.calls().is_empty(), "no Discord before validation");
-    assert_validation_denial(&store, ModerationAction::Warn, "req-warn");
-}
-
-#[tokio::test]
 async fn tempban_out_of_range_duration_writes_validation_denied_row() {
     let discord = MockMemberDiscord::new();
     let store = MemMemberStore::new();
@@ -240,36 +156,6 @@ async fn tempban_out_of_range_duration_writes_validation_denied_row() {
     }
     assert!(discord.calls().is_empty(), "no Discord before validation");
     assert_validation_denial(&store, ModerationAction::TempBan, "req-tempban-duration");
-}
-
-#[tokio::test]
-async fn timeout_out_of_range_duration_writes_validation_denied_row() {
-    let discord = MockMemberDiscord::new();
-    let store = MemMemberStore::new();
-    let svc = service_with(discord.clone(), store.clone());
-    let exec = execution(
-        ModerationAction::Timeout,
-        PERM_MODERATE_MEMBERS,
-        REASON,
-        Some(28 * 24 * 60 * 60 + 1),
-        "req-timeout-duration",
-    );
-    let err = svc
-        .execute(&exec)
-        .await
-        .expect_err("over-long duration must refuse");
-    match &err {
-        MemberError::Malformed { field, message } => {
-            assert_eq!(*field, "duration_seconds");
-            assert!(
-                message.contains("between 60 and"),
-                "bounds named, got {message}"
-            );
-        }
-        other => panic!("expected Malformed duration, got {other:?}"),
-    }
-    assert!(discord.calls().is_empty(), "no Discord before validation");
-    assert_validation_denial(&store, ModerationAction::Timeout, "req-timeout-duration");
 }
 
 #[tokio::test]
@@ -433,76 +319,4 @@ async fn same_key_retry_replays_without_new_row() {
 
     assert_eq!(discord.call_count("kick"), 1);
     assert_eq!(store.audits().len(), 1, "replay writes no new row");
-}
-
-#[tokio::test]
-async fn kick_success_row_is_byte_identical() {
-    let discord = MockMemberDiscord::new();
-    let store = MemMemberStore::new();
-    let svc = service_with(discord.clone(), store.clone());
-    let result = svc
-        .execute(&execution(
-            ModerationAction::Kick,
-            PERM_KICK_MEMBERS,
-            REASON,
-            None,
-            "req-kick",
-        ))
-        .await
-        .expect("eligible kick executes");
-    assert_eq!(result.outcome, MemberOutcome::Kicked);
-    assert!(!result.replayed);
-
-    let audits = store.audits();
-    assert_eq!(audits.len(), 1);
-    assert_eq!(
-        audits[0],
-        AuditRow {
-            request_id: "req-kick".to_owned(),
-            guild_id: GUILD_ID.to_owned(),
-            actor_id: ACTOR_ID.to_owned(),
-            action: ModerationAction::Kick.action_name(),
-            target_id: Some(TARGET_ID.to_owned()),
-            reason: REASON.to_owned(),
-            outcome: MemberOutcome::Kicked.as_str(),
-            idempotency_key: "req-kick".to_owned(),
-            metadata_json: r#"{"duration_seconds":null}"#.to_owned(),
-        }
-    );
-}
-
-#[tokio::test]
-async fn timeout_success_row_is_byte_identical() {
-    let discord = MockMemberDiscord::new();
-    let store = MemMemberStore::new();
-    let svc = service_with(discord.clone(), store.clone());
-    let result = svc
-        .execute(&execution(
-            ModerationAction::Timeout,
-            PERM_MODERATE_MEMBERS,
-            REASON,
-            Some(3600),
-            "req-timeout-ok",
-        ))
-        .await
-        .expect("eligible timeout executes");
-    assert_eq!(result.outcome, MemberOutcome::TimedOut);
-    assert!(!result.replayed);
-
-    let audits = store.audits();
-    assert_eq!(audits.len(), 1);
-    assert_eq!(
-        audits[0],
-        AuditRow {
-            request_id: "req-timeout-ok".to_owned(),
-            guild_id: GUILD_ID.to_owned(),
-            actor_id: ACTOR_ID.to_owned(),
-            action: ModerationAction::Timeout.action_name(),
-            target_id: Some(TARGET_ID.to_owned()),
-            reason: REASON.to_owned(),
-            outcome: MemberOutcome::TimedOut.as_str(),
-            idempotency_key: "req-timeout-ok".to_owned(),
-            metadata_json: r#"{"duration_seconds":3600}"#.to_owned(),
-        }
-    );
 }

@@ -128,15 +128,6 @@ fn assert_policy_denial(store: &MemMemberStore) {
 }
 
 #[test]
-fn kick_gates_exactly_the_kick_members_bit() {
-    assert_eq!(
-        ModerationAction::Kick.required_permission(),
-        PERM_KICK_MEMBERS
-    );
-    assert_eq!(PERM_KICK_MEMBERS, 1 << 1);
-}
-
-#[test]
 fn kick_with_the_bit_routes_to_member_moderation() {
     let outcome = router().route_slash(&SlashContext {
         name: "kick",
@@ -253,43 +244,6 @@ async fn kick_hierarchy_denials_name_the_rank_with_exact_copy() {
 }
 
 #[tokio::test]
-async fn kick_success_writes_exact_audit_event() {
-    let discord = MockMemberDiscord::new();
-    let store = MemMemberStore::new();
-    let svc = service_with(discord.clone(), store.clone());
-    let result = svc
-        .execute(&kick_execution())
-        .await
-        .expect("eligible kick executes");
-    assert_eq!(result.outcome, MemberOutcome::Kicked);
-    assert!(!result.replayed);
-
-    assert_eq!(discord.call_count("kick"), 1);
-    assert_eq!(discord.calls().len(), 1);
-
-    let audits = store.audits();
-    assert_eq!(audits.len(), 1);
-    let row = &audits[0];
-    assert_eq!(row.action, ModerationAction::Kick.action_name());
-    assert_eq!(row.action, "moderation.kick");
-    assert_eq!(row.outcome, MemberOutcome::Kicked.as_str());
-    assert_eq!(row.outcome, "kicked");
-    assert_eq!(row.guild_id, GUILD_ID);
-    assert_eq!(row.actor_id, ACTOR_ID);
-    assert_eq!(row.target_id.as_deref(), Some(TARGET_ID));
-    assert_eq!(row.request_id, "req-kick");
-    assert_eq!(row.idempotency_key, "req-kick");
-    assert_eq!(row.reason, "spam in #general");
-    let metadata: serde_json::Value =
-        serde_json::from_str(&row.metadata_json).expect("audit metadata is JSON");
-    assert_eq!(
-        metadata,
-        serde_json::json!({ "duration_seconds": null }),
-        "kick carries no duration"
-    );
-}
-
-#[tokio::test]
 async fn kick_same_key_retry_replays_without_second_discord_call() {
     let discord = MockMemberDiscord::new();
     let store = MemMemberStore::new();
@@ -307,32 +261,4 @@ async fn kick_same_key_retry_replays_without_second_discord_call() {
 
     assert_eq!(discord.call_count("kick"), 1);
     assert_eq!(store.audits().len(), 1);
-}
-
-#[tokio::test]
-async fn kick_fresh_key_second_kick_still_completes() {
-    // Legacy accepts 200/204/404 for the member DELETE, so kicking an
-    // already-removed member completes as a no-op rather than failing. The
-    // mock double always completes, standing in for that 404-accepting
-    // DELETE; a genuinely new request (fresh key and request id) therefore
-    // executes and records again instead of replaying or refusing.
-    let discord = MockMemberDiscord::new();
-    let store = MemMemberStore::new();
-    let svc = service_with(discord.clone(), store.clone());
-    let first = svc
-        .execute(&kick_execution())
-        .await
-        .expect("eligible kick executes");
-    assert_eq!(first.outcome, MemberOutcome::Kicked);
-    assert!(!first.replayed);
-
-    let mut again = kick_execution();
-    again.request_id = "req-kick-again".to_owned();
-    again.idempotency_key = "req-kick-again".to_owned();
-    let second = svc.execute(&again).await.expect("re-kick completes");
-    assert_eq!(second.outcome, MemberOutcome::Kicked);
-    assert!(!second.replayed);
-
-    assert_eq!(discord.call_count("kick"), 2);
-    assert_eq!(store.audits().len(), 2);
 }

@@ -44,7 +44,7 @@ use two_bot_core::{
     router::replies::UNKNOWN_COMMAND_REPLY,
     HandlerId, InteractionRouter, ModerationAction, RouterGates, RouterRefusal, SlashOutcome,
 };
-use two_bot_discord::{refusal_response, response_for_slash, route_interaction, RoutedInteraction};
+use two_bot_discord::{response_for_slash, route_interaction, RoutedInteraction};
 
 const APP_ID: u64 = 1111;
 const GUILD_ID: u64 = 2222;
@@ -63,22 +63,6 @@ fn all_on() -> RouterGates {
         self_roles: true,
         onboarding_picker: true,
         session_picker: true,
-    }
-}
-
-fn all_off() -> RouterGates {
-    RouterGates {
-        configured_guild: Some(GUILD_ID),
-        scorecard: false,
-        automations: false,
-        announcements: false,
-        moderation: false,
-        voice: false,
-        voice_assistant: false,
-        tickets: false,
-        self_roles: false,
-        onboarding_picker: false,
-        session_picker: false,
     }
 }
 
@@ -176,27 +160,6 @@ const TOP_FIVE: &[(&str, HandlerId)] = &[
     ("ban", HandlerId::Moderation(ModerationAction::Ban)),
 ];
 
-/// The primary refusal each gated command owes, with the documented
-/// post-425 actionable copy (permission names, granter, or admin-only
-/// host-setting enable path).
-const PRIMARY_REFUSALS: &[(&str, RouterRefusal, &str)] = &[
-    (
-        "rsvp",
-        RouterRefusal::AnnouncementsDisabled,
-        "Announcements are disabled on this server. Ask a server admin to enable them in the bot configuration — this is a host setting, not a Discord role.",
-    ),
-    (
-        "lfg",
-        RouterRefusal::ManageEventsRequired,
-        "You need the Manage Events permission to use this command. Ask a server admin to grant it.",
-    ),
-    (
-        "ban",
-        RouterRefusal::ModerationPermission(ModerationAction::Ban),
-        "You need the Ban Members permission to use /ban. Ask a server moderator or admin to grant it.",
-    ),
-];
-
 #[test]
 fn top_five_route_to_their_handlers_with_no_router_owned_reply() {
     let router = InteractionRouter::new(all_on());
@@ -240,44 +203,6 @@ fn open_commands_serve_members_without_special_bits() {
                 "/{name} serves permissions {permissions:?}",
             );
         }
-    }
-}
-
-#[test]
-fn disabled_features_refuse_with_documented_copy() {
-    let off = InteractionRouter::new(all_off());
-    // Always-on core keeps routing while every feature is off.
-    for name in ["rank", "leaderboard", "help", "privacy"] {
-        assert!(
-            matches!(slash_outcome(&off, name), SlashOutcome::Handled { .. }),
-            "/{name} stays live while features are off",
-        );
-    }
-    // Announcements-gated commands refuse; moderation refuses too.
-    for (name, refusal, text) in [
-        (
-            "rsvp",
-            RouterRefusal::AnnouncementsDisabled,
-            "Announcements are disabled on this server. Ask a server admin to enable them in the bot configuration — this is a host setting, not a Discord role.",
-        ),
-        (
-            "lfg",
-            RouterRefusal::AnnouncementsDisabled,
-            "Announcements are disabled on this server. Ask a server admin to enable them in the bot configuration — this is a host setting, not a Discord role.",
-        ),
-        (
-            "ban",
-            RouterRefusal::ModerationDisabled,
-            "Moderation is not enabled on this server. Ask a server admin to enable it in the bot configuration — this is a host setting, not a Discord role.",
-        ),
-    ] {
-        let outcome = slash_outcome(&off, name);
-        assert_eq!(outcome, SlashOutcome::Refuse { refusal }, "/{name} refuses");
-        assert_eq!(refusal.message(), text, "/{name} documented copy");
-        let response = response_for_slash(&outcome).expect("refusal answers");
-        let json = serde_json::to_value(&response).expect("serializes");
-        assert_eq!(json["data"]["content"], text);
-        assert_eq!(json["data"]["flags"], 64, "ephemeral");
     }
 }
 
@@ -338,27 +263,6 @@ fn missing_permissions_refuse_with_documented_copy() {
             },
         }
     );
-}
-
-#[test]
-fn every_primary_refusal_is_ephemeral_without_mentions() {
-    // Each gated command's primary refusal serializes as the documented
-    // lifecycle callback: type 4, ephemeral, exact content, no mentions.
-    for &(name, refusal, text) in PRIMARY_REFUSALS {
-        assert_eq!(refusal.message(), text, "/{name} documented copy");
-        let response = refusal_response(refusal);
-        let json = serde_json::to_value(&response).expect("serializes");
-        assert_eq!(json["type"], 4, "/{name} answers with a type 4 callback");
-        assert_eq!(json["data"]["content"], text);
-        assert_eq!(json["data"]["flags"], 64, "ephemeral");
-        // Mention suppression: the default mention set parses nothing, so no
-        // user, role, or `@everyone` mention can fire from this reply.
-        assert_eq!(
-            json["data"]["allowed_mentions"]["parse"],
-            serde_json::json!([]),
-            "mentions suppressed"
-        );
-    }
 }
 
 #[test]

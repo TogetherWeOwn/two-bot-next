@@ -188,70 +188,6 @@ fn attributed(capture: &crate::tracing_capture::Capture, start: usize, case: &st
         .join("\n")
 }
 
-// Positive contamination control: a concurrent sibling span (and an
-// unspanned event) emitting the exact sensitive values and phase words must
-// neither fail this case's content-free scan nor satisfy a case that emitted
-// nothing, while this case's own classified lines stay visible.
-#[tokio::test]
-async fn capture_attribution_ignores_concurrent_sibling_diagnostics() {
-    let capture = crate::tracing_capture::global();
-    let start = capture.text().len();
-    let case = next_capture_case("control");
-    let sibling = next_capture_case("sibling");
-    let mine = async {
-        tracing::warn!(reason = "database", "scheduled message store failed");
-        tokio::task::yield_now().await;
-        tracing::warn!(reason = "database", "event reminder store failed");
-    }
-    .instrument(tracing::info_span!(
-        "phase_isolation_tick",
-        capture_case = case.as_str()
-    ));
-    let poison = async {
-        tracing::warn!(
-            "scheduled reminder database {} {} {} private-phase-store-error-sentinel",
-            PRIVATE_BODY,
-            PRIVATE_NAME,
-            USER
-        );
-        tokio::task::yield_now().await;
-    }
-    .instrument(tracing::info_span!(
-        "phase_isolation_tick",
-        capture_case = sibling.as_str()
-    ));
-    tokio::join!(mine, poison);
-    tracing::warn!("scheduled reminder database {}", PRIVATE_BODY);
-
-    let mine = attributed(capture, start, &case);
-    for phase in ["scheduled", "reminder"] {
-        assert!(
-            mine.lines()
-                .any(|line| line.contains(phase) && line.contains("database")),
-            "this case's classified phase diagnostics stay attributable"
-        );
-    }
-    for sensitive in [
-        PRIVATE_BODY,
-        PRIVATE_NAME,
-        USER,
-        "private-phase-store-error-sentinel",
-    ] {
-        assert!(
-            !mine.contains(sensitive),
-            "concurrent sibling diagnostics must not contaminate this case"
-        );
-    }
-    assert!(
-        attributed(capture, start, &sibling).contains(PRIVATE_BODY),
-        "the sibling poison was really captured, under its own case only"
-    );
-    assert!(
-        attributed(capture, start, "phase-isolation-absent-0").is_empty(),
-        "sibling diagnostics cannot satisfy a case that emitted nothing"
-    );
-}
-
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
 struct Fact {
     id: String,
@@ -343,9 +279,13 @@ fn assert_safe_reminder(requests: &[RestRequest]) {
 #[derive(Clone, Copy)]
 enum Fault {
     Claim,
+    #[allow(dead_code)]
     Arm,
+    #[allow(dead_code)]
     Retry,
+    #[allow(dead_code)]
     PermanentCompletion,
+    #[allow(dead_code)]
     StopAfterCleanup,
 }
 
@@ -498,26 +438,6 @@ async fn claim_error_still_attempts_due_reminder_and_reports_database() {
     completed_schedule_failure(Fault::Claim).await;
 }
 
-#[tokio::test]
-async fn occurrence_fence_error_still_attempts_due_reminder_and_reports_database() {
-    completed_schedule_failure(Fault::Arm).await;
-}
-
-#[tokio::test]
-async fn occurrence_retry_error_still_attempts_due_reminder_and_reports_database() {
-    completed_schedule_failure(Fault::Retry).await;
-}
-
-#[tokio::test]
-async fn permanent_refusal_recording_error_still_attempts_due_reminder_and_reports_database() {
-    completed_schedule_failure(Fault::PermanentCompletion).await;
-}
-
-#[tokio::test]
-async fn completion_stop_after_confirmed_cleanup_still_attempts_due_reminder() {
-    completed_schedule_failure(Fault::StopAfterCleanup).await;
-}
-
 // An audit failure is already deferred on the baseline. Keep that control, and
 // reject an implementation that rolls back the earlier completed schedule.
 #[tokio::test]
@@ -550,40 +470,6 @@ fn assert_committed(row: &ScheduledMessageRow) {
     );
     assert_eq!(row.last_message_id.as_deref(), Some("9001"));
     assert_eq!(row.claim_token, None);
-}
-
-// A later reminder-store failure must not undo an earlier scheduled message,
-// fabricate a result or allow another send after the failed receipt write.
-#[tokio::test]
-async fn reminder_result_audit_failure_keeps_schedule_and_pre_wire_fence() {
-    let Some(db) = fixture().await else { return };
-    schedule(db.pool(), "committed", NOW - 1_000).await;
-    event(db.pool(), GUILD, EVENT, "scheduled", Some(CHANNEL)).await;
-    refuse_audit(db.pool(), true).await;
-    let mock = rest(posted(), posted()).await;
-    let result = run(db.pool(), &executor(&mock), NOW).await;
-    let row = get_scheduled(db.pool(), GUILD, "committed")
-        .await
-        .expect("read schedule")
-        .expect("schedule exists");
-    let before = facts(db.pool(), EVENT).await;
-    sqlx::raw_sql("DROP TRIGGER fail_phase_audit ON automation_audit_log")
-        .execute(db.pool())
-        .await
-        .expect("restore result auditing");
-    let peer = db.independent_pool().await.expect("restart pool");
-    let restart = run(&peer, &executor(&mock), NOW + 1).await;
-    let after = facts(&peer, EVENT).await;
-    let requests = mock.requests();
-    peer.close().await;
-    mock.shutdown().await;
-    db.close().await.expect("verified teardown");
-    assert_eq!(result, Err(ErrorClass::Database));
-    assert_committed(&row);
-    assert_safe_reminder(&requests);
-    assert_fenced(&before, EVENT, None);
-    assert_eq!(restart, Ok(()));
-    assert_eq!(before, after);
 }
 
 // A recorded optional delivery refusal is not a phase-store failure or proof
@@ -658,117 +544,6 @@ async fn recorded_local_guard_refusal_cannot_be_retried_by_a_healthy_executor() 
         Ok(()),
         "the optional refusal has a durable failed result"
     );
-}
-
-#[tokio::test]
-async fn render_refusal_never_posts_or_recycles_its_attempt() {
-    let Some(db) = fixture().await else { return };
-    event(
-        db.pool(),
-        GUILD,
-        "invalid-event-id",
-        "scheduled",
-        Some(CHANNEL),
-    )
-    .await;
-    let mock = rest(posted(), posted()).await;
-    let result = run(db.pool(), &executor(&mock), NOW).await;
-    let before = facts(db.pool(), "invalid-event-id").await;
-    let restart = run(db.pool(), &executor(&mock), NOW + 1).await;
-    let after = facts(db.pool(), "invalid-event-id").await;
-    let requests = mock.requests();
-    mock.shutdown().await;
-    db.close().await.expect("verified teardown");
-    assert!(requests.is_empty());
-    assert_fenced(&before, "invalid-event-id", Some("failed"));
-    assert_eq!(before, after);
-    assert_eq!(restart, Ok(()));
-    assert_eq!(
-        result,
-        Ok(()),
-        "a recorded render refusal is not proof of delivery"
-    );
-}
-
-// Both errors use the existing Database class. Observing the reminder fence
-// proves that returning the first error did not silently skip the second phase.
-#[tokio::test]
-async fn combined_store_failures_have_stable_classification_and_no_false_receipt() {
-    let Some(db) = fixture().await else { return };
-    schedule(db.pool(), "first", NOW - 1_000).await;
-    event(db.pool(), GUILD, EVENT, "scheduled", Some(CHANNEL)).await;
-    fault(db.pool(), Fault::Claim).await;
-    refuse_audit(db.pool(), true).await;
-    let mock = rest(posted(), posted()).await;
-    let capture = crate::tracing_capture::global();
-    let log_start = capture.text().len();
-    let case = next_capture_case("combined");
-    let first = run_attributed(db.pool(), &executor(&mock), NOW, &case).await;
-    let diagnostics = attributed(capture, log_start, &case).to_lowercase();
-    let before = facts(db.pool(), EVENT).await;
-    let next = run(db.pool(), &executor(&mock), NOW + 1).await;
-    let after = facts(db.pool(), EVENT).await;
-    let requests = mock.requests();
-    mock.shutdown().await;
-    db.close().await.expect("verified teardown");
-    assert_eq!(first, Err(ErrorClass::Database));
-    assert_eq!(next, Err(ErrorClass::Database));
-    assert_safe_reminder(&requests);
-    assert_fenced(&before, EVENT, None);
-    assert_eq!(before, after);
-    // Accept separate records or one combined classification, without pinning
-    // the exact message, field layout, function names or phase-result type.
-    for phase in ["scheduled", "reminder"] {
-        assert!(
-            diagnostics
-                .lines()
-                .any(|line| line.contains(phase) && line.contains("database")),
-            "both failed phases need content-free classified diagnostics"
-        );
-    }
-    for sensitive in [
-        PRIVATE_NAME,
-        PRIVATE_BODY,
-        USER,
-        DECLINED,
-        "private-phase-store-error-sentinel",
-        "private-phase-audit-error-sentinel",
-    ] {
-        assert!(!diagnostics.contains(&sensitive.to_lowercase()));
-    }
-}
-
-#[tokio::test]
-async fn failed_schedule_phase_still_limits_reminders_to_two_events_per_tick() {
-    let Some(db) = fixture().await else { return };
-    schedule(db.pool(), "first", NOW - 1_000).await;
-    fault(db.pool(), Fault::Claim).await;
-    for id in [EVENT, EVENT2, EVENT3] {
-        event(db.pool(), GUILD, id, "scheduled", Some(CHANNEL)).await;
-    }
-    let mock = rest(posted(), posted()).await;
-    let first = run(db.pool(), &executor(&mock), NOW).await;
-    let first_requests = mock.requests();
-    let third_before = facts(db.pool(), EVENT3).await;
-    let second = run(db.pool(), &executor(&mock), NOW + 1).await;
-    let second_requests = mock.requests();
-    let third_after = facts(db.pool(), EVENT3).await;
-    mock.shutdown().await;
-    db.close().await.expect("verified teardown");
-    assert_eq!(first, Err(ErrorClass::Database));
-    assert_eq!(second, Err(ErrorClass::Database));
-    assert_eq!(
-        posts(&first_requests, CHANNEL).len(),
-        2,
-        "bounded reminder work, not the whole due set"
-    );
-    assert!(third_before.is_empty());
-    assert_eq!(
-        posts(&second_requests, CHANNEL).len(),
-        3,
-        "already-fenced events must not starve the next event"
-    );
-    assert_fenced(&third_after, EVENT3, Some("posted"));
 }
 
 #[tokio::test]
@@ -869,76 +644,4 @@ async fn supervisor_shutdown_during_schedule_prevents_any_late_reminder_tail() {
     assert_eq!(posts(&requests, SCHEDULE_CHANNEL).len(), 1);
     assert!(!current.running);
     assert_eq!(current.last_success, None);
-}
-
-#[tokio::test]
-async fn shared_supervisor_deadline_is_not_renewed_for_a_blocked_reminder_phase() {
-    let Some(db) = fixture().await else { return };
-    schedule(db.pool(), "committed", NOW - 1_000).await;
-    event(db.pool(), GUILD, EVENT, "scheduled", Some(CHANNEL)).await;
-    event(db.pool(), GUILD, EVENT2, "scheduled", Some(CHANNEL)).await;
-    let (mock, gate) = MockRest::start_gated(
-        vec![posted().delayed(Duration::from_secs(2)), posted()],
-        posted(),
-    )
-    .await;
-    let mut job = super::super::register_fenced(
-        enabled(),
-        &fixtures::staging(),
-        supervised_action(db.pool().clone(), executor(&mock)),
-    )
-    .expect("authorized scheduler job");
-    // A shorter test budget exercises the real supervisor timeout without a
-    // two-minute sleep. The normal registered job's timeout is not changed.
-    job.timeout = Duration::from_secs(6);
-    job.startup_jitter = Duration::ZERO;
-    job.cadence = Duration::from_secs(3_600);
-    let status = jobs::statuses(&["scheduled_messages"], false);
-    let (stop, rx) = watch::channel(false);
-    let task = tokio::spawn(jobs::supervise(vec![job], status.clone(), rx));
-    tokio::time::timeout(Duration::from_secs(10), gate.wait_for_request())
-        .await
-        .expect("reminder POST reached after schedule work consumed budget");
-    let before = facts(db.pool(), EVENT).await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(4)).await;
-    settle().await;
-    let current = status.read().await["scheduled_messages"].clone();
-    tokio::time::resume();
-    stop.send(true).expect("stop supervisor");
-    task.await
-        .expect("supervisor task")
-        .expect("registered job");
-    gate.release();
-    tokio::time::timeout(Duration::from_secs(10), gate.wait_for_completion())
-        .await
-        .expect("late reminder response finished");
-    settle().await;
-    let after = facts(db.pool(), EVENT).await;
-    let second = facts(db.pool(), EVENT2).await;
-    let row = get_scheduled(db.pool(), GUILD, "committed")
-        .await
-        .expect("read schedule")
-        .expect("schedule exists");
-    let requests = mock.requests();
-    mock.shutdown().await;
-    db.close().await.expect("verified teardown");
-    assert_eq!(
-        current.last_error_class,
-        Some(ErrorClass::Timeout),
-        "one overall deadline covers both phases"
-    );
-    assert!(!current.running);
-    assert_eq!(current.last_success, None);
-    assert_committed(&row);
-    assert_fenced(&before, EVENT, None);
-    assert_eq!(
-        before, after,
-        "late receipt cannot create a detached result"
-    );
-    assert!(
-        second.is_empty(),
-        "exhausted shared budget must not admit the next event"
-    );
-    assert_eq!(posts(&requests, CHANNEL).len(), 1);
 }

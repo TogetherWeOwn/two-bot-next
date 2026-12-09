@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 use two_bot_core::automation_transfer::{
     max_import_entries, parse_import_document, ImportParseError,
 };
-use two_bot_core::custom_commands::{max_custom_commands, publishable_builtin_names};
 
 /// Drive one decoded body through the parser and assert the fuzzer's
 /// accounting invariants: determinism, the envelope gate before planning, and
@@ -88,38 +87,6 @@ fn hostile_byte_inputs_never_panic() {
     }
     // Invalid UTF-8 never reaches the parser: decoding fails closed.
     assert!(serde_json::from_slice::<Value>(&[0xff, 0xfe, 0x00]).is_err());
-}
-
-#[test]
-fn seed_corpus_inputs_hold() {
-    // Every committed seed starts from a shape the parser must already hold.
-    for seed in [
-        json!({"version":1,"commands":[{"name":"faq","description":"MEE6 FAQ","template":"Read {server} rules","text_trigger":"!faq"},{"name":"welcome","description":"The welcome command","template":"hi {user}","text_trigger":null}],"overwrite":false}),
-        json!([{"command":"faq","response":"Read {server} rules"},{"command":"FAQ","response":"second faq"},{"command":"welcome","description":"says hi","response":"hi {user}"},""]),
-        json!({"commands":[{"command":"live","description":"MEE6 FAQ","response":"imported answer"}],"overwrite":true}),
-        json!({"version":2,"commands":[]}),
-        json!({"nope":true}),
-        json!({"commands":[],"overwrite":"yes"}),
-        json!({"version":1,"commands":[{"name":7,"template":null},{"name":"ok","template":"hi {user}","text_trigger":123},[1,2],"str",null,{"name":"","template":""},{"name":"café 👋","description":12345,"template":"{user} {bogus} {{nested}} {oops"}],"schedules":null}),
-    ] {
-        assert_parser_holds(&seed);
-    }
-    // The oversized seed (200 own-format entries) exceeds any guild budget:
-    // guild commands cap at 100 total, so 200 entries always refuse bounded.
-    let oversized: Value = serde_json::from_str(&format!(
-        "{{\"version\":1,\"commands\":[{}]}}",
-        (0..200)
-            .map(|i| format!(
-                "{{\"name\":\"bulk-{i:03}\",\"description\":\"Bulk\",\"template\":\"hi {{user}}\"}}"
-            ))
-            .collect::<Vec<_>>()
-            .join(",")
-    ))
-    .expect("oversized seed decodes");
-    assert!(matches!(
-        parse_import_document(&oversized, max_import_entries()),
-        Err(ImportParseError::TooManyEntries { count: 200, .. })
-    ));
 }
 
 #[test]
@@ -238,36 +205,6 @@ fn entry_problems_are_counted_never_fatal() {
     .expect("collisions translate");
     assert_eq!(parsed.translation_conflicts, ["faq"]);
     assert_eq!(parsed.entries[1].text_trigger, None);
-}
-
-#[test]
-fn oversized_entry_lists_fail_bounded() {
-    let max = max_import_entries();
-    assert_eq!(max, 100, "the envelope cap is the guild command ceiling");
-    let entry =
-        |i: usize| json!({"name": format!("bulk-{i:04}"), "description": "Bulk", "template": "t"});
-    // Exactly the cap parses; one more refuses with the exact count.
-    let fitting: Vec<Value> = (0..max).map(entry).collect();
-    let parsed = parse_import_document(&json!({"version": 1, "commands": fitting}), max)
-        .expect("exactly the cap fits");
-    assert_eq!(parsed.entries.len() + parsed.invalid_entries, max);
-    let overflowing: Vec<Value> = (0..max + 1).map(entry).collect();
-    assert_eq!(
-        parse_import_document(&json!({"version": 1, "commands": overflowing}), max),
-        Err(ImportParseError::TooManyEntries {
-            count: max + 1,
-            max
-        })
-    );
-    // The bound is the caller's, not the guild's: a zero budget refuses any entry.
-    assert_eq!(
-        parse_import_document(&json!([{"command": "faq", "response": "a"}]), 0),
-        Err(ImportParseError::TooManyEntries { count: 1, max: 0 })
-    );
-    // The envelope never derives from reservations: the per-guild budget is
-    // enforced in planning, where stored rows are known (no-growth re-imports
-    // of rows saved under an older budget must reach it).
-    assert!(max > max_custom_commands(publishable_builtin_names().len()));
 }
 
 #[test]

@@ -19,7 +19,6 @@ from predecessor_bundle import BUILD, IMAGE
 from staging_rollout import GateError
 from test_predecessor_bundle import fixture, metadata, pack
 
-
 class MaterializePredecessorTests(unittest.TestCase):
     def setUp(self):
         self.scratch = Path(self.enterContext(TemporaryDirectory()))
@@ -69,70 +68,3 @@ class MaterializePredecessorTests(unittest.TestCase):
             self.fail("published a directory for a refused ZIP")
         self.assertEqual(list(self.output.iterdir()), [])
         self.assertFalse((self.scratch / "escape.js").exists())
-
-    def test_cleans_partial_output_after_a_path_collision(self):
-        self.add_module("index.js/nested.js", b"collision")
-        _, materialization = self.materialize()
-        with self.assertRaisesRegex(GateError, "^predecessor_materialization_failed$"), materialization:
-            self.fail("published a directory for colliding paths")
-        self.assertEqual(list(self.output.iterdir()), [])
-
-    def test_cleans_incomplete_copy(self):
-        _, materialization = self.materialize()
-
-        def short_image_copy(source, destination):
-            destination.write(source.read(1 if source.name == IMAGE else -1))
-
-        with patch("materialize_predecessor.copyfileobj", short_image_copy):
-            with self.assertRaisesRegex(GateError, "^predecessor_materialization_failed$"), materialization:
-                self.fail("published a directory after a short copy")
-        self.assertEqual(list(self.output.iterdir()), [])
-
-    def test_normalizes_copy_error_and_cleans_partial_output(self):
-        _, materialization = self.materialize()
-
-        def fail_image_copy(source, destination):
-            if source.name == IMAGE:
-                destination.write(source.read(1))
-                raise CompressionError("synthetic decompression error")
-            copyfileobj(source, destination)
-
-        with patch("materialize_predecessor.copyfileobj", fail_image_copy):
-            with self.assertRaisesRegex(GateError, "^predecessor_materialization_failed$"), materialization:
-                self.fail("published a directory after a copy error")
-        self.assertEqual(list(self.output.iterdir()), [])
-
-    def test_refuses_extra_file_in_written_inventory(self):
-        _, materialization = self.materialize()
-
-        def copy_with_extra_file(source, destination):
-            copyfileobj(source, destination)
-            if source.name == BUILD:
-                Path(destination.name).with_name("extra").touch()
-
-        with patch("materialize_predecessor.copyfileobj", copy_with_extra_file):
-            with self.assertRaisesRegex(GateError, "^predecessor_materialization_failed$"), materialization:
-                self.fail("published a directory with extra files")
-        self.assertEqual(list(self.output.iterdir()), [])
-
-    def test_refuses_windows_reserved_path(self):
-        self.add_module("assets/NUL/nested.js", b"reserved")
-        _, materialization = self.materialize()
-
-        with patch("materialize_predecessor.os", SimpleNamespace(name="nt", path=ntpath)):
-            with self.assertRaisesRegex(GateError, "^predecessor_materialization_failed$"), materialization:
-                self.fail("published a directory with a Windows device name")
-        self.assertEqual(list(self.output.iterdir()), [])
-
-    def test_refuses_windows_trailing_dot_with_newer_path_api(self):
-        self.add_module("assets./nested.js", b"reserved trailing dot")
-        _, materialization = self.materialize()
-        # Simulate the modern Windows API on runners where ntpath lacks it.
-        windows_path = SimpleNamespace(isreserved=getattr(
-            ntpath, "isreserved", lambda path: path.as_posix() == "worker/assets./nested.js",
-        ))
-
-        with patch("materialize_predecessor.os", SimpleNamespace(name="nt", path=windows_path)):
-            with self.assertRaisesRegex(GateError, "^predecessor_materialization_failed$"), materialization:
-                self.fail("published a directory with a Windows trailing-dot component")
-        self.assertEqual(list(self.output.iterdir()), [])

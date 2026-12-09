@@ -1609,7 +1609,7 @@ test("bounded staging: queued status returns unknown without asserting cleanup",
   t.mock.timers.tick(10_000);
   const response = await result;
   assert.equal(response.status, 503);
-  assert.equal(await response.text(), "staging_status_unknown");
+  assert.equal(await response.text(), `staging_status_unknown\nRef: ${response.headers.get("x-request-id")}\n`);
   assert.equal(response.headers.get("content-type")?.includes("application/json"), false);
 });
 
@@ -2119,6 +2119,7 @@ for (const path of ["/health", "/readyz"]) {
         release: "unknown",
         worker_version: ID,
         log_url: LOG_QUERY_URL,
+        request_id: response.headers.get("x-request-id"),
       })));
       assert.ok(h.logs.every((line) =>
         !line.includes(WORKER_ENV.DISCORD_TOKEN) && !line.includes(WORKER_ENV.DATABASE_URL)));
@@ -3341,7 +3342,7 @@ test("DO /ops/metrics: rejected container fetch still returns 504 with a generic
 
 test("DO /ops/metrics: oversized body returns 502 with a generic body", async (t) => {
   const h = await harness(t);
-  t.mock.method(h.bot, "containerFetch", async () => new Response(paddedMetrics(96 * 1024 + 1)));
+  t.mock.method(h.bot, "containerFetch", async () => new Response(paddedMetrics(128 * 1024 + 1)));
   const response = await h.bot.fetch(probeRequest("https://worker.invalid/ops/metrics"));
   assert.equal(response.status, 502);
   assert.equal(await response.text(), "metrics unavailable\n");
@@ -3349,7 +3350,7 @@ test("DO /ops/metrics: oversized body returns 502 with a generic body", async (t
 
 test("DO /ops/metrics: full metric budget proxies the entire exposition", async (t) => {
   const h = await harness(t);
-  const body = paddedMetrics(96 * 1024);
+  const body = paddedMetrics(128 * 1024);
   t.mock.method(h.bot, "containerFetch", async () => new Response(body));
   const response = await h.bot.fetch(probeRequest("https://worker.invalid/ops/metrics"));
   assert.equal(response.status, 200);
@@ -4645,7 +4646,7 @@ function paddedMetrics(bytes: number): Uint8Array {
   return new TextEncoder().encode(body + "#" + "x".repeat(bytes - body.length - 2) + "\n");
 }
 
-const METRICS_BYTES = 96 * 1024;
+const METRICS_BYTES = 128 * 1024;
 for (const bytes of [METRICS_BYTES, METRICS_BYTES + 1]) {
   test(`background metrics: streaming ${bytes} bytes respects the cap and cancels oversize`, async (t) => {
     const h = await backgroundMetricsHarness(t);

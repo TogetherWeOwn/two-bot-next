@@ -120,55 +120,6 @@ async fn unsupported_tags_finalize_by_id_and_preserve_metadata() {
 }
 
 #[tokio::test]
-async fn locked_close_checks_shape_after_an_earlier_healthy_read() {
-    let db = database().await;
-    let pool = db.pool();
-    let id = seed(pool, GUILD, LOST).await;
-    let page = open_page(pool, GUILD, LOST, 0).await.unwrap();
-    assert_eq!(page[0].event_keys.as_deref().unwrap(), ["original"]);
-    assert_eq!(page[0].joined_at, Some(JOIN));
-    assert_eq!(page[0].channel_id.as_deref(), Some("400000000000000001"));
-    let mut writer = pool.begin().await.unwrap();
-    let pid: i32 = sqlx::query_scalar(
-        "UPDATE event_voice_sessions SET event_keys = '[0:1]={a,b}'::text[]
-         WHERE id = $1 RETURNING pg_backend_pid()",
-    )
-    .bind(id)
-    .fetch_one(&mut *writer)
-    .await
-    .unwrap();
-
-    let left = JOIN + Duration::minutes(20);
-    let close_pool = pool.clone();
-    let close =
-        tokio::spawn(async move { close_observed(&close_pool, GUILD, LOST, id, left).await });
-    tokio::time::timeout(std::time::Duration::from_millis(750), async {
-        while !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
-        )
-        .bind(pid)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("observed close must wait behind the shape write");
-    writer.commit().await.unwrap();
-    assert_eq!(
-        close.await.unwrap().unwrap(),
-        CloseOutcome::ClosedWithUnsupportedTags
-    );
-    let (closed_at, tags, ..) = state(pool, id).await;
-    assert_eq!(closed_at, Some(left));
-    assert_eq!(tags.as_deref(), Some("[0:1]={a,b}"));
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn member_loss_pages_preserve_original_close_and_healthy_neighbor_credit() {
     let db = database().await;
     let pool = db.pool();

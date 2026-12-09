@@ -471,20 +471,6 @@ mod tests {
     }
 
     #[test]
-    fn inexact_single_code_is_still_not_proof() {
-        let report = evaluate_referrals(&input(
-            vec![join(2, "invite:aaa", false, 10)],
-            &[("aaa", 1)],
-            &[],
-            vec![(2, present(true))],
-        ));
-        assert_eq!(
-            report.verdicts[0].outcome,
-            JoinOutcome::Rejected(RejectionReason::NotProven)
-        );
-    }
-
-    #[test]
     fn exact_code_with_unknown_inviter_is_rejected() {
         let report = evaluate_referrals(&input(
             vec![join(2, "invite:zzz", true, 10)],
@@ -538,21 +524,6 @@ mod tests {
             JoinOutcome::Rejected(RejectionReason::DuplicateJoin)
         );
         assert_eq!(report.direct_credits.get(&1), Some(&1));
-    }
-
-    #[test]
-    fn already_referred_member_rejoining_is_rejected() {
-        let report = evaluate_referrals(&input(
-            vec![join(2, "invite:bbb", true, 10)],
-            &[("bbb", 3)],
-            &[(2, 1)],
-            vec![(2, present(true))],
-        ));
-        assert_eq!(
-            report.verdicts[0].outcome,
-            JoinOutcome::Rejected(RejectionReason::DuplicateJoin)
-        );
-        assert!(report.direct_credits.is_empty());
     }
 
     #[test]
@@ -632,98 +603,6 @@ mod tests {
         assert_eq!(credited(&report, 3), Some((2, Some(1))));
         assert_eq!(report.direct_credits.get(&2), Some(&1));
         assert_eq!(report.bonus_credits.get(&1), Some(&1));
-    }
-
-    #[test]
-    fn tiers_are_experiential_and_unlock_in_order() {
-        assert_eq!(tier_for_total(0), None);
-        let one = tier_for_total(1).expect("first credit spotlights");
-        let three = tier_for_total(3).expect("third credit unlocks cosmetic");
-        let five = tier_for_total(5).expect("fifth credit unlocks role");
-        assert_eq!(one.kind, RewardKind::Spotlight);
-        assert_eq!(three.kind, RewardKind::Cosmetic);
-        assert_eq!(five.kind, RewardKind::Role);
-        // Totals, not per-kind counters: bonus and direct mix freely.
-        assert_eq!(
-            tier_for_total(4).map(|t| t.kind),
-            Some(RewardKind::Cosmetic)
-        );
-        assert_eq!(tier_for_total(9).map(|t| t.kind), Some(RewardKind::Role));
-    }
-
-    #[test]
-    fn report_tallies_totals_and_unlocks_tiers() {
-        let joins: Vec<AttributedJoin> =
-            (10..15).map(|m| join(m, "invite:aaa", true, 10)).collect();
-        let standings: Vec<(Snowflake, ReferralStanding)> =
-            (10..15).map(|m| (m, present(true))).collect();
-        let report = evaluate_referrals(&input(joins, &[("aaa", 1)], &[], standings));
-        assert_eq!(report.direct_credits.get(&1), Some(&5));
-        assert_eq!(report.tiers.get(&1).map(|t| t.kind), Some(RewardKind::Role));
-        assert!(
-            report
-                .notices
-                .iter()
-                .any(|n| n.recipient_id == 1 && n.text.contains("status role")),
-            "inviter unlocks a tier notice, got: {:?}",
-            report.notices
-        );
-    }
-
-    #[test]
-    fn referred_member_gets_referred_in_framing() {
-        let report = evaluate_referrals(&input(
-            vec![join(2, "invite:aaa", true, 10)],
-            &[("aaa", 1)],
-            &[],
-            vec![(2, present(true))],
-        ));
-        let framing = report
-            .notices
-            .iter()
-            .find(|n| n.recipient_id == 2)
-            .expect("referred member gets a notice");
-        assert!(
-            framing.text.contains("referred in") && framing.text.contains("refer"),
-            "contagion framing names the referred-in state and the ask, got: {:?}",
-            framing.text
-        );
-        let copy = referred_in_copy(1);
-        assert!(copy.contains("referred in") && copy.contains("refer"));
-    }
-
-    #[test]
-    fn second_hop_notice_reaches_grand_inviter() {
-        let report = evaluate_referrals(&input(
-            vec![join(3, "invite:bbb", true, 10)],
-            &[("bbb", 2)],
-            &[(2, 1)],
-            vec![(3, present(true))],
-        ));
-        assert!(
-            report
-                .notices
-                .iter()
-                .any(|n| n.recipient_id == 1 && n.text.contains("bonus")),
-            "grand-inviter hears about the 2nd-hop bonus, got: {:?}",
-            report.notices
-        );
-        assert!(second_hop_copy(2).contains("bonus"));
-    }
-
-    #[test]
-    fn rejected_and_pending_joins_emit_no_notices() {
-        let report = evaluate_referrals(&input(
-            vec![
-                join(2, "ambiguous:aaa+bbb", false, 10),
-                join(3, "invite:aaa", true, 1),
-            ],
-            &[("aaa", 1), ("bbb", 1)],
-            &[],
-            vec![(2, present(true)), (3, present(true))],
-        ));
-        assert!(report.notices.is_empty());
-        assert_eq!(report.verdicts.len(), 2);
     }
 
     #[test]

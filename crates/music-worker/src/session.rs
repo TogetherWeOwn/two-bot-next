@@ -3,7 +3,7 @@ use std::{
     num::NonZeroU64,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -17,14 +17,14 @@ use axum::{
     Json, Router,
 };
 use futures_util::FutureExt;
-use music_core::queue::{AddError, Limits, LoopMode, Queue, Track};
+use music_core::queue::{AddError, Limits, LiveHint, LoopMode, Queue, SavedQueue, Track};
 use music_core::{
     card::Status,
     card_message::Action,
     occupancy::{Action as OccupancyAction, EmptyMode, Occupancy, Presence},
 };
 use music_nntune::Client;
-use music_worker::playback::AudioQuality;
+use music_worker::cadence::{Dry, CADENCE};
 use music_worker::{
     gateway, stream,
     voice::{Frame, StartToAudio},
@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::{
+    signal::unix::{signal, SignalKind},
     sync::{mpsc, Notify},
     task::JoinHandle,
     time::{sleep, timeout, timeout_at, Instant as TurnDeadline},
@@ -48,6 +49,10 @@ const MAX_UPCOMING: usize = 100;
 const SEEK_BACK: Duration = Duration::from_secs(10);
 const SEEK_FORWARD: Duration = Duration::from_secs(30);
 const SESSION: &str = "x-music-session";
+/// How stale a saved position can be when the player dies without a last save.
+const SAVE_EVERY: Duration = Duration::from_secs(5);
+/// A full queue of live hints, with room to spare. wrangler bot.ts RESUME_BYTES matches it.
+const MAX_RESUME_BYTES: usize = 256 * 1024;
 
 #[path = "session_autoplay.rs"]
 mod autoplay;
@@ -69,6 +74,50 @@ struct Pick {
     revision: u64,
     expires: TurnDeadline,
     reserved: bool,
+}
+
+/// What NNTune told the Worker about a track it is still fetching.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveTrack {
+    title: String,
+    artist: String,
+    release: Option<String>,
+    art_url: Option<String>,
+}
+
+impl LiveTrack {
+    fn hint(self) -> Result<LiveHint, StatusCode> {
+        const MAX_CHARS: usize = 1024;
+        let fields = [
+            Some(&self.title),
+            Some(&self.artist),
+            self.release.as_ref(),
+            self.art_url.as_ref(),
+        ];
+        if fields
+            .into_iter()
+            .flatten()
+            .any(|text| text.chars().count() > MAX_CHARS)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(LiveHint {
+            title: self.title,
+            artist: self.artist,
+            release: self.release,
+            art_url: self.art_url,
+        })
+    }
+}
+
+/// What a replacement player needs to carry the session on.
+#[derive(Debug, Deserialize, Serialize)]
+struct Resume {
+    /// The first player's start, so a member erased since then stays unnamed.
+    opened_ms: u64,
+    paused: bool,
+    queue: SavedQueue,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +142,7 @@ enum Control {
         requested_at_ms: Option<u64>,
         #[serde(default)]
         play_next: bool,
+        live: Option<LiveTrack>,
     },
     Pause,
     Resume,
@@ -119,6 +169,8 @@ enum Control {
     Loop {
         mode: LoopMode,
     },
+    /// Connect with an empty queue, for the ended card's buttons.
+    Join,
     Status,
 }
 
@@ -131,7 +183,6 @@ enum Applied {
 struct Job {
     frames: Option<mpsc::Receiver<Vec<u8>>>,
     done: JoinHandle<Result<(), Failure>>,
-    quality: Arc<OnceLock<AudioQuality>>,
 }
 
 #[derive(Deserialize)]
@@ -145,7 +196,11 @@ struct RoomStatus {
 struct Session {
     queue: Queue,
     pick: Option<Pick>,
-    attribution: Option<Option<String>>,
+    attribution: Option<Option<u64>>,
+    opened_ms: u128,
+    restored: bool,
+    /// The play that continues a song the previous player already reported.
+    resumed_play: Option<u64>,
     paused: bool,
     room_hold: bool,
     stay_247: bool,
@@ -153,11 +208,21 @@ struct Session {
     activity: Instant,
     started_at: SystemTime,
     job: Option<Job>,
+    /// Whether the current job's silence is an underrun.
+    dry: Dry,
     play: u64,
     seeks: u64,
     /// The open page of the in-place queue view, or the player.
     queue_page: Option<usize>,
+    /// Counts row button edits, which redraw the card at once.
+    row_edits: u64,
     published_card: Option<(u64, u64)>,
+    /// The queue revision and page (0 for the player) the delivered card was drawn from.
+    published_queue: (u64, usize),
+    opened: Instant,
+    joined: bool,
+    /// What the ended card can restore, taken as the session stops.
+    restore: Vec<Arc<Track>>,
     start_to_audio: Option<StartToAudio>,
     // Zero means no play is waiting for its first successful send.
     pending_start_play: Arc<AtomicU64>,
@@ -199,29 +264,57 @@ impl Session {
         };
         View {
             status,
+            live: self.queue.current_live().cloned(),
             track,
             terminal: self.stopped,
             position: self.queue.position().unwrap_or_default(),
             play: self.play,
             seeks: self.seeks,
+            queue_revision: self.queue.revision(),
+            row_edits: self.row_edits,
+            // Only a member's own pause counts down; 24/7 and an empty room follow other rules.
+            leaves_at: (self.paused && !self.room_hold && !self.stay_247).then(|| {
+                let idle_at = self.activity.duration_since(self.opened) + IDLE;
+                let started = self.started_at.duration_since(UNIX_EPOCH);
+                started.unwrap_or_default().as_secs() + idle_at.as_secs()
+            }),
             queued: self.queue.upcoming().len(),
-            favorites: self.attribution.clone(),
+            restore: self
+                .restore
+                .iter()
+                .map(|track| {
+                    let millis = u64::try_from(track.duration.as_millis()).unwrap_or(u64::MAX);
+                    (track.recording_mbid.clone(), millis)
+                })
+                .collect(),
+            favorites: self.attribution,
+            opened_ms: self.opened_ms,
+            requester: self.queue.current_requester(),
             queue_page: page.map(|page| (page, self.queue_pages())),
             upcoming: self
                 .queue
                 .upcoming()
+                .cloned()
+                .zip(self.queue.upcoming_requesters())
                 .skip(page.map_or(0, |page| (page - 1) * music_core::card::QUEUE_PAGE))
                 .take(page.map_or(music_core::card::UP_NEXT, |_| music_core::card::QUEUE_PAGE))
-                .cloned()
+                .collect(),
+            upcoming_live: self
+                .queue
+                .upcoming_live()
+                .skip(page.map_or(0, |page| (page - 1) * music_core::card::QUEUE_PAGE))
+                .take(page.map_or(music_core::card::UP_NEXT, |_| music_core::card::QUEUE_PAGE))
+                .map(|live| live.cloned())
                 .collect(),
             shuffle: self.queue.shuffle_enabled(),
             loop_mode: self.queue.loop_mode(),
-            quality: self
-                .job
-                .as_ref()
-                .filter(|job| job.frames.is_some())
-                .and_then(|job| job.quality.get().copied()),
+            has_previous: self.can_go_previous(),
         }
+    }
+
+    /// Whether Previous would be accepted now.
+    fn can_go_previous(&self) -> bool {
+        self.queue.upcoming().len() < MAX_UPCOMING && self.queue.has_previous()
     }
 
     fn new() -> Self {
@@ -236,14 +329,23 @@ impl Session {
             stay_247: false,
             pick: None,
             attribution: None,
+            opened_ms: UNIX_EPOCH.elapsed().unwrap_or_default().as_millis(),
+            restored: false,
+            resumed_play: None,
             stopped: false,
             activity: Instant::now(),
             started_at: SystemTime::now(),
             job: None,
+            dry: Dry::default(),
             play: 0,
             seeks: 0,
             queue_page: None,
+            row_edits: 0,
             published_card: None,
+            published_queue: (0, 0),
+            opened: Instant::now(),
+            joined: false,
+            restore: Vec::new(),
             start_to_audio: None,
             pending_start_play: Arc::new(AtomicU64::new(0)),
         }
@@ -252,13 +354,56 @@ impl Session {
     fn accept_current(&mut self) {
         self.play += 1;
         let start = self.queue.current().map(|_| {
+            let requested_at = self.queue.current_request().and_then(|(_, at)| at);
             StartToAudio::accepted(Instant::now(), self.play, self.pending_start_play.clone())
+                .requested(requested_at, self.queue.current_live().is_some())
         });
         self.pending_start_play.store(
             if start.is_some() { self.play } else { 0 },
             Ordering::Relaxed,
         );
         self.start_to_audio = start;
+    }
+
+    /// Nothing once the session has ended or has no song to bring back.
+    fn resume_point(&self) -> Option<Resume> {
+        let queue = self.queue.save().filter(|_| !self.stopped)?;
+        Some(Resume {
+            opened_ms: u64::try_from(self.opened_ms).unwrap_or_default(),
+            paused: self.paused,
+            queue,
+        })
+    }
+
+    fn restore(&mut self, resume: Resume) -> Result<(), StatusCode> {
+        // The Worker retries a restore whose reply it lost.
+        if self.restored {
+            return Ok(());
+        }
+        let valid = |id: &str| {
+            let track = Track {
+                recording_mbid: id.to_owned(),
+                duration: Duration::ZERO,
+            };
+            music_nntune::recording_id(&track).is_ok()
+        };
+        if !resume.queue.recordings().all(valid) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let idle = self.queue.current().is_none();
+        self.queue.restore(resume.queue, MAX_UPCOMING);
+        self.queue.start_next();
+        self.restored = true;
+        self.opened_ms = self.opened_ms.min(u128::from(resume.opened_ms));
+        if idle {
+            self.paused = resume.paused;
+            self.accept_current();
+            // Not a member's request: no start-to-audio sample and no second history row.
+            self.start_to_audio = None;
+            self.pending_start_play.store(0, Ordering::Relaxed);
+            self.resumed_play = Some(self.play);
+        }
+        Ok(())
     }
 
     fn reserve(&mut self, confirmation: &Confirmation) -> Result<(), StatusCode> {
@@ -278,12 +423,7 @@ impl Session {
         Ok(())
     }
 
-    fn finish_pick(
-        &mut self,
-        attempt: &str,
-        confirmed: Option<bool>,
-        name: Option<String>,
-    ) -> Result<(), StatusCode> {
+    fn finish_pick(&mut self, attempt: &str, confirmed: Option<bool>) -> Result<(), StatusCode> {
         let pick = self
             .pick
             .take_if(|pick| pick.confirmation.attempt_id == attempt)
@@ -296,7 +436,8 @@ impl Session {
             .ok_or(StatusCode::CONFLICT)?;
         self.accept_current();
         self.activity = Instant::now();
-        self.attribution = Some(name.filter(|_| show_name));
+        let named = show_name.then_some(pick.confirmation.user_id);
+        self.attribution = Some(named.and_then(|id| id.parse().ok()));
         Ok(())
     }
 
@@ -314,7 +455,9 @@ impl Session {
                 requester,
                 requested_at_ms,
                 play_next,
+                live,
             } => {
+                let live = live.map(LiveTrack::hint).transpose()?;
                 let requester = requester
                     .parse::<NonZeroU64>()
                     .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -330,10 +473,13 @@ impl Session {
                 {
                     return Err(StatusCode::CONFLICT);
                 }
-                match self
-                    .queue
-                    .add_requested(requester.get(), track, play_next, requested_at_ms)
-                {
+                match self.queue.add_requested(
+                    requester.get(),
+                    track,
+                    play_next,
+                    requested_at_ms,
+                    live,
+                ) {
                     Ok(()) => {}
                     Err(AddError::AlreadyQueued) => return Ok(Applied::AlreadyQueued),
                     Err(AddError::TrackLength | AddError::MemberCap) => {
@@ -344,6 +490,7 @@ impl Session {
                     self.accept_current();
                 }
             }
+            Control::Join => self.joined = true,
             Control::Pause => self.paused = true,
             Control::Resume => self.paused = false,
             Control::Skip => {
@@ -364,7 +511,7 @@ impl Session {
                 self.discard_frames();
             }
             Control::Previous => {
-                if self.queue.upcoming().len() >= MAX_UPCOMING || self.queue.previous().is_none() {
+                if !self.can_go_previous() || self.queue.previous().is_none() {
                     return Err(StatusCode::CONFLICT);
                 }
                 self.changed_track();
@@ -437,6 +584,23 @@ impl Session {
             return Err(StatusCode::PRECONDITION_FAILED);
         }
         let playing = self.queue.current().is_some();
+        if let Some((to_top, row)) = button.queue_row() {
+            // The queue or page may have moved under the card: never edit an unseen song.
+            let page = self
+                .queue_page
+                .map(|page| page.min(self.queue_pages()))
+                .filter(|page| self.published_queue == (self.queue.revision(), *page))
+                .ok_or(StatusCode::PRECONDITION_FAILED)?;
+            let from = u8::try_from((page - 1) * music_core::card::QUEUE_PAGE + row + 1)
+                .map_err(|_| StatusCode::CONFLICT)?;
+            self.apply(if to_top {
+                Control::Move { from, to: 1 }
+            } else {
+                Control::Remove { from }
+            })?;
+            self.row_edits += 1;
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
         let command = match button {
             Action::Pause if playing && !self.paused => Control::Pause,
             Action::Play if playing && self.paused => Control::Resume,
@@ -473,13 +637,6 @@ impl Session {
                     _ => Control::Skip,
                 }
             }
-            Action::Favorite => {
-                let track = self
-                    .queue
-                    .current()
-                    .ok_or(StatusCode::PRECONDITION_FAILED)?;
-                return Ok(Json(json!({"recording_mbid": track.recording_mbid})).into_response());
-            }
             Action::Queue if playing => {
                 self.queue_page = self.queue_page.map_or(Some(1), |_| None);
                 return Ok(StatusCode::NO_CONTENT.into_response());
@@ -504,6 +661,9 @@ impl Session {
     }
 
     fn stop(&mut self) {
+        if !self.stopped {
+            self.restore = self.queue.restorable();
+        }
         self.stopped = true;
         self.queue_page = None;
         self.pick = None;
@@ -542,11 +702,17 @@ impl Session {
             self.discard_frames();
         }
         if let Some(job) = &mut self.job {
-            let packet = job
-                .frames
-                .as_mut()
-                .filter(|_| !paused)
-                .and_then(|frames| frames.try_recv().ok());
+            let packet = job.frames.as_mut().filter(|_| !paused).and_then(|frames| {
+                let packet = frames.try_recv().ok();
+                match packet {
+                    Some(_) => self.dry.packet(&CADENCE),
+                    None => self.dry.empty(),
+                }
+                packet
+            });
+            if paused {
+                self.dry.idle(&CADENCE);
+            }
             if let Some(packet) = packet {
                 self.activity = Instant::now();
                 if let Some(position) = self.queue.position() {
@@ -567,8 +733,10 @@ impl Session {
                 None => return Frame::Idle,
             }
             if job.frames.is_some() {
-                self.attribution = None;
                 self.queue.finish();
+                if self.queue.current_requester().is_some() || self.queue.current().is_none() {
+                    self.attribution = None;
+                }
                 self.accept_current();
             }
             self.job = None;
@@ -576,24 +744,32 @@ impl Session {
         if paused {
             return Frame::Idle;
         }
+        self.start_job(client, runtime);
+        Frame::Idle
+    }
+
+    /// Opens the current track's stream without waiting for voice, so NNTune
+    /// play start and first bytes overlap the voice handshake.
+    fn warm(&mut self, client: &Arc<Client>, runtime: &tokio::runtime::Handle) {
+        if self.job.is_none() && !self.stopped && !self.is_paused() {
+            self.start_job(client, runtime);
+        }
+    }
+
+    fn start_job(&mut self, client: &Arc<Client>, runtime: &tokio::runtime::Handle) {
         if let Some(track) = self.queue.current().cloned() {
             let (send, frames) = mpsc::channel(16);
+            self.dry = Dry::default();
+            CADENCE.mark_break();
             let client = client.clone();
             let start = self.queue.position().unwrap_or_default();
-            let quality = Arc::new(OnceLock::new());
-            let observed = quality.clone();
-            let done = runtime.spawn_blocking(move || {
-                stream::track(client, &track, start, send, |format| {
-                    let _ = observed.set(format);
-                })
-            });
+            let done =
+                runtime.spawn_blocking(move || stream::track(client, &track, start, send, |_| {}));
             self.job = Some(Job {
                 frames: Some(frames),
                 done,
-                quality,
             });
         }
-        Frame::Idle
     }
 }
 
@@ -607,6 +783,7 @@ fn queue_controls_edit_upcoming_tracks_and_share_the_member_cap() {
         requester: requester.to_owned(),
         requested_at_ms: None,
         play_next,
+        live: None,
     };
     for n in 0..10 {
         session.apply(enqueue(n, "1", false)).unwrap();
@@ -686,22 +863,16 @@ async fn seek_drops_buffered_audio_without_changing_the_play_and_previous_requeu
     session.job = Some(Job {
         frames: Some(frames),
         done: tokio::spawn(async { Ok(()) }),
-        quality: Arc::new(OnceLock::from(AudioQuality {
-            bits: Some(16),
-            sample_rate: 44_100,
-            opus_bitrate: 96_000,
-        })),
     });
     session.apply(Control::Pause).unwrap();
+    assert!(session.card_view().has_previous);
     assert_eq!(
         session.apply(Control::Seek { seconds: 30 }),
         Err(StatusCode::CONFLICT)
     );
     assert!(!sender.is_closed());
-    assert!(session.card_view().quality.is_some());
     session.apply(Control::Seek { seconds: 10 }).unwrap();
     assert!(session.paused && sender.is_closed() && session.job.is_some());
-    assert!(session.card_view().quality.is_none());
     assert_eq!(session.queue.position(), Some(Duration::from_secs(10)));
     assert_eq!(session.play, play);
     session.apply(Control::Previous).unwrap();
@@ -795,16 +966,19 @@ impl PlaybackReports {
                         play: session.play,
                         started_at: now.as_secs(),
                         played_ms: None,
-                        history: self.history.then(|| {
-                            let request = session.queue.current_request();
-                            HistoryStart {
-                                played_at_us: u64::try_from(now.as_micros()).unwrap_or_default(),
-                                source: if request.is_some() { "queue" } else { "radio" },
-                                requester_user_id: request
-                                    .and_then(|(user, at)| at.map(|_| user.to_string())),
-                                requested_at_ms: request.and_then(|(_, at)| at),
-                            }
-                        }),
+                        history: (self.history && session.resumed_play != Some(session.play)).then(
+                            || {
+                                let request = session.queue.current_request();
+                                HistoryStart {
+                                    played_at_us: u64::try_from(now.as_micros())
+                                        .unwrap_or_default(),
+                                    source: if request.is_some() { "queue" } else { "radio" },
+                                    requester_user_id: request
+                                        .and_then(|(user, at)| at.map(|_| user.to_string())),
+                                    requested_at_ms: request.and_then(|(_, at)| at),
+                                }
+                            },
+                        ),
                     },
                     first_frame: sent,
                     announced: false,
@@ -932,23 +1106,98 @@ impl Shared {
     }
 }
 
+/// Hands the Worker what a replacement player would need.
+struct Saves {
+    http: reqwest::Client,
+    endpoint: String,
+    epoch: HeaderValue,
+}
+
+impl Saves {
+    async fn post(&self, shared: &Shared, body: &impl Serialize) -> bool {
+        self.http
+            .post(self.endpoint.as_str())
+            .header("x-music-epoch", self.epoch.clone())
+            .header(SESSION, shared.key.expose().clone())
+            .json(body)
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+    }
+
+    /// `null` when there is no song to bring back.
+    async fn save(&self, shared: &Shared) {
+        let Ok(resume) = shared.lock().map(|session| session.resume_point()) else {
+            return;
+        };
+        self.post(shared, &resume).await;
+    }
+
+    async fn keep(&self, shared: &Shared) {
+        loop {
+            self.save(shared).await;
+            sleep(SAVE_EVERY).await;
+        }
+    }
+
+    /// A lost "replaced" costs members their queue, so try again.
+    async fn finish(&self, shared: &Shared, outcome: &str) {
+        for _ in 0..3 {
+            if self.post(shared, &outcome).await {
+                return;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
 fn app(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/control", post(control))
+        .route("/restore", post(restore))
         .with_state(shared)
+}
+
+fn authorize(shared: &Shared, request: &Request) -> Result<(), StatusCode> {
+    let key = request
+        .headers()
+        .get(SESSION)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    bool::from(key.as_bytes().ct_eq(shared.key.expose().as_bytes()))
+        .then_some(())
+        .ok_or(StatusCode::UNAUTHORIZED)
+}
+
+/// The saved session of the player this one replaces, as that player wrote it.
+async fn restore(
+    State(shared): State<Arc<Shared>>,
+    request: Request,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&shared, &request)?;
+    let body = timeout(
+        Duration::from_secs(5),
+        to_bytes(request.into_body(), MAX_RESUME_BYTES),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let resume = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut session = shared.lock()?;
+    if session.stopped {
+        return Err(StatusCode::GONE);
+    }
+    session.restore(resume)?;
+    if session.queue.current().is_some() {
+        shared.ready.notify_one();
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn control(
     State(shared): State<Arc<Shared>>,
     request: Request,
 ) -> Result<Response, StatusCode> {
-    let key = request
-        .headers()
-        .get(SESSION)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    if !bool::from(key.as_bytes().ct_eq(shared.key.expose().as_bytes())) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    authorize(&shared, &request)?;
     let expires = request
         .headers()
         .get("x-music-command-expires")
@@ -987,7 +1236,6 @@ async fn control(
                             | Control::Stop
                             | Control::Card {
                                 button: Action::Stop
-                                    | Action::Favorite
                                     | Action::Queue
                                     | Action::QueuePrev
                                     | Action::QueueNext
@@ -1015,13 +1263,17 @@ async fn control(
     if matches!(command, Control::Status) {
         return Ok(Json(json!({
             "current": session.queue.current().map(|track| &track.recording_mbid),
+            "opened_ms": session.opened_ms,
+            "requesters": session.queue.upcoming_requesters().map(|id| id.map(|id| id.to_string())).collect::<Vec<_>>(),
             "position_ms": session.queue.position().map(|position| position.as_millis()),
+            "duration_ms": session.queue.current().map(|track| track.duration.as_millis()),
             "paused": session.is_paused(),
             "queue_revision": session.queue.autoplay_revision(),
             "upcoming": session.queue.upcoming().map(|track| &track.recording_mbid).collect::<Vec<_>>(),
         })).into_response());
     }
     let before = session.autoplay_revision();
+    let joining = matches!(command, Control::Join);
     let response = if let Control::Card { revision, button } = command {
         session.card_command(&revision, button)?
     } else {
@@ -1035,13 +1287,14 @@ async fn control(
         StatusCode::NO_CONTENT.into_response()
     };
     let after = session.autoplay_revision();
-    if after.is_some() && after != before {
+    // A join changes no queue, yet radio must pick for the empty one.
+    if after.is_some() && (after != before || joining) {
         shared.autoplay_ready.notify_one();
     }
     if session.stopped {
         shared.settled.notify_waiters();
     }
-    if session.stopped || session.queue.current().is_some() {
+    if session.stopped || session.joined || session.queue.current().is_some() {
         shared.ready.notify_one();
     }
     Ok(response)
@@ -1122,6 +1375,13 @@ pub async fn serve(
     let cards = CardConfig::from_env(&env);
     let report_listens = env("MUSIC_SCROBBLE").as_deref() == Some("1");
     let report_history = env("MUSIC_HISTORY").as_deref() == Some("1");
+    // Installed before serving: the container's first process ignores an unhandled SIGTERM.
+    let mut replaced = signal(SignalKind::terminate())?;
+    let saves = Saves {
+        http: http.clone(),
+        endpoint: "https://music.internal/resume".into(),
+        epoch: epoch.clone(),
+    };
     let run = async move {
         let beats = async {
             loop {
@@ -1148,17 +1408,21 @@ pub async fn serve(
         let ready = tokio::select! {
             ready = timeout(IDLE, shared.ready.notified()) => ready.is_ok(),
             () = &mut beats => false,
+            _ = replaced.recv() => false,
         };
         if shared.session.lock().map_or(true, |mut s| {
             if !ready {
                 s.stop();
             }
-            s.stopped || s.queue.current().is_none()
+            s.stopped || (s.queue.current().is_none() && !s.joined)
         }) {
             return;
         }
         let state = shared.clone();
         let client = Arc::new(client);
+        if let Ok(mut session) = shared.session.lock() {
+            session.warm(&client, &tokio::runtime::Handle::current());
+        }
         let occupancy = shared.reconcile_room(lease, || {
             let request = http
                 .post("https://music.internal/occupancy")
@@ -1181,7 +1445,7 @@ pub async fn serve(
                 config,
                 client.clone(),
                 move || Some(shared.session.lock().ok()?.card_view()),
-                move |body, revision, play| {
+                move |body, revision, (play, queue)| {
                     let card_state = card_state.clone();
                     let request = http
                         .post("https://music.internal/card")
@@ -1199,6 +1463,7 @@ pub async fn serve(
                         if delivery == Delivery::Delivered {
                             if let Ok(mut session) = card_state.lock() {
                                 session.published_card = Some((revision, play));
+                                session.published_queue = queue;
                             }
                         }
                         delivery
@@ -1234,12 +1499,26 @@ pub async fn serve(
             }
             result
         });
-        tokio::select! {
-            result = &mut voice => tracing::info!(result = ?result.unwrap_or(Err(Failure::Gateway)), "music transport ended"),
-            () = async { tokio::select! { () = &mut beats => {}, () = occupancy => {} } } => {
-                if let Ok(mut session) = shared.session.lock() { session.stop(); }
-                let _ = voice.await;
+        // A replaced player, or one cut off from the Worker, leaves its queue for the next one.
+        // A session that ends by its own rules (stop, idle, empty room, disconnect) discards it.
+        let interrupted = tokio::select! {
+            result = &mut voice => {
+                tracing::info!(result = ?result.unwrap_or(Err(Failure::Gateway)), "music transport ended");
+                false
             }
+            () = occupancy => false,
+            () = &mut beats => true,
+            _ = replaced.recv() => true,
+            () = saves.keep(&shared) => true,
+        };
+        if interrupted {
+            saves.save(&shared).await;
+        }
+        if let Ok(mut session) = shared.session.lock() {
+            session.stop();
+        }
+        if !voice.is_finished() {
+            let _ = voice.await;
         }
         let job = shared.session.lock().ok().and_then(|mut s| {
             s.stop();
@@ -1253,6 +1532,11 @@ pub async fn serve(
                 let _ = task.await;
             }
         }
+        // Sent after leaving voice and flushing reports: the Worker then ends this lease,
+        // kills this process and starts the next player.
+        saves
+            .finish(&shared, if interrupted { "replaced" } else { "ended" })
+            .await;
         if let Some(job) = job {
             if !matches!(job.done.await, Ok(Ok(()))) {
                 tracing::warn!("music stream cleanup failed");
@@ -1290,7 +1574,7 @@ async fn private_controls_admit_tracks_and_clear_session() {
     let state: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(state["paused"], true);
     assert_eq!(state["upcoming"].as_array().unwrap().len(), 1);
-    assert!(!String::from_utf8_lossy(&body).contains(fixture::REQUESTER));
+    assert_eq!(state["requesters"], json!([fixture::REQUESTER]));
     for action in ["skip", "resume", "stop"] {
         let body = json!({"action": action}).to_string();
         assert_eq!(post(&app, KEY, &body).await.unwrap().status(), 204);

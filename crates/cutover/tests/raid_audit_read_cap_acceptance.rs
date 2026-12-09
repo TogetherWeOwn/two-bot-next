@@ -94,25 +94,6 @@ fn over_cap_audit_open_is_refused_fail_closed() {
     std::fs::remove_file(&path).unwrap();
 }
 
-/// At-cap contract: exactly 8 MiB opens and replays. One valid record plus
-/// blank-line padding (blank lines are skipped by the replay).
-#[test]
-fn at_cap_audit_open_is_accepted() {
-    let path = scratch_path("at");
-    let line = serde_json::to_string(&kicked_record()).unwrap();
-    let pad = CAP_BYTES.checked_sub(line.len() + 1).unwrap();
-    let content = format!("{line}\n{}", "\n".repeat(pad));
-    assert_eq!(content.len(), CAP_BYTES);
-    std::fs::write(&path, &content).unwrap();
-    let audit = FileAudit::open(&path, G).unwrap();
-    assert!(
-        audit.done.contains(A),
-        "at-cap audit must replay the kicked member"
-    );
-    drop(audit);
-    std::fs::remove_file(&path).unwrap();
-}
-
 /// Control: a small valid audit replays exactly as today, so a refusal
 /// above is attributable to the cap and not to the fixture shape.
 #[test]

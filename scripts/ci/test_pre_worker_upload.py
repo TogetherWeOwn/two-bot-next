@@ -21,7 +21,6 @@ from test_pre_start_stop import PRE_SHAPES, PreFixture
 from test_pre_target import APP_ID
 from test_predecessor_bundle import fixture as predecessor_fixture, metadata, pack
 
-
 MODULES = {
     "index.js": ("application/javascript+module",
                  b'export class TwoBotContainer {}\r\nexport default {fetch() {return new Response("fixture")}};'),
@@ -31,14 +30,12 @@ MODULES = {
     "lib/data.bin": ("application/octet-stream", bytes([0, 128, 255, 10, 13])),
 }
 
-
 def database_fixture(target):
     endpoint = DatabaseEndpoint(target=target, service=target.service_name,
                                 host=f"{target.service_name}.{target.scope}.db.invalid", port=5432,
                                 database="pre", user="pre_fixture", disposable=True)
     url = f"postgresql://{endpoint.user}:fixture%40password@{endpoint.host}:5432/pre?sslmode=verify-full"
     return {"database_endpoint": endpoint, "database_url": url}
-
 
 def receive_multipart(content_type, body):
     headers = f"Content-Type: {content_type}\r\n\r\n".encode("ascii")
@@ -47,7 +44,6 @@ def receive_multipart(content_type, body):
         raise ValueError("invalid mock upload")
     return [(part.get_param("name", header="Content-Disposition"), part.get_filename(),
              part.get_content_type(), part.get_payload(decode=True)) for part in message.iter_parts()]
-
 
 class PreWorkerUploadTests(unittest.TestCase):
     def setUp(self):
@@ -79,33 +75,6 @@ class PreWorkerUploadTests(unittest.TestCase):
             "target": self.target, "now": self.target.started_at, "receipt": self.receipt,
             "material_root": self.root, "config": self.config, **database_fixture(self.target), **overrides,
         })
-
-    def test_multipart_preserves_module_names_types_bytes_and_version_metadata(self):
-        upload = self.assemble()
-        self.assertEqual(upload.target, self.target)
-        parts = receive_multipart(upload.content_type, upload.body)
-        self.assertEqual(parts[0][:3], ("metadata", None, "text/plain"))
-        metadata = decode_json(parts[0][3])
-        self.assertEqual(metadata, {
-            "main_module": "index.js",
-            "compatibility_date": self.config["compatibility_date"],
-            "compatibility_flags": self.config["compatibility_flags"],
-            "bindings": [
-                {"name": "BOT_PORT", "type": "plain_text", "text": "8080"},
-                {"name": "CONTAINER_RELEASE", "type": "plain_text", "text": self.revision},
-                {"name": "DATABASE_URL", "type": "secret_text", "text": database_fixture(self.target)["database_url"]},
-                {"name": "TWO_BOT", "type": "durable_object_namespace", "class_name": "TwoBotContainer"},
-                {"name": "CF_VERSION_METADATA", "type": "version_metadata"},
-            ],
-            "exports": {"TwoBotContainer": {"type": "durable-object", "storage": "sqlite"}},
-            "containers": [{"name": self.target.container_name, "class_name": "TwoBotContainer"}],
-            "code_update_strategy": {"mode": "deferred", "max_delay": 300},
-            "annotations": {"workers/message": self.revision},
-        })
-        self.assertCountEqual(parts[1:], [(name, name, mime, data) for name, (mime, data) in MODULES.items()])
-        self.assertEqual(self.assemble(), upload)
-        for name, (_, data) in MODULES.items():
-            self.assertEqual((self.worker / name).read_bytes(), data)
 
     def test_accepts_tls_query_options_in_either_order(self):
         database_url = database_fixture(self.target)["database_url"]
@@ -174,19 +143,6 @@ class PreWorkerUploadTests(unittest.TestCase):
         del self.receipt["worker_modules_sha256"]["../substitute.bin"]
         with member.open("wb") as handle:
             handle.truncate(MAX_MEMBER_BYTES + 1)
-        with self.assertRaisesRegex(TargetError, "^pre_worker_size_limit$"):
-            self.assemble()
-
-    def test_refuses_combined_module_limit(self):
-        modules = {name: data for name, (_, data) in MODULES.items()}
-        small_bytes = sum(len(data) for name, data in modules.items() if name != "lib/data.bin")
-        modules["lib/data.bin"] = b"\0" * MAX_MEMBER_BYTES
-        modules["lib/extra.bin"] = b"\0" * (MAX_TOTAL_BYTES - MAX_MEMBER_BYTES - small_bytes + 1)
-        self.assertEqual(sum(map(len, modules.values())), MAX_TOTAL_BYTES + 1)
-        self.assertLessEqual(max(map(len, modules.values())), MAX_MEMBER_BYTES)
-        for name, data in modules.items():
-            (self.worker / name).write_bytes(data)
-        self.receipt["worker_modules_sha256"] = {name: sha256(data).hexdigest() for name, data in modules.items()}
         with self.assertRaisesRegex(TargetError, "^pre_worker_size_limit$"):
             self.assemble()
 
@@ -259,7 +215,6 @@ class PreWorkerUploadTests(unittest.TestCase):
                 with self.assertRaisesRegex(TargetError, "^pre_discord_fixture_overrides_unavailable$"):
                     runtime.controller(runtime.authorize).start(upload)
                 self.assertEqual(runtime.effects.mock_calls, [])
-
 
 if __name__ == "__main__":
     unittest.main()

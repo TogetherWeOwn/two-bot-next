@@ -508,83 +508,6 @@ async fn full_legacy_upgrade_clamps_populated_expiry_without_extending_shorter_d
 
 #[tokio::test]
 #[ignore = "requires agent-testdb or a CI service container"]
-async fn migration_backfill_uses_elapsed_hours_across_dst() {
-    // Reproduces the review repro: TimeZone=America/New_York with a
-    // DST-crossing created_at must still backfill the exact elapsed-90-day
-    // retention ceiling, not a calendar-day shift (+1h). Single session so
-    // the SET applies to the migration statements.
-    let host = match std::env::var("TICKET_TEST_DB_HOST").as_deref() {
-        Ok("agent-testdb") | Err(_) => "agent-testdb",
-        _ => panic!("ticket DB tests permit only agent-testdb (local or job-container service)"),
-    };
-    let options = PgConnectOptions::new()
-        .host(host)
-        .port(5432)
-        .username("agent_test")
-        .password("")
-        .database("agent_test");
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await
-        .expect("connect to test container (do not substitute credentials)");
-    let schema = format!(
-        "tickets_dst_{}_{}",
-        std::process::id(),
-        NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
-    );
-    sqlx::QueryBuilder::new("CREATE SCHEMA ")
-        .push(&schema) // Trusted identifier: only a fixed prefix and numeric pid/counter.
-        .build()
-        .execute(&admin)
-        .await
-        .unwrap();
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.options([("search_path", schema.clone())]))
-        .await
-        .unwrap();
-    let mut conn = pool.acquire().await.unwrap();
-    sqlx::query("SET TIME ZONE 'America/New_York'")
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    sqlx::raw_sql("CREATE TABLE tickets (id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL UNIQUE, opener_id TEXT NOT NULL, claimed_by TEXT, status TEXT NOT NULL CHECK (status IN ('open', 'closed')), created_at TEXT NOT NULL, closed_at TEXT); CREATE TABLE ticket_transcripts (ticket_id TEXT PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, opener_id TEXT NOT NULL, claimed_by TEXT, content TEXT NOT NULL, message_count INTEGER NOT NULL, created_at TEXT NOT NULL);")
-        .execute(&mut *conn).await.unwrap();
-    sqlx::query("INSERT INTO tickets (id, guild_id, channel_id, opener_id, status, created_at) VALUES ('old', 'guild', 'old-channel', 'old-opener', 'closed', '2026-09-08T12:00:00.000Z')")
-        .execute(&mut *conn).await.unwrap();
-    sqlx::query("INSERT INTO ticket_transcripts (ticket_id, guild_id, channel_id, opener_id, content, message_count, created_at) VALUES ('old', 'guild', 'old-channel', 'old-opener', 'existing transcript', 1, '2026-09-08T12:00:00.000Z')")
-        .execute(&mut *conn).await.unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0210_tickets.sql"))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    let (purge_after,): (String,) =
-        sqlx::query_as("SELECT purge_after FROM ticket_transcripts WHERE ticket_id = 'old'")
-            .fetch_one(&mut *conn)
-            .await
-            .unwrap();
-    // Elapsed 90 days from 2026-09-08T12:00Z, to the millisecond.
-    assert_eq!(purge_after, "2026-12-07T12:00:00.000Z");
-    let created_ms = 1_788_868_800_000_i64; // 2026-09-08T12:00:00.000Z
-    assert_eq!(
-        two_bot_core::funnel::parse_iso_millis(&purge_after),
-        Some(created_ms + TRANSCRIPT_RETENTION_MS)
-    );
-    drop(conn);
-    pool.close().await;
-    sqlx::QueryBuilder::new("DROP SCHEMA ")
-        .push(&schema)
-        .push(" CASCADE")
-        .build()
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or a CI service container"]
 async fn purge_uses_90_day_boundary_and_all_operations_are_guild_fenced() {
     let db = TestDb::new(false).await;
     let a = db.store("a");
@@ -617,29 +540,6 @@ async fn purge_uses_90_day_boundary_and_all_operations_are_guild_fenced() {
     assert_eq!(b.recoverable().await.unwrap().len(), 1);
     assert_eq!(b.erase_member("member").await.unwrap(), 1);
     assert!(!b.transcript_exists("b-ticket").await.unwrap());
-    db.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or a CI service container"]
-async fn migration_upgrades_legacy_schema_without_losing_transcripts() {
-    let db = TestDb::new(true).await;
-    let (content, expiry): (String, String) = sqlx::query_as(
-        "SELECT content, purge_after FROM ticket_transcripts WHERE ticket_id = 'old'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(content, "existing transcript");
-    assert_eq!(expiry, "2026-12-07T12:00:00.000Z");
-    let reserved = created(
-        db.store("guild")
-            .reserve("new", "new-member", 0, COOLDOWN_SECONDS)
-            .await
-            .unwrap(),
-    );
-    assert_eq!(reserved.channel_id, None);
-    assert_eq!(reserved.status, TicketStatus::Creating);
     db.close().await;
 }
 

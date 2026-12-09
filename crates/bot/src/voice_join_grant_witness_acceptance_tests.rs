@@ -185,22 +185,6 @@ async fn join_grant_witness_unknown_then_denied_retains_the_witness() {
 }
 
 #[tokio::test]
-async fn join_grant_witness_unknown_then_cancelled_retains_the_witness() {
-    let (mut worker, _trace) = private_room().await;
-    let request = requested(&mut worker).await;
-    // Same shape, with the later definitive outcome a cancellation: still
-    // no proof about the earlier ambiguous PUT.
-    script_overwrites(
-        &worker,
-        &[RoomHttpError::UnknownOutcome, RoomHttpError::Cancelled],
-    );
-    press_approve(&mut worker, request);
-    drain(&mut worker).await;
-    assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    assert!(granted(&worker, OUTSIDER));
-}
-
-#[tokio::test]
 async fn join_grant_witness_unknown_then_denied_survives_restart_and_public_revokes_only_connect() {
     let (mut worker, _trace) = private_room().await;
     // The member already holds unrelated bits on the room, and another

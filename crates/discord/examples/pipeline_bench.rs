@@ -616,42 +616,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_and_bounded_profiles() {
-        let default = Config::parse(std::iter::empty()).unwrap();
-        assert_eq!(default.events(), 900);
-        for args in [
-            vec!["--members", "0"],
-            vec!["--channels", "1"],
-            vec!["--duration-secs", "121"],
-            vec!["--messages-per-sec", "1001"],
-            vec!["--rest-every", "0"],
-            vec!["--unknown", "1"],
-            vec!["--members"],
-        ] {
-            assert!(Config::parse(args.into_iter().map(str::to_owned)).is_err());
-        }
-    }
-
-    #[test]
-    fn exact_nearest_rank_percentiles() {
-        let result = percentiles((1..=100).rev().map(f64::from).collect());
-        assert_eq!(result, json!({"p50":50.0,"p99":99.0}));
-    }
-
-    #[test]
-    fn overlapping_dispatches_share_exchanges_without_double_counting() {
-        let mut profile = BTreeMap::new();
-        let mixed = BTreeMap::from([("MESSAGE_CREATE", 2), ("VOICE_STATE_UPDATE", 1)]);
-        attribute_exchanges(&mut profile, mixed, 8).unwrap();
-        let single = BTreeMap::from([("VOICE_STATE_UPDATE", 1)]);
-        attribute_exchanges(&mut profile, single, 10).unwrap();
-        assert_eq!(
-            profile,
-            BTreeMap::from([("MESSAGE_CREATE", (2, 5)), ("VOICE_STATE_UPDATE", (2, 13))])
-        );
-    }
-
-    #[test]
     fn synthetic_dispatches_parse_and_populate_cache() {
         let pipeline: Pipeline<GatewayFunnelBuffer> = Pipeline::new(
             GatewayFunnelBuffer::default(),

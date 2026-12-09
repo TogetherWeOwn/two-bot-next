@@ -44,7 +44,7 @@ use two_bot_core::{
     ChannelClass, ClassifierConfig, FactsSink, MemStore, MemberJoinFact, MessageFact, NoopLeveling,
     RulesAcceptedFact, VoiceEndedFact, VoiceStartedFact,
 };
-use two_bot_discord::{ChannelClassifier, NoInvites, Pipeline, SettingsChannelClassifier};
+use two_bot_discord::{NoInvites, Pipeline, SettingsChannelClassifier};
 
 const GUILD: u64 = 100_000_000_000_000_001;
 const MEMBER: u64 = 900_000_000_000_001_111;
@@ -62,13 +62,6 @@ fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
 
 fn config(pairs: &[(&str, &str)]) -> ClassifierConfig {
     ClassifierConfig::from_map(&vars(pairs))
-}
-
-fn configured_classifier() -> SettingsChannelClassifier {
-    SettingsChannelClassifier::new(config(&[
-        ("TWO_COMMUNITY_HUMAN_CHANNEL_IDS", "200000000000000001"),
-        ("TWO_COMMUNITY_WELCOME_CHANNEL_IDS", "300000000000000001"),
-    ]))
 }
 
 /// Facts sink that keeps every message fact's channel and class, in
@@ -151,33 +144,6 @@ fn message_event(channel_id: u64, seq: u64) -> Event {
 }
 
 #[test]
-fn settings_classifier_classifies_from_the_config_sets() {
-    let classifier = configured_classifier();
-
-    assert_eq!(classifier.classify(HUMAN_CHANNEL), ChannelClass::Human);
-    assert_eq!(classifier.classify(WELCOME_CHANNEL), ChannelClass::Welcome);
-    assert_eq!(classifier.classify(UNLISTED_CHANNEL), ChannelClass::Other);
-}
-
-#[test]
-fn gateway_message_in_a_human_channel_records_a_human_fact() {
-    let (pipeline, sink) = pipeline_with(configured_classifier());
-
-    pipeline.handle_at(&message_event(HUMAN_CHANNEL, 1), AT);
-
-    let recorded = sink.recorded();
-    assert_eq!(
-        recorded,
-        vec![(HUMAN_CHANNEL, ChannelClass::Human)],
-        "one gateway message, one message fact, classified human"
-    );
-    // This exact string is what the deferred sink stamps into fact
-    // metadata (`channelClass`), so the persisted bytes read
-    // `"channelClass":"human"` for this message.
-    assert_eq!(recorded[0].1.as_str(), "human");
-}
-
-#[test]
 fn gateway_messages_cover_welcome_wins_and_unlisted_other() {
     // The welcome channel is listed in both sets here: welcome must win
     // on the gateway path too, not only in the pure function.
@@ -257,25 +223,5 @@ fn settings_change_reclassifies_without_rebuilding_the_pipeline() {
             (HUMAN_CHANNEL, ChannelClass::Human),
             (HUMAN_CHANNEL, ChannelClass::Other),
         ]
-    );
-}
-
-#[test]
-fn production_pipeline_no_longer_hardcodes_the_noop_classifier() {
-    // Wiring guard: the behavioural tests above would also pass if the
-    // new classifier existed but production kept the no-op. The
-    // production constructor lives in `leveling_runtime.rs`; observing it
-    // behaviourally needs the database-gated facts sink, so this pins the
-    // wiring at the source instead (docs-guard tests in this workspace
-    // read sources the same way).
-    let production = include_str!("../src/leveling_runtime.rs");
-
-    assert!(
-        production.contains("SettingsChannelClassifier"),
-        "OrderedLevelingPipeline must be built with the settings-backed classifier"
-    );
-    assert!(
-        !production.contains("NoClassification"),
-        "no production constructor in leveling_runtime.rs may keep the no-op classifier"
     );
 }

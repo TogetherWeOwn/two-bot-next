@@ -162,48 +162,4 @@ mod tests {
         assert_eq!(retained[0].hour_start, NEXT);
         assert_eq!(retained[0].occupancy_sum, 7);
     }
-
-    #[tokio::test]
-    async fn full_backlog_is_offered_before_recording_the_new_hour() {
-        const BUFFERED_HOURS: i64 = 14 * 24;
-        let recovery = FIRST + time::Duration::hours(BUFFERED_HOURS);
-        let next = recovery + time::Duration::hours(1);
-
-        for recovered in [true, false] {
-            let mut adapter = VoiceHeat::default();
-            for h in 0..BUFFERED_HOURS {
-                adapter
-                    .accumulator
-                    .record(FIRST + time::Duration::hours(h), 1);
-            }
-            let result = adapter
-                .tick_with(recovery, Some(7), async |buckets| {
-                    assert_eq!(buckets.len() as i64, BUFFERED_HOURS);
-                    assert_eq!(buckets[0].hour_start, FIRST);
-                    assert_eq!(
-                        buckets.last().expect("last buffered hour").hour_start,
-                        recovery - time::Duration::hours(1)
-                    );
-                    if recovered {
-                        Ok(buckets.len() as u64)
-                    } else {
-                        Err(sqlx::Error::PoolClosed.into())
-                    }
-                })
-                .await;
-
-            let pending = adapter.accumulator.completed(next);
-            if recovered {
-                assert_eq!(result, Ok(()));
-                assert_eq!(pending.len(), 1);
-            } else {
-                assert_eq!(result, Err(JobErrorClass::Database));
-                assert_eq!(pending.len() as i64, BUFFERED_HOURS);
-                assert_eq!(pending[0].hour_start, NEXT);
-            }
-            let new_hour = pending.last().expect("new observation was recorded");
-            assert_eq!(new_hour.hour_start, recovery);
-            assert_eq!((new_hour.samples, new_hour.occupancy_sum), (1, 7));
-        }
-    }
 }

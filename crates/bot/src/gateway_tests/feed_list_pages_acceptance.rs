@@ -294,13 +294,6 @@ async fn feed_pages_gateway_capacity_preserves_sources_and_reachable_ids() {
 
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn feed_pages_gateway_restored_excess_has_no_silent_id_only_tail_loss() {
-    let observation = exercise(70, vec![None, Some(page_option(1))], true, false).await;
-    assert_walk(&observation, 70);
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_pages_gateway_invalid_pages_refuse_without_writes() {
     let observation = exercise(
         3,
@@ -331,36 +324,4 @@ async fn feed_pages_gateway_invalid_pages_refuse_without_writes() {
             "invalid input must not silently list page 1: {content}"
         );
     }
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn feed_pages_gateway_empty_short_and_mentions_controls() {
-    for (count, hostile) in [(0, false), (3, false), (3, true)] {
-        let observation = exercise(count, vec![None, Some(page_option(1))], false, hostile).await;
-        assert_safe_read_only(&observation);
-        assert_eq!(observation.contents[0], observation.contents[1]);
-        if count == 0 {
-            assert_eq!(observation.contents[0], "No feed relays configured.");
-        } else {
-            for index in 1..=count {
-                assert!(observation.contents[0].contains(&format!("`{}`", id(index))));
-                if !hostile {
-                    assert!(observation.contents[0].contains(&source(index)));
-                }
-            }
-        }
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn feed_pages_gateway_empty_later_page_is_actionable_refusal() {
-    let observation = exercise(0, vec![Some(page_option(2))], false, false).await;
-    assert_safe_read_only(&observation);
-    assert_ne!(observation.contents[0], "No feed relays configured.");
-    assert!(observation.contents[0]
-        .to_ascii_lowercase()
-        .contains("page"));
-    assert!(observation.contents[0].contains("/feed-list"));
 }

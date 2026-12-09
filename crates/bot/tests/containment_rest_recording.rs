@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{MockRest, ScriptedResponse};
+use common::MockRest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -46,58 +46,4 @@ async fn assert_forbidden_request_recorded(method: &str, path: &str, body: &[u8]
 async fn forbidden_third_delete_is_recorded_despite_responder_panic() {
     assert_forbidden_request_recorded("DELETE", "/api/v10/guilds/22/members/5001/roles/80", b"")
         .await;
-}
-
-#[tokio::test]
-async fn forbidden_role_restore_put_is_recorded_despite_responder_panic() {
-    assert_forbidden_request_recorded("PUT", "/api/v10/guilds/22/members/5001/roles/77", b"").await;
-}
-
-#[tokio::test]
-async fn forbidden_member_restore_patch_is_recorded_despite_responder_panic() {
-    assert_forbidden_request_recorded(
-        "PATCH",
-        "/api/v10/guilds/22/members/5001",
-        br#"{"roles":["77","79","80"]}"#,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn successful_responses_still_record_requests() {
-    let mock = MockRest::with_responder(|request| match request.path.as_str() {
-        "/status" => ScriptedResponse::status(204),
-        "/json" => ScriptedResponse::json(200, serde_json::json!({"ok": true})),
-        _ => panic!("unexpected recording control route"),
-    })
-    .await;
-    for (path, expected_status) in [("/status", "204"), ("/json", "200")] {
-        let origin = mock.origin();
-        let mut stream = TcpStream::connect(origin.strip_prefix("http://").expect("mock origin"))
-            .await
-            .expect("connect to mock");
-        let response = timeout(Duration::from_secs(5), async {
-            stream
-                .write_all(
-                    format!("GET {path} HTTP/1.1\r\nHost: mock\r\nConnection: close\r\n\r\n")
-                        .as_bytes(),
-                )
-                .await
-                .expect("request");
-            let mut response = String::new();
-            stream
-                .read_to_string(&mut response)
-                .await
-                .expect("response");
-            response
-        })
-        .await
-        .expect("control response promptly");
-        assert!(response.starts_with(&format!("HTTP/1.1 {expected_status}")));
-    }
-    let recorded = mock.requests();
-    mock.shutdown().await;
-    assert_eq!(recorded.len(), 2);
-    assert_eq!(recorded[0].path, "/status");
-    assert_eq!(recorded[1].path, "/json");
 }

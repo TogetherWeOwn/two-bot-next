@@ -89,36 +89,6 @@ fn commands(pool: sqlx::PgPool, mock: &MockRest, automations: bool) -> GatewayCo
 }
 
 #[tokio::test]
-async fn gateway_lookup_failure_sends_single_availability_reply_and_owns_interaction() {
-    let pool = closed_pool().await;
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let commands = commands(pool.clone(), &mock, true);
-    assert!(
-        commands.handle_interaction(&slash(500, "faq")).await,
-        "lookup outage is owned: no fallback handler may reply"
-    );
-    let requests = mock.requests();
-    assert_eq!(
-        requests.len(),
-        1,
-        "one gateway reply: no double fallback, no retry"
-    );
-    assert_eq!(requests[0].method, "POST");
-    assert!(
-        requests[0].path.ends_with("/callback"),
-        "immediate callback, got {}",
-        requests[0].path
-    );
-    let body: Value = serde_json::from_slice(&requests[0].body).expect("callback body");
-    assert_eq!(body["type"], 4, "immediate reply, never a defer");
-    assert_eq!(body["data"]["flags"], 64, "ephemeral");
-    assert_eq!(body["data"]["content"], AVAILABILITY_REPLY);
-    assert_eq!(body["data"]["allowed_mentions"]["parse"], json!([]));
-    mock.shutdown().await;
-    pool.close().await;
-}
-
-#[tokio::test]
 async fn gateway_foreign_and_gated_inputs_stay_silent() {
     let pool = closed_pool().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
@@ -145,16 +115,71 @@ async fn gateway_foreign_and_gated_inputs_stay_silent() {
     pool.close().await;
 }
 
+/// Run `interaction` in its flow with the production log layer; returns the
+/// owned flag, the first callback's content, the completion line and the WARN.
+async fn in_flow(
+    commands: &GatewayCommands,
+    mock: &MockRest,
+    interaction: &Interaction,
+) -> (bool, Option<String>, Value, Option<Value>) {
+    let capture = crate::logging::Capture::default();
+    let _default =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+    let handled = two_bot_discord::flow::in_interaction_flow(
+        interaction,
+        commands.handle_interaction(interaction),
+    )
+    .await;
+    let content = mock.requests().first().map(|request| {
+        let body: Value = serde_json::from_slice(&request.body).expect("callback body");
+        body["data"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    });
+    let lines = capture.lines();
+    let completed = lines
+        .iter()
+        .find(|line| line["msg"] == "interaction_completed");
+    let warn = lines.iter().find(|line| line["failure"] == true);
+    (
+        handled,
+        content,
+        completed.cloned().expect("one completion line"),
+        warn.cloned(),
+    )
+}
+
+/// An owned lookup outage is a failure: the fixed reply ends with the flow's
+/// exact `Ref:`, one bounded-class WARN carries the failure marker and the
+/// flow completes `failed`. A silent (gated) outage replies nothing and is ok.
 #[tokio::test]
-async fn gateway_gated_lookup_failure_stays_silent_when_automations_are_off() {
+async fn gateway_lookup_outage_in_a_flow_shows_its_reference_and_fails_the_flow() {
     let pool = closed_pool().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let commands = commands(pool.clone(), &mock, false);
-    assert!(
-        !commands.handle_interaction(&slash(520, "faq")).await,
-        "gated outage stays silent and unowned"
+    let commands = commands(pool.clone(), &mock, true);
+    let interaction = slash(530, "faq");
+    let reference = two_bot_core::reference::Reference::from_snowflake(530);
+    let (handled, content, completed, warn) = in_flow(&commands, &mock, &interaction).await;
+    assert!(handled);
+    assert_eq!(
+        content.as_deref(),
+        Some(format!("{AVAILABILITY_REPLY}\n-# Ref: {reference}").as_str())
     );
-    assert!(mock.requests().is_empty());
+    assert_eq!(completed["outcome"], "failed");
+    assert_eq!(completed["error_class"], "custom_command_lookup");
+    assert_eq!(completed["ref"], reference.to_string());
+    assert_eq!(
+        warn.expect("one failure WARN")["error_class"],
+        "pool_closed"
+    );
     mock.shutdown().await;
+
+    let silent = MockRest::start(vec![], ScriptedResponse::status(500)).await;
+    let gated = self::commands(pool.clone(), &silent, false);
+    let (handled, content, completed, warn) = in_flow(&gated, &silent, &slash(531, "faq")).await;
+    assert!(!handled && content.is_none() && warn.is_none());
+    assert_eq!(completed["outcome"], "ok");
+    silent.shutdown().await;
     pool.close().await;
 }

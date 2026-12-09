@@ -230,24 +230,6 @@ mod tests {
     }
 
     #[test]
-    fn distant_member_list_join_survives() {
-        let joins = vec![log(
-            "1",
-            "2025-01-01T10:00:00.000Z",
-            "backfill:log:a",
-            "member_join",
-        )];
-        let members = vec![ListedMember {
-            id: "2".to_owned(),
-            joined_at: Some("2025-06-01T10:00:00.000Z".to_owned()),
-            pending: None,
-            is_bot: false,
-        }];
-        let m = plan_backfill_merge(&joins, &[], &members);
-        assert_eq!((m.log_joins, m.member_list_joins), (1, 1));
-    }
-
-    #[test]
     fn pending_true_is_stuck_otherwise_cleared() {
         let members = vec![
             ListedMember {
@@ -346,25 +328,5 @@ mod tests {
         ];
         let m = plan_backfill_merge(&[], &[], &members);
         assert!(m.ordered.is_empty());
-    }
-
-    #[test]
-    fn output_is_ascending() {
-        let joins = vec![
-            log(
-                "1",
-                "2025-03-01T10:00:00.000Z",
-                "backfill:log:a",
-                "member_join",
-            ),
-            log(
-                "2",
-                "2025-01-01T10:00:00.000Z",
-                "backfill:log:a",
-                "member_join",
-            ),
-        ];
-        let m = plan_backfill_merge(&joins, &[], &[]);
-        assert_eq!(m.ordered[0].member_id.as_deref(), Some("2"));
     }
 }

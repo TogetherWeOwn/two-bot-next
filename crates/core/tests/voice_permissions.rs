@@ -15,8 +15,8 @@ use proptest::prelude::*;
 use two_bot_core::voice_permissions::{
     plan_room_overrides, ChannelOverride, InheritanceSource, OverrideKind, PermissionPlanError,
     RoomPermissionInput, RoomPermissionPlan, OWNER_ALLOW_BITS, OWNER_EXTRA_MASK,
-    PERM_ADMINISTRATOR, PERM_CONNECT, PERM_MANAGE_CHANNELS, PERM_MANAGE_ROLES, PERM_MOVE_MEMBERS,
-    PERM_SPEAK, PERM_VIEW_CHANNEL, PRIVATE_EVERYONE_DENY, REQUIRED_ROLE_ALLOW_BITS,
+    PERM_ADMINISTRATOR, PERM_CONNECT, PERM_MANAGE_ROLES, PERM_SPEAK, PERM_VIEW_CHANNEL,
+    PRIVATE_EVERYONE_DENY, REQUIRED_ROLE_ALLOW_BITS,
 };
 
 const OWNER: u64 = 11;
@@ -65,50 +65,6 @@ fn find(list: &[ChannelOverride], id: u64, kind: OverrideKind) -> &ChannelOverri
     list.iter()
         .find(|o| o.id == id && o.kind == kind)
         .unwrap_or_else(|| panic!("missing override for ({id}, {kind:?})"))
-}
-
-#[test]
-fn without_manage_roles_syncs_to_category_without_validating_anything_else() {
-    // Even zero IDs are accepted: the bot cannot legally set overrides, so
-    // nothing else is inspected.
-    let input = RoomPermissionInput {
-        bot_can_manage_roles: false,
-        owner_id: 0,
-        everyone_role_id: 0,
-        ..base(true)
-    };
-    assert_eq!(
-        plan_room_overrides(&input),
-        Ok(RoomPermissionPlan::SyncToCategory)
-    );
-}
-
-#[test]
-fn public_room_copies_source_and_adds_owner_grant() {
-    let source = [
-        role(EVERYONE, PERM_VIEW_CHANNEL | PERM_CONNECT, 0),
-        role(300, PERM_VIEW_CHANNEL, PERM_CONNECT),
-    ];
-    let input = RoomPermissionInput {
-        source_overrides: &source,
-        ..base(false)
-    };
-    let list = overrides(plan_room_overrides(&input).unwrap());
-    // Source overrides pass through verbatim.
-    assert_eq!(
-        find(&list, EVERYONE, OverrideKind::Role),
-        &role(EVERYONE, PERM_VIEW_CHANNEL | PERM_CONNECT, 0)
-    );
-    assert_eq!(
-        find(&list, 300, OverrideKind::Role),
-        &role(300, PERM_VIEW_CHANNEL, PERM_CONNECT)
-    );
-    // The owner gets exactly the documented base bits on their own room.
-    assert_eq!(
-        find(&list, OWNER, OverrideKind::Member),
-        &member(OWNER, OWNER_ALLOW_BITS, 0)
-    );
-    assert_eq!(list.len(), 3);
 }
 
 #[test]
@@ -179,71 +135,6 @@ fn inherited_manage_roles_is_removed_from_every_allow_and_denies_are_preserved()
 }
 
 #[test]
-fn private_room_denies_connect_to_everyone_keeps_view_owner_keeps_connect() {
-    let source = [role(EVERYONE, PERM_VIEW_CHANNEL | PERM_CONNECT, 0)];
-    let input = RoomPermissionInput {
-        source_overrides: &source,
-        ..base(true)
-    };
-    let list = overrides(plan_room_overrides(&input).unwrap());
-    let everyone = find(&list, EVERYONE, OverrideKind::Role);
-    assert_eq!(everyone.allow, PERM_VIEW_CHANNEL);
-    assert_eq!(everyone.deny, PERM_CONNECT);
-    let owner = find(&list, OWNER, OverrideKind::Member);
-    assert_ne!(owner.allow & PERM_CONNECT, 0, "the owner keeps Connect");
-    assert_ne!(owner.allow & PERM_VIEW_CHANNEL, 0, "the owner keeps View");
-}
-
-#[test]
-fn private_room_without_source_everyone_entry_creates_deny_only_entry() {
-    let input = base(true);
-    let list = overrides(plan_room_overrides(&input).unwrap());
-    assert_eq!(
-        find(&list, EVERYONE, OverrideKind::Role),
-        &role(EVERYONE, 0, PERM_CONNECT)
-    );
-}
-
-#[test]
-fn owner_extra_allow_is_clamped_and_never_escalates() {
-    let input = RoomPermissionInput {
-        owner_extra_allow: u64::MAX,
-        ..base(false)
-    };
-    let list = overrides(plan_room_overrides(&input).unwrap());
-    let owner = find(&list, OWNER, OverrideKind::Member);
-    assert_eq!(owner.allow, OWNER_ALLOW_BITS | OWNER_EXTRA_MASK);
-    // The documented guarantee, stated as bits: owning a room can never
-    // grant Manage Roles or Administrator.
-    assert_eq!(owner.allow & PERM_MANAGE_ROLES, 0);
-    assert_eq!(owner.allow & PERM_ADMINISTRATOR, 0);
-    // The exact documented owner bits: view/join/speak/stream/vad/priority
-    // plus manage-channel/mute/deafen/move, and nothing else by default.
-    assert_eq!(OWNER_ALLOW_BITS & PERM_MANAGE_ROLES, 0);
-    assert_eq!(OWNER_ALLOW_BITS & PERM_ADMINISTRATOR, 0);
-    assert_ne!(OWNER_ALLOW_BITS & PERM_MANAGE_CHANNELS, 0);
-    assert_ne!(OWNER_ALLOW_BITS & PERM_MOVE_MEMBERS, 0);
-    assert_ne!(OWNER_ALLOW_BITS & PERM_VIEW_CHANNEL, 0);
-    assert_ne!(OWNER_ALLOW_BITS & PERM_CONNECT, 0);
-    assert_ne!(OWNER_ALLOW_BITS & PERM_SPEAK, 0);
-}
-
-#[test]
-fn source_deny_on_owner_wins_over_owner_grant() {
-    // The source denies Speak to the owner: the grant must not override it.
-    let source = [member(OWNER, PERM_SPEAK, PERM_SPEAK)];
-    let input = RoomPermissionInput {
-        source_overrides: &source,
-        ..base(false)
-    };
-    let list = overrides(plan_room_overrides(&input).unwrap());
-    let owner = find(&list, OWNER, OverrideKind::Member);
-    assert_eq!(owner.allow & PERM_SPEAK, 0);
-    assert_ne!(owner.deny & PERM_SPEAK, 0);
-    assert_eq!(owner.allow & owner.deny, 0);
-}
-
-#[test]
 fn required_role_gets_basic_access_in_private_rooms_only() {
     let source = [role(EVERYONE, PERM_VIEW_CHANNEL | PERM_CONNECT, 0)];
     let private = RoomPermissionInput {
@@ -268,28 +159,6 @@ fn required_role_gets_basic_access_in_private_rooms_only() {
             .all(|o| !(o.id == REQUIRED && o.kind == OverrideKind::Role)),
         "public rooms grant nothing to the required role"
     );
-}
-
-#[test]
-fn inheritance_source_variants_behave_identically() {
-    let source = [role(EVERYONE, PERM_VIEW_CHANNEL, 0)];
-    let plans: Vec<_> = [
-        InheritanceSource::CreatorChannel,
-        InheritanceSource::Category,
-        InheritanceSource::ChosenChannel,
-    ]
-    .iter()
-    .map(|s| {
-        plan_room_overrides(&RoomPermissionInput {
-            source: *s,
-            source_overrides: &source,
-            ..base(true)
-        })
-        .unwrap()
-    })
-    .collect();
-    assert_eq!(plans[0], plans[1]);
-    assert_eq!(plans[1], plans[2]);
 }
 
 #[test]

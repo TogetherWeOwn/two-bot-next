@@ -38,7 +38,7 @@ name. Fields such as `sequence`, `resume`, `error`, `job_id` or
 | `gateway deploy replay committed` | `crates/bot/src/gateway_restart.rs` (`RestartReplay::committed`) | A committed cold RESUMED marker. Carries the deploy ID, session digest, offered and resumed sequences, arrival time in Unix milliseconds, unique replayed dispatch count, missing sequences and whether the subsequent snapshot rebuild calls IDENTIFY. Fixed `msg` is `gateway_deploy_replay` |
 | `gateway reconnect failed; Twilight will retry` | `crates/bot/src/gateway.rs` (`run_shard`) | Transport reconnect attempt failed; Twilight owns the retry |
 | `cold resume committed; requesting voice snapshot via identify` | `crates/bot/src/gateway.rs` (`run_shard`) | Cold voice RESUME committed; reception IDENTIFies for a fresh voice snapshot |
-| `gateway checkpoint refresh failed; a later heartbeat retries` | `crates/bot/src/gateway.rs` (`CheckpointLiveness::spawn_refresh`) | Optional heartbeat checkpoint refresh, run outside the dispatch queue, did not confirm a commit (`reason=database` or `deadline`; a COMMIT already sent has an unknown outcome); the next heartbeat ACK retries and a restart meanwhile may IDENTIFY fresh ([gateway-recovery](gateway-recovery.md) item 2) |
+| `gateway checkpoint refresh failed; a later heartbeat retries` | `crates/bot/src/gateway.rs` (`CheckpointLiveness::spawn_refresh`) | Optional heartbeat checkpoint refresh, run outside the dispatch queue, did not confirm a commit (`reason=database`, or `commit_unknown` once COMMIT may have been sent); a refresh that changed nothing retries on the next heartbeat ACK, an unknown outcome waits out the five-minute interval, and a restart meanwhile may IDENTIFY fresh ([gateway-recovery](gateway-recovery.md) item 2) |
 | `gateway shutdown cursor flushed` | `crates/bot/src/gateway.rs` (`commit_shutdown_cursor`) | After a cooperative drain, the newest skipped presence cursor was offered to the checkpoint; `outcome` is `committed`, `unchanged`, `database` or `deadline` and `sequence` is the offered cursor |
 | `gateway ready; checkpoint committed` | `crates/bot/src/gateway.rs` (`apply_dispatch`) | Dispatch committed and shard marked Connected |
 | `gateway leveling dispatch failed` | `crates/bot/src/gateway.rs` (`apply_dispatch`) | Leveling funnel drain failed inside the checkpoint deadline |
@@ -366,7 +366,7 @@ Each label owns independent `two_bot_job_runs_total{job,outcome}`,
 `two_bot_job_consecutive_failures{job}` and
 `two_bot_job_last_error_class{job,class}` series (see the job allowlist
 `JOBS` in `metrics.rs`). Success in one label never clears another label's
-streak. The first four labels below have no `JOB_INTERVAL_SECONDS` cadence
+streak. Every label below except `lfg_sweep` has no `JOB_INTERVAL_SECONDS` cadence
 entry, so staleness tickets via `job_unknown_stale` instead of `job_stale`.
 `lfg_sweep` has a 60-second cadence entry and uses `job_stale`.
 
@@ -378,6 +378,10 @@ entry, so staleness tickets via `job_unknown_stale` instead of `job_stale`.
 | `automod_expiry` | `automod_gateway.rs` (`expiry_job`) | Automod repeat-history expiry tick every 60 s; a gateway without built activation is a no-op success, and real expiry work runs only with the automod gate on; failure-only alerting |
 | `lfg_sweep` | `lfg_jobs.rs` (`register`) | Bounded LFG lifecycle sweep every 60 s under announcement/identity gates; at most 20 candidates, row-local failures continue, and success does not prove every row or message refresh settled; 60 s `job_stale` cadence |
 | `voice_heat` | `voice_snapshot.rs` (`heat::job`) | Private five-minute sampler; shares the retention pool only with execute admission and gateway prerequisites. Gaps still flush completed hours. No new reader access; staleness uses `job_unknown_stale` |
+| `retention` | `retention_jobs.rs` (`job`) | Retention pass every 15 min (`dry_run` or `execute` mode); a database failure aborts the pass and retries next cadence; formerly counted under `other` |
+| `event_social` | `event_social.rs` (`publisher_job`) | Event-social discovery and webhook delivery every 60 s; formerly counted under `other` |
+| `giveaway_countdown` | `giveaway_runtime.rs` (`register`) | Giveaway countdown refresh every 15 s under the automations gate; formerly counted under `other` |
+| `giveaway_draw` | `giveaway_runtime.rs` (`register_draw`) | Giveaway due-scan draw every 15 s under the automations gate; formerly counted under `other` |
 
 ## Alert rules
 

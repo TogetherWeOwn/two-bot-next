@@ -13,19 +13,16 @@ use two_bot_voice_probe::discovery::{encode_response, DISCOVERY_LEN};
 pub const SSRC: u32 = 9;
 pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
 /// The player user a listener counts media from, matching the fake DAVE roster.
+#[allow(dead_code)]
 pub const PLAYER: u64 = 6;
 
 /// Op 5: `PLAYER` speaking from this SSRC.
+#[allow(dead_code)]
 pub fn speaking(ssrc: u32) -> Step {
     Step::Send(
         5,
         json!({"user_id": PLAYER.to_string(), "ssrc": ssrc, "speaking": 1}),
     )
-}
-
-/// Op 13: `PLAYER` left the call.
-pub fn departs() -> Step {
-    Step::Send(13, json!({"user_id": PLAYER.to_string()}))
 }
 
 pub enum Step {
@@ -46,22 +43,27 @@ pub enum Step {
     /// Send one inbound media datagram to the worker.
     Media,
     /// Send one inbound RTP datagram with this SSRC.
+    #[allow(dead_code)]
     MediaFrom(u32),
     /// Send a bare RTP header with this SSRC: too short to be sealed media.
+    #[allow(dead_code)]
     ShortFrom(u32),
     /// Read until the worker has sent this many RTP datagrams in total.
     Frames(usize),
     /// For this many milliseconds, without reading the WebSocket, assert that no RTP arrives.
     Quiet(u64),
     /// Send a binary frame over the worker's 256 KiB payload limit.
+    #[allow(dead_code)]
     Oversize,
     /// Send a WebSocket ping.
     Ping,
     /// Close the WebSocket with this code.
     Close(u16),
     /// Pause this many milliseconds before the next step.
+    #[allow(dead_code)]
     Sleep(u64),
     /// Keep the connection open without reading it again.
+    #[allow(dead_code)]
     Hold,
     /// Read, acknowledge heartbeats and count RTP until the worker closes the connection.
     Until,
@@ -325,17 +327,6 @@ pub fn keyed_after(
     script.into_iter().chain(then).collect()
 }
 
-/// The server's script with one field of its op 2 payload replaced.
-pub fn bad_ready(mut ready: Value, field: &str, value: Value) -> Vec<Step> {
-    ready[field] = value;
-    vec![
-        Step::Accept,
-        Step::Expect(0),
-        Step::Send(2, ready),
-        Step::Hold,
-    ]
-}
-
 /// Hello (op 8) with this heartbeat interval.
 pub fn hello(ms: u32) -> Step {
     Step::Send(8, json!({"heartbeat_interval": ms}))
@@ -386,11 +377,6 @@ pub async fn play(script: impl FnOnce(Value) -> Vec<Step>, confirm: bool) -> Pla
         updates: updates.into_inner(),
         server,
     }
-}
-
-/// Listen (`Role::Listen`) against `script` until `stop_after`, with the leave confirmed at once.
-pub async fn listen(script: impl FnOnce(Value) -> Vec<Step>, stop_after: u64) -> Played {
-    listen_stopped(script, Some(stop_after)).await
 }
 
 /// Listen until `Step::Stop` in the script stops it.

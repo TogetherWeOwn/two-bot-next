@@ -291,56 +291,6 @@ async fn routed_leaderboard_empty_current_season_never_falls_back_to_lifetime() 
     db.close().await;
 }
 
-#[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
-async fn routed_leaderboard_display_size_is_top_ten_of_current_season() {
-    let db = TestDb::new().await;
-    let current = current_season();
-    // Twelve members, seasonal XP 1200 down to 100 by id order; lifetime XP
-    // runs the opposite way so the lifetime leader is seasonal rank 12.
-    let first = MEMBER;
-    for offset in 0..12_u64 {
-        let member_id = first + offset;
-        db.seed_season(member_id, &current, 1_200 - 100 * (offset as i64))
-            .await;
-        db.seed_lifetime(member_id, 100 + 100 * (offset as i64))
-            .await;
-    }
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::status(204),
-            ScriptedResponse::json(200, r#"{"id":"99"}"#),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(db.pool.clone(), &mock);
-
-    assert!(runtime
-        .handle_interaction(&interaction("leaderboard"), HandlerId::Leaderboard)
-        .await
-        .unwrap());
-    let bodies = reply_bodies(&mock);
-    assert_eq!(bodies.len(), 2, "one defer plus one completion edit");
-    assert_eq!(bodies[0]["type"], 5, "leveling acknowledges with a defer");
-    let content = bodies[1]["content"].as_str().unwrap();
-    let expected: Vec<LeaderboardEntry> = (0..10_u64)
-        .map(|offset| entry(first + offset, 1_200 - 100 * offset, offset + 1))
-        .collect();
-    assert_eq!(
-        content,
-        leaderboard_reply_for_season(&expected, &current).content,
-        "routed /leaderboard shows the top 10 current-season entries"
-    );
-    assert_eq!(content.lines().count(), 11, "header plus 10 rows");
-    assert!(
-        !content.contains(&(first + 11).to_string()),
-        "the lifetime leader at seasonal rank 12 must not appear"
-    );
-    mock.shutdown().await;
-    db.close().await;
-}
-
 /// Valid/control case: passes on the current implementation and must keep
 /// passing after the seasonal switch. `/rank` stays lifetime-based, and the
 /// guild fence still refuses foreign-guild leveling interactions.

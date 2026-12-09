@@ -40,14 +40,13 @@ evidence, not local transcripts.
 
 ## Staging and production
 
-Staging deploys by manual dispatch of
-[`deploy-staging.yml`](../../.github/workflows/deploy-staging.yml) on `main`, which admits
-the runtime image the `container smoke` job built and tested for that commit. Pull requests
-get no preview deploy. Production deploys run only through the protected
-[`deploy-production.yml`](../../.github/workflows/deploy-production.yml), which promotes the
-latest successful staging commit after a 30-minute soak, on its daily schedule, or by
-dispatch. Migrations, secret changes and rollbacks use the `production-*` and
-`deploy-production-*` workflows. The music worker deploys through `deploy-music-staging.yml`
-and `deploy-music-production.yml`. The [production deploy reference](../production-deploy.md)
-and the [runbook](../runbook.md) give the order. Version tags are covered in
-[03_release.md](./03_release.md).
+Every merge to `main` deploys production automatically through
+[`deploy-production.yml`](../../.github/workflows/deploy-production.yml) —
+no staging soak, no reviewer, no SHA input. Labeling a same-repository PR
+`preview` deploys its head to the shared staging Worker through
+[`deploy-preview.yml`](../../.github/workflows/deploy-preview.yml) instead;
+removing the label or closing the PR hands staging back to `main` through
+`deploy-preview-cleanup.yml`. The music worker deploys through
+`deploy-music-staging.yml` and `deploy-music-production.yml`. The [production
+deploy reference](../production-deploy.md) and the [runbook](../runbook.md)
+give the order. Version tags are covered in [03_release.md](./03_release.md).

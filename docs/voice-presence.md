@@ -46,7 +46,7 @@ music) never renames a room.
 ## Automated voice lobby cards
 
 The managed Worker forwards `TWO_VOICE_LOBBY_BEACON_P0` when configured. Follow
-the [production activation procedure](production-deploy.md#voice-seeding-activation)
+the [production activation procedure](production-deploy.md)
 before setting it to `1`. Automated cards also require `TWO_VOICE=1`,
 the beacon tables and an enabled `lobby_beacon_settings` row for the guild. Use
 a dedicated text channel and a zero-permission opt-in role the bot can mention.

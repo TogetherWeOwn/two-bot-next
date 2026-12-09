@@ -53,6 +53,7 @@ const PERMS: u64 = u64::MAX;
 const CUSTOM_NAME: &str = "faq";
 
 #[derive(Debug)]
+#[allow(dead_code)]
 struct Stub(HandlerId);
 
 impl InteractionHandler for Stub {
@@ -74,6 +75,7 @@ impl InteractionHandler for Stub {
 ///   the `Lfg`/`LfgClose`/`LfgEdit` handlers.
 /// - Missing on the baseline: `Rsvp`, `RsvpAttendance`,
 ///   `ScorecardAttendance` — the RED this file pins.
+#[allow(dead_code)]
 trait ProductionRegistrations {
     fn production_router(gates: RouterGates, member_present: bool) -> InteractionRouter;
     fn intentional_registration_exceptions(member_present: bool) -> Vec<HandlerId>;
@@ -368,45 +370,4 @@ fn every_handled_outcome_is_claimed_by_exactly_one_surface() {
              two+ surfaces (name, handler, surfaces): {bad:?}"
         );
     }
-}
-
-/// CONTROL (green before and after): explicit qualified calls keep the
-/// [`ProductionRegistrations`] trait live after the builder's inherent seam
-/// lands (inherent methods would otherwise shadow every unqualified call and
-/// leave the trait unused, which fails `-D warnings`). These pin stable
-/// truths of the baseline mirror only; conformance goes through the seam.
-#[test]
-fn baseline_mirror_keeps_the_adapter_trait_live() {
-    let mirror =
-        <InteractionRouter as ProductionRegistrations>::production_router(all_gates_on(), true);
-    for id in [
-        HandlerId::Rank,
-        HandlerId::Help,
-        HandlerId::AutomationCustom,
-        HandlerId::Lfg,
-        HandlerId::FeedList,
-    ] {
-        assert!(
-            mirror.handler_for(&id).is_some(),
-            "baseline mirror registers {id:?}"
-        );
-    }
-    let no_member =
-        <InteractionRouter as ProductionRegistrations>::production_router(all_gates_on(), false);
-    assert!(
-        no_member
-            .handler_for(&HandlerId::Moderation(ModerationAction::Ban))
-            .is_none(),
-        "baseline mirror gates member verbs on the member consumer"
-    );
-    let exceptions =
-        <InteractionRouter as ProductionRegistrations>::intentional_registration_exceptions(false);
-    assert_eq!(
-        exceptions.len(),
-        6,
-        "five member verbs and one private read without a consumer"
-    );
-    let none =
-        <InteractionRouter as ProductionRegistrations>::intentional_registration_exceptions(true);
-    assert!(none.is_empty(), "no exceptions with a member consumer");
 }

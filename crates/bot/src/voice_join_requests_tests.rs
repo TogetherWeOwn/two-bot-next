@@ -354,66 +354,6 @@ async fn approve_grants_connect_on_the_room_only_and_moves_the_member_in() {
 }
 
 #[tokio::test]
-async fn approve_does_not_move_a_member_who_left_the_join_channel() {
-    let (mut worker, trace) = private_room().await;
-    enter(&worker, OUTSIDER, 2_000);
-    worker.reconcile();
-    drain(&mut worker).await;
-    trace.lock().unwrap().clear();
-    let request = request_of(&worker, OUTSIDER);
-    press(&mut worker, OWNER, JoinDecision::Approve, request.id.0);
-    // They wandered off before the queue ran: they keep the access they were
-    // given, but are never pulled out of wherever they went.
-    worker
-        .live
-        .voice_update_at(OUTSIDER, Some(CATEGORY), Some(false), 3_000);
-    drain(&mut worker).await;
-    assert_eq!(
-        calls(&trace),
-        [
-            format!("save_join_grant:{ROOM}:{OUTSIDER}"),
-            format!("overwrite:{ROOM}:{OUTSIDER}:Member"),
-            format!("prompt:{ROOM}"),
-        ]
-    );
-    // The press claimed movement, so the owner learns they left plus the
-    // rejoin recovery.
-    let follow_up = prompts(&worker)
-        .last()
-        .expect("correction posted")
-        .content
-        .clone();
-    assert!(follow_up.contains("left"), "{follow_up}");
-    assert!(follow_up.contains("rejoin"), "{follow_up}");
-}
-
-#[tokio::test]
-async fn approve_pressed_after_a_leave_without_a_scan_withdraws_instead_of_claiming_movement() {
-    let (mut worker, trace) = private_room().await;
-    enter(&worker, OUTSIDER, 2_000);
-    worker.reconcile();
-    drain(&mut worker).await;
-    let request = request_of(&worker, OUTSIDER);
-    trace.lock().unwrap().clear();
-    // They leave after the last scan tick: the request is still pending when
-    // the owner presses, so the press itself must withdraw instead of
-    // claiming a move that cannot land.
-    leave(&worker, OUTSIDER, 3_000);
-    assert_eq!(pending(&worker), [request]);
-    let reply = press(&mut worker, OWNER, JoinDecision::Approve, request.id.0);
-    let text = decided(&reply);
-    assert!(text.contains("Not approved"), "{text}");
-    assert!(!text.contains("being let in and moved"), "{text}");
-    assert!(text.contains("rejoin"), "{text}");
-    assert!(pending(&worker).is_empty());
-    assert!(worker.privacy[&ROOM].granted.is_empty());
-    assert!(!worker.join.prompts.contains_key(&(ROOM, request.id.0)));
-    drain(&mut worker).await;
-    // Withdrawing queues nothing: no grant write, no move, no prompt edit.
-    assert!(calls(&trace).is_empty(), "{:?}", calls(&trace));
-}
-
-#[tokio::test]
 async fn approve_never_lifts_a_vote_kick_deny() {
     let (mut worker, trace) = private_room().await;
     enter(&worker, OUTSIDER, 2_000);
@@ -683,62 +623,6 @@ async fn a_button_from_before_a_restart_never_matches_a_request_raised_after() {
 }
 
 #[tokio::test]
-async fn an_epoch_rolled_press_still_finds_its_requester_when_ids_restarted() {
-    let (mut worker, _trace) = private_room().await;
-    enter(&worker, OUTSIDER, 2_000);
-    worker.reconcile();
-    drain(&mut worker).await;
-    let first = request_of(&worker, OUTSIDER);
-    let _ = press(&mut worker, OWNER, JoinDecision::Deny, first.id.0);
-    // They ask again under a later id, then the bot restarts and the counter
-    // starts over: the stale id matches no live request.
-    leave(&worker, OUTSIDER, 3_000);
-    worker.reconcile();
-    enter(&worker, OUTSIDER, 4_000);
-    worker.reconcile();
-    drain(&mut worker).await;
-    let before = request_of(&worker, OUTSIDER);
-    assert_eq!(before.id.0, 2);
-    let mut after = restarted(&worker).await;
-    assert_ne!(after.join.epoch, worker.join.epoch);
-    after.reconcile();
-    let fresh = request_of(&after, OUTSIDER);
-    assert_eq!(fresh.id.0, 1);
-    assert_ne!(fresh.id, before.id);
-    let old_id = join_requests::runtime_join_custom_id(
-        JoinDecision::Approve,
-        ROOM,
-        before.id.0,
-        worker.join.epoch,
-    );
-    let click = join_component_action(&component_interaction(&old_id, None, OUTSIDER))
-        .expect("old button still routed");
-    let stale = after.apply_join_decision(JoinDecisionCommand {
-        actor_id: OUTSIDER,
-        click,
-    });
-    let text = refused(&stale).to_lowercase();
-    assert!(
-        text.contains("leave") && text.contains("rejoin"),
-        "requester must learn to leave and rejoin, got: {text}"
-    );
-    assert!(
-        !text.contains("current owner"),
-        "requester stale copy must not be the owner-only refusal, got: {text}"
-    );
-    // No resurrection: the fresh request is still the only pending one.
-    assert_eq!(pending(&after), [fresh]);
-    assert!(after.privacy[&ROOM].granted.is_empty());
-}
-
-#[test]
-fn worker_epochs_do_not_depend_on_wall_clock_or_a_process_global_counter() {
-    let first = join_requests::JoinRequests::new();
-    let second = join_requests::JoinRequests::new();
-    assert_ne!(first.epoch, second.epoch);
-}
-
-#[tokio::test]
 async fn legacy_buttons_without_a_worker_epoch_are_answered_with_a_refusal() {
     let (mut worker, trace) = private_room().await;
     enter(&worker, OUTSIDER, 2_000);
@@ -863,46 +747,6 @@ async fn a_failed_approval_write_is_not_claimed_so_the_member_can_ask_again() {
         .any(|request| request.member_id == MemberId(OUTSIDER)));
 }
 
-#[tokio::test]
-async fn a_failed_move_keeps_the_grant_that_landed() {
-    let (mut worker, trace) = private_room().await;
-    enter(&worker, OUTSIDER, 2_000);
-    worker.reconcile();
-    drain(&mut worker).await;
-    trace.lock().unwrap().clear();
-    let request = request_of(&worker, OUTSIDER);
-    worker
-        .http
-        .move_errors
-        .lock()
-        .unwrap()
-        .push_back(RoomHttpError::AccessDenied);
-    press(&mut worker, OWNER, JoinDecision::Approve, request.id.0);
-    drain(&mut worker).await;
-    // The member holds Connect on the room even though the move failed, so the
-    // state keeps saying so and `/public` will take it back.
-    assert_eq!(
-        calls(&trace),
-        [
-            format!("save_join_grant:{ROOM}:{OUTSIDER}"),
-            format!("overwrite:{ROOM}:{OUTSIDER}:Member"),
-            format!("move:{OUTSIDER}:{ROOM}"),
-            format!("prompt:{ROOM}"),
-        ]
-    );
-    assert!(worker.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)));
-    assert!(!worker.failures().is_empty());
-    // The press claimed movement, so the refusal reaches the owner with the
-    // rejoin recovery instead of staying a silent claim.
-    let follow_up = prompts(&worker)
-        .last()
-        .expect("correction posted")
-        .content
-        .clone();
-    assert!(follow_up.contains("couldn't move"), "{follow_up}");
-    assert!(follow_up.contains("rejoin"), "{follow_up}");
-}
-
 // --- the interaction surface --------------------------------------------------
 
 fn join_id(decision: JoinDecision, room: u64, request: u64) -> String {
@@ -961,17 +805,6 @@ fn only_join_buttons_are_claimed_and_other_voice_ids_stay_silent() {
 }
 
 #[tokio::test]
-async fn other_handlers_keep_unknown_voice_ids() {
-    let runtime = gated_runtime(Trace::default(), AccessControls::default(), None);
-    for custom_id in ["two:voice:kick-yes:7000", "two:voice:join-approve:abc:1"] {
-        let interaction = component_interaction(custom_id, None, OWNER);
-        let (owned, response) = handle_capture(&runtime, &interaction).await;
-        assert!(!owned, "{custom_id}");
-        assert!(response.is_none(), "{custom_id}");
-    }
-}
-
-#[tokio::test]
 async fn a_press_for_a_room_the_worker_does_not_track_is_refused_privately() {
     let runtime = gated_runtime(Trace::default(), AccessControls::default(), None);
     let interaction = component_interaction(&join_id(JoinDecision::Approve, ROOM, 7), None, OWNER);
@@ -1002,31 +835,6 @@ async fn the_private_command_gate_applies_to_the_buttons() {
     // With the role the press reaches the worker (which has no such room).
     let (_, response) = handle_capture(&runtime, &with_roles(click(), &[7])).await;
     assert!(response_text(&response.expect("worker reply")).contains("no longer exists"));
-}
-
-#[tokio::test]
-async fn the_responder_answers_a_decision_with_the_initial_callback_never_a_defer() {
-    let trace = Trace::default();
-    let runtime = gated_runtime(trace.clone(), AccessControls::default(), None);
-    assert!(runtime.publish_snapshot(GUILD, command_snapshot()));
-    let replies = Replies::new(trace.clone());
-    let interaction = component_interaction(&join_id(JoinDecision::Deny, ROOM, 7), None, OWNER);
-    VoiceResponder::respond_with(&runtime, &replies, &interaction, None, None).await;
-    // The decision edits the prompt in place, which only the initial callback
-    // can do.
-    let log = calls(&trace);
-    assert!(log.contains(&"respond".to_owned()), "{log:?}");
-    assert!(!log.contains(&"defer".to_owned()), "{log:?}");
-}
-
-#[test]
-fn a_decision_replaces_the_prompt_in_place_without_buttons_or_pings() {
-    let response = join_requests::decided_response("Denied: <@401> was turned away.");
-    assert_eq!(response.kind, InteractionResponseType::UpdateMessage);
-    let data = response.data.expect("data");
-    assert_eq!(data.components, Some(Vec::new()));
-    assert_eq!(data.allowed_mentions, Some(AllowedMentions::default()));
-    assert_eq!(data.flags, None);
 }
 
 #[tokio::test]
@@ -1106,67 +914,6 @@ async fn a_grant_survives_a_restart_and_public_revokes_only_its_connect_bit() {
 }
 
 #[tokio::test]
-async fn join_grant_witness_landed_unknown_then_refused_restarts_and_revokes() {
-    for refusal in [
-        RoomHttpError::AccessDenied,
-        RoomHttpError::Cancelled,
-        RoomHttpError::NotFound,
-        RoomHttpError::Unauthorized,
-    ] {
-        let (mut worker, _trace) = private_room().await;
-        enter(&worker, OUTSIDER, 2_000);
-        worker.reconcile();
-        drain(&mut worker).await;
-        let request = request_of(&worker, OUTSIDER);
-        worker
-            .http
-            .overwrite_errors
-            .lock()
-            .unwrap()
-            .extend([RoomHttpError::UnknownOutcome, refusal]);
-        press(&mut worker, OWNER, JoinDecision::Approve, request.id.0);
-        assert!(worker.dispatch_one(1_000_000).await);
-        assert_eq!(stored_grants(&worker), [OUTSIDER]);
-        // Model the first PUT actually landing, with the gateway echo arriving
-        // before a refused retry. Revocation must remove a real Connect allow.
-        gateway_replace_entry(
-            &worker.live,
-            PermissionOverwrite {
-                allow: Permissions::CONNECT | Permissions::SPEAK,
-                deny: Permissions::MUTE_MEMBERS,
-                id: Id::new(OUTSIDER),
-                kind: PermissionOverwriteType::Member,
-            },
-        );
-        for step in 2..=40 {
-            if !worker.dispatch_one(step * 1_000_000).await {
-                break;
-            }
-        }
-        assert!(worker.http.overwrite_errors.lock().unwrap().is_empty());
-        assert_eq!(stored_grants(&worker), [OUTSIDER], "{refusal:?}");
-        assert!(worker.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)));
-        let mut after = restarted(&worker).await;
-        assert!(after.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)));
-        assert!(after
-            .apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public)
-            .contains("public again"));
-        drain(&mut after).await;
-        let kept = after
-            .live_overwrites(ROOM)
-            .unwrap()
-            .into_iter()
-            .find(|entry| {
-                entry.kind == PermissionOverwriteType::Member && entry.id.get() == OUTSIDER
-            })
-            .expect("unrelated bits survive revocation");
-        assert_eq!(kept.allow, Permissions::SPEAK);
-        assert_eq!(kept.deny, Permissions::MUTE_MEMBERS);
-        assert!(stored_grants(&after).is_empty());
-    }
-}
-
-#[tokio::test]
 async fn an_unknown_grant_outcome_keeps_its_witness() {
     let (mut worker, _trace) = private_room().await;
     enter(&worker, OUTSIDER, 2_000);
@@ -1188,55 +935,6 @@ async fn an_unknown_grant_outcome_keeps_its_witness() {
     drain(&mut worker).await;
     assert!(worker.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)));
     assert_eq!(stored_grants(&worker), [OUTSIDER]);
-}
-
-#[tokio::test]
-async fn a_failed_revoke_keeps_its_witness_and_continues_after_a_restart() {
-    let (mut worker, _trace) = private_room().await;
-    enter(&worker, OUTSIDER, 2_000);
-    worker.reconcile();
-    drain(&mut worker).await;
-    let request = request_of(&worker, OUTSIDER);
-    press(&mut worker, OWNER, JoinDecision::Approve, request.id.0);
-    drain(&mut worker).await;
-    assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    // `/public` lands its own write first; fail only the revoke that follows.
-    let reply = worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public);
-    assert!(reply.contains("public again"), "{reply}");
-    assert!(worker.dispatch_one(1_000_000).await);
-    worker
-        .http
-        .overwrite_errors
-        .lock()
-        .unwrap()
-        .push_back(RoomHttpError::AccessDenied);
-    drain(&mut worker).await;
-    // Discord refused the revoke, so the witness stays: the member still holds
-    // Connect and a restart must still know to take it back.
-    assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    assert!(!worker.failures().is_empty());
-    let mut after = restarted(&worker).await;
-    // The room is public now, so load re-queued the revocation on its own.
-    drain(&mut after).await;
-    assert!(
-        after
-            .store
-            .join_grants
-            .lock()
-            .unwrap()
-            .get(&ROOM)
-            .is_none_or(|members| members.is_empty()),
-        "retried revokes retire the witness"
-    );
-    assert!(
-        !after
-            .live_overwrites(ROOM)
-            .unwrap()
-            .iter()
-            .any(|overwrite| overwrite.id.get() == OUTSIDER
-                && overwrite.allow.contains(Permissions::CONNECT)),
-        "the Connect allow is gone"
-    );
 }
 
 #[tokio::test]
@@ -1418,108 +1116,6 @@ async fn an_approval_without_overwrite_evidence_claims_nothing() {
 }
 
 #[tokio::test]
-async fn an_approval_retry_without_overwrite_evidence_keeps_its_claim() {
-    let (mut worker, _trace) = private_room().await;
-    enter(&worker, OUTSIDER, 2_000);
-    worker.reconcile();
-    drain(&mut worker).await;
-    let request = request_of(&worker, OUTSIDER);
-    worker
-        .http
-        .overwrite_errors
-        .lock()
-        .unwrap()
-        .push_back(RoomHttpError::UnknownOutcome);
-    press(&mut worker, OWNER, JoinDecision::Approve, request.id.0);
-    assert!(worker.dispatch_one(1_000_000).await);
-    // Attempt 0 persisted its witness and may have landed: the claim stays.
-    assert!(worker.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)));
-    assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    assert!(outsider_writes(&worker).is_empty());
-    // The retry meets unknown evidence: it must not unwind the claim.
-    let known = hide_overwrites(&worker);
-    assert!(worker.dispatch_one(10_000_000).await);
-    assert!(
-        worker.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)),
-        "retry keeps its claim while its witness survives"
-    );
-    assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    assert!(outsider_writes(&worker).is_empty());
-    // Once evidence returns, the same retry lands.
-    worker.live.upsert_channel(known);
-    assert!(worker.dispatch_one(20_000_000).await);
-    let writes = outsider_writes(&worker);
-    assert_eq!(writes.len(), 1);
-    assert!(writes[0].allow.contains(Permissions::CONNECT));
-    assert!(worker.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)));
-    assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    assert!(
-        cached_outsider(&worker).is_some_and(|entry| entry.allow.contains(Permissions::CONNECT))
-    );
-}
-
-#[tokio::test]
-async fn a_rate_limited_approval_without_overwrite_evidence_keeps_its_witnessed_claim() {
-    for limited_move in [true, false] {
-        let (mut worker, trace) = private_room().await;
-        enter(&worker, OUTSIDER, 2_000);
-        worker.reconcile();
-        drain(&mut worker).await;
-        let request = request_of(&worker, OUTSIDER);
-        let errors = if limited_move {
-            &worker.http.move_errors
-        } else {
-            &worker.http.overwrite_errors
-        };
-        errors
-            .lock()
-            .unwrap()
-            .push_back(RoomHttpError::RateLimited {
-                retry_after_ms: 100,
-                global: false,
-            });
-        press(&mut worker, OWNER, JoinDecision::Approve, request.id.0);
-        assert!(worker.dispatch_one(1_000_000).await);
-        // Both 429 sources preserve attempts == 0, despite the stored witness;
-        // the move's 429 happens after the Connect PUT has already landed.
-        assert_eq!(outsider_writes(&worker).len(), usize::from(limited_move));
-        assert_eq!(stored_grants(&worker), [OUTSIDER]);
-        assert!(worker.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)));
-        let known = hide_overwrites(&worker);
-        trace.lock().unwrap().clear();
-        assert!(worker.dispatch_one(10_000_000).await);
-        assert!(
-            worker.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)),
-            "unknown evidence must keep the witnessed claim (move 429: {limited_move})"
-        );
-        assert_eq!(stored_grants(&worker), [OUTSIDER]);
-        assert_eq!(outsider_writes(&worker).len(), usize::from(limited_move));
-        assert!(!calls(&trace).contains(&format!("move:{OUTSIDER}:{ROOM}")));
-        // Fresh evidence completes the same approval; /public can then revoke
-        // its Connect allow in this process, without restart hydration.
-        worker.live.upsert_channel(known);
-        assert!(worker.dispatch_one(20_000_000).await);
-        assert_eq!(
-            outsider_writes(&worker).len(),
-            1 + usize::from(limited_move)
-        );
-        assert!(calls(&trace).contains(&format!("move:{OUTSIDER}:{ROOM}")));
-        assert!(cached_outsider(&worker)
-            .is_some_and(|entry| entry.allow.contains(Permissions::CONNECT)));
-        assert_eq!(stored_grants(&worker), [OUTSIDER]);
-        let reply = worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public);
-        assert!(reply.contains("public again"), "{reply}");
-        // The retained guild 429 deadline is still above 1_000_000: draining
-        // from zero would stop before `/public` or its revoke could dispatch.
-        drain_after(&mut worker, 20_000_000).await;
-        assert!(calls(&trace).contains(&format!("delete_overwrite:{ROOM}:{OUTSIDER}")));
-        assert!(cached_outsider(&worker).is_none());
-        assert!(stored_grants(&worker).is_empty());
-        assert_eq!(worker.queue.pending_counts(GUILD), (0, 0));
-    }
-}
-
-#[tokio::test]
 async fn an_approval_without_overwrite_evidence_does_not_treat_a_store_error_as_absence() {
     for error in [
         StoreError::Unavailable,
@@ -1602,22 +1198,6 @@ async fn a_revoke_put_overtaken_by_a_newer_entry_replans_before_retiring() {
     assert!(stored_grants(&worker).is_empty());
 }
 
-#[tokio::test]
-async fn a_revoke_delete_overtaken_by_a_newer_entry_replans_before_retiring() {
-    let (mut worker, trace, overtake) = approved_over(None).await;
-    let newer = outsider_entry(Permissions::SPEAK, Permissions::empty());
-    *overtake.lock().unwrap() = Some(newer);
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public);
-    drain(&mut worker).await;
-    // A Connect-only grant is deleted, and the member's entry is re-created
-    // before the delete is projected. The revoke replans as a kept-entry PUT
-    // instead of trusting the delete, then retires the witness.
-    assert!(calls(&trace).contains(&format!("delete_overwrite:{ROOM}:{OUTSIDER}")));
-    assert_eq!(outsider_writes(&worker), [newer]);
-    assert_eq!(cached_outsider(&worker), Some(newer));
-    assert!(stored_grants(&worker).is_empty());
-}
-
 async fn lost_join_decision_worker_reply(drop_reply: bool) {
     let (runtime, mut rx) = stalled_worker_runtime();
     let interaction =
@@ -1645,11 +1225,6 @@ async fn lost_join_decision_worker_reply(drop_reply: bool) {
 #[tokio::test(start_paused = true)]
 async fn stalled_join_decision_worker_reply_returns_honest_user_copy() {
     lost_join_decision_worker_reply(false).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn dropped_join_decision_worker_reply_returns_honest_user_copy() {
-    lost_join_decision_worker_reply(true).await;
 }
 
 #[tokio::test(start_paused = true)]

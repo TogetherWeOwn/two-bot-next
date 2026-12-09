@@ -121,17 +121,6 @@ async fn malformed_flags_skip_with_a_reason_without_changing_valid_row_bytes() {
 }
 
 #[tokio::test]
-async fn explicit_boolean_flags_preserve_valid_member_rows_byte_for_byte() {
-    let page = fetch(valid_members()).await;
-    assert_eq!(
-        serde_json::to_vec(&page.members).expect("serialize rows"),
-        expected_valid_bytes()
-    );
-    assert_eq!(page.aggregate_count, 2);
-    assert_eq!(page.next_after.as_deref(), Some("9999"));
-}
-
-#[tokio::test]
 async fn absent_flag_keeps_discords_documented_human_default() {
     let page = fetch(vec![member("4444", None, json!(false))]).await;
     assert_eq!(

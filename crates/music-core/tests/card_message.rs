@@ -32,13 +32,13 @@ fn markers_are_random_and_controls_round_trip() {
     assert!(
         first.len() == 20 && first != second && first.bytes().all(|b| b.is_ascii_alphanumeric())
     );
-    let mut card = card(Status::Playing, None);
+    let mut card = card(Status::Playing, Some(live_track()));
     for (status, action) in [
         (Status::Playing, Action::Pause),
         (Status::Paused, Action::Play),
     ] {
         card.status = status;
-        let toggle = button(&render(&card).body, 0, 1);
+        let toggle = button(&render(&card).body, 0, 2);
         let parsed = Control::parse(toggle["custom_id"].as_str().unwrap());
         assert_eq!(
             parsed,
@@ -55,31 +55,24 @@ fn markers_are_random_and_controls_round_trip() {
     let rows = body["components"][0]["components"].as_array().unwrap();
     for row in rows.iter().filter(|part| part["type"] == 1) {
         for control in row["components"].as_array().unwrap() {
-            let ids = match control["type"].as_u64().unwrap() {
-                2 => vec![control["custom_id"].as_str().unwrap().to_owned()],
-                _ => control["options"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|option| {
-                        format!(
-                            "twm:{MARKER}:{REVISION}:{}",
-                            option["value"].as_str().unwrap()
-                        )
-                    })
-                    .collect(),
+            let Some(id) = control["custom_id"]
+                .as_str()
+                .filter(|_| control["type"] == 2)
+            else {
+                continue;
             };
-            // Browse and Settings are answered by the Worker and have no container action.
-            for id in ids
+            // The Worker answers these itself, so the container has no action for them.
+            if ["browse", "settings", "playlists"]
                 .iter()
-                .filter(|id| !id.ends_with(":browse") && !id.ends_with(":settings"))
+                .any(|own| id.ends_with(&format!(":{own}")))
             {
-                let parsed = Control::parse(id).unwrap_or_else(|| panic!("{id}"));
-                assert_eq!(
-                    id,
-                    &format!("twm:{MARKER}:{REVISION}:{}", wire(parsed.action))
-                );
+                continue;
             }
+            let parsed = Control::parse(id).unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(
+                id,
+                format!("twm:{MARKER}:{REVISION}:{}", wire(parsed.action))
+            );
         }
     }
     // The music Worker's interactions.ts decodes the same fixture, so both parsers agree.
@@ -126,12 +119,11 @@ fn create_uses_the_card_marker_as_its_nonce() {
 fn recovery_selects_only_this_bots_marked_card_in_the_channel() {
     let created = create(&card(Status::Playing, None)).unwrap().body;
     let mut stopped = card(Status::Stopped, None);
-    (stopped.revision, stopped.resumable) = (99, false);
+    stopped.revision = 99;
     let stopped = render(&stopped).body;
-    let play = button(&stopped, 0, 1);
-    assert_eq!(play["disabled"], true);
+    let disconnect = button(&stopped, 0, 0);
     assert_eq!(
-        Control::parse(play["custom_id"].as_str().unwrap())
+        Control::parse(disconnect["custom_id"].as_str().unwrap())
             .unwrap()
             .marker,
         MARKER

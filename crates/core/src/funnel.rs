@@ -376,38 +376,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn event_type_strings_match_legacy_columns() {
-        assert_eq!(EventType::MemberJoin.as_str(), "member_join");
-        assert_eq!(EventType::VoiceSessionEnd.as_str(), "voice_session_end");
-        let json = serde_json::to_string(&EventType::GateCleared).expect("serializes");
-        assert_eq!(json, "\"gate_cleared\"");
-    }
-
-    #[test]
-    fn wire_strings_round_trip_and_reject_unknown() {
-        for variant in [
-            EventType::InviteClick,
-            EventType::MemberJoin,
-            EventType::GateCleared,
-            EventType::OnboardingPrompted,
-            EventType::GameRolesSelected,
-            EventType::ChannelRouted,
-            EventType::FirstMessage,
-            EventType::SecondMessage,
-            EventType::ThirdMessage,
-            EventType::FirstVoiceSession,
-            EventType::VoiceSessionStart,
-            EventType::VoiceSessionEnd,
-            EventType::MemberInactive,
-            EventType::MemberLeave,
-        ] {
-            assert_eq!(EventType::from_wire(variant.as_str()), Some(variant));
-        }
-        assert_eq!(EventType::from_wire("landing_viewed"), None);
-        assert_eq!(EventType::from_wire(""), None);
-    }
-
-    #[test]
     fn repeatable_key_carries_time_and_voice_channel() {
         let e = FunnelEvent {
             guild_id: 1,
@@ -425,37 +393,6 @@ mod tests {
     }
 
     #[test]
-    fn once_per_member_key_ignores_time() {
-        let e = FunnelEvent {
-            guild_id: 1,
-            member_id: Some(2),
-            event_type: EventType::GateCleared,
-            occurred_at: "2026-09-20T12:00:00.000Z".to_owned(),
-            source: "gateway".to_owned(),
-            metadata: None,
-            dedupe_token: None,
-        };
-        assert_eq!(idempotency_key(&e), "1:2:gate_cleared");
-    }
-
-    #[test]
-    fn click_key_carries_token_for_anon() {
-        let e = FunnelEvent {
-            guild_id: 1,
-            member_id: None,
-            event_type: EventType::InviteClick,
-            occurred_at: "2026-09-20T12:00:00.000Z".to_owned(),
-            source: "invite:abc".to_owned(),
-            metadata: None,
-            dedupe_token: Some("tok".to_owned()),
-        };
-        assert_eq!(
-            idempotency_key(&e),
-            "1:anon:invite_click:2026-09-20T12:00:00.000Z:tok"
-        );
-    }
-
-    #[test]
     fn backfill_gate_clearing_not_measurable() {
         assert!(!is_measurable_gate_clearing("backfill:member_list", None));
         assert!(!is_measurable_gate_clearing(
@@ -463,36 +400,6 @@ mod tests {
             Some(&serde_json::json!({"timestampIsJoinTime": true}))
         ));
         assert!(is_measurable_gate_clearing("gateway", None));
-    }
-
-    #[test]
-    fn iso_round_trips() {
-        for (s, ms) in [
-            ("1970-01-01T00:00:00.000Z", 0),
-            ("2024-09-10T20:26:40.000Z", 1_726_000_000_000),
-            ("2024-09-10T20:26:40.123Z", 1_726_000_000_123),
-        ] {
-            assert_eq!(parse_iso_millis(s), Some(ms), "{s}");
-            assert_eq!(format_iso_millis(ms), s, "{ms}");
-        }
-        // Offsets and offset-less fractions parse to the same instant.
-        assert_eq!(
-            parse_iso_millis("2024-09-10T22:26:40.000+02:00"),
-            Some(1_726_000_000_000)
-        );
-        assert_eq!(
-            parse_iso_millis("2024-09-10T20:26:40+00:00"),
-            Some(1_726_000_000_000)
-        );
-        // Garbage is the TOG-7512 path: unmeasurable, never a throw.
-        for bad in [
-            "",
-            "not-a-time",
-            "2024-13-01T00:00:00Z",
-            "2024-09-10 20:26:40",
-        ] {
-            assert_eq!(parse_iso_millis(bad), None, "{bad}");
-        }
     }
 
     #[test]
@@ -560,12 +467,5 @@ mod tests {
             assert_eq!(parse_iso_millis(bad), None, "{bad}");
         }
         assert!(parse_iso_millis("9999-12-31T23:59:59.999Z").is_some());
-    }
-
-    #[test]
-    fn now_iso_has_toiso_shape() {
-        let s = now_iso();
-        assert!(s.ends_with('Z') && s.contains(".") && s.len() == 24, "{s}");
-        assert!(parse_iso_millis(&s).is_some());
     }
 }

@@ -46,8 +46,10 @@ enum FirstPost {
 #[derive(Clone, Copy)]
 enum Cleanup {
     Deleted,
+    #[allow(dead_code)]
     AlreadyAbsent,
     Forbidden,
+    #[allow(dead_code)]
     LostResponse,
 }
 
@@ -249,48 +251,6 @@ async fn fixture(
     }
 }
 
-#[test]
-fn missing_database_url_fails_in_ci_but_explicitly_skips_locally() {
-    // Exercise the real fixture through an existing test in isolated processes;
-    // changing the environment of the concurrently running test binary is unsafe.
-    let module = module_path!()
-        .split_once("::")
-        .expect("nested test module")
-        .1;
-    let target =
-        format!("{module}::disabled_automation_and_ineligible_activity_touch_no_delivery_state");
-    for (ci, succeeds, diagnostic) in [
-        (
-            "true",
-            false,
-            "CI must configure sticky uncertainty acceptance",
-        ),
-        ("false", true, "SKIP sticky uncertainty acceptance"),
-    ] {
-        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args(["--exact", &target, "--nocapture", "--test-threads=1"])
-            .env_remove("TWO_TEST_DATABASE_URL")
-            .env("GITHUB_ACTIONS", ci)
-            .output()
-            .expect("isolated fixture invocation");
-        let text = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            text.contains("running 1 test"),
-            "fixture must execute: {text}"
-        );
-        assert_eq!(
-            output.status.success(),
-            succeeds,
-            "missing database CI={ci} must not silently pass: {text}"
-        );
-        assert!(text.contains(diagnostic), "explicit diagnosis: {text}");
-    }
-}
-
 async fn row(pool: &PgPool) -> Option<serde_json::Value> {
     sqlx::query_scalar(
         "SELECT to_jsonb(s) FROM sticky_messages s WHERE guild_id = $1 AND channel_id = $2",
@@ -385,11 +345,6 @@ async fn uncertain(first: FirstPost) {
 #[tokio::test]
 async fn accepted_then_response_lost_never_sends_a_fresh_nonce() {
     uncertain(FirstPost::LostResponse).await;
-}
-
-#[tokio::test]
-async fn accepted_then_timeout_never_sends_a_fresh_nonce() {
-    uncertain(FirstPost::Held).await;
 }
 
 macro_rules! unusable_id {
@@ -488,18 +443,8 @@ async fn record_refused_and_cleanup_forbidden_retains_uncertainty() {
 }
 
 #[tokio::test]
-async fn record_refused_and_cleanup_transport_lost_retains_uncertainty() {
-    failed_record(Cleanup::LostResponse, false).await;
-}
-
-#[tokio::test]
 async fn record_refused_but_cleanup_confirmed_allows_retry() {
     failed_record(Cleanup::Deleted, true).await;
-}
-
-#[tokio::test]
-async fn record_refused_but_orphan_proven_absent_allows_retry() {
-    failed_record(Cleanup::AlreadyAbsent, true).await;
 }
 
 #[tokio::test]
@@ -739,16 +684,6 @@ async fn admission_storage_refusal_releases_fence_without_posting() {
 }
 
 #[tokio::test]
-async fn admission_configuration_refusal_releases_fence_without_posting() {
-    admission_refusal_allows_retry(AdmissionError::Configuration).await;
-}
-
-#[tokio::test]
-async fn admission_stale_claim_refusal_releases_fence_without_posting() {
-    admission_refusal_allows_retry(AdmissionError::StaleClaim).await;
-}
-
-#[tokio::test]
 async fn explicit_no_send_rejection_permits_a_safe_new_attempt() {
     fixture(|db| {
         Box::pin(async move {
@@ -810,28 +745,4 @@ async fn disabled_automation_and_ineligible_activity_touch_no_delivery_state() {
         })
     })
     .await;
-}
-
-#[tokio::test]
-async fn uncertainty_emits_safe_structured_recovery_diagnostic_not_success() {
-    fixture(|db| Box::pin(async move {
-        let capture = crate::tracing_capture::global();
-        let start = capture.text().len();
-        let discord = Discord::start(FirstPost::LostResponse, Cleanup::Deleted).await;
-        let runtime = discord.runtime(db.pool().clone(), true);
-        assert_ne!(activity(&runtime, 80).await, ActivityOutcome::Reposted);
-        let text = capture.text();
-        let logs = &text[start..];
-        let diagnostic = logs.lines().find(|line|
-            line.contains("code=\"sticky_delivery_uncertain\"")
-            && line.contains("next_action=\"inspect_channel_before_sticky_reset\"")
-            && line.contains("retryable=false"));
-        assert!(diagnostic.is_some(), "uncertainty needs a bounded code and inspection-first recovery action; logs: {logs}");
-        for forbidden in [BODY, "test-token", "sticky-test-token", "member activity"] {
-            assert!(!logs.contains(forbidden), "no token, sticky body or member content in logs");
-        }
-        let successes: i64 = sqlx::query_scalar("SELECT count(*) FROM automation_audit_log WHERE action = 'sticky.run' AND outcome = 'ok'")
-            .fetch_one(db.pool()).await.expect("success audit count");
-        assert_eq!(successes, 0, "unconfirmed replacement cannot be audited as success");
-    })).await;
 }

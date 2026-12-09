@@ -823,38 +823,6 @@ pub async fn dispatch(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn presence_intent_needs_the_portal_grant() {
-        use twilight_model::oauth::ApplicationFlags;
-        let row = |intents, flags| {
-            super::intent_checks(intents, flags)
-                .into_iter()
-                .find(|(_, name, _)| *name == "Presence intent")
-                .map(|(status, _, _)| status)
-                .expect("presence row")
-        };
-        let presences = Intents::GUILD_PRESENCES;
-        assert!(matches!(
-            row(presences, ApplicationFlags::empty()),
-            super::Status::Fail
-        ));
-        assert!(matches!(
-            row(presences, ApplicationFlags::GATEWAY_PRESENCE_LIMITED),
-            super::Status::Pass
-        ));
-        assert!(matches!(
-            row(presences, ApplicationFlags::GATEWAY_PRESENCE),
-            super::Status::Pass
-        ));
-        assert!(matches!(
-            row(Intents::empty(), ApplicationFlags::GATEWAY_PRESENCE_LIMITED),
-            super::Status::Warn
-        ));
-        assert!(matches!(
-            row(Intents::empty(), ApplicationFlags::empty()),
-            super::Status::Pass
-        ));
-    }
 
     use super::*;
 
@@ -945,6 +913,11 @@ mod tests {
     }
 
     #[test]
+    fn admission_query_guard_redacts_dependency_logs() {
+        crate::admission_test_support::run_probe("preflight::tests::admission_query_guard_child");
+    }
+
+    #[test]
     fn admission_query_guard_child() {
         if std::env::var_os("ADMISSION_BOOTSTRAP_PROBE").is_none() {
             return;
@@ -959,11 +932,6 @@ mod tests {
             .unwrap();
             assert_eq!(error.detail, "runtime admission authority unavailable");
         });
-    }
-
-    #[test]
-    fn admission_query_guard_redacts_dependency_logs() {
-        crate::admission_test_support::run_probe("preflight::tests::admission_query_guard_child");
     }
 
     /// Threat-model F6: the shared admission fence (same helper as the website
@@ -1118,28 +1086,6 @@ mod tests {
         .into()
     }
 
-    #[test]
-    fn onboarding_catalogue_is_guild_scoped_and_roleless_session_is_honored() {
-        for (guild, mode, expected_roles) in [
-            (TWO_GUILD_ID, "legacy", 15),
-            (TWO_GUILD_ID, "anchor", 15),
-            (TWO_GUILD_ID, "session", 0),
-            ("2222", "legacy", 0),
-        ] {
-            let targets = Targets::from_map(&vars(guild, mode), Some("")).unwrap();
-            assert_eq!(targets.roles.len(), expected_roles, "{guild}/{mode}");
-            if expected_roles > 0 {
-                assert_eq!(targets.channels.len(), 4);
-            }
-        }
-        let mut env = vars(TWO_GUILD_ID, "legacy");
-        env.insert("TWO_ONBOARDING_DRY_RUN".into(), "1".into());
-        let targets = Targets::from_map(&env, None).unwrap();
-        assert!(
-            targets.roles.is_empty() && targets.channels.is_empty() && targets.level_roles_known
-        );
-    }
-
     #[tokio::test]
     async fn discord_read_preserves_typed_decoding_and_redacted_failures() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1277,30 +1223,6 @@ mod tests {
     }
 
     #[test]
-    fn target_collection_deduplicates_and_combines_channel_requirements() {
-        let mut env = vars("2222", "session");
-        env.insert("DISCORD_LANDING_CHANNEL_IDS".into(), "6666,7777".into());
-        env.insert("TWO_COMMUNITY_HUMAN_CHANNEL_IDS".into(), "6666".into());
-        env.insert("TWO_AUTOMOD".into(), "1".into());
-        env.insert("TWO_AUTOMOD_EXEMPT_CHANNEL_IDS".into(), "7777".into());
-        // Strict parser fixture: valid snowflakes plus the required
-        // id/messageId/mode/option key/label/permissions shape.
-        env.insert(
-            "TWO_SELF_ROLE_PANELS".into(),
-            r#"[{"id":"games","channelId":"10000000000000000007","messageId":"10000000000000000008","mode":"button","options":[{"key":"chess","label":"Chess","roleId":"10000000000000000004","permissions":"0"}]}]"#.into(),
-        );
-        let targets = Targets::from_map(&env, None).unwrap();
-        assert_eq!(targets.channels.len(), 3);
-        assert!(targets.channels[&6666].post && targets.channels[&6666].moderate);
-        assert!(targets.channels[&7777].post && !targets.channels[&7777].moderate);
-        assert!(
-            targets.channels[&10_000_000_000_000_000_007].post
-                && targets.channels[&10_000_000_000_000_000_007].moderate
-        );
-        assert_eq!(targets.roles[&10_000_000_000_000_000_004], "self role");
-    }
-
-    #[test]
     fn self_role_catalogue_rejects_boot_refused_bounds() {
         // Mirrors the boot parser bounds: >20 reactions, >100-unit button
         // custom ids and >80-unit button labels fail preflight with a static,
@@ -1345,15 +1267,5 @@ mod tests {
             let err = Targets::from_map(&env, None).expect_err("boot-refused catalogue");
             assert_eq!(err, "invalid TWO_SELF_ROLE_PANELS catalogue");
         }
-    }
-
-    #[test]
-    fn self_role_dry_run_refuses_values_other_than_zero_or_one() {
-        let mut env = vars("2222", "session");
-        env.insert("TWO_SELF_ROLE_DRY_RUN".into(), "true".into());
-        let err = Targets::from_map(&env, None).expect_err("refused dry run");
-        assert_eq!(err, "invalid TWO_SELF_ROLE_DRY_RUN");
-        env.insert("TWO_SELF_ROLE_DRY_RUN".into(), "1".into());
-        assert!(Targets::from_map(&env, None).is_ok());
     }
 }

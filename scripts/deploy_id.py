@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 from build_identity import (
@@ -45,20 +46,27 @@ class DeployIdError(Exception):
     """Fixed diagnostic class only; never constructed from upstream text."""
 
 
-def _gh_api(args, body=None):
-    """One `gh api` call; the parsed JSON, or a fixed-vocabulary refusal."""
-    try:
-        result = subprocess.run(
-            ["gh", "api", *args],
-            input=body,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        raise DeployIdError("github api unavailable") from None
-    if result.returncode != 0:
-        raise DeployIdError("github api refused the deployments call")
+def _gh_api(args, body=None, attempts=4):
+    """One `gh api` call, retried while GitHub answers 5xx or times out; the
+    parsed JSON, or a fixed-vocabulary refusal."""
+    for attempt in range(1, attempts + 1):
+        try:
+            result = subprocess.run(
+                ["gh", "api", *args],
+                input=body,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            result = None
+        except (OSError, subprocess.SubprocessError):
+            raise DeployIdError("github api unavailable") from None
+        if result is not None and result.returncode == 0:
+            break
+        if attempt == attempts or (result is not None and "HTTP 5" not in result.stderr):
+            raise DeployIdError("github api refused the deployments call")
+        time.sleep(attempt * 5)
     try:
         return json.loads(result.stdout)
     except ValueError:

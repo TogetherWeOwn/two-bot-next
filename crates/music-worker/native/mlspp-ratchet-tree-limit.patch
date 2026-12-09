@@ -1,0 +1,117 @@
+--- a/include/mls/credential.h
++++ b/include/mls/credential.h
+@@ -135,6 +135,17 @@
+   TLS_SERIALIZABLE(bindings)
+ };
+ 
++// A MultiCredential nests whole credentials inside its bindings, and the reader
++// has no depth limit: about 10 wire bytes per level can cost gigabytes and
++// overflow the stack. The worker's libdave accepts only basic credentials, so
++// this build refuses every other type (see also X509Credential and
++// UserInfoVCCredential in credential.cpp), before it allocates anything.
++inline tls::istream&
++operator>>(tls::istream&, MultiCredential&)
++{
++  throw tls::ReadError("Only basic credentials are accepted");
++}
++
+ // struct {
+ //     CredentialType credential_type;
+ //     select (credential_type) {
+--- a/include/mls/treekem.h
++++ b/include/mls/treekem.h
+@@ -130,6 +130,10 @@
+                         const bytes& path_secret);
+ };
+ 
++// The largest ratchet tree this build decodes: 4096 leaves, far above any voice
++// channel's roster. A larger encoding is refused before it allocates.
++constexpr size_t MAX_RATCHET_TREE_NODES = (size_t(1) << 13) - 1;
++
+ struct TreeKEMPublicKey
+ {
+   CipherSuite suite;
+--- a/lib/tls_syntax/include/tls/tls_syntax.h
++++ b/lib/tls_syntax/include/tls/tls_syntax.h
+@@ -90,6 +90,11 @@
+     return bytes;
+   }
+ 
++  // Like the vector reader, but throws before decoding element `limit + 1`,
++  // so a hostile encoding of many tiny elements cannot allocate them all.
++  template<typename T>
++  istream& read_vector_limited(std::vector<T>& vec, size_t limit);
++
+ private:
+   istream() {}
+   std::vector<uint8_t> _buffer;
+@@ -312,6 +317,34 @@
+   return str;
+ }
+ 
++template<typename T>
++istream&
++istream::read_vector_limited(std::vector<T>& vec, size_t limit)
++{
++  auto size = uint64_t(0);
++  varint::decode(*this, size);
++  if (size > _buffer.size()) {
++    throw ReadError("Vector is longer than remaining data");
++  }
++
++  istream r;
++  const auto size_diff = static_cast<ptrdiff_t>(size);
++  r._buffer =
++    std::vector<uint8_t>{ _buffer.end() - size_diff, _buffer.end() };
++
++  vec.clear();
++  while (r._buffer.size() > 0) {
++    if (vec.size() >= limit) {
++      throw ReadError("Vector has too many elements");
++    }
++    vec.emplace_back();
++    r >> vec.back();
++  }
++
++  _buffer.erase(_buffer.end() - size_diff, _buffer.end());
++  return *this;
++}
++
+ // Abbreviations
+ template<typename T>
+ std::vector<uint8_t>
+--- a/src/credential.cpp
++++ b/src/credential.cpp
+@@ -98,6 +98,8 @@
+ tls::istream&
+ operator>>(tls::istream& str, X509Credential& obj)
+ {
++  // The worker's libdave accepts only basic credentials. Refuse before any allocation.
++  throw tls::ReadError("Only basic credentials are accepted");
+   auto der_chain = std::vector<X509Credential::CertData>{};
+   str >> der_chain;
+ 
+@@ -152,6 +154,8 @@
+ tls::istream
+ operator>>(tls::istream& str, UserInfoVCCredential& obj)
+ {
++  // The VC reader parses attacker JSON with a recursive dump(): refuse it unread.
++  throw tls::ReadError("Only basic credentials are accepted");
+   auto jwt = bytes{};
+   str >> jwt;
+   obj = UserInfoVCCredential(to_ascii(jwt));
+--- a/src/treekem.cpp
++++ b/src/treekem.cpp
+@@ -1351,9 +1351,10 @@
+ tls::istream&
+ operator>>(tls::istream& str, TreeKEMPublicKey& obj)
+ {
+-  // Read the node list
++  // Read the node list. A blank node is one byte on the wire, so the message
++  // size does not bound the node count: stop at the limit, before allocating more.
+   std::vector<OptionalNode> nodes;
+-  str >> nodes;
++  str.read_vector_limited(nodes, MAX_RATCHET_TREE_NODES);
+   if (nodes.empty()) {
+     return str;
+   }

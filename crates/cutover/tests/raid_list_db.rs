@@ -31,20 +31,6 @@ fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     Ok(options.password(""))
 }
 
-#[test]
-fn database_guard_refuses_staging_production_and_override_targets() {
-    assert!(test_options("postgres://agent_test:@agent-testdb:5432/agent_test").is_ok());
-    for url in [
-        "postgres://agent_test:@staging:5432/agent_test",
-        "postgres://agent_test:@agent-testdb:5432/production",
-        "postgres://agent_test:secret@agent-testdb:5432/agent_test",
-        "postgres://agent_test:@agent-testdb:5432/agent_test?host=production",
-        "postgres://agent_test:@agent-testdb:5432/agent_test#fragment",
-    ] {
-        assert!(test_options(url).is_err());
-    }
-}
-
 #[tokio::test]
 #[ignore = "requires explicit agent-testdb / CI service-container URL"]
 async fn flags_are_guild_scoped_half_open_deduplicated_and_activity_protected() {

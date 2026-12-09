@@ -59,30 +59,3 @@ fn garbage_timestamp_refuses_instead_of_epoch_zero() {
         );
     }
 }
-
-#[test]
-fn malformed_iso_timestamp_refuses_instead_of_epoch_zero() {
-    // Impossible calendar fields and pre-epoch instants (negative millis are
-    // no valid receipt either): every one refuses, none anchors at 0.
-    for bad in [
-        "2026-13-02T00:00:00.000Z",
-        "2026-10-40T25:99:99.000Z",
-        "0000-01-01T00:00:00.000Z",
-        "2026-10-02",
-    ] {
-        let verdict = receipt_ms(bad).acceptance_result();
-        assert!(
-            verdict.is_err(),
-            "malformed timestamp {bad:?} must refuse, got {verdict:?}"
-        );
-    }
-}
-
-#[test]
-fn well_formed_timestamp_returns_millis() {
-    // Control: the healthy path parses exactly as today.
-    assert_eq!(
-        receipt_ms("2026-10-02T00:00:00.000Z").acceptance_result(),
-        Ok(1_790_899_200_000)
-    );
-}

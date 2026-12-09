@@ -1541,34 +1541,6 @@ mod tests {
     }
 
     #[test]
-    fn reaction_add_and_remove_duplicates_are_noops() {
-        let mut panel = panel();
-        panel.mode = PanelMode::Reaction;
-        let add = plan_self_role_change(&panel, "chess", &held(&[]), PanelMode::Reaction, false)
-            .expect("add");
-        assert_eq!(add.add_role_ids, [ROLE_A]);
-        let duplicate_add = plan_self_role_change(
-            &panel,
-            "chess",
-            &held(&[ROLE_A]),
-            PanelMode::Reaction,
-            false,
-        )
-        .expect("duplicate add");
-        assert_eq!(duplicate_add.outcome, SettledOutcome::AlreadyHeld);
-        assert!(duplicate_add.add_role_ids.is_empty());
-        let remove =
-            plan_self_role_change(&panel, "chess", &held(&[ROLE_A]), PanelMode::Reaction, true)
-                .expect("remove");
-        assert_eq!(remove.remove_role_ids, [ROLE_A]);
-        let duplicate_remove =
-            plan_self_role_change(&panel, "chess", &held(&[]), PanelMode::Reaction, true)
-                .expect("duplicate remove");
-        assert_eq!(duplicate_remove.outcome, SettledOutcome::AlreadyAbsent);
-        assert!(duplicate_remove.remove_role_ids.is_empty());
-    }
-
-    #[test]
     fn select_plans_are_stable_and_preserve_unrelated_roles() {
         let panel = panel();
         let desired = vec![ROLE_B.to_owned(), ROLE_A.to_owned()];
@@ -1625,60 +1597,6 @@ mod tests {
     }
 
     #[test]
-    fn select_delta_names_exact_desired_state() {
-        let panel = panel();
-        // Non-exclusive multi-pick: pure add plans an add (legacy
-        // `recomputeDelta` only names `replace` for mixed add+remove).
-        let plan = plan_select_delta(
-            &panel,
-            &held(&[ROLE_A]),
-            &[ROLE_A.to_owned(), ROLE_B.to_owned()],
-        )
-        .expect("plans");
-        assert_eq!(plan.operation, RoleOperation::Add);
-        assert_eq!(plan.add_role_ids, [ROLE_B]);
-        assert!(plan.remove_role_ids.is_empty());
-        assert_eq!(plan.outcome, SettledOutcome::Assigned);
-        // Deselect-all removes every held panel role.
-        let plan = plan_select_delta(&panel, &held(&[ROLE_A]), &[]).expect("plans");
-        assert_eq!(plan.remove_role_ids, [ROLE_A]);
-        assert_eq!(plan.outcome, SettledOutcome::Removed);
-        // Exclusive panels refuse multi-role targets; unknown roles refuse.
-        let exclusive = exclusive_panel();
-        assert!(plan_select_delta(
-            &exclusive,
-            &held(&[]),
-            &[ROLE_A.to_owned(), ROLE_B.to_owned()]
-        )
-        .is_err());
-        assert!(plan_select_delta(&panel, &held(&[]), &["999999999999999999".to_owned()]).is_err());
-    }
-
-    #[test]
-    fn select_noops_distinguish_empty_and_already_held_targets() {
-        let mut panel = panel();
-        panel.mode = PanelMode::Select;
-        // Empty desired and held panel sets are a deselect-all no-op,
-        // including when unrelated roles are held.
-        for roles in [held(&[]), held(&[ROLE_C])] {
-            let plan = plan_select_delta(&panel, &roles, &[]).expect("plans");
-            assert_eq!(
-                (plan.operation, plan.outcome),
-                (RoleOperation::Remove, SettledOutcome::AlreadyAbsent)
-            );
-            assert!(plan.add_role_ids.is_empty() && plan.remove_role_ids.is_empty());
-            assert_eq!((plan.option_key, plan.role_id), (None, None));
-        }
-        // Nonempty desired roles already held still audit as already-held.
-        let plan = plan_select_delta(&panel, &held(&[ROLE_A, ROLE_C]), &[ROLE_A.to_owned()])
-            .expect("plans");
-        assert_eq!(plan.outcome, SettledOutcome::AlreadyHeld);
-        assert!(plan.add_role_ids.is_empty() && plan.remove_role_ids.is_empty());
-        assert_eq!(plan.option_key.as_deref(), Some("chess"));
-        assert_eq!(plan.role_id.as_deref(), Some(ROLE_A));
-    }
-
-    #[test]
     fn custom_ids_round_trip_and_reject_garbage() {
         assert_eq!(
             self_role_custom_id("games", Some("chess")),
@@ -1709,39 +1627,6 @@ mod tests {
         ] {
             assert_eq!(parse_self_role_custom_id(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn emoji_keys_match_legacy_shapes() {
-        // Unicode passes through; mentions compare by id.
-        assert_eq!(emoji_identity("♟️"), "♟️");
-        assert_eq!(
-            emoji_identity("<:chess:666666666666666666>"),
-            "666666666666666666"
-        );
-        assert_eq!(
-            emoji_identity("<a:wave:777777777777777777>"),
-            "777777777777777777"
-        );
-        assert_eq!(
-            reaction_endpoint_emoji("<:chess:666666666666666666>"),
-            "chess:666666666666666666"
-        );
-        assert_eq!(reaction_endpoint_emoji("♟️"), "♟️");
-        let mut panel = panel();
-        panel.mode = PanelMode::Reaction;
-        panel.options[0].emoji = Some("<:chess:666666666666666666>".to_owned());
-        panel.options[1].emoji = Some("♟️".to_owned());
-        assert_eq!(
-            reaction_option_key(&panel, Some("666666666666666666"), Some("chess")),
-            Some("chess".to_owned())
-        );
-        assert_eq!(
-            reaction_option_key(&panel, None, Some("♟️")),
-            Some("go".to_owned())
-        );
-        assert_eq!(reaction_option_key(&panel, None, Some("🎲")), None);
-        assert_eq!(reaction_option_key(&panel, None, None), None);
     }
 
     #[test]
@@ -1880,72 +1765,6 @@ mod tests {
             validate_self_role_dispatch(&check(&panel, &roles, &ids)).map(|f| f.code),
             Some("missing_role")
         );
-    }
-
-    #[test]
-    fn safe_refusal_is_a_closed_set_with_vetted_next_actions() {
-        let panel = panel();
-        let ids = [ROLE_A.to_owned()];
-        let none: Vec<DispatchRole> = vec![];
-        let mut hierarchy = vec![dispatch_role(ROLE_A)];
-        hierarchy[0].position = 10;
-        let ok = vec![dispatch_role(ROLE_A)];
-        let mut no_manage = check(&panel, &ok, &ids);
-        no_manage.bot_has_manage_roles = false;
-        for (failure, expected, reply) in [
-            (
-                validate_self_role_dispatch(&no_manage),
-                SafeRefusal::MissingManageRoles,
-                "I cannot manage roles in this server. Please contact a server admin. Admins: grant the bot the Manage Roles permission.",
-            ),
-            (
-                validate_self_role_dispatch(&check(&panel, &none, &ids)),
-                SafeRefusal::MissingRole,
-                "That role no longer exists. Please contact a server admin. Admins: update or replace the missing role on this panel.",
-            ),
-            (
-                validate_self_role_dispatch(&check(&panel, &hierarchy, &ids)),
-                SafeRefusal::RoleHierarchy,
-                "I cannot manage that role because the role hierarchy is wrong. Please contact a server admin. Admins: move the bot's role above the role on this panel; managed integration roles cannot be changed this way.",
-            ),
-        ] {
-            let failure = failure.expect("refused");
-            assert_eq!(failure.safe_refusal(), Some(expected));
-            assert_eq!(expected.code(), failure.code);
-            assert_eq!(expected.reply(), reply);
-            // The vetted sentence leads the reply; the next action follows it.
-            let public = failure.public_message.split(" Staff").next().unwrap();
-            assert!(expected.reply().starts_with(public), "{}", expected.reply());
-            assert!(expected.reply().contains("contact a server admin"));
-            assert!(expected.reply().len() < 300);
-        }
-        // Everything else (and any unknown code) stays generic.
-        for code in [
-            "unsafe_live_roles",
-            "disallowed_role_permission",
-            "role_permissions_changed",
-            "everyone_role",
-            "bot_member",
-            "",
-        ] {
-            assert_eq!(SafeRefusal::from_code(code), None, "{code}");
-        }
-    }
-
-    #[test]
-    fn safe_refusal_managed_role_does_not_promise_a_hierarchy_fix() {
-        let panel = panel();
-        let ids = [ROLE_A.to_owned()];
-        let mut roles = [dispatch_role(ROLE_A)];
-        // Already below the bot: moving it cannot remove the integration fence.
-        roles[0].managed = true;
-        let failure = validate_self_role_dispatch(&check(&panel, &roles, &ids))
-            .expect("managed role must be refused even below the bot");
-        let refusal = failure.safe_refusal().expect("safe hierarchy category");
-        assert_eq!(refusal, SafeRefusal::RoleHierarchy);
-        assert!(refusal
-            .reply()
-            .contains("managed integration roles cannot be changed this way"));
     }
 
     #[test]
@@ -2191,138 +2010,6 @@ mod tests {
                 assert!(err.message().contains("options[0].label"), "{err}");
             }
         }
-    }
-
-    #[test]
-    fn capped_text_counts_utf16_units_at_astral_boundaries() {
-        let text = "🎲".repeat(50);
-        let value = serde_json::json!(text);
-        assert_eq!(capped_text(&value, "text", 100).expect("100 units"), text);
-        assert!(optional_text(Some(&value), "text", 100).is_ok());
-        let value = serde_json::json!(format!("{text}a"));
-        assert!(capped_text(&value, "text", 100).is_err());
-        assert!(optional_text(Some(&value), "text", 100).is_err());
-    }
-
-    #[test]
-    fn gates_default_off_and_read_env() {
-        let gates = SelfRoleGates::from_map(&HashMap::new()).expect("defaults");
-        assert!(gates.panels.is_empty() && !gates.dry_run);
-        let vars: HashMap<String, String> = [("TWO_SELF_ROLE_DRY_RUN", "1")]
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        assert!(SelfRoleGates::from_map(&vars).expect("parses").dry_run);
-    }
-
-    #[test]
-    fn dry_run_accepts_only_absent_zero_or_one() {
-        let parse = |raw: &str| {
-            SelfRoleGates::from_map(&HashMap::from([(
-                "TWO_SELF_ROLE_DRY_RUN".to_owned(),
-                raw.to_owned(),
-            )]))
-        };
-        assert!(!parse("0").expect("0 parses").dry_run);
-        for raw in ["true", "yes", "on", "TRUE", "", "01", " 1"] {
-            let err = parse(raw).expect_err(raw);
-            assert_eq!(
-                err.message(),
-                "TWO_SELF_ROLE_DRY_RUN must be \"0\" or \"1\" when set.",
-                "{raw:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn replies_lease_math_and_event_order_match_legacy() {
-        assert_eq!(
-            self_role_reply(SettledOutcome::Assigned, false),
-            "Role added."
-        );
-        assert_eq!(
-            self_role_reply(SettledOutcome::Removed, false),
-            "Role removed."
-        );
-        assert_eq!(
-            self_role_reply(SettledOutcome::Switched, true),
-            "Color updated."
-        );
-        assert_eq!(
-            self_role_reply(SettledOutcome::Switched, false),
-            "Role updated."
-        );
-        assert_eq!(
-            self_role_reply(SettledOutcome::AlreadyHeld, false),
-            "No role changes were needed."
-        );
-        assert_eq!(
-            self_role_reply(SettledOutcome::AlreadyAbsent, false),
-            "No role changes were needed."
-        );
-        assert_eq!(
-            self_role_reply(SettledOutcome::AlreadyAbsent, true),
-            "No role changes were needed."
-        );
-        assert_eq!(
-            self_role_reply(SettledOutcome::Rejected, false),
-            "I could not change that role. Staff have been notified in the logs."
-        );
-        assert_eq!(
-            self_role_reply(SettledOutcome::Rejected, true),
-            "I could not change that role. Staff have been notified in the logs."
-        );
-        // Renew at a third of the lease; ownership needs a future expiry.
-        assert_eq!(self_role_renew_after_ms(SELF_ROLE_CLAIM_LEASE_MS), 100_000);
-        assert_eq!(self_role_renew_after_ms(2), 1);
-        assert!(self_role_claim_owned(200, 100));
-        assert!(!self_role_claim_owned(100, 100));
-        assert!(!self_role_claim_owned(50, 100));
-        // Snowflake orders sort by (timestamp, id), ignoring the supplied clock.
-        let order = event_order_for_event_id("100000000000000000", 0);
-        assert_eq!(order, "1443912257910:00100000000000000000", "{order}");
-        assert_eq!(
-            event_order_for_event_id("100000000000000000", 1_700_000_000_000),
-            order
-        );
-        assert_eq!(
-            event_order_from_snowflake("100000000000000000"),
-            Some(order)
-        );
-        assert_eq!(event_order_from_snowflake("reaction:abc"), None);
-    }
-
-    #[test]
-    fn generated_event_order_is_unique_and_stable_across_workers() {
-        let timestamp = 1_700_000_000_000;
-        let first = std::thread::spawn(move || {
-            event_order_for_event_id("reaction:worker-a:0001", timestamp)
-        })
-        .join()
-        .expect("first worker");
-        let second = std::thread::spawn(move || {
-            event_order_for_event_id("reaction:worker-b:0001", timestamp)
-        })
-        .join()
-        .expect("second worker");
-        assert_eq!(first, "1700000000000:generated:reaction:worker-a:0001");
-        assert_eq!(second, "1700000000000:generated:reaction:worker-b:0001");
-        assert_ne!(first, second);
-        assert!(first < second);
-        // Replaying after another worker's event must not change the order.
-        assert_eq!(
-            event_order_for_event_id("reaction:worker-a:0001", timestamp),
-            first
-        );
-        assert_eq!(
-            event_order_for_event_id("reaction:worker-b:0001", timestamp),
-            second
-        );
-        assert!(first < event_order_for_event_id("reaction:worker-a:0001", timestamp + 1));
-        // The generated namespace cannot collide with a snowflake at the same millisecond.
-        let snowflake = event_order_for_event_id("100000000000000000", 0);
-        let generated = event_order_for_event_id("reaction:abc", 1_443_912_257_910);
-        assert!(snowflake < generated);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 # The only deploy path for the TWO Music control Worker; the staging,
 # production and drain actions are specified in docs/production-deploy.md
-# ("TWO Music"). Manual dispatch from main, one exact SHA, first attempts only.
+# ("TWO Music"). Dispatch from main, one exact SHA, first attempts only. `release`
+# is staging then production in one run, so nothing can replace staging between
+# them; deploy-music-auto.yml dispatches it for a green main push.
 # This workflow never touches two-bot; TWO_MUSIC_ENABLED ships through
 # deploy-production.yml.
 name: deploy-music-production
@@ -10,10 +12,10 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "staging uploads the SHA to staging; production promotes a SHA staging already serves; drain sets the live production pool to 0"
+        description: "release is staging then production in one run; staging uploads the SHA to staging; production promotes a SHA staging already serves; drain sets the live production pool to 0"
         required: true
         type: choice
-        options: [staging, production, drain, catalogue-staging, catalogue-production]
+        options: [release, staging, production, drain, catalogue-staging, catalogue-production]
       sha:
         description: "Full 40-hex commit on main with green Check and worker check (drain: the SHA production already serves)"
         required: true
@@ -74,9 +76,10 @@ jobs:
               except (subprocess.CalledProcessError, ValueError):
                   refuse(f"could not read {what} from the GitHub API; failing closed")
 
-          if action not in ("staging", "production", "drain", "catalogue-staging", "catalogue-production"):
+          if action not in ("release", "staging", "production", "drain", "catalogue-staging", "catalogue-production"):
               refuse("unknown action")
-          environment = "staging" if action in ("staging", "catalogue-staging") else "production"
+          environments = (("staging", "production") if action == "release" else
+                          ("staging",) if action in ("staging", "catalogue-staging") else ("production",))
           if os.environ["STAGING_INTERACTIONS"] == "true" and action != "staging":
               refuse("staging interactions can only be enabled by the staging action")
           if os.environ.get("GITHUB_REF") != "refs/heads/main" or os.environ.get("GITHUB_REF_PROTECTED") != "true":
@@ -91,17 +94,22 @@ jobs:
 
           # Required reviewers, unless the owner's automated approval stands
           # in for them (as in deploy-production.yml); always main-only.
-          settings = api(f"repos/{repo}/environments/{environment}", f"the {environment} Environment")
-          reviewers = sum(len(rule.get("reviewers") or []) for rule in settings.get("protection_rules") or []
-                          if rule.get("type") == "required_reviewers")
-          if environment == "production" and not reviewers and os.environ.get("AUTO_APPROVE") != "true":
-              refuse("the production Environment has no required reviewers")
-          if not (settings.get("deployment_branch_policy") or {}).get("custom_branch_policies"):
-              refuse(f"the {environment} Environment must restrict deployments to main")
-          policies = api(f"repos/{repo}/environments/{environment}/deployment-branch-policies",
-                         f"the {environment} branch policies").get("branch_policies", [])
-          if [(p.get("type", "branch"), p.get("name")) for p in policies] != [("branch", "main")]:
-              refuse(f"the {environment} Environment must allow deployments from main only")
+          for environment in environments:
+              settings = api(f"repos/{repo}/environments/{environment}", f"the {environment} Environment")
+              reviewers = sum(len(rule.get("reviewers") or []) for rule in settings.get("protection_rules") or []
+                              if rule.get("type") == "required_reviewers")
+              if environment == "production" and not reviewers and os.environ.get("AUTO_APPROVE") != "true":
+                  refuse("the production Environment has no required reviewers")
+              if not (settings.get("deployment_branch_policy") or {}).get("custom_branch_policies"):
+                  refuse(f"the {environment} Environment must restrict deployments to main")
+              policies = api(f"repos/{repo}/environments/{environment}/deployment-branch-policies",
+                             f"the {environment} branch policies").get("branch_policies", [])
+              # `staging` also serves PR previews, which run from the PR merge ref.
+              allowed = [("branch", "main")]
+              extra = [("branch", "refs/pull/*/merge")] if environment == "staging" else []
+              found = [(p.get("type", "branch"), p.get("name")) for p in policies]
+              if sorted(found) != sorted(allowed) and sorted(found) != sorted(allowed + extra):
+                  refuse(f"the {environment} Environment must allow deployments from main only")
 
           if action == "drain":  # a later CI rerun must never block rollback; drain proves the live upload instead
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
@@ -155,7 +163,7 @@ jobs:
   staging:
     name: music staging
     needs: guard
-    if: inputs.action == 'staging' || inputs.action == 'catalogue-staging'
+    if: inputs.action == 'release' || inputs.action == 'staging' || inputs.action == 'catalogue-staging'
     runs-on: ubuntu-latest
     timeout-minutes: 60 # the staging upload builds the music-worker container image
     environment: staging
@@ -174,12 +182,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.guard.outputs.sha }}
+          fetch-depth: 0 # `release` compares the SHA with the one production serves
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
       # Cloudflare secrets reach only the steps below; install scripts never run.
       - run: npm ci --ignore-scripts
+      # Under the queue lock: a drain or a newer release may have landed since the dispatch.
+      - name: Refuse a release that would go backwards or undo a drain
+        if: inputs.action == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/music-deploy.py forward --sha "$SHA" --repo "$GITHUB_REPOSITORY"
       - name: Verify the served catalogue
         if: startsWith(inputs.action, 'catalogue-')
         env:
@@ -194,7 +209,7 @@ jobs:
           python3 scripts/music-deploy.py catalogue --env "$TARGET" --sha "$SHA" --repo "$GITHUB_REPOSITORY"
       # --keep-vars preserves other operator-set staging vars.
       - name: Recheck that the admitted CI attempt is still current and green
-        if: inputs.action == 'staging'
+        if: ${{ !startsWith(inputs.action, 'catalogue-') }}
         env:
           GH_TOKEN: ${{ github.token }}
           CI_RUN: ${{ needs.guard.outputs.ci_run }}
@@ -203,7 +218,7 @@ jobs:
           set -euo pipefail
           if [ "$STAGING_INTERACTIONS" = true ]; then
             held=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-music-production.yml/runs?per_page=100" \
-              --jq '.workflow_runs[] | select(.display_title | test("^music (production|drain) ")) | .id')
+              --jq '.workflow_runs[] | select(.display_title | test("^music (release|production|drain) ")) | .id')
             if [ -n "$held" ]; then
               echo "::error::Previous production music dispatch may hold the shared Discord apps"
               exit 1
@@ -213,7 +228,7 @@ jobs:
             --jq '[.workflow_runs[] | select(.head_sha == env.SHA)] | max_by(.run_number) | [.id, .run_attempt, .status, .conclusion] | @tsv')
           test "$latest" = "$CI_RUN"$'\t'"$CI_ATTEMPT"$'\t'completed$'\t'success
       - name: Deploy
-        if: inputs.action == 'staging'
+        if: ${{ !startsWith(inputs.action, 'catalogue-') }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
           # Read-only production metadata for `qualify`; the staging deploy token cannot see production.
@@ -248,7 +263,7 @@ jobs:
             --var "TWO_MUSIC_LYRICS_ENABLED:$MUSIC_LYRICS" \
             --tag "$SHA" --message "music staging run $GITHUB_RUN_ID"
       - name: Verify the served version
-        if: inputs.action == 'staging'
+        if: ${{ !startsWith(inputs.action, 'catalogue-') }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -264,9 +279,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   production:
-    name: music ${{ inputs.action }}
-    needs: guard
-    if: inputs.action == 'production' || inputs.action == 'drain' || inputs.action == 'catalogue-production'
+    name: music ${{ inputs.action == 'release' && 'production' || inputs.action }}
+    needs: [guard, staging]
+    # `staging` is skipped for the other actions; a release needs it to succeed.
+    if: >-
+      !cancelled() && needs.guard.result == 'success' &&
+      ((inputs.action == 'release' && needs.staging.result == 'success') || inputs.action == 'production' ||
+      inputs.action == 'drain' || inputs.action == 'catalogue-production')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: production
@@ -275,7 +294,7 @@ jobs:
       actions: read # the staging-first check and the pre-upload CI recheck
     env:
       SHA: ${{ needs.guard.outputs.sha }}
-      ACTION: ${{ inputs.action }}
+      ACTION: ${{ inputs.action == 'release' && 'production' || inputs.action }}
       TARGET: production
     defaults:
       run:
@@ -303,7 +322,7 @@ jobs:
           test "$GITHUB_RUN_ATTEMPT" = 1
           python3 scripts/music-deploy.py catalogue --env "$TARGET" --sha "$SHA" --repo "$GITHUB_REPOSITORY"
       - name: Staging first and single-deployment handoff
-        if: inputs.action == 'production'
+        if: env.ACTION == 'production'
         env:
           GH_TOKEN: ${{ github.token }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -319,7 +338,7 @@ jobs:
       # Drain redeploys the live SHA with an empty pool: renewals are refused
       # and every identity's container exits (docs/music-voice-node-spike.md).
       - name: Recheck that the admitted CI attempt is still current and green
-        if: inputs.action == 'production'
+        if: env.ACTION == 'production'
         env:
           GH_TOKEN: ${{ github.token }}
           CI_RUN: ${{ needs.guard.outputs.ci_run }}
@@ -330,7 +349,7 @@ jobs:
             --jq '[.workflow_runs[] | select(.head_sha == env.SHA)] | max_by(.run_number) | [.id, .run_attempt, .status, .conclusion] | @tsv')
           test "$latest" = "$CI_RUN"$'\t'"$CI_ATTEMPT"$'\t'completed$'\t'success
       - name: Deploy
-        if: inputs.action == 'production' || inputs.action == 'drain'
+        if: env.ACTION == 'production' || env.ACTION == 'drain'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -347,7 +366,7 @@ jobs:
             --var "TWO_MUSIC_LYRICS_ENABLED:$MUSIC_LYRICS" \
             --tag "$SHA" --message "music $ACTION run $GITHUB_RUN_ID" "${pool[@]}"
       - name: Verify the served version
-        if: inputs.action == 'production' || inputs.action == 'drain'
+        if: env.ACTION == 'production' || env.ACTION == 'drain'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

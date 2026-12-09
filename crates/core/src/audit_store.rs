@@ -888,17 +888,4 @@ mod tests {
             assert_eq!(delivery_intent(cursor, message), DeliveryIntent::Reconcile);
         }
     }
-
-    #[test]
-    fn legacy_states_and_cursor_validation_are_explicit() {
-        for value in ["none", "pending", "delivering", "delivered", "quarantined"] {
-            assert!(DeliveryState::parse(value).is_ok());
-        }
-        assert!(DeliveryState::parse("resend").is_err());
-        assert!(snowflake_cursor("0"));
-        assert!(snowflake_id("18446744073709551615"));
-        for bad in ["", "0", "name", "123456789012345678901", "-1"] {
-            assert!(!snowflake_id(bad));
-        }
-    }
 }

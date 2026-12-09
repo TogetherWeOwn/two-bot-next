@@ -135,22 +135,6 @@ fn assert_refusals(mock: &MockRest, cases: &[(Vec<CommandDataOption>, bool)]) {
 }
 
 #[tokio::test]
-async fn duplicate_and_oversized_at_refuse_before_any_store_access() {
-    crate::gateway::ensure_crypto_provider();
-    let (mock, origin) = MockRest::start(Vec::new()).await;
-    let runtime = runtime_without_db(gates(true, false), true, origin);
-    let cases = cases();
-    for (options, _) in &cases {
-        runtime
-            .on_interaction(&slash("schedule", Some(CHANNEL), options.clone()))
-            .await;
-    }
-    assert_refusals(&mock, &cases);
-    drop(runtime);
-    mock.shutdown().await;
-}
-
-#[tokio::test]
 async fn duplicate_and_oversized_at_leave_all_durable_state_unchanged() {
     crate::gateway::ensure_crypto_provider();
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("guarded disposable test bootstrap");

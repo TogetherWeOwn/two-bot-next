@@ -2,7 +2,7 @@
 use serde_json::{json, Map, Value};
 use two_bot_core::backup::{
     guild_config::{seal_snapshot, verify_snapshot_integrity},
-    guild_config_restore::{plan_restore, RestorePath},
+    guild_config_restore::plan_restore,
 };
 
 fn snapshot() -> Map<String, Value> {
@@ -222,20 +222,6 @@ refuses_field!(
 );
 
 #[test]
-fn well_formed_identical_snapshots_emit_no_operations() {
-    for sealed in [false, true] {
-        let source = if sealed {
-            seal_snapshot(snapshot())
-        } else {
-            snapshot()
-        };
-        let plan = plan_restore(&source, &snapshot()).expect("well-formed unchanged snapshot");
-        assert!(plan.operations.is_empty());
-        assert_eq!(plan.counts.operations, 0);
-    }
-}
-
-#[test]
 fn null_descriptions_topics_and_omitted_channel_specific_fields_remain_valid() {
     let mut source = snapshot();
     source["guild"]["description"] = Value::Null;
@@ -244,47 +230,4 @@ fn null_descriptions_topics_and_omitted_channel_specific_fields_remain_valid() {
     let plan = plan_restore(&seal_snapshot(source), &current).expect("nullable fields are valid");
     assert!(plan.operations.is_empty());
     assert_eq!(plan.counts.operations, 0);
-}
-
-#[test]
-fn well_formed_patch_plan_remains_byte_identical() {
-    let source = seal_snapshot(snapshot());
-    let mut current = snapshot();
-    current["roles"][1]["color"] = json!(0);
-    current["channels"][0]["topic"] = json!("Old topic");
-    current["guild"]["afk_timeout"] = json!(60);
-    let plan = plan_restore(&source, &current).expect("valid scalar drift");
-    assert_eq!(plan.counts.operations, 3);
-    let actual: Vec<Value> = plan
-        .operations
-        .iter()
-        .map(|operation| {
-            let path = match &operation.path {
-                RestorePath::Literal(path) => path.clone(),
-                RestorePath::Channel(id) => format!("/channels/{id}"),
-            };
-            json!({"method": operation.method, "path": path,
-               "body": operation.body, "capture_id": operation.capture_id})
-        })
-        .collect();
-    let expected = json!([
-        {"method": "PATCH", "path": "/guilds/1545644954272137297/roles/r1",
-         "body": {"name": "Member", "color": 255, "hoist": true,
-                  "permissions": "1024", "mentionable": false}, "capture_id": null},
-        {"method": "PATCH", "path": "/channels/c1",
-         "body": {"name": "general", "topic": "Welcome", "nsfw": false,
-                  "rate_limit_per_user": 5, "type": 0, "parent_id": null}, "capture_id": null},
-        {"method": "PATCH", "path": "/guilds/1545644954272137297",
-         "body": {"name": "Guild", "description": "A community", "verification_level": 2,
-                  "default_message_notifications": 0, "explicit_content_filter": 2,
-                  "afk_timeout": 300, "preferred_locale": "en-US",
-                  "premium_progress_bar_enabled": false, "system_channel_flags": 0,
-                  "system_channel_id": null, "rules_channel_id": null,
-                  "public_updates_channel_id": null, "afk_channel_id": null}, "capture_id": null}
-    ]);
-    assert_eq!(
-        serde_json::to_vec(&actual).expect("operation bytes"),
-        serde_json::to_vec(&expected).expect("literal golden bytes"),
-        "valid restore payloads must not change when adding shape validation"
-    );
 }

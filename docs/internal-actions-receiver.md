@@ -100,10 +100,9 @@ HTTPS origin in `BOT_ENDPOINT_URL` and the matching `BOT_KEY_ID` and
 missing its event key refuses before Discord effects. The same nonce returns
 `409 replayed`. Removing the production bot secret disables this ingress.
 
-Outside a staging-use window staging refuses with `503`. To qualify it, store the
-same secret as the `staging` Environment secret `STAGING_WEB_JOBS_SECRET` and dispatch
-`staging-web-jobs-qualify` from main (five signed checks in its own window). While the
-staging secret is installed the general staging receiver is off; remove it to restore it.
+Outside a staging-use window staging refuses with `503`. While the
+`staging` Environment secret `STAGING_WEB_JOBS_SECRET` is installed the general
+staging receiver is off; remove it to restore the receiver.
 
 ## Staging ingress (default dark)
 
@@ -299,8 +298,7 @@ and public records.
    protected status and hands the agreed nonoverlapping window to the operator
    responsible for running the fixture. The protected handoff
    records that operator's acknowledgement and the serving Bot SHA, deployment
-   and owner epoch. Run under the existing
-   [`staging-lifecycle` lock](staging-rollout-gate.md#full-window-workflow-and-recovery-semantics).
+   and owner epoch. Run under the existing `staging-lifecycle` lock.
    Treat a missing, stale or mismatched admission receipt, an overlapping
    staging use or an unconfirmed writer as incomplete admission.
    Use `verify_lease=true` in the

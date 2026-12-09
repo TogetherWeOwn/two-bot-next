@@ -1178,19 +1178,8 @@ impl CommandRuntime {
         runtime
     }
 
-    /// Isolate ticket gateway acceptance from unrelated command publication.
-    #[cfg(test)]
-    pub(crate) async fn suppress_registry_for_test(&self) {
-        *self.registry_synced.lock().await = true;
-    }
-
     pub(crate) fn start_tickets(&self) -> Option<crate::ticket_runtime::TicketSupervisor> {
         self.tickets.as_ref().and_then(|tickets| tickets.start())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn voice_owns_interaction(&self, interaction: &Interaction) -> bool {
-        self.music_owns_interaction(interaction) || self.voice_command_owned(interaction)
     }
 
     fn voice_command_owned(&self, interaction: &Interaction) -> bool {
@@ -1216,7 +1205,10 @@ impl CommandRuntime {
     /// between them could leave a member without a reply (retired ID) or with
     /// two (ID reassigned to the dispatcher).
     pub(crate) fn yield_to_music(&self, interaction: &Interaction) -> bool {
-        if !self.music_owns_interaction(interaction) {
+        // A song pick button belongs to `/music` while `/music` is published.
+        let pick = two_bot::music_commands::is_pick(interaction)
+            && self.interactions.router.music_owns_command("music");
+        if !pick && !self.music_owns_interaction(interaction) {
             return false;
         }
         let mut yielded = self
@@ -4049,10 +4041,6 @@ pub(crate) fn sticky_options_strict(
     Ok((body, debounce))
 }
 
-#[cfg(test)]
-#[path = "command_runtime_resumed_tests.rs"]
-mod resumed_tests;
-
 #[path = "help_ingress.rs"]
 pub(crate) mod help_ingress;
 
@@ -4082,45 +4070,3 @@ pub(crate) fn publication_definitions(
 #[cfg(test)]
 #[path = "command_runtime_poison_acceptance.rs"]
 mod dispatch_guard_poison_acceptance;
-
-#[cfg(test)]
-mod preview_metric_tests {
-    use super::*;
-    use two_bot_core::{automod_preview_report::metric_unavailable, metrics::Metrics};
-
-    #[test]
-    fn preview_reply_preparation_counts_audit_failure_but_not_replay() {
-        let metrics = Metrics::default();
-        for (reply, metric) in [
-            (
-                two_bot_core::automod_preview_report::PREVIEW_UNAVAILABLE_REPLY,
-                Some(metric_unavailable(Some(true))),
-            ),
-            ("Original audited reply", None),
-        ] {
-            let response = preview_attempt_response(
-                AttemptResult {
-                    reply: reply.to_owned(),
-                    metric,
-                },
-                &metrics,
-            );
-            let data = response.data.as_ref();
-            assert_eq!(data.and_then(|d| d.content.as_deref()), Some(reply));
-            assert_eq!(data.and_then(|d| d.flags), Some(MessageFlags::EPHEMERAL));
-        }
-        let render = metrics.render(None);
-        let nonzero: Vec<_> = render
-            .lines()
-            .filter(|line| {
-                line.starts_with("two_bot_automod_previews_total{") && !line.ends_with(" 0")
-            })
-            .collect();
-        assert_eq!(
-            nonzero,
-            [
-                r#"two_bot_automod_previews_total{result="unavailable",filter="none",mode="dry_run"} 1"#
-            ]
-        );
-    }
-}

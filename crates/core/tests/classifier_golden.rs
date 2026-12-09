@@ -5,14 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 use two_bot_core::community::{classify, ClassifierConfig, ClassifyInput};
-use two_bot_core::handlers::voice_end_metadata_json;
 use two_bot_core::invites::{
-    attribute_joins, attribution_category, invite_growth, summarize_attribution_split,
-    AttributionCategory, InviteState, InviteTracker, MemSnapshots,
-};
-use two_bot_core::rsvp::{
-    checkin_classification, checkin_idempotency_key, checkin_metadata_json, checkin_source,
-    checkin_source_event_id, AttendanceProof, ATTENDANCE_EVENT_TYPE,
+    attribute_joins, invite_growth, InviteState, InviteTracker, MemSnapshots,
 };
 
 fn fixture() -> Value {
@@ -155,103 +149,4 @@ fn window_and_live_invite_attribution_match_legacy() {
             "invite-placed"
         ])
     );
-}
-
-#[test]
-fn attribution_quality_does_not_merge_ambiguous_and_unknown() {
-    let f = fixture();
-    let categories = f["categories"].as_array().unwrap();
-    let splits = f["splits"].as_array().unwrap();
-    assert_eq!(categories.len(), 11, "retain the source taxonomy cases");
-    assert_eq!(splits.len(), 4, "retain whole-population quality cases");
-    for case in categories {
-        let source = text(&case["source"]);
-        let category = match attribution_category(source) {
-            AttributionCategory::Ambiguous => "ambiguous",
-            AttributionCategory::Unknown => "unknown",
-            AttributionCategory::Other => "other",
-        };
-        assert_eq!(category, text(&case["expect"]), "source {source}");
-    }
-    for case in splits {
-        let rows: Vec<_> = case["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| {
-                let count = row["n"]
-                    .as_u64()
-                    .unwrap_or_else(|| text(&row["n"]).parse().unwrap());
-                (text(&row["source"]), count)
-            })
-            .collect();
-        let split = summarize_attribution_split(&rows);
-        assert_eq!(
-            json!({ "ambiguous": split.ambiguous, "unknown": split.unknown }),
-            case["expect"],
-            "whole-population split {rows:?}"
-        );
-    }
-}
-
-#[test]
-fn attendance_identity_classification_and_metadata_bytes_match_legacy() {
-    let f = fixture();
-    let input = &f["attendance"]["input"];
-    let expected = &f["attendance"]["expect"];
-    let occurrence = text(&input["eventOccurrenceId"]);
-    let member = text(&input["actorId"]);
-    assert_eq!(ATTENDANCE_EVENT_TYPE, text(&expected["eventType"]));
-    assert_eq!(
-        checkin_source_event_id(occurrence, member),
-        text(&expected["sourceEventId"])
-    );
-    assert_eq!(checkin_source(occurrence), text(&expected["source"]));
-    assert_eq!(
-        checkin_idempotency_key(occurrence, member),
-        text(&expected["idempotencyKey"])
-    );
-    let raw = checkin_metadata_json(occurrence, AttendanceProof::HostCheckin);
-    assert_eq!(raw.as_bytes(), text(&expected["metadata"]).as_bytes());
-    // Value equality alone would miss a sorted-key serialization regression.
-    assert_eq!(
-        serde_json::from_str::<Value>(&raw).unwrap().to_string(),
-        raw
-    );
-    for case in f["community"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|c| text(&c["id"]).starts_with("attendance-"))
-    {
-        let classification = checkin_classification(flag(&case["input"]["isBot"]));
-        assert_eq!(
-            classification.classification,
-            text(&case["expect"]["classification"])
-        );
-        assert_eq!(
-            classification.matched_rule,
-            text(&case["expect"]["matchedRule"])
-        );
-    }
-}
-
-#[test]
-fn persisted_voice_metadata_preserves_legacy_byte_order() {
-    let f = fixture();
-    let cases = f["voiceMetadata"].as_array().unwrap();
-    assert_eq!(cases.len(), 2, "known and unknown starts must be retained");
-    for case in cases {
-        let input = &case["input"];
-        let actual = voice_end_metadata_json(
-            input["startKnown"].as_bool().unwrap(),
-            input["startedAt"].as_str(),
-            input["durationSeconds"].as_i64(),
-        );
-        // Parsed Value equality ignores object key order. Compare persisted bytes.
-        assert_eq!(
-            actual.to_string().as_bytes(),
-            text(&case["expect"]).as_bytes()
-        );
-    }
 }

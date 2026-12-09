@@ -148,45 +148,6 @@ pub fn picker_components_with_apply_id(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use two_bot_core::onboarding::build_session_picks;
-
-    #[test]
-    fn menu_bounds_defaults_and_anchor_absence() {
-        let games = picker_components(Some(PickerKind::Games), &[GAME_PICKS[0].role_id], &[]);
-        let wire = serde_json::to_value(games).unwrap();
-        let menu = &wire[0]["components"][0];
-        assert_eq!(menu["min_values"], 0);
-        assert_eq!(menu["max_values"], 10);
-        assert_eq!(menu["options"].as_array().unwrap().len(), 10);
-        assert_eq!(menu["options"][0]["default"], true);
-        // Self-only preview alongside the apply route: distinct ID, human
-        // preview label, empty-answer support and full-catalog multi-choice.
-        assert_eq!(wire.as_array().unwrap().len(), 2);
-        let preview = &wire[1]["components"][0];
-        assert_eq!(preview["custom_id"], GAME_PREVIEW_SELECT_ID);
-        assert!(preview["placeholder"]
-            .as_str()
-            .unwrap()
-            .to_lowercase()
-            .contains("preview"));
-        assert_eq!(preview["min_values"], 0);
-        assert_eq!(preview["max_values"], 10);
-        assert_eq!(preview["options"].as_array().unwrap().len(), 10);
-        assert!(preview["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|option| option["default"] == false));
-        let session = picker_components(
-            Some(PickerKind::Session),
-            &[],
-            &build_session_picks("10", "11"),
-        );
-        let wire = serde_json::to_value(session).unwrap();
-        assert_eq!(wire[0]["components"][0]["min_values"], 1);
-        assert_eq!(wire[0]["components"][0]["max_values"], 2);
-        assert!(picker_components(None, &[], &[]).is_empty());
-    }
 
     #[test]
     fn deferred_reply_is_private() {

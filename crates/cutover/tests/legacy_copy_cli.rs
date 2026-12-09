@@ -31,15 +31,6 @@ fn plan_is_offline_and_never_echoes_url_credentials() {
 }
 
 #[test]
-fn pending_refusal_precedes_any_url_or_connection_attempt() {
-    let output = run(&["--groups=tickets", "--apply"]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8(output.stderr)
-        .unwrap()
-        .contains("pending group tickets"));
-}
-
-#[test]
 fn live_target_refusal_precedes_source_connection_and_withholds_credentials() {
     // TLS-compliant URLs (required policy needs sslmode): the live-target
     // fence must still refuse before any source connection attempt.

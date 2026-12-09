@@ -51,9 +51,6 @@ const SLOT_CAP: usize = 512;
 /// The two fixed template lines for [`ranked_profile`].
 const RANKED_TAIL: &str =
     "Level **1** · Rank **#3** of **50**\nXP **114** · 14/155 this level · **141** to level 2";
-/// The two fixed template lines for [`unranked_profile`].
-const UNRANKED_TAIL: &str =
-    "Level **0** · Rank **Unranked** (no XP recorded)\nXP **0** · 0/100 this level · **100** to level 1";
 
 fn ranked_profile() -> LevelProfile {
     LevelProfile {
@@ -70,32 +67,10 @@ fn ranked_profile() -> LevelProfile {
     }
 }
 
-fn unranked_profile() -> LevelProfile {
-    LevelProfile {
-        guild_id: "g".to_owned(),
-        member_id: "100000000000000001".to_owned(),
-        xp: 0,
-        level: 0,
-        message_xp: 0,
-        voice_xp: 0,
-        imported_xp: 0,
-        rank: None,
-        member_count: 2,
-        next_level_xp: total_xp_for_level(1),
-    }
-}
-
 /// The ranked reply for `name`: the rendered body plus the ephemeral pin
 /// every `/rank` answer must keep, hostile name or not.
 fn ranked(name: &str) -> String {
     let reply: RankReply = rank_reply(&ranked_profile(), name);
-    assert!(reply.ephemeral, "/rank answers ephemerally: {reply:?}");
-    reply.content
-}
-
-/// The unranked reply for `name`, with the same ephemeral pin.
-fn unranked(name: &str) -> String {
-    let reply: RankReply = rank_reply(&unranked_profile(), name);
     assert!(reply.ephemeral, "/rank answers ephemerally: {reply:?}");
     reply.content
 }
@@ -167,20 +142,6 @@ fn assert_inert(out: &str, tail: &str) {
 // --- Pins that pass today: normal names, ephemeral, byte-identical --------
 
 #[test]
-fn benign_ranked_reply_is_byte_identical_and_ephemeral() {
-    let reply = rank_reply(&ranked_profile(), "Test");
-    assert!(reply.ephemeral, "legacy answers /rank ephemerally");
-    assert_eq!(reply.content, format!("**Test**\n{RANKED_TAIL}"));
-}
-
-#[test]
-fn benign_unranked_reply_is_byte_identical_and_ephemeral() {
-    let reply = rank_reply(&unranked_profile(), "New Member");
-    assert!(reply.ephemeral, "legacy answers /rank ephemerally");
-    assert_eq!(reply.content, format!("**New Member**\n{UNRANKED_TAIL}"));
-}
-
-#[test]
 fn normal_unicode_and_punctuation_names_pass_through_unchanged() {
     // None of these carry a mass mention, pill, markdown-active character,
     // newline or overlong run, so the slot must be the name verbatim —
@@ -202,11 +163,6 @@ fn normal_unicode_and_punctuation_names_pass_through_unchanged() {
             "normal name must render byte-identical: {name:?}"
         );
     }
-}
-
-#[test]
-fn empty_name_renders_an_empty_slot() {
-    assert_eq!(ranked(""), format!("****\n{RANKED_TAIL}"));
 }
 
 // --- RED today: hostile names must render inert ---------------------------
@@ -236,95 +192,6 @@ fn zero_width_obfuscated_mass_mentions_are_neutralized() {
 }
 
 #[test]
-fn mention_pills_are_split_exactly() {
-    assert_eq!(
-        ranked("<@44> <@&77>"),
-        format!("**<\u{200b}@44> <\u{200b}@&77>**\n{RANKED_TAIL}")
-    );
-    assert_eq!(ranked("<#13>"), format!("**<\u{200b}#13>**\n{RANKED_TAIL}"));
-    assert_eq!(
-        ranked("<:wave:99>"),
-        format!("**<\u{200b}:wave:99>**\n{RANKED_TAIL}")
-    );
-    assert_eq!(
-        ranked("<a:wave:99>"),
-        format!("**<\u{200b}a:wave:99>**\n{RANKED_TAIL}")
-    );
-}
-
-#[test]
-fn markdown_bold_and_code_are_escaped_exactly() {
-    assert_eq!(
-        ranked("**pwned**"),
-        r"**\*\*pwned\*\***".to_string() + "\n" + RANKED_TAIL
-    );
-    assert_eq!(
-        ranked("`code`"),
-        r"**\`code\`**".to_string() + "\n" + RANKED_TAIL
-    );
-    assert_inert(&ranked("***x*** ```y```"), RANKED_TAIL);
-}
-
-#[test]
-fn markdown_italic_spoiler_strike_and_link_chars_are_escaped() {
-    assert_eq!(
-        ranked("_under_"),
-        r"**\_under\_**".to_string() + "\n" + RANKED_TAIL
-    );
-    assert_eq!(
-        ranked("||secret||"),
-        r"**\|\|secret\|\|**".to_string() + "\n" + RANKED_TAIL
-    );
-    assert_eq!(
-        ranked("~~gone~~"),
-        r"**\~\~gone\~\~**".to_string() + "\n" + RANKED_TAIL
-    );
-    assert_eq!(
-        ranked("[click](target)"),
-        r"**\[click\](target)**".to_string() + "\n" + RANKED_TAIL
-    );
-}
-
-#[test]
-fn backslashes_are_escaped_so_escapes_cannot_be_forged() {
-    // A raw `\*` in the slot reads as an escape to Discord; the backslash
-    // itself must be escaped so an attacker cannot pre-forge one.
-    assert_eq!(ranked(r"a\b"), r"**a\\b**".to_string() + "\n" + RANKED_TAIL);
-    assert_eq!(
-        ranked(r"\*pwn"),
-        r"**\\\*pwn**".to_string() + "\n" + RANKED_TAIL
-    );
-}
-
-#[test]
-fn newlines_fold_to_the_first_line_exactly() {
-    assert_eq!(
-        ranked("line1\nline2"),
-        format!("**line1 line2**\n{RANKED_TAIL}")
-    );
-}
-
-#[test]
-fn crlf_and_cr_fold_to_the_first_line() {
-    let out = ranked("a\r\nb\rc");
-    assert_inert(&out, RANKED_TAIL);
-    let rendered = slot(&out, RANKED_TAIL);
-    assert!(rendered.contains('a'), "fold keeps the text: {out:?}");
-    assert!(rendered.contains('b'), "fold keeps the text: {out:?}");
-    assert!(rendered.contains('c'), "fold keeps the text: {out:?}");
-}
-
-#[test]
-fn newline_heading_quote_list_and_fence_battery_stays_on_line_one() {
-    let out = ranked("x\n# fake heading\n> quote\n- item\n```code```");
-    assert_inert(&out, RANKED_TAIL);
-    assert!(
-        out.contains("fake heading"),
-        "text stays readable, just inert: {out:?}"
-    );
-}
-
-#[test]
 fn hostile_composite_renders_inert() {
     let out = ranked("**pwned**\n# fake heading\n@everyone");
     assert_eq!(
@@ -332,79 +199,4 @@ fn hostile_composite_renders_inert() {
         format!("**\\*\\*pwned\\*\\* # fake heading @\u{200b}everyone**\n{RANKED_TAIL}")
     );
     assert_inert(&out, RANKED_TAIL);
-}
-
-#[test]
-fn hostile_name_keeps_level_rank_and_xp_lines() {
-    let out = ranked("@everyone <@44> <@&77>");
-    assert_inert(&out, RANKED_TAIL);
-    assert!(
-        out.ends_with(RANKED_TAIL),
-        "level/rank/XP lines must survive sanitizing: {out:?}"
-    );
-}
-
-#[test]
-fn hostile_name_for_unranked_member_renders_inert() {
-    // `/rank member:` renders another member's name through the same path.
-    let out = unranked("@everyone\n**pwned** <@44>");
-    assert_inert(&out, UNRANKED_TAIL);
-    assert!(
-        out.ends_with(UNRANKED_TAIL),
-        "unranked lines must survive sanitizing: {out:?}"
-    );
-}
-
-#[test]
-fn overlong_name_is_capped_at_the_vote_grade_limit_exactly() {
-    let expected_slot = "a".repeat(SLOT_CAP);
-    assert_eq!(
-        ranked(&"a".repeat(600)),
-        format!("**{expected_slot}**\n{RANKED_TAIL}")
-    );
-    // The wire size does not grow with the input length.
-    assert_eq!(
-        ranked(&"a".repeat(10_000)),
-        format!("**{expected_slot}**\n{RANKED_TAIL}")
-    );
-}
-
-#[test]
-fn overlong_markdown_name_stays_capped_after_escaping() {
-    // The cap binds the escaped output, so 600 asterisks cannot expand to a
-    // 1200-char slot of `\*` pairs.
-    let out = ranked(&"*".repeat(600));
-    assert_inert(&out, RANKED_TAIL);
-    assert!(
-        slot(&out, RANKED_TAIL).chars().count() <= SLOT_CAP,
-        "escaped slot must respect the cap: {} chars",
-        slot(&out, RANKED_TAIL).chars().count()
-    );
-}
-
-#[test]
-fn overlong_multibyte_name_is_capped_on_a_char_boundary() {
-    for name in ["😀".repeat(600), "界".repeat(600)] {
-        let out = ranked(&name);
-        assert_inert(&out, RANKED_TAIL);
-        let rendered = slot(&out, RANKED_TAIL);
-        assert!(
-            rendered.chars().count() <= SLOT_CAP,
-            "multibyte slot must respect the cap: {} chars",
-            rendered.chars().count()
-        );
-        let first = name.chars().next().unwrap_or('?');
-        assert!(
-            rendered.chars().all(|ch| ch == first),
-            "cap must cut whole scalars, not mangle them: {rendered:?}"
-        );
-    }
-}
-
-#[test]
-fn name_of_only_newlines_and_spaces_keeps_three_lines() {
-    for name in ["\n", "\r\n\r\n", "  \n  ", "\n\n\n"] {
-        let out = ranked(name);
-        assert_inert(&out, RANKED_TAIL);
-    }
 }

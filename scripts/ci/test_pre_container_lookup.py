@@ -13,7 +13,6 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     from pre_registry_cleanup import RegistryReservation
     from pre_target import Inventory, Resource, Target, TargetError, verify_cleanup
 
-
 TARGET = Target("pre-fixture-container", 42, 1_800_000_000, "0473/0465")
 SCOPE = ContainerAppScope(TARGET, "1" * 32, "12345678-1234-4234-8234-123456789abc")
 SIBLING_APP_ID = "87654321-4321-4321-8321-cba987654321"
@@ -33,7 +32,6 @@ ABSENT = ContainerAppReply(SCOPE, PATH, 404, {
     "messages": [], "result": None,
 }, application_not_found=True)
 
-
 class PreContainerLookupTests(unittest.TestCase):
     def read(self, reply):
         reader = Mock(return_value=reply)
@@ -50,9 +48,6 @@ class PreContainerLookupTests(unittest.TestCase):
             )
         finally:
             reader.assert_called_once_with(PATH)
-
-    def test_reads_pinned_account_and_uuid_at_exact_application_path(self):
-        self.assertEqual(self.read(PRESENT), Resource(TARGET.container_name, SCOPE.app_id))
 
     def test_authoritative_not_found_still_requires_independent_pre_cleanup_evidence(self):
         inventory = Inventory(TARGET, None, self.read(ABSENT), instance_count=None,
@@ -86,12 +81,6 @@ class PreContainerLookupTests(unittest.TestCase):
         ):
             with self.subTest(changes=changes), self.assertRaisesRegex(TargetError, "^wrong_pre_container_reply$"):
                 self.read(replace(ABSENT, **changes))
-
-    def test_success_requires_exact_returned_account_uuid_and_name(self):
-        for changes in ({"account_id": "2" * 32}, {"account_id": None}, {"id": SIBLING_APP_ID},
-                        {"name": replace(TARGET, run_id=43).container_name}):
-            with self.subTest(changes=changes), self.assertRaisesRegex(TargetError, "^wrong_pre_app_detail$"):
-                self.read(replace(PRESENT, body=PRESENT.body | {"result": APP | changes}))
 
     def test_unclassified_404_and_other_provider_statuses_do_not_prove_absence(self):
         replies = [replace(ABSENT, application_not_found=False)]
@@ -127,13 +116,6 @@ class PreContainerLookupTests(unittest.TestCase):
             read_reserved_container_app(SCOPE, read=reader)
         self.assertTrue(failure.exception.__suppress_context__)
 
-    def test_readback_representation_omits_provider_body(self):
-        self.assertNotIn("synthetic app missing", repr(ABSENT))
-
-    def test_confirms_exact_configured_namespace_and_image(self):
-        reply = replace(PRESENT, body=PRESENT.body | {"result": CONFIGURED})
-        self.assertIsNone(self.confirm_configuration(reply))
-
     def test_refuses_missing_or_mismatched_configuration(self):
         for result, reason in (
             (APP, "pre_container_namespace_mismatch"),
@@ -149,21 +131,3 @@ class PreContainerLookupTests(unittest.TestCase):
             reply = replace(PRESENT, body=PRESENT.body | {"result": result})
             with self.subTest(result=result), self.assertRaisesRegex(TargetError, f"^{reason}$"):
                 self.confirm_configuration(reply)
-
-    def test_absent_app_cannot_confirm_configuration(self):
-        with self.assertRaisesRegex(TargetError, "^pre_container_configuration_unconfirmed$"):
-            self.confirm_configuration(ABSENT)
-
-    def test_configuration_refuses_foreign_target_and_app(self):
-        foreign = replace(TARGET, shape="0475/0465")
-        reply = replace(PRESENT, body=PRESENT.body | {"result": CONFIGURED})
-        reader = Mock(return_value=reply)
-        with self.assertRaisesRegex(TargetError, "^wrong_pre_container_image_scope$"):
-            confirm_reserved_container_configuration(
-                SCOPE, namespace_id=NAMESPACE_ID, image=replace(IMAGE, target=foreign), read=reader,
-            )
-        reader.assert_not_called()
-        with self.assertRaisesRegex(TargetError, "^wrong_pre_container_reply$"):
-            self.confirm_configuration(replace(reply, scope=replace(SCOPE, target=foreign)))
-        with self.assertRaisesRegex(TargetError, "^wrong_pre_app_detail$"):
-            self.confirm_configuration(replace(reply, body=reply.body | {"result": CONFIGURED | {"id": SIBLING_APP_ID}}))

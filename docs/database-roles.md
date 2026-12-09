@@ -288,13 +288,16 @@ their login status or silently removing memberships. It contains no passwords.
    migrations with `SET ROLE two_bot_migrator`, so new objects are
    migrator-owned from creation; (e) the provisioning identity applies the
    full phase (`two-bot db roles plan`, the default), idempotently; (f) verify
-   reads 0 findings. For later migrations, the order is fixed: (a) dispatch the
-   matching migration workflow plan (`staging-migrate.yml` with
-   `--target staging` for staging, `production-migrate.yml` with
-   `--target production` for PlanetScale main `two_bot`, passing
-   `production_branch_id` (required for `*.psdb.cloud` hosts; it must match
-   the binding username's `{role}.{branch_id}` suffix)) and review
-   the pending set; (b) dispatch apply through the reviewed environment so the dedicated
+   reads 0 findings. For later migrations, the order is fixed: (a) review the
+   plan — `staging-migrate.yml --target staging`, dispatched by hand, for
+   staging; for PlanetScale main `two_bot`, the read-only `migrate_plan` job
+   that `deploy-production.yml` runs automatically before every deploy that
+   touches a migration, passing `production_branch_id` (required for
+   `*.psdb.cloud` hosts; it must match the binding username's
+   `{role}.{branch_id}` suffix) — and review the pending set; (b) let apply
+   run: staging dispatches apply through the reviewed environment, production
+   runs the same workflow's `migrate_apply` job with no separate approval,
+   so the dedicated
    migrator login creates objects with `SET ROLE two_bot_migrator` from the
    start: creator-specific default ACLs belong to the group, not automatically
    to a member login; (c) the provisioning identity reapplies the reviewed full

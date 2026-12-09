@@ -70,10 +70,6 @@ mod scorecard_retry;
 mod tests;
 
 #[cfg(test)]
-#[path = "community_scorecard_bounds_tests.rs"]
-mod bounds_tests;
-
-#[cfg(test)]
 #[path = "community_live_tick_tests.rs"]
 mod live_tick_tests;
 

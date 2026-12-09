@@ -117,7 +117,7 @@ the pinned guild, application and origin fences have a single authority.
 STAGING_WORKER_URL=https://two-bot-next-staging.<sub>.workers.dev \
 DISCORD_STAGING_BOT_TOKEN=... DISCORD_STAGING_GUILD_ID=... \
     python3 scripts/staging_smoke_run.py --tester "QA" \
-        --expected-sha <deployed 40-hex SHA> [--deploy-run-id <deploy-staging run id>] \
+        --expected-sha <deployed 40-hex SHA> [--deploy-run-id <staging deploy run id>] \
         [--record staging-smoke-run-record.json]
 ```
 
@@ -127,7 +127,7 @@ second one is built, even to the same origin, and fails with a fixed message tha
 names no token, `Location` or response body. Production targets stay refused.
 
 Exit 0 is PASS, 1 is NEEDS WORK, 2 is a fence refusal with nothing sent. Run it
-after every `deploy-staging` run you accept; the deploy gate proves the rollout,
+after every staging deploy run you accept; the deploy gate proves the rollout,
 this proves the build answers readiness and the guild publishes the surface.
 
 | Row | Passes when | Failure signature |
@@ -178,7 +178,7 @@ an all-ready 200 has no failure signature.
 No probe is allowed to apply a migration or test production.
 
 The record's deploy run id defaults to the `readyz` `build_id` prefix (the build
-id is `RUN_ID-RUN_ATTEMPT` of the `deploy-staging` run that built the image), but
+id is `RUN_ID-RUN_ATTEMPT` of the workflow run that built the image), but
 only when the recorded revision is the serving build: that run deployed the
 serving revision, so it cannot vouch for a different `--expected-sha`. When the
 two differ, pass `--deploy-run-id` for the run that should have deployed the
@@ -204,7 +204,7 @@ The guild reads need the staging bot token, which lives in the staging Worker
 and in agent environments, not in a GitHub environment. Adding it there would
 distribute a credential, so the run stays a manual, operator/QA step. The
 credential-free half (`/health`, `/readyz`, build identity) is already enforced
-on every deploy by the `deploy-staging` gate.
+on every deploy, by whichever workflow deployed it.
 
 This decision is about the product bot's token only. The
 [help embed smoke](staging-help-embed-smoke.md) is a GitHub workflow because

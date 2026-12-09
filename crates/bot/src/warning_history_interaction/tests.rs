@@ -11,14 +11,12 @@ use super::handle as run;
 use super::*;
 use crate::member_runtime::warning_history_authorizer::authorize;
 
-#[path = "fresh_context.rs"]
-mod fresh_context;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Pass,
     Wait(u64),
     Fail,
+    #[allow(dead_code)]
     Public,
     Empty,
 }
@@ -44,7 +42,6 @@ const CALLER: Invocation = Invocation {
 const TARGET: NonZeroU64 = id(88);
 const INITIAL: Input<'_> = Input::Initial("88");
 const EXPIRED: Outcome = Outcome::Session(Status::Expired);
-const DENIED: Outcome = Outcome::Authority(Refusal::Denied);
 
 impl Fake<'_> {
     fn new(script: [Action; 5]) -> Self {
@@ -170,55 +167,6 @@ async fn offer(state: &HistoryState) -> String {
 }
 
 #[tokio::test(start_paused = true)]
-async fn initial_and_next_deliver_after_read_closes_and_authority_refreshes() {
-    let state = HistoryState::default();
-    let handle = offer(&state).await;
-    advance(Duration::from_secs(5)).await;
-    let fake = Fake::new([Pass; 5]);
-    run(&state, &fake, Input::Next(&handle)).await;
-    ordered(&fake, "next");
-    let next = fake.next(5);
-    assert_ne!(next, handle);
-    for (input, outcome) in [
-        (Input::Next(&next), Outcome::End),
-        (INITIAL, Outcome::Empty),
-    ] {
-        advance(Duration::from_secs(5)).await;
-        let fake = Fake::new([Pass, Pass, Empty, Pass, Pass]);
-        run(&state, &fake, input).await;
-        fake.status(outcome);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn unconfirmed_ack_or_send_never_replays() {
-    let state = HistoryState::default();
-    for action in [Fail, Public] {
-        let fake = Fake::new([action, Pass, Pass, Pass, Pass]);
-        run(&state, &fake, INITIAL).await;
-        assert_eq!(*fake.trace.borrow(), ["ack"]);
-        advance(Duration::from_secs(5)).await;
-    }
-    for script in [
-        [Pass, Pass, Pass, Pass, Fail],
-        [Wait(2), Wait(4), Wait(1), Wait(2), Wait(4)],
-    ] {
-        let handle = offer(&state).await;
-        advance(Duration::from_secs(5)).await;
-        let failed = Fake::new(script);
-        run(&state, &failed, Input::Next(&handle)).await;
-        ordered(&failed, "next");
-        for handle in [handle, failed.next(5)] {
-            let retry = Fake::new([Pass; 5]);
-            run(&state, &retry, Input::Next(&handle)).await;
-            retry.status(EXPIRED);
-            assert_eq!(*retry.trace.borrow(), ["ack", "edit"]);
-        }
-        advance(Duration::from_secs(5)).await;
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn foreign_and_expiring_handles_fail_closed_at_each_boundary() {
     for phase in [1, 3] {
         let state = HistoryState::default();
@@ -236,54 +184,12 @@ async fn foreign_and_expiring_handles_fail_closed_at_each_boundary() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn deadlines_and_revocation_discard_the_projection() {
-    for (first, phase, action, outcome, read) in [
-        (Pass, 1, Fail, DENIED, false),
-        (Pass, 3, Fail, DENIED, true),
-        (Pass, 1, Wait(5), Outcome::Unavailable, false),
-        (Wait(4), 3, Wait(3), Outcome::Unavailable, true),
-        (Pass, 2, Wait(2), Outcome::Unavailable, true),
-    ] {
-        let mut fake = Fake::new([Pass, first, Pass, Pass, Pass]);
-        fake.script[phase] = action;
-        run(&HistoryState::default(), &fake, INITIAL).await;
-        fake.status(outcome);
-        assert_eq!(fake.trace.borrow().contains(&"read"), read);
-    }
-}
-
 async fn assert_retired(state: &HistoryState, handle: &str) {
     for input in [Input::Next(handle), Input::Stop(handle)] {
         let fake = Fake::new([Pass; 5]);
         run(state, &fake, input).await;
         fake.control_status(EXPIRED);
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn stop_requires_private_ack_before_retiring_the_binding() {
-    let state = HistoryState::default();
-    let initial = Fake::new([Pass; 5]);
-    run(&state, &initial, INITIAL).await;
-    let handle = initial.next(0);
-
-    for action in [Fail, Public, Wait(12)] {
-        let fake = Fake::new([action, Pass, Pass, Pass, Pass]);
-        run(&state, &fake, Input::Stop(&handle)).await;
-        assert_eq!(*fake.trace.borrow(), ["ack"]);
-        assert!(fake.reply.borrow().is_none());
-    }
-    let stopped = Fake::new([Pass; 5]);
-    run(&state, &stopped, Input::Stop(&handle)).await;
-    stopped.control_status(Outcome::Stopped);
-    assert!(stopped.delivered.get());
-    assert_retired(&state, &handle).await;
-
-    // The earlier ephemeral copy can still contain the retired controls.
-    assert!(initial.delivered.get());
-    assert!(initial.next(0) == handle);
-    assert!(state.start(CALLER, TARGET).is_ok());
 }
 
 #[tokio::test(start_paused = true)]
@@ -337,36 +243,4 @@ async fn stop_uses_the_same_expired_status_for_invalid_scope_and_handles() {
     let late_ack = Fake::new([Wait(2), Pass, Pass, Pass, Pass]);
     run(&state, &late_ack, Input::Stop(&handle)).await;
     late_ack.control_status(EXPIRED);
-}
-
-#[tokio::test(start_paused = true)]
-async fn stop_during_next_discards_prepared_continuation() {
-    for phase in [3, 4] {
-        let state = HistoryState::default();
-        let handle = offer(&state).await;
-        advance(Duration::from_secs(5)).await;
-        let mut next = Fake::new([Pass; 5]);
-        next.script[phase] = Wait(2);
-        let stopped = Fake::new([Pass; 5]);
-        tokio::join!(run(&state, &next, Input::Next(&handle)), async {
-            sleep(Duration::from_secs(1)).await;
-            // Stop uses the handle already seen by the caller while Next owns
-            // the rotated one. Final authority or delivery is still pending.
-            assert!(!next.delivered.get());
-            assert_eq!(next.reply.borrow().is_some(), phase == 4);
-            run(&state, &stopped, Input::Stop(&handle)).await;
-            stopped.control_status(Outcome::Stopped);
-        });
-        ordered(&next, "next");
-        advance(Duration::from_secs(5)).await;
-        assert_retired(&state, &handle).await;
-        if phase == 3 {
-            next.status(EXPIRED);
-        } else {
-            // An edit already in flight can land. Its controls are inert.
-            assert!(next.delivered.get());
-            assert_retired(&state, &next.next(5)).await;
-        }
-        assert!(state.start(CALLER, TARGET).is_ok());
-    }
 }

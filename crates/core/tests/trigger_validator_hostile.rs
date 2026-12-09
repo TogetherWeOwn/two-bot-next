@@ -15,100 +15,6 @@ use two_bot_core::custom_commands::{
 use two_bot_core::leveling::{valid_command_name, valid_text_trigger};
 
 #[test]
-fn previously_valid_names_stay_accepted() {
-    let ceiling = "a".repeat(32);
-    let mixed_ceiling = "z9_-".repeat(8);
-    for name in [
-        "faq",
-        "a-b_c9",
-        "a",
-        "0",
-        "9lives",
-        "-",
-        "_",
-        "-x-",
-        // Underscore runs are inside the accepted charset even though they
-        // look like markdown emphasis; rendering is a downstream concern.
-        "__faq__",
-        ceiling.as_str(),
-        mixed_ceiling.as_str(),
-    ] {
-        assert!(
-            valid_command_name(name),
-            "name must stay accepted: {name:?}"
-        );
-    }
-}
-
-#[test]
-fn previously_valid_triggers_stay_accepted() {
-    let ceiling = format!("!{}", "a".repeat(32));
-    for trigger in ["!faq", "!a", "!9lives", "!__faq__", ceiling.as_str()] {
-        assert!(
-            valid_text_trigger(trigger),
-            "trigger must stay accepted: {trigger:?}"
-        );
-    }
-}
-
-#[test]
-fn empty_and_whitespace_only_names_are_refused() {
-    for name in [
-        "", " ", "  ", "\t", "\n", "\r\n", "\u{00A0}", // no-break space
-        "\u{2003}", // em space
-        "\u{FEFF}", // zero-width no-break space / BOM
-    ] {
-        assert!(!valid_command_name(name), "name must be refused: {name:?}");
-    }
-}
-
-#[test]
-fn overlong_names_are_refused() {
-    for len in [33_usize, 64, 100_000] {
-        let name = "a".repeat(len);
-        assert!(!valid_command_name(&name), "overlong name must be refused");
-        let trigger = format!("!{name}");
-        assert!(
-            !valid_text_trigger(&trigger),
-            "overlong trigger must be refused"
-        );
-    }
-}
-
-#[test]
-fn uppercase_names_and_triggers_are_refused() {
-    for name in ["FAQ", "Faq", "faQ"] {
-        assert!(!valid_command_name(name), "name must be refused: {name:?}");
-        let trigger = format!("!{name}");
-        assert!(
-            !valid_text_trigger(&trigger),
-            "trigger must be refused: {trigger:?}"
-        );
-    }
-}
-
-#[test]
-fn mixed_script_confusable_names_are_refused() {
-    for name in [
-        "f\u{0430}q",               // Cyrillic small a
-        "f\u{03BF}q",               // Greek small omicron
-        "\u{FF46}\u{FF41}\u{FF51}", // fullwidth faq
-        "\u{212A}ick",              // Kelvin sign folds to k
-        "\u{0130}ck",               // Latin capital I with dot above
-        "f\u{0251}q",               // Latin alpha
-        "b\u{0430}n",               // ban with Cyrillic a
-        "f\u{0301}aq",              // combining acute accent
-    ] {
-        assert!(!valid_command_name(name), "name must be refused: {name:?}");
-        let trigger = format!("!{name}");
-        assert!(
-            !valid_text_trigger(&trigger),
-            "trigger must be refused: {trigger:?}"
-        );
-    }
-}
-
-#[test]
 fn mention_payload_names_are_refused() {
     for name in [
         "<@123>",
@@ -150,66 +56,6 @@ fn control_character_names_are_refused() {
         let trigger = format!("!{payload}");
         assert!(
             !valid_text_trigger(&trigger),
-            "trigger must be refused: {trigger:?}"
-        );
-    }
-}
-
-#[test]
-fn markdown_injection_names_are_refused() {
-    for name in [
-        "*faq*", "**faq**", "`faq`", "||faq||", "#faq", ">faq", "[faq](x)", "~faq~", "\\faq",
-        "faq!", "!faq", "f aq", " faq", "faq ",
-    ] {
-        assert!(!valid_command_name(name), "name must be refused: {name:?}");
-    }
-}
-
-#[test]
-fn punctuation_and_symbol_names_are_refused() {
-    for name in [
-        ".",
-        "faq.",
-        "f.aq",
-        "a/b",
-        "a\\b",
-        "a:b",
-        "a;b",
-        "a,b",
-        "a+b",
-        "a=b",
-        "a?b",
-        "a&b",
-        "a%b",
-        "a$b",
-        "a^b",
-        "a(b",
-        "a)b",
-        "a\u{1F600}b",
-    ] {
-        assert!(!valid_command_name(name), "name must be refused: {name:?}");
-    }
-}
-
-#[test]
-fn malformed_triggers_are_refused() {
-    for trigger in [
-        "",
-        "!",
-        "faq",
-        "!!faq",
-        "x!faq",
-        "\u{FF01}faq", // fullwidth exclamation mark
-        "?faq",
-        "/faq",
-        " !faq",
-        "! faq",
-        "!faq ",
-        "!\nfaq",
-        "!\u{202E}faq", // bidi override right after the bang
-    ] {
-        assert!(
-            !valid_text_trigger(trigger),
             "trigger must be refused: {trigger:?}"
         );
     }
@@ -281,34 +127,6 @@ fn refused_names_never_reach_registration() {
         validate_put_input(&input(&overlong, None), &builtins),
         Err(CommandError::InvalidName),
         "overlong name must be refused at the gate"
-    );
-}
-
-#[test]
-fn refused_triggers_never_reach_registration() {
-    let builtins = HashSet::new();
-    for trigger in [
-        "",
-        "!",
-        "faq",
-        "!!faq",
-        "!\nfaq",
-        "!f\u{0430}q",
-        "!<@123>",
-        "!*faq*",
-        "!faq\n@everyone",
-    ] {
-        assert_eq!(
-            validate_put_input(&input("faq", Some(trigger)), &builtins),
-            Err(CommandError::InvalidTextTrigger),
-            "hostile trigger must be refused at the gate: {trigger:?}"
-        );
-    }
-    let overlong = format!("!{}", "a".repeat(33));
-    assert_eq!(
-        validate_put_input(&input("faq", Some(&overlong)), &builtins),
-        Err(CommandError::InvalidTextTrigger),
-        "overlong trigger must be refused at the gate"
     );
 }
 

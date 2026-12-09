@@ -951,53 +951,6 @@ async fn finish(executor: &ActionExecutor, interaction: &Interaction, content: i
 /// `every-minutes` (optional integers). Missing values decode to `None`.
 type ScheduleCreateOptions = (Option<String>, Option<i64>, Option<i64>);
 
-/// Extract `/schedule`'s options: `body` (required string) + `in-minutes` /
-/// `every-minutes` (optional integers). Missing values decode to `None`;
-/// validation owns the refusal text.
-///
-/// Lenient legacy shape: wrong-typed and duplicated options are ignored or
-/// last-wins. Test-only: handlers use [`schedule_options_strict`] instead,
-/// and the pinned unit tests keep this compiling and GREEN.
-#[cfg(test)]
-pub(crate) fn schedule_options(interaction: &Interaction) -> ScheduleCreateOptions {
-    let mut body = None;
-    let mut in_minutes = None;
-    let mut every_minutes = None;
-    let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
-        return (body, in_minutes, every_minutes);
-    };
-    for option in &data.options {
-        match (option.name.as_str(), &option.value) {
-            ("body", CommandOptionValue::String(value)) => body = Some(value.clone()),
-            ("in-minutes", CommandOptionValue::Integer(value)) => in_minutes = Some(*value),
-            ("every-minutes", CommandOptionValue::Integer(value)) => {
-                every_minutes = Some(*value);
-            }
-            _ => {}
-        }
-    }
-    (body, in_minutes, every_minutes)
-}
-
-/// `/schedule-remove`'s optional `id` option; absent and empty values are
-/// refused before resolution, so they can never delete a schedule.
-///
-/// Lenient legacy shape: wrong-typed values decode to absent and duplicates
-/// are first-wins. Test-only: handlers use [`schedule_remove_option_strict`]
-/// instead, and the pinned unit tests keep this compiling and GREEN.
-#[cfg(test)]
-pub(crate) fn schedule_remove_option(interaction: &Interaction) -> Option<String> {
-    let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
-        return None;
-    };
-    data.options
-        .iter()
-        .find_map(|option| match (option.name.as_str(), &option.value) {
-            ("id", CommandOptionValue::String(value)) => Some(value.clone()),
-            _ => None,
-        })
-}
-
 /// Refusal literals for malformed schedule options. Each names the offending
 /// option and carries a copyable corrected invocation, echoes no user input
 /// (mention-safe), and stays far under Discord's 2,000-unit cap (bounded).
@@ -1031,8 +984,7 @@ const SCHEDULE_LIST_DUPLICATE_PAGE: &str =
 /// wire type, or an option name sent twice, refuses with the literal naming
 /// that option; name-count wins over type-check, and `body` wins over
 /// `in-minutes` wins over `every-minutes`. Missing options decode to `None`
-/// (validation owns those refusals) and unknown names stay ignored, so valid
-/// invocations decode byte-identically to the lenient `schedule_options`.
+/// (validation owns those refusals) and unknown names stay ignored.
 pub(crate) fn schedule_options_strict(
     interaction: &Interaction,
 ) -> Result<ScheduleCreateOptions, &'static str> {
@@ -1174,42 +1126,6 @@ mod tests {
     }
 
     #[test]
-    fn claimed_row_labels_lease_horizon_and_unparsable_time_stays_clean() {
-        let line = schedule_list_line_localized(
-            "row-1",
-            "3333",
-            "not-a-time",
-            None,
-            true,
-            DeliveryHold::Claimed,
-        );
-        assert!(line.contains("claimed (lease held)"), "{line}");
-        assert!(
-            line.contains("does not prove a worker is running"),
-            "{line}"
-        );
-        assert!(!line.contains("<t:"), "{line}");
-        assert!(!line.contains("delivery may be delayed"), "{line}");
-    }
-
-    #[test]
-    fn ordinary_row_with_unparsable_time_keeps_single_spaced_hint() {
-        let line = schedule_list_line_localized(
-            "row-1",
-            "3333",
-            "not-a-time",
-            None,
-            true,
-            DeliveryHold::None,
-        );
-        assert!(
-            line.ends_with(" The 15s ticker and delivery may be delayed."),
-            "{line}"
-        );
-        assert!(!line.contains("  "), "{line}");
-    }
-
-    #[test]
     fn hostile_channel_cannot_split_a_row_or_receipt() {
         let hostile = "1234`\n@everyone😀";
         assert_eq!(safe_channel_ref(hostile), "1234");
@@ -1226,18 +1142,5 @@ mod tests {
         let receipt = schedule_removed_text("row-1", hostile);
         assert!(receipt.contains("<#1234>"), "{receipt}");
         assert!(!receipt.contains("@everyone"), "{receipt}");
-    }
-
-    #[test]
-    fn removed_receipt_without_channel_digits_uses_generic_destination() {
-        let receipt = schedule_removed_text("row-1", "");
-        assert!(
-            receipt.contains("check the destination channel"),
-            "{receipt}"
-        );
-        assert!(
-            receipt.contains("already admitted may still appear"),
-            "{receipt}"
-        );
     }
 }

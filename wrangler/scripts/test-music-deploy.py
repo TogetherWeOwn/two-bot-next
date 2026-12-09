@@ -2,11 +2,12 @@
 """Offline tests for music-deploy.py and the committed production music config."""
 
 import contextlib
-import hashlib
+from datetime import datetime, timedelta, timezone
 import hmac
 import importlib.util
 import io
 import json
+import re
 import tomllib
 import unittest
 import urllib.error
@@ -56,6 +57,9 @@ def stage_binding(**overrides):
 
 def staging(*bindings):
     return version(bindings=list(bindings) + [stage_binding()]) | {"id": VERSION}
+
+
+MINUTE_AGO = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(timespec="seconds")
 
 
 def player(actor, *, state="stopped", stopped=STOP, **overrides):
@@ -215,7 +219,7 @@ class MusicDeployTest(unittest.TestCase):
             (INSTANCES, envelope([], page_token="wrong-page"), "incomplete"),
             (INSTANCES, envelope([player(S1), player(S2, state="running")]), "active"),
             (INSTANCES, envelope([player(S1), player(S2, state="stopping")]), "active"),
-            (INSTANCES, envelope([player(S1), player(S2, state="inactive")]), "active"),
+            (INSTANCES, envelope([player(S1), player(S2, state="inactive", stopped=MINUTE_AGO)]), "active"),
             (INSTANCES, envelope([player(S1), player(S2, application_id="production")]), "active"),
             (INSTANCES, envelope([player(S1), player(S2, started_at="2026-01-03T00:00:00Z")]), "current"),
             (f"{APP_PATH}/instances/{S2}", envelope(None), "current"),
@@ -234,13 +238,11 @@ class MusicDeployTest(unittest.TestCase):
                     self.assertRaisesRegex(music.Refused, expected):
                 music.require_handoff(3, candidate)
 
-    def test_reviewed_inactive_exit_requires_the_same_live_record_in_both_reads(self):
-        approved = hashlib.sha256(f"{NS}:{APP}:{S2}:2026-01-02T03:04:05+00:00".encode()).hexdigest()
+    def test_a_settled_inactive_exit_requires_the_same_live_record_in_both_reads(self):
         inactive = player(S2, state="inactive")
         direct = f"{APP_PATH}/instances/{S2}"
         evidence = player_evidence() | {INSTANCES: envelope([player(S1), inactive]), direct: envelope(inactive)}
-        with mock.patch.object(music, "FIRST_LAUNCH_INACTIVE_EXIT", approved, create=True), \
-                mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__):
+        with mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__):
             music.verify_player_exits(NS, APP)
             rejected = (
                 {direct: envelope(player(S2, state="inactive", stopped="2026-01-02T03:04:06Z"))},
@@ -335,6 +337,30 @@ class MusicDeployTest(unittest.TestCase):
                     mock.patch.object(music, "production_absent", return_value=absent) as read_production:
                 self.assertEqual(music.main(["qualify"]), code)
                 self.assertEqual(read_production.call_count, int(committed == 0))
+
+    def test_qualify_beside_a_live_production_needs_a_pool_within_what_it_holds(self):
+        def settings(*bindings, success=True, bot=True):
+            bound = [{"name": "MUSIC_BOT", "type": "durable_object_namespace"}] * bot + list(bindings)
+            return contextlib.nullcontext(io.BytesIO(json.dumps({"success": success, "result": {"bindings": bound}}).encode()))
+        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40}
+        # (committed, served settings, --production-holds, exit code): production holds S1 only, so S2 and S3 are free.
+        for committed, served_settings, holds, code in [
+            (1, settings(pool("1")), "1", 0), (1, settings(pool("0")), "1", 0), (1, settings(), "1", 0),
+            (1, settings(bot=False), "1", 1),  # no MUSIC_BOT binding: not the production Worker's answer
+            (1, settings(pool("2")), "1", 1), (1, settings(pool("3")), "1", 1), (1, settings(pool("1"), success=False), "1", 1),
+            (2, settings(pool("1")), "1", 1),  # main already commits more than production holds
+            (1, settings(pool("1")), "0", 1),  # the default still refuses any production Worker
+        ]:
+            with self.subTest(committed=committed, holds=holds, code=code), mock.patch.dict("os.environ", env), \
+                    mock.patch.object(music, "committed_pool", return_value=committed), \
+                    mock.patch.object(music, "production_absent", return_value=False), \
+                    mock.patch.object(music, "_open", return_value=served_settings):
+                self.assertEqual(music.main(["qualify", "--production-holds", holds]), code)
+        unreadable = urllib.error.URLError("down")
+        with mock.patch.dict("os.environ", env), mock.patch.object(music, "committed_pool", return_value=1), \
+                mock.patch.object(music, "production_absent", return_value=False), \
+                mock.patch.object(music, "_open", side_effect=unreadable):
+            self.assertEqual(music.main(["qualify", "--production-holds", "1"]), 1)
 
     def test_only_a_structured_404_10007_proves_production_absent(self):
         def answer(status, body):
@@ -441,6 +467,80 @@ class MusicDeployTest(unittest.TestCase):
         self.assertFalse(production["preview_urls"])
         for key in ("durable_objects", "migrations"):
             self.assertEqual(production[key], staging[key])
+
+    def test_release_needed_ships_changed_inputs_and_never_regresses(self):
+        old, newer = "b" * 40, "c" * 40
+        cases = [
+            ("first release", None, lambda a, b: False, lambda a, b: True, True),
+            ("changed inputs", ("production", old), lambda a, b: False, lambda a, b: True, True),
+            ("unrelated merge", ("production", old), lambda a, b: False, lambda a, b: False, False),
+            ("already live", ("production", SHA), lambda a, b: True, lambda a, b: True, False),
+            ("production is newer", ("production", newer), lambda a, b: True, lambda a, b: True, False),
+            ("operator drained", ("drain", old), lambda a, b: False, lambda a, b: True, False),
+        ]
+        for name, base, ancestor, changed, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(music.release_needed(base, SHA, ancestor, changed)[0], expected)
+
+    def test_a_release_run_proves_its_own_staging_upload_and_later_ones(self):
+        release = run(display_title=f"music release {SHA}", status="in_progress", conclusion=None)
+        # The run promoting its own staging upload is still in progress.
+        music.require_run(release, "staging", "42", SHA, REPO, current=True)
+        with self.assertRaises(music.Refused):
+            music.require_run(release, "staging", "42", SHA, REPO)
+        # Another run's separate staging upload is never "current".
+        with self.assertRaises(music.Refused):
+            music.require_run(run(), "staging", "42", SHA, REPO, current=True)
+        finished = run(display_title=f"music release {SHA}")
+        music.require_run(finished, "staging", "42", SHA, REPO)
+        music.require_run(finished, "production", "42", SHA, REPO)
+        with self.assertRaises(music.Refused):
+            music.require_run(finished, "drain", "42", SHA, REPO)
+
+    def test_last_release_is_the_newest_first_attempt_production_or_drain(self):
+        def runs(*rows):
+            out = {"workflow_runs": [{"display_title": title, "created_at": at, "run_attempt": attempt} for title, at, attempt in rows]}
+            return mock.Mock(stdout=json.dumps(out))
+        with mock.patch.object(music.subprocess, "run", return_value=runs(
+                (f"music staging {SHA}", "2026-12-08T05:00:00Z", 1),
+                (f"music production {'1' * 40}", "2026-12-07T05:00:00Z", 1),
+                (f"music drain {'2' * 40}", "2026-12-08T04:00:00Z", 1),
+                (f"music production {'3' * 40}", "2026-12-08T06:00:00Z", 2))):
+            self.assertEqual(music.last_release(REPO), ("drain", "2" * 40))
+        with mock.patch.object(music.subprocess, "run", return_value=runs((f"music staging {SHA}", "2026-12-08T05:00:00Z", 1))):
+            self.assertIsNone(music.last_release(REPO))
+
+    def test_release_inputs_cover_what_the_worker_and_image_build_from(self):
+        root = HERE.parents[1]
+
+        def covered(path):
+            relative = path.relative_to(root).as_posix()
+            return any(relative == item or (item.endswith("/") and relative.startswith(item)) for item in music.RELEASE_INPUTS)
+
+        # Every relative import of the Worker, transitively.
+        pending = [*(root / "wrangler/src/music").glob("*.ts"), root / "wrangler/src/music/index.ts"]
+        seen = set()
+        while pending:
+            source = pending.pop()
+            if source in seen:
+                continue
+            seen.add(source)
+            self.assertTrue(covered(source), f"{source} is imported by the Music Worker but is not a release input")
+            for target in re.findall(r'from "(\.[^"]+)"', source.read_text()):
+                pending.append((source.parent / target).resolve())
+        # Every path dependency of the container's binary, transitively.
+        pending, crates = [root / "crates/music-worker"], set()
+        while pending:
+            crate = pending.pop()
+            if crate in crates:
+                continue
+            crates.add(crate)
+            self.assertTrue(covered(crate / "Cargo.toml"), f"{crate} builds into the Music image but is not a release input")
+            manifest = tomllib.loads((crate / "Cargo.toml").read_text())
+            for table in ("dependencies", "build-dependencies"):
+                for dependency in manifest.get(table, {}).values():
+                    if isinstance(dependency, dict) and "path" in dependency:
+                        pending.append((crate / dependency["path"]).resolve())
 
 
 if __name__ == "__main__":

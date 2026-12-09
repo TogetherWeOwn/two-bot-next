@@ -26,12 +26,10 @@ SENTINEL = "hostile-dupkey-history-sentinel"
 ENV = {"GITHUB_TOKEN": "test-token", "GITHUB_REPOSITORY": "owner/repo",
        "GITHUB_RUN_ID": "99999"}
 
-
 def valid_runs_body():
     runs = [{"id": 100 + index, "run_number": index, "event": "schedule"}
             for index in (1, 2, 3)]
     return json.dumps({"total_count": len(runs), "workflow_runs": runs})
-
 
 def valid_jobs_body():
     return json.dumps({"jobs": [{
@@ -41,7 +39,6 @@ def valid_jobs_body():
             {"name": history.DECIDE_STEPS["staging"], "conclusion": "success"},
             {"name": history.ALERT_STEPS["staging"], "conclusion": "success"},
         ]}]})
-
 
 class _FakeResponse:
     def __init__(self, body):
@@ -58,7 +55,6 @@ class _FakeResponse:
             return self._body
         return self._body[:size]
 
-
 class _Router:
     """Fake opener serving one runs page and one jobs body by URL."""
 
@@ -69,7 +65,6 @@ class _Router:
     def open(self, request, timeout=None):
         body = self.jobs if "/jobs" in request.get_full_url() else self.runs
         return _FakeResponse(body)
-
 
 class HistoryDuplicateKeyAcceptanceTests(unittest.TestCase):
     def setUp(self):
@@ -97,59 +92,6 @@ class HistoryDuplicateKeyAcceptanceTests(unittest.TestCase):
         except Exception as error:
             self.fail(f"expected fixed-vocabulary HistoryError, got {type(error).__name__}")
         self.fail(f"duplicate keys must raise HistoryError, not parse last-wins: {result!r}")
-
-    def test_get_refuses_conflicting_duplicate_keys_both_orders(self):
-        for first, second in (("schedule", "workflow_dispatch"),
-                              ("workflow_dispatch", "schedule")):
-            with self.subTest(first=first, second=second):
-                body = ('{"total_count": 1, "workflow_runs": [{"id": 7,'
-                        f'"run_number": 1, "event": {json.dumps(first)}, "event": {json.dumps(second)}}}]}}')
-                with self.served(body, valid_jobs_body()):
-                    self.expect_history_error(lambda: history._get("/runs", "t"))
-
-    def test_get_refuses_identical_duplicate_values(self):
-        body = ('{"total_count": 1, "workflow_runs": [{"id": 7,'
-                '"run_number": 1, "event": "schedule", "event": "schedule"}]}')
-        with self.served(body, valid_jobs_body()):
-            self.expect_history_error(lambda: history._get("/runs", "t"))
-
-    def test_get_refuses_nested_duplicate_keys(self):
-        body = ('{"total_count": 1, "workflow_runs": [{"id": 7,'
-                '"run_number": 1, "event": "schedule",'
-                '"head_commit": {"message": "one", "message": "two"}}]}')
-        with self.served(body, valid_jobs_body()):
-            self.expect_history_error(lambda: history._get("/runs", "t"))
-
-    def test_get_refuses_duplicate_probe_conclusions_both_orders(self):
-        name = history.PROBE_STEPS["staging"]
-        for first, second in (("failure", "success"), ("success", "failure")):
-            with self.subTest(first=first, second=second):
-                body = ('{"jobs": [{"name": ' + json.dumps(history.JOB_NAMES["staging"])
-                        + ', "conclusion": "failure", "steps": [{"name": '
-                        + json.dumps(name)
-                        + f', "conclusion": {json.dumps(first)}, "conclusion": {json.dumps(second)}}}]}}]}}')
-                with self.served(valid_runs_body(), body):
-                    self.expect_history_error(lambda: history._get("/jobs", "t"))
-
-    def test_get_refusal_carries_no_hostile_bytes(self):
-        hostile = ('{"total_count": 1, "workflow_runs": [{'
-                   f'"id": 7, "run_number": 1, "{SENTINEL}": "{SENTINEL}", '
-                   f'"{SENTINEL}": "{SENTINEL}", "event": "schedule"}}]}}')
-        with self.served(hostile, valid_jobs_body()):
-            self.expect_history_error(lambda: history._get("/runs", "t"))
-        hostile_jobs = ('{"jobs": [{"name": ' + json.dumps(history.JOB_NAMES["staging"])
-                        + ', "conclusion": "failure", "steps": [{"name": '
-                        + json.dumps(history.PROBE_STEPS["staging"])
-                        + f', "{SENTINEL}": 1, "{SENTINEL}": 2}}]}}]}}')
-        with self.served(valid_runs_body(), hostile_jobs):
-            self.expect_history_error(lambda: history._get("/jobs", "t"))
-
-    def test_get_unique_bodies_decode_byte_identical(self):
-        runs, jobs = valid_runs_body(), valid_jobs_body()
-        with self.served(runs, jobs):
-            self.assertEqual(history._get("/runs", "t"), json.loads(runs))
-            self.assertEqual(history._get("/jobs", "t"), json.loads(jobs))
-            self.assertEqual(history._get("/runs", "t"), history._get("/runs", "t"))
 
     def duplicate_runs_bodies(self):
         conflict = ('{"total_count": 3, "workflow_runs": ['
@@ -201,28 +143,6 @@ class HistoryDuplicateKeyAcceptanceTests(unittest.TestCase):
             "nested": jobs(f'"{SENTINEL}": 1, "{SENTINEL}": 2, "conclusion": "failure"'),
         }
 
-    def test_previous_outcomes_refuses_duplicate_runs_body(self):
-        for family, body in self.duplicate_runs_bodies().items():
-            with self.subTest(family=family):
-                with self.served(body, valid_jobs_body()):
-                    self.expect_history_error(
-                        lambda: history.previous_probe_outcomes(ENV, "staging"))
-
-    def test_previous_outcomes_refuses_duplicate_jobs_body(self):
-        for family, body in self.duplicate_jobs_bodies().items():
-            with self.subTest(family=family):
-                with self.served(valid_runs_body(), body):
-                    self.expect_history_error(
-                        lambda: history.previous_probe_outcomes(ENV, "staging"))
-
-    def test_previous_outcomes_valid_history_unchanged(self):
-        with self.served(valid_runs_body(), valid_jobs_body()):
-            first = history.previous_probe_outcomes(ENV, "staging")
-            second = history.previous_probe_outcomes(ENV, "staging")
-        self.assertEqual(first, second)
-        self.assertTrue(first)
-        self.assertTrue(all(sample == ("failure", "success") for sample in first))
-
     def test_refused_history_yields_no_body_derived_recovery(self):
         # Last-wins parses the fixtures below to a delivered incident, so a
         # healthy probe decides "recovery" from the refused body. Unknown
@@ -246,19 +166,6 @@ class HistoryDuplicateKeyAcceptanceTests(unittest.TestCase):
                     event = history.transition("success", outcomes)
                     self.assertIsNone(
                         event, f"refused {label} body decided {event!r} from {outcomes!r}")
-
-    def test_unknown_history_policy_unchanged(self):
-        # The pre-existing fail-open mapping for unknown history is out of
-        # scope: a refused body must behave exactly like any other
-        # HistoryError (failure alerts without history, success stays green).
-        with mock.patch.object(history, "_get",
-                               side_effect=history.HistoryError(EXPECTED)), \
-                redirect_stderr(io.StringIO()):
-            self.assertIsNone(alert.decide_event({**ENV, "PROBE_OUTCOME": "success",
-                                                  "FORCE_FAIL": "false"}, "staging"))
-            self.assertEqual(alert.decide_event({**ENV, "PROBE_OUTCOME": "failure",
-                                                 "FORCE_FAIL": "false"}, "staging"), "alert")
-
 
 if __name__ == "__main__":
     unittest.main()

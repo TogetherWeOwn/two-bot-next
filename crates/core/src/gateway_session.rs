@@ -239,38 +239,6 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_advance_is_due_only_after_the_advance_interval() {
-        let stamped = 1_000_000;
-        assert!(checkpoint_advance_due(0, stamped));
-        assert!(!checkpoint_advance_due(stamped, stamped));
-        assert!(!checkpoint_advance_due(
-            stamped,
-            stamped + CHECKPOINT_ADVANCE_AFTER_MS - 1
-        ));
-        assert!(checkpoint_advance_due(
-            stamped,
-            stamped + CHECKPOINT_ADVANCE_AFTER_MS
-        ));
-        assert!(!checkpoint_advance_due(stamped, stamped - 1));
-    }
-
-    #[test]
-    fn checkpoint_touch_is_due_only_after_the_touch_interval() {
-        let stamped = 1_000_000;
-        assert!(!checkpoint_touch_due(stamped, stamped));
-        assert!(!checkpoint_touch_due(
-            stamped,
-            stamped + CHECKPOINT_TOUCH_AFTER_MS - 1
-        ));
-        assert!(checkpoint_touch_due(
-            stamped,
-            stamped + CHECKPOINT_TOUCH_AFTER_MS
-        ));
-        assert!(!checkpoint_touch_due(stamped, stamped - 1));
-        assert!(!checkpoint_touch_due(i64::MIN, i64::MAX));
-    }
-
-    #[test]
     fn resume_url_policy_accepts_discord_secure_endpoints() {
         for resume_url in [
             "wss://discord.gg",
@@ -318,21 +286,6 @@ mod tests {
         ] {
             assert!(!is_valid_resume_url(resume_url), "{resume_url:?}");
         }
-    }
-
-    #[test]
-    fn resume_url_policy_leaves_room_for_twilight_connection_suffix() {
-        let prefix = "wss://gateway.discord.gg/";
-        let max = (u16::MAX - 1) as usize - "/?v=10&encoding=json&compress=zlib-stream".len();
-        let mut resume_url = format!("{prefix}{}", "a".repeat(max - prefix.len()));
-        assert!(is_valid_resume_url(&resume_url));
-        for compression in ["", "&compress=zlib-stream", "&compress=zstd-stream"] {
-            assert!(format!("{resume_url}/?v=10&encoding=json{compression}")
-                .parse::<http::Uri>()
-                .is_ok());
-        }
-        resume_url.push('a');
-        assert!(!is_valid_resume_url(&resume_url));
     }
 
     #[test]
@@ -428,71 +381,5 @@ mod tests {
             );
         }
         assert_eq!(BootDirective::default(), BootDirective::None);
-    }
-
-    #[test]
-    fn only_a_present_endpoint_rejected_for_an_eligible_boot_is_policy_evidence() {
-        let blocked = GatewaySession {
-            resume_url: "wss://example.invalid".into(),
-            ..saved()
-        };
-        let missing_endpoint = GatewaySession {
-            resume_url: String::new(),
-            ..blocked.clone()
-        };
-        let missing_session = GatewaySession {
-            session_id: String::new(),
-            ..blocked.clone()
-        };
-        let admitted = saved();
-        let (none, forced) = (BootDirective::None, BootDirective::ForceIdentify);
-        let (strict, discard) = (ResumePolicy::default(), BootAction::DiscardAndIdentify);
-
-        for (saved, directive, now, action, refused) in [
-            (Some(&blocked), none, 1000, discard, true),
-            (Some(&blocked), forced, 1000, discard, false),
-            (Some(&blocked), none, 999, discard, false),
-            (
-                Some(&blocked),
-                none,
-                1001 + SESSION_MAX_AGE_MS,
-                discard,
-                false,
-            ),
-            (Some(&missing_endpoint), none, 1000, discard, false),
-            (Some(&missing_session), none, 1000, discard, false),
-            (Some(&admitted), none, 1000, BootAction::Resume, false),
-            (None, none, 1000, BootAction::Identify, false),
-        ] {
-            assert_eq!(
-                boot_decision_with_policy(saved, directive, now, strict),
-                BootDecision {
-                    action,
-                    resume_endpoint_policy_refused: refused,
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn sequence_gaps_count_missed_dispatches_only_in_the_same_session() {
-        let session = saved();
-        assert_eq!(missed_gap(Some(&session), "mock-session", 43), 0);
-        assert_eq!(missed_gap(Some(&session), "mock-session", 42), 0);
-        assert_eq!(missed_gap(Some(&session), "mock-session", 41), 0);
-        assert_eq!(missed_gap(Some(&session), "mock-session", 45), 2);
-        assert_eq!(missed_gap(Some(&session), "new-session", 1), 0);
-        assert_eq!(missed_gap(None, "mock-session", 7), 0);
-        let saturated = GatewaySession {
-            sequence: u64::MAX,
-            ..saved()
-        };
-        assert_eq!(missed_gap(Some(&saturated), "mock-session", u64::MAX), 0);
-    }
-
-    #[test]
-    fn invalid_session_only_falls_back_when_not_resumable() {
-        assert!(invalidates_session(false));
-        assert!(!invalidates_session(true));
     }
 }

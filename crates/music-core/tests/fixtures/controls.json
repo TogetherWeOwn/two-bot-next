@@ -16,7 +16,6 @@
     ["twm:k3v9q2m7x4c8b1n5z6w0:41:loop_queue", "k3v9q2m7x4c8b1n5z6w0", "41", "loop_queue"],
     ["twm:k3v9q2m7x4c8b1n5z6w0:41:seek_back", "k3v9q2m7x4c8b1n5z6w0", "41", "seek_back"],
     ["twm:k3v9q2m7x4c8b1n5z6w0:41:seek_forward", "k3v9q2m7x4c8b1n5z6w0", "41", "seek_forward"],
-    ["twm:k3v9q2m7x4c8b1n5z6w0:41:favorite", "k3v9q2m7x4c8b1n5z6w0", "41", "favorite"],
     ["twm:00000000000000000000:0:play", "00000000000000000000", "0", "play"],
     ["twm:k3v9q2m7x4c8b1n5z6w0:007:pause", "k3v9q2m7x4c8b1n5z6w0", "7", "pause"],
     ["twm:k3v9q2m7x4c8b1n5z6w0:18446744073709551615:skip", "k3v9q2m7x4c8b1n5z6w0", "18446744073709551615", "skip"]

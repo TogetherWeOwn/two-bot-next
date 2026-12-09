@@ -154,46 +154,6 @@ impl ContainmentSettings {
             staff_channel,
         })
     }
-
-    /// Legacy compatibility reader, only for tests. Live callers must refuse
-    /// malformed values rather than substitute defaults or log-only delivery.
-    #[cfg(test)]
-    pub fn from_vars(vars: &HashMap<String, String>) -> Self {
-        let seconds = |key: &str, default_ms: i64| match vars.get(key).map(|raw| raw.trim()) {
-            None | Some("") => default_ms,
-            Some(raw) => match raw.parse::<f64>().ok().and_then(seconds_to_ms) {
-                Some(ms) => ms,
-                None => {
-                    warn!(key, "containment setting unusable; using the default");
-                    default_ms
-                }
-            },
-        };
-        let heat_threshold = match vars.get(HEAT_KEY).map(|raw| raw.trim()) {
-            None | Some("") => DEFAULT_CONTAINMENT_HEAT_THRESHOLD,
-            Some(raw) => match raw.parse::<u64>() {
-                Ok(value) if value > 0 => value,
-                _ => {
-                    warn!(key = HEAT_KEY, "heat threshold unusable; using the default");
-                    DEFAULT_CONTAINMENT_HEAT_THRESHOLD
-                }
-            },
-        };
-        let staff_channel = match vars.get(CHANNEL_KEY).map(|raw| raw.trim()) {
-            None | Some("") => None,
-            Some(raw) if is_snowflake(raw) => Some(raw.to_owned()),
-            Some(_) => {
-                warn!(key = CHANNEL_KEY, "staff alert channel unusable; log only");
-                None
-            }
-        };
-        Self {
-            window_ms: seconds(WINDOW_KEY, DEFAULT_CONTAINMENT_WINDOW_MS),
-            max_age_ms: seconds(MAX_AGE_KEY, DEFAULT_CONTAINMENT_MAX_AGE_MS),
-            heat_threshold,
-            staff_channel,
-        }
-    }
 }
 
 /// Whole positive i64 milliseconds; sub-millisecond, overflow and non-finite input give `None`.
@@ -909,12 +869,14 @@ impl ContainmentRuntime {
 
     /// Dequeued entries handled to completion, caught panics included.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn finished(&self) -> u64 {
         self.shutdown.finished()
     }
 
     /// Queued entries dropped without starting after a latched shutdown.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn dropped_shutdown(&self) -> u64 {
         self.shutdown.dropped()
     }

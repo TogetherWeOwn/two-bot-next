@@ -283,29 +283,3 @@ async fn journal_write_failure_leaves_funnel_append_unaffected_with_diagnostic()
     assert_eq!(f.count("SELECT count(*) FROM events").await, 2);
     f.finish().await;
 }
-
-/// Named control: wiring the first writer must not move the backup
-/// classification. The journal and its watermarks stay excluded (restoring
-/// pre-backup watermarks could mark post-backup writes as journaled), and
-/// neither table enters the dump inventory. The migration-backed coverage
-/// proof remains `backup_schema_roundtrip`'s
-/// `migrated_tables_are_explicitly_classified_and_catalog_fks_are_parent_first`;
-/// this hermetic pin records the same invariant in the writer's own suite.
-#[test]
-fn backup_exclusion_classification_unchanged_for_journal_tables() {
-    use two_bot_core::backup::dump_file::{DUMP_TABLES, EXCLUDED_TABLES};
-
-    for table in ["rollback_journal", "rollback_watermarks"] {
-        assert!(
-            EXCLUDED_TABLES.contains(&table),
-            "{table} must stay backup-excluded"
-        );
-        assert!(
-            !DUMP_TABLES.contains(&table),
-            "{table} must not enter the dump inventory"
-        );
-    }
-    // The wired path's own table stays ordinary archived application data.
-    assert!(DUMP_TABLES.contains(&"events"));
-    assert!(!EXCLUDED_TABLES.contains(&"events"));
-}

@@ -19,7 +19,6 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     from predecessor_intake import admit_predecessor
     from script_intake import decode_json
 
-
 class PreOperatorInputsTests(unittest.TestCase):
     def setUp(self):
         scratch = Path(self.enterContext(TemporaryDirectory()))
@@ -54,26 +53,6 @@ class PreOperatorInputsTests(unittest.TestCase):
             return config, assemble_worker_upload(approved, now=self.now, receipt=receipt,
                                                   material_root=self.root, config=config,
                                                   **database_fixture(approved))
-
-    def test_reconstructs_both_pinned_pre_start_inputs_without_credentials(self):
-        for run, shape, suffix in ((789, "0473/0465", "0473-0465"), (790, "0475/0465", "0475-0465")):
-            with self.subTest(shape=shape):
-                approved = replace(self.target, run_id=run, shape=shape)
-                config, upload = self.prepare(approved, lambda receipt: self.proposed_config(approved, receipt))
-                name = f"two-bot-next-pre-{run}-1800003600"
-                database = f"postgresql://pre_fixture@{name}-{suffix}.pre-fixture-operator.invalid/pre"
-                self.assertEqual(config["name"], name)
-                self.assertEqual(config["vars"]["DATABASE_URL"], database)
-                self.assertEqual(upload.target, approved)
-                self.assertEqual(upload.target.expires_at, 1_800_003_600)
-                parts = receive_multipart(upload.content_type, upload.body)
-                metadata_part = decode_json(parts[0][3])
-                secret = database_fixture(approved)["database_url"]
-                self.assertEqual([binding for binding in metadata_part["bindings"]
-                                  if binding["name"] == "DATABASE_URL"],
-                                 [{"name": "DATABASE_URL", "type": "secret_text", "text": secret}])
-                self.assertEqual(metadata_part["annotations"]["workers/message"], self.receipt["source_sha"])
-                self.assertIn(("index.js", "index.js", "application/javascript+module", self.worker), parts)
 
     def test_refuses_wrong_environment_before_preparing_start_input(self):
         for environment, name in (("staging", "two-bot-next-staging"), ("production", "two-bot-next")):

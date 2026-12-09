@@ -3,6 +3,7 @@ use std::{future::Future, time::Instant};
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::FutureExt;
 use music_worker::{
+    cadence::{ARRIVALS, CADENCE},
     playback::{listen, play_fixture, Played},
     start_to_audio_ms, Failure, LOG_FILTER,
 };
@@ -49,6 +50,7 @@ fn listener_line((result, stats): Played) -> String {
         "close_4017": stats.map(|stats| stats.close_4017),
         "joins_heard": stats.map(|stats| stats.heard_ssrcs.len()),
         "heard_ssrcs": stats.map(|stats| &stats.heard_ssrcs),
+        "arrival": ARRIVALS.json(),
     }});
     format!("{line}\n")
 }
@@ -105,6 +107,7 @@ fn receipt_app(
                 "media_datagrams": stats.map(|stats| stats.media_datagrams),
                 "ssrc": stats.and_then(|stats| stats.ssrc),
                 "start_to_audio_ms": latency,
+                "cadence": CADENCE.snapshot(),
             });
             (status, [("x-music-epoch", epoch)], axum::Json(receipt))
         }),
@@ -203,7 +206,7 @@ mod tests {
             let response = app.oneshot(request).await.unwrap();
             assert_eq!(response.status(), status);
             assert_eq!(response.headers()["x-music-epoch"], epoch);
-            let body = to_bytes(response.into_body(), 256).await.unwrap();
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
             let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(receipt["self_deaf"], true);
             assert_eq!(receipt["opus_frames_sent"], frames);
@@ -213,6 +216,7 @@ mod tests {
             assert_eq!(receipt.get("media_datagrams"), Some(&media));
             assert_eq!(receipt.get("ssrc"), Some(&ssrc));
             assert_eq!(receipt.get("start_to_audio_ms"), Some(&latency));
+            assert!(receipt["cadence"]["gap"]["n"].is_array());
         }
     }
 
@@ -223,8 +227,10 @@ mod tests {
             heard_ssrcs: vec![5, 9],
             ..Stats::default()
         };
-        let heard: serde_json::Value =
+        let mut heard: serde_json::Value =
             serde_json::from_str(&listener_line((Ok(0), Some(stats)))).unwrap();
+        let arrival = heard["listener"].as_object_mut().unwrap().remove("arrival");
+        assert!(arrival.unwrap()["n"].is_array());
         let expected = json!({"ok": true, "failure": null, "media_datagrams": 3, "close_4017": 0, "joins_heard": 2, "heard_ssrcs": [5, 9]});
         assert_eq!(heard, json!({"listener": expected}));
         let lost = listener_line((Err(Failure::Gateway), None));

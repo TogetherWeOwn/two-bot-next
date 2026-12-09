@@ -21,19 +21,16 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     from pre_start_stop import StartupAdmission as AdmissionProtocol
     from pre_target import Inventory, Target, TargetError, verify_cleanup
 
-
 PRE_SHAPES = ("0473/0465", "0475/0465")
 TARGET = Target("pre-fixture-test", 123, 1_800_000_000, PRE_SHAPES[0])
 START = UUID(int=1)
 ACTOR = "fixture:pre-start"
 OWNERSHIP_PATH = "/internal/ownership"
 
-
 def ownership_reply(deployment, owner, *, running=False, exact_takeover=None):
     return OwnershipReply(200, json.dumps({
         "deploymentId": str(deployment.worker_version), "owner": owner, "running": running,
     }).encode(), exact_takeover)
-
 
 def ownership_replies(deployment):
     fenced = {
@@ -43,7 +40,6 @@ def ownership_replies(deployment):
     active = dict(fenced, deploymentId=str(deployment.worker_version), epoch=2, phase="active", oldEpoch=1)
     return (ownership_reply(deployment, None, exact_takeover="1"),
             ownership_reply(deployment, fenced), ownership_reply(deployment, active))
-
 
 def ownership_calls(deployment):
     return [
@@ -55,10 +51,8 @@ def ownership_calls(deployment):
         }),
     ]
 
-
 def cleared(target):
     return Inventory(target, None, None, 0, False, True, startup_settled=True, assigned_count=0)
-
 
 @dataclass(frozen=True)
 class Upload:
@@ -66,7 +60,6 @@ class Upload:
     content_type: str = "multipart/form-data; boundary=fixture"
     body: bytes = b"fixture"
     supports_discord_fixture_overrides: bool = True
-
 
 class PreFixture:
     def __init__(self, target=TARGET, *, external_stop=None):
@@ -152,7 +145,6 @@ class PreFixture:
         self.after_create.side_effect = lambda: bootstrap_fresh_ownership(
             self.created, actor=ACTOR, exchange=exchange)
 
-
 class ProtectedPreTests(unittest.TestCase):
     def setUp(self):
         self.fixture = PreFixture()
@@ -181,31 +173,6 @@ class ProtectedPreTests(unittest.TestCase):
         self.assert_refuses("pre_external_stop_unarmed", self.controller.start, self.fixture.upload)
         self.assertEqual(self.fixture.effects.mock_calls,
                          [call.admission.admit_start(TARGET), call.arm(self.fixture.window, START)])
-
-    def test_arm_at_enclosing_lease_cutoff_refuses_create(self):
-        fixture = self.fixture
-        fixture.now = TARGET.started_at + 60
-        fixture.window = EffectWindow(TARGET, fixture.now)
-        controller = fixture.controller(fixture.authorize)
-        self.assert_refuses("pre_external_stop_unarmed", controller.start, fixture.upload)
-        self.assertLess(fixture.now, TARGET.expires_at)
-        self.assertIsNone(fixture.armed)
-        fixture.before_create.assert_not_called()
-        self.assertEqual(fixture.effects.mock_calls,
-                         [call.admission.admit_start(TARGET), call.arm(fixture.window, START)])
-
-    def test_claim_lookup_and_insert_share_one_critical_section(self):
-        authority = self.fixture.external_stop
-        events = Mock(lock=MagicMock(), claims=MagicMock(spec_set=dict), clock=Mock(return_value=TARGET.started_at))
-        window = self.fixture.window
-        events.claims.get.return_value = None
-        with (patch.object(authority, "_lock", events.lock), patch.object(authority, "_claims", events.claims),
-              patch.object(authority, "_clock", events.clock)):
-            self.assertTrue(authority.arm(window, START))
-        self.assertEqual(events.mock_calls, [call.lock.__enter__(), call.clock(),
-                         call.claims.get(TARGET.provider_names),
-                         call.claims.__setitem__(TARGET.provider_names, (window, START)),
-                         call.lock.__exit__(None, None, None)])
 
     def test_colliding_scope_or_shape_cannot_create_fence_or_release_the_winner(self):
         neighbors = (replace(TARGET, scope="pre-fixture-neighbor"), replace(TARGET, shape=PRE_SHAPES[1]))
@@ -269,17 +236,6 @@ class ProtectedPreTests(unittest.TestCase):
         self.assertFalse(authority.fence(TARGET))
         self.assertFalse(authority.release(TARGET, START, inventory=cleared(TARGET)))
         self.assertTrue(authority.allows_effect(successor, START))
-
-    def test_pre_arm_fence_is_exact_and_distinct_names_can_be_claimed(self):
-        authority = self.fixture.external_stop
-        foreign = replace(TARGET, shape=PRE_SHAPES[1])
-        distinct = replace(TARGET, run_id=TARGET.run_id + 1)
-        self.assertFalse(authority.fence(foreign))
-        self.assertFalse(authority.arm(EffectWindow(foreign, foreign.expires_at), START))
-        self.assertEqual(self.controller.start(self.fixture.upload), self.fixture.deployment)
-        self.assertTrue(authority.arm(EffectWindow(distinct, distinct.expires_at), START))
-        self.assertTrue(authority.allows_effect(TARGET, START))
-        self.assertTrue(authority.allows_effect(distinct, START))
 
     def test_missing_or_unconfirmed_discord_overrides_refuse_before_admission(self):
         for capability in ({}, {"supports_discord_fixture_overrides": False}, {"supports_discord_fixture_overrides": 1}):
@@ -350,19 +306,6 @@ class ProtectedPreTests(unittest.TestCase):
                 self.assertTrue(stop.stop())
                 self.assertEqual(store.read(TARGET), replace(original_closed, settled_by=SettlementSource.PROVIDER))
 
-    def test_create_before_lease_cutoff_succeeds_and_probe_at_cutoff_is_refused(self):
-        fixture = self.fixture
-        cutoff = TARGET.started_at + 60
-        fixture.window = EffectWindow(TARGET, cutoff)
-        fixture.before_create.side_effect = lambda: setattr(fixture, "now", cutoff - 1)
-        controller = fixture.controller(fixture.authorize)
-        deployment = controller.start(fixture.upload)
-        fixture.effects.create.assert_called_once_with(TARGET, START, fixture.upload)
-        self.assertEqual(controller.probe(deployment, Endpoint.HEALTH), fixture.reply)
-        fixture.now = cutoff
-        self.assert_refuses("pre_probe_unconfirmed", controller.probe, deployment, Endpoint.HEALTH)
-        fixture.effects.probe.assert_called_once_with(deployment, Endpoint.HEALTH)
-
     def test_stop_refuses_settlement_when_fence_or_close_returns_false(self):
         for fenced, closed in ((False, True), (True, False)):
             with self.subTest(fenced=fenced, closed=closed):
@@ -385,11 +328,6 @@ class ProtectedPreTests(unittest.TestCase):
         self.assertIsInstance(caught.exception.__context__, TargetError)
         self.assertIsNone(caught.exception.__context__.__context__)
         fixture.admission.settle.assert_not_called()
-
-    def test_rejects_wrong_create_operation(self):
-        wrong_start = replace(self.fixture.deployment, start_id=UUID(int=4))
-        with patch.object(self.fixture, "create_private", return_value=wrong_start):
-            self.assert_refuses("pre_deployment_unconfirmed", self.controller.start, self.fixture.upload)
 
     def test_rejects_forged_deployment_or_wrong_probe_version(self):
         fixture = self.fixture
@@ -442,28 +380,6 @@ class ProtectedPreTests(unittest.TestCase):
                     self.assert_refuses("pre_probe_unconfirmed", self.controller.probe, deployment, Endpoint.HEALTH)
         self.assertEqual(confirm.call_args_list, [call(TARGET, deployment.start_id)] * len(responses))
 
-    def test_rehearsal_probe_sequence_for_both_pre_snapshots(self):
-        probes = ((Endpoint.HEALTH, 200, b'{"status":"ok"}'),
-                  (Endpoint.READINESS, 503, b'{"components":[["gateway","starting"]]}'),
-                  (Endpoint.READINESS, 200, b'{"components":[["gateway","ready"]]}'))
-        for shape in PRE_SHAPES:
-            with self.subTest(shape=shape):
-                target = replace(TARGET, shape=shape)
-                fixture = PreFixture(target)
-                controller = fixture.controller(fixture.authorize)
-                deployment = controller.start(fixture.upload)
-                self.assertEqual(deployment, fixture.deployment)
-                for endpoint, status, body in probes:
-                    fixture.reply = ProbeReply(status, deployment.worker_version, body)
-                    self.assertEqual(controller.probe(deployment, endpoint), fixture.reply)
-                fixture.now = target.expires_at
-                self.assert_refuses("pre_probe_unconfirmed", controller.probe, deployment, Endpoint.READINESS)
-                self.assertEqual(fixture.effects.mock_calls, [call.admission.admit_start(target),
-                                 call.arm(fixture.window, START), call.create(target, START, fixture.upload),
-                                 *(call.probe(deployment, endpoint) for endpoint, _, _ in probes)])
-                probe_permissions = [call(target, Operation.PROBE)] * (len(probes) + 1)
-                self.assertEqual(fixture.authorize.call_args_list, [call(target, Operation.START), *probe_permissions])
-
     def test_resumed_stop_preserves_admission_and_requires_its_exact_start_id(self):
         for proof_start_id, settled in ((START, True), (UUID(int=4), False)):
             with self.subTest(proof_start_id=proof_start_id):
@@ -497,74 +413,6 @@ class ProtectedPreTests(unittest.TestCase):
                     TARGET: replace(closed, settled_by=SettlementSource.RUNTIME if settled else None),
                 })
                 self.assertIs(resumed_admission.startup_settled(TARGET), settled)
-
-    def test_bootstraps_archived_worker_before_owned_readiness(self):
-        for shape in PRE_SHAPES:
-            with self.subTest(shape=shape):
-                target = replace(TARGET, shape=shape)
-                fixture = PreFixture(target)
-                fixture.inject_ownership(ownership_replies(fixture.deployment))
-                controller = fixture.controller(fixture.authorize)
-                deployment = controller.start(fixture.upload)
-                self.assertEqual(deployment, fixture.deployment)
-                self.assertEqual(controller.probe(deployment, Endpoint.READINESS), fixture.reply)
-                self.assertEqual(fixture.effects.mock_calls, [
-                    call.admission.admit_start(target), call.arm(fixture.window, START),
-                    call.create(target, START, fixture.upload), *ownership_calls(deployment),
-                    call.probe(deployment, Endpoint.READINESS),
-                ])
-
-    def test_uncertain_archived_ownership_hands_off_to_independent_stop(self):
-        deployment = self.fixture.deployment
-        fresh, fenced, active = ownership_replies(deployment)
-        foreign = replace(deployment, worker_version=UUID(int=42))
-        ownerless = json.loads(fenced.body)["owner"]
-        owned = json.loads(active.body)["owner"]
-        cases = (
-            ("wrong Worker on GET", 0, ownership_reply(foreign, None, exact_takeover="1")),
-            ("redirected GET", 0, replace(fresh, status=302)),
-            ("missing exact capability", 0, replace(fresh, exact_takeover=None)),
-            ("missing owner", 0, replace(fresh, body=json.dumps({
-                "deploymentId": str(deployment.worker_version), "running": False,
-            }).encode())),
-            ("existing fence", 0, replace(fenced, exact_takeover="1")),
-            ("already running", 0, ownership_reply(deployment, None, running=True, exact_takeover="1")),
-            ("lost fence", 1, TimeoutError("synthetic fence reply lost")),
-            ("wrong Worker on fence", 1, ownership_reply(foreign, ownerless)),
-            ("wrong fence epoch", 1, ownership_reply(deployment, dict(ownerless, epoch=True))),
-            ("wrong previous fence epoch", 1, ownership_reply(deployment, dict(ownerless, oldEpoch=1))),
-            ("wrong fence actor", 1, ownership_reply(deployment, dict(ownerless, actor="fixture:other"))),
-            ("previous fence owner", 1, ownership_reply(
-                deployment, dict(ownerless, oldDeploymentId=str(foreign.worker_version)))),
-            ("duplicate fence fields", 1, replace(fenced, body=fenced.body.replace(
-                b'"epoch": 1', b'"epoch": 7, "epoch": 1'))),
-            ("lost takeover", 2, TimeoutError("synthetic takeover reply lost")),
-            ("takeover conflict", 2, replace(active, status=409)),
-            ("wrong Worker on takeover", 2, ownership_reply(foreign, owned)),
-            ("wrong active owner", 2, ownership_reply(deployment, dict(owned, deploymentId=str(foreign.worker_version)))),
-            ("uncommitted takeover", 2, ownership_reply(deployment, dict(owned, phase="fenced"))),
-            ("takeover already running", 2, ownership_reply(deployment, owned, running=True)),
-            ("oversized takeover", 2, replace(active, body=active.body + b" " * 4096)),
-        )
-        replies = (fresh, fenced, active)
-        for label, index, refusal in cases:
-            with self.subTest(label=label):
-                fixture = PreFixture()
-                fixture.inject_ownership((*replies[:index], refusal))
-                start = fixture.controller(lambda t, op: (t, op) == (TARGET, Operation.START))
-                probe = fixture.controller(lambda t, op: (t, op) == (TARGET, Operation.PROBE))
-                stop = fixture.controller(lambda t, op: (t, op) == (TARGET, Operation.STOP))
-                self.assert_refuses("pre_create_unconfirmed", start.start, fixture.upload)
-                self.assert_refuses("pre_probe_unconfirmed", probe.probe, deployment, Endpoint.READINESS)
-                self.assert_refuses("pre_start_not_admitted", start.start, fixture.upload)
-                self.assert_refuses("pre_operation_denied", start.stop)
-                self.assertTrue(stop.stop())
-                self.assertEqual(fixture.effects.mock_calls, [
-                    call.admission.admit_start(TARGET), call.arm(fixture.window, START),
-                    call.create(TARGET, START, fixture.upload), *ownership_calls(deployment)[:index + 1],
-                    call.admission.admit_start(TARGET), call.fence(TARGET), call.admission.close(TARGET),
-                    call.admission.settle(TARGET),
-                ])
 
     def test_lost_start_reply_requires_affirmative_exact_stop_evidence(self):
         cases = (

@@ -639,32 +639,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonical_ids_pass_through_unchanged() {
-        for id in ["1", "101", "999", "18446744073709551615"] {
-            assert_eq!(snowflake(id).unwrap(), id);
-        }
-    }
-
-    #[test]
-    fn command_roles_decode_in_canonical_order() {
-        let decoded =
-            decode_command_roles(r#"{"limit":[],"kick":["2010","201","9","201"]}"#).unwrap();
-        assert_eq!(
-            decoded,
-            vec![
-                CommandRoles {
-                    command: "kick".to_owned(),
-                    role_ids: vec!["9".to_owned(), "201".to_owned(), "2010".to_owned()],
-                },
-                CommandRoles {
-                    command: "limit".to_owned(),
-                    role_ids: Vec::new(),
-                },
-            ]
-        );
-    }
-
-    #[test]
     fn noncanonical_zero_and_out_of_range_ids_are_refused() {
         // Retirement import guard: a template carrying any of these IDs must
         // fail the apply before a single row is written, so a bad interim

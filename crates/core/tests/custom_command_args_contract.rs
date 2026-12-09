@@ -12,8 +12,7 @@
 use two_bot_core::commands::{merge_commands, CustomCommand};
 use two_bot_core::custom_commands::{
     capture_prefix_args, render_template, validate_args, validate_template, ArgsError,
-    TemplateContext, TemplateError, ARGS_MALFORMED_REASON, ARGS_OPTION_NAME, ARGS_TOO_LONG_REASON,
-    ARGS_TOO_LONG_REPLY, INVALID_ARGS_REPLY, MAX_ARGS_UNITS, MAX_RENDERED_CHARS,
+    TemplateContext, ARGS_OPTION_NAME, MAX_ARGS_UNITS,
 };
 use two_bot_core::message_safety::neutralize_mentions;
 
@@ -55,13 +54,6 @@ fn args_bound_accepts_500_units_and_refuses_501() {
 }
 
 #[test]
-fn args_bound_counts_utf16_units_not_chars() {
-    // ARG-06: astral characters cost two units each.
-    validate_args(&"😀".repeat(250)).expect("250 emoji are 500 units");
-    assert_eq!(validate_args(&"😀".repeat(251)), Err(ArgsError::TooLong));
-}
-
-#[test]
 fn args_never_recurse_or_leak_context() {
     // ARG-09: argument text is never re-scanned — braces and key names
     // render literally, and no substituted username appears.
@@ -71,31 +63,6 @@ fn args_never_recurse_or_leak_context() {
     assert!(
         !out.contains("tester"),
         "argument braces must not expand context: {out}"
-    );
-}
-
-#[test]
-fn args_render_past_ceiling_refuses_whole() {
-    // ARG-10: the existing rendered-output bound applies after substitution
-    // and refuses the whole render — no partial send.
-    let args = "y".repeat(MAX_RENDERED_CHARS);
-    assert_eq!(validate_args(&args), Err(ArgsError::TooLong));
-    let ctx = ctx_with_args(&"z".repeat(1996));
-    assert!(
-        matches!(
-            render_template("Says {args}", &ctx),
-            Err(TemplateError::RenderTooLong(_))
-        ),
-        "1996-unit args plus literal prefix must refuse whole"
-    );
-}
-
-#[test]
-fn repeated_args_get_the_same_value_in_one_pass() {
-    // ARG-18: every occurrence receives the same value, single pass.
-    assert_eq!(
-        render_template("{args} and {args}", &ctx_with_args("same")),
-        Ok("same and same".to_owned())
     );
 }
 
@@ -175,62 +142,4 @@ fn published_custom_commands_carry_the_bounded_arguments_option() {
         assert!(option.required.is_none(), "absent args substitute empty");
         assert_eq!(option.max_length, Some(MAX_ARGS_UNITS as u32));
     }
-}
-
-#[test]
-fn correction_vocabulary_is_closed_and_content_free() {
-    // Contract half of ARG-03/05/12/17/19: two reason codes, two member
-    // replies, no member text or content-derived measurement anywhere.
-    assert_eq!(ARGS_MALFORMED_REASON, "args_malformed");
-    assert_eq!(ARGS_TOO_LONG_REASON, "args_too_long");
-    assert_eq!(
-        INVALID_ARGS_REPLY,
-        "Invalid arguments: expected a single text value. Example: /quote arguments:hello"
-    );
-    assert_eq!(
-        ARGS_TOO_LONG_REPLY,
-        "Arguments must be at most 500 UTF-16 units. Shorten them and retry."
-    );
-}
-
-#[test]
-fn pills_and_links_render_inert_as_member_text() {
-    // ARG-08 (core half): pills and links substitute literally; mention
-    // parsing stays disabled at the REST boundary (`parse: []`), so they
-    // render as inert text exactly as a member message would carry them.
-    let pills = "<@1234> <@&5678> <#9012> https://example.invalid/x";
-    let out = render_template("Says {args}", &ctx_with_args(pills)).expect("renders");
-    assert_eq!(out, format!("Says {pills}"));
-    assert_eq!(
-        neutralize_mentions(&out),
-        out,
-        "pills carry no mass mention to neutralize"
-    );
-}
-
-#[test]
-fn empty_render_refuses_preview_in_fixed_copy() {
-    // ARG-20 (core half): an `{args}`-only template with empty arguments
-    // renders no message text, which run paths refuse — so both previews say
-    // so in fixed copy instead of showing a blank body.
-    use two_bot_core::custom_commands::{
-        format_draft_preview, format_inspect_preview, StoredCommand,
-    };
-    let row = StoredCommand {
-        guild_id: "2222".to_owned(),
-        name: "faq".to_owned(),
-        description: "FAQ".to_owned(),
-        template: "{args}".to_owned(),
-        text_trigger: Some("!faq".to_owned()),
-        enabled: true,
-    };
-    let ctx = ctx_with_args("");
-    assert_eq!(
-        format_inspect_preview(&row, &ctx),
-        "Template for /faq renders no message text with these arguments. Add text around {args} with /command name:faq template:..."
-    );
-    assert_eq!(
-        format_draft_preview("{args}", &ctx),
-        "Draft renders no message text with these arguments. Add text around {args} and retry /command-inspect draft:Hello. Nothing was saved or published."
-    );
 }

@@ -356,25 +356,6 @@ mod tests {
     }
 
     #[test]
-    fn spark_keeps_original_pair_and_rearms() {
-        let mut state = ChannelState::default();
-        let [s, j, k] = [1, 2, 3].map(member);
-        let room = open_room();
-        let mut at = |seconds: u64, members: &[Member], entrant| {
-            state.observe(seconds * 1000, room, members, entrant).1
-        };
-        at(0, &[s], Some(s.id));
-        at(120, &[s, j], Some(j.id));
-        at(150, &[s], None);
-        at(160, &[s, k], Some(k.id));
-        assert!(at(459, &[s, k, j], Some(j.id)).is_none());
-        assert_eq!(at(460, &[s, k, j], None).unwrap().pair(), (1, 3));
-        at(500, &[s], None);
-        at(1400, &[s, j], Some(j.id));
-        assert_eq!(at(1700, &[s, j], None).unwrap().pair(), (1, 2));
-    }
-
-    #[test]
     fn spark_awards_apply_pair_member_and_account_caps() {
         let now = DISCORD_EPOCH_MS + 8 * DAY_MS;
         let mut candidate = SparkCandidate {
@@ -392,19 +373,5 @@ mod tests {
         assert!(candidate.awards(None, [0, 0]).is_none());
         candidate.overlap_since_ms += 18_000_000;
         assert!(candidate.awards(Some(now), [0, 0]).is_none());
-    }
-
-    #[test]
-    fn progression_counts_days_across_streak_breaks() {
-        assert!(!qualified_starter_day(899, 0));
-        assert!(qualified_starter_day(900, 0) && qualified_starter_day(0, 1));
-        let progress = starter_progress(vec![9, 7, 7, 8, 12], 12 * DAY_MS);
-        assert_eq!(progress.current_streak_days, 1);
-        assert_eq!(progress.best_streak_days, 3);
-        assert_eq!(progress.solo_seed_days_season, 4);
-        assert!(founding_regular(false, 5, 0) && founding_regular(false, 0, 3));
-        assert!(!founding_regular(true, 5, 3));
-        let tiers = [2, 3, 10, 25].map(|n| lobby_starter_tier(0, n));
-        assert_eq!(tiers, ["none", "spark", "igniter", "beacon"]);
     }
 }

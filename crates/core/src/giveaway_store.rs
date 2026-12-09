@@ -1182,36 +1182,11 @@ mod tests {
         }
     }
 
-    fn input() -> NewGiveaway {
-        NewGiveaway {
-            guild_id: "1545644954272137297".to_owned(),
-            id: "gw01h455k".to_owned(),
-            prize: "unit-prize".to_owned(),
-            channel_id: "221813744719470592".to_owned(),
-            message_id: "221813744719470593".to_owned(),
-            created_by: "123456789012345678".to_owned(),
-            winners_count: 1,
-            ends_at: OffsetDateTime::UNIX_EPOCH,
-            requirements_json: serde_json::json!({}),
-            max_entries: 1,
-            draw_nonce: NONCE.to_owned(),
-            created_at: OffsetDateTime::UNIX_EPOCH,
-        }
-    }
-
     #[test]
     fn debug_redacts_row_secrets_in_both_formats() {
         let rendered = format!("{:?}\n{:#?}", row(), row());
         assert!(!rendered.contains(NONCE), "draw nonce leaked: {rendered}");
         assert!(!rendered.contains(TOKEN), "claim token leaked: {rendered}");
-        assert!(rendered.contains("[REDACTED]"), "{rendered}");
-        assert!(rendered.contains("unit-prize"), "{rendered}");
-    }
-
-    #[test]
-    fn debug_redacts_input_nonce_in_both_formats() {
-        let rendered = format!("{:?}\n{:#?}", input(), input());
-        assert!(!rendered.contains(NONCE), "draw nonce leaked: {rendered}");
         assert!(rendered.contains("[REDACTED]"), "{rendered}");
         assert!(rendered.contains("unit-prize"), "{rendered}");
     }

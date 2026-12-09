@@ -20,7 +20,7 @@ is not artifact-source proof. This is the normal reference path, including for
 readers with a local checkout; it requires no local generation.
 
 Docs-only changes may deselect Rust and produce no command-reference artifact.
-Use that exact head's `ci-ok`, selector results and selected jobs as CI evidence;
+Use that exact head's `Check` run and its job results as CI evidence;
 do not generate locally to compensate. Another Rust-selected run's reference
 can be read as historical only: label it with its run/job links, PR head (if
 applicable) and checkout source SHA, not as evidence for the current head.

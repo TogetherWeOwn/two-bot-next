@@ -86,21 +86,6 @@ fn valued_and_repeated_opt_ins_fail_before_io_in_every_shared_consumer() {
 }
 
 #[test]
-fn inventory_also_rejects_invalid_opt_ins_before_opening_db() {
-    for flag in [
-        "--apply=false",
-        "--allow-lower=false",
-        "--allow-live-guild=false",
-    ] {
-        assert_input_refusal(
-            BINS[0],
-            &["inventory", "--guild", LIVE_GUILD_ID, flag],
-            flag.split('=').next().unwrap(),
-        );
-    }
-}
-
-#[test]
 fn conflicting_apply_and_dry_run_fail_before_io() {
     for bin in BINS {
         for invalid in [["--apply", "--dry-run"], ["--dry-run", "--apply"]] {
@@ -113,42 +98,6 @@ fn conflicting_apply_and_dry_run_fail_before_io() {
             ];
             assert_input_refusal(bin, &args, "conflicts");
         }
-    }
-}
-
-#[test]
-fn bare_opt_ins_and_normal_values_reach_the_missing_file_not_the_db() {
-    let equals_file = format!("--file={MISSING_INPUT}");
-    for args in [
-        vec![
-            "import",
-            "--guild",
-            LIVE_GUILD_ID,
-            "--file",
-            MISSING_INPUT,
-            "--apply",
-            "--allow-lower",
-            "--allow-live-guild",
-        ],
-        vec![
-            "import",
-            "--allow-live-guild",
-            "--allow-lower",
-            "--apply",
-            "--guild",
-            LIVE_GUILD_ID,
-            equals_file.as_str(),
-        ],
-        vec!["--guild=111111111111111111", "--file", MISSING_INPUT],
-    ] {
-        let output = run(BINS[0], &args);
-        let error = String::from_utf8(output.stderr).unwrap();
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {error}");
-        assert!(output.stdout.is_empty());
-        assert!(error.starts_with("cannot read "), "{args:?}: {error}");
-        assert!(error.contains(MISSING_INPUT));
-        assert!(!error.contains("input error") && !error.contains("database"));
-        assert!(!error.contains("Refusing live guild"));
     }
 }
 

@@ -3,7 +3,7 @@
 After Web Ember M0a and the Bot production prerequisites, use the candidate
 serving the signed verb in a protected staging window. Keep the same compiled
 revision, build ID, deploy ID and tenant. For each Worker version, use its
-verified [staging rollout receipt](staging-rollout-gate.md).
+verified staging rollout receipt.
 
 Save a trusted `plan.json` for the current reservation before collecting phase
 observations. Assign this rehearsal its own `attendance-acceptance:<fixture>`
@@ -141,7 +141,7 @@ pre-enable window. Use protected runtime evidence for deployed readiness.
 Use this evidence handoff when a separately qualified capture-only state
 precedes the protected signed-reader rehearsal. The enablement hold above
 applies. Use the existing protected release and staging recovery paths for
-runtime action. [Staging recovery](staging-rollout-gate.md#full-window-workflow-and-recovery-semantics)
+runtime action.
 
 The merged source trail covers the retained `0475` recovery fence, the
 conservative observation floor and the dormant mapped writer.

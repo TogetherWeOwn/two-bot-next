@@ -31,10 +31,6 @@ pub fn rewind_clock() {
     TRACE.with(|trace| trace.borrow_mut().clock_reads = 0);
 }
 
-pub fn set_full() {
-    TRACE.with(|trace| trace.borrow_mut().full = true);
-}
-
 fn call(name: &str) {
     TRACE.with(|trace| trace.borrow_mut().calls.push(name.into()));
 }

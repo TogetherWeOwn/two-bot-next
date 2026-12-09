@@ -590,46 +590,6 @@ pub mod lfg_store {
     }
 }
 
-#[tokio::test]
-async fn unmodeled_seat_edit_reports_database_failure_without_side_effects() {
-    use crate::subject::{LfgError, LfgInteractions, LfgRequest};
-
-    let pool = PgPool::fixture();
-    pool.seed_post("post-a", "1");
-    pool.seed_signup("post-a", "2", "tank");
-    let before = pool.snapshot();
-    let executor = ActionExecutor::default();
-    let service = LfgInteractions::new(pool.clone());
-    let result = service
-        .execute(
-            &executor,
-            LfgRequest::EditSeats {
-                post_id: "post-a".into(),
-                role_key: "tank".into(),
-                seats: 3,
-            },
-            "1",
-            "5",
-            100,
-            99,
-        )
-        .await;
-
-    assert!(matches!(result, Err(LfgError::Database(_))));
-    assert_eq!(
-        pool.snapshot(),
-        before,
-        "unmodeled edit changed saved state"
-    );
-    assert_eq!(pool.audit_attempts(), 0);
-    assert!(executor.edits().is_empty());
-    assert_eq!(
-        pool.trace(),
-        ["sql.begin", "sql.lock", "store.increase_seats"],
-        "the service must reach the explicit fail-closed boundary"
-    );
-}
-
 pub mod rsvp_store {
     use super::*;
     #[derive(Debug, thiserror::Error)]

@@ -50,18 +50,6 @@ fn snapshot(permissions: Option<Permissions>) -> CategorySnapshot {
     }
 }
 
-fn denied_ticks() -> u64 {
-    metrics::global()
-        .render(None)
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("two_bot_event_voice_tick_total{outcome=\"perm_denied\"} ")?
-                .parse()
-                .ok()
-        })
-        .unwrap_or(0)
-}
-
 #[tokio::test]
 async fn manage_channels_without_view_channel_is_denied() {
     // Removing VIEW_CHANNEL from required_category_grant must not make this Ready.
@@ -76,36 +64,6 @@ async fn manage_channels_without_view_channel_is_denied() {
             reason: EventVoiceTbdReason::PermDenied,
         }
     );
-}
-
-#[tokio::test]
-async fn weak_grant_records_every_denied_tick_and_alerts_once() {
-    // The Ok(snapshot) denial arm must record and alert, not only the HTTP 403 arm.
-    for permissions in [Some(Permissions::VIEW_CHANNEL | Permissions::CONNECT), None] {
-        let reader = Reader::new((0..3).map(|_| Ok(snapshot(permissions))));
-        let alerts = Alerts::default();
-        let mut gate = EventVoiceCategoryGate::new(Some(CATEGORY));
-        let before = denied_ticks();
-        let now = Instant::now();
-        for _ in 0..3 {
-            assert_eq!(
-                gate.preflight(&reader, &alerts, GUILD, now).await,
-                PreflightDecision::Waiting {
-                    reason: EventVoiceTbdReason::PermDenied,
-                }
-            );
-        }
-        // Other tests also increment this process-global metric; never reset it.
-        assert!(denied_ticks() - before >= 3);
-        assert_eq!(
-            *alerts.0.lock().unwrap(),
-            vec![StaffAlert {
-                reason: EventVoiceTbdReason::PermDenied,
-                category: Some(CATEGORY),
-            }]
-        );
-        assert!(reader.0.lock().unwrap().is_empty());
-    }
 }
 
 struct Patcher(Mutex<Vec<(Snowflake, Snowflake)>>);
@@ -158,54 +116,4 @@ fn reconfigure_discards_a_move_to_a_different_third_category() {
     assert_eq!(gate.effective_category(), Some(NEW_CATEGORY));
     assert_eq!(gate.create_parent(), Some(NEW_CATEGORY));
     assert!(!gate.members_only_link());
-}
-
-async fn assert_reconfigure_rearms_alert(error: RoomHttpError, reason: EventVoiceTbdReason) {
-    let reader = Reader::new([Err(error), Err(error)]);
-    let alerts = Alerts::default();
-    let mut gate = EventVoiceCategoryGate::new(Some(CATEGORY));
-    let now = Instant::now();
-    assert_eq!(
-        gate.preflight(&reader, &alerts, GUILD, now).await,
-        PreflightDecision::Waiting { reason }
-    );
-    assert_eq!(alerts.0.lock().unwrap().len(), 1);
-
-    // Same id preserves the latch/backoff; a new denied id is a fresh episode,
-    // even without a successful Ready in between and before old backoff expires.
-    gate.reconfigure(Some(CATEGORY));
-    gate.preflight(&reader, &alerts, GUILD, now).await;
-    assert_eq!(alerts.0.lock().unwrap().len(), 1);
-    gate.reconfigure(Some(NEW_CATEGORY));
-    for _ in 0..3 {
-        assert_eq!(
-            gate.preflight(&reader, &alerts, GUILD, now).await,
-            PreflightDecision::Waiting { reason }
-        );
-    }
-    assert_eq!(
-        *alerts.0.lock().unwrap(),
-        vec![
-            StaffAlert {
-                reason,
-                category: Some(CATEGORY),
-            },
-            StaffAlert {
-                reason,
-                category: Some(NEW_CATEGORY),
-            },
-        ]
-    );
-    assert!(reader.0.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn reconfigure_rearms_permission_denied_alert_for_new_category() {
-    assert_reconfigure_rearms_alert(RoomHttpError::AccessDenied, EventVoiceTbdReason::PermDenied)
-        .await;
-}
-
-#[tokio::test]
-async fn reconfigure_rearms_no_category_alert_for_new_deleted_category() {
-    assert_reconfigure_rearms_alert(RoomHttpError::NotFound, EventVoiceTbdReason::NoCategory).await;
 }

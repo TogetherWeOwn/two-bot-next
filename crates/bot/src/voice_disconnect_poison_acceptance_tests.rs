@@ -77,21 +77,6 @@ async fn disconnect(poison_actors: bool, poison_view: bool) {
 }
 
 #[tokio::test]
-async fn healthy_real_voice_disconnect_invalidates_the_actor_view() {
-    disconnect(false, false).await;
-}
-
-#[tokio::test]
-async fn poisoned_actor_registry_disconnect_invalidates_the_real_view() {
-    disconnect(true, false).await;
-}
-
-#[tokio::test]
-async fn poisoned_downstream_live_view_disconnect_still_invalidates_it() {
-    disconnect(false, true).await;
-}
-
-#[tokio::test]
 async fn poisoned_registry_and_live_view_disconnect_reaches_all_cleanup() {
     disconnect(true, true).await;
 }

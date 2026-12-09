@@ -6,6 +6,7 @@ use twilight_model::gateway::event::EventType;
 use two_bot_testsupport::TestDatabase;
 
 pub const GUILD_A: &str = "111111111111111111";
+#[allow(dead_code)]
 pub const GUILD_B: &str = "222222222222222222";
 pub const MEMBER: &str = "333333333333333333";
 

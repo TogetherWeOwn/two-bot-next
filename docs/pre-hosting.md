@@ -93,8 +93,8 @@ exact reserved pair at a time.
    Show that runner loss, delayed create and legacy keepalive cannot defeat
    the independent fence. Retain exact-scope settlement, writer revocation,
    pre-delete zero active and assigned counts or affirmative never-created
-   evidence, fresh absence and settled registry disposition before handback.
-   [Existing rollout and cleanup contract](staging-rollout-gate.md#disposable-exact-pre-rehearsal)
+   evidence, fresh absence and settled registry disposition before handback,
+   per the existing rollout and cleanup contract.
 
 Adopt a provider path only when its supported controls and authenticated
 evidence cover the full sequence. Any future caller integration requires the

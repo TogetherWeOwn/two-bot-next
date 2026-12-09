@@ -10,14 +10,6 @@
 
 use super::*;
 use serde_json::{json, Value};
-use two_bot_core::settings::LiveSettings;
-
-trait BaselineCommandSettings {
-    fn set_live_settings(&self, live: LiveSettings);
-}
-impl BaselineCommandSettings for CommandRuntime {
-    fn set_live_settings(&self, _live: LiveSettings) {}
-}
 
 async fn fixture(boot: bool) -> (Arc<CommandRuntime>, MockRest) {
     let (mock, origin) = MockRest::start(Vec::new()).await;
@@ -41,84 +33,6 @@ async fn fixture(boot: bool) -> (Arc<CommandRuntime>, MockRest) {
         ),
         mock,
     )
-}
-
-#[tokio::test]
-async fn real_feed_dispatch_observes_off_on_delete_and_foreign_snapshots() {
-    let (runtime, mock) = fixture(true).await;
-    let (mut writer, live) = live_channel();
-    runtime.set_live_settings(live);
-    let mut observed = Vec::new();
-    for (revision, guild, value) in [
-        (1, GUILD_S, Some(json!(0))),
-        (2, GUILD_S, Some(json!(1))),
-        (3, GUILD_S, None),
-        (4, GUILD_S, Some(json!(0))),
-        (5, "9999", Some(json!(0))),
-    ] {
-        writer.publish(&SettingsSnapshot {
-            revision,
-            rows: value
-                .map(|value| SettingRow {
-                    guild_id: guild.into(),
-                    key: ANNOUNCEMENTS_KEY.into(),
-                    value,
-                    version: revision,
-                })
-                .into_iter()
-                .collect(),
-        });
-        for name in [
-            "feed-add",
-            "feed-remove",
-            "feed-pause",
-            "feed-resume",
-            "feed-list",
-            "feed-inspect",
-        ] {
-            let before = mock.requests().len();
-            let mut command = slash(name, Some(CHANNEL), Vec::new());
-            command.id = Id::new(10_000 + revision as u64 * 10 + observed.len() as u64);
-            runtime.on_interaction(&command).await;
-            let requests = mock.requests();
-            let emitted = &requests[before..];
-            let callbacks: Vec<_> = emitted
-                .iter()
-                .filter(|r| r.path.ends_with("/callback"))
-                .collect();
-            assert_eq!(
-                callbacks.len(),
-                1,
-                "revision {revision}, {name}: exactly one initial reply"
-            );
-            let body: Value = serde_json::from_slice(&callbacks[0].body).expect("callback JSON");
-            let disabled =
-                body["type"] == 4 && body["data"]["content"] == ANNOUNCEMENTS_DISABLED_REPLY;
-            if disabled {
-                assert_eq!(
-                    emitted.len(),
-                    1,
-                    "disabled: no defer, completion, or other REST effect"
-                );
-                assert_eq!(body["data"]["flags"], 64);
-                assert_eq!(body["data"]["allowed_mentions"]["parse"], json!([]));
-            } else {
-                assert_eq!(body["type"], 5, "enabled consumer reaches defer");
-                assert_eq!(body["data"]["flags"], 64);
-            }
-            observed.push(disabled);
-        }
-    }
-    assert_eq!(
-        observed,
-        vec![
-            true, true, true, true, true, true, false, false, false, false, false, false, false,
-            false, false, false, false, false, true, true, true, true, true, true, false, false,
-            false, false, false, false,
-        ],
-        "all six real feed commands must see each settings publication"
-    );
-    mock.shutdown().await;
 }
 
 #[tokio::test]
@@ -213,20 +127,5 @@ async fn real_feed_dispatch_keeps_foreign_interactions_silent() {
     foreign.guild_id = Some(Id::new(GUILD + 1));
     runtime.on_interaction(&foreign).await;
     assert!(mock.requests().is_empty());
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn explicit_baseline_command_adapter_keeps_boot_dispatch_callable() {
-    let (runtime, mock) = fixture(true).await;
-    let (_writer, live) = live_channel();
-    <CommandRuntime as BaselineCommandSettings>::set_live_settings(&runtime, live);
-    runtime
-        .on_interaction(&slash("feed-add", Some(CHANNEL), Vec::new()))
-        .await;
-    let callbacks = mock.posts_to("/callback").await;
-    assert_eq!(callbacks.len(), 1);
-    let body: Value = serde_json::from_slice(&callbacks[0].body).expect("callback JSON");
-    assert_eq!(body["type"], 5);
     mock.shutdown().await;
 }

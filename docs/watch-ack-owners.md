@@ -5,7 +5,7 @@ the alerts, the read paths and the paging path; this sheet names who
 acknowledges each alert, how fast, and what happens when they do not. It
 installs no monitor, adds no alert rule, and changes no threshold.
 Threshold budgets live in
-[production-deploy.md](production-deploy.md#signal-thresholds-budgets-and-rollback-triggers)
+[production-deploy.md](production-deploy.md)
 and [cutover.md](cutover.md#48-hour-watch); when this sheet disagrees with
 those, those win and this sheet is the one to fix.
 

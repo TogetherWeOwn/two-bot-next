@@ -105,7 +105,7 @@ an action or recommendation inferred by this health probe.
 
 ```sh
 STAGING_WORKER_URL=https://two-bot-next-staging.<sub>.workers.dev \
-EXPECTED_SHA=<deployed commit SHA from the deploy-staging receipt> \
+EXPECTED_SHA=<deployed commit SHA from the staging deploy receipt> \
   python3 scripts/staging_health_contract_probe.py [--evidence FILE]
 ```
 

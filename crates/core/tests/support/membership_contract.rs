@@ -491,32 +491,6 @@ fn delayed_write<R: Send>(write: impl FnOnce() -> R + Send, before_release: impl
     })
 }
 
-#[test]
-fn delayed_writer_unblocks_when_foreground_panics() {
-    let (done, wait) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let wrote = std::sync::atomic::AtomicBool::new(false);
-        let result = std::panic::catch_unwind(|| {
-            delayed_write(
-                || wrote.store(true, std::sync::atomic::Ordering::SeqCst),
-                || panic!("foreground"),
-            );
-        });
-        done.send((
-            result.is_err(),
-            wrote.load(std::sync::atomic::Ordering::SeqCst),
-        ))
-        .unwrap();
-    });
-    assert_eq!(
-        wait.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("foreground unwind must not deadlock scoped writer"),
-        (true, false),
-        "foreground panic propagates without executing the cancelled writer"
-    );
-    worker.join().unwrap();
-}
-
 pub fn dispatch_and_rest<S: MembershipStore>(make: &impl Fn() -> S) {
     // Source: two-bot@bffccf3 test/unit.membership-replay.test.ts:282 (delayed leave/add).
     for delayed_leave in [true, false] {

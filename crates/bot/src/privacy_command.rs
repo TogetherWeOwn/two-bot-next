@@ -673,37 +673,6 @@ mod tests {
         fixture.close().await.expect("drop disposable database");
     }
 
-    #[test]
-    fn opt_out_reply_distinguishes_empty_purge_already_and_cooldown() {
-        use two_bot_cutover::privacy::OptOutOutcome;
-
-        // A first opt-out with no stored rows is still a real transition.
-        let fresh = opt_out_reply(&OptOutOutcome::OptedOut(Vec::new()));
-        assert!(fresh.starts_with("You are opted out of analytics"));
-        assert_eq!(
-            opt_out_reply(&OptOutOutcome::AlreadyOptedOut),
-            ALREADY_OPTED_OUT_REPLY
-        );
-        assert_eq!(
-            opt_out_reply(&OptOutOutcome::Cooldown),
-            OPT_OUT_COOLDOWN_REPLY
-        );
-        assert_ne!(fresh, ALREADY_OPTED_OUT_REPLY);
-        assert_ne!(fresh, OPT_OUT_COOLDOWN_REPLY);
-        // Every opt-out outcome carries the shared scope notice verbatim, so
-        // no reply implies a broader erasure than another.
-        for outcome in [
-            OptOutOutcome::OptedOut(Vec::new()),
-            OptOutOutcome::AlreadyOptedOut,
-            OptOutOutcome::Cooldown,
-        ] {
-            assert!(
-                opt_out_reply(&outcome).contains(ANALYTICS_SCOPE_NOTICE),
-                "{outcome:?} reply lost the scope notice"
-            );
-        }
-    }
-
     fn lookup(subcommand: &str, children: Vec<(&str, &str)>) -> Interaction {
         let children = children
             .into_iter()

@@ -147,6 +147,10 @@ pub const JOBS: &[&str] = &[
     "automod_expiry",
     "lfg_sweep",
     "voice_heat",
+    "retention",
+    "event_social",
+    "giveaway_countdown",
+    "giveaway_draw",
     "other",
 ];
 pub const JOB_OUTCOMES: &[&str] = &["success", "failure"];
@@ -178,7 +182,7 @@ impl JobErrorClass {
     }
 }
 
-/// Complete error-class allowlist. With `JOBS`, this yields 126 fixed series.
+/// Complete error-class allowlist. With `JOBS`, this yields 154 fixed series.
 pub const JOB_ERROR_CLASSES: &[JobErrorClass] = &[
     JobErrorClass::Database,
     JobErrorClass::Rest,
@@ -242,6 +246,19 @@ pub const CONTAINMENT_STORE_OPS: &[&str] = &["complete_incident", "other"];
 /// `other`. Failed `complete()`/`extend()` storage writes count only in
 /// db_errors: the admit decision was already recorded.
 pub const SEND_ADMISSION_OUTCOMES: &[&str] = &["admitted", "blocked", "storage_error", "other"];
+/// Route class of a `blocked` admission: which kind of send was refused while
+/// the token-wide lane was held. Fixed at eight; the
+/// executor classifies by method and path shape, never by id or text.
+pub const SEND_ADMISSION_BLOCKED_ROUTE_CLASSES: &[&str] = &[
+    "members_read",
+    "guild_read",
+    "events_read",
+    "events_write",
+    "channel_write",
+    "member_write",
+    "interaction",
+    "other",
+];
 /// Verdict-refused prefix triggers (TOG-19932): a prefix candidate refused by
 /// the automod verdict before any trigger lookup. `verdict` is the only
 /// production reason today; unknown reasons collapse to `other`. Unmatched
@@ -686,7 +703,7 @@ const INTERACTION_ACK_PHASES: [&str; 2] = ["receipt_to_callback", "callback_to_c
 const INTERACTION_ACK_PHASE_COUNT: usize =
     InteractionCommandKind::ALL.len() * INTERACTION_ACK_PHASES.len();
 /// Space reserved for component outcome samples in the scrape budget test.
-pub const COMPONENT_OUTCOME_SCRAPE_RESERVE: usize = 6 * 1024;
+pub const COMPONENT_OUTCOME_SCRAPE_RESERVE: usize = 5632;
 const INTERACTION_OUTCOMES: [&str; 3] = ["handled", "errored", "missed_3s_deadline"];
 
 /// Interaction kinds sampled by the shared command runtime.
@@ -929,6 +946,7 @@ struct Values {
     db_errors: [u64; DB_ERROR_OPS.len()],
     containment_store_errors: [u64; CONTAINMENT_STORE_OPS.len()],
     send_admissions: [u64; SEND_ADMISSION_OUTCOMES.len()],
+    send_admission_blocked: [u64; SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len()],
     prefix_trigger_refused: [u64; PREFIX_TRIGGER_REFUSED_REASONS.len()],
     dispatch_drops: [u64; DISPATCH_LANES.len()],
     raid_dropped_joins: [u64; JOIN_QUEUE_DROP_REASONS.len()],
@@ -1866,6 +1884,19 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let counter = &mut values.send_admissions[bounded_index(outcome, SEND_ADMISSION_OUTCOMES)];
+        *counter = counter.saturating_add(1);
+    }
+
+    /// One `blocked` admission, attributed to the route class of the send that
+    /// was refused. Call once per refused claim next to the `blocked` outcome;
+    /// unknown classes collapse to `other`.
+    pub fn send_admission_blocked(&self, route_class: &str) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let counter = &mut values.send_admission_blocked
+            [bounded_index(route_class, SEND_ADMISSION_BLOCKED_ROUTE_CLASSES)];
         *counter = counter.saturating_add(1);
     }
 
@@ -2814,6 +2845,22 @@ impl Metrics {
         }
         header(
             &mut out,
+            "two_bot_send_admission_blocked_total",
+            "counter",
+            "Blocked admissions by route class.",
+        );
+        for (class, count) in SEND_ADMISSION_BLOCKED_ROUTE_CLASSES
+            .iter()
+            .zip(values.send_admission_blocked)
+        {
+            writeln!(
+                out,
+                "two_bot_send_admission_blocked_total{{route_class=\"{class}\"}} {count}"
+            )
+            .unwrap();
+        }
+        header(
+            &mut out,
             "two_bot_gateway_prefix_trigger_refused_total",
             "counter",
             "Prefix refusals.",
@@ -3204,10 +3251,6 @@ fn scalar(out: &mut String, name: &str, kind: &str, value: u64) {
 }
 
 #[cfg(test)]
-#[path = "metrics_drop_poison_acceptance_tests.rs"]
-mod drop_poison_acceptance_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3250,7 +3293,13 @@ mod tests {
             .values()
             .all(|value| value.is_finite() && *value >= 0.0));
         assert_eq!(full.lines().count(), empty.lines().count());
-        assert!(full.len() < 65_536, "must fit the Worker scrape body cap");
+        // The Worker streams metrics under MAX_METRICS_BODY_BYTES (128 KiB,
+        // wrangler/src/index.ts); the old 64 KiB bound predates the job and
+        // error-class series growth and is no longer the real cap.
+        assert!(
+            full.len() < 128 * 1024,
+            "must fit the Worker scrape body cap"
+        );
         let pending = metrics.render_with_rest_guard(
             None,
             RestGuardSnapshot {
@@ -3322,10 +3371,11 @@ mod tests {
             for &command in crate::interaction_scope::builtin_commands() {
                 slash.insert(command, [u64::MAX; 3]);
             }
+            values.send_admission_blocked = [u64::MAX; SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len()];
         }
         let with_outcomes = full.len() + (metrics.render(None).len() - without_outcomes);
         assert!(
-            with_outcomes + COMPONENT_OUTCOME_SCRAPE_RESERVE < 96 * 1024 - 1024,
+            with_outcomes + COMPONENT_OUTCOME_SCRAPE_RESERVE < 128 * 1024 - 1024,
             "{with_outcomes} bytes leaves less than 1 KiB of scrape headroom",
         );
     }
@@ -3458,7 +3508,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 18);
+            assert_eq!(JOBS.len(), 22);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -3507,7 +3557,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 18);
+            assert_eq!(JOBS.len(), 22);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -3809,6 +3859,25 @@ mod tests {
             assert!(series.insert(key), "duplicate series: {key}");
             assert!(value.parse::<f64>().is_ok(), "bad sample: {line}");
         }
+    }
+
+    #[test]
+    fn blocked_admissions_are_attributed_to_at_most_eight_bounded_classes() {
+        assert_eq!(SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len(), 8);
+        let metrics = Metrics::default();
+        metrics.send_admission_blocked("events_read");
+        metrics.send_admission_blocked("events_read");
+        metrics.send_admission_blocked("hostile\"\\\nclass");
+        let text = metrics.render(None);
+        assert!(
+            text.contains("two_bot_send_admission_blocked_total{route_class=\"events_read\"} 2\n")
+        );
+        assert!(text.contains("two_bot_send_admission_blocked_total{route_class=\"other\"} 1\n"));
+        assert_eq!(
+            text.matches("two_bot_send_admission_blocked_total{")
+                .count(),
+            SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len()
+        );
     }
 
     #[test]

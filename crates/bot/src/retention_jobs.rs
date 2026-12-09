@@ -108,23 +108,6 @@ fn expiry_cursor_set(pool: &PgPool, last_visited: &str) {
         .unwrap_or_default();
 }
 
-/// Test-only cursor controls: focused regression tests reset to a
-/// deterministic start and read back the cursor to prove a cancelled pass
-/// still advanced past the last attempted guild. Keyed by database like the
-/// pass itself, so resetting clears every database's cursor.
-#[cfg(test)]
-pub(crate) fn reset_aggregate_expiry_cursor_for_tests() {
-    AGGREGATE_EXPIRY_CURSOR
-        .lock()
-        .map(|mut guard| guard.clear())
-        .unwrap_or_default();
-}
-
-#[cfg(test)]
-pub(crate) fn aggregate_expiry_cursor_for_tests(pool: &PgPool) -> Option<String> {
-    expiry_cursor_get(pool)
-}
-
 /// Parse the [`MODE_SETTING`] value. Missing means an active dry run (never
 /// destructive); `off` parks the job; anything else but the exact `dry-run`
 /// and `execute` literals is a configuration refusal that also parks.

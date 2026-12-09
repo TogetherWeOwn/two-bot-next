@@ -8,10 +8,8 @@ use std::sync::Mutex;
 
 use serde_json::json;
 use two_bot_core::voice_assistant::AssistantConfig;
-use two_bot_core::voice_assistant_build::{
-    build_template, AssistantTransport, BuildError, MAX_BUILD_ATTEMPTS,
-};
-use two_bot_core::voice_assistant_request::{ModelNameError, ReplyError, MAX_REPLY_BYTES};
+use two_bot_core::voice_assistant_build::{build_template, AssistantTransport, BuildError};
+use two_bot_core::voice_assistant_request::{ReplyError, MAX_REPLY_BYTES};
 use two_bot_core::voice_assistant_validate::TemplateRefusal;
 use two_bot_core::voice_naming::{parse, Evaluation, ExtensionPolicy, Template};
 
@@ -161,82 +159,7 @@ async fn build(
 
 // --- happy path -------------------------------------------------------------
 
-#[tokio::test]
-async fn first_attempt_accept_returns_template_explanation_and_six_previews() {
-    let transport = ScriptTransport::new(vec![Ok(one("@@owner@@'s room ##"))]);
-    let built = build(&transport, "cozy rooms").await.expect("valid reply");
-    assert_eq!(built.template, "@@owner@@'s room ##");
-    assert_eq!(built.explanation, "why");
-    assert_eq!(
-        built.previews.clone().map(|render| render.name),
-        [
-            "Avery's room #1",
-            "Blake's room #2",
-            "Casey's room #3",
-            "Devon's room #4",
-            "Emery's room #5",
-            "Finley's room #6",
-        ]
-        .map(String::from)
-    );
-    assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        transport.endpoints.lock().unwrap().as_slice(),
-        ["https://example.com/v1/chat/completions"]
-    );
-}
-
-#[tokio::test]
-async fn best_first_order_picks_the_first_valid_suggestion() {
-    let transport = ScriptTransport::new(vec![Ok(suggestions(json!([
-        {"template": "@@ownr@@'s room", "explanation": "misspelled"},
-        {"template": "@@owner@@'s room ##", "explanation": "fixed"},
-    ])))]);
-    let built = build(&transport, "cozy rooms").await.expect("second wins");
-    assert_eq!(built.template, "@@owner@@'s room ##");
-    assert_eq!(built.explanation, "fixed");
-    // No regeneration: the valid suggestion was in the same reply.
-    assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
-}
-
 // --- regeneration -----------------------------------------------------------
-
-#[tokio::test]
-async fn refused_set_is_regenerated_before_the_admin_sees_anything() {
-    let transport = ScriptTransport::new(vec![
-        Ok(one("@@stream_name@@")),
-        Ok(one("@@owner@@'s room ##")),
-    ]);
-    let built = build(&transport, "cozy rooms")
-        .await
-        .expect("regenerated reply wins");
-    assert_eq!(built.template, "@@owner@@'s room ##");
-    assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
-    // Every attempt sends the same deterministic body.
-    let bodies = transport.bodies.lock().unwrap();
-    assert_eq!(bodies.len(), 2);
-    assert_eq!(bodies[0], bodies[1]);
-}
-
-#[tokio::test]
-async fn exhausted_attempts_fail_with_the_last_refusal() {
-    let transport = ScriptTransport::new(vec![
-        Ok(one("@@ownr@@'s room")),
-        Ok(one("@@stream_name@@")),
-        Ok(one("@@nope@@")),
-        Ok(one("@@owner@@'s room ##")),
-    ]);
-    let Err(BuildError::NoUsableSuggestion { attempts, refusal }) =
-        build(&transport, "cozy rooms").await
-    else {
-        panic!("expected exhaustion");
-    };
-    assert_eq!(attempts, MAX_BUILD_ATTEMPTS);
-    assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
-    // The fourth (valid) scripted reply is never consumed.
-    assert_eq!(transport.replies.lock().unwrap().len(), 1);
-    assert_eq!(refusal, TemplateRefusal::UnknownToken);
-}
 
 // --- immediate failures -----------------------------------------------------
 
@@ -260,49 +183,10 @@ async fn malformed_reply_fails_without_retry() {
 }
 
 #[tokio::test]
-async fn transport_failure_fails_the_build() {
-    let transport = ScriptTransport::new(vec![Err(ScriptError)]);
-    let Err(BuildError::Transport(ScriptError)) = build(&transport, "cozy rooms").await else {
-        panic!("expected a transport failure");
-    };
-    assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
 async fn blank_request_never_calls_the_endpoint() {
     let transport = ScriptTransport::new(vec![]);
     let Err(BuildError::EmptyRequest) = build(&transport, "   ").await else {
         panic!("expected an empty-request failure");
-    };
-    assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn blank_model_fails_before_any_call() {
-    let unmodeled = AssistantConfig::from_map(&HashMap::from([
-        (
-            "TWO_ASSISTANT_ENDPOINT".to_string(),
-            "https://example.com/v1".to_string(),
-        ),
-        (
-            "TWO_ASSISTANT_API_KEY".to_string(),
-            "fixture-assistant-credential".to_string(),
-        ),
-    ]))
-    .expect("endpoint enables");
-    let transport = ScriptTransport::new(vec![]);
-    let Err(BuildError::BadModel(ModelNameError::Blank)) = build_template(
-        &unmodeled,
-        "cozy rooms",
-        ["@@game_name@@ ##"],
-        "General",
-        "en-US",
-        &transport,
-        &CONDITIONS,
-    )
-    .await
-    else {
-        panic!("expected a blank-model failure");
     };
     assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
 }

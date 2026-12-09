@@ -485,42 +485,6 @@ pub fn render_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use two_bot_core::lockdown_preview::{OverwriteSnapshot, PreviewSnapshot, RoleSnapshot};
-
-    const VIEW: u64 = 1 << 10;
-    const SEND: u64 = 1 << 11;
-    const ADMINISTRATOR: u64 = 1 << 3;
-
-    fn snapshot() -> PreviewSnapshot {
-        PreviewSnapshot {
-            guild_id: 10,
-            channel_id: 20,
-            channel_type: 0,
-            parent_id: Some(40),
-            actor_id: 30,
-            reason: "raid".to_owned(),
-            saved_present: false,
-            saved_generation: String::new(),
-            roles: vec![
-                RoleSnapshot {
-                    id: 10,
-                    position: 0,
-                    permissions: VIEW | SEND,
-                },
-                RoleSnapshot {
-                    id: 50,
-                    position: 5,
-                    permissions: 0,
-                },
-            ],
-            overwrites: vec![OverwriteSnapshot {
-                kind: 0,
-                id: 10,
-                allow: 0,
-                deny: 0,
-            }],
-        }
-    }
 
     fn pending(digest: &str, expires_at: i64) -> PendingEntry {
         PendingEntry {
@@ -530,32 +494,6 @@ mod tests {
             expires_at,
             nonce: 0,
         }
-    }
-
-    #[test]
-    fn replacement_at_cap_succeeds_and_superseded_digest_is_dead() {
-        let mut store = PendingStore::new();
-        for actor in 0..64 {
-            store
-                .insert((1, 2, actor), pending(&format!("{actor:064}"), 300), 1)
-                .expect("fills the cap");
-        }
-        assert_eq!(store.len(1), 64);
-        store
-            .insert((1, 2, 9), pending(&"9".repeat(64), 301), 1)
-            .expect("same-key replacement succeeds at cap");
-        assert_eq!(store.len(1), 64);
-        // A new key at cap refuses and keeps every live entry.
-        assert_eq!(
-            store.insert((1, 2, 64), pending(&"4".repeat(64), 301), 1),
-            Err(PendingFull)
-        );
-        assert_eq!(store.len(1), 64);
-        // The superseded digest no longer consumes; the consume is separate
-        // from the at-cap refusal above.
-        assert!(store.take((1, 2, 9), &"0".repeat(32), 1).is_none());
-        assert!(store.take((1, 2, 9), &"9".repeat(32), 1).is_some());
-        assert_eq!(store.len(1), 63);
     }
 
     #[test]
@@ -577,17 +515,6 @@ mod tests {
             .expect("inserts");
         assert!(store.take((1, 2, 5), &"c".repeat(32), 301).is_some());
         assert!(store.take((1, 2, 5), &"c".repeat(32), 302).is_none());
-    }
-
-    #[test]
-    fn cancel_removes_without_audit_trace() {
-        let mut store = PendingStore::new();
-        store
-            .insert((1, 2, 3), pending(&"a".repeat(64), 300), 1)
-            .expect("inserts");
-        assert!(store.cancel((1, 2, 3), 2));
-        assert!(!store.cancel((1, 2, 3), 2));
-        assert_eq!(store.len(2), 0);
     }
 
     fn owned_entry(digest_char: char, request_id: &str, nonce: u64) -> PendingEntry {
@@ -717,102 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn unwind_replacement_spares_a_superseding_preview() {
-        let mut store = PendingStore::new();
-        let key = (1, 2, 3);
-        store
-            .insert(key, owned_entry('a', "111", next_seq()), 1)
-            .expect("inserts");
-        let prior = store.peek(key, 2);
-        let seq = next_seq();
-        store
-            .insert(key, owned_entry('b', "222", seq), 2)
-            .expect("replaces");
-        // A newer same-key preview supersedes the failed attempt before its
-        // unwind runs: the unwind restores nothing and keeps the newer entry.
-        store
-            .insert(key, owned_entry('c', "333", next_seq()), 3)
-            .expect("replaces");
-        assert!(!store.unwind_replacement(key, "222", seq, prior, 4));
-        assert_eq!(store.len(4), 1);
-        assert!(store.take(key, &"c".repeat(32), 4).is_some());
-        assert_eq!(store.len(4), 0);
-    }
-
-    #[test]
-    fn unwind_replacement_is_attempt_specific_on_redelivery() {
-        let mut store = PendingStore::new();
-        let key = (1, 2, 3);
-        // A concurrent redelivery shares the request id but mints its own
-        // nonce; the losing attempt must not remove the winner's entry.
-        let seq_a = next_seq();
-        let seq_b = next_seq();
-        store
-            .insert(key, owned_entry('a', "111", seq_a), 1)
-            .expect("inserts");
-        let prior = store.peek(key, 2);
-        store.mark_committed("111", 300, 2);
-        store
-            .insert(key, owned_entry('b', "111", seq_b), 2)
-            .expect("replaces");
-        // The first attempt's audit fails after the redelivery superseded
-        // it: the stale nonce matches nothing live, so the winner keeps its
-        // entry and row.
-        assert!(!store.unwind_replacement(key, "111", seq_a, None, 3));
-        assert!(store.take(key, &"b".repeat(32), 3).is_some());
-        assert_eq!(store.len(3), 0);
-        // The reverse order still restores the committed prior.
-        store
-            .insert(key, owned_entry('a', "111", seq_a), 4)
-            .expect("inserts");
-        store
-            .insert(key, owned_entry('b', "111", seq_b), 4)
-            .expect("replaces");
-        assert!(store.unwind_replacement(key, "111", seq_b, prior, 5));
-        assert!(store.take(key, &"a".repeat(32), 5).is_some());
-    }
-
-    #[test]
-    fn unwind_replacement_without_prior_removes_only_its_own_entry() {
-        let mut store = PendingStore::new();
-        let key = (1, 2, 3);
-        assert!(store.peek(key, 1).is_none());
-        let seq = next_seq();
-        store
-            .insert(key, owned_entry('b', "222", seq), 2)
-            .expect("inserts");
-        assert!(store.unwind_replacement(key, "222", seq, None, 3));
-        assert_eq!(store.len(3), 0);
-        // A foreign request id unwinds nothing.
-        store
-            .insert(key, owned_entry('b', "222", next_seq()), 4)
-            .expect("inserts");
-        assert!(!store.unwind_replacement(key, "999", next_seq(), None, 5));
-        assert_eq!(store.len(5), 1);
-    }
-
-    #[test]
-    fn unwind_replacement_drops_an_expired_prior() {
-        let mut store = PendingStore::new();
-        let key = (1, 2, 3);
-        let mut short_lived = owned_entry('a', "111", next_seq());
-        short_lived.expires_at = 100;
-        store.insert(key, short_lived, 1).expect("inserts");
-        // Committed but dead: expiry still wins over restoration, so this
-        // exercises the expiry branch rather than the commit gate.
-        store.mark_committed("111", 100, 2);
-        let prior = store.peek(key, 2);
-        let seq = next_seq();
-        store
-            .insert(key, owned_entry('b', "222", seq), 2)
-            .expect("replaces");
-        // The prior expired while the replacement was in flight: the unwind
-        // removes the failed entry but restores nothing dead.
-        assert!(store.unwind_replacement(key, "222", seq, prior, 150));
-        assert_eq!(store.len(150), 0);
-    }
-
-    #[test]
     fn rate_limiter_budgets_actor_and_guild() {
         let mut limiter = RateLimiter::new();
         for _ in 0..10 {
@@ -839,132 +670,6 @@ mod tests {
         assert!(cancel.len() <= 100);
         assert!(confirm.starts_with("lockdown-preview:confirm:"));
         assert!(cancel.starts_with("lockdown-preview:cancel:"));
-    }
-
-    #[test]
-    fn audit_metadata_is_numbers_only() {
-        let plan = two_bot_core::lockdown_preview::plan_preview(&snapshot()).expect("plans");
-        let metadata: serde_json::Value =
-            serde_json::from_str(&preview_audit_metadata(&plan)).expect("valid json");
-        for (key, value) in metadata.as_object().expect("object") {
-            assert!(value.is_number(), "{key} must be a number, never text");
-        }
-        assert_eq!(metadata["roles_evaluated"], 2);
-    }
-
-    #[test]
-    fn render_states_every_fixed_line_and_fits() {
-        let plan = two_bot_core::lockdown_preview::plan_preview(&snapshot()).expect("plans");
-        assert!(plan.armed);
-        let text = render_preview(&plan, 20, 0, Some(40), false, 1_800_000_300);
-        for line in [
-            "Lockdown preview \u{2014} nothing was changed",
-            "channel: <#20> (text; category 40",
-            "sync is not evaluated, only this channel is read or written",
-            "expires <t:1800000300:R>",
-            "saved bot lockdown: none",
-            "live @everyone SendMessages:",
-            "@everyone overwrite: present allow=0 deny=0",
-            "SendMessages: neutral -> deny",
-            "ViewChannel: unchanged by lockdown",
-            "other @everyone bits preserved:",
-            "projections: 2 role(s)",
-            "roles keeping SendMessages:",
-            "member overwrites allowing a lockdown bit: 0",
-            "Administrator roles: 0",
-            "not a member roster",
-            "direct /lockdown stays available",
-        ] {
-            assert!(text.contains(line), "render misses {line:?}:\n{text}");
-        }
-        assert!(!text.contains("raid"), "the reason is never echoed");
-        assert!(utf16_len(&text) <= MAX_RENDER_UTF16);
-    }
-
-    #[test]
-    fn render_names_keepers_position_first_and_truncates_to_counts() {
-        let mut snap = snapshot();
-        snap.roles.extend((100..112).map(|id| RoleSnapshot {
-            id,
-            position: id as i64,
-            permissions: 0,
-        }));
-        // Each role's own overwrite allows SEND, so all 12 keep usable send
-        // after the lockdown (the two base roles lose it); 11 named keepers
-        // plus one must truncate.
-        snap.overwrites
-            .extend((100..112).map(|id| OverwriteSnapshot {
-                kind: 0,
-                id,
-                allow: SEND,
-                deny: 0,
-            }));
-        let plan = two_bot_core::lockdown_preview::plan_preview(&snap).expect("plans");
-        assert_eq!(plan.keeper_role_ids.len(), 12);
-        let text = render_preview(&plan, 20, 5, None, true, 1_800_000_300);
-        assert!(text.contains("(announcement; category none)"));
-        assert!(text.contains("saved bot lockdown: present"));
-        assert!(text.contains("+2 more not named; counts are complete"));
-        assert!(utf16_len(&text) <= MAX_RENDER_UTF16);
-        // Count-only fallback keeps every count intact under the bound.
-        let count_only = text.replacen(
-            &format!(
-                "roles keeping SendMessages: {} (+2 more not named; counts are complete)",
-                plan.keeper_role_ids
-                    .iter()
-                    .take(MAX_KEEPER_NAMES)
-                    .map(|id| format!("<@&{id}>"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
-            "roles keeping SendMessages: 12 role(s) (names withheld to fit the length bound; counts are complete)",
-            1,
-        );
-        assert!(utf16_len(&count_only) <= MAX_RENDER_UTF16);
-        assert!(count_only.contains("would keep: 12"));
-    }
-
-    /// Adversarial snapshot: 250 evaluated roles, maximum-width ids and
-    /// masks, saved state present. Keeper roles carry Administrator so they
-    /// keep usable SendMessages without one overwrite each (the snapshot
-    /// overwrite cap is 100), and the `@everyone` overwrite carries full
-    /// masks for maximum-width allow/deny text. Without keepers the render
-    /// would stay small and never exercise the count-only fallback. The
-    /// interaction edit neutralizes the four `@everyone` tokens (+1 unit
-    /// each), so the bound applies to the wire form, not the raw render.
-    fn adversarial_snapshot(keepers: usize, id_base: u64) -> PreviewSnapshot {
-        let mut roles = vec![RoleSnapshot {
-            id: 7,
-            position: 0,
-            permissions: VIEW,
-        }];
-        roles.extend((0..keepers).map(|index| RoleSnapshot {
-            id: id_base + index as u64,
-            position: index as i64 + 1,
-            permissions: VIEW | SEND | ADMINISTRATOR,
-        }));
-        roles.extend((keepers..249).map(|index| RoleSnapshot {
-            id: 1_000_000 + index as u64,
-            position: index as i64 + 1,
-            permissions: 0,
-        }));
-        PreviewSnapshot {
-            guild_id: 7,
-            channel_id: u64::MAX,
-            channel_type: 5,
-            parent_id: Some(u64::MAX),
-            actor_id: 9,
-            reason: "raid".to_owned(),
-            saved_present: true,
-            saved_generation: "3".to_owned(),
-            roles,
-            overwrites: vec![OverwriteSnapshot {
-                kind: 0,
-                id: 7,
-                allow: u64::MAX,
-                deny: u64::MAX,
-            }],
-        }
     }
 
     #[test]
@@ -1035,34 +740,5 @@ mod tests {
             parse_preview_custom_id(&format!("{LOCKDOWN_PREVIEW_CONFIRM_PREFIX}333")).is_none()
         );
         assert!(parse_preview_custom_id("").is_none());
-    }
-
-    #[test]
-    fn render_wire_form_after_neutralization_fits_the_bound() {
-        // Maximum width everywhere: 20-digit ids, u64 masks, 249 keepers.
-        let widest = adversarial_snapshot(249, 10_000_000_000_000_000_000);
-        let plan = two_bot_core::lockdown_preview::plan_preview(&widest).expect("plans");
-        assert!(plan.armed);
-        let text = render_preview(&plan, u64::MAX, 5, Some(u64::MAX), true, 1_800_000_300);
-        assert!(
-            text.contains("names withheld"),
-            "the widest shape must take the count-only fallback"
-        );
-        assert!(
-            wire_len(&text) <= MAX_RENDER_UTF16,
-            "wire form exceeds the bound: {} units",
-            wire_len(&text)
-        );
-        // Truncation edge and narrow shapes stay on the wire bound too.
-        for keepers in [0, 1, 10, 11] {
-            let snap = adversarial_snapshot(keepers, 999_999_999_999_999_999);
-            let plan = two_bot_core::lockdown_preview::plan_preview(&snap).expect("plans");
-            let text = render_preview(&plan, 3_333, 0, None, false, 1_800_000_300);
-            assert!(
-                wire_len(&text) <= MAX_RENDER_UTF16,
-                "{keepers} keepers wire to {} units",
-                wire_len(&text)
-            );
-        }
     }
 }

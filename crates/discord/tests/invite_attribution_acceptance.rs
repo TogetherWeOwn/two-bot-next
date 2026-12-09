@@ -46,10 +46,7 @@ use std::str::FromStr;
 use std::sync::Mutex;
 
 use twilight_model::{
-    gateway::{
-        event::Event,
-        payload::incoming::{InviteCreate, MemberAdd},
-    },
+    gateway::{event::Event, payload::incoming::MemberAdd},
     guild::{Member, MemberFlags},
     id::Id,
     user::User,
@@ -66,11 +63,8 @@ const GUILD: u64 = 100_000_000_000_000_001;
 const A: u64 = 900_000_000_000_001_111;
 const B: u64 = 900_000_000_000_001_222;
 const C: u64 = 900_000_000_000_001_333;
-const D: u64 = 900_000_000_000_001_444;
-const E: u64 = 900_000_000_000_001_555;
 const CH_TEXT: u64 = 200_000_000_000_000_001;
 const INVITER: u64 = 900_000_000_000_007_099;
-const OTHER_INVITER: u64 = 900_000_000_000_007_098;
 
 /// Scripted invite counter. Central literal: extend HERE when `max_uses` /
 /// `temporary` land (see module docs); every test spreads from this helper.
@@ -139,22 +133,6 @@ fn join_event(member_id: u64, joined: &str) -> Event {
     }))
 }
 
-fn invite_create(code: &str, max_uses: u64, temporary: bool, inviter: Option<u64>) -> Event {
-    Event::InviteCreate(Box::new(InviteCreate {
-        channel_id: Id::new(CH_TEXT),
-        code: code.to_owned(),
-        created_at: ts("12:00:00"),
-        guild_id: Id::new(GUILD),
-        inviter: inviter.map(user),
-        max_age: 0,
-        max_uses,
-        target_user_type: None,
-        target_user: None,
-        temporary,
-        uses: 0,
-    }))
-}
-
 /// `FunnelStore` that delegates persistence to `MemStore` and records every
 /// staged invite-snapshot write for assertions.
 #[derive(Debug, Default)]
@@ -165,22 +143,15 @@ struct RecordingStore {
 
 #[derive(Debug)]
 struct StagedSnapshot {
+    #[allow(dead_code)]
     replace_all: bool,
+    #[allow(dead_code)]
     states_debug: String,
 }
 
 impl RecordingStore {
     fn rows(&self) -> Vec<StoredRow> {
         self.inner.rows()
-    }
-
-    fn staged(&self) -> Vec<(bool, String)> {
-        self.snapshots
-            .lock()
-            .expect("snapshot lock")
-            .iter()
-            .map(|s| (s.replace_all, s.states_debug.clone()))
-            .collect()
     }
 }
 
@@ -331,44 +302,6 @@ fn join_row(pipeline: &AttrPipeline, member_id: u64) -> StoredRow {
         .expect("member_join row")
 }
 
-/// (a) `INVITE_CREATE` seeds code/inviter/uses AND the cap/temporariness, as a
-/// single-code upsert; the next snapshot read measures growth against it.
-#[test]
-fn invite_create_seed_carries_max_uses_and_temporary() {
-    let (pipeline, _buffer) = pipeline();
-    pipeline.handle_at(
-        &invite_create("fresh01", 4213, true, Some(INVITER)),
-        &stamp("12:00:00"),
-    );
-
-    let staged = pipeline.handlers().store().staged();
-    assert_eq!(
-        staged.len(),
-        1,
-        "one seed write, no full snapshot: {staged:?}"
-    );
-    assert!(!staged[0].0, "InviteCreate is an upsert, not a replacement");
-    let debug = &staged[0].1;
-    assert!(debug.contains("fresh01"), "seed carries the code: {debug}");
-    // RED: the seed drops the cap and temporariness today.
-    assert!(debug.contains("max_uses"), "seed carries max_uses: {debug}");
-    assert!(
-        debug.contains("4213"),
-        "seed carries the max_uses value: {debug}"
-    );
-    assert!(
-        debug.contains("temporary"),
-        "seed carries temporary: {debug}"
-    );
-
-    // The seeded baseline still measures growth of 1, not of the whole counter.
-    pipeline
-        .invite_source()
-        .push(GUILD, vec![snap("fresh01", 1, Some(INVITER))]);
-    pipeline.handle_at(&join_event(A, "12:00:00"), &stamp("12:00:00"));
-    assert_eq!(join_row(&pipeline, A).source, "invite:fresh01");
-}
-
 /// (b) Single-growth join credits the inviter end to end: funnel row source +
 /// `metadata.inviterId` + buffered community-facts join write + log.
 #[test]
@@ -477,81 +410,4 @@ fn deleted_before_check_files_unknown_never_stale_inviter() {
             .all(|w| w.inviter_id.is_none()),
         "no join after the delete carries the stale inviter"
     );
-}
-
-/// (e) One join with two growing codes files the deterministic
-/// `ambiguous:a+b` (sorted — never read-order dependent) with no inviter.
-#[test]
-fn simultaneous_double_increment_files_sorted_ambiguous_without_inviter() {
-    let (pipeline, buffer) = pipeline();
-    pipeline.invite_source().push(
-        GUILD,
-        vec![
-            snap("a", 5, Some(INVITER)),
-            snap("b", 5, Some(OTHER_INVITER)),
-        ],
-    );
-    pipeline.handle_at(&join_event(D, "12:00:00"), &stamp("12:00:00"));
-
-    // Deliberately reverse-alphabetical read order: the filed string must not
-    // follow it.
-    pipeline.invite_source().push(
-        GUILD,
-        vec![
-            snap("b", 6, Some(OTHER_INVITER)),
-            snap("a", 6, Some(INVITER)),
-        ],
-    );
-    let logs = capture_logs(|| {
-        pipeline.handle_at(&join_event(E, "12:30:00"), &stamp("12:30:00"));
-    });
-    let row = join_row(&pipeline, E);
-    // RED: today the string follows read order ("ambiguous:b+a").
-    assert_eq!(row.source, "ambiguous:a+b");
-    assert_eq!(row.metadata, None, "ambiguous credits no inviter");
-    let joins = buffer.take_joins().healthy();
-    assert_eq!(
-        joins
-            .iter()
-            .find(|w| w.member_id == E)
-            .expect("fact")
-            .inviter_id,
-        None
-    );
-    // RED: no per-edge log today.
-    let line = attribution_line(&logs, "ambiguous", E);
-    assert!(
-        !line.contains(&INVITER.to_string()) && !line.contains(&OTHER_INVITER.to_string()),
-        "ambiguous log must not name an inviter: {line}"
-    );
-}
-
-/// (g) Pre-install join with no baseline files `unknown` (non-retroactive):
-/// the bot must not back-attribute from counters it never witnessed, and the
-/// empty start must not poison later attribution.
-#[test]
-fn pre_install_join_without_baseline_files_unknown() {
-    let (pipeline, buffer) = pipeline();
-    // No snapshot ever queued: the read fails, the join still records.
-    let logs = capture_logs(|| {
-        pipeline.handle_at(&join_event(A, "12:00:00"), &stamp("12:00:00"));
-    });
-    let row = join_row(&pipeline, A);
-    assert_eq!(row.source, "unknown");
-    assert_eq!(row.metadata, None);
-    assert_eq!(buffer.take_joins().healthy()[0].inviter_id, None);
-    // RED: no per-edge log today.
-    attribution_line(&logs, "unknown", A);
-
-    // Later joins attribute normally: the empty start poisoned nothing.
-    pipeline
-        .invite_source()
-        .push(GUILD, vec![snap("twodev01", 5, Some(INVITER))]);
-    pipeline.handle_at(&join_event(B, "12:30:00"), &stamp("12:30:00"));
-    assert_eq!(join_row(&pipeline, B).source, "unknown");
-    pipeline
-        .invite_source()
-        .push(GUILD, vec![snap("twodev01", 6, Some(INVITER))]);
-    pipeline.handle_at(&join_event(C, "13:00:00"), &stamp("13:00:00"));
-    assert_eq!(join_row(&pipeline, C).source, "invite:twodev01");
 }

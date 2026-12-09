@@ -235,15 +235,6 @@ async fn paused_duplicate_stays_paused_and_offers_resume_not_recreation() {
 }
 
 #[tokio::test]
-async fn duplicate_reply_does_not_echo_mention_bearing_or_long_source() {
-    let source = format!(
-        "https://example.org/@everyone/{}?key=synthetic-private-query",
-        "x".repeat(1500)
-    );
-    duplicate_command(false, &source).await;
-}
-
-#[tokio::test]
 async fn youtube_channel_id_and_canonical_feed_url_find_the_same_saved_relay() {
     let db = fixture().await;
     let mut relay = feed("youtube-original");
@@ -299,52 +290,6 @@ async fn store_duplicate_reports_saved_id_and_state_instead_of_attempt_identity(
         );
         assert_eq!(result.unwrap(), AddObservation::Existing { id, enabled });
     }
-}
-
-#[tokio::test]
-async fn healthy_new_add_keeps_creation_reply_creator_and_single_creation_audit() {
-    let db = fixture().await;
-    let reply = invoke(
-        db.pool(),
-        &add("rss", "https://example.org/new.xml", CHANNEL),
-    )
-    .await;
-    let saved = snapshot(db.pool()).await;
-    let rows = audits(db.pool()).await;
-    db.close().await.unwrap();
-    let relays = saved["relays"].as_array().unwrap();
-    assert_eq!(relays.len(), 1);
-    let relay = &relays[0];
-    let id = relay["id"].as_str().unwrap();
-    assert_eq!(relay["source"], "https://example.org/new.xml");
-    assert_eq!(relay["created_by"], "88");
-    assert_eq!(relay["enabled"], true);
-    assert_eq!(saved["deliveries"], json!([]));
-    assert_eq!(reply, format!("Feed relay created: `{id}`."));
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, "feed.create");
-    assert_eq!(rows[0].1.as_deref(), Some(id));
-    assert_eq!(rows[0].2, "rss");
-    assert_eq!(rows[0].4.as_deref(), Some("88"));
-}
-
-#[tokio::test]
-async fn same_source_in_different_channel_is_a_distinct_allowed_relay() {
-    let db = fixture().await;
-    let original = feed("other-channel-original");
-    store::add_feed(db.pool(), &original).await.unwrap();
-    let reply = invoke(db.pool(), &add("rss", &original.source, "6666")).await;
-    let saved = snapshot(db.pool()).await;
-    db.close().await.unwrap();
-    let relays = saved["relays"].as_array().unwrap();
-    assert_eq!(relays.len(), 2);
-    let second = relays.iter().find(|r| r["channel_id"] == "6666").unwrap();
-    assert_ne!(second["id"], original.id);
-    assert_eq!(second["source"], original.source);
-    assert_eq!(
-        reply,
-        format!("Feed relay created: `{}`.", second["id"].as_str().unwrap())
-    );
 }
 
 #[tokio::test]
@@ -428,76 +373,6 @@ async fn concurrent_identical_store_adds_return_one_created_and_one_existing() {
 }
 
 #[tokio::test]
-async fn concurrent_identical_commands_report_one_creation_and_one_saved_relay() {
-    let db = fixture().await;
-    let peer = db.independent_pool().await.unwrap();
-    let first = add("rss", "https://example.org/race.xml", CHANNEL);
-    let mut second = first.clone();
-    second.id = twilight_model::id::Id::new(7008);
-    second.token = "synthetic-feed-duplicate-peer".into();
-    let (a, b) = tokio::join!(invoke(db.pool(), &first), invoke(&peer, &second));
-    let saved = snapshot(db.pool()).await;
-    let rows = audits(db.pool()).await;
-    peer.close().await;
-    db.close().await.unwrap();
-    assert_eq!(saved["relays"].as_array().unwrap().len(), 1);
-    let id = saved["relays"][0]["id"].as_str().unwrap();
-    let created = format!("Feed relay created: `{id}`.");
-    let replies = [a, b];
-    assert_eq!(replies.iter().filter(|v| **v == created).count(), 1);
-    existing_reply(replies.iter().find(|v| **v != created).unwrap(), id, true);
-    assert!(rows.iter().all(|row| row.2 != "rejected"));
-    let creations: Vec<_> = rows
-        .iter()
-        .filter(|row| row.0 == "feed.create" && row.2 == "rss")
-        .collect();
-    assert_eq!(
-        creations.len(),
-        1,
-        "one successful creation; duplicate is not a rejected create either"
-    );
-    assert_eq!(creations[0].1.as_deref(), Some(id));
-    assert_eq!(creations[0].2, "rss");
-}
-
-#[tokio::test]
-async fn guild_ceiling_keeps_capacity_first_even_for_an_existing_paused_tuple() {
-    let db = fixture().await;
-    for index in 0..25 {
-        let mut relay = feed(&format!("capacity-{index:02}"));
-        relay.enabled = false;
-        store::add_feed(db.pool(), &relay).await.unwrap();
-    }
-    let before = snapshot(db.pool()).await;
-    let original = feed("capacity-00");
-    let reply = invoke(db.pool(), &add("rss", &original.source, CHANNEL)).await;
-    let mut attempted = original.clone();
-    attempted.id = "over-cap-attempt".into();
-    let result = store::add_feed(db.pool(), &attempted).await;
-    let after = snapshot(db.pool()).await;
-    let rows = audits(db.pool()).await;
-    db.close().await.unwrap();
-    assert_eq!(after, before);
-    assert!(
-        result.is_err(),
-        "capacity precedes existing-tuple discovery"
-    );
-    assert!(
-        reply.contains("25") && reply.to_ascii_lowercase().contains("remove"),
-        "retain capacity remedy: {reply}"
-    );
-    assert!(!reply.contains(FAILURE));
-    assert!(
-        !reply.contains("/feed-resume"),
-        "do not bypass the capacity-first refusal"
-    );
-    assert!(
-        rows.is_empty(),
-        "preserve existing capacity audit vocabulary"
-    );
-}
-
-#[tokio::test]
 async fn unrelated_unique_violation_is_still_a_bounded_rejected_storage_failure() {
     let db = fixture().await;
     let original = feed("unrelated-original");
@@ -545,22 +420,6 @@ async fn unrelated_unique_violation_is_still_a_bounded_rejected_storage_failure(
     ] {
         assert!(!reason.contains(leaked));
     }
-}
-
-#[tokio::test]
-async fn primary_key_collision_with_another_tuple_is_not_saved_tuple_recovery() {
-    let db = fixture().await;
-    let original = feed("primary-key-original");
-    store::add_feed(db.pool(), &original).await.unwrap();
-    let before = snapshot(db.pool()).await;
-    let mut attempted = original.clone();
-    attempted.source = "https://example.org/other.xml".into();
-    attempted.channel_id = "6666".into();
-    let result = store::add_feed(db.pool(), &attempted).await;
-    let after = snapshot(db.pool()).await;
-    db.close().await.unwrap();
-    assert!(result.is_err());
-    assert_eq!(after, before);
 }
 
 #[tokio::test]

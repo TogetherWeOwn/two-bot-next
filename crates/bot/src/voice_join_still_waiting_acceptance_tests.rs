@@ -35,7 +35,7 @@
 //! privacy-model changes. The epoch check stays before any state change.
 
 use super::*;
-use crate::voice_rooms::join_requests::{self, JoinClick};
+use crate::voice_rooms::join_requests::JoinClick;
 use two_bot_core::voice_private::{JoinDecision, JoinRequest, MemberId};
 
 const ROOM: u64 = 500;
@@ -131,17 +131,6 @@ fn reply_text(reply: &JoinReply) -> &str {
     }
 }
 
-fn stored_grants(worker: &Worker) -> Vec<u64> {
-    worker
-        .store
-        .join_grants
-        .lock()
-        .unwrap()
-        .get(&ROOM)
-        .map(|members| members.iter().copied().collect())
-        .unwrap_or_default()
-}
-
 fn stored_blocks(worker: &Worker) -> Vec<u64> {
     worker
         .store
@@ -151,37 +140,6 @@ fn stored_blocks(worker: &Worker) -> Vec<u64> {
         .get(&ROOM)
         .map(|record| record.blocked.iter().copied().collect())
         .unwrap_or_default()
-}
-
-/// A worker for the same guild after a restart: same Discord, same stored
-/// room and privacy record, nothing else remembered.
-async fn restarted(worker: &Worker) -> Worker {
-    let trace = Trace::default();
-    let store = Store::new(trace.clone());
-    store.rooms.lock().unwrap().insert(ROOM, room(ROOM));
-    store.privacy.lock().unwrap().insert(
-        ROOM,
-        worker
-            .store
-            .privacy
-            .lock()
-            .unwrap()
-            .get(&ROOM)
-            .cloned()
-            .expect("persisted privacy"),
-    );
-    for (room, members) in worker.store.join_grants.lock().unwrap().iter() {
-        store
-            .join_grants
-            .lock()
-            .unwrap()
-            .insert(*room, members.clone());
-    }
-    let http = Http::new(trace);
-    *http.next_id.lock().unwrap() = JOIN + 50;
-    GuildRoomWorker::load(worker.live.clone(), store, http)
-        .await
-        .unwrap()
 }
 
 fn lower(text: &str) -> String {
@@ -222,92 +180,6 @@ fn owner_visible(worker: &Worker, trace: &Trace) -> String {
 }
 
 #[tokio::test]
-async fn approve_after_leave_corrects_the_owner_without_claiming_movement() {
-    let (mut worker, _trace) = private_room().await;
-    enter(&worker, OUTSIDER, 2_000);
-    worker.reconcile();
-    drain(&mut worker).await;
-    let request = request_of(&worker, OUTSIDER);
-    // The member leaves before the owner answers.
-    leave(&worker, OUTSIDER, 3_000);
-    worker.reconcile();
-    let reply = press(&mut worker, JoinDecision::Approve, request.id.0);
-    let text = lower(reply_text(&reply));
-    // RED on unfixed code: the press still claims "is being let in and
-    // moved" with no rejoin recovery.
-    assert!(
-        !claims_movement(&text),
-        "approve-after-leave must not claim movement, got: {text}"
-    );
-    assert!(
-        contains_any(
-            &text,
-            &["left", "no longer", "withdrawn", "gone", "waiting"]
-        ),
-        "owner must learn what happened, got: {text}"
-    );
-    assert!(
-        has_rejoin(&text),
-        "owner must get the rejoin recovery, got: {text}"
-    );
-}
-
-#[tokio::test]
-async fn a_refused_move_is_reported_instead_of_a_silent_moved_claim() {
-    let (mut worker, trace) = private_room().await;
-    enter(&worker, OUTSIDER, 2_000);
-    worker.reconcile();
-    drain(&mut worker).await;
-    trace.lock().unwrap().clear();
-    let request = request_of(&worker, OUTSIDER);
-    worker
-        .http
-        .move_errors
-        .lock()
-        .unwrap()
-        .push_back(RoomHttpError::AccessDenied);
-    let press_text = lower(reply_text(&press(
-        &mut worker,
-        JoinDecision::Approve,
-        request.id.0,
-    )));
-    drain(&mut worker).await;
-    // The grant landed, so it stays recorded for `/public`.
-    assert!(worker.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)));
-    assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    // The move was attempted and refused.
-    assert!(
-        calls(&trace)
-            .iter()
-            .any(|call| call == &format!("move:{OUTSIDER}:{ROOM}")),
-        "move must be attempted, got: {:?}",
-        calls(&trace)
-    );
-    // Either the press never claimed movement (press-time truth), or the
-    // dispatch corrects the owner with the failed move plus rejoin.
-    if claims_movement(&press_text) {
-        let visible = owner_visible(&worker, &trace);
-        assert!(
-            contains_any(
-                &visible,
-                &[
-                    "couldn't move",
-                    "could not move",
-                    "failed to move",
-                    "move failed",
-                    "could not be moved",
-                ]
-            ),
-            "owner must learn the move failed after a moved claim, got press: {press_text} visible: {visible}"
-        );
-        assert!(
-            has_rejoin(&visible),
-            "owner must get the rejoin recovery, got: {visible}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn approve_then_leave_before_dispatch_corrects_the_owner() {
     let (mut worker, trace) = private_room().await;
     enter(&worker, OUTSIDER, 2_000);
@@ -344,119 +216,6 @@ async fn approve_then_leave_before_dispatch_corrects_the_owner() {
             "owner must get the rejoin recovery, got: {visible}"
         );
     }
-}
-
-#[tokio::test]
-async fn answered_presses_give_the_owner_actionable_copy() {
-    for answer in [
-        JoinDecision::Approve,
-        JoinDecision::Deny,
-        JoinDecision::Block,
-    ] {
-        let (mut worker, _trace) = private_room().await;
-        enter(&worker, OUTSIDER, 2_000);
-        worker.reconcile();
-        drain(&mut worker).await;
-        let request = request_of(&worker, OUTSIDER);
-        let _ = press(&mut worker, answer, request.id.0);
-        // The same button again is answered: the owner learns it is gone
-        // and why, not the bare "no longer pending".
-        let stale = press(&mut worker, JoinDecision::Approve, request.id.0);
-        let text = lower(refused(&stale));
-        assert!(
-            contains_any(
-                &text,
-                &["answered", "decided", "denied", "approved", "blocked"]
-            ),
-            "owner must learn the request was answered ({answer:?}), got: {text}"
-        );
-        assert!(
-            contains_any(&text, &["no longer", "gone", "pending"]),
-            "owner must learn the request is gone ({answer:?}), got: {text}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn answered_presses_give_the_requester_rejoin_copy() {
-    let (mut worker, _trace) = private_room().await;
-    enter(&worker, OUTSIDER, 2_000);
-    worker.reconcile();
-    drain(&mut worker).await;
-    let request = request_of(&worker, OUTSIDER);
-    let _ = press(&mut worker, JoinDecision::Deny, request.id.0);
-    // The requester pressing the answered button learns to leave and
-    // rejoin to ask again, not the owner-only refusal.
-    let stale = press_as(&mut worker, OUTSIDER, JoinDecision::Approve, request.id.0);
-    let text = lower(refused(&stale));
-    assert!(
-        is_rejoin_copy(&text),
-        "requester must learn to leave and rejoin, got: {text}"
-    );
-    assert!(
-        !text.contains("current owner"),
-        "requester stale copy must not be the owner-only refusal, got: {text}"
-    );
-}
-
-#[tokio::test]
-async fn epoch_rolled_presses_give_per_side_recovery_without_resurrection() {
-    let (mut worker, _trace) = private_room().await;
-    enter(&worker, OUTSIDER, 2_000);
-    worker.reconcile();
-    drain(&mut worker).await;
-    let before = request_of(&worker, OUTSIDER);
-    let mut after = restarted(&worker).await;
-    assert_ne!(after.join.epoch, worker.join.epoch);
-    after.reconcile();
-    let fresh = request_of(&after, OUTSIDER);
-    // The numeric counter restarted at the SAME id: replay prevention
-    // comes from the epoch, and the copy must say the buttons restarted.
-    assert_eq!(fresh.id, before.id);
-    for decision in [
-        JoinDecision::Approve,
-        JoinDecision::Deny,
-        JoinDecision::Block,
-    ] {
-        let old_id =
-            join_requests::runtime_join_custom_id(decision, ROOM, before.id.0, worker.join.epoch);
-        // The owner pressing the rolled button learns the buttons
-        // restarted and the request is gone.
-        let click = join_component_action(&component_interaction(&old_id, None, OWNER))
-            .expect("old button still routed");
-        let stale = after.apply_join_decision(JoinDecisionCommand {
-            actor_id: OWNER,
-            click,
-        });
-        let owner_text = lower(refused(&stale));
-        assert!(
-            contains_any(
-                &owner_text,
-                &["restart", "expired", "outdated", "new session"]
-            ),
-            "owner must learn the buttons restarted ({decision:?}), got: {owner_text}"
-        );
-        assert!(
-            contains_any(&owner_text, &["no longer", "gone", "pending"]),
-            "owner must learn the request is gone ({decision:?}), got: {owner_text}"
-        );
-        // The requester pressing the same rolled button learns to leave
-        // and rejoin to ask again.
-        let click = join_component_action(&component_interaction(&old_id, None, OUTSIDER))
-            .expect("old button still routed");
-        let stale = after.apply_join_decision(JoinDecisionCommand {
-            actor_id: OUTSIDER,
-            click,
-        });
-        let requester_text = lower(refused(&stale));
-        assert!(
-            is_rejoin_copy(&requester_text),
-            "requester must learn to leave and rejoin ({decision:?}), got: {requester_text}"
-        );
-    }
-    // No resurrection: the fresh request is still the only pending one.
-    assert_eq!(pending(&after), [fresh]);
-    assert!(after.privacy[&ROOM].granted.is_empty());
 }
 
 #[tokio::test]

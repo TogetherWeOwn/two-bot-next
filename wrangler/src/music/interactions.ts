@@ -1,22 +1,22 @@
 import { boundedBody } from "./control.ts";
-import { errorCard, ERROR_FLAGS } from "./error-card.ts";
-import { DJ_ONLY, ENDED, HISTORY_OFF, type MusicEnv, NOT_LISTENING, poolSize, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
+import { ENDED, type MusicEnv, poolSize, SNOWFLAKE, UNAVAILABLE } from "./guild.ts";
 import { lyricsEnabled, LYRICS_UNAVAILABLE } from "./lyrics.ts";
 import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 import { validInteractionToken } from "./discord-ids.ts";
 import type { FollowupOutcome } from "./discord-followups.ts";
 import { type QueueComponents, queueSelection } from "./history.ts";
 
-// Built on use: guild.ts and this module import each other.
-const title = (text: string) => new Map([
-  [ENDED, "Player ended"], [STALE, "Old card"], [NOT_LISTENING, "Not in voice"],
-  [UNAVAILABLE, "Player busy"], [DJ_ONLY, "DJ only"], [HISTORY_OFF, "History off"],
-]).get(text) ?? "Music";
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|favorite|lyrics|browse|settings)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|add_song|lyrics|browse|settings|playlists|unavailable|top[1-4]|remove[1-4]|restore|autoplay|join)$/;
 // The Player options menu's values are card actions: its `twm:<marker>:<revision>:options` press becomes one.
 const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)options$/;
-const OPTION_VALUES = new Set(["favorite", "loop_off", "loop_track", "loop_queue", "seek_back", "seek_forward"]);
+const OPTION_ACTIONS = new Map([
+  ["add_song", "add_song"], ["lyrics", "lyrics"], ["synced_lyrics", "lyrics"], ["loop_off", "loop_off"],
+  ["loop_queue", "loop_queue"], ["loop_track", "loop_track"], ["stop", "stop"],
+  ["autoplay", "unavailable"], ["smart_shuffle", "unavailable"], ["radio", "unavailable"], ["seek", "unavailable"], ["reconnect", "unavailable"],
+  // The previous release's menu entries, for cards still on screen. Remove them a release after.
+  ["seek_back", "unavailable"], ["seek_forward", "unavailable"], ["favorite", "add_song"],
+]);
 // The queue view's Manage queue menu and History button ride the queue pages' private DJ-checked path.
 const MANAGE = /^twm:([a-z0-9]{20}):[0-9]+:manage$/;
 const MANAGE_VALUES = new Set(["reverse_queue", "clear_queue", "clear_history"]);
@@ -26,8 +26,12 @@ const SKEW_S = 5 * 60;
 const BODY_LIMIT = 64 * 1024;
 const PERMISSIONS = /^(?:0|[1-9]\d{0,19})$/;
 const EPHEMERAL = 64;
+const NOT_YET = "That isn't available in TWO Music yet.";
 // Card buttons that point at a command instead of acting on the player.
 const INFO: Record<string, string> = {
+  unavailable: NOT_YET,
+  playlists: "Use `/music playlist list` to see your playlists.",
+  add_song: "Use `/music add song` to save the current song to a playlist.",
   browse: "Find a song with `/music play`: start typing a title or artist.",
   settings: "Server staff set autoplay, 24/7 and the card colour with `/music autoplay`, `/music 247` and `/music accent`.",
 };
@@ -88,8 +92,8 @@ export function press(payload: Record<string, any>, identity: number, guild: str
   const { member, data, message } = payload, roles: unknown = member?.roles;
   const channel: unknown = payload.channel?.id ?? payload.channel_id; // channel_id is the legacy field
   const option = data?.component_type === 3 && typeof data.custom_id === "string" ? OPTIONS.exec(data.custom_id) : null;
-  const selected = option && Array.isArray(data.values) && data.values.length === 1 && OPTION_VALUES.has(data.values[0])
-    ? `${option[1]}${data.values[0]}` : undefined;
+  const action = option && Array.isArray(data.values) && data.values.length === 1 ? OPTION_ACTIONS.get(data.values[0]) : undefined;
+  const selected = option && action ? `${option[1]}${action}` : undefined;
   const card = typeof message?.id === "string" && SNOWFLAKE.test(message.id) ? message.id : undefined;
   const manage = card && data?.component_type === 3 && typeof data.custom_id === "string" ? MANAGE.exec(data.custom_id) : null;
   const managed = manage && Array.isArray(data.values) && data.values.length === 1 && MANAGE_VALUES.has(data.values[0])
@@ -131,20 +135,22 @@ export async function interaction(
   const token: unknown = payload.token;
   if (!validInteractionToken(token)) return new Response(null, { status: 400 });
   const pressed = press(payload, identity, env.MUSIC_GUILD_ID, (Number(timestamp) + SKEW_S) * 1000);
-  const refusal = (text: string) => {
-    console.warn(JSON.stringify({ event: "music_interaction_refused", request_id: requestId }));
-    return errorCard(title(text), text, requestId);
+  const refusal = (text: string, reason = "refused") => {
+    console.warn(JSON.stringify({ event: "music_interaction_refused", request_id: requestId, reason }));
+    return text;
   };
-  if (!pressed) return Response.json({ type: 4, data: { flags: ERROR_FLAGS, components: refusal(ENDED), allowed_mentions: { parse: [] } } });
+  // Lyrics replies are plain embed or edit text, so they carry the Ref line; card refusals only log it.
+  const refusalContent = (content: string) => `${content}\n-# Ref: ${requestId}`;
+  if (!pressed) return Response.json({ type: 4, data: { content: refusal(ENDED), flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   if (control(pressed.customId)?.action === "lyrics") {
     if (!lyricsEnabled(env)) return Response.json({ type: 4, data: { flags: EPHEMERAL,
-      embeds: [{ description: LYRICS_UNAVAILABLE }], allowed_mentions: { parse: [] } } });
+      embeds: [{ description: refusalContent(LYRICS_UNAVAILABLE) }], allowed_mentions: { parse: [] } } });
     ctx.waitUntil((async () => {
       let outcome: FollowupOutcome | undefined;
       try {
-        outcome = await env.GUILD_MUSIC.getByName(pressed.guild).lyricView(pressed, token);
+        outcome = await env.GUILD_MUSIC.getByName(pressed.guild).lyricView(pressed, token, requestId);
       } catch {
-        outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.editLyricsOutcome(application, token, LYRICS_UNAVAILABLE));
+        outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.editLyricsOutcome(application, token, refusalContent(LYRICS_UNAVAILABLE)));
       }
       if (outcome !== undefined) {
         recordFollowup(ctx, requestId, "lyrics_initial", outcome);
@@ -156,13 +162,16 @@ export async function interaction(
   if (pointer) return Response.json({ type: 4, data: { content: pointer, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   ctx.waitUntil((async () => {
     let result: PressResult;
+    let rpcFailed = false;
     try {
       result = await env.GUILD_MUSIC.getByName(pressed.guild).press(pressed);
     } catch {
+      // Name the failure class only: RPC errors can echo member input.
+      rpcFailed = true;
       result = UNAVAILABLE;
     }
     if (!result) return;
-    const { message, components } = typeof result === "string" ? { message: "", components: refusal(result) } : result;
+    const { message, components } = typeof result === "string" ? { message: refusal(result, rpcFailed ? "rpc_failure" : "refused"), components: undefined } : result;
     const outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.deliverOutcome(application, token, message, components));
     recordFollowup(ctx, requestId, "card_reply", outcome);
   })());

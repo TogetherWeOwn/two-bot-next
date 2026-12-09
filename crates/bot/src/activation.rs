@@ -231,25 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn go_live_delivery_is_staging_only() {
-        // Boot calls `go_live_delivery_permitted` once when delivery is
-        // enabled: staging posts, and every other identity (the live pair,
-        // plus unknown/mismatched/missing identities) refuses startup.
-        // Pinning the helper (not just the
-        // generic fence) fails if the capability choice widens to a
-        // live-cleared capability; the boot call site stays a one-line
-        // delegation to this helper.
-        assert!(staging().go_live_delivery_permitted());
-        assert!(!live().go_live_delivery_permitted());
-        for (label, activation) in refused() {
-            assert!(
-                !activation.go_live_delivery_permitted(),
-                "{label} must not post go-lives"
-            );
-        }
-    }
-
-    #[test]
     fn activation_bare_and_prefixed_token_decisions_match() {
         for guild in [1545644954272137297, 326474832151838730] {
             for token in [

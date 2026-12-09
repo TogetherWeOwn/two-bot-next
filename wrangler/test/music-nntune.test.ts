@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { nntuneApi, nntuneContainerEnv, nntunePlaybackSession } from "../src/music/nntune.ts";
+import { listRequests, nntuneApi, nntuneContainerEnv, nntunePlaybackSession, requestTrack, searchTracks } from "../src/music/nntune.ts";
 
 const pair = { NNTUNE_ACCESS_CLIENT_ID: "access-id.fixture", NNTUNE_ACCESS_CLIENT_SECRET: "access-secret-fixture" };
 const full = {
@@ -59,4 +59,74 @@ test("the NNTune session is stable and scoped to the app, guild and service key"
   assert.notEqual(tag, await nntunePlaybackSession("ntk_fixture_only", "123456789012345679", guild));
   assert.notEqual(tag, await nntunePlaybackSession("ntk_fixture_only", app, "234567890123456780"));
   assert.notEqual(tag, await nntunePlaybackSession("ntk_fixture_other", app, guild));
+});
+
+const track = { mbid: "0B1C2D3E-4F50-6172-8394-A5B6C7D8E9F0", title: "Song", artist_mbid: "11111111-2222-4333-8444-555555555555", artist: "Artist",
+  release_mbid: "66666666-7777-4888-8999-aaaaaaaaaaaa", release: "Album", year: 2020, duration_ms: 1000, art_url: null, available: false };
+
+test("search asks NNTune for tracks, keeps each playable flag and drops malformed rows", async (t) => {
+  const reply = (status: number, body?: unknown) => new Response(body === undefined ? null : JSON.stringify(body), { status });
+  const outbound = t.mock.method(globalThis, "fetch", async (_url: URL, _init: RequestInit) =>
+    reply(200, { query: "song", artists: [], albums: [], tracks: [track, { ...track, mbid: "x" }, { ...track, available: "yes" }, { ...track, available: true, release: null }] }));
+  assert.deepEqual(await searchTracks(full, "song & more", 1_000), { status: "ok", tracks: [
+    { mbid: track.mbid.toLowerCase(), title: "Song", artist: "Artist", release: "Album", available: false },
+    { mbid: track.mbid.toLowerCase(), title: "Song", artist: "Artist", release: "", available: true },
+  ] });
+  const [url, init] = outbound.mock.calls[0]!.arguments;
+  assert.equal(url.href, "https://nntune.com/v1/search?q=song+%26+more&type=track&limit=25");
+  assert.equal(init.method, "GET");
+  assert.equal(init.redirect, "manual");
+  assert.equal((init.headers as Record<string, string>).authorization, "Bearer ntk_fixture_only");
+
+  for (const status of [429, 500, 503]) {
+    outbound.mock.mockImplementationOnce(async () => reply(status));
+    assert.deepEqual(await searchTracks(full, "song", 1_000), { status: "transient" }, String(status));
+  }
+  outbound.mock.mockImplementationOnce(async () => { throw new TypeError("Network connection lost."); });
+  assert.deepEqual(await searchTracks(full, "song", 1_000), { status: "transient" });
+  assert.deepEqual(await searchTracks({ ...full, NNTUNE_API_KEY: undefined }, "song", 1_000), { status: "transient" });
+  for (const response of [reply(400, { error: "bad_request" }), reply(401), reply(302), reply(200, { tracks: "none" }), reply(200, "not an object")]) {
+    outbound.mock.mockImplementationOnce(async () => response);
+    assert.deepEqual(await searchTracks(full, "song", 1_000), { status: "refused" });
+  }
+});
+
+test("a track request sends only kind and mbid and names every outcome and refusal", async (t) => {
+  const reply = (status: number, body?: unknown) => new Response(body === undefined ? null : JSON.stringify(body), { status });
+  const created = { id: "r1", outcome: "created", kind: "recording", mbid: track.mbid, title: "Song", artist_name: "Artist" };
+  const outbound = t.mock.method(globalThis, "fetch", async (_url: URL, _init: RequestInit) => reply(201, created));
+  assert.deepEqual(await requestTrack(full, "recording", track.mbid), { status: "ok", outcome: "created", title: "Song", artist_name: "Artist" });
+  const [url, init] = outbound.mock.calls[0]!.arguments;
+  assert.equal(url.href, "https://nntune.com/v1/track-requests");
+  assert.equal(init.method, "POST");
+  assert.equal(init.body, JSON.stringify({ kind: "recording", mbid: track.mbid }));
+  assert.equal((init.headers as Record<string, string>)["content-type"], "application/json");
+  assert.equal(init.redirect, "manual");
+
+  for (const outcome of ["joined", "already_requested"]) {
+    outbound.mock.mockImplementationOnce(async () => reply(200, { ...created, outcome }));
+    assert.deepEqual(await requestTrack(full, "recording", track.mbid), { status: "ok", outcome, title: "Song", artist_name: "Artist" });
+  }
+  for (const [status, expected] of [[402, "plan_limit"], [403, "forbidden"], [409, "conflict"], [500, "unavailable"], [429, "unavailable"]] as const) {
+    outbound.mock.mockImplementationOnce(async () => reply(status, { error: "x" }));
+    assert.deepEqual(await requestTrack(full, "recording", track.mbid), { status: expected }, String(status));
+  }
+  for (const body of [{ ...created, outcome: "queued" }, { ...created, title: 5 }, "nope"]) {
+    outbound.mock.mockImplementationOnce(async () => reply(200, body));
+    assert.deepEqual(await requestTrack(full, "recording", track.mbid), { status: "unavailable" });
+  }
+  outbound.mock.mockImplementationOnce(async () => { throw new TypeError("Network connection lost."); });
+  assert.deepEqual(await requestTrack(full, "recording", track.mbid), { status: "unavailable" });
+});
+
+test("listing requests returns the key owner's requests and ignores malformed rows", async (t) => {
+  const row = { id: "r1", kind: "recording", mbid: track.mbid, title: "Song", artist_name: "Artist", status: "open",
+    created_at: "2026-12-07T00:00:00Z", resolved_at: null, supporters: 2, progress: "queued" };
+  const outbound = t.mock.method(globalThis, "fetch", async (_url: URL, _init: RequestInit) =>
+    new Response(JSON.stringify({ eligible: true, quota: { used: 1 }, requests: [row, { ...row, progress: "later" }], session_binding: null })));
+  assert.deepEqual(await listRequests(full), { status: "ok", eligible: true, quota: { used: 1 }, requests: [row] });
+  assert.equal(outbound.mock.calls[0]!.arguments[0].href, "https://nntune.com/v1/me/track-requests");
+  assert.equal(outbound.mock.calls[0]!.arguments[1].method, "GET");
+  outbound.mock.mockImplementationOnce(async () => new Response(null, { status: 403 }));
+  assert.deepEqual(await listRequests(full), { status: "unavailable" });
 });

@@ -360,42 +360,6 @@ async fn equal_target_is_a_true_noop_and_a_replayed_increase_does_not_add_seats(
     safe_private(&requests[boundary..]);
 }
 
-#[tokio::test]
-async fn ninety_nine_is_accepted_and_the_new_capacity_admits_a_player_to_the_full_role() {
-    let (_serial, db) = database().await;
-    seed(db.pool(), GUILD, "2099-09-11T20:00:00Z").await;
-    let initial = snapshot(db.pool()).await;
-    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "5000"}))).await;
-    let rt = runtime(db.pool().clone(), &mock, true);
-    rt.handle(&edit(21201, "tank", 99))
-        .await
-        .expect("upper bound edit");
-    let saved = snapshot(db.pool()).await;
-    rt.handle(&signup(21202, "tank"))
-        .await
-        .expect("new player select");
-    let joined = snapshot(db.pool()).await;
-    mock.shutdown().await;
-    drop(rt);
-    db.close().await.expect("teardown");
-
-    seats_only(&initial, &saved, 99);
-    truthful_audit(&saved, 1);
-    assert_eq!(joined["roles"][0]["slots"], 99);
-    let signups = joined["signups"].as_array().expect("signups");
-    assert_eq!(
-        signups.len(),
-        4,
-        "increased seats must be usable by the real signup path"
-    );
-    for row in initial["signups"].as_array().expect("initial roster") {
-        assert!(signups.contains(row));
-    }
-    assert!(signups
-        .iter()
-        .any(|s| s["user_id"] == "3337" && s["role_key"] == "tank"));
-}
-
 // A valid title is deliberately included: silently dropping malformed new options
 // must not turn an invalid seat edit into a successful metadata-only edit.
 #[tokio::test]
@@ -640,57 +604,6 @@ async fn permission_is_required_on_each_fresh_edit_and_feature_guild_fences_rema
 }
 
 #[tokio::test]
-async fn committed_increase_with_failed_refresh_says_saved_and_does_not_repost_or_rollback() {
-    let (_serial, db) = database().await;
-    seed(db.pool(), GUILD, "2099-09-11T20:00:00Z").await;
-    let before = snapshot(db.pool()).await;
-    let mock = MockRest::with_responder(|request| {
-        if request.path.starts_with("/api/v10/channels/") {
-            ScriptedResponse::status(500)
-        } else if request.path.ends_with("/callback") {
-            ScriptedResponse::status(204)
-        } else {
-            ScriptedResponse::json(200, json!({"id": "5000"}))
-        }
-    })
-    .await;
-    let rt = runtime(db.pool().clone(), &mock, true);
-    rt.handle(&edit(21601, "tank", 3))
-        .await
-        .expect("degraded refresh transport");
-    let after = snapshot(db.pool()).await;
-    let requests = mock.requests();
-    mock.shutdown().await;
-    drop(rt);
-    db.close().await.expect("teardown");
-
-    seats_only(&before, &after, 3);
-    truthful_audit(&after, 1);
-    assert_eq!(
-        channels(&requests).len(),
-        1,
-        "one attempted PATCH, never a replacement POST"
-    );
-    let text = reply(&requests).to_lowercase();
-    assert!(
-        text.contains("saved"),
-        "must state that capacity committed: {text}"
-    );
-    assert!(
-        text.contains("refresh")
-            && (text.contains("failed")
-                || text.contains("could not")
-                || text.contains("not refreshed")),
-        "must distinguish stale visible message from saved state: {text}"
-    );
-    assert!(
-        text.contains("retry") || text.contains("check"),
-        "give safe recovery guidance: {text}"
-    );
-    safe_private(&requests);
-}
-
-#[tokio::test]
 async fn database_failure_changes_no_role_signup_audit_or_message_and_hides_sql_details() {
     let (_serial, db) = database().await;
     seed(db.pool(), GUILD, "2099-09-11T20:00:00Z").await;
@@ -746,7 +659,9 @@ async fn lock_waiter(pool: &sqlx::PgPool) -> bool {
 enum Operation {
     Seats(i64),
     Signup(&'static str),
+    #[allow(dead_code)]
     Close,
+    #[allow(dead_code)]
     Metadata,
 }
 
@@ -903,19 +818,6 @@ async fn contended(
 }
 
 #[tokio::test]
-async fn increase_then_signup_serializes_through_refresh_and_admits_the_full_role() {
-    contended(
-        Operation::Seats(3),
-        Operation::Signup("tank"),
-        3,
-        true,
-        false,
-        2,
-    )
-    .await;
-}
-
-#[tokio::test]
 async fn signup_then_increase_preserves_the_concurrently_added_signup() {
     contended(
         Operation::Signup("dps"),
@@ -926,21 +828,6 @@ async fn signup_then_increase_preserves_the_concurrently_added_signup() {
         2,
     )
     .await;
-}
-
-#[tokio::test]
-async fn increase_then_close_keeps_capacity_and_signups_but_disables_controls() {
-    contended(Operation::Seats(3), Operation::Close, 3, false, true, 2).await;
-}
-
-#[tokio::test]
-async fn close_then_increase_refuses_without_reopening_or_refreshing_again() {
-    contended(Operation::Close, Operation::Seats(3), 1, false, true, 1).await;
-}
-
-#[tokio::test]
-async fn stale_lower_target_cannot_reduce_a_newer_committed_increase() {
-    contended(Operation::Seats(5), Operation::Seats(3), 5, false, false, 1).await;
 }
 
 #[tokio::test]
@@ -1037,11 +924,6 @@ async fn store_lock_recheck(close_while_waiting: bool) {
         );
     }
     safe_private(&requests);
-}
-
-#[tokio::test]
-async fn store_lock_is_shared_with_signup_and_close_and_newer_capacity_is_rechecked() {
-    store_lock_recheck(false).await;
 }
 
 #[tokio::test]

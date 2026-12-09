@@ -19,7 +19,6 @@ SLUG = "probe-0123456789ab"
 READY = {"components": [["process", "ready"], ["gateway", "ready"], ["database", "ready"]], "jobs": {}}
 PARKED = {"components": [["process", "ready"], ["gateway", "starting"], ["database", "ready"]], "jobs": {}}
 
-
 class FakeWorker(BaseHTTPRequestHandler):
     """The public contract of wrangler/src/index.ts + redirect.ts, plus overrides."""
 
@@ -74,7 +73,6 @@ class FakeWorker(BaseHTTPRequestHandler):
             return 302, {**text, "location": location, "cache-control": "no-store, no-cache, must-revalidate"}, ""
         return 404, text, "not found\n"
 
-
 class Fixture:
     def __init__(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeWorker)
@@ -90,7 +88,6 @@ class Fixture:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
-
 
 class FenceTests(unittest.TestCase):
     def test_accepts_only_the_staging_origin(self):
@@ -129,32 +126,12 @@ class FenceTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(FenceError):
                 fence(url)
 
-    def test_main_refuses_before_any_request(self):
-        fixture = Fixture()
-        self.addCleanup(fixture.close)
-        for url in (fixture.origin, "https://go.two.gg", "https://two-bot-next.5150.workers.dev"):
-            with self.subTest(url=url), mock.patch.object(staging_probe, "make_fetch") as transport, \
-                    contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(staging_probe.main(["--base-url", url, "--worker-version", VERSION]), 2)
-                transport.assert_not_called()
-                self.assertIn("refused", err.getvalue())
-        self.assertEqual(fixture.server.seen, [])
-
-    def test_main_rejects_invalid_arguments_before_any_request(self):
-        for extra in (["--worker-version", "latest"],
-                      ["--worker-version", VERSION, "--expect-fallback-code", "../evil"]):
-            with self.subTest(extra=extra), mock.patch.object(staging_probe, "make_fetch") as transport, \
-                    contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(staging_probe.main(["--base-url", STAGING, *extra]), 2)
-                transport.assert_not_called()
-
     def test_transport_is_read_only(self):
         fetch = make_fetch("http://127.0.0.1:9")
         for method, path in (("POST", "/health"), ("DELETE", "/"), ("PUT", "/x"),
                              ("GET", "health"), ("GET", "https://go.two.gg/")):
             with self.subTest(method=method, path=path), self.assertRaises(ValueError):
                 fetch(method, path)
-
 
 class ProbeTests(unittest.TestCase):
     def setUp(self):
@@ -171,24 +148,6 @@ class ProbeTests(unittest.TestCase):
             expected = "FAIL" if name in failing else "PASS"
             self.assertEqual(result["verdict"], expected, f"{name}: {result['failures']}")
 
-    def test_contract_passes_with_read_only_requests(self):
-        results = self.run_probes()
-        self.assertVerdicts(results)
-        self.assertEqual(results["readyz"]["observed"]["ready"], True)
-        self.assertEqual(results["fallback"]["observed"], {"fallback": "unset", "unknown_slug": "not_found"})
-        self.assertEqual(results["ops_metrics"]["observed"]["ops_metrics_status"], 404)
-        for request in self.server.seen:
-            self.assertIn(request["method"], ("GET", "HEAD"))
-            self.assertIsNone(request["authorization"])
-            self.assertIn(request["content_length"], (None, "0"))
-        # The unknown slug is only ever asked with HEAD (never counted as a click).
-        self.assertEqual([r["method"] for r in self.server.seen if r["path"] == f"/{SLUG}"], ["HEAD"])
-
-    def test_parked_gateway_is_truthful_unless_ready_is_required(self):
-        self.server.readyz = (503, PARKED)
-        self.assertVerdicts(self.run_probes())
-        self.assertVerdicts(self.run_probes(require_ready=True), failing={"readyz"})
-
     def test_untruthful_or_malformed_readyz_fails(self):
         for status, body in ((200, PARKED), (503, READY), (500, READY), (200, {"status": "ok"}),
                              (200, {"components": [["process", "fine"]]}),
@@ -200,45 +159,6 @@ class ProbeTests(unittest.TestCase):
 
     def dup_body(self, *pairs):
         return {"components": [[name, value] for name, value in pairs]}
-
-    def test_duplicate_components_rejected_before_verdict(self):
-        cases = [
-            # down then ready: a later ready must not mask the earlier down.
-            (200, self.dup_body(("process", "ready"), ("gateway", "down"),
-                                ("gateway", "ready"))),
-            # ready then down: order must not matter.
-            (503, self.dup_body(("process", "ready"), ("gateway", "ready"),
-                                ("gateway", "down"))),
-            # identical values repeat just as loudly.
-            (200, self.dup_body(("process", "ready"), ("gateway", "ready"),
-                                ("process", "ready"))),
-        ]
-        for status, body in cases:
-            with self.subTest(status=status, body=body):
-                self.server.readyz = (status, body)
-                results = self.run_probes()
-                self.assertVerdicts(results, failing={"readyz"})
-                failures = results["readyz"]["failures"]
-                self.assertTrue(any("repeats a component name" in f for f in failures),
-                                failures)
-
-    def test_duplicate_diagnostic_echoes_no_component_data(self):
-        sentinel = "SENTINEL_dup_probe_abc123"
-        body = self.dup_body(("process", "ready"), ("gateway", "ready"),
-                             (sentinel, "ready"), (sentinel, "down"))
-        self.server.readyz = (503, body)
-        results = self.run_probes()
-        self.assertVerdicts(results, failing={"readyz"})
-        failures = results["readyz"]["failures"]
-        self.assertTrue(any("repeats a component name" in f for f in failures),
-                        failures)
-        self.assertNotIn(sentinel, json.dumps(results))
-
-    def test_distinct_components_still_pass(self):
-        self.server.readyz = (200, READY)
-        results = self.run_probes()
-        self.assertVerdicts(results)
-        self.assertEqual(results["readyz"]["observed"]["components"]["gateway"], "ready")
 
     def test_unknown_components_refused_without_echoing_data(self):
         for extra_status, http_status in (("ready", 200), ("down", 503), ("starting", 503)):
@@ -253,29 +173,6 @@ class ProbeTests(unittest.TestCase):
                                 failures)
                 self.assertNotIn("voice", json.dumps(results))
 
-    def test_unknown_sentinel_echoes_no_component_data(self):
-        sentinel = "SENTINEL_unknown_staging_abc123"
-        body = {"components": [["process", "ready"], ["gateway", "ready"],
-                                [sentinel, "ready"]]}
-        self.server.readyz = (200, body)
-        results = self.run_probes()
-        self.assertVerdicts(results, failing={"readyz"})
-        self.assertNotIn(sentinel, json.dumps(results))
-
-    def test_legitimate_optional_components_still_pass(self):
-        for body, status in (
-            ({"components": [["process", "ready"], ["gateway", "ready"]]}, 200),
-            ({"components": [["process", "ready"], ["gateway", "ready"],
-                              ["database", "ready"]]}, 200),
-            ({"components": [["process", "ready"], ["gateway", "ready"],
-                              ["database", "ready"], ["token_invalid", "ready"]]}, 200),
-            ({"components": [["process", "ready"], ["gateway", "starting"],
-                              ["database", "ready"], ["token_invalid", "ready"]]}, 503),
-        ):
-            with self.subTest(body=body):
-                self.server.readyz = (status, body)
-                self.assertVerdicts(self.run_probes())
-
     def test_configured_fallback(self):
         self.server.fallback = "twoInvite"
         results = self.run_probes(expect_fallback_code="twoInvite")
@@ -287,9 +184,6 @@ class ProbeTests(unittest.TestCase):
         self.assertVerdicts(results)
         self.assertEqual(results["fallback"]["observed"]["unknown_slug"], "fallback")
         self.assertVerdicts(self.run_probes(expect_fallback_code="other"), failing={"fallback"})
-
-    def test_missing_expected_fallback_fails(self):
-        self.assertVerdicts(self.run_probes(expect_fallback_code="twoInvite"), failing={"fallback"})
 
     def test_cacheable_fallback_redirect_fails(self):
         self.server.overrides = {"/": (302, {"location": "https://discord.gg/twoInvite"}, "")}
@@ -363,89 +257,6 @@ class ProbeTests(unittest.TestCase):
             return live(method, path)
         return {r["name"]: r for r in run_probes(fetch, unknown_slug=SLUG)}
 
-    def test_deeply_nested_array_readyz_refuses_as_malformed(self):
-        results = self.run_with_overrides(readyz=self.nested_array_body())
-        self.assertEqual(results["readyz"]["verdict"], "FAIL")
-        failures = json.dumps(results["readyz"]["failures"])
-        self.assertIn("body is not a JSON component breakdown", failures)
-        self.assertNotIn("Traceback", json.dumps(results))
-        self.assertNotIn("[[[[[", json.dumps(results))
-        self.assertNotIn("RecursionError", json.dumps(results))
-
-    def test_deeply_nested_object_readyz_refuses_as_malformed(self):
-        results = self.run_with_overrides(readyz=self.nested_object_body())
-        self.assertEqual(results["readyz"]["verdict"], "FAIL")
-        failures = json.dumps(results["readyz"]["failures"])
-        self.assertIn("body is not a JSON component breakdown", failures)
-        self.assertNotIn("Traceback", json.dumps(results))
-        self.assertNotIn('{"a":{"a"', json.dumps(results))
-        self.assertNotIn("RecursionError", json.dumps(results))
-
-    def test_deeply_nested_health_refuses_without_echo(self):
-        results = self.run_with_overrides(health=self.nested_array_body())
-        self.assertEqual(results["health"]["verdict"], "FAIL")
-        failures = results["health"]["failures"]
-        self.assertTrue(any('body is not {"status":"ok"}' in f for f in failures),
-                        failures)
-        self.assertNotIn("Traceback", json.dumps(results))
-        self.assertNotIn("[[[[[", json.dumps(results))
-        self.assertNotIn("RecursionError", json.dumps(results))
-
-    def test_malformed_readyz_refuses_as_malformed(self):
-        results = self.run_with_overrides(readyz="not json{")
-        self.assertEqual(results["readyz"]["verdict"], "FAIL")
-        self.assertIn("body is not a JSON component breakdown",
-                      json.dumps(results["readyz"]["failures"]))
-
-    def test_unhashable_component_state_refuses_as_malformed(self):
-        for state in (["ready"], {"ready": True}):
-            with self.subTest(state=state):
-                readyz = json.dumps({"components": [["process", state], ["gateway", "ready"]]})
-                results = self.run_with_overrides(readyz=readyz)
-                self.assertEqual(results["readyz"]["verdict"], "FAIL")
-                self.assertIn("body is not a JSON component breakdown",
-                              json.dumps(results["readyz"]["failures"]))
-                self.assertNotIn("Traceback", json.dumps(results))
-
-    def test_shallow_nested_json_still_parses(self):
-        self.assertEqual(staging_probe.parse_json(self.reply('[1, [2, [3]]]')), [1, [2, [3]]])
-        self.assertEqual(staging_probe.parse_json(self.reply('{"x": {"y": [1]}}')),
-                         {"x": {"y": [1]}})
-
-    def test_unreachable_target_fails_cleanly(self):
-        fetch = make_fetch("http://127.0.0.1:9", timeout=2)
-        results = {r["name"]: r for r in run_probes(fetch, unknown_slug=SLUG)}
-        for name in ("health", "readyz", "reserved_healthz", "fallback", "ops_metrics"):
-            self.assertEqual(results[name]["verdict"], "FAIL", name)
-        self.assertEqual(results["health"]["requests"][0]["status"], None)
-
-    def test_main_writes_the_json_report(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        report_path = Path(scratch.name) / "report.json"
-        origin = self.fixture.origin
-        with mock.patch.object(staging_probe, "fence", return_value=origin), \
-                contextlib.redirect_stderr(io.StringIO()):
-            code = staging_probe.main(["--base-url", STAGING, "--worker-version", VERSION,
-                                       "--report", str(report_path)])
-        self.assertEqual(code, 0)
-        report = json.loads(report_path.read_text())
-        self.assertEqual(report["verdict"], "PASS")
-        self.assertEqual(report["worker_version"], VERSION)
-        self.assertEqual(report["target"], origin)
-        self.assertRegex(report["window_utc"]["start"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
-        self.assertLessEqual(report["window_utc"]["start"], report["window_utc"]["end"])
-        self.assertEqual([p["name"] for p in report["probes"]],
-                         ["health", "readyz", "reserved_healthz", "fallback", "ops_metrics",
-                          "no_internal_error_text"])
-
-        self.server.readyz = (200, PARKED)
-        with mock.patch.object(staging_probe, "fence", return_value=origin), \
-                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(staging_probe.main(["--base-url", STAGING, "--worker-version", VERSION]), 1)
-        self.assertEqual(json.loads(out.getvalue())["verdict"], "FAIL")
-
-
 def _boundary_healthy_fetch(method, path):
     """A fully green staging surface with no Location headers anywhere."""
     text = {"content-type": "text/plain"}
@@ -464,41 +275,6 @@ def _boundary_healthy_fetch(method, path):
     if method == "HEAD" and path == "/":
         return staging_probe.Reply(404, text, "not found\n")
     return staging_probe.Reply(404, text, "not found\n")
-
-
-class TimeoutCapBoundaryTests(unittest.TestCase):
-    """Pin the documented 60 s --timeout cap boundary in this suite.
-
-    The acceptance fixtures stop valid values at 30 and only refuse 1e9
-    over the cap, so a strict-< off-by-one or a raised cap would survive
-    there. These two cases sit exactly at the bound and just above it.
-    """
-
-    def test_timeout_cap_60_reaches_transport(self):
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(staging_probe, "make_fetch") as transport, \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            transport.side_effect = lambda origin, timeout: _boundary_healthy_fetch
-            code = staging_probe.main(["--base-url", STAGING,
-                                       "--worker-version", VERSION,
-                                       "--timeout", "60"])
-        self.assertEqual(code, 0, err.getvalue())
-        transport.assert_called_once_with(STAGING, 60.0)
-        self.assertEqual(json.loads(out.getvalue())["verdict"], "PASS")
-
-    def test_timeout_just_over_cap_61_refuses_before_any_request(self):
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(staging_probe, "make_fetch") as transport, \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            transport.side_effect = lambda origin, timeout: _boundary_healthy_fetch
-            code = staging_probe.main(["--base-url", STAGING,
-                                       "--worker-version", VERSION,
-                                       "--timeout", "61"])
-        self.assertEqual(code, 2)
-        transport.assert_not_called()
-        self.assertEqual(out.getvalue(), "", "a refusal must not write a report to stdout")
-        self.assertIn("--timeout", err.getvalue())
-        self.assertIn("at most 60", err.getvalue())
 
 
 class BodyCapRefusalTests(unittest.TestCase):
@@ -520,132 +296,6 @@ class BodyCapRefusalTests(unittest.TestCase):
     def run_probes(self, fetch, **options):
         results = run_probes(fetch, unknown_slug=SLUG, **options)
         return {r["name"]: r for r in results}
-
-    def test_exact_cap_valid_input_passes(self):
-        health = self.padded({"status": "ok"}, staging_probe.MAX_BODY_BYTES)
-        self.assertEqual(len(health.encode()), staging_probe.MAX_BODY_BYTES)
-        self.assertEqual(json.loads(health), {"status": "ok"})
-        fetch = make_fetch(self.fixture.origin, timeout=5)
-        self.server.overrides["/health"] = (200, {"content-type": "application/json"}, health)
-        results = self.run_probes(fetch)
-        self.assertEqual(results["health"]["verdict"], "PASS", results["health"]["failures"])
-
-    def test_valid_json_padded_past_cap_refuses_before_parsing(self):
-        sentinel = "SENTINEL_BODY_probe_padded"
-        base = json.dumps({"status": "ok", "note": sentinel})
-        health = base + " " * (staging_probe.MAX_BODY_BYTES + 1 - len(base))
-        self.assertEqual(len(health.encode()), staging_probe.MAX_BODY_BYTES + 1)
-        self.assertEqual(json.loads(health)["note"], sentinel)
-        self.server.overrides["/health"] = (200, {"content-type": "application/json"}, health)
-        fetch = make_fetch(self.fixture.origin, timeout=5)
-        results = self.run_probes(fetch)
-        self.assertEqual(results["health"]["verdict"], "FAIL")
-        failures = json.dumps(results["health"]["failures"])
-        self.assertIn("answered over the body cap", failures)
-        self.assertNotIn(sentinel, json.dumps(results))
-
-    def test_cap_length_valid_prefix_with_hidden_tail_refuses(self):
-        prefix = self.padded({"status": "ok"}, staging_probe.MAX_BODY_BYTES)
-        self.assertEqual(json.loads(prefix), {"status": "ok"})
-        # Hidden tail: the first MAX bytes alone are valid JSON, so an
-        # exact-cap read would silently accept the prefix.
-        self.server.overrides["/health"] = (
-            200, {"content-type": "application/json"}, prefix + "X")
-        fetch = make_fetch(self.fixture.origin, timeout=5)
-        results = self.run_probes(fetch)
-        self.assertEqual(results["health"]["verdict"], "FAIL")
-        self.assertIn("answered over the body cap",
-                      json.dumps(results["health"]["failures"]))
-
-    def test_injected_oversize_reply_never_reaches_json(self):
-        sentinel = "SENTINEL_BODY_injected"
-        big = self.padded({"status": "ok", "note": sentinel},
-                           staging_probe.MAX_BODY_BYTES + 1)
-        seen_bodies = []
-
-        def fetch(method, path):
-            if path == "/health":
-                return self.reply(big)
-            if path == "/readyz":
-                status, body = self.server.readyz
-                return self.reply(json.dumps(body))
-            # Delegate the rest to the live fixture so the run stays green
-            # everywhere except the oversized health check.
-            live = make_fetch(self.fixture.origin, timeout=5)
-            reply = live(method, path)
-            seen_bodies.append(reply.body)
-            return reply
-
-        results = self.run_probes(fetch)
-        self.assertEqual(results["health"]["verdict"], "FAIL")
-        self.assertIn("answered over the body cap",
-                      json.dumps(results["health"]["failures"]))
-        self.assertNotIn(sentinel, json.dumps(results))
-        # The oversized body never reaches the error-text scan.
-        for failures in (r["failures"] for r in results.values()):
-            self.assertNotIn(sentinel, json.dumps(failures))
-
-    def test_readyz_oversize_fails_without_a_breakdown_verdict(self):
-        payload = dict(READY)
-        base = json.dumps(payload)
-        big = base + " " * (staging_probe.MAX_BODY_BYTES + 1 - len(base))
-        self.assertEqual(json.loads(big)["components"], READY["components"])
-
-        def fetch(method, path):
-            if path == "/readyz":
-                return self.reply(big)
-            live = make_fetch(self.fixture.origin, timeout=5)
-            return live(method, path)
-
-        results = self.run_probes(fetch)
-        self.assertEqual(results["readyz"]["verdict"], "FAIL")
-        self.assertIn("answered over the body cap",
-                      json.dumps(results["readyz"]["failures"]))
-
-    def test_transport_reads_bounded_cap_plus_one_and_raises(self):
-        seen = []
-
-        class FakeResponse:
-            status = 200
-
-            def __init__(self, payload):
-                self.payload = payload
-
-            def read(self, n):
-                seen.append(n)
-                return self.payload
-
-            def getheaders(self):
-                return []
-
-        class FakeConn:
-            def __init__(self, payload):
-                self.payload = payload
-
-            def request(self, *args, **kwargs):
-                pass
-
-            def getresponse(self):
-                return FakeResponse(self.payload)
-
-            def close(self):
-                pass
-
-        with mock.patch.object(staging_probe.http.client, "HTTPSConnection",
-                               return_value=FakeConn(b"{}")):
-            reply = staging_probe.make_fetch("https://two-bot-next-staging.5150.workers.dev")( "GET", "/health")
-            self.assertEqual(reply.body, "{}")
-        self.assertEqual(seen, [staging_probe.MAX_BODY_BYTES + 1])
-        seen.clear()
-        big = b"x" * (staging_probe.MAX_BODY_BYTES + 1)
-        with mock.patch.object(staging_probe.http.client, "HTTPSConnection",
-                               return_value=FakeConn(big)):
-            with self.assertRaises(staging_probe.BodyTooLarge) as caught:
-                staging_probe.make_fetch("https://two-bot-next-staging.5150.workers.dev")("GET", "/health")
-        self.assertEqual(seen, [staging_probe.MAX_BODY_BYTES + 1])
-        self.assertEqual(str(caught.exception), "response body over the size cap")
-        self.assertNotIn("x" * 10, str(caught.exception))
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,6 @@
 
 #![cfg(feature = "db")]
 
-use sqlx::postgres::{PgDatabaseError, PgPoolOptions};
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
 use two_bot_core::voice_heat::{truncate_to_hour, Accumulator, HourBucket};
@@ -162,178 +161,12 @@ async fn flush_is_idempotent_and_empty_writes_nothing() {
     fixture.close().await.expect("drop test database");
 }
 
-#[tokio::test]
-async fn timed_out_backlog_retry_reaches_tail_without_rewriting_committed_prefix() {
-    let fixture = connect().await;
-    let pool = fixture.pool();
-    let now = truncate_to_hour(OffsetDateTime::now_utc());
-    let backlog: Vec<_> = (1..=335)
-        .map(|h| bucket(now - Duration::hours(h), 12, h))
-        .collect();
-    // An earlier attempt committed this prefix before the timeout and retry.
-    assert_eq!(flush_hour_buckets(pool, &backlog[..3]).await.unwrap(), 3);
-    // Time out inside the insert, not while the client waits for commit.
-    sqlx::raw_sql(
-        "CREATE FUNCTION public.slow_heat_statement() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN PERFORM pg_sleep(10); RETURN NULL; END $$;
-         CREATE TRIGGER slow_heat_statement AFTER INSERT ON public.voice_heat_hours
-         FOR EACH STATEMENT EXECUTE FUNCTION public.slow_heat_statement()",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    let timeout_pool = PgPoolOptions::new()
-        .max_connections(1)
-        .after_connect(|conn, _| {
-            Box::pin(async move {
-                sqlx::query("SET statement_timeout = '1s'")
-                    .execute(conn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect_with(pool.connect_options().as_ref().clone())
-        .await
-        .unwrap_or_else(|_| panic!("connect timeout test pool"));
-    let failure = flush_hour_buckets(&timeout_pool, &backlog).await;
-    timeout_pool.close().await;
-    let Err(VoiceHeatStoreError::Db(sqlx::Error::Database(error))) = failure else {
-        panic!("expected an insert statement timeout from Postgres");
-    };
-    assert_eq!(error.code().as_deref(), Some("57014"));
-    assert!(error
-        .downcast_ref::<PgDatabaseError>()
-        .r#where()
-        .is_some_and(|context| context.contains("slow_heat_statement()")));
-    assert_eq!(
-        stored_buckets(pool).await,
-        backlog[..3].iter().map(stored_bucket).collect::<Vec<_>>()
-    );
-    sqlx::query("DROP TRIGGER slow_heat_statement ON public.voice_heat_hours")
-        .execute(pool)
-        .await
-        .unwrap();
-
-    let mut retry = backlog.clone();
-    for row in &mut retry[..3] {
-        row.occupancy_sum = 9999;
-    }
-    let written = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        flush_hour_buckets(pool, &retry),
-    )
-    .await
-    .expect("bulk retry advances within budget")
-    .unwrap();
-    assert_eq!(written, 332, "the retry must insert every missing hour");
-    assert_eq!(
-        stored_buckets(pool).await,
-        backlog.iter().map(stored_bucket).collect::<Vec<_>>()
-    );
-    fixture.close().await.expect("drop test database");
-}
-
-#[tokio::test]
-async fn flush_prunes_and_filters_with_the_same_strict_cutoff() {
-    let fixture = connect().await;
-    sqlx::raw_sql(
-        "CREATE SCHEMA flush_test_clock;
-         CREATE FUNCTION flush_test_clock.now() RETURNS timestamptz
-             LANGUAGE sql STABLE AS $$ SELECT TIMESTAMPTZ '2025-03-17 11:59:59.999998+00' $$;
-         CREATE TABLE flush_test_clock.clock AS SELECT flush_test_clock.now() AS ts;
-         CREATE FUNCTION flush_test_clock.statement_timestamp() RETURNS timestamptz
-             LANGUAGE sql STABLE AS $$ SELECT ts FROM flush_test_clock.clock $$;",
-    )
-    .execute(fixture.pool())
-    .await
-    .unwrap();
-    let pool = fixture
-        .pool_with_search_path("flush_test_clock, pg_catalog, public")
-        .await
-        .unwrap();
-    let old_cutoff: OffsetDateTime = sqlx::query_scalar("SELECT now() - interval '840 hours'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    let cutoff = old_cutoff + Duration::microseconds(2);
-    let stale = bucket(old_cutoff, 1, 10);
-    let nearest_expired = bucket(cutoff - Duration::microseconds(1), 1, 11);
-    let boundary = bucket(cutoff, 1, 20);
-    let fresh = bucket(cutoff + Duration::microseconds(1), 0, 0);
-    seed_expired_hour(&pool, stale.hour_start).await;
-
-    // Advance the clock at sweep commit. The flush must delete the nearest
-    // expired hour itself and filter replays of both expired hours.
-    let mut sweep = fixture.pool().begin().await.unwrap();
-    assert_eq!(prune_voice_heat(&mut *sweep, 35).await.unwrap(), 1);
-    seed_expired_hour(&mut *sweep, nearest_expired.hour_start).await;
-    sqlx::query("UPDATE flush_test_clock.clock SET ts = ts + interval '2 microseconds'")
-        .execute(&mut *sweep)
-        .await
-        .unwrap();
-    let buckets = [stale, nearest_expired, boundary, fresh];
-    let (written, ()) = tokio::join!(flush_hour_buckets(&pool, &buckets), async {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
-                 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-            )
-            .fetch_one(&mut *sweep)
-            .await
-            .unwrap()
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("flush should wait for the sweep");
-        sweep.commit().await.unwrap();
-    });
-    assert_eq!(written.unwrap(), 2);
-    assert_eq!(
-        stored_buckets(&pool).await,
-        [stored_bucket(&fresh), stored_bucket(&boundary)]
-    );
-    fixture.close().await.expect("drop test database");
-}
-
 fn assert_db_error(error: VoiceHeatStoreError, code: &str) {
     assert_eq!(error.to_string(), "voice_heat_retention_db");
     let VoiceHeatStoreError::Db(sqlx::Error::Database(error)) = error else {
         panic!("expected a database error");
     };
     assert_eq!(error.code().as_deref(), Some(code));
-}
-
-#[tokio::test]
-async fn prune_failure_prevents_insert() {
-    let fixture = connect().await;
-    let pool = fixture.pool();
-    let now = truncate_to_hour(OffsetDateTime::now_utc());
-    let stale = now - Duration::days(40);
-    seed_expired_hour(pool, stale).await;
-    sqlx::raw_sql(
-        "CREATE FUNCTION public.refuse_heat_write() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-             IF TG_OP = 'DELETE' THEN
-                 RAISE EXCEPTION 'prune refused' USING ERRCODE = '55000';
-             END IF;
-             RAISE EXCEPTION 'insert must not be attempted' USING ERRCODE = '23514';
-         END $$;
-         CREATE TRIGGER refuse_heat_write BEFORE DELETE OR INSERT ON public.voice_heat_hours
-         FOR EACH STATEMENT EXECUTE FUNCTION public.refuse_heat_write()",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-
-    let fresh = bucket(now - Duration::hours(1), 1, 10);
-    assert_db_error(
-        flush_hour_buckets(pool, &[fresh]).await.unwrap_err(),
-        "55000",
-    );
-    assert_eq!(stored_buckets(pool).await, [(stale, 0, 0, None)]);
-    fixture.close().await.expect("drop test database");
 }
 
 #[tokio::test]

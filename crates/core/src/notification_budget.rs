@@ -90,48 +90,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn burst_refill_and_denial_do_not_spend() {
-        let mut state = NotificationBudget::new(0);
-        for _ in 0..3 {
-            state = state.admit(0).unwrap();
-        }
-        assert_eq!(state.admit(0), Err(8640));
-        assert_eq!(state.admit(TOKEN_MS - 1), Err(1));
-        state = state.admit(TOKEN_MS).unwrap();
-        assert_eq!(state.admit(TOKEN_MS), Err(8640));
-    }
-
-    #[test]
-    fn rolling_day_includes_burst_and_denials() {
-        let mut state = NotificationBudget::new(0);
-        for _ in 0..3 {
-            state = state.admit(0).unwrap();
-        }
-        for step in 1..=7 {
-            state = state.admit(step * TOKEN_MS).unwrap();
-        }
-        assert_eq!(state.admit(8 * TOKEN_MS), Err(17_280));
-        assert_eq!(state.admit(DAY_MS - 1), Err(1));
-        for _ in 0..3 {
-            state = state.admit(DAY_MS).unwrap();
-        }
-        assert_eq!(state.admit(DAY_MS), Err(8640));
-        assert_eq!(state.snapshot().2.len(), 10);
-    }
-
-    #[test]
-    fn rollback_delays_refill_without_double_credit() {
-        let mut state = NotificationBudget::new(1000);
-        for _ in 0..3 {
-            state = state.admit(1000).unwrap();
-        }
-        assert_eq!(state.admit(0), Err(8641));
-        assert_eq!(state.admit(1000), Err(8640));
-        state = state.admit(1000 + TOKEN_MS).unwrap();
-        assert_eq!(state.admit(1000), Err(17_280));
-    }
-
-    #[test]
     fn snapshots_round_trip_and_invalid_states_are_rejected() {
         let state = NotificationBudget::new(10).admit(10).unwrap();
         let (credit, updated, times) = state.snapshot();

@@ -104,7 +104,10 @@ environment. Update the versioned script and verified digest together in
 
 - The application uses GET for summary requests and stores credentials only
   in memory. Disconnect clears them. The Web Analytics beacon sends
-  observations to Cloudflare.
+  observations to Cloudflare. The Worker injects the pinned beacon itself and
+  withholds it, with its CSP entries, when the request has `Sec-GPC: 1`; the
+  dashboard's `workers.dev` origin cannot use Cloudflare Automatic Setup. The
+  status line shows `Ref:` with the summary's `x-request-id` after every poll.
 - The summary rejects non-`GET` with 404 and proxies at most 64 KiB of the
   container's `/ops/summary` roll-up JSON with `cache-control: no-store`,
   mapping `ready: false` to 503 so the page renders NOT READY.

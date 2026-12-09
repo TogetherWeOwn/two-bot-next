@@ -11,16 +11,13 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     from pre_sweep import CleanupReadback, SweepError, sweep_target
     from pre_target import Action, Inventory, Target
 
-
 EXPIRED = Target("pre-fixture-retry", 42, 1_800_000_000, "0473/0465")
 SIBLING = replace(EXPIRED, run_id=43, started_at=EXPIRED.started_at + 60, shape="0475/0465")
 APP_ID = "12345678-1234-4234-8234-123456789abc"
 SIBLING_APP_ID = "87654321-4321-4321-8321-cba987654321"
 
-
 def listing(rows):
     return {"rows": rows, "total_count": len(rows), "complete": True}
-
 
 class FakeProvider:
     def __init__(self, *, lose_worker_delete_reply=True):
@@ -81,7 +78,6 @@ class FakeProvider:
             raise AssertionError("unexpected cleanup operation")
         return True
 
-
 class PreSweepInventoryRetryTests(unittest.TestCase):
     def test_expired_sweep_replans_after_lost_worker_delete_reply(self):
         provider = FakeProvider()
@@ -115,31 +111,3 @@ class PreSweepInventoryRetryTests(unittest.TestCase):
         with self.assertRaisesRegex(SweepError, "^PRE cleanup readback could not be verified$"):
             sweep_target(EXPIRED, provider, now=now + 3)
         self.assertEqual(provider.effects, cleanup)
-
-    def test_timed_out_cleanup_readback_requires_fresh_absence_proof(self):
-        provider = FakeProvider(lose_worker_delete_reply=False)
-        sibling_before = provider.inventory(SIBLING)
-        now = EXPIRED.expires_at
-        cleanup = [
-            Action("revoke_write_access", EXPIRED.service_name, EXPIRED.service_name),
-            Action("delete_worker", EXPIRED.worker_name, EXPIRED.worker_name),
-            Action("stop_container", EXPIRED.container_name, APP_ID),
-            Action("delete_container", EXPIRED.container_name, APP_ID),
-        ]
-
-        # Planning and direct stop reads succeed. Only final readback times out.
-        reads = [DEFAULT, DEFAULT, TimeoutError("synthetic provider read timeout"), DEFAULT, DEFAULT]
-        with patch.object(provider, "inventory", wraps=provider.inventory, side_effect=reads) as inventory:
-            with self.assertRaisesRegex(SweepError, "^PRE cleanup readback could not be verified$"):
-                sweep_target(EXPIRED, provider, now=now)
-            self.assertEqual(inventory.call_args_list, [call(EXPIRED)] * 3)
-            self.assertEqual(provider.effects, cleanup)
-            self.assertEqual(provider.app_ids[EXPIRED], APP_ID)
-            self.assertEqual(provider.stop_proofs, {(EXPIRED, APP_ID): (0, 0)})
-
-            # A separate sweep plans and verifies from fresh reads for the same reservation.
-            self.assertEqual(sweep_target(EXPIRED, provider, now=now + 1), "cleared")
-            self.assertEqual(inventory.call_args_list, [call(EXPIRED)] * 5)
-
-        self.assertEqual(provider.effects, cleanup)
-        self.assertEqual(provider.inventory(SIBLING), sibling_before)

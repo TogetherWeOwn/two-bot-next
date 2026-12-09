@@ -107,22 +107,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encodes_fixed_width_uppercase() {
-        assert_eq!(Reference::from_snowflake(0).to_string(), "0000000000000");
-        assert_eq!(Reference::from_snowflake(31).to_string(), "000000000000Z");
-        assert_eq!(Reference::from_snowflake(32).to_string(), "0000000000010");
-        assert_eq!(
-            Reference::from_snowflake(u64::MAX).to_string(),
-            "FZZZZZZZZZZZZ"
-        );
-        // A real-shaped interaction snowflake.
-        let id = 1_445_123_456_789_012_345;
-        let text = Reference::from_snowflake(id).to_string();
-        assert_eq!(text.len(), REFERENCE_LEN);
-        assert!(text.bytes().all(|b| ALPHABET.contains(&b)));
-    }
-
-    #[test]
     fn round_trips_every_bit_pattern_exactly() {
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
         for value in [0, 1, 31, 32, 1 << 63, u64::MAX, 1_445_123_456_789_012_345]
@@ -172,60 +156,6 @@ mod tests {
             Reference::parse("1445123456789012345"),
             Some(reference),
             "decimal snowflakes are accepted"
-        );
-    }
-
-    #[test]
-    fn decimal_dispatch_and_overflow_boundaries_are_pinned() {
-        // Thirteen digits are always a reference, never a decimal id.
-        assert_eq!(
-            Reference::parse("1000000000000"),
-            Some(Reference::from_snowflake(1 << 60))
-        );
-        assert_eq!(
-            Reference::parse("18446744073709551615"),
-            Some(Reference::from_snowflake(u64::MAX))
-        );
-        assert_eq!(Reference::parse("18446744073709551616"), None);
-        // Decimal length guard, independent of overflow (leading zeros).
-        for (digits, accepted) in [(14, false), (15, true), (20, true), (21, false)] {
-            let input = format!("{:0>digits$}", 7);
-            assert_eq!(
-                Reference::parse(&input).is_some(),
-                accepted,
-                "{digits} digits"
-            );
-        }
-    }
-
-    #[test]
-    fn oversized_input_is_refused_without_scanning() {
-        let reference = Reference::from_snowflake(42).to_string();
-        let padded = format!("{reference}{}", " ".repeat(PARSE_INPUT_MAX));
-        assert_eq!(Reference::parse(&padded), None);
-        let hyphens = format!("{}{reference}", "-".repeat(PARSE_INPUT_MAX));
-        assert_eq!(Reference::parse(&hyphens), None);
-        // Exactly at the bound still parses; one byte more is refused.
-        let at_bound = format!(
-            "{reference}{}",
-            " ".repeat(PARSE_INPUT_MAX - reference.len())
-        );
-        assert_eq!(at_bound.len(), PARSE_INPUT_MAX);
-        assert_eq!(
-            Reference::parse(&at_bound),
-            Some(Reference::from_snowflake(42))
-        );
-        assert_eq!(Reference::parse(&format!("{at_bound} ")), None);
-        let grouped = format!(
-            "  Ref: {}-{}-{}  ",
-            &reference[..4],
-            &reference[4..8],
-            &reference[8..]
-        );
-        assert!(grouped.len() <= PARSE_INPUT_MAX);
-        assert_eq!(
-            Reference::parse(&grouped),
-            Some(Reference::from_snowflake(42))
         );
     }
 

@@ -6,34 +6,20 @@
   "components": [
     {
       "type": 17,
-      "accent_color": 13915734,
       "components": [
-        {
-          "type": 10,
-          "content": "**Paused** in <#481516234000000001>"
-        },
         {
           "type": 9,
           "components": [
             {
               "type": 10,
-              "content": "### Night \\<\\@123\\> Drive \\@everyone \\<t\\:1\\:R\\>\n1\\. The Example & Friend"
-            },
-            {
-              "type": 10,
-              "content": "Long Roads · 2024 · 4:05"
-            },
-            {
-              "type": 10,
-              "content": "Song `03` in this session\n`FLAC 24-bit/96 kHz → Opus 384 kbps`\nFrom a member's favorites"
+              "content": "## Night \\<\\@123\\> Drive \\@everyone \\<t\\:1\\:R\\>\n1\\. The Example & Friend\n-# 2:34 / 4:05\n-# `03`・Community Radio · from a member's favorites"
             }
           ],
           "accessory": {
             "type": 11,
             "media": {
               "url": "https://cdn.example.test/music/placeholder.png"
-            },
-            "description": "Cover art"
+            }
           }
         },
         {
@@ -41,7 +27,7 @@
         },
         {
           "type": 10,
-          "content": "**UP NEXT**\n`04` Second Song\n`05` Third \\*Song\\*\n`06` Fourth Song\n+ 7 more · press Queue"
+          "content": "**UP NEXT**\n`04`・<@123456789012345678> Second Song\n`05` Third \\*Song\\*\n`06` Fourth Song\n+ 7 more · press Queue"
         },
         {
           "type": 14
@@ -52,37 +38,33 @@
             {
               "type": 2,
               "style": 2,
-              "label": "Back",
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:shuffle",
+              "label": "Shuffle"
+            },
+            {
+              "type": 2,
+              "style": 2,
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:previous",
+              "label": "Back",
               "disabled": false
             },
             {
               "type": 2,
               "style": 1,
-              "label": "Play",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:play",
-              "disabled": false
+              "label": "Play"
             },
             {
               "type": 2,
               "style": 2,
-              "label": "Skip",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:skip",
-              "disabled": false
-            },
-            {
-              "type": 2,
-              "style": 4,
-              "label": "Stop",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:stop",
-              "disabled": false
+              "label": "Skip"
             },
             {
               "type": 2,
               "style": 2,
-              "label": "Queue",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:queue",
-              "disabled": false
+              "label": "Queue"
             }
           ]
         },
@@ -95,34 +77,48 @@
               "placeholder": "Player options",
               "options": [
                 {
-                  "label": "Add to favorites",
-                  "value": "favorite",
-                  "description": "Save this song to your favorites"
+                  "label": "Add song to playlist",
+                  "value": "add_song"
                 },
                 {
-                  "label": "Loop: off",
-                  "value": "loop_off",
-                  "description": "Current setting"
+                  "label": "Lyrics",
+                  "value": "lyrics"
                 },
                 {
-                  "label": "Loop: track",
-                  "value": "loop_track",
-                  "description": "Repeat this song"
+                  "label": "Synced lyrics",
+                  "value": "synced_lyrics"
                 },
                 {
-                  "label": "Loop: queue",
-                  "value": "loop_queue",
-                  "description": "Repeat the whole queue"
+                  "label": "Autoplay",
+                  "value": "autoplay"
                 },
                 {
-                  "label": "Back 10 seconds",
-                  "value": "seek_back",
-                  "description": "Rewind a little"
+                  "label": "Loop queue",
+                  "value": "loop_queue"
                 },
                 {
-                  "label": "Forward 30 seconds",
-                  "value": "seek_forward",
-                  "description": "Skip ahead"
+                  "label": "Smart Shuffle",
+                  "value": "smart_shuffle"
+                },
+                {
+                  "label": "Start radio: 1. The Example & Friend",
+                  "value": "radio"
+                },
+                {
+                  "label": "Loop song",
+                  "value": "loop_track"
+                },
+                {
+                  "label": "Seek Controls",
+                  "value": "seek"
+                },
+                {
+                  "label": "Reconnect",
+                  "value": "reconnect"
+                },
+                {
+                  "label": "Stop",
+                  "value": "stop"
                 }
               ]
             }
@@ -134,30 +130,26 @@
             {
               "type": 2,
               "style": 2,
-              "label": "Shuffle",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:shuffle",
-              "disabled": false
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:playlists",
+              "label": "Playlists"
             },
             {
               "type": 2,
               "style": 2,
-              "label": "Favorite",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:favorite",
-              "disabled": false
-            },
-            {
-              "type": 2,
-              "style": 2,
-              "label": "Browse",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:browse",
-              "disabled": false
+              "label": "Browse"
+            },
+            {
+              "type": 2,
+              "style": 5,
+              "label": "Player",
+              "url": "https://two.gg/"
             },
             {
               "type": 2,
               "style": 2,
-              "label": "Settings",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:settings",
-              "disabled": false
+              "label": "Settings"
             }
           ]
         }

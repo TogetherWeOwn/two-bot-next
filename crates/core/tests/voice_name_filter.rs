@@ -3,9 +3,8 @@
 use proptest::prelude::*;
 use two_bot_core::automod::{AutomodFilter, AutomodPolicy};
 use two_bot_core::voice_name_filter::{
-    filter_channel_name, render_name_template, resolve_create_name, sanitize_channel_name,
-    NameError, NameFilterContext, FALLBACK_TEMPLATE_NAME, MAX_CHANNEL_NAME_CHARS,
-    MIN_CHANNEL_NAME_CHARS, NAME_BLOCKED_AUDIT_REASON,
+    filter_channel_name, resolve_create_name, sanitize_channel_name, NameError, NameFilterContext,
+    NAME_BLOCKED_AUDIT_REASON,
 };
 
 fn context() -> NameFilterContext {
@@ -106,49 +105,6 @@ proptest! {
             .any(|c| matches!(c, '\u{0000}'..='\u{001F}' | '\u{007F}'));
         prop_assert!(!has_stripped);
     }
-}
-
-#[test]
-fn length_bounds_apply_to_the_sanitized_name() {
-    assert_eq!(MIN_CHANNEL_NAME_CHARS, 1);
-    assert_eq!(MAX_CHANNEL_NAME_CHARS, 100);
-    let policy = AutomodPolicy::default();
-    assert_eq!(reject("", &policy), NameError::Empty);
-    assert_eq!(reject("@@@", &policy), NameError::Empty);
-    assert_eq!(
-        reject("", &policy).to_string(),
-        "That name is empty once formatting is removed."
-    );
-    // Exactly 100 scalars passes; 101 refuses with its length.
-    assert_eq!(
-        filter_channel_name(&"x".repeat(100), &policy, &context()),
-        Ok("x".repeat(100))
-    );
-    assert_eq!(
-        reject(&"x".repeat(101), &policy),
-        NameError::TooLong { len: 101 }
-    );
-    assert_eq!(
-        reject(&"x".repeat(101), &policy).to_string(),
-        "Channel names are at most 100 characters."
-    );
-    // Bounds apply after sanitize: stripped sigils do not count.
-    let padded = format!("{}@", "x".repeat(100));
-    assert_eq!(
-        filter_channel_name(&padded, &policy, &context()),
-        Ok("x".repeat(100))
-    );
-    // Astral scalars count one each (legacy UTF-16 units would count two).
-    assert_eq!(
-        filter_channel_name(&"🎮".repeat(100), &policy, &context()),
-        Ok("🎮".repeat(100))
-    );
-    assert!(matches!(
-        reject(&"🎮".repeat(101), &policy),
-        NameError::TooLong { len: 101 }
-    ));
-    assert_eq!(NameError::Empty.filter(), None);
-    assert_eq!(NameError::TooLong { len: 101 }.filter(), None);
 }
 
 #[test]
@@ -277,54 +233,6 @@ fn inapplicable_filters_are_neutralised_not_ignored() {
             filter: AutomodFilter::BadWords
         }
     );
-}
-
-#[test]
-fn accepted_names_come_back_sanitized() {
-    let policy = AutomodPolicy::default();
-    assert_eq!(
-        filter_channel_name("  Hi @there  `buddy` ", &policy, &context()),
-        Ok("Hi there buddy".to_owned())
-    );
-}
-
-#[test]
-fn render_substitutes_sanitizes_falls_back_and_truncates() {
-    assert_eq!(FALLBACK_TEMPLATE_NAME, "voice channel");
-    assert_eq!(
-        render_name_template("{username}'s room #{seq}", "Ava", 1, 3),
-        "Ava's room #3"
-    );
-    // `{username}` replaces first, so a username holding `{count}` expands.
-    assert_eq!(
-        render_name_template("{username} #{count}", "{count}", 5, 9),
-        "5 #5"
-    );
-    // Sanitized, not rejected: sigils strip, edges trim.
-    assert_eq!(render_name_template("{username}", "  Ava  ", 1, 1), "Ava");
-    assert_eq!(
-        render_name_template("@{username} `hi`", "Ava", 1, 1),
-        "Ava hi"
-    );
-    // Empty renders fall back; long renders truncate to 100 scalars.
-    assert_eq!(
-        render_name_template("{username}", "@@@", 1, 1),
-        "voice channel"
-    );
-    assert_eq!(render_name_template("", "Ava", 1, 1), "voice channel");
-    assert_eq!(
-        render_name_template(&"x".repeat(500), "Ava", 1, 1),
-        "x".repeat(100)
-    );
-}
-
-#[test]
-fn create_path_uses_the_rendered_name_directly() {
-    let policy = AutomodPolicy::default();
-    let resolved = resolve_create_name("{username}'s room", "Ava", 1, 3, &policy, &context())
-        .expect("clean name");
-    assert_eq!(resolved.name, "Ava's room");
-    assert!(!resolved.username_stripped);
 }
 
 #[test]

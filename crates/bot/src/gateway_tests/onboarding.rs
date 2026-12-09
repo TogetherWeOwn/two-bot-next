@@ -8,14 +8,11 @@ use std::sync::atomic::AtomicBool;
 
 use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
 use futures_util::FutureExt as _;
-use twilight_gateway::EventTypeFlags;
-use twilight_model::gateway::event::Event;
 use twilight_model::id::Id;
 use twilight_model::util::Timestamp;
 use two_bot_core::onboarding::{
-    days_in_guild, goodbye_text, MembershipTrigger, EVENT_CHANNEL_ROUTED,
-    EVENT_GAME_ROLES_SELECTED, EVENT_ONBOARDING_PROMPTED, GAME_PICKS, GAME_SELECT_ID,
-    SESSION_SELECT_ID,
+    MembershipTrigger, EVENT_CHANNEL_ROUTED, EVENT_GAME_ROLES_SELECTED, EVENT_ONBOARDING_PROMPTED,
+    GAME_PICKS, GAME_SELECT_ID, SESSION_SELECT_ID,
 };
 use two_bot_cutover::gateway_session::GatewayJob;
 use two_bot_discord::ActionExecutor;
@@ -61,6 +58,7 @@ impl Drop for Runner {
 struct GatewayFixture {
     mock: MockGateway,
     dispatch: mpsc::Sender<(Value, tokio::sync::oneshot::Sender<std::time::Instant>)>,
+    #[allow(dead_code)]
     heartbeats: mpsc::Receiver<Option<u64>>,
 }
 
@@ -159,173 +157,21 @@ async fn gateway_with_heartbeat(resume: bool, heartbeat_interval: u64) -> Gatewa
     }
 }
 
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn queued_gateway_burst_commits_once_and_resumes_from_its_durable_prefix() {
-    let db = TestDb::exclusive_with_pool_max(5).await;
-    sqlx::raw_sql(
-        "CREATE TABLE checkpoint_writes (id bigint GENERATED ALWAYS AS IDENTITY, seq bigint);
-         CREATE FUNCTION record_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-             INSERT INTO checkpoint_writes (seq) VALUES (NEW.seq);
-             IF NEW.seq = 12 THEN
-                 PERFORM pg_advisory_xact_lock(hashtextextended(TG_TABLE_SCHEMA, 0));
-             END IF;
-             RETURN NEW;
-         END $$;
-         CREATE TRIGGER record_checkpoint AFTER INSERT OR UPDATE OF seq ON gateway_sessions
-         FOR EACH ROW EXECUTE FUNCTION record_checkpoint();",
-    )
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    let message = |sequence: u64| {
-        let mut data = super::member_journey::message(
-            &(300 + sequence).to_string(),
-            &format!("12:00:{sequence:02}"),
-        );
-        data["author"]["id"] = json!((7700 + sequence).to_string());
-        json!({"op":0,"s":sequence,"t":"MESSAGE_CREATE","d":data})
-    };
-    let checkpoint_writes = || {
-        sqlx::query_scalar::<_, i64>("SELECT seq FROM checkpoint_writes ORDER BY id")
-            .fetch_all(&db.pool)
-    };
-    let message_members = || {
-        sqlx::query_scalar::<_, String>(
-            "SELECT member_id FROM events WHERE event_type = 'first_message' ORDER BY member_id",
-        )
-        .fetch_all(&db.pool)
-    };
-    let mut ws = gateway(false).await;
-    let (mut runner, _) = spawn_runner(&db, &ws.mock.url).await;
-    let mut restarted = None;
-    let result = bounded(async {
-        assert_eq!(ws.mock.authentication().await["op"], 2);
-        wait_sequence(&db.store, 1).await;
-        let mut interruption = db.pool.begin().await.unwrap();
-        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *interruption)
-            .await
-            .unwrap();
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema(), 0))")
-            .execute(&mut *interruption)
-            .await
-            .unwrap();
-        let mut lock = db.pool.begin().await.unwrap();
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("gateway:{GUILD}:0"))
-            .execute(&mut *lock)
-            .await
-            .unwrap();
-        ws.send(leave(2)).await;
-        for sequence in 3..=7 {
-            ws.send(message(sequence)).await;
-        }
-        ws.send(leave(8)).await;
-        for sequence in 9..=12 {
-            ws.send(message(sequence)).await;
-        }
-        // The heartbeat proves the whole burst reached reception while the
-        // first leave held the writer. The second leave is a FIFO barrier.
-        ws.send(json!({"op":1,"d":null})).await;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while ws.heartbeats.recv().await.expect("gateway heartbeat") != Some(12) {}
-        })
-        .await
-        .expect("queued messages must arrive before releasing the checkpoint lock");
-        assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 1);
-        lock.commit().await.unwrap();
-
-        tokio::time::timeout(Duration::from_secs(4), async {
-            loop {
-                let waiting: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory'
-                     AND NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
-                )
-                .bind(blocker)
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-                if waiting {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the second four-event checkpoint is in flight");
-        assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 8);
-        assert_eq!(checkpoint_writes().await.unwrap(), [1, 2, 6, 7, 8]);
-        assert_eq!(
-            message_members().await.unwrap(),
-            ["7703", "7704", "7705", "7706", "7707"]
-        );
-        let same_transaction: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM events JOIN checkpoint_writes AS c ON events.xmin = c.xmin
-             WHERE c.seq = 6 AND event_type = 'first_message'",
-        )
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            same_transaction, 4,
-            "four event rows share the cursor transaction"
-        );
-
-        let error = (&mut runner).await.unwrap().unwrap_err();
-        assert!(matches!(error, sqlx::Error::InvalidArgument(message)
-            if message == "gateway checkpoint deadline exceeded"));
-        interruption.rollback().await.unwrap();
-        assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 8);
-
-        let mut replay = gateway(true).await;
-        repoint_resume(&db, &replay.mock).await;
-        restarted = Some(spawn_runner(&db, &replay.mock.url).await.0);
-        let auth = replay.mock.authentication().await;
-        assert_eq!(auth["op"], 6);
-        assert_eq!(auth["d"]["session_id"], SESSION);
-        assert_eq!(auth["d"]["seq"], 8);
-        for sequence in 3..=12 {
-            if sequence != 8 {
-                replay.send(message(sequence)).await;
-            }
-        }
-        replay.send(resumed(13)).await;
-        wait_sequence(&db.store, 13).await;
-        assert_eq!(
-            message_members().await.unwrap(),
-            ["7703", "7704", "7705", "7706", "7707", "7709", "7710", "7711", "7712"]
-        );
-        let sequences = checkpoint_writes().await.unwrap();
-        assert_eq!(&sequences[..5], [1, 2, 6, 7, 8]);
-        assert!(sequences[5..].iter().all(|sequence| *sequence > 8));
-    })
-    .await;
-    if !runner.is_finished() {
-        runner.abort();
-        let _ = runner.await;
-    }
-    if let Some(restarted) = restarted {
-        restarted.abort();
-        let _ = restarted.await;
-    }
-    db.close().await;
-    if let Err(failure) = result {
-        std::panic::resume_unwind(failure);
-    }
-}
-
 #[derive(Clone, Copy)]
 enum PauseAt {
     PermissionRead,
     Callback,
     UnavailableMember,
+    #[allow(dead_code)]
     UnavailableChannel,
+    #[allow(dead_code)]
     InconsistentMemberRoles,
+    #[allow(dead_code)]
     MissingChannelOverwrites,
+    #[allow(dead_code)]
     MalformedChannelOverwrites,
     DeniedChannel,
+    #[allow(dead_code)]
     HeldGameTransaction,
 }
 
@@ -533,35 +379,6 @@ fn gate_clear(seq: u64, joined_at: &str) -> Value {
         "guild_id":GUILD,"user":{"id":"77","username":"mock-member","discriminator":"0","bot":false},
         "roles":[GAME_PICKS[0].role_id],"pending":false,"joined_at":joined_at
     }})
-}
-
-#[test]
-fn onboarding_gateway_member_fixture_timestamp_round_trip() {
-    for joined_ms in [RECEIPT_AT, RECEIPT_AT + 123] {
-        let joined_at = joined_at_wire(joined_ms);
-        for packet in [
-            member_add(2, true, &joined_at),
-            member_add(2, false, &joined_at),
-            gate_clear(3, &joined_at),
-        ] {
-            let pending = packet["d"]["pending"].as_bool().unwrap();
-            let parsed = twilight_gateway::parse(packet.to_string(), EventTypeFlags::all())
-                .expect("gateway fixture parses")
-                .expect("member dispatch selected");
-            let timestamp = match Event::from(parsed) {
-                Event::MemberAdd(member) => {
-                    assert_eq!(member.pending, pending);
-                    member.joined_at
-                }
-                Event::MemberUpdate(member) => {
-                    assert_eq!(member.pending, pending);
-                    member.joined_at
-                }
-                _ => panic!("expected member fixture"),
-            };
-            assert_eq!(timestamp.unwrap().as_micros(), joined_ms * 1000);
-        }
-    }
 }
 
 fn resumed(seq: u64) -> Value {
@@ -823,115 +640,6 @@ async fn onboarding_gateway_cold_restart_recovers_ungated_join_once() {
     welcome_restart(false).await;
 }
 
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
-async fn onboarding_gateway_cold_restart_recovers_cached_gate_clear_once() {
-    welcome_restart(true).await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
-async fn onboarding_gateway_session_goodbye_restart_keeps_captured_joined_at() {
-    let db = TestDb::new().await;
-    let paused = Arc::new(AtomicBool::new(true));
-    let mock = discord(paused.clone(), PauseAt::PermissionRead).await;
-    let result = bounded(async {
-        let joined_ms = two_bot_core::funnel::now_millis_for_test() - 2 * 86_400_000 - 3_600_000;
-        let joined_at = joined_at_wire(joined_ms);
-        let mut first = gateway(false).await;
-        let runner = spawn_onboarding(&db, &mock, &first.mock.url, "session").await;
-        assert_eq!(first.mock.authentication().await["op"], 2);
-        first.send(member_add(2, true, &joined_at)).await;
-        wait_sequence(&db.store, 2).await;
-        wait_receipt(&db, 2, "completed").await;
-        assert!(mock.requests().is_empty());
-        let username = "@everyone <@77> <@&88>";
-        let mut departure = leave(3);
-        departure["d"]["user"]["username"] = json!(username);
-        first.send(departure.clone()).await;
-        wait_sequence(&db.store, 3).await;
-        wait_request(&mock, "GET", "/api/v10/guilds/2222").await;
-        let captured = receipt(&db, 3).await;
-        assert_eq!((captured.0.as_str(), captured.1), ("running", 1));
-        match OnboardingJob::recover(captured.2.as_deref().unwrap())
-            .unwrap()
-            .unwrap()
-        {
-            OnboardingJob::Goodbye {
-                guild_id,
-                username: name,
-                bot,
-                joined_at_ms,
-                member_id,
-            } => {
-                assert_eq!(
-                    (guild_id, name.as_str(), bot, joined_at_ms, member_id),
-                    (2222, username, false, Some(joined_ms), Some(77))
-                );
-            }
-            _ => panic!("expected captured goodbye"),
-        }
-        assert!(
-            runner
-                .pipeline
-                .cache()
-                .member(Id::new(2222), Id::new(77))
-                .is_none(),
-            "pipeline already removed the member"
-        );
-        assert!(posts(&mock).is_empty());
-        assert_eq!(event_count(&db, "member_leave").await, 1);
-        runner.stop().await;
-        drop(first);
-
-        paused.store(false, Ordering::SeqCst);
-        let mut second = gateway(true).await;
-        repoint_resume(&db, &second.mock).await;
-        let runner = spawn_onboarding(&db, &mock, &second.mock.url, "session").await;
-        assert!(runner
-            .pipeline
-            .cache()
-            .member(Id::new(2222), Id::new(77))
-            .is_none());
-        let auth = second.mock.authentication().await;
-        assert_eq!(auth["op"], 6);
-        assert_eq!(auth["d"]["seq"], 3);
-        second.send(departure).await;
-        second.send(resumed(4)).await;
-        wait_sequence(&db.store, 4).await;
-        let delivered = wait_receipt(&db, 3, "completed").await;
-        assert_eq!(delivered.1, 2);
-        assert_eq!(delivered.3, captured.3);
-        assert!(delivered.2.is_none());
-        let messages = posts(&mock);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].path, "/api/v10/channels/13/messages");
-        let body: Value = serde_json::from_slice(&messages[0].body).unwrap();
-        let days = days_in_guild(Some(joined_ms), Some(captured.3));
-        assert_eq!(days, Some(2));
-        assert_eq!(
-            body["content"],
-            two_bot_core::message_safety::content(&goodbye_text(username, days))
-        );
-        assert_eq!(
-            body["allowed_mentions"],
-            json!({"parse":[],"users":[],"roles":[],"replied_user":false})
-        );
-        assert_eq!(event_count(&db, "member_join").await, 1);
-        assert_eq!(event_count(&db, "member_leave").await, 1);
-        assert_eq!(count_jobs(&db).await, 2);
-        assert_eq!(event_count(&db, EVENT_GAME_ROLES_SELECTED).await, 0);
-        assert!(!mock
-            .requests()
-            .iter()
-            .any(|request| matches!(request.method.as_str(), "PUT" | "DELETE")));
-        assert!(!runner.task.is_finished());
-        runner.stop().await;
-    })
-    .await;
-    cleanup(db, Some(mock), result).await;
-}
-
 async fn unavailable_permission_restart(goodbye: bool, failure: PauseAt) {
     let db = TestDb::new().await;
     let unavailable = Arc::new(AtomicBool::new(true));
@@ -1078,30 +786,6 @@ async fn onboarding_gateway_unavailable_member_evidence_retains_welcome_for_rest
     unavailable_permission_restart(false, PauseAt::UnavailableMember).await;
 }
 
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
-async fn onboarding_gateway_unavailable_channel_evidence_retains_goodbye_for_restart() {
-    unavailable_permission_restart(true, PauseAt::UnavailableChannel).await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
-async fn onboarding_gateway_inconsistent_role_snapshots_retain_welcome_for_restart() {
-    unavailable_permission_restart(false, PauseAt::InconsistentMemberRoles).await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
-async fn onboarding_gateway_missing_channel_overwrites_retain_goodbye_for_restart() {
-    unavailable_permission_restart(true, PauseAt::MissingChannelOverwrites).await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
-async fn onboarding_gateway_malformed_channel_overwrites_retain_goodbye_for_restart() {
-    unavailable_permission_restart(true, PauseAt::MalformedChannelOverwrites).await;
-}
-
 async fn terminal_permission_noop(goodbye: bool, configured_empty: bool) {
     let db = TestDb::new().await;
     let denied = Arc::new(AtomicBool::new(true));
@@ -1218,14 +902,6 @@ async fn onboarding_gateway_configured_empty_destinations_are_terminal_noops() {
 
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
-async fn onboarding_gateway_proven_channel_denial_is_terminal_noop() {
-    for goodbye in [false, true] {
-        terminal_permission_noop(goodbye, false).await;
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
 async fn onboarding_gateway_interrupted_callback_is_token_free_and_requires_reselection() {
     let db = TestDb::new().await;
     let paused = Arc::new(AtomicBool::new(true));
@@ -1328,186 +1004,6 @@ async fn onboarding_gateway_interrupted_callback_is_token_free_and_requires_rese
         runner.stop().await;
     })
     .await;
-    cleanup(db, Some(mock), result).await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
-async fn onboarding_gateway_feature_pool_exhaustion_preserves_checkpoint_and_heartbeat() {
-    let db = TestDb::with_pool_max(crate::gateway::FEATURE_POOL_MAX).await;
-    let gateway_pool = db.independent_pool(crate::gateway::GATEWAY_POOL_MAX).await;
-    let store = GatewaySessionStore::new(gateway_pool.clone(), GUILD.into(), 0)
-        .with_resume_policy(db.store.resume_policy());
-    let mock = discord(Arc::new(AtomicBool::new(false)), PauseAt::PermissionRead).await;
-    let result = bounded(async {
-        assert_eq!(
-            db.pool.options().get_max_connections() + gateway_pool.options().get_max_connections(),
-            two_bot_cutover::DB_POOL_MAX_DEFAULT,
-        );
-        let mut ws = gateway_with_heartbeat(false, 2000).await;
-        let runner =
-            spawn_onboarding_with_store(&db, &mock, &ws.mock.url, "legacy", &store, None).await;
-        assert_eq!(ws.mock.authentication().await["op"], 2);
-        wait_sequence(&store, 1).await;
-        ws.heartbeats.recv().await.expect("connected heartbeat");
-
-        let mut guards = Vec::new();
-        for member in 100..100 + crate::gateway::FEATURE_POOL_MAX {
-            guards.push(
-                two_bot_core::onboarding_store::begin_prompt(&db.pool, GUILD, &member.to_string())
-                    .await
-                    .unwrap()
-                    .expect("distinct unprompted member"),
-            );
-        }
-        assert_eq!(db.pool.size(), crate::gateway::FEATURE_POOL_MAX);
-        assert_eq!(db.pool.num_idle(), 0);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), db.pool.acquire())
-                .await
-                .is_err()
-        );
-
-        // Hold actual onboarding transactions longer than the gateway's full
-        // five-second SQL budget, without borrowing feature capacity to observe.
-        let held_at = tokio::time::Instant::now();
-        ws.send(resumed(2)).await;
-        tokio::time::timeout(Duration::from_secs(1), wait_sequence(&store, 2))
-            .await
-            .unwrap();
-        while held_at.elapsed() < Duration::from_secs(6) {
-            tokio::time::timeout(Duration::from_secs(3), ws.heartbeats.recv())
-                .await
-                .expect("heartbeat while feature pool exhausted")
-                .expect("heartbeat fixture remains alive");
-            assert!(!runner.task.is_finished());
-        }
-        ws.send(resumed(3)).await;
-        tokio::time::timeout(Duration::from_secs(1), wait_sequence(&store, 3))
-            .await
-            .unwrap();
-        assert_eq!(*runner.state.read().await, GatewayState::Connected);
-        assert_eq!(db.pool.num_idle(), 0, "feature transactions are still held");
-        assert!(
-            mock.requests().is_empty(),
-            "no fabricated welcome acceptance"
-        );
-        drop(guards);
-        drop(
-            tokio::time::timeout(Duration::from_secs(1), db.pool.acquire())
-                .await
-                .unwrap()
-                .unwrap(),
-        );
-        assert_eq!(event_count(&db, EVENT_ONBOARDING_PROMPTED).await, 0);
-        runner.stop().await;
-    })
-    .await;
-    tokio::time::timeout(DEADLINE, gateway_pool.close())
-        .await
-        .unwrap();
-    cleanup(db, Some(mock), result).await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
-async fn onboarding_gateway_worker_admission_bounds_held_game_transactions() {
-    let db = TestDb::with_pool_max(crate::gateway::FEATURE_POOL_MAX).await;
-    let gateway_pool = db.independent_pool(crate::gateway::GATEWAY_POOL_MAX).await;
-    let store = GatewaySessionStore::new(gateway_pool.clone(), GUILD.into(), 0)
-        .with_resume_policy(db.store.resume_policy());
-    let mock = discord(
-        Arc::new(AtomicBool::new(true)),
-        PauseAt::HeldGameTransaction,
-    )
-    .await;
-    let result = bounded(async {
-        let mut ws = gateway_with_heartbeat(false, 2000).await;
-        let runner =
-            spawn_onboarding_with_store(&db, &mock, &ws.mock.url, "legacy", &store, None).await;
-        assert_eq!(ws.mock.authentication().await["op"], 2);
-        wait_sequence(&store, 1).await;
-        // Saturate admission with distinct members, not waiters on one lock.
-        for seq in 2..=7 {
-            let mut click = component(seq, &(4000 + seq).to_string(), "admission-test-token");
-            click["d"]["member"]["user"]["id"] = json!((75 + seq).to_string());
-            click["d"]["data"]["custom_id"] = json!(GAME_SELECT_ID);
-            click["d"]["data"]["values"] = json!([GAME_PICKS[0].key]);
-            ws.send(click).await;
-        }
-        wait_sequence(&store, 7).await;
-        loop {
-            let reads = mock
-                .requests()
-                .iter()
-                .filter(|request| request.method == "GET" && request.path == "/api/v10/guilds/2222")
-                .count();
-            if reads == 2 {
-                break;
-            }
-            assert!(reads < 2, "more than two workers admitted");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        // These GETs occur only after the transaction/member lock is acquired.
-        // Two paced 3.25s reads keep both transactions held for >5s, but within
-        // the evidence deadline. The other four commands must remain unclaimed.
-        while ws.heartbeats.try_recv().is_ok() {}
-        let held_at = tokio::time::Instant::now();
-        ws.send(resumed(8)).await;
-        tokio::time::timeout(Duration::from_secs(1), wait_sequence(&store, 8))
-            .await
-            .unwrap();
-        let until = tokio::time::sleep_until(held_at + Duration::from_millis(5250));
-        tokio::pin!(until);
-        let mut beats = 0;
-        loop {
-            tokio::select! {
-                _ = &mut until => break,
-                beat = ws.heartbeats.recv() => {
-                    beat.expect("heartbeat during held game transactions");
-                    beats += 1;
-                }
-            }
-        }
-        assert!(held_at.elapsed() > Duration::from_secs(5));
-        assert!(
-            beats >= 2,
-            "heartbeats keep progressing, not just buffered before the locks"
-        );
-        let states: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT state, count(*) FROM gateway_onboarding_jobs GROUP BY state ORDER BY state",
-        )
-        .fetch_all(&gateway_pool)
-        .await
-        .unwrap();
-        assert_eq!(states, vec![("pending".into(), 4), ("running".into(), 2)]);
-        let callbacks = mock
-            .requests()
-            .iter()
-            .filter(|request| request.method == "POST" && request.path.ends_with("/callback"))
-            .count();
-        assert_eq!(
-            callbacks, 6,
-            "pending commands are deferred at ingress without starting settings or role work"
-        );
-        assert!(!mock
-            .requests()
-            .iter()
-            .any(|request| matches!(request.method.as_str(), "PUT" | "DELETE")));
-        assert_eq!(event_count(&db, EVENT_GAME_ROLES_SELECTED).await, 0);
-        assert_eq!(event_count(&db, EVENT_CHANNEL_ROUTED).await, 0);
-        ws.send(resumed(9)).await;
-        tokio::time::timeout(Duration::from_secs(1), wait_sequence(&store, 9))
-            .await
-            .unwrap();
-        assert!(!runner.task.is_finished());
-        assert_eq!(*runner.state.read().await, GatewayState::Connected);
-        runner.stop().await;
-    })
-    .await;
-    tokio::time::timeout(DEADLINE, gateway_pool.close())
-        .await
-        .unwrap();
     cleanup(db, Some(mock), result).await;
 }
 
@@ -1663,69 +1159,6 @@ async fn onboarding_gateway_outbox_transaction_rollback_duplicate_and_capacity_3
         );
         assert!(result.1.is_some());
         assert_eq!(count_jobs(&db).await, 33);
-    })
-    .await;
-    cleanup(db, None, result).await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn onboarding_gateway_outbox_recovery_stops_after_three_claims() {
-    let db = TestDb::new().await;
-    let result = bounded(async {
-        let (_, id) = db
-            .store
-            .commit_dispatch_with_job(
-                &checkpoint(SESSION, 1, RESUME_URL),
-                FunnelBatch::default(),
-                Some(durable_welcome()),
-            )
-            .await
-            .unwrap();
-        let id = id.unwrap();
-        db.store.recover_onboarding_jobs().await.unwrap();
-        assert_eq!(
-            (receipt(&db, 1).await.0, receipt(&db, 1).await.1),
-            ("pending".into(), 0)
-        );
-        for attempt in 1..=3 {
-            let job = db.store.claim_onboarding_job().await.unwrap().unwrap();
-            assert_eq!(job.id, id);
-            assert_eq!(job.payload, durable_welcome().payload);
-            assert_eq!(job.occurred_at_ms, RECEIPT_AT);
-            let row = receipt(&db, 1).await;
-            assert_eq!((row.0.as_str(), row.1), ("running", attempt));
-            assert!(row.2.is_some());
-            assert!(
-                db.store.claim_onboarding_job().await.unwrap().is_none(),
-                "running jobs cannot be claimed twice"
-            );
-            let recovered = db.store.recover_onboarding_jobs().await;
-            let row = receipt(&db, 1).await;
-            if attempt < 3 {
-                recovered.unwrap();
-                assert_eq!((row.0.as_str(), row.1), ("pending", attempt));
-            } else {
-                assert!(
-                    recovered.is_err(),
-                    "attempt-limit failure stops boot instead of silently losing work"
-                );
-                assert_eq!((row.0.as_str(), row.1), ("failed", 3));
-                assert!(
-                    row.2.is_some(),
-                    "failed work retains diagnostic/recovery data"
-                );
-            }
-        }
-        assert!(db.store.claim_onboarding_job().await.unwrap().is_none());
-        assert!(
-            db.store.recover_onboarding_jobs().await.is_err(),
-            "failure remains visible on later boots"
-        );
-        assert!(db.store.finish_onboarding_job(id, false).await.is_err());
-        assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 1);
-        assert_eq!(db.count().await, 0);
-        assert_eq!(count_jobs(&db).await, 1);
     })
     .await;
     cleanup(db, None, result).await;

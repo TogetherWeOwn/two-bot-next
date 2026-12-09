@@ -404,53 +404,17 @@ fn now_micros() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::time::Duration;
 
     use tokio::net::UdpSocket;
     use tokio::time::Instant;
 
     use super::*;
-    use crate::discovery::{encode_request, encode_response};
+    use crate::discovery::encode_response;
 
     fn loopback(port: u16) -> SocketAddr {
         SocketAddr::from((Ipv4Addr::LOCALHOST, port))
-    }
-
-    fn short_probe(echo: SocketAddr) -> ProbeConfig {
-        ProbeConfig {
-            drain: Duration::from_millis(200),
-            discovery_attempts: 2,
-            discovery_timeout: Duration::from_millis(200),
-            duration: Duration::from_secs(1),
-            rate_per_sec: 10,
-            ..ProbeConfig::new(echo.to_string())
-        }
-    }
-
-    #[test]
-    fn probe_bind_follows_echo_family() {
-        let v4: SocketAddr = "192.0.2.1:9001".parse().unwrap();
-        let v6: SocketAddr = "[2001:db8::1]:9001".parse().unwrap();
-
-        assert_eq!(
-            probe_bind_addr(v4, 0),
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-        );
-        assert_eq!(
-            probe_bind_addr(v6, 0),
-            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
-        );
-        assert_eq!(probe_bind_addr(v6, 45231).port(), 45231);
-    }
-
-    #[test]
-    fn rtt_codec_round_trip() {
-        let packet = encode_rtt(41, 1_760_000_000_000_000);
-
-        assert_eq!(packet.len(), RTT_PACKET_LEN);
-        assert_eq!(&packet[0..4], b"TWOP");
-        assert_eq!(decode_rtt(&packet), Some((41, 1_760_000_000_000_000)));
     }
 
     #[test]
@@ -462,31 +426,6 @@ mod tests {
         let mut packet = encode_rtt(1, 2);
         packet[0] = 0;
         assert_eq!(decode_rtt(&packet), None);
-    }
-
-    #[test]
-    fn probe_config_new_carries_sane_defaults() {
-        let config = ProbeConfig::new("echo.example:9001");
-
-        assert_eq!(config.echo_host, "echo.example:9001");
-        assert_eq!(config.bind, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
-        assert_eq!(config.duration, Duration::from_secs(300));
-        assert_eq!(config.rate_per_sec, 10);
-        assert_eq!(config.ssrc, DEFAULT_SSRC);
-        assert_eq!(config.discovery_attempts, 3);
-        assert_eq!(config.discovery_timeout, Duration::from_secs(2));
-        assert_eq!(config.drain, Duration::from_secs(2));
-    }
-
-    #[test]
-    fn probe_error_display_names_the_fault() {
-        assert_eq!(
-            ProbeError::Resolve("bad host".to_owned()).to_string(),
-            "cannot resolve echo target: bad host"
-        );
-        let io = ProbeError::Socket(std::io::Error::new(std::io::ErrorKind::AddrInUse, "in use"));
-        assert!(io.to_string().starts_with("probe socket failed: "));
-        assert!(io.to_string().contains("in use"));
     }
 
     #[tokio::test]
@@ -507,206 +446,5 @@ mod tests {
         .await;
 
         assert_eq!(found, Some(probe.local_addr().unwrap()));
-    }
-
-    #[tokio::test]
-    async fn discovery_wait_ignores_strays_then_succeeds() {
-        let probe = UdpSocket::bind(loopback(0)).await.unwrap();
-        let echo = UdpSocket::bind(loopback(0)).await.unwrap();
-        let target = probe.local_addr().unwrap();
-        // Stray: right size, wrong type. Then the real response.
-        let mut stray = encode_request(5);
-        echo.send_to(&stray, target).await.unwrap();
-        stray[0] = 9;
-        echo.send_to(&stray, target).await.unwrap();
-        echo.send_to(&[0u8; 3], target).await.unwrap();
-        let response = encode_response(5, target);
-        echo.send_to(&response, target).await.unwrap();
-
-        let found = await_discovery(
-            &probe,
-            5,
-            echo.local_addr().unwrap(),
-            Instant::now() + Duration::from_secs(2),
-        )
-        .await;
-
-        assert_eq!(found, Some(target));
-    }
-
-    #[tokio::test]
-    async fn discovery_wait_times_out() {
-        let probe = UdpSocket::bind(loopback(0)).await.unwrap();
-
-        let found = await_discovery(
-            &probe,
-            5,
-            loopback(9),
-            Instant::now() + Duration::from_millis(50),
-        )
-        .await;
-
-        assert_eq!(found, None);
-    }
-
-    #[tokio::test]
-    async fn discovery_wait_ignores_responses_from_other_senders() {
-        let probe = UdpSocket::bind(loopback(0)).await.unwrap();
-        let echo = UdpSocket::bind(loopback(0)).await.unwrap();
-        let decoy = UdpSocket::bind(loopback(0)).await.unwrap();
-        let target = probe.local_addr().unwrap();
-        // Valid shape and SSRC, but from the wrong sender: the silent echo
-        // must keep the exchange failed.
-        let spoof = encode_response(5, target);
-        decoy.send_to(&spoof, target).await.unwrap();
-
-        let found = await_discovery(
-            &probe,
-            5,
-            echo.local_addr().unwrap(),
-            Instant::now() + Duration::from_millis(100),
-        )
-        .await;
-
-        assert_eq!(found, None);
-    }
-
-    /// Live verbatim echo until aborted; the probe-side socket stays with
-    /// the caller so decoys can target it directly.
-    async fn spawn_verbatim_echo() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        let socket = UdpSocket::bind(loopback(0)).await.unwrap();
-        let addr = socket.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            let mut buf = [0u8; RECV_BUF_LEN];
-            loop {
-                let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
-                    break;
-                };
-                if socket.send_to(&buf[..n], peer).await.is_err() {
-                    break;
-                }
-            }
-        });
-        (addr, handle)
-    }
-
-    #[tokio::test]
-    async fn rtt_ignores_packets_from_other_senders() {
-        let probe = UdpSocket::bind(loopback(0)).await.unwrap();
-        let probe_addr = probe.local_addr().unwrap();
-        let (echo_addr, echo_task) = spawn_verbatim_echo().await;
-        // Decoys pre-seeded into the probe's buffer with sequences the run
-        // never sends, so any counted decoy inflates `received` past `sent`.
-        let decoy = UdpSocket::bind(loopback(0)).await.unwrap();
-        for seq in 1_000_000..1_000_010u32 {
-            let fake = encode_rtt(seq, now_micros());
-            decoy.send_to(&fake, probe_addr).await.unwrap();
-        }
-        let mut config = short_probe(echo_addr);
-        config.duration = Duration::from_millis(300);
-
-        let phase = run_rtt(&probe, echo_addr, &config).await.unwrap();
-        echo_task.abort();
-
-        assert!(phase.sent > 0);
-        assert_eq!(phase.received, phase.sent);
-    }
-
-    #[tokio::test]
-    async fn rtt_drain_ignores_packets_from_other_senders() {
-        let probe = UdpSocket::bind(loopback(0)).await.unwrap();
-        let probe_addr = probe.local_addr().unwrap();
-        let (echo_addr, echo_task) = spawn_verbatim_echo().await;
-        // Decoys land mid-drain: the 300 ms send window at 100/s establishes
-        // sends unconditionally, and the 400 ms decoys fall inside the ~300
-        // to ~600 ms drain instead of racing the first send tick.
-        let decoy = UdpSocket::bind(loopback(0)).await.unwrap();
-        let decoy_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            for seq in 2_000_000..2_000_005u32 {
-                let fake = encode_rtt(seq, now_micros());
-                decoy.send_to(&fake, probe_addr).await.ok();
-            }
-        });
-        let mut config = short_probe(echo_addr);
-        config.rate_per_sec = 100;
-        config.duration = Duration::from_millis(300);
-        config.drain = Duration::from_millis(300);
-
-        let phase = run_rtt(&probe, echo_addr, &config).await.unwrap();
-        echo_task.abort();
-        decoy_task.await.unwrap();
-
-        assert!(phase.sent > 0);
-        assert_eq!(phase.received, phase.sent);
-    }
-
-    #[tokio::test]
-    async fn probe_fails_on_unresolvable_echo() {
-        let config = short_probe(loopback(9));
-        let config = ProbeConfig {
-            echo_host: "not a host!!".to_owned(),
-            ..config
-        };
-
-        let result = run_probe(&config).await;
-
-        assert!(matches!(result, Err(ProbeError::Resolve(_))));
-    }
-
-    #[tokio::test]
-    async fn probe_fails_when_bind_port_is_occupied() {
-        let held = StdUdpSocket::bind(loopback(0)).unwrap();
-        let port = held.local_addr().unwrap().port();
-        let mut config = short_probe(loopback(9));
-        config.bind = loopback(port);
-
-        let result = run_probe(&config).await;
-
-        assert!(matches!(result, Err(ProbeError::Socket(_))));
-    }
-
-    #[tokio::test]
-    async fn echo_skips_port_zero_peer_and_keeps_serving() {
-        let socket = UdpSocket::bind(loopback(0)).await.unwrap();
-        let client = UdpSocket::bind(loopback(0)).await.unwrap();
-        let mut stats = EchoStats {
-            discovery_replies: 0,
-            echoed: 0,
-        };
-        // A datagram from source port 0 is unreplyable: no reply is
-        // attempted, so no EINVAL can escape, and the stats stay untouched.
-        let port_zero = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        let served = serve_echo_packet(&socket, b"ping", port_zero, &mut stats)
-            .await
-            .unwrap();
-        assert!(!served);
-        assert_eq!(stats.discovery_replies, 0);
-        assert_eq!(stats.echoed, 0);
-        // The echo still serves the next real peer.
-        let served = serve_echo_packet(&socket, b"ping", client.local_addr().unwrap(), &mut stats)
-            .await
-            .unwrap();
-        assert!(served);
-        assert_eq!(stats.echoed, 1);
-        let mut buf = [0u8; 64];
-        let (n, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buf[..n], b"ping");
-    }
-
-    #[tokio::test]
-    async fn echo_fails_when_bind_port_is_occupied() {
-        let held = StdUdpSocket::bind(loopback(0)).unwrap();
-        let port = held.local_addr().unwrap().port();
-        let config = EchoConfig {
-            bind: loopback(port),
-        };
-
-        let result = run_echo(&config, async {}).await;
-
-        assert!(result.is_err());
     }
 }

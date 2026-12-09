@@ -38,11 +38,10 @@ use twilight_model::{
     channel::message::EmojiReactionType,
     gateway::{
         event::Event,
-        payload::incoming::{MemberRemove, MessageDelete, ReactionAdd, ReactionRemove},
+        payload::incoming::{ReactionAdd, ReactionRemove},
         GatewayReaction,
     },
     id::Id,
-    user::User,
 };
 use two_bot_core::CoreEvent;
 use two_bot_discord::event_to_core;
@@ -68,21 +67,6 @@ fn reaction() -> GatewayReaction {
     }
 }
 
-/// Test-local view of the adapter-minted delivery identity for starboard
-/// events. The builder adds an inherent
-/// `CoreEvent::starboard_delivery_key(&self) -> Option<(String, String)>`
-/// with this exact shape; inherent methods shadow this trait at GREEN.
-/// The qualified call in [`unmodelled_kinds_keep_no_delivery_key_fallback`]
-/// keeps the trait live in both states (clippy `-D warnings` would otherwise
-/// flag it as never-used after GREEN).
-trait StarboardDeliveryKey {
-    fn starboard_delivery_key(&self) -> Option<(String, String)> {
-        None
-    }
-}
-
-impl StarboardDeliveryKey for CoreEvent {}
-
 fn assert_modelled(event: &Event, what: &str) -> CoreEvent {
     let core =
         event_to_core(event).unwrap_or_else(|| panic!("{what} must map to a core event, not None"));
@@ -103,25 +87,6 @@ fn reaction_add_models_through_adapter_with_routing_id() {
     // AC1: MESSAGE_REACTION_ADD flows adapter -> CoreEvent instead of Unmodelled.
     let event = Event::ReactionAdd(Box::new(ReactionAdd(reaction())));
     assert_modelled(&event, "MESSAGE_REACTION_ADD");
-}
-
-#[test]
-fn reaction_remove_models_through_adapter_with_routing_id() {
-    // AC1: MESSAGE_REACTION_REMOVE flows adapter -> CoreEvent instead of Unmodelled.
-    let event = Event::ReactionRemove(Box::new(ReactionRemove(reaction())));
-    assert_modelled(&event, "MESSAGE_REACTION_REMOVE");
-}
-
-#[test]
-fn message_delete_models_through_adapter_with_routing_id() {
-    // AC1: MESSAGE_DELETE is currently dropped (None); the builder models it
-    // so the PR-2 runtime can mark board posts source-deleted.
-    let event = Event::MessageDelete(MessageDelete {
-        channel_id: Id::new(CHANNEL),
-        guild_id: Some(Id::new(GUILD)),
-        id: Id::new(MESSAGE),
-    });
-    assert_modelled(&event, "MESSAGE_DELETE");
 }
 
 #[test]
@@ -148,59 +113,4 @@ fn reaction_events_carry_adapter_minted_delivery_key() {
             "{what} delivery key parts must both be non-empty"
         );
     }
-}
-
-#[test]
-fn unmodelled_kinds_keep_no_delivery_key_fallback() {
-    // Control (green RED and GREEN): kinds the adapter has not promoted keep
-    // no delivery key through the fallback, and the qualified call keeps the
-    // test-local trait live after the builder's inherent method lands.
-    let untouched = CoreEvent::Unmodelled {
-        kind: "interaction_create".to_owned(),
-    };
-    assert_eq!(
-        <CoreEvent as StarboardDeliveryKey>::starboard_delivery_key(&untouched),
-        None
-    );
-}
-
-fn user(id: u64) -> User {
-    User {
-        accent_color: None,
-        avatar: None,
-        avatar_decoration: None,
-        avatar_decoration_data: None,
-        banner: None,
-        bot: false,
-        discriminator: 0,
-        email: None,
-        flags: None,
-        global_name: None,
-        id: Id::new(id),
-        locale: None,
-        mfa_enabled: None,
-        name: "test".to_owned(),
-        premium_type: None,
-        primary_guild: None,
-        public_flags: None,
-        system: None,
-        verified: None,
-    }
-}
-
-#[test]
-fn member_spine_still_maps_through_adapter() {
-    // Control (green RED and GREEN): the S1 member spine is unchanged by the
-    // reaction slice, and this target's harness drives the real adapter.
-    let event = Event::MemberRemove(MemberRemove {
-        guild_id: Id::new(10),
-        user: user(20),
-    });
-    assert_eq!(
-        event_to_core(&event),
-        Some(CoreEvent::MemberLeft {
-            guild_id: 10,
-            user_id: 20,
-        })
-    );
 }

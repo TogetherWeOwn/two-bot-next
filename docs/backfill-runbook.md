@@ -387,7 +387,7 @@ backup and count raw rows and daily buckets using the
 
 Before apply, restore a fresh backup to an isolated PlanetScale branch with
 fresh credentials. Pin the backup reference, UTC time, branch ID and copy
-credential. Follow the [restore evidence procedure](production-deploy.md#restore-evidence-for-release-approval)
+credential. Follow the [restore evidence procedure](production-deploy.md)
 for isolated Bot and Web readbacks and same-day cleanup. The runner rehearses
 the page and inverse, compares the cursor and daily preimage, raw keys and daily
 projection, and refuses a live commit on mismatch. The report includes counts

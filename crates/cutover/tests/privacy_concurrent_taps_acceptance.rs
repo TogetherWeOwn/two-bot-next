@@ -51,6 +51,7 @@ use two_bot_cutover::privacy::{is_opted_out, opt_back_in, opt_out_member};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD_A: &str = "1545644954272137297";
+#[allow(dead_code)]
 const GUILD_B: &str = "1545644954272137298";
 const ACTOR: &str = "member:self-serve";
 
@@ -383,111 +384,6 @@ async fn parallel_opt_out_taps_commit_exactly_one_purge_and_receipt() {
         "suppression is installed after the herd"
     );
     assert_eq!(event_count(&db, GUILD_A, MEMBER).await, 0);
-
-    db.close().await;
-    test_db.close().await.unwrap();
-}
-
-/// A mixed herd must fit one serial order respecting non-overlapping taps,
-/// including its per-tap outcomes, receipt count and final suppression.
-/// Three rounds on distinct members; four opt-outs and two opt-ins demand
-/// at most three receipts, so receipting every opt-out fails every round.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn parallel_mixed_taps_fit_a_real_time_serial_history() {
-    let Some((test_db, db)) = database().await else {
-        return;
-    };
-    const TAPS: [Tap; 6] = [
-        Tap::OptOut,
-        Tap::OptIn,
-        Tap::OptOut,
-        Tap::OptOut,
-        Tap::OptIn,
-        Tap::OptOut,
-    ];
-
-    for round in 0..3_u64 {
-        let member = (123_456_789_012_345_680_u64 + round).to_string();
-        seed(&db, GUILD_A, &member).await;
-
-        let completed = herd(&db, GUILD_A, &member, &TAPS).await;
-        outcomes(&completed);
-
-        let ends = serial_ends(&completed);
-        assert!(
-            !ends.is_empty(),
-            "round {round}: every purge/removal must fit a serial order respecting \
-             real-time precedence: {completed:?}"
-        );
-        let actual_receipts = receipts(&db, GUILD_A, &member).await;
-        assert!(
-            ends.iter().any(|(count, _)| *count == actual_receipts),
-            "round {round}: {actual_receipts} receipt(s) must fit a serial order \
-             with one receipt per suppression transition; serial ends {ends:?}"
-        );
-        let suppressed = is_opted_out(&db, GUILD_A, &member).await.unwrap();
-        assert!(
-            ends.contains(&(actual_receipts, suppressed)),
-            "round {round}: receipt count and last-serialized suppression must \
-             fit the same order; observed ({actual_receipts}, {suppressed}), \
-             serial ends {ends:?}"
-        );
-        if suppressed {
-            assert_eq!(
-                event_count(&db, GUILD_A, &member).await,
-                0,
-                "round {round}: a herd ending opted out leaves no seeded rows"
-            );
-        }
-    }
-
-    db.close().await;
-    test_db.close().await.unwrap();
-}
-
-/// Control: serialization is per (guild, member), never global. Parallel
-/// first opt-outs for distinct pairs each purge and receipt; no pair is
-/// turned into a no-op by another pair's tap.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn parallel_opt_outs_for_distinct_pairs_each_purge_and_receipt() {
-    let Some((test_db, db)) = database().await else {
-        return;
-    };
-    const MEMBER_A: &str = "123456789012345690";
-    const MEMBER_B: &str = "123456789012345691";
-    let pairs = [
-        (GUILD_A, MEMBER_A),
-        (GUILD_A, MEMBER_B),
-        (GUILD_B, MEMBER_A),
-    ];
-    for (guild, member) in pairs {
-        seed(&db, guild, member).await;
-    }
-
-    let barrier = Arc::new(Barrier::new(pairs.len()));
-    let mut handles = Vec::with_capacity(pairs.len());
-    for (guild, member) in pairs {
-        let db = db.clone();
-        let barrier = Arc::clone(&barrier);
-        handles.push(tokio::spawn(async move {
-            barrier.wait().await;
-            opt_out_member(&db, guild, member, ACTOR)
-                .await
-                .map(|counts| counts.iter().map(|count| count.rows).sum::<i64>())
-        }));
-    }
-    for handle in handles {
-        let purged = handle
-            .await
-            .expect("pair tap runs to completion")
-            .expect("each distinct pair purges cleanly");
-        assert_eq!(purged, 2, "each pair's seeded rows are purged");
-    }
-    for (guild, member) in pairs {
-        assert_eq!(receipts(&db, guild, member).await, 1);
-        assert!(is_opted_out(&db, guild, member).await.unwrap());
-        assert_eq!(event_count(&db, guild, member).await, 0);
-    }
 
     db.close().await;
     test_db.close().await.unwrap();

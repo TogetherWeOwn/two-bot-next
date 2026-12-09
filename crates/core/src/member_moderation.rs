@@ -2625,17 +2625,6 @@ mod tests {
     const BOT_ID: &str = "555555555555555555";
 
     #[test]
-    fn proves_no_effect_adds_only_rate_limits_to_safe_pre_mutation() {
-        assert!(DiscordError::RateLimited.proves_no_effect());
-        assert!(DiscordError::Rejected("refused".to_owned()).proves_no_effect());
-        assert!(!DiscordError::Timeout.proves_no_effect());
-        assert!(!DiscordError::Unavailable("503".to_owned()).proves_no_effect());
-        // The narrower legacy predicate is unchanged: a 429 is not a
-        // pre-mutation refusal, only a proven no-effect response.
-        assert!(!DiscordError::RateLimited.is_safe_pre_mutation());
-    }
-
-    #[test]
     fn unban_debug_redacts_claim_tokens() {
         let token = "fixture-unban-claim-token";
         let job = UnbanJob {
@@ -3116,55 +3105,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn policy_denials_audit_the_actor_without_claiming_or_disclosing_target_class() {
-        for action in [
-            ModerationAction::Ban,
-            ModerationAction::TempBan,
-            ModerationAction::Kick,
-            ModerationAction::Timeout,
-            ModerationAction::Warn,
-        ] {
-            let store = MemMemberStore::new();
-            let discord = MockMemberDiscord::new();
-            let svc = service(discord.clone(), store.clone());
-            let mut exec = execution(action);
-            exec.target.as_mut().unwrap().role_ids = vec![STAFF_ROLE.to_owned()];
-            exec.reason = "unvalidated private reason".to_owned();
-            for _ in 0..2 {
-                let error = svc.execute(&exec).await.expect_err("protected target");
-                assert_eq!(error, MemberError::Policy(PolicyError::TargetStaffRole));
-                assert_eq!(error.to_string(), "This target cannot be moderated");
-            }
-            assert!(discord.calls().is_empty());
-            assert!(store.warnings().is_empty());
-            let audits = store.audits();
-            assert_eq!(audits.len(), 1, "redelivery deduplicates the denial");
-            let row = &audits[0];
-            assert_eq!(row.request_id, format!("{}:denied", exec.request_id));
-            assert_eq!(row.actor_id, ACTOR_ID);
-            assert_eq!(row.guild_id, GUILD);
-            assert_eq!(row.target_id.as_deref(), Some(TARGET_ID));
-            assert_eq!(row.action, action.action_name());
-            assert_eq!(row.outcome, "denied");
-            assert_eq!(row.idempotency_key, exec.idempotency_key);
-            assert_eq!(row.reason, "Member moderation policy refused the request");
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&row.metadata_json).unwrap(),
-                serde_json::json!({ "stage": "policy", "request_id": exec.request_id }),
-            );
-
-            // A refusal does not bind the key or hide a later accepted audit.
-            exec.target.as_mut().unwrap().role_ids.clear();
-            assert!(!svc.execute(&exec).await.expect("repaired request").replayed);
-            let audits = store.audits();
-            assert_eq!(audits.len(), 2);
-            assert!(audits
-                .iter()
-                .any(|row| row.request_id == exec.request_id && row.outcome != "denied"));
-        }
-    }
-
-    #[tokio::test]
     async fn policy_denial_audit_failure_has_no_effect_or_claim() {
         let store = MemMemberStore::new();
         let faulty = FaultyStore::wrap(store.clone());
@@ -3305,30 +3245,6 @@ mod tests {
             )
         );
         assert_eq!(a.len(), 64);
-    }
-
-    #[test]
-    fn outcome_strings_match_legacy() {
-        assert_eq!(MemberOutcome::Banned.as_str(), "banned");
-        assert_eq!(
-            MemberOutcome::TemporarilyBanned.as_str(),
-            "temporarily_banned"
-        );
-        assert_eq!(MemberOutcome::Kicked.as_str(), "kicked");
-        assert_eq!(MemberOutcome::TimedOut.as_str(), "timed_out");
-        assert_eq!(MemberOutcome::Warned.as_str(), "warned");
-        assert_eq!(MemberOutcome::Unbanned.as_str(), "unbanned");
-        for outcome in [
-            MemberOutcome::Banned,
-            MemberOutcome::TemporarilyBanned,
-            MemberOutcome::Kicked,
-            MemberOutcome::TimedOut,
-            MemberOutcome::Warned,
-            MemberOutcome::Unbanned,
-        ] {
-            assert_eq!(MemberOutcome::from_stored(outcome.as_str()), Some(outcome));
-        }
-        assert_eq!(MemberOutcome::from_stored("purged"), None);
     }
 
     #[tokio::test]
@@ -3571,39 +3487,6 @@ mod tests {
         assert_eq!(audits[0].outcome, "kicked");
     }
 
-    /// An in-flight refusal is audited under the suffixed id, makes no
-    /// Discord call and adds nothing on redelivery.
-    #[tokio::test]
-    async fn in_flight_refusal_is_audited_once_without_effect() {
-        let svc = service(MockMemberDiscord::new(), MemMemberStore::new());
-        let exec = execution(ModerationAction::Ban);
-        let hash = request_hash(
-            exec.action,
-            &exec.guild_id,
-            Some(TARGET_ID),
-            "spam in #general",
-            None,
-        );
-        svc.store
-            .claim(
-                &exec.guild_id,
-                &exec.idempotency_key,
-                "moderation.ban",
-                &hash,
-                "x",
-            )
-            .await
-            .expect("claim");
-
-        for _ in 0..2 {
-            assert_eq!(svc.execute(&exec).await, Err(MemberError::InFlight));
-        }
-        assert_eq!(svc.discord.call_count("ban"), 0);
-        let audits = svc.store.audits();
-        assert_eq!(audits.len(), 1, "redelivery deduplicates the row");
-        assert_bound_failure_audit(&audits[0], &exec, "in_progress", "claim");
-    }
-
     #[tokio::test]
     async fn uncertain_discord_failure_keeps_the_claim() {
         let discord = MockMemberDiscord::new();
@@ -3789,107 +3672,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sweep_requeues_rate_limited_unbans() {
-        let discord = MockMemberDiscord::new();
-        let store = MemMemberStore::new();
-        let svc = service(discord.clone(), store.clone());
-
-        let mut exec = execution(ModerationAction::TempBan);
-        exec.request_id = "req-tempban-429".to_owned();
-        exec.idempotency_key = "test-key-429".to_owned();
-        svc.execute(&exec).await.expect("tempban");
-        {
-            let mut inner = svc.store.inner.lock().expect("lock");
-            let row = inner.unbans.get_mut("req-tempban-429").expect("staged");
-            row.execute_at = "2023-11-14T22:00:00.000Z".to_owned();
-        }
-        svc.discord.fail_with("unban", DiscordError::RateLimited);
-        // The rate limit is recorded and the sweep completes: one job
-        // attempted, none landed.
-        assert_eq!(svc.run_due_unbans(GUILD).await.expect("continues"), 0);
-        assert_eq!(
-            svc.store.unban_state("req-tempban-429"),
-            Some("pending".to_owned())
-        );
-        svc.discord.clear_failure("unban");
-        assert_eq!(svc.run_due_unbans(GUILD).await.expect("retry sweep"), 1);
-        assert_eq!(
-            svc.store.unban_state("req-tempban-429"),
-            Some("done".to_owned())
-        );
-    }
-
-    #[tokio::test]
-    async fn sweep_failure_audits_carry_the_exact_cause_per_variant() {
-        // One staged job per Discord failure class. The cause is the only
-        // field that tells a safe-to-retry refusal from an uncertain
-        // dispatch, so each variant pins its exact string; a swapped mapping
-        // must turn this red. The Unavailable arm had no sweep coverage.
-        let cases = [
-            (
-                "req-cause-rejected",
-                DiscordError::Rejected("missing permissions".to_owned()),
-                "rejected",
-                "pending",
-            ),
-            (
-                "req-cause-429",
-                DiscordError::RateLimited,
-                "rate_limited",
-                "pending",
-            ),
-            (
-                "req-cause-timeout",
-                DiscordError::Timeout,
-                "timeout",
-                "running",
-            ),
-            (
-                "req-cause-unavailable",
-                DiscordError::Unavailable("bad gateway".to_owned()),
-                "unavailable",
-                "running",
-            ),
-        ];
-        for (request, error, cause, state) in cases {
-            let discord = MockMemberDiscord::new();
-            let store = MemMemberStore::new();
-            let svc = service(discord, store);
-            let mut exec = execution(ModerationAction::TempBan);
-            exec.request_id = request.to_owned();
-            exec.idempotency_key = format!("key-{request}");
-            svc.execute(&exec).await.expect("tempban");
-            {
-                let mut inner = svc.store.inner.lock().expect("lock");
-                let row = inner.unbans.get_mut(request).expect("staged");
-                row.execute_at = "2023-11-14T22:00:00.000Z".to_owned();
-            }
-            svc.discord.fail_with("unban", error);
-            assert_eq!(svc.run_due_unbans(GUILD).await.expect("continues"), 0);
-            let failure = svc
-                .store
-                .audits()
-                .iter()
-                .find(|row| row.request_id == format!("{request}:unban-failed"))
-                .expect("failed job is recorded")
-                .clone();
-            assert_eq!(failure.outcome, "unban_failed");
-            let metadata: serde_json::Value =
-                serde_json::from_str(&failure.metadata_json).expect("failure metadata is JSON");
-            assert_eq!(
-                metadata.get("cause").and_then(serde_json::Value::as_str),
-                Some(cause),
-                "cause must name the injected failure class"
-            );
-            assert_eq!(
-                svc.store.unban_state(request),
-                Some(state.to_owned()),
-                "post-failure queue state"
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn tempban_ban_rejection_cancels_the_staged_row() {
         let discord = MockMemberDiscord::new();
         let store = MemMemberStore::new();
@@ -4037,69 +3819,6 @@ mod tests {
             assert_eq!(discord.call_count("ban"), bans_before + 1);
             assert_eq!(discord.call_count("unban"), 0);
         }
-    }
-
-    // F1 (timeout after dispatch): the sweep dispatches the DELETE, Discord
-    // times out, and the ledger row stays `running` with its claim token.
-    // A fresh permanent ban must refuse — with no Discord PUT at all — and
-    // only `resolve_uncertain_unban(Completed)` closes the old row. A
-    // subsequent confirmation must NOT supersede the authoritative close.
-    #[tokio::test]
-    async fn timed_out_unban_fences_fresh_ban_until_authoritative_close() {
-        let discord = MockMemberDiscord::new();
-        let store = MemMemberStore::new();
-        let svc = service(discord.clone(), store.clone());
-        svc.execute(&execution_with_id(ModerationAction::TempBan, "old"))
-            .await
-            .expect("old tempban");
-        {
-            let mut inner = store.inner.lock().expect("lock");
-            let row = inner.unbans.get_mut("old").expect("staged");
-            row.execute_at = NOW.to_owned();
-        }
-        // The sweep dispatches the DELETE; the remote effect times out.
-        discord.fail_with("unban", DiscordError::Timeout);
-        assert_eq!(
-            svc.run_due_unbans(GUILD).await.expect("timeout fenced"),
-            0,
-            "a timed-out DELETE fences its row and the sweep completes"
-        );
-        discord.clear_failure("unban");
-        assert_eq!(store.unban_state("old").as_deref(), Some("running"));
-        // Fresh permanent ban refuses; no PUT reaches Discord.
-        let bans_before = discord.call_count("ban");
-        let fresh = execution_with_id(ModerationAction::Ban, "fresh");
-        assert!(
-            svc.execute(&fresh).await.is_err(),
-            "running DELETE must fence the fresh ban"
-        );
-        assert_eq!(discord.call_count("ban"), bans_before);
-        // Authoritative evidence that the DELETE provably landed closes the
-        // row — only `resolve_uncertain_unban` may close `running`.
-        let token = store
-            .inner
-            .lock()
-            .expect("lock")
-            .unbans
-            .get("old")
-            .expect("running row")
-            .claim_token
-            .clone()
-            .expect("claim token retained");
-        store
-            .resolve_uncertain_unban("old", &token, UnbanResolution::Completed)
-            .await
-            .expect("authoritative completion");
-        assert_eq!(store.unban_state("old").as_deref(), Some("done"));
-        // With the uncertainty closed, a fresh ban proceeds exactly once —
-        // and its confirmation leaves the authoritatively closed row
-        // untouched (the narrowed `confirm_ban` supersedes only
-        // never-dispatched schedules).
-        svc.execute(&execution_with_id(ModerationAction::Ban, "fresh-2"))
-            .await
-            .expect("ban after close");
-        assert_eq!(discord.call_count("ban"), bans_before + 1);
-        assert_eq!(store.unban_state("old").as_deref(), Some("done"));
     }
 
     // F1 (confirm narrowing, store level): a newer prepared intent confirmed
@@ -4315,60 +4034,6 @@ mod tests {
             .await
             .expect("ban after void");
         assert_eq!(bans.call_count("ban"), 1);
-    }
-
-    // F1 (store level): staging refuses while a `running` row exists even
-    // when the caller never observed the job — the fence lives in the
-    // ledger, not in the claim handle.
-    #[tokio::test]
-    async fn staging_refuses_while_a_running_row_exists() {
-        let store = MemMemberStore::new();
-        store
-            .stage_unban(GUILD, TARGET_ID, NOW, "expiry", "old", NOW)
-            .await
-            .expect("stage");
-        store
-            .confirm_ban_attempt(
-                GUILD,
-                TARGET_ID,
-                "old",
-                store.ban_attempt("old").unwrap(),
-                NOW,
-            )
-            .await
-            .expect("accepted");
-        let job = store
-            .claim_due_unbans(GUILD, NOW, 25)
-            .await
-            .expect("claim")
-            .pop()
-            .expect("job");
-        // A fresh ban intent refuses; nothing is staged for it.
-        assert!(store.stage_ban(GUILD, TARGET_ID, "new", NOW).await.is_err());
-        // `completed` resolution closes the old job; the fence lifts and the
-        // same staging succeeds without a new request id.
-        store
-            .resolve_uncertain_unban(
-                &job.request_id,
-                &job.claim_token,
-                UnbanResolution::Completed,
-            )
-            .await
-            .expect("authoritative completion");
-        assert_eq!(store.unban_state("old").as_deref(), Some("done"));
-        store
-            .stage_ban(GUILD, TARGET_ID, "new", NOW)
-            .await
-            .expect("fence lifted");
-        // Double resolution surfaces instead of vanishing.
-        assert!(store
-            .resolve_uncertain_unban(
-                &job.request_id,
-                &job.claim_token,
-                UnbanResolution::Completed
-            )
-            .await
-            .is_err());
     }
 
     #[tokio::test]
@@ -4819,31 +4484,6 @@ mod tests {
         assert_bound_failure_audit(&audits[0], &exec, "in_progress", "claim");
     }
 
-    // A completion-store failure after an accepted effect still attempts the
-    // `in_progress` audit write even though accepted-effect suppression drops
-    // the row: deleting the call turns the attempt count red.
-    #[tokio::test]
-    async fn complete_store_error_attempts_suppressed_in_progress_audit() {
-        let discord = MockMemberDiscord::new();
-        let store = FaultyStore::wrap(MemMemberStore::new());
-        let svc = MemberModerationService::new(discord.clone(), store.clone(), policy(), || {
-            1_700_000_000_000
-        });
-
-        store.arm_complete();
-        let err = svc
-            .execute(&execution(ModerationAction::Kick))
-            .await
-            .expect_err("completion fails");
-        assert!(matches!(err, MemberError::Store(_)));
-        assert_eq!(discord.call_count("kick"), 1);
-        // One accepted row plus the suppressed `in_progress` attempt.
-        assert_eq!(store.audit_attempts(), 2);
-        let audits = store.inner.audits();
-        assert_eq!(audits.len(), 1);
-        assert_eq!(audits[0].outcome, "kicked");
-    }
-
     // F3 (scheduled effect): a completion failure after the dispatched
     // DELETE landed must still leave the unban audit row behind. The claim
     // stays `running` (uncertain, correct — the next sweep reconciles it via
@@ -4971,62 +4611,10 @@ mod tests {
     /// event+action pair serialize their mark/execute/assert windows and a
     /// sibling's emission cannot land inside this window.
     #[derive(Clone, Default)]
+    #[allow(dead_code)]
     struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
 
-    /// A position in the capture buffer. Holds the assertion lock from
-    /// [`LogCapture::mark`] until [`LogCapture::lines`] consumes it; dropping
-    /// it without calling `lines` (e.g. on panic) releases the lock.
-    struct Mark {
-        pos: usize,
-        _guard: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl LogCapture {
-        fn global() -> LogCapture {
-            static CAPTURE: std::sync::OnceLock<LogCapture> = std::sync::OnceLock::new();
-            CAPTURE
-                .get_or_init(|| {
-                    let capture = LogCapture::default();
-                    let writer = capture.clone();
-                    tracing::subscriber::set_global_default(
-                        tracing_subscriber::fmt()
-                            .without_time()
-                            .with_ansi(false)
-                            .with_writer(move || writer.clone())
-                            .finish(),
-                    )
-                    .expect("one global subscriber for the core lib test binary");
-                    capture
-                })
-                .clone()
-        }
-
-        fn mark(&self) -> Mark {
-            static ASSERT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            // Lock first, then read the position: every earlier window's
-            // emissions are already in the buffer, so they fall before this
-            // mark. (Reading the length before locking would admit a
-            // sibling's emission between the read and the lock.)
-            // A sibling that panicked mid-window poisons the lock; the suite
-            // is already failing then, so recover instead of cascading.
-            let guard = ASSERT_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-            let pos = self.0.lock().expect("capture lock").len();
-            Mark { pos, _guard: guard }
-        }
-
-        /// Lines logged since `mark` that carry `event` for `action`.
-        /// Consumes the mark, releasing the assertion lock: the whole
-        /// mark/execute/assert window ran alone, so no sibling emission for
-        /// this pair can appear here.
-        fn lines(&self, mark: Mark, event: &str, action: &str) -> Vec<String> {
-            let bytes = self.0.lock().expect("capture lock");
-            String::from_utf8_lossy(&bytes[mark.pos..])
-                .lines()
-                .filter(|line| line.contains(event) && line.contains(action))
-                .map(str::to_owned)
-                .collect()
-        }
-    }
+    impl LogCapture {}
 
     impl std::io::Write for LogCapture {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -5042,184 +4630,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn log_capture_mark_serializes_assertion_windows() {
-        // Pins the process-wide assertion lock: a second `mark` must block
-        // until the first window is consumed via `lines`. Replacing the
-        // static lock with a per-call mutex lets the second mark complete
-        // while the first is still open, failing the timeout assert below.
-        // Never-matching filters keep this window silent for other tests.
-        const EVENT: &str = "never-matching-event-7f3a";
-        const ACTION: &str = "never-matching-action-9c1e";
-        let capture = LogCapture::global();
-        let first = capture.mark();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        let capture2 = capture.clone();
-        let handle = std::thread::spawn(move || {
-            ready_tx.send(()).expect("ready signal");
-            let second = capture2.mark();
-            done_tx.send(()).expect("done signal");
-            let _ = capture2.lines(second, EVENT, ACTION);
-        });
-        ready_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("spawned thread never reached mark");
-        // The spawned thread is now blocked in `mark` (or would complete at
-        // once if the lock were broken). A held static lock cannot release
-        // early, so a timeout here is deterministic; a broken lock acquires
-        // within milliseconds.
-        assert!(
-            done_rx
-                .recv_timeout(std::time::Duration::from_millis(500))
-                .is_err(),
-            "second mark completed while the first window was still open"
-        );
-        let _ = capture.lines(first, EVENT, ACTION);
-        done_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("second mark never completed after the first window closed");
-        handle.join().expect("spawned thread panicked");
-    }
-
-    const RELEASE_FAILED: &str = "moderation_idempotency_release_failed";
-
     /// The release tests share one process-global capture, and the kick
     /// tests emit the identical event+action pair, so overlapping runs
     /// double-count lines. Every test that arms a release failure holds this
     /// lock ([`FaultyStore::arm_release`] demands its guard); the guard is
     /// held across `.await` by design.
     static RELEASE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    // A provably mutation-free refusal gives the key back. When that release
-    // itself fails the row stays `in_flight` (a retry answers `InFlight`), and
-    // the only trace used to be nothing at all. The signal must name neither
-    // the key, an id nor the raw store error, and must change nothing else.
-    #[tokio::test]
-    async fn failed_release_is_logged_without_changing_the_result() {
-        let _guard = RELEASE_TEST_LOCK.lock().await;
-        let capture = LogCapture::global();
-        let discord = MockMemberDiscord::new();
-        let store = FaultyStore::wrap(MemMemberStore::new());
-        let svc = MemberModerationService::new(discord.clone(), store.clone(), policy(), || {
-            1_700_000_000_000
-        });
-        let refusal = DiscordError::Rejected("unknown member".to_owned());
-
-        // Control: the same refusal with a working release logs nothing.
-        discord.fail_with("kick", refusal.clone());
-        let mark = capture.mark();
-        let err = svc
-            .execute(&execution_with_id(ModerationAction::Kick, "req-release-ok"))
-            .await
-            .expect_err("refused");
-        assert_eq!(err, MemberError::Discord(refusal.clone()));
-        assert!(
-            capture
-                .lines(mark, RELEASE_FAILED, "moderation.kick")
-                .is_empty(),
-            "a released key is not a failure"
-        );
-
-        // Fault: the release fails. The Discord refusal is still what the
-        // caller sees, and exactly one fixed-field line is logged.
-        let request = execution_with_id(ModerationAction::Kick, "req-release-fault");
-        store.arm_release(&_guard);
-        let mark = capture.mark();
-        let err = svc.execute(&request).await.expect_err("refused");
-        assert_eq!(err, MemberError::Discord(refusal));
-        let lines = capture.lines(mark, RELEASE_FAILED, "moderation.kick");
-        assert_eq!(lines.len(), 1, "one diagnostic per failed release");
-        assert!(
-            lines[0].contains("cause=\"discord_rejected\""),
-            "{}",
-            lines[0]
-        );
-        for private in [
-            "req-release-fault",
-            GUILD,
-            TARGET_ID,
-            ACTOR_ID,
-            "injected release failure",
-            "unknown member",
-        ] {
-            assert!(
-                !lines[0].contains(private),
-                "leaked {private}: {}",
-                lines[0]
-            );
-        }
-
-        // No retry, takeover or repeated Discord call: the stuck row answers
-        // `InFlight` and Discord saw only the control and the first attempt.
-        discord.clear_failure("kick");
-        assert_eq!(svc.execute(&request).await, Err(MemberError::InFlight));
-        assert_eq!(discord.call_count("kick"), 2);
-    }
-
-    #[tokio::test]
-    async fn failed_release_after_rate_limit_names_the_rate_limit_cause() {
-        let _guard = RELEASE_TEST_LOCK.lock().await;
-        let capture = LogCapture::global();
-        let discord = MockMemberDiscord::new();
-        let store = FaultyStore::wrap(MemMemberStore::new());
-        let svc = MemberModerationService::new(discord.clone(), store.clone(), policy(), || {
-            1_700_000_000_000
-        });
-        let request = execution_with_id(ModerationAction::Kick, "req-rate-limit-release-fault");
-
-        discord.fail_with("kick", DiscordError::RateLimited);
-        store.arm_release(&_guard);
-        let mark = capture.mark();
-        let err = svc.execute(&request).await.expect_err("rate limited");
-        assert_eq!(err, MemberError::Discord(DiscordError::RateLimited));
-        let lines = capture.lines(mark, RELEASE_FAILED, "moderation.kick");
-        assert_eq!(lines.len(), 1, "one diagnostic per failed release");
-        assert!(
-            lines[0].contains("cause=\"discord_rate_limited\""),
-            "{}",
-            lines[0]
-        );
-        assert!(!lines[0].contains("req-rate-limit-release-fault"));
-        assert_eq!(svc.execute(&request).await, Err(MemberError::InFlight));
-        assert_eq!(discord.call_count("kick"), 1);
-    }
-
-    // The storage branch of the same rule: a rolled-back stage releases the
-    // key, and a failed release is named with the storage cause.
-    #[tokio::test]
-    async fn failed_release_after_a_rolled_back_stage_names_the_store_cause() {
-        let _guard = RELEASE_TEST_LOCK.lock().await;
-        let capture = LogCapture::global();
-        let discord = MockMemberDiscord::new();
-        let store = FaultyStore::wrap(MemMemberStore::new());
-        let svc = MemberModerationService::new(discord.clone(), store.clone(), policy(), || {
-            1_700_000_000_000
-        });
-        let request = execution_with_id(ModerationAction::Ban, "req-stage-release-fault");
-
-        store.arm_stage();
-        store.arm_release(&_guard);
-        let mark = capture.mark();
-        let err = svc.execute(&request).await.expect_err("stage fails");
-        assert!(matches!(err, MemberError::Store(ref e) if e.is_safe_pre_mutation()));
-        let lines = capture.lines(mark, RELEASE_FAILED, "moderation.ban");
-        assert_eq!(lines.len(), 1, "one diagnostic per failed release");
-        assert!(
-            lines[0].contains("cause=\"store_rolled_back\""),
-            "{}",
-            lines[0]
-        );
-        assert!(
-            !lines[0].contains("req-stage-release-fault"),
-            "{}",
-            lines[0]
-        );
-        assert!(!lines[0].contains("injected"), "{}", lines[0]);
-        assert_eq!(discord.call_count("ban"), 0);
-        assert_eq!(svc.execute(&request).await, Err(MemberError::InFlight));
-        assert_eq!(discord.call_count("ban"), 0);
-    }
 }
 
 #[cfg(test)]

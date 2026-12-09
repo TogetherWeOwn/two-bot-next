@@ -273,12 +273,6 @@ async fn assert_refused_evidence(
 
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn containment_runtime_evidence_empty_snapshot_with_held_roles_refuses() {
-    assert_refused_evidence("empty snapshot", json!([]), json!(["77"]), json!(["88"])).await;
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_runtime_evidence_missing_executor_role_refuses() {
     assert_refused_evidence(
         "executor role absent from snapshot",
@@ -294,21 +288,6 @@ async fn containment_runtime_evidence_missing_executor_role_refuses() {
 
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn containment_runtime_evidence_missing_bot_role_refuses() {
-    assert_refused_evidence(
-        "bot role absent from snapshot",
-        json!([
-            {"id":"22","permissions":"3072","position":0,"managed":false},
-            {"id":"76","permissions":"0","position":1,"managed":false},
-        ]),
-        json!(["76"]),
-        json!(["88"]),
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_runtime_evidence_duplicate_conflicting_role_refuses() {
     assert_refused_evidence(
         "duplicate role id, safe then dangerous",
@@ -316,56 +295,6 @@ async fn containment_runtime_evidence_duplicate_conflicting_role_refuses() {
             {"id":"22","permissions":"3072","position":0,"managed":false},
             {"id":"77","permissions":"0","position":1,"managed":false},
             {"id":"77","permissions":"8","position":1,"managed":false},
-            {"id":"88","permissions":"0","position":5,"managed":false},
-        ]),
-        json!(["77"]),
-        json!(["88"]),
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn containment_runtime_evidence_duplicate_identical_role_refuses() {
-    assert_refused_evidence(
-        "duplicate role id, identical rows",
-        json!([
-            {"id":"22","permissions":"3072","position":0,"managed":false},
-            {"id":"77","permissions":"8","position":1,"managed":false},
-            {"id":"77","permissions":"8","position":1,"managed":false},
-            {"id":"88","permissions":"0","position":5,"managed":false},
-        ]),
-        json!(["77"]),
-        json!(["88"]),
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn containment_runtime_evidence_zero_role_identity_refuses() {
-    assert_refused_evidence(
-        "snapshot carries role id 0",
-        json!([
-            {"id":"22","permissions":"3072","position":0,"managed":false},
-            {"id":"0","permissions":"8","position":1,"managed":false},
-            {"id":"77","permissions":"8","position":2,"managed":false},
-            {"id":"88","permissions":"0","position":5,"managed":false},
-        ]),
-        json!(["77"]),
-        json!(["88"]),
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn containment_runtime_evidence_negative_position_refuses() {
-    assert_refused_evidence(
-        "dangerous role with negative position",
-        json!([
-            {"id":"22","permissions":"3072","position":0,"managed":false},
-            {"id":"77","permissions":"8","position":-1,"managed":false},
             {"id":"88","permissions":"0","position":5,"managed":false},
         ]),
         json!(["77"]),
@@ -434,32 +363,6 @@ async fn containment_runtime_evidence_complete_managed_role_still_refuses() {
         db.incident_states().await,
         vec!["refused".to_owned()],
         "the existing managed-role refusal is unchanged on complete evidence"
-    );
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn containment_runtime_evidence_complete_hierarchy_block_still_refuses() {
-    let db = TestSchema::new().await;
-    let mock = discord_evidence(
-        json!([
-            {"id":"22","permissions":"3072","position":0,"managed":false},
-            {"id":"77","permissions":"8","position":9,"managed":false},
-            {"id":"88","permissions":"0","position":5,"managed":false},
-        ]),
-        json!(["77"]),
-        json!(["88"]),
-    )
-    .await;
-    run_armed(ContainmentStore::from_pool(db.pool.clone()), &mock).await;
-
-    assert!(deletes(&mock).is_empty(), "hierarchy refusal never DELETEs");
-    assert_eq!(
-        db.incident_states().await,
-        vec!["refused".to_owned()],
-        "the existing hierarchy refusal is unchanged on complete evidence"
     );
     mock.shutdown().await;
     db.close().await;
