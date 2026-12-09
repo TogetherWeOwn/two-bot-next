@@ -85,8 +85,8 @@ def strict(text) -> dict | None:
 
 
 def unmeasured(line: dict) -> dict:
-    """What an unmeasured join still says: the player's failure name (a bare identifier) and its
-    cadence numbers, from a receipt the gate refused only for another field."""
+    """What an unmeasured join still says: the player's failure name (letters only) and its
+    cadence numbers, whenever the Worker's answer carries a receipt that parses."""
     raw = line.get("body")
     answer = strict(raw) if isinstance(raw, str) and len(raw.encode()) <= 4096 else None
     body = strict(answer.get("receipt")) if answer else None
