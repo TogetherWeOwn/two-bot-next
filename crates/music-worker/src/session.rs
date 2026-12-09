@@ -676,6 +676,10 @@ impl Session {
                 self.history = None;
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
+            Action::ClearHistory => {
+                self.history = self.history.take().map(|_| Vec::new());
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
             // The History button swaps between the queue and the songs played before.
             Action::History if playing && self.queue_page.is_some() => {
                 self.history = match (self.history.take(), history) {

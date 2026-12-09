@@ -26,6 +26,8 @@ pub enum Action {
     QueueLast,
     QueueFirst,
     History,
+    /// The Worker cleared the server history: an open History view empties.
+    ClearHistory,
     Shuffle,
     LoopOff,
     LoopTrack,
@@ -38,7 +40,7 @@ pub enum Action {
     Join,
 }
 
-const ACTIONS: [(&str, Action); 20] = [
+const ACTIONS: [(&str, Action); 21] = [
     ("previous", Action::Previous),
     ("play", Action::Play),
     ("pause", Action::Pause),
@@ -50,6 +52,7 @@ const ACTIONS: [(&str, Action); 20] = [
     ("queue_last", Action::QueueLast),
     ("queue_first", Action::QueueFirst),
     ("history", Action::History),
+    ("clear_history", Action::ClearHistory),
     ("shuffle", Action::Shuffle),
     ("loop_off", Action::LoopOff),
     ("loop_track", Action::LoopTrack),

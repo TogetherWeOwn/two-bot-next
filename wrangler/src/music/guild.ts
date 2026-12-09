@@ -12,7 +12,7 @@ import { hasListenBrainzToken, Scrobbler } from "./scrobbler.ts";
 import { SNOWFLAKE } from "./discord-ids.ts";
 import { notifyOps } from "./ops-alert.ts";
 import type { DiscordFollowups, FollowupOutcome } from "./discord-followups.ts";
-import { canManageQueue, historyPage, historyRequest, queueComponents, queueControl, trackTitle } from "./history.ts";
+import { canManageQueue, historyRequest, historySongs } from "./history.ts";
 
 export { SNOWFLAKE } from "./discord-ids.ts";
 
@@ -165,7 +165,7 @@ function snowflakeAt(time: number): string {
 }
 
 // A card button's custom_id, as `Control::parse` in music-core card_message.rs accepts it.
-const CONTROL = /^twm:([a-z0-9]{20}):(\d{1,20}):(?:previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|queue_first|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|browse|settings|restore|autoplay|join)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):(\d{1,20}):(?:previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|queue_first|history|reverse_queue|clear_queue|clear_history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|browse|settings|restore|autoplay|join)$/;
 const MAX_REVISION = 2n ** 64n - 1n; // a u64
 
 /** True when a component tree has a card button (type 2) for `marker`. */
@@ -588,13 +588,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const now = Date.now();
     if (!this.#claimPress(press, now)) return null;
     const button = control(press.customId);
-    const queue = queueControl(press.customId);
-    const marker = queue?.marker ?? button?.marker, message = queue?.card ?? press.message;
-    if (!marker) return ENDED;
-    if (button?.action === "restore" || button?.action === "autoplay" || button?.action === "join") {
+    const marker = button?.marker, message = press.message;
+    if (!button || !marker) return ENDED;
+    if (button.action === "restore" || button.action === "autoplay" || button.action === "join") {
       return this.#endedPress(press, marker, button.action);
     }
-    if (queue && this.env.MUSIC_HISTORY !== "1" && queue.action !== "reverse_queue" && queue.action !== "clear_queue") return HISTORY_OFF;
+    if ((button.action === "history" || button.action === "clear_history") && this.env.MUSIC_HISTORY !== "1") return HISTORY_OFF;
     const live = (epoch?: number) => this.#rows<Slot & { card_message: string | null }>(
       `SELECT slots.*, cards.message AS card_message FROM slots
        LEFT JOIN cards ON cards.identity = slots.identity AND cards.epoch = slots.epoch AND cards.marker = ? AND cards.ended IS NULL
@@ -604,7 +603,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const slot = live();
     const token = this.env[`MUSIC_BOT_TOKEN_${press.identity}`];
     if (!slot) return ENDED;
-    if (slot.card_message !== message) return queue ? ENDED : STALE;
+    if (slot.card_message !== message) return STALE;
     const isLiveCard = (epoch: number) => live(epoch)?.card_message === message;
     if (!token) return UNAVAILABLE;
     const voice = await this.#voiceChannel(token, press, now);
@@ -613,27 +612,20 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     // The lease may have expired or begun stopping during the lookup.
     const current = live(slot.epoch);
     if (!current) return ENDED;
-    if (current.card_message !== message) return queue ? ENDED : STALE;
-    if (!queue) return this.#bot(press.identity).press(slot.epoch, press, Math.min(press.until, current.expires!));
+    if (current.card_message !== message) return STALE;
+    const { action } = button, { guild, channel, identity, user } = press, { epoch } = slot;
+    const managing = action === "reverse_queue" || action === "clear_queue" || action === "clear_history";
+    if (action !== "history" && !managing) return this.#bot(identity).press(epoch, press, Math.min(press.until, current.expires!));
     const expires = Math.min(press.until, current.expires!, Date.now() + 8_000);
     const remaining = expires - Date.now();
     if (remaining <= 0) return ENDED;
     const signal = AbortSignal.timeout(remaining);
-    const { guild, channel, identity, user } = press, { epoch } = slot, { action } = queue;
-    if (action.startsWith("q")) {
-      const response = await this.#command(new TextEncoder().encode(JSON.stringify({ guild_id: guild, channel_id: channel,
-        member_id: user, action: "queue", page: Number(action.slice(1)), expires_at_ms: expires })));
-      if (!response.ok) return UNAVAILABLE;
-      const { songs, page, pages } = await response.json<{ songs: { title: string }[]; page: number; pages: number }>();
+    // The History button takes the songs along; the container keeps them while the view is open.
+    if (action === "history") {
+      const songs = await historySongs(this.env, guild, signal);
       if (!isLiveCard(epoch)) return ENDED;
-      return { message: songs.length ? [`Queue · ${page}/${pages}`, ...songs.map(({ title }, i) => `${(page - 1) * PAGE_SIZE + i + 1}. ${trackTitle(title)}`)].join("\n")
-        : "The queue is empty.", components: queueComponents(queue.marker, queue.card, "q", page, pages) };
+      return songs ? this.#bot(identity).press(epoch, press, expires, songs) : UNAVAILABLE;
     }
-    if (action.startsWith("h")) {
-      const page = await historyPage(this.env, guild, queue, signal);
-      return isLiveCard(epoch) ? page ?? UNAVAILABLE : ENDED;
-    }
-    if (action !== "clear_history" && action !== "clear_queue" && action !== "reverse_queue") return UNAVAILABLE;
     const mutate = async () => {
       if (!await canManageQueue(this.env, press, signal)) return DJ_ONLY;
       if (signal.aborted || !isLiveCard(epoch)) return ENDED;
@@ -642,8 +634,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         : await this.#bot(identity).command({ guild, channel, identity, epoch }, user, { action }, expires);
       await response?.body?.cancel();
       if (response?.status !== 204) return UNAVAILABLE;
-      if (action === "clear_history") this.sql.exec("INSERT OR REPLACE INTO history_clear VALUES (1, ?)", cutoff);
-      return { message: action === "clear_history" ? "History cleared." : action === "clear_queue" ? "Queue cleared." : "Queue reversed." };
+      if (action !== "clear_history") return null; // the card shows the new queue by itself
+      this.sql.exec("INSERT OR REPLACE INTO history_clear VALUES (1, ?)", cutoff);
+      return this.#bot(identity).press(epoch, press, expires); // so an open History view empties
     };
     return action === "clear_history" ? this.#historyChange(mutate) : mutate();
   }

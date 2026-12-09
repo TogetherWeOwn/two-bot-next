@@ -1,6 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { SNOWFLAKE, validInteractionToken } from "./discord-ids.ts";
-import type { QueueComponents } from "./history.ts";
 
 const FOLLOW_UP_RETRY_MS = [250, 750, 2_000];
 const INITIAL_LYRICS_RETRY_MS = [250, 750];
@@ -8,7 +7,7 @@ const INITIAL_LYRICS_RETRY_MS = [250, 750];
 // Contract: an older music worker (or a rollback of it) still sends a card refusal as empty `content` plus a
 // Components V2 card, and this relay deploys first. Remove the empty-content branch once no such worker is live.
 const LEGACY_REFUSAL_FLAGS = 64 | 32_768;
-type Components = QueueComponents | readonly object[];
+type Components = readonly object[];
 export type FollowupOutcome = "success" | "discord_refusal" | "rpc_failure";
 
 /** The only outbound URL containing an interaction token is in the private, untraced Worker. */
