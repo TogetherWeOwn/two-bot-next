@@ -103,6 +103,14 @@ class MusicGateTests(unittest.TestCase):
                 self.assertEqual(verdict["unmeasured"], 1)
                 self.assertEqual(verdict["start_to_audio"]["failures"], 0)
 
+    def test_an_unmeasured_join_still_names_its_failure(self):
+        body = {**UNMEASURED, "failure": "Timeout", "cadence": {"slot": "1", "counters": {"frames_sent": 14000}}}
+        verdict = summary_for(lines([body]), joins=1, listener=listener_result([]))
+        self.assertEqual(verdict["receipts"][0], {
+            "join": 1, "status": "503", "measured": False, "failure": "Timeout", "cadence": {"counters": {"frames_sent": 14000}}})
+        hostile = {**UNMEASURED, "failure": "Timeout\nsecret=1"}
+        self.assertNotIn("failure", summary_for(lines([hostile]), joins=1, listener=listener_result([]))["receipts"][0])
+
     def test_cadence_reaches_the_summary_as_numbers_only(self):
         cadence = {"slot": "1", "counters": {"frames_sent": 55}, "gap": {"le_ms": [21], "n": [3, 0], "max_us": 20500}}
         verdict = summary_for(lines([{**DELIVERED, "cadence": cadence}], {1: "200"}), joins=1)
