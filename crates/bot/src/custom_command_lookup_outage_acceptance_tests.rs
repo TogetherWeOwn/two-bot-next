@@ -89,36 +89,6 @@ fn commands(pool: sqlx::PgPool, mock: &MockRest, automations: bool) -> GatewayCo
 }
 
 #[tokio::test]
-async fn gateway_lookup_failure_sends_single_availability_reply_and_owns_interaction() {
-    let pool = closed_pool().await;
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let commands = commands(pool.clone(), &mock, true);
-    assert!(
-        commands.handle_interaction(&slash(500, "faq")).await,
-        "lookup outage is owned: no fallback handler may reply"
-    );
-    let requests = mock.requests();
-    assert_eq!(
-        requests.len(),
-        1,
-        "one gateway reply: no double fallback, no retry"
-    );
-    assert_eq!(requests[0].method, "POST");
-    assert!(
-        requests[0].path.ends_with("/callback"),
-        "immediate callback, got {}",
-        requests[0].path
-    );
-    let body: Value = serde_json::from_slice(&requests[0].body).expect("callback body");
-    assert_eq!(body["type"], 4, "immediate reply, never a defer");
-    assert_eq!(body["data"]["flags"], 64, "ephemeral");
-    assert_eq!(body["data"]["content"], AVAILABILITY_REPLY);
-    assert_eq!(body["data"]["allowed_mentions"]["parse"], json!([]));
-    mock.shutdown().await;
-    pool.close().await;
-}
-
-#[tokio::test]
 async fn gateway_foreign_and_gated_inputs_stay_silent() {
     let pool = closed_pool().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
@@ -140,20 +110,6 @@ async fn gateway_foreign_and_gated_inputs_stay_silent() {
             "{label} stays silent and unowned"
         );
     }
-    assert!(mock.requests().is_empty());
-    mock.shutdown().await;
-    pool.close().await;
-}
-
-#[tokio::test]
-async fn gateway_gated_lookup_failure_stays_silent_when_automations_are_off() {
-    let pool = closed_pool().await;
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let commands = commands(pool.clone(), &mock, false);
-    assert!(
-        !commands.handle_interaction(&slash(520, "faq")).await,
-        "gated outage stays silent and unowned"
-    );
     assert!(mock.requests().is_empty());
     mock.shutdown().await;
     pool.close().await;

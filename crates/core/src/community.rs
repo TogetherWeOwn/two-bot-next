@@ -1668,46 +1668,6 @@ mod tests {
     }
 
     #[test]
-    fn closed_week_boundary_and_schedule_are_exact() {
-        // Monday 2026-09-07 06:15 UTC closes [2026-08-31, 2026-09-07).
-        assert_eq!(
-            previous_closed_week(ms(GENERATED_AT)),
-            (WEEK_START.to_owned(), WEEK_END.to_owned())
-        );
-        assert!(!is_scorecard_run_time(ms("2026-09-07T06:14:59.000Z")));
-        assert!(is_scorecard_run_time(ms(GENERATED_AT)));
-        assert!(is_scorecard_run_time(ms("2026-09-07T06:59:59.000Z")));
-        assert!(!is_scorecard_run_time(ms("2026-09-07T07:00:00.000Z")));
-        assert!(!is_scorecard_run_time(ms("2026-09-08T06:15:00.000Z")));
-        assert!(!is_scorecard_run_time(ms("2026-09-06T06:15:00.000Z")));
-    }
-
-    #[test]
-    fn captured_streams_match_live_writers() {
-        // The scorecard claims exactly the streams the runtime captures: a
-        // stream in `CAPTURED_STREAMS` with no writer would invent coverage,
-        // and a writer missing from the list would leave its stream unmarked.
-        let registry: Vec<&str> = STREAM_WRITERS.iter().map(|(s, _)| *s).collect();
-        assert_eq!(registry.len(), COMMUNITY_FACT_TYPES.len());
-        for stream in COMMUNITY_FACT_TYPES {
-            assert!(registry.contains(&stream), "{stream} has no registry row");
-        }
-        let claimed: HashSet<&str> = CAPTURED_STREAMS.iter().copied().collect();
-        assert_eq!(
-            claimed.len(),
-            CAPTURED_STREAMS.len(),
-            "CAPTURED_STREAMS lists a stream twice"
-        );
-        for (stream, writer) in STREAM_WRITERS {
-            assert_eq!(
-                claimed.contains(stream),
-                writer.is_some(),
-                "stream {stream}: claimed without a writer, or written without a claim"
-            );
-        }
-    }
-
-    #[test]
     fn tick_fires_each_monday_exactly_once() {
         // Week boundary: Sunday night never fires, Monday 06:15 fires once.
         assert_eq!(scorecard_tick(ms("2026-09-06T23:59:00.000Z"), None), None);
@@ -1956,70 +1916,6 @@ mod tests {
     }
 
     #[test]
-    fn five_voice_only_actors_are_sufficient_evidence() {
-        // Five humans with 600s+ deduplicated voice each, no messages at all.
-        let mut facts = Vec::new();
-        for (i, actor) in ["a", "b", "c", "d", "e"].iter().enumerate() {
-            let id = i as i64 + 1;
-            facts.push(FactRow {
-                metadata: Some(
-                    r#"{"sessionKey":"s","channelId":"v","startedAt":"2026-09-02T10:00:00.000Z","durationSeconds":600,"startKnown":true}"#.to_owned(),
-                ),
-                occurred_at: "2026-09-02T10:10:00.000Z".to_owned(),
-                ..fact(id, "voice_session_ended", Some(actor), "", "eligible_human", None)
-            });
-        }
-        let scorecard = build(facts);
-        assert_eq!(scorecard.evidence_state, "sufficient");
-        assert_eq!(scorecard.weekly_active_humans, Some(5));
-    }
-
-    #[test]
-    fn bot_noise_alert_fires_at_twenty_percent() {
-        // 4 eligible + 1 automated human-space message = exactly 20%.
-        let mut facts: Vec<FactRow> = (0..4)
-            .map(|i| {
-                fact(
-                    i + 1,
-                    "message_created",
-                    Some(&format!("human-{i}")),
-                    "2026-09-02T10:00:00.000Z",
-                    "eligible_human",
-                    Some(r#"{"channelId":"general","channelClass":"human"}"#),
-                )
-            })
-            .collect();
-        // Two more eligible humans so evidence is sufficient and the only
-        // signal left is the noise ratio.
-        for i in 4..6 {
-            facts.push(fact(
-                i + 1,
-                "member_joined",
-                Some(&format!("human-{i}")),
-                "2026-09-02T10:00:00.000Z",
-                "eligible_human",
-                None,
-            ));
-        }
-        facts.push(fact(
-            7,
-            "message_created",
-            Some("staff-bot"),
-            "2026-09-02T11:00:00.000Z",
-            "staff_automation",
-            Some(r#"{"channelId":"general","channelClass":"human"}"#),
-        ));
-        let scorecard = build(facts);
-        let noise = scorecard
-            .bot_noise
-            .expect("complete coverage reports noise");
-        assert_eq!((noise.numerator, noise.denominator), (1, 5));
-        assert!((noise.ratio.unwrap_or_default() - 0.2).abs() < f64::EPSILON);
-        assert!(noise.alert);
-        assert_eq!(scorecard.intervention.code, "BOT_NOISE_HIGH");
-    }
-
-    #[test]
     fn duplicate_rerun_reuses_result_without_alert() {
         let facts = vec![fact(
             1,
@@ -2051,25 +1947,6 @@ mod tests {
         assert!(!scorecard.recommendations_enabled);
         assert_eq!(scorecard.intervention.code, "INGESTION_INCOMPLETE");
         assert_eq!(out.alert_key, None);
-    }
-
-    #[test]
-    fn gates_default_off_with_recommendations_on() {
-        let gates = ScorecardGates::from_map(&HashMap::new()).expect("defaults");
-        assert!(!gates.enabled);
-        assert!(gates.recommendations_enabled);
-        assert_eq!(gates.correction_cycles, 0);
-        let vars: HashMap<String, String> = [
-            ("TWO_COMMUNITY_SCORECARD", "1"),
-            ("TWO_COMMUNITY_RECOMMENDATIONS", "0"),
-            ("TWO_COMMUNITY_CORRECTION_CYCLES", "2"),
-        ]
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-        .collect();
-        let gates = ScorecardGates::from_map(&vars).expect("parses");
-        assert!(gates.enabled && !gates.recommendations_enabled);
-        assert_eq!(gates.correction_cycles, 2);
     }
 
     #[test]

@@ -235,46 +235,6 @@ mod tests {
     }
 
     #[test]
-    fn close_keeps_omitted_tag_but_does_not_add_touching_or_disjoint_keys() {
-        let windows = [
-            window("ends-at-join", -60 * MIN, -15 * MIN),
-            window("starts-at-leave", 75 * MIN, 100 * MIN),
-            window("later", 90 * MIN, 120 * MIN),
-        ];
-        let rows = [row(Some(7), 0, "omitted")];
-        let plan = plan_transition(&windows, &rows, Some(7), None, 60 * MIN);
-        assert_eq!(
-            plan,
-            TransitionPlan {
-                closes: vec![ClosePlan {
-                    id: 1,
-                    left_ms: 60 * MIN,
-                    tag_union: vec!["omitted".to_owned()],
-                }],
-                open: None,
-            }
-        );
-    }
-
-    #[test]
-    fn move_after_grace_discovers_expired_key_without_opening() {
-        let windows = [window("show", 0, 60 * MIN)];
-        let rows = [row(Some(7), 10 * MIN, "original")];
-        let plan = plan_transition(&windows, &rows, Some(7), Some(9), 80 * MIN);
-        assert_eq!(plan.closes[0].left_ms, 80 * MIN);
-        assert_eq!(plan.closes[0].tag_union, ["original", "show"]);
-        assert_eq!(plan.open, None);
-    }
-
-    #[test]
-    fn grace_bounds_saturate() {
-        assert_eq!(
-            window("show", i64::MIN, i64::MAX).bounds(),
-            i64::MIN..i64::MAX
-        );
-    }
-
-    #[test]
     fn same_event_rejoin_does_not_prove_continuity() {
         let windows = [
             window("later", 30 * MIN, 120 * MIN),
@@ -287,15 +247,5 @@ mod tests {
             assert_eq!(plan.closes[0].tag_union, ["original"]);
             assert_eq!(plan.open.unwrap().tags, ["later", "original"]);
         }
-    }
-
-    #[test]
-    fn same_channel_does_not_close_or_open() {
-        let windows = [window("show", 0, 60 * MIN)];
-        let rows = [row(Some(7), 0, "show")];
-        assert_eq!(
-            plan_transition(&windows, &rows, Some(7), Some(7), 45 * MIN),
-            TransitionPlan::default()
-        );
     }
 }

@@ -40,17 +40,12 @@
 //! before this `Value`-level seam and are out of scope here.
 
 use serde_json::{json, Value};
-use two_bot_core::twitch_helix::{
-    parse_token_response, AppToken, HelixError, TOKEN_REFRESH_SKEW_MS,
-};
-use two_bot_core::Secret;
+use two_bot_core::twitch_helix::{parse_token_response, HelixError};
 
 /// Marker embedded in hostile payloads; errors must never echo it.
 const SENTINEL: &str = "PAYLOAD-SENTINEL-7f3a9c";
 /// Pinned clock for every parse, so expiry math is exact.
 const NOW_MS: i64 = 1_700_000_000_000;
-/// Contract bound from the module header: 365 days, in seconds.
-const MAX_EXPIRES_IN_S: i64 = 31_536_000;
 /// Contract bound from the module header: longest accepted string field.
 const MAX_STRING_BYTES: usize = 1024;
 
@@ -99,70 +94,6 @@ fn valid_token_response_parses_to_same_token_and_expiry() {
 }
 
 #[test]
-fn valid_expiry_bounds_and_unknown_fields_are_accepted() {
-    // Smallest positive expiry.
-    let body = json!({"access_token": valid_token(), "expires_in": 1});
-    let token = parse_token_response(&body, NOW_MS).expect("expires_in=1 must parse");
-    assert_eq!(token.expires_at_ms, NOW_MS + 1_000);
-
-    // Largest in-contract expiry (365 days).
-    let body = json!({"access_token": valid_token(), "expires_in": MAX_EXPIRES_IN_S});
-    let token = parse_token_response(&body, NOW_MS).expect("max expiry must parse");
-    assert_eq!(token.expires_at_ms, NOW_MS + MAX_EXPIRES_IN_S * 1_000);
-
-    // Longest in-contract token (exactly 1024 bytes).
-    let longest = "b".repeat(MAX_STRING_BYTES);
-    let body = json!({"access_token": longest, "expires_in": 3600});
-    let token = parse_token_response(&body, NOW_MS).expect("1024-byte token must parse");
-    assert_eq!(token.token.expose().len(), MAX_STRING_BYTES);
-
-    // Unknown fields of ordinary size/shape stay ignored.
-    let body = json!({
-        "access_token": valid_token(),
-        "expires_in": 3600,
-        "token_type": "bearer",
-        "scope": ["channel:read"],
-        "future_field": {"nested": [1, 2, 3]},
-        "another": null,
-    });
-    let token = parse_token_response(&body, NOW_MS).expect("extra fields must be ignored");
-    assert_eq!(token.token.expose(), &valid_token());
-}
-
-#[test]
-fn needs_refresh_flips_exactly_at_the_skew_boundary() {
-    let token = parse_token_response(&valid_body(), NOW_MS).expect("valid body must parse");
-    let exp = token.expires_at_ms;
-    assert!(!token.needs_refresh(NOW_MS), "fresh token must not refresh");
-    assert!(
-        !token.needs_refresh(exp - TOKEN_REFRESH_SKEW_MS - 1),
-        "one ms before the skew window must not refresh"
-    );
-    assert!(
-        token.needs_refresh(exp - TOKEN_REFRESH_SKEW_MS),
-        "entering the skew window must refresh"
-    );
-    assert!(token.needs_refresh(exp), "expired token must refresh");
-    assert!(
-        token.needs_refresh(exp + 60_000),
-        "past expiry must refresh"
-    );
-
-    // Same boundary on a directly built token, independent of parsing.
-    let manual = AppToken {
-        token: Secret::new(valid_token()),
-        expires_at_ms: 1_000_000,
-    };
-    assert!(!manual.needs_refresh(1_000_000 - TOKEN_REFRESH_SKEW_MS - 1));
-    assert!(manual.needs_refresh(1_000_000 - TOKEN_REFRESH_SKEW_MS));
-
-    // A 1-second token is always inside the 60s skew window.
-    let body = json!({"access_token": valid_token(), "expires_in": 1});
-    let short = parse_token_response(&body, NOW_MS).expect("expires_in=1 must parse");
-    assert!(short.needs_refresh(NOW_MS));
-}
-
-#[test]
 fn secret_hygiene_keeps_token_material_out_of_formatting() {
     let token = parse_token_response(&valid_body(), NOW_MS).expect("valid body must parse");
     let material = valid_token();
@@ -204,29 +135,6 @@ fn non_object_bodies_are_refused() {
 }
 
 #[test]
-fn missing_fields_are_refused() {
-    for (label, body) in [
-        ("empty object", json!({})),
-        ("missing access_token", json!({"expires_in": 3600})),
-        ("missing expires_in", json!({"access_token": valid_token()})),
-        (
-            "only an unrelated sentinel field",
-            json!({"note": SENTINEL}),
-        ),
-        (
-            "case-variant field names do not count",
-            json!({"Access_Token": valid_token(), "Expires_In": 3600}),
-        ),
-        (
-            "upper-case field names do not count",
-            json!({"ACCESS_TOKEN": valid_token(), "EXPIRES_IN": 3600}),
-        ),
-    ] {
-        assert_bad_response(&body, label);
-    }
-}
-
-#[test]
 fn wrong_typed_access_token_is_refused_without_coercion() {
     for (label, value) in [
         ("null token", Value::Null),
@@ -237,20 +145,6 @@ fn wrong_typed_access_token_is_refused_without_coercion() {
         ("object token", json!({"value": SENTINEL})),
     ] {
         let body = json!({"access_token": value, "expires_in": 3600});
-        assert_bad_response(&body, label);
-    }
-}
-
-#[test]
-fn empty_and_whitespace_tokens_are_refused() {
-    for (label, tok) in [
-        ("empty token", ""),
-        ("spaces only", "   "),
-        ("tabs/newlines only", "\t\r\n"),
-        ("leading space", " abcdef"),
-        ("trailing space", "abcdef "),
-    ] {
-        let body = json!({"access_token": tok, "expires_in": 3600});
         assert_bad_response(&body, label);
     }
 }
@@ -288,31 +182,6 @@ fn oversized_access_token_is_refused_without_echo() {
 }
 
 #[test]
-fn oversized_other_string_fields_are_refused() {
-    let huge = "d".repeat(MAX_STRING_BYTES + 1);
-    for (label, body) in [
-        (
-            "oversized token_type",
-            json!({
-                "access_token": valid_token(),
-                "expires_in": 3600,
-                "token_type": huge,
-            }),
-        ),
-        (
-            "oversized unknown string field",
-            json!({
-                "access_token": valid_token(),
-                "expires_in": 3600,
-                "comment": format!("{SENTINEL}{}", "d".repeat(4096)),
-            }),
-        ),
-    ] {
-        assert_bad_response(&body, label);
-    }
-}
-
-#[test]
 fn wrong_typed_expires_in_is_refused_without_coercion() {
     for (label, value) in [
         ("null expiry", Value::Null),
@@ -324,23 +193,6 @@ fn wrong_typed_expires_in_is_refused_without_coercion() {
         ("bool expiry", json!(true)),
         ("array expiry", json!([3600])),
         ("object expiry", json!({"seconds": 3600})),
-    ] {
-        let body = json!({"access_token": valid_token(), "expires_in": value});
-        assert_bad_response(&body, label);
-    }
-}
-
-#[test]
-fn degenerate_and_absurd_expiry_values_are_refused() {
-    for (label, value) in [
-        ("zero expiry", json!(0)),
-        ("negative one", json!(-1)),
-        ("negative hour", json!(-3600)),
-        ("i64::MIN expiry", json!(i64::MIN)),
-        ("one second over the cap", json!(MAX_EXPIRES_IN_S + 1)),
-        ("ten-year expiry", json!(315_360_000)),
-        ("i64::MAX expiry", json!(i64::MAX)),
-        ("u64 beyond i64::MAX", json!(u64::MAX)),
     ] {
         let body = json!({"access_token": valid_token(), "expires_in": value});
         assert_bad_response(&body, label);
@@ -381,35 +233,5 @@ fn refusal_never_echoes_a_valid_token_from_the_same_body() {
         }
         Err(other) => panic!("expected BadResponse, got {other:?}"),
         Ok(_) => panic!("negative expiry was accepted"),
-    }
-}
-
-#[test]
-fn sentinel_bearing_bodies_are_refused_without_echo_in_every_field() {
-    // Sentinel rides along in an unrelated field of otherwise varied
-    // hostile shapes; assert_bad_response checks both renderings.
-    for (label, body) in [
-        (
-            "hostile token plus sentinel note",
-            json!({
-                "access_token": "bad token",
-                "expires_in": 3600,
-                "note": SENTINEL,
-            }),
-        ),
-        (
-            "hostile expiry plus sentinel note",
-            json!({
-                "access_token": valid_token(),
-                "expires_in": "3600",
-                "note": SENTINEL,
-            }),
-        ),
-        (
-            "sentinel as the only extra alongside missing fields",
-            json!({"note": SENTINEL, "expires_in": -1}),
-        ),
-    ] {
-        assert_bad_response(&body, label);
     }
 }

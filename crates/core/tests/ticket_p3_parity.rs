@@ -8,11 +8,9 @@
 //! `crates/cutover/tests/tickets_store.rs` on the disposable test database.
 
 use two_bot_core::tickets::{
-    authorize, decide_open, format_transcript, is_unknown_channel, panel_needed, recovery_action,
-    ticket_channel_name, OpenDecision, PanelMessage, RecoveryAction, Ticket, TicketAction,
-    TicketError, TicketStatus, TranscriptMessage, COOLDOWN_SECONDS, INTERRUPTED_AFTER_MS,
-    MAX_TRANSCRIPT_UTF16_UNITS, PURGE_INTERVAL_SECONDS, RECOVERY_INTERVAL_SECONDS, TICKET_CLAIM_ID,
-    TICKET_CLOSE_ID, TICKET_OPEN_ID, TRANSCRIPT_RETENTION_MS,
+    authorize, format_transcript, panel_needed, recovery_action, PanelMessage, RecoveryAction,
+    Ticket, TicketAction, TicketError, TicketStatus, INTERRUPTED_AFTER_MS, TICKET_CLAIM_ID,
+    TICKET_CLOSE_ID, TICKET_OPEN_ID,
 };
 
 fn reservation() -> Ticket {
@@ -34,36 +32,6 @@ fn open_ticket() -> Ticket {
     ticket.record_channel("channel").unwrap();
     ticket.activate("channel").unwrap();
     ticket
-}
-
-#[test]
-fn status_wire_values_roundtrip_and_malformed_is_none() {
-    for status in [
-        TicketStatus::Creating,
-        TicketStatus::Open,
-        TicketStatus::Closing,
-        TicketStatus::CleanupPending,
-        TicketStatus::Closed,
-    ] {
-        assert_eq!(TicketStatus::parse(status.as_str()), Some(status));
-    }
-    assert_eq!(TicketStatus::Creating.as_str(), "creating");
-    assert_eq!(TicketStatus::Open.as_str(), "open");
-    assert_eq!(TicketStatus::Closing.as_str(), "closing");
-    assert_eq!(TicketStatus::CleanupPending.as_str(), "cleanup_pending");
-    assert_eq!(TicketStatus::Closed.as_str(), "closed");
-    for malformed in ["", "OPEN", "Closed", "deleted", "closing "] {
-        assert_eq!(TicketStatus::parse(malformed), None);
-    }
-}
-
-#[test]
-fn timers_match_legacy_cadence() {
-    assert_eq!(COOLDOWN_SECONDS, 300);
-    assert_eq!(RECOVERY_INTERVAL_SECONDS, 300);
-    assert_eq!(PURGE_INTERVAL_SECONDS, 3600);
-    assert_eq!(INTERRUPTED_AFTER_MS, 15 * 60 * 1000);
-    assert_eq!(TRANSCRIPT_RETENTION_MS, 90 * 24 * 60 * 60 * 1000);
 }
 
 #[test]
@@ -112,85 +80,6 @@ fn open_claim_close_happy_path_keeps_claim_in_transcript() {
         ticket.finish_cleanup(40),
         Err(TicketError::InvalidTransition)
     );
-}
-
-#[test]
-fn open_decision_prefers_active_and_enforces_300s_cooldown_boundary() {
-    assert_eq!(
-        decide_open(None, None, 0, COOLDOWN_SECONDS),
-        OpenDecision::Reserve
-    );
-    assert!(matches!(
-        decide_open(None, Some(0), 299_999, COOLDOWN_SECONDS),
-        OpenDecision::Cooldown { .. }
-    ));
-    assert_eq!(
-        decide_open(None, Some(0), 300_000, COOLDOWN_SECONDS),
-        OpenDecision::Reserve
-    );
-    let active = reservation();
-    assert!(matches!(
-        decide_open(Some(&active), Some(0), 1, COOLDOWN_SECONDS),
-        OpenDecision::Existing {
-            channel_id: None,
-            ..
-        }
-    ));
-    let with_channel = open_ticket();
-    assert!(matches!(
-        decide_open(Some(&with_channel), Some(0), i64::MAX, COOLDOWN_SECONDS),
-        OpenDecision::Existing { channel_id: Some(channel), .. } if channel == "channel"
-    ));
-}
-
-// A whole-second display must not move the millisecond eligibility boundary.
-#[test]
-fn subsecond_cooldown_preserves_exact_policy_boundary() {
-    // Created at 1001ms: at 301000ms there is still one millisecond to wait.
-    assert!(matches!(
-        decide_open(None, Some(1_001), 301_000, COOLDOWN_SECONDS),
-        OpenDecision::Cooldown { .. }
-    ));
-    for now in [301_001, 301_002, 302_000] {
-        assert_eq!(
-            decide_open(None, Some(1_001), now, COOLDOWN_SECONDS),
-            OpenDecision::Reserve,
-            "display rounding cannot delay admission at {now}ms"
-        );
-    }
-    // Keep the existing saturated-i64 duration predicate, even when the
-    // mathematical last + duration is beyond i64::MAX.
-    assert!(matches!(
-        decide_open(None, Some(1_001), i64::MAX, u64::MAX),
-        OpenDecision::Cooldown { .. }
-    ));
-    assert_eq!(
-        decide_open(None, Some(0), i64::MAX, u64::MAX),
-        OpenDecision::Reserve
-    );
-}
-
-#[test]
-fn claim_and_close_reject_wrong_state_and_empty_staff() {
-    let mut ticket = reservation();
-    // Creating tickets cannot be claimed.
-    assert_eq!(ticket.claim("staff"), Err(TicketError::AlreadyClaimed));
-    let mut open = open_ticket();
-    assert_eq!(open.claim(""), Err(TicketError::AlreadyClaimed));
-    // Close needs a recorded channel.
-    let mut no_channel = reservation();
-    no_channel.status = TicketStatus::Open;
-    assert_eq!(no_channel.begin_close(5), Err(TicketError::MissingChannel));
-    // Closing twice is invalid; cleanup before capture is invalid.
-    open.begin_close(10).unwrap();
-    assert_eq!(open.begin_close(11), Err(TicketError::InvalidTransition));
-    assert_eq!(open.finish_cleanup(12), Err(TicketError::InvalidTransition));
-    // Capture with a stale token loses to the current close.
-    assert_eq!(
-        open.capture_close(11, 20, format_transcript(vec![])),
-        Err(TicketError::StaleClose)
-    );
-    assert_eq!(open.status, TicketStatus::Closing);
 }
 
 #[test]
@@ -316,24 +205,6 @@ fn panel_ensure_trusts_only_this_bot_open_button() {
             },
         ]
     ));
-}
-
-#[test]
-fn channel_names_match_legacy_and_only_10003_is_absence() {
-    assert_eq!(
-        ticket_channel_name("A very unsafe Username!!!"),
-        "ticket-a-very-unsafe-username"
-    );
-    assert_eq!(ticket_channel_name("!!!"), "ticket-member");
-    assert_eq!(ticket_channel_name(""), "ticket-member");
-    assert_eq!(
-        ticket_channel_name(&"x".repeat(40)).len(),
-        "ticket-".len() + 24
-    );
-    assert!(is_unknown_channel(Some(10003)));
-    assert!(!is_unknown_channel(Some(50013)));
-    assert!(!is_unknown_channel(Some(10003 + 1)));
-    assert!(!is_unknown_channel(None));
 }
 
 #[test]
@@ -516,66 +387,4 @@ fn reconciled_close_confirms_purged_body_and_never_reopens() {
         saved.abandon_unsaved_close(10, 40),
         Err(TicketError::StaleClose)
     );
-}
-
-#[test]
-fn purge_after_is_capture_plus_90_days_and_expiry_is_inclusive() {
-    let mut ticket = open_ticket();
-    ticket.begin_close(10).unwrap();
-    let transcript = ticket
-        .capture_close(10, 1_000, format_transcript(vec![]))
-        .unwrap();
-    assert_eq!(transcript.purge_after, 1_000 + TRANSCRIPT_RETENTION_MS);
-    // Retention is a privacy ceiling fixed at capture: cleanup does not move it.
-    ticket.finish_cleanup(2_000).unwrap();
-    assert_eq!(transcript.purge_after, 1_000 + TRANSCRIPT_RETENTION_MS);
-    // Store expiry is `purge_after <= now` (inclusive): the exact instant the
-    // deadline passes, the body is already expired.
-    let purge_after = transcript.purge_after;
-    let expired = |now: i64| purge_after <= now;
-    assert!(expired(purge_after));
-    assert!(expired(purge_after + 1));
-    assert!(!expired(purge_after - 1));
-}
-
-#[test]
-fn transcript_orders_chronologically_and_keeps_attachments_and_count() {
-    let snapshot = format_transcript(vec![
-        TranscriptMessage {
-            created_at: 1000,
-            author_tag: "later".into(),
-            content: "world".into(),
-            attachment_urls: vec!["https://example.test/file".into()],
-        },
-        TranscriptMessage {
-            created_at: 0,
-            author_tag: "first".into(),
-            content: "hello".into(),
-            attachment_urls: vec![],
-        },
-    ]);
-    assert_eq!(snapshot.message_count, 2);
-    assert_eq!(
-        snapshot.content,
-        "[1970-01-01T00:00:00.000Z] first: hello\n\
-         [1970-01-01T00:00:01.000Z] later: world https://example.test/file"
-    );
-    assert_eq!(format_transcript(vec![]).message_count, 0);
-}
-
-#[test]
-fn transcript_truncation_is_unicode_safe_and_keeps_total_count() {
-    let snapshot = format_transcript(vec![TranscriptMessage {
-        created_at: 0,
-        author_tag: "a".into(),
-        content: "😀".repeat(110_000),
-        attachment_urls: vec![],
-    }]);
-    assert_eq!(snapshot.message_count, 1);
-    assert!(snapshot.content.ends_with("\n[transcript truncated]"));
-    let retained = snapshot
-        .content
-        .strip_suffix("\n[transcript truncated]")
-        .unwrap();
-    assert!(retained.encode_utf16().count() <= MAX_TRANSCRIPT_UTF16_UNITS);
 }

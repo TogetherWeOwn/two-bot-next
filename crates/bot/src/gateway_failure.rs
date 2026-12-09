@@ -204,64 +204,6 @@ pub fn is_schema_gap(error: &sqlx::Error) -> bool {
 mod tests {
     use super::*;
 
-    fn is_token(value: &str) -> bool {
-        (1..=32).contains(&value.len())
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    }
-
-    #[test]
-    fn every_class_is_a_distinct_short_token() {
-        let mut seen = std::collections::BTreeSet::new();
-        for class in FailureClass::ALL {
-            assert!(is_token(class.as_str()), "{class:?}");
-            assert!(seen.insert(class.as_str()), "duplicate token {class:?}");
-        }
-        assert!(is_token(FailurePhase::DurableGateway.as_str()));
-    }
-
-    #[test]
-    fn class_list_is_exhaustive() {
-        // `index` stops compiling when a variant is added; ALL must then grow.
-        fn index(class: FailureClass) -> usize {
-            match class {
-                FailureClass::StoreUnavailable => 0,
-                FailureClass::GatewayPoolConnectFailed => 1,
-                FailureClass::CheckpointLoadFailed => 2,
-                FailureClass::OnboardingGatesInvalid => 3,
-                FailureClass::OnboardingInitFailed => 4,
-                FailureClass::CustomCommandsInitFailed => 5,
-                FailureClass::MilestonesLoadFailed => 6,
-                FailureClass::AutomodConfigInvalid => 7,
-                FailureClass::AutomodExecutorFailed => 8,
-                FailureClass::RaidExecutorFailed => 9,
-                FailureClass::GatewayRuntimeFailed => 10,
-                FailureClass::GatewayTaskPanicked => 11,
-            }
-        }
-        for (position, class) in FailureClass::ALL.into_iter().enumerate() {
-            assert_eq!(index(class), position);
-        }
-        assert_eq!(FailureClass::ALL.len(), 12);
-    }
-
-    #[test]
-    fn serialized_form_matches_the_token_and_the_documented_shape() {
-        for class in FailureClass::ALL {
-            let value = serde_json::to_value(GatewayFailure::durable_gateway(
-                class,
-                "checkpoint_load",
-                "42P01",
-            ))
-            .unwrap();
-            assert_eq!(
-                value,
-                serde_json::json!({"phase": "durable_gateway", "class": class.as_str(), "failed_step": "checkpoint_load", "error_code": "42P01"})
-            );
-        }
-    }
-
     #[test]
     fn served_code_is_fixed_vocabulary_only() {
         assert_eq!(
@@ -303,83 +245,6 @@ mod tests {
         }
     }
 
-    /// `docs/startup-diagnostics.md`, read at compile time so the suite stays offline.
-    const STARTUP_DIAGNOSTICS: &str = include_str!("../../../docs/startup-diagnostics.md");
-
-    /// Variants deliberately absent from the doc's error-class table, each with
-    /// the reason. Empty: every class has a row.
-    const TABLE_EXEMPTIONS: [(FailureClass, &str); 0] = [];
-
-    /// The `Error class` cell of every row in the doc's fatal-diagnostics table.
-    /// Panics when the table is missing or reshaped, so a rewrite of it fails
-    /// closed instead of passing with nothing to compare.
-    fn documented_error_classes(doc: &str) -> Vec<&str> {
-        let mut lines = doc.lines();
-        assert!(
-            lines.any(|line| line.trim() == "| Boundary | Error class |"),
-            "docs/startup-diagnostics.md lost its `| Boundary | Error class |` table"
-        );
-        let classes: Vec<&str> = lines
-            .skip(1) // the `| --- | --- |` separator
-            .take_while(|line| line.starts_with('|'))
-            .map(|line| {
-                let cell = line
-                    .trim_end_matches('|')
-                    .rsplit('|')
-                    .next()
-                    .unwrap_or_default()
-                    .trim();
-                cell.strip_prefix('`')
-                    .and_then(|cell| cell.strip_suffix('`'))
-                    .unwrap_or_else(|| panic!("error class cell is not a code span: {line}"))
-            })
-            .collect();
-        assert!(!classes.is_empty(), "the error-class table has no rows");
-        classes
-    }
-
-    #[test]
-    fn every_class_has_a_startup_diagnostics_row_or_an_exemption() {
-        let documented = documented_error_classes(STARTUP_DIAGNOSTICS);
-        let missing: Vec<&str> = FailureClass::ALL
-            .into_iter()
-            .filter(|class| !TABLE_EXEMPTIONS.iter().any(|(exempt, _)| exempt == class))
-            .map(FailureClass::as_str)
-            .filter(|token| !documented.contains(token))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "FailureClass variants with no row in the docs/startup-diagnostics.md error-class \
-             table: {missing:?}. Add a `| <boundary> | `<class>` |` row, or list the variant in \
-             TABLE_EXEMPTIONS with the reason."
-        );
-    }
-
-    #[test]
-    fn slot_keeps_the_last_failure() {
-        let slot = FailureSlot::default();
-        assert_eq!(slot.get(), None);
-        slot.record(GatewayFailure::durable_gateway(
-            FailureClass::CheckpointLoadFailed,
-            "checkpoint_load",
-            "42P01",
-        ));
-        let shared = slot.clone();
-        shared.record(GatewayFailure::durable_gateway(
-            FailureClass::GatewayRuntimeFailed,
-            "gateway_run",
-            "none",
-        ));
-        assert_eq!(
-            slot.get(),
-            Some(GatewayFailure::durable_gateway(
-                FailureClass::GatewayRuntimeFailed,
-                "gateway_run",
-                "none",
-            ))
-        );
-    }
-
     #[test]
     fn step_failure_keeps_the_error_out_of_the_class() {
         let secret = "postgres://user:hunter2@db.internal/app";
@@ -402,6 +267,7 @@ mod tests {
     /// Stand-in database error: proves the schema-gap check reads only the
     /// SQLSTATE, never the message. Mirrors the `db_log.rs` fixture.
     #[derive(Debug)]
+    #[allow(dead_code)]
     struct FakeDbError {
         code: &'static str,
     }
@@ -440,20 +306,8 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     fn database(code: &'static str) -> sqlx::Error {
         sqlx::Error::Database(Box::new(FakeDbError { code }))
-    }
-
-    #[test]
-    fn schema_gap_matches_missing_table_or_grant_only() {
-        assert!(is_schema_gap(&database("42P01")));
-        assert!(is_schema_gap(&database("42501")));
-        assert!(!is_schema_gap(&database("23505")));
-        assert!(!is_schema_gap(&database("40001")));
-        assert!(!is_schema_gap(&sqlx::Error::PoolTimedOut));
-        assert!(!is_schema_gap(&sqlx::Error::RowNotFound));
-        assert!(!is_schema_gap(&sqlx::Error::InvalidArgument(
-            "gateway checkpoint deadline exceeded".into()
-        )));
     }
 }

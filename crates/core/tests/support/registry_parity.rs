@@ -1142,6 +1142,7 @@ pub fn registry_diff(actual: Value) -> Vec<String> {
     differences
 }
 
+#[allow(dead_code)]
 pub fn assert_registry_parity(actual: Value) {
     let differences = registry_diff(actual);
     assert!(differences.is_empty(),

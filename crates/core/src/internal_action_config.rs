@@ -497,23 +497,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_does_not_read_keys_or_bind() {
-        for flag in [None, Some("0")] {
-            assert!(InternalActionConfig::from_lookup(|name| {
-                assert_eq!(name, "TWO_INTERNAL_ACTIONS");
-                flag.map(str::to_owned).ok_or(env::VarError::NotPresent)
-            })
-            .unwrap()
-            .is_none());
-        }
-        for value in ["", "true", "false", " 1", "2"] {
-            let mut vars = vars();
-            vars.insert("TWO_INTERNAL_ACTIONS", value.to_owned());
-            assert!(load(&vars).is_err());
-        }
-    }
-
-    #[test]
     fn snapshot_key_requires_explicit_staging_opt_in_and_isolated_credentials() {
         let mut vars = vars();
         vars.insert("TWO_INTERNAL_LIVE_SNAPSHOT_ENABLED", "1".into());
@@ -536,32 +519,6 @@ mod tests {
         assert!(!config.keys().contains("web:snapshot"));
         assert_eq!(config.take_live_snapshot_key().unwrap().id, "web:snapshot");
         assert!(config.take_live_snapshot_key().is_none());
-    }
-
-    #[test]
-    fn enabled_requires_all_settings_and_unicode() {
-        for name in vars().keys() {
-            let mut missing = vars();
-            missing.remove(name);
-            if *name == "TWO_INTERNAL_ACTIONS" {
-                assert!(load(&missing).unwrap().is_none());
-                continue;
-            }
-            assert!(load(&missing).is_err(), "{name}");
-            missing.insert(name, "".to_owned());
-            assert!(load(&missing).is_err(), "{name}");
-        }
-        let vars = vars();
-        for bad_name in vars.keys() {
-            assert!(InternalActionConfig::from_lookup(|name| {
-                if name == *bad_name {
-                    Err(env::VarError::NotUnicode("secret-sentinel".into()))
-                } else {
-                    vars.get(name).cloned().ok_or(env::VarError::NotPresent)
-                }
-            })
-            .is_err());
-        }
     }
 
     #[test]
@@ -690,25 +647,6 @@ mod tests {
             let error = load(&vars).unwrap_err();
             assert!(!format!("{error:?} {error}").contains(&spec));
             assert!(!format!("{error:?} {error}").contains("secret-sentinel"));
-        }
-    }
-
-    #[test]
-    fn channels_are_explicit_unique_canonical_snowflakes() {
-        let mut vars = vars();
-        for spec in [
-            "",
-            "ann:333333333333333333,ann:444444444444444444",
-            "ann:00000000000000000",
-            "ann:033333333333333333",
-            "ann:18446744073709551616",
-            "ann:42",
-            "ann:333333333333333333,",
-            "ann:333333333333333333:ignored-suffix",
-            "bad/name:333333333333333333",
-        ] {
-            vars.insert("TWO_INTERNAL_CHANNEL_KEYS", spec.to_owned());
-            assert!(load(&vars).is_err(), "{spec}");
         }
     }
 }

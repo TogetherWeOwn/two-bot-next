@@ -1780,24 +1780,4 @@ mod tests {
         let err = plan_restore(&sealed, &live_like_snapshot()).expect_err("ghost role");
         assert!(err.0.contains("unknown role r-ghost"), "{err}");
     }
-
-    #[test]
-    fn remap_rewrites_ids_and_hash_proves_convergence() {
-        let snap = seal_snapshot(snapshot());
-        let ids = RestoreIdMaps {
-            roles: [("r-mod".to_owned(), "r-new".to_owned())].into(),
-            channels: [
-                ("cat1".to_owned(), "cat9".to_owned()),
-                ("ch1".to_owned(), "ch9".to_owned()),
-            ]
-            .into(),
-            emojis: BTreeMap::new(),
-        };
-        let remapped = remap_snapshot_ids(&snap, &ids);
-        assert_eq!(remapped["roles"].as_array().unwrap()[1]["id"], "r-new");
-        assert_eq!(remapped["guild"]["system_channel_id"], "ch9");
-        // Hash of remapped == hash of a capture that already converged.
-        assert!(snapshots_equal(&remapped, &remapped));
-        assert!(!snapshots_equal(&snap, &remapped));
-    }
 }

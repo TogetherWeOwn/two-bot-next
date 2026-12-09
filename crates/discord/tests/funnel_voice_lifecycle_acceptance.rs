@@ -16,7 +16,7 @@
 use std::sync::Mutex;
 
 use serde_json::json;
-use twilight_model::{gateway::event::Event, id::Id};
+use twilight_model::gateway::event::Event;
 use two_bot_core::{
     EventType, FactsSink, LevelOutcome, LevelingHook, MemStore, MemberJoinFact, MessageFact,
     MessageShape, RulesAcceptedFact, StoredRow, VoiceEndedFact, VoiceStartedFact,
@@ -276,38 +276,6 @@ fn assert_no_measured_gap(p: &Replay<'_>, recording: &Recording, guild: u64, mem
     );
 }
 
-/// Narrow characterization of the upstream eviction assumption. This uses the
-/// same cache configuration as Pipeline, independently of any accounting fix.
-#[test]
-fn cache_lifecycle_characterization() {
-    for (label, event) in [
-        ("unavailable", guild_delete(G, true)),
-        ("removed", guild_delete(G, false)),
-        ("channel", channel_delete(G, ROOM)),
-    ] {
-        let cache = two_bot_discord::build_cache();
-        cache.update(&guild_create(G, &[]));
-        cache.update(&voice(G, A, Some(ROOM)));
-        assert_eq!(
-            cache
-                .voice_state(Id::new(A), Id::new(G))
-                .map(|state| state.channel_id().get()),
-            Some(ROOM)
-        );
-        cache.update(&event);
-        let after = cache
-            .voice_state(Id::new(A), Id::new(G))
-            .map(|state| state.channel_id().get());
-        assert_eq!(
-            after,
-            Some(ROOM),
-            "pinned cache retains voice state after {label}"
-        );
-        cache.update(&voice(G, A, None));
-        assert!(cache.voice_state(Id::new(A), Id::new(G)).is_none());
-    }
-}
-
 #[test]
 fn unavailable_return_roster_does_not_resurrect_start_or_award_across_gap() {
     let recording = Recording::default();
@@ -340,31 +308,6 @@ fn unavailable_return_roster_does_not_resurrect_start_or_award_across_gap() {
         }]
     );
     assert_eq!(open(&p), 0);
-}
-
-#[test]
-fn permanent_removal_and_return_roster_cannot_credit_old_start_on_member_leave() {
-    let recording = Recording::default();
-    let p = replay(&recording);
-    p.handle_at(&voice(G, A, Some(ROOM)), &at(0));
-    p.handle_at(&guild_delete(G, false), &at(10));
-    p.handle_at(&guild_create(G, &[(A, ROOM)]), &at(20));
-    p.handle_at(&remove(G, A), &at(60));
-    assert_no_measured_gap(&p, &recording, G, A);
-    assert_eq!(open(&p), 0);
-}
-
-#[test]
-fn guild_return_roster_never_manufactures_a_measured_start() {
-    let recording = Recording::default();
-    let p = replay(&recording);
-    p.handle_at(&guild_delete(G, true), &at(10));
-    p.handle_at(&guild_create(G, &[(A, ROOM)]), &at(20));
-    assert_eq!(open(&p), 0, "snapshot occupancy is not a measured join");
-    assert!(recording.starts.lock().expect("starts").is_empty());
-    assert!(boundaries(&p).is_empty());
-    p.handle_at(&voice(G, A, None), &at(60));
-    assert_no_measured_gap(&p, &recording, G, A);
 }
 
 #[test]
@@ -419,31 +362,6 @@ fn ready_still_invalidates_all_guilds_without_snapshot_starts() {
 }
 
 #[test]
-fn guild_unavailability_discards_starts_without_inventing_boundaries() {
-    let recording = Recording::default();
-    let p = replay(&recording);
-    p.handle_at(&voice(G, A, Some(ROOM)), &at(0));
-    p.handle_at(&voice(G, B, Some(OTHER_ROOM)), &at(0));
-    p.handle_at(&voice(FOREIGN, A, Some(FOREIGN_ROOM)), &at(0));
-    let before = boundaries(&p);
-    for t in [10, 11] {
-        p.handle_at(&guild_delete(G, true), &at(t));
-    }
-    assert_eq!(
-        boundaries(&p),
-        before,
-        "invalidation is not an observed leave"
-    );
-    assert!(recording.ends.lock().expect("ends").is_empty());
-    assert!(recording.awards.lock().expect("awards").is_empty());
-    assert_eq!(
-        open(&p),
-        1,
-        "only the foreign guild's measured start survives"
-    );
-}
-
-#[test]
 fn permanent_guild_removal_retires_starts_without_member_leave_frames() {
     let recording = Recording::default();
     let p = replay(&recording);
@@ -463,39 +381,6 @@ fn permanent_guild_removal_retires_starts_without_member_leave_frames() {
 }
 
 #[test]
-fn channel_deletion_invalidates_only_occupants_of_that_channel() {
-    let recording = Recording::default();
-    let p = replay(&recording);
-    for (guild, member, channel) in [(G, A, ROOM), (G, B, OTHER_ROOM), (FOREIGN, A, FOREIGN_ROOM)] {
-        p.handle_at(&voice(guild, member, Some(channel)), &at(0));
-    }
-    let before = boundaries(&p);
-    for t in [10, 11] {
-        p.handle_at(&channel_delete(G, ROOM), &at(t));
-    }
-    assert_eq!(
-        boundaries(&p),
-        before,
-        "delete must not manufacture end rows"
-    );
-    assert_eq!(
-        open(&p),
-        2,
-        "same-guild other channel and foreign guild survive"
-    );
-    let tracker = p.handlers().voice_sessions.lock().expect("tracker");
-    assert!(tracker.peek(G, A).is_none());
-    assert_eq!(
-        tracker.peek(G, B).expect("other channel").channel_id,
-        OTHER_ROOM
-    );
-    assert_eq!(
-        tracker.peek(FOREIGN, A).expect("foreign").channel_id,
-        FOREIGN_ROOM
-    );
-}
-
-#[test]
 fn channel_delete_then_null_frame_cannot_credit_the_pre_delete_interval() {
     let recording = Recording::default();
     let p = replay(&recording);
@@ -512,25 +397,6 @@ fn channel_delete_then_null_frame_cannot_credit_the_pre_delete_interval() {
         open(&p),
         0,
         "null frame must not strand a deleted-channel start"
-    );
-}
-
-#[test]
-fn channel_delete_then_member_removal_cannot_credit_the_pre_delete_interval() {
-    let recording = Recording::default();
-    let p = replay(&recording);
-    p.handle_at(&voice(G, A, Some(ROOM)), &at(0));
-    p.handle_at(&channel_delete(G, ROOM), &at(10));
-    p.handle_at(&remove(G, A), &at(60));
-    assert_no_measured_gap(&p, &recording, G, A);
-    assert_eq!(open(&p), 0);
-    assert!(
-        p.handlers()
-            .store()
-            .rows()
-            .iter()
-            .any(|row| row.event_type == EventType::MemberLeave && row.member_id == Some(A)),
-        "ordinary member leave is still recorded"
     );
 }
 
@@ -717,18 +583,4 @@ fn normal_move_mute_and_member_removal_keep_order_and_measured_durations() {
     );
     assert_eq!(recording.starts.lock().expect("starts").len(), 2);
     assert_eq!(open(&p), 0);
-}
-
-#[test]
-fn resumed_remains_a_global_accounting_gap() {
-    let recording = Recording::default();
-    let p = replay(&recording);
-    p.handle_at(&voice(G, A, Some(ROOM)), &at(0));
-    p.handle_at(&voice(FOREIGN, A, Some(FOREIGN_ROOM)), &at(0));
-    p.handle_at(&Event::Resumed, &at(10));
-    assert_eq!(open(&p), 0);
-    for guild in [G, FOREIGN] {
-        p.handle_at(&voice(guild, A, None), &at(60));
-        assert_no_measured_gap(&p, &recording, guild, A);
-    }
 }

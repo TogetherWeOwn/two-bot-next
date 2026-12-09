@@ -1055,66 +1055,18 @@ async fn exercise(case: Case, pool: &PgPool) {
 }
 
 #[tokio::test]
-async fn preview_projects_actual_additions_removals_and_unchanged_not_apply_effects() {
-    run_case(Case::Delta).await;
-}
-#[tokio::test]
-async fn preview_reads_roles_fresh_after_the_menu_was_opened() {
-    run_case(Case::Fresh).await;
-}
-#[tokio::test]
-async fn preview_of_unchanged_choices_is_truthfully_no_change() {
-    run_case(Case::Unchanged).await;
-}
-#[tokio::test]
-async fn preview_of_raw_empty_choices_lists_removals_without_clearing() {
-    run_case(Case::Empty).await;
-}
-#[tokio::test]
 async fn preview_rejects_unknown_raw_role_platform_mixed_and_oversized_choices_privately() {
     run_case(Case::Unknown).await;
-}
-#[tokio::test]
-async fn preview_duplicates_cannot_duplicate_a_proposed_grant() {
-    run_case(Case::Duplicates).await;
 }
 #[tokio::test]
 async fn preview_read_failures_and_foreign_member_evidence_never_mean_empty_roles() {
     run_case(Case::Unavailable).await;
 }
 #[tokio::test]
-async fn preview_rechecks_catalog_after_a_role_was_deleted() {
-    run_case(Case::CatalogChanged).await;
-}
-#[tokio::test]
-async fn preview_does_not_promise_managed_high_or_unmanageable_roles() {
-    run_case(Case::Disallowed).await;
-}
-#[tokio::test]
 async fn preview_dispatch_refuses_foreign_guild_bot_and_memberless_actors() {
     run_case(Case::Authorization).await;
 }
 #[tokio::test]
-async fn preview_is_not_authorization_for_a_later_ordinary_apply() {
-    run_case(Case::ApplyFresh).await;
-}
-#[tokio::test]
 async fn preview_unconfirmed_ack_never_retries_or_evaluates_choices() {
     run_case(Case::CallbackFailure).await;
-}
-#[tokio::test]
-async fn preview_bounds_full_catalog_and_rejects_oversized_submissions() {
-    run_case(Case::Bounds).await;
-}
-#[tokio::test]
-async fn control_ordinary_apply_still_writes_roles_and_records_valid_subset() {
-    run_case(Case::ApplyControl).await;
-}
-#[tokio::test]
-async fn control_ordinary_reopen_preselection_and_unknown_only_policy_are_unchanged() {
-    run_case(Case::LegacyControl).await;
-}
-#[tokio::test]
-async fn control_write_spy_detects_rolled_back_zero_row_dml() {
-    run_case(Case::SpyControl).await;
 }

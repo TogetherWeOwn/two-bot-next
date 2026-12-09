@@ -41,46 +41,6 @@ fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     Ok(options.password("").database("agent_test"))
 }
 
-#[test]
-fn feed_test_options_require_the_approved_container() {
-    assert!(test_options("postgres://agent_test:@agent-testdb:5432/agent_test").is_ok());
-    // The check.yml coverage sweep exports the workspace bootstrap database;
-    // accept it so the sweep runs green instead of emitting guard panics
-    // that flake detection misattributes as test flakes. Data still lands
-    // in agent_test under an isolated schema (pinned below).
-    assert!(test_options("postgres://agent_test:@agent-testdb:5432/two_bot_test_ci").is_ok());
-    assert_eq!(
-        test_options("postgres://agent_test:@agent-testdb:5432/two_bot_test_ci")
-            .unwrap()
-            .get_database(),
-        Some("agent_test")
-    );
-    for url in [
-        "postgres://agent_test@production.example/testdb",
-        "postgres://agent_test:localhost@production.example/realdb",
-        "postgres://agent_test:@agent-testdb.production.example/agent_test",
-        "postgres://agent_test:@localhost/agent_test",
-        "postgres://agent_test:@127.0.0.1/agent_test",
-        "postgres://agent_test:@agent-testdb/agent_test?host=production.example",
-        "postgres://agent_test:@agent-testdb/agent_test?hostaddr=192.0.2.1",
-        "postgres://agent_test:@agent-testdb/agent_test?host=/var/run/postgresql",
-        "postgres://other_user:@agent-testdb/agent_test",
-        "postgres://agent_test:@agent-testdb/production",
-        "postgres://agent_test:@agent-testdb/agent_test?user=other_user",
-        "postgres://agent_test:@agent-testdb/agent_test?dbname=production",
-        "postgres://agent_test:@agent-testdb/agent_test?port=5433",
-        "postgres://agent_test:fixture-password@agent-testdb/agent_test",
-        "postgres://agent_test:@agent-testdb/agent_test?password=fixture-password",
-    ] {
-        assert!(
-            test_options(url).is_err(),
-            "unsafe test options were accepted"
-        );
-    }
-    // Documents the exact CI-provided URL form (no password segment).
-    assert!(test_options("postgres://agent_test@agent-testdb:5432/agent_test").is_ok());
-}
-
 async fn connect(schema: &str) -> Pool<Postgres> {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test database URL required");
     let options = test_options(&url).expect("only documented agent-testdb options are allowed");

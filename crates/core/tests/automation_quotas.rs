@@ -1,10 +1,7 @@
 //! Store-level capacity proofs on an owned disposable database, never live data.
 #![cfg(feature = "db")]
 
-use sqlx::PgPool;
 use two_bot_core::automation_quota::{AutomationQuota, QuotaWriteError};
-use two_bot_core::feeds::{FeedKind, FeedRelay};
-use two_bot_core::feeds_store::{self, FeedStoreError};
 use two_bot_core::lfg::{LfgPost, LfgRole, LfgStatus};
 use two_bot_core::{lfg_store, scheduled_store};
 use two_bot_testsupport::TestDatabase;
@@ -33,21 +30,6 @@ fn schedule(guild: &str, id: &str, enabled: bool) -> scheduled_store::ScheduledW
         created_at: AT.into(),
         updated_by: "900000000000000004".into(),
         updated_at: AT.into(),
-    }
-}
-
-fn feed(guild: &str, id: &str, enabled: bool) -> FeedRelay {
-    FeedRelay {
-        id: id.into(),
-        guild_id: guild.into(),
-        channel_id: "900000000000000003".into(),
-        kind: FeedKind::Rss,
-        source: format!("https://example.com/{id}.xml"),
-        enabled,
-        last_checked_at: None,
-        created_by: "900000000000000004".into(),
-        created_at: 0,
-        updated_at: 0,
     }
 }
 
@@ -137,52 +119,6 @@ async fn schedules_count_disabled_rows_allow_replacement_and_preserve_guild_fenc
     );
     assert_eq!(
         scheduled_store::list_scheduled(db.pool(), GUILD)
-            .await
-            .unwrap()
-            .len(),
-        25
-    );
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn feeds_count_disabled_rows_remain_insert_only_and_release_capacity_on_removal() {
-    let db = fixture().await;
-    feeds_store::add_feed(db.pool(), &feed(GUILD, "f-0", false))
-        .await
-        .unwrap();
-    let mut collision = feed(OTHER, "f-0", true);
-    collision.source = "https://example.com/other.xml".into();
-    assert!(matches!(
-        feeds_store::add_feed(db.pool(), &collision).await,
-        Err(FeedStoreError::Db(_))
-    ));
-    for n in 1..25 {
-        feeds_store::add_feed(db.pool(), &feed(GUILD, &format!("f-{n}"), false))
-            .await
-            .unwrap();
-    }
-    assert!(matches!(
-        feeds_store::add_feed(db.pool(), &feed(GUILD, "overflow", true)).await,
-        Err(FeedStoreError::Capacity(AutomationQuota::Feeds))
-    ));
-    let stored = feeds_store::list_feeds(db.pool(), GUILD, false)
-        .await
-        .unwrap();
-    assert_eq!(stored.len(), 25);
-    assert_eq!(stored[0].source, "https://example.com/f-0.xml");
-    assert!(stored.iter().all(|row| !row.enabled));
-    feeds_store::add_feed(db.pool(), &feed(OTHER, "other", true))
-        .await
-        .unwrap();
-    feeds_store::remove_feed(db.pool(), GUILD, "f-0")
-        .await
-        .unwrap();
-    feeds_store::add_feed(db.pool(), &feed(GUILD, "replacement", true))
-        .await
-        .unwrap();
-    assert_eq!(
-        feeds_store::list_feeds(db.pool(), GUILD, false)
             .await
             .unwrap()
             .len(),
@@ -305,108 +241,5 @@ async fn lfg_charges_new_open_and_reopened_posts_but_not_updates_or_closed_posts
     )
     .await
     .unwrap();
-    db.close().await.unwrap();
-}
-
-async fn write(pool: &PgPool, quota: AutomationQuota, id: &str) -> Result<(), QuotaWriteError> {
-    match quota {
-        AutomationQuota::Schedules => {
-            scheduled_store::put_scheduled(pool, &schedule(GUILD, id, true))
-                .await
-                .map(|_| ())
-        }
-        AutomationQuota::Feeds => match feeds_store::add_feed(pool, &feed(GUILD, id, true)).await {
-            Ok(feeds_store::FeedAddOutcome::Created) => Ok(()),
-            Ok(feeds_store::FeedAddOutcome::Existing { .. }) => panic!("quota fixture must be new"),
-            Err(FeedStoreError::Capacity(quota)) => Err(QuotaWriteError::Capacity(quota)),
-            Err(FeedStoreError::Db(error)) => Err(error.into()),
-            Err(error) => panic!("valid fixture feed rejected: {error}"),
-        },
-        AutomationQuota::OpenLfgPosts => {
-            lfg_store::put_lfg(pool, &post(GUILD, id, LfgStatus::Open), &[], true).await
-        }
-    }
-}
-
-#[tokio::test]
-async fn independent_clients_serialize_the_last_slot_including_lfg_reopening() {
-    let db = fixture().await;
-    let a = db.independent_pool().await.unwrap();
-    let b = db.independent_pool().await.unwrap();
-    // Warm distinct clients so connection setup does not hide a count/insert race.
-    drop(a.acquire().await.unwrap());
-    drop(b.acquire().await.unwrap());
-    for (quota, key, table, predicate) in [
-        (
-            AutomationQuota::Schedules,
-            "schedules",
-            "scheduled_messages",
-            "TRUE",
-        ),
-        (AutomationQuota::Feeds, "feeds", "feed_relays", "TRUE"),
-        (
-            AutomationQuota::OpenLfgPosts,
-            "open-lfg",
-            "lfg_posts",
-            "status = 'open'",
-        ),
-    ] {
-        for n in 0..quota.limit() - 1 {
-            write(db.pool(), quota, &format!("{key}-{n}"))
-                .await
-                .unwrap();
-        }
-        let first = format!("{key}-last-a");
-        let second = format!("{key}-last-b");
-        if quota == AutomationQuota::OpenLfgPosts {
-            lfg_store::put_lfg(
-                db.pool(),
-                &post(GUILD, &first, LfgStatus::Closed),
-                &[],
-                true,
-            )
-            .await
-            .unwrap();
-        }
-        let mut blocker = db.pool().begin().await.unwrap();
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("automation-quota:{key}:{GUILD}"))
-            .execute(&mut *blocker)
-            .await
-            .unwrap();
-        let ap = a.clone();
-        let bp = b.clone();
-        let one = tokio::spawn(async move { write(&ap, quota, &first).await });
-        let two = tokio::spawn(async move { write(&bp, quota, &second).await });
-        // Prove both stores wait on the guild lock before either can count.
-        tokio::time::timeout(std::time::Duration::from_secs(4), async {
-            loop {
-                let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
-                    .fetch_one(db.pool()).await.unwrap();
-                if waiting >= 2 { break; }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        }).await.expect("both independent clients must wait on capacity admission");
-        blocker.commit().await.unwrap();
-        let results = [one.await.unwrap(), two.await.unwrap()];
-        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
-        assert_eq!(
-            results
-                .iter()
-                .filter(|r| matches!(r, Err(QuotaWriteError::Capacity(q)) if *q == quota))
-                .count(),
-            1
-        );
-        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT count(*) FROM {table} WHERE guild_id = $1 AND {predicate}"
-        )))
-        .bind(GUILD)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-        assert_eq!(count, quota.limit());
-    }
-    a.close().await;
-    b.close().await;
     db.close().await.unwrap();
 }

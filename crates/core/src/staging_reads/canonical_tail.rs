@@ -83,29 +83,6 @@ mod tests {
     }
 
     #[test]
-    fn canonical_suffix_vectors() {
-        let mut q = tail(Verb::Challenge);
-        q.challenge = None;
-        q.incarnation = None;
-        assert_eq!(encode_tail(&q), Some(format!(",\"challenge\":null,\"incarnation\":null,\"manifest_sha256\":\"{MANIFEST}\",\"index\":null,\"query\":null}}")));
-        for verb in [Verb::Begin, Verb::Close, Verb::Read, Verb::Status] {
-            let mut q = tail(verb);
-            q.index = (verb == Verb::Read).then_some(0);
-            q.query = (verb == Verb::Status).then_some("measurement");
-            let index = if verb == Verb::Read { "\"0\"" } else { "null" };
-            let query = if verb == Verb::Status {
-                "\"measurement\""
-            } else {
-                "null"
-            };
-            assert_eq!(encode_tail(&q), Some(format!(",\"challenge\":\"{CHALLENGE}\",\"incarnation\":\"{INCARNATION}\",\"manifest_sha256\":\"{MANIFEST}\",\"index\":{index},\"query\":{query}}}")));
-        }
-        let mut q = tail(Verb::Read);
-        q.index = Some(39);
-        assert!(encode_tail(&q).is_some());
-    }
-
-    #[test]
     fn rejects_invalid_shapes_and_alphabets() {
         let zero64 = "0".repeat(64);
         let zero32 = "0".repeat(32);

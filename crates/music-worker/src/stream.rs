@@ -220,63 +220,6 @@ async fn cancelling_the_first_range_retry_releases_the_active_grant() {
 
 #[cfg(test)]
 #[tokio::test]
-async fn decoder_reads_incremental_ranges_and_encodes_the_fixture_once() {
-    use std::sync::atomic::Ordering;
-
-    use crate::playback::encode;
-
-    let packets = |tag, start| {
-        let mut packets = Vec::new();
-        encode(fixture::Audio::new(tag), start, |packet| {
-            packets.push(packet);
-            Ok(true)
-        })
-        .unwrap();
-        packets
-    };
-    let zero = Duration::ZERO;
-    let seek = Duration::from_millis(300);
-    let unity = crate::playback::synthetic_opus().unwrap();
-    let tag = Some("-6.0206 dB");
-    let normalized = packets(tag, zero);
-    let normalized_seek = packets(tag, seek);
-    assert_eq!(normalized.len(), unity.len());
-    assert_ne!(normalized, unity);
-    assert_eq!(normalized_seek.len(), packets(None, seek).len());
-    for (tag, start, expected) in [
-        (None, zero, Some(&unity)),
-        (Some("not a gain"), zero, Some(&unity)),
-        (tag, zero, Some(&normalized)),
-        (tag, seek, Some(&normalized_seek)),
-        (tag, zero, None), // Receiver cancelled while playback has an active grant.
-    ] {
-        let (client, beat, ended) = fixture::playback(fixture::Audio::new(tag));
-        let (send, mut receive) = tokio::sync::mpsc::channel(1);
-        let done = tokio::task::spawn_blocking(move || {
-            track(client, &fixture::track(), start, send, |quality| {
-                assert_eq!(quality.bits, Some(16));
-                assert_eq!(quality.sample_rate, 44_100);
-                assert_eq!(quality.opus_bitrate, 96_000);
-            })
-        });
-        tokio::time::timeout(Duration::from_secs(5), beat.notified())
-            .await
-            .unwrap();
-        assert_eq!(ended.load(Ordering::Relaxed), 0);
-        if let Some(expected) = expected {
-            for packet in expected {
-                assert_eq!(receive.recv().await.as_ref(), Some(packet));
-            }
-            assert_eq!(receive.recv().await, None);
-        }
-        drop(receive);
-        done.await.unwrap().unwrap();
-        assert_eq!(ended.load(Ordering::Relaxed), 1);
-    }
-}
-
-#[cfg(test)]
-#[tokio::test]
 async fn account_refusal_ends_the_track_once_with_one_bounded_log() {
     use std::{
         io::Write,

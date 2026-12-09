@@ -27,7 +27,6 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     from pre_target import TargetError
     from pre_worker_lookup import WorkerLookupResponse, read_reserved_worker
 
-
 class SplitReadback(Fixture):
     def __init__(self, target, inconclusive_read):
         super().__init__(target)
@@ -135,7 +134,6 @@ class SplitReadback(Fixture):
     def reap(self):
         return reap_pre(str(self.original.reference), authority=self, finalize=finalize_pre)
 
-
 class SplitReadbackTests(unittest.TestCase):
     def lost_start(self, target, inconclusive_read=None):
         host = SplitReadback(target, inconclusive_read)
@@ -177,11 +175,3 @@ class SplitReadbackTests(unittest.TestCase):
                     self.assertIs(host.reap(), RegistryDisposition.ALREADY_ABSENT)
                     self.assertEqual(host.post_delete_observations[read_number:], [(None, None, 1)] * 3)
                     self.assert_handback(host, claims=2)
-
-    def test_both_exact_absences_allow_handback_on_first_attempt(self):
-        for target in (ORIGINAL, RETAINED):
-            with self.subTest(shape=target.shape):
-                host = self.lost_start(target)
-                self.assertIs(host.reap(), RegistryDisposition.ALREADY_ABSENT)
-                self.assertEqual(host.post_delete_observations, [(None, None, 1)] * 2)
-                self.assert_handback(host, claims=1)

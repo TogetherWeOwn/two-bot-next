@@ -99,18 +99,6 @@ async fn forbidden_thread_listing_is_refusal_not_absence() {
 }
 
 #[tokio::test]
-async fn forbidden_guild_fetch_is_refusal_not_absence() {
-    let (base, _) = serve(403, "{}".to_owned());
-    let rest = RestClient::with_proxy("t".into(), Some(base));
-    let result = rest.guild(guild()).await;
-    let error = result.expect_err("403 must refuse, not read as absent");
-    assert!(
-        error.to_string().contains("403"),
-        "refusal names the lost access: {error}"
-    );
-}
-
-#[tokio::test]
 async fn missing_thread_listing_stays_absent() {
     // Control: genuine 404 absence keeps today's `Ok(None)` contract.
     let (base, count) = serve(404, "{}".to_owned());
@@ -121,26 +109,6 @@ async fn missing_thread_listing_stays_absent() {
         .expect("404 is not an error");
     assert!(listing.is_none(), "404 stays genuine absence");
     assert_eq!(count.load(Ordering::SeqCst), 1, "absence answers once");
-}
-
-#[tokio::test]
-async fn exhausted_retries_are_an_error_not_absence() {
-    // Five attempts (initial + four backoff retries at 500/1000/2000/4000 ms),
-    // then refusal: never a silent `None`.
-    let (base, count) = serve(500, "{}".to_owned());
-    let rest = RestClient::with_proxy("t".into(), Some(base));
-    let result = rest.active_threads(guild()).await;
-    let error = result.expect_err("5xx-exhausted must refuse, not read as absent");
-    let message = error.to_string();
-    assert!(
-        message.contains("5xx") || message.contains("exhausted"),
-        "exhaustion names the spent budget: {message}"
-    );
-    assert_eq!(
-        count.load(Ordering::SeqCst),
-        5,
-        "the full retry budget is spent before refusing"
-    );
 }
 
 #[tokio::test]

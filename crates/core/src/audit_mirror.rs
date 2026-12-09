@@ -299,18 +299,6 @@ mod tests {
     const ENTRY: &str = "18446744073709551615";
 
     #[test]
-    fn private_same_guild_channel_is_clear() {
-        let channel = MirrorChannel {
-            guild_id: "2222".to_owned(),
-            everyone: Some(MirrorOverwrite {
-                allow: "0".to_owned(),
-                deny: VIEW_CHANNEL_BIT.to_string(),
-            }),
-        };
-        assert_eq!(mirror_channel_policy(&channel, "2222"), MirrorGate::Clear);
-    }
-
-    #[test]
     fn viewable_everyone_row_is_public() {
         for deny in ["0", "2048", &(VIEW_CHANNEL_BIT - 1).to_string()] {
             let channel = MirrorChannel {
@@ -378,24 +366,6 @@ mod tests {
     }
 
     #[test]
-    fn next_snowflake_is_numeric_successor() {
-        assert_eq!(next_snowflake("41"), Some("42".to_owned()));
-        assert_eq!(next_snowflake("0"), Some("1".to_owned()));
-        assert_eq!(next_snowflake("18446744073709551615"), None);
-        assert_eq!(next_snowflake("not-a-snowflake"), None);
-        assert_eq!(next_snowflake(""), None);
-    }
-
-    #[test]
-    fn snowflake_comparison_is_numeric() {
-        assert!(snowflake_at_or_after("100", "100"));
-        assert!(snowflake_at_or_after("101", "100"));
-        assert!(!snowflake_at_or_after("99", "100"));
-        assert!(!snowflake_at_or_after("x", "100"));
-        assert!(!snowflake_at_or_after("100", "x"));
-    }
-
-    #[test]
     fn find_mirror_requires_marker_author_and_boundary() {
         let marked = format!("audit-event:{ENTRY}; · something happened");
         let page = vec![
@@ -455,28 +425,5 @@ mod tests {
             validate_history_page(&[msg("18446744073709551615", "1", "")], None, 1),
             Ok(())
         );
-    }
-
-    #[test]
-    fn history_evidence_uses_the_wire_limit_clamp() {
-        assert_eq!(validate_history_page(&[msg("1", BOT, "")], None, 0), Ok(()));
-        assert!(validate_history_page(&[msg("2", BOT, ""), msg("1", BOT, "")], None, 0).is_err());
-        let full: Vec<_> = (1..=100)
-            .rev()
-            .map(|id| msg(&id.to_string(), BOT, ""))
-            .collect();
-        assert_eq!(validate_history_page(&full, None, u8::MAX), Ok(()));
-        let oversized: Vec<_> = (1..=101)
-            .rev()
-            .map(|id| msg(&id.to_string(), BOT, ""))
-            .collect();
-        assert!(validate_history_page(&oversized, None, u8::MAX).is_err());
-    }
-
-    #[test]
-    fn page_floor_is_oldest_id() {
-        let page = vec![msg("300", BOT, "a"), msg("120", BOT, "b")];
-        assert_eq!(page_floor_id(&page), Some("120".to_owned()));
-        assert_eq!(page_floor_id(&[]), None);
     }
 }

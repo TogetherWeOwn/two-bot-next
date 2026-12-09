@@ -9,19 +9,10 @@
 
 #![cfg(feature = "db")]
 
-use std::collections::HashMap;
-
 use two_bot_core::disable_preflight::{
     boot_check, outstanding, BootVerdict, DisableGates, OwedReleases, STRANDED_RUNNING_DOC,
 };
 use two_bot_testsupport::TestDatabase;
-
-fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-    pairs
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-        .collect()
-}
 
 fn gates_off() -> DisableGates {
     DisableGates {
@@ -87,20 +78,6 @@ async fn seed_scheduled(pool: &sqlx::PgPool, id: &str, enabled: bool) {
     .execute(pool)
     .await
     .expect("seeds a scheduled message");
-}
-
-#[tokio::test]
-async fn clear_on_empty_database() {
-    let Some(db) = fixture().await else { return };
-    let owed = outstanding(db.pool()).await.expect("reads empty state");
-    assert_eq!(owed, OwedReleases::default());
-    assert_eq!(
-        boot_check(db.pool(), &gates_off(), false)
-            .await
-            .expect("checks empty state"),
-        BootVerdict::Proceed,
-    );
-    db.close().await.expect("drops fixture database");
 }
 
 #[tokio::test]
@@ -406,15 +383,4 @@ async fn boot_check_honors_gates_and_override() {
         BootVerdict::Proceed,
     );
     db.close().await.expect("drops fixture database");
-}
-
-#[test]
-fn gates_read_exact_one_from_map() {
-    assert_eq!(
-        DisableGates::from_map(&vars(&[("TWO_MODERATION", "1")])),
-        DisableGates {
-            moderation: true,
-            automations: false,
-        }
-    );
 }

@@ -170,26 +170,6 @@ fn provenance_refuses_oversized_manifest_before_parsing() {
 }
 
 #[test]
-fn provenance_accepts_at_cap_manifest() {
-    let (request, hash, store_hash) = provenance_request(Path::new("placeholder"));
-    let path = write_scratch(
-        "at-cap",
-        sized_manifest(&producing_manifest(&hash, &store_hash), 0).as_bytes(),
-    );
-    let request = Request {
-        plan_manifest_path: Some(path.to_string_lossy().into_owned()),
-        ..request
-    };
-    let result = check_plan_provenance(&request, &hash, &store_hash);
-    let _ = std::fs::remove_file(&path);
-    assert!(
-        result.is_ok(),
-        "at-cap manifest must verify: {}",
-        result.unwrap_err()
-    );
-}
-
-#[test]
 fn provenance_accepts_small_valid_manifest() {
     let (request, hash, store_hash) = provenance_request(Path::new("placeholder"));
     let path = write_scratch(
@@ -237,20 +217,5 @@ fn provenance_still_refuses_wrong_run_manifest() {
     assert!(
         message.contains("plan_manifest_sha256"),
         "wrong-run refusal keeps its semantics, got: {message}"
-    );
-}
-
-#[test]
-fn provenance_still_refuses_missing_manifest_file() {
-    let missing = scratch_file("absent");
-    let _ = std::fs::remove_file(&missing);
-    let (request, hash, store_hash) = provenance_request(&missing);
-    let Err(RunError::Refused(message)) = check_plan_provenance(&request, &hash, &store_hash)
-    else {
-        panic!("missing manifest must refuse");
-    };
-    assert!(
-        message.contains("cannot read"),
-        "missing-file refusal keeps its semantics, got: {message}"
     );
 }

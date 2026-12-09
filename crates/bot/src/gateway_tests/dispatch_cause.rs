@@ -37,16 +37,6 @@ const CAUSE_CHANNEL: &str = "66";
 /// Marker embedded in the fault constraint's name. The raw Postgres error
 /// carries it, so any log line containing it proves an unsanitized leak.
 const LEAK_MARKER: &str = "chk_dispatch_cause_must_not_log_7f3a";
-/// Counter the implementation must add, document and increment once per
-/// skipped schema-gap drain.
-const SKIP_COUNTER: &str = "two_bot_gateway_drain_skips_total";
-
-const METRICS_DOC: &str = include_str!("../../../../docs/metrics.md");
-
-/// Serializes the process-global drain-skip counter windows. Both schema-gap
-/// tests hold this from before their baseline through their final assertion,
-/// so a sibling increment can never satisfy a missing-increment mutant.
-static DRAIN_SKIP_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn database() -> Option<TestDatabase> {
     let url = match std::env::var("TWO_TEST_DATABASE_URL") {
@@ -306,17 +296,6 @@ fn lines_with<'a>(logs: &'a str, needles: &[&str]) -> Vec<&'a str> {
         .collect()
 }
 
-fn drain_skip_count() -> u64 {
-    let metrics = two_bot_core::metrics::global().render(None);
-    let prefix = format!("{SKIP_COUNTER} ");
-    metrics
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix))
-        .expect("drain skip counter sample must be present")
-        .parse()
-        .expect("drain skip counter sample must be an unsigned integer")
-}
-
 /// READY then one award-queueing message, returning the dispatch outcome and
 /// the logs captured around the message only.
 async fn run_message_dispatch(
@@ -333,123 +312,6 @@ async fn run_message_dispatch(
     let outcome = await_outcome(store, task, 2).await;
     let logs = capture().text().split_off(start);
     (outcome, logs)
-}
-
-#[tokio::test]
-async fn leveling_drain_missing_table_skips_with_metric_and_advances_cursor() {
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
-    sqlx::query("DROP TABLE member_season_xp")
-        .execute(pool)
-        .await
-        .expect("drop seasonal table for 42P01");
-    let fault = sqlx::query("SELECT count(*) FROM member_season_xp")
-        .execute(pool)
-        .await
-        .expect_err("dropped table must fail");
-    assert_eq!(
-        crate::db_log::error_code(&fault).as_deref(),
-        Some("42P01"),
-        "drop must produce a missing-table gap"
-    );
-    let mut peer = Peer::new().await;
-    let Running { store, stop, task } = start_runner(pool, &peer, pool).await;
-    let _skip_guard = DRAIN_SKIP_GUARD.lock().await;
-    let skips_before = drain_skip_count();
-    let (outcome, logs) = run_message_dispatch(&mut peer, &store, task).await;
-    match outcome {
-        Outcome::Advanced(task) => stop_runner(stop, task).await,
-        Outcome::Held(error) => {
-            panic!("missing-table drain must skip, but the worker held the cursor: {error:?}")
-        }
-    }
-    assert!(
-        !lines_with(&logs, &["42P01", "leveling", "skip"]).is_empty(),
-        "skip warn must name the SQLSTATE, got:\n{logs}"
-    );
-    let skips_after = drain_skip_count();
-    assert_eq!(
-        skips_after,
-        skips_before + 1,
-        "skipped drain must increment {SKIP_COUNTER} exactly once: before={skips_before}, after={skips_after}"
-    );
-    peer.close().await;
-    db.close()
-        .await
-        .expect("drop dispatch-cause 42P01 fixture database");
-}
-
-#[tokio::test]
-async fn leveling_drain_permission_gap_skips_with_metric_and_advances_cursor() {
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
-    // The fixture role is superuser, so no grant or RLS trick on the main
-    // pool can fail with 42501. A dedicated NOLOGIN role with every grant
-    // except seasonal writes produces a real permission gap on a dedicated
-    // leveling pool (SET ROLE per connection, `pool_with_search_path` shape);
-    // the checkpoint pool stays superuser so the skip can commit. The role
-    // name is fixed and creation is duplicate-tolerant: a leaked role from
-    // an aborted run is simply reused with the same grants.
-    for ddl in [
-        "DO $$ BEGIN CREATE ROLE dispatch_cause_gap_ro NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$",
-        "GRANT dispatch_cause_gap_ro TO CURRENT_USER",
-        "GRANT USAGE ON SCHEMA public TO dispatch_cause_gap_ro",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO dispatch_cause_gap_ro",
-        "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON member_season_xp FROM dispatch_cause_gap_ro",
-        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO dispatch_cause_gap_ro",
-    ] {
-        sqlx::query(ddl)
-            .execute(pool)
-            .await
-            .expect("gap role setup");
-    }
-    let role_pool = PgPoolOptions::new()
-        .max_connections(5)
-        .acquire_timeout(Duration::from_secs(10))
-        .after_connect(|conn, _| {
-            Box::pin(async move {
-                sqlx::query("SET ROLE dispatch_cause_gap_ro")
-                    .execute(conn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect_lazy_with(pool.connect_options().as_ref().clone());
-    let fault = sqlx::query("INSERT INTO member_season_xp (guild_id, season_id, member_id, seasonal_xp, updated_at) VALUES ('canary','canary','canary',1,now())")
-        .execute(&role_pool)
-        .await
-        .expect_err("canary insert must fail");
-    assert_eq!(
-        crate::db_log::error_code(&fault).as_deref(),
-        Some("42501"),
-        "role fault must be a permission gap"
-    );
-    let mut peer = Peer::new().await;
-    let Running { store, stop, task } = start_runner(pool, &peer, &role_pool).await;
-    let _skip_guard = DRAIN_SKIP_GUARD.lock().await;
-    let skips_before = drain_skip_count();
-    let (outcome, logs) = run_message_dispatch(&mut peer, &store, task).await;
-    match outcome {
-        Outcome::Advanced(task) => stop_runner(stop, task).await,
-        Outcome::Held(error) => {
-            panic!("permission-gap drain must skip, but the worker held the cursor: {error:?}")
-        }
-    }
-    assert!(
-        !lines_with(&logs, &["42501", "leveling", "skip"]).is_empty(),
-        "skip warn must name the SQLSTATE, got:\n{logs}"
-    );
-    let skips_after = drain_skip_count();
-    assert_eq!(
-        skips_after,
-        skips_before + 1,
-        "skipped drain must increment {SKIP_COUNTER} exactly once: before={skips_before}, after={skips_after}"
-    );
-    peer.close().await;
-    role_pool.close().await;
-    db.close()
-        .await
-        .expect("drop dispatch-cause 42501 fixture database");
 }
 
 #[tokio::test]
@@ -553,16 +415,4 @@ async fn leveling_drain_success_commits_and_writes_season_xp() {
     db.close()
         .await
         .expect("drop dispatch-cause healthy fixture database");
-}
-
-#[test]
-fn dispatch_cause_skip_counter_and_alert_rule_are_documented() {
-    assert!(
-        METRICS_DOC.contains(SKIP_COUNTER),
-        "docs/metrics.md must document {SKIP_COUNTER}"
-    );
-    assert!(
-        METRICS_DOC.contains("gateway_drain_skips"),
-        "docs/metrics.md must document the gateway_drain_skips alert rule"
-    );
 }

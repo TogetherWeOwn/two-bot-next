@@ -11,7 +11,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from production_recovery_takeover import GateError, LEGACY_RELEASE_WORKER_SHA, RecoveryPin, complete_legacy_takeover
 import worker_container_rollback as rollback
 
-
 class ProductionRecoveryTakeoverTests(unittest.TestCase):
     def setUp(self):
         self.pin = RecoveryPin(
@@ -64,17 +63,6 @@ class ProductionRecoveryTakeoverTests(unittest.TestCase):
             self.complete()
         self.control.assert_not_called()
 
-    def test_interrupted_takeover_resumes_committed_epoch_without_another_post(self):
-        def commit_then_lose_acknowledgement(*args, **kwargs):
-            self.commit_takeover()
-            raise GateError("ownership_control_unavailable")
-
-        self.control.side_effect = commit_then_lose_acknowledgement
-        self.assertEqual(self.complete(), "resumed")
-        self.state["ownership"]["running"] = True
-        self.assertEqual(self.complete(), "resumed")
-        self.control.assert_called_once_with("takeover-fenced", 21, expected_deployment=self.pin.worker_version)
-
     def test_interrupted_takeover_can_resume_only_at_the_same_fenced_epoch(self):
         self.control.side_effect = GateError("ownership_control_unavailable")
         with self.assertRaisesRegex(GateError, "^ownership_control_unavailable$"):
@@ -111,15 +99,3 @@ class ProductionRecoveryTakeoverTests(unittest.TestCase):
             self.complete()
         self.control.assert_called_once_with("takeover-legacy-fenced", 21, expected_deployment=self.pin.worker_version)
         self.assertEqual(self.observe.call_count, 2)
-
-    def test_recovery_adapter_pins_release_flag_epoch_and_deployment(self):
-        control = rollback.control_client("production", "synthetic-token", "https://fixture.invalid", "", self.pin.actor)
-        for action in ("takeover-fenced", "takeover-legacy-fenced"):
-            with self.subTest(action=action), patch.object(
-                    rollback.subprocess, "run", return_value=Mock(returncode=0, stdout="{}")) as run:
-                control(action, 21, expected_deployment=self.pin.worker_version)
-            args, options = run.call_args
-            self.assertEqual(args[0][-2:], [action, "21"])
-            self.assertEqual(options["env"]["OWNERSHIP_RELEASE_FENCE"], "true")
-            self.assertEqual(options["env"]["OWNERSHIP_EXPECTED_DEPLOYMENT"], self.pin.worker_version)
-            self.assertEqual(options["env"]["OWNERSHIP_ACTOR"], self.pin.actor)

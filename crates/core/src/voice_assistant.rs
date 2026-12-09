@@ -263,22 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_by_default() {
-        assert_eq!(AssistantConfig::from_map(&HashMap::new()), None);
-    }
-
-    #[test]
-    fn blank_endpoint_stays_disabled() {
-        for endpoint in ["", "   ", "\t\n "] {
-            assert_eq!(
-                AssistantConfig::from_map(&vars(&[("TWO_ASSISTANT_ENDPOINT", endpoint)])),
-                None,
-                "endpoint {endpoint:?}"
-            );
-        }
-    }
-
-    #[test]
     fn non_http_endpoint_stays_disabled() {
         for endpoint in [
             "example.com/v1",

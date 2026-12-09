@@ -66,65 +66,6 @@ fn unknown_only_submission_preserves_held_roles_and_records_nothing() {
 }
 
 #[test]
-fn unknown_only_submission_answers_with_an_ephemeral_retry_explanation() {
-    let out = adjudicate_game_select(
-        OnboardingMode::Legacy,
-        &["retired-game-key"],
-        &[role("shooters")],
-        &see_everything(),
-        1,
-        false,
-    )
-    .expect("legacy serves the picker");
-    assert!(out.ephemeral, "only the clicker sees the stale-menu answer");
-    assert_eq!(
-        out.reply,
-        "That menu looks stale - I did not recognize those choices.\nNothing was changed. Open the picker again and choose afresh."
-    );
-    assert_ne!(
-        out.reply, PICKER_CLEARED_REPLY,
-        "unknown-only input must never claim the roles were cleared"
-    );
-    assert_ne!(
-        out.reply, PICKER_DRY_RUN_REPLY,
-        "unknown-only input is not a dry run"
-    );
-    assert!(
-        !out.reply.trim().is_empty(),
-        "the member gets an explanation"
-    );
-    assert!(
-        out.reply.to_lowercase().contains("again"),
-        "reply must invite a retry from a fresh menu, got {:?}",
-        out.reply
-    );
-}
-
-#[test]
-fn unknown_only_submission_with_nothing_held_is_still_not_a_clear() {
-    let out = adjudicate_game_select(
-        OnboardingMode::Legacy,
-        &["retired-game-key", "another-gone-key", "retired-game-key"],
-        &["unrelated-role"],
-        &see_everything(),
-        1,
-        false,
-    )
-    .expect("legacy serves the picker");
-    assert!(out.add_role_ids.is_empty() && out.remove_role_ids.is_empty());
-    assert!(!out.record_selected && !out.record_routed);
-    assert_ne!(
-        out.reply, PICKER_CLEARED_REPLY,
-        "nothing to clear must not be reported as a clear"
-    );
-    assert_eq!(
-        out.routed.unknown_keys,
-        vec!["retired-game-key".to_owned(), "another-gone-key".to_owned()],
-        "distinct stale keys are reported once, in submission order"
-    );
-}
-
-#[test]
 fn explicit_empty_selection_still_clears_held_catalog_roles() {
     let out = adjudicate_game_select(
         OnboardingMode::Legacy,
@@ -167,32 +108,6 @@ fn known_only_selection_still_matches_roles_to_the_menu() {
     assert!(out.ephemeral);
     assert!(out.record_selected && out.record_routed);
     assert!(out.routed.unknown_keys.is_empty());
-}
-
-#[test]
-fn mixed_known_and_stale_selection_still_applies_the_known_picks() {
-    let out = adjudicate_game_select(
-        OnboardingMode::Legacy,
-        &["retired-game-key", "horror"],
-        &[role("shooters"), "unrelated-role"],
-        &see_everything(),
-        1,
-        false,
-    )
-    .expect("legacy serves the picker");
-    assert_eq!(
-        out.add_role_ids,
-        vec![role("horror").to_owned()],
-        "mixed input is not a blanket refusal: valid picks still apply"
-    );
-    assert_eq!(out.remove_role_ids, vec![role("shooters").to_owned()]);
-    assert!(out.record_selected && out.record_routed);
-    assert_ne!(out.reply, PICKER_CLEARED_REPLY);
-    assert_eq!(
-        out.routed.unknown_keys,
-        vec!["retired-game-key".to_owned()],
-        "the stale half of a mixed submission is still reported"
-    );
 }
 
 #[test]

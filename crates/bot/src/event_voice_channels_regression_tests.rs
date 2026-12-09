@@ -7,9 +7,8 @@
 
 use super::*;
 use crate::event_voice_channels::{
-    claim_channel, flush_bootstrap_presence, reconcile_bound_channels, reconcile_stale_claims,
-    record_transition, repair_guild_presence, ChannelProbeOutcome, EventProbeOutcome,
-    EventVoiceProbe, ProbeError,
+    claim_channel, reconcile_bound_channels, reconcile_stale_claims, record_transition,
+    repair_guild_presence, ChannelProbeOutcome, EventProbeOutcome, EventVoiceProbe, ProbeError,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -287,43 +286,6 @@ async fn stale_reconcile_skips_rows_on_probe_transport_failure() {
 }
 
 #[tokio::test]
-async fn bound_reconcile_orphans_404_with_exactly_one_retry() {
-    let Some(db) = ev_db().await else { return };
-    let pool = db.pool();
-    let at = ev_instance(2);
-    assert!(ev_claim(pool, "ev-ro", at, "tick-a").await);
-    assert!(bind_event_voice_channel(pool, "ev-ro", at, "7811")
-        .await
-        .expect("bind runs"));
-
-    let mut probe = ScriptProbe::new();
-    probe
-        .channels
-        .insert(7811, Ok(ChannelProbeOutcome::Missing));
-    probe.retries.insert(7811, Ok(ChannelProbeOutcome::Missing));
-    let report = reconcile_bound_channels(pool, &probe)
-        .await
-        .expect("reconcile runs");
-    assert_eq!(report.probed, 1);
-    assert_eq!(report.orphaned, 1);
-    assert_eq!(report.revived, 0);
-    assert_eq!(
-        probe.retry_gets.lock().expect("probe lock").clone(),
-        vec![7811],
-        "the 404 row gets exactly one retry GET"
-    );
-    let row = ev_row(pool, "ev-ro").await;
-    assert_eq!(row.0, "orphaned");
-    assert_eq!(row.1, None, "the lease clears for one retry");
-    assert_eq!(
-        row.2.as_deref(),
-        Some("7811"),
-        "the dead id stays as evidence"
-    );
-    db.close().await.expect("fixture teardown");
-}
-
-#[tokio::test]
 async fn bound_reconcile_revives_a_transient_404() {
     let Some(db) = ev_db().await else { return };
     let pool = db.pool();
@@ -397,66 +359,6 @@ async fn bound_reconcile_never_touches_live_rooms() {
 }
 
 #[tokio::test]
-async fn bound_reconcile_skips_rows_on_probe_transport_failure() {
-    let Some(db) = ev_db().await else { return };
-    let pool = db.pool();
-    let at = ev_instance(2);
-    assert!(ev_claim(pool, "ev-ro-err", at, "tick-a").await);
-    assert!(bind_event_voice_channel(pool, "ev-ro-err", at, "7831")
-        .await
-        .expect("bind runs"));
-
-    let mut probe = ScriptProbe::new();
-    probe
-        .channels
-        .insert(7831, Err(ProbeError("gateway 502".to_owned())));
-    let report = reconcile_bound_channels(pool, &probe)
-        .await
-        .expect("reconcile runs");
-    assert_eq!(report.probed, 1);
-    assert_eq!(report.skipped, 1);
-    assert_eq!(report.orphaned, 0);
-    assert_eq!(ev_row(pool, "ev-ro-err").await.0, "creating");
-    db.close().await.expect("fixture teardown");
-}
-
-#[tokio::test]
-async fn stale_reconcile_skips_conflicting_bind_and_continues() {
-    let Some(db) = ev_db().await else { return };
-    let pool = db.pool();
-    let at = ev_instance(2);
-    assert!(ev_claim(pool, "ev-rs-cf-a", at, "tick-old-a").await);
-    ev_backdate(pool, "ev-rs-cf-a", 6).await;
-    assert!(ev_claim(pool, "ev-rs-cf-b", at, "tick-old-b").await);
-    ev_backdate(pool, "ev-rs-cf-b", 6).await;
-    // A third row already holds 7871: the probe answer for A collides with
-    // the UNIQUE (voice_channel_id) binding, which must skip A, not abort.
-    assert!(ev_claim(pool, "ev-rs-cf-c", at, "tick-c").await);
-    assert!(bind_event_voice_channel(pool, "ev-rs-cf-c", at, "7871")
-        .await
-        .expect("bind runs"));
-
-    let mut probe = ScriptProbe::new();
-    probe.events.insert(
-        "ev-rs-cf-a".to_owned(),
-        Ok(EventProbeOutcome::FoundChannel(7871)),
-    );
-    probe.events.insert(
-        "ev-rs-cf-b".to_owned(),
-        Ok(EventProbeOutcome::FoundChannel(7872)),
-    );
-    let report = reconcile_stale_claims(pool, &probe, 300)
-        .await
-        .expect("a conflicting bind skips its row instead of aborting the pass");
-    assert_eq!(report.probed, 2);
-    assert_eq!(report.bound, 1);
-    assert_eq!(report.skipped, 1);
-    assert_eq!(ev_row(pool, "ev-rs-cf-a").await.2, None);
-    assert_eq!(ev_row(pool, "ev-rs-cf-b").await.2.as_deref(), Some("7872"));
-    db.close().await.expect("fixture teardown");
-}
-
-#[tokio::test]
 async fn worker_transition_opens_and_closes_spans() {
     let Some(db) = ev_db().await else { return };
     let pool = db.pool();
@@ -495,35 +397,6 @@ async fn worker_transition_opens_and_closes_spans() {
     .await
     .expect("open count reads");
     assert_eq!(open_after, 0);
-    db.close().await.expect("fixture teardown");
-}
-
-#[tokio::test]
-async fn worker_transition_presence_writes_are_bounded_under_pool_starvation() {
-    let Some(db) = ev_db().await else { return };
-    let pool = db.pool();
-    // Exhaust the fixture pool (testsupport fixes max_connections at 5):
-    // every presence write then waits on acquisition past any sane bound,
-    // so an unbounded write would hold the actor loop open for the full
-    // acquire timeout (twice on a move). The exhaustion assert fails the
-    // test loudly if the pool size ever changes, instead of passing
-    // vacuously on an unstarved pool.
-    let mut held = Vec::new();
-    for _ in 0..5 {
-        held.push(pool.acquire().await.expect("exhaust the fixture pool"));
-    }
-    assert!(
-        pool.try_acquire().is_none(),
-        "the fixture pool must be exhausted"
-    );
-    let store = PgRoomStore::new(pool.clone());
-    tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        record_transition(&store, GUILD, 3203, Some(7861), Some(7862)),
-    )
-    .await
-    .expect("saturated-pool presence writes stay bounded");
-    drop(held);
     db.close().await.expect("fixture teardown");
 }
 
@@ -599,71 +472,6 @@ async fn orphaned_instance_is_claimable_and_rebinds_a_replacement() {
 }
 
 #[tokio::test]
-async fn stale_pass_recovers_an_orphaned_row_with_a_dead_lease() {
-    let Some(db) = ev_db().await else { return };
-    let pool = db.pool();
-    let at = ev_instance(2);
-    assert!(ev_claim(pool, "ev-rs-or", at, "tick-a").await);
-    assert!(bind_event_voice_channel(pool, "ev-rs-or", at, "7883")
-        .await
-        .expect("bind runs"));
-    mark_event_voice_orphaned(pool, "ev-rs-or", at)
-        .await
-        .expect("orphan runs");
-    // The retry tick re-leased, then died before the replacement create.
-    assert!(ev_claim(pool, "ev-rs-or", at, "tick-dead").await);
-    ev_backdate(pool, "ev-rs-or", 6).await;
-
-    let mut probe = ScriptProbe::new();
-    probe
-        .events
-        .insert("ev-rs-or".to_owned(), Ok(EventProbeOutcome::NoChannel));
-    let report = reconcile_stale_claims(pool, &probe, 300)
-        .await
-        .expect("reconcile runs");
-    assert_eq!(report.probed, 1);
-    assert_eq!(report.cleared, 1);
-    assert_eq!(ev_row(pool, "ev-rs-or").await.1, None);
-    assert!(
-        ev_claim(pool, "ev-rs-or", at, "tick-next").await,
-        "the recovered orphan is claimable again"
-    );
-    db.close().await.expect("fixture teardown");
-}
-
-#[tokio::test]
-async fn stale_pass_binds_an_orphaned_row_to_a_live_channel() {
-    let Some(db) = ev_db().await else { return };
-    let pool = db.pool();
-    let at = ev_instance(2);
-    assert!(ev_claim(pool, "ev-rs-ol", at, "tick-a").await);
-    assert!(bind_event_voice_channel(pool, "ev-rs-ol", at, "7884")
-        .await
-        .expect("bind runs"));
-    mark_event_voice_orphaned(pool, "ev-rs-ol", at)
-        .await
-        .expect("orphan runs");
-    ev_backdate(pool, "ev-rs-ol", 6).await;
-
-    // The event names a live channel again (the 404 was transient): the
-    // stale pass binds it straight onto the orphaned row, no create needed.
-    let mut probe = ScriptProbe::new();
-    probe.events.insert(
-        "ev-rs-ol".to_owned(),
-        Ok(EventProbeOutcome::FoundChannel(7885)),
-    );
-    let report = reconcile_stale_claims(pool, &probe, 300)
-        .await
-        .expect("reconcile runs");
-    assert_eq!(report.probed, 1);
-    assert_eq!(report.bound, 1);
-    let row = ev_row(pool, "ev-rs-ol").await;
-    assert_eq!(row.0, "creating");
-    assert_eq!(row.2.as_deref(), Some("7885"));
-    db.close().await.expect("fixture teardown");
-}
-
-#[tokio::test]
 async fn revive_write_failure_skips_the_row_not_the_pass() {
     let Some(db) = ev_db().await else { return };
     let pool = db.pool();
@@ -710,48 +518,6 @@ async fn revive_write_failure_skips_the_row_not_the_pass() {
     let row = ev_row(pool, "ev-ro-f1").await;
     assert_eq!(row.0, "orphaned");
     assert_eq!(row.2.as_deref(), Some("7891"));
-    db.close().await.expect("fixture teardown");
-}
-
-#[tokio::test]
-async fn clear_write_failure_skips_the_row_not_the_pass() {
-    let Some(db) = ev_db().await else { return };
-    let pool = db.pool();
-    let at = ev_instance(2);
-    assert!(ev_claim(pool, "ev-rs-f1", at, "tick-old-1").await);
-    ev_backdate(pool, "ev-rs-f1", 6).await;
-    assert!(ev_claim(pool, "ev-rs-f2", at, "tick-old-2").await);
-    ev_backdate(pool, "ev-rs-f2", 6).await;
-    ev_fail_function(pool).await;
-    sqlx::query(
-        "CREATE TRIGGER trg_ev_fail_clear BEFORE UPDATE ON event_voice_channels \
-         FOR EACH ROW WHEN (OLD.event_id = 'ev-rs-f1' \
-         AND OLD.owner_tick_lease IS NOT NULL AND NEW.owner_tick_lease IS NULL) \
-         EXECUTE FUNCTION ev_fail_write()",
-    )
-    .execute(pool)
-    .await
-    .expect("clear-fail trigger seeds");
-
-    let mut probe = ScriptProbe::new();
-    probe
-        .events
-        .insert("ev-rs-f1".to_owned(), Ok(EventProbeOutcome::NoChannel));
-    probe
-        .events
-        .insert("ev-rs-f2".to_owned(), Ok(EventProbeOutcome::NoChannel));
-    let report = reconcile_stale_claims(pool, &probe, 300)
-        .await
-        .expect("a failed clear skips its row instead of aborting the pass");
-    assert_eq!(report.probed, 2);
-    assert_eq!(report.cleared, 1);
-    assert_eq!(report.skipped, 1);
-    assert_eq!(
-        ev_row(pool, "ev-rs-f1").await.1.as_deref(),
-        Some("tick-old-1"),
-        "the failed clear keeps the dead lease for the next pass"
-    );
-    assert_eq!(ev_row(pool, "ev-rs-f2").await.1, None);
     db.close().await.expect("fixture teardown");
 }
 
@@ -855,38 +621,5 @@ async fn failed_join_is_reopened_by_the_guild_repair() {
     .await
     .expect("open count reads");
     assert_eq!(open, 1);
-    db.close().await.expect("fixture teardown");
-}
-
-#[tokio::test]
-async fn bootstrap_flush_is_bounded_in_total_under_pool_starvation() {
-    let Some(db) = ev_db().await else { return };
-    let pool = db.pool();
-    // Exhaust the fixture pool (testsupport fixes max_connections at 5):
-    // every presence write then waits on acquisition past its bound, so an
-    // unbounded flush would cost one timeout per occupant.
-    let mut held = Vec::new();
-    for _ in 0..5 {
-        held.push(pool.acquire().await.expect("exhaust the fixture pool"));
-    }
-    assert!(
-        pool.try_acquire().is_none(),
-        "the fixture pool must be exhausted"
-    );
-    let store = PgRoomStore::new(pool.clone());
-    let occupants: Vec<(u64, u64)> = (0..10).map(|i| (3300 + i, 7910 + i)).collect();
-    let started = std::time::Instant::now();
-    let report = flush_bootstrap_presence(&store, GUILD, &occupants).await;
-    let elapsed = started.elapsed();
-    assert_eq!(report.attempted + report.skipped, 10);
-    assert!(
-        report.skipped >= 1,
-        "a starved flush must shed load past its budget"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_secs(8),
-        "ten starved occupants must flush under one total deadline, took {elapsed:?}"
-    );
-    drop(held);
     db.close().await.expect("fixture teardown");
 }

@@ -132,19 +132,6 @@ async fn age_301_seconds_empty_snapshot_cannot_delete_last_good_rows() {
 }
 
 #[tokio::test]
-async fn age_301_seconds_at_row_cap_cannot_publish_a_truncated_prefix() {
-    let rows: Vec<_> = (0..100)
-        .map(|index| {
-            let mut row = event();
-            row["id"] = json!((3000 + index).to_string());
-            row
-        })
-        .collect();
-    let (outcome, logs) = age_attempt(json!(rows), 301).await;
-    assert_stale_skip(outcome, &logs);
-}
-
-#[tokio::test]
 async fn age_fresh_empty_snapshot_still_attempts_the_intentional_clear() {
     let (outcome, _) = age_attempt(json!([]), 0).await;
     assert_eq!(

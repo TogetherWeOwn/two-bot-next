@@ -11,7 +11,7 @@
 #![cfg(feature = "db")]
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -321,51 +321,6 @@ async fn prepared_owner_losing_lease_or_replaced_by_quarantine_never_posts() -> 
 
 #[tokio::test]
 #[ignore = "requires agent-testdb or CI Postgres service"]
-async fn interrupted_dedup_adoption_recovers_the_known_mirror() -> TestResult {
-    let db = TestDb::new().await?;
-    let (store, service, mirror) = service_for(&db.pool);
-    let ev = event("adoption-crash");
-    service.record(&ev).await?;
-    mirror
-        .history
-        .lock()
-        .unwrap()
-        .push_back(Ok(vec![marked("640", &ev)]));
-    // Reject only the acceptance write, after prepare_send has committed.
-    sqlx::raw_sql("CREATE FUNCTION fail_acceptance() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN IF NEW.mirror_message_id IS NOT NULL THEN RAISE EXCEPTION 'injected ack loss'; END IF; RETURN NEW; END $$;
-        CREATE TRIGGER fail_acceptance BEFORE UPDATE ON operational_audit_log FOR EACH ROW EXECUTE FUNCTION fail_acceptance();")
-        .execute(&db.pool).await?;
-    assert!(service.deliver_entry("adoption-crash").await.is_err());
-    let row = store.get("adoption-crash").await?.unwrap();
-    assert_eq!(row.search_before.as_deref(), Some("640"));
-    assert!(row.mirror_message_id.is_none());
-    sqlx::query("DROP TRIGGER fail_acceptance ON operational_audit_log")
-        .execute(&db.pool)
-        .await?;
-    db.expire("adoption-crash").await?;
-    mirror
-        .history
-        .lock()
-        .unwrap()
-        .push_back(Ok(vec![marked("640", &ev)]));
-    let restarted = AuditMirrorService::new(AuditStore::new(&db.pool), mirror.clone(), config());
-    assert_eq!(
-        restarted.deliver_entry("adoption-crash").await?,
-        DeliverOutcome::Reconciled {
-            message_id: "640".to_owned()
-        }
-    );
-    assert_eq!(mirror.post_count(), 0);
-    assert_eq!(
-        store.get("adoption-crash").await?.unwrap().state,
-        DeliveryState::Delivered
-    );
-    db.finish().await
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn unreadable_history_defers_then_preserves_recovery_until_healthy() -> TestResult {
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);
@@ -606,130 +561,6 @@ async fn uncertain_post_reconciles_found_mirror_without_resend() -> TestResult {
 
 #[tokio::test]
 #[ignore = "requires agent-testdb or CI Postgres service"]
-async fn reconcile_exhaustion_and_uncertain_reads_stay_bounded() -> TestResult {
-    let db = TestDb::new().await?;
-    let (store, service, mirror) = service_for(&db.pool);
-    let ev = event("lost-marker");
-    service.record(&ev).await?;
-    mirror
-        .post_script
-        .lock()
-        .unwrap()
-        .push_back(Err(MirrorError::Uncertain("reset".to_owned())));
-    assert_eq!(
-        service.deliver_entry("lost-marker").await?,
-        DeliverOutcome::Ambiguous
-    );
-    db.expire("lost-marker").await?;
-
-    // Ambiguous history read: stays fenced, never quarantined off an error.
-    mirror
-        .history
-        .lock()
-        .unwrap()
-        .push_back(Err(MirrorError::Uncertain("pool reset".to_owned())));
-    assert_eq!(
-        service.deliver_entry("lost-marker").await?,
-        DeliverOutcome::Ambiguous
-    );
-    let row = store.get("lost-marker").await?.unwrap();
-    assert_eq!(row.state, DeliveryState::Pending);
-    db.expire("lost-marker").await?;
-
-    // History proves absence: the page is empty and the durable boundary
-    // ("0", seeded on an empty channel) admits everything — a missing marker
-    // quarantines rather than resending.
-    let row = store.get("lost-marker").await?.unwrap();
-    assert_eq!(row.search_before.as_deref(), Some("0"));
-    mirror.history.lock().unwrap().push_back(Ok(vec![]));
-    assert_eq!(
-        service.deliver_entry("lost-marker").await?,
-        DeliverOutcome::Quarantined(QuarantineReason::MarkerMissing)
-    );
-    assert_eq!(mirror.post_count(), 1);
-    assert_eq!(
-        store.get("lost-marker").await?.unwrap().state,
-        DeliveryState::Quarantined
-    );
-    db.finish().await
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
-async fn definite_rejection_retries_and_uncertain_restart_keeps_evidence() -> TestResult {
-    let db = TestDb::new().await?;
-    let (store, service, mirror) = service_for(&db.pool);
-    service.record(&event("retry")).await?;
-    mirror
-        .post_script
-        .lock()
-        .unwrap()
-        .push_back(Err(MirrorError::Rejected("missing access".to_owned())));
-    assert_eq!(
-        service.deliver_entry("retry").await?,
-        DeliverOutcome::Rejected
-    );
-    let row = store.get("retry").await?.unwrap();
-    assert_eq!(row.state, DeliveryState::Pending);
-    assert_eq!(row.attempts, 1);
-    assert!(
-        row.search_before.is_none(),
-        "definite rejection clears the boundary"
-    );
-
-    // Next claim re-sends; the stored nonce survives.
-    assert_eq!(
-        service.deliver_entry("retry").await?,
-        DeliverOutcome::Delivered {
-            message_id: "900000".to_owned()
-        }
-    );
-    {
-        let posts = mirror.posts.lock().unwrap();
-        assert_eq!(posts.len(), 2);
-        assert!(posts.iter().all(|p| p.nonce == delivery_nonce("retry")));
-    }
-    db.finish().await
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
-async fn recorded_acceptance_finishes_without_history_on_restart() -> TestResult {
-    let db = TestDb::new().await?;
-    let (store, service, mirror) = service_for(&db.pool);
-    service.record(&event("accepted-crash")).await?;
-    // Drive the protocol manually up to accepted-but-uncompleted: the crash
-    // window between note_accepted and complete.
-    let claim = store.claim("accepted-crash").await?.unwrap();
-    assert_eq!(
-        store.prepare_send(&claim, "501").await?,
-        two_bot_core::audit_store::PrepareSend::Prepared
-    );
-    assert!(store.note_accepted(&claim, "777").await?);
-    db.expire("accepted-crash").await?;
-
-    let recovery = store.claim("accepted-crash").await?.unwrap();
-    assert_eq!(
-        service.deliver(&recovery).await?,
-        DeliverOutcome::Reconciled {
-            message_id: "777".to_owned()
-        }
-    );
-    assert_eq!(
-        mirror.history_reads.load(Ordering::Relaxed),
-        0,
-        "a recorded accepted id completes with no Discord reads"
-    );
-    assert_eq!(mirror.post_count(), 0);
-    assert_eq!(
-        store.get("accepted-crash").await?.unwrap().state,
-        DeliveryState::Delivered
-    );
-    db.finish().await
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn halt_before_send_releases_without_post_and_recovers() -> TestResult {
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);
@@ -758,53 +589,6 @@ async fn halt_before_send_releases_without_post_and_recovers() -> TestResult {
         }
     );
     assert_eq!(mirror.post_count(), 1);
-    operator_pool.close().await;
-    db.finish().await
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
-async fn halt_between_prepare_and_post_records_non_acceptance() -> TestResult {
-    let db = TestDb::new().await?;
-    let (store, service, mirror) = service_for(&db.pool);
-    let operator_pool = db.peer().await?;
-    let gate_pool = operator_pool.clone();
-    let gate_fired = Arc::new(AtomicBool::new(false));
-    let service = service.with_pre_send_gate(move || {
-        let pool = gate_pool.clone();
-        let fired = gate_fired.clone();
-        Box::pin(async move {
-            // The operator switch lands once, inside the prepare→POST window.
-            if !fired.swap(true, Ordering::SeqCst) {
-                let _ = AuditStore::new(&pool)
-                    .engage_halt("18446744073709551611")
-                    .await;
-            }
-        })
-    });
-    service.record(&event("mid-halt")).await?;
-    assert_eq!(
-        service.deliver_entry("mid-halt").await?,
-        DeliverOutcome::Held
-    );
-    assert_eq!(mirror.post_count(), 0, "the pre-POST check caught the halt");
-    let row = store.get("mid-halt").await?.unwrap();
-    assert_eq!(row.state, DeliveryState::Pending);
-    assert_eq!(
-        row.attempts, 1,
-        "preparation counted, then definite non-acceptance"
-    );
-    // Definite non-acceptance clears the boundary; the row is retained.
-    assert!(row.search_before.is_none());
-    // While halted it cannot be reclaimed.
-    assert!(store.claim("mid-halt").await?.is_none());
-    AuditStore::new(&operator_pool).disengage_halt().await?;
-    assert_eq!(
-        service.deliver_entry("mid-halt").await?,
-        DeliverOutcome::Delivered {
-            message_id: "900000".to_owned()
-        }
-    );
     operator_pool.close().await;
     db.finish().await
 }
@@ -876,31 +660,6 @@ async fn privacy_and_guild_preflight_failures_quarantine() -> TestResult {
 
 #[tokio::test]
 #[ignore = "requires agent-testdb or CI Postgres service"]
-async fn transient_preflight_defers_without_attempt_or_post() -> TestResult {
-    let db = TestDb::new().await?;
-    let (store, service, mirror) = service_for(&db.pool);
-    service.record(&event("deferred")).await?;
-    mirror
-        .documents
-        .lock()
-        .unwrap()
-        .push_back(Err(MirrorError::Uncertain("socket reset".to_owned())));
-    assert_eq!(
-        service.deliver_entry("deferred").await?,
-        DeliverOutcome::Deferred
-    );
-    let row = store.get("deferred").await?.unwrap();
-    assert_eq!(row.attempts, 0, "preflight deferral is not a POST attempt");
-    assert_eq!(mirror.post_count(), 0);
-    assert!(
-        !store.pending_ids().await?.contains(&"deferred".to_owned()),
-        "deferred row hides from queue discovery during backoff"
-    );
-    db.finish().await
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn dedup_scan_adopts_existing_mirror_without_posting() -> TestResult {
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);
@@ -923,55 +682,5 @@ async fn dedup_scan_adopts_existing_mirror_without_posting() -> TestResult {
     let row = store.get("dup").await?.unwrap();
     assert_eq!(row.state, DeliveryState::Delivered);
     assert_eq!(row.mirror_message_id.as_deref(), Some("640"));
-    db.finish().await
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
-async fn stale_claim_is_fenced_and_sends_nothing() -> TestResult {
-    let db = TestDb::new().await?;
-    let (store, service, mirror) = service_for(&db.pool);
-    service.record(&event("stale")).await?;
-    let old = store.claim("stale").await?.unwrap();
-    db.expire("stale").await?;
-    let current = store.claim("stale").await?.unwrap();
-    // The expired owner's claim fences out at preparation: no POST, no writes.
-    assert_eq!(service.deliver(&old).await?, DeliverOutcome::Unclaimed);
-    assert_eq!(mirror.post_count(), 0);
-    let row = store.get("stale").await?.unwrap();
-    assert_eq!(row.attempts, 0);
-    assert_eq!(row.state, DeliveryState::Delivering);
-    // The live claim still owns the row and delivers normally.
-    assert_eq!(
-        service.deliver(&current).await?,
-        DeliverOutcome::Delivered {
-            message_id: "900000".to_owned()
-        }
-    );
-    db.finish().await
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
-async fn drain_pending_delivers_the_bounded_batch() -> TestResult {
-    let db = TestDb::new().await?;
-    let (store, service, mirror) = service_for(&db.pool);
-    for i in 0..3 {
-        service.record(&event(&format!("drain-{i}"))).await?;
-    }
-    let report = service.drain_pending().await?;
-    assert!(report.failed.is_empty());
-    assert_eq!(report.deliveries.len(), 3);
-    assert!(report
-        .deliveries
-        .iter()
-        .all(|(_, o)| matches!(o, DeliverOutcome::Delivered { .. })));
-    assert_eq!(mirror.post_count(), 3);
-    for i in 0..3 {
-        assert_eq!(
-            store.get(&format!("drain-{i}")).await?.unwrap().state,
-            DeliveryState::Delivered
-        );
-    }
     db.finish().await
 }

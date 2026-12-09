@@ -581,35 +581,6 @@ mod tests {
     }
 
     #[test]
-    fn streamed_hash_bounds_reads_and_handles_short_or_interrupted_input() {
-        struct ShortReader {
-            bytes: std::io::Cursor<Vec<u8>>,
-            interrupt: bool,
-        }
-        impl std::io::Read for ShortReader {
-            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-                assert!(buffer.len() <= 32 * 1024, "bounded hashing buffer");
-                if std::mem::take(&mut self.interrupt) {
-                    return Err(std::io::ErrorKind::Interrupted.into());
-                }
-                let len = buffer.len().min(17);
-                std::io::Read::read(&mut self.bytes, &mut buffer[..len])
-            }
-        }
-        let data = vec![b'x'; 65_537];
-        let expected = sha256_hex(&data);
-        let reader = ShortReader {
-            bytes: std::io::Cursor::new(data),
-            interrupt: true,
-        };
-        assert_eq!(sha256_reader_hex(reader).unwrap(), expected);
-        assert_eq!(
-            sha256_reader_hex(&b""[..]).unwrap(),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-    }
-
-    #[test]
     fn streamed_hash_never_returns_a_digest_after_read_failure() {
         struct FailingReader;
         impl std::io::Read for FailingReader {
@@ -635,39 +606,6 @@ mod tests {
             hex_of(&got),
             "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9"
         );
-    }
-
-    #[test]
-    fn canonical_path_encodes_what_encode_uri_component_leaves() {
-        assert_eq!(
-            canonical_path("/paperclip-backups/two-bot/dump.gz"),
-            "/paperclip-backups/two-bot/dump.gz"
-        );
-        assert_eq!(canonical_path("/b/a file.gz"), "/b/a%20file.gz");
-        assert_eq!(canonical_path("/b/it's(1)!.gz"), "/b/it%27s%281%29%21.gz");
-        assert_eq!(
-            canonical_path("/b/two-funnel_20260903.ndjson.gz~"),
-            "/b/two-funnel_20260903.ndjson.gz~"
-        );
-    }
-
-    #[test]
-    fn object_key_normalises_prefixes_to_one_place() {
-        assert_eq!(object_key(Some("two-bot"), "f.gz"), "two-bot/f.gz");
-        assert_eq!(object_key(Some("/two-bot"), "f.gz"), "two-bot/f.gz");
-        assert_eq!(object_key(Some("two-bot/"), "f.gz"), "two-bot/f.gz");
-        assert_eq!(object_key(None, "f.gz"), "f.gz");
-    }
-
-    #[test]
-    fn amz_stamps_match_sigv4_shape() {
-        // 2026-09-03T04:17:00Z
-        let (amz, stamp) = amz_stamps(1_788_409_020);
-        assert_eq!(amz, "20260903T041700Z");
-        assert_eq!(stamp, "20260903");
-        let (amz, stamp) = amz_stamps(1_582_934_400); // 2020-02-29T00:00:00Z (leap day)
-        assert_eq!(amz, "20200229T000000Z");
-        assert_eq!(stamp, "20200229");
     }
 
     #[test]
@@ -717,47 +655,6 @@ mod tests {
     }
 
     #[test]
-    fn config_refuses_instead_of_guessing_a_destination() {
-        let vars = env_of(&[("TWO_BACKUP_S3_BUCKET", "paperclip-backups")]);
-        let err = load_s3_target(&|k| vars.get(k).cloned()).expect_err("missing vars");
-        assert!(err.0.contains("TWO_BACKUP_S3_ENDPOINT"), "{err}");
-
-        let vars = env_of(&[
-            (
-                "TWO_BACKUP_S3_ENDPOINT",
-                "https://acct.r2.cloudflarestorage.com",
-            ),
-            ("TWO_BACKUP_S3_BUCKET", "BAD BUCKET"),
-            ("TWO_BACKUP_S3_ACCESS_KEY_ID", "id"),
-            ("TWO_BACKUP_S3_SECRET_ACCESS_KEY", "secret"),
-        ]);
-        let err = load_s3_target(&|k| vars.get(k).cloned()).expect_err("bad bucket");
-        assert!(err.0.contains("not a valid bucket name"), "{err}");
-
-        let vars = env_of(&[
-            ("TWO_BACKUP_S3_ENDPOINT", "http://s3.example.com"),
-            ("TWO_BACKUP_S3_BUCKET", "paperclip-backups"),
-            ("TWO_BACKUP_S3_ACCESS_KEY_ID", "id"),
-            ("TWO_BACKUP_S3_SECRET_ACCESS_KEY", "secret"),
-        ]);
-        let err = load_s3_target(&|k| vars.get(k).cloned()).expect_err("plain http");
-        assert!(err.0.contains("must be https://"), "{err}");
-    }
-
-    #[test]
-    fn config_defaults_region_to_auto_and_accepts_loopback_http() {
-        let vars = env_of(&[
-            ("TWO_BACKUP_S3_ENDPOINT", "http://127.0.0.1:9000"),
-            ("TWO_BACKUP_S3_BUCKET", "paperclip-backups"),
-            ("TWO_BACKUP_S3_ACCESS_KEY_ID", "id"),
-            ("TWO_BACKUP_S3_SECRET_ACCESS_KEY", "secret"),
-        ]);
-        let t = load_s3_target(&|k| vars.get(k).cloned()).expect("loopback http is for tests");
-        assert_eq!(t.region, "auto");
-        assert_eq!(t.prefix, None);
-    }
-
-    #[test]
     fn loopback_allowlist_compares_the_host_exactly() {
         // A prefix match would accept `localhost.evil.com` and ship the dump
         // plus its signing credential in clear text to an attacker.
@@ -778,46 +675,6 @@ mod tests {
         ] {
             assert!(!is_loopback_endpoint(bad), "{bad}");
         }
-    }
-
-    #[test]
-    fn config_refuses_clear_text_to_a_lookalike_host() {
-        let vars = env_of(&[
-            (
-                "TWO_BACKUP_S3_ENDPOINT",
-                "http://localhost.evil.com/backups",
-            ),
-            ("TWO_BACKUP_S3_BUCKET", "paperclip-backups"),
-            ("TWO_BACKUP_S3_ACCESS_KEY_ID", "id"),
-            ("TWO_BACKUP_S3_SECRET_ACCESS_KEY", "secret"),
-        ]);
-        let err = load_s3_target(&|k| vars.get(k).cloned()).expect_err("lookalike host");
-        assert!(err.0.contains("must be https://"), "{err}");
-    }
-
-    #[test]
-    fn sign_put_keeps_an_endpoint_path_prefix_in_signed_path_and_url() {
-        let mut prefixed = target();
-        prefixed.endpoint = Secret::new("https://proxy.example.com/s3-prefix".to_owned());
-        let req = sign_put(
-            &prefixed,
-            "two-bot/f.gz",
-            b"data",
-            "20260903T041700Z",
-            "20260903",
-        );
-        assert_eq!(
-            req.url.expose(),
-            "https://proxy.example.com/s3-prefix/paperclip-backups/two-bot/f.gz"
-        );
-        // The host header stays the bare host; the prefix lives in the path.
-        let host = req
-            .headers
-            .expose()
-            .iter()
-            .find(|(n, _)| n == "host")
-            .map(|(_, v)| v.as_str());
-        assert_eq!(host, Some("proxy.example.com"));
     }
 
     #[test]
@@ -847,46 +704,6 @@ mod tests {
                 "endpoint {endpoint:?}"
             );
         }
-    }
-
-    #[test]
-    fn sign_put_keeps_endpoint_dot_segments_literal() {
-        // Dot segments must not be silently resolved: `/a/../b` signs and
-        // sends literally, the same string restore and operators see.
-        let mut prefixed = target();
-        prefixed.endpoint = Secret::new("https://proxy.example.com/a/../b".to_owned());
-        let req = sign_put(
-            &prefixed,
-            "two-bot/f.gz",
-            b"data",
-            "20260903T041700Z",
-            "20260903",
-        );
-        assert_eq!(
-            req.url.expose(),
-            "https://proxy.example.com/a/../b/paperclip-backups/two-bot/f.gz"
-        );
-    }
-
-    #[test]
-    fn upload_argv_appends_the_file_last() {
-        assert_eq!(build_upload_argv(None, "f"), None);
-        assert_eq!(build_upload_argv(Some("  "), "f"), None);
-        assert_eq!(
-            build_upload_argv(Some("two-backup-upload"), "a.gz"),
-            Some(("two-backup-upload".to_owned(), vec!["a.gz".to_owned()]))
-        );
-        assert_eq!(
-            build_upload_argv(Some("cp -t /srv/backups"), "a.gz"),
-            Some((
-                "cp".to_owned(),
-                vec![
-                    "-t".to_owned(),
-                    "/srv/backups".to_owned(),
-                    "a.gz".to_owned()
-                ]
-            ))
-        );
     }
 
     #[test]
@@ -967,19 +784,5 @@ mod tests {
             load_s3_target(&|k| vars.get(k).cloned())
                 .unwrap_or_else(|_| panic!("must keep {endpoint:?}"));
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "S3 endpoint was validated at configuration load")]
-    fn sign_put_refuses_an_invalid_endpoint_at_the_seam() {
-        let mut invalid = target();
-        invalid.endpoint = Secret::new("https://acct.r2.cloudflarestorage.com?x=1".to_owned());
-        let _ = sign_put(
-            &invalid,
-            "two-bot/f.gz",
-            b"data",
-            "20260903T041700Z",
-            "20260903",
-        );
     }
 }

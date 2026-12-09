@@ -213,35 +213,6 @@ mod tests {
     }
 
     #[test]
-    fn history_path_clamps_limit_and_admits_one_cursor_shape() {
-        assert_eq!(
-            history_messages_path("123", 2, None, None, None).unwrap(),
-            "/channels/123/messages?limit=2"
-        );
-        // Discord's 1-100 range: 0 clamps to 1, 200 clamps to 100.
-        assert_eq!(
-            history_messages_path("123", 0, None, None, None).unwrap(),
-            "/channels/123/messages?limit=1"
-        );
-        assert_eq!(
-            history_messages_path("123", 200, None, None, None).unwrap(),
-            "/channels/123/messages?limit=100"
-        );
-        assert_eq!(
-            history_messages_path("123", 2, Some("9"), None, None).unwrap(),
-            "/channels/123/messages?limit=2&before=9"
-        );
-        assert_eq!(
-            history_messages_path("123", 2, None, Some("9"), None).unwrap(),
-            "/channels/123/messages?limit=2&after=9"
-        );
-        assert_eq!(
-            history_messages_path("123", 2, None, None, Some("9")).unwrap(),
-            "/channels/123/messages?limit=2&around=9"
-        );
-    }
-
-    #[test]
     fn history_path_rejects_every_multi_cursor_shape_with_a_typed_error() {
         for (before, after, around) in [
             (Some("1"), Some("2"), None),

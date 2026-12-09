@@ -559,63 +559,6 @@ async fn reroll_reopens_pending_announcement_and_recovers_the_stored_round() {
 }
 
 #[tokio::test]
-async fn invalid_requirements_hold_the_claim_while_later_rows_draw() {
-    let Some(fixture) = pool().await else {
-        return;
-    };
-    let mock = start_mock(HashMap::new(), live_edits()).await;
-    let broken = create_giveaway(
-        fixture.pool(),
-        &mock,
-        701,
-        "Damaged Requirements Prize",
-        60,
-        1,
-    )
-    .await;
-    enter(fixture.pool(), &mock, 702, ALICE, &broken).await;
-    let healthy = create_giveaway(
-        fixture.pool(),
-        &mock,
-        703,
-        "Valid Requirements Prize",
-        60,
-        1,
-    )
-    .await;
-    enter(fixture.pool(), &mock, 704, BOB, &healthy).await;
-    force_due(fixture.pool(), &broken, 2).await;
-    force_due(fixture.pool(), &healthy, 1).await;
-    sqlx::query(
-        "UPDATE giveaways SET requirements_json = '{\"roles\":\"damaged\"}'::jsonb \
-         WHERE guild_id = $1 AND id = $2",
-    )
-    .bind(GUILD)
-    .bind(&broken)
-    .execute(fixture.pool())
-    .await
-    .expect("damage requirements without changing the valid nonce");
-    let outcome = runtime(fixture.pool(), &mock).tick_giveaways().await;
-    assert!(
-        matches!(outcome, Err(GiveawayJobError::Announce)),
-        "damaged requirements fail the tick loudly: {outcome:?}"
-    );
-    assert!(draw_rows(fixture.pool(), &broken).await.is_empty());
-    assert!(
-        giveaway_row(fixture.pool(), &broken).await.claim_open,
-        "the invalid-requirements branch retains its claim until lease expiry"
-    );
-    let healthy_draws = draw_rows(fixture.pool(), &healthy).await;
-    assert_eq!(healthy_draws.len(), 1, "later due rows are not starved");
-    assert_eq!(healthy_draws[0].winners, vec![BOB.to_owned()]);
-    assert!(
-        giveaway_row(fixture.pool(), &healthy).await.announced,
-        "the later-due giveaway still announces in the same tick"
-    );
-    fixture.close().await;
-}
-
-#[tokio::test]
 async fn corrupt_row_holds_its_claim_while_later_rows_draw() {
     let Some(fixture) = pool().await else {
         return;

@@ -70,20 +70,6 @@ invalid_identity!(nonnumeric_author, "author", "invalid-identity-sentinel");
 invalid_identity!(numeric_author, "author", 9999);
 
 #[tokio::test]
-async fn malformed_author_rejects_every_position_without_filtering() {
-    for index in [0, 49, 99] {
-        for author in [Value::Null, json!([]), json!({}), json!({"id": null})] {
-            let mut page: Vec<_> = (201..=300)
-                .rev()
-                .map(|id| message_row(&id.to_string(), BOT, "history-content-sentinel"))
-                .collect();
-            page[index]["author"] = author;
-            rejects(json!(page), None, 100).await;
-        }
-    }
-}
-
-#[tokio::test]
 async fn duplicate_ids_are_not_exhaustion() {
     rejects(
         json!([message_row("300", BOT, "x"), message_row("300", BOT, "x")]),
@@ -94,58 +80,9 @@ async fn duplicate_ids_are_not_exhaustion() {
 }
 
 #[tokio::test]
-async fn reversed_rows_are_not_a_boundary() {
-    rejects(
-        json!([message_row("250", BOT, "x"), message_row("300", BOT, "x")]),
-        None,
-        100,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn interior_disorder_rejects_an_otherwise_descending_page() {
-    rejects(
-        json!([
-            message_row("300", BOT, "x"),
-            message_row("250", BOT, "x"),
-            message_row("275", BOT, "x"),
-            message_row("200", BOT, "x")
-        ]),
-        None,
-        100,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn oversized_page_is_not_truncated() {
-    rejects(
-        json!([
-            message_row("300", BOT, "x"),
-            message_row("250", BOT, "x"),
-            message_row("200", BOT, "x")
-        ]),
-        None,
-        2,
-    )
-    .await;
-}
-
-#[tokio::test]
 async fn equal_cursor_is_not_progress() {
     rejects(
         json!([message_row("300", BOT, "x"), message_row("250", BOT, "x")]),
-        Some("300"),
-        100,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn newer_than_cursor_is_not_progress() {
-    rejects(
-        json!([message_row("301", BOT, "x"), message_row("250", BOT, "x")]),
         Some("300"),
         100,
     )

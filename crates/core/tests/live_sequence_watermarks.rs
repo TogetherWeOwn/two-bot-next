@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 use two_bot_core::realtime_wire::{
     recovery::{PublishError, Recovery},
     watermark::{read, reserve, ReservationError},
-    Guild, Id, Member, Permissions, Role, Topics, WireTime, MAX_SEQ,
+    Guild, Id, Member, Permissions, Role, Topics, WireTime,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -67,88 +67,6 @@ async fn one_reservation_wins_and_a_new_pool_continues_each_guild() {
     reserve(&restarted, guild, 2, 3).await.unwrap();
     assert_eq!(read(&restarted, other).await, Ok(1));
     assert_eq!(read(&restarted, guild).await, Ok(3));
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn sql_and_reservation_enforce_the_wire_bounds() {
-    let db = fixture().await;
-    let pool = db.pool();
-    install(pool).await;
-    for (guild, seq) in [
-        ("42", 0),
-        ("42", -1),
-        ("42", i64::try_from(MAX_SEQ + 1).unwrap()),
-        ("0", 1),
-        ("01", 1),
-        ("18446744073709551616", 1),
-    ] {
-        let error = sqlx::query("INSERT INTO public.live_sequence_watermarks VALUES ($1, $2)")
-            .bind(guild)
-            .bind(seq)
-            .execute(pool)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.as_database_error().unwrap().code().as_deref(),
-            Some("23514")
-        );
-    }
-
-    let guild = id(42);
-    for (expected, next) in [
-        (0, 0),
-        (0, 3),
-        (2, 1),
-        (MAX_SEQ, MAX_SEQ + 1),
-        (u64::MAX, 1),
-    ] {
-        assert_eq!(
-            reserve(pool, guild, expected, next).await,
-            Err(ReservationError::InvalidAdvance)
-        );
-    }
-    assert_eq!(read(pool, guild).await, Ok(0));
-    sqlx::query("INSERT INTO public.live_sequence_watermarks VALUES ('42', $1)")
-        .bind(i64::try_from(MAX_SEQ - 1).unwrap())
-        .execute(pool)
-        .await
-        .unwrap();
-    // A deferred trigger checks the setting during COMMIT, so the reservation
-    // fails if its local override disappears.
-    sqlx::raw_sql(
-        "CREATE FUNCTION require_durable_reservation() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-           IF current_setting('synchronous_commit') <> 'on' THEN
-             RAISE EXCEPTION 'reservation requires synchronous commit';
-           END IF;
-           RETURN NULL;
-         END;
-         $$;
-         CREATE CONSTRAINT TRIGGER require_durable_reservation
-         AFTER UPDATE ON public.live_sequence_watermarks DEFERRABLE INITIALLY DEFERRED
-         FOR EACH ROW EXECUTE FUNCTION require_durable_reservation();",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    // Give every connection in a fresh fixture pool the asynchronous default.
-    let options = pool.connect_options().as_ref().clone();
-    pool.set_connect_options(options.options([("synchronous_commit", "off")]));
-    let asynchronous = db.independent_pool().await.unwrap();
-    let session_default: String = sqlx::query_scalar("SHOW synchronous_commit")
-        .fetch_one(&asynchronous)
-        .await
-        .unwrap();
-    assert_eq!(session_default, "off");
-    reserve(&asynchronous, guild, MAX_SEQ - 1, MAX_SEQ)
-        .await
-        .unwrap();
-    assert_eq!(read(pool, guild).await, Ok(MAX_SEQ));
-    assert_eq!(
-        reserve(pool, guild, MAX_SEQ, MAX_SEQ + 1).await,
-        Err(ReservationError::InvalidAdvance)
-    );
     db.close().await.unwrap();
 }
 

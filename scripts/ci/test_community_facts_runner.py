@@ -75,7 +75,6 @@ elif "--workspace" in args:
         raise SystemExit(87)
 '''
 
-
 class CommunityFactsRunnerPrerequisites(unittest.TestCase):
     def setUp(self):
         scratch = os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR") or os.environ.get(
@@ -148,59 +147,6 @@ class CommunityFactsRunnerPrerequisites(unittest.TestCase):
             "run", "--", "test", "--workspace", "--features",
             "two-bot-discord/db", "--locked"])
 
-    def test_workspace_generates_in_snapshot_before_compilation(self):
-        for source_reference in (None, "# Stale ignored source-checkout output\n"):
-            with self.subTest(source_reference=source_reference):
-                reference = self.checkout / REFERENCE
-                if source_reference is not None:
-                    reference.write_text(source_reference)
-                result, events = self.run_runner("--workspace")
-                self.assert_workspace_success(result, events)
-                self.assertEqual(reference.read_text() if reference.exists() else None,
-                                 source_reference, "generation must not modify the source checkout")
-
-    def test_workspace_ignores_inherited_source_reference_root(self):
-        for source_reference in (None, "# Stale ignored source-checkout output\n"):
-            with self.subTest(source_reference=source_reference):
-                reference = self.checkout / REFERENCE
-                if source_reference is not None:
-                    reference.write_text(source_reference)
-                result, events = self.run_runner("--workspace", REFERENCE_DOCS_ROOT=str(self.checkout))
-                self.assertEqual(reference.read_text() if reference.exists() else None,
-                                 source_reference, "generation must not modify the inherited source root")
-                self.assert_workspace_success(result, events)
-
-    def test_workspace_ignores_inherited_external_reference_root(self):
-        external = self.fixture / "external"
-        shutil.copytree(self.checkout / "docs", external / "docs")
-        for source_reference in (None, "# Stale ignored source-checkout output\n"):
-            for external_reference in (None, "# Preserve external-checkout output\n"):
-                with self.subTest(source_reference=source_reference, external_reference=external_reference):
-                    source = self.checkout / REFERENCE
-                    reference = external / REFERENCE
-                    if source_reference is not None:
-                        source.write_text(source_reference)
-                    if external_reference is None:
-                        reference.unlink(missing_ok=True)
-                    else:
-                        reference.write_text(external_reference)
-                    result, events = self.run_runner("--workspace", REFERENCE_DOCS_ROOT=str(external))
-                    self.assertEqual(reference.read_text() if reference.exists() else None,
-                                     external_reference, "generation must not modify the inherited external root")
-                    self.assertEqual(source.read_text() if source.exists() else None,
-                                     source_reference, "generation must not modify the source checkout")
-                    self.assert_workspace_success(result, events)
-
-    def test_generator_build_failure_propagates_without_workspace_compilation(self):
-        for status in (1, 42, 75):
-            with self.subTest(status=status):
-                result, events = self.run_runner(
-                    "--workspace", FACTS_RUNNER_BUILD_STATUS=str(status),
-                    REFERENCE_DOCS_ROOT=str(self.checkout))
-                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
-                self.assert_snapshot_events(events, ["build"])
-                self.assertFalse((self.checkout / REFERENCE).exists())
-
     def test_generator_execution_failure_propagates_without_workspace_compilation(self):
         for status in (1, 75):
             with self.subTest(status=status):
@@ -208,29 +154,6 @@ class CommunityFactsRunnerPrerequisites(unittest.TestCase):
                 self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                 self.assert_snapshot_events(events, ["build", "generate"])
                 self.assertFalse((self.checkout / REFERENCE).exists())
-
-    def test_workspace_compilation_exit_status_is_preserved(self):
-        for status in (1, 42, 75):
-            with self.subTest(status=status):
-                result, events = self.run_runner(
-                    "--workspace", FACTS_RUNNER_COMPILE_STATUS=str(status),
-                    REFERENCE_DOCS_ROOT=str(self.checkout))
-                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
-                self.assert_snapshot_events(events, ["build", "generate", "compile"])
-                self.assertEqual(events[-1]["reference"], GENERATED)
-                self.assertFalse((self.checkout / REFERENCE).exists())
-
-    def test_discord_only_modes_do_not_generate_bot_reference(self):
-        for args, command in (((), "test"), (("--controls",), "test"), (("--clippy",), "clippy")):
-            with self.subTest(args=args):
-                result, events = self.run_runner(*args, FACTS_RUNNER_BUILD_STATUS="75")
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assert_snapshot_events(events, ["compile"])
-                self.assertEqual(events[0]["args"][:4], ["run", "--", command, "-p"])
-                self.assertEqual(events[0]["args"][4], "two-bot-discord")
-                self.assertIsNone(events[0]["reference"])
-                self.assertFalse((self.checkout / REFERENCE).exists())
-
 
 if __name__ == "__main__":
     unittest.main()

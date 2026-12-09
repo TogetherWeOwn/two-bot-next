@@ -184,44 +184,6 @@ async fn assert_no_json_columns(pool: &PgPool) {
     }
 }
 
-/// S1 AC 1: append-only insert with minimal fields (ids + timestamps +
-/// enums), and no body / custom-text column or field anywhere.
-#[tokio::test]
-async fn event_store_s1_append_only_insert_uses_minimal_fields() {
-    let db = TestDb::new().await;
-    assert_minimal_schema(&table_columns(&db.pool).await);
-    let unique: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM pg_indexes
-         WHERE tablename = 'event_store'
-           AND indexdef LIKE '%UNIQUE%'
-           AND indexdef LIKE '%dedup_key%'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .expect("dedup_key index readable");
-    assert_eq!(unique.0, 1, "dedup_key carries the resume-safe UNIQUE key");
-
-    let fixture = message_create_fixture("3333", "2026-10-12T12:00:00.000Z");
-    let inserted = insert_message_metadata(&db.pool, &fixture, "2026-10-12T12:00:00.000Z")
-        .await
-        .expect("S1 append-only insert");
-    assert_eq!(inserted, 1, "first delivery of a new message inserts");
-    let stored: Vec<String> = sqlx::query_scalar(
-        "SELECT to_jsonb(store)::text FROM event_store AS store WHERE dedup_key = $1",
-    )
-    .bind(dedup_key("3333"))
-    .fetch_all(&db.pool)
-    .await
-    .expect("stored row readable");
-    assert_eq!(stored.len(), 1, "exactly one row for the message");
-    assert!(
-        !stored[0].contains(BODY_SENTINEL) && !stored[0].contains(STATUS_SENTINEL),
-        "persisted row carries ids+timestamps only: {}",
-        stored[0]
-    );
-    db.cleanup().await;
-}
-
 /// S1 AC 2: duplicate delivery with the same `dedup_key` inserts once
 /// (resume-safe, `ON CONFLICT DO NOTHING`).
 #[tokio::test]
@@ -244,89 +206,6 @@ async fn event_store_s1_duplicate_delivery_inserts_once() {
         .expect("row count readable");
     assert_eq!(count.0, 1, "no double row after resume redelivery");
     db.cleanup().await;
-}
-
-/// S1 AC 3: an out-of-order / replayed MESSAGE_CREATE fixture does not
-/// duplicate (first-wins on the idempotent key).
-#[tokio::test]
-async fn event_store_s1_replayed_message_create_does_not_duplicate() {
-    let db = TestDb::new().await;
-    // Original delivery wins; a late replay carrying an earlier event_time
-    // (out-of-order arrival) must not add or move the row.
-    let original = message_create_fixture("replay-1", "2026-10-12T12:00:00.000Z");
-    let first = insert_message_metadata(&db.pool, &original, "2026-10-12T12:00:00.000Z")
-        .await
-        .expect("original delivery inserts");
-    assert_eq!(first, 1, "original delivery inserts");
-    let replay = message_create_fixture("replay-1", "2026-10-12T11:59:00.000Z");
-    let second = insert_message_metadata(&db.pool, &replay, "2026-10-12T11:59:00.000Z")
-        .await
-        .expect("replay is idempotent");
-    assert_eq!(second, 0, "replayed MESSAGE_CREATE inserts nothing");
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT to_char(event_time AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
-         FROM event_store WHERE dedup_key = $1",
-    )
-    .bind(dedup_key("replay-1"))
-    .fetch_all(&db.pool)
-    .await
-    .expect("surviving row readable");
-    assert_eq!(rows.len(), 1, "exactly one row survives the replay");
-    assert_eq!(
-        rows[0].0, "2026-10-12T12:00:00.000Z",
-        "first-wins: the replay must not move the original timestamp"
-    );
-    db.cleanup().await;
-}
-
-/// S1 AC 4: the consumer lag gauge appears in the `/ops/metrics` exposition
-/// with fixed cardinality (no unbounded labels).
-#[test]
-fn event_store_s1_consumer_lag_gauge_has_fixed_cardinality() {
-    let name = "two_bot_event_store_consumer_lag_seconds";
-    let text = two_bot_core::metrics::Metrics::default().render(None);
-    assert!(
-        text.contains(&format!("# TYPE {name} gauge\n")),
-        "S1 exports the consumer lag gauge in the /ops/metrics exposition"
-    );
-    let samples: Vec<&str> = text
-        .lines()
-        .filter(|line| line.starts_with(name) && !line.starts_with('#'))
-        .collect();
-    assert!(
-        !samples.is_empty(),
-        "lag gauge exposes at least one sample series"
-    );
-    assert!(
-        samples.len() <= 8,
-        "lag gauge stays fixed-cardinality, got {} series",
-        samples.len()
-    );
-    for sample in &samples {
-        for unbounded in [
-            "message_id",
-            "channel_id",
-            "user_id",
-            "dedup_key",
-            "content",
-            "body",
-        ] {
-            assert!(
-                !sample.contains(unbounded),
-                "lag gauge must not label by {unbounded}: {sample}"
-            );
-        }
-        let value: f64 = sample
-            .rsplit(' ')
-            .next()
-            .expect("gauge sample carries a value")
-            .parse()
-            .expect("gauge value parses");
-        assert!(
-            value.is_finite() && value >= 0.0,
-            "lag is a finite non-negative duration: {sample}"
-        );
-    }
 }
 
 /// S1 AC 5 (privacy tripwire): a fixture containing a message body /

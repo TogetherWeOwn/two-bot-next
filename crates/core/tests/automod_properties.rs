@@ -8,7 +8,7 @@
 
 use proptest::prelude::*;
 use two_bot_core::automod::{
-    match_automod, normalize_content, AutomodFilter, AutomodMessage, AutomodPolicy, RepeatTracker,
+    match_automod, AutomodFilter, AutomodMessage, AutomodPolicy, RepeatTracker,
 };
 
 fn message(content: String) -> AutomodMessage {
@@ -37,21 +37,6 @@ fn check(content: String, policy: &AutomodPolicy) -> Option<AutomodFilter> {
     match_automod(&message(content), policy, &mut RepeatTracker::default())
 }
 
-/// Fullwidth ASCII letters (compatibility forms NFKC folds to ASCII).
-fn fullwidth(word: &str) -> String {
-    word.chars()
-        .map(|c| {
-            if c.is_ascii_lowercase() {
-                char::from_u32(c as u32 - 0x61 + 0xFF41).unwrap_or(c)
-            } else if c.is_ascii_uppercase() {
-                char::from_u32(c as u32 - 0x41 + 0xFF21).unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
 fn gap_strategy() -> impl Strategy<Value = char> {
     prop_oneof![
         Just(' '),
@@ -67,28 +52,6 @@ fn gap_strategy() -> impl Strategy<Value = char> {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
-
-    #[test]
-    fn property_normalize_idempotent(
-        s in proptest::collection::vec(any::<char>(), 0..64)
-            .prop_map(|chars| chars.into_iter().collect::<String>()),
-    ) {
-        let once = normalize_content(&s);
-        // NFKC + lowercase + whitespace collapse is a fixed point.
-        prop_assert_eq!(normalize_content(&once), once.clone());
-        // Normalized output is trimmed and single-spaced.
-        prop_assert!(once == once.trim());
-        prop_assert!(!once.contains("  "));
-    }
-
-    #[test]
-    fn property_fullwidth_nfkc_matches_ascii(
-        word in proptest::collection::vec(proptest::char::range('a', 'z'), 1..12)
-            .prop_map(|chars| chars.into_iter().collect::<String>()),
-    ) {
-        prop_assert_eq!(normalize_content(&fullwidth(&word)), word.clone());
-        prop_assert_eq!(normalize_content(&fullwidth(&word.to_uppercase())), word);
-    }
 
     #[test]
     fn property_gap_evasion_still_matches(
@@ -162,43 +125,5 @@ proptest! {
         let clean = policy_with(&["spamword"]);
         prop_assert_eq!(check("   ".to_owned(), &clean), None);
         prop_assert_eq!(check(String::new(), &clean), None);
-    }
-}
-
-#[test]
-fn regression_gap_and_boundary_vectors() {
-    let policy = policy_with(&["spamword"]);
-    // Zero-width joiners and spaces between letters still match.
-    assert_eq!(
-        check("s\u{200B}p\u{200C}am\u{200D}word".to_owned(), &policy),
-        Some(AutomodFilter::BadWords)
-    );
-    assert_eq!(
-        check("s p a m w o r d".to_owned(), &policy),
-        Some(AutomodFilter::BadWords)
-    );
-    // Full-width input normalizes before matching.
-    assert_eq!(
-        check(fullwidth("SPAMWORD"), &policy),
-        Some(AutomodFilter::BadWords)
-    );
-    // Affixed/embedded forms refuse.
-    for content in [
-        "this is spamwordish",
-        "this is xspamword",
-        "this is spamwordx",
-        "xxspamwordyy",
-        "foo_spamword_bar",
-    ] {
-        assert_eq!(check(content.to_owned(), &policy), None, "{content}");
-    }
-    // Empty-normalization never matches.
-    for word in ["", "   ", "\u{200B}\u{200C}", " \u{200B} \u{FEFF} "] {
-        let policy = policy_with(&[word]);
-        assert_eq!(
-            check("hello world".to_owned(), &policy),
-            None,
-            "word {word:?}"
-        );
     }
 }

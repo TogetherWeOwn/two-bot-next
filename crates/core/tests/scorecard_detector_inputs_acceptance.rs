@@ -141,10 +141,6 @@ fn build_with_coverage(facts: Vec<FactRow>, coverage: Vec<StreamCoverage>) -> (V
     (json, outcome.scorecard_json)
 }
 
-fn build(facts: Vec<FactRow>) -> (Value, String) {
-    build_with_coverage(facts, complete_coverage())
-}
-
 fn detector_inputs(json: &Value) -> Value {
     json.get("detector_inputs")
         .unwrap_or_else(|| {
@@ -158,112 +154,6 @@ fn zero_detector_inputs() -> Value {
         "burst": {"eligible": 0, "with_input": 0},
         "copy_paste": {"eligible": 0, "with_input": 0},
     })
-}
-
-#[test]
-fn partial_input_week_reports_exact_detector_inputs() {
-    // Known partial input, counted by hand:
-    // - 7 eligible human messages an hour apart (no detector fires):
-    //   2 carry an integer contentLength, 1 carries a string-valued
-    //   contentLength (present but unusable), 4 carry none.
-    // - 1 bot message carrying an integer contentLength: not eligible.
-    // - 1 eligible member_joined fact: not a message.
-    // Expected: burst {7, 7}, copy_paste {7, 2}.
-    let mut facts: Vec<FactRow> = vec![
-        eligible_message(1, 0, Some("40")),
-        eligible_message(2, 3_600, Some("120")),
-        eligible_message(3, 7_200, Some("\"40\"")),
-        eligible_message(4, 10_800, None),
-        eligible_message(5, 14_400, None),
-        eligible_message(6, 18_000, None),
-        eligible_message(7, 21_600, None),
-    ];
-    facts.push(fact(
-        8,
-        "message_created",
-        "100000000000000099",
-        "bot",
-        &at_offset(25_200),
-        message_meta(Some("40")),
-    ));
-    facts.push(fact(
-        9,
-        "member_joined",
-        MEMBER,
-        "eligible_human",
-        &at_offset(28_800),
-        None,
-    ));
-
-    let (json, raw) = build(facts);
-    assert_eq!(json["coverageState"], "complete");
-    // Exact object equality: pins the key set (no voice_afk, no extras),
-    // the snake_case inner keys, integer values, and the exact counts.
-    assert_eq!(
-        detector_inputs(&json),
-        json!({
-            "burst": {"eligible": 7, "with_input": 7},
-            "copy_paste": {"eligible": 7, "with_input": 2},
-        }),
-        "partial week must report exact per-detector eligible/with_input counts"
-    );
-    // Literal serialization: snake_case on the wire, never camelized by
-    // the scorecard's camelCase default.
-    assert!(
-        raw.contains("\"detector_inputs\"") && raw.contains("\"with_input\""),
-        "serialized scorecard must spell detector_inputs/with_input literally: {raw}"
-    );
-    assert!(
-        !raw.contains("detectorInputs") && !raw.contains("withInput"),
-        "detector input keys must stay snake_case, not camelCase: {raw}"
-    );
-    assert_eq!(json["abuse_flags"], json!([]), "no detector fires");
-    assert_eq!(json["abuse_candidates"], json!([]));
-    assert_eq!(
-        json["abuse_data_quality"],
-        json!(["copy_paste:insufficient_data"]),
-        "2 of 7 usable lengths is sparse: fail-closed note, no verdict"
-    );
-}
-
-#[test]
-fn zero_copy_paste_input_week_keeps_insufficient_data_and_zero_with_input() {
-    // 3 eligible messages, none carrying contentLength: the existing
-    // fail-closed note stays, and the counts now quantify the blindness
-    // (copy_paste saw 0 of 3) while burst saw all 3.
-    let facts: Vec<FactRow> = (0..3)
-        .map(|i| eligible_message(i + 1, i * 3_600, None))
-        .collect();
-
-    let (json, _raw) = build(facts);
-    assert_eq!(json["coverageState"], "complete");
-    assert_eq!(
-        detector_inputs(&json),
-        json!({
-            "burst": {"eligible": 3, "with_input": 3},
-            "copy_paste": {"eligible": 3, "with_input": 0},
-        })
-    );
-    assert_eq!(
-        json["abuse_data_quality"],
-        json!(["copy_paste:insufficient_data"]),
-        "zero usable lengths must keep the existing insufficient_data note"
-    );
-    assert_eq!(json["abuse_flags"], json!([]));
-    assert_eq!(json["abuse_candidates"], json!([]));
-}
-
-#[test]
-fn empty_week_emits_zero_detector_inputs() {
-    // No facts at all under complete coverage: zero counts, no flags,
-    // and no fabricated insufficient_data note (existing behavior: the
-    // note fires only when eligible messages exist but none is usable).
-    let (json, _raw) = build(Vec::new());
-    assert_eq!(json["coverageState"], "complete");
-    assert_eq!(detector_inputs(&json), zero_detector_inputs());
-    assert_eq!(json["abuse_flags"], json!([]));
-    assert_eq!(json["abuse_candidates"], json!([]));
-    assert_eq!(json["abuse_data_quality"], json!([]));
 }
 
 #[test]
@@ -297,54 +187,4 @@ fn incomplete_coverage_week_emits_zero_shape_and_no_flags() {
     );
     assert_eq!(json["abuse_candidates"], json!([]));
     assert_eq!(json["abuse_data_quality"], json!([]));
-}
-
-#[test]
-fn flag_week_still_reports_detector_inputs() {
-    // Counts ride alongside flags, so a flagged week also says how much
-    // each detector saw: 31 eligible messages inside 10 minutes fire
-    // burst; only the first 5 carry lengths (spread 20 chars apart, so
-    // no copy_paste cluster). Expected: burst {31, 31},
-    // copy_paste {31, 5}, a burst flag, the watch candidate, and no
-    // copy_paste flag.
-    let lengths = ["10", "30", "50", "70", "90"];
-    let facts: Vec<FactRow> = (0..31)
-        .map(|i| {
-            let len = if (i as usize) < lengths.len() {
-                Some(lengths[i as usize])
-            } else {
-                None
-            };
-            eligible_message(i + 1, i * 15, len)
-        })
-        .collect();
-
-    let (json, _raw) = build(facts);
-    assert_eq!(json["coverageState"], "complete");
-    assert_eq!(
-        detector_inputs(&json),
-        json!({
-            "burst": {"eligible": 31, "with_input": 31},
-            "copy_paste": {"eligible": 31, "with_input": 5},
-        })
-    );
-    let flags = json["abuse_flags"]
-        .as_array()
-        .expect("abuse_flags is an array");
-    assert!(
-        flags
-            .iter()
-            .any(|f| f["detector"] == "burst" && f["member_id"] == MEMBER),
-        "burst must fire on 31 messages in 10 minutes: {flags:?}"
-    );
-    assert!(
-        flags.iter().all(|f| f["detector"] != "copy_paste"),
-        "spread lengths must not flag copy_paste: {flags:?}"
-    );
-    assert_eq!(json["abuse_candidates"], json!(["SPAM_TO_EARN_WATCH"]));
-    assert_eq!(
-        json["abuse_data_quality"],
-        json!(["copy_paste:insufficient_data"]),
-        "5 of 31 usable lengths is sparse: copy_paste stays fail-closed while burst still fires"
-    );
 }

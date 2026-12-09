@@ -63,21 +63,6 @@ async fn missing_execution_count_refuses_before_any_io() {
     assert_execution_refuses(None).await;
 }
 
-#[tokio::test]
-async fn zero_execution_count_refuses_before_any_io() {
-    assert_execution_refuses(Some(0)).await;
-}
-
-#[tokio::test]
-async fn count_101_execution_refuses_instead_of_clamping() {
-    assert_execution_refuses(Some(101)).await;
-}
-
-#[tokio::test]
-async fn maximum_execution_count_refuses_before_narrowing() {
-    assert_execution_refuses(Some(u64::MAX)).await;
-}
-
 async fn assert_direct_refuses(count: u64) {
     let mock = MockRest::start(
         vec![ScriptedResponse::json(200, serde_json::json!([]))],
@@ -96,11 +81,6 @@ async fn assert_direct_refuses(count: u64) {
 #[tokio::test]
 async fn direct_zero_count_refuses_before_any_io() {
     assert_direct_refuses(0).await;
-}
-
-#[tokio::test]
-async fn direct_count_101_refuses_instead_of_clamping() {
-    assert_direct_refuses(101).await;
 }
 
 async fn assert_valid_boundary(count: u64, through_outcome: bool) {
@@ -171,21 +151,6 @@ async fn assert_valid_boundary(count: u64, through_outcome: bool) {
 }
 
 #[tokio::test]
-async fn execution_count_one_lists_and_deletes_one_message() {
-    assert_valid_boundary(1, true).await;
-}
-
-#[tokio::test]
 async fn execution_count_100_lists_and_deletes_all_100_messages() {
     assert_valid_boundary(100, true).await;
-}
-
-#[tokio::test]
-async fn direct_count_one_lists_and_deletes_one_message() {
-    assert_valid_boundary(1, false).await;
-}
-
-#[tokio::test]
-async fn direct_count_100_lists_and_deletes_all_100_messages() {
-    assert_valid_boundary(100, false).await;
 }

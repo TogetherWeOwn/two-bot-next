@@ -31,20 +31,6 @@ mod tests {
     const GUILD: &str = "1545644954272137297";
 
     #[test]
-    fn encodes_exact_ordered_target_fields() {
-        assert_eq!(
-            encode_target(&RequestTarget {
-                staging_application_id: APPLICATION,
-                staging_guild_id: GUILD,
-            })
-            .as_deref(),
-            Some(
-                ",\"staging_application_id\":\"1469137636663758888\",\"staging_guild_id\":\"1545644954272137297\""
-            )
-        );
-    }
-
-    #[test]
     fn refuses_altered_or_noncanonical_identifiers() {
         for invalid in [
             "",

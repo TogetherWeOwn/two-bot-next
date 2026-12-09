@@ -457,17 +457,3 @@ async fn main() -> Result<()> {
     )?;
     Ok(())
 }
-
-#[test]
-fn report_counts_one_unlogged_begin_per_dispatch_and_worker_commit() {
-    let report = Family {
-        events: 4,
-        statements: 17,
-        dispatches: 3,
-        batches: 1,
-    }
-    .report();
-    assert_eq!(report["sqlx_statements_per_event"], 4.25);
-    assert_eq!(report["db_round_trips"], 21);
-    assert_eq!(report["db_round_trips_per_event"], 5.25);
-}

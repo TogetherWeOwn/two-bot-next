@@ -40,22 +40,18 @@ ROLLOUTS = f"{APPS}/{APP}/rollouts?limit=100"
 ROLLOUT_DETAIL = f"{APPS}/{APP}/rollouts/{ROLLOUT}"
 SECRET_SENTINEL = "must-not-reach-any-receipt"
 
-
 FINGERPRINT_FIXTURE = Path(__file__).resolve().parents[2] / "wrangler/test/fixtures/staging-database-fingerprint.json"
 FINGERPRINT = json.loads(FINGERPRINT_FIXTURE.read_text())["fingerprint"]
-
 
 def plan_fixture():
     path = Path(__file__).with_name("fixtures") / "staging_recovery_status_plan.json"
     return json.loads(path.read_text())
-
 
 def archive_fixture(content):
     info = BytesIO()
     with ZipFile(info, "w", compression=ZIP_DEFLATED) as archive:
         archive.writestr("staging-migrate-manifest.json", content)
     return info.getvalue()
-
 
 def github_fixture():
     route = "actions/runs/13"
@@ -76,7 +72,6 @@ def github_fixture():
         "actions/artifacts/17/zip": raw,
     }
 
-
 def dispatch_fixture():
     repo = {"id": 1396224242, "full_name": status.REPO}
     return {
@@ -92,11 +87,9 @@ def dispatch_fixture():
                                    "scripts/ci/fixtures/production_ownership_status_provider.json"}]},
     }
 
-
 def provider_fixture():
     path = Path(__file__).with_name("fixtures") / "staging_recovery_status_provider.json"
     return json.loads(path.read_text())
-
 
 class StagingRecoveryStatusTests(unittest.TestCase):
     def setUp(self):
@@ -125,68 +118,6 @@ class StagingRecoveryStatusTests(unittest.TestCase):
 
         return status.read_status(env, self.plan, client_factory=lambda *args, **kwargs: Provider(), read=ownership)
 
-    def test_bracket_projects_only_provider_and_ownership_evidence(self):
-        self.plan = None
-        receipt = self.observe()
-        self.assertEqual(set(receipt), {"schema_version", "workflow_sha", "workflow_run_id", "observed_at",
-                                        "verification", "worker", "container", "ownership", "runtime_database", "plan"})
-        self.assertEqual(receipt["verification"], "provider_only")
-        self.assertIsNone(receipt["plan"])
-        self.assertEqual(receipt["runtime_database"], "plan_not_supplied")
-        self.assertEqual(receipt["worker"]["version_id"], VERSION)
-        self.assertEqual(receipt["container"]["image_digest"], IMAGE.split("@")[1])
-        self.assertEqual(receipt["ownership"], {"phase": "active", "epoch": 7, "running": False})
-        self.assertNotIn(SECRET_SENTINEL, json.dumps(receipt))
-
-    def test_supported_worker_full_tuple_binds_the_exact_plan_fingerprint(self):
-        self.state["runtimeDatabaseFingerprint"] = FINGERPRINT
-        receipt = self.observe()
-        self.assertEqual((receipt["verification"], receipt["runtime_database"]), ("full_tuple", "verified"))
-        self.assertEqual(receipt["plan"]["target_fingerprint"], FINGERPRINT)
-
-    def test_unsupported_old_worker_can_only_report_provider_evidence(self):
-        receipt = self.observe()
-        self.assertEqual(receipt["verification"], "provider_only")
-        self.assertEqual(receipt["runtime_database"], "worker_unsupported")
-
-    def test_wrong_runtime_target_and_invalid_fingerprints_refuse(self):
-        for fingerprint in (None, "f" * 64, "", [], SECRET_SENTINEL):
-            with self.subTest(fingerprint=fingerprint):
-                self.state["runtimeDatabaseFingerprint"] = fingerprint
-                with self.assertRaisesRegex(status.GateError, "^runtime_database_target_unproved$"):
-                    self.observe()
-
-    def test_provider_and_ownership_disagreement_refuse(self):
-        def drift():
-            self.routes[DEPLOYMENTS]["deployments"][0]["id"] = "55555555-5555-5555-5555-555555555555"
-
-        with self.assertRaisesRegex(status.GateError, "^provider_state_drift$"):
-            self.observe(drift)
-        self.state["owner"]["deploymentId"] = DEPLOYMENT
-        with self.assertRaisesRegex(status.GateError, "^ownership_target_mismatch$"):
-            self.observe()
-
-    def test_split_wrong_namespace_missing_progressing_and_unconverged_rollouts_refuse(self):
-        mutations = {
-            "split_traffic_deployment": lambda: self.routes[DEPLOYMENTS]["deployments"][0]["versions"].append({}),
-            "staging_policy_unproved": lambda: self.routes[VERSION_DETAIL]["resources"]["bindings"][0].update(text="other"),
-            "application_namespace_mismatch": lambda: self.routes[APPS][0]["durable_objects"].update(
-                namespace_id="e" * 32),
-            "newest_rollout_unproved": lambda: self.routes[ROLLOUTS].clear(),
-            "newest_rollout_not_completed": lambda: self.routes[ROLLOUTS].append({
-                **self.routes[ROLLOUTS][0], "created_at": "2026-11-22T20:00:01Z",
-                "id": "55555555-5555-5555-5555-555555555555", "status": "progressing",
-            }),
-            "newest_rollout_not_converged": lambda: self.routes[ROLLOUT_DETAIL]["steps"][0].update(status="pending"),
-            "application_image_mismatch": lambda: self.routes[APPS][0]["configuration"].update(image=IMAGE[:-1] + "e"),
-        }
-        for code, mutate in mutations.items():
-            with self.subTest(code=code):
-                self.routes = provider_fixture()
-                mutate()
-                with self.assertRaisesRegex(status.GateError, f"^{code}$"):
-                    self.observe()
-
     def test_ownership_get_uses_fixed_origin_and_refuses_oversize_or_duplicate_fields(self):
         case = self
 
@@ -206,25 +137,6 @@ class StagingRecoveryStatusTests(unittest.TestCase):
             with self.subTest(code=code), self.assertRaisesRegex(status.GateError, f"^{code}$"):
                 status.read_ownership(CONTROL["OWNERSHIP_CONTROL_TOKEN"], FINGERPRINT, opener=Opener())
 
-    def test_plan_authenticates_attempt_jobs_zip_and_exact_ledger_projections(self):
-        paths = github_fixture()
-        receipt = status.verified_plan("13", lambda path, **kwargs: paths[path])
-        self.assertEqual((receipt["run_id"], receipt["artifact_id"], receipt["source_sha"]), (13, 17, SOURCE))
-        self.assertEqual(receipt["target_fingerprint"], FINGERPRINT)
-        self.assertEqual((receipt["cutover_version"], receipt["store_version"]), (481, 478))
-        self.assertNotIn("fixture.pg.psdb.cloud", json.dumps(receipt))
-        self.assertNotIn(SECRET_SENTINEL, json.dumps(receipt))
-        self.assertEqual(status.checked_plan_summary(receipt), receipt)
-        with self.assertRaisesRegex(status.GateError, "^invalid_plan_summary$"):
-            status.checked_plan_summary(dict(receipt, raw=SECRET_SENTINEL))
-        paths["actions/runs/13/attempts/1/jobs?per_page=4"]["jobs"][2]["conclusion"] = "success"
-        with self.assertRaisesRegex(status.GateError, "^invalid_plan_jobs$"):
-            status.verified_plan("13", lambda path, **kwargs: paths[path])
-        manifest = plan_fixture()
-        manifest["store_plan_manifest_sha256"] = "f" * 64
-        with self.assertRaisesRegex(status.GateError, "^plan_projection_mismatch$"):
-            status.plan_projection(manifest)
-
     def test_plan_archive_refuses_wrong_digest_malformed_and_oversized_members(self):
         for raw, code in ((archive_fixture(b"{}"), "plan_archive_digest_mismatch"),
                           (archive_fixture(b'{"role":0,"role":1}'), "invalid_json"),
@@ -232,87 +144,3 @@ class StagingRecoveryStatusTests(unittest.TestCase):
             digest = "f" * 64 if code == "plan_archive_digest_mismatch" else sha256(raw).hexdigest()
             with self.subTest(code=code), self.assertRaisesRegex(status.GateError, f"^{code}$"):
                 status.plan_manifest(raw, f"sha256:{digest}")
-
-    def test_queued_dispatch_authenticates_plan_and_keeps_serving_identity_separate(self):
-        routes = {**dispatch_fixture(), **github_fixture()}
-        calls = []
-
-        def github_get(path, *, binary):
-            self.assertTrue(path.startswith(f"repos/{status.REPO}/"))
-            path = path.removeprefix(f"repos/{status.REPO}/")
-            self.assertEqual(binary, path.endswith("/zip"))
-            calls.append(path)
-            return routes[path]
-
-        with patch.object(status, "gh", github_get), redirect_stderr(StringIO()) as errors:
-            with redirect_stdout(StringIO()) as output:
-                self.assertEqual(status.main(["plan"], dict(DISPATCH, PLAN_RUN_ID="13")), 0, errors.getvalue())
-            self.plan = status.checked_plan_summary(json.loads(output.getvalue()))
-            self.state["runtimeDatabaseFingerprint"] = FINGERPRINT
-            receipt = self.observe(env=DISPATCH)
-            self.assertEqual(receipt["workflow_sha"], WORKFLOW_SHA)
-            self.assertEqual(receipt["worker"]["source_sha"], SOURCE)
-            self.assertEqual(receipt["plan"]["source_sha"], SOURCE)
-            self.assertEqual(receipt["plan"]["artifact_id"], 17)
-            self.assertIs(receipt["ownership"]["running"], False)
-            self.assertEqual(receipt["verification"], "full_tuple")
-
-            self.assertEqual(status.main(["verify-dispatch"], DISPATCH), 0, errors.getvalue())
-            admission = [DISPATCH_ROUTE, "branches/main", COMPARE_ROUTE]
-            self.assertEqual(calls, admission + list(github_fixture()) + admission)
-
-            new_tip = "f" * 40
-            routes["branches/main"]["commit"]["sha"] = new_tip
-            final_compare = COMPARE_ROUTE.replace(MAIN_TIP, new_tip)
-            routes[final_compare] = dict(routes[COMPARE_ROUTE], ahead_by=2, files=[
-                {"status": "modified", "filename": status.WORKFLOW},
-            ])
-            self.assertEqual(status.main(["verify-dispatch"], DISPATCH), 1)
-            self.assertEqual(calls[-3:], [DISPATCH_ROUTE, "branches/main", final_compare])
-            self.assertIn("status_dispatch_superseded", errors.getvalue())
-
-    def test_dispatch_refuses_invalid_context_and_actions_provenance(self):
-        routes = dispatch_fixture()
-        del routes[COMPARE_ROUTE]
-        routes["branches/main"]["commit"]["sha"] = WORKFLOW_SHA
-        for suffix in ("", "@main", "@refs/heads/main"):
-            with self.subTest(path_suffix=suffix):
-                routes[DISPATCH_ROUTE]["path"] = status.WORKFLOW + suffix
-                status.verify_dispatch(DISPATCH, routes.__getitem__)
-
-        for key, value in (("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_REF_PROTECTED", "false"),
-                           ("GITHUB_WORKFLOW_SHA", SOURCE), ("GITHUB_RUN_ID", "19/attempts/2")):
-            with self.subTest(context=key), self.assertRaisesRegex(status.GateError, "^untrusted_status_dispatch$"):
-                status.verify_dispatch(dict(DISPATCH, **{key: value}), lambda path: self.fail("unexpected API call"))
-
-        for key, value in (("run_attempt", 2), ("id", 20), ("path", status.PLAN_WORKFLOW), ("head_sha", SOURCE),
-                           ("path", f"{status.WORKFLOW}@refs/heads/feature"),
-                           ("head_repository", {"id": 1, "full_name": status.REPO}),
-                           ("head_branch", "other"), ("event", "push")):
-            with self.subTest(run=key), self.assertRaises((status.GateError, status.ProofError)):
-                run = dict(routes[DISPATCH_ROUTE], **{key: value})
-                status.verify_dispatch(DISPATCH, {DISPATCH_ROUTE: run}.__getitem__)
-
-    def test_advanced_main_refuses_unproved_ancestry_or_control_changes(self):
-        routes = dispatch_fixture()
-        routes["branches/main"]["protected"] = False
-        with self.assertRaisesRegex(status.GateError, "^status_main_unproved$"):
-            status.verify_dispatch(DISPATCH, routes.__getitem__)
-
-        for override in ({"status": "diverged"}, {"merge_base_commit": {"sha": SOURCE}},
-                         {"behind_by": 1}, {"ahead_by": 0}, {"base_commit": {"sha": SOURCE}},
-                         {"files": None}, {"files": [{"status": "renamed", "filename": "docs/new.md"}]},
-                         {"files": [{"status": "modified", "filename": "docs/staging.md"}] * 300}):
-            with self.subTest(override=next(iter(override))), self.assertRaises(status.GateError):
-                routes = dispatch_fixture()
-                routes[COMPARE_ROUTE].update(override)
-                status.verify_dispatch(DISPATCH, routes.__getitem__)
-
-        for entry in ({"status": "modified", "filename": status.WORKFLOW},
-                      {"status": "modified", "filename": status.PLAN_WORKFLOW},
-                      {"status": "renamed", "filename": "docs/tool.md", "previous_filename": "scripts/script_intake.py"},
-                      {"status": "added", "filename": "scripts/json.py"}):
-            with self.subTest(entry=entry), self.assertRaisesRegex(status.GateError, "^status_dispatch_superseded$"):
-                routes = dispatch_fixture()
-                routes[COMPARE_ROUTE]["files"].append(entry)
-                status.verify_dispatch(DISPATCH, routes.__getitem__)

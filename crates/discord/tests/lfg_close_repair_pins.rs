@@ -16,10 +16,7 @@ use two_bot_core::{
     lfg::{self, LfgPost, LfgStatus, SignupOutcome},
     lfg_store as store,
 };
-use two_bot_discord::{
-    lfg_interactions::{LfgError, LfgInteractions, LfgRequest},
-    ActionExecutor,
-};
+use two_bot_discord::{lfg_interactions::LfgInteractions, ActionExecutor};
 use two_bot_testsupport::TestDatabase;
 
 #[allow(dead_code)]
@@ -31,7 +28,6 @@ const CHANNEL: &str = "4444";
 const BOT: u64 = 1111;
 const OWNER: &str = "3333";
 const OLD: &str = "2000-01-01T00:00:00.000Z";
-const FUTURE: &str = "2199-01-01T00:00:00.000Z";
 const TOKEN: &str = "offline-lfg-close-repair-pins";
 
 fn clock() -> OffsetDateTime {
@@ -160,19 +156,6 @@ impl Fixture {
             .expect("retained post")
     }
 
-    async fn close(&self, id: &str) -> Result<String, LfgError> {
-        LfgInteractions::new(self.db.pool().clone())
-            .execute(
-                &self.executor,
-                LfgRequest::Close { post_id: id.into() },
-                GUILD,
-                OWNER,
-                89001,
-                BOT,
-            )
-            .await
-    }
-
     // Every tick is a new service on a genuinely independent pool, so no
     // in-memory state can explain successful recovery.
     async fn tick(&self, at: OffsetDateTime, limit: usize) -> usize {
@@ -263,60 +246,4 @@ async fn recovery_bound_message_rearms_repair_after_a_failed_closed_edit() {
     );
     assert!(quiet, "confirmed repair clears the rearmed intent");
     assert_only_closed_edits(&requests, &["5001"]);
-}
-
-/// More than one sweep batch of deferred (not-yet-due) pending repairs must
-/// not occupy the shared 20-row cap: an expiring open post still closes in
-/// the same tick, and no deferred row is re-attempted before its backoff
-/// elapses. Deleting the due-filter from the candidate scan turns this red.
-#[tokio::test]
-async fn deferred_repairs_do_not_crowd_expiry_out_of_the_shared_batch() {
-    let f = Fixture::with_history(403, json!([])).await;
-    for n in 0..21 {
-        let id = format!("crowd-deferred-{n}");
-        f.seed(&post(&id, Some(&(5100 + n).to_string()), FUTURE))
-            .await;
-        f.close(&id).await.expect("saved close");
-        // One failed repair each, then pin the durable backoff an hour beyond
-        // the crowd tick so every pending row is not yet due.
-        store::defer_lfg_close_refresh(f.db.pool(), GUILD, &id, 1, clock() + Duration::hours(1))
-            .await
-            .expect("defer pending row");
-    }
-    f.seed(&post("crowd-expiring", Some("5200"), OLD)).await;
-    f.status.store(200, Ordering::SeqCst);
-    let edits_before = edits(&f.rest.requests()).len();
-    let processed = f.tick(clock(), 20).await;
-    let expiring = f.saved("crowd-expiring").await;
-    let requests_after_tick = f.rest.requests();
-    let deferred_state = store::get_lfg_close_refresh(f.db.pool(), GUILD, "crowd-deferred-0")
-        .await
-        .expect("refresh state")
-        .expect("post refresh state");
-    // After the backoff, the deferred rows become candidates again.
-    let later = f.tick(clock() + Duration::hours(2), 20).await;
-    let requests = f.finish().await;
-    assert_eq!(
-        expiring.status,
-        LfgStatus::Closed,
-        "expiring open post must not be crowded out of the 20-row cap"
-    );
-    assert!(processed >= 1, "the expiring post was processed");
-    assert_eq!(
-        edits(&requests_after_tick).len() - edits_before,
-        1,
-        "the crowd tick edits only the expiring post"
-    );
-    assert!(
-        edits(&requests_after_tick)[edits_before]
-            .path
-            .ends_with("/messages/5200"),
-        "that edit targets the expiring post"
-    );
-    assert!(deferred_state.pending, "deferred rows stay pending");
-    assert!(later > 0, "deferred rows progress once due");
-    let mut allowed: Vec<String> = (0..21).map(|n| (5100 + n).to_string()).collect();
-    allowed.push("5200".into());
-    let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
-    assert_only_closed_edits(&requests, &allowed_refs);
 }

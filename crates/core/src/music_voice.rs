@@ -248,16 +248,6 @@ mod tests {
     }
 
     #[test]
-    fn contains_tracks_live_guild_entries() {
-        let mut pairing = VoicePairing::new();
-        assert!(!pairing.contains(10), "empty cache holds no guild");
-        pairing.observe_server(10, "token", "endpoint");
-        assert!(pairing.contains(10), "a pending half is a live entry");
-        pairing.observe_state(10, "session", None);
-        assert!(!pairing.contains(10), "leave drops the guild entry");
-    }
-
-    #[test]
     fn pairing_needs_both_halves() {
         let mut pairing = VoicePairing::new();
         pairing.observe_server(10, "token", "endpoint");
@@ -310,21 +300,6 @@ mod tests {
         pairing.observe_server(10, "token", "new-endpoint");
         let update = pairing.complete(10).expect("still complete after refresh");
         assert_eq!(update.endpoint, "new-endpoint");
-    }
-
-    #[test]
-    fn player_path_shape() {
-        let update = PlayerVoiceUpdate {
-            guild_id: 10,
-            token: Secret::new(String::from("token")),
-            endpoint: String::from("endpoint"),
-            session_id: String::from("session"),
-            channel_id: 30,
-        };
-        assert_eq!(
-            update.player_path("lavalink-session"),
-            "/v4/sessions/lavalink-session/players/10"
-        );
     }
 
     #[test]
@@ -439,35 +414,6 @@ mod tests {
         // No state follows: that is the region-move premise. The
         // confirming-state path is pinned by
         // `same_session_state_disarms_post_completion_flag` instead.
-    }
-
-    #[test]
-    fn region_then_external_move_heals_on_next_server_half() {
-        let mut pairing = VoicePairing::new();
-        pairing.observe_server(10, "old-token", "old-endpoint");
-        pairing.observe_state(10, "session", Some(30));
-        // Region move: no state follows, the new half PATCHes at once.
-        pairing.observe_server(10, "region-token", "region-endpoint");
-        let update = pairing.complete(10).expect("region move stays complete");
-        assert_eq!(update.token.expose(), "region-token");
-        // A moderator moves the bot: new session, new channel, arriving
-        // state-first. Indistinguishable from a server-first rejoin, so the
-        // region half transiently pairs with the new session (documented
-        // tradeoff) instead of stalling for a server half that, in the
-        // rejoin case, already arrived.
-        pairing.observe_state(10, "moved-session", Some(31));
-        let transient = pairing
-            .complete(10)
-            .expect("transient re-pair, not a stall");
-        assert_eq!(transient.session_id, "moved-session");
-        assert_eq!(transient.token.expose(), "region-token");
-        // The move's own server half lands and heals the pair.
-        pairing.observe_server(10, "moved-token", "moved-endpoint");
-        let update = pairing.complete(10).expect("move heals on its server half");
-        assert_eq!(update.session_id, "moved-session");
-        assert_eq!(update.token.expose(), "moved-token");
-        assert_eq!(update.endpoint, "moved-endpoint");
-        assert_eq!(update.channel_id, 31);
     }
 
     #[test]

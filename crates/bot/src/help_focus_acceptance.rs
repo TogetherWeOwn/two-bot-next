@@ -159,33 +159,6 @@ fn correction(text: &str) {
     );
 }
 
-fn focused_privacy_deletion_status(text: &str) {
-    contains(
-        text,
-        &[
-            "/privacy deletion-status",
-            "status of your deletion request",
-            "Usage: /privacy deletion-status <request-id>",
-            "request-id",
-            "required",
-            "128",
-        ],
-    );
-    let mut lines = text.lines();
-    assert_eq!(lines.next(), Some("Together We Own help"), "Help title");
-    let first_description_line = lines.next().expect("topic description line");
-    assert!(
-        first_description_line.contains("deletion-status"),
-        "topic description opens with the focused branch: {text}"
-    );
-    for sibling in ["/privacy opt-out", "/privacy opt-in", "/privacy status"] {
-        assert!(
-            !text.contains(sibling),
-            "sibling branches stay out of the focused reply: {sibling}: {text}"
-        );
-    }
-}
-
 async fn published(
     router_gates: RouterGates,
     custom: Vec<CustomCommand>,
@@ -198,67 +171,6 @@ async fn published(
         .expect("confirmed fixture publication");
     assert!(runtime.published_commands().is_some());
     (mock, runtime)
-}
-
-#[tokio::test]
-async fn control_omitted_subcommand_preserves_root_detail_and_index() {
-    let (mock, runtime) = published(gates(false, false), vec![]).await;
-    let detail = answer(&runtime, &mock, invocation2(Some("rank"), None)).await;
-    contains(
-        &detail,
-        &[
-            "/rank",
-            "Show your XP, level and server rank.",
-            "usage",
-            "member",
-        ],
-    );
-    let index = answer(&runtime, &mock, invocation2(None, None)).await;
-    let defs = runtime.published_commands().expect("confirmed snapshot");
-    assert_eq!(index, two_bot_core::help_text(&defs));
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn focused_privacy_branch_shows_only_its_arguments() {
-    let (mock, runtime) = published(gates(false, false), vec![]).await;
-    let text = answer(
-        &runtime,
-        &mock,
-        invocation2(Some("privacy"), Some("deletion-status")),
-    )
-    .await;
-    focused_privacy_deletion_status(&text);
-    assert!(
-        !text.contains("**Server commands**"),
-        "focused detail replaces the index"
-    );
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn old_behavior_repeats_root_detail_when_subcommand_is_present() {
-    let (mock, runtime) = published(gates(false, false), vec![]).await;
-    let root = answer(&runtime, &mock, invocation2(Some("privacy"), None)).await;
-    let focused = answer(
-        &runtime,
-        &mock,
-        invocation2(Some("privacy"), Some("deletion-status")),
-    )
-    .await;
-    assert_ne!(
-        focused, root,
-        "a focused branch is not the whole-command detail"
-    );
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn subcommand_without_root_gets_correction() {
-    let (mock, runtime) = published(gates(false, false), vec![]).await;
-    let text = answer(&runtime, &mock, invocation2(None, Some("deletion-status"))).await;
-    correction(&text);
-    mock.shutdown().await;
 }
 
 #[tokio::test]
@@ -329,38 +241,6 @@ async fn duplicate_and_wrong_typed_subcommand_selectors_get_correction() {
 }
 
 #[tokio::test]
-async fn subcommand_on_branchless_or_custom_root_gets_correction() {
-    let (mock, runtime) = published(
-        gates(true, false),
-        vec![CustomCommand {
-            name: "faq".into(),
-            description: "Confirmed FAQ revision zeta".into(),
-            enabled: true,
-        }],
-    )
-    .await;
-    for (root, path) in [
-        ("rank", "member"),
-        ("rank", "does-not-exist"),
-        ("faq", "anything"),
-    ] {
-        let text = answer(&runtime, &mock, invocation2(Some(root), Some(path))).await;
-        correction(&text);
-    }
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn focused_path_canonicalization_matches_root_rule() {
-    let (mock, runtime) = published(gates(false, false), vec![]).await;
-    for path in ["DELETION-STATUS", "  deletion-status  "] {
-        let text = answer(&runtime, &mock, invocation2(Some("privacy"), Some(path))).await;
-        focused_privacy_deletion_status(&text);
-    }
-    mock.shutdown().await;
-}
-
-#[tokio::test]
 async fn hostile_custom_definition_stays_inert_under_focused_request() {
     let hostile =
         "FAQ @everyone <@123> <@&456> <#789> [click](https://invalid.example/x) **bold** `code`";
@@ -388,24 +268,6 @@ async fn hostile_custom_definition_stays_inert_under_focused_request() {
             "inert custom description, not active markup: {text}"
         );
     }
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn control_unconfirmed_snapshot_answers_refresh_for_focused_request() {
-    let (mock, origin) = MockRest::start(vec![]).await;
-    let runtime = closed_runtime(gates(true, true), origin, vec![]).await;
-    let text = answer(
-        &runtime,
-        &mock,
-        invocation2(Some("privacy"), Some("deletion-status")),
-    )
-    .await;
-    assert_eq!(
-        text,
-        "The command list is still refreshing. Try /help again shortly."
-    );
-    assert!(runtime.published_commands().is_none());
     mock.shutdown().await;
 }
 

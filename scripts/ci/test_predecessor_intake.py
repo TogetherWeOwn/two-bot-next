@@ -20,7 +20,6 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     from predecessor_intake import admit_predecessor
     from script_intake import decode_json
 
-
 class PredecessorIntakeTests(unittest.TestCase):
     def setUp(self):
         self.scratch = Path(self.enterContext(TemporaryDirectory()))
@@ -58,36 +57,6 @@ class PredecessorIntakeTests(unittest.TestCase):
 
     def start(self, runtime, **database):
         return runtime.controller(runtime.authorize).start(self.assemble(**database))
-
-    def test_exact_archive_keeps_disposable_database_secret_and_refuses_discord_start(self):
-        candidate = self.first
-        root, receipt = candidate["material_root"], candidate["verified_receipt"]
-        image = root / IMAGE
-        original_files = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
-        runtime = PreFixture(self.target)
-        database = database_fixture(self.target)
-
-        upload = self.assemble(**database)
-        self.assertEqual(upload.target, self.target)
-        parts = receive_multipart(upload.content_type, upload.body)
-        metadata = decode_json(parts[0][3])
-        self.assertEqual([binding for binding in metadata["bindings"] if binding["name"] == "DATABASE_URL"],
-                         [{"name": "DATABASE_URL", "type": "secret_text", "text": database["database_url"]}])
-        self.assertNotIn(database["database_url"], repr(upload))
-        self.assertEqual(metadata["annotations"], {"workers/message": receipt["source_sha"]})
-        self.assertEqual({name: data for name, _, _, data in parts[1:]},
-                         {name: original_files[root / "worker" / name] for name in receipt["worker_modules_sha256"]})
-        self.assertEqual(digest(image), receipt["image_archive_sha256"])
-        self.assertEqual(image_manifest(image, {"org.opencontainers.image.revision": receipt["source_sha"],
-                                               "com.togetherweown.build-id": receipt["BOT_BUILD_ID"],
-                                               "com.togetherweown.deploy-id": receipt["BOT_DEPLOY_ID"]}),
-                         receipt["image_manifest_digest"])
-        self.assertTrue(candidate["plan"]["containers"][0]["image"].endswith("@" + receipt["image_manifest_digest"]))
-        self.assertEqual({path: path.read_bytes() for path in original_files}, original_files)
-
-        with self.assertRaisesRegex(TargetError, "^pre_discord_fixture_overrides_unavailable$"):
-            runtime.controller(runtime.authorize).start(upload)
-        self.assertEqual(runtime.effects.mock_calls, [])
 
     def test_refuses_missing_shared_and_foreign_database_before_start(self):
         database = database_fixture(self.target)

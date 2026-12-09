@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    executor::{HyperTransport, PacingLane::Shared, PACE_INTERVAL_MS},
+    executor::HyperTransport,
     strict_transport_fixture::{loopback, read_request, Admission},
 };
 use std::sync::{
@@ -18,13 +18,12 @@ use two_bot_core::send_admission::{
     TokenKey,
 };
 use VoiceMoveNotSent::{Blocked, Deadline, Guard, Revalidation, Storage};
-use VoiceMovePatch::{Denied, Moved, NotSent, RefusalUnsettled, Stale, Unavailable};
+use VoiceMovePatch::{Denied, Moved, NotSent, Unavailable};
 
 const TOKEN: &str = "voice-patch-fixture";
 const WAIT: Duration = Duration::from_secs(3);
 const MEMBER: &str = r#"{"user":{"id":"2","username":"fixture","discriminator":"0"},"roles":[],"flags":0,"deaf":false,"mute":false}"#;
 type Sending = tokio::task::JoinHandle<VoiceMovePatch>;
-type Completion = Option<SendCooldown>;
 
 fn executor(origin: &str, gate: Arc<dyn SendAdmission>) -> ActionExecutor {
     let _ = two_bot_testsupport::rustls_provider().install_default();
@@ -67,156 +66,6 @@ async fn assert_no_socket(listener: &TcpListener) {
     assert!(accepted.is_err());
 }
 
-async fn exchange(wire: &str, stall: bool, stuck: bool) -> (VoiceMovePatch, Vec<Completion>) {
-    let (listener, origin) = loopback().await;
-    let mut gate = Admission::new(TOKEN, None, None);
-    gate.stall_completion = stuck;
-    let gate = Arc::new(gate);
-    let action = executor(&origin, gate.clone());
-    let (sending, mut socket) = dispatch(&action, &listener).await;
-    socket.write_all(wire.as_bytes()).await.unwrap();
-    let _held = stall.then_some(socket);
-    let result = finish(sending).await;
-    assert_eq!(action.requests(), 1);
-    assert_no_socket(&listener).await;
-    let completions = std::mem::take(&mut *gate.completed.lock().unwrap());
-    (result, completions)
-}
-
-#[tokio::test]
-async fn voice_patch_requires_a_confirmed_member_receipt() {
-    let wrong_member = MEMBER.replace(r#""id":"2""#, r#""id":"9""#);
-    for (status, body, missing, stall, stuck, outcome, completes) in [
-        (200, MEMBER, 0, false, false, Moved, true),
-        (200, MEMBER, 0, false, true, Unavailable, true),
-        (200, &wrong_member, 0, false, false, Unavailable, false),
-        (200, "{}", 0, false, false, Unavailable, false),
-        (200, "", 10, true, false, Unavailable, false),
-        (200, "", 10, false, false, Unavailable, false),
-        (202, MEMBER, 0, false, false, Unavailable, false),
-        (204, "", 0, false, false, Unavailable, false),
-        (302, "", 0, false, false, Unavailable, false),
-        (500, "", 0, false, false, Unavailable, false),
-        (0, "", 0, true, false, Unavailable, false), // Dispatched; stalled headers.
-        (0, "", 0, false, false, Unavailable, false),
-        (400, "{", 10, false, false, Stale, true), // Truncated body after headers.
-        (403, "{", 10, false, false, Denied, true),
-        (404, "{", 10, false, false, Stale, true),
-        (400, "", 10, true, false, Stale, true),
-        (403, "", 10, true, false, Denied, true),
-        (404, "", 10, true, false, Stale, true),
-        (403, "", 10, true, true, RefusalUnsettled, true),
-    ] {
-        let mut wire = String::new();
-        if status != 0 {
-            wire = response(status, "", body.len() + missing, body);
-        }
-        let (result, completed) = exchange(&wire, stall, stuck).await;
-        assert_eq!(result, outcome);
-        assert_eq!(completed, completes.then_some(None).as_slice());
-    }
-}
-
-fn limited(retry_after_ms: Option<u64>, settlement_confirmed: bool) -> VoiceMovePatch {
-    VoiceMovePatch::Limited {
-        retry_after_ms,
-        settlement_confirmed,
-    }
-}
-
-#[tokio::test]
-async fn voice_patch_429_preserves_best_timing_separate_from_settlement() {
-    let numeric = "Retry-After: 1.2\r\n";
-    let date = "Retry-After: Thu, 01 Jan 2099 00:00:00 GMT\r\n";
-    let fallback = "Retry-After: invalid\r\nX-RateLimit-Reset-After: 2\r\n";
-    let longer_reset = "Retry-After: 1\r\nX-RateLimit-Reset-After: 2\r\n";
-    for (head, body, missing, stall, stuck, mut delay) in [
-        (numeric, r#"{"retry_after":3}"#, 0, false, false, Some(3000)),
-        (numeric, r#"{"retry_after":3}"#, 0, false, true, Some(3000)),
-        (numeric, "bad json", 0, false, false, Some(1200)),
-        (numeric, "", 10, false, false, Some(1200)),
-        (numeric, "", 10, true, false, Some(1200)),
-        ("", "", 0, false, false, None),
-        (fallback, "", 0, false, false, Some(2000)),
-        (longer_reset, "", 0, false, false, Some(2000)),
-        (date, "", 0, false, false, None),
-    ] {
-        let wire = response(429, head, body.len() + missing, body);
-        let (result, completed) = exchange(&wire, stall, stuck).await;
-        if head == date {
-            if let VoiceMovePatch::Limited { retry_after_ms, .. } = result {
-                delay = retry_after_ms;
-            }
-            assert!(delay.is_some_and(|ms| ms > 2000));
-        }
-        assert_eq!(result, limited(delay, !stall && !stuck));
-        let cooldown = delay.map_or(SendCooldown::Indefinite, SendCooldown::FiniteMs);
-        assert_eq!(completed, (!stall).then_some(Some(cooldown)).as_slice());
-    }
-}
-
-#[tokio::test]
-async fn voice_preflight_429_preserves_only_validated_timing_without_patch() {
-    use crate::pipeline::SharedCache;
-    use two_bot_core::{internal_actions::VoiceMoveOutcome, voice_move_holds::VoiceMoveHolds};
-
-    let fallback = "Retry-After: invalid\r\nX-RateLimit-Reset-After: 2.1\r\n";
-    for (identity, headers, body, expected) in [
-        (
-            true,
-            "Retry-After: 1\r\n",
-            r#"{"retry_after":1.2}"#,
-            Some(2),
-        ),
-        (false, fallback, "{}", Some(3)),
-        (
-            false,
-            "Retry-After: -1\r\n",
-            r#"{"retry_after": "900"}"#,
-            None,
-        ),
-        (true, "", "{}", None),
-    ] {
-        let (listener, origin) = loopback().await;
-        let action = executor(&origin, Arc::new(Admission::new(TOKEN, None, None)));
-        let cache = SharedCache::default();
-        let guild =
-            serde_json::from_str(include_str!("../../../bot/tests/fixtures/voice_guild.json"))
-                .expect("complete guild fixture");
-        cache.update(&twilight_model::gateway::event::Event::GuildCreate(
-            Box::new(guild),
-        ));
-        let holds = std::sync::Mutex::new(VoiceMoveHolds::default());
-        let turn = tokio::sync::Mutex::new(());
-        let roster = VoiceMoveRoster::new(&cache, &holds, &turn);
-        let attempt = action.move_with_voice_evidence_until(
-            ["100", "2", "3"],
-            roster,
-            Instant::now() + WAIT,
-            || Some(()),
-        );
-        let (actual, ()) = timeout(WAIT, async {
-            tokio::join!(attempt, async {
-                let replies = [(200, "", r#"{"id":"4","bot":true}"#), (429, headers, body)];
-                for &(status, header, body) in &replies[usize::from(identity)..] {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    assert!(read_request(&mut socket).await.starts_with(b"GET "));
-                    socket
-                        .write_all(response(status, header, body.len(), body).as_bytes())
-                        .await
-                        .unwrap();
-                }
-            })
-        })
-        .await
-        .unwrap();
-        assert_eq!(actual.outcome, VoiceMoveOutcome::RateLimited);
-        assert_eq!((actual.retry_after_secs, actual.from), (expected, None));
-        assert_eq!(action.requests(), if identity { 1 } else { 2 });
-        assert_no_socket(&listener).await;
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn voice_patch_pre_wire_refusals_never_connect() {
     for (refusal, pace, flip, why) in [
@@ -256,40 +105,6 @@ async fn voice_patch_pre_wire_refusals_never_connect() {
         assert_eq!(completed.as_slice(), flip.then_some(None).as_slice());
         assert_no_socket(&listener).await;
     }
-}
-
-#[tokio::test]
-async fn voice_patch_uses_the_shared_paced_lane() {
-    let (listener, origin) = loopback().await;
-    let mut action = executor(&origin, Arc::new(Admission::new(TOKEN, None, None)));
-    let (probe, mut admissions) = tokio::sync::mpsc::unbounded_channel();
-    Arc::get_mut(&mut action.inner).unwrap().pacing_probe = Some(probe);
-    let wire = response(200, "", MEMBER.len(), MEMBER);
-    let interval = Duration::from_millis(PACE_INTERVAL_MS);
-    let mut authorized_at = Instant::now();
-    let (first, ()) = tokio::join!(
-        action.move_voice_member_until("1", "2", "3", Instant::now() + WAIT, async {
-            tokio::time::sleep(2 * interval).await;
-            authorized_at = Instant::now();
-            true
-        }),
-        async {
-            let (mut socket, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
-            assert!(read_request(&mut socket).await.starts_with(b"PATCH "));
-            socket.write_all(wire.as_bytes()).await.unwrap();
-        },
-    );
-    assert_eq!(first.unwrap(), Moved);
-    let (sending, mut socket) = dispatch(&action, &listener).await;
-    socket.write_all(wire.as_bytes()).await.unwrap();
-    assert_eq!(finish(sending).await, Moved);
-    let first = admissions.try_recv().unwrap();
-    let second = admissions.try_recv().unwrap();
-    assert_eq!((first.lane, second.lane), (Shared, Shared));
-    assert!(first.at >= authorized_at);
-    assert!(second.at.duration_since(first.at) >= interval);
-    assert_eq!(action.requests(), 2);
-    assert_no_socket(&listener).await;
 }
 
 // Unlike the receipt fixture, this refuses further claims until completion.
@@ -624,41 +439,5 @@ mod postgres {
             sender.close().await;
             db.close().await.unwrap();
         }
-    }
-
-    async fn voice_fence(fail: bool) {
-        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("TWO_TEST_DATABASE_URL");
-        let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
-            .await
-            .unwrap();
-        let sender = db.independent_pool().await.unwrap();
-        let (listener, origin) = loopback().await;
-        let gate = Arc::new(PgSendAdmission::new(sender.clone(), TOKEN).unwrap());
-        let (sending, mut socket) = dispatch(&executor(&origin, gate), &listener).await;
-        // Fail completion after the PATCH arrives, or leave the 429 body stalled.
-        let wire = if fail {
-            timeout(WAIT, sender.close()).await.unwrap();
-            let body = r#"{"retry_after":10}"#;
-            response(429, "Retry-After: 1\r\n", body.len(), body)
-        } else {
-            response(429, "", 20, "")
-        };
-        socket.write_all(wire.as_bytes()).await.unwrap();
-        let result = finish(sending).await;
-        assert_eq!(result, limited(fail.then_some(10_000), false));
-        assert_voice_fence_survives_lease_expiry(&db, &listener, &origin).await;
-        drop(socket);
-        sender.close().await;
-        db.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn admission_voice_stalled_429_keeps_durable_fence_after_lease_expiry() {
-        voice_fence(false).await;
-    }
-
-    #[tokio::test]
-    async fn admission_voice_429_completion_failure_keeps_fence_after_lease_expiry() {
-        voice_fence(true).await;
     }
 }

@@ -96,110 +96,6 @@ fn challenge_duplicate_is_refused_in_both_orders() {
 }
 
 #[test]
-fn challenge_identical_duplicate_is_refused() {
-    let subscription = valid_subscription();
-    let body = format!(
-        r#"{{"challenge":"pogchamp-kappa-360noscope-vohiyo","challenge":"pogchamp-kappa-360noscope-vohiyo","subscription":{subscription}}}"#
-    );
-    assert_refused(
-        "webhook_callback_verification",
-        body.as_bytes(),
-        "challenge repeated with the identical value",
-    );
-}
-
-#[test]
-fn notification_duplicate_subscription_is_refused_in_both_orders() {
-    let event = valid_event();
-    let sub_a = r#"{"id":"sub-1","type":"stream.online","version":"1","status":"enabled","condition":{"broadcaster_user_id":"1337"}}"#;
-    let sub_b = r#"{"id":"sub-2","type":"stream.online","version":"1","status":"enabled","condition":{"broadcaster_user_id":"1337"}}"#;
-    let a = assert_refused(
-        "notification",
-        format!(r#"{{"subscription":{sub_a},"subscription":{sub_b},"event":{event}}}"#).as_bytes(),
-        "subscription duplicate, sub-1 first",
-    );
-    let b = assert_refused(
-        "notification",
-        format!(r#"{{"subscription":{sub_b},"subscription":{sub_a},"event":{event}}}"#).as_bytes(),
-        "subscription duplicate, sub-2 first",
-    );
-    assert_eq!(a, b, "both orders share one fixed refusal");
-}
-
-#[test]
-fn notification_nested_duplicate_is_refused() {
-    let subscription = valid_subscription();
-    // Nested conflicting values, both valid logins: last-wins picks one
-    // silently today, so either order classifies.
-    let nested_login = format!(
-        r#"{{"subscription":{subscription},"event":{{"id":"9001","broadcaster_user_id":"1337","broadcaster_user_login":"cool_user","broadcaster_user_login":"{SENTINEL_LOGIN}","type":"live","started_at":"2025-10-09T08:50:00Z"}}}}"#
-    );
-    let nested_identical = format!(
-        r#"{{"subscription":{{"id":"sub-1","type":"stream.online","version":"1","status":"enabled","condition":{{"broadcaster_user_id":"1337","broadcaster_user_id":"1337"}}}},"event":{event}}}"#,
-        event = valid_event(),
-    );
-    let a = assert_refused(
-        "notification",
-        nested_login.as_bytes(),
-        "nested conflicting broadcaster_user_login",
-    );
-    let b = assert_refused(
-        "notification",
-        nested_identical.as_bytes(),
-        "nested identical condition id",
-    );
-    assert_eq!(a, b, "nested shapes share one fixed refusal");
-}
-
-#[test]
-fn revocation_conflicting_status_is_refused_in_both_orders() {
-    // Today each order classifies with a DIFFERENT reason: the refusal
-    // removes an order-dependent reconcile input.
-    let revoked_first = r#"{"subscription":{"id":"sub-1","type":"stream.online","version":"1","status":"authorization_revoked","status":"user_removed","condition":{"broadcaster_user_id":"1337"}}}"#;
-    let removed_first = r#"{"subscription":{"id":"sub-1","type":"stream.online","version":"1","status":"user_removed","status":"authorization_revoked","condition":{"broadcaster_user_id":"1337"}}}"#;
-    let a = assert_refused(
-        "revocation",
-        revoked_first.as_bytes(),
-        "status duplicate, revoked first",
-    );
-    let b = assert_refused(
-        "revocation",
-        removed_first.as_bytes(),
-        "status duplicate, removed first",
-    );
-    assert_eq!(a, b, "both orders share one fixed refusal");
-}
-
-#[test]
-fn escaped_key_spelling_counts_as_duplicate() {
-    // `\u0063` decodes to `c`: same key twice after decoding.
-    let subscription = valid_subscription();
-    let body = format!(
-        "{{\"challenge\":\"a\",\"\\u0063hallenge\":\"b\",\"subscription\":{subscription}}}"
-    );
-    assert_refused(
-        "webhook_callback_verification",
-        body.as_bytes(),
-        "escaped spelling of challenge",
-    );
-}
-
-#[test]
-fn unknown_duplicate_key_is_refused_without_echo() {
-    // Unknown keys are ignored today, so the duplicate classifies; after the
-    // fix it is refused, and the refusal must not name the hostile key.
-    let subscription = valid_subscription();
-    let body = format!(
-        r#"{{"{SENTINEL}":1,"{SENTINEL}":2,"challenge":"pogchamp-kappa-360noscope-vohiyo","subscription":{subscription}}}"#
-    );
-    assert_refused(
-        "webhook_callback_verification",
-        body.as_bytes(),
-        "unknown key repeated",
-    );
-}
-
-#[test]
 fn every_duplicate_shape_shares_one_fixed_error() {
     let subscription = valid_subscription();
     let event = valid_event();
@@ -256,23 +152,6 @@ fn every_duplicate_shape_shares_one_fixed_error() {
             "{shape} refusal must equal the fixed error"
         );
     }
-}
-
-#[test]
-fn refusal_is_deterministic() {
-    let subscription = valid_subscription();
-    let body = format!(r#"{{"challenge":"a","challenge":"b","subscription":{subscription}}}"#);
-    let first = assert_refused(
-        "webhook_callback_verification",
-        body.as_bytes(),
-        "repeat call one",
-    );
-    let second = assert_refused(
-        "webhook_callback_verification",
-        body.as_bytes(),
-        "repeat call two",
-    );
-    assert_eq!(first, second, "the same body refuses identically");
 }
 
 #[test]

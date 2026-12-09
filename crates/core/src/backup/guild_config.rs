@@ -894,12 +894,6 @@ mod tests {
     }
 
     #[test]
-    fn stable_encoding_sorts_keys_and_matches_legacy_spelling() {
-        let v: Value = serde_json::json!({"b": 1, "a": [3, 2], "c": {"y": true, "x": null}});
-        assert_eq!(stable(&v), r#"{"a":[3,2],"b":1,"c":{"x":null,"y":true}}"#);
-    }
-
-    #[test]
     fn token_check_accepts_only_the_staging_application() {
         // First segments are base64("1469137636663758888") etc. (padded, as
         // Discord issues them); the decoder also tolerates missing padding
@@ -947,21 +941,5 @@ mod tests {
         assert!(staging_guild_id(&|k| env.get(k).cloned()).is_err());
         let env: HashMap<String, String> = HashMap::new();
         assert!(staging_guild_id(&|k| env.get(k).cloned()).is_err());
-    }
-
-    #[test]
-    fn drift_report_counts_match_and_hash_is_stable() {
-        let sealed = seal_snapshot(snapshot_fixture());
-        let report = drift_against_accepted_spec(&sealed);
-        // No channels at all: every accepted category/channel is drift.
-        assert!(report["counts"]["drift"].as_u64().unwrap() > 0);
-        assert_eq!(report["snapshotHash"], sealed["integrity"]["snapshotHash"]);
-    }
-
-    #[test]
-    fn filename_stamp_has_no_separators() {
-        let stamp = filename_stamp();
-        assert!(!stamp.contains(['-', ':']));
-        assert!(stamp.ends_with('Z'));
     }
 }

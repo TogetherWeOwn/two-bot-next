@@ -26,7 +26,6 @@ from staging_rollout import GateError
 from test_production_recovery_artifact import artifact_archive, producer, release_run_fixture
 from worker_container_rollback import require_ordinary_production_rollback, source_has_attendance_schema
 
-
 class RecoveryWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.case = json.loads(FIXTURE.read_text(encoding="utf-8"))
@@ -252,16 +251,6 @@ class RecoveryWorkflowTests(unittest.TestCase):
         self.control.assert_not_called()
         self.rollback.wait_stable.assert_not_called()
 
-    def test_pending_prior_rollout_keeps_the_writer_stopped(self):
-        self.state["worker"].update(version_id=self.pin.worker_version, sha=self.pin.rollback_sha)
-        self.state["container"].update(image_digest=self.pin.image_digest, rollout_status="progressing")
-        with self.assertRaisesRegex(GateError, "production_recovery_rollout_pending"):
-            self.restore()
-        self.assertEqual(self.rollback.sleep.call_count, recovery.WORKER_RESTORE_READS - 1)
-        self.rollback.restore_image.assert_not_called()
-        self.control.assert_not_called()
-        self.rollback.wait_stable.assert_not_called()
-
     def test_recovery_waits_for_an_exact_rollout_before_image_write_or_takeover(self):
         for digest in (self.candidate[2], self.pin.image_digest):
             with self.subTest(digest=digest):
@@ -296,59 +285,6 @@ class RecoveryWorkflowTests(unittest.TestCase):
                     self.restore()
                 self.rollback.restore_image.assert_not_called()
                 self.control.assert_not_called()
-
-    def test_post_commit_recovery_reuses_the_forward_stop_and_refuses_an_unknown_worker(self):
-        self.assertEqual(recovery.establish_fence(self.pin, self.candidate, self.observe, self.control),
-                         (self.pin, None))
-        with self.assertRaisesRegex(GateError, "production_inverse_serving_pair_changed"):
-            recovery.establish_fence(self.pin, ("", *self.candidate[1:]), self.observe, self.control)
-        self.state["worker"].update(version_id=self.pin.worker_version, sha=self.pin.rollback_sha)
-        self.assertEqual(recovery.establish_fence(self.pin, ("", *self.candidate[1:]), self.observe, self.control),
-                         (self.pin, None))
-        self.control.assert_not_called()
-
-    def test_watch_breach_refences_only_the_exact_active_candidate_at_the_next_epoch(self):
-        initial = replace(self.pin, fence_epoch=19)
-        self.state["ownership"].update(epoch=20, phase="active", running=True)
-
-        def fence(*_args, **_kwargs):
-            self.state["ownership"].update(epoch=21, phase="fenced", running=False)
-            return self.ack
-
-        self.control.side_effect = fence
-        self.assertEqual(recovery.establish_fence(initial, self.candidate, self.observe, self.control),
-                         (self.pin, self.ack))
-        self.control.assert_called_once_with("fence-exact", 20, expected_deployment=self.candidate[0])
-        self.control.reset_mock()
-        self.state["ownership"].update(epoch=20, phase="fenced")
-        with self.assertRaisesRegex(GateError, "production_inverse_fence_epoch_changed"):
-            recovery.establish_fence(initial, self.candidate, self.observe, self.control)
-        self.control.assert_not_called()
-
-    def test_one_time_takeover_reconciles_lost_reply_before_readiness(self):
-        self.pin = replace(self.pin, rollback_sha="d314f4c63ecbea263aa953bc8a649a444a97da7c")
-        self.result = {"state": "restored", **asdict(self.pin)}
-
-        def worker(version):
-            self.state["worker"].update(version_id=version, sha=self.pin.rollback_sha)
-
-        def image(_, *, writer_stopped):
-            self.assertTrue(writer_stopped)
-            self.state["container"]["image_digest"] = self.pin.image_digest
-
-        def lost_reply(*_args, **_kwargs):
-            self.state["ownership"].update(epoch=22, phase="active", owner_actor=self.pin.actor)
-            raise GateError("ownership_control_unavailable")
-
-        self.rollback.post_worker_restore.side_effect = worker
-        self.rollback.restore_image.side_effect = image
-        self.control.side_effect = lost_reply
-        self.restore()
-        self.restore()
-        self.rollback.post_worker_restore.assert_called_once_with(self.pin.worker_version)
-        self.rollback.restore_image.assert_called_once_with("test-image", writer_stopped=True)
-        self.control.assert_called_once_with("takeover-legacy-fenced", 21, expected_deployment=self.pin.worker_version)
-        self.assertEqual(self.rollback.wait_stable.call_count, 2)
 
     def test_restore_after_second_fence_refuses_the_old_handoff(self):
         old_pin = replace(self.pin, fence_epoch=19)

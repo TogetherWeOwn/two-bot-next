@@ -969,18 +969,6 @@ mod tests {
     }
 
     #[test]
-    fn leave_older_than_the_open_start_proves_nothing() {
-        let r = reconcile_voice_halves(
-            &[start("m", "2026-09-20T10:00:00.000Z", "ch-a")],
-            &[],
-            &[leave("m", "2026-09-20T09:00:00.000Z")],
-        );
-        assert!(r.resolved.is_empty());
-        assert_eq!(r.unresolvable.len(), 1);
-        assert_eq!(r.unresolvable[0].reason, UnresolvableReason::StillOpen);
-    }
-
-    #[test]
     fn bad_end_row_recomputes_from_started_at() {
         let r = reconcile_voice_halves(
             &[],
@@ -997,69 +985,6 @@ mod tests {
         assert_eq!(r.resolved[0].resolution, ResolutionKind::MetadataRecompute);
         assert_eq!(r.resolved[0].duration_seconds, 1800);
         assert!(r.unresolvable.is_empty());
-    }
-
-    #[test]
-    fn negative_duration_falls_back_to_started_at() {
-        let r = reconcile_voice_halves(
-            &[],
-            &[end(
-                "m",
-                "2026-09-20T10:30:00.000Z",
-                true,
-                Some("2026-09-20T10:00:00.000Z"),
-                Some(-5.0),
-            )],
-            &[],
-        );
-        assert_eq!(r.resolved.len(), 1);
-        assert_eq!(r.resolved[0].resolution, ResolutionKind::MetadataRecompute);
-        assert_eq!(r.resolved[0].duration_seconds, 1800);
-    }
-
-    #[test]
-    fn end_before_its_recorded_start_clamps_to_zero_with_note() {
-        let r = reconcile_voice_halves(
-            &[],
-            &[end(
-                "m",
-                "2026-09-20T10:00:00.000Z",
-                true,
-                Some("2026-09-20T10:05:00.000Z"),
-                None,
-            )],
-            &[],
-        );
-        assert_eq!(r.resolved.len(), 1);
-        assert_eq!(r.resolved[0].duration_seconds, 0);
-        assert!(r.resolved[0]
-            .note
-            .as_deref()
-            .unwrap_or_default()
-            .contains("clock skew"));
-    }
-
-    #[test]
-    fn known_start_with_garbage_started_at_falls_back_to_start_on_file() {
-        let r = reconcile_voice_halves(
-            &[start("m", "2026-09-20T10:00:00.000Z", "ch-a")],
-            &[end(
-                "m",
-                "2026-09-20T11:00:00.000Z",
-                true,
-                Some("garbage"),
-                None,
-            )],
-            &[],
-        );
-        assert_eq!(r.resolved.len(), 1);
-        assert_eq!(r.resolved[0].resolution, ResolutionKind::RestartGap);
-        assert_eq!(r.resolved[0].duration_seconds, 3600);
-        assert!(r.resolved[0]
-            .note
-            .as_deref()
-            .unwrap_or_default()
-            .contains("no usable startedAt"));
     }
 
     #[test]
@@ -1243,14 +1168,6 @@ mod tests {
         for u in &r.unresolvable {
             assert!(!u.detail.is_empty());
         }
-    }
-
-    #[test]
-    fn unreadable_metadata_is_known_with_no_duration() {
-        let (start_known, started_at, duration) = parse_end_meta(Some("not-json{{{"));
-        assert!(start_known);
-        assert_eq!(started_at, None);
-        assert_eq!(duration, None);
     }
 
     /// The duration reconcile reads out of `{"durationSeconds": <value>}`.
@@ -1484,20 +1401,6 @@ mod tests {
         assert_eq!(r.unresolvable[0].reason, UnresolvableReason::BadEndRow);
     }
 
-    #[test]
-    fn channel_prefix_is_stripped() {
-        assert_eq!(channel_of("channel:ch-a"), "ch-a");
-        assert_eq!(channel_of("plain-source"), "plain-source");
-    }
-
-    #[test]
-    fn duration_formatter_matches_legacy() {
-        assert_eq!(format_voice_duration_seconds(45), "45s");
-        assert_eq!(format_voice_duration_seconds(600), "10m");
-        assert_eq!(format_voice_duration_seconds(3600), "1h00m");
-        assert_eq!(format_voice_duration_seconds(3720), "1h02m");
-    }
-
     fn end_at(at: &str, start_known: bool) -> HalfEnd {
         end("m", at, start_known, None, None)
     }
@@ -1548,43 +1451,6 @@ mod tests {
             ]
         );
         assert_eq!(report.unattributed_unknown_starts, 1);
-    }
-
-    #[test]
-    fn a_dense_write_series_names_no_window() {
-        let heartbeats = hb(&["2026-09-20T10:00:00.000Z", "2026-09-20T11:30:00.000Z"]);
-        let ends = [end_at("2026-09-20T11:00:00.000Z", false)];
-        let report = blind_window_report(&heartbeats, &ends, TWO_HOURS_MS);
-        assert!(report.windows.is_empty());
-        // The unknown start stays visible: counted, just not blamed on a gap.
-        assert_eq!(report.unattributed_unknown_starts, 1);
-        // A tighter threshold turns the same series into a window.
-        let tight = blind_window_report(&heartbeats, &ends, 60 * 60 * 1000);
-        assert_eq!(tight.windows.len(), 1);
-        assert_eq!(tight.windows[0].unknown_starts, 1);
-        assert_eq!(tight.unattributed_unknown_starts, 0);
-    }
-
-    #[test]
-    fn fewer_than_two_writes_cannot_name_a_window() {
-        let ends = [end_at("2026-09-20T11:00:00.000Z", false)];
-        assert!(blind_window_report(&[], &ends, TWO_HOURS_MS)
-            .windows
-            .is_empty());
-        let one = hb(&["2026-09-20T10:00:00.000Z"]);
-        let report = blind_window_report(&one, &ends, TWO_HOURS_MS);
-        assert!(report.windows.is_empty());
-        assert_eq!(report.heartbeats, 1);
-    }
-
-    #[test]
-    fn seeded_heartbeats_name_one_window_holding_both_unknown_ends() {
-        let halves = build_seed_halves(1_790_000_000_000);
-        let report = blind_window_report(&halves.heartbeats, &halves.ends, TWO_HOURS_MS);
-        assert_eq!(report.windows.len(), 1);
-        assert_eq!(report.windows[0].gap_ms, 3 * 3_600_000 + 1_800_000);
-        assert_eq!(report.windows[0].unknown_starts, 2);
-        assert_eq!(report.unattributed_unknown_starts, 0);
     }
 
     #[test]

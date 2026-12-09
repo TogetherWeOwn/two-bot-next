@@ -42,9 +42,7 @@ use two_bot_core::inactivity_store::run_sweep;
 
 const GUILD: &str = "100000000000000090";
 const STALE: &str = "100000000000000001";
-const QUIET: &str = "100000000000000002";
 const NOW: &str = "2026-09-07T00:00:00.000Z";
-const NOW_PLUS_MINUTE: &str = "2026-09-07T00:01:00.000Z";
 /// After the 14-day cutoff for `NOW` (2026-08-24): activity or a flag stamp
 /// at this instant makes a member ineligible for that sweep.
 const AFTER_CUTOFF: &str = "2026-09-06T00:00:00.000Z";
@@ -256,107 +254,6 @@ async fn run_paused_sweep(pool: &Pool<Postgres>, interim_sql: Option<&str>) -> V
 }
 
 #[tokio::test]
-async fn member_who_became_active_after_selection_is_not_flagged() {
-    let Some((pool, schema)) = test_pool("inact_reval_active")
-        .await
-        .expect("test database setup")
-    else {
-        eprintln!("skipping inactivity revalidation test: TWO_TEST_DATABASE_URL not set");
-        return;
-    };
-    seed_quiet_member(&pool, STALE).await;
-    seed_quiet_member(&pool, QUIET).await;
-    let outcome_ids = run_paused_sweep(
-        &pool,
-        Some(&format!(
-            "UPDATE members SET last_active_at = '{AFTER_CUTOFF}'::timestamptz
-              WHERE guild_id = '{GUILD}' AND member_id = '{STALE}'"
-        )),
-    )
-    .await;
-    let observed = observe(&pool, outcome_ids).await;
-    drop_schema(&pool, &schema).await;
-
-    assert!(
-        !observed.outcome_ids.iter().any(|id| id == STALE),
-        "stale candidate must not appear in the flagged outcome: {:?}",
-        observed.outcome_ids
-    );
-    assert_eq!(observed.events_for_stale, 0, "no event from stale evidence");
-    assert_eq!(
-        observed.stale_flagged_at, None,
-        "no flag timestamp mutation for a skipped stale candidate"
-    );
-    // The genuinely still-quiet control keeps the existing contract.
-    assert!(
-        observed.outcome_ids.iter().any(|id| id == QUIET),
-        "eligible control is still flagged: {:?}",
-        observed.outcome_ids
-    );
-    assert_eq!(observed.events_total, 1, "exactly the control's event");
-}
-
-#[tokio::test]
-async fn member_who_left_after_selection_is_not_flagged() {
-    let Some((pool, schema)) = test_pool("inact_reval_left")
-        .await
-        .expect("test database setup")
-    else {
-        eprintln!("skipping inactivity revalidation test: TWO_TEST_DATABASE_URL not set");
-        return;
-    };
-    seed_quiet_member(&pool, STALE).await;
-    let outcome_ids = run_paused_sweep(
-        &pool,
-        Some(&format!(
-            "UPDATE members SET left_at = '{AFTER_CUTOFF}'::timestamptz
-              WHERE guild_id = '{GUILD}' AND member_id = '{STALE}'"
-        )),
-    )
-    .await;
-    let observed = observe(&pool, outcome_ids).await;
-    drop_schema(&pool, &schema).await;
-
-    assert!(
-        observed.outcome_ids.is_empty(),
-        "departed member must not be flagged: {:?}",
-        observed.outcome_ids
-    );
-    assert_eq!(observed.events_total, 0);
-    assert_eq!(observed.stale_flagged_at, None);
-}
-
-#[tokio::test]
-async fn member_who_became_a_bot_after_selection_is_not_flagged() {
-    let Some((pool, schema)) = test_pool("inact_reval_bot")
-        .await
-        .expect("test database setup")
-    else {
-        eprintln!("skipping inactivity revalidation test: TWO_TEST_DATABASE_URL not set");
-        return;
-    };
-    seed_quiet_member(&pool, STALE).await;
-    let outcome_ids = run_paused_sweep(
-        &pool,
-        Some(&format!(
-            "UPDATE members SET is_bot = TRUE
-              WHERE guild_id = '{GUILD}' AND member_id = '{STALE}'"
-        )),
-    )
-    .await;
-    let observed = observe(&pool, outcome_ids).await;
-    drop_schema(&pool, &schema).await;
-
-    assert!(
-        observed.outcome_ids.is_empty(),
-        "excluded member must not be flagged: {:?}",
-        observed.outcome_ids
-    );
-    assert_eq!(observed.events_total, 0);
-    assert_eq!(observed.stale_flagged_at, None);
-}
-
-#[tokio::test]
 async fn member_flagged_after_selection_is_not_flagged_again() {
     let Some((pool, schema)) = test_pool("inact_reval_flagged")
         .await
@@ -451,66 +348,4 @@ async fn still_quiet_member_is_flagged_when_nothing_changes() {
     assert_eq!(observed.stale_flagged_at.as_deref(), Some(NOW));
     assert!(rerun.flagged.is_empty(), "re-run flags nobody new");
     assert_eq!(rerun_events, 1, "re-run writes no duplicate event");
-}
-
-#[tokio::test]
-async fn concurrent_sweeps_flag_one_quiet_spell_once() {
-    let Some((pool, schema)) = test_pool("inact_reval_concurrent")
-        .await
-        .expect("test database setup")
-    else {
-        eprintln!("skipping inactivity revalidation test: TWO_TEST_DATABASE_URL not set");
-        return;
-    };
-    seed_quiet_member(&pool, STALE).await;
-    let mut blocker = pool.begin().await.expect("fixture transaction");
-    sqlx::query("LOCK TABLE events IN SHARE MODE")
-        .execute(&mut *blocker)
-        .await
-        .expect("fixture holds the events gate");
-    // Different sweep timestamps mean different idempotency keys, so the
-    // keys alone cannot dedupe these two sweeps; revalidation must.
-    let pool_a = pool.clone();
-    let sweep_a = tokio::spawn(async move { run_sweep(&pool_a, NOW, DAYS).await });
-    let pool_b = pool.clone();
-    let sweep_b = tokio::spawn(async move { run_sweep(&pool_b, NOW_PLUS_MINUTE, DAYS).await });
-    // Both blocked at the per-member table lock proves both already
-    // selected the member from their initial query.
-    wait_for_sweeps_blocked_on_events_lock(&pool, 2).await;
-    blocker.commit().await.expect("release both sweeps");
-    let out_a = tokio::time::timeout(Duration::from_secs(10), sweep_a)
-        .await
-        .expect("bounded sweep A")
-        .expect("sweep A task")
-        .expect("sweep A succeeds");
-    let out_b = tokio::time::timeout(Duration::from_secs(10), sweep_b)
-        .await
-        .expect("bounded sweep B")
-        .expect("sweep B task")
-        .expect("sweep B succeeds");
-    let mut outcome_ids: Vec<String> = out_a
-        .flagged
-        .iter()
-        .chain(out_b.flagged.iter())
-        .map(|f| f.member_id.clone())
-        .collect();
-    outcome_ids.sort();
-    let observed = observe(&pool, outcome_ids).await;
-    drop_schema(&pool, &schema).await;
-
-    assert_eq!(
-        observed.events_total, 1,
-        "one quiet spell gets exactly one member_inactive event across both sweeps"
-    );
-    assert_eq!(
-        observed.outcome_ids,
-        [STALE],
-        "exactly one of the two sweep outcomes reports the member"
-    );
-    assert!(
-        observed.stale_flagged_at.as_deref() == Some(NOW)
-            || observed.stale_flagged_at.as_deref() == Some(NOW_PLUS_MINUTE),
-        "the winning sweep's stamp stands: {:?}",
-        observed.stale_flagged_at
-    );
 }

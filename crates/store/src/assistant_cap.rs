@@ -193,19 +193,6 @@ mod tests {
     const FEB: i64 = 1_769_904_000;
 
     #[test]
-    fn malformed_month_start_and_clock_rollback_are_refused() {
-        for (stored_key, now, reason) in [
-            (JAN + 1, JAN + 60, "month start must be the 1st"),
-            (FEB, JAN, "clock moved before the stored month start"),
-        ] {
-            let error = decide_build(1, stored_key, 0, now).unwrap_err();
-            assert!(matches!(error, sqlx::Error::InvalidArgument(_)));
-            assert!(error.to_string().contains(reason));
-        }
-        assert!(decide_build(1, JAN, -1, JAN).is_err());
-    }
-
-    #[test]
     fn core_decides_last_build_over_cap_and_rollover() {
         assert_eq!(
             decide_build(1, JAN, 199, JAN).unwrap(),

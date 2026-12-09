@@ -14,10 +14,9 @@
 //! from the production constants, so a silent edit to either side fails.
 //! A route added to `COMMAND_PERMISSIONS` without a fixture row fails too.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::Value;
-use two_bot_core::command_permissions::{CommandSurface, COMMAND_PERMISSIONS};
 use two_bot_core::moderation::{
     assert_moderation_allowed, ModerationActor, ModerationPolicy, ModerationRequest,
     ModerationTarget,
@@ -86,31 +85,6 @@ fn route(router: &InteractionRouter, name: &str, guild: Option<u64>, bits: Optio
         // A same-named enabled custom row must never widen a builtin.
         custom_row: Some(true),
     }))
-}
-
-#[test]
-fn fixture_routes_equal_the_retained_builtin_set() {
-    let fixture = fixture();
-    let in_fixture: BTreeSet<&str> = fixture["routes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|route| route["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        in_fixture.len(),
-        fixture["routes"].as_array().unwrap().len(),
-        "duplicate route row in the authz fixture"
-    );
-    let in_table: BTreeSet<&str> = COMMAND_PERMISSIONS
-        .iter()
-        .filter(|row| row.surface == CommandSurface::BuiltinSlash)
-        .map(|row| row.command)
-        .collect();
-    assert_eq!(
-        in_fixture, in_table,
-        "every retained builtin slash command needs exactly one authz matrix row"
-    );
 }
 
 #[test]

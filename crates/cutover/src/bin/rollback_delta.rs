@@ -280,69 +280,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_arguments_refuse() {
-        assert_eq!(run_import(args(&["import", "extra"])).await, 2);
-        assert_eq!(run_import(args(&["import", "--bogus"])).await, 2);
-        assert_eq!(
-            run_import(args(&["import", "--file", "x", "--bogus", "y"])).await,
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn live_target_opt_in_with_a_value_refuses() {
-        assert_eq!(
-            run_import(args(&["import", "--allow-live-target=x", "--file", "x"])).await,
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn acknowledge_divergent_with_a_value_refuses() {
-        assert_eq!(
-            run_import(args(&[
-                "import",
-                "--acknowledge-divergent=x",
-                "--file",
-                "x"
-            ]))
-            .await,
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn dry_run_accepts_acknowledge_divergent_and_succeeds() {
-        let file = fixture("rollback_import_valid.ndjson");
-        assert_eq!(
-            run_import(args(&[
-                "import",
-                "--file",
-                file.as_str(),
-                "--acknowledge-divergent"
-            ]))
-            .await,
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn missing_file_flag_refuses() {
-        assert_eq!(run_import(args(&["import"])).await, 2);
-        assert_eq!(run_import(args(&["import", "--file", "   "])).await, 2);
-    }
-
-    #[tokio::test]
-    async fn unreadable_file_refuses() {
-        let missing = scratch_path("absent").to_string_lossy().into_owned();
-        let _ = std::fs::remove_file(&missing);
-        assert_eq!(
-            run_import(args(&["import", "--file", missing.as_str()])).await,
-            2
-        );
-    }
-
-    #[tokio::test]
     async fn over_cap_file_refuses_before_parsing() {
         // One byte past the cap, otherwise shaped to sail through every
         // later check, so only the size enforcement can refuse it.

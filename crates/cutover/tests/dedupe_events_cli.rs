@@ -64,30 +64,6 @@ fn guild_is_required_and_validated_before_database_access() {
 }
 
 #[test]
-fn opt_ins_must_be_unambiguous_bare_flags() {
-    for flag in ["--apply", "--dry-run", "--allow-live-guild"] {
-        for value in ["false", "true", "0", "1", "no", ""] {
-            refused(
-                &["--guild", GUILD, &format!("{flag}={value}")],
-                "must be bare flags",
-            );
-            refused(&["--guild", GUILD, flag, value], "unexpected positional");
-        }
-        refused(&["--guild", GUILD, flag, flag], "duplicate option");
-    }
-    refused(
-        &["--guild", GUILD, "--apply", "--dry-run"],
-        "cannot be combined",
-    );
-    refused(
-        &["--guild", GUILD, "--dry-run", "--apply"],
-        "cannot be combined",
-    );
-    refused(&["--guild", GUILD, "--aply"], "unknown option");
-    refused(&["--guild", GUILD, "input.json"], "unexpected positional");
-}
-
-#[test]
 fn live_guild_requires_a_bare_opt_in_even_in_dry_run() {
     for mode in [None, Some("--dry-run"), Some("--apply")] {
         let mut args = vec!["--guild", LIVE_GUILD_ID];

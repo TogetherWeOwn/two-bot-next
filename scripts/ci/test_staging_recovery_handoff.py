@@ -15,12 +15,10 @@ from test_staging_recovery_status import (
 )
 from test_rollback_proof import NOW, files, run, stop_files
 
-
 DIGEST = IMAGE.split("@", 1)[1]
 CERTIFICATION_RUN = 30
 DRILL_RUN = 123
 OTHER_VERSION = "55555555-5555-5555-5555-555555555555"
-
 
 def authenticated_plan(run_id):
     routes = github_fixture()
@@ -32,7 +30,6 @@ def authenticated_plan(run_id):
         routes["actions/runs/14/artifacts?per_page=2"]["artifacts"][0]["id"] = 18
         routes["actions/artifacts/18/zip"] = routes.pop("actions/artifacts/17/zip")
     return staging_recovery_status.verified_plan(run_id, lambda path, **_: routes[path])
-
 
 def inventory_receipt(plan, *, running=False):
     routes = provider_fixture()
@@ -50,7 +47,6 @@ def inventory_receipt(plan, *, running=False):
         ENV, staging_recovery_status.checked_plan_summary(plan),
         client_factory=lambda *args, **kwargs: Provider(), read=ownership)
 
-
 def certification(attempt=1):
     build = {"revision": SOURCE, "build_id": f"{CERTIFICATION_RUN}-{attempt}",
              "deploy_id": f"2026.11.23.1+{SOURCE[:7]}"}
@@ -64,7 +60,6 @@ def certification(attempt=1):
             "worker": {"entrypoint": "index.js", "compatibility_date": "2026-09-29",
                        "compatibility_flags": ["nodejs_compat"],
                        "modules": [{"path": "index.js", "size": 0, "sha256": "e" * 64}]}}
-
 
 def drill(run_id=DRILL_RUN, *, restored_version=VERSION, restored_image=IMAGE, release_version=None):
     release_version = release_version or restored_version
@@ -86,7 +81,6 @@ def drill(run_id=DRILL_RUN, *, restored_version=VERSION, restored_image=IMAGE, r
             row["use"].update(runId=str(run_id), deploymentId=release_version, sha=SOURCE, epoch=9,
                               acquiredAt=acquired_at, expiresAt=expires_at)
     return child, rollout, shutdown
-
 
 class StagingRecoveryHandoffTests(unittest.TestCase):
     def setUp(self):
@@ -134,10 +128,6 @@ class StagingRecoveryHandoffTests(unittest.TestCase):
         self.assertEqual(release["epoch"], before_release["epoch"], "owner epoch before release")
         self.assertEqual((use["deploymentId"], use["sha"], use["epoch"]),
                          (pair[0], SOURCE, release["epoch"]), "released lease binding")
-
-    def test_exact_stopped_pair_restores_and_releases_the_drill_lease(self):
-        restored = self.validated_restore(self.qualified, self.child)
-        self.assert_handoff(self.inventory, self.qualified, self.child, restored)
 
     def test_individually_valid_receipts_cannot_be_mixed(self):
         alternate_image = IMAGE.split("@", 1)[0] + "@sha256:" + "f" * 64

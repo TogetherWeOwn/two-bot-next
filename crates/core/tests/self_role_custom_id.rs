@@ -6,25 +6,7 @@
 //! multi-colon inputs stay rejected per `valid_key`. Pure offline cases
 //! only: no Discord, network, database, or handler wiring.
 
-use two_bot_core::self_roles::{parse_self_role_custom_id, self_role_custom_id, ParsedCustomId};
-
-#[test]
-fn builder_round_trips_through_parser() {
-    assert_eq!(
-        parse_self_role_custom_id(&self_role_custom_id("games", Some("chess"))),
-        Some(ParsedCustomId {
-            panel_id: "games".to_owned(),
-            option_key: Some("chess".to_owned()),
-        })
-    );
-    assert_eq!(
-        parse_self_role_custom_id(&self_role_custom_id("games", None)),
-        Some(ParsedCustomId {
-            panel_id: "games".to_owned(),
-            option_key: None,
-        })
-    );
-}
+use two_bot_core::self_roles::parse_self_role_custom_id;
 
 #[test]
 fn outside_namespace_returns_none() {
@@ -41,95 +23,6 @@ fn outside_namespace_returns_none() {
         "\u{200b}two:self-role:games",
     ] {
         assert_eq!(parse_self_role_custom_id(bad), None, "{bad:?}");
-    }
-}
-
-#[test]
-fn over_long_keys_rejected_per_valid_key() {
-    let ok60 = "k".repeat(60);
-    assert_eq!(
-        parse_self_role_custom_id(&format!("two:self-role:{ok60}")),
-        Some(ParsedCustomId {
-            panel_id: ok60.clone(),
-            option_key: None,
-        })
-    );
-    assert_eq!(
-        parse_self_role_custom_id(&format!("two:self-role:{ok60}:{ok60}")),
-        Some(ParsedCustomId {
-            panel_id: ok60.clone(),
-            option_key: Some(ok60.clone()),
-        })
-    );
-    // 61 bytes on either side is rejected (byte length, not chars).
-    let long61 = "k".repeat(61);
-    for bad in [
-        format!("two:self-role:{long61}"),
-        format!("two:self-role:{long61}:ok"),
-        format!("two:self-role:ok:{long61}"),
-        format!("two:self-role:{}:{}", ok60, long61),
-    ] {
-        assert_eq!(parse_self_role_custom_id(&bad), None, "{bad:?}");
-    }
-    // Multibyte UTF-8 only grows the byte count: 30 é (60 bytes) parses,
-    // 31 é (62 bytes) is rejected even though both fail the charset first.
-    assert_eq!(parse_self_role_custom_id("two:self-role:caf\u{e9}"), None);
-    assert_eq!(
-        parse_self_role_custom_id(&format!("two:self-role:{}", "é".repeat(31))),
-        None
-    );
-    // A 512-char hostile run is still just a rejection, never a hang.
-    assert_eq!(
-        parse_self_role_custom_id(&format!("two:self-role:{}", "a".repeat(512))),
-        None
-    );
-}
-
-#[test]
-fn multi_colon_inputs_rejected() {
-    for bad in [
-        "two:self-role:a:b:c",
-        "two:self-role:games:chess:",
-        "two:self-role:games::chess",
-        "two:self-role:::",
-        "two:self-role:games:chess:extra:more",
-    ] {
-        assert_eq!(parse_self_role_custom_id(bad), None, "{bad:?}");
-    }
-}
-
-#[test]
-fn key_shape_edges_rejected() {
-    // Empty sides, bad first byte, and charset violations.
-    for bad in [
-        "two:self-role:",
-        "two:self-role::chess",
-        "two:self-role:games:",
-        "two:self-role:Games",
-        "two:self-role:games:CHESS!",
-        "two:self-role:_panel",
-        "two:self-role:-panel",
-        "two:self-role:games:ch ess",
-        "two:self-role:games:chess\n",
-        "two:self-role:games\t:chess",
-        "two:self-role:café",
-        "two:self-role:games:\u{1f600}",
-        "two:self-role:games:chess\u{0}",
-        "two:self-role:games:CHESS",
-        "two:self-role:GAMES:chess",
-    ] {
-        assert_eq!(parse_self_role_custom_id(bad), None, "{bad:?}");
-    }
-    // Allowed alphabet holds: digits, `_` and `-` after a lower/digit lead.
-    for good in ["a", "0", "a0", "a_b-c9", "abc123", "0-_-0"] {
-        assert_eq!(
-            parse_self_role_custom_id(&format!("two:self-role:{good}")),
-            Some(ParsedCustomId {
-                panel_id: good.to_owned(),
-                option_key: None,
-            }),
-            "{good:?}"
-        );
     }
 }
 

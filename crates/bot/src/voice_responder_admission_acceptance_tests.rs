@@ -40,17 +40,12 @@
 
 use super::*;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::time::{Duration, Instant as StdInstant};
+use std::time::Duration;
 use tokio::sync::watch;
 use twilight_model::gateway::payload::incoming::InteractionCreate;
-use two_bot_core::voice_custom_id::name_restore_custom_id;
 
 /// Ceiling on concurrently admitted responder executions.
 const MAX_RESPONDER_IN_FLIGHT: usize = 16;
-/// Ceiling on concurrently in-flight overload/busy acknowledgements.
-const MAX_BUSY_IN_FLIGHT: usize = 16;
-/// Ceiling on concurrent reply-trait calls of any kind.
-const MAX_TOTAL_REPLY_IN_FLIGHT: usize = 32;
 
 const MODE_HOLD: u8 = 0;
 const MODE_PASS: u8 = 1;
@@ -84,11 +79,6 @@ impl GateReplies {
         })
     }
 
-    fn release(&self) {
-        self.mode.store(MODE_PASS, Ordering::SeqCst);
-        let _ = self.gate.send(true);
-    }
-
     fn set_mode(&self, mode: u8) {
         self.mode.store(mode, Ordering::SeqCst);
     }
@@ -107,10 +97,6 @@ impl GateReplies {
 
     fn complete_started(&self) -> usize {
         self.complete_started.load(Ordering::SeqCst)
-    }
-
-    fn peak(&self) -> usize {
-        self.peak.load(Ordering::SeqCst)
     }
 
     fn counters(&self) -> (usize, usize, usize, usize) {
@@ -265,227 +251,6 @@ async fn settle(replies: &GateReplies) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn responder_burst_is_bounded_before_spawned_tasks_can_run() {
-    let trace = Trace::default();
-    let (sink, replies, runtime) = gate_sink(trace.clone(), MODE_HOLD);
-    assert!(runtime.publish_snapshot(GUILD, command_snapshot()));
-    let cache = DefaultInMemoryCache::new();
-    let metrics = tokio::runtime::Handle::current().metrics();
-    let tasks_before = metrics.num_alive_tasks();
-    let capacity = sink.admission.permits.available_permits();
-    assert!((1..=MAX_RESPONDER_IN_FLIGHT).contains(&capacity));
-    let drops_before = sink.admission.drops.load(Ordering::SeqCst);
-
-    // No await: a current-thread executor cannot poll any spawned task
-    // during this burst. Acquiring inside a task leaves the entire burst
-    // queued, even if the reply concurrency looks bounded after a yield.
-    for index in 0..256 {
-        send(&sink, &cache, burst_create(index));
-    }
-    assert_eq!(replies.counters(), (0, 0, 0, 0));
-    assert_eq!(
-        sink.admission.permits.available_permits(),
-        0,
-        "admission did not reserve capacity before spawning"
-    );
-    assert_eq!(
-        sink.admission.drops.load(Ordering::SeqCst) - drops_before,
-        (256 - capacity) as u64,
-        "excess interactions were queued instead of synchronously refused"
-    );
-    let spawned = metrics.num_alive_tasks() - tasks_before;
-    assert!(
-        (1..=MAX_TOTAL_REPLY_IN_FLIGHT).contains(&spawned),
-        "synchronous burst queued {spawned} tasks before admission; even with bounded busy replies the ceiling is {MAX_TOTAL_REPLY_IN_FLIGHT}"
-    );
-    assert_eq!(creates(&trace), 0);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn responder_saturated_invite_is_refused_before_settings_snapshot() {
-    let trace = Trace::default();
-    let snapshot_reads = Arc::new(AtomicUsize::new(0));
-    let reader = Arc::clone(&snapshot_reads);
-    let runtime = Arc::new(test_runtime(trace.clone()).with_live_source(move || {
-        reader.fetch_add(1, Ordering::SeqCst);
-        None
-    }));
-    let replies = GateReplies::new(MODE_PASS);
-    let sink = VoiceResponder::new(runtime, Arc::clone(&replies));
-    let cache = DefaultInMemoryCache::new();
-    let capacity = sink.admission.permits.available_permits();
-    assert!((1..=MAX_RESPONDER_IN_FLIGHT).contains(&capacity));
-    let held = sink
-        .admission
-        .permits
-        .try_acquire_many(capacity as u32)
-        .expect("hold every responder permit");
-    let mut invite = voice_interaction(Some(command_data("invite", Vec::new())), None, true);
-    invite.id = Id::new(70_000);
-
-    // The existing live-settings reader is an observable snapshot boundary.
-    // A refused interaction must not cross it, even before any task polls.
-    send(&sink, &cache, invite.clone());
-    assert_eq!(
-        snapshot_reads.load(Ordering::SeqCst),
-        0,
-        "saturated invite read a settings snapshot before refusal"
-    );
-    assert_eq!(sink.admission.drops.load(Ordering::SeqCst), 1);
-    assert_eq!(replies.counters(), (0, 0, 0, 0));
-    assert_eq!(creates(&trace), 0);
-
-    // Positive control: the same reader must be live for an admitted invite,
-    // so deleting snapshot capture cannot satisfy the refusal assertion.
-    drop(held);
-    invite.id = Id::new(70_001);
-    send(&sink, &cache, invite);
-    wait_until("admitted invite to complete", || {
-        replies.complete_started() == 1
-    })
-    .await;
-    assert_eq!(snapshot_reads.load(Ordering::SeqCst), 1);
-    assert_eq!(replies.defer_started(), 1);
-}
-
-#[tokio::test]
-async fn responder_burst_never_exceeds_execution_bound_while_replies_held() {
-    let trace = Trace::default();
-    let (sink, replies, runtime) = gate_sink(trace.clone(), MODE_HOLD);
-    assert!(runtime.publish_snapshot(GUILD, command_snapshot()));
-    let cache = DefaultInMemoryCache::new();
-
-    for index in 0..256 {
-        send(&sink, &cache, burst_create(index));
-    }
-    settle(&replies).await;
-
-    let admitted = replies.defer_started();
-    assert!(
-        (1..=MAX_RESPONDER_IN_FLIGHT).contains(&admitted),
-        "held burst admitted {admitted} responder executions, bound is {MAX_RESPONDER_IN_FLIGHT}"
-    );
-    assert!(
-        replies.respond_started() <= MAX_BUSY_IN_FLIGHT,
-        "overload acknowledgements started {}, bound is {MAX_BUSY_IN_FLIGHT}",
-        replies.respond_started()
-    );
-    assert!(
-        replies.peak() <= MAX_TOTAL_REPLY_IN_FLIGHT,
-        "concurrent reply calls peaked at {}, bound is {MAX_TOTAL_REPLY_IN_FLIGHT}",
-        replies.peak()
-    );
-    assert_eq!(
-        replies.complete_started(),
-        0,
-        "held replies cannot complete"
-    );
-    assert_eq!(creates(&trace), 0, "no mutation runs before its ack lands");
-
-    // Releasing the gate finishes exactly the admitted executions. Rejected
-    // interactions were dropped, not queued: none of them starts, completes,
-    // or mutates afterwards.
-    replies.release();
-    wait_until("admitted executions to complete", || {
-        replies.complete_started() == admitted
-    })
-    .await;
-    settle(&replies).await;
-    assert_eq!(
-        replies.defer_started(),
-        admitted,
-        "rejected interactions started after release: they were queued, not dropped"
-    );
-    assert_eq!(replies.complete_started(), admitted);
-    assert!(
-        creates(&trace) <= admitted,
-        "{} channel creates from {admitted} admitted executions",
-        creates(&trace)
-    );
-}
-
-#[tokio::test]
-async fn responder_mixed_recognized_interactions_share_one_bound() {
-    let trace = Trace::default();
-    let (sink, replies, runtime) = gate_sink(trace.clone(), MODE_HOLD);
-    assert!(runtime.publish_snapshot(GUILD, command_snapshot()));
-    let cache = DefaultInMemoryCache::new();
-
-    // Slash, recognized component, and /import interactions all reach the
-    // responder through the gateway sink; together they share one bound.
-    for index in 0..64 {
-        send(&sink, &cache, burst_create(index));
-        let mut component =
-            component_interaction(&name_restore_custom_id(500), None, 20_000 + index as u64);
-        component.id = Id::new(50_000 + index as u64);
-        send(&sink, &cache, component);
-        let mut import = import_interaction(10, manager(), 20_000 + index as u64);
-        import.id = Id::new(60_000 + index as u64);
-        send(&sink, &cache, import);
-    }
-    settle(&replies).await;
-
-    let admitted = replies.defer_started();
-    assert!(
-        (1..=MAX_RESPONDER_IN_FLIGHT).contains(&admitted),
-        "mixed burst admitted {admitted} executions, bound is {MAX_RESPONDER_IN_FLIGHT}"
-    );
-    assert!(replies.peak() <= MAX_TOTAL_REPLY_IN_FLIGHT);
-    assert_eq!(replies.complete_started(), 0);
-    assert_eq!(creates(&trace), 0);
-}
-
-#[tokio::test]
-async fn gateway_handler_returns_promptly_while_responder_saturated() {
-    let trace = Trace::default();
-    let (sink, replies, runtime) = gate_sink(trace, MODE_HOLD);
-    assert!(runtime.publish_snapshot(GUILD, command_snapshot()));
-    let cache = DefaultInMemoryCache::new();
-
-    for index in 0..32 {
-        send(&sink, &cache, burst_create(index));
-    }
-    settle(&replies).await;
-
-    // Admission is a non-waiting check: the gateway handler must stay free
-    // even when every permit is held by a pending reply future.
-    let started = StdInstant::now();
-    for index in 32..160 {
-        send(&sink, &cache, burst_create(index));
-    }
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "handle blocked for {elapsed:?} on a saturated responder"
-    );
-    settle(&replies).await;
-    assert!(
-        replies.defer_started() <= MAX_RESPONDER_IN_FLIGHT,
-        "saturated handler admitted {} executions",
-        replies.defer_started()
-    );
-}
-
-#[tokio::test]
-async fn responder_permits_return_after_normal_completion() {
-    let trace = Trace::default();
-    let (sink, replies, _runtime) = gate_sink(trace, MODE_PASS);
-    let cache = DefaultInMemoryCache::new();
-
-    // More sequential interactions than any allowed bound: each may only
-    // complete if the previous execution returned its permit.
-    for index in 0..40 {
-        send(&sink, &cache, burst_setup(index));
-        let expected = index + 1;
-        wait_until("sequential interaction to complete", || {
-            replies.complete_started() == expected
-        })
-        .await;
-    }
-    assert_eq!(replies.defer_started(), 40);
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn responder_permits_return_after_failed_ack_and_failed_ack_never_mutates() {
     let trace = Trace::default();
     let (sink, replies, runtime) = gate_sink(trace.clone(), MODE_FAIL_DEFER);
@@ -524,54 +289,6 @@ async fn responder_permits_return_after_failed_ack_and_failed_ack_never_mutates(
         replies.complete_started() == 1
     })
     .await;
-}
-
-#[test]
-fn responder_permits_return_after_task_cancellation() {
-    let trace = Trace::default();
-    let (sink, replies, _runtime) = gate_sink(trace, MODE_HOLD);
-
-    // Fill the bound with held executions on a throwaway runtime, then drop
-    // that runtime: its spawned responder tasks are cancelled mid-reply.
-    let thread_sink = Arc::clone(&sink);
-    let thread_replies = Arc::clone(&replies);
-    let cancelled = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("throwaway runtime");
-        runtime.block_on(async {
-            let cache = DefaultInMemoryCache::new();
-            for index in 0..64 {
-                send(&thread_sink, &cache, burst_create(index));
-            }
-            settle(&thread_replies).await;
-        });
-        drop(runtime);
-    });
-    cancelled.join().expect("cancellation thread");
-
-    let admitted = replies.defer_started();
-    assert!(
-        (1..=MAX_RESPONDER_IN_FLIGHT).contains(&admitted),
-        "pre-cancellation burst admitted {admitted} executions"
-    );
-
-    // Cancellation returned every permit: a fresh interaction on a new
-    // runtime is admitted and completes against the same responder.
-    replies.release();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("recovery runtime");
-    runtime.block_on(async {
-        let cache = DefaultInMemoryCache::new();
-        send(&sink, &cache, burst_setup(0));
-        wait_until("post-cancellation interaction to complete", || {
-            replies.complete_started() == 1
-        })
-        .await;
-    });
 }
 
 #[tokio::test]

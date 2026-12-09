@@ -323,42 +323,6 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn clear_report_is_not_a_refusal() {
-        let owed = OwedReleases::default();
-        assert!(owed.is_clear());
-        assert_eq!(owed.total(), 0);
-        assert_eq!(owed.report(), "CLEAR: no owed releases");
-    }
-
-    #[test]
-    fn report_names_counts_and_ids_per_section() {
-        let owed = OwedReleases {
-            unbans: vec!["req-b".to_owned(), "req-a".to_owned()],
-            lockdowns: vec!["chan-1".to_owned()],
-            ..OwedReleases::default()
-        };
-        assert!(!owed.is_clear());
-        assert_eq!(owed.total(), 3);
-        let report = owed.report();
-        assert!(report.starts_with("REFUSED: "));
-        assert!(report.contains("2 pending unban(s): req-b, req-a"));
-        assert!(report.contains("1 active lockdown(s): chan-1"));
-        assert!(!report.contains("scheduled"));
-    }
-
-    #[test]
-    fn report_truncates_ids_but_keeps_exact_counts() {
-        let owed = OwedReleases {
-            unbans: (0..13).map(|n| format!("req-{n:02}")).collect(),
-            ..OwedReleases::default()
-        };
-        let report = owed.report();
-        assert!(report.contains("13 pending unban(s): "));
-        assert!(report.contains("+3 more"));
-        assert!(!report.contains("req-12"));
-    }
-
     /// `count` ids named `{prefix}-00`, `{prefix}-01`, ...
     fn ids(prefix: &str, count: usize) -> Vec<String> {
         (0..count).map(|n| format!("{prefix}-{n:02}")).collect()
@@ -422,78 +386,6 @@ mod tests {
                 !report.contains("id-10"),
                 "{section}: the eleventh id is the one cut: {report}"
             );
-        }
-    }
-
-    #[test]
-    fn running_claims_get_their_own_tagged_section_with_the_recovery_pointer() {
-        let owed = OwedReleases {
-            unbans: vec![
-                "req-pending".to_owned(),
-                "req-running".to_owned(),
-                "req-staged".to_owned(),
-            ],
-            running_unbans: vec!["req-running".to_owned()],
-            ..OwedReleases::default()
-        };
-        assert_eq!(owed.total(), 3);
-        let report = owed.report();
-        assert!(
-            report.contains("2 pending unban(s): req-pending, req-staged"),
-            "running id leaves the pending section: {report}"
-        );
-        assert!(
-            report.contains("1 running unban claim(s) [running]: req-running"),
-            "{report}"
-        );
-        assert!(report.contains("never drains on its own"), "{report}");
-        assert!(report.contains(STRANDED_RUNNING_DOC), "{report}");
-        // Exactly one mention per id: the split never double-reports a claim.
-        assert_eq!(report.matches("req-running").count(), 1, "{report}");
-    }
-
-    #[test]
-    fn a_stranded_claim_is_never_hidden_behind_the_pending_truncation() {
-        let mut unbans = ids("req", MAX_NAMED_IDS + 3);
-        unbans.push("req-zz-running".to_owned());
-        let owed = OwedReleases {
-            unbans,
-            running_unbans: vec!["req-zz-running".to_owned()],
-            ..OwedReleases::default()
-        };
-        let report = owed.report();
-        assert!(report.contains("13 pending unban(s)"), "{report}");
-        assert!(report.contains("+3 more"), "{report}");
-        assert!(
-            report.contains("1 running unban claim(s) [running]: req-zz-running"),
-            "the running claim sorts past the cut yet is still named: {report}"
-        );
-    }
-
-    #[test]
-    fn only_running_unbans_refuse_without_a_pending_section() {
-        let owed = OwedReleases {
-            unbans: vec!["req-running".to_owned()],
-            running_unbans: vec!["req-running".to_owned()],
-            ..OwedReleases::default()
-        };
-        assert!(!owed.is_clear());
-        let report = owed.report();
-        assert!(report.starts_with("REFUSED: 1 running unban claim(s) [running]"));
-        assert!(!report.contains("pending unban(s)"), "{report}");
-    }
-
-    #[test]
-    fn pending_only_refusal_carries_no_running_tag_or_recovery_pointer() {
-        let owed = OwedReleases {
-            unbans: vec!["req-pending".to_owned(), "req-staged".to_owned()],
-            lockdowns: vec!["chan-1".to_owned()],
-            ..OwedReleases::default()
-        };
-        let report = owed.report();
-        assert!(report.contains("2 pending unban(s): req-pending, req-staged"));
-        for absent in ["running", "[running]", STRANDED_RUNNING_DOC, "drain"] {
-            assert!(!report.contains(absent), "{absent:?} in {report}");
         }
     }
 

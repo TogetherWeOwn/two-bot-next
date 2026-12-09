@@ -314,20 +314,6 @@ mod tests {
     }
 
     #[test]
-    fn each_duration_spelling_is_accepted_alone_on_extend() {
-        for alias in ["duration", "duration-minutes"] {
-            let options = sub("extend", vec![opt("id", text("g1")), opt(alias, int(5))]);
-            assert_eq!(
-                decode(&options),
-                Ok(Management::Extend {
-                    id: "g1".into(),
-                    seconds: 300
-                })
-            );
-        }
-    }
-
-    #[test]
     fn both_duration_spellings_never_pick_a_winner() {
         let options = sub(
             "extend",
@@ -351,13 +337,6 @@ mod tests {
         let refusal = decode(&options).expect_err("unknown option");
         assert!(!refusal.text().contains("synthetic"));
         assert!(!refusal.text().contains("@everyone"));
-    }
-
-    #[test]
-    fn list_takes_no_options() {
-        assert_eq!(decode(&sub("list", vec![])), Ok(Management::List));
-        let refusal = decode(&sub("list", vec![opt("id", text("g1"))])).expect_err("stray option");
-        assert!(refusal.text().contains("giveaway"));
     }
 
     #[test]

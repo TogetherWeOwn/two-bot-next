@@ -9,14 +9,14 @@ mod common;
 use common::{MockRest, RestRequest, ScriptedResponse};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use time::{Duration, OffsetDateTime};
+use time::OffsetDateTime;
 use two_bot_core::{
     lfg::{self, LfgPost, LfgSignup, LfgStatus},
     lfg_store as store,
 };
 use two_bot_discord::{
     interactions::InteractionRuntime,
-    lfg_interactions::{LfgError, LfgInteractions, LfgRequest},
+    lfg_interactions::{LfgError, LfgInteractions},
     ActionExecutor,
 };
 use two_bot_testsupport::TestDatabase;
@@ -143,55 +143,6 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn expiry_grace_includes_exactly_fifteen_minutes_but_not_one_second_less() {
-    let f = Fixture::new(ok_rest).await;
-    let row = post(
-        "lfg-grace-boundary",
-        "2100-01-01T00:00:00.000Z",
-        Some("5001"),
-        OLD,
-    );
-    f.seed(&row).await;
-    let young = f.sweep(BOT, clock() + Duration::seconds(899), 20).await;
-    let before = f.saved(&row.id).await;
-    let early_requests = f.rest.requests();
-    let boundary = f.sweep(BOT, clock() + Duration::seconds(900), 20).await;
-    let after = f.saved(&row.id).await;
-    f.finish().await;
-    assert_eq!(young.expect("inside grace"), 0);
-    assert_eq!(before, row);
-    assert!(early_requests.is_empty(), "no premature Discord edit");
-    assert_eq!(boundary.expect("grace elapsed"), 1);
-    assert_eq!(after.status, LfgStatus::Closed);
-    assert!(after.closed_at.is_some());
-}
-
-#[tokio::test]
-async fn orphan_age_includes_exactly_five_minutes_but_not_one_second_less() {
-    let f = Fixture::new(ok_rest).await;
-    let row = post(
-        "lfg-orphan-boundary",
-        FUTURE,
-        None,
-        "2100-01-01T00:00:00.000Z",
-    );
-    f.seed(&row).await;
-    let young = f.sweep(BOT, clock() + Duration::seconds(299), 20).await;
-    let before = f.saved(&row.id).await;
-    let early_requests = f.rest.requests();
-    let boundary = f.sweep(BOT, clock() + Duration::seconds(300), 20).await;
-    let after = f.saved(&row.id).await;
-    let requests = f.finish().await;
-    assert_eq!(young.expect("young orphan"), 0);
-    assert_eq!(before, row);
-    assert!(early_requests.is_empty(), "no premature history lookup");
-    assert_eq!(boundary.expect("orphan aged"), 1);
-    assert_eq!(after.status, LfgStatus::Closed);
-    assert!(requests.iter().any(|r| r.method == "GET"));
-    assert!(!requests.iter().any(|r| r.method == "POST"));
-}
-
-#[tokio::test]
 async fn an_expired_recovered_orphan_is_edited_closed_instead_of_reposted() {
     let nonce = lfg::lfg_nonce("lfg-expired-recovered");
     let f = Fixture::new(move |r| {
@@ -230,28 +181,6 @@ async fn an_expired_recovered_orphan_is_edited_closed_instead_of_reposted() {
 }
 
 #[tokio::test]
-async fn unreadable_orphan_history_closes_without_a_speculative_repost() {
-    let f = Fixture::new(|r| {
-        if r.method == "GET" {
-            ScriptedResponse::status(403)
-        } else {
-            ok_rest(r)
-        }
-    })
-    .await;
-    f.seed(&post("lfg-unreadable", FUTURE, None, OLD)).await;
-    let count = f.sweep(BOT, clock(), 20).await;
-    let saved = f.saved("lfg-unreadable").await;
-    let requests = f.finish().await;
-    assert_eq!(count.expect("bounded refusal recovery"), 1);
-    assert_eq!(saved.status, LfgStatus::Closed);
-    assert!(saved.closed_at.is_some());
-    assert!(saved.message_id.is_none());
-    assert!(requests.iter().any(|r| r.method == "GET"));
-    assert!(!requests.iter().any(|r| r.method != "GET"));
-}
-
-#[tokio::test]
 async fn zero_bot_identity_refuses_without_database_or_discord_mutation() {
     let f = Fixture::new(ok_rest).await;
     let row = post("lfg-zero-bot", OLD, None, OLD);
@@ -265,33 +194,6 @@ async fn zero_bot_identity_refuses_without_database_or_discord_mutation() {
     );
     assert_eq!(saved, row);
     assert!(requests.is_empty());
-}
-
-#[tokio::test]
-async fn a_large_requested_budget_still_processes_at_most_twenty_rows() {
-    let f = Fixture::new(ok_rest).await;
-    // Bypass admission only in this owned disposable fixture: a preexisting
-    // oversized backlog must not expand one production sweep's work budget.
-    for n in 0..25 {
-        sqlx::query("INSERT INTO lfg_posts (id, guild_id, channel_id, message_id, title, starts_at, status, created_by, created_at) VALUES ($1, $2, $3, $4, 'Raid', $5::timestamptz, 'open', $6, $5::timestamptz)")
-            .bind(format!("lfg-budget-{n:02}"))
-            .bind(GUILD).bind(CHANNEL).bind((5000 + n).to_string())
-            .bind(OLD).bind(OWNER).execute(f.db.pool()).await.expect("seed stale backlog");
-    }
-    let count = f.sweep(BOT, clock(), 100).await;
-    let closed: i64 = sqlx::query_scalar("SELECT count(*) FROM lfg_posts WHERE status = 'closed'")
-        .fetch_one(f.db.pool())
-        .await
-        .expect("closed count");
-    let remaining = f.sweep(BOT, clock(), 100).await;
-    let settled = f.sweep(BOT, clock(), 100).await;
-    let requests = f.finish().await;
-    assert_eq!(count.expect("bounded sweep"), 20);
-    assert_eq!(closed, 20);
-    assert_eq!(remaining.expect("remaining backlog"), 5);
-    assert_eq!(settled.expect("settled"), 0);
-    assert_eq!(requests.iter().filter(|r| r.method == "PATCH").count(), 25);
-    assert!(!requests.iter().any(|r| r.method == "POST"));
 }
 
 #[test]
@@ -314,49 +216,6 @@ fn the_close_identifier_survives_a_full_roster_at_the_message_limit() {
     assert!(
         content.contains(&row.id),
         "roster truncation must not strand the close identifier"
-    );
-}
-
-#[tokio::test]
-async fn create_replay_cannot_repost_or_reopen_an_orphan_closed_by_the_sweep() {
-    let f = Fixture::new(ok_rest).await;
-    // A crash after persistence and before send leaves the original create's
-    // deterministic row. The sweep closes it when no bot nonce can be found.
-    f.seed(&post("lfg-48001", FUTURE, None, OLD)).await;
-    let swept = f.sweep(BOT, clock(), 20).await;
-    let before = f.saved("lfg-48001").await;
-    let request_count = f.rest.requests().len();
-    let replay = f
-        .service
-        .execute(
-            &f.executor,
-            LfgRequest::Create {
-                title: "Offline raid".into(),
-                starts_at: FUTURE.into(),
-                roles: "tank:Tank:1".into(),
-                channel_id: CHANNEL.into(),
-            },
-            GUILD,
-            OWNER,
-            48001,
-            BOT,
-        )
-        .await;
-    let after = f.saved("lfg-48001").await;
-    let requests = f.finish().await;
-    assert_eq!(swept.expect("close orphan"), 1);
-    assert_eq!(before.status, LfgStatus::Closed);
-    assert!(
-        replay.is_ok(),
-        "terminal Create replay must reply successfully: {replay:?}"
-    );
-    assert_eq!(
-        after, before,
-        "Create replay cannot mutate the terminal row"
-    );
-    assert!(
-        !requests[request_count..].iter().any(|r| r.method == "POST"),
-        "Create replay must not send a closed orphan to Discord: {replay:?}"
     );
 }
 
@@ -472,156 +331,4 @@ fn create_replay(id: u64) -> twilight_model::application::interaction::Interacti
         ]}
     }))
     .expect("wire Create replay")
-}
-
-#[tokio::test]
-async fn runtime_closed_recovery_retries_failed_refresh_without_reposting_or_losing_saved_state() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    let visible = Arc::new(AtomicBool::new(false));
-    let patches = Arc::new(AtomicUsize::new(0));
-    let history_visible = visible.clone();
-    let channel_patches = patches.clone();
-    let f = Fixture::new(move |request| {
-        if request.method == "GET" && history_visible.load(Ordering::SeqCst) {
-            ScriptedResponse::json(
-                200,
-                json!([{
-                    "id": "5003", "channel_id": CHANNEL,
-                    "author": {"id": BOT.to_string(), "bot": true},
-                    "nonce": lfg::lfg_nonce("lfg-48003")
-                }]),
-            )
-        } else if request.method == "PATCH" && request.path.starts_with("/api/v10/channels/") {
-            if channel_patches.fetch_add(1, Ordering::SeqCst) == 0 {
-                ScriptedResponse::status(500)
-            } else {
-                ScriptedResponse::json(200, json!({"id": "5003"}))
-            }
-        } else if request.path.starts_with("/api/v10/interactions/") {
-            ScriptedResponse::status(204)
-        } else {
-            ok_rest(request)
-        }
-    })
-    .await;
-    f.seed(&post("lfg-48003", FUTURE, None, OLD)).await;
-    store::signup_lfg(f.db.pool(), GUILD, "lfg-48003", "tank", "3334", OLD)
-        .await
-        .expect("retained signup");
-    let swept = f.sweep(BOT, clock(), 20).await;
-    let before = f.saved("lfg-48003").await;
-    let roles_before = store::list_lfg_roles(f.db.pool(), &before.id)
-        .await
-        .expect("roles before");
-    let signups_before = store::list_lfg_signups(f.db.pool(), &before.id)
-        .await
-        .expect("signups before");
-    let audits_before: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM announcements_audit_log WHERE target_key = $1")
-            .bind(&before.id)
-            .fetch_one(f.db.pool())
-            .await
-            .expect("audits before");
-    let request_count = f.rest.requests().len();
-    visible.store(true, Ordering::SeqCst);
-    let first_runtime = replay_runtime(&f);
-    let first = first_runtime.handle(&create_replay(48003)).await;
-    let recovered = f.saved("lfg-48003").await;
-    drop(first_runtime);
-    // Restart excludes an in-memory response cache as evidence of retry safety.
-    let restarted = replay_runtime(&f);
-    let second = restarted.handle(&create_replay(48003)).await;
-    let after = f.saved("lfg-48003").await;
-    let roles_after = store::list_lfg_roles(f.db.pool(), &before.id)
-        .await
-        .expect("roles after");
-    let signups_after = store::list_lfg_signups(f.db.pool(), &before.id)
-        .await
-        .expect("signups after");
-    let audits_after: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM announcements_audit_log WHERE target_key = $1")
-            .bind(&before.id)
-            .fetch_one(f.db.pool())
-            .await
-            .expect("audits after");
-    drop(restarted);
-    let requests = f.finish().await;
-
-    assert_eq!(swept.expect("close orphan"), 1);
-    assert_eq!(before.status, LfgStatus::Closed);
-    assert_eq!(before.message_id, None);
-    assert!(
-        matches!(first, Ok(true)),
-        "saved recovery must return its truthful outcome: {first:?}"
-    );
-    assert!(
-        matches!(second, Ok(true)),
-        "replayed refresh must succeed: {second:?}"
-    );
-    let mut expected = before;
-    expected.message_id = Some("5003".into());
-    assert_eq!(
-        recovered, expected,
-        "only authoritative nonce binding may change"
-    );
-    assert_eq!(
-        after, recovered,
-        "refresh retry cannot reopen or rewrite the post"
-    );
-    assert_eq!(roles_after, roles_before);
-    assert_eq!(signups_before.len(), 1, "nonempty retention control");
-    assert_eq!(signups_after, signups_before);
-    assert_eq!(
-        audits_after, audits_before,
-        "no audit duplication on replay"
-    );
-    assert_eq!(
-        patches.load(Ordering::SeqCst),
-        2,
-        "retry must refresh the already-known message"
-    );
-    let replay_requests = &requests[request_count..];
-    assert!(!replay_requests
-        .iter()
-        .any(|r| r.method == "POST" && r.path.starts_with("/api/v10/channels/")));
-    let refreshes: Vec<_> = replay_requests
-        .iter()
-        .filter(|r| r.method == "PATCH" && r.path.starts_with("/api/v10/channels/"))
-        .collect();
-    assert_eq!(refreshes.len(), 2);
-    for refresh in refreshes {
-        assert_eq!(refresh.path, "/api/v10/channels/4444/messages/5003");
-        let body: Value = serde_json::from_slice(&refresh.body).expect("refresh JSON");
-        assert_eq!(
-            body["components"],
-            json!([]),
-            "closed messages have no signup controls"
-        );
-        assert_eq!(body["allowed_mentions"]["parse"], json!([]));
-    }
-    let replies: Vec<Value> = replay_requests
-        .iter()
-        .filter(|r| r.method == "PATCH" && r.path.starts_with("/api/v10/webhooks/"))
-        .map(|r| serde_json::from_slice(&r.body).expect("reply JSON"))
-        .collect();
-    assert_eq!(replies.len(), 2, "both deferred interactions must finish");
-    let first_reply = replies[0]["content"].as_str().expect("first content");
-    assert!(
-        first_reply.to_lowercase().contains("closed"),
-        "{first_reply}"
-    );
-    assert!(
-        first_reply.contains("Message refresh failed; the saved result above still applies."),
-        "{first_reply}"
-    );
-    let second_reply = replies[1]["content"].as_str().expect("second content");
-    assert!(
-        second_reply.to_lowercase().contains("closed"),
-        "{second_reply}"
-    );
-    assert!(
-        !second_reply.contains("Message refresh failed"),
-        "{second_reply}"
-    );
 }

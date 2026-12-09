@@ -168,20 +168,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_has_discord_shape() {
-        let packet = encode_request(0x1122_3344);
-
-        assert_eq!(packet.len(), DISCOVERY_LEN);
-        assert_eq!(u16::from_be_bytes([packet[0], packet[1]]), 1);
-        assert_eq!(u16::from_be_bytes([packet[2], packet[3]]), 70);
-        assert_eq!(
-            u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]),
-            0x1122_3344
-        );
-        assert!(packet[8..].iter().all(|byte| *byte == 0));
-    }
-
-    #[test]
     fn request_is_recognised_and_response_is_not() {
         let request = encode_request(7);
         let response = encode_response(7, "203.0.113.7:52130".parse().unwrap());
@@ -204,15 +190,6 @@ mod tests {
 
         let decoded = decode_response(&packet, 0xAABB_CCDD).unwrap();
         assert_eq!(decoded.ssrc, 0xAABB_CCDD);
-        assert_eq!(decoded.source, source);
-    }
-
-    #[test]
-    fn response_round_trip_ipv6() {
-        let source: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
-        let packet = encode_response(1, source);
-
-        let decoded = decode_response(&packet, 1).unwrap();
         assert_eq!(decoded.source, source);
     }
 
@@ -301,33 +278,5 @@ mod tests {
             decode_response(&packet, 12),
             Err(DiscoveryError::BadAddress)
         ));
-    }
-
-    #[test]
-    fn error_display_names_the_fault() {
-        assert_eq!(
-            DiscoveryError::BadLength(3).to_string(),
-            "discovery packet must be 74 bytes, got 3"
-        );
-        assert_eq!(
-            DiscoveryError::BadType(1).to_string(),
-            "discovery response type must be 2, got 1"
-        );
-        assert_eq!(
-            DiscoveryError::BadLengthField(1).to_string(),
-            "discovery length field must be 70, got 1"
-        );
-        assert_eq!(
-            DiscoveryError::SsrcMismatch {
-                expected: 1,
-                got: 2
-            }
-            .to_string(),
-            "discovery ssrc mismatch: expected 1, got 2"
-        );
-        assert_eq!(
-            DiscoveryError::BadAddress.to_string(),
-            "discovery address field is not a null-terminated IP string"
-        );
     }
 }

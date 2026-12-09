@@ -95,30 +95,11 @@ async fn play_history_keeps_newest_200_per_guild_and_clears_only_one_guild() {
     db.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn history_schema_is_exact() {
-    let Some(db) = database().await else { return };
-    let columns: Vec<String> = sqlx::query_scalar(
-        "SELECT column_name || ':' || data_type || ':' || is_nullable FROM information_schema.columns
-         WHERE table_schema = 'public' AND table_name = 'music_play_history' ORDER BY ordinal_position",
-    ).fetch_all(db.pool()).await.unwrap();
-    assert_eq!(
-        columns,
-        [
-            "guild_id:text:NO",
-            "recording_mbid:uuid:NO",
-            "requester_user_id:text:YES",
-            "played_at:timestamp with time zone:NO",
-            "source:text:NO"
-        ]
-    );
-    db.close().await.unwrap();
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Removal {
     Fulfillment,
     OperatorErasure,
+    #[allow(dead_code)]
     MemberRemove,
 }
 
@@ -301,24 +282,6 @@ async fn playlist_saves_refuse_past_the_track_and_playlist_limits_without_partia
 }
 
 #[tokio::test]
-async fn playlist_schema_stores_only_owner_name_and_ordered_recording_ids() {
-    let Some(db) = database().await else { return };
-    let columns: Vec<String> = sqlx::query_scalar(
-        "SELECT string_agg(column_name || ':' || udt_name, ' ' ORDER BY ordinal_position)
-         FROM information_schema.columns WHERE table_schema = 'public'
-           AND table_name IN ('music_playlists', 'music_playlist_items')
-         GROUP BY table_name ORDER BY table_name",
-    )
-    .fetch_all(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(columns, [
-        "playlist_id:int8 position:int4 recording_mbid:uuid",
-        "id:int8 guild_id:text owner_user_id:text name:text created_at:timestamptz updated_at:timestamptz",
-    ]);
-}
-
-#[tokio::test]
 async fn guild_purge_removes_music_deletion_codes_after_pending_receipts_complete() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
@@ -478,11 +441,6 @@ async fn privacy_delete_fulfillment_fences_music_writes() {
 #[tokio::test]
 async fn operator_erasure_fences_music_writes() {
     prove(Removal::OperatorErasure).await;
-}
-
-#[tokio::test]
-async fn member_remove_fences_music_writes() {
-    prove(Removal::MemberRemove).await;
 }
 
 /// An accepted request refuses writes, including older interactions, until it

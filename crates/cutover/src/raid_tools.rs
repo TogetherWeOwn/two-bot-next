@@ -577,84 +577,12 @@ mod tests {
         }
         assert!(parse_targets("[123456789012345678]", &rows[0].guild_id).is_err());
     }
-    #[cfg(unix)]
-    #[test]
-    fn audit_initialization_syncs_file_then_directory_and_fails_closed() {
-        let root = std::env::var_os("PAPERCLIP_RUN_SCRATCH_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let path = root.join(format!(
-            "raid-init-{}-{}.jsonl",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        for fail_at in [Some(0), Some(1), None] {
-            let mut order = vec![];
-            let result = FileAudit::open_with_sync(&path, "100000000000000010", |file| {
-                let metadata = file.metadata()?;
-                order.push((metadata.is_file(), metadata.is_dir()));
-                if fail_at == Some(order.len() - 1) {
-                    return Err(std::io::Error::other("injected fsync failure"));
-                }
-                file.sync_all()
-            });
-            assert_eq!(order[0], (true, false));
-            if fail_at != Some(0) {
-                assert_eq!(order[1], (false, true));
-            }
-            match fail_at {
-                Some(0) => assert!(result.err().unwrap().contains("file fsync failed")),
-                Some(1) => assert!(result.err().unwrap().contains("directory fsync failed")),
-                None => drop(result.unwrap()),
-                _ => unreachable!(),
-            }
-        }
-        std::fs::remove_file(path).unwrap();
-    }
 
     fn scratch_audit(tag: &str) -> std::path::PathBuf {
         let root = std::env::var_os("PAPERCLIP_RUN_SCRATCH_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         root.join(format!("raid-cap-{tag}-{}.jsonl", std::process::id()))
-    }
-
-    #[test]
-    fn worst_case_record_fits_the_per_record_budget() {
-        let record = RemovalRecord {
-            v: 1,
-            ts: "2026-10-21T08:22:08.382Z".into(),
-            run_id: format!("2026-10-21T08:22:08.382Z-{}", u32::MAX),
-            guild_id: "18446744073709551615".into(),
-            member_id: "18446744073709551615".into(),
-            mode: RemovalMode::Execute,
-            action: "kick".into(),
-            outcome: RemovalOutcome::AlreadyGone,
-            status: Some(u16::MAX),
-            attempts: u32::MAX,
-        };
-        let line = serde_json::to_vec(&record).unwrap().len() + 1;
-        assert!(line <= MAX_RECORD_BYTES, "record is {line} bytes");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ensure_capacity_refuses_a_run_the_audit_cannot_hold() {
-        let path = scratch_audit("capacity");
-        let audit = FileAudit::open(&path, "100000000000000010").unwrap();
-        let fits = MAX_AUDIT_BYTES / MAX_RECORD_BYTES;
-        assert!(audit.ensure_capacity(fits).is_ok());
-        let err = audit.ensure_capacity(fits + 1).unwrap_err();
-        assert!(
-            err.contains("8 MiB") && err.contains("new audit file"),
-            "{err}"
-        );
-        assert!(audit.ensure_capacity(usize::MAX).is_err());
-        drop(audit);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(unix)]

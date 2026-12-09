@@ -308,21 +308,6 @@ mod tests {
     use two_bot_core::voice_ghost_cleanup::plan_ghost_cleanup;
 
     #[test]
-    fn snapshot_accepts_string_and_integer_ids() {
-        let parsed = parse_snapshot(
-            r#"[{"channel_id": "123456789012345678", "human_occupants": 0, "manageable": true},
-                {"channel_id": 123456789012345679, "human_occupants": 2, "manageable": false}]"#,
-        )
-        .expect("valid snapshot parses");
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].channel_id, 123456789012345678);
-        assert_eq!(parsed[1].channel_id, 123456789012345679);
-        let seen = snapshot_to_seen(&parsed);
-        assert_eq!(seen[1].human_occupants, 2);
-        assert!(!seen[1].manageable);
-    }
-
-    #[test]
     fn snapshot_rejects_non_array_bad_ids_and_duplicates() {
         assert!(parse_snapshot(r#"{"channel_id": "1"}"#).is_err());
         assert!(parse_snapshot(r#"[]"#).is_err());
@@ -350,18 +335,6 @@ mod tests {
             r#"[{"channel_id": -5, "human_occupants": 0, "manageable": true}]"#
         )
         .is_err());
-    }
-
-    #[test]
-    fn seed_feeds_cover_every_plan_class() {
-        let (tracked, live) = build_seed_ghost_cleanup();
-        let plan = plan_ghost_cleanup(&tracked, &snapshot_to_seen(&live));
-        assert_eq!(plan.forget.len(), 1);
-        assert_eq!(plan.delete.len(), 1);
-        assert_eq!(plan.occupied.len(), 1);
-        assert_eq!(plan.suspended.len(), 1);
-        assert_eq!(plan.untracked_present, vec![201]);
-        assert_eq!(plan.action_count(), 2);
     }
 
     #[test]

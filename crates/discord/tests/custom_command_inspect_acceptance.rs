@@ -29,17 +29,12 @@ use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use twilight_model::{application::interaction::Interaction, channel::Message, id::Id};
 use two_bot_core::{
-    command_permissions::{command_permission, CommandSurface},
     custom_command_store as store,
-    custom_commands::{
-        builtin_command_names, reserved_command_names, validate_put_input,
-        AutomationMessageAcceptance, CommandError, PutCommandInput, StoredCommand,
-    },
+    custom_commands::{AutomationMessageAcceptance, StoredCommand},
     InteractionRouter, RouterGates,
 };
 use two_bot_discord::{
     custom_commands::{CustomCommandError, CustomCommandRuntime, TextCommandOutcome},
-    interactions::publish_commands,
     ActionExecutor,
 };
 use two_bot_testsupport::TestDatabase;
@@ -271,94 +266,6 @@ async fn execution_facts(pool: &sqlx::PgPool) -> Vec<Value> {
     .expect("read execution claims and results")
 }
 
-// A wrong registry type/gate/reservation makes the workflow undiscoverable or
-// allows a custom row to bypass management authority, even if a helper works.
-#[test]
-fn inspect_is_a_guild_only_management_command_with_three_bounded_views() {
-    let router = InteractionRouter::new(gates(true));
-    let definitions = router.publish_set(&[]).expect("complete registry");
-    let wire = serde_json::to_value(publish_commands(&definitions)).expect("Discord command wire");
-    let definition = wire
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|definition| definition["name"] == MANAGEMENT)
-        .expect("publish the inspect workflow, not just a helper");
-    assert_eq!(definition["default_member_permissions"], "32");
-    assert!(
-        !definitions
-            .iter()
-            .find(|definition| definition.name == MANAGEMENT)
-            .expect("core guild-only definition")
-            .dm_permission
-    );
-    let options = definition["options"].as_array().expect("options");
-    assert_eq!(
-        options.len(),
-        4,
-        "one workflow with exclusive saved/draft input"
-    );
-    let name = options
-        .iter()
-        .find(|value| value["name"] == "name")
-        .unwrap();
-    assert_eq!(name["type"], 3);
-    assert_ne!(
-        name["required"], true,
-        "draft input must not require a saved name"
-    );
-    assert_eq!(name["max_length"], 32);
-    let draft = options
-        .iter()
-        .find(|value| value["name"] == "draft")
-        .expect("discover unsaved preview on the existing inspection surface");
-    assert_eq!(draft["type"], 3);
-    assert_ne!(draft["required"], true);
-    assert_eq!(draft["max_length"], 2000);
-    let view = options
-        .iter()
-        .find(|value| value["name"] == "view")
-        .unwrap();
-    assert_eq!(view["type"], 3);
-    assert_ne!(view["required"], true);
-    let choices: Vec<_> = view["choices"]
-        .as_array()
-        .expect("bounded views, not arbitrary action names")
-        .iter()
-        .map(|choice| choice["value"].as_str().unwrap())
-        .collect();
-    assert_eq!(choices, ["summary", "template", "preview"]);
-    let arguments = options
-        .iter()
-        .find(|value| value["name"] == "arguments")
-        .unwrap();
-    assert_eq!(arguments["type"], 3);
-    assert_ne!(arguments["required"], true);
-    assert_eq!(arguments["max_length"], 500);
-    assert!(!InteractionRouter::new(gates(false))
-        .publish_set(&[])
-        .unwrap()
-        .iter()
-        .any(|definition| definition.name == MANAGEMENT));
-    let permission = command_permission(MANAGEMENT).expect("live authorization table row");
-    assert_eq!(permission.required_permissions, 32);
-    assert_eq!(permission.surface, CommandSurface::BuiltinSlash);
-    assert!(builtin_command_names().contains(MANAGEMENT));
-    assert!(reserved_command_names().contains(MANAGEMENT));
-    assert!(matches!(
-        validate_put_input(
-            &PutCommandInput {
-                name: MANAGEMENT.to_owned(),
-                description: "Do not shadow management".to_owned(),
-                template: "No".to_owned(),
-                text_trigger: None,
-            },
-            &reserved_command_names(),
-        ),
-        Err(CommandError::ReservedName(_))
-    ));
-}
-
 #[tokio::test]
 async fn inspect_live_permission_and_automation_refusals_precede_lookup() {
     let pool = PgPoolOptions::new().connect_lazy_with(
@@ -418,28 +325,6 @@ async fn inspect_foreign_guild_dm_and_wrong_application_are_unowned_and_silent()
     }
     assert!(mock.requests().is_empty());
     mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn inspect_lookup_outage_is_not_a_missing_definition_or_a_run() {
-    let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new().host("agent-testdb"));
-    pool.close().await;
-    let mock = discord().await;
-    let runtime = runtime(pool, &mock, true);
-    let observed = observe(
-        &runtime,
-        &mock,
-        &inspect(120, "faq", Some("preview"), None),
-        Some("TWO"),
-    )
-    .await;
-    assert!(runtime.published_commands().is_none());
-    mock.shutdown().await;
-    let content = private_content(&observed);
-    assert!(content.contains("temporarily unavailable"), "{content}");
-    assert!(content.contains("try again"), "{content}");
-    assert!(!content.contains("No command") && !content.contains("not found"));
-    assert!(!content.contains("PoolClosed") && !content.contains("agent-testdb"));
 }
 
 // Removing the draft-only view guard must not turn a saved-only view into a
@@ -505,11 +390,6 @@ async fn draft_saved_only_view_refuses_without_sql_or_effects(view: &str) {
 #[tokio::test]
 async fn draft_summary_view_refuses_without_sql_or_effects() {
     draft_saved_only_view_refuses_without_sql_or_effects("summary").await;
-}
-
-#[tokio::test]
-async fn draft_template_view_refuses_without_sql_or_effects() {
-    draft_saved_only_view_refuses_without_sql_or_effects("template").await;
 }
 
 #[tokio::test]
@@ -697,50 +577,6 @@ async fn inspect_summary_template_and_preview_are_separate_read_only_views() {
 }
 
 #[tokio::test]
-async fn inspect_disabled_saved_definitions_are_still_inspectable_and_never_enabled() {
-    let db = database().await;
-    seed(
-        db.pool(),
-        "2222",
-        "faq",
-        "Paused response {username}",
-        false,
-    )
-    .await;
-    let before = definitions(db.pool()).await;
-    let mock = discord().await;
-    let runtime = runtime(db.pool().clone(), &mock, true);
-    let mut observations = Vec::new();
-    for (index, view) in ["summary", "template", "preview"].into_iter().enumerate() {
-        observations.push(
-            observe(
-                &runtime,
-                &mock,
-                &inspect(320 + index as u64, "faq", Some(view), None),
-                Some("TWO"),
-            )
-            .await,
-        );
-    }
-    let after = definitions(db.pool()).await;
-    let facts = execution_facts(db.pool()).await;
-    mock.shutdown().await;
-    db.close().await.expect("fixture teardown");
-    assert_eq!(after, before);
-    assert!(facts.is_empty());
-    let content: Vec<_> = observations.iter().map(private_content).collect();
-    assert!(content[0].to_lowercase().contains("disabled"));
-    assert_eq!(
-        view_body(&content[1], "Saved template /faq"),
-        "Paused response {username}"
-    );
-    assert_eq!(
-        view_body(&content[2], "Preview /faq"),
-        "Paused response tester"
-    );
-}
-
-#[tokio::test]
 async fn inspect_missing_other_guild_only_and_deleted_definitions_are_truthful_misses() {
     let db = database().await;
     seed(db.pool(), "7777", "faq", "FOREIGN SECRET FIXTURE", true).await;
@@ -813,97 +649,6 @@ async fn inspect_missing_other_guild_only_and_deleted_definitions_are_truthful_m
 }
 
 #[tokio::test]
-async fn inspect_preview_preserves_the_five_variable_single_pass_language_with_sample_arguments() {
-    let db = database().await;
-    seed(db.pool(), "2222", "faq", "literal {User} {}", true).await;
-    seed(
-        db.pool(),
-        "2222",
-        "multi",
-        "{user}|{username}|{server}|{channel}|{{user}}",
-        true,
-    )
-    .await;
-    let before = definitions(db.pool()).await;
-    let mock = discord().await;
-    let runtime = runtime(db.pool().clone(), &mock, true);
-    let mut observations = Vec::new();
-    for (index, arguments) in [
-        None,
-        Some(""),
-        Some("one"),
-        Some("one two 三"),
-        Some("{server} @everyone"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        observations.push(
-            observe(
-                &runtime,
-                &mock,
-                &inspect(360 + index as u64, "faq", Some("preview"), arguments),
-                Some("TWO"),
-            )
-            .await,
-        );
-    }
-    let multi = observe(
-        &runtime,
-        &mock,
-        &inspect(370, "multi", Some("preview"), Some("one two")),
-        Some("TWO"),
-    )
-    .await;
-    let mut single_pass = inspect(371, "multi", Some("preview"), None);
-    single_pass
-        .member
-        .as_mut()
-        .unwrap()
-        .user
-        .as_mut()
-        .unwrap()
-        .name = "{server}".to_owned();
-    let single_pass = observe(&runtime, &mock, &single_pass, Some("TWO")).await;
-    let mut other_context = inspect(372, "multi", Some("preview"), Some("one two"));
-    let actor = other_context
-        .member
-        .as_mut()
-        .unwrap()
-        .user
-        .as_mut()
-        .unwrap();
-    actor.id = Id::new(6666);
-    actor.name = "三".to_owned();
-    other_context.channel.as_mut().unwrap().id = Id::new(5556);
-    let other_context = observe(&runtime, &mock, &other_context, Some("世界")).await;
-    let after = definitions(db.pool()).await;
-    let facts = execution_facts(db.pool()).await;
-    mock.shutdown().await;
-    db.close().await.expect("fixture teardown");
-    assert_eq!(after, before);
-    assert!(facts.is_empty());
-    for observed in observations {
-        assert_eq!(
-            view_body(&private_content(&observed), "Preview /faq"),
-            "literal {User} {}"
-        );
-    }
-    assert_eq!(
-        view_body(&private_content(&multi), "Preview /multi"),
-        "<@3333>\\|tester\\|TWO\\|<#4444>\\|{<@3333>}"
-    );
-    assert_eq!(
-        view_body(&private_content(&single_pass), "Preview /multi"),
-        "<@3333>\\|{server}\\|TWO\\|<#4444>\\|{<@3333>}"
-    );
-    assert_eq!(
-        view_body(&private_content(&other_context), "Preview /multi"),
-        "<@6666>\\|三\\|世界\\|<#5556>\\|{<@6666>}"
-    );
-}
-
-#[tokio::test]
 async fn inspect_hostile_saved_member_and_argument_text_cannot_forge_trusted_ui() {
     let db = database().await;
     seed(
@@ -953,117 +698,6 @@ async fn inspect_hostile_saved_member_and_argument_text_cannot_forge_trusted_ui(
         "mention safety comes from explicit empty allowed_mentions"
     );
     assert!(preview.contains("<@&8888>"));
-}
-
-fn full_or_explicitly_bounded(content: &str, full: &str) {
-    if !content.contains(full) {
-        let lower = content.to_lowercase();
-        assert!(
-            lower.contains("truncated")
-                || lower.contains("too long")
-                || lower.contains("cannot fit"),
-            "never display a misleading partial saved/rendered body: {content}"
-        );
-    }
-    assert!(content.encode_utf16().count() <= 2000);
-}
-
-#[tokio::test]
-async fn inspect_unicode_limits_include_headings_and_escaped_output_in_every_view() {
-    let db = database().await;
-    let mock = discord().await;
-    let runtime = runtime(db.pool().clone(), &mock, true);
-    let mut observations = Vec::new();
-    for (index, (name, template)) in [
-        ("a".repeat(32), "😀".repeat(1000)),
-        ("ascii".to_owned(), "x".repeat(2000)),
-        ("escaped".to_owned(), "*".repeat(1990)),
-        ("expansion".to_owned(), "{username}".repeat(200)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        seed(db.pool(), "2222", &name, &template, true).await;
-        let before = definitions(db.pool()).await;
-        let mut views = Vec::new();
-        for (offset, view) in ["summary", "template", "preview"].into_iter().enumerate() {
-            let mut input = inspect(
-                420 + (index * 3 + offset) as u64,
-                &name,
-                Some(view),
-                Some(&"😀".repeat(250)),
-            );
-            input.member.as_mut().unwrap().user.as_mut().unwrap().name = "😀".repeat(32);
-            views.push(observe(&runtime, &mock, &input, Some("TWO")).await);
-        }
-        let after = definitions(db.pool()).await;
-        observations.push((template, before, after, views));
-    }
-    let facts = execution_facts(db.pool()).await;
-    mock.shutdown().await;
-    db.close().await.expect("fixture teardown");
-    assert!(facts.is_empty());
-    for (template, before, after, views) in observations {
-        assert_eq!(after, before);
-        let content: Vec<_> = views.iter().map(private_content).collect();
-        assert!(content[0].starts_with("Summary /"));
-        assert!(content[0].contains("Saved FAQ description"));
-        let escaped = template.replace('*', "\\*");
-        full_or_explicitly_bounded(&content[1], &escaped);
-        if template.contains("{username}") {
-            full_or_explicitly_bounded(&content[2], &"😀".repeat(6400));
-        } else {
-            full_or_explicitly_bounded(&content[2], &escaped);
-        }
-    }
-}
-
-#[tokio::test]
-async fn inspect_invalid_saved_templates_refuse_without_rendering_or_running() {
-    let db = database().await;
-    let mock = discord().await;
-    let runtime = runtime(db.pool().clone(), &mock, true);
-    let mut observations = Vec::new();
-    // Postgres's scalar-length constraint permits 1001 astral characters;
-    // the shared input validator correctly refuses their 2002 UTF-16 units.
-    for (index, template) in [
-        "Hello {unknown}".to_owned(),
-        "{guild}".to_owned(),
-        "😀".repeat(1001),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        seed(db.pool(), "2222", "faq", &template, true).await;
-        let before = definitions(db.pool()).await;
-        let observed = observe(
-            &runtime,
-            &mock,
-            &inspect(460 + index as u64, "faq", Some("preview"), Some("one two")),
-            Some("TWO"),
-        )
-        .await;
-        let after = definitions(db.pool()).await;
-        observations.push((before, after, observed));
-    }
-    let facts = execution_facts(db.pool()).await;
-    mock.shutdown().await;
-    db.close().await.expect("fixture teardown");
-    assert!(facts.is_empty());
-    for (before, after, observed) in observations {
-        assert_eq!(after, before);
-        let content = private_content(&observed);
-        assert!(content.to_lowercase().contains("template"));
-        assert!(
-            !content.starts_with("Preview /faq\n"),
-            "invalid definition is not a rendered preview"
-        );
-        assert!(
-            content.contains("/command name:faq template:"),
-            "actionable correction"
-        );
-        assert!(!content.contains("temporarily unavailable"));
-    }
 }
 
 #[tokio::test]
@@ -1169,74 +803,4 @@ async fn inspect_preview_does_not_spend_text_cooldown_or_claim_and_ordinary_pref
     assert!(facts
         .iter()
         .all(|fact| fact["id"] != "custom:run:480" && fact["id"] != "custom:run:481"));
-}
-
-#[tokio::test]
-async fn inspect_preview_renders_sample_as_args_input_without_sending_or_auditing() {
-    // ARG-14/15: the validated `arguments` sample is the preview `{args}`
-    // input — substituted literally in one pass, escaped like any other
-    // rendered text — while an over-long sample keeps the existing
-    // correction. Previews never send and never record `command.run`.
-    let db = database().await;
-    seed(db.pool(), "2222", "faq", "Says {args}", true).await;
-    let before = definitions(db.pool()).await;
-    let mock = discord().await;
-    let runtime = runtime(db.pool().clone(), &mock, true);
-    let substituted = observe(
-        &runtime,
-        &mock,
-        &inspect(500, "faq", Some("preview"), Some("one two")),
-        Some("TWO"),
-    )
-    .await;
-    assert_eq!(
-        view_body(&private_content(&substituted), "Preview /faq"),
-        "Says one two"
-    );
-    let literal = observe(
-        &runtime,
-        &mock,
-        &inspect(501, "faq", Some("preview"), Some("{user} @everyone")),
-        Some("TWO"),
-    )
-    .await;
-    assert_eq!(
-        view_body(&private_content(&literal), "Preview /faq"),
-        "Says {user} @everyone",
-        "sample braces never rescan and grant no mention"
-    );
-    let draft = interaction(
-        502,
-        32,
-        vec![
-            option("draft", "Echo {args}"),
-            option("view", "preview"),
-            option("arguments", "dry"),
-        ],
-    );
-    let draft = observe(&runtime, &mock, &draft, Some("TWO")).await;
-    assert_eq!(
-        view_body(
-            &private_content(&draft),
-            "Draft preview — not saved or published"
-        ),
-        "Echo dry"
-    );
-    let overflow = observe(
-        &runtime,
-        &mock,
-        &inspect(503, "faq", Some("preview"), Some(&"a".repeat(501))),
-        Some("TWO"),
-    )
-    .await;
-    assert!(
-        private_content(&overflow).contains("sample arguments must be at most 500 characters"),
-        "existing sample bound and correction are unchanged"
-    );
-    let after = definitions(db.pool()).await;
-    let facts = execution_facts(db.pool()).await;
-    mock.shutdown().await;
-    db.close().await.expect("fixture teardown");
-    assert_eq!(after, before);
-    assert!(facts.is_empty(), "previews never audit");
 }

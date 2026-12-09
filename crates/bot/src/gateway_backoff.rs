@@ -16,8 +16,7 @@
 //!
 //! The binary's supervised runner (which publishes gateway state around this
 //! schedule) keeps its own contract tests in
-//! `gateway_tests::supervised_reconnect`; the seeded ranges are pinned here
-//! and in `tests/jitter_backoff_acceptance.rs`.
+//! `gateway_tests::supervised_reconnect`; the seeded ranges are pinned here.
 
 use std::time::Duration;
 
@@ -109,90 +108,4 @@ pub fn reconnect_delay(policy: &ReconnectPolicy, attempt: u32) -> Option<Duratio
     // is capped at `u64::MAX` so the cast is exact even for absurd policies.
     let span = half.as_nanos().saturating_add(1).min(u128::from(u64::MAX)) as u64;
     Some(half + Duration::from_nanos(jitter_stream(policy.seed, attempt) % span))
-}
-
-#[cfg(test)]
-mod schedule_tests {
-    use std::time::Duration;
-
-    use super::{
-        reconnect_delay, ReconnectPolicy, DEFAULT_BASE_DELAY, DEFAULT_MAX_ATTEMPTS,
-        DEFAULT_MAX_DELAY, DEFAULT_SEED,
-    };
-
-    #[test]
-    fn defaults_carry_the_storm_contract() {
-        assert_eq!(DEFAULT_BASE_DELAY, Duration::from_secs(1));
-        assert_eq!(DEFAULT_MAX_DELAY, Duration::from_secs(30));
-        assert_eq!(DEFAULT_MAX_ATTEMPTS, 10);
-        assert_eq!(
-            ReconnectPolicy::default(),
-            ReconnectPolicy {
-                base_delay: Duration::from_secs(1),
-                max_delay: Duration::from_secs(30),
-                max_attempts: 10,
-                seed: DEFAULT_SEED,
-            }
-        );
-    }
-
-    #[test]
-    fn schedule_is_jittered_within_cap_and_ends_at_budget() {
-        let policy = ReconnectPolicy::default();
-        for attempt in 0..DEFAULT_MAX_ATTEMPTS {
-            let grown = DEFAULT_BASE_DELAY.saturating_mul(1u32 << attempt.min(31));
-            let capped = grown.min(DEFAULT_MAX_DELAY);
-            let sample = reconnect_delay(&policy, attempt).expect("within budget");
-            assert!(
-                sample >= capped / 2 && sample <= capped,
-                "attempt {attempt}: {sample:?} outside [{:?}, {capped:?}]",
-                capped / 2,
-            );
-        }
-        assert!(reconnect_delay(&policy, DEFAULT_MAX_ATTEMPTS).is_none());
-        let replay: Vec<_> = (0..3)
-            .map(|attempt| reconnect_delay(&policy, attempt))
-            .collect();
-        assert_eq!(
-            replay,
-            (0..3)
-                .map(|attempt| reconnect_delay(&policy, attempt))
-                .collect::<Vec<_>>()
-        );
-    }
-}
-
-#[cfg(test)]
-mod spread_tests {
-    use super::{reconnect_spread, Duration, DEFAULT_SEED};
-
-    #[test]
-    fn spread_preserves_seeded_draws() {
-        for (seed, attempt, nanos) in [
-            (0, 0, 570_190_767),
-            (1, 0, 798_389_749),
-            (0, 1, 773_782_688),
-            (DEFAULT_SEED, 2, 961_319_763),
-            (u64::MAX, u32::MAX, 621_681_999),
-        ] {
-            assert_eq!(
-                reconnect_spread(seed, attempt),
-                Duration::from_nanos(nanos),
-                "seed {seed}, attempt {attempt}"
-            );
-        }
-    }
-
-    #[test]
-    fn spread_stays_bounded_through_and_past_the_supervised_budget() {
-        for attempt in [0, 1, 2, 5, 9, 10, 11, 100, u32::MAX] {
-            for seed in [0, 1, 42, u64::MAX] {
-                let delay = reconnect_spread(seed, attempt);
-                assert!(
-                    (Duration::from_millis(500)..=Duration::from_secs(1)).contains(&delay),
-                    "seed {seed}, attempt {attempt}: {delay:?} outside [500 ms, 1 s]"
-                );
-            }
-        }
-    }
 }

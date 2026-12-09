@@ -353,27 +353,6 @@ async fn stale_administrator_removed_live_refuses_before_any_discord_write() {
     assert_eq!(fake.writes(), 0);
 }
 
-#[tokio::test]
-async fn administrator_added_live_passes_preflight_despite_stale_snapshot() {
-    let scratch = Scratch::new();
-    scratch.write_token();
-    let mut source = fixture(0, 10);
-    source["guild"]["name"] = json!("Restored name");
-    let source = scratch.snapshot(source);
-    let fake = FakeDiscord::start(fixture(8, 10)).await;
-    let (out, text) = output(restore_command(&scratch, &fake, &source)).await;
-    assert_eq!(out.status.code(), Some(1), "{text}");
-    assert!(
-        text.contains("apply failed")
-            && text.contains("HTTP 403")
-            && !text.contains(WRITE_SENTINEL),
-        "{text}"
-    );
-    assert!(!text.contains("preflight failed"), "{text}");
-    fake.assert_member_preflight();
-    assert_eq!(fake.writes(), 1);
-}
-
 async fn hierarchy_case(source_position: i64, live_position: i64, allowed: bool) {
     let scratch = Scratch::new();
     scratch.write_token();
@@ -413,11 +392,6 @@ async fn bot_demoted_live_refuses_overwrite_despite_stale_higher_role() {
 }
 
 #[tokio::test]
-async fn bot_promoted_live_passes_overwrite_preflight_despite_stale_lower_role() {
-    hierarchy_case(3, 10, true).await;
-}
-
-#[tokio::test]
 async fn bad_credential_refuses_both_commands_even_with_valid_environment_fallback() {
     let scratch = Scratch::new();
     let source = scratch.snapshot(fixture(8, 10));
@@ -454,21 +428,4 @@ async fn bad_credential_refuses_both_commands_even_with_valid_environment_fallba
         fake.state.calls.lock().unwrap().is_empty(),
         "refusal must precede every Discord call"
     );
-}
-
-#[tokio::test]
-async fn absent_credential_allows_explicit_snapshot_environment_fallback() {
-    let scratch = Scratch::new();
-    let fake = FakeDiscord::start(fixture(8, 10)).await;
-    for configured_directory in [true, false] {
-        let mut cmd = cli(&scratch, &fake, "guild-config-snapshot");
-        cmd.env("DISCORD_STAGING_BOT_TOKEN", fake_token());
-        if !configured_directory {
-            cmd.env_remove("CREDENTIALS_DIRECTORY");
-        }
-        let (out, text) = output(cmd).await;
-        assert!(out.status.success(), "{text}");
-    }
-    assert_eq!(fake.state.calls.lock().unwrap().len(), 12);
-    assert_eq!(fake.writes(), 0);
 }

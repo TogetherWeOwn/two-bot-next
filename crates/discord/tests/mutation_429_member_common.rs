@@ -22,15 +22,11 @@ impl ScriptedResponse {
             delay: Duration::ZERO,
         }
     }
-
-    pub fn delayed(mut self, delay: Duration) -> Self {
-        self.delay = delay;
-        self
-    }
 }
 
 #[derive(Debug, Clone)]
 pub struct RestRequest {
+    #[allow(dead_code)]
     pub method: String,
 }
 

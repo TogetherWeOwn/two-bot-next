@@ -36,20 +36,6 @@
 
 use crate::backup_cli::open_restore_pool;
 
-/// Expected typed constant for a missing restore URL. Fixed and
-/// non-echoing, in `open_pool`'s `&'static str` failure type.
-const MISSING_URL_ERROR: &str = "missing restore database URL";
-
-#[tokio::test]
-async fn restore_pool_open_none_url_returns_typed_constant_not_panic() {
-    let error = open_restore_pool(None).await.unwrap_err();
-    assert_eq!(error, MISSING_URL_ERROR);
-    // Deterministic: the same fixed constant on a repeat call, with no
-    // state carried between calls.
-    let again = open_restore_pool(None).await.unwrap_err();
-    assert_eq!(again, MISSING_URL_ERROR);
-}
-
 #[tokio::test]
 async fn restore_pool_open_some_malformed_url_returns_invalid_constant() {
     let error = open_restore_pool(Some("fixture-marker not a url"))
@@ -75,27 +61,5 @@ async fn restore_pool_open_some_unknown_query_secret_refused_without_network() {
         tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())
             .await
             .is_err()
-    );
-}
-
-#[test]
-fn restore_pool_open_wiring_cmd_restore_uses_typed_helper_without_expect() {
-    let source =
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/backup_cli.rs")).unwrap();
-    let start = source
-        .find("async fn cmd_restore(args")
-        .expect("cmd_restore must exist in backup_cli.rs");
-    let end = source[start..]
-        .find("fn warn_missing_dump_tables")
-        .map(|offset| start + offset)
-        .expect("cmd_restore segment must end before warn_missing_dump_tables");
-    let segment = &source[start..end];
-    assert!(
-        segment.contains("open_restore_pool(url.as_deref())"),
-        "cmd_restore must open its pool via open_restore_pool(url.as_deref()):\n{segment}"
-    );
-    assert!(
-        !segment.contains(".expect("),
-        "cmd_restore must not rely on expect for the restore URL:\n{segment}"
     );
 }

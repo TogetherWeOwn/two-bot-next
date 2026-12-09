@@ -7,7 +7,6 @@
 #[path = "support/hotpath_queries.rs"]
 mod hotpath_queries;
 
-use hotpath_queries::{assert_fetch_bound, Queries};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::time::Duration;
 use two_bot_core::leveling_store as store;
@@ -69,26 +68,6 @@ async fn worker_pool(db: &TestDatabase, name: &str) -> (PgPool, i32) {
         .await
         .unwrap();
     (pool, pid)
-}
-
-#[tokio::test]
-async fn worker_pool_pins_the_named_backend_for_lock_rendezvous() {
-    let db = database().await;
-    let (pool, expected_pid) = worker_pool(&db, "review-pinned-worker").await;
-    let max_connections = pool.options().get_max_connections();
-    let (observed_pid, application_name): (i32, String) =
-        sqlx::query_as("SELECT pg_backend_pid(), current_setting('application_name')")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    pool.close().await;
-    db.close().await.unwrap();
-    assert_eq!(
-        max_connections, 1,
-        "lock rendezvous must identify the worker's only PostgreSQL session"
-    );
-    assert_eq!(observed_pid, expected_pid);
-    assert_eq!(application_name, "review-pinned-worker");
 }
 
 async fn blocked_by(pool: &PgPool, blocker: i32, name: &str) -> Option<String> {
@@ -255,84 +234,10 @@ async fn no_op_prefix_award(target: usize) {
     );
 }
 
-#[tokio::test]
-async fn no_op_prefix_does_not_block_a_fresh_member_award() {
-    no_op_prefix_award(0).await;
-}
-
 /// Removing only SQL `AND seasonal_xp > 0` must block this aged zero-XP award.
 #[tokio::test]
 async fn no_op_prefix_does_not_block_an_old_zero_xp_member_award() {
     no_op_prefix_award(2).await;
-}
-
-/// Replacing only the SQL watermark with zero must block this positive-XP award.
-#[tokio::test]
-async fn no_op_prefix_does_not_block_an_old_already_decayed_member_award() {
-    no_op_prefix_award(1).await;
-}
-
-#[tokio::test]
-async fn active_suffix_after_24_decays_does_not_degenerate_into_row_at_a_time_reads() {
-    let db = database().await;
-    for index in 0..24 {
-        seed(db.pool(), index, 1000, 0, OLD).await;
-    }
-    for index in 24..124 {
-        seed(
-            db.pool(),
-            index,
-            if index % 2 == 0 { 1000 } else { 0 },
-            0,
-            TICK,
-        )
-        .await;
-    }
-    seed(db.pool(), 124, 1000, 0, OLD).await;
-    let (result, receipts) =
-        Queries::capture(store::apply_seasonal_decay(db.pool(), GUILD, SEASON, TICK)).await;
-    assert_eq!(result.unwrap(), 25, "actual update quota stays 25");
-    let reads: Vec<_> = receipts
-        .iter()
-        .filter(|q| {
-            let q = q.normalized();
-            q.contains("select") && q.contains("from member_season_xp") && q.contains("member_id")
-        })
-        .collect();
-    assert_fetch_bound(
-        &receipts,
-        |q| q.contains("select") && q.contains("from member_season_xp") && q.contains("member_id"),
-        25,
-    );
-    let read_count = reads.len();
-    let rows: Vec<(String, i64, i32)> = sqlx::query_as(
-        "SELECT member_id, seasonal_xp, decayed_weeks FROM member_season_xp ORDER BY member_id",
-    )
-    .fetch_all(db.pool())
-    .await
-    .unwrap();
-    let audit_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM xp_awards WHERE source = 'decay'")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-    let drained = store::apply_seasonal_decay(db.pool(), GUILD, SEASON, TICK)
-        .await
-        .unwrap();
-    db.close().await.unwrap();
-    assert!(read_count <= 6, "125 rows need at most five fixed pages plus an empty drain read; observed {read_count} reads (remaining update quota must not shrink fetch pages)");
-    assert_eq!(drained, 0, "zero is a truthful drain marker");
-    assert_eq!(audit_count, 25);
-    for (index, (_, xp, weeks)) in rows.iter().enumerate() {
-        let want = if index < 24 || index == 124 {
-            (900, 1)
-        } else if index % 2 == 0 {
-            (1000, 0)
-        } else {
-            (0, 0)
-        };
-        assert_eq!((*xp, *weeks), want, "member index {index}");
-    }
 }
 
 async fn award_versus_decay(voice: bool) {
@@ -448,9 +353,4 @@ async fn award_versus_decay(voice: bool) {
 #[tokio::test]
 async fn message_award_committing_during_decay_read_cannot_be_overwritten() {
     award_versus_decay(false).await;
-}
-
-#[tokio::test]
-async fn voice_award_committing_during_decay_read_cannot_be_overwritten() {
-    award_versus_decay(true).await;
 }

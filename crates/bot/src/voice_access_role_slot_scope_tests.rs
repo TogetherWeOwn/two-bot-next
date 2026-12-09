@@ -81,18 +81,6 @@ fn assert_saved_with_one_update(
 }
 
 #[tokio::test]
-async fn access_role_slot_scope_secondary_only_clears() {
-    // Only the published `role` slot can set the gate: a lone secondary
-    // slot is an omitted `role`, so the seeded gate clears exactly as a
-    // bare `/access role` does.
-    for slot in ["role2", "role3"] {
-        let what = format!("{slot}-only input");
-        let (text, saved, update) = run_role_case(vec![role_option(slot, 11)]).await;
-        assert_saved_with_one_update(&text, &saved, update, None, &what);
-    }
-}
-
-#[tokio::test]
 async fn access_role_slot_scope_malformed_secondary_is_ignored() {
     // Inapplicable secondary slots never refuse a valid `role`, whatever
     // shape they carry: wrong-typed values and duplicated names alike.

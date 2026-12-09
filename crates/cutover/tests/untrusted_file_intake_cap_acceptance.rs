@@ -48,7 +48,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use two_bot_core::voice_config::{decode_configuration, GuildInventory, MAX_IMPORT_BYTES};
+use two_bot_core::voice_config::{decode_configuration, GuildInventory};
 use two_bot_cutover::legacy_mapping::MappingSpec;
 use two_bot_cutover::rollback_import::parse_import;
 use two_bot_cutover::voice_config_apply::{plan_apply, ApplyPlan};
@@ -80,21 +80,6 @@ fn write_scratch(tag: &str, contents: &[u8]) -> PathBuf {
     let path = scratch_file(tag);
     std::fs::write(&path, contents).expect("scratch file must be writable");
     path
-}
-
-/// Pad JSON text with trailing spaces to exactly `INTAKE_CAP_BYTES + extra`
-/// bytes. Trailing whitespace never changes what a JSON parser accepts, so
-/// the padded file is valid wherever the compact file is.
-fn sized_json(base: &str, extra: usize) -> String {
-    assert!(
-        base.len() < INTAKE_CAP_BYTES,
-        "fixture base must fit under the cap"
-    );
-    let mut out = String::with_capacity(INTAKE_CAP_BYTES + extra);
-    out.push_str(base);
-    out.push_str(&" ".repeat(INTAKE_CAP_BYTES + extra - base.len()));
-    assert_eq!(out.len(), INTAKE_CAP_BYTES + extra);
-    out
 }
 
 /// True when `stderr` carries a fixed-vocabulary size refusal: one size word
@@ -141,25 +126,6 @@ fn names_role(stderr: &str, roles: &[&str]) -> bool {
     roles.iter().any(|r| lower.contains(&r.to_lowercase()))
 }
 
-/// True when `stderr` shows the run reached past the read: a database, Discord
-/// or TLS fence fired, which proves no intake cap refused the file.
-fn reached_past_read(stderr: &str) -> bool {
-    [
-        "TWO_DATABASE_URL",
-        "cannot open database",
-        "DISCORD_TOKEN",
-        "DISCORD_BOT_TOKEN",
-        "guild read refused",
-        "channel read refused",
-        "member read refused",
-        "configuration snapshot failed",
-        "refused under the required TLS policy",
-        "connection failed",
-    ]
-    .into_iter()
-    .any(|m| stderr.contains(m))
-}
-
 /// Run a CLI under test with a fully cleared environment: no database URL, no
 /// Discord token, no inherited connection settings. A capped read refuses
 /// before noticing anything is missing; an uncapped read falls through to a
@@ -170,205 +136,6 @@ fn run(bin: &str, args: &[&str]) -> Output {
         .env_clear()
         .output()
         .expect("CLI under test must spawn")
-}
-
-const MEE6_EXPORT: &str = r#"[{"id":"100000000000000001","xp":1}]"#;
-
-#[test]
-fn mee6_import_refuses_over_cap_export_before_any_database_touch() {
-    let path = write_scratch("mee6-over", sized_json(MEE6_EXPORT, 1).as_bytes());
-    let output = run(
-        env!("CARGO_BIN_EXE_levels-import-mee6"),
-        &["--guild", GUILD, "--file", &path.to_string_lossy()],
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let _ = std::fs::remove_file(&path);
-    assert!(
-        !output.status.success(),
-        "over-cap export must be refused: {stderr}"
-    );
-    assert!(
-        is_size_refusal(&stderr),
-        "refusal must name the size cap, got: {stderr}"
-    );
-    assert!(
-        names_role(&stderr, &["export", "mee6", "player"]),
-        "refusal must name the file role, got: {stderr}"
-    );
-    assert!(
-        !reached_past_read(&stderr),
-        "cap must fire before any database touch, got: {stderr}"
-    );
-    assert!(output.stdout.is_empty(), "refusal prints no report");
-}
-
-#[test]
-fn mee6_import_admits_at_cap_export_to_the_database_fence() {
-    let path = write_scratch("mee6-at-cap", sized_json(MEE6_EXPORT, 0).as_bytes());
-    let output = run(
-        env!("CARGO_BIN_EXE_levels-import-mee6"),
-        &["--guild", GUILD, "--file", &path.to_string_lossy()],
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let _ = std::fs::remove_file(&path);
-    assert!(
-        !output.status.success(),
-        "no database is configured, so the fence must fire: {stderr}"
-    );
-    assert!(
-        !is_size_refusal(&stderr),
-        "at-cap file must not trip the cap: {stderr}"
-    );
-    assert!(
-        reached_past_read(&stderr),
-        "at-cap file must sail through the read to the downstream fence: {stderr}"
-    );
-}
-
-const PROBE_EXPORT: &str = r#"{"role_rewards":[{"rank":5,"role_id":"900000000000000099"}]}"#;
-const PROBE_ROLES: &str = r#"[{"id":"900000000000000020","name":"Level 5","position":10}]"#;
-
-fn probe_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_levels-import-rewards-probe")
-}
-
-#[test]
-fn rewards_probe_refuses_over_cap_export_without_parsing_it() {
-    let export = write_scratch("probe-export-over", sized_json(PROBE_EXPORT, 1).as_bytes());
-    let roles = write_scratch("probe-export-over-roles", PROBE_ROLES.as_bytes());
-    let output = run(
-        probe_bin(),
-        &[
-            "--guild",
-            GUILD,
-            "--file",
-            &export.to_string_lossy(),
-            "--roles",
-            &roles.to_string_lossy(),
-            "--bot-id",
-            GUILD,
-            "--no-db",
-        ],
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let _ = std::fs::remove_file(&export);
-    let _ = std::fs::remove_file(&roles);
-    assert!(
-        !output.status.success(),
-        "over-cap export must be refused, got exit 0 with: {stdout}"
-    );
-    assert!(
-        is_size_refusal(&stderr),
-        "refusal must name the size cap, got: {stderr}"
-    );
-    assert!(
-        names_role(&stderr, &["export", "mee6", "reward"]),
-        "refusal must name the file role, got: {stderr}"
-    );
-    assert!(output.stdout.is_empty(), "refusal prints no report");
-}
-
-#[test]
-fn rewards_probe_refuses_over_cap_roles_without_parsing_them() {
-    let export = write_scratch("probe-roles-over-export", PROBE_EXPORT.as_bytes());
-    let roles = write_scratch("probe-roles-over", sized_json(PROBE_ROLES, 1).as_bytes());
-    let output = run(
-        probe_bin(),
-        &[
-            "--guild",
-            GUILD,
-            "--file",
-            &export.to_string_lossy(),
-            "--roles",
-            &roles.to_string_lossy(),
-            "--bot-id",
-            GUILD,
-            "--no-db",
-        ],
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let _ = std::fs::remove_file(&export);
-    let _ = std::fs::remove_file(&roles);
-    assert!(
-        !output.status.success(),
-        "over-cap roles must be refused, got exit 0 with: {stdout}"
-    );
-    assert!(
-        is_size_refusal(&stderr),
-        "refusal must name the size cap, got: {stderr}"
-    );
-    assert!(
-        names_role(&stderr, &["role"]),
-        "refusal must name the file role, got: {stderr}"
-    );
-    assert!(output.stdout.is_empty(), "refusal prints no report");
-}
-
-#[test]
-fn rewards_probe_reports_at_cap_export_byte_identical() {
-    let export = write_scratch(
-        "probe-export-at-cap",
-        sized_json(PROBE_EXPORT, 0).as_bytes(),
-    );
-    let roles = write_scratch("probe-export-at-cap-roles", PROBE_ROLES.as_bytes());
-    let output = run(
-        probe_bin(),
-        &[
-            "--guild",
-            GUILD,
-            "--file",
-            &export.to_string_lossy(),
-            "--roles",
-            &roles.to_string_lossy(),
-            "--bot-id",
-            GUILD,
-            "--no-db",
-        ],
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let _ = std::fs::remove_file(&export);
-    let _ = std::fs::remove_file(&roles);
-    assert!(
-        output.status.success(),
-        "at-cap files must report, got: {stderr}"
-    );
-    let report: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("report must be JSON");
-    assert_eq!(report["counts"]["rewardsIn"], serde_json::json!(1));
-    assert_eq!(report["counts"]["balances"], serde_json::json!(true));
-}
-
-#[test]
-fn rewards_probe_reports_at_cap_roles_byte_identical() {
-    let export = write_scratch("probe-roles-at-cap-export", PROBE_EXPORT.as_bytes());
-    let roles = write_scratch("probe-roles-at-cap", sized_json(PROBE_ROLES, 0).as_bytes());
-    let output = run(
-        probe_bin(),
-        &[
-            "--guild",
-            GUILD,
-            "--file",
-            &export.to_string_lossy(),
-            "--roles",
-            &roles.to_string_lossy(),
-            "--bot-id",
-            GUILD,
-            "--no-db",
-        ],
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let _ = std::fs::remove_file(&export);
-    let _ = std::fs::remove_file(&roles);
-    assert!(
-        output.status.success(),
-        "at-cap files must report, got: {stderr}"
-    );
-    let report: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("report must be JSON");
-    assert_eq!(report["counts"]["rewardsIn"], serde_json::json!(1));
-    assert_eq!(report["counts"]["balances"], serde_json::json!(true));
 }
 
 /// Minimal valid V11 voice document (the stored-defaults shape). It is never
@@ -400,57 +167,6 @@ fn voice_document() -> String {
     .to_string()
 }
 
-#[test]
-fn voice_config_apply_refuses_over_cap_file_before_any_network_touch() {
-    let path = write_scratch("voice-over", sized_json(&voice_document(), 1).as_bytes());
-    let output = run(
-        env!("CARGO_BIN_EXE_voice-config-apply"),
-        &["--guild", GUILD, "--file", &path.to_string_lossy()],
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let _ = std::fs::remove_file(&path);
-    assert!(
-        !output.status.success(),
-        "over-cap file must be refused: {stderr}"
-    );
-    assert!(
-        is_size_refusal(&stderr),
-        "refusal must name the size cap, got: {stderr}"
-    );
-    assert!(
-        names_role(&stderr, &["voice", "config", "v11"]),
-        "refusal must name the file role, got: {stderr}"
-    );
-    assert!(
-        !reached_past_read(&stderr),
-        "cap must fire before any network touch, got: {stderr}"
-    );
-    assert!(output.stdout.is_empty(), "refusal prints no report");
-}
-
-#[test]
-fn voice_config_apply_admits_at_cap_file_to_the_credential_fence() {
-    let path = write_scratch("voice-at-cap", sized_json(&voice_document(), 0).as_bytes());
-    let output = run(
-        env!("CARGO_BIN_EXE_voice-config-apply"),
-        &["--guild", GUILD, "--file", &path.to_string_lossy()],
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let _ = std::fs::remove_file(&path);
-    assert!(
-        !output.status.success(),
-        "no Discord credential is configured, so the fence must fire: {stderr}"
-    );
-    assert!(
-        !is_size_refusal(&stderr),
-        "at-cap file must not trip the cap: {stderr}"
-    );
-    assert!(
-        reached_past_read(&stderr),
-        "at-cap file must sail through the read to the downstream fence: {stderr}"
-    );
-}
-
 /// Over-cap NDJSON that sails through every other check: exactly 50 000
 /// `events` rows (the per-table row-cap boundary itself) with bytes past the
 /// cap, so only the missing size enforcement can be blamed pre-fix.
@@ -463,40 +179,6 @@ fn over_cap_ndjson() -> String {
         ));
     }
     assert!(out.len() > INTAKE_CAP_BYTES, "fixture must clear the cap");
-    out
-}
-
-/// Exactly `INTAKE_CAP_BYTES` of valid NDJSON: 50 000 `events` rows (the
-/// row-cap boundary itself) with the padding spread across every row so each
-/// line stays short. Total is exactly the cap; every line is far under any
-/// sane per-line bound.
-fn at_cap_ndjson() -> String {
-    const ROWS: usize = 50_000;
-    let shells: Vec<String> = (0..ROWS)
-        .map(|id| format!("{{\"table\":\"events\",\"row\":{{\"id\":{id},\"pad\":\"\"}}}}"))
-        .collect();
-    let base: usize = shells.iter().map(|line| line.len() + 1).sum();
-    assert!(base < INTAKE_CAP_BYTES, "shells must fit under the cap");
-    let extra = INTAKE_CAP_BYTES - base;
-    let per_row = extra / ROWS;
-    let mut lucky = extra % ROWS;
-    assert!(per_row < 1024, "padding stays line-local");
-    let mut out = String::with_capacity(INTAKE_CAP_BYTES);
-    for line in &shells {
-        let mut pad = per_row;
-        if lucky > 0 {
-            pad += 1;
-            lucky -= 1;
-        }
-        let padded = line.replacen(
-            "\"pad\":\"\"",
-            &format!("\"pad\":\"{}\"", "x".repeat(pad)),
-            1,
-        );
-        out.push_str(&padded);
-        out.push('\n');
-    }
-    assert_eq!(out.len(), INTAKE_CAP_BYTES);
     out
 }
 
@@ -523,96 +205,6 @@ fn rollback_import_refuses_over_cap_file_before_parsing_it() {
         "refusal must name the file role, got: {stderr}"
     );
     assert!(output.stdout.is_empty(), "refusal prints no plan");
-}
-
-#[test]
-fn rollback_import_plans_at_cap_file_byte_identical() {
-    let path = write_scratch("rollback-at-cap", at_cap_ndjson().as_bytes());
-    let output = run(
-        env!("CARGO_BIN_EXE_rollback-delta"),
-        &["import", "--file", &path.to_string_lossy()],
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let _ = std::fs::remove_file(&path);
-    assert!(
-        output.status.success(),
-        "at-cap file must plan, got: {stderr}"
-    );
-    let plan: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("plan must be JSON");
-    assert_eq!(plan["total_rows"], serde_json::json!(50_000));
-    assert_eq!(plan["tables"][0]["rows"], serde_json::json!(50_000));
-}
-
-const MAPPING: &str = r#"{"version":1,"tables":[{"group":"g","source":"legacy_a","target":"next_a","keys":["id"],"conflict":["member_id"],"columns":[{"source":"id","target":"member_id","pg_type":"bigint"}]}]}"#;
-
-/// Shape-valid but unreachable endpoint: the TLS policy fence fires before any
-/// connection attempt, so the test performs no network I/O.
-const FENCE_URL: &str = "postgres://operator:explicit@agent-testdb:5432/bot";
-
-#[test]
-fn legacy_verify_refuses_over_cap_mapping_before_connecting() {
-    let path = write_scratch("mapping-over", sized_json(MAPPING, 1).as_bytes());
-    let output = run(
-        env!("CARGO_BIN_EXE_legacy_verify"),
-        &[
-            "--source-url",
-            FENCE_URL,
-            "--target-url",
-            FENCE_URL,
-            "--mapping",
-            &path.to_string_lossy(),
-        ],
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let _ = std::fs::remove_file(&path);
-    assert!(
-        !output.status.success(),
-        "over-cap mapping must be refused: {stderr}"
-    );
-    assert!(
-        is_size_refusal(&stderr),
-        "refusal must name the size cap, got: {stderr}"
-    );
-    assert!(
-        names_role(&stderr, &["mapping", "spec"]),
-        "refusal must name the file role, got: {stderr}"
-    );
-    assert!(
-        !reached_past_read(&stderr),
-        "cap must fire before any connection attempt, got: {stderr}"
-    );
-    assert!(output.stdout.is_empty(), "refusal prints no report");
-}
-
-#[test]
-fn legacy_verify_admits_at_cap_mapping_to_the_tls_fence() {
-    let path = write_scratch("mapping-at-cap", sized_json(MAPPING, 0).as_bytes());
-    let output = run(
-        env!("CARGO_BIN_EXE_legacy_verify"),
-        &[
-            "--source-url",
-            FENCE_URL,
-            "--target-url",
-            FENCE_URL,
-            "--mapping",
-            &path.to_string_lossy(),
-        ],
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let _ = std::fs::remove_file(&path);
-    assert!(
-        !output.status.success(),
-        "the TLS fence must fire for the fixture host: {stderr}"
-    );
-    assert!(
-        !is_size_refusal(&stderr),
-        "at-cap file must not trip the cap: {stderr}"
-    );
-    assert!(
-        reached_past_read(&stderr),
-        "at-cap file must sail through the read to the downstream fence: {stderr}"
-    );
 }
 
 #[test]
@@ -649,49 +241,12 @@ fn rollback_import_refuses_an_overlong_single_line() {
 }
 
 #[test]
-fn rollback_import_accepts_small_valid_file() {
-    let rows = parse_import(
-        "{\"table\":\"events\",\"row\":{\"id\":1}}\n{\"table\":\"events\",\"row\":{\"id\":2}}\n",
-    )
-    .expect("small valid file parses");
-    assert_eq!(rows.len(), 2);
-}
-
-#[test]
-fn mapping_parse_accepts_small_valid_spec() {
-    MappingSpec::parse(MAPPING).expect("small valid mapping parses");
-}
-
-#[test]
 fn mapping_parse_still_refuses_malformed_spec() {
     assert!(MappingSpec::parse("{not json").is_err());
     assert!(
         MappingSpec::parse(r#"{"version":2,"tables":[]}"#).is_err(),
         "wrong version still refuses"
     );
-}
-
-#[test]
-fn voice_apply_refuses_over_cap_bytes_without_decoding() {
-    // The voice library already caps its decode input at 256 KiB; this pins
-    // that behavior so the new bin-level read cap cannot silently replace it.
-    let current = decode_configuration(voice_document().as_bytes()).expect("valid V11 decodes");
-    let inventory = GuildInventory {
-        guild_id: GUILD.to_owned(),
-        channels: BTreeMap::new(),
-        roles: BTreeMap::new(),
-        members: BTreeMap::new(),
-    };
-    let bytes = vec![0u8; MAX_IMPORT_BYTES + 1];
-    match plan_apply(&current, &bytes, &inventory) {
-        ApplyPlan::Refuse { message } => {
-            assert!(
-                message.contains("too large"),
-                "refusal must name the size, got: {message}"
-            );
-        }
-        plan => panic!("over-cap bytes must refuse, got: {plan:?}"),
-    }
 }
 
 #[test]

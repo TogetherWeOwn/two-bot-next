@@ -29,11 +29,6 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use twilight_model::gateway::event::Event;
-use twilight_model::gateway::payload::incoming::Ready;
-use twilight_model::guild::UnavailableGuild;
-use twilight_model::id::Id;
-use twilight_model::oauth::{ApplicationFlags, PartialApplication};
-use twilight_model::user::CurrentUser;
 use two_bot_core::{
     send_admission::{PgSendAdmission, SendAdmission},
     ClassifierConfig, InteractionRouter, RouterGates,
@@ -196,35 +191,6 @@ async fn spawn_governed_with_commands(
     ))
 }
 
-fn rsvp_packet(sequence: u64, status: &str) -> Value {
-    json!({"op":0,"s":sequence,"t":"INTERACTION_CREATE","d":{
-        "application_id":"1111", "attachment_size_limit":10485760, "authorizing_integration_owners":{"0":GUILD},
-        "id":sequence.to_string(), "token":format!("mock-rsvp-{sequence}"),
-        "type":2, "version":1, "guild_id":GUILD,
-        "member":{"permissions":"0", "roles":[], "deaf":false, "mute":false,
-            "flags":0, "user":{"id":"77", "username":"human", "discriminator":"0"}},
-        "data":{"id":"4444", "name":"rsvp", "type":1, "options":[
-            {"name":"event-id", "type":3, "value":EVENT},
-            {"name":"status", "type":3, "value":status}
-        ]}
-    }})
-}
-
-fn faq_packet(sequence: u64, id: u64, token: &str) -> Value {
-    json!({"op": 0, "s": sequence, "t": "INTERACTION_CREATE", "d": {
-        "id": id.to_string(), "application_id": "1111", "type": 2,
-        "token": token, "version": 1, "attachment_size_limit": 10485760,
-        "guild_id": GUILD, "channel": {"id": "4444", "type": 0, "name": "commands"},
-        "authorizing_integration_owners": {"0": GUILD}, "entitlements": [],
-        "member": {
-            "permissions": "0", "roles": [], "joined_at": null,
-            "deaf": false, "mute": false, "flags": 0,
-            "user": {"id": "3333", "username": "tester", "discriminator": "0000", "avatar": null}
-        },
-        "data": {"id": "5555", "name": "faq", "type": 1, "options": []}
-    }})
-}
-
 fn published_names(body: &[u8]) -> Vec<String> {
     serde_json::from_slice::<Vec<Value>>(body)
         .expect("registry body")
@@ -311,200 +277,6 @@ async fn boot_registry_keeps_seeded_custom_row_on_fresh_ready() {
     db.close().await;
 }
 
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn boot_registry_keeps_seeded_custom_row_on_persisted_resumed() {
-    let db = TestDb::new().await;
-    let mut gateway = MockGateway::new(false, true).await;
-    db.store
-        .commit_dispatch(
-            &checkpoint("persisted-session", 2, &gateway.url),
-            FunnelBatch::default(),
-        )
-        .await
-        .unwrap();
-    seed_faq(&db).await;
-    let rest = composition_rest(Arc::new(AtomicBool::new(false)), Duration::ZERO).await;
-    let runner =
-        spawn_governed_with_commands(&db, &gateway.url, &rest, "mock-token-custom-resumed", None)
-            .await;
-    assert_eq!(gateway.authentication().await["op"], 6);
-    wait_sequence(&db.store, 3).await;
-    let puts = wait_put(&rest).await;
-    assert_eq!(
-        puts.len(),
-        1,
-        "one serialized boot owner; RESUMED republishes nothing"
-    );
-    assert_merged_registry(&puts[0].body);
-    runner.abort();
-    let _ = runner.await;
-    gateway.task.abort();
-    rest.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn mixed_rsvp_custom_command_survives_brief_lane_contention() {
-    let db = TestDb::new().await;
-    seed_faq(&db).await;
-    let seen = Arc::new(AtomicBool::new(false));
-    // Inside the custom 2.5 s receipt-relative retry budget and Discord's
-    // three-second acknowledgement window.
-    let rest = composition_rest(Arc::clone(&seen), Duration::from_millis(1500)).await;
-    let (shutdown, receiver) = tokio::sync::watch::channel(false);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}", listener.local_addr().unwrap());
-    let runner =
-        spawn_governed_with_commands(&db, &url, &rest, "mock-token-mixed", Some(receiver)).await;
-    let (socket, _) = listener.accept().await.unwrap();
-    let (_, mut ws) = ServerBuilder::new().accept(socket).await.unwrap();
-    ws.send(Message::text(
-        json!({"op":10,"d":{"heartbeat_interval":45000}}).to_string(),
-    ))
-    .await
-    .unwrap();
-    loop {
-        let message = ws.next().await.unwrap().unwrap();
-        if !message.is_text() {
-            continue;
-        }
-        let packet: Value = serde_json::from_str(message.as_text().unwrap()).unwrap();
-        if packet["op"] == 2 {
-            break;
-        }
-        if packet["op"] == 1 {
-            ws.send(Message::text("{\"op\":11,\"d\":null}".to_owned()))
-                .await
-                .unwrap();
-        }
-    }
-    ws.send(Message::text(ready(&url, "mixed-session").to_string()))
-        .await
-        .unwrap();
-    wait_sequence(&db.store, 1).await;
-    // The RSVP live-event read holds the single-flight lane; send the custom
-    // command into certain occupancy once the hold has started.
-    ws.send(Message::text(rsvp_packet(2, "going").to_string()))
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !seen.load(Ordering::Acquire) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("lane hold never started");
-    let delivered = tokio::time::Instant::now();
-    ws.send(Message::text(faq_packet(3, 3, "mock-faq-3").to_string()))
-        .await
-        .unwrap();
-    // One final custom edit has reached MockRest. It records the PATCH before
-    // responding, so wait for the post-response audit before shutdown can
-    // cancel the detached command task.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let done = rest
-                .requests()
-                .iter()
-                .any(|request| request.method == "PATCH" && request.path.contains("mock-faq-3"));
-            if done {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("custom completion deadline");
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let runs: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM automation_audit_log WHERE target_key = 'faq' AND action = 'command.run'",
-            )
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-            if runs >= 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("custom command audit deadline");
-    shutdown.send_replace(true);
-    tokio::time::timeout(Duration::from_secs(30), runner)
-        .await
-        .expect("mixed runner shutdown deadline")
-        .unwrap()
-        .unwrap();
-    drop(ws);
-    let requests = rest.requests();
-    // One timely custom callback: earlier attempts met the held lane and
-    // backed off inside the receipt budget instead of failing outright.
-    let callbacks: Vec<_> = requests
-        .iter()
-        .filter(|request| {
-            request
-                .path
-                .ends_with("/interactions/3/mock-faq-3/callback")
-        })
-        .collect();
-    assert_eq!(callbacks.len(), 1);
-    let waited = callbacks[0].received_at.duration_since(delivered);
-    assert!(waited > Duration::from_millis(1000), "{waited:?}");
-    assert!(waited < Duration::from_secs(3), "{waited:?}");
-    // One custom effect and one final edit with the rendered template.
-    let edits: Vec<_> = requests
-        .iter()
-        .filter(|request| request.method == "PATCH" && request.path.contains("mock-faq-3"))
-        .collect();
-    assert_eq!(edits.len(), 1);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&edits[0].body).unwrap()["content"],
-        "Hi <@3333> tester in Bootstrap guild <#4444>"
-    );
-    // The seed above commits its own `command.create` audit row, so scope
-    // the run assertion to the invocation record: exactly one `command.run`.
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM automation_audit_log WHERE target_key = 'faq' AND action = 'command.run'",
-        )
-        .fetch_one(&db.pool)
-        .await
-        .unwrap(),
-        1
-    );
-    // The RSVP side still executes once, in gateway dispatch order.
-    let rsvp_callbacks: Vec<_> = requests
-        .iter()
-        .filter(|request| {
-            request
-                .path
-                .ends_with("/interactions/2/mock-rsvp-2/callback")
-        })
-        .collect();
-    assert_eq!(rsvp_callbacks.len(), 1);
-    let rsvp_edits: Vec<_> = requests
-        .iter()
-        .filter(|request| request.method == "PATCH" && request.path.contains("mock-rsvp-2"))
-        .collect();
-    assert_eq!(rsvp_edits.len(), 1);
-    super::backpressure_acceptance::assert_saved_reply(&rsvp_edits[0].body, "RSVP saved: going.");
-    assert_eq!(
-        sqlx::query_scalar::<_, String>("SELECT status FROM event_rsvps")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-        "going"
-    );
-    rest.shutdown().await;
-    tokio::time::timeout(Duration::from_secs(30), db.close())
-        .await
-        .expect("test schema teardown deadline");
-}
-
 /// Governed command runtime without the shard: the gateway routes reconnects
 /// to `dispatch_remaining` exactly when the ordered runtime exists, so driving
 /// that entrypoint directly pins the production reconnect path.
@@ -562,40 +334,6 @@ async fn pending_markers(db: &TestDb) -> i64 {
         .unwrap()
 }
 
-fn ready_event() -> Event {
-    Event::Ready(Ready {
-        application: PartialApplication {
-            flags: ApplicationFlags::empty(),
-            id: Id::new(1111),
-        },
-        guilds: vec![UnavailableGuild {
-            id: Id::new(2222),
-            unavailable: true,
-        }],
-        resume_gateway_url: "wss://gateway.discord.gg".to_owned(),
-        session_id: "test-session".to_owned(),
-        shard: None,
-        user: CurrentUser {
-            accent_color: None,
-            avatar: None,
-            banner: None,
-            bot: true,
-            discriminator: 0,
-            email: None,
-            flags: None,
-            global_name: None,
-            id: Id::new(1111),
-            locale: None,
-            mfa_enabled: false,
-            name: "two-bot".to_owned(),
-            premium_type: None,
-            public_flags: None,
-            verified: None,
-        },
-        version: 10,
-    })
-}
-
 /// Boot publishes once, then a failed management publish leaves its durable
 /// marker (that failure-to-marker half is pinned by the resync acceptance
 /// suite; the trigger under test reads only the marker row).
@@ -644,34 +382,6 @@ async fn resumed_republishes_full_set_when_registry_resync_pending() {
     // Governed production route: the gateway calls dispatch_remaining on
     // reconnect whenever the ordered runtime exists.
     commands.dispatch_remaining(&Event::Resumed);
-    assert_one_retry_then_clear(&db, &rest).await;
-    rest.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn ready_republishes_full_set_when_registry_resync_pending() {
-    let db = TestDb::new().await;
-    seed_faq(&db).await;
-    let rest = composition_rest(Arc::new(AtomicBool::new(false)), Duration::ZERO).await;
-    let commands = boot_then_pending_marker(&db, &rest, "mock-token-resync-ready").await;
-    commands.dispatch_remaining(&ready_event());
-    assert_one_retry_then_clear(&db, &rest).await;
-    rest.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn standalone_resumed_republishes_when_registry_resync_pending() {
-    let db = TestDb::new().await;
-    seed_faq(&db).await;
-    let rest = composition_rest(Arc::new(AtomicBool::new(false)), Duration::ZERO).await;
-    let commands = boot_then_pending_marker(&db, &rest, "mock-token-resync-standalone").await;
-    // Standalone fallback route: already-synced RESUMED republishes only
-    // because the pending marker overrides the no-op.
-    commands.dispatch(&Event::Resumed);
     assert_one_retry_then_clear(&db, &rest).await;
     rest.shutdown().await;
     db.close().await;

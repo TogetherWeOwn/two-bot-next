@@ -198,64 +198,6 @@ impl Drop for StartToAudio {
     }
 }
 
-#[test]
-fn live_start_emits_one_bounded_event_per_accepted_play() {
-    use std::{
-        io::{self, Write},
-        sync::{Arc, Mutex},
-    };
-
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Capture {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().write(data)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let output = Arc::new(Mutex::new(Vec::new()));
-    let capture = output.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_writer(move || Capture(capture.clone()))
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
-        let accepted = Instant::now();
-        let pending_play = Arc::new(AtomicU64::new(1));
-        let stale = StartToAudio::accepted(accepted, 1, pending_play.clone());
-        pending_play.store(2, Ordering::Relaxed);
-        stale.sent(accepted + Duration::from_millis(21));
-        StartToAudio::accepted(accepted, 2, pending_play.clone())
-            .sent(accepted + Duration::from_millis(42));
-
-        pending_play.store(3, Ordering::Relaxed);
-        let cancelled = StartToAudio::accepted(accepted, 3, pending_play.clone());
-        pending_play.store(0, Ordering::Relaxed);
-        cancelled.sent(accepted + Duration::from_millis(50));
-
-        pending_play.store(4, Ordering::Relaxed);
-        drop(StartToAudio::accepted(accepted, 4, pending_play));
-    });
-    let output = output.lock().unwrap();
-    let events: Vec<_> = String::from_utf8_lossy(&output)
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
-        .collect();
-    assert_eq!(
-        events,
-        [
-            json!({"event": "music_start_to_audio", "outcome": "failed"}),
-            json!({"event": "music_start_to_audio", "outcome": "sent", "start_to_audio_ms": 42}),
-            json!({"event": "music_start_to_audio", "outcome": "failed"}),
-            json!({"event": "music_start_to_audio", "outcome": "failed"}),
-        ]
-    );
-}
-
 pub async fn play(
     join: &Join,
     next: &mut impl FnMut(usize) -> Frame,

@@ -16,12 +16,15 @@ use two_bot_music_audio::RangeReader;
 
 const MBID: &str = "10000000-0000-4000-8000-000000000001";
 const SESSION_ID: &str = "0123456789abcdef0123456789abcdef";
+#[allow(dead_code)]
 const FLAC: &[u8] = include_bytes!("../../../music-audio/tests/fixtures/tone-44100.flac");
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub struct Audio(Arc<[u8]>);
 
 impl Audio {
+    #[allow(dead_code)]
     pub fn new(tag: Option<&str>) -> Self {
         let Some(tag) = tag else {
             return Self(FLAC.into());
@@ -63,6 +66,7 @@ pub fn track() -> Track {
     }
 }
 
+#[allow(dead_code)]
 pub fn playback(audio: Audio) -> (Arc<Client>, Arc<Notify>, Arc<AtomicUsize>) {
     let (client, beat, ended, _) = refusing(audio, None, None);
     (client, beat, ended)

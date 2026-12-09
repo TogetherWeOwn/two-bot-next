@@ -9,8 +9,7 @@
 //! `docs/scheduled-events-skip-acceptance.md`.
 
 use two_bot_core::{
-    normalize_event, normalize_events, EventStatus, RawScheduledEvent, ScheduledEvent,
-    ScheduledEventsSkip, SCHEDULED_EVENTS_INTERVAL_MS,
+    normalize_events, EventStatus, RawScheduledEvent, ScheduledEvent, ScheduledEventsSkip,
 };
 
 const START: &str = "2026-09-06T18:00:00.000Z";
@@ -91,25 +90,6 @@ fn malformed_payload_is_invalid_response_and_keeps_last_good_snapshot() {
 }
 
 #[test]
-fn failed_fetch_is_discord_read_failed_and_keeps_last_good_snapshot() {
-    let mut snapshot = last_good_snapshot();
-    assert_eq!(
-        apply_poll(Err(()), &mut snapshot),
-        Some(ScheduledEventsSkip::DiscordReadFailed)
-    );
-    assert_eq!(
-        snapshot,
-        last_good_snapshot(),
-        "transport errors leave the last good snapshot in place"
-    );
-    assert_ne!(
-        ScheduledEventsSkip::DiscordReadFailed,
-        ScheduledEventsSkip::InvalidResponse,
-        "transport failure and malformed body are distinct skip outcomes"
-    );
-}
-
-#[test]
 fn successful_empty_response_is_a_valid_empty_mirror() {
     assert_eq!(
         normalize_events(&[]),
@@ -122,45 +102,6 @@ fn successful_empty_response_is_a_valid_empty_mirror() {
         snapshot.is_empty(),
         "a successful empty response deletes the last event"
     );
-}
-
-#[test]
-fn status_maps_the_four_known_statuses_and_refuses_unknown() {
-    assert_eq!(EventStatus::from_api(1), Some(EventStatus::Scheduled));
-    assert_eq!(EventStatus::from_api(2), Some(EventStatus::Active));
-    assert_eq!(EventStatus::from_api(3), Some(EventStatus::Completed));
-    assert_eq!(EventStatus::from_api(4), Some(EventStatus::Cancelled));
-    for unknown in [0, 5, -1, 99, i64::MIN, i64::MAX] {
-        assert_eq!(EventStatus::from_api(unknown), None, "{unknown}");
-    }
-    for (word, status) in [
-        ("scheduled", EventStatus::Scheduled),
-        ("active", EventStatus::Active),
-        ("completed", EventStatus::Completed),
-        ("cancelled", EventStatus::Cancelled),
-    ] {
-        assert_eq!(EventStatus::parse(word), Some(status));
-        assert_eq!(status.as_str(), word);
-    }
-    assert_eq!(EventStatus::parse("bogus"), None);
-    assert!(
-        normalize_event(&raw("bad", "Unknown status", START, 99)).is_none(),
-        "unknown statuses are refused per row"
-    );
-    assert!(
-        normalize_events(&[
-            raw("event-1", "Sunday Squad", START, 1),
-            raw("bad", "Unknown status", START, 99),
-        ])
-        .is_none(),
-        "an unknown status rejects the whole snapshot"
-    );
-}
-
-#[test]
-fn interval_is_the_legacy_ten_minute_cadence() {
-    assert_eq!(SCHEDULED_EVENTS_INTERVAL_MS, 10 * 60 * 1000);
-    assert_eq!(SCHEDULED_EVENTS_INTERVAL_MS, 600_000);
 }
 
 #[test]

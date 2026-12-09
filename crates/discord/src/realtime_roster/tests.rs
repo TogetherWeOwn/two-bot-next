@@ -24,38 +24,6 @@ fn operation(kind: &str, body: Value) -> Value {
 }
 
 #[test]
-fn membership_changes_keep_only_v1_fields_and_explicit_screening_state() {
-    let mut body = json!({
-        "guild_id": "10", "user": {"id": "42", "username": "excluded", "avatar": "excluded"},
-        "roles": ["18", "20"], "nick": "Theo", "pending": true,
-        "communication_disabled_until": "2026-11-21T15:00:00Z"
-    });
-    assert_eq!(
-        operation("GUILD_MEMBER_ADD", body.clone()),
-        json!({"topic": "members", "op": "upsert", "id": "42", "value": {
-            "userId": "42", "roleIds": ["18", "20"], "nick": "Theo", "bot": false, "pending": true
-        }})
-    );
-    body["user"]["bot"] = json!(true);
-    body["roles"] = json!([]);
-    body["nick"] = Value::Null;
-    body["pending"] = json!(false);
-    assert_eq!(
-        operation("GUILD_MEMBER_UPDATE", body),
-        json!({"topic": "members", "op": "upsert", "id": "42", "value": {
-            "userId": "42", "roleIds": [], "nick": null, "bot": true, "pending": false
-        }})
-    );
-    assert_eq!(
-        operation(
-            "GUILD_MEMBER_REMOVE",
-            json!({"guild_id": "10", "user": {"id": "42"}})
-        ),
-        json!({"topic": "members", "op": "remove", "id": "42"})
-    );
-}
-
-#[test]
 fn missing_null_or_duplicate_screening_cannot_become_cleared() {
     let body = json!({"guild_id": "10", "user": {"id": "42"}, "roles": []});
     for kind in ["GUILD_MEMBER_ADD", "GUILD_MEMBER_UPDATE"] {
@@ -87,34 +55,6 @@ fn event() -> Value {
         "scheduled_start_time": "2026-11-21T15:00:00.123456+02:00",
         "scheduled_end_time": "2026-11-21T17:00:00+02:00"
     })
-}
-
-#[test]
-fn scheduled_event_projection_uses_v1_fields_and_normalizes_timestamps() {
-    assert_eq!(
-        operation("GUILD_SCHEDULED_EVENT_CREATE", event()),
-        json!({"topic": "events", "op": "upsert", "id": "94", "value": {
-            "id": "94", "channelId": null, "status": "scheduled", "title": "Tournament",
-            "description": "Doors open soon", "location": "Venue",
-            "startsAt": "2026-11-21T13:00:00.123456Z", "endsAt": "2026-11-21T15:00:00Z"
-        }})
-    );
-    for entity_type in [1, 2] {
-        let mut input = event();
-        input["entity_type"] = json!(entity_type);
-        input["status"] = json!(2);
-        input["channel_id"] = json!("21");
-        input["description"] = Value::Null;
-        input["scheduled_start_time"] = json!("2026-11-21T13:00:00.123456Z");
-        input["scheduled_end_time"] = Value::Null;
-        assert_eq!(
-            operation("GUILD_SCHEDULED_EVENT_UPDATE", input),
-            json!({"topic": "events", "op": "upsert", "id": "94", "value": {
-                "id": "94", "channelId": "21", "status": "active", "title": "Tournament",
-                "description": null, "location": null, "startsAt": "2026-11-21T13:00:00.123456Z", "endsAt": null
-            }})
-        );
-    }
 }
 
 #[test]

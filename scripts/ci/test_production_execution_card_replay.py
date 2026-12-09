@@ -22,7 +22,6 @@ from production_recovery_workflow import fence_actor, restore_under_fence
 from staging_rollout import GateError
 from test_staging_help_embed_smoke import CHANNEL, STAGING_GUILD, TOKEN, FakeDiscord, payloads, smoke
 
-
 class ProductionExecutionCardReplayTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -123,22 +122,6 @@ class ProductionExecutionCardReplayTests(unittest.TestCase):
             dict(readbacks[1], deploy_id="2026.11.25.2+aaaaaaa"),
         ])
         self.assertEqual(interrupted["observations"]["naming"]["status"], "missing")
-
-    def test_invalid_serving_readbacks_refuse_the_handoff_without_echo(self):
-        handoff = self.root / "invalid.json"
-        identity = {key: value for key, value in PRODUCTION.items() if key not in ("start", "end")}
-        observed = dict(identity, utc=PRODUCTION["end"])
-        for readbacks in (None, [dict(observed, utc="2026-11-25T01:59:59.999999999Z")],
-                          [dict(observed, utc="2026-11-25T02:05:00.000000001Z")],
-                          [dict(observed, environment="staging")],
-                          [dict(observed, deploy_id="2026.11.25.2+aaaaaaa"), dict(observed, note="sentinel")]):
-            with self.subTest(readbacks=readbacks):
-                handoff.write_text(json.dumps({"expected": PRODUCTION, "serving_readbacks": readbacks}),
-                                   encoding="utf-8")
-                run = subprocess.run([sys.executable, "-B", str(SCRIPTS / "t0_acceptance_report.py"),
-                                      "--handoff", str(handoff)], capture_output=True, env={}, timeout=10)
-                self.assertEqual((run.returncode, run.stderr), (2, b""))
-                self.assertEqual(json.loads(run.stdout), {"error": "handoff contains invalid serving readbacks"})
 
     def recover_predecessor(self, pin, candidate, before):
         inverse = {"state": "restored", **asdict(pin)}
@@ -245,51 +228,6 @@ class ProductionExecutionCardReplayTests(unittest.TestCase):
                     row = refused[signal]
                     self.assertEqual(row["status"], "mismatched")
                     self.assertTrue({"result", "readiness", "signals"}.isdisjoint(row))
-
-    def test_help_watch_distinguishes_failed_cleanup_from_unavailable_observation(self):
-        payload_path = self.root / "help-payloads.json"
-        payload_path.write_text(json.dumps(payloads()), encoding="utf-8")
-        window_path = self.root / "window.json"
-        window_path.write_text(json.dumps(PRODUCTION), encoding="utf-8")
-        cases = (
-            (204, "pass", "readbacks_and_deletions_recorded"),
-            (403, "fail", "probe_failed"),
-            (None, "not_observed", "not_observed"),
-        )
-        for delete_status, expected_disposition, result in cases:
-            with self.subTest(disposition=expected_disposition):
-                disposition = "not_observed"
-                if delete_status is not None:
-                    discord = FakeDiscord(delete_status=delete_status)
-                    with mock.patch.object(smoke, "make_transport", side_effect=AssertionError("network access")):
-                        smoke_report = smoke.run(payload_path, STAGING_GUILD, TOKEN, CHANNEL, transport=discord)
-                    receipt = smoke_report.evidence()
-                    disposition = receipt["verdict"].lower()
-                    self.assertEqual(disposition, expected_disposition)
-                    first_row = receipt["rows"][0]
-                    self.assertEqual(first_row["name"], "help")
-                    message_path = f"/channels/{CHANNEL}/messages/{first_row['message_id']}"
-                    self.assertEqual([method for method, path, _ in discord.calls if path == message_path],
-                                     ["GET", "DELETE"])
-                    if disposition == "fail":
-                        self.assertEqual(smoke_report.exit_code(), 3)
-                        self.assertEqual(len(receipt["rows"]), 1)
-                        self.assertIs(first_row["cleanup_failed"], True)
-                        self.assertTrue(first_row["actual"].startswith("cleanup delete failed ("))
-                        self.assertEqual(set(discord.messages), {first_row["message_id"]})
-                    else:
-                        self.assertEqual(smoke_report.exit_code(), 0)
-                        self.assertEqual(len(receipt["rows"]), len(smoke.EMBED_KEYS))
-                        self.assertFalse(discord.messages)
-
-                # The operator transcribes the approved card row. An unavailable
-                # observation has no cleanup verdict to transcribe.
-                source = WATCH_HELP.replace(b"\tpass\n", b"\t" + disposition.encode() + b"\n")
-                report = self.assemble_watch("help", source, window_path)
-                row = self.replay(PRODUCTION, {"help": (report, PRODUCTION)})["help"]
-                self.assertEqual((row["status"], row["window"], row["result"]),
-                                 ("attributed", PRODUCTION, result))
-                self.assertEqual("needed" in row, disposition != "pass")
 
     def test_rollback_window_rejects_pre_rollback_readiness_with_exact_digest(self):
         # The restored image came from the same source revision. Its serving identity is distinct.

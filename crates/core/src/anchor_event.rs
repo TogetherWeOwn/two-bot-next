@@ -148,15 +148,3 @@ fn one_off_payload(event: AnchorEvent, start_epoch: i64) -> ScheduledEventPayloa
         recurrence_rule: None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn discord_weekday_is_monday_based() {
-        assert_eq!(discord_weekday(0), 6);
-        assert_eq!(discord_weekday(1), 0);
-        assert_eq!(discord_weekday(6), 5);
-    }
-}

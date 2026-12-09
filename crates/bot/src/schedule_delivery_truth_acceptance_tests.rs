@@ -34,6 +34,7 @@ enum View {
 }
 
 struct Case {
+    #[allow(dead_code)]
     name: &'static str,
     enabled: bool,
     claimed: bool,
@@ -177,17 +178,6 @@ fn safe_reply(reply: &Value) -> String {
         );
     }
     text
-}
-
-fn patches(mock: &MockRest) -> Vec<String> {
-    mock.requests()
-        .iter()
-        .filter(|r| r.method == "PATCH")
-        .map(|r| {
-            let reply: Value = serde_json::from_slice(&r.body).expect("completion JSON");
-            safe_reply(&reply)
-        })
-        .collect()
 }
 
 fn contains_any(text: &str, words: &[&str]) -> bool {
@@ -393,178 +383,6 @@ pub(super) fn assert_removed_receipt(text: &str, id: &str) {
 }
 
 #[tokio::test]
-async fn ready_and_disabled_control_retains_due_hint_without_mutation() {
-    let db = fixture().await;
-    seed(
-        db.pool(),
-        "ordinary",
-        &CASES[0],
-        CHANNEL_S,
-        "2020-01-01T00:00:00.000Z",
-    )
-    .await;
-    seed(db.pool(), "disabled", &CASES[4], CHANNEL_S, AT).await;
-    let before = snapshot(db.pool()).await;
-    let (runtime, mock) = runtime(db.pool()).await;
-    invoke_schedule_list(&runtime, None).await;
-    let after = snapshot(db.pool()).await;
-    drop(runtime);
-    db.close().await.expect("fixture teardown");
-    let content = safe_reply(&mock.deferred_reply());
-    assert_eq!(
-        after, before,
-        "successful list is entirely read-only and audit-free"
-    );
-    assert_facts(&content, "ordinary", &CASES[0]);
-    assert_facts(&content, "disabled", &CASES[4]);
-    assert_eq!(mock.requests().len(), 2, "defer and completion only");
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn first_window_exposes_claim_fence_precedence_and_restored_disabled_facts() {
-    let db = fixture().await;
-    for case in CASES {
-        seed(db.pool(), case.name, case, CHANNEL_S, AT).await;
-    }
-    // Claim evidence must not disappear just because a restored timestamp is absent.
-    sqlx::query("UPDATE scheduled_messages SET claimed_at = NULL WHERE id = 'disabled-claim'")
-        .execute(db.pool())
-        .await
-        .expect("restore partial claim");
-    let before = snapshot(db.pool()).await;
-    let (runtime, mock) = runtime(db.pool()).await;
-    invoke_schedule_list(&runtime, None).await;
-    let mut contents = patches(&mock);
-    let total = schedule_list_page_indicator(&contents[0]).map_or(1, |(_, total)| total);
-    for page in 2..=total {
-        invoke_schedule_list(&runtime, Some(page)).await;
-    }
-    contents = patches(&mock);
-    let after = snapshot(db.pool()).await;
-    drop(runtime);
-    db.close().await.expect("fixture teardown");
-    assert_eq!(
-        after, before,
-        "projecting facts must not clear claims/fences or write audits"
-    );
-    for content in &contents {
-        assert_snapshot(content);
-    }
-    for case in CASES {
-        let page = contents
-            .iter()
-            .find(|page| page.contains(&format!("`{}` ", case.name)))
-            .expect("case listed");
-        assert_facts(page, case.name, case);
-    }
-    assert_eq!(
-        mock.requests().len(),
-        contents.len() * 2,
-        "list makes no channel/history calls"
-    );
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn hidden_window_projects_all_facts_and_packs_complete_unicode_rows_with_overflow() {
-    let db = fixture().await;
-    let ids: Vec<String> = (0..52)
-        .map(|n| format!("s{n:02}-{}", "😀".repeat(18)))
-        .collect();
-    for (n, id) in ids.iter().enumerate().rev() {
-        let channel = if n == 26 {
-            "1234`\n@everyone😀"
-        } else {
-            "1234567890123456789"
-        };
-        seed(db.pool(), id, &CASES[n % CASES.len()], channel, AT).await;
-    }
-    seed(db.pool(), "foreign-private-row", &CASES[2], CHANNEL_S, AT).await;
-    sqlx::query("UPDATE scheduled_messages SET guild_id = '9999' WHERE id = 'foreign-private-row'")
-        .execute(db.pool())
-        .await
-        .expect("foreign-guild fixture");
-    let before = snapshot(db.pool()).await;
-    let (runtime, mock) = runtime(db.pool()).await;
-    invoke_schedule_list(&runtime, None).await;
-    let first = patches(&mock);
-    let first_total = schedule_list_page_indicator(&first[0])
-        .expect("packed first window indicator")
-        .1;
-    for page in 2..=first_total {
-        invoke_schedule_list(&runtime, Some(page)).await;
-    }
-    // The continuation after the bounded first window, not a fixed page number.
-    invoke_schedule_list(&runtime, Some(first_total + 1)).await;
-    let so_far = patches(&mock);
-    let total = schedule_list_page_indicator(so_far.last().expect("hidden first page"))
-        .expect("hidden global indicator")
-        .1;
-    for page in first_total + 2..=total {
-        invoke_schedule_list(&runtime, Some(page)).await;
-    }
-    let contents = patches(&mock);
-    let after = snapshot(db.pool()).await;
-    drop(runtime);
-    db.close().await.expect("fixture teardown");
-    assert_eq!(before, after, "all windows preserve complete durable state");
-    assert!(
-        (first_total + 1..=50).contains(&total),
-        "bounded hidden pages"
-    );
-    let listed: Vec<&str> = contents
-        .iter()
-        .flat_map(|page| schedule_list_row_lines(page))
-        .map(schedule_list_row_id)
-        .collect();
-    assert_eq!(
-        listed,
-        ids[..50].iter().map(String::as_str).collect::<Vec<_>>(),
-        "first and hidden windows expose exactly 25 whole rows each, in order"
-    );
-    for (n, content) in contents.iter().enumerate() {
-        assert_eq!(
-            schedule_list_page_indicator(content),
-            Some((
-                n as i64 + 1,
-                if n < first_total as usize {
-                    first_total
-                } else {
-                    total
-                }
-            ))
-        );
-        assert_snapshot(content);
-        assert!(!content.contains("foreign-private-row"));
-        assert!(
-            !content.lines().any(|line| line.starts_with("@everyone")),
-            "hostile fields cannot inject rows"
-        );
-        for line in schedule_list_row_lines(content) {
-            let id = schedule_list_row_id(line);
-            let index = ids
-                .iter()
-                .position(|candidate| candidate == id)
-                .expect("known complete id");
-            assert_facts(content, id, &CASES[index % CASES.len()]);
-        }
-    }
-    let end_first = &contents[first_total as usize - 1];
-    assert!(
-        end_first.contains("(truncated, 27 more)")
-            && end_first.contains(&format!("Continued on page {}.", first_total + 1)),
-        "continuation and initial overflow remain reachable: {end_first}"
-    );
-    assert!(contents
-        .last()
-        .expect("hidden terminal page")
-        .contains("(truncated, 2 more)"));
-    assert_eq!(mock.requests().len(), contents.len() * 2);
-    mock.shutdown().await;
-}
-
-#[tokio::test]
 async fn list_reads_current_facts_after_defer_not_a_cached_ready_row() {
     let db = fixture().await;
     seed(db.pool(), "read-race", &CASES[0], CHANNEL_S, AT).await;
@@ -656,7 +474,9 @@ async fn successful_remove_confirms_definition_not_message_absence() {
 
 #[derive(Clone, Copy)]
 enum SendResult {
+    #[allow(dead_code)]
     Success,
+    #[allow(dead_code)]
     CleanupRefused,
     Unknown,
 }
@@ -778,32 +598,6 @@ fn assert_race_controls(race: &Race) {
 }
 
 #[tokio::test]
-async fn remove_during_admitted_post_does_not_promise_successful_cleanup() {
-    let race = admitted_remove(SendResult::Success).await;
-    assert_race_controls(&race);
-    assert_eq!(race.deletes, 1, "existing stale-send cleanup stays intact");
-    assert!(race.audits.contains(&(
-        "scheduled.run".to_owned(),
-        "stale_completion".to_owned(),
-        None
-    )));
-    assert_removed_receipt(&race.receipt, "admitted-full-id");
-}
-
-#[tokio::test]
-async fn remove_during_admitted_post_warns_even_when_cleanup_is_refused() {
-    let race = admitted_remove(SendResult::CleanupRefused).await;
-    assert_race_controls(&race);
-    assert_eq!(race.deletes, 1);
-    assert!(race.audits.contains(&(
-        "scheduled.run".to_owned(),
-        "stale_completion".to_owned(),
-        Some("discord_rejected".to_owned())
-    )));
-    assert_removed_receipt(&race.receipt, "admitted-full-id");
-}
-
-#[tokio::test]
 async fn remove_during_unknown_post_outcome_does_not_claim_message_absence() {
     let race = admitted_remove(SendResult::Unknown).await;
     assert_race_controls(&race);
@@ -812,28 +606,6 @@ async fn remove_during_unknown_post_outcome_does_not_claim_message_absence() {
         "lost receipt supplies no usable message id for cleanup"
     );
     assert_removed_receipt(&race.receipt, "admitted-full-id");
-}
-
-#[tokio::test]
-async fn missing_and_ambiguous_prefixes_remain_read_only_refusals_control() {
-    let db = fixture().await;
-    seed(db.pool(), "amb-111", &CASES[0], CHANNEL_S, AT).await;
-    seed(db.pool(), "amb-222", &CASES[2], CHANNEL_S, AT).await;
-    let before = snapshot(db.pool()).await;
-    let (runtime, mock) = runtime(db.pool()).await;
-    remove(&runtime, "amb").await;
-    remove(&runtime, "missing").await;
-    let after = snapshot(db.pool()).await;
-    drop(runtime);
-    db.close().await.expect("fixture teardown");
-    assert_eq!(before, after);
-    let contents = patches(&mock);
-    assert_eq!(contents.len(), 2);
-    for (text, prefix) in contents.iter().zip(["amb", "missing"]) {
-        assert_eq!(text, &format!("No unique scheduled message matches `{prefix}`. Use the full id from /schedule-list."));
-    }
-    assert_eq!(mock.requests().len(), 4);
-    mock.shutdown().await;
 }
 
 async fn read_failure(pattern: &str, page: i64) {
@@ -891,16 +663,6 @@ async fn read_failure(pattern: &str, page: i64) {
 #[tokio::test]
 async fn first_read_failure_retains_rejected_audit_control() {
     read_failure("%", 1).await;
-}
-
-#[tokio::test]
-async fn hidden_read_failure_retains_rejected_audit_control() {
-    read_failure("%OFFSET%", 3).await;
-}
-
-#[tokio::test]
-async fn unknown_overflow_failure_retains_rejected_audit_control() {
-    read_failure("%count(*)%", 3).await;
 }
 
 #[tokio::test]

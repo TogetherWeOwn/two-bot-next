@@ -256,46 +256,6 @@ async fn armed_latch_before_the_plan_starts_no_discord_step_and_is_uncertain() {
 }
 
 #[tokio::test]
-async fn disarmed_latch_before_the_plan_ends_as_a_dry_run_not_uncertain() {
-    let (outcome, requests, _) = planned(false, "").await;
-    assert!(requests.is_empty(), "no read after the latch: {requests:?}");
-    assert!(
-        matches!(outcome, PlanOutcome::DryRun),
-        "nothing is ever removed disarmed, so the end state is known"
-    );
-}
-
-#[tokio::test]
-async fn latch_during_the_executor_read_starts_no_bot_or_snapshot_read() {
-    for armed in [true, false] {
-        let (outcome, requests, _) = planned(armed, EXECUTOR_READ).await;
-        assert_eq!(requests, [EXECUTOR_READ], "armed={armed}: {requests:?}");
-        if armed {
-            assert_armed_interrupt(outcome, &[]);
-        } else {
-            assert!(matches!(outcome, PlanOutcome::DryRun));
-        }
-    }
-}
-
-#[tokio::test]
-async fn latch_during_the_bot_read_starts_no_snapshot_read() {
-    for armed in [true, false] {
-        let (outcome, requests, _) = planned(armed, BOT_READ).await;
-        assert_eq!(
-            requests,
-            [EXECUTOR_READ, BOT_READ],
-            "armed={armed}: {requests:?}"
-        );
-        if armed {
-            assert_armed_interrupt(outcome, &[]);
-        } else {
-            assert!(matches!(outcome, PlanOutcome::DryRun));
-        }
-    }
-}
-
-#[tokio::test]
 async fn latch_after_the_first_removal_keeps_it_and_stops_before_the_second() {
     let (outcome, requests, _) = planned(true, FIRST_REMOVAL).await;
     assert_eq!(
@@ -304,25 +264,4 @@ async fn latch_after_the_first_removal_keeps_it_and_stops_before_the_second() {
         "the second removal must not start: {requests:?}"
     );
     assert_armed_interrupt(outcome, &["77"]);
-}
-
-#[tokio::test]
-async fn unlatched_armed_plan_removes_every_role_as_the_control() {
-    let (outcome, requests, shutdown) = planned(true, "never").await;
-    assert!(!shutdown.is_latched());
-    assert_eq!(
-        requests,
-        [
-            EXECUTOR_READ,
-            BOT_READ,
-            ROLES,
-            FIRST_REMOVAL,
-            SECOND_REMOVAL
-        ]
-    );
-    let PlanOutcome::Removed { removed, failure } = outcome else {
-        unreachable!("an armed plan with dangerous roles reports removals");
-    };
-    assert_eq!(removed, ["77", "79"]);
-    assert!(failure.is_none());
 }

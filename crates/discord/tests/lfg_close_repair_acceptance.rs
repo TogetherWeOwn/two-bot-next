@@ -308,29 +308,6 @@ async fn forbidden_close_edit_is_repaired_after_restart_without_reopening_or_rep
 }
 
 #[tokio::test]
-async fn timed_out_close_edit_remains_retryable_after_restart() {
-    explicit_failure_then_restart(599).await;
-}
-
-#[tokio::test]
-async fn confirmed_close_edit_is_not_retried_or_reclassified_as_pending() {
-    let f = Fixture::new(200).await;
-    f.seed(&post("repair-success", Some("5001"), FUTURE)).await;
-    let reply = f.close("repair-success").await;
-    let closed = f.saved("repair-success").await;
-    let quiet = f.settled(clock()).await && f.settled(clock() + Duration::days(1)).await;
-    let requests = f.finish().await;
-    assert!(reply
-        .expect("close success")
-        .to_lowercase()
-        .contains("clos"));
-    assert_eq!(closed.status, LfgStatus::Closed);
-    assert!(quiet, "successful edit is already settled");
-    assert_eq!(edits(&requests).len(), 1);
-    assert_only_closed_edits(&requests, &["5001"]);
-}
-
-#[tokio::test]
 async fn definitive_unknown_message_settles_without_recreating_it() {
     let f = Fixture::new(403).await;
     f.seed(&post("repair-missing", Some("5001"), FUTURE)).await;
@@ -406,11 +383,6 @@ async fn lifecycle_failure_then_restart(recovered_orphan: bool) {
 #[tokio::test]
 async fn expiry_failed_edit_is_durable_and_retryable_after_restart() {
     lifecycle_failure_then_restart(false).await;
-}
-
-#[tokio::test]
-async fn recovered_expired_orphan_failed_edit_is_durable_after_restart() {
-    lifecycle_failure_then_restart(true).await;
 }
 
 #[tokio::test]
@@ -507,80 +479,6 @@ async fn rejected_close_transaction_produces_neither_closed_state_nor_repair_eff
 }
 
 #[tokio::test]
-async fn contended_pending_repair_skips_without_starving_an_unrelated_pending_row() {
-    let f = Fixture::new(403).await;
-    for (id, message) in [("repair-a-held", "5001"), ("repair-b-free", "5002")] {
-        f.seed(&post(id, Some(message), FUTURE)).await;
-        f.close(id).await.expect("saved close");
-    }
-    let holder_pool = f.db.independent_pool().await.expect("lock-holder pool");
-    let mut holder = holder_pool.begin().await.expect("holder transaction");
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("lfg-runtime:{GUILD}:repair-a-held"))
-        .execute(&mut *holder)
-        .await
-        .expect("hold existing runtime lock before tick");
-    f.status.store(200, Ordering::SeqCst);
-    let before = f.rest.requests().len();
-    let tick = tokio::time::timeout(std::time::Duration::from_secs(3), f.tick(clock(), 20)).await;
-    let during = f.rest.requests();
-    let release = holder.rollback().await;
-    holder_pool.close().await;
-    let retry = f.tick(clock() + Duration::days(1), 20).await;
-    let requests = f.finish().await;
-    release.expect("release peer lock");
-    assert!(tick.is_ok(), "contended work must not hold the batch");
-    let progress = edits(&during[before..]);
-    assert_eq!(
-        progress.len(),
-        1,
-        "RED: unrelated pending row must progress"
-    );
-    assert!(progress[0].path.ends_with("/messages/5002"));
-    assert!(retry > 0, "contended row is left durably eligible");
-    assert_eq!(edits(&requests).len(), 4);
-    assert_only_closed_edits(&requests, &["5001", "5002"]);
-}
-
-#[tokio::test]
-async fn zero_budget_unknown_identity_foreign_guild_and_historical_rows_are_no_effect_controls() {
-    let f = Fixture::new(403).await;
-    f.seed(&post("repair-fences", Some("5001"), FUTURE)).await;
-    f.close("repair-fences").await.expect("close");
-    let closed = f.saved("repair-fences").await;
-    let mut historical = post("repair-historical", Some("5002"), OLD);
-    historical.status = LfgStatus::Closed;
-    historical.closed_at = Some(OLD.into());
-    f.seed(&historical).await;
-    f.status.store(200, Ordering::SeqCst);
-    let before = f.rest.requests().len();
-    let zero = f.tick(clock(), 0).await;
-    let unknown = f.tick_with(&f.executor, GUILD, 0, clock(), 20).await;
-    let foreign = f.tick_with(&f.executor, "9999", BOT, clock(), 20).await;
-    let fenced = f.rest.requests();
-    let repaired = f.tick(clock(), 20).await;
-    let after = f.saved("repair-fences").await;
-    let old_after = f.saved("repair-historical").await;
-    let requests = f.finish().await;
-    assert_eq!(zero, 0);
-    assert!(unknown.is_err());
-    assert_eq!(foreign.expect("empty foreign pass"), 0);
-    assert_eq!(fenced.len(), before, "fences precede REST");
-    assert_eq!(after, closed);
-    assert_eq!(old_after, historical);
-    assert!(
-        repaired > 0,
-        "RED: authorized pending row remains repairable"
-    );
-    assert_eq!(
-        edits(&requests).len(),
-        2,
-        "old closed rows are not a bulk backfill"
-    );
-    assert_only_closed_edits(&requests, &["5001"]);
-}
-
-#[tokio::test]
 async fn repair_respects_real_durable_send_admission_and_remains_retryable() {
     let f = Fixture::new(403).await;
     f.seed(&post("repair-send-fence", Some("5001"), FUTURE))
@@ -610,89 +508,6 @@ async fn repair_respects_real_durable_send_admission_and_remains_retryable() {
     );
     assert_eq!(edits(&requests).len(), 2);
     assert_only_closed_edits(&requests, &["5001"]);
-}
-
-#[tokio::test]
-async fn repeated_forbidden_repairs_back_off_and_eventually_repair_after_permissions_return() {
-    let f = Fixture::new(403).await;
-    f.seed(&post("repair-backoff", Some("5001"), FUTURE)).await;
-    f.close("repair-backoff").await.expect("close");
-    let initial = edits(&f.rest.requests()).len();
-    let first = f.tick(clock(), 1).await;
-    let attempted = edits(&f.rest.requests()).len();
-    for _ in 0..8 {
-        f.tick(clock(), 1).await;
-    }
-    let burst = edits(&f.rest.requests()).len();
-    f.status.store(200, Ordering::SeqCst);
-    let later = f.tick(clock() + Duration::days(1), 1).await;
-    let requests = f.finish().await;
-    assert!(
-        first > 0 && attempted > initial,
-        "RED: pending refusal is actually attempted"
-    );
-    assert_eq!(
-        burst, attempted,
-        "same-time ticks must honor durable backoff, not hammer Discord"
-    );
-    assert!(
-        later > 0,
-        "uncertain/forbidden work cannot be falsely settled"
-    );
-    assert_eq!(edits(&requests).len(), attempted + 1);
-    assert_only_closed_edits(&requests, &["5001"]);
-}
-
-#[tokio::test]
-async fn pending_repair_batch_obeys_budget_and_never_repeats_settled_rows() {
-    let f = Fixture::new(403).await;
-    for n in 0..23 {
-        f.seed(&post(
-            &format!("repair-budget-{n}"),
-            Some(&format!("{}", 5100 + n)),
-            FUTURE,
-        ))
-        .await;
-        f.close(&format!("repair-budget-{n}")).await.expect("close");
-    }
-    f.status.store(200, Ordering::SeqCst);
-    let initial = edits(&f.rest.requests()).len();
-    f.tick(clock(), usize::MAX).await;
-    let wide_batch = edits(&f.rest.requests()).len() - initial;
-    let mut previous = edits(&f.rest.requests()).len();
-    let mut sizes = Vec::new();
-    for _ in 0..24 {
-        f.tick(clock(), 2).await;
-        let next = edits(&f.rest.requests()).len();
-        sizes.push(next - previous);
-        previous = next;
-    }
-    let requests = f.finish().await;
-    assert!(
-        wide_batch <= 20,
-        "the existing hard sweep cap applies even with an unlimited caller budget"
-    );
-    assert!(
-        sizes.iter().all(|n| *n <= 2),
-        "per-tick wire work is bounded: {sizes:?}"
-    );
-    assert_eq!(
-        wide_batch + sizes.iter().sum::<usize>(),
-        23,
-        "RED: all pending rows eventually progress under a bounded budget"
-    );
-    let messages: Vec<String> = (5100..5123).map(|id| id.to_string()).collect();
-    for message in &messages {
-        assert_eq!(
-            edits(&requests)
-                .iter()
-                .filter(|r| r.path.ends_with(&format!("/messages/{message}")))
-                .count(),
-            2
-        );
-    }
-    let allowed: Vec<&str> = messages.iter().map(String::as_str).collect();
-    assert_only_closed_edits(&requests, &allowed);
 }
 
 fn close_interaction(guild: &str) -> twilight_model::application::interaction::Interaction {

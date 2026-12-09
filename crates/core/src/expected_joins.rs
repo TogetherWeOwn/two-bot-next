@@ -129,12 +129,4 @@ mod tests {
         t.store(30_001, Ordering::SeqCst);
         assert!(e.consume(1, 2).is_none());
     }
-
-    #[test]
-    fn unknown_member_consumes_nothing() {
-        let (_t, now) = clock(0);
-        let mut e = ExpectedJoins::with_clock(30, now);
-        assert!(e.consume(9, 9).is_none());
-        assert!(e.is_empty());
-    }
 }

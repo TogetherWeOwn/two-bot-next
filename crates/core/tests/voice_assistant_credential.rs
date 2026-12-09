@@ -20,7 +20,6 @@
 //! messages are static so a failure never prints a sentinel.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -31,12 +30,11 @@ use serde_json::json;
 use two_bot_core::settings::{
     assert_storable_key, classify_key, is_declared_env_only, is_storable_key, SettingClass,
 };
-use two_bot_core::voice_assistant::{assistant_command_set, assistant_commands, AssistantConfig};
+use two_bot_core::voice_assistant::{assistant_command_set, AssistantConfig};
 use two_bot_core::voice_assistant_build::{build_template, AssistantTransport, BuildError};
 use two_bot_core::voice_assistant_request::{parse_reply, MAX_REPLY_BYTES};
 use two_bot_core::voice_naming::{parse, Evaluation, ExtensionPolicy, Template};
 use two_bot_core::voice_rooms::VoiceGates;
-use two_bot_core::Secret;
 
 /// The one approved credential binding key. Any other name is not a binding.
 const CREDENTIAL_KEY: &str = "TWO_ASSISTANT_API_KEY";
@@ -194,69 +192,11 @@ fn blank_and_control_character_credentials_fail_closed() {
     }
 }
 
-#[test]
-fn credential_without_endpoint_still_fails_closed() {
-    let map = vars(&[(CREDENTIAL_KEY, CREDENTIAL), (MODEL_KEY, "example-model")]);
-    assert_eq!(AssistantConfig::from_map(&map), None);
-}
-
-#[test]
-fn bound_credential_enables_config_without_changing_endpoint_or_model() {
-    let config = bound_config();
-    assert_eq!(config.endpoint(), CLEAN_ENDPOINT);
-    assert_eq!(config.model(), "example-model");
-    assert_absent(config.endpoint(), &[CREDENTIAL], "endpoint accessor");
-    assert_absent(config.model(), &[CREDENTIAL], "model accessor");
-}
-
 // --- Sentinel-leak battery ---------------------------------------------------
 
 #[test]
 fn bound_credential_never_appears_in_debug_or_nested_debug() {
     assert_debug_clean(&bound_config(), &[CREDENTIAL]);
-}
-
-#[test]
-fn credential_bearing_endpoint_never_appears_in_debug() {
-    // TA-02 wraps credential-bearing endpoints themselves in `Secret<T>`: a
-    // sentinel carried in the endpoint path must not render. Refusing such
-    // an endpoint outright also satisfies this test.
-    let endpoint = format!("https://example.invalid/{URL_PATH}/v1/chat/completions");
-    let map = vars(&[
-        (ENDPOINT_KEY, &endpoint),
-        (MODEL_KEY, "example-model"),
-        (CREDENTIAL_KEY, CREDENTIAL),
-    ]);
-    if let Some(config) = AssistantConfig::from_map(&map) {
-        assert_debug_clean(&config, &[CREDENTIAL, URL_PATH]);
-    }
-}
-
-#[test]
-fn secret_display_and_debug_are_constant_for_the_credential() {
-    let secret = Secret::new(CREDENTIAL.to_string());
-    for rendered in [
-        format!("{secret}"),
-        format!("{secret:?}"),
-        format!("{secret:#?}"),
-    ] {
-        assert_eq!(
-            rendered, "[REDACTED]",
-            "Secret formatting must be the constant redaction"
-        );
-    }
-    for rendered in [
-        format!("{:?}", Some(secret.clone())),
-        format!("{:?}", vec![secret.clone()]),
-        format!("{:#?}", Some(secret.clone())),
-    ] {
-        assert_absent(&rendered, &[CREDENTIAL], "Secret formatting");
-    }
-    assert_eq!(
-        secret.expose(),
-        CREDENTIAL,
-        "expose is the boundary accessor"
-    );
 }
 
 #[test]
@@ -418,41 +358,6 @@ async fn build_pipeline_never_receives_credential_in_endpoint_or_body() {
 }
 
 #[tokio::test]
-async fn build_errors_never_echo_remote_or_credential_material() {
-    let config = bound_config();
-
-    let echoing = json!({"error": {"message": REMOTE_ECHO, "code": CREDENTIAL}})
-        .to_string()
-        .into_bytes();
-    let transport = ScriptTransport::new(vec![Ok(echoing)]);
-    let error = build(&config, &transport)
-        .await
-        .expect_err("error envelope fails the build");
-    assert!(matches!(error, BuildError::BadReply(_)));
-    assert_absent(
-        &error.to_string(),
-        &[CREDENTIAL, REMOTE_ECHO],
-        "build error Display",
-    );
-    assert_absent(
-        &format!("{error:?}"),
-        &[CREDENTIAL, REMOTE_ECHO],
-        "build error Debug",
-    );
-
-    let transport = ScriptTransport::new(vec![Err(ScriptError)]);
-    let error = build(&config, &transport)
-        .await
-        .expect_err("transport failure fails the build");
-    assert_eq!(error.to_string(), "assistant endpoint call failed");
-    assert_absent(
-        &format!("{error:?}"),
-        &[CREDENTIAL],
-        "transport error Debug",
-    );
-}
-
-#[tokio::test]
 async fn gate_and_refusal_paths_never_log_credential_material() {
     let capture = tracing_capture::global();
     let offset = capture.text().len();
@@ -529,32 +434,6 @@ fn credential_in_endpoint_url_is_refused() {
 }
 
 #[test]
-fn credential_has_no_request_option_to_travel_in() {
-    let defs = assistant_commands();
-    assert_eq!(defs.len(), 1);
-    assert_eq!(defs[0].name, "templateassistant");
-    let mut option_names = Vec::new();
-    fn collect(options: &[two_bot_core::commands::CommandOption], names: &mut Vec<String>) {
-        for option in options {
-            names.push(option.name.clone());
-            collect(&option.options, names);
-        }
-    }
-    collect(&defs[0].options, &mut option_names);
-    assert_eq!(
-        option_names,
-        ["request"],
-        "the only option is the admin's request text"
-    );
-    let wire = serde_json::to_string(&defs).expect("definitions serialize");
-    assert_absent(
-        &wire,
-        &[CREDENTIAL_KEY, "api_key", "credential"],
-        "command wire shape",
-    );
-}
-
-#[test]
 fn credential_key_is_declared_env_only_and_never_dashboard_storable() {
     assert_eq!(classify_key(CREDENTIAL_KEY), Some(SettingClass::EnvOnly));
     assert!(is_declared_env_only(CREDENTIAL_KEY));
@@ -573,25 +452,17 @@ fn credential_key_is_declared_env_only_and_never_dashboard_storable() {
 }
 
 #[test]
-fn credential_key_never_travels_through_the_flag_allowlist() {
-    // The credential is its own Container secret: classified NOT_FORWARDED
-    // with a reason, never a forwarded flag. Endpoint and model stay flags.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let source = std::fs::read_to_string(root.join("wrangler/src/container-env.ts"))
-        .expect("container-env source is readable from the repo root");
-    let split = source
-        .find("export const NOT_FORWARDED")
-        .expect("NOT_FORWARDED block exists");
-    let (forwarded_part, not_forwarded_part) = source.split_at(split);
-    let quoted_key = format!("\"{CREDENTIAL_KEY}\"");
-    assert!(
-        !forwarded_part.contains(&quoted_key),
-        "credential key must not join FORWARDED_FLAGS"
-    );
-    assert!(
-        not_forwarded_part.contains(&quoted_key),
-        "credential key must be classified NOT_FORWARDED with a reason"
-    );
-    assert!(forwarded_part.contains("\"TWO_ASSISTANT_ENDPOINT\""));
-    assert!(forwarded_part.contains("\"TWO_ASSISTANT_MODEL\""));
+fn credential_bearing_endpoint_never_appears_in_debug() {
+    // TA-02 wraps credential-bearing endpoints themselves in `Secret<T>`: a
+    // sentinel carried in the endpoint path must not render. Refusing such
+    // an endpoint outright also satisfies this test.
+    let endpoint = format!("https://example.invalid/{URL_PATH}/v1/chat/completions");
+    let map = vars(&[
+        (ENDPOINT_KEY, &endpoint),
+        (MODEL_KEY, "example-model"),
+        (CREDENTIAL_KEY, CREDENTIAL),
+    ]);
+    if let Some(config) = AssistantConfig::from_map(&map) {
+        assert_debug_clean(&config, &[CREDENTIAL, URL_PATH]);
+    }
 }

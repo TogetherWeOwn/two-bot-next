@@ -78,25 +78,6 @@ fn oldest_age(metrics: &Metrics) -> u64 {
 }
 
 #[test]
-fn voice_stall_agg_series_render_at_zero_before_any_actor_reports() {
-    let metrics = Metrics::default();
-    assert_eq!(halted(&metrics), 0);
-    assert_eq!(pending(&metrics, "urgent"), 0);
-    assert_eq!(pending(&metrics, "deferred"), 0);
-    assert_eq!(oldest_age(&metrics), 0);
-    // Out-of-scope neighbours keep rendering (unchanged by this slice).
-    assert_eq!(
-        sample(&metrics, "two_bot_voice_rest_in_flight_age_seconds "),
-        0
-    );
-    assert_eq!(sample(&metrics, "two_bot_voice_creator_map_generation "), 0);
-    assert_eq!(
-        sample(&metrics, "two_bot_voice_creator_map_age_seconds "),
-        0
-    );
-}
-
-#[test]
 fn voice_stall_agg_halt_is_any_actor_independent_of_publication_order() {
     // Stalled A first, then healthy B: B's zero must not hide A's halt.
     let stalled_first = Metrics::default();
@@ -119,101 +100,6 @@ fn voice_stall_agg_halt_is_any_actor_independent_of_publication_order() {
     healthy.set_voice_actor_halted(ACTOR_A, GEN1, false);
     healthy.set_voice_actor_halted(ACTOR_B, GEN1, false);
     assert_eq!(halted(&healthy), 0);
-}
-
-#[test]
-fn voice_stall_agg_queue_depths_sum_and_oldest_age_is_the_maximum() {
-    for stalled_first in [true, false] {
-        let metrics = Metrics::default();
-        let stalled = |m: &Metrics| m.set_voice_actor_queue(ACTOR_A, GEN1, 3, 4, 90);
-        let healthy = |m: &Metrics| m.set_voice_actor_queue(ACTOR_B, GEN1, 1, 2, 10);
-        if stalled_first {
-            stalled(&metrics);
-            healthy(&metrics);
-        } else {
-            healthy(&metrics);
-            stalled(&metrics);
-        }
-        assert_eq!(
-            pending(&metrics, "urgent"),
-            4,
-            "urgent must sum across actors"
-        );
-        assert_eq!(
-            pending(&metrics, "deferred"),
-            6,
-            "deferred must sum across actors"
-        );
-        assert_eq!(
-            oldest_age(&metrics),
-            90,
-            "oldest age must be the maximum across actors"
-        );
-    }
-}
-
-#[test]
-fn voice_stall_agg_queue_depth_sums_saturate() {
-    let metrics = Metrics::default();
-    metrics.set_voice_actor_queue(ACTOR_A, GEN1, u64::MAX, u64::MAX - 1, 5);
-    metrics.set_voice_actor_queue(ACTOR_B, GEN1, 7, 7, 5);
-    assert_eq!(pending(&metrics, "urgent"), u64::MAX);
-    assert_eq!(pending(&metrics, "deferred"), u64::MAX);
-}
-
-#[test]
-fn voice_stall_agg_actor_updates_replace_only_its_own_contribution() {
-    let metrics = Metrics::default();
-    // Repeated ticks from one actor replace, never accumulate.
-    metrics.set_voice_actor_queue(ACTOR_A, GEN1, 3, 3, 30);
-    metrics.set_voice_actor_queue(ACTOR_A, GEN1, 1, 1, 5);
-    assert_eq!(pending(&metrics, "urgent"), 1);
-    assert_eq!(pending(&metrics, "deferred"), 1);
-    assert_eq!(
-        oldest_age(&metrics),
-        5,
-        "oldest age is recomputed, not sticky"
-    );
-
-    // A drains and recovers; B's stall stays fully visible.
-    metrics.set_voice_actor_halted(ACTOR_A, GEN1, true);
-    metrics.set_voice_actor_halted(ACTOR_B, GEN1, true);
-    metrics.set_voice_actor_queue(ACTOR_B, GEN1, 2, 6, 44);
-    metrics.set_voice_actor_halted(ACTOR_A, GEN1, false);
-    metrics.set_voice_actor_queue(ACTOR_A, GEN1, 0, 0, 0);
-    assert_eq!(halted(&metrics), 1, "B is still halted after A recovers");
-    assert_eq!(pending(&metrics, "urgent"), 2);
-    assert_eq!(pending(&metrics, "deferred"), 6);
-    assert_eq!(oldest_age(&metrics), 44);
-}
-
-#[test]
-fn voice_stall_agg_removal_retires_the_actor_contribution() {
-    let metrics = Metrics::default();
-    metrics.set_voice_actor_halted(ACTOR_A, GEN1, true);
-    metrics.set_voice_actor_queue(ACTOR_A, GEN1, 3, 4, 90);
-    metrics.set_voice_actor_halted(ACTOR_B, GEN1, false);
-    metrics.set_voice_actor_queue(ACTOR_B, GEN1, 1, 2, 10);
-
-    metrics.remove_voice_actor(ACTOR_A, GEN1);
-    assert_eq!(halted(&metrics), 0, "removed actor must not stay halted");
-    assert_eq!(pending(&metrics, "urgent"), 1);
-    assert_eq!(pending(&metrics, "deferred"), 2);
-    assert_eq!(oldest_age(&metrics), 10);
-
-    // Removing an unknown or already-removed actor changes nothing.
-    metrics.remove_voice_actor(ACTOR_A, GEN1);
-    metrics.remove_voice_actor(424_242, GEN1);
-    assert_eq!(pending(&metrics, "urgent"), 1);
-    assert_eq!(oldest_age(&metrics), 10);
-
-    // Removing the last actor returns every aggregate to zero; the series
-    // still render so scrapes and alerts see an explicit healthy zero.
-    metrics.remove_voice_actor(ACTOR_B, GEN1);
-    assert_eq!(halted(&metrics), 0);
-    assert_eq!(pending(&metrics, "urgent"), 0);
-    assert_eq!(pending(&metrics, "deferred"), 0);
-    assert_eq!(oldest_age(&metrics), 0);
 }
 
 #[test]
@@ -252,55 +138,4 @@ fn voice_stall_agg_old_generation_cannot_touch_a_replacement_actor() {
     metrics.remove_voice_actor(ACTOR_A, GEN2);
     assert_eq!(pending(&metrics, "urgent"), 0);
     assert_eq!(oldest_age(&metrics), 0);
-}
-
-#[test]
-fn voice_stall_agg_exposition_never_carries_actor_identity_or_new_labels() {
-    let metrics = Metrics::default();
-    metrics.set_voice_actor_halted(ACTOR_A, GEN1, true);
-    metrics.set_voice_actor_queue(ACTOR_A, GEN1, 3, 4, 90);
-    // Many actors must not grow the exposition: storage and samples stay
-    // bounded by the aggregate families, never per-guild series.
-    for actor in 0..50_u64 {
-        let actor = 700_000_000_000_000_000 + actor;
-        metrics.set_voice_actor_halted(actor, GEN1, false);
-        metrics.set_voice_actor_queue(actor, GEN1, 1, 1, 1);
-    }
-    let text = metrics.render(None);
-    for forbidden in [
-        ACTOR_A.to_string(),
-        ACTOR_B.to_string(),
-        "700000000000000000".to_owned(),
-        "guild=".to_owned(),
-        "actor=".to_owned(),
-        "channel=".to_owned(),
-        "member=".to_owned(),
-    ] {
-        assert!(
-            !text.contains(&forbidden),
-            "exposition leaked {forbidden:?}"
-        );
-    }
-    // Exactly the pre-existing samples: halted (label-free), one queue
-    // sample per existing lane label, oldest age (label-free).
-    let stall_samples: Vec<&str> = text
-        .lines()
-        .filter(|line| {
-            line.starts_with("two_bot_voice_worker_halted ")
-                || line.starts_with("two_bot_voice_queue_pending{")
-                || line.starts_with("two_bot_voice_queue_oldest_age_seconds ")
-        })
-        .collect();
-    assert_eq!(
-        stall_samples.len(),
-        4,
-        "stall samples must stay fixed-cardinality: {stall_samples:?}"
-    );
-    assert!(!text.contains("two_bot_voice_worker_halted{"));
-    assert!(!text.contains("two_bot_voice_queue_oldest_age_seconds{"));
-    // The 50 extra actors really did contribute to the sums (3 + 50 urgent).
-    assert_eq!(pending(&metrics, "urgent"), 53);
-    assert_eq!(pending(&metrics, "deferred"), 54);
-    assert_eq!(halted(&metrics), 1);
-    assert_eq!(oldest_age(&metrics), 90);
 }

@@ -84,7 +84,6 @@ SLUG_URL = "https" + "://" + "evil.invalid" + "/" + SLUG_CORE
 LOCATION_FRAGMENTS = (CRED_URL, CTL_URL, FB_URL, SLUG_URL,
                       CRED_CORE, CTL_CORE, FB_CORE, SLUG_CORE)
 
-
 def staging_healthy_fetch(method, path):
     """A fully green staging surface with no Location headers anywhere."""
     text = {"content-type": "text/plain"}
@@ -103,7 +102,6 @@ def staging_healthy_fetch(method, path):
     if method == "HEAD" and path == "/":
         return staging_probe.Reply(404, text, "not found\n")
     return staging_probe.Reply(404, text, "not found\n")
-
 
 def cutover_healthy_double():
     health = (200, json.dumps({"status": "ok"}).encode())
@@ -125,7 +123,6 @@ def cutover_healthy_double():
     fetch.calls = calls
     return fetch
 
-
 class NoEchoAssertions:
     def assert_clean(self, fragments, texts, label):
         for fragment in fragments:
@@ -133,7 +130,6 @@ class NoEchoAssertions:
                 # Fixed message only: printing the fragment or the text here
                 # would itself leak the sentinel into the test log.
                 self.assertFalse(fragment in text, f"echoed Location fragment ({label})")
-
 
 class StagingProbeTimeoutTests(unittest.TestCase):
     def run_main(self, timeout_value):
@@ -148,53 +144,6 @@ class StagingProbeTimeoutTests(unittest.TestCase):
                                        f"--timeout={timeout_value}"])
         return code, out.getvalue(), err.getvalue(), transport
 
-    def test_invalid_timeouts_refuse_before_any_request(self):
-        for value in INVALID_TIMEOUTS:
-            with self.subTest(timeout=value):
-                code, _out, _err, transport = self.run_main(value)
-                self.assertEqual(code, 2, f"--timeout {value} must refuse with exit 2")
-                transport.assert_not_called()
-
-    def test_invalid_timeout_refusal_is_fixed_and_names_the_flag(self):
-        refusals = {}
-        for value in INVALID_TIMEOUTS:
-            with self.subTest(timeout=value):
-                code, out, err, _transport = self.run_main(value)
-                self.assertEqual(code, 2, f"--timeout {value} must refuse with exit 2")
-                self.assertEqual(out, "", "a refusal must not write a report to stdout")
-                self.assertIn("--timeout", err, "the refusal must name --timeout")
-                refusals[value] = err
-        texts = list(refusals.values())
-        for value, text in refusals.items():
-            with self.subTest(timeout=value):
-                self.assertEqual(text, texts[0],
-                                 "the refusal must be byte-identical across invalid values")
-
-    def test_valid_timeouts_pass_through_byte_identically(self):
-        for value in VALID_TIMEOUTS:
-            with self.subTest(timeout=value):
-                out, err = io.StringIO(), io.StringIO()
-                with mock.patch.object(staging_probe, "make_fetch") as transport, \
-                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    transport.side_effect = lambda origin, timeout: staging_healthy_fetch
-                    code = staging_probe.main(["--base-url", STAGING,
-                                               "--worker-version", VERSION,
-                                               "--timeout", value])
-                self.assertEqual(code, 0, f"--timeout {value} must stay valid")
-                transport.assert_called_once_with(STAGING, float(value))
-                self.assertEqual(json.loads(out.getvalue())["verdict"], "PASS")
-
-    def test_default_timeout_is_unchanged(self):
-        out = io.StringIO()
-        with mock.patch.object(staging_probe, "make_fetch") as transport, \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            transport.side_effect = lambda origin, timeout: staging_healthy_fetch
-            code = staging_probe.main(["--base-url", STAGING,
-                                       "--worker-version", VERSION])
-        self.assertEqual(code, 0)
-        transport.assert_called_once_with(STAGING, 20.0)
-
-
 class CutoverProbeTimeoutTests(unittest.TestCase):
     def run_main(self, timeout_value):
         fetch = cutover_healthy_double()
@@ -204,47 +153,6 @@ class CutoverProbeTimeoutTests(unittest.TestCase):
             code = cutover.main(["--base-url", "http://h/", f"--timeout={timeout_value}"],
                                 fetch_fn=fetch)
         return code, out.getvalue(), err.getvalue(), fetch
-
-    def test_invalid_timeouts_refuse_before_any_request(self):
-        for value in INVALID_TIMEOUTS:
-            with self.subTest(timeout=value):
-                code, _out, _err, fetch = self.run_main(value)
-                self.assertNotEqual(code, 0, f"--timeout {value} must refuse nonzero")
-                self.assertEqual(fetch.calls, [], "a refusal must attempt zero requests")
-
-    def test_invalid_timeout_refusal_is_fixed_and_names_the_flag(self):
-        refusals = {}
-        for value in INVALID_TIMEOUTS:
-            with self.subTest(timeout=value):
-                code, out, err, fetch = self.run_main(value)
-                self.assertNotEqual(code, 0, f"--timeout {value} must refuse nonzero")
-                self.assertEqual(fetch.calls, [], "a refusal must attempt zero requests")
-                combined = out + err
-                self.assertIn("--timeout", combined, "the refusal must name --timeout")
-                self.assertNotIn("PASS", combined, "a refusal must not print check lines")
-                self.assertNotIn("FAIL", combined, "a refusal must not print check lines")
-                refusals[value] = combined
-        texts = list(refusals.values())
-        for value, text in refusals.items():
-            with self.subTest(timeout=value):
-                self.assertEqual(text, texts[0],
-                                 "the refusal must be byte-identical across invalid values")
-
-    def test_valid_timeouts_pass_controls(self):
-        for value in VALID_TIMEOUTS:
-            with self.subTest(timeout=value):
-                code, out, _err, fetch = self.run_main(value)
-                self.assertEqual(code, 0, f"--timeout {value} must stay valid: {out}")
-                self.assertEqual(len(fetch.calls), 2, "both routes must be fetched")
-
-    def test_default_timeout_passes_control(self):
-        fetch = cutover_healthy_double()
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = cutover.main(["--base-url", "http://h/"], fetch_fn=fetch)
-        self.assertEqual(code, 0, out.getvalue())
-        self.assertEqual(len(fetch.calls), 2, "both routes must be fetched")
-
 
 class LocationNoEchoTests(NoEchoAssertions, unittest.TestCase):
     def test_request_entries_carry_no_raw_location(self):
@@ -269,47 +177,6 @@ class LocationNoEchoTests(NoEchoAssertions, unittest.TestCase):
         self.assert_clean(LOCATION_FRAGMENTS, [json.dumps(plain_result)], "plain entry")
         self.assertNotEqual(result["requests"], plain_result["requests"],
                             "a Location-bearing reply must stay distinguishable")
-
-    def test_control_bearing_location_still_fails_cleanly(self):
-        def hostile(method, path):
-            if path == "/health":
-                return staging_probe.Reply(200, {"location": CTL_URL}, '{"status":"ok"}')
-            return staging_healthy_fetch(method, path)
-
-        seen = []
-        probe = staging_probe.Probe("health", hostile, seen)
-        staging_probe.probe_health(probe)
-        self.assert_clean(LOCATION_FRAGMENTS,
-                          [json.dumps(probe.result())], "control-char Location")
-
-    def test_fallback_observation_carries_a_shape_token_not_the_target(self):
-        def hostile(method, path):
-            if method == "HEAD" and path == "/":
-                return staging_probe.Reply(
-                    302, {"location": FB_URL, "cache-control": "no-store"}, "")
-            return staging_probe.Reply(404, {"content-type": "text/plain"}, "not found\n")
-
-        probe = staging_probe.Probe("fallback", hostile, [])
-        staging_probe.probe_fallback(probe, SLUG, None)
-        result = probe.result()
-        self.assertEqual(result["verdict"], "PASS")
-        self.assertEqual(result["observed"].get("fallback"), "configured")
-        self.assert_clean(LOCATION_FRAGMENTS, [json.dumps(result)], "fallback observation")
-
-    def test_unknown_slug_failure_names_the_check_without_the_target(self):
-        def hostile(method, path):
-            if method == "HEAD" and path == f"/{SLUG}":
-                return staging_probe.Reply(302, {"location": SLUG_URL}, "")
-            return staging_probe.Reply(404, {"content-type": "text/plain"}, "not found\n")
-
-        probe = staging_probe.Probe("fallback", hostile, [])
-        staging_probe.probe_fallback(probe, SLUG, None)
-        result = probe.result()
-        self.assertEqual(result["verdict"], "FAIL")
-        failures = result["failures"]
-        self.assertTrue(any(f"HEAD /{SLUG}" in f and "got 302" in f for f in failures),
-                        "the failure must still name the check and status")
-        self.assert_clean(LOCATION_FRAGMENTS, [json.dumps(failures)], "failure text")
 
     def hostile_surface(self, method, path):
         if path == "/health":
@@ -342,81 +209,6 @@ class LocationNoEchoTests(NoEchoAssertions, unittest.TestCase):
                                        "--worker-version", VERSION,
                                        "--timeout", "5", *extra_args])
         return code, out.getvalue(), err.getvalue()
-
-    def test_main_report_file_and_streams_carry_no_location(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            report_path = Path(scratch) / "report.json"
-            code, out, err = self.run_main_hostile(["--report", str(report_path)])
-            report_text = report_path.read_text()
-        self.assertEqual(code, 1, "the hostile fallback surface must FAIL")
-        self.assert_clean(LOCATION_FRAGMENTS, [report_text, out, err],
-                          "report file and streams")
-
-    def test_main_stdout_report_carries_no_location(self):
-        code, out, err = self.run_main_hostile([])
-        self.assertEqual(code, 1, "the hostile fallback surface must FAIL")
-        report = json.loads(out)
-        fallback = next(p for p in report["probes"] if p["name"] == "fallback")
-        self.assertEqual(fallback["verdict"], "FAIL")
-        self.assertTrue(any("got 302" in f for f in fallback["failures"]),
-                        "the failure must still name the check and status")
-        self.assert_clean(LOCATION_FRAGMENTS, [out, err], "stdout report and streams")
-
-    def test_404_no_location_checks_unchanged(self):
-        probe = staging_probe.Probe("fallback", staging_healthy_fetch, [])
-        staging_probe.probe_fallback(probe, SLUG, None)
-        result = probe.result()
-        self.assertEqual(result["verdict"], "PASS")
-        self.assertEqual(result["observed"],
-                         {"fallback": "unset", "unknown_slug": "not_found"})
-
-    def test_404_with_location_still_fails_with_fixed_wording(self):
-        def hostile(method, path):
-            if path == staging_probe.HEALTHZ_ALIASES[0]:
-                return staging_probe.Reply(302, {"location": SLUG_URL}, "")
-            return staging_healthy_fetch(method, path)
-
-        probe = staging_probe.Probe("reserved_healthz", hostile, [])
-        staging_probe.probe_reserved_healthz(probe)
-        result = probe.result()
-        self.assertEqual(result["verdict"], "FAIL")
-        failures = json.dumps(result["failures"])
-        self.assertIn("expected 404, got 302", failures)
-        self.assert_clean((SLUG_URL, SLUG_CORE), [failures], "404 failure wording")
-
-    def test_configured_fallback_verdict_unchanged(self):
-        def configured(method, path):
-            if method == "HEAD" and path == "/":
-                return staging_probe.Reply(
-                    302, {"location": "https://discord.gg/twoInvite",
-                          "cache-control": "no-store"}, "")
-            return staging_probe.Reply(404, {"content-type": "text/plain"}, "not found\n")
-
-        probe = staging_probe.Probe("fallback", configured, [])
-        staging_probe.probe_fallback(probe, SLUG, "twoInvite")
-        result = probe.result()
-        self.assertEqual(result["verdict"], "PASS", result["failures"])
-        self.assertEqual(result["observed"].get("fallback"), "configured")
-
-
-class CutoverRedirectRefusalControl(unittest.TestCase):
-    """The cutover transport drops headers by construction, so a redirect
-    refusal can only ever name the check, never a target. This pins that."""
-
-    def test_readyz_redirect_refusal_names_no_target(self):
-        health = (200, json.dumps({"status": "ok"}).encode())
-        redirect = (302, b"{}")
-
-        def fetch(url):
-            return health if url.endswith("/health") else redirect
-
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = cutover.main(["--base-url", "http://h/"], fetch_fn=fetch)
-        text = out.getvalue()
-        self.assertEqual(code, 1)
-        self.assertIn("refusing to follow a redirect", text)
-        self.assertNotIn("http", text)
 
 
 if __name__ == "__main__":

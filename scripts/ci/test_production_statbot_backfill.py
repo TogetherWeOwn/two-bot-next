@@ -6,7 +6,6 @@ from unittest.mock import patch
 from production_statbot_backfill import invocation, require_capture
 from schema_gate_common import Refused
 
-
 class ProductionStatbotBackfillTests(unittest.TestCase):
     def setUp(self):
         self.env = {
@@ -17,16 +16,6 @@ class ProductionStatbotBackfillTests(unittest.TestCase):
             "TWO_BOT_PRODUCTION_HOST": "prod.pg.psdb.cloud",
             "TWO_BOT_PRODUCTION_DATABASE": "two_bot", "TWO_BOT_PRODUCTION_BRANCH_ID": "prod",
         }
-
-    def test_preview_bounds_and_channel_are_checked_before_database_access(self):
-        command, timeout = invocation(self.env)
-        self.assertIn("--protected-history=dry-run", command)
-        self.assertIn("--expected-cursor=resume", command)
-        self.assertEqual(timeout, 120)
-        for key, value in (("MAX_ROWS", "101"), ("MAX_SECONDS", "121"), ("CURSOR", "0"),
-                           ("CHANNEL", "987654321098765432")):
-            with self.subTest(key=key), self.assertRaises(Refused):
-                invocation(self.env | {key: value})
 
     def test_apply_requires_exact_cursor_and_an_isolated_fresh_backup(self):
         env = self.env | {

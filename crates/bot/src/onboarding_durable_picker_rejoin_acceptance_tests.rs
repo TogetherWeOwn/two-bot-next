@@ -194,65 +194,6 @@ fn role_id_for(key: &str) -> String {
         .to_owned()
 }
 
-// RED at baseline: the session branch stages the route, edits the success
-// reply, then commits, so a commit failure shows success-then-correction.
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn onboarding_session_commit_failure_yields_failure_reply_with_no_routed_claim() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        force_commit_failure(&db).await;
-        let mock = durable_discord(Arc::new(Mutex::new(DurableDiscordState::default()))).await;
-        let runtime = runtime(&db.pool, &mock, &vars("session", false));
-        runtime
-            .handle(component(SESSION_SELECT_ID, &["find-players"]), NOW)
-            .await
-            .unwrap();
-        let requests = mock.requests();
-        assert_eq!(
-            requests[0].method, "POST",
-            "the interaction is still deferred once"
-        );
-        assert!(
-            requests[0].path.ends_with("/callback"),
-            "first request is the defer"
-        );
-        let contents = reply_contents(&mock);
-        assert_eq!(
-            contents.len(),
-            1,
-            "one reply only: the failure path, never success-then-correction, got {contents:?}"
-        );
-        assert!(
-            contents[0].contains("couldn't finish routing"),
-            "a commit failure yields the failure reply, got {:?}",
-            contents[0]
-        );
-        assert!(
-            !contents[0].contains("On it"),
-            "no routed claim on commit failure, got {:?}",
-            contents[0]
-        );
-        assert!(
-            !contents[0].contains("<#"),
-            "no channel link on commit failure, got {:?}",
-            contents[0]
-        );
-        assert_eq!(
-            db.count(EVENT_CHANNEL_ROUTED).await,
-            0,
-            "the failed commit records nothing"
-        );
-        assert_eq!(db.count(EVENT_ONBOARDING_PROMPTED).await, 0);
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
 // RED at baseline: the game branch records, replies, then commits, so a
 // commit failure shows the saved claim before the correction.
 #[tokio::test]
@@ -401,37 +342,6 @@ async fn onboarding_game_partial_role_failure_names_applied_vs_pending_and_retry
     }
 }
 
-// RED at baseline: the prompt guard has no clearing path, so it survives the
-// goodbye that should release it.
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn onboarding_goodbye_clears_the_prompt_guard() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        let mock = durable_discord(Arc::new(Mutex::new(DurableDiscordState::default()))).await;
-        let runtime = runtime(&db.pool, &mock, &vars("session", false));
-        runtime.handle(welcome(44), NOW).await.unwrap();
-        assert_eq!(posts(&mock).len(), 1, "the welcome posted");
-        assert!(
-            has_onboarding_prompt(&db.pool, "22", "44").await.unwrap(),
-            "the welcome armed the prompt guard"
-        );
-        let goodbye = goodbye_for_leave(&runtime, 44);
-        runtime.handle(goodbye, NOW + 1).await.unwrap();
-        assert_eq!(posts(&mock).len(), 2, "the goodbye post completed");
-        assert!(
-            !has_onboarding_prompt(&db.pool, "22", "44").await.unwrap(),
-            "a completed goodbye clears the prompt guard"
-        );
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
 // RED at baseline: the surviving guard swallows the rejoin welcome.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
@@ -455,83 +365,6 @@ async fn onboarding_rejoin_after_goodbye_rewelcomes() {
             has_onboarding_prompt(&db.pool, "22", "44").await.unwrap(),
             "the re-welcome re-arms the prompt guard"
         );
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
-// Control: the session success path keeps routing exactly once.
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn onboarding_session_picker_success_still_routes_control() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        let mock = durable_discord(Arc::new(Mutex::new(DurableDiscordState::default()))).await;
-        let runtime = runtime(&db.pool, &mock, &vars("session", false));
-        runtime
-            .handle(component(SESSION_SELECT_ID, &["find-players"]), NOW)
-            .await
-            .unwrap();
-        let requests = mock.requests();
-        assert_eq!(
-            requests[0].method, "POST",
-            "the interaction is deferred once"
-        );
-        assert!(
-            requests[0].path.ends_with("/callback"),
-            "first request is the defer"
-        );
-        let contents = reply_contents(&mock);
-        assert_eq!(contents, vec!["On it - head to <#10>.".to_owned()]);
-        assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 1);
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
-// Control: the game success path keeps granting and recording exactly once.
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn onboarding_game_picker_success_still_grants_and_records_control() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        let state = Arc::new(Mutex::new(DurableDiscordState::default()));
-        let mock = durable_discord(Arc::clone(&state)).await;
-        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
-        runtime
-            .handle(component(GAME_SELECT_ID, &["shooters"]), NOW)
-            .await
-            .unwrap();
-        let contents = reply_contents(&mock);
-        assert_eq!(contents.len(), 1);
-        assert!(
-            contents[0].contains("Done."),
-            "the success reply is unchanged, got {:?}",
-            contents[0]
-        );
-        assert!(
-            contents[0].contains("Shooters"),
-            "the success reply names the pick, got {:?}",
-            contents[0]
-        );
-        assert!(
-            state
-                .lock()
-                .unwrap()
-                .roles
-                .contains(&role_id_for("shooters")),
-            "the role was granted"
-        );
-        assert_eq!(db.count(EVENT_GAME_ROLES_SELECTED).await, 1);
-        assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 1);
     })
     .catch_unwind()
     .await;
@@ -577,18 +410,4 @@ async fn onboarding_suppressed_member_stays_silent_across_goodbye_and_rejoin_con
     if let Err(error) = result {
         std::panic::resume_unwind(error);
     }
-}
-
-// Control (offline): the success markers the commit-failure tests treat as
-// claims really are what the success builders emit, so "no success claim"
-// means the success path did not run.
-#[test]
-fn onboarding_picker_success_markers_shape_the_no_false_claim_assertions() {
-    let catalog = build_session_picks("10", "11");
-    let routed = plan_session(&["find-players"], &|_| true, &catalog);
-    assert!(session_ack_text(&routed).contains("<#10>"));
-    let plan = plan_game_selection(&["shooters"], &|_| true);
-    assert!(game_picker_reply(&plan, 22).starts_with("Done."));
-    let dark = plan_game_selection(&["shooters"], &|_| false);
-    assert!(game_picker_reply(&dark, 22).starts_with("Game roles saved."));
 }

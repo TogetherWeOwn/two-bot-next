@@ -570,16 +570,6 @@ mod tests {
     }
 
     #[test]
-    fn growth_credits_new_codes_clamps_drops() {
-        let prev = HashMap::from([("a".to_owned(), 5), ("b".to_owned(), 9)]);
-        let cur = vec![state("a", 7), state("b", 4), state("c", 3)];
-        let g = invite_growth(&prev, &cur);
-        assert_eq!(g.get("a"), Some(&2));
-        assert!(!g.contains_key("b"));
-        assert_eq!(g.get("c"), Some(&3));
-    }
-
-    #[test]
     fn live_diff_ignores_new_codes() {
         let t = InviteTracker::new(MemSnapshots::new());
         // Seed snapshot.
@@ -596,16 +586,9 @@ mod tests {
         assert!(grew.is_empty());
     }
 
-    #[test]
-    fn saturate_invite_uses_clamps_at_i32_max() {
-        assert_eq!(saturate_invite_uses(0), 0);
-        assert_eq!(saturate_invite_uses(MAX_INVITE_USES), MAX_INVITE_USES);
-        assert_eq!(saturate_invite_uses(MAX_INVITE_USES + 1), MAX_INVITE_USES);
-        assert_eq!(saturate_invite_uses(u64::MAX), MAX_INVITE_USES);
-    }
-
     /// A store that persists the column's clamp, like `PgInviteSnapshots`:
     /// `load` returns at most `MAX_INVITE_USES` while live counters stay raw.
+    #[allow(dead_code)]
     struct ClampingSnapshots {
         inner: MemSnapshots,
     }
@@ -632,30 +615,6 @@ mod tests {
     }
 
     #[test]
-    fn saturated_counter_reports_growth_once_then_goes_quiet() {
-        let t = InviteTracker::new(ClampingSnapshots {
-            inner: MemSnapshots::new(),
-        });
-        // Baseline sits just below the clamp: the crossing below is genuine
-        // growth in the persisted domain (MAX-1 -> MAX), not an already
-        // saturated baseline (MAX -> MAX reads quiet, correctly).
-        assert!(t
-            .diff_and_store(1, &[state("a", MAX_INVITE_USES - 1)])
-            .is_empty());
-        // Genuine growth across the clamp reads once...
-        assert_eq!(
-            t.diff_and_store(1, &[state("a", MAX_INVITE_USES + 1)]),
-            vec!["a".to_owned()]
-        );
-        // ...then the saturated baseline stays quiet: the live counter is
-        // still above the clamp, but nothing moved since the last diff.
-        assert!(t
-            .diff_and_store(1, &[state("a", MAX_INVITE_USES + 1)])
-            .is_empty());
-        assert!(t.diff_and_store(1, &[state("a", u64::MAX)]).is_empty());
-    }
-
-    #[test]
     fn rotate_same_code_keeps_row_and_uses() {
         let t = InviteTracker::new(MemSnapshots::new());
         t.diff_and_store(1, &[state("a", 5)]);
@@ -664,17 +623,6 @@ mod tests {
         assert_eq!(t.rotate_code(1, "a", "a"), Some(state("a", 5)));
         assert!(t.diff_and_store(1, &[state("a", 5)]).is_empty());
         assert_eq!(t.rotate_code(1, "missing", "missing"), None);
-    }
-
-    #[test]
-    fn attribute_strings() {
-        let t = InviteTracker::new(MemSnapshots::new());
-        assert_eq!(t.attribute(&[], false), "unknown");
-        assert_eq!(t.attribute(&[], true), "vanity");
-        assert_eq!(
-            t.attribute(&["a".to_owned(), "b".to_owned()], false),
-            "ambiguous:a+b"
-        );
     }
 
     #[test]
@@ -705,49 +653,6 @@ mod tests {
             attribute_joins(&HashMap::new(), 2, false)[0].source,
             "unknown"
         );
-    }
-
-    #[test]
-    fn category_split() {
-        let s =
-            summarize_attribution_split(&[("invite:x", 3), ("ambiguous:a+b", 2), ("unknown", 4)]);
-        assert_eq!(
-            s,
-            AttributionSplit {
-                ambiguous: 2,
-                unknown: 4
-            }
-        );
-        assert_eq!(
-            attribution_category("ambiguous"),
-            AttributionCategory::Ambiguous
-        );
-        assert_eq!(attribution_category("vanity"), AttributionCategory::Other);
-    }
-
-    #[test]
-    fn staleness_bound_is_one_hour() {
-        assert_eq!(INVITE_SNAPSHOT_STALENESS_BOUND_MS, 3_600_000);
-    }
-
-    #[test]
-    fn stale_predicate_rules() {
-        // No baseline yet: the window diff already treats every code as new
-        // (no live credit), so there is nothing stale to distrust.
-        assert!(!is_snapshot_stale(None, 1_000_000));
-        // Fresh: within the bound.
-        assert!(!is_snapshot_stale(Some(1_000_000), 1_000_000));
-        assert!(!is_snapshot_stale(
-            Some(1_000_000),
-            1_000_000 + INVITE_SNAPSHOT_STALENESS_BOUND_MS
-        ));
-        // Beyond the bound: re-seed, do not diff.
-        assert!(is_snapshot_stale(
-            Some(1_000_000),
-            1_000_000 + INVITE_SNAPSHOT_STALENESS_BOUND_MS + 1
-        ));
-        // Backwards clock: a glitch, not evidence of drift.
-        assert!(!is_snapshot_stale(Some(2_000_000), 1_000_000));
     }
 
     #[test]

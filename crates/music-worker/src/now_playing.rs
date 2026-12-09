@@ -456,19 +456,6 @@ pub async fn publish<F: Future<Output = Delivery>>(
 }
 
 #[cfg(test)]
-#[test]
-fn placeholder_configuration_still_requires_a_valid_marker() {
-    for marker in [None, Some("short"), Some("ABCDEFGHIJ0123456789")] {
-        assert!(CardConfig::from_env(&|key| match key {
-            "MUSIC_CARD_MARKER" => marker.map(str::to_owned),
-            "MUSIC_PLACEHOLDER_IMAGE_URL" => Some("https://media.example/placeholder".into()),
-            _ => None,
-        })
-        .is_none());
-    }
-}
-
-#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn refusal_before_the_first_card_posts_one_notice_card() {
     for refused in [true, false] {

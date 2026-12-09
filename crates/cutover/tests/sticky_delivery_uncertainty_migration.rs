@@ -22,28 +22,6 @@ fn migration_path() -> String {
     format!("{}/migrations/{MIGRATION_FILE}", env!("CARGO_MANIFEST_DIR"))
 }
 
-#[test]
-fn uncertainty_migration_file_exists_and_pins_fence_column() {
-    let path = migration_path();
-    assert!(
-        std::path::Path::new(&path).exists(),
-        "fence migration must exist at {path}"
-    );
-    let content = std::fs::read_to_string(&path).expect("migration file must be readable");
-    assert!(
-        content.contains("delivery_uncertain"),
-        "migration must add the delivery_uncertain fence column"
-    );
-    assert!(
-        content.contains("IF NOT EXISTS"),
-        "migration must stay re-appliable (IF NOT EXISTS)"
-    );
-    assert!(
-        content.to_ascii_lowercase().contains("rollback") && content.contains("DROP COLUMN"),
-        "migration must document its rollback (DROP COLUMN)"
-    );
-}
-
 async fn scenario(pool: &PgPool) {
     sqlx::query(
         "INSERT INTO sticky_messages

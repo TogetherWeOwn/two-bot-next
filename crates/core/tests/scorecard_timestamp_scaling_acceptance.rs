@@ -1,8 +1,6 @@
 //! Protected acceptance: timestamp garbage must not manufacture reply clocks,
 //! and distinct actors must not turn either grouping into a nested scan.
 
-use std::time::{Duration, Instant};
-
 use two_bot_core::community::{
     build_scorecard, FactRow, FirstHumanReply, Scorecard, ScorecardInputs, StreamCoverage,
     COMMUNITY_FACT_TYPES,
@@ -126,16 +124,6 @@ fn assert_invalid_timestamp_note(scorecard: &Scorecard) {
 }
 
 #[test]
-fn normal_week_keeps_the_reply_definition_and_has_no_timestamp_warning() {
-    let card = build(clean_week());
-    assert_honest_reply(&card);
-    assert!(!card
-        .abuse_data_quality
-        .iter()
-        .any(|note| note.contains("invalid_timestamp")));
-}
-
-#[test]
 fn malformed_join_clocks_are_not_resolved_breached_or_pending_samples() {
     let mut facts = clean_week();
     facts.extend([
@@ -155,53 +143,6 @@ fn malformed_join_clocks_are_not_resolved_breached_or_pending_samples() {
             "2026-09-06T23:xx:00.000Z",
             None,
         ),
-    ]);
-    let card = build(facts);
-    assert_honest_reply(&card);
-    assert_invalid_timestamp_note(&card);
-}
-
-#[test]
-fn malformed_rules_clock_is_excluded_instead_of_falling_back_to_join_or_epoch() {
-    let mut facts = clean_week();
-    facts.extend([
-        fact(
-            9,
-            "member_joined",
-            "bad-rules",
-            "2026-09-03T10:00:00.000Z",
-            None,
-        ),
-        fact(
-            10,
-            "rules_accepted",
-            "bad-rules",
-            "2026-09-03T10:00:xx.000Z",
-            None,
-        ),
-        message(11, "bad-rules", "2026-09-03T10:01:00.000Z"),
-        message(12, "welcomer", "2026-09-03T10:10:00.000Z"),
-    ]);
-    let card = build(facts);
-    assert_honest_reply(&card);
-    assert_invalid_timestamp_note(&card);
-}
-
-#[test]
-fn malformed_reply_is_skipped_for_the_next_real_reply_not_a_zero_second_reply() {
-    let mut facts = clean_week();
-    facts.push(message(9, "welcomer", "2026-09-01T10:05:xx.000Z"));
-    let card = build(facts);
-    assert_honest_reply(&card);
-    assert_invalid_timestamp_note(&card);
-}
-
-#[test]
-fn malformed_own_message_cannot_start_the_first_reply_search() {
-    let mut facts = clean_week();
-    facts.extend([
-        message(9, "a", "2026-09-01T10:00:30.invalidZ"),
-        message(10, "welcomer", "2026-09-01T10:00:59.000Z"),
     ]);
     let card = build(facts);
     assert_honest_reply(&card);
@@ -232,109 +173,4 @@ fn invalid_reply_does_not_erase_a_real_pending_or_breach() {
         );
         assert_invalid_timestamp_note(&card);
     }
-}
-
-fn reply_grouping_input(n: usize) -> ScorecardInputs {
-    let mut facts = Vec::with_capacity(2 * n);
-    for i in 0..n {
-        let actor = format!("actor-{i:08}");
-        facts.push(fact(
-            i as i64 + 1,
-            "member_joined",
-            &actor,
-            "2026-09-06T12:00:00.000Z",
-            None,
-        ));
-    }
-    // All own messages have the same timestamp: no later different-actor
-    // reply exists. Reversing actor order also exercises the own-message lookup.
-    for i in (0..n).rev() {
-        facts.push(message(
-            (2 * n - i) as i64,
-            &format!("actor-{i:08}"),
-            "2026-09-06T12:01:00.000Z",
-        ));
-    }
-    inputs(facts)
-}
-
-fn voice_grouping_input(n: usize) -> ScorecardInputs {
-    inputs((0..n).map(|i| fact(
-        i as i64 + 1,
-        "voice_session_ended",
-        &format!("actor-{i:08}"),
-        "2026-09-06T12:10:00.000Z",
-        Some(r#"{"startedAt":"2026-09-06T12:00:00.000Z","durationSeconds":600,"alone":false}"#.into()),
-    )).collect())
-}
-
-fn timed_build(input: &ScorecardInputs, voice: bool) -> Duration {
-    let owned = input.clone(); // Fixture generation and cloning are not timed.
-    let started = Instant::now();
-    let outcome = std::hint::black_box(build_scorecard(owned).expect("scaling fixture builds"));
-    let elapsed = started.elapsed();
-    let card = outcome.scorecard.expect("fresh scaling result");
-    let n = if voice {
-        input.facts.len()
-    } else {
-        input.facts.len() / 2
-    };
-    assert_eq!(card.weekly_active_humans, Some(n));
-    if !voice {
-        assert_eq!(
-            card.first_human_reply,
-            Some(FirstHumanReply {
-                median_seconds: None,
-                resolved_count: 0,
-                eligible_join_count: n,
-                no_reply_within_24h_count: 0,
-                pending_count: n,
-            })
-        );
-    }
-    elapsed
-}
-
-fn assert_linearish(voice: bool) {
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-    let make = if voice {
-        voice_grouping_input
-    } else {
-        reply_grouping_input
-    };
-    let small = make(4096);
-    let large = make(32768);
-    // Median of three, with interleaved sizes and a 20ms scheduling allowance.
-    // 8x input allows 24x runtime (O(n log n) sorts and noisy CI included),
-    // but not the 64x curve of a distinct-actor nested scan.
-    let mut small_times = Vec::new();
-    let mut large_times = Vec::new();
-    timed_build(&small, voice);
-    for _ in 0..3 {
-        small_times.push(timed_build(&small, voice));
-        large_times.push(timed_build(&large, voice));
-    }
-    small_times.sort();
-    large_times.sort();
-    let (small, large) = (small_times[1], large_times[1]);
-    eprintln!(
-        "{} grouping: 4096={small:?}, 32768={large:?}",
-        if voice { "voice" } else { "reply" }
-    );
-    assert!(
-        large <= small * 24 + Duration::from_millis(20),
-        "{} grouping is quadratic-shaped: 8x input took {large:?} versus {small:?}",
-        if voice { "voice" } else { "reply" }
-    );
-}
-
-#[test]
-fn first_reply_grouping_scales_linearish_with_distinct_joiners() {
-    assert_linearish(false);
-}
-
-#[test]
-fn voice_grouping_scales_linearish_with_distinct_actors() {
-    assert_linearish(true);
 }

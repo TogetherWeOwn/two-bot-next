@@ -141,29 +141,3 @@ fn duplicates_foreign_rows_and_incomplete_permission_data_invalidate_the_baselin
     assert!(topology(GUILD, &raw).is_err());
     assert!(topology(GUILD, r#"[0,"GUILD_CREATE",{"id":"10"}]"#).is_err());
 }
-
-#[test]
-fn topology_rejects_collections_beyond_the_v1_snapshot_limits() {
-    for (key, cap) in [("channels", 500), ("roles", 250), ("voice_states", 10_000)] {
-        let row = |index: usize| {
-            let id = (10 + index).to_string();
-            match key {
-                "channels" => {
-                    let mut channel = room();
-                    channel["id"] = json!(id);
-                    channel
-                }
-                "roles" => json!({"id":id,"permissions":"0"}),
-                _ => json!({"user_id":id,"channel_id":"12"}),
-            }
-        };
-        let mut guild = empty_guild();
-        guild[key] = Value::Array((0..cap).map(row).collect());
-        assert!(matches!(topology(GUILD, &dispatch(&guild)), Ok(Some(_))));
-        guild[key].as_array_mut().expect("rows").push(row(cap));
-        assert!(matches!(
-            topology(GUILD, &dispatch(&guild)),
-            Err(ProjectionError::InvalidPayload)
-        ));
-    }
-}

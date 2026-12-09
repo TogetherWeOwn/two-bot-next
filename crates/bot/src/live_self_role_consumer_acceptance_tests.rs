@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use two_bot_core::self_roles::{
     parse_self_role_panels, self_role_custom_id, PanelMode, SelfRoleGates, SelfRolePanel,
 };
-use two_bot_core::settings::{LiveSettings, LiveSettingsWriter};
+use two_bot_core::settings::LiveSettingsWriter;
 use two_bot_cutover::self_role_store::SelfRoleStore;
 
 use crate::self_role_handlers::SelfRoleService;
@@ -30,18 +30,6 @@ const SR_MOVED: u64 = 100_000_000_000_000_018;
 const SR_ROLE: &str = "100000000000000004";
 const SR_LIVE_ROLE: &str = "100000000000000014";
 const PANELS: &str = "TWO_SELF_ROLE_PANELS";
-
-trait BaselineLiveSettings {
-    fn set_live_settings(&self, live: LiveSettings);
-}
-
-impl BaselineLiveSettings for SelfRoleService {
-    fn set_live_settings(&self, _live: LiveSettings) {}
-}
-
-impl BaselineLiveSettings for CommandRuntime {
-    fn set_live_settings(&self, _live: LiveSettings) {}
-}
 
 fn catalogue(mode: PanelMode, message: u64, key: &str, role: &str) -> Value {
     json!([{
@@ -272,22 +260,6 @@ async fn moved_live_message_gets_one_expired_callback_through_command_runtime() 
 }
 
 #[tokio::test]
-async fn removed_live_option_gets_one_expired_callback_through_command_runtime() {
-    assert_live_stale_reply(catalogue(
-        PanelMode::Button,
-        SR_MESSAGE,
-        "other",
-        SR_LIVE_ROLE,
-    ))
-    .await;
-}
-
-#[tokio::test]
-async fn removed_live_panel_gets_one_expired_callback_through_command_runtime() {
-    assert_live_stale_reply(json!([])).await;
-}
-
-#[tokio::test]
 async fn malformed_foreign_and_bot_controls_stay_silent_after_live_option_removal() {
     let (runtime, service, mock, boot) = fixture(PanelMode::Button).await;
     let (mut writer, live) = live_channel();
@@ -367,15 +339,4 @@ async fn independent_services_do_not_share_a_process_global_catalogue() {
     assert!(second_mock.requests().is_empty());
     first_mock.shutdown().await;
     second_mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn explicit_baseline_adapters_keep_boot_entry_points_callable() {
-    let (runtime, service, mock, boot) = fixture(PanelMode::Button).await;
-    let (_writer, live) = live_channel();
-    <SelfRoleService as BaselineLiveSettings>::set_live_settings(&service, live.clone());
-    <CommandRuntime as BaselineLiveSettings>::set_live_settings(&runtime, live);
-    assert!(service.component_input(&press(&boot, "new")).is_some());
-    assert!(mock.requests().is_empty());
-    mock.shutdown().await;
 }

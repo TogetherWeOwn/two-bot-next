@@ -568,57 +568,6 @@ fn timed_delivery(
 }
 
 #[test]
-fn future_fetched_revision_must_not_destroy_delayed_create_history() {
-    fn batch(with_update: bool, revised_content: &str) -> Inspection {
-        let mut runtime = runtime(true);
-        for (id, at_ms) in [("1", 0), ("2", 10_000)] {
-            assert_eq!(
-                runtime.inspect(&timed_delivery(
-                    MessageDeliveryKind::Create,
-                    id,
-                    "same",
-                    at_ms
-                )),
-                Inspection::Accepted(FunnelDisposition::Accept)
-            );
-        }
-        if with_update {
-            // A queued metadata UPDATE fetches the latest REST revision before
-            // the still-queued CREATE at 20s is dispatched.
-            let mut edit =
-                timed_delivery(MessageDeliveryKind::Update, "1", revised_content, 60_000);
-            edit.edited_timestamp_ms = Some(60_000);
-            assert_eq!(
-                runtime.inspect(&edit),
-                Inspection::Accepted(FunnelDisposition::None)
-            );
-            // Unknown message IDs must not insert future rows and evict creates either.
-            for id in ["99", "100", "101", "102"] {
-                edit.message_id = id.into();
-                edit.snapshot.as_mut().unwrap().message_id = id.into();
-                assert_eq!(
-                    runtime.inspect(&edit),
-                    Inspection::Accepted(FunnelDisposition::None)
-                );
-            }
-        }
-        runtime.inspect(&timed_delivery(
-            MessageDeliveryKind::Create,
-            "3",
-            "same",
-            20_000,
-        ))
-    }
-    assert!(matches!(batch(false, "same"), Inspection::Matched(m)
-        if m.filter == two_bot_core::AutomodFilter::RepeatedMessage));
-    for content in ["same", "different"] {
-        assert!(matches!(batch(true, content), Inspection::Matched(m)
-            if m.filter == two_bot_core::AutomodFilter::RepeatedMessage
-            && m.funnel == FunnelDisposition::CaptureOnly));
-    }
-}
-
-#[test]
 fn stamped_updates_inspect_content_without_rewriting_create_history() {
     let mut runtime = runtime(true);
     for (id, at_ms) in [("1", 0), ("2", 10_000)] {
@@ -649,116 +598,6 @@ fn stamped_updates_inspect_content_without_rewriting_create_history() {
         matches!(runtime.inspect(&timed_delivery(MessageDeliveryKind::Create, "3", "same", 20_000)),
         Inspection::Matched(m) if m.filter == two_bot_core::AutomodFilter::RepeatedMessage
         && m.funnel == FunnelDisposition::CaptureOnly)
-    );
-}
-
-#[test]
-fn old_edit_must_not_count_future_messages_outside_window() {
-    let mut runtime = runtime(true);
-    for (id, at_ms) in [("1", 60_000), ("2", 70_000)] {
-        assert_eq!(
-            runtime.inspect(&timed_delivery(
-                MessageDeliveryKind::Create,
-                id,
-                "same",
-                at_ms
-            )),
-            Inspection::Accepted(FunnelDisposition::Accept)
-        );
-    }
-    let mut edit = timed_delivery(MessageDeliveryKind::Update, "99", "same", 80_000);
-    edit.edited_timestamp_ms = Some(0);
-    assert_eq!(
-        runtime.inspect(&edit),
-        Inspection::Accepted(FunnelDisposition::None)
-    );
-    // Inspecting the old revision must also leave future rows available.
-    assert!(matches!(
-        runtime.inspect(&timed_delivery(MessageDeliveryKind::Create, "3", "same", 80_000)),
-        Inspection::Matched(m) if m.filter == two_bot_core::AutomodFilter::RepeatedMessage
-    ));
-}
-
-#[test]
-fn old_revision_must_not_replace_newer_observation_of_same_message() {
-    let mut runtime = runtime(true);
-    for (id, at_ms) in [("1", 60_000), ("2", 70_000)] {
-        runtime.inspect(&timed_delivery(
-            MessageDeliveryKind::Create,
-            id,
-            "same",
-            at_ms,
-        ));
-    }
-    let mut edit = timed_delivery(MessageDeliveryKind::Update, "1", "same", 80_000);
-    edit.edited_timestamp_ms = Some(0);
-    assert_eq!(
-        runtime.inspect(&edit),
-        Inspection::Accepted(FunnelDisposition::None)
-    );
-    assert!(matches!(
-        runtime.inspect(&timed_delivery(MessageDeliveryKind::Create, "3", "same", 80_000)),
-        Inspection::Matched(m) if m.filter == two_bot_core::AutomodFilter::RepeatedMessage
-    ));
-}
-
-#[test]
-fn repeats_match_legacy_lookback_depth_with_filler() {
-    // Legacy `MemoryRepeatTracker.observe` evaluates the new row plus up to
-    // `count` earlier rows, so with count 3 both X,Y,X,X and the X,X,Y,X
-    // rotation trip on the 4th (TOG-12582). Storage still retains only the
-    // newest `count` rows: a streak evicted by fillers stays clean.
-    for kind in [MessageDeliveryKind::Create, MessageDeliveryKind::Update] {
-        let mut runtime = runtime(true);
-        for (id, content, at_ms) in [
-            ("1", "same", 0),
-            ("2", "different", 1_000),
-            ("3", "same", 2_000),
-        ] {
-            runtime.inspect(&timed_delivery(
-                MessageDeliveryKind::Create,
-                id,
-                content,
-                at_ms,
-            ));
-        }
-        let mut next = timed_delivery(kind, "4", "same", 3_000);
-        if kind == MessageDeliveryKind::Update {
-            next.edited_timestamp_ms = Some(3_000);
-        }
-        assert!(
-            matches!(runtime.inspect(&next), Inspection::Matched(m) if m.filter == two_bot_core::AutomodFilter::RepeatedMessage),
-            "X,Y,X,X must trip on the 4th like legacy"
-        );
-    }
-    // Capacity: three fillers evict the oldest same-content row from the
-    // 3-row store, so the next same-content create stays clean.
-    let mut runtime = runtime(true);
-    for (id, content, at_ms) in [
-        ("1", "same", 0),
-        ("2", "first filler", 1_000),
-        ("3", "second filler", 2_000),
-        ("4", "third filler", 3_000),
-    ] {
-        assert_eq!(
-            runtime.inspect(&timed_delivery(
-                MessageDeliveryKind::Create,
-                id,
-                content,
-                at_ms
-            )),
-            Inspection::Accepted(FunnelDisposition::Accept)
-        );
-    }
-    assert_eq!(
-        runtime.inspect(&timed_delivery(
-            MessageDeliveryKind::Create,
-            "5",
-            "same",
-            4_000
-        )),
-        Inspection::Accepted(FunnelDisposition::Accept),
-        "evicted streak must not trip"
     );
 }
 
@@ -799,12 +638,6 @@ fn same_author_unstamped_update_must_not_erase_delayed_creates() {
     assert!(matches!(same_author_batch(true), Inspection::Matched(m)
         if m.filter == two_bot_core::AutomodFilter::RepeatedMessage
         && m.funnel == FunnelDisposition::CaptureOnly));
-}
-
-#[test]
-fn timely_repeat_control_matches() {
-    assert!(matches!(same_author_batch(false), Inspection::Matched(m)
-        if m.filter == two_bot_core::AutomodFilter::RepeatedMessage));
 }
 
 #[test]

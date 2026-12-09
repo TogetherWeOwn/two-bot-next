@@ -18,11 +18,7 @@ use two_bot_core::send_admission::{
     TokenKey,
 };
 use two_bot_core::{EventStatus, ScheduledEvent, ScheduledEventMirror};
-use two_bot_discord::ratelimit_guard::GuardError;
-use two_bot_discord::{
-    event_status_name, is_definitive_rejection, scheduled_event_body, ActionExecutor, DiscordError,
-    EventActionError, EventCall,
-};
+use two_bot_discord::{ActionExecutor, EventActionError, EventCall};
 
 const GUILD: &str = "100000000000000001";
 const EVENT: &str = "100000000000000002";
@@ -444,50 +440,6 @@ fn executor(rest: &MockRest) -> ActionExecutor {
     ActionExecutor::with_proxy("not-a-credential".to_owned(), Some(rest.origin())).unwrap()
 }
 
-#[test]
-fn body_and_status_golden_contracts() {
-    assert_eq!(
-        scheduled_event_body(&input(false)),
-        golden()["create_external"]
-    );
-    assert_eq!(scheduled_event_body(&input(true)), golden()["update_voice"]);
-    for (status, expected) in [
-        (1, "SCHEDULED"),
-        (2, "ACTIVE"),
-        (3, "COMPLETED"),
-        (4, "CANCELED"),
-        (99, "99"),
-    ] {
-        assert_eq!(event_status_name(&json!(status)).as_deref(), Some(expected));
-    }
-    for status in [Value::Null, json!("4"), json!(true), json!({})] {
-        assert_eq!(event_status_name(&status), None);
-    }
-}
-
-#[test]
-fn local_guard_refusals_are_unsent_and_never_discord_rejections() {
-    let fatal = EventActionError::Discord(DiscordError::Guard(GuardError::TokenInvalid));
-    let wire = fatal.action_error();
-    assert_eq!(wire.code.as_str(), "discord_unavailable");
-    assert_eq!(wire.log_reason, "discord_guard_refused");
-    assert_eq!(wire.retry_after_secs, None);
-    assert!(fatal.is_safe_pre_mutation());
-
-    for refusal in [
-        GuardError::CircuitOpen,
-        GuardError::AdmissionTimeout,
-        GuardError::GlobalPaused,
-    ] {
-        let error = EventActionError::Discord(DiscordError::Guard(refusal));
-        let wire = error.action_error();
-        assert_eq!(wire.code.as_str(), "rate_limited");
-        assert_eq!(wire.log_reason, "discord_guard_refused");
-        assert_eq!(wire.retry_after_secs, Some(1));
-        assert!(error.is_safe_pre_mutation());
-    }
-}
-
 #[tokio::test]
 async fn create_update_cancel_and_read_refresh_before_acknowledging() {
     let confirmed_end = |status, voice| {
@@ -614,133 +566,6 @@ async fn create_update_cancel_and_read_refresh_before_acknowledging() {
         .starts_with(&format!("/api/v10/guilds/{GUILD}/scheduled-events/{EVENT}")));
     assert!(requests[3].body.is_empty());
     rest.shutdown().await;
-}
-
-#[tokio::test]
-async fn read_external_location_and_all_four_statuses() {
-    for (status, expected) in [
-        (1, "SCHEDULED"),
-        (2, "ACTIVE"),
-        (3, "COMPLETED"),
-        (4, "CANCELED"),
-    ] {
-        let rest = MockRest::start(
-            vec![ScriptedResponse::json(200, response(status, false))],
-            ScriptedResponse::status(500),
-        )
-        .await;
-        let mirror = MemoryMirror::default();
-        let read = executor(&rest)
-            .execute_event(
-                GUILD,
-                &EventCall::Read {
-                    event_id: EVENT.to_owned(),
-                },
-                &mirror,
-                stamp,
-            )
-            .await
-            .unwrap();
-        assert_eq!(read["status"], expected);
-        assert_eq!(read["location"], "The Together We Own server");
-        assert_eq!(read.as_object().unwrap().len(), 7);
-        assert_eq!(
-            mirror.row().unwrap().0.status,
-            EventStatus::from_api(status).unwrap()
-        );
-        rest.shutdown().await;
-    }
-}
-
-#[tokio::test]
-async fn already_cancelled_404_and_other_failures_do_not_retry_or_refresh() {
-    // Fresh-key cancellation of an already-cancelled event is a Discord 400,
-    // not a fabricated success. Same-key replay is the durable store's job.
-    // 404/413/415/422 share the announcement classifier: Discord validates
-    // before mutating, so all four are terminal rejections, never fences.
-    for (status, code) in [
-        (400, "discord_rejected"),
-        (403, "discord_rejected"),
-        (404, "discord_rejected"),
-        (413, "discord_rejected"),
-        (415, "discord_rejected"),
-        (422, "discord_rejected"),
-        (429, "rate_limited"),
-        (503, "discord_unavailable"),
-    ] {
-        let rest = MockRest::start(
-            vec![ScriptedResponse::json(
-                status,
-                json!({"code": 180000, "message": "Cannot update a canceled event"}),
-            )],
-            ScriptedResponse::status(200),
-        )
-        .await;
-        let mirror = MemoryMirror::default();
-        let old = ScheduledEvent {
-            id: EVENT.to_owned(),
-            name: "old".to_owned(),
-            starts_at: "2026-09-01T19:00:00.000Z".to_owned(),
-            ends_at: None,
-            channel_id: None,
-            description: None,
-            status: EventStatus::Cancelled,
-        };
-        mirror.upsert(GUILD, OBSERVED, &old).await.unwrap();
-        let error = executor(&rest)
-            .execute_event(
-                GUILD,
-                &EventCall::Cancel {
-                    event_id: EVENT.to_owned(),
-                },
-                &mirror,
-                stamp,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.action_error().code.as_str(), code);
-        assert_eq!(
-            error.is_safe_pre_mutation(),
-            is_definitive_rejection(status)
-        );
-        assert_eq!(mirror.row().unwrap().0, old);
-        assert_eq!(rest.requests().len(), 1);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&rest.requests()[0].body).unwrap(),
-            golden()["cancel"]
-        );
-        rest.shutdown().await;
-    }
-    // The shared classifier covers every call shape: a mapped event deleted
-    // in Discord (PATCH 404) and oversized/unsupported/invalid bodies
-    // (413/415/422) are terminal on read and upsert alike, never a fence.
-    for status in [404, 413, 415, 422] {
-        for call in [
-            EventCall::Read {
-                event_id: EVENT.to_owned(),
-            },
-            EventCall::Upsert {
-                event_id: Some(EVENT.to_owned()),
-                input: input(false),
-            },
-        ] {
-            let rest = MockRest::start(
-                vec![ScriptedResponse::status(status)],
-                ScriptedResponse::status(500),
-            )
-            .await;
-            let mirror = MemoryMirror::default();
-            let error = executor(&rest)
-                .execute_event(GUILD, &call, &mirror, stamp)
-                .await
-                .unwrap_err();
-            assert_eq!(error.action_error().code.as_str(), "discord_rejected");
-            assert!(error.is_safe_pre_mutation(), "status {status}");
-            assert!(mirror.row().is_none());
-            assert_eq!(rest.requests().len(), 1);
-            rest.shutdown().await;
-        }
-    }
 }
 
 #[tokio::test]

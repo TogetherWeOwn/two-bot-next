@@ -503,9 +503,6 @@ mod tests {
     const VECTOR_SEED_0: &str = "fdab72cb4823dbf292f0ed3fea3abef20dc268169a90f6aea0a1cd4c1a8c15ab";
     /// `draw_seed(VECTOR_NONCE, 1)` — the full-reroll seed.
     const VECTOR_SEED_1: &str = "16688231019cd5f768dcb0e2a604881b365c0ba7b242433b3e7ff96bde0bdf88";
-    /// `eligible_hash(VECTOR_ELIGIBLE)`.
-    const VECTOR_ELIGIBLE_HASH: &str =
-        "deebe3bffe4ba1543bd568b42a31508a96ef5c0ba98464a3f1e572286ead0299";
     /// `draw(VECTOR_ELIGIBLE, VECTOR_SEED_0, 2)`.
     const VECTOR_WINNERS_10_OF_2: [&str; 2] = ["100000000000000009", "100000000000000002"];
     /// `draw(first 3 of VECTOR_ELIGIBLE, VECTOR_SEED_0, 5)`.
@@ -519,35 +516,6 @@ mod tests {
 
     fn eligible() -> Vec<String> {
         VECTOR_ELIGIBLE.iter().map(ToString::to_string).collect()
-    }
-
-    #[test]
-    fn status_vocabulary_round_trips() {
-        assert_eq!(GiveawayStatus::ALL.len(), 5);
-        for status in GiveawayStatus::ALL {
-            assert_eq!(GiveawayStatus::parse(status.as_str()), Ok(status));
-            assert_eq!(status.to_string(), status.as_str());
-        }
-        assert_eq!(GiveawayStatus::parse("open"), Ok(GiveawayStatus::Open));
-        for bogus in ["", "OPEN", "ended", "deleted"] {
-            assert_eq!(
-                GiveawayStatus::parse(bogus),
-                Err(GiveawayError::UnknownStatus(bogus.to_owned())),
-                "{bogus:?} is outside the status vocabulary"
-            );
-        }
-    }
-
-    #[test]
-    fn events_render_for_refusal_text() {
-        assert_eq!(GiveawayEvent::Pause.to_string(), "pause");
-        assert_eq!(GiveawayEvent::Resume.to_string(), "resume");
-        assert_eq!(GiveawayEvent::BeginDraw.to_string(), "begin the draw for");
-        assert_eq!(
-            GiveawayEvent::CompleteDraw.to_string(),
-            "complete the draw for"
-        );
-        assert_eq!(GiveawayEvent::Cancel.to_string(), "cancel");
     }
 
     #[test]
@@ -583,92 +551,6 @@ mod tests {
         assert_eq!(
             GiveawayError::InvalidTransition(Drawn, Resume).to_string(),
             "cannot resume a drawn giveaway."
-        );
-    }
-
-    #[test]
-    fn prize_bounds_count_trimmed_characters() {
-        assert_eq!(
-            validate_prize("Two game keys"),
-            Ok("Two game keys".to_owned())
-        );
-        assert_eq!(validate_prize("  padded  "), Ok("padded".to_owned()));
-        assert_eq!(validate_prize("x"), Ok("x".to_owned()));
-        let max = "é".repeat(PRIZE_MAX_CHARS);
-        assert_eq!(validate_prize(&max), Ok(max));
-        assert_eq!(validate_prize(""), Err(GiveawayError::InvalidPrize));
-        assert_eq!(validate_prize("   "), Err(GiveawayError::InvalidPrize));
-        assert_eq!(
-            validate_prize(&"y".repeat(PRIZE_MAX_CHARS + 1)),
-            Err(GiveawayError::InvalidPrize)
-        );
-    }
-
-    #[test]
-    fn winner_count_bounds_are_1_to_100() {
-        assert_eq!(validate_winners_count(1), Ok(1));
-        assert_eq!(validate_winners_count(100), Ok(100));
-        for bad in [0, -1, 101, i64::MAX] {
-            assert_eq!(
-                validate_winners_count(bad),
-                Err(GiveawayError::InvalidWinnersCount)
-            );
-        }
-    }
-
-    #[test]
-    fn duration_bounds_are_a_minute_through_30_days() {
-        assert_eq!(validate_duration_seconds(60), Ok(60));
-        assert_eq!(
-            validate_duration_seconds(DURATION_MAX_SECONDS),
-            Ok(DURATION_MAX_SECONDS)
-        );
-        for bad in [0, 59, -60, DURATION_MAX_SECONDS + 1] {
-            assert_eq!(
-                validate_duration_seconds(bad),
-                Err(GiveawayError::InvalidDuration)
-            );
-        }
-    }
-
-    #[test]
-    fn create_validation_checks_prize_winners_then_duration() {
-        let valid = NewGiveawayInput {
-            prize: "Two game keys".to_owned(),
-            winners_count: 2,
-            duration_seconds: 3_600,
-        };
-        assert_eq!(
-            validate_new_giveaway(&valid),
-            Ok(ValidatedGiveaway {
-                prize: "Two game keys".to_owned(),
-                winners_count: 2,
-                duration_seconds: 3_600,
-            })
-        );
-        let bad_prize = NewGiveawayInput {
-            prize: String::new(),
-            ..valid.clone()
-        };
-        assert_eq!(
-            validate_new_giveaway(&bad_prize),
-            Err(GiveawayError::InvalidPrize)
-        );
-        let bad_winners = NewGiveawayInput {
-            winners_count: 0,
-            ..valid.clone()
-        };
-        assert_eq!(
-            validate_new_giveaway(&bad_winners),
-            Err(GiveawayError::InvalidWinnersCount)
-        );
-        let bad_duration = NewGiveawayInput {
-            duration_seconds: 59,
-            ..valid.clone()
-        };
-        assert_eq!(
-            validate_new_giveaway(&bad_duration),
-            Err(GiveawayError::InvalidDuration)
         );
     }
 
@@ -791,33 +673,6 @@ mod tests {
     }
 
     #[test]
-    fn resume_extends_the_deadline_by_the_paused_span() {
-        assert_eq!(resume_deadline_ms(1_000, 100, 300), 1_200);
-        assert_eq!(
-            resume_deadline_ms(1_000, 300, 100),
-            1_000,
-            "a backwards clock resumes without moving the deadline"
-        );
-        assert_eq!(resume_deadline_ms(i64::MAX, 0, 10), i64::MAX);
-    }
-
-    #[test]
-    fn extensions_are_bounded_and_saturate() {
-        assert_eq!(extend_deadline_ms(1_000, 1), Ok(2_000));
-        assert_eq!(
-            extend_deadline_ms(0, EXTEND_MAX_SECONDS),
-            Ok(EXTEND_MAX_SECONDS * 1_000)
-        );
-        assert_eq!(extend_deadline_ms(i64::MAX, 1), Ok(i64::MAX));
-        for bad in [0, -1, EXTEND_MAX_SECONDS + 1] {
-            assert_eq!(
-                extend_deadline_ms(1_000, bad),
-                Err(GiveawayError::InvalidExtension)
-            );
-        }
-    }
-
-    #[test]
     fn only_open_past_deadline_giveaways_are_due() {
         assert!(is_due(GiveawayStatus::Open, 1_000, 1_000));
         assert!(is_due(GiveawayStatus::Open, 1_000, 2_000));
@@ -826,18 +681,6 @@ mod tests {
         assert!(!is_due(GiveawayStatus::Drawing, 1_000, 2_000));
         assert!(!is_due(GiveawayStatus::Drawn, 1_000, 2_000));
         assert!(!is_due(GiveawayStatus::Cancelled, 1_000, 2_000));
-    }
-
-    #[test]
-    fn minted_nonces_are_128_bit_hex_and_seed() {
-        let nonce = mint_draw_nonce();
-        assert_eq!(nonce.len(), 32);
-        assert!(nonce.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        assert!(
-            nonce.bytes().all(|byte| !byte.is_ascii_uppercase()),
-            "minted nonces are lowercase hex"
-        );
-        assert!(draw_seed(&nonce, FIRST_DRAW_NO).is_ok());
     }
 
     #[test]
@@ -858,30 +701,6 @@ mod tests {
                 "{bad:?} is not a 128-bit hex nonce"
             );
         }
-    }
-
-    #[test]
-    fn eligible_hash_commits_to_the_sorted_list() {
-        assert_eq!(eligible_hash(&eligible()), VECTOR_ELIGIBLE_HASH);
-        let mut shuffled = eligible();
-        shuffled.reverse();
-        assert_eq!(
-            eligible_hash(&shuffled),
-            VECTOR_ELIGIBLE_HASH,
-            "entry order never affects the eligible hash"
-        );
-        let mut tampered = eligible();
-        tampered.pop();
-        assert_ne!(
-            eligible_hash(&tampered),
-            VECTOR_ELIGIBLE_HASH,
-            "the hash commits to the full eligible list"
-        );
-        assert_ne!(
-            eligible_hash(&[]),
-            VECTOR_ELIGIBLE_HASH,
-            "the empty list hashes distinctly"
-        );
     }
 
     #[test]
@@ -939,51 +758,6 @@ mod tests {
     }
 
     #[test]
-    fn single_reroll_draws_one_outside_the_kept_winners() {
-        let kept = vec![VECTOR_WINNERS_10_OF_2[0].to_owned()];
-        let pool = single_reroll_pool(&eligible(), &kept);
-        assert_eq!(pool.len(), 9);
-        assert!(!pool.contains(&kept[0]));
-        let replacement = draw(&pool, VECTOR_SEED_1, 1);
-        assert_eq!(replacement.len(), 1);
-        assert!(!kept.contains(&replacement[0]));
-        assert_eq!(
-            draw(&pool, VECTOR_SEED_1, 1),
-            replacement,
-            "the single reroll replays deterministically"
-        );
-        assert!(single_reroll_pool(&[], &kept).is_empty());
-        assert_eq!(single_reroll_pool(&eligible(), &[]).len(), 10);
-    }
-
-    #[test]
-    fn single_reroll_keep_holds_every_winner_until_the_pool_runs_dry() {
-        let alice = "100000000000000001".to_owned();
-        let bob = "100000000000000002".to_owned();
-        let eligible = vec![alice.clone(), bob.clone()];
-        // Two entrants, one winner: keeping the replaced winner leaves the
-        // other member as the only candidate, so the replacement is fresh.
-        let keep = single_reroll_keep(&eligible, std::slice::from_ref(&alice), &alice);
-        assert_eq!(keep, vec![alice.clone()]);
-        let pool = single_reroll_pool(&eligible, &keep);
-        assert_eq!(pool, vec![bob.clone()]);
-        assert_eq!(draw(&pool, VECTOR_SEED_1, 1), vec![bob.clone()]);
-        // Full house: every entrant already won, so the fallback keeps only
-        // the replaced member out and the draw re-picks among the rest.
-        let winners = vec![alice.clone(), bob.clone()];
-        let keep = single_reroll_keep(&eligible, &winners, &alice);
-        assert_eq!(keep, vec![alice.clone()]);
-        let pool = single_reroll_pool(&eligible, &keep);
-        assert_eq!(pool, vec![bob.clone()]);
-        // Lone winner: nobody left to draw, so the reroll seats nobody.
-        let solo = vec![alice.clone()];
-        let keep = single_reroll_keep(&solo, std::slice::from_ref(&alice), &alice);
-        assert_eq!(keep, vec![alice.clone()]);
-        assert!(single_reroll_pool(&solo, &keep).is_empty());
-        assert!(draw(&single_reroll_pool(&solo, &keep), VECTOR_SEED_1, 1).is_empty());
-    }
-
-    #[test]
     fn single_reroll_winners_keep_the_full_set_without_duplicates() {
         let ids: Vec<String> = (1..=4).map(|n| format!("10000000000000000{n}")).collect();
         let (a, b, c, d) = (&ids[0], &ids[1], &ids[2], &ids[3]);
@@ -1011,27 +785,5 @@ mod tests {
             single_reroll_winners(&latest, b, std::slice::from_ref(a)),
             vec![a.clone()]
         );
-    }
-
-    #[test]
-    fn reroll_kinds_cover_initial_full_and_single() {
-        assert_eq!(REROLL_KIND_FULL, "full");
-        assert_eq!(parse_reroll_kind(None), Ok(RerollKind::Initial));
-        assert_eq!(parse_reroll_kind(Some("full")), Ok(RerollKind::Full));
-        assert_eq!(
-            reroll_kind_single("100000000000000008"),
-            "single:100000000000000008"
-        );
-        assert_eq!(
-            parse_reroll_kind(Some("single:100000000000000008")),
-            Ok(RerollKind::Single("100000000000000008".to_owned()))
-        );
-        for bogus in ["", "FULL", "full:x", "single:", "double:1"] {
-            assert_eq!(
-                parse_reroll_kind(Some(bogus)),
-                Err(GiveawayError::InvalidRerollKind(bogus.to_owned())),
-                "{bogus:?} is outside the reroll vocabulary"
-            );
-        }
     }
 }

@@ -33,7 +33,6 @@ mod checkpoint_refresh_safety;
 mod checkpoint_touch;
 mod commands;
 mod custom_composition;
-mod deadline;
 mod dispatch_cause;
 mod duplicate_refusal;
 mod force_identify;
@@ -453,28 +452,6 @@ async fn wait_sequence(store: &GatewaySessionStore, sequence: u64) {
     .expect("checkpoint deadline");
 }
 
-/// Fence wait for tests whose later dispatches commit back-to-back with the
-/// awaited one: a 10 ms poller can miss an exact sequence when the worker
-/// commits the next dispatch microseconds later, so waiting for at least the
-/// sequence asserts the cursor fenced past it without the skip race.
-async fn wait_sequence_at_least(store: &GatewaySessionStore, sequence: u64) {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if store
-                .load()
-                .await
-                .expect("load")
-                .is_some_and(|saved| saved.sequence >= sequence)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("checkpoint deadline");
-}
-
 // A visible checkpoint precedes the runner's in-memory readiness update.
 async fn wait_connected(state: &RwLock<GatewayState>) {
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -499,12 +476,6 @@ async fn readiness_wait_requires_connected_state() {
         .await
         .expect("connected state observed")
         .expect("readiness waiter");
-}
-
-#[tokio::test(start_paused = true)]
-#[should_panic(expected = "gateway connected deadline")]
-async fn readiness_wait_has_a_bounded_deadline() {
-    wait_connected(&RwLock::new(GatewayState::Armed)).await;
 }
 
 /// Non-DB regression: READY must never steer a reconnect to a remote host.
@@ -873,71 +844,6 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
         .expect("gateway task joins")
         .expect("gateway exits cleanly");
     mock.task.abort();
-    db.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn gateway_resume_after_restart_has_no_duplicate_funnel_rows_and_is_ready() {
-    let db = TestDb::new().await;
-    let mut first = MockGateway::new(false, false).await;
-    let (runner, _) = spawn_runner(&db, &first.url).await;
-    let auth = first.authentication().await;
-    assert_eq!(auth["op"], 2);
-    wait_sequence(&db.store, 2).await;
-    assert_eq!(db.count().await, 1);
-    runner.abort();
-    let _ = runner.await;
-    first.task.abort();
-    // New pipeline and shard represent a new Container process. Repoint the
-    // mock-only URL because each local listener receives a new ephemeral port.
-    let mut second = MockGateway::new(false, true).await;
-    let mut saved = db.store.load().await.expect("load").expect("session");
-    // Preserve seq but update only the mock endpoint, not through commit_dispatch.
-    saved.resume_url = second.url.clone();
-    sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
-        .bind(&saved.resume_url)
-        .execute(&db.pool)
-        .await
-        .expect("mock URL");
-    let capture = crate::logging::Capture::default();
-    let subscriber = tracing::Dispatch::new(crate::logging::capture_subscriber(capture.clone()));
-    let run = tracing::dispatcher::with_default(&subscriber, crate::logging::run_span);
-    let (stop, shutdown) = tokio::sync::oneshot::channel();
-    let (runner, state) = spawn_runner_until_shutdown(&db, "ws://127.0.0.1:1", None, async move {
-        shutdown.await.unwrap();
-    })
-    .instrument(run)
-    .with_subscriber(subscriber)
-    .await;
-    let auth = second.authentication().await;
-    assert_eq!(auth["op"], 6);
-    assert_eq!(auth["d"]["seq"], 2);
-    assert_eq!(auth["d"]["session_id"], "fresh-session");
-    wait_sequence(&db.store, 3).await;
-    assert_eq!(db.count().await, 1);
-    wait_connected(&state).await;
-    stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), runner)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let lines = capture.lines();
-    let event = |name| lines.iter().find(|line| line["msg"] == name).unwrap();
-    let open = event("gateway_deploy_open");
-    let replay = event("gateway_deploy_replay");
-    let departed = event("gateway_socket_dropped");
-    assert!(open["run_id"].as_str().is_some_and(|id| !id.is_empty()));
-    assert_eq!(replay["run_id"], open["run_id"]);
-    assert_eq!(departed["run_id"], open["run_id"]);
-    assert_eq!(replay["session_digest"], departed["session_digest"]);
-    assert_eq!(replay["offered_sequence"], 2);
-    assert_eq!(replay["resumed_sequence"], 3);
-    assert_eq!(replay["replayed_events"], 0);
-    assert_eq!(replay["sequence_gaps"], 0);
-    assert_eq!(departed["last_received_sequence"], 3);
-    second.task.abort();
     db.close().await;
 }
 

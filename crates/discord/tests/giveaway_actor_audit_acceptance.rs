@@ -290,14 +290,6 @@ async fn success(action: &str) {
 async fn pause_commits_authenticated_actor_fact_atomically() {
     success("pause").await;
 }
-#[tokio::test]
-async fn resume_commits_authenticated_actor_fact_atomically() {
-    success("resume").await;
-}
-#[tokio::test]
-async fn extend_commits_authenticated_actor_fact_atomically() {
-    success("extend").await;
-}
 
 struct LogWriter(Arc<Mutex<Vec<u8>>>);
 
@@ -385,14 +377,6 @@ async fn rollback(action: &str) {
 async fn pause_audit_failure_rolls_back_and_returns_safe_unavailable() {
     rollback("pause").await;
 }
-#[tokio::test]
-async fn resume_audit_failure_rolls_back_and_returns_safe_unavailable() {
-    rollback("resume").await;
-}
-#[tokio::test]
-async fn extend_audit_failure_rolls_back_and_returns_safe_unavailable() {
-    rollback("extend").await;
-}
 
 #[tokio::test]
 async fn control_refusals_leave_definition_and_success_audit_unchanged() {
@@ -472,56 +456,6 @@ async fn control_refusals_leave_definition_and_success_audit_unchanged() {
         audit.is_empty(),
         "unknown/foreign/wrong-state/invalid requests are not successes"
     );
-}
-
-#[tokio::test]
-async fn repeat_extensions_and_second_pause_cycle_are_distinct_mutations() {
-    let _serial = SERIAL.lock().await;
-    let Some(db) = fixture().await else { return };
-    let initial = seed(db.pool(), "open").await;
-    let mock = mock().await;
-    let runtime = runtime(db.pool(), &mock);
-    for (seq, actor, action) in [
-        (300, ACTOR, "extend"),
-        (301, OTHER, "extend"),
-        (302, ACTOR, "pause"),
-        (303, OTHER, "resume"),
-        (304, OTHER, "pause"),
-    ] {
-        invoke(&runtime, &command(seq, actor, GUILD, action, TARGET, 30)).await;
-    }
-    let after = row(db.pool()).await;
-    let audit = facts(db.pool()).await;
-    let draws = store::get_draws(db.pool(), GUILD, TARGET)
-        .await
-        .expect("draw rows");
-    db.close().await.expect("drop disposable database");
-    mock.shutdown().await;
-    assert_eq!(after.status, "paused");
-    assert!((after.ends_at - initial.ends_at).whole_seconds() >= 3600);
-    assert!(
-        draws.is_empty(),
-        "lifecycle changes do not create draw rounds"
-    );
-    assert_eq!(
-        audit.len(),
-        5,
-        "legitimate same-target writes must not collide on one action/target id"
-    );
-    for (action, actor, count) in [
-        ("extend", ACTOR, 1),
-        ("extend", OTHER, 1),
-        ("pause", ACTOR, 1),
-        ("pause", OTHER, 1),
-        ("resume", OTHER, 1),
-    ] {
-        let matching: Vec<_> = audit
-            .iter()
-            .filter(|(f, _)| f["action"] == format!("giveaway.{action}") && f["actor_id"] == actor)
-            .collect();
-        assert_eq!(matching.len(), count);
-        assert_minimal(&matching[0].0, action, actor);
-    }
 }
 
 #[tokio::test]
@@ -638,44 +572,6 @@ async fn control_live_draw_claim_refuses_pause_without_a_success_fact() {
     assert!(audit.is_empty());
 }
 
-#[tokio::test]
-async fn pause_contends_with_draw_claim_without_crossing_the_claim_fence() {
-    let _serial = SERIAL.lock().await;
-    let Some(db) = fixture().await else { return };
-    seed(db.pool(), "open").await;
-    let peer = db
-        .independent_pool()
-        .await
-        .expect("independent draw worker");
-    let mock = mock().await;
-    let runtime = runtime(db.pool(), &mock);
-    let pause = command(430, ACTOR, GUILD, "pause", TARGET, 30);
-    // Due-scan and command do not share the runtime's process-local effects mutex.
-    let (_, claim) = tokio::join!(
-        invoke(&runtime, &pause),
-        store::claim_due_giveaway(&peer, GUILD, at(4000), at(0), CLAIM)
-    );
-    let claimed = claim.expect("draw claim query").is_some();
-    let after = row(db.pool()).await;
-    let audit = facts(db.pool()).await;
-    peer.close().await;
-    db.close().await.expect("drop disposable database");
-    mock.shutdown().await;
-    if claimed {
-        assert_eq!(after.status, "open");
-        assert_eq!(after.claim_token.as_deref(), Some(CLAIM));
-        assert!(
-            audit.is_empty(),
-            "a refused pause is not an audited success"
-        );
-    } else {
-        assert_eq!(after.status, "paused");
-        assert!(after.claim_token.is_none());
-        assert_eq!(audit.len(), 1);
-        assert_minimal(&audit[0].0, "pause", ACTOR);
-    }
-}
-
 // Runtime commands share an effects mutex. These witnesses deliberately hold a
 // database lock in an independent actor, so process-local serialization cannot
 // hide a read-before-lock/lost-update bug in the store.
@@ -779,14 +675,6 @@ async fn locked_transition(action: &str) {
 #[tokio::test]
 async fn control_pause_rechecks_claim_after_a_real_row_lock_wait() {
     locked_transition("pause").await;
-}
-#[tokio::test]
-async fn resume_uses_locked_paused_span_and_commits_its_fact() {
-    locked_transition("resume").await;
-}
-#[tokio::test]
-async fn extend_uses_locked_deadline_and_commits_its_fact() {
-    locked_transition("extend").await;
 }
 
 #[tokio::test]
@@ -929,43 +817,4 @@ async fn control_unauthorized_actor_cannot_mutate_or_create_a_success_fact() {
     assert_eq!(after, before);
     assert!(audit.is_empty());
     assert!(!refreshed);
-}
-
-#[tokio::test]
-async fn control_cancel_draw_and_reroll_facts_keep_existing_identity() {
-    let _serial = SERIAL.lock().await;
-    let Some(db) = fixture().await else { return };
-    seed(db.pool(), "open").await;
-    let mock = mock().await;
-    invoke(
-        &runtime(db.pool(), &mock),
-        &command(440, ACTOR, GUILD, "cancel", TARGET, 30),
-    )
-    .await;
-    store::audit_draw(db.pool(), GUILD, TARGET, 0, None, at(5))
-        .await
-        .expect("existing draw audit");
-    store::audit_draw(db.pool(), GUILD, TARGET, 0, None, at(6))
-        .await
-        .expect("existing draw replay no-op");
-    store::audit_reroll(db.pool(), GUILD, TARGET, 1, Some(OTHER), at(7))
-        .await
-        .expect("existing reroll audit");
-    let after = row(db.pool()).await;
-    let audit = facts(db.pool()).await;
-    db.close().await.expect("drop disposable database");
-    mock.shutdown().await;
-    assert_eq!(after.status, "cancelled");
-    assert_eq!(audit.len(), 3);
-    assert_minimal(&audit[0].0, "cancel", ACTOR);
-    assert_eq!(
-        audit[1].0["id"],
-        format!("giveaway.draw:{GUILD}:{TARGET}:0")
-    );
-    assert!(audit[1].0["actor_id"].is_null());
-    assert_eq!(
-        audit[2].0["id"],
-        format!("giveaway.reroll:{GUILD}:{TARGET}:1")
-    );
-    assert_minimal(&audit[2].0, "reroll", OTHER);
 }

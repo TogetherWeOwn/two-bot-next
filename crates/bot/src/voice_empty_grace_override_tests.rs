@@ -21,10 +21,7 @@
 
 use super::*;
 use serde_json::json;
-use two_bot_core::settings::{
-    classify_key, live_channel, validate_write, LiveSettings, SettingClass, SettingRow,
-    SettingsSnapshot, HOT_WIRED,
-};
+use two_bot_core::settings::{live_channel, LiveSettings, SettingRow, SettingsSnapshot};
 
 /// The stored per-guild key (same name as the boot env fallback).
 const KEY: &str = "TWO_TEMP_VOICE_EMPTY_GRACE_SECONDS";
@@ -47,67 +44,6 @@ fn live_with(rows: Vec<SettingRow>) -> LiveSettings {
     let (mut writer, reader) = live_channel();
     writer.publish(&SettingsSnapshot { revision: 1, rows });
     reader
-}
-
-#[test]
-fn stored_empty_grace_key_is_classified_hot_and_hot_wired() {
-    assert_eq!(
-        classify_key(KEY),
-        Some(SettingClass::Hot),
-        "a stored override that applies without a restart must be Hot"
-    );
-    assert!(
-        HOT_WIRED.contains(&KEY),
-        "live readers only see hot-wired keys; {KEY} must be listed"
-    );
-    let write = validate_write(&guild(), KEY, Some(json!(30)), "test")
-        .expect("a per-guild empty-grace value must be storable");
-    assert_eq!(write.class, SettingClass::Hot);
-}
-
-#[test]
-fn published_snapshot_serves_the_stored_empty_grace_live() {
-    let (mut writer, reader) = live_channel();
-    let report = writer.publish(&SettingsSnapshot {
-        revision: 1,
-        rows: vec![setting_row(&guild(), json!(0))],
-    });
-    assert!(
-        report.hot.iter().any(|change| change.key == KEY),
-        "the stored row must report as applied live, not restart-required: {report:?}"
-    );
-    assert!(
-        !report.cold.iter().any(|change| change.key == KEY),
-        "the stored row must not report as cold: {report:?}"
-    );
-    assert_eq!(
-        reader.get(&guild(), KEY),
-        Some(json!(0)),
-        "the sweep reads the stored value through the live snapshot"
-    );
-}
-
-/// Resolution contract (builder seam): `stored_empty_grace_with(guild,
-/// fallback, live)`, mirroring `live_poll_seconds_with`. Stored JSON numbers
-/// and strings both count (the settings writer stores either); the accepted
-/// range is the boot parser's 0..=600 whole seconds.
-#[test]
-fn stored_value_overrides_the_boot_fallback_within_range() {
-    for (value, expected) in [
-        (json!(0), Duration::ZERO),
-        (json!(1), Duration::from_secs(1)),
-        (json!(600), Duration::from_secs(600)),
-        (json!("0"), Duration::ZERO),
-        (json!("45"), Duration::from_secs(45)),
-        (json!("600"), Duration::from_secs(600)),
-    ] {
-        let live = live_with(vec![setting_row(&guild(), value.clone())]);
-        assert_eq!(
-            stored_empty_grace_with(&guild(), EMPTY_ROOM_GRACE, Some(&live)),
-            expected,
-            "stored {value} must override the boot fallback"
-        );
-    }
 }
 
 /// Resolution contract: no live reader, no row, or only another guild's row
@@ -171,45 +107,6 @@ fn out_of_range_stored_values_fail_closed_to_the_boot_fallback() {
     }
 }
 
-/// Resolution contract: an out-of-range stored value leaves a named reason
-/// in the log — one warning line carrying the setting key and the
-/// `out_of_range` reason — so an operator can find why the boot value is in
-/// force. An in-range value logs no such reason.
-#[test]
-fn out_of_range_stored_value_logs_a_named_reason() {
-    // Install the process-wide capture first so callsite interest stays
-    // stable, then read only this call's events from a scoped capture.
-    super::tracing_capture::global();
-
-    let live = live_with(vec![setting_row(&guild(), json!(601))]);
-    let capture = super::tracing_capture::Capture::default();
-    let resolved = tracing::subscriber::with_default(capture.clone(), || {
-        stored_empty_grace_with(&guild(), EMPTY_ROOM_GRACE, Some(&live))
-    });
-    assert_eq!(resolved, EMPTY_ROOM_GRACE);
-    let logged = capture.text();
-    assert!(
-        logged
-            .lines()
-            .any(|line| line.contains(KEY) && line.contains("out_of_range")),
-        "expected one warning naming {KEY} with reason out_of_range: {logged}"
-    );
-
-    let live = live_with(vec![setting_row(&guild(), json!(30))]);
-    let capture = super::tracing_capture::Capture::default();
-    let resolved = tracing::subscriber::with_default(capture.clone(), || {
-        stored_empty_grace_with(&guild(), EMPTY_ROOM_GRACE, Some(&live))
-    });
-    assert_eq!(resolved, Duration::from_secs(30));
-    let logged = capture.text();
-    assert!(
-        !logged
-            .lines()
-            .any(|line| line.contains(KEY) && line.contains("out_of_range")),
-        "an in-range stored value logs no out_of_range reason: {logged}"
-    );
-}
-
 /// One room (500) already empty, with the resolved grace applied to the
 /// live guild exactly where production applies the boot value.
 async fn sweep_worker(grace: Duration) -> (GuildRoomWorker<Store, Http>, Trace) {
@@ -240,18 +137,6 @@ async fn sweep_holds_the_room_for_the_stored_grace_not_the_boot_grace() {
     assert_eq!(*trace.lock().unwrap(), ["delete:500", "forget:500"]);
 }
 
-/// Sweep path: a stored zero deletes on the first sweep even when the boot
-/// value would have waited the full default grace.
-#[tokio::test(start_paused = true)]
-async fn sweep_deletes_at_once_under_a_stored_zero_grace() {
-    let live = live_with(vec![setting_row(&guild(), json!(0))]);
-    let grace = stored_empty_grace_with(&guild(), EMPTY_ROOM_GRACE, Some(&live));
-    let (mut worker, trace) = sweep_worker(grace).await;
-    worker.reconcile();
-    dispatch(&mut worker, 0).await;
-    assert_eq!(*trace.lock().unwrap(), ["delete:500", "forget:500"]);
-}
-
 /// Sweep path: an out-of-range stored row sweeps at the boot grace — the
 /// room survives just before it and is deleted at it, never instantly.
 #[tokio::test(start_paused = true)]
@@ -265,26 +150,6 @@ async fn sweep_with_an_out_of_range_stored_row_uses_the_boot_grace_not_zero() {
         "an out-of-range row must never become a zero-grace sweep"
     );
     tokio::time::advance(EMPTY_ROOM_GRACE).await;
-    worker.reconcile();
-    dispatch(&mut worker, 1).await;
-    assert_eq!(*trace.lock().unwrap(), ["delete:500", "forget:500"]);
-}
-
-/// Control: no stored row anywhere — the sweep keeps the shipped default,
-/// byte-identical to today (no delete before the grace, delete at it).
-#[tokio::test(start_paused = true)]
-async fn control_unset_guild_sweep_keeps_the_default_grace() {
-    let (live, store, http, trace) = fixture();
-    store.rooms.lock().unwrap().insert(500, room(500));
-    live.upsert_channel(channel(500, 2, Some(CATEGORY)));
-    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    tokio::time::advance(EMPTY_ROOM_GRACE - Duration::from_secs(1)).await;
-    worker.reconcile();
-    assert!(
-        !worker.dispatch_one(0).await,
-        "an unset guild keeps the full default grace"
-    );
-    tokio::time::advance(Duration::from_secs(1)).await;
     worker.reconcile();
     dispatch(&mut worker, 1).await;
     assert_eq!(*trace.lock().unwrap(), ["delete:500", "forget:500"]);

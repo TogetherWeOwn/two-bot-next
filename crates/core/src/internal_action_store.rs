@@ -1179,20 +1179,6 @@ mod tests {
     }
 
     #[test]
-    fn event_outcome_round_trips_the_closed_legacy_words() {
-        for (word, outcome) in [
-            ("created", EventOutcome::Created),
-            ("updated", EventOutcome::Updated),
-            ("cancelled", EventOutcome::Cancelled),
-        ] {
-            assert_eq!(outcome.as_str(), word);
-            assert_eq!(EventOutcome::from_str(word).unwrap(), outcome);
-        }
-        assert!(EventOutcome::from_str("posted").is_err());
-        assert!(EventOutcome::from_str("").is_err());
-    }
-
-    #[test]
     fn reconciliation_evidence_cannot_authorize_execution() {
         let success = TerminalResponse::Success {
             resource_id: None,

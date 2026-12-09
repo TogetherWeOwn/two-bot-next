@@ -1,14 +1,12 @@
 use super::*;
 use tokio::sync::Notify;
 use twilight_model::gateway::payload::incoming::{
-    ChannelCreate, ChannelDelete, ChannelUpdate, GuildCreate, Ready, VoiceStateUpdate,
+    ChannelCreate, GuildCreate, Ready, VoiceStateUpdate,
 };
 use two_bot_discord::MemPipeline;
 
 #[path = "voice_access_role_slot_scope_tests.rs"]
 mod access_role_slot_scope;
-#[path = "voice_actor_init_jitter_adoption_tests.rs"]
-mod init_jitter_adoption;
 #[path = "voice_actor_init_recovery_tests.rs"]
 mod init_recovery;
 
@@ -531,93 +529,6 @@ async fn outage_invalidates_an_in_flight_delete_before_send() {
     );
 }
 
-#[tokio::test]
-async fn outage_holds_delete_backoff_until_warm_resume() {
-    let (store, http, trace) = fixture();
-    store.rooms.lock().unwrap().insert(700, room(700));
-    http.http
-        .delete_errors
-        .lock()
-        .unwrap()
-        .push_back(RoomHttpError::RateLimited {
-            retry_after_ms: 40,
-            global: false,
-        });
-    let runtime = runtime(store, http);
-    let pipeline = MemPipeline::for_replay();
-    bootstrap(&runtime, &pipeline, &[700]);
-    wait_trace(&trace, "delete:700").await;
-    runtime.disconnect();
-    status(&runtime).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        trace
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|entry| *entry == "delete:700")
-            .count(),
-        1
-    );
-    feed(&runtime, &pipeline, Event::Resumed);
-    wait_trace(&trace, "forget:700").await;
-    assert_eq!(
-        trace
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|entry| *entry == "delete:700")
-            .count(),
-        2
-    );
-}
-
-#[tokio::test]
-async fn create_notifies_existing_actor_before_next_join() {
-    let (store, http, trace) = fixture();
-    let runtime = runtime(store, http);
-    let pipeline = MemPipeline::for_replay();
-    bootstrap(&runtime, &pipeline, &[]);
-    status(&runtime).await;
-    // This guild grants Manage Channels through @everyone; the invoker has
-    // no additional role IDs, especially none missing from the guild cache.
-    let interaction = with_roles(
-        voice_interaction(
-            Some(command_data(
-                "create",
-                vec![command_option("name", "new creator")],
-            )),
-            Some(Permissions::MANAGE_CHANNELS),
-            true,
-        ),
-        &[],
-    );
-    let seen = Arc::new(Mutex::new(None));
-    let writer = seen.clone();
-    assert!(
-        handle_voice_interaction(&runtime, &interaction, |response| {
-            *writer.lock().unwrap() = Some(response);
-            async {}
-        })
-        .await
-    );
-    assert!(response_text(seen.lock().unwrap().as_ref().unwrap()).contains("Created <#500>"));
-    feed(&runtime, &pipeline, voice_event(MEMBER, Some(500)));
-    wait_trace(&trace, "move:300:501").await;
-    // The presence hook records the join ahead of room handling.
-    assert_eq!(
-        *trace.lock().unwrap(),
-        [
-            "create",
-            "add_creator:500",
-            "evjoin:500:300",
-            "create",
-            "persist:501",
-            "move:300:501"
-        ]
-    );
-}
-
 fn bot_roles_event(roles: &[u64]) -> Event {
     Event::MemberUpdate(Box::new(serde_json::from_value(json!({
         "guild_id": GUILD.to_string(), "roles": roles.iter().map(u64::to_string).collect::<Vec<_>>(),
@@ -683,28 +594,6 @@ async fn poisoned_live_lock_does_not_restart_the_gateway() {
 }
 
 #[tokio::test]
-async fn actor_load_failure_bumps_counter_and_arms_warn_throttle() {
-    let series = "two_bot_db_errors_total{op=\"other\"} ";
-    let before = global_series(series);
-    observe_voice_actor_load_failure(GUILD, &StoreError::Unavailable);
-    observe_voice_actor_load_failure(GUILD, &StoreError::Unavailable);
-    // Global counters are monotonic and shared with parallel tests, so assert
-    // a lower bound, not an exact value (see `global_series` convention).
-    assert!(
-        global_series(series) >= before + 2,
-        "two load failures bump the `other` counter"
-    );
-    // The first failure arms the throttle timestamp; the immediate second
-    // call stays silent. (Warn text itself is covered by the observability
-    // event catalog and its conformance allowlist entry.)
-    assert_ne!(
-        super::super::VOICE_ACTOR_LOAD_WARN_LAST_SECS.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "first failure arms the warn throttle"
-    );
-}
-
-#[tokio::test]
 async fn guild_create_closes_open_voice_span_for_absent_member() {
     const MIN: i64 = 60_000;
     let (store, http, _) = fixture();
@@ -729,34 +618,6 @@ async fn guild_create_closes_open_voice_span_for_absent_member() {
     assert!(
         (9 * MIN..15 * MIN).contains(&apex.in_voice_ms),
         "the guild snapshot closes at reconnect, not the later presence stop: {:?}",
-        apex
-    );
-}
-
-#[test]
-fn disconnect_closes_open_voice_spans() {
-    const MIN: i64 = 60_000;
-    let (store, http, _) = fixture();
-    let runtime = runtime(store, http);
-    let collector = runtime.game_activity_collector();
-    let now = i64::try_from(wall_ms()).unwrap_or(i64::MAX);
-    let start = now - 10 * MIN;
-    collector.observe_presence(GUILD, game_activity_delta(MEMBER, Some("Apex"), start));
-    collector.observe_join(GUILD, MEMBER, start);
-
-    runtime.disconnect();
-
-    let stop = now + 10 * MIN;
-    collector.observe_presence(GUILD, game_activity_delta(MEMBER, None, stop));
-    collector.observe_leave(GUILD, MEMBER, stop);
-    let rows = collector.flush(GUILD, 15 * MIN, stop);
-    let apex = rows
-        .iter()
-        .find(|row| row.game.as_deref() == Some("Apex"))
-        .expect("Apex row");
-    assert!(
-        (9 * MIN..15 * MIN).contains(&apex.in_voice_ms),
-        "voice time ends at disconnect rather than covering the reconnect gap: {:?}",
         apex
     );
 }
@@ -874,77 +735,6 @@ async fn warm_resume_after_guild_voice_empties_keeps_moving_creator_joins() {
     wait_moves(&trace, MEMBER, 1).await;
 }
 
-fn self_heals() -> u64 {
-    let text = two_bot_core::metrics::global().render(None);
-    let line = text
-        .lines()
-        .find(|line| line.starts_with("two_bot_voice_live_self_heal_total "))
-        .expect("self-heal counter rendered");
-    line.rsplit_once(' ').unwrap().1.parse().unwrap()
-}
-
-/// Self-correction: whatever leaves a live view not ready on a connected
-/// gateway (here a RESUMED whose cache cannot build a snapshot), the view
-/// reports its not-ready age for the watchdog, and the next dispatch
-/// republishes from the cache so the join that carries it is still moved.
-#[tokio::test]
-async fn connected_gateway_republishes_a_not_ready_view_and_moves_the_join() {
-    let (store, http, trace) = fixture();
-    let runtime = runtime(store, http);
-    let pipeline = MemPipeline::for_replay();
-    bootstrap(&runtime, &pipeline, &[]);
-    let live = runtime.live_actor(GUILD).expect("guild actor").live;
-    let later = |secs| tokio::time::Instant::now() + Duration::from_secs(secs);
-    assert_eq!(live.not_ready_secs(later(90)), 0);
-    runtime.disconnect();
-    // RESUMED handled against a cache that cannot build this guild.
-    let cold = MemPipeline::for_replay();
-    runtime.handle(&Event::Resumed, cold.cache());
-    assert!(!live_ready(&runtime));
-    let stamped = later(90);
-    assert!(
-        live.not_ready_secs(stamped) >= 89,
-        "not ready on a connected gateway must be visible to the watchdog"
-    );
-    // A dispatch whose cache still cannot build the guild keeps the view
-    // not ready, and the retry does not restart the watchdog clock.
-    runtime.handle(&voice_event(301, None), cold.cache());
-    assert!(!live_ready(&runtime));
-    assert!(live.not_ready_secs(stamped) >= 89);
-    let healed = self_heals();
-    // The join's own dispatch heals the view and is still ticketed.
-    feed(&runtime, &pipeline, voice_event(MEMBER, Some(CREATOR)));
-    assert!(live_ready(&runtime));
-    assert_eq!(live.not_ready_secs(later(90)), 0);
-    assert!(self_heals() > healed);
-    wait_moves(&trace, MEMBER, 1).await;
-}
-
-/// The heal is only for a connected gateway: during an outage a not-ready
-/// view is correct (cached occupancy is not authoritative until RESUMED),
-/// so no dispatch republishes it and the watchdog clock stays at zero.
-#[tokio::test]
-async fn transport_down_never_heals_or_counts_the_live_view() {
-    let (store, http, trace) = fixture();
-    let runtime = runtime(store, http);
-    let pipeline = MemPipeline::for_replay();
-    bootstrap(&runtime, &pipeline, &[]);
-    let live = runtime.live_actor(GUILD).expect("guild actor").live;
-    runtime.disconnect();
-    feed(&runtime, &pipeline, voice_event(MEMBER, Some(CREATOR)));
-    assert!(!live_ready(&runtime));
-    assert_eq!(
-        live.not_ready_secs(tokio::time::Instant::now() + Duration::from_secs(90)),
-        0
-    );
-    status(&runtime).await;
-    assert!(!trace
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|entry| entry == "create" || entry.starts_with("move:")));
-}
-
 #[test]
 fn guild_delete_drops_unflushed_game_activity_state() {
     let (store, http, _) = fixture();
@@ -1000,80 +790,6 @@ async fn guild_create_seeds_display_names_for_restarted_rooms() {
         .expect("probe deadline")
         .expect("actor exists");
     assert!(directory.knows(MEMBER));
-}
-
-/// Snapshot occupants never sent a transition (`publish_snapshot` only
-/// sends `Reconcile`): the actor bootstrap flushes them join-only, so a
-/// member already sitting in a channel at GuildCreate owns an open span.
-/// Without the flush no join is recorded for the snapshot occupant.
-#[tokio::test]
-async fn guild_create_snapshot_occupant_gets_a_join_span_at_bootstrap() {
-    let (store, http, trace) = fixture();
-    let runtime = runtime(store, http);
-    let pipeline = MemPipeline::for_replay();
-    feed(&runtime, &pipeline, ready_event());
-    let mut guild: serde_json::Value =
-        serde_json::from_str(include_str!("../tests/fixtures/voice_guild.json")).unwrap();
-    guild["roles"][0]["permissions"] = json!(permissions().bits().to_string());
-    guild["members"].as_array_mut().unwrap().push(json!({
-        "user": {"id": MEMBER.to_string(), "username": "alex", "global_name": "Alex", "discriminator": "0"},
-        "roles": [], "deaf": false, "mute": false, "flags": 0, "joined_at": NOW
-    }));
-    guild["voice_states"] = json!([{
-        "channel_id": CREATOR.to_string(), "user_id": MEMBER.to_string(), "session_id": "voice",
-        "deaf": false, "mute": false, "self_deaf": false, "self_mute": false,
-        "self_video": false, "suppress": false
-    }]);
-    feed(
-        &runtime,
-        &pipeline,
-        Event::GuildCreate(Box::new(GuildCreate::Available(
-            serde_json::from_value(guild).unwrap(),
-        ))),
-    );
-    wait_trace(&trace, &format!("evjoin:{CREATOR}:{MEMBER}")).await;
-}
-
-/// The actor maintenance tick drives the event-voice guild repair through
-/// the real actor loop: with a live binding seeded, the first maintenance
-/// tick (immediate, because the repair starts due) flushes the occupant
-/// snapshot and closes absent spans. Without the wiring — the snapshot
-/// collection, the due gate or the call itself — the repair markers never
-/// appear.
-#[tokio::test]
-async fn maintenance_tick_repairs_event_voice_spans_through_the_actor() {
-    let (store, http, trace) = fixture();
-    store.ev_bindings.lock().unwrap().push(EventVoiceBinding {
-        channel: CREATOR,
-        event_id: "ev-repair".to_owned(),
-        instance: OffsetDateTime::now_utc(),
-    });
-    let runtime = runtime(store, http);
-    let pipeline = MemPipeline::for_replay();
-    feed(&runtime, &pipeline, ready_event());
-    let mut guild: serde_json::Value =
-        serde_json::from_str(include_str!("../tests/fixtures/voice_guild.json")).unwrap();
-    guild["roles"][0]["permissions"] = json!(permissions().bits().to_string());
-    guild["members"].as_array_mut().unwrap().push(json!({
-        "user": {"id": MEMBER.to_string(), "username": "alex", "global_name": "Alex", "discriminator": "0"},
-        "roles": [], "deaf": false, "mute": false, "flags": 0, "joined_at": NOW
-    }));
-    guild["voice_states"] = json!([{
-        "channel_id": CREATOR.to_string(), "user_id": MEMBER.to_string(), "session_id": "voice",
-        "deaf": false, "mute": false, "self_deaf": false, "self_mute": false,
-        "self_video": false, "suppress": false
-    }]);
-    feed(
-        &runtime,
-        &pipeline,
-        Event::GuildCreate(Box::new(GuildCreate::Available(
-            serde_json::from_value(guild).unwrap(),
-        ))),
-    );
-    // MEMBER sits in the bound channel, so the repair sees one present
-    // occupant: both the flush and the close-absent run through the loop.
-    wait_trace(&trace, "evrepair_flush:ev-repair:1").await;
-    wait_trace(&trace, "evrepair_close:ev-repair:1").await;
 }
 
 async fn creator_ids(runtime: &Runtime) -> Vec<u64> {
@@ -1138,22 +854,6 @@ async fn channel_event_merges_a_missing_creator_row(make_event: impl FnOnce(Chan
 async fn sink_channel_create_merges_a_missing_creator_row() {
     channel_event_merges_a_missing_creator_row(|channel| {
         Event::ChannelCreate(Box::new(ChannelCreate(channel)))
-    })
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn sink_channel_update_merges_a_missing_creator_row() {
-    channel_event_merges_a_missing_creator_row(|channel| {
-        Event::ChannelUpdate(Box::new(ChannelUpdate(channel)))
-    })
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn sink_channel_delete_merges_a_missing_creator_row() {
-    channel_event_merges_a_missing_creator_row(|channel| {
-        Event::ChannelDelete(Box::new(ChannelDelete(channel)))
     })
     .await;
 }

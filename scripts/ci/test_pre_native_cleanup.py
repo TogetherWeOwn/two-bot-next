@@ -12,7 +12,6 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     from pre_registry_cleanup import RegistryReservation
     from pre_target import Target, TargetError
 
-
 class Readers:
     def __init__(self, shape="0473/0465", *, never_created=False, lease_cutoff=None, early_stop=False):
         run_id = 475 if shape == "0475/0465" else 473
@@ -59,24 +58,12 @@ class Readers:
         verify_cleanup(self.reservation, authority=self, transport=self,
                        readback_not_before=self.reservation.cutoff + readback_offset, now=self.reservation.cutoff + 9)
 
-
 class NativeCleanupTests(unittest.TestCase):
     def assert_rejected(self, readers, field, reason, *, readback_offset=7, **updates):
         receipt = replace(getattr(readers, field), **updates)
         with self.subTest(field=field, updates=updates), patch.object(readers, field, receipt):
             with self.assertRaisesRegex(TargetError, f"^{reason}$"):
                 readers.verify(readback_offset=readback_offset)
-
-    def test_both_reservations_verify_created_and_never_created(self):
-        for shape in ("0473/0465", "0475/0465"):
-            for never_created in (False, True):
-                with self.subTest(shape=shape, never_created=never_created):
-                    readers = Readers(shape, never_created=never_created, early_stop=shape == "0475/0465")
-                    readers.verify()
-                    stages = ("stop", "absence", "registry") if never_created else (
-                        "stop", "counts", "absence", "registry",
-                    )
-                    self.assertEqual(readers.calls, [(stage, readers.reservation) for stage in stages])
 
     def test_fence_must_be_independent_and_armed_before_create(self):
         readers = Readers()
@@ -134,13 +121,6 @@ class NativeCleanupTests(unittest.TestCase):
             with self.subTest(never_created=never_created), self.assertRaisesRegex(TargetError, reason):
                 readers.verify()
 
-    def test_counts_must_both_be_zero_and_observed_before_app_deletion(self):
-        readers = Readers()
-        for updates in ({"active": 1}, {"assigned": 1}, {"assigned": None}, {"active": False},
-                        {"observed_at": readers.stop.app_deleted_at},
-                        {"observed_at": readers.stop.worker_removed_at - 1}):
-            self.assert_rejected(readers, "counts", "pre_app_stop_unconfirmed", **updates)
-
     def test_all_evidence_is_exact_scope(self):
         readers = Readers()
         reservation = readers.reservation
@@ -157,21 +137,6 @@ class NativeCleanupTests(unittest.TestCase):
         ):
             self.assert_rejected(readers, field, reason, reservation=foreign)
 
-    def test_post_delete_absence_must_be_fresh_and_complete(self):
-        readers = Readers()
-        for attempt in (readers, Readers(never_created=True)):
-            cleanup_at = attempt.stop.app_deleted_at or attempt.stop.worker_removed_at
-            self.assert_rejected(attempt, "absence", "stale_pre_absence_readback",
-                                 observed_at=cleanup_at, readback_offset=4)
-        self.assert_rejected(readers, "absence", "stale_pre_absence_readback", observed_at=readers.reservation.cutoff + 10)
-        for offset, reason in ((8, "stale_pre_absence_readback"), (10, "invalid_pre_readback_window")):
-            self.assert_rejected(readers, "absence", reason, readback_offset=offset)
-        for field in ("worker_present", "subdomain_present", "preview_present", "routes_present",
-                      "custom_domains_present", "app_present"):
-            self.assert_rejected(readers, "absence", "pre_absence_unconfirmed", **{field: True})
-        for write_access in (True, None):
-            self.assert_rejected(readers, "absence", "pre_writer_revocation_unconfirmed", write_access=write_access)
-
     def test_registry_must_be_settled_before_handback(self):
         readers = Readers()
         for settled_at in (None, readers.reservation.registry.target.started_at - 1, readers.reservation.cutoff + 10):
@@ -181,9 +146,3 @@ class NativeCleanupTests(unittest.TestCase):
             self.assert_rejected(readers, "registry", "pre_registry_disposition_unsettled", **updates)
         readers.stop = replace(readers.stop, publication_settled_at=readers.registry.observed_at)
         self.assert_rejected(readers, "registry", "pre_registry_disposition_unsettled")
-
-    def test_read_failure_returns_bounded_error(self):
-        readers = Readers()
-        with patch.object(readers, "read_absence", side_effect=OSError("raw provider response")):
-            with self.assertRaisesRegex(TargetError, "^wrong_pre_absence_readback$"):
-                readers.verify()

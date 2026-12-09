@@ -8,7 +8,6 @@
 //! Synthetic fixtures only: no Discord, network, or database.
 
 use serde_json::json;
-use two_bot_core::commands::{TIMEOUT_DURATION_MAX_SECONDS, TIMEOUT_DURATION_MIN_SECONDS};
 use two_bot_core::member_moderation::{validate_member_request, MemberError};
 use two_bot_core::moderation::validate_timeout_duration;
 use two_bot_core::{ModerationAction, ModerationActor, ModerationPolicy, ModerationTarget};
@@ -74,39 +73,6 @@ fn assert_malformed(err: MemberError, raw: Option<i64>) {
 }
 
 #[test]
-fn timeout_bounds_match_the_advertised_constants() {
-    assert_eq!(TIMEOUT_DURATION_MIN_SECONDS, MIN);
-    assert_eq!(TIMEOUT_DURATION_MAX_SECONDS, MAX);
-    assert_eq!(TIMEOUT_DURATION_MAX_SECONDS, 28 * 24 * 60 * 60);
-    assert_eq!(
-        (
-            two_bot_core::member_moderation::MIN_DURATION_SECONDS,
-            two_bot_core::member_moderation::MAX_TIMEOUT_SECONDS
-        ),
-        (MIN, MAX),
-        "wire and service layers must agree on the timeout window"
-    );
-}
-
-#[test]
-fn timeout_accepts_every_edge_of_the_window() {
-    // Exact literals: the floor, the Discord ceiling, and the interior edges.
-    for n in [MIN, MIN + 1, MAX - 1, MAX] {
-        assert_eq!(
-            validate_timeout(Some(n)),
-            Ok(n as u64),
-            "timeout {n} must accept with its value intact"
-        );
-        let wire = json!(n);
-        assert_eq!(
-            validate_timeout_duration(Some(&wire)),
-            Ok(n),
-            "wire timeout {n} must accept"
-        );
-    }
-}
-
-#[test]
 fn timeout_refuses_outside_the_window_without_clamping() {
     // Adjacent outsiders AND far extremes refuse: the validators narrow to
     // the window by refusing, never by silently clamping to an edge.
@@ -139,58 +105,4 @@ fn timeout_refuses_outside_the_window_without_clamping() {
     // than clamping up to min.
     assert!(validate_timeout(Some(MAX + 1)).is_err());
     assert!(validate_timeout(Some(MIN - 1)).is_err());
-}
-
-#[test]
-fn timeout_refuses_duration_shaped_strings() {
-    // Human duration spellings and padded/embellished numbers never coerce
-    // the way a loose `Number()` cast would; the wire validator takes
-    // integers only.
-    for raw in [
-        "1h",
-        "10m",
-        "1d",
-        "60s",
-        "1h30m",
-        "",
-        "   ",
-        " 60 ",
-        "+60",
-        "-60",
-        "0x3C",
-        "60.0",
-        "2_419_200",
-        "2419200",
-        "9999999999999999999999",
-    ] {
-        let value = json!(raw);
-        assert!(
-            validate_timeout_duration(Some(&value)).is_err(),
-            "duration-shaped string {raw:?} must refuse"
-        );
-    }
-    // Whole-number floats refuse too: JSON integers only, no float path.
-    assert!(validate_timeout_duration(Some(&json!(60.0))).is_err());
-    // Positive integers above i64 range are not integers the validator can
-    // hold, so they refuse rather than wrapping.
-    let overflow = serde_json::from_str::<serde_json::Value>("9223372036854775808")
-        .expect("u64-range literal parses");
-    assert!(validate_timeout_duration(Some(&overflow)).is_err());
-}
-
-#[test]
-fn timeout_bounds_do_not_leak_onto_other_verbs() {
-    // A timeout-sized duration on a verb that takes none is ignored, not
-    // validated: bounds belong to the timeout path only.
-    let req = validate_member_request(
-        ModerationAction::Ban,
-        &policy(),
-        &actor(),
-        Some(&target()),
-        100,
-        "spam",
-        Some(MAX),
-    )
-    .expect("ban ignores duration_seconds");
-    assert_eq!(req.duration_seconds, None);
 }

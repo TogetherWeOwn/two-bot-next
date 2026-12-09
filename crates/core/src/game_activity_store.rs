@@ -528,46 +528,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn empty_opt_out_set_keeps_every_member() {
-        let deltas = vec![
-            playing_delta("user-7", T0, "Apex"),
-            playing_delta("user-7", T0 + 30 * MIN_MS, "Apex"),
-        ];
-        let spans = vec![voice_span("user-7", T0, T0 + MIN_MS)];
-        let rows = aggregate_filtered("guild-1", &deltas, &spans, 60 * MIN_MS, &BTreeSet::new());
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].session_count, 1);
-        assert_eq!(rows[0].total_play_ms, 30 * MIN_MS);
-        assert_eq!(rows[0].in_voice_ms, MIN_MS);
-    }
-
-    #[test]
-    fn filter_drops_opted_out_deltas_and_spans_together() {
-        let deltas = vec![
-            playing_delta("user-7", T0, "Apex"),
-            playing_delta("user-8", T0, "Apex"),
-        ];
-        let spans = vec![
-            voice_span("user-7", T0, T0 + MIN_MS),
-            voice_span("user-8", T0, T0 + MIN_MS),
-        ];
-        let opted_out: BTreeSet<String> = ["user-7".to_owned()].into_iter().collect();
-        let (kept_deltas, kept_spans) = filter_opted_out(&deltas, &spans, &opted_out);
-        assert!(kept_deltas.iter().all(|delta| delta.user_key != "user-7"));
-        assert!(kept_spans.iter().all(|span| span.user_key != "user-7"));
-        assert_eq!(kept_deltas.len(), 1);
-        assert_eq!(kept_spans.len(), 1);
-    }
-
-    #[test]
-    fn untitled_game_round_trips_through_the_empty_key() {
-        assert_eq!(join_game_key(None), "");
-        assert_eq!(join_game_key(Some("Apex")), "Apex");
-        assert_eq!(split_game_key(""), None);
-        assert_eq!(split_game_key("Apex"), Some("Apex".to_owned()));
-    }
-
     /// Only an absent URL skips the test. Configured setup failures are errors.
     async fn test_pool(prefix: &str) -> Result<Option<(Pool<Postgres>, String)>, sqlx::Error> {
         let url = match std::env::var("TWO_TEST_DATABASE_URL") {

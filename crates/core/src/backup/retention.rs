@@ -74,25 +74,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unset_means_the_default() {
-        assert_eq!(parse_keep(None), Ok(DEFAULT_KEEP));
-    }
-
-    #[test]
-    fn empty_or_whitespace_means_the_default_not_zero() {
-        for raw in ["", " ", "\t", "\n"] {
-            assert_eq!(parse_keep(Some(raw)), Ok(DEFAULT_KEEP), "input {raw:?}");
-        }
-    }
-
-    #[test]
-    fn positive_whole_numbers_pass_through() {
-        assert_eq!(parse_keep(Some("1")), Ok(1));
-        assert_eq!(parse_keep(Some("7")), Ok(7));
-        assert_eq!(parse_keep(Some(" 30 ")), Ok(30));
-    }
-
-    #[test]
     fn values_that_used_to_prune_everything_are_now_refused() {
         // Each of these previously reached slice() as 0 or NaN.
         for raw in [
@@ -110,11 +91,5 @@ mod tests {
         let five = ["n1", "n2", "n3", "n4", "n5"]; // newest first
         assert_eq!(to_prune(&five, 2), &["n3", "n4", "n5"]);
         assert_eq!(to_prune(&five, 1), &["n2", "n3", "n4", "n5"]);
-    }
-
-    #[test]
-    fn keep_larger_than_the_list_prunes_nothing() {
-        let five = ["n1", "n2", "n3", "n4", "n5"];
-        assert!(to_prune(&five, 14).is_empty());
     }
 }

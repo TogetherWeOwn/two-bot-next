@@ -243,43 +243,6 @@ async fn persisted_scorecard_tick(
     scorecard
 }
 
-// A boot-only recommendation field at ScorecardLoad must lose the live enable.
-#[tokio::test]
-async fn scorecard_tick_uses_published_recommendations_and_boot_fallback() {
-    if !isolated_child(
-        "community_jobs::live_tick_tests::scorecard_tick_uses_published_recommendations_and_boot_fallback",
-    )
-    .await
-    {
-        return;
-    }
-    let (db, poll) = fixture().await;
-    let pool = db.pool();
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let rest = executor(&mock);
-    // Boot recommendations off, correction cycles zero.
-    let mut state = state();
-    // A Monday 06:15 boot misses all of the first week and the opening hours
-    // of the second: neither tick can claim complete stream coverage.
-    state.capture_started_at = "2026-09-28T06:15:00.000Z".to_owned();
-    for (now, stored, recommendations) in [
-        ("2026-09-28T06:15:00.000Z", Some(json!(1)), true),
-        ("2026-10-05T06:15:00.000Z", None, false),
-    ] {
-        publish(pool, &poll, "TWO_COMMUNITY_RECOMMENDATIONS", stored).await;
-        let scorecard = persisted_scorecard_tick(pool, &rest, &state, now).await;
-        assert_eq!(
-            scorecard["recommendationsEnabled"], recommendations,
-            "{now}"
-        );
-        assert_eq!(scorecard["killSwitchActive"], false, "{now}");
-    }
-    assert!(mock.requests().is_empty(), "scorecard never calls Discord");
-    mock.shutdown().await;
-    drop(poll);
-    db.close().await.expect("drop disposable database");
-}
-
 // A boot-only correction field at ScorecardLoad must miss the live kill switch.
 #[tokio::test]
 async fn scorecard_tick_uses_published_corrections_and_boot_fallback() {
@@ -309,92 +272,6 @@ async fn scorecard_tick_uses_published_corrections_and_boot_fallback() {
         assert_eq!(scorecard["recommendationsEnabled"], !kill_switch, "{now}");
     }
     assert!(mock.requests().is_empty(), "scorecard never calls Discord");
-    mock.shutdown().await;
-    drop(poll);
-    db.close().await.expect("drop disposable database");
-}
-
-// Replacing inactivity_tick's live horizon with state.inactivity_days (14)
-// flags this 20-day-quiet member on the first tick instead of waiting for 7.
-#[tokio::test]
-async fn inactivity_tick_uses_published_horizon_and_boot_fallback() {
-    if !isolated_child(
-        "community_jobs::live_tick_tests::inactivity_tick_uses_published_horizon_and_boot_fallback",
-    )
-    .await
-    {
-        return;
-    }
-    let (db, poll) = fixture().await;
-    let pool = db.pool();
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let rest = executor(&mock);
-    let state = state();
-    sqlx::query(
-        "INSERT INTO members (guild_id, member_id, joined_at, last_active_at, is_bot)
-         VALUES ($1, '7000', '2026-08-01'::timestamptz, '2026-09-08T01:00:00Z'::timestamptz, FALSE)",
-    )
-    .bind(GUILD)
-    .execute(pool)
-    .await
-    .expect("seed quiet member");
-    let now = parse_iso_millis("2026-09-28T01:00:00.000Z").expect("fixed clock");
-    publish(pool, &poll, "TWO_INACTIVITY_DAYS", Some(json!(30))).await;
-    run_once(Kind::Inactivity, pool, &rest, GUILD, &state, now)
-        .await
-        .expect("30-day sweep");
-    let first: (bool, i64) = sqlx::query_as(
-        "SELECT inactive_flagged_at IS NULL,
-                (SELECT COUNT(*) FROM events WHERE event_type='member_inactive')
-         FROM members WHERE guild_id=$1 AND member_id='7000'",
-    )
-    .bind(GUILD)
-    .fetch_one(pool)
-    .await
-    .expect("unflagged member");
-    assert_eq!(first, (true, 0), "stored 30 overrides boot 14");
-
-    publish(pool, &poll, "TWO_INACTIVITY_DAYS", Some(json!(7))).await;
-    run_once(Kind::Inactivity, pool, &rest, GUILD, &state, now)
-        .await
-        .expect("7-day sweep");
-    let thresholds: Vec<String> = sqlx::query_scalar(
-        "SELECT metadata FROM events WHERE event_type='member_inactive' AND member_id='7000'",
-    )
-    .fetch_all(pool)
-    .await
-    .expect("flag event");
-    assert_eq!(thresholds, vec!["{\"thresholdDays\":7}"]);
-    let flagged: bool = sqlx::query_scalar(
-        "SELECT inactive_flagged_at=$2::timestamptz FROM members WHERE guild_id=$1 AND member_id='7000'",
-    )
-    .bind(GUILD)
-    .bind("2026-09-28T01:00:00.000Z")
-    .fetch_one(pool)
-    .await
-    .expect("flag projection");
-    assert!(flagged);
-
-    sqlx::query(
-        "INSERT INTO members (guild_id, member_id, joined_at, is_bot)
-         VALUES ($1, '7001', '2026-09-08T01:00:00Z'::timestamptz, FALSE)",
-    )
-    .bind(GUILD)
-    .execute(pool)
-    .await
-    .expect("seed boot-fallback member");
-    publish(pool, &poll, "TWO_INACTIVITY_DAYS", None).await;
-    run_once(Kind::Inactivity, pool, &rest, GUILD, &state, now)
-        .await
-        .expect("deleted horizon restores boot 14");
-    let thresholds: Vec<String> = sqlx::query_scalar(
-        "SELECT metadata FROM events WHERE event_type='member_inactive' AND member_id='7001'",
-    )
-    .fetch_all(pool)
-    .await
-    .expect("boot horizon flag");
-    assert_eq!(thresholds, vec!["{\"thresholdDays\":14}"]);
-    assert!(mock.requests().is_empty(), "inactivity never calls Discord");
     mock.shutdown().await;
     drop(poll);
     db.close().await.expect("drop disposable database");

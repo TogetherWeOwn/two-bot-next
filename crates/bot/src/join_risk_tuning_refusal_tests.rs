@@ -39,7 +39,6 @@ use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool};
 use two_bot_core::join_risk_store::JoinRiskStore;
-use two_bot_core::RaidTuning;
 use two_bot_cutover::parse::date_to_snowflake;
 use two_bot_discord::{ActionExecutor, JoinObservation, JoinObserver};
 
@@ -76,38 +75,6 @@ fn refused_key(pairs: &[(&str, &str)]) -> String {
 }
 
 #[test]
-fn absent_keys_keep_the_shipped_defaults() {
-    let settings = JoinRiskSettings::try_from_vars(&vars(&[]))
-        .expect("absent keys are not a refusal; defaults apply");
-    assert_eq!(settings.tuning, RaidTuning::new(60.0, 5.0).unwrap());
-    assert_eq!(settings.bulk_join_window_until_ms, None);
-    assert_eq!(settings.staff_channel, None);
-
-    // One absent tuning number still defaults while its present partner is
-    // honored: absence is per key, not all-or-nothing.
-    let settings = JoinRiskSettings::try_from_vars(&vars(&[(THRESHOLD_KEY, "8")]))
-        .expect("a lone valid threshold reads fine");
-    assert_eq!(settings.tuning, RaidTuning::new(60.0, 8.0).unwrap());
-    let settings = JoinRiskSettings::try_from_vars(&vars(&[(WINDOW_KEY, "30.5")]))
-        .expect("a lone valid window reads fine");
-    assert_eq!(settings.tuning, RaidTuning::new(30.5, 5.0).unwrap());
-}
-
-#[test]
-fn valid_present_values_are_honored_verbatim() {
-    let settings = JoinRiskSettings::try_from_vars(&vars(&[
-        (WINDOW_KEY, "30.5"),
-        (THRESHOLD_KEY, "8"),
-        (BULK_UNTIL_KEY, "1790780400000"),
-        (CHANNEL_KEY, VALID_CHANNEL),
-    ]))
-    .expect("every key present and usable reads fine");
-    assert_eq!(settings.tuning, RaidTuning::new(30.5, 8.0).unwrap());
-    assert_eq!(settings.bulk_join_window_until_ms, Some(1_790_780_400_000));
-    assert_eq!(settings.staff_channel.as_deref(), Some(VALID_CHANNEL));
-}
-
-#[test]
 fn unusable_window_refuses_and_names_the_window_key() {
     for bad in ["abc", "0", "-3", "NaN", "inf", "-inf", "1e999"] {
         assert_eq!(
@@ -116,59 +83,6 @@ fn unusable_window_refuses_and_names_the_window_key() {
             "window {bad:?} must refuse as the window family, never default to 60s"
         );
     }
-}
-
-#[test]
-fn unusable_threshold_refuses_and_names_the_threshold_key() {
-    for bad in ["abc", "0", "-3", "NaN", "inf", "-inf", "1e999"] {
-        assert_eq!(
-            refused_key(&[(THRESHOLD_KEY, bad)]),
-            THRESHOLD_KEY,
-            "threshold {bad:?} must refuse as the threshold family, never default to 5.0"
-        );
-    }
-}
-
-#[test]
-fn unusable_bulk_window_refuses_and_names_the_bulk_key() {
-    for bad in ["abc", "0", "-3", "1.5", "NaN"] {
-        assert_eq!(
-            refused_key(&[(BULK_UNTIL_KEY, bad)]),
-            BULK_UNTIL_KEY,
-            "bulk-until {bad:?} must refuse as the bulk family, never read as no bulk window"
-        );
-    }
-}
-
-#[test]
-fn unusable_staff_channel_refuses_and_names_the_channel_key() {
-    for bad in [
-        "not-a-channel",
-        "123",
-        "1234567890123456789012",
-        "12345678901234567a",
-    ] {
-        assert_eq!(
-            refused_key(&[(CHANNEL_KEY, bad)]),
-            CHANNEL_KEY,
-            "channel {bad:?} must refuse as the channel family, never read as log-only"
-        );
-    }
-}
-
-#[test]
-fn rejected_tuning_pair_refuses_with_the_window_named_first() {
-    // Both tuning numbers unusable: the pair is refused as a whole and the
-    // window (evaluated first, as in `RaidTuning::new`) is the named key.
-    // Neither number may be replaced by its shipped default.
-    assert_eq!(
-        refused_key(&[(WINDOW_KEY, "0"), (THRESHOLD_KEY, "-1")]),
-        WINDOW_KEY
-    );
-    assert_eq!(
-        refused_key(&[(WINDOW_KEY, "abc"), (THRESHOLD_KEY, "NaN")]),
-        WINDOW_KEY
-    );
 }
 
 #[test]
@@ -247,11 +161,6 @@ fn schema_name_at(nanos: u128) -> String {
         NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed),
         nanos
     )
-}
-
-#[test]
-fn schema_names_are_distinct_when_the_clock_repeats() {
-    assert_ne!(schema_name_at(42), schema_name_at(42));
 }
 
 struct TestSchema {

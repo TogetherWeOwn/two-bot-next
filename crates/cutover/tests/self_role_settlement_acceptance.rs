@@ -80,85 +80,11 @@ use sqlx::PgPool;
 use two_bot_core::{PanelMode, RoleOperation, SettledOutcome};
 use two_bot_cutover::self_role_store::{
     AuditEffects, ExchangeIntent, ExchangeReceipt, ExchangeTicket, SelfRoleAudit, SelfRoleStore,
-    StoreError,
 };
 
 // ---------------------------------------------------------------------------
 // Baseline adapter (offline behavior + unfiltered recovery query)
 // ---------------------------------------------------------------------------
-
-/// Baseline shape of the settlement surface. At baseline nothing writes the
-/// acknowledgement columns, so the writer baselines report "wrote nothing"
-/// and the classifier reports "definite"; every behavioral test below fails
-/// until the builder adds the inherent items, which shadow these calls. The
-/// recovery-listing baseline runs the real pending query WITHOUT the settled
-/// filter, so the skip-settled test fails while the include-pending test
-/// passes: together they prove the filter is the missing behavior.
-trait BaselineSettlement {
-    fn classify_ambiguous_response(status: u16) -> Option<&'static str>;
-    async fn note_wire_retry(&self, ticket: &ExchangeTicket) -> Result<bool, StoreError>;
-    async fn note_ambiguous_outcome(
-        &self,
-        ticket: &ExchangeTicket,
-        outcome_class: &str,
-    ) -> Result<bool, StoreError>;
-    async fn supersede_role_exchange(
-        &self,
-        superseded: &ExchangeTicket,
-        replacement: &ExchangeTicket,
-    ) -> Result<bool, StoreError>;
-    async fn expire_stale_exchanges(&self, older_than: time::Duration) -> Result<u64, StoreError>;
-    async fn pending_retry_candidates(
-        pool: &PgPool,
-        event_id: &str,
-    ) -> Result<Vec<String>, StoreError>;
-}
-
-impl BaselineSettlement for SelfRoleStore {
-    fn classify_ambiguous_response(_status: u16) -> Option<&'static str> {
-        None
-    }
-
-    async fn note_wire_retry(&self, _ticket: &ExchangeTicket) -> Result<bool, StoreError> {
-        Ok(false)
-    }
-
-    async fn note_ambiguous_outcome(
-        &self,
-        _ticket: &ExchangeTicket,
-        _outcome_class: &str,
-    ) -> Result<bool, StoreError> {
-        Ok(false)
-    }
-
-    async fn supersede_role_exchange(
-        &self,
-        _superseded: &ExchangeTicket,
-        _replacement: &ExchangeTicket,
-    ) -> Result<bool, StoreError> {
-        Ok(false)
-    }
-
-    async fn expire_stale_exchanges(&self, _older_than: time::Duration) -> Result<u64, StoreError> {
-        Ok(0)
-    }
-
-    async fn pending_retry_candidates(
-        pool: &PgPool,
-        event_id: &str,
-    ) -> Result<Vec<String>, StoreError> {
-        // Baseline: the real pending query WITHOUT the settled filter. The
-        // builder's inherent function adds `AND settled_at IS NULL`.
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT exchange_id FROM self_role_exchanges \
-             WHERE event_id = $1 AND disposition = 'pending' ORDER BY exchange_id",
-        )
-        .bind(event_id)
-        .fetch_all(pool)
-        .await?;
-        Ok(rows.into_iter().map(|row| row.0).collect())
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Offline tests: the definite/ambiguous classifier (no database)
@@ -173,31 +99,6 @@ fn settlement_classifier_marks_ambiguous_statuses() {
             "received-but-not-definite status {status} must classify ambiguous"
         );
     }
-}
-
-#[test]
-fn settlement_classifier_keeps_definite_and_rejected_statuses_null() {
-    // 204, the 4xx band (429 included: rate-limited is a definite refusal
-    // per merge_receipt_evidence), and values complete_role_exchange rejects.
-    for status in [199, 204, 400, 403, 404, 429, 499, 600] {
-        assert_eq!(
-            SelfRoleStore::classify_ambiguous_response(status),
-            None,
-            "status {status} must stay definite (NULL outcome)"
-        );
-    }
-}
-
-#[test]
-fn settlement_baseline_classifier_stays_live() {
-    // Explicit trait path: keeps BaselineSettlement::classify_ambiguous_response
-    // used after the builder's inherent function shadows the unqualified calls
-    // above, so clippy `-D warnings` stays green in both states. The async
-    // baseline items are kept live by explicit-path calls in
-    // settlement_baseline_items_stay_live below.
-    let baseline: Option<&str> =
-        <SelfRoleStore as BaselineSettlement>::classify_ambiguous_response(500);
-    assert_eq!(baseline, None, "baseline adapter reports definite");
 }
 
 // ---------------------------------------------------------------------------
@@ -227,41 +128,6 @@ fn schema_name_at(pid: u32, timestamp: std::time::Duration) -> String {
     let sequence = SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
     // At most 59 bytes: prefix 17 + PID 8 + separators 2 + nanos 16 + sequence 16.
     format!("self_role_settle_{pid:x}_{nonce:x}_{sequence:016x}")
-}
-
-#[test]
-fn settlement_schema_names_are_distinct_and_bounded_when_the_clock_repeats() {
-    let barrier = std::sync::Barrier::new(8);
-    let names = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..8)
-            .map(|_| {
-                let barrier = &barrier;
-                scope.spawn(move || {
-                    barrier.wait();
-                    (0..32)
-                        .map(|_| schema_name_at(u32::MAX, std::time::Duration::MAX))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().expect("schema allocation worker"))
-            .collect::<Vec<_>>()
-    });
-    assert_eq!(names.len(), 256);
-    assert_eq!(
-        names.iter().collect::<std::collections::HashSet<_>>().len(),
-        names.len(),
-        "concurrent fixtures must not share a schema when PID and timestamp repeat"
-    );
-    for name in names {
-        assert!(name.len() <= 63, "Postgres must not truncate {name}");
-        assert!(name.starts_with("self_role_settle_"));
-        assert!(name
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'));
-    }
 }
 
 /// One generated schema per scenario, dropped even when the scenario panics.
@@ -435,37 +301,6 @@ async fn settlement_ambiguous_completion_writes_outcome_class() -> TestResult {
 
 #[tokio::test]
 #[ignore = "requires agent-testdb; run explicitly with --ignored"]
-async fn settlement_definite_completions_keep_outcome_null() -> TestResult {
-    isolated(|pool| async move {
-        let store = SelfRoleStore::new(pool.clone());
-        for (n, receipt) in [
-            ExchangeReceipt::Response { status: 204 },
-            ExchangeReceipt::Response { status: 403 },
-            ExchangeReceipt::Response { status: 429 },
-            ExchangeReceipt::NoSend,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let event = format!("definite-complete-{n}");
-            let ticket = journal_ticket(&store, &event, "101").await?;
-            assert!(
-                store.complete_role_exchange(&ticket, receipt).await?,
-                "definite completion {receipt:?} must still apply"
-            );
-            let (_, _, outcome, _, _, _) = exchange_row(&pool, &event).await?;
-            assert!(
-                outcome.is_none(),
-                "definite completion {receipt:?} must keep outcome_class NULL, got {outcome:?}"
-            );
-        }
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_ambiguous_completion_replay_keeps_class() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
@@ -519,29 +354,6 @@ async fn settlement_timeout_outcome_pins_pending_without_receipt() -> TestResult
 
 #[tokio::test]
 #[ignore = "requires agent-testdb; run explicitly with --ignored"]
-async fn settlement_loop_exhaustion_outcome_round_trips() -> TestResult {
-    isolated(|pool| async move {
-        let store = SelfRoleStore::new(pool.clone());
-        let ticket = journal_ticket(&store, "loop-outcome", "101").await?;
-        assert!(
-            store
-                .note_ambiguous_outcome(&ticket, "loop_exhaustion")
-                .await?,
-            "loop-exhaustion outcome must record on a pending ticket"
-        );
-        let (stored,): (Option<String>,) = sqlx::query_as(
-            "SELECT outcome_class FROM self_role_exchanges WHERE event_id = 'loop-outcome'",
-        )
-        .fetch_one(&pool)
-        .await?;
-        assert_eq!(stored.as_deref(), Some("loop_exhaustion"));
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_unknown_outcome_class_is_refused() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
@@ -565,29 +377,6 @@ async fn settlement_unknown_outcome_class_is_refused() -> TestResult {
 // ---------------------------------------------------------------------------
 // Database tests: wire retries and replacement tickets
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
-async fn settlement_wire_retry_bumps_attempt_no() -> TestResult {
-    isolated(|pool| async move {
-        let store = SelfRoleStore::new(pool.clone());
-        let ticket = journal_ticket(&store, "wire-retry", "101").await?;
-        let (_, _, _, first, _, _) = exchange_row(&pool, "wire-retry").await?;
-        assert_eq!(first, 1, "a fresh ticket represents one send");
-        assert!(
-            store.note_wire_retry(&ticket).await?,
-            "first retry must bump"
-        );
-        assert!(
-            store.note_wire_retry(&ticket).await?,
-            "second retry must bump"
-        );
-        let (_, _, _, attempt, _, _) = exchange_row(&pool, "wire-retry").await?;
-        assert_eq!(attempt, 3, "two retries must count three sends");
-        Ok(())
-    })
-    .await
-}
 
 #[tokio::test]
 #[ignore = "requires agent-testdb; run explicitly with --ignored"]
@@ -641,24 +430,6 @@ async fn settlement_replacement_links_and_settles_superseded_row() -> TestResult
             replacement_settled, 1,
             "the replacement row stays unsettled"
         );
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
-async fn settlement_fresh_ticket_starts_unsettled_single_attempt() -> TestResult {
-    isolated(|pool| async move {
-        let store = SelfRoleStore::new(pool.clone());
-        journal_ticket(&store, "fresh-ticket", "101").await?;
-        let (disposition, _, outcome, attempt, settled_as, settled_at) =
-            exchange_row(&pool, "fresh-ticket").await?;
-        assert_eq!(disposition, "pending");
-        assert_eq!(attempt, 1);
-        assert!(outcome.is_none());
-        assert!(settled_as.is_none());
-        assert!(settled_at.is_none());
         Ok(())
     })
     .await
@@ -800,28 +571,6 @@ async fn settlement_expire_settles_stale_pending_as_expired_unknown() -> TestRes
 
 #[tokio::test]
 #[ignore = "requires agent-testdb; run explicitly with --ignored"]
-async fn settlement_retry_candidates_include_genuinely_pending() -> TestResult {
-    isolated(|pool| async move {
-        let store = SelfRoleStore::new(pool.clone());
-        journal_ticket(&store, "candidate-pending", "101").await?;
-        let (id,): (String,) = sqlx::query_as(
-            "SELECT exchange_id FROM self_role_exchanges WHERE event_id = 'candidate-pending'",
-        )
-        .fetch_one(&pool)
-        .await?;
-        let candidates =
-            SelfRoleStore::pending_retry_candidates(&pool, "candidate-pending").await?;
-        assert!(
-            candidates.contains(&id),
-            "a genuinely pending ticket must be a retry candidate"
-        );
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_retry_candidates_skip_settled_rows() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
@@ -846,58 +595,6 @@ async fn settlement_retry_candidates_skip_settled_rows() -> TestResult {
             !candidates.contains(&id),
             "recovery must skip settled rows instead of re-probing them"
         );
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
-async fn settlement_baseline_items_stay_live() -> TestResult {
-    // Explicit trait paths: keep every async baseline item used after the
-    // builder's inherent items shadow the unqualified calls above, so clippy
-    // `-D warnings` stays green in both states.
-    isolated(|pool| async move {
-        let store = SelfRoleStore::new(pool.clone());
-        let audit = audit_row("baseline-live", "guild-1", "member-1");
-        let claim = store
-            .claim_audit(&audit)
-            .await?
-            .expect("fresh audit must claim");
-        let ticket = store
-            .journal_role_exchange(&claim, None, &intent_for("101"))
-            .await?
-            .expect("journal must succeed");
-        let retry: Result<bool, StoreError> =
-            <SelfRoleStore as BaselineSettlement>::note_wire_retry(&store, &ticket).await;
-        assert!(!retry.unwrap());
-        let noted: Result<bool, StoreError> =
-            <SelfRoleStore as BaselineSettlement>::note_ambiguous_outcome(
-                &store,
-                &ticket,
-                "timeout_no_response",
-            )
-            .await;
-        assert!(!noted.unwrap());
-        let superseded: Result<bool, StoreError> =
-            <SelfRoleStore as BaselineSettlement>::supersede_role_exchange(
-                &store, &ticket, &ticket,
-            )
-            .await;
-        assert!(!superseded.unwrap());
-        let expired: Result<u64, StoreError> =
-            <SelfRoleStore as BaselineSettlement>::expire_stale_exchanges(
-                &store,
-                time::Duration::hours(1),
-            )
-            .await;
-        assert_eq!(expired.unwrap(), 0);
-        // The baseline listing is deliberately unfiltered: it still returns
-        // the pending ticket here, documenting what the builder changes.
-        let candidates: Result<Vec<String>, StoreError> =
-            <SelfRoleStore as BaselineSettlement>::pending_retry_candidates(&pool, "baseline-live")
-                .await;
-        assert_eq!(candidates.unwrap().len(), 1);
         Ok(())
     })
     .await

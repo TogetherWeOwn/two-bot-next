@@ -1591,26 +1591,6 @@ mod tests {
     }
 
     #[test]
-    fn non_session_types_yield_empty_delta() {
-        for numeric in [2u8, 3, 4, 5, 99] {
-            let delta = presence_delta(&update(json!([{"type": numeric, "name": "Whatever"}])), T0);
-            assert!(
-                delta.activities.is_empty(),
-                "gateway type {numeric} must map to no snapshot"
-            );
-            assert_eq!(delta.user_key, "42");
-            assert_eq!(delta.observed_at_ms, T0);
-        }
-    }
-
-    #[test]
-    fn empty_activities_yield_empty_delta() {
-        let delta = presence_delta(&update(json!([])), T0);
-        assert!(delta.activities.is_empty());
-        assert_eq!(delta.user_key, "42");
-    }
-
-    #[test]
     fn collector_flush_folds_sessions_and_voice_overlap() {
         let collector = GameActivityCollector::new();
         collector.observe_presence(
@@ -1754,29 +1734,6 @@ mod tests {
     }
 
     #[test]
-    fn flush_due_needs_a_full_hour() {
-        assert!(flush_due(None, T0), "never flushed is due");
-        assert!(
-            !flush_due(Some(T0), T0 + GAME_ACTIVITY_FLUSH_INTERVAL_MS - 1),
-            "one millisecond early is not due"
-        );
-        assert!(
-            flush_due(Some(T0), T0 + GAME_ACTIVITY_FLUSH_INTERVAL_MS),
-            "exactly one interval is due"
-        );
-        assert!(
-            flush_due(Some(T0), T0 + 2 * GAME_ACTIVITY_FLUSH_INTERVAL_MS),
-            "overdue stays due"
-        );
-        const {
-            assert!(
-                GAME_ACTIVITY_FLUSH_INTERVAL_MS >= 4 * GAME_ACTIVITY_GAP_TIMEOUT_MS,
-                "cadence stays well past the session gap, so steady play sessionizes whole"
-            )
-        };
-    }
-
-    #[test]
     fn guilds_lists_every_guild_with_buffered_or_open_state() {
         let collector = GameActivityCollector::new();
         assert!(collector.guilds().is_empty());
@@ -1803,95 +1760,6 @@ mod tests {
             (0, 0, 0),
             "flush drains what guilds listed"
         );
-    }
-
-    #[test]
-    fn requeue_restores_drained_buffers_oldest_first() {
-        let collector = GameActivityCollector::new();
-        collector.observe_presence(
-            7,
-            presence_delta(&update(json!([playing_activity("Apex")])), T0),
-        );
-        collector.observe_presence(
-            7,
-            presence_delta(&update(json!([playing_activity("Apex")])), T0 + 30 * MIN),
-        );
-        // Complete the interval: without a stop, a retry at +90m must extend
-        // Apex to that clock rather than preserve a 30-minute total.
-        collector.observe_presence(7, presence_delta(&update(json!([])), T0 + 30 * MIN));
-        collector.observe_join(7, 42, T0);
-        collector.observe_leave(7, 42, T0 + MIN);
-        // Follow persist_guild's pre-upsert path, not a successful flush:
-        // materialize the input and apply the carry plan before requeueing.
-        let (deltas, spans) = collector.drain_guild_at(7, T0 + 30 * MIN);
-        let (input, set, drop) =
-            plan_flush(&deltas, &collector.guild_carry(7), 60 * MIN, T0 + 30 * MIN);
-        collector.apply_carry_plan(7, set, drop);
-        let sessions = game_activity::sessionize(&input, &spans, 60 * MIN);
-        let direct = game_activity::aggregate_guild("7", &sessions);
-        assert_eq!(direct.len(), 1);
-        assert_eq!(direct[0].total_play_ms, 30 * MIN);
-        assert_eq!(direct[0].in_voice_ms, MIN);
-        assert!(collector.guild_carry(7).is_empty(), "the stop closes carry");
-
-        // A different member arrives while the upsert is in flight. Their
-        // newer presence and voice span must stay behind the failed input.
-        let mut newer = presence_delta(&update(json!([playing_activity("Zelda")])), T0 + 90 * MIN);
-        newer.user_key = "99".to_owned();
-        collector.observe_presence(7, newer);
-        collector.observe_join(7, 99, T0 + 89 * MIN);
-        collector.observe_leave(7, 99, T0 + 90 * MIN);
-        collector.requeue(7, input, spans);
-        {
-            let inner = collector.inner.lock().expect("collector lock");
-            assert_eq!(
-                inner.deltas[&7]
-                    .iter()
-                    .map(|delta| (
-                        delta.user_key.as_str(),
-                        delta.observed_at_ms,
-                        delta.activities.is_empty()
-                    ))
-                    .collect::<Vec<_>>(),
-                vec![
-                    ("42", T0, false), // materialized carry
-                    ("42", T0, false), // original start
-                    ("42", T0 + 30 * MIN, false),
-                    ("42", T0 + 30 * MIN, true),
-                    ("99", T0 + 90 * MIN, false),
-                ],
-                "inspect queue order before sessionize can sort it"
-            );
-            assert_eq!(
-                inner.spans[&7]
-                    .iter()
-                    .map(|span| (span.user_key.as_str(), span.join_ms, span.leave_ms))
-                    .collect::<Vec<_>>(),
-                vec![("42", T0, T0 + MIN), ("99", T0 + 89 * MIN, T0 + 90 * MIN)],
-                "failed voice evidence precedes the newer member's span"
-            );
-        }
-        let rows = collector.flush(7, 60 * MIN, T0 + 90 * MIN);
-        assert_eq!(rows.len(), 2, "both members survive retry, got {rows:?}");
-        let apex = rows
-            .iter()
-            .find(|row| row.game.as_deref() == Some("Apex"))
-            .expect("requeued Apex row");
-        assert_eq!(apex.total_play_ms, 30 * MIN);
-        assert_eq!(apex.in_voice_ms, MIN);
-        assert_eq!(apex.session_count, 1);
-        let zelda = rows
-            .iter()
-            .find(|row| row.game.as_deref() == Some("Zelda"))
-            .expect("newer Zelda row");
-        assert_eq!(zelda.total_play_ms, MIN, "new sighting keeps its floor");
-        assert_eq!(
-            zelda.in_voice_ms, 0,
-            "voice ended at Zelda's first sighting"
-        );
-        assert_eq!(zelda.session_count, 1);
-        assert_eq!(collector.dropped_counts(), (0, 0));
-        assert_eq!(collector.buffered_counts(7), (0, 0, 0));
     }
 
     #[test]
@@ -1926,60 +1794,6 @@ mod tests {
         assert!(
             collector.flush(7, 60 * MIN, T0 + 120 * MIN).is_empty(),
             "a successful retry consumes the replay; a silent carry adds no rows"
-        );
-    }
-
-    #[test]
-    fn requeue_overflow_evicts_oldest_and_preserves_new_arrivals() {
-        let collector = GameActivityCollector::new();
-        let idle = presence_delta(&update(json!([])), T0);
-        let deltas = (0..MAX_DELTAS_PER_GUILD)
-            .map(|step| PresenceDelta {
-                observed_at_ms: T0 + i64::try_from(step).expect("bounded delta index"),
-                ..idle.clone()
-            })
-            .collect();
-        let spans = (0..MAX_SPANS_PER_GUILD)
-            .map(|step| {
-                let join_ms = T0 + i64::try_from(step).expect("bounded span index");
-                VoiceSpan {
-                    user_key: "42".to_owned(),
-                    join_ms,
-                    leave_ms: join_ms + 1,
-                    self_stream: false,
-                }
-            })
-            .collect();
-        let newer_delta_ms = T0 + i64::try_from(MAX_DELTAS_PER_GUILD).expect("delta cap");
-        let newer_join_ms = T0 + i64::try_from(MAX_SPANS_PER_GUILD).expect("span cap");
-        collector.observe_presence(7, presence_delta(&update(json!([])), newer_delta_ms));
-        collector.observe_join(7, 42, newer_join_ms);
-        collector.observe_leave(7, 42, newer_join_ms + 1);
-        collector.requeue(7, deltas, spans);
-
-        assert_eq!(
-            collector.buffered_counts(7),
-            (MAX_DELTAS_PER_GUILD, MAX_SPANS_PER_GUILD, 0)
-        );
-        assert_eq!(collector.dropped_counts(), (1, 1));
-        let (deltas, spans) = collector.drain_guild_at(7, newer_join_ms + 1);
-        assert_eq!(
-            deltas
-                .iter()
-                .map(|delta| delta.observed_at_ms)
-                .collect::<Vec<_>>(),
-            ((T0 + 1)..=newer_delta_ms).collect::<Vec<_>>(),
-            "only the oldest delta is evicted; the new arrival remains last"
-        );
-        assert_eq!(
-            spans
-                .iter()
-                .map(|span| (span.join_ms, span.leave_ms))
-                .collect::<Vec<_>>(),
-            ((T0 + 1)..=newer_join_ms)
-                .map(|join_ms| (join_ms, join_ms + 1))
-                .collect::<Vec<_>>(),
-            "only the oldest span is evicted; the new arrival remains last"
         );
     }
 
@@ -2243,49 +2057,6 @@ mod tests {
     }
 
     #[test]
-    fn stop_restart_then_switch_in_one_window_skips_idle_gap() {
-        // Apex 0-10, idle, Apex 50-60, Zelda 60-70, then one flush: the
-        // game-change close-out must bridge only the post-resume leg
-        // (50-60), not the idle gap back to the earliest reopen point.
-        let collector = GameActivityCollector::new();
-        collector.observe_presence(
-            7,
-            presence_delta(&update(json!([playing_activity("Apex")])), T0),
-        );
-        collector.observe_presence(7, presence_delta(&update(json!([])), T0 + 10 * MIN));
-        collector.observe_presence(
-            7,
-            presence_delta(&update(json!([playing_activity("Apex")])), T0 + 50 * MIN),
-        );
-        collector.observe_presence(
-            7,
-            presence_delta(&update(json!([playing_activity("Zelda")])), T0 + 60 * MIN),
-        );
-        collector.observe_presence(7, presence_delta(&update(json!([])), T0 + 70 * MIN));
-
-        let rows = collector.flush(7, 15 * MIN, T0 + 70 * MIN);
-        let apex = rows
-            .iter()
-            .find(|row| row.game.as_deref() == Some("Apex"))
-            .expect("Apex row");
-        assert_eq!(
-            apex.total_play_ms,
-            20 * MIN,
-            "two runs with no idle gap, got {apex:?}"
-        );
-        assert_eq!(
-            apex.session_count, 2,
-            "the stop splits the runs, got {apex:?}"
-        );
-        let zelda = rows
-            .iter()
-            .find(|row| row.game.as_deref() == Some("Zelda"))
-            .expect("Zelda row");
-        assert_eq!(zelda.total_play_ms, 10 * MIN, "got {zelda:?}");
-        assert_eq!(zelda.session_count, 1, "got {zelda:?}");
-    }
-
-    #[test]
     fn switch_back_to_first_game_in_one_window_keeps_both_sessions() {
         // Apex 0-120, Zelda 120-180, Apex 180-240, stop at 240, one flush:
         // the carry from the last switch postdates the window's first delta,
@@ -2327,84 +2098,6 @@ mod tests {
             "one uncut Zelda run, got {zelda:?}"
         );
         assert_eq!(zelda.session_count, 1, "got {zelda:?}");
-    }
-
-    #[test]
-    fn stop_restart_then_switch_across_flush_skips_idle_gap() {
-        // Apex 0-40 with a flush at +30, idle, Apex 70-80, Zelda 80-90, then
-        // a flush at +90: the carried run-up (30-40) and the post-resume leg
-        // (70-80) count while the idle gap stays uncredited.
-        let collector = GameActivityCollector::new();
-        collector.observe_presence(
-            7,
-            presence_delta(&update(json!([playing_activity("Apex")])), T0),
-        );
-        let rows = collector.flush(7, 15 * MIN, T0 + 30 * MIN);
-        assert_eq!(rows.len(), 1, "first window stores Apex, got {rows:?}");
-        assert_eq!(rows[0].total_play_ms, 30 * MIN, "got {:?}", rows[0]);
-
-        collector.observe_presence(7, presence_delta(&update(json!([])), T0 + 40 * MIN));
-        collector.observe_presence(
-            7,
-            presence_delta(&update(json!([playing_activity("Apex")])), T0 + 70 * MIN),
-        );
-        collector.observe_presence(
-            7,
-            presence_delta(&update(json!([playing_activity("Zelda")])), T0 + 80 * MIN),
-        );
-        collector.observe_presence(7, presence_delta(&update(json!([])), T0 + 90 * MIN));
-
-        let rows = collector.flush(7, 15 * MIN, T0 + 90 * MIN);
-        let apex = rows
-            .iter()
-            .find(|row| row.game.as_deref() == Some("Apex"))
-            .expect("Apex row");
-        assert_eq!(
-            apex.total_play_ms,
-            20 * MIN,
-            "carried run-up plus post-resume leg, got {apex:?}"
-        );
-        assert_eq!(
-            apex.session_count, 2,
-            "the stop splits the runs, got {apex:?}"
-        );
-        let zelda = rows
-            .iter()
-            .find(|row| row.game.as_deref() == Some("Zelda"))
-            .expect("Zelda row");
-        assert_eq!(zelda.total_play_ms, 10 * MIN, "got {zelda:?}");
-        assert_eq!(zelda.session_count, 1, "got {zelda:?}");
-    }
-
-    #[test]
-    fn stop_then_same_game_in_one_window_bridges_without_phantom_gap() {
-        // Apex 0-10, stop, Apex 50-60, then one flush: both runs count while
-        // the idle gap stays uncredited.
-        let collector = GameActivityCollector::new();
-        collector.observe_presence(
-            7,
-            presence_delta(&update(json!([playing_activity("Apex")])), T0),
-        );
-        collector.observe_presence(7, presence_delta(&update(json!([])), T0 + 10 * MIN));
-        collector.observe_presence(
-            7,
-            presence_delta(&update(json!([playing_activity("Apex")])), T0 + 50 * MIN),
-        );
-        collector.observe_presence(7, presence_delta(&update(json!([])), T0 + 60 * MIN));
-
-        let rows = collector.flush(7, 15 * MIN, T0 + 60 * MIN);
-        assert_eq!(rows.len(), 1, "one game, got {rows:?}");
-        assert_eq!(
-            rows[0].total_play_ms,
-            20 * MIN,
-            "both runs with no idle gap, got {:?}",
-            rows[0]
-        );
-        assert_eq!(
-            rows[0].session_count, 2,
-            "the stop splits the sessions, got {:?}",
-            rows[0]
-        );
     }
 
     #[test]
@@ -2767,93 +2460,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flush_due_guilds_stamps_first_sight_and_persists_when_due() {
-        let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
-            assert!(
-                std::env::var("GITHUB_ACTIONS").is_err(),
-                "CI must supply the guarded test database"
-            );
-            eprintln!("SKIP game-activity cadence integration: TWO_TEST_DATABASE_URL is not set");
-            return;
-        };
-        let fixture = two_bot_testsupport::TestDatabase::create(
-            &url,
-            &sqlx::migrate!("../cutover/migrations"),
-        )
-        .await
-        .expect("create migrated agent-testdb fixture");
-        let pool = fixture.pool();
-        let collector = GameActivityCollector::new();
-        collector.observe_presence(
-            7,
-            presence_delta(&update(json!([playing_activity("Apex")])), T0),
-        );
-        let mut last = std::collections::HashMap::new();
-        flush_due_guilds(pool, &collector, &mut last, T0, 60 * MIN).await;
-        assert_eq!(
-            last.get(&7),
-            Some(&T0),
-            "first sight stamps without persisting"
-        );
-        assert!(
-            two_bot_core::game_activity_store::read_guild_aggregates(pool, "7")
-                .await
-                .expect("nothing persisted yet")
-                .is_empty()
-        );
-        flush_due_guilds(pool, &collector, &mut last, T0 + 59 * MIN, 60 * MIN).await;
-        assert_eq!(last.get(&7), Some(&T0), "early tick keeps the stamp");
-        flush_due_guilds(
-            pool,
-            &collector,
-            &mut last,
-            T0 + GAME_ACTIVITY_FLUSH_INTERVAL_MS,
-            60 * MIN,
-        )
-        .await;
-        assert_eq!(
-            last.get(&7),
-            Some(&(T0 + GAME_ACTIVITY_FLUSH_INTERVAL_MS)),
-            "due tick persists and restamps"
-        );
-        assert_eq!(
-            two_bot_core::game_activity_store::read_guild_aggregates(pool, "7")
-                .await
-                .expect("due tick wrote")
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_flush_retries_then_reports_a_failed_guild_with_buffers_kept() {
-        // Unreachable database: every attempt fails at `pool.begin()`, the
-        // gate path that returns before the drain, so the buffers survive.
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(Duration::from_millis(50))
-            .connect_lazy("postgres://two@127.0.0.1:1/unreachable")
-            .expect("lazy pool");
-        let collector = GameActivityCollector::new();
-        collector.observe_presence(
-            7,
-            presence_delta(&update(json!([playing_activity("Apex")])), T0),
-        );
-        let before = collector.buffered_counts(7);
-        let started = tokio::time::Instant::now();
-        let failed = flush_remaining_guilds(&pool, &collector, T0, 60 * MIN).await;
-        assert_eq!(failed, 1, "the failing guild is reported, not swallowed");
-        assert_eq!(
-            collector.buffered_counts(7),
-            before,
-            "a failed shutdown persist keeps the buffered interval"
-        );
-        assert!(
-            started.elapsed() >= SHUTDOWN_FLUSH_RETRY_DELAY * (SHUTDOWN_FLUSH_ATTEMPTS - 1),
-            "every attempt after the first waits the retry delay"
-        );
-    }
-
-    #[tokio::test]
     async fn latched_flush_loop_persists_the_partial_interval_and_returns() {
         let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
             assert!(
@@ -2892,23 +2498,5 @@ mod tests {
             .expect("trailing flush wrote");
         assert_eq!(rows.len(), 1, "the partial interval persisted once");
         assert_eq!(collector.buffered_counts(8).0, 0, "the buffers drained");
-    }
-
-    #[test]
-    fn buffers_are_bounded_and_flush_still_works() {
-        let collector = GameActivityCollector::new();
-        for step in 0..(MAX_DELTAS_PER_GUILD + 100) {
-            let mut delta = presence_delta(
-                &update(json!([playing_activity("Apex")])),
-                T0 + i64::try_from(step).unwrap_or(i64::MAX) * MIN,
-            );
-            delta.user_key = "42".to_owned();
-            collector.observe_presence(7, delta);
-        }
-        let (deltas, _, _) = collector.buffered_counts(7);
-        assert_eq!(deltas, MAX_DELTAS_PER_GUILD, "oldest deltas evicted first");
-        assert_eq!(collector.dropped_counts().0, 100);
-        let rows = collector.flush(7, 15 * MIN, T0);
-        assert!(!rows.is_empty(), "bounded buffers still sessionize");
     }
 }

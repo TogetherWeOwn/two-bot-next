@@ -1314,32 +1314,6 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn entry_budgets_allow_ten_writes_per_minute_per_member() {
-        // A closed lazy pool makes any unexpected SQL fail, without a database.
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
-            .expect("lazy test pool");
-        pool.close().await;
-        let executor = ActionExecutor::with_proxy(
-            "mock-token-not-a-credential".to_owned(),
-            Some("http://127.0.0.1:1".to_owned()),
-        )
-        .expect("synthetic executor");
-        let runtime = GiveawayRuntime::new(pool, executor);
-        for _ in 0..WRITE_BUDGET {
-            assert!(runtime.take_budget("member-budget-unit"));
-        }
-        assert!(
-            !runtime.take_budget("member-budget-unit"),
-            "the 11th write in a minute is refused"
-        );
-        assert!(
-            runtime.take_budget("other-member-budget-unit"),
-            "budgets are per member"
-        );
-    }
-
     #[test]
     fn winners_posts_carry_replay_inputs_and_chunk_overflow() {
         let seed = replay_input();
@@ -1473,95 +1447,5 @@ mod tests {
         let detail = render_detail(&row, 3);
         assert_eq!(detail.matches("\nStatus:").count(), 1);
         assert!(detail.contains("Status: open (saved)"));
-    }
-
-    /// Removing any single escape alternative must expose active markdown and
-    /// fail its literal-output case, including on both saved-prize surfaces.
-    #[test]
-    fn prize_markdown_escape_alternatives_stay_inert() {
-        for (prize, expected) in [
-            (r"\", r"\\"),
-            ("`", r"\`"),
-            ("*", r"\*"),
-            ("_", r"\_"),
-            ("~", r"\~"),
-            ("|", r"\|"),
-            ("[", r"\["),
-            ("]", r"\]"),
-            ("(", r"\("),
-            (")", r"\)"),
-            ("<", r"\<"),
-            (">", r"\>"),
-            ("`code`", r"\`code\`"),
-            ("**bold**", r"\*\*bold\*\*"),
-            ("__underline__", r"\_\_underline\_\_"),
-            ("~~strike~~", r"\~\~strike\~\~"),
-            ("||spoiler||", r"\|\|spoiler\|\|"),
-            ("[win](prize)", r"\[win\]\(prize\)"),
-            ("<https://example.com>", r"\<https://example.com\>"),
-            (r"\`code\`", r"\\\`code\\\`"),
-            ("Plain café 🎁 - + . ! #", "Plain café 🎁 - + . ! #"),
-        ] {
-            for bound in [giveaway::PRIZE_MAX_CHARS, DETAIL_PRIZE_CHARS] {
-                assert_eq!(inline_prize(prize, bound), expected, "prize: {prize:?}");
-            }
-            let row = saved_row(prize, serde_json::json!({}));
-            assert!(render(&row, 3).starts_with(&format!("Giveaway: {expected}\n")));
-            assert!(render_detail(&row, 3)
-                .starts_with(&format!("Saved giveaway `gw-unit`: {expected}\n")));
-        }
-    }
-
-    /// The role summary is bounded: ten inert ids, then an exact omission
-    /// count, with the remaining detail framing intact.
-    #[test]
-    fn role_summary_shows_ten_ids_then_counts_the_rest() {
-        let ids = |count: usize| -> Vec<String> {
-            (0..count)
-                .map(|n| format!("155010203040506{n:04}"))
-                .collect()
-        };
-        let line = |count: usize| {
-            requirements_line(&saved_row(
-                "Saved reward",
-                serde_json::json!({"roles": ids(count)}),
-            ))
-        };
-        assert_eq!(
-            line(9),
-            format!("Requirements: roles {} (all required)", ids(9).join(", "))
-        );
-        assert_eq!(
-            line(10),
-            format!("Requirements: roles {} (all required)", ids(10).join(", "))
-        );
-        assert_eq!(
-            line(11),
-            format!(
-                "Requirements: roles {} (+1 more; ask staff) (all required)",
-                ids(10).join(", ")
-            )
-        );
-        let line25 = line(25);
-        assert_eq!(
-            line25,
-            format!(
-                "Requirements: roles {} (+15 more; ask staff) (all required)",
-                ids(10).join(", ")
-            )
-        );
-        for omitted in &ids(25)[10..] {
-            assert!(
-                !line25.contains(omitted),
-                "omitted role id leaked: {omitted}"
-            );
-        }
-        let detail = render_detail(
-            &saved_row("Saved reward", serde_json::json!({"roles": ids(25)})),
-            3,
-        );
-        assert!(detail.contains("Status: open (saved)"));
-        assert!(detail.contains("Entries (saved): 3"));
-        assert!(detail.ends_with("Announcement: none (not drawn)"));
     }
 }

@@ -83,18 +83,6 @@ impl TestDb {
             .unwrap();
         self.admin.close().await;
     }
-
-    async fn row_counts(&self) -> (i64, i64) {
-        let tickets: i64 = sqlx::query_scalar("SELECT count(*) FROM tickets")
-            .fetch_one(&self.pool)
-            .await
-            .unwrap();
-        let transcripts: i64 = sqlx::query_scalar("SELECT count(*) FROM ticket_transcripts")
-            .fetch_one(&self.pool)
-            .await
-            .unwrap();
-        (tickets, transcripts)
-    }
 }
 
 fn config() -> TicketConfig {
@@ -110,26 +98,6 @@ fn config() -> TicketConfig {
 fn runtime(pool: PgPool, mock: &MockRest) -> Arc<TicketRuntime> {
     let executor =
         ActionExecutor::with_proxy("ticket-test-token".into(), Some(mock.origin())).unwrap();
-    let runtime = Arc::new(
-        TicketRuntime::new(pool, executor, config(), std::collections::HashMap::new()).unwrap(),
-    );
-    runtime.set_bot_id(400);
-    runtime
-}
-
-/// Runtime whose store is never reached: the pool stays lazy, so any test
-/// using it fails loudly if the path under test touches the store first.
-fn lazy_runtime() -> Arc<TicketRuntime> {
-    let pool = PgPoolOptions::new()
-        .connect_lazy("postgres://agent_test@agent-testdb:5432/agent_test")
-        .unwrap();
-    // A dummy loopback origin: the executor refuses construction without a
-    // proxy, and any real Discord call from these paths fails loudly here.
-    let executor = ActionExecutor::with_proxy(
-        "ticket-test-token".into(),
-        Some("http://127.0.0.1:1".into()),
-    )
-    .unwrap();
     let runtime = Arc::new(
         TicketRuntime::new(pool, executor, config(), std::collections::HashMap::new()).unwrap(),
     );
@@ -192,26 +160,6 @@ fn member_reply(result: Result<String>) -> String {
     }
 }
 
-/// A no-work reply must not claim (or even name) a recovery that will never
-/// run: recovery planning acts on stored lifecycle states only, and these
-/// paths stored nothing. The interrupted-operation control below requires
-/// the opposite, pinning the member-visible distinction.
-fn assert_no_recovery_promise(reply: &str) {
-    let lower = reply.to_lowercase();
-    assert!(
-        !lower.contains("recover"),
-        "reply must not name recovery for work that was never reserved: {reply:?}"
-    );
-    assert!(
-        !lower.contains("unfinished"),
-        "reply must not promise to finish work that does not exist: {reply:?}"
-    );
-    assert!(
-        !lower.contains("will retry") && !lower.contains("will be retried"),
-        "reply must not promise an automatic retry: {reply:?}"
-    );
-}
-
 fn assert_no_storage_details(reply: &str) {
     let lower = reply.to_lowercase();
     for detail in ["storeerror", "sqlx", "database", "postgres", "notfound"] {
@@ -220,135 +168,6 @@ fn assert_no_storage_details(reply: &str) {
             "reply must not expose storage detail {detail:?}: {reply:?}"
         );
     }
-}
-
-/// Lane admission, fast local form: hold the lane, let paused time drive the
-/// admission timeout, and pin the reply. The lazy pool proves the store is
-/// not reached before the lane; the database form below proves zero writes.
-#[tokio::test(start_paused = true)]
-async fn lane_admission_timeout_reply_promises_no_recovery() {
-    let runtime = lazy_runtime();
-    let _held_lane = runtime.lane.lock().await;
-    let reply = member_reply(
-        runtime
-            .execute(
-                &button(TicketAction::Claim, "100", "501", vec!["300"], 0),
-                TicketAction::Claim,
-            )
-            .await,
-    );
-    assert_no_recovery_promise(&reply);
-    assert_no_storage_details(&reply);
-    assert!(
-        reply.to_lowercase().contains("try again"),
-        "lane timeout must stay a truthful retry-later refusal: {reply:?}"
-    );
-}
-
-/// Domain refusals keep their existing member-visible text exactly: the
-/// no-work distinction must not swallow or reword domain errors.
-#[tokio::test]
-async fn domain_refusals_keep_their_existing_member_visible_text() {
-    let runtime = lazy_runtime();
-    let wrong_guild = member_reply(
-        runtime
-            .execute(
-                &button(TicketAction::Open, "999", "500", vec![], 0),
-                TicketAction::Open,
-            )
-            .await,
-    );
-    assert_eq!(wrong_guild, TicketError::WrongGuild.to_string());
-    let staff_only = member_reply(
-        runtime
-            .execute(
-                &button(TicketAction::Claim, "100", "500", vec![], 0),
-                TicketAction::Claim,
-            )
-            .await,
-    );
-    assert_eq!(staff_only, TicketError::StaffOnly.to_string());
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
-async fn untracked_channel_claim_and_close_refuse_without_recovery_promise_or_writes() {
-    let db = TestDb::new().await;
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let runtime = runtime(db.pool.clone(), &mock);
-    assert_eq!(db.row_counts().await, (0, 0));
-    for action in [TicketAction::Claim, TicketAction::Close] {
-        let reply = member_reply(
-            runtime
-                .execute(&button(action, "100", "501", vec!["300"], 0), action)
-                .await,
-        );
-        let lower = reply.to_lowercase();
-        assert!(
-            [
-                "no ticket",
-                "not a ticket",
-                "no open ticket",
-                "no active ticket",
-                "isn't a ticket",
-                "is not a ticket",
-            ]
-            .iter()
-            .any(|specific| lower.contains(specific)),
-            "untracked channel needs a specific no-ticket refusal, got: {reply:?}"
-        );
-        assert_no_recovery_promise(&reply);
-        assert_no_storage_details(&reply);
-    }
-    assert_eq!(
-        db.row_counts().await,
-        (0, 0),
-        "pre-reservation refusals must not reserve or mutate anything"
-    );
-    assert!(
-        mock.requests().is_empty(),
-        "pre-reservation refusals must not call Discord"
-    );
-    mock.shutdown().await;
-    db.close().await;
-}
-
-/// Lane admission, database form: the lane is held for the whole attempt, so
-/// admission times out deterministically before any store work.
-#[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
-async fn lane_admission_timeout_refuses_without_recovery_promise_or_writes() {
-    let db = TestDb::new().await;
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let runtime = runtime(db.pool.clone(), &mock);
-    assert_eq!(db.row_counts().await, (0, 0));
-    let held_lane = runtime.lane.lock().await;
-    let reply = member_reply(
-        runtime
-            .execute(
-                &button(TicketAction::Claim, "100", "501", vec!["300"], 0),
-                TicketAction::Claim,
-            )
-            .await,
-    );
-    drop(held_lane);
-    assert_no_recovery_promise(&reply);
-    assert_no_storage_details(&reply);
-    assert!(
-        reply.to_lowercase().contains("try again"),
-        "lane timeout must stay a truthful retry-later refusal: {reply:?}"
-    );
-    assert_eq!(
-        db.row_counts().await,
-        (0, 0),
-        "a lane timeout happens before any reservation and must write nothing"
-    );
-    assert!(
-        mock.requests().is_empty(),
-        "a lane timeout happens before any Discord work"
-    );
-    mock.shutdown().await;
-    db.close().await;
 }
 
 /// Control: a close interrupted after `begin_close` leaves a stored

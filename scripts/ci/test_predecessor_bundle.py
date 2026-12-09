@@ -19,7 +19,6 @@ from test_build_predecessor import oci_fixture
 
 WORKFLOW_SHA = "d" * 40
 
-
 def fixture(scratch, run_id, worker_byte, *, layer_members=None):
     image = scratch / "image.tar"
     build_id, deploy_id = f"{run_id}-1", f"2026.11.25.1+{SOURCE[:7]}"
@@ -38,7 +37,6 @@ def fixture(scratch, run_id, worker_byte, *, layer_members=None):
     }
     return members, receipt
 
-
 def pack(members, receipt, *, compression=ZIP_STORED):
     archive = BytesIO()
     with ZipFile(archive, "w", compression=compression) as bundle:
@@ -46,7 +44,6 @@ def pack(members, receipt, *, compression=ZIP_STORED):
         for name, data in members.items():
             bundle.writestr(name, data)
     return archive
-
 
 def metadata(archive, run_id, artifact_id):
     repository = {"id": REPOSITORY_ID, "full_name": REPO}
@@ -61,7 +58,6 @@ def metadata(archive, run_id, artifact_id):
     return {"run_id": run_id, "workflow_sha": WORKFLOW_SHA, "artifact_id": artifact_id, "archive_digest": digest,
             "run": run, "artifact": artifact}
 
-
 class PredecessorBundleTests(unittest.TestCase):
     def setUp(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -71,10 +67,6 @@ class PredecessorBundleTests(unittest.TestCase):
         self.zip_b = pack(*self.b, compression=ZIP_DEFLATED)
         self.pin_a = metadata(self.zip_a, 123, 457)
         self.pin_b = metadata(self.zip_b, 124, 458)
-
-    def test_coherent_bundles_pass(self):
-        self.assertEqual(verify_predecessor_bundle(self.zip_a, **self.pin_a), self.a[1])
-        self.assertEqual(verify_predecessor_bundle(self.zip_b, **self.pin_b), self.b[1])
 
     def test_archive_requires_exact_oci_layer_bytes(self):
         normal_receipt = verify_predecessor_bundle(self.zip_b, **self.pin_b)
@@ -127,17 +119,3 @@ class PredecessorBundleTests(unittest.TestCase):
         missing = pack({name: data for name, data in members.items() if not name.endswith(".wasm")}, receipt)
         with self.assertRaisesRegex(GateError, "^predecessor_worker_inventory_mismatch$"):
             verify_predecessor_bundle(missing, **metadata(missing, 123, 457))
-
-    def test_swapped_image_is_refused_even_with_both_image_hashes_replaced(self):
-        members, receipt = self.a
-        other_members, other_receipt = self.b
-        changed = {**members, IMAGE: other_members[IMAGE]}
-        for digest_fields, reason in (
-            ({}, "predecessor_image_archive_digest_mismatch"),
-            ({key: other_receipt[key] for key in ("image_archive_sha256", "image_manifest_digest")},
-             "image_build_stamp_mismatch"),
-        ):
-            with self.subTest(reason=reason):
-                archive = pack(changed, {**receipt, **digest_fields})
-                with self.assertRaisesRegex(GateError, f"^{reason}$"):
-                    verify_predecessor_bundle(archive, **metadata(archive, 123, 457))

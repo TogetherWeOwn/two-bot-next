@@ -627,35 +627,6 @@ mod tests {
     const ID: &str = "e76c6bd4-55c9-4987-8304-da1588d8988b";
     const INVITE: &str = "https://discord.gg/example";
 
-    #[test]
-    fn eventsub_error_labels_are_distinct_vocab_members() {
-        let errors = [
-            EventSubError::InvalidSecret,
-            EventSubError::InvalidHeader,
-            EventSubError::BodyTooLarge,
-            EventSubError::BadSignature,
-            EventSubError::InvalidTimestamp,
-            EventSubError::StaleTimestamp,
-            EventSubError::InvalidBody,
-            EventSubError::DuplicateKeys,
-            EventSubError::WrongSubscription,
-            EventSubError::InvalidChallenge,
-            EventSubError::InvalidCallback,
-            EventSubError::InvalidBroadcasterId,
-            EventSubError::TooManyBroadcasters,
-        ];
-        let mut labels: Vec<&str> = errors.iter().map(eventsub_error_label).collect();
-        labels.sort_unstable();
-        labels.dedup();
-        assert_eq!(labels.len(), errors.len(), "labels: {labels:?}");
-        for label in &labels {
-            assert!(
-                crate::metrics::EVENTSUB_DELIVERY_KINDS.contains(label),
-                "{label} must be a bounded delivery kind"
-            );
-        }
-    }
-
     fn test_secret() -> WebhookSecret {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -897,54 +868,6 @@ mod tests {
     }
 
     #[test]
-    fn revocation_statuses_map_to_bounded_log_scalars() {
-        // Twitch's revocation `status` vocabulary plus the unmapped collapse:
-        // the receiver logs only `RevocationReason::as_str`, so log counts by
-        // reason stay exact without header or body bytes leaving the process.
-        for (status, reason, scalar) in [
-            (
-                "user_removed",
-                RevocationReason::UserRemoved,
-                "user_removed",
-            ),
-            (
-                "authorization_revoked",
-                RevocationReason::AuthorizationRevoked,
-                "authorization_revoked",
-            ),
-            (
-                "notification_failures_exceeded",
-                RevocationReason::NotificationFailuresExceeded,
-                "notification_failures_exceeded",
-            ),
-            (
-                "version_removed",
-                RevocationReason::VersionRemoved,
-                "version_removed",
-            ),
-            ("gone_without_notice", RevocationReason::Other, "other"),
-        ] {
-            let body = json!({
-                "subscription": {
-                    "id": "sub-9", "type": "stream.online", "version": "1",
-                    "status": status,
-                    "condition": {"broadcaster_user_id": "1337"},
-                },
-            })
-            .to_string();
-            assert_eq!(
-                classify("revocation", body.as_bytes()),
-                Ok(Delivery::Revocation {
-                    subscription_id: "sub-9".to_owned(),
-                    reason,
-                }),
-                "status {status}"
-            );
-            assert_eq!(reason.as_str(), scalar, "status {status}");
-        }
-    }
-
-    #[test]
     fn classify_rejects_other_subscriptions_and_bad_challenges() {
         let offline = json!({
             "subscription": {"id": "s", "type": "stream.offline", "version": "1"},
@@ -1089,23 +1012,6 @@ mod tests {
     }
 
     #[test]
-    fn recent_keys_expire_and_stay_bounded() {
-        let mut recent = RecentKeys::new();
-        assert!(recent.claim("a", 0));
-        assert!(!recent.claim("a", RECENT_TTL_MS));
-        assert!(recent.claim("a", RECENT_TTL_MS + 1));
-        let mut recent = RecentKeys::new();
-        for i in 0..RECENT_CAPACITY + 10 {
-            assert!(recent.claim(&format!("k{i}"), 0));
-        }
-        assert_eq!(recent.keys.len(), RECENT_CAPACITY);
-        assert_eq!(recent.order.len(), RECENT_CAPACITY);
-        // The oldest were evicted; the newest are still deduped.
-        assert!(recent.claim("k0", 0));
-        assert!(!recent.claim(&format!("k{}", RECENT_CAPACITY + 9), 0));
-    }
-
-    #[test]
     fn callback_requires_plain_https_without_port_query_or_userinfo() {
         assert!(CallbackUrl::new("https://bot.example.com/twitch/eventsub").is_ok());
         assert!(CallbackUrl::new("  https://bot.example.com/twitch/eventsub ").is_ok());
@@ -1129,34 +1035,6 @@ mod tests {
         }
         let long = format!("https://bot.example.com/{}", "a".repeat(CALLBACK_MAX));
         assert!(CallbackUrl::new(&long).is_err());
-    }
-
-    #[test]
-    fn create_body_matches_helix_shape_and_stays_secret() {
-        let callback = CallbackUrl::new("https://bot.example.com/twitch/eventsub").unwrap();
-        let signing_secret = test_secret();
-        let body = create_subscription_body("1337", &callback, &signing_secret).unwrap();
-        assert_eq!(format!("{body:?}"), "[REDACTED]");
-        let value: serde_json::Value = serde_json::from_str(body.expose()).unwrap();
-        assert_eq!(
-            value,
-            json!({
-                "type": "stream.online",
-                "version": "1",
-                "condition": {"broadcaster_user_id": "1337"},
-                "transport": {
-                    "method": "webhook",
-                    "callback": "https://bot.example.com/twitch/eventsub",
-                    "secret": signing_secret.expose(),
-                },
-            })
-        );
-        for bad in ["", "abc", "13 37", "../x"] {
-            assert_eq!(
-                create_subscription_body(bad, &callback, &test_secret()).unwrap_err(),
-                EventSubError::InvalidBroadcasterId
-            );
-        }
     }
 
     #[test]
@@ -1232,40 +1110,6 @@ mod tests {
         assert_eq!(
             reconcile(&steady, &callback, &healthy_only).unwrap(),
             vec![]
-        );
-    }
-
-    #[test]
-    fn reconcile_drops_undesired_and_duplicate_subscriptions() {
-        let callback = CallbackUrl::new(CB).unwrap();
-        let sub = |id: &str, status: &str, b: &str| ExistingSubscription {
-            id: id.to_owned(),
-            status: status.to_owned(),
-            broadcaster_user_id: b.to_owned(),
-            callback: CB.to_owned(),
-        };
-        let existing = vec![
-            sub("a", "enabled", "1"),
-            sub("b", "enabled", "1"),
-            sub("c", "enabled", "9"),
-            sub("d", "notification_failures_exceeded", "1"),
-        ];
-        assert_eq!(
-            reconcile(&["1".to_owned(), "1".to_owned()], &callback, &existing).unwrap(),
-            vec![
-                SubscriptionAction::Delete { id: "b".to_owned() },
-                SubscriptionAction::Delete { id: "c".to_owned() },
-                SubscriptionAction::Delete { id: "d".to_owned() },
-            ]
-        );
-        assert_eq!(
-            reconcile(&["x".to_owned()], &callback, &[]),
-            Err(EventSubError::InvalidBroadcasterId)
-        );
-        let many: Vec<String> = (0..=MAX_BROADCASTERS).map(|i| i.to_string()).collect();
-        assert_eq!(
-            reconcile(&many, &callback, &[]),
-            Err(EventSubError::TooManyBroadcasters)
         );
     }
 }

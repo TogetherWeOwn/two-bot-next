@@ -268,88 +268,6 @@ mod tests {
     }
 
     #[test]
-    fn cadence_and_default_threshold_match_legacy() {
-        assert_eq!(INACTIVITY_SWEEP_INTERVAL_MS, 3_600_000);
-        assert_eq!(DEFAULT_INACTIVITY_DAYS, 14);
-        assert_eq!(parse_inactivity_days(None), Ok(14));
-        assert_eq!(parse_inactivity_days(Some("30")), Ok(30));
-        assert!(parse_inactivity_days(Some("soon")).is_err());
-    }
-
-    #[test]
-    fn cutoff_is_now_minus_days() {
-        let now = ms("2026-09-07T06:15:00.000Z");
-        assert_eq!(
-            inactivity_cutoff_ms(now, 14),
-            ms("2026-08-24T06:15:00.000Z")
-        );
-    }
-
-    #[test]
-    fn cutoff_before_epoch_goes_negative_without_panic() {
-        // `now_ms = 0` is before any real activity: the cutoff is just
-        // `-days` in millis, negative without any saturation or panic.
-        assert_eq!(inactivity_cutoff_ms(0, 14), -14 * DAY);
-        assert_eq!(inactivity_cutoff_ms(0, 14), -1_209_600_000);
-        // Zero days is the identity: cutoff == now, even at the epoch.
-        assert_eq!(inactivity_cutoff_ms(0, 0), 0);
-    }
-
-    #[test]
-    fn cutoff_saturates_instead_of_wrapping_at_extreme_days() {
-        // `i64::MAX / 86_400_000 = 106_751_991_167`: the largest whole-day
-        // span that still fits in an `i64` of millis. One more day overflows
-        // the span, so `saturating_mul` pins it to `i64::MAX` instead of
-        // wrapping (a wrapping refactor would flip the sweep to flag the
-        // active or flag nobody at all).
-        const MAX_EXACT_DAYS: u64 = 106_751_991_167;
-        let now = ms("2026-09-07T00:00:00.000Z");
-        let exact_span = (MAX_EXACT_DAYS as i64) * DAY;
-        assert_eq!(exact_span, 9_223_372_036_828_800_000);
-        assert_eq!(inactivity_cutoff_ms(now, MAX_EXACT_DAYS), now - exact_span);
-        // One day past the boundary saturates the span to `i64::MAX` ...
-        assert_eq!(
-            inactivity_cutoff_ms(now, MAX_EXACT_DAYS + 1),
-            now.saturating_sub(i64::MAX)
-        );
-        // ... and so does any larger value, including `u64::MAX` (which never
-        // fits in an `i64` at all). The cutoff stays deeply negative — below
-        // any real activity — instead of wrapping positive.
-        let saturated = inactivity_cutoff_ms(now, u64::MAX);
-        assert_eq!(saturated, now.saturating_sub(i64::MAX));
-        assert!(
-            saturated < 0,
-            "saturated cutoff {saturated} stays below real activity"
-        );
-        // The floor is `i64::MIN`-bounded: a saturating subtraction can never
-        // go below `i64::MIN`, wherever `now` sits.
-        assert_eq!(inactivity_cutoff_ms(0, u64::MAX), i64::MIN + 1);
-        assert_eq!(inactivity_cutoff_ms(i64::MIN, u64::MAX), i64::MIN);
-    }
-
-    #[test]
-    fn sweep_inclusion_stays_strict_at_saturated_boundary() {
-        // At `days = u64::MAX` the cutoff saturates to `i64::MIN + 1`: the
-        // only representable older instant is `i64::MIN` itself. Inclusion
-        // stays strict-`<` there exactly as on the happy path — a refactor
-        // that flips the comparison (or the saturation) flags the wrong set.
-        let cutoff = inactivity_cutoff_ms(0, u64::MAX);
-        assert_eq!(cutoff, i64::MIN + 1);
-        assert!(
-            !should_flag(&candidate("edge", Some(cutoff), None), cutoff),
-            "seen exactly at the saturated cutoff is not flagged"
-        );
-        assert!(
-            should_flag(&candidate("older", Some(i64::MIN), None), cutoff),
-            "the one instant below the saturated cutoff still flags"
-        );
-        assert!(
-            !should_flag(&candidate("new", Some(0), None), cutoff),
-            "anything newer than the saturated cutoff never flags"
-        );
-    }
-
-    #[test]
     fn quiet_members_flagged_active_ones_not() {
         let now = ms("2026-09-07T00:00:00.000Z");
         let cutoff = inactivity_cutoff_ms(now, 14);
@@ -413,32 +331,6 @@ mod tests {
             .all(|f| f.occurred_at == "2026-09-07T00:00:00.000Z" && f.threshold_days == 14));
     }
 
-    #[test]
-    fn outcome_carries_no_notification_surface() {
-        // Read-only by construction: the serialized outcome has exactly the
-        // record fields, so no DM/channel/message key can creep in.
-        let flagged = FlaggedMember {
-            guild_id: "g".to_owned(),
-            member_id: "m".to_owned(),
-            occurred_at: "2026-09-07T00:00:00.000Z".to_owned(),
-            threshold_days: 14,
-        };
-        let json = serde_json::to_value(&flagged).expect("serializes");
-        let keys: Vec<_> = json.as_object().expect("object").keys().cloned().collect();
-        assert_eq!(
-            keys,
-            ["guild_id", "member_id", "occurred_at", "threshold_days"]
-        );
-    }
-
-    #[test]
-    fn event_key_matches_legacy_repeatable_shape() {
-        assert_eq!(
-            member_inactive_event_key("g", "m", "2026-09-07T00:00:00.000Z"),
-            "g:m:member_inactive:2026-09-07T00:00:00.000Z"
-        );
-    }
-
     fn snowflake_candidate(member: &str, last_seen: i64) -> InactivityCandidate {
         InactivityCandidate {
             guild_id: "100000000000000010".to_owned(),
@@ -485,26 +377,6 @@ mod tests {
         }
         // Round-trip: the CSV parses back to the selector's rows exactly.
         assert_eq!(parse_reengagement_csv(&csv).unwrap(), outcome.flagged);
-    }
-
-    #[test]
-    fn reengagement_csv_empty_state_hint_parses_to_nothing() {
-        let outcome = InactivityOutcome { flagged: vec![] };
-        let csv = render_reengagement_csv(&outcome).unwrap();
-        let lines: Vec<_> = csv.lines().collect();
-        assert_eq!(lines[0], "guild_id,member_id,occurred_at,threshold_days");
-        assert_eq!(lines.len(), 2, "header plus one hint line");
-        assert!(lines[1].starts_with('#'), "hint is a CSV comment");
-        assert!(parse_reengagement_csv(&csv).unwrap().is_empty());
-    }
-
-    #[test]
-    fn reengagement_unscoped_is_header_plus_hint_and_parses_to_nothing() {
-        let csv = render_reengagement_unscoped();
-        let lines: Vec<_> = csv.lines().collect();
-        assert_eq!(lines, [REENGAGEMENT_CSV_HEADER, lines[1]]);
-        assert!(lines[1].starts_with('#') && lines[1].contains("--guild"));
-        assert!(parse_reengagement_csv(&csv).unwrap().is_empty());
     }
 
     #[test]

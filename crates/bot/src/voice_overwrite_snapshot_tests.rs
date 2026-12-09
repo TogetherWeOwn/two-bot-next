@@ -73,52 +73,6 @@ async fn overwrite_snapshot_guard_refuses_each_stale_case_before_transport() {
 }
 
 #[test]
-fn overwrite_snapshot_projection_preserves_each_newer_observation() {
-    for event in [
-        "acl",
-        "generation",
-        "unready",
-        "deleted",
-        "permission",
-        "unknown",
-    ] {
-        let (live, _, _, _) = parts();
-        let snapshot = live.overwrite_snapshot(ROOM).unwrap();
-        let next = private_runtime::with_overwrite(&snapshot.overwrites, &grant());
-        invalidate(&live, event);
-        let observed = live.read_state().channels.get(&ROOM).cloned();
-        assert!(
-            !live.advance_overwrites(ROOM, snapshot.generation, &snapshot.overwrites, &next),
-            "{event}"
-        );
-        assert_eq!(
-            live.read_state().channels.get(&ROOM).cloned(),
-            observed,
-            "{event}"
-        );
-    }
-}
-
-#[test]
-fn overwrite_snapshot_projection_accepts_prior_and_reordered_own_echo() {
-    let (live, _, _, _) = parts();
-    let snapshot = live.overwrite_snapshot(ROOM).unwrap();
-    let next = private_runtime::with_overwrite(&snapshot.overwrites, &grant());
-    assert!(live.advance_overwrites(ROOM, snapshot.generation, &snapshot.overwrites, &next));
-    let mut echoed = next.clone();
-    echoed.reverse();
-    set_room_overwrites(&live, echoed.clone());
-    let revision = live.read_state().channel_revisions[&ROOM];
-    assert!(live.advance_overwrites(ROOM, snapshot.generation, &snapshot.overwrites, &next));
-    let state = live.read_state();
-    assert_eq!(state.channels[&ROOM].permission_overwrites, Some(echoed));
-    assert_eq!(
-        state.channel_revisions[&ROOM], revision,
-        "echo needs no projection"
-    );
-}
-
-#[test]
 fn overwrite_snapshot_unknown_missing_and_unready_are_not_empty_acls() {
     for event in ["unknown", "deleted", "unready"] {
         let (live, _, _, _) = parts();

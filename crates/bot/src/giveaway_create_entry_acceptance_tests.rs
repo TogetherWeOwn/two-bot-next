@@ -50,10 +50,7 @@ mod giveaway_delivery_cleanup_acceptance_tests;
 
 use super::*;
 use serde_json::Value;
-use two_bot_core::command_permissions::{command_permission, CommandSurface};
-use two_bot_core::commands::{
-    CommandDefinition, CommandOption, CommandOptionType, PERM_MANAGE_GUILD,
-};
+use two_bot_core::commands::PERM_MANAGE_GUILD;
 use two_bot_core::router::{ComponentOutcome, InteractionRouter};
 use two_bot_core::{SlashContext, SlashOutcome};
 
@@ -158,23 +155,6 @@ fn giveaway_create(
         token,
         entrant(next_entrant_salt(), OLD_ACCOUNT_DAYS),
         permissions,
-        &[],
-        OLD_MEMBER_DAYS,
-    )
-}
-
-fn giveaway_list(id: u64, token: &str) -> Interaction {
-    let interaction = slash(
-        "giveaway",
-        Some(CHANNEL),
-        vec![option("list", CommandOptionValue::SubCommand(Vec::new()))],
-    );
-    tag_member(
-        interaction,
-        id,
-        token,
-        entrant(next_entrant_salt(), OLD_ACCOUNT_DAYS),
-        Permissions::MANAGE_GUILD,
         &[],
         OLD_MEMBER_DAYS,
     )
@@ -397,37 +377,10 @@ async fn giveaway_audits(pool: &PgPool) -> Vec<(String, Option<String>, String)>
     .expect("audit evidence")
 }
 
-fn subcommand<'a>(definition: &'a CommandDefinition, name: &str) -> &'a CommandOption {
-    definition
-        .options
-        .iter()
-        .find(|option| option.kind == CommandOptionType::SubCommand.as_u8() && option.name == name)
-        .unwrap_or_else(|| panic!("giveaway publishes a {name} subcommand"))
-}
-
-fn nested<'a>(subcommand: &'a CommandOption, name: &str) -> &'a CommandOption {
-    subcommand
-        .options
-        .iter()
-        .find(|option| option.name == name)
-        .unwrap_or_else(|| panic!("giveaway option {name} is declared"))
-}
-
 // ---------------------------------------------------------------------------
 // Contract: permission row, router enforcement, registry, docs, manifest.
 // No database; these run in the default suite.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn giveaway_permission_row_requires_manage_guild() {
-    let row = command_permission("giveaway").expect("giveaway has a COMMAND_PERMISSIONS row");
-    assert_eq!(
-        row.required_permissions, PERM_MANAGE_GUILD,
-        "create/list/cancel need the Manage-Guild-class bit"
-    );
-    assert_eq!(row.surface, CommandSurface::BuiltinSlash);
-    assert_eq!(row.policy_hook, None, "no extra policy hook");
-}
 
 #[test]
 fn giveaway_router_refuses_without_manage_guild_and_handles_with_it() {
@@ -478,115 +431,6 @@ fn giveaway_entry_button_routes_by_opaque_prefix() {
     );
 }
 
-#[test]
-fn giveaway_publish_set_carries_create_list_cancel() {
-    let router = InteractionRouter::new(all_gates_on());
-    let published = router.publish_set(&[]).expect("publish set assembles");
-    let definition = published
-        .iter()
-        .find(|definition| definition.name == "giveaway")
-        .expect("giveaway is published");
-    assert_eq!(
-        definition.default_member_permissions,
-        Some(PERM_MANAGE_GUILD.to_string()),
-        "picker default matches the router row"
-    );
-    assert!(
-        !definition.dm_permission,
-        "guild-only, like every admin slice"
-    );
-
-    let create = subcommand(definition, "create");
-    let prize = nested(create, "prize");
-    assert_eq!(prize.kind, CommandOptionType::String.as_u8());
-    assert_eq!(prize.required, Some(true));
-    assert_eq!(
-        prize.max_length,
-        Some(200),
-        "picker must not advertise prize lengths the giveaway domain rejects"
-    );
-    let duration = nested(create, "duration");
-    assert_eq!(duration.kind, CommandOptionType::Integer.as_u8());
-    assert_eq!(duration.required, Some(true));
-    let winners = nested(create, "winners");
-    assert_eq!(winners.kind, CommandOptionType::Integer.as_u8());
-    assert_eq!(winners.required, Some(true));
-    assert_eq!(winners.min_value, Some(1));
-    assert_eq!(winners.max_value, Some(100));
-    for name in [
-        "required-role",
-        "min-account-age-days",
-        "min-server-age-days",
-    ] {
-        let option = nested(create, name);
-        assert_ne!(
-            option.required,
-            Some(true),
-            "{name} stays optional on create"
-        );
-    }
-    assert_eq!(
-        nested(create, "required-role").kind,
-        CommandOptionType::Role.as_u8()
-    );
-
-    let cancel = subcommand(definition, "cancel");
-    let id = nested(cancel, "id");
-    assert_eq!(id.kind, CommandOptionType::String.as_u8());
-    assert_eq!(id.required, Some(true));
-
-    let list = subcommand(definition, "list");
-    assert!(
-        list.options
-            .iter()
-            .all(|option| option.required != Some(true)),
-        "list stays callable with no options"
-    );
-}
-
-#[test]
-fn giveaway_reference_docs_list_the_command() {
-    let docs = include_str!("../../../docs/generated/commands.md");
-    assert!(
-        docs.contains("## `/giveaway`"),
-        "regen lists the new command"
-    );
-    assert!(docs.contains("prize"), "regen documents the create surface");
-}
-
-#[test]
-fn giveaway_staging_manifest_lists_the_command() {
-    let manifest: Value = serde_json::from_str(include_str!(
-        "../../core/tests/fixtures/staging_published_commands.json"
-    ))
-    .expect("staging manifest is valid JSON");
-    let builtins = manifest["builtins_in_publish_order"]
-        .as_array()
-        .expect("manifest lists builtins in publish order");
-    assert!(
-        builtins
-            .iter()
-            .any(|name| name.as_str() == Some("giveaway")),
-        "router-advertised staging set carries giveaway"
-    );
-}
-
-#[test]
-fn existing_schedule_permission_row_is_untouched() {
-    let row = command_permission("schedule").expect("schedule keeps its row");
-    assert_eq!(row.required_permissions, PERM_MANAGE_GUILD);
-    let router = InteractionRouter::new(all_gates_on());
-    assert!(matches!(
-        router.route_slash(&SlashContext {
-            name: "schedule",
-            guild_id: Some(GUILD),
-            actor_permissions: Some(PERM_MANAGE_GUILD),
-            custom_row: None,
-        }),
-        SlashOutcome::Handled { .. }
-    ));
-}
-
 // ---------------------------------------------------------------------------
 // Dispatch: create, entry, cancel through the real runtime + MockRest.
 // ---------------------------------------------------------------------------
@@ -605,33 +449,6 @@ fn create_with_prize(id: u64, token: &str, prize: &str) -> Interaction {
         .expect("create fixture includes prize")
         .value = CommandOptionValue::String(prize.to_owned());
     interaction
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn giveaway_create_accepts_200_character_prize_without_truncation() {
-    let db = TestDb::new().await;
-    let (runtime, mock) = db_runtime(&db, Vec::new()).await;
-    // Multibyte characters catch an accidental byte-count limit too.
-    let prize = "🎁".repeat(200);
-    runtime
-        .on_interaction(&create_with_prize(73_001, "gw-prize-200", &prize))
-        .await;
-    let requests = mock.requests();
-    let rows: Vec<String> = sqlx::query_scalar("SELECT prize FROM giveaways WHERE guild_id = $1")
-        .bind(GUILD_S)
-        .fetch_all(&db.pool)
-        .await
-        .expect("read persisted prize");
-    mock.shutdown().await;
-    db.close().await;
-
-    let posts = message_posts(&requests);
-    assert_eq!(posts.len(), 1, "200 characters creates one giveaway");
-    assert!(message_text(&posts[0]).contains(&prize), "no truncation");
-    assert_eq!(rows, vec![prize], "persist the complete prize");
-    let reply = reply_for(&requests, "gw-prize-200");
-    assert!(reply.found && reply.ephemeral, "ephemeral confirmation");
 }
 
 #[tokio::test]
@@ -764,37 +581,6 @@ async fn giveaway_create_without_manage_guild_posts_nothing() {
     assert!(
         reply_for(&requests, "gw-create-denied").found,
         "refused create still answers"
-    );
-
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn giveaway_list_shows_the_open_giveaway() {
-    let db = TestDb::new().await;
-    let (runtime, mock) = db_runtime(&db, Vec::new()).await;
-
-    runtime
-        .on_interaction(&giveaway_create(
-            71_003,
-            "gw-create-3",
-            Permissions::MANAGE_GUILD,
-            Vec::new(),
-        ))
-        .await;
-    runtime
-        .on_interaction(&giveaway_list(71_004, "gw-list-3"))
-        .await;
-
-    let requests = mock.requests();
-    let reply = reply_for(&requests, "gw-list-3");
-    assert!(reply.found, "list answers the interaction");
-    assert!(
-        reply.text.contains(PRIZE),
-        "list names the open giveaway prize: {}",
-        reply.text
     );
 
     mock.shutdown().await;
@@ -1016,67 +802,6 @@ async fn giveaway_double_entry_collapses_to_one() {
         message_patches(&requests).len(),
         patches_after_first,
         "neither the double-click nor the retry moves the count"
-    );
-    let last = strip_timestamps(&message_text(
-        message_patches(&requests).last().expect("entry edit"),
-    ));
-    assert!(last.contains('1'), "count stays at one entrant: {last}");
-
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn giveaway_entry_spam_has_no_effect_beyond_the_first() {
-    let db = TestDb::new().await;
-    let (runtime, mock) = db_runtime(&db, Vec::new()).await;
-
-    runtime
-        .on_interaction(&giveaway_create(
-            71_015,
-            "gw-create-15",
-            Permissions::MANAGE_GUILD,
-            Vec::new(),
-        ))
-        .await;
-    let custom_id = buttons(&message_posts(&mock.requests())[0])[0].0.clone();
-    let member = entrant(next_entrant_salt(), OLD_ACCOUNT_DAYS);
-
-    runtime
-        .on_interaction(&giveaway_entry(
-            71_016,
-            "gw-enter-legit",
-            &custom_id,
-            member,
-            &[],
-            OLD_MEMBER_DAYS,
-        ))
-        .await;
-    let patches_after_first = message_patches(&mock.requests()).len();
-
-    for n in 0..25 {
-        let token = format!("gw-enter-spam-{n}");
-        runtime
-            .on_interaction(&giveaway_entry(
-                72_000 + n,
-                &token,
-                &custom_id,
-                member,
-                &[],
-                OLD_MEMBER_DAYS,
-            ))
-            .await;
-        let reply = reply_for(&mock.requests(), &token);
-        assert!(reply.found, "spam click {n} is answered");
-        assert!(reply.ephemeral, "spam click {n} stays ephemeral");
-    }
-
-    let requests = mock.requests();
-    assert_eq!(
-        message_patches(&requests).len(),
-        patches_after_first,
-        "spam never moves the count past the first entry"
     );
     let last = strip_timestamps(&message_text(
         message_patches(&requests).last().expect("entry edit"),

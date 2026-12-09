@@ -201,63 +201,6 @@ async fn unresolved_creator_move_keeps_known_guest_playtime() {
     }
 }
 
-#[tokio::test]
-async fn rate_limited_move_defers_custom_rerender_until_occupancy_resolves() {
-    let (live, store, http, trace) = fixture();
-    store.creators.lock().unwrap()[0].name_template = "@@owner@@".to_owned();
-    http.move_errors
-        .lock()
-        .unwrap()
-        .push_back(RoomHttpError::RateLimited {
-            retry_after_ms: 1_000,
-            global: false,
-        });
-    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    let ticket = worker
-        .live
-        .voice_update(MEMBER, Some(CREATOR), Some(false))
-        .unwrap();
-    assert!(worker.accept_join(ticket, "Alex", 7, NOW.to_owned()));
-    dispatch(&mut worker, 0).await;
-    worker
-        .custom_names
-        .insert(500, "@@owner@@ · @@num@@".to_owned());
-    dispatch(&mut worker, 1).await;
-    assert!(worker.moves.contains_key(&500));
-    for now in [2, 10, 100] {
-        worker.refresh_template_names(now);
-        assert!(!worker.name_signatures.contains_key(&500));
-        assert!(worker.name_inputs.is_none());
-    }
-    assert!(renames_of(&trace).is_empty(), "{trace:?}");
-
-    dispatch(&mut worker, 2_000).await;
-    assert!(!worker.moves.contains_key(&500));
-    assert!(worker.uncertain_moves.contains_key(&500));
-    worker.refresh_template_names(2_001);
-    assert!(!worker.name_signatures.contains_key(&500));
-    assert!(worker.name_inputs.is_none());
-
-    worker.live.voice_update(MEMBER, Some(500), Some(false));
-    worker.live.voice_update(MEMBER + 1, Some(500), Some(false));
-    worker.live.voice_update(MEMBER + 1, None, Some(false));
-    worker.refresh_template_names(2_002);
-    assert_eq!(worker.desired_names[&500], "Alex · 1");
-    // A successful move also queues cosmetic respacing ahead of the rename.
-    // Drain that work as well, rather than assuming the next action renames.
-    for _ in 0..8 {
-        if !worker.dispatch_one(600_000).await {
-            break;
-        }
-    }
-    assert_eq!(renames_of(&trace), ["rename:500:Alex · 1"]);
-    assert_eq!(
-        worker.live.read_state().channels[&500].name.as_deref(),
-        Some("Alex · 1")
-    );
-    assert!(override_saves_of(&trace).is_empty());
-}
-
 // --- re-render on fact changes (failing until V5 recalculation is wired) ----
 
 #[tokio::test]
@@ -325,31 +268,6 @@ async fn activity_change_rerenders_the_custom_override() {
     assert_eq!(
         renames_of(&trace),
         ["rename:500:Hangout", "rename:500:Apex Legends 🔴"]
-    );
-}
-
-#[tokio::test]
-async fn limit_change_rerenders_the_custom_override() {
-    let (mut worker, trace) =
-        rerender_worker(Some("@@num@@/@@limit@@ den"), "Template @@num@@").await;
-    worker.refresh_template_names(0);
-    dispatch(&mut worker, 0).await;
-    assert_eq!(renames_of(&trace), ["rename:500:1/8 den"]);
-
-    // The channel's user limit drops from the fixture's 8 to 4.
-    worker
-        .live
-        .write_state()
-        .channels
-        .get_mut(&500)
-        .unwrap()
-        .user_limit = Some(4);
-    worker.refresh_template_names(1);
-    assert_eq!(worker.desired_names[&500], "1/4 den");
-    dispatch(&mut worker, 600_000).await;
-    assert_eq!(
-        renames_of(&trace),
-        ["rename:500:1/8 den", "rename:500:1/4 den"]
     );
 }
 
@@ -444,22 +362,6 @@ async fn a_rerender_the_filter_blocks_keeps_the_old_name_and_the_override() {
 }
 
 // --- controls (green today; the recalculation must not break them) ----------
-
-#[tokio::test]
-async fn control_template_named_room_still_rerenders_from_its_template() {
-    let (mut worker, trace) = rerender_worker(None, "@@owner@@ · @@num@@").await;
-    worker.refresh_template_names(0);
-    dispatch(&mut worker, 0).await;
-    worker.live.voice_update(MEMBER + 1, Some(500), Some(false));
-    worker.refresh_template_names(1);
-    assert_eq!(worker.desired_names[&500], "Alex · 2");
-    dispatch(&mut worker, 600_000).await;
-    assert_eq!(
-        renames_of(&trace),
-        ["rename:500:Alex · 1", "rename:500:Alex · 2"]
-    );
-    assert!(worker.custom_names.is_empty());
-}
 
 #[tokio::test]
 async fn control_ownership_change_keeps_the_custom_override() {

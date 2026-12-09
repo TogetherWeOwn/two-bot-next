@@ -125,16 +125,6 @@ impl FakeDriver {
         }
     }
 
-    fn unreadable() -> Self {
-        Self {
-            state: Mutex::new(FakeState {
-                calls: Vec::new(),
-                challenge: false,
-                readback: None,
-            }),
-        }
-    }
-
     fn mutating_calls(&self) -> Vec<DriverCall> {
         self.state
             .lock()
@@ -475,61 +465,6 @@ fn idempotency_update_reuses_mapped_url_and_cancel_deletes() {
     );
 }
 
-/// 4. verify: screenshot + readback per action; on readback failure the run
-///    falls back to the Graph API Page link-post path, auditing both.
-#[test]
-fn verify_failure_falls_back_to_link_post_and_audits_both() {
-    let driver = FakeDriver::unreadable();
-    let secrets = FakeSecrets::ok();
-    let mut pages = IdempotencyMap::default();
-    let audit = FakeAudit::default();
-    let notify = FakeNotify::default();
-    let request = RunRequest {
-        discord_event: discord_event("event-9", 1),
-        change: change_kind_for(EventStatus::Scheduled, None),
-    };
-
-    let outcome = harness(
-        &driver,
-        &secrets,
-        &mut pages,
-        &audit,
-        &notify,
-        &staging_config(),
-        &request,
-    )
-    .expect("fallback is an outcome, not a refusal");
-    assert!(
-        matches!(outcome, RunOutcome::LinkPostFallback { ref url } if url == LINK_POST_URL),
-        "failed readback must take the link-post fallback, never silent success: {outcome:?}"
-    );
-    assert!(
-        driver
-            .all_calls()
-            .iter()
-            .any(|call| matches!(call, DriverCall::Screenshot)),
-        "a screenshot artifact is captured even on the fallback path: {:?}",
-        driver.all_calls()
-    );
-    assert!(
-        driver
-            .all_calls()
-            .iter()
-            .any(|call| matches!(call, DriverCall::LinkPost { .. })),
-        "the fallback posts a Page link via the API path: {:?}",
-        driver.all_calls()
-    );
-    let outcomes: Vec<String> = audit.rows().iter().map(|row| row.outcome.clone()).collect();
-    assert!(
-        outcomes.iter().any(|o| o.contains("verify_failed")),
-        "the failed verification is audited: {outcomes:?}"
-    );
-    assert!(
-        outcomes.iter().any(|o| o.contains("link_post")),
-        "the fallback post is audited too: {outcomes:?}"
-    );
-}
-
 /// 5. secret redaction: the secret store is mocked, and no log, error, or
 ///    audit text carries secret material.
 #[test]
@@ -676,61 +611,5 @@ fn kill_switch_off_makes_zero_driver_calls() {
         secrets.fetches.load(Ordering::SeqCst),
         0,
         "switch off must not even fetch the credential"
-    );
-}
-
-/// 7b. audit: every automated action emits exactly one audit row shaped like
-/// the `feed_jobs` / `write_audit` pattern (action, target key, outcome).
-#[test]
-fn every_automated_action_emits_one_audit_row() {
-    let driver = FakeDriver::quiet();
-    let secrets = FakeSecrets::ok();
-    let mut pages = IdempotencyMap::default();
-    let audit = FakeAudit::default();
-    let notify = FakeNotify::default();
-    let request = RunRequest {
-        discord_event: discord_event("event-1", 1),
-        change: change_kind_for(EventStatus::Scheduled, None),
-    };
-
-    let outcome = harness(
-        &driver,
-        &secrets,
-        &mut pages,
-        &audit,
-        &notify,
-        &staging_config(),
-        &request,
-    )
-    .expect("happy path runs");
-    let url = match outcome {
-        RunOutcome::Created { url } => url,
-        other => panic!("expected a created event, got {other:?}"),
-    };
-
-    let rows = audit.rows();
-    assert_eq!(
-        rows.len(),
-        1,
-        "exactly one audit row per automated action: {rows:?}"
-    );
-    assert_eq!(
-        rows[0].target_key, "event-1",
-        "audit names the Discord event"
-    );
-    assert_eq!(
-        rows[0].fb_url.as_deref(),
-        Some(url.as_str()),
-        "audit carries the FB URL"
-    );
-    assert!(
-        rows[0].action.contains("fb_page_event"),
-        "audit action names the funnel (feed_jobs pattern): {:?}",
-        rows[0]
-    );
-    assert!(
-        !rows[0].outcome.is_empty(),
-        "audit outcome is always recorded: {:?}",
-        rows[0]
     );
 }

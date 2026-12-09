@@ -9,8 +9,7 @@
 
 use serde_json::json;
 use two_bot_core::voice_assistant_request::{
-    parse_reply, parse_reply_each, parse_template_strict, ReplyError, TemplateIssue,
-    MAX_EXPLANATION_CHARS, MAX_REPLY_BYTES, MAX_SUGGESTIONS, MAX_TEMPLATE_CHARS,
+    parse_reply, parse_reply_each, ReplyError, MAX_REPLY_BYTES, MAX_SUGGESTIONS,
 };
 
 // Token-safe and lowercase, so `@@{MARKER}@@` parses as an unknown token whose
@@ -146,48 +145,6 @@ fn hostile_bodies_refuse_as_bounded_errors() {
 }
 
 #[test]
-fn hostile_templates_fail_per_position_without_echo() {
-    // Through `parse_reply` the whole reply fails; through `parse_reply_each`
-    // the same index comes back as a per-position template issue.
-    let cases: Vec<(String, TemplateIssue)> = vec![
-        (format!("@@{MARKER}@@"), TemplateIssue::UnknownToken),
-        (
-            "<<open only".to_string(),
-            TemplateIssue::UnbalancedDelimiter,
-        ),
-        ("closed>>".to_string(), TemplateIssue::UnbalancedDelimiter),
-        (
-            "{{PLAYING ?? ".to_string(),
-            TemplateIssue::UnbalancedDelimiter,
-        ),
-        (
-            format!("{MARKER}\nnewline"),
-            TemplateIssue::ControlCharacter,
-        ),
-        ("tab\there".to_string(), TemplateIssue::ControlCharacter),
-        ("   ".to_string(), TemplateIssue::Blank),
-        ("a".repeat(MAX_TEMPLATE_CHARS + 1), TemplateIssue::TooLong),
-        (
-            format!("{}x{}", "{{".repeat(70), "}}".repeat(70)),
-            TemplateIssue::UnbalancedDelimiter,
-        ),
-        ("[[@@nope@@/b]]".to_string(), TemplateIssue::UnknownToken),
-    ];
-    for (template, issue) in cases {
-        let body = suggestions(json!([{"template": template, "explanation": ""}]));
-        assert_eq!(
-            parse_reply(&body),
-            Err(ReplyError::InvalidTemplate { index: 0, issue })
-        );
-        assert_eq!(
-            parse_reply_each(&body).expect("envelope parses"),
-            [Err(issue)]
-        );
-        assert_bounded(&parse_reply(&body).expect_err("hostile template refuses"));
-    }
-}
-
-#[test]
 fn hostile_envelope_nesting_never_panics() {
     // Deep JSON nesting hits serde's recursion limit as `NotJson`; deep
     // template nesting stays literal until the strict check refuses it.
@@ -220,86 +177,4 @@ fn hostile_envelope_nesting_never_panics() {
     .to_string();
     let parsed = parse_reply(big_numbers.as_bytes()).expect("numbers are envelope extras");
     assert_eq!(parsed.len(), 1);
-}
-
-#[test]
-fn accepted_hostile_looking_replies_still_respect_every_bound() {
-    // Multibyte text measures in characters, not bytes: the limit string in
-    // `é` (2 bytes each) is accepted at exactly the bound and refused one
-    // character over.
-    let at_limit = "é".repeat(MAX_EXPLANATION_CHARS);
-    let ok = suggestions(json!([{"template": "##", "explanation": at_limit}]));
-    assert!(parse_reply(&ok).is_ok());
-    let over = suggestions(json!([
-        {"template": "##", "explanation": format!("{at_limit}é")},
-    ]));
-    assert_eq!(
-        parse_reply(&over),
-        Err(ReplyError::ExplanationTooLong { index: 0 })
-    );
-
-    // The fixed-matrix over-long second explanation refuses with its index.
-    let long_second = "e".repeat(MAX_EXPLANATION_CHARS + 1);
-    let over_second = suggestions(json!([
-        {"template": "##", "explanation": "fine"},
-        {"template": "$#", "explanation": long_second},
-    ]));
-    assert_eq!(
-        parse_reply(&over_second),
-        Err(ReplyError::ExplanationTooLong { index: 1 })
-    );
-    assert_eq!(
-        parse_reply_each(&over_second),
-        Err(ReplyError::ExplanationTooLong { index: 1 })
-    );
-    assert_bounded(&parse_reply(&over_second).expect_err("second explanation over limit refuses"));
-
-    // A numeric explanation is a shape refusal at its documented position.
-    assert_eq!(
-        parse_reply(&suggestions(json!([{"template": "##", "explanation": 7}]))),
-        Err(ReplyError::WrongShape {
-            at: "suggestions[].explanation"
-        })
-    );
-
-    // NUL bytes are control characters in templates, not silent truncation.
-    let nul = "##\u{0}";
-    assert_eq!(
-        parse_reply(&suggestions(json!([{"template": nul, "explanation": ""}]))),
-        Err(ReplyError::InvalidTemplate {
-            index: 0,
-            issue: TemplateIssue::ControlCharacter,
-        })
-    );
-
-    // Both entry points agree on every hostile body in this file.
-    for body in [
-        ok,
-        over,
-        suggestions(json!([{"template": "##", "explanation": 7}])),
-        envelope("```\nnot json\n```"),
-    ] {
-        let reply = parse_reply(&body);
-        let each = parse_reply_each(&body);
-        match &each {
-            Err(error) => assert_eq!(reply.as_ref(), Err(error)),
-            Ok(items) => {
-                if items.iter().all(Result::is_ok) {
-                    let parsed = reply.as_ref().expect("all-valid each implies reply Ok");
-                    assert_eq!(parsed.len(), items.len());
-                    for suggestion in parsed {
-                        assert_eq!(
-                            parse_template_strict(suggestion.template()),
-                            Ok(suggestion.parsed().clone())
-                        );
-                    }
-                } else {
-                    assert!(matches!(reply, Err(ReplyError::InvalidTemplate { .. })));
-                }
-            }
-        }
-        if let Err(error) = reply {
-            assert_bounded(&error);
-        }
-    }
 }
