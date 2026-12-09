@@ -84,6 +84,18 @@ def strict(text) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def unmeasured(line: dict) -> dict:
+    """What an unmeasured join still says: the player's failure name (a bare identifier) and its
+    cadence numbers, from a receipt the gate refused only for another field."""
+    raw = line.get("body")
+    answer = strict(raw) if isinstance(raw, str) and len(raw.encode()) <= 4096 else None
+    body = strict(answer.get("receipt")) if answer else None
+    failure = body.get("failure") if body else None
+    return {"measured": False,
+            **({"failure": failure} if isinstance(failure, str) and failure.isalpha() and failure.isascii() and len(failure) <= 24 else {}),
+            **({"cadence": numbers(body.get("cadence"))} if body and isinstance(body.get("cadence"), dict) else {})}
+
+
 def receipt(line: dict) -> dict | None:
     """The container's receipt inside the Worker's {receipt, stop_confirmed} answer, only if every
     field it always sends has its exact type and the stop was confirmed."""
@@ -150,7 +162,7 @@ def verdict(lines: list, joins: int, listener: dict, heard_ssrcs: set[int] | Non
     out["receipts"] = [{"join": line.get("join") if type(line.get("join")) is int else None,
                         "status": line.get("status") if line.get("status") in STATUSES else None,
                         **({**{k: r[k] for k in ("self_deaf", *COUNTERS, "start_to_audio_ms")}, "cadence": numbers(r.get("cadence"))}
-                           if (r := receipt(line)) else {"measured": False})}
+                           if (r := receipt(line)) else unmeasured(line))}
                        for line in lines]
     out["listener"] = listener
     stayed = listener["ok"] is True and listener["close_4017"] == 0
