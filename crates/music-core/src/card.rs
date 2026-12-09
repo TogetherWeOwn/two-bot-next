@@ -321,7 +321,8 @@ fn render_queue(
         json!({"type": 14}),
     ];
     if first && !played {
-        let details = text(&player_text(card, track));
+        let (heading, tag) = player_text(card, track);
+        let details = text(&format!("{heading}\n{tag}"));
         parts.push(match cover {
             Some(url) => section(vec![details], url),
             None => details,
