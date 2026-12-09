@@ -309,17 +309,17 @@ test("a signed staff change is applied once; unsigned, stale and malformed ones 
   for (const [request, status] of refused) {
     assert.equal((await music.fetch(request)).status, status, `${request.url} ${status}`);
   }
-  assert.deepEqual(await music.settings(), { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "cover" });
+  assert.deepEqual(await music.settings(), { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "cover", small_art: true });
 });
 
 test("signed v2 settings preserve an existing radio preference and reject invalid changes", async (t) => {
   const music = setup(t, {}, { legacyRadio: true });
   const defaults = { stay_247: false, pause_when_empty: true, autoplay_mode: "radio", accent: "cover" };
-  assert.deepEqual(await music.settings(), defaults);
+  assert.deepEqual(await music.settings(), { ...defaults, small_art: true });
   const change = (setting: object) => music.fetch(signed(JSON.stringify({ guild_id: GUILD, ...setting }), { target: SETTINGS_ROUTE }));
   assert.deepEqual(await (await change({ stay_247: true })).json(), { ...defaults, stay_247: true });
   for (const invalid of [{ stay_247: "on" }, { autoplay_mode: "yes" }, { pause_when_empty: null },
-    { autoplay_mode: "off", stay_247: false }, { autoplay: false }, { stay_247: false, "": 0 }]) {
+    { autoplay_mode: "off", stay_247: false }, { autoplay: false }, { stay_247: false, "": 0 }, { small_art: false }]) {
     assert.equal((await change(invalid)).status, 400);
   }
   assert.deepEqual(await (await change({ autoplay_mode: "similar" })).json(), { ...defaults, stay_247: true, autoplay_mode: "similar" });

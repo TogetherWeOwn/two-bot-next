@@ -64,6 +64,7 @@ fn validate(body: &Value, revision: u64) {
                         || (manage && MANAGE.contains(&value))
                 }));
             }
+            12 => assert_eq!(node["items"].as_array().unwrap().len(), 1),
             11 | 14 | 17 => {}
             other => panic!("unexpected component {other}"),
         }
@@ -327,6 +328,41 @@ fn the_player_card_follows_its_layout() {
     (card.song, card.has_previous) = (2, true);
     assert!(text_of(&render(&card).body).contains("-# 4:05\n"));
     assert_eq!(control(&render(&card).body, 0, 1)["disabled"], false);
+}
+
+#[test]
+fn large_art_puts_the_cover_full_width_between_the_requester_and_the_title() {
+    let cover = "https://cdn.example.test/music/cover.png";
+    let mut card = card(
+        Status::Playing,
+        track(Art::Returned(cover), Source::Request(MEMBER)),
+    );
+    card.song = 1;
+    let small = render(&card).body;
+    card.art_size = ArtSize::Large;
+    let large = render(&card).body;
+    validate(&large, REVISION);
+    assert_eq!(parts(&small)[0]["accessory"]["media"]["url"], cover);
+    let top: Vec<_> = parts(&large).iter().take(4).collect();
+    assert_eq!(
+        top.iter()
+            .map(|part| part["type"].as_u64())
+            .collect::<Vec<_>>(),
+        [Some(10), Some(12), Some(10), Some(14)]
+    );
+    assert_eq!(top[0]["content"], format!("-# `01`・<@{MEMBER}>"));
+    assert_eq!(top[1]["items"], json!([{"media": {"url": cover}}]));
+    assert_eq!(
+        format!(
+            "{}\n{}",
+            top[2]["content"].as_str().unwrap(),
+            top[0]["content"].as_str().unwrap()
+        ),
+        parts(&small)[0]["components"][0]["content"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(parts(&large)[3..], parts(&small)[1..]);
 }
 
 #[test]

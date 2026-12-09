@@ -76,6 +76,7 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         revision: REVISION,
         status,
         accent: Accent::Cover,
+        art_size: ArtSize::Small,
         track,
         position: Duration::from_secs(154),
         ended: false,

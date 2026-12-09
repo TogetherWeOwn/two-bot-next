@@ -384,6 +384,12 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   preferences without storing the actor. During a rolling deploy, the legacy
   settings endpoint still accepts a boolean autoplay switch and maps it to
   Community Radio or Off.
+- The card's Settings gear opens a private panel answered by the Music Worker
+  itself. Members can open it; toggling 24/7, Auto Pause or Small Album Art
+  Size needs the same Manage Server or Administrator bit, read from the signed
+  interaction. Small Album Art Size exists only here: two-bot's signed route
+  refuses it and its replies omit it, because two-bot rejects unknown fields.
+  The player learns the art size at launch and from each heartbeat answer.
 - Neither Worker serves these routes publicly. Each hop forwards only
   `GET`/`POST` under `/internal/`, the exact target, `content-type`, the
   `x-music-*` headers and at most 64 KiB each way; failures are bare 503s.

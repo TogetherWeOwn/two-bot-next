@@ -532,9 +532,9 @@ test("card records are capped per lease", async (t) => {
   assert.equal(await music.cardBegin(1, 1, "abcdefghij0123456783"), true); // a retried begin still succeeds
 });
 
-test("guild music settings default to autoplay off and the cover accent, and persist validated staff changes", async (t) => {
+test("guild music settings default to autoplay off, the cover accent and small art, and persist validated staff changes", async (t) => {
   const { music, make } = setup(t, discord(() => undefined));
-  const defaults = { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "cover" };
+  const defaults = { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "cover", small_art: true };
   assert.deepEqual(await music.settings(), defaults);
   const radio = { ...defaults, stay_247: true, autoplay_mode: "radio" };
   assert.deepEqual(await music.updateSettings(GUILD, { stay_247: true, autoplay_mode: "radio" }), radio);
@@ -544,7 +544,9 @@ test("guild music settings default to autoplay off and the cover accent, and per
   await music.updateSettings(GUILD, { accent: "off" });
   await assert.rejects(music.updateSettings(GUILD, { autoplay_mode: "yes" as "off" }), /invalid autoplay/);
   await assert.rejects(music.updateSettings("100000000000000002", { stay_247: false }), /invalid guild/);
-  assert.deepEqual(await make().settings(), { ...radio, accent: "off" });
+  await assert.rejects(music.updateSettings(GUILD, { small_art: 0 as unknown as boolean }), /invalid art size/);
+  await music.updateSettings(GUILD, { small_art: false });
+  assert.deepEqual(await make().settings(), { ...radio, accent: "off", small_art: false });
 });
 
 test("a cleanup 429 waits out a valid Retry-After across a reload, then deletes only the ended card", async (t) => {

@@ -19,7 +19,7 @@ function bot(session?: object, running = true, fence?: number, renewed = (epoch:
   const calls: string[] = [];
   const runtime = { running };
   const env = { MUSIC_BOT_TOKEN_1: "token-1", MUSIC_BOT_TOKEN_2: "token-2", GUILD_MUSIC: { getByName: (name: string) => ({
-    settings: async () => ({ accent: "cover" }),
+    settings: async () => ({ accent: "cover", small_art: true }),
     renew: async (identity: number, epoch: number) => (calls.push(`renew ${name} ${identity} ${epoch}`), renewed(epoch)),
     release: async (identity: number, epoch: number) => { calls.push(`release ${name} ${identity} ${epoch}`); },
     interruptResume: async () => {},
@@ -420,7 +420,7 @@ test("only the chosen application inventory reaches a normal launch, with its gu
       MUSIC_PLACEHOLDER_IMAGE_URL: "https://example.com/art",
     });
     const guild = fresh.instance.env.GUILD_MUSIC.getByName(GUILD);
-    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "cover" }) }) as never;
+    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "cover", small_art: true }) }) as never;
     await fresh.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4, qualification });
     const vars = JSON.parse(fresh.calls[0]!).startOptions.envVars;
     if (qualification) {
@@ -429,10 +429,11 @@ test("only the chosen application inventory reaches a normal launch, with its gu
     }
     assert.deepEqual(JSON.parse(vars.MUSIC_CARD_EMOJIS), assets);
     assert.equal(vars.MUSIC_CARD_ACCENT, "cover");
+    assert.equal(vars.MUSIC_CARD_ART, "small");
     assert.match(vars.MUSIC_CARD_MARKER, /^[0-9a-f]{20}$/);
     const { key } = fresh.values.get("session") as { key: string };
-    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "off" }) }) as never;
-    assert.equal(await fresh.instance.heartbeat(4, key, true), "off");
+    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "off", small_art: false }) }) as never;
+    assert.deepEqual(await fresh.instance.heartbeat(4, key, true), { accent: "off", art: "large" });
   }
 });
 
@@ -458,7 +459,7 @@ test("player launches publish and control cover, placeholder, and text-only card
     instance.env.GUILD_MUSIC.getByName = (guild) => {
       assert.equal(guild, GUILD);
       return {
-        settings: async () => ({ accent: "cover" }),
+        settings: async () => ({ accent: "cover", small_art: true }),
         publishCard: async (identity: number, epoch: number, update: CardUpdate) => {
           assert.deepEqual([identity, epoch], [1, 3]);
           const response = await sendCard("token-1", A, update.create ? null : message, update, () => true);
@@ -472,6 +473,7 @@ test("player launches publish and control cover, placeholder, and text-only card
     assert.match(marker, /^[0-9a-f]{20}$/);
     assert.equal(vars.MUSIC_CARD_MARKER, marker);
     assert.equal(vars.MUSIC_CARD_ACCENT, "cover");
+    assert.equal(vars.MUSIC_CARD_ART, "small");
     assert.equal(vars.MUSIC_PLACEHOLDER_IMAGE_URL, setting === placeholder ? placeholder : undefined);
 
     const presses: unknown[] = [];

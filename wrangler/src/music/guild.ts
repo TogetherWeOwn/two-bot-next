@@ -93,7 +93,7 @@ type ActiveAutoplay = Exclude<AutoplayMode, "off">;
 // Preserve the two legacy switch values. Older Workers also read 2 as disabled.
 const AUTOPLAY_SETTING = { off: 0, radio: 1, similar: 2 } as const;
 export type MusicSettings = {
-  stay_247: boolean; pause_when_empty: boolean; autoplay_mode: AutoplayMode; accent: "cover" | "off";
+  stay_247: boolean; pause_when_empty: boolean; autoplay_mode: AutoplayMode; accent: "cover" | "off"; small_art: boolean;
 };
 
 const MINUTE = 60_000;
@@ -252,7 +252,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!this.#rows("SELECT name FROM pragma_table_info('settings') WHERE name = 'revision'").length) {
       this.sql.exec("ALTER TABLE settings ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
     }
-    for (const [column, value] of [["stay_247", 0], ["pause_when_empty", 1]] as const) {
+    for (const [column, value] of [["stay_247", 0], ["pause_when_empty", 1], ["small_art", 1]] as const) {
       if (!this.#rows("SELECT name FROM pragma_table_info('settings') WHERE name = ?", column).length) {
         this.sql.exec(`ALTER TABLE settings ADD COLUMN ${column} INTEGER NOT NULL DEFAULT ${value}`);
       }
@@ -962,8 +962,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const change = settingsChange(signed.body, legacy);
     if (!change) return new Response(null, { status: 400 });
     try {
-      const settings = await this.updateSettings(change.guild_id, change);
-      return Response.json(legacy ? { autoplay: settings.autoplay_mode === "radio", accent: settings.accent } : settings,
+      const { stay_247, pause_when_empty, autoplay_mode, accent } = await this.updateSettings(change.guild_id, change);
+      // two-bot refuses unknown fields: the Settings panel's own keys stay out of this reply.
+      return Response.json(legacy ? { autoplay: autoplay_mode === "radio", accent } : { stay_247, pause_when_empty, autoplay_mode, accent },
         { headers: { "cache-control": "no-store" } });
     } catch (error) {
       if (error instanceof RangeError) return new Response(null, { status: 400 });
@@ -972,11 +973,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   async settings(): Promise<MusicSettings> {
-    const row = this.sql.exec<{ stay_247: number; pause_when_empty: number; autoplay: number; accent: MusicSettings["accent"] }>(
-      "SELECT stay_247, pause_when_empty, autoplay, accent FROM settings").one();
+    const row = this.sql.exec<{ stay_247: number; pause_when_empty: number; autoplay: number; accent: MusicSettings["accent"]; small_art: number }>(
+      "SELECT stay_247, pause_when_empty, autoplay, accent, small_art FROM settings").one();
     const autoplay_mode = row.autoplay === AUTOPLAY_SETTING.radio ? "radio" : row.autoplay === AUTOPLAY_SETTING.similar ? "similar" : "off";
     return { stay_247: row.stay_247 === 1, pause_when_empty: row.pause_when_empty === 1,
-      autoplay_mode, accent: row.accent === "off" ? "off" : "cover" };
+      autoplay_mode, accent: row.accent === "off" ? "off" : "cover", small_art: row.small_art === 1 };
   }
 
   autoplayRevision(identity: number, epoch: number, mode: ActiveAutoplay = "radio"): number | null {
@@ -1015,12 +1016,13 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   /** A staff change; two-bot checks Manage Server first. No actor is stored. */
   async updateSettings(guild: string, change: Partial<MusicSettings>): Promise<MusicSettings> {
     this.#bind(guild);
-    const { autoplay_mode, stay_247, pause_when_empty } = change;
+    const { autoplay_mode, stay_247, pause_when_empty, small_art } = change;
     // The previous release's bot still sends `state` for this default. Remove it a release after.
     const accent = (change.accent as string | undefined) === "state" ? "cover" : change.accent;
     if (autoplay_mode !== undefined && autoplay_mode !== "off" && autoplay_mode !== "similar" && autoplay_mode !== "radio") throw RangeError("invalid autoplay");
     if (stay_247 !== undefined && typeof stay_247 !== "boolean") throw RangeError("invalid 24/7 mode");
     if (pause_when_empty !== undefined && typeof pause_when_empty !== "boolean") throw RangeError("invalid pause mode");
+    if (small_art !== undefined && typeof small_art !== "boolean") throw RangeError("invalid art size");
     if (accent !== undefined && accent !== "cover" && accent !== "off") throw RangeError("invalid accent");
     const turn = autoplay_mode === undefined ? undefined : this.#autoplayTurn();
     if (turn) {
@@ -1031,9 +1033,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const mode = autoplay_mode === undefined ? null : AUTOPLAY_SETTING[autoplay_mode];
     this.sql.exec(`UPDATE settings SET revision = revision + (autoplay IS NOT coalesce(?, autoplay)),
       autoplay = coalesce(?, autoplay), stay_247 = coalesce(?, stay_247),
-      pause_when_empty = coalesce(?, pause_when_empty), accent = coalesce(?, accent)`,
+      pause_when_empty = coalesce(?, pause_when_empty), accent = coalesce(?, accent), small_art = coalesce(?, small_art)`,
       mode, mode, stay_247 === undefined ? null : Number(stay_247),
-      pause_when_empty === undefined ? null : Number(pause_when_empty), accent ?? null);
+      pause_when_empty === undefined ? null : Number(pause_when_empty), accent ?? null, small_art === undefined ? null : Number(small_art));
     return this.settings();
   }
 

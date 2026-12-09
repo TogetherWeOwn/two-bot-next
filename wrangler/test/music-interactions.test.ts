@@ -63,10 +63,48 @@ test("every control on the real Rust card decodes, and Player options values rea
     assert.equal(refused.json.type, 4); // not a card press: answered as an ended player
   }
   assert.equal(presses.length, 0);
-  for (const [action, pointer] of [["browse", /\/music /], ["settings", /\/music /], ["toggle_247", /\/music 247/], ["playlists", /`\/music playlist list`/]] as const) {
+  for (const [action, pointer] of [["browse", /\/music /], ["toggle_247", /\/music 247/], ["playlists", /`\/music playlist list`/]] as const) {
     const reply = await send(click({ data: { component_type: 2, custom_id: ID.replace(":pause", `:${action}`) } }));
     assert.equal(reply.json.type, 4);
     assert.match(reply.json.data.content, pointer);
+  }
+  assert.equal(presses.length, 0);
+});
+
+test("the card's gear opens Settings; tabs redraw it and only server staff flip a setting, saved for the server", async (t) => {
+  const { send, env, presses } = await endpoint(t);
+  let saved = { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "cover", small_art: true };
+  const changes: unknown[] = [];
+  env.GUILD_MUSIC.getByName = ((name: string) => ({
+    settings: async () => (assert.equal(name, GUILD), saved),
+    updateSettings: async (guild: string, change: object) => (changes.push([guild, change]), saved = { ...saved, ...change }),
+  })) as unknown as MusicEnv["GUILD_MUSIC"]["getByName"];
+  const panel = (json: { data: { components: { components: Record<string, any>[] }[] } }) => {
+    const [heading, tabs, , ...rows] = json.data.components[0]!.components;
+    return { heading: heading!.content, tabs: tabs!.components.map((tab: Record<string, any>) => [tab.label, tab.style, tab.disabled ?? false]),
+      rows: rows.filter((row) => row.type === 9).map((row) => [row.components[0].content.split("\n")[0], row.accessory.custom_id, row.accessory.label, row.accessory.style]) };
+  };
+  const opened = (await send(click({ data: { component_type: 2, custom_id: ID.replace(":pause", ":settings") } }))).json;
+  assert.equal(opened.type, 4);
+  assert.equal(opened.data.flags, 64 | 1 << 12 | 1 << 15);
+  assert.deepEqual(panel(opened), { heading: "### Settings", tabs: [["Playback", 1, true], ["Display", 2, false]],
+    rows: [["**24/7**", "twms:toggle:stay_247", "ToggledOff", 2], ["**Auto Pause**", "twms:toggle:pause_when_empty", "ToggledOn", 3]] });
+  const press = (custom_id: string, permissions = "8") =>
+    send(click({ data: { component_type: 2, custom_id }, member: { user: { id: USER }, roles: [ROLE], permissions } }));
+  const display = (await press("twms:tab:display", "0")).json;
+  assert.equal(display.type, 7);
+  assert.deepEqual(panel(display).rows, [["**Small Album Art Size**", "twms:toggle:small_art", "ToggledOn", 3]]);
+  assert.deepEqual((await press("twms:toggle:small_art", "0")).json.data.content, "Only server staff can change TWO Music settings.");
+  assert.deepEqual(changes, []);
+  for (const staff of ["8", String(1 << 5)]) {
+    const flipped = (await press("twms:toggle:small_art", staff)).json;
+    assert.equal(flipped.type, 7);
+    assert.equal(panel(flipped).rows[0]![2], saved.small_art ? "ToggledOn" : "ToggledOff");
+  }
+  assert.deepEqual(changes, [[GUILD, { small_art: false }], [GUILD, { small_art: true }]]);
+  for (const refused of [{ data: { component_type: 2, custom_id: "twms:tab:nope" } }, { guild_id: OTHER, data: { component_type: 2, custom_id: "twms:tab:display" } },
+    { data: { component_type: 2, custom_id: "twms:toggle:accent" } }]) {
+    assert.equal((await send(click(refused))).json.data.content, ENDED);
   }
   assert.equal(presses.length, 0);
 });

@@ -65,7 +65,7 @@ pub const MODES: [Mode; 3] = [
 pub fn allowed(parent: u64) -> &'static [u64] {
     match parent {
         0 => &[17],
-        17 => &[1, 9, 10, 14],
+        17 => &[1, 9, 10, 12, 14],
         9 => &[10],
         1 => &[2, 3],
         _ => &[],
