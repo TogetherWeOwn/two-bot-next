@@ -116,7 +116,6 @@ impl VoiceUdp {
             && decode_response(datagram, self.ssrc).is_err()
             && !receiver_report(datagram);
         if media {
-            // Which shape the gate's "player ingress" is, until it is told apart from media.
             let rtcp = matches!(datagram, [_, 200..=207, ..]);
             CADENCE.add(Metric::IngressRtcp, u64::from(rtcp));
             CADENCE.add(Metric::IngressFull, u64::from(size == CONTROL));
