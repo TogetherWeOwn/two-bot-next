@@ -12,6 +12,8 @@ pub const UP_NEXT: usize = 3;
 /// Four rows with their buttons stay inside Discord's 40-component limit.
 pub const QUEUE_PAGE: usize = 4;
 const TEXT_CHARS: usize = 100;
+/// Discord's limit for a select option label.
+const RADIO_CHARS: usize = 100;
 const IDLE: &str = "Use `/music play` to add more songs to the queue\n\u{200b}";
 const PLAYER_URL: &str = "https://two.gg/";
 pub const REFUSED: &str =
@@ -107,7 +109,6 @@ pub struct Card<'a> {
     pub loop_mode: LoopMode,
     /// The ended card holds a queue to put back.
     pub restorable: bool,
-    pub resumable: bool,
     /// NNTune refused the account key; an empty card shows `REFUSED`, not the idle hint.
     pub refused: bool,
     pub placeholder: Option<&'a Placeholder>,
@@ -177,7 +178,7 @@ pub fn render(card: &Card) -> Rendered {
         parts.push(text(&format!("**UP NEXT**\n{}{more}", lines.join("\n"))));
     }
     parts.push(json!({"type": 14}));
-    parts.extend(controls(card));
+    parts.extend(controls(card, track));
     Rendered {
         body: container(parts, accent),
         art_contract_failure,
@@ -303,7 +304,7 @@ fn render_queue(
         }
     }
     parts.push(json!({"type": 14}));
-    parts.extend(controls(card));
+    parts.extend(controls(card, track));
     Rendered {
         body: container(parts, accent),
         art_contract_failure,
@@ -387,95 +388,59 @@ fn icon(card: &Card, name: &str) -> Option<Value> {
     (card.emoji)(name).map(|id| json!({"id": id.to_string(), "name": name}))
 }
 
-fn controls(card: &Card) -> Vec<Value> {
+fn controls(card: &Card, track: &Track) -> Vec<Value> {
+    let lit = |on: bool| if on { 3 } else { 2 };
+    let mut previous = button(card, "previous", "Previous", "Back", 2);
+    previous["disabled"] = json!(card.song <= 1);
     let toggle = match card.status {
-        Status::Playing => ("pause", "Pause", "Pause", false),
-        _ => ("play", "Play", "Play", !card.resumable),
+        Status::Playing => button(card, "pause", "Pause", "Pause", 2),
+        _ => button(card, "play", "Play", "Play", 1),
     };
-    let id = |action: &str| id(card, action);
-    let button = |action, asset, label, style, disabled| {
-        let mut button =
-            json!({"type": 2, "style": style, "label": label, "custom_id": id(action)});
-        button["disabled"] = json!(disabled);
-        if let Some(emoji) = icon(card, asset) {
-            button["emoji"] = emoji;
-        }
-        button
-    };
-    let option = |value, asset, label: &str, hint: &str, current: bool| {
-        let hint = if current { "Current setting" } else { hint };
-        let mut option = json!({"label": label, "value": value, "description": hint});
-        if let Some(emoji) = icon(card, asset) {
+    let transport = [
+        button(card, "shuffle", "Shuffle", "Shuffle", lit(card.shuffle)),
+        previous,
+        toggle,
+        button(card, "skip", "SkipNext", "Skip", 2),
+        button(card, "queue", "Queue", "Queue", lit(card.queue.is_some())),
+    ];
+    let option = |label: &str, value: &str, icon_name: &str| {
+        let mut option = json!({"label": label, "value": value});
+        if let Some(emoji) = icon(card, icon_name) {
             option["emoji"] = emoji;
         }
         option
     };
-    let loops = card.loop_mode;
-    let options = [
-        option(
-            "favorite",
-            "LikedSongsAdded",
-            "Add to favorites",
-            "Save this song to your favorites",
-            false,
-        ),
-        option(
-            "loop_off",
-            "ToggledOff",
-            "Loop: off",
-            "Play on without repeating",
-            loops == LoopMode::Off,
-        ),
-        option(
-            "loop_track",
-            if loops == LoopMode::Track {
-                "LoopSongEnabled"
-            } else {
-                "LoopSong"
-            },
-            "Loop: track",
-            "Repeat this song",
-            loops == LoopMode::Track,
-        ),
-        option(
-            "loop_queue",
-            "LoopQueue",
-            "Loop: queue",
-            "Repeat the whole queue",
-            loops == LoopMode::Queue,
-        ),
-        option(
-            "seek_back",
-            "SeekBack10",
-            "Back 10 seconds",
-            "Rewind a little",
-            false,
-        ),
-        option(
-            "seek_forward",
-            "SeekForward30",
-            "Forward 30 seconds",
-            "Skip ahead",
-            false,
-        ),
-    ];
-    let shuffle = if card.shuffle { 3 } else { 2 };
-    let mut rows = vec![json!({"type": 1, "components": [
-        button("previous", "Previous", "Back", 2, false),
-        button(toggle.0, toggle.1, toggle.2, 1, toggle.3),
-        button("skip", "SkipNext", "Skip", 2, false),
-        button("stop", "Stop", "Stop", 4, false),
-        button("queue", "Queue", "Queue", if card.queue.is_some() { 3 } else { 2 }, false),
-    ]})];
-    let menu = json!({"type": 3, "custom_id": id("options"), "placeholder": "Player options", "options": options});
-    rows.push(json!({"type": 1, "components": [menu]}));
-    rows.push(json!({"type": 1, "components": [
-        button("shuffle", "Shuffle", "Shuffle", shuffle, false),
-        button("favorite", "LikedSongsAdded", "Favorite", 2, false),
-        button("browse", "Browse", "Browse", 2, false),
-        button("settings", "Settings", "Settings", 2, false),
-    ]}));
-    rows
+    // A loop setting that is on swaps its own value and icon, so picking it turns the loop off.
+    let looped = |label, on: bool, value, icon_name, enabled| match on {
+        true => option(label, "loop_off", enabled),
+        false => option(label, value, icon_name),
+    };
+    let artists = flat(track.artists);
+    let radio = match artists.is_empty() {
+        true => "Start radio".to_owned(),
+        false => format!("Start radio: {artists}")
+            .chars()
+            .take(RADIO_CHARS)
+            .collect(),
+    };
+    let menu = json!({"type": 3, "custom_id": id(card, "options"), "placeholder": "Player options", "options": [
+        option("Add song to playlist", "add_song", "AddSong"),
+        option("Lyrics", "lyrics", "Lyrics"),
+        option("Synced lyrics", "synced_lyrics", "Lyrics"),
+        option("Autoplay", "autoplay", "Autoplay"),
+        looped("Loop queue", card.loop_mode == LoopMode::Queue, "loop_queue", "LoopQueue", "LoopQueueEnabled"),
+        option("Smart Shuffle", "smart_shuffle", "SmartShuffle"),
+        option(&radio, "radio", "Artist"),
+        looped("Loop song", card.loop_mode == LoopMode::Track, "loop_track", "LoopSong", "LoopSongEnabled"),
+        option("Seek Controls", "seek", "SeekForward30"),
+        option("Reconnect", "reconnect", "ResetBot"),
+        option("Stop", "stop", "Stop"),
+    ]});
+    vec![
+        json!({"type": 1, "components": transport}),
+        json!({"type": 1, "components": [menu]}),
+        bottom_row(card),
+    ]
 }
 
 fn id(card: &Card, action: &str) -> String {
@@ -512,10 +477,6 @@ fn section(details: Vec<Value>, url: &str) -> Value {
     json!({"type": 9, "components": details, "accessory": thumbnail})
 }
 
-fn text(content: &str) -> Value {
-    json!({"type": 10, "content": content})
-}
-
 /// One line of NNTune text: controls become spaces and bidi controls are dropped (they could
 /// reorder the fixed text around a name).
 fn flat(value: &str) -> String {
@@ -526,6 +487,10 @@ fn flat(value: &str) -> String {
         .filter(|c| !bidi(*c))
         .map(|c| if space(c) { ' ' } else { c })
         .collect()
+}
+
+fn text(content: &str) -> Value {
+    json!({"type": 10, "content": content})
 }
 
 /// Markdown, mentions and timestamps in member and NNTune text stay text.

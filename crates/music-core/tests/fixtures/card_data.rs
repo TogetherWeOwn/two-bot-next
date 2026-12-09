@@ -37,6 +37,20 @@ pub const ACTIONS: [&str; 31] = [
     "restore",
     "join",
 ];
+/// The Player options values in Euphony's order; the Worker maps each to a card action.
+pub const OPTIONS: [&str; 11] = [
+    "add_song",
+    "lyrics",
+    "synced_lyrics",
+    "autoplay",
+    "loop_queue",
+    "smart_shuffle",
+    "radio",
+    "loop_track",
+    "seek",
+    "reconnect",
+    "stop",
+];
 pub const COVER: &str = "https://img.nntune.example/v1/art/9f3c?w=600&sig=a%2Bb";
 /// Raw text that must never reach a card unescaped.
 pub const UNESCAPED: [&str; 6] = [
@@ -47,12 +61,12 @@ pub const UNESCAPED: [&str; 6] = [
     "\u{2028}",
     "\u{202e}",
 ];
-/// Shuffle and loop states: the loop option marked as current and its icon.
-pub type Mode = (bool, LoopMode, &'static str, &'static str);
+/// Shuffle and loop states: the option that swaps, its new value and its icon.
+pub type Mode = (bool, LoopMode, usize, &'static str, &'static str);
 pub const MODES: [Mode; 3] = [
-    (true, LoopMode::Track, "LoopSongEnabled", "loop_track"),
-    (false, LoopMode::Queue, "LoopQueue", "loop_queue"),
-    (false, LoopMode::Off, "ToggledOff", "loop_off"),
+    (true, LoopMode::Track, 7, "loop_off", "LoopSongEnabled"),
+    (false, LoopMode::Queue, 4, "loop_off", "LoopQueueEnabled"),
+    (false, LoopMode::Off, 4, "loop_queue", "LoopQueue"),
 ];
 /// Allowed Components V2 child types per parent (0 is the message itself).
 pub fn allowed(parent: u64) -> &'static [u64] {

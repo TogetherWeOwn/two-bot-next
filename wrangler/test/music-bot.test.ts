@@ -490,7 +490,6 @@ test("player launches publish and control cover, placeholder, and text-only card
       else parts.splice(1, 1, ...parts[1].components);
       const rows = parts.filter((part: { type: number }) => part.type === 1);
       const ids = rows.map((row: { components: { custom_id: string }[] }) => row.components.map((button) => button.custom_id));
-      rows[0].components[1].label = toggle === "pause" ? "Pause" : "Play";
       const create = revision === 1;
       const response = await instance.publishCard(3, key, new Request("http://music.internal/card", {
         method: "POST", body: JSON.stringify({ marker, create, body: { components }, fallback: null }),
@@ -507,7 +506,7 @@ test("player launches publish and control cover, placeholder, and text-only card
       const sentRows = sent.filter((part: { type: number }) => part.type === 1);
       assert.deepEqual(sentRows.map((row: { components: { custom_id: string }[] }) =>
         row.components.map((button: { custom_id: string }) => button.custom_id)), ids);
-      return sentRows[0].components[1].custom_id as string;
+      return sentRows[0].components[2].custom_id as string;
     };
     const customId = await publish(1, "pause");
     const until = Date.now() + 10_000;
