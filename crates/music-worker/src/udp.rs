@@ -7,6 +7,7 @@ use two_bot_voice_probe::discovery::{decode_response, encode_request, DISCOVERY_
 
 use crate::{
     cadence::{Metric, CADENCE},
+    e2ee::{refuse, PROTECT},
     Failure,
 };
 
@@ -131,7 +132,7 @@ impl VoiceUdp {
 
     /// Protect an already encoded Opus frame before applying RTP encryption.
     pub async fn send_opus(&mut self, session: &mut Session, opus: &[u8]) -> Result<(), Failure> {
-        let payload = session.protect(opus).map_err(|_| Failure::Dave)?;
+        let payload = session.protect(opus).map_err(|_| refuse(PROTECT))?;
         self.send(&payload).await
     }
 

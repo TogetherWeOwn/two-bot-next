@@ -37,7 +37,7 @@ metrics! {
     DaveTransitions "dave_transitions", DaveResets "dave_resets",
     IdleTicks "idle_ticks", ClockResets "clock_resets",
     IngressRtcp "ingress_rtcp", IngressFirst "ingress_first", IngressType "ingress_type",
-    IngressLen "ingress_len",
+    IngressLen "ingress_len", DaveRefusedAt "dave_refused_at", DaveHoldMaxUs "dave_hold_max_us",
 }
 
 fn micros(duration: Duration) -> u64 {
