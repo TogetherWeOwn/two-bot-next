@@ -120,6 +120,7 @@ const CATCH_UP: Duration = Duration::from_millis(100);
 async fn next_frame(clock: &mut time::Interval) -> time::Instant {
     let due = clock.tick().await;
     if due.elapsed() > CATCH_UP {
+        CADENCE.add(Metric::ClockResets, 1);
         clock.reset();
     }
     due
@@ -507,7 +508,10 @@ async fn session(
                 let frame = if silence == 0 { next(sent) } else { Frame::End };
                 CADENCE.max(Metric::NextMaxUs, pulled.elapsed());
                 let (packet, start) = match frame {
-                    Frame::Idle => continue,
+                    Frame::Idle => {
+                        CADENCE.add(Metric::IdleTicks, 1);
+                        continue;
+                    }
                     Frame::Audio(packet) => (packet, None),
                     Frame::FirstAudio(packet, start) => (packet, Some(start)),
                     Frame::End => {
