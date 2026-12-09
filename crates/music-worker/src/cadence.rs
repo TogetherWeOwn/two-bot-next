@@ -12,11 +12,14 @@ use serde_json::{json, Value};
 use tokio::{task::JoinHandle, time::Instant};
 
 pub static CADENCE: Cadence = Cadence::new();
+/// Listener only: gaps between the player's media datagrams as they arrive.
+pub static ARRIVALS: Hist = Hist::new(GAP_MS);
 
 const FRAME: Duration = Duration::from_millis(20);
 /// A send finishing later than this after its tick is late.
 const LATE: Duration = Duration::from_millis(5);
 const PROBE: Duration = Duration::from_millis(5);
+const GAP_MS: &[u64] = &[21, 25, 30, 40, 60, 100, 250];
 
 macro_rules! metrics {
     ($($metric:ident $name:literal,)*) => {
@@ -62,7 +65,7 @@ impl Hist {
         self.max_us.fetch_max(us, Relaxed);
     }
 
-    fn json(&self) -> Value {
+    pub fn json(&self) -> Value {
         let n: Vec<_> = self.counts[..=self.le_ms.len()]
             .iter()
             .map(|n| n.load(Relaxed))
@@ -84,7 +87,7 @@ pub struct Cadence {
 impl Cadence {
     const fn new() -> Self {
         Self {
-            gap: Hist::new(&[21, 25, 30, 40, 60, 100, 250]),
+            gap: Hist::new(GAP_MS),
             lag: Hist::new(&[1, 2, 5, 10, 25, 50, 100]),
             values: [const { AtomicU64::new(0) }; NAMES.len()],
             breaks: AtomicU64::new(0),
@@ -121,10 +124,28 @@ impl Cadence {
     }
 }
 
+/// Times the arrivals of one stream's datagrams; a new stream starts afresh.
+#[derive(Default)]
+pub struct Arrival(Option<Instant>);
+
+impl Arrival {
+    pub fn restart(&mut self) {
+        self.0 = None;
+    }
+
+    pub fn datagram(&mut self, gaps: &Hist) {
+        let now = Instant::now();
+        if let Some(last) = self.0.replace(now) {
+            gaps.record(now - last);
+        }
+    }
+}
+
 /// Paces the audio sends of the voice loop.
 #[derive(Default)]
 pub struct Pace {
     last: Option<Instant>,
+    last_due: Option<Instant>,
     breaks: u64,
 }
 
@@ -140,9 +161,13 @@ impl Pace {
         if breaks != self.breaks {
             self.breaks = breaks;
             self.last = None;
+            self.last_due = None;
         }
         let gap = self.last.replace(now).map(|last| now - last);
-        let frames = gap.map_or(1, |gap| (gap + FRAME / 2).as_micros() / FRAME.as_micros());
+        // Expected frames follow the schedule, so a catch-up burst counts each frame once.
+        let frames = self.last_due.replace(due).map_or(1, |last| {
+            ((due - last) + FRAME / 2).as_micros() / FRAME.as_micros()
+        });
         cadence.add(
             Metric::FramesExpected,
             u64::try_from(frames).unwrap_or(1).max(1),
@@ -264,7 +289,7 @@ mod tests {
     /// The voice loop's cadence arm: a 20 ms tick, a pull that may run dry for 100 ms, one send.
     async fn run(cadence: &Cadence, stall_at: Option<usize>) {
         let (mut tick, mut pace, mut dry) =
-            (crate::voice::timer(FRAME), Pace::default(), Dry::default());
+            (crate::voice::frame_timer(), Pace::default(), Dry::default());
         for at in 0..100 {
             let due = tick.tick().await;
             if stall_at == Some(at) {
@@ -280,6 +305,21 @@ mod tests {
         serde_json::from_value::<Vec<u64>>(cadence.gap.json()["n"].clone()).unwrap()[4..]
             .iter()
             .sum()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_datagram_is_one_arrival_gap_and_a_new_stream_starts_afresh() {
+        let (gaps, mut arrival) = (Hist::new(GAP_MS), Arrival::default());
+        for wait in [0, 20, 20, 300, 20] {
+            tokio::time::advance(Duration::from_millis(wait)).await;
+            arrival.datagram(&gaps);
+        }
+        arrival.restart();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        arrival.datagram(&gaps);
+        let json = gaps.json();
+        assert_eq!(json["n"], json!([3, 0, 0, 0, 0, 0, 0, 1]));
+        assert_eq!(json["max_us"], 300_000);
     }
 
     #[tokio::test(start_paused = true)]
@@ -301,10 +341,10 @@ mod tests {
         assert_eq!(over_40_ms(&stalled), 1);
         assert_eq!(stalled.gap.json()["max_us"], 120_000);
         assert_eq!(
-            stalled.get(Metric::FramesExpected) - stalled.get(Metric::FramesSent),
-            5
+            stalled.get(Metric::FramesExpected),
+            stalled.get(Metric::FramesSent)
         );
-        assert_eq!(stalled.get(Metric::LateSends), 2);
+        assert_eq!(stalled.get(Metric::LateSends), 5);
         assert_eq!(stalled.get(Metric::LateMaxUs), 100_000);
         assert_eq!(stalled.get(Metric::Underruns), 1);
         assert_eq!(stalled.get(Metric::UnderrunUs), 100_000);
@@ -313,7 +353,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_deliberate_break_is_no_dropout() {
         let cadence = Cadence::new();
-        let (mut tick, mut pace) = (crate::voice::timer(FRAME), Pace::default());
+        let (mut tick, mut pace) = (crate::voice::frame_timer(), Pace::default());
         pace.sent(&cadence, tick.tick().await);
         Dry::default().idle(&cadence);
         tokio::time::sleep(Duration::from_secs(5)).await;

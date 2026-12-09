@@ -3,7 +3,7 @@ use std::{future::Future, time::Instant};
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::FutureExt;
 use music_worker::{
-    cadence::CADENCE,
+    cadence::{ARRIVALS, CADENCE},
     playback::{listen, play_fixture, Played},
     start_to_audio_ms, Failure, LOG_FILTER,
 };
@@ -50,6 +50,7 @@ fn listener_line((result, stats): Played) -> String {
         "close_4017": stats.map(|stats| stats.close_4017),
         "joins_heard": stats.map(|stats| stats.heard_ssrcs.len()),
         "heard_ssrcs": stats.map(|stats| &stats.heard_ssrcs),
+        "arrival": ARRIVALS.json(),
     }});
     format!("{line}\n")
 }
@@ -226,8 +227,10 @@ mod tests {
             heard_ssrcs: vec![5, 9],
             ..Stats::default()
         };
-        let heard: serde_json::Value =
+        let mut heard: serde_json::Value =
             serde_json::from_str(&listener_line((Ok(0), Some(stats)))).unwrap();
+        let arrival = heard["listener"].as_object_mut().unwrap().remove("arrival");
+        assert!(arrival.unwrap()["n"].is_array());
         let expected = json!({"ok": true, "failure": null, "media_datagrams": 3, "close_4017": 0, "joins_heard": 2, "heard_ssrcs": [5, 9]});
         assert_eq!(heard, json!({"listener": expected}));
         let lost = listener_line((Err(Failure::Gateway), None));

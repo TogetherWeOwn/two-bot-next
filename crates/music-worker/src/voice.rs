@@ -21,7 +21,7 @@ use tokio_websockets::{
 use two_bot_core::Secret;
 
 use crate::{
-    cadence::{Metric, Pace, CADENCE},
+    cadence::{Arrival, Metric, Pace, ARRIVALS, CADENCE},
     e2ee::Dave,
     endpoint::{public, voice_url},
     json_message, play_to_audio_ms, start_to_audio_ms,
@@ -103,6 +103,26 @@ pub(crate) fn timer(period: Duration) -> time::Interval {
     let mut timer = time::interval_at(time::Instant::now() + period, period);
     timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     timer
+}
+
+/// The 20 ms send clock. A late tick is made up with the ticks it missed, so a
+/// stall that is not heard leaves the average at 50 frames a second; `Delay` would
+/// push every later frame back by the stall and lose it for good.
+pub(crate) fn frame_timer() -> time::Interval {
+    let mut timer = timer(Duration::from_millis(20));
+    timer.set_missed_tick_behavior(time::MissedTickBehavior::Burst);
+    timer
+}
+
+/// How far behind the clock may fall before it is restarted instead of bursting.
+const CATCH_UP: Duration = Duration::from_millis(100);
+
+async fn next_frame(clock: &mut time::Interval) -> time::Instant {
+    let due = clock.tick().await;
+    if due.elapsed() > CATCH_UP {
+        clock.reset();
+    }
+    due
 }
 
 pub enum Frame {
@@ -293,7 +313,7 @@ async fn session(
     let mut resumed_once = false;
     let mut heartbeat = timer(Duration::from_secs(45));
     let mut keepalive = timer(Duration::from_secs(2));
-    let mut frame = timer(Duration::from_millis(20));
+    let mut frame = frame_timer();
     let mut pace = Pace::default();
     let mut nonce = 0_u64;
     let mut acknowledged = true;
@@ -306,6 +326,7 @@ async fn session(
     let (mut stop, player) = listen.unzip();
     // The player's current SSRC, and whether its media has arrived yet.
     let mut speaker: Option<(u32, bool)> = None;
+    let mut arrival = Arrival::default();
     let stall = time::sleep(STALL);
     tokio::pin!(stall);
     // After the last frame, leave and keep counting ingress until Discord confirms it.
@@ -413,6 +434,7 @@ async fn session(
                             let ssrc = d["ssrc"].as_u64().and_then(|ssrc| u32::try_from(ssrc).ok()).ok_or(Failure::Protocol)?;
                             // A new SSRC within one join moves attribution but cannot earn that join a second credit.
                             match speaker.as_mut() { Some((known, _)) => *known = ssrc, None => speaker = Some((ssrc, false)) }
+                            arrival.restart();
                         }
                         2 | 4 | 8 | 9 => return Err(Failure::Protocol),
                         _ => if let Some(reply) = dave.control(op, &d)? { send(&mut socket, reply).await?; },
@@ -441,6 +463,7 @@ async fn session(
                     // Credit only once this listener is itself an MLS member of the call.
                     (Some(ssrc), Some((known, heard))) if ssrc == *known && ssrc != 0 && dave.ready() => {
                         stats.add_media(1);
+                        arrival.datagram(&ARRIVALS);
                         if !*heard {
                             if stats.heard_ssrcs.len() == 50 { return Err(Failure::Protocol); }
                             stats.heard_ssrcs.push(ssrc);
@@ -478,7 +501,7 @@ async fn session(
                 voice_state(false)?;
                 drain.as_mut().reset(time::Instant::now() + Duration::from_secs(5));
             }
-            due = frame.tick(), if !listening && !resuming && draining.is_none() && dave.ready() => {
+            due = next_frame(&mut frame), if !listening && !resuming && draining.is_none() && dave.ready() => {
                 stall.as_mut().reset(time::Instant::now() + STALL);
                 let pulled = time::Instant::now();
                 let frame = if silence == 0 { next(sent) } else { Frame::End };
@@ -518,4 +541,23 @@ async fn session(
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_stall_does_not_lose_frames_from_the_send_clock() {
+    async fn sent(mut clock: time::Interval) -> usize {
+        let start = time::Instant::now();
+        let mut sent = 0;
+        while start.elapsed() < Duration::from_secs(10) {
+            next_frame(&mut clock).await;
+            sent += 1;
+            if sent % 10 == 0 {
+                // A 60 ms stall of the whole container, as steal time causes.
+                time::sleep(Duration::from_millis(60)).await;
+            }
+        }
+        sent
+    }
+    assert!(sent(frame_timer()).await >= 495);
+    assert!(sent(timer(Duration::from_millis(20))).await < 430);
 }

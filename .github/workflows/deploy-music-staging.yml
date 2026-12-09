@@ -34,6 +34,11 @@ on:
         type: string
         default: "0"
         required: false
+      instance_type:
+        description: Container instance type for this run only (lite, basic or standard-1); empty keeps the committed one
+        type: string
+        default: ""
+        required: false
 
 permissions: {}
 
@@ -79,6 +84,7 @@ jobs:
           SATURATION_CHANNELS: ${{ inputs.saturation_channels }}
           JOINS: ${{ inputs.joins }}
           SOAK_SECONDS: ${{ inputs.soak_seconds }}
+          INSTANCE_TYPE: ${{ inputs.instance_type }}
           WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/two-music-wrangler.jsonl
         run: |
           set -euo pipefail
@@ -89,6 +95,7 @@ jobs:
           if ! [[ "$SOAK_SECONDS" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( SOAK_SECONDS > 900 || SOAK_SECONDS > 0 && (JOINS != 1 || ${#SATURATION_CHANNELS} > 0) )); then
             echo "::error::soak_seconds must be 0 to 900, with joins 1 and no saturation"; exit 1
           fi
+          if ! [[ "$INSTANCE_TYPE" =~ ^(|lite|basic|standard-1)$ ]]; then echo "::error::instance_type must be lite, basic or standard-1"; exit 1; fi
           if ! [[ "$MUSIC_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ && "$MUSIC_SMOKE_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
           if [[ -z "$MUSIC_BOT_TOKEN_2" || -z "$MUSIC_BOT_TOKEN_3" ]]; then exit 1; fi
           player_1=$MUSIC_BOT_TOKEN_1 player_2=$MUSIC_BOT_TOKEN_2 player_3=$MUSIC_BOT_TOKEN_3
@@ -138,11 +145,15 @@ jobs:
           # workers.dev is on only for this armed upload; the disarm upload uses
           # the committed config, which turns it off again.
           python3 - <<'PY'
+          import os, re
           from pathlib import Path
           head, staging = Path("music.wrangler.toml").read_text().split("\n[env.staging]\n")
           section, rest = staging.split("\n[env.production]\n")
           assert section.count("\nworkers_dev = false\n") == 1, "staging workers_dev line moved"
           section = section.replace("\nworkers_dev = false\n", "\nworkers_dev = true\n")
+          if os.environ["INSTANCE_TYPE"]:
+              assert section.count('\ninstance_type = "') == 1, "staging instance_type line moved"
+              section = re.sub(r'\ninstance_type = "[^"]*"', f'\ninstance_type = "{os.environ["INSTANCE_TYPE"]}"', section)
           Path("music.qualify.toml").write_text(f"{head}\n[env.staging]\n{section}\n[env.production]\n{rest}")
           PY
           echo "uploaded=true" >> "$GITHUB_OUTPUT"

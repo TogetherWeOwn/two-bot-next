@@ -246,14 +246,18 @@ unpaused). Causes: `lag` (a 5 ms sleep's lateness on the voice runtime) and `cpu
 (cgroup throttling, process CPU, VM steal). A pause, seek, skip or new track resets the gap clock, so only unplanned silence counts.
 `soak_seconds` (1 to 900 with `joins` 1, default 0) loops the fixture in real time
 through the production encode path (decoded and Opus-encoded live, the decoder seeking
-to the start instead of reopening), so a `lite` container carries a track's CPU load.
+to the start instead of reopening), so the container carries a track's CPU load.
 The clock starts at the first frame the voice loop pulls. `MusicBot` passes it as
 `MUSIC_SOAK_SECONDS`, widens the receipt wait to match, and renews its activity timer
 every minute meanwhile: the player sends no heartbeats, so the SDK would stop the
 container after `sleepAfter` (5 minutes). With a soak, the gate fails the run unless
 the sender shows no gap above 40 ms, a p99 gap bucket of 25 ms or less, no underrun and
 at least 99 % of the soak's frames (`soak_seconds` x 50) sent and of `frames_expected`.
-Every number is in the run summary for a before and after table.
+The listener counts the arrival gaps of the player's datagrams (monotonic time at
+receipt, nothing decrypted) in the same buckets and prints them in its result line as
+`arrival`. Its network is noisy, so it fails the run only on a gap above 250 ms, 0.5 %
+or more of gaps above 100 ms, or fewer than 98 % of the sent frames heard; its p99 and
+max are reported, not gated. Every number is in the run summary for a before and after table.
 
 ## Phase 12 saturation rehearsal
 
