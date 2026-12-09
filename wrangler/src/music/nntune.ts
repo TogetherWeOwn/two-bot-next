@@ -118,7 +118,9 @@ async function call(env: NntuneEnv, path: string, timeoutMs: number, init: { que
 const text = (value: unknown): value is string => typeof value === "string" && value.length <= MAX_TEXT_CHARS;
 
 function searchTrack(value: unknown): SearchTrack | undefined {
-  const { mbid, title, artist, release, available, duration_ms, explicit } = (value ?? {}) as Record<string, unknown>;
+  const { mbid, title, artist: single, artist_credit, release, available, duration_ms, explicit } = (value ?? {}) as Record<string, unknown>;
+  // The credit lists every artist; older rows carry only the release artist.
+  const artist = text(artist_credit) && artist_credit.trim() ? artist_credit : single;
   if (!text(mbid) || !MBID.test(mbid) || !text(title) || !title.trim() || !text(artist) || typeof available !== "boolean") return;
   return {
     mbid: mbid.toLowerCase(), title, artist, release: text(release) ? release : "", available,

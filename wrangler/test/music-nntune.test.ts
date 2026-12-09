@@ -91,13 +91,13 @@ test("search asks NNTune for tracks, keeps each playable flag and drops malforme
   }
 });
 
-test("search carries a track's length and explicit flag and ignores values it cannot trust", async (t) => {
-  const rows = [{ ...track, explicit: true }, { ...track, explicit: "yes", duration_ms: 0 }, { ...track, explicit: false, duration_ms: 1.5 }, { ...track, duration_ms: null }];
+test("search carries a track's full artist credit, length and explicit flag and ignores values it cannot trust", async (t) => {
+  const rows = [{ ...track, explicit: true, artist_credit: "Artist & Guest" }, { ...track, explicit: "yes", duration_ms: 0 }, { ...track, explicit: false, duration_ms: 1.5 }, { ...track, duration_ms: null }];
   t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ tracks: rows }), { status: 200 }));
   const result = await searchTracks(full, "song", 1_000);
-  assert.deepEqual(result.status === "ok" && result.tracks.map(({ duration_ms, explicit }) => ({ duration_ms, explicit })), [
-    { duration_ms: 1000, explicit: true }, { duration_ms: undefined, explicit: undefined },
-    { duration_ms: undefined, explicit: undefined }, { duration_ms: undefined, explicit: undefined },
+  assert.deepEqual(result.status === "ok" && result.tracks.map(({ artist, duration_ms, explicit }) => ({ artist, duration_ms, explicit })), [
+    { artist: "Artist & Guest", duration_ms: 1000, explicit: true }, { artist: "Artist", duration_ms: undefined, explicit: undefined },
+    { artist: "Artist", duration_ms: undefined, explicit: undefined }, { artist: "Artist", duration_ms: undefined, explicit: undefined },
   ]);
 });
 
