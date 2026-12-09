@@ -1,4 +1,5 @@
 import { relayControl } from "../music-bridge.ts";
+import emojis from "./emojis.json" with { type: "json" };
 import { boundedBody, callbackRequest } from "./control.ts";
 import { SNOWFLAKE, type MusicEnv } from "./guild.ts";
 
@@ -37,16 +38,7 @@ export function addLyricsButton(body: CardBody, marker: string, emoji?: string) 
 /** This identity's application emoji ids by icon name. The Euphony icon set is static, so a name maps to one id. */
 export function emojiInventory(env: MusicEnv, identity: number): Record<string, string> {
   const app = env[`MUSIC_BOT_APP_${identity}`];
-  const mapping = env.MUSIC_APPLICATION_EMOJIS ?? "";
-  if (!app || !SNOWFLAKE.test(app) || mapping.length > 8192) return {};
-  try {
-    const inventory = JSON.parse(mapping)?.[app];
-    if (inventory && typeof inventory === "object" && !Array.isArray(inventory)) {
-      return Object.fromEntries(Object.entries(inventory as Record<string, unknown>)
-        .filter((entry): entry is [string, string] => typeof entry[1] === "string" && SNOWFLAKE.test(entry[1])));
-    }
-  } catch { /* use labels */ }
-  return {};
+  return (app && SNOWFLAKE.test(app) ? (emojis as Record<string, Record<string, string>>)[app] : undefined) ?? {};
 }
 
 export function cardEnv(env: MusicEnv, identity: number) {

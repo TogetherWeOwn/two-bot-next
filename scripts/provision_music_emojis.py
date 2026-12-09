@@ -20,12 +20,15 @@ RESPONSE_LIMIT = 1024 * 1024
 # The card's icon set, one static PNG each in assets/music-emojis. The names are the
 # application emoji names, so Discord's name rule (2-32 of A-Za-z0-9_) applies to each.
 ASSETS = (
-    "AddSong", "Artist", "Autoplay", "Browse", "Delete", "LikedSongsAdded", "LoopQueue",
-    "LoopSong", "LoopSongEnabled", "Lyrics", "MyLibrary", "NowPlaying", "PageDown", "PageLeft",
-    "PageRight", "PageUp", "Pause", "Play", "PlayNext", "PlaylistCreateNew", "PlaylistOptions",
-    "Previous", "Private", "Public", "Queue", "Radio", "RadioGTA", "RadioGenres", "RadioLive",
-    "ResetBot", "SeekBack10", "SeekForward30", "Settings", "Shuffle", "SkipNext", "SmartShuffle",
-    "SmartShuffledSong", "Stop", "ToggledOff", "ToggledOn", "TopCharts", "Upgrade",
+    "AddSong", "AddToQueue", "Artist", "Autoplay", "Browse", "Delete", "DeleteQueue",
+    "Disconnect", "History", "HistoryDelete", "Join", "LikedSongs", "LikedSongsAdded",
+    "LoopQueue", "LoopQueueEnabled", "LoopSong", "LoopSongEnabled", "Lyrics", "MyLibrary",
+    "NowPlaying", "PageBottom", "PageDown", "PageLeft", "PageRight", "PageTop", "PageUp",
+    "Pause", "Play", "PlayNext", "Playlist", "PlaylistCreateNew", "PlaylistOptions", "Previous",
+    "Private", "Public", "Queue", "QueueResume", "Radio", "RadioGTA", "RadioGenres",
+    "RadioLive", "ResetBot", "ReverseOrder", "SeekBack10", "SeekForward30", "Settings",
+    "Shuffle", "SkipNext", "SmartShuffle", "SmartShuffleEnabled", "SmartShuffledSong", "Stop",
+    "ToggledOff", "ToggledOn", "TopCharts", "Upgrade",
 )
 
 

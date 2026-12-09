@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-import tomllib
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -70,12 +69,9 @@ class MusicEmojiProvisioningTests(unittest.TestCase):
             data = base64.b64decode(post["image"].split(",", 1)[1], validate=True)
             self.assertEqual(data, (assets / f"{post['name']}.png").read_bytes())
 
-    def test_committed_map_has_every_icon_for_each_application_within_the_variable_limit(self):
-        config = Path(__file__).resolve().parents[2] / "wrangler" / "music.wrangler.toml"
-        raw = tomllib.loads(config.read_text(encoding="utf-8"))["env"]["production"]["vars"]["MUSIC_APPLICATION_EMOJIS"]
-        # Cloudflare caps one variable at 5 KB.
-        self.assertLessEqual(len(raw.encode()), 5000)
-        inventories = json.loads(raw)
+    def test_committed_map_has_every_icon_for_each_application(self):
+        bundled = Path(__file__).resolve().parents[2] / "wrangler" / "src" / "music" / "emojis.json"
+        inventories = json.loads(bundled.read_text(encoding="utf-8"))
         self.assertEqual(len(inventories), 3)
         for application, inventory in inventories.items():
             self.assertTrue(emojis.snowflake(application))
