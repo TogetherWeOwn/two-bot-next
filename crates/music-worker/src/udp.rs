@@ -115,10 +115,11 @@ impl VoiceUdp {
         let media = datagram != self.ssrc.to_be_bytes()
             && decode_response(datagram, self.ssrc).is_err()
             && !receiver_report(datagram);
-        if media {
-            let rtcp = matches!(datagram, [_, 200..=207, ..]);
-            CADENCE.add(Metric::IngressRtcp, u64::from(rtcp));
-            CADENCE.add(Metric::IngressFull, u64::from(size == CONTROL));
+        if let (true, [first, kind @ 200..=207, ..]) = (media, datagram) {
+            CADENCE.add(Metric::IngressRtcp, 1);
+            CADENCE.set(Metric::IngressFirst, u64::from(*first));
+            CADENCE.set(Metric::IngressType, u64::from(*kind));
+            CADENCE.set(Metric::IngressLen, size as u64);
         }
         Ok(media.then(|| rtp_ssrc(datagram).unwrap_or(0)))
     }

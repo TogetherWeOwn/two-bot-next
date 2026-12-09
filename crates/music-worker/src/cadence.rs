@@ -36,7 +36,8 @@ metrics! {
     VoiceResumes "voice_resumes", UdpDiscoveries "udp_discoveries",
     DaveTransitions "dave_transitions", DaveResets "dave_resets",
     IdleTicks "idle_ticks", ClockResets "clock_resets",
-    IngressRtcp "ingress_rtcp", IngressFull "ingress_full",
+    IngressRtcp "ingress_rtcp", IngressFirst "ingress_first", IngressType "ingress_type",
+    IngressLen "ingress_len",
 }
 
 fn micros(duration: Duration) -> u64 {
@@ -102,6 +103,10 @@ impl Cadence {
 
     pub fn add(&self, metric: Metric, by: u64) {
         self.values[metric as usize].fetch_add(by, Relaxed);
+    }
+
+    pub fn set(&self, metric: Metric, value: u64) {
+        self.values[metric as usize].store(value, Relaxed);
     }
 
     pub fn get(&self, metric: Metric) -> u64 {
