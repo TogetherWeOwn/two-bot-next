@@ -30,6 +30,14 @@ pub enum Status {
     Stopped,
 }
 
+/// Euphony's "Small Album Art Size": the cover as a thumbnail beside the title, or full width above it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArtSize {
+    #[default]
+    Small,
+    Large,
+}
+
 /// Whether the card takes its accent colour from the cover. The guild's choice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -128,6 +136,7 @@ pub struct Card<'a> {
     pub revision: u64,
     pub status: Status,
     pub accent: Accent,
+    pub art_size: ArtSize,
     pub track: Option<Track<'a>>,
     pub position: Duration,
     /// The session is over: show what can be done next instead of a player.
@@ -196,14 +205,17 @@ pub fn render(card: &Card) -> Rendered {
             art_contract_failure,
         );
     }
-    let details = text(&player_text(card, track));
-    let mut parts = vec![
-        match image {
-            Some(url) => section(vec![details], url),
-            None => details,
-        },
-        json!({"type": 14}),
-    ];
+    let (heading, tag) = player_text(card, track);
+    let mut parts = match (image, card.art_size) {
+        (Some(url), ArtSize::Large) => vec![
+            text(&tag),
+            json!({"type": 12, "items": [{"media": {"url": url}}]}),
+            text(&heading),
+        ],
+        (Some(url), ArtSize::Small) => vec![section(vec![text(&format!("{heading}\n{tag}"))], url)],
+        (None, _) => vec![text(&format!("{heading}\n{tag}"))],
+    };
+    parts.push(json!({"type": 14}));
     parts.extend(controls(card, track));
     if let (Some(at), Status::Paused) = (card.leaves_at, card.status) {
         parts.push(text(&format!("-# Disconnects <t:{at}:R>")));
@@ -309,7 +321,8 @@ fn render_queue(
         json!({"type": 14}),
     ];
     if first && !played {
-        let details = text(&player_text(card, track));
+        let (heading, tag) = player_text(card, track);
+        let details = text(&format!("{heading}\n{tag}"));
         parts.push(match cover {
             Some(url) => section(vec![details], url),
             None => details,
@@ -346,8 +359,8 @@ fn cover_accent(raw: &str) -> Option<u32> {
         .flatten()
 }
 
-/// The heading, artists, time and where the song came from, as one Text Display.
-fn player_text(card: &Card, track: &Track) -> String {
+/// The title block (title, artists, time), and the `01・@member` line shown under or above it.
+fn player_text(card: &Card, track: &Track) -> (String, String) {
     let total = format_duration(track.duration);
     let time = match card.status {
         Status::Paused if matches!(card.view, View::Player) => format!(
@@ -380,13 +393,13 @@ fn player_text(card: &Card, track: &Track) -> String {
         heading,
         short(track.artists, LINE_CHARS),
         format!("-# {time}"),
-        format!("-# {tag}"),
     ];
-    lines
+    let heading = lines
         .into_iter()
         .filter(|line| !line.trim().is_empty())
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    (heading, format!("-# {tag}"))
 }
 
 pub fn requester_tag(position: u64, member: Option<u64>) -> String {

@@ -5,6 +5,7 @@ import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 import { validInteractionToken } from "./discord-ids.ts";
 import type { FollowupOutcome } from "./discord-followups.ts";
 import { type QueueComponents, queueSelection } from "./history.ts";
+import { settingsResponse } from "./settings.ts";
 
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
 const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|queue_first|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|add_song|lyrics|browse|settings|playlists|toggle_247|unavailable|restore|autoplay|join)$/;
@@ -34,7 +35,6 @@ const INFO: Record<string, string> = {
   add_song: "Use `/music add song` to save the current song to a playlist.",
   toggle_247: "Server staff turn 24/7 mode on or off with `/music 247`.",
   browse: "Find a song with `/music play`: start typing a title or artist.",
-  settings: "Server staff set autoplay, 24/7 and the card colour with `/music autoplay`, `/music 247` and `/music accent`.",
 };
 // Discord invalidates an interaction not ACKed within 3 s; leave room for the response itself.
 const READ_MS = 2_000;
@@ -135,7 +135,11 @@ export async function interaction(
   if (payload.type === 1) return Response.json({ type: 1 });
   const token: unknown = payload.token;
   if (!validInteractionToken(token)) return new Response(null, { status: 400 });
-  const pressed = press(payload, identity, env.MUSIC_GUILD_ID, (Number(timestamp) + SKEW_S) * 1000);
+  const unavailable = () => Response.json({ type: 4, data: { content: UNAVAILABLE, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
+  const until = (Number(timestamp) + SKEW_S) * 1000;
+  const panel = await settingsResponse(payload, env, identity, until).catch(unavailable);
+  if (panel) return panel;
+  const pressed = press(payload, identity, env.MUSIC_GUILD_ID, until);
   const refusal = (text: string, reason = "refused") => {
     console.warn(JSON.stringify({ event: "music_interaction_refused", request_id: requestId, reason }));
     return text;
@@ -159,6 +163,7 @@ export async function interaction(
     })());
     return Response.json({ type: 5, data: { flags: EPHEMERAL } });
   }
+  if (control(pressed.customId)?.action === "settings") return await settingsResponse(payload, env, identity, until, true).catch(unavailable) ?? unavailable();
   const pointer = INFO[control(pressed.customId)?.action ?? ""];
   if (pointer) return Response.json({ type: 4, data: { content: pointer, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   ctx.waitUntil((async () => {

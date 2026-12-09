@@ -1,6 +1,6 @@
 import { Container } from "@cloudflare/containers";
 import { MUSIC_HOST } from "../music-bridge.ts";
-import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
+import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
 import { control, type Press, type PressResult } from "./interactions.ts";
 import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
 import { lyricsEnabled } from "./lyrics.ts";
@@ -29,6 +29,11 @@ const START_RETRY_RESERVE_MS = 3_000;
 const START_RETRY_MIN_MS = 10_000;
 
 type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true | "saturation" };
+/** The server's card settings, as music-worker reads them from its env and heartbeat headers. */
+type CardLook = { accent: "cover" | "off"; art: "small" | "large" };
+const DEFAULT_LOOK: CardLook = { accent: "cover", art: "small" };
+const cardLook = (guild: { settings(): Promise<MusicSettings> }): Promise<CardLook | undefined> => guild.settings()
+  .then(({ accent, small_art }) => ({ accent, art: small_art ? "small" as const : "large" as const }), () => undefined);
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
 type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string; play_next?: true; requested_at_ms?: number;
   live?: LiveHint };
@@ -51,7 +56,7 @@ async function containerRequest(request: Request, env: MusicEnv, ctx: { containe
   if (pathname.startsWith("/autoplay")) return bot.confirmAutoplay(Number(raw), key, request);
   const beat = await bot.heartbeat(Number(raw), key, request.headers.get("x-music-card") === "1");
   return new Response(null, { status: beat ? 204 : 409,
-    headers: typeof beat === "string" ? { "x-music-card-accent": beat } : {} });
+    headers: typeof beat === "object" ? { "x-music-card-accent": beat.accent, "x-music-card-art": beat.art } : {} });
 }
 
 /**
@@ -116,9 +121,7 @@ export class MusicBot extends Container<MusicEnv> {
     const token = bot.env[`MUSIC_BOT_TOKEN_${session.identity}`];
     if (!token || !SNOWFLAKE.test(session.guild) || !SNOWFLAKE.test(session.channel)) throw RangeError("invalid session");
     const card = session.qualification ? undefined : cardEnv(bot.env, session.identity);
-    const accent = card
-      ? await bot.env.GUILD_MUSIC.getByName(session.guild).settings().then((settings) => settings.accent, () => "cover" as const)
-      : "cover";
+    const look = card ? await cardLook(bot.env.GUILD_MUSIC.getByName(session.guild)) ?? DEFAULT_LOOK : DEFAULT_LOOK;
     const nntune: Record<string, string> = session.qualification ? {} : nntuneContainerEnv(bot.env);
     const app = bot.env[`MUSIC_BOT_APP_${session.identity}`];
     if (nntune.NNTUNE_API_KEY && app && SNOWFLAKE.test(app)) {
@@ -146,7 +149,7 @@ export class MusicBot extends Container<MusicEnv> {
         abort: AbortSignal.timeout(QUALIFICATION_START_MS),
       } } : {}),
       startOptions: { envVars: {
-        ...(card ? { ...card, MUSIC_CARD_ACCENT: accent } : {}),
+        ...(card ? { ...card, MUSIC_CARD_ACCENT: look.accent, MUSIC_CARD_ART: look.art } : {}),
         ...(!session.qualification && hasListenBrainzToken(bot.env) ? { MUSIC_SCROBBLE: "1" } : {}),
         ...(!session.qualification && bot.env.MUSIC_HISTORY === "1" ? { MUSIC_HISTORY: "1" } : {}),
         MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,
@@ -343,7 +346,7 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   /** Renews the guild lease and the inactivity timer, or stops a container whose lease is gone. */
-  async heartbeat(epoch: number, key: string, accent = false): Promise<boolean | "cover" | "off"> {
+  async heartbeat(epoch: number, key: string, card = false): Promise<boolean | CardLook> {
     const session = await MusicBot.#session(this);
     // A beat from an earlier process, or a forged key, never touches the current one.
     if (session?.epoch !== epoch || session.key !== key) return false;
@@ -353,7 +356,7 @@ export class MusicBot extends Container<MusicEnv> {
     if (session.phase === "running" && await guild.renew(session.identity, epoch)) {
       // A replacement may have launched during the await; its timer is its own.
       if ((await MusicBot.#session(this))?.key === key) this.renewActivityTimeout();
-      return accent && session.cardMarker ? await guild.settings().then((settings) => settings.accent, () => true as const) : true;
+      return card && session.cardMarker ? await cardLook(guild) ?? true : true;
     }
     // Only if this launch is still the current one after the await.
     if ((await MusicBot.#session(this))?.key === key) await this.destroy();

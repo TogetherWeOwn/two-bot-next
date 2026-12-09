@@ -1457,10 +1457,8 @@ pub async fn serve(
                 if response.status() != StatusCode::NO_CONTENT {
                     return;
                 }
-                if let (Some(cards), Some(accent)) =
-                    (&cards, response.headers().get("x-music-card-accent"))
-                {
-                    cards.refresh_accent(accent);
+                if let Some(cards) = &cards {
+                    cards.refresh_look(response.headers());
                 }
             }
         };

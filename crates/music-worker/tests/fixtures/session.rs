@@ -1167,7 +1167,7 @@ fn card_view_distinguishes_idle_playing_paused_and_stopped() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn card_retry_uses_the_latest_accent_and_stops_on_refusal() {
+async fn card_retry_uses_the_latest_look_and_stops_on_refusal() {
     use std::{cell::RefCell, future::ready};
 
     let config = CardConfig::from_env(&|key| match key {
@@ -1200,12 +1200,12 @@ async fn card_retry_uses_the_latest_accent_and_stops_on_refusal() {
             sent.push((body, now.elapsed()));
             let outcome = match sent.len() {
                 1 => {
-                    config.refresh_accent(&HeaderValue::from_static("off"));
-                    config.refresh_accent(&HeaderValue::from_static("unknown"));
+                    config.refresh_look(&look("off", "large"));
+                    config.refresh_look(&look("unknown", "unknown"));
                     Delivery::Backoff(delay)
                 }
                 2 => {
-                    config.refresh_accent(&HeaderValue::from_static("cover"));
+                    config.refresh_look(&look("cover", "small"));
                     Delivery::Delivered
                 }
                 3 => Delivery::End,
@@ -1226,6 +1226,26 @@ async fn card_retry_uses_the_latest_accent_and_stops_on_refusal() {
     assert_eq!(accent(0), &json!(0x9090D0));
     assert_ne!(accent(1), accent(0));
     assert_eq!(accent(2), accent(0));
+    let layout = |index: usize| {
+        let parts = sent[index].0["body"]["components"][0]["components"]
+            .as_array()
+            .unwrap();
+        parts
+            .iter()
+            .map(|part| part["type"].as_u64().unwrap())
+            .take(3)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(layout(0), [9, 14, 1]);
+    assert_eq!(layout(1), [10, 12, 10]);
+    assert_eq!(layout(2), layout(0));
+}
+
+fn look(accent: &'static str, art: &'static str) -> axum::http::HeaderMap {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-music-card-accent", HeaderValue::from_static(accent));
+    headers.insert("x-music-card-art", HeaderValue::from_static(art));
+    headers
 }
 
 #[tokio::test(start_paused = true)]

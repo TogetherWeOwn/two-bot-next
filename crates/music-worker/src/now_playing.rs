@@ -9,11 +9,12 @@ use std::{
     time::Duration,
 };
 
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use futures_util::future::join_all;
 use music_core::{
     card::{
-        self, render, Accent, Art, Card, Placeholder, Row, Source, Status, Track, View as CardView,
+        self, render, Accent, Art, ArtSize, Card, Placeholder, Row, Source, Status, Track,
+        View as CardView,
     },
     card_message::retry_create,
     queue::{LiveHint, LoopMode, Track as Queued},
@@ -26,7 +27,15 @@ pub struct CardConfig {
     marker: String,
     placeholder: Option<Placeholder>,
     cover: AtomicBool,
+    large_art: AtomicBool,
     assets: HashMap<String, String>,
+}
+
+/// The server's card settings; the card is edited as soon as one changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Look {
+    accent: Accent,
+    art_size: ArtSize,
 }
 
 impl CardConfig {
@@ -44,10 +53,12 @@ impl CardConfig {
             .and_then(|inventory| serde_json::from_str(&inventory).ok())
             .unwrap_or_default();
         let cover = AtomicBool::new(env("MUSIC_CARD_ACCENT").as_deref() != Some("off"));
+        let large_art = AtomicBool::new(env("MUSIC_CARD_ART").as_deref() == Some("large"));
         Some(Arc::new(Self {
             marker,
             placeholder,
             cover,
+            large_art,
             assets,
         }))
     }
@@ -58,19 +69,31 @@ impl CardConfig {
         (id.to_string() == *raw).then_some(id)
     }
 
-    pub fn refresh_accent(&self, accent: &HeaderValue) {
-        match accent.as_bytes() {
-            b"cover" => self.cover.store(true, Ordering::Relaxed),
-            b"off" => self.cover.store(false, Ordering::Relaxed),
+    /// The heartbeat answer's settings; an absent or unknown value keeps the current one.
+    pub fn refresh_look(&self, headers: &HeaderMap) {
+        let value = |name| headers.get(name).map(|value| value.as_bytes());
+        match value("x-music-card-accent") {
+            Some(b"cover") => self.cover.store(true, Ordering::Relaxed),
+            Some(b"off") => self.cover.store(false, Ordering::Relaxed),
+            _ => {}
+        }
+        match value("x-music-card-art") {
+            Some(b"small") => self.large_art.store(false, Ordering::Relaxed),
+            Some(b"large") => self.large_art.store(true, Ordering::Relaxed),
             _ => {}
         }
     }
 
-    fn accent(&self) -> Accent {
-        if self.cover.load(Ordering::Relaxed) {
-            Accent::Cover
-        } else {
-            Accent::Off
+    fn look(&self) -> Look {
+        Look {
+            accent: match self.cover.load(Ordering::Relaxed) {
+                true => Accent::Cover,
+                false => Accent::Off,
+            },
+            art_size: match self.large_art.load(Ordering::Relaxed) {
+                true => ArtSize::Large,
+                false => ArtSize::Small,
+            },
         }
     }
 }
@@ -139,7 +162,7 @@ fn payload(
     config: &CardConfig,
     view: &View,
     metadata: &HashMap<String, Result<Value, Error>>,
-    accent: Accent,
+    look: Look,
     rev: u64,
     refused: bool,
 ) -> Value {
@@ -217,7 +240,8 @@ fn payload(
         marker: &config.marker,
         revision: rev,
         status: view.status,
-        accent,
+        accent: look.accent,
+        art_size: look.art_size,
         track,
         position: view.position,
         ended,
@@ -335,13 +359,13 @@ const VIEW_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 struct PostedCard {
     view: View,
-    accent: Accent,
+    look: Look,
     queue_edit_at: Instant,
 }
 
 impl PostedCard {
-    fn needs_prompt_edit(&self, view: &View, accent: Accent) -> bool {
-        view.terminal || !view.same_playback(&self.view) || accent != self.accent
+    fn needs_prompt_edit(&self, view: &View, look: Look) -> bool {
+        view.terminal || !view.same_playback(&self.view) || look != self.look
     }
 }
 
@@ -380,7 +404,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
             if let Some(last) = posted.as_ref().filter(|last| {
                 !retry_delivery
                     && now < last.queue_edit_at
-                    && !last.needs_prompt_edit(&current, config.accent())
+                    && !last.needs_prompt_edit(&current, config.look())
             }) {
                 sleep_until(last.queue_edit_at.min(now + VIEW_POLL_INTERVAL)).await;
                 continue;
@@ -418,11 +442,11 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 continue;
             }
             current = latest;
-            let accent = config.accent();
+            let look = config.look();
             let now = Instant::now();
             if retry_delivery
                 || posted.as_ref().is_none_or(|last| {
-                    last.needs_prompt_edit(&current, accent)
+                    last.needs_prompt_edit(&current, look)
                         || (now >= last.queue_edit_at
                             && (current.upcoming != last.view.upcoming
                                 // Only the queue view shows how many songs wait.
@@ -434,7 +458,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 revision += 1;
                 let now = now.into_std();
                 let create = posted.is_none() && retry_create(Some(*first.get_or_insert(now)), now);
-                let mut update = payload(&config, &current, &metadata, accent, revision, refused);
+                let mut update = payload(&config, &current, &metadata, look, revision, refused);
                 // Only the refusal notice creates a card for a terminal view.
                 update["create"] = json!(create && (!current.terminal || refused));
                 let delivery = send(update, revision, current.play).await;
@@ -453,7 +477,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
                     Delivery::Delivered => {
                         posted = Some(PostedCard {
                             view: current,
-                            accent,
+                            look,
                             queue_edit_at: Instant::now() + QUEUE_EDIT_INTERVAL,
                         });
                         metadata_changed = false;
@@ -817,7 +841,18 @@ mod edit_budget_tests {
         view.upcoming_live = vec![Some(hint("Later"))];
         view.queue_page = Some((1, 1));
         let card = |view: &View| {
-            payload(&config, view, &HashMap::new(), Accent::Off, 1, false)["body"].to_string()
+            payload(
+                &config,
+                view,
+                &HashMap::new(),
+                Look {
+                    accent: Accent::Off,
+                    art_size: ArtSize::Small,
+                },
+                1,
+                false,
+            )["body"]
+                .to_string()
         };
         let queue = card(&view);
         assert!(
