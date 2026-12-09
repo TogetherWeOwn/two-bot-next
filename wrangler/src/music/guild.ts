@@ -219,8 +219,6 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   protected readonly sql = this.ctx.storage.sql;
   readonly #cardWrites = new Set<string>();
   readonly #lyricViews = new Set<string>();
-  // Live plays still in flight, per member. Each holds one of the day's plays, so overlapping requests cannot both take the last.
-  readonly #livePending = new Map<string, number>();
   readonly #scrobbler: Scrobbler;
   #historyTail: Promise<unknown> = Promise.resolve();
   #switchWriters = 0;
@@ -245,8 +243,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       "CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, autoplay INTEGER NOT NULL, accent TEXT NOT NULL)",
       "INSERT OR IGNORE INTO settings (id, autoplay, accent) VALUES (1, 0, 'state')",
       "CREATE TABLE IF NOT EXISTS autoplay_turn (id INTEGER PRIMARY KEY, identity INTEGER NOT NULL, epoch INTEGER NOT NULL, attempt TEXT NOT NULL, expires INTEGER NOT NULL)",
-      // Live plays started per UTC day and member; earlier days are ignored and cleared on the next counted play.
-      "CREATE TABLE IF NOT EXISTS live_plays (day INTEGER NOT NULL, member TEXT NOT NULL, used INTEGER NOT NULL, PRIMARY KEY (day, member))",
+      // The retired daily live-play count.
+      "DROP TABLE IF EXISTS live_plays",
       `CREATE TABLE IF NOT EXISTS resume (identity INTEGER NOT NULL, epoch INTEGER NOT NULL, channel TEXT NOT NULL, state TEXT,
         saved INTEGER NOT NULL, interrupted INTEGER, ended INTEGER, due INTEGER, restored INTEGER, PRIMARY KEY (identity, epoch))`,
     ]) this.sql.exec(ddl);
@@ -796,46 +794,31 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return occupied === pool;
   }
 
-  #liveUsed(member: string): number {
-    return this.#rows<{ used: number }>("SELECT used FROM live_plays WHERE day = ? AND member = ?", Math.floor(Date.now() / DAY), member)[0]?.used ?? 0;
-  }
-
-  #countLive(member: string) {
-    const day = Math.floor(Date.now() / DAY);
-    this.sql.exec("DELETE FROM live_plays WHERE day < ?", day);
-    this.sql.exec("INSERT INTO live_plays (day, member, used) VALUES (?, ?, 1) ON CONFLICT (day, member) DO UPDATE SET used = used + 1", day, member);
-  }
-
   async #play(body: Uint8Array): Promise<Response> {
     const headers = { "cache-control": "no-store" };
     const reply = (status: number) => new Response(null, { status, headers });
     let data;
     try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)); }
     catch { return reply(400); }
+    // A bot from before the cap was removed still sends live_limit; it is accepted and ignored.
     const { guild_id: guild, channel_id: channel, member_id: member, recording_mbid: recording, expires_at_ms: expires,
-      play_next = false, live = false, live_limit, requested_at_ms, ...extra } = data ?? {};
+      play_next = false, live = false, live_limit: _retiredLimit, requested_at_ms, ...extra } = data ?? {};
     if (typeof guild !== "string" || guild !== this.env.MUSIC_GUILD_ID || !SNOWFLAKE.test(guild)
       || typeof channel !== "string" || !SNOWFLAKE.test(channel) || typeof member !== "string" || !SNOWFLAKE.test(member)
       || typeof recording !== "string" || !RECORDING.test(recording)
       || typeof play_next !== "boolean" || typeof live !== "boolean" || Object.keys(extra).length
-      || (live_limit !== undefined && (!live || !Number.isSafeInteger(live_limit) || live_limit < 0 || live_limit > 1_000))
       || (requested_at_ms !== undefined && (!Number.isSafeInteger(requested_at_ms) || requested_at_ms < Number(DISCORD_EPOCH)
         || requested_at_ms > Date.now() + 5_000))
       || !Number.isSafeInteger(expires) || expires > Date.now() + PLAY_WINDOW_MS) return reply(400);
     if (expires <= Date.now()) return reply(408);
     const pool = poolSize(this.env);
     if (!pool || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
-    let holding = false;
     try {
       let duration: number | undefined;
       let fetching: LiveHint | undefined;
       if (live) {
-        // NNTune charges the request, so a full pool or a spent day is answered before it is made.
+        // NNTune charges the request, so a full pool is answered before it is made.
         if (this.#poolFull(pool, channel)) return Response.json({ kind: "pool_busy" }, { headers });
-        const pending = this.#livePending.get(member) ?? 0;
-        if (live_limit !== undefined && this.#liveUsed(member) + pending >= live_limit) return Response.json({ kind: "live_limit" }, { headers });
-        this.#livePending.set(member, pending + 1);
-        holding = true;
         // The relay strips 4xx bodies, so a miss or a spent allowance answers as 200 kinds.
         const answer = await requestLive(this.env, recording, Math.min(LIVE_REQUEST_TIMEOUT_MS, expires - Date.now()));
         if (!("track" in answer)) {
@@ -864,19 +847,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       if (!slot) return reply(409);
       const result = await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration,
         Math.min(expires, slot.expires!), play_next, requested_at_ms, fetching);
-      if (result === 204 && fetching) {
-        this.#countLive(member);
-        return Response.json({ kind: "live_started" }, { headers });
-      }
+      if (result === 204 && fetching) return Response.json({ kind: "live_started" }, { headers });
       return result === "already_queued" ? Response.json({ kind: result }, { headers }) : reply(result);
     } catch { return reply(503); }
-    finally {
-      if (holding) {
-        const others = this.#livePending.get(member)! - 1;
-        if (others) this.#livePending.set(member, others);
-        else this.#livePending.delete(member);
-      }
-    }
   }
 
   async #command(body: Uint8Array): Promise<Response> {

@@ -64,9 +64,6 @@ pub const POLL_SECONDS: u64 = 15;
 /// the layer after expiry. A stale incident lever must not rule forever.
 pub const MAX_OPS_STALENESS: Duration = Duration::from_secs(300);
 
-/// Live plays one member may start per UTC day when the hot setting has no row.
-pub const MUSIC_LIVE_DAILY_LIMIT_DEFAULT: u32 = 10;
-
 /// Prefix test, kept alongside the exact-name table (legacy
 /// `ENV_ONLY_KEY_PREFIXES`): the next gate added inside the `TWO_INTERNAL_*`
 /// namespace is refused without anyone having to remember this file.
@@ -276,7 +273,6 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
     ("TWO_COMMUNITY_CORRECTION_CYCLES", SettingClass::Hot),
     ("TWO_PRESENCE_PROBE", SettingClass::Hot),
     ("TWO_INACTIVITY_DAYS", SettingClass::Hot),
-    ("TWO_MUSIC_LIVE_DAILY_LIMIT", SettingClass::Hot),
     ("TWO_ONBOARDING_DRY_RUN", SettingClass::Hot),
     ("TWO_SELF_ROLE_DRY_RUN", SettingClass::Hot),
     ("TWO_REDIRECT_FALLBACK_CODE", SettingClass::Hot),
@@ -330,7 +326,6 @@ pub const HOT_WIRED: &[&str] = &[
     "TWO_COMMUNITY_CORRECTION_CYCLES",
     "TWO_PRESENCE_PROBE",
     "TWO_INACTIVITY_DAYS",
-    "TWO_MUSIC_LIVE_DAILY_LIMIT",
 ];
 
 /// The catalogue class for `key`, or `None` for a name this file has never
@@ -1241,7 +1236,6 @@ mod tests {
         "TWO_COMMUNITY_TEST_ACTOR_IDS",
         "TWO_COMMUNITY_WELCOME_CHANNEL_IDS",
         "TWO_INACTIVITY_DAYS",
-        "TWO_MUSIC_LIVE_DAILY_LIMIT",
         "TWO_JOIN_RISK_THRESHOLD",
         "TWO_JOIN_RISK_WINDOW_SECONDS",
         "TWO_ONBOARDING_DRY_RUN",
@@ -1372,7 +1366,7 @@ mod tests {
             assert_eq!(classify_key(key), Some(SettingClass::EnvOnly), "{key}");
         }
         let expected_total = EXPECTED_HOT.len() + EXPECTED_COLD.len() + EXPECTED_ENV_ONLY.len();
-        assert_eq!(expected_total, 149, "tripwire lists must stay complete");
+        assert_eq!(expected_total, 148, "tripwire lists must stay complete");
         assert_eq!(
             SETTING_CLASSES.len(),
             expected_total,
@@ -1414,7 +1408,7 @@ mod tests {
 
     #[test]
     fn hot_wired_is_a_hot_subset() {
-        assert_eq!(HOT_WIRED.len(), 40);
+        assert_eq!(HOT_WIRED.len(), 39);
         for key in HOT_WIRED {
             assert_eq!(classify_key(key), Some(SettingClass::Hot), "{key}");
         }

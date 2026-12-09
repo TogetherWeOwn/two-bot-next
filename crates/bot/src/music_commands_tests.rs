@@ -1139,10 +1139,10 @@ async fn boot_wires_music_only_with_the_gate_and_a_lowercase_key() {
         ("TWO_MUSIC_ENABLED", "1"),
         ("MUSIC_CONTROL_HMAC", key.as_str()),
     ]);
-    assert!(from_vars(10, "token".into(), music_only(), None, ten(), &on).is_some());
+    assert!(from_vars(10, "token".into(), music_only(), None, &on).is_some());
     for (gate, key) in [("0", key.as_str()), ("1", upper.as_str())] {
         let vars = HashMap::from([("TWO_MUSIC_ENABLED", gate), ("MUSIC_CONTROL_HMAC", key)]);
-        assert!(from_vars(10, "token".into(), music_only(), None, ten(), &vars).is_none());
+        assert!(from_vars(10, "token".into(), music_only(), None, &vars).is_none());
     }
 }
 
@@ -2007,7 +2007,6 @@ async fn live_plays_sign_the_live_flag_and_decode_the_worker_kinds() {
         ("live_started", Reply::LiveStarted),
         ("not_available", Reply::NotAvailable),
         ("request_limit", Reply::RequestLimit),
-        ("live_limit", Reply::LiveLimit),
     ] {
         let (music, served) = serve("200 OK", format!(r#"{{"kind":"{kind}"}}"#)).await;
         let live = Control::LivePlay(MBID.to_uppercase(), true);
@@ -2015,15 +2014,14 @@ async fn live_plays_sign_the_live_flag_and_decode_the_worker_kinds() {
         let wire = served.await.unwrap();
         let body: Json = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["live"], true);
-        assert_eq!(body["live_limit"], 10);
+        assert!(
+            body.get("live_limit").is_none(),
+            "the Worker keeps no daily cap"
+        );
         assert_eq!(body["play_next"], true);
         assert_eq!(body["recording_mbid"], MBID);
         assert_eq!(body["requested_at_ms"], 1_800_000_000_000u64);
     }
-}
-
-fn ten() -> LiveLimit {
-    Arc::new(|_| 10)
 }
 
 fn recording(n: u8) -> String {
@@ -2111,40 +2109,9 @@ async fn pressing_a_pick_plays_it_live_for_its_member_only() {
 }
 
 #[tokio::test]
-async fn the_daily_limit_goes_to_the_worker_which_keeps_the_count() {
-    let at = Invocation {
-        member_id: 30,
-        ..Invocation::default()
-    };
-    let (mut music, served) = serve("200 OK", r#"{"kind":"live_limit"}"#.to_owned()).await;
-    music.live_limit = Arc::new(|_| 5_000);
-    let play = Control::LivePlay(MBID.into(), false);
-    assert_eq!(music.control(at, play).await, Ok(Reply::LiveLimit));
-    let wire = served.await.unwrap();
-    let body: Json = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(body["live_limit"], 1_000, "the Worker's ceiling");
-}
-
-#[tokio::test]
 async fn a_live_play_the_worker_cannot_start_tells_the_member_to_try_again() {
     // The Worker answers 503 when NNTune answers 5xx or times out.
     let (music, _) = serve("503 Service Unavailable", String::new()).await;
     let at = Invocation::default();
     assert_eq!(live_play(&music, at, MBID, false).await, LIVE_UNAVAILABLE);
-}
-
-#[test]
-fn the_daily_limit_reads_the_hot_setting_and_defaults_to_ten() {
-    use two_bot_core::settings::{live_channel, SettingRow, SettingsSnapshot};
-    let (mut writer, live) = live_channel();
-    writer.publish(&SettingsSnapshot {
-        revision: 1,
-        rows: vec![SettingRow {
-            guild_id: "10".into(),
-            key: LIVE_DAILY_LIMIT_KEY.into(),
-            value: json!(3),
-            version: 1,
-        }],
-    });
-    assert_eq!(live_daily_limit(Some(&live), 10), 3);
 }

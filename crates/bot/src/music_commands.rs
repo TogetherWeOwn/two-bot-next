@@ -43,7 +43,6 @@ use two_bot_core::commands::{
 };
 use two_bot_core::custom_commands::escape_inspect_text as escape;
 use two_bot_core::message_safety::{text_len, truncate, EMBED_TITLE_LIMIT};
-use two_bot_core::settings::{to_env_string, LiveSettings, MUSIC_LIVE_DAILY_LIMIT_DEFAULT};
 use two_bot_core::Secret;
 use two_bot_cutover::music_history;
 use two_bot_cutover::music_member::{self, MusicWrite, PlaylistWrite};
@@ -67,10 +66,6 @@ const PLAY_ALREADY_QUEUED: &[u8] = br#"{"kind":"already_queued"}"#;
 const PLAY_LIVE_STARTED: &[u8] = br#"{"kind":"live_started"}"#;
 const PLAY_NOT_AVAILABLE: &[u8] = br#"{"kind":"not_available"}"#;
 const PLAY_REQUEST_LIMIT: &[u8] = br#"{"kind":"request_limit"}"#;
-const PLAY_LIVE_LIMIT: &[u8] = br#"{"kind":"live_limit"}"#;
-/// The most daily live plays the Worker accepts in a request.
-const LIVE_LIMIT_MAX: u32 = 1_000;
-const LIVE_DAILY_LIMIT_KEY: &str = "TWO_MUSIC_LIVE_DAILY_LIMIT";
 /// Button `custom_id` of a pick: `twmp:<member>:<n|p>:<recording>`.
 const PICK_PREFIX: &str = "twmp:";
 const PICKS: usize = 3;
@@ -175,8 +170,6 @@ pub enum Reply {
     NotAvailable,
     /// NNTune's allowance for live requests is used up.
     RequestLimit,
-    /// The member has started their live plays for the UTC day.
-    LiveLimit,
     NowPlaying(Option<Song>),
     Timestamp(Option<PlaybackTime>),
     Queue {
@@ -349,24 +342,11 @@ pub struct SignedMusic {
     key: Secret<[u8; 32]>,
     client: Client<HttpConnector, Full<Bytes>>,
     member_store: Option<PgPool>,
-    live_limit: LiveLimit,
     seen: Mutex<HashMap<String, Song>>,
 }
 
 /// Songs remembered from searches; the map starts over when it fills.
 const SEEN_MAX: usize = 512;
-
-/// The per-member daily live-play limit for a guild, read on every play.
-pub type LiveLimit = Arc<dyn Fn(u64) -> u32 + Send + Sync>;
-
-/// The hot setting's value for `guild`, or the default when it is absent or unreadable.
-#[must_use]
-pub fn live_daily_limit(live: Option<&LiveSettings>, guild: u64) -> u32 {
-    live.and_then(|live| live.get(&guild.to_string(), LIVE_DAILY_LIMIT_KEY))
-        .and_then(|value| to_env_string(&value))
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(MUSIC_LIVE_DAILY_LIMIT_DEFAULT)
-}
 
 impl SignedMusic {
     /// Signs to the one host two-bot's Worker forwards to the music binding,
@@ -388,7 +368,6 @@ impl SignedMusic {
                 .retry_canceled_requests(false)
                 .build_http(),
             member_store: None,
-            live_limit: Arc::new(|_| MUSIC_LIVE_DAILY_LIMIT_DEFAULT),
             seen: Mutex::default(),
         })
     }
@@ -740,8 +719,6 @@ impl MusicControl for SignedMusic {
                 Control::LivePlay(recording, next) => {
                     body["recording_mbid"] = recording.to_ascii_lowercase().into();
                     body["live"] = true.into();
-                    // The Worker keeps each member's day count, so a restart does not refund it.
-                    body["live_limit"] = (self.live_limit)(at.guild_id).min(LIVE_LIMIT_MAX).into();
                     if let Some(requested_at_ms) = at.requested_at_ms {
                         body["requested_at_ms"] = requested_at_ms.into();
                     }
@@ -847,7 +824,6 @@ impl MusicControl for SignedMusic {
                             PLAY_POOL_BUSY,
                             PLAY_ALREADY_QUEUED,
                             PLAY_LIVE_STARTED,
-                            PLAY_LIVE_LIMIT,
                             PLAY_NOT_AVAILABLE,
                             PLAY_REQUEST_LIMIT,
                         ]
@@ -864,7 +840,6 @@ impl MusicControl for SignedMusic {
                             PLAY_POOL_BUSY => Ok(Reply::PoolBusy),
                             PLAY_ALREADY_QUEUED => Ok(Reply::AlreadyQueued),
                             PLAY_LIVE_STARTED => Ok(Reply::LiveStarted),
-                            PLAY_LIVE_LIMIT => Ok(Reply::LiveLimit),
                             PLAY_NOT_AVAILABLE => Ok(Reply::NotAvailable),
                             PLAY_REQUEST_LIMIT => Ok(Reply::RequestLimit),
                             _ => Err(ControlError::Unavailable),
@@ -1573,7 +1548,6 @@ async fn live_play(music: &dyn MusicControl, at: Invocation, mbid: &str, next: b
         Ok(Reply::Done) => "Added to the queue.".to_owned(),
         Ok(Reply::NotAvailable) => "That song isn't available.".to_owned(),
         Ok(Reply::RequestLimit) => "Live plays are used up for now. Try again later.".to_owned(),
-        Ok(Reply::LiveLimit) => "You have no live plays left today.".to_owned(),
         Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
         Ok(Reply::AlreadyQueued) => "Already in your queue".to_owned(),
         _ => unconfirmed(LIVE_UNAVAILABLE).to_owned(),
@@ -1856,19 +1830,13 @@ pub type Observer = Arc<dyn Fn(&Event, &DefaultInMemoryCache) + Send + Sync>;
 
 /// `/music` handling, only with `TWO_MUSIC_ENABLED=1` and a valid control key.
 #[must_use]
-pub fn from_env(
-    guild_id: u64,
-    token: String,
-    owns: Owns,
-    pool: PgPool,
-    live_limit: LiveLimit,
-) -> Option<Observer> {
+pub fn from_env(guild_id: u64, token: String, owns: Owns, pool: PgPool) -> Option<Observer> {
     let vars: HashMap<String, String> = std::env::vars().collect();
     let vars = vars
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    from_vars(guild_id, token, owns, Some(pool), live_limit, &vars)
+    from_vars(guild_id, token, owns, Some(pool), &vars)
 }
 
 fn from_vars(
@@ -1876,7 +1844,6 @@ fn from_vars(
     token: String,
     owns: Owns,
     pool: Option<PgPool>,
-    live_limit: LiveLimit,
     vars: &HashMap<&str, &str>,
 ) -> Option<Observer> {
     if vars.get("TWO_MUSIC_ENABLED") != Some(&"1") {
@@ -1888,7 +1855,6 @@ fn from_vars(
         return None;
     };
     music.member_store = pool;
-    music.live_limit = live_limit;
     let (music, replies) = (Arc::new(music), Arc::new(replies));
     let commands = MusicCommands {
         guild_id,
