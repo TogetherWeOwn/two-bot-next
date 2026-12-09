@@ -137,6 +137,23 @@ function clip(text: string, limit: number): string {
   return result;
 }
 
+/** What a lyrics panel shows below the song header: one text display per part, with the seek buttons when `seek`. */
+export type Shown = { parts: string[]; seek: boolean };
+
+/** The full text of a song, or why there is none, cut to `limit` escaped units (Discord caps a message's text at 4,000). */
+export function lyricText(lyrics: Lyrics, limit: number): string {
+  if (lyrics.kind !== "found") return lyrics.kind === "none" ? NO_LYRICS : LYRICS_UNAVAILABLE;
+  return clip(lyrics.plain || lyrics.lines.map((cue) => cue.text).join("\n"), limit);
+}
+
+/** The Lyrics view: this song's text, once. */
+export async function showLyrics(
+  initial: PlaybackPosition | null, load: (track: string) => Promise<DisplayLyrics>, edit: (shown: Shown, initial: boolean) => Promise<boolean>, limit: number,
+): Promise<void> {
+  const text = initial ? lyricText((await load(initial.track)).lyrics, limit) : NO_LYRICS;
+  await edit({ parts: ["-# Lyrics:", text], seek: true }, true);
+}
+
 export function lyricPreview(lyrics: Lyrics, positionMs: number): string {
   if (lyrics.kind !== "found") return lyrics.kind === "none" ? NO_LYRICS : LYRICS_UNAVAILABLE;
   if (!lyrics.lines.length) {
