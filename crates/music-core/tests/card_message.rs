@@ -62,7 +62,7 @@ fn markers_are_random_and_controls_round_trip() {
                 continue;
             };
             // The Worker answers these itself, so the container has no action for them.
-            if ["browse", "settings", "playlists"]
+            if ["browse", "settings", "playlists", "toggle_247"]
                 .iter()
                 .any(|own| id.ends_with(&format!(":{own}")))
             {

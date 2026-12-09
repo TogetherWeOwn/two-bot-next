@@ -26,13 +26,6 @@
           "type": 14
         },
         {
-          "type": 10,
-          "content": "**UP NEXT**\n`04`・<@123456789012345678> Second Song\n`05` Third \\*Song\\*\n`06` Fourth Song\n+ 7 more · press Queue"
-        },
-        {
-          "type": 14
-        },
-        {
           "type": 1,
           "components": [
             {
@@ -150,6 +143,25 @@
               "style": 2,
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:settings",
               "label": "Settings"
+            }
+          ]
+        },
+        {
+          "type": 10,
+          "content": "-# Disconnects <t:1800000000:R>"
+        },
+        {
+          "type": 10,
+          "content": "-# Want TWO Music to stay connected? Turn on 24/7 mode."
+        },
+        {
+          "type": 1,
+          "components": [
+            {
+              "type": 2,
+              "style": 2,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:toggle_247",
+              "label": "24/7"
             }
           ]
         }

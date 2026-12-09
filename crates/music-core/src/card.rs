@@ -7,7 +7,6 @@ use serde_json::{json, Value};
 use crate::queue::LoopMode;
 
 const COMPONENTS_V2: u32 = 1 << 15;
-pub const UP_NEXT: usize = 3;
 /// Songs per page of the in-place queue view.
 /// Four rows with their buttons stay inside Discord's 40-component limit.
 pub const QUEUE_PAGE: usize = 4;
@@ -93,8 +92,6 @@ pub struct Card<'a> {
     pub ended: bool,
     /// Unix seconds when a member's pause ends the session; the client counts down.
     pub leaves_at: Option<u64>,
-    /// The voice channel the player is in, shown as a mention.
-    pub channel: Option<u64>,
     /// This session's song count, starting at one.
     pub song: u64,
     /// The session would accept Previous.
@@ -152,32 +149,23 @@ pub fn render(card: &Card) -> Rendered {
         return render_queue(card, page, track, image, accent, art_contract_failure);
     }
     let details = text(&player_text(card, track));
-    let mut parts = vec![match image {
-        Some(url) => section(vec![details], url),
-        None => details,
-    }];
-    if let (Some(at), Status::Paused) = (card.leaves_at, card.status) {
-        let room = card
-            .channel
-            .map_or_else(|| "the voice channel".to_owned(), |id| format!("<#{id}>"));
-        parts.push(text(&format!(
-            "⏸ Paused. Leaves {room} <t:{at}:R> if nobody presses play."
-        )));
-    }
-    if !card.up_next.is_empty() {
-        let titles = card.up_next.iter().take(UP_NEXT).enumerate();
-        let lines: Vec<_> = titles
-            .map(|(i, row)| up_next_row(card.song + 1 + i as u64, row))
-            .collect();
-        let more = match card.more {
-            0 => String::new(),
-            more => format!("\n+ {more} more · press Queue"),
-        };
-        parts.push(json!({"type": 14}));
-        parts.push(text(&format!("**UP NEXT**\n{}{more}", lines.join("\n"))));
-    }
-    parts.push(json!({"type": 14}));
+    let mut parts = vec![
+        match image {
+            Some(url) => section(vec![details], url),
+            None => details,
+        },
+        json!({"type": 14}),
+    ];
     parts.extend(controls(card, track));
+    if let (Some(at), Status::Paused) = (card.leaves_at, card.status) {
+        parts.push(text(&format!("-# Disconnects <t:{at}:R>")));
+        parts.push(text(
+            "-# Want TWO Music to stay connected? Turn on 24/7 mode.",
+        ));
+        parts.push(
+            json!({"type": 1, "components": [button(card, "toggle_247", "ToggledOff", "24/7", 2)]}),
+        );
+    }
     Rendered {
         body: container(parts, accent),
         art_contract_failure,

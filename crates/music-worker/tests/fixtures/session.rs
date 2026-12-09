@@ -1322,6 +1322,7 @@ async fn card_caches_permanent_track_failures() {
     session
         .apply(serde_json::from_str(&enqueue_body().replace(RECORDING, NEXT)).unwrap())
         .unwrap();
+    session.queue_page = Some(1);
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
     let client = Client::new("https://api.nntune.com", "ntk_fixture")

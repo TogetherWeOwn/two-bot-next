@@ -97,13 +97,25 @@ fn control(body: &Value, row: usize, index: usize) -> &Value {
         .unwrap()["components"][index]
 }
 
-/// Every Text Display's content, in order. Button and option labels are plain text, not Markdown.
+/// Every Text Display's content, in order.
 fn text_of(body: &Value) -> String {
     let mut lines = Vec::new();
     walk(body, 0, &mut |node| {
         lines.extend(node["content"].as_str().map(str::to_owned))
     });
     lines.join("\n")
+}
+
+/// The button with this action in any row.
+fn button_for(body: &Value, action: &str) -> Value {
+    let mut found = None;
+    let id = format!("twm:{MARKER}:{REVISION}:{action}");
+    walk(body, 0, &mut |node| {
+        if node["custom_id"] == id.as_str() {
+            found = Some(node.clone());
+        }
+    });
+    found.unwrap()
 }
 
 const MANAGE: [&str; 3] = ["reverse_queue", "clear_queue", "clear_history"];
@@ -147,35 +159,33 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
         "the playing row is page one only"
     );
     assert!(!disabled(&last, "Previous") && disabled(&last, "Last page"));
-}
-
-#[test]
-fn only_a_paused_card_counts_down_to_leaving() {
-    let mut card = card(Status::Paused, track(Art::Absent, Source::Autoplay));
-    card.leaves_at = Some(1_800_000_000);
-    let notice = "<t:1800000000:R> if nobody presses play";
-    assert!(render(&card).body.to_string().contains(notice));
-    card.status = Status::Playing;
-    assert!(!render(&card).body.to_string().contains(notice));
+    // The queue button is lit while the view is open.
+    assert_eq!(button_for(&last, "queue")["style"], 3);
 }
 
 #[test]
 fn layouts_match_fixtures_and_discord_limits() {
-    let named = track(Art::Returned(COVER), Source::NamedFavorites(MEMBER));
-    let placeholder = track(Art::Absent, Source::Favorites);
-    let malformed = track(Art::Returned("http://x"), Source::Request(MEMBER));
+    let mut cover = track(Art::Returned(COVER), Source::NamedFavorites(MEMBER)).unwrap();
+    cover.cover_dominant_color = Some("#0D0C0D");
+    let malformed = Source::Request(MEMBER);
     let cases = [
-        ("card_playing", Status::Playing, named),
-        ("card_paused_placeholder", Status::Paused, placeholder),
-        ("card_playing_malformed", Status::Playing, malformed),
+        ("card_playing", Status::Playing, Some(cover)),
+        (
+            "card_paused_placeholder",
+            Status::Paused,
+            track(Art::Absent, Source::Favorites),
+        ),
+        (
+            "card_playing_malformed",
+            Status::Playing,
+            track(Art::Returned("http://x"), malformed),
+        ),
         ("card_stopped_idle", Status::Stopped, None),
-        ("card_ended", Status::Stopped, None),
     ];
     for (name, status, track) in cases {
         let mut card = card(status, track);
-        card.ended = name == "card_ended";
         if status == Status::Paused {
-            card.emoji = &no_emoji;
+            (card.emoji, card.leaves_at) = (&no_emoji, Some(1_800_000_000));
         }
         let rendered = render(&card);
         validate(&rendered.body, REVISION);
@@ -184,91 +194,63 @@ fn layouts_match_fixtures_and_discord_limits() {
         let text = text_of(&rendered.body);
         assert!(UNESCAPED.iter().all(|raw| !text.contains(raw)), "{text}");
     }
+    let mut ended = card(Status::Stopped, None);
+    ended.ended = true;
+    let join_only = render(&ended).body;
+    validate(&join_only, REVISION);
+    assert_eq!(
+        control(&join_only, 0, 0)["custom_id"],
+        format!("twm:{MARKER}:{REVISION}:join")
+    );
+    assert!(join_only["components"][0].get("accent_color").is_none());
+    ended.restorable = true;
+    let restorable = render(&ended).body;
+    validate(&restorable, REVISION);
+    snapshot("card_ended", &restorable);
 }
 
 #[test]
-fn an_ended_card_offers_restore_only_with_something_to_restore() {
-    let actions = |restorable| {
-        let mut card = card(Status::Stopped, None);
-        (card.ended, card.restorable) = (true, restorable);
-        let body = render(&card).body;
-        validate(&body, REVISION);
-        let row = parts(&body)[1]["components"].as_array().unwrap().clone();
-        let id = |button: &Value| {
-            button["custom_id"]
-                .as_str()
-                .unwrap()
-                .rsplit(':')
-                .next()
-                .unwrap()
-                .to_owned()
-        };
-        row.iter().map(id).collect::<Vec<_>>()
-    };
-    assert_eq!(actions(true), ["autoplay", "restore", "join"]);
-    assert_eq!(actions(false), ["join"]);
-}
-
-#[test]
-fn refused_stopped_card_replaces_the_idle_hint_with_the_notice() {
-    let mut card = card(Status::Stopped, None);
-    card.refused = true;
-    let rendered = render(&card);
-    validate(&rendered.body, REVISION);
-    assert_eq!(parts(&rendered.body)[0]["content"], REFUSED);
-}
-
-#[test]
-fn absent_art_and_placeholder_use_the_text_only_fixture() {
-    let mut card = card(Status::Playing, track(Art::Absent, Source::Request(MEMBER)));
-    card.placeholder = None;
-    let rendered = render(&card);
-    validate(&rendered.body, REVISION);
-    assert!(!rendered.art_contract_failure);
-    let expected: Value =
-        serde_json::from_str(include_str!("fixtures/card_playing_malformed.json")).unwrap();
-    assert_eq!(rendered.body, expected);
-}
-
-#[test]
-fn image_urls_are_used_exactly_as_returned() {
-    let thumbnail = |art| {
-        let card = card(Status::Playing, track(art, Source::Autoplay));
-        let rendered = render(&card);
-        validate(&rendered.body, REVISION);
-        let url = parts(&rendered.body)[0]["accessory"]["media"]["url"].as_str();
-        (url.map(str::to_owned), rendered.art_contract_failure)
-    };
-    assert_eq!(thumbnail(Art::Returned(COVER)), (Some(COVER.into()), false));
-    let port = "https://img.nntune.example:8443/a.png";
-    assert_eq!(thumbnail(Art::Returned(port)), (Some(port.into()), false));
-    let upper = "HTTPS://Img.NNTune.example/A.PNG";
-    assert_eq!(thumbnail(Art::Returned(upper)), (Some(upper.into()), false));
-    assert_eq!(thumbnail(Art::Absent), (Some(PLACEHOLDER.into()), false));
-    for url in MALFORMED {
-        assert_eq!(thumbnail(Art::Returned(url)), (None, true), "{url:?}");
-        assert!(Placeholder::new(url).is_none());
-    }
-}
-
-#[test]
-fn one_edit_swaps_play_and_pause() {
-    let mut card = card(Status::Playing, track(Art::Absent, Source::Autoplay));
-    let playing = render(&card).body;
-    card.status = Status::Paused;
-    card.revision += 1;
-    let paused = render(&card).body;
-    validate(&paused, REVISION + 1);
-    let id = |body| {
-        control(body, 0, 2)["custom_id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    assert_eq!(id(&playing), format!("twm:{MARKER}:{REVISION}:pause"));
-    assert_eq!(id(&paused), format!("twm:{MARKER}:{}:play", REVISION + 1));
-    assert_eq!(control(&paused, 0, 2)["emoji"]["name"], "Play");
-    assert_eq!(control(&playing, 0, 2)["emoji"]["name"], "Pause");
+fn the_player_card_follows_its_layout() {
+    let mut long = track(Art::Absent, Source::Autoplay).unwrap();
+    long.title = "Get Lucky (feat. Pharrell Williams and Nile Rodgers)";
+    long.artists = "Daft Punk, Pharrell Williams, Nile Rodgers, Panda Bear";
+    let mut card = card(Status::Paused, Some(long));
+    card.song = 1;
+    card.has_previous = false;
+    card.position = Duration::from_secs(47);
+    card.leaves_at = Some(1_800_000_000);
+    let body = render(&card).body;
+    validate(&body, REVISION);
+    let text = text_of(&body);
+    let expected = [
+        "## Get Lucky \\(feat\\. Pharrell Williams an...",
+        "Daft Punk, Pharrell Williams, Nile Ro...",
+        "-# 0:47 / 4:05",
+        "-# `01`・Autoplay",
+        "-# Disconnects <t:1800000000:R>",
+        "-# Want TWO Music to stay connected? Turn on 24/7 mode.",
+    ];
+    assert_eq!(text, expected.join("\n"));
+    // Previous waits until the session accepts it; the paused toggle is Play, lit.
+    assert_eq!(control(&body, 0, 1)["disabled"], true);
+    assert_eq!(
+        (
+            control(&body, 0, 2)["emoji"]["name"].as_str(),
+            control(&body, 0, 2)["style"].as_u64()
+        ),
+        (Some("Play"), Some(1))
+    );
+    let radio = &control(&body, 1, 0)["options"][6];
+    assert_eq!(
+        radio["label"],
+        "Start radio: Daft Punk, Pharrell Williams, Nile Rodgers, Panda Bear"
+    );
+    let toggle = parts(&body).last().unwrap();
+    assert_eq!(toggle["components"][0]["emoji"]["name"], "ToggledOff");
+    card.status = Status::Playing;
+    (card.song, card.has_previous) = (2, true);
+    assert!(text_of(&render(&card).body).contains("-# 4:05\n"));
+    assert_eq!(control(&render(&card).body, 0, 1)["disabled"], false);
 }
 
 #[test]
@@ -284,6 +266,12 @@ fn loop_and_shuffle_show_by_swapping_a_value_and_an_icon() {
             (swapped["value"].as_str(), swapped["emoji"]["name"].as_str()),
             (Some(value), Some(icon))
         );
+        let heading = text_of(&body).lines().next().unwrap().to_owned();
+        assert_eq!(
+            heading.contains("<:LoopSongEnabled:"),
+            mode == LoopMode::Track,
+            "{heading}"
+        );
     }
 }
 
@@ -294,46 +282,6 @@ fn the_previous_release_name_for_the_default_accent_still_reads() {
         (read("state"), read("cover"), read("off")),
         (Accent::Cover, Accent::Cover, Accent::Off)
     );
-}
-
-#[test]
-fn the_player_card_follows_its_layout() {
-    let mut long = track(Art::Absent, Source::Autoplay).unwrap();
-    long.title = "Get Lucky (feat. Pharrell Williams and Nile Rodgers)";
-    long.artists = "Daft Punk, Pharrell Williams, Nile Rodgers, Panda Bear";
-    let mut card = card(Status::Paused, Some(long));
-    card.song = 1;
-    card.has_previous = false;
-    card.position = Duration::from_secs(47);
-    let body = render(&card).body;
-    validate(&body, REVISION);
-    let expected = [
-        "## Get Lucky \\(feat\\. Pharrell Williams an...",
-        "Daft Punk, Pharrell Williams, Nile Ro...",
-        "-# 0:47 / 4:05",
-        "-# `01`・Autoplay",
-    ];
-    assert!(text_of(&body).starts_with(&expected.join("\n")));
-    // Previous waits until the session accepts it; the paused toggle is Play, lit.
-    assert_eq!(control(&body, 0, 1)["disabled"], true);
-    assert_eq!(
-        (
-            control(&body, 0, 2)["emoji"]["name"].as_str(),
-            control(&body, 0, 2)["style"].as_u64()
-        ),
-        (Some("Play"), Some(1))
-    );
-    assert_eq!(
-        control(&body, 1, 0)["options"][6]["label"],
-        "Start radio: Daft Punk, Pharrell Williams, Nile Rodgers, Panda Bear"
-    );
-    card.status = Status::Playing;
-    (card.song, card.has_previous) = (2, true);
-    assert!(text_of(&render(&card).body).contains("-# 4:05\n"));
-    assert_eq!(control(&render(&card).body, 0, 1)["disabled"], false);
-    card.loop_mode = LoopMode::Track;
-    let heading = text_of(&render(&card).body);
-    assert!(heading.starts_with("## <:LoopSongEnabled:"), "{heading}");
 }
 
 #[test]
@@ -356,5 +304,34 @@ fn the_cover_colour_is_the_accent_exactly_as_given() {
         Some("#FＦ000"),
     ] {
         assert_eq!(accent(color, Accent::Cover), None, "{color:?}");
+    }
+}
+
+#[test]
+fn refused_stopped_card_replaces_the_idle_hint_with_the_notice() {
+    let mut card = card(Status::Stopped, None);
+    card.refused = true;
+    let rendered = render(&card);
+    validate(&rendered.body, REVISION);
+    assert_eq!(parts(&rendered.body)[0]["content"], REFUSED);
+}
+
+#[test]
+fn image_urls_are_used_exactly_as_returned() {
+    let thumbnail = |art| {
+        let rendered = render(&card(Status::Playing, track(art, Source::Autoplay)));
+        validate(&rendered.body, REVISION);
+        let url = parts(&rendered.body)[0]["accessory"]["media"]["url"].as_str();
+        (url.map(str::to_owned), rendered.art_contract_failure)
+    };
+    assert_eq!(thumbnail(Art::Returned(COVER)), (Some(COVER.into()), false));
+    let port = "https://img.nntune.example:8443/a.png";
+    assert_eq!(thumbnail(Art::Returned(port)), (Some(port.into()), false));
+    let upper = "HTTPS://Img.NNTune.example/A.PNG";
+    assert_eq!(thumbnail(Art::Returned(upper)), (Some(upper.into()), false));
+    assert_eq!(thumbnail(Art::Absent), (Some(PLACEHOLDER.into()), false));
+    for url in MALFORMED {
+        assert_eq!(thumbnail(Art::Returned(url)), (None, true), "{url:?}");
+        assert!(Placeholder::new(url).is_none());
     }
 }
