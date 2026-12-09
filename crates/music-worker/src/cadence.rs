@@ -36,6 +36,7 @@ metrics! {
     VoiceResumes "voice_resumes", UdpDiscoveries "udp_discoveries",
     DaveTransitions "dave_transitions", DaveResets "dave_resets",
     IdleTicks "idle_ticks", ClockResets "clock_resets",
+    IngressRtcp "ingress_rtcp", IngressFull "ingress_full",
 }
 
 fn micros(duration: Duration) -> u64 {
