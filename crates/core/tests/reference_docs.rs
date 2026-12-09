@@ -13,8 +13,6 @@ use two_bot_core::feature_commands::FeatureGates;
 use two_bot_core::moderation::ModerationGates;
 use two_bot_core::onboarding::OnboardingGates;
 use two_bot_core::router::{InteractionRouter, RouterGates};
-#[cfg(test)]
-use two_bot_core::settings::classify_key;
 use two_bot_core::settings::{SettingClass, HOT_WIRED, SETTING_CLASSES};
 
 const COMMAND_INTRO: &str = "# Command reference\n\n\

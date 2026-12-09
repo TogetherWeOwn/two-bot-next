@@ -2,6 +2,7 @@
 use std::time::Duration;
 
 use music_core::card::*;
+use music_core::queue::LoopMode;
 
 pub const ACTIONS: [&str; 31] = [
     "previous",

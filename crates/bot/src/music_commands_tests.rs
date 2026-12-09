@@ -1,7 +1,8 @@
 use serde_json::{json, Value as Json};
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
 use tokio::sync::Notify;
 use twilight_model::gateway::payload::incoming::InteractionCreate;
+use twilight_model::http::interaction::InteractionResponseType::ApplicationCommandAutocompleteResult;
 use two_bot_discord::voice_rooms::RoomHttpError;
 
 use super::*;
@@ -102,6 +103,13 @@ impl Replies {
     }
 }
 
+fn gate() -> Replies {
+    Replies {
+        3: Some(Default::default()),
+        ..Default::default()
+    }
+}
+
 /// Never finds a song in time and cannot reach the session.
 struct Stalled;
 
@@ -117,6 +125,10 @@ impl MusicControl for Stalled {
 /// A command search's deadline.
 fn soon() -> Instant {
     Instant::now() + TIMEOUT
+}
+
+fn song(mbid: &str, title: &str) -> Song {
+    serde_json::from_value(json!({"mbid": mbid, "title": title, "artist": "Artist"})).unwrap()
 }
 
 /// A snowflake minted now, so autocomplete still has Discord's window left.
@@ -160,6 +172,27 @@ async fn answer(music: Arc<dyn MusicControl>, sink: Replies, at: Turn, sub: Json
     let MusicCommands { music, replies, .. } = commands;
     MusicCommands::run(music, Arc::clone(&replies), interaction, job).await;
     Arc::into_inner(replies).expect("sole owner")
+}
+
+/// Answers an autocomplete created `ago` milliseconds back.
+async fn aged(music: Arc<dyn MusicControl>, ago: u64, sub: Json) -> Arc<Replies> {
+    let commands = commands(music);
+    let mut at = interaction(4, "10", "music", sub);
+    at.id = twilight_model::id::Id::new(at.id.get() - (ago << 22));
+    let job = commands.accept(&at, &cache(Some(20))).expect("owned");
+    MusicCommands::run(commands.music, Arc::clone(&commands.replies), at, job).await;
+    commands.replies
+}
+
+async fn reply(fake: Fake, voice: Option<u64>, kind: u8, sub: Json) -> (Sent, Calls) {
+    let fake = Arc::new(fake);
+    let at = (voice, kind);
+    let replies = answer(Arc::clone(&fake) as _, Replies::default(), at, sub).await;
+    let order = ["respond", "defer,complete"][usize::from(kind != 4)];
+    assert_eq!(replies.1.lock().unwrap().join(","), order);
+    let sent = replies.0.lock().unwrap().pop().expect("one reply");
+    let calls = fake.2.lock().unwrap().drain(..).collect();
+    (sent, calls)
 }
 
 fn commands(music: Arc<dyn MusicControl>) -> MusicCommands<Replies> {
@@ -1491,6 +1524,51 @@ async fn exchange_open(
 }
 
 #[tokio::test]
+async fn search_reads_at_most_25_songs_and_fails_closed() {
+    let row = r#"{"mbid":"m","title":"T","artist":"A","release":"R"}"#;
+    let (music, served) = serve("200 OK", format!("[{}]", [row; 25].join(","))).await;
+    let over = Err(ControlError::Unavailable);
+    // 81 supplementary characters are 162 UTF-16 units but only 81 scalars.
+    let notes = |count| "🎵".repeat(count);
+    assert_eq!(
+        music.search(&notes(81), soon()).await,
+        over,
+        "refused before any request"
+    );
+    assert_eq!(
+        music
+            .search(&notes(80), soon())
+            .await
+            .map(|songs| songs.len()),
+        Ok(25)
+    );
+    let request = served.await.unwrap();
+    assert!(request.starts_with("POST /internal/search HTTP/1.1\r\n"));
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let body: Json = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        body["q"],
+        notes(80),
+        "the query travels intact and only in the signed body"
+    );
+    assert!(request.contains("x-music-signature: "));
+    let control = music.control(Invocation::default(), Control::Skip).await;
+    assert_eq!(control, Err(ControlError::Unavailable));
+    let over = format!("[{}]", [row; 26].join(","));
+    for (status, body) in [
+        ("503 Service Unavailable", "[]".into()),
+        ("200 OK", "{".into()),
+        ("200 OK", over),
+    ] {
+        let (music, _served) = serve(status, body).await;
+        assert_eq!(
+            music.search("x", soon()).await,
+            Err(ControlError::Unavailable)
+        );
+    }
+}
+
+#[tokio::test]
 async fn search_refuses_positional_repeated_and_oversized_answers() {
     // Three values fill Song's three fields, so only the object rule refuses it.
     let positional = r#"[["0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0","T","A"]]"#.to_owned();
@@ -1515,6 +1593,160 @@ async fn search_refuses_positional_repeated_and_oversized_answers() {
             Err(ControlError::Unavailable)
         );
     }
+}
+
+/// Real time, so the headers and the first body byte arrive before the stall.
+#[tokio::test]
+async fn a_stalled_search_body_ends_at_the_two_second_deadline() {
+    let stalled = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n[".to_owned();
+    let (music, _served) = serve_raw(stalled, Duration::from_secs(5)).await;
+    let started = std::time::Instant::now();
+    assert_eq!(
+        music.search("x", soon()).await,
+        Err(ControlError::Unavailable)
+    );
+    let waited = started.elapsed();
+    let window = Duration::from_secs(2)..Duration::from_millis(2_900);
+    assert!(window.contains(&waited), "{waited:?}");
+}
+
+#[test]
+fn a_search_expires_with_its_wait_and_never_past_the_relay_window() {
+    let now = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
+    let at = |wait| expires_at_ms(now, wait);
+    assert_eq!(at(Duration::from_millis(750)), Some(1_700_000_000_873));
+    assert_eq!(at(Duration::from_secs(10)), Some(1_700_000_010_123));
+    assert_eq!(at(Duration::from_secs(60)), Some(1_700_000_010_123));
+    assert_eq!(at(Duration::MAX), Some(1_700_000_010_123));
+    // No wait, or an expiry before 1970, sends no search at all.
+    assert_eq!(at(Duration::ZERO), None);
+    let before_epoch = UNIX_EPOCH - Duration::from_secs(20);
+    assert_eq!(expires_at_ms(before_epoch, Duration::from_secs(1)), None);
+    // A clock just before 1970 whose wait crosses it still has an expiry.
+    let just_before = UNIX_EPOCH - Duration::from_millis(1);
+    assert_eq!(
+        expires_at_ms(just_before, Duration::from_secs(1)),
+        Some(999)
+    );
+}
+
+/// The signed body and its expiry, for one served search to `deadline`.
+async fn signed_expiry(deadline: Instant, late: Duration) -> (Json, u64) {
+    let row = r#"[{"mbid":"m","title":"T","artist":"A"}]"#;
+    let (music, served) = serve("200 OK", row.to_owned()).await;
+    // Polled late: the expiry must still be the caller's deadline, not later.
+    tokio::time::sleep(late).await;
+    let found = music.search("rain", deadline).await;
+    assert_eq!(found.map(|songs| songs.len()), Ok(1));
+    let request = served.await.unwrap();
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let body: Json = serde_json::from_str(body).unwrap();
+    let expires = body["expires_at_ms"].as_u64().unwrap();
+    (body, expires)
+}
+
+fn wall_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    u64::try_from(now.as_millis()).unwrap()
+}
+
+/// The signed expiry is the caller's own deadline, even when the search is
+/// polled late, and never more than the two-second search timeout ahead.
+#[tokio::test]
+async fn the_signed_search_body_expires_at_the_callers_deadline() {
+    let before = wall_ms();
+    let deadline = Instant::now() + Duration::from_millis(1_500);
+    let after = wall_ms();
+    let (body, expires) = signed_expiry(deadline, Duration::from_millis(300)).await;
+    assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
+    assert_eq!(body["q"], "rain");
+    // Never after the deadline (1 ms for flooring); a stall between the bot's
+    // two clock reads may only make it earlier, so the lower bound is loose.
+    let window = before + 1_450..=after + 1_501;
+    assert!(window.contains(&expires), "{expires} not in {window:?}");
+    let before = wall_ms();
+    let (_, expires) =
+        signed_expiry(Instant::now() + Duration::from_secs(60), Duration::ZERO).await;
+    let window = before + 1_950..=wall_ms() + 2_001;
+    assert!(window.contains(&expires), "{expires} not in {window:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_defer_stops_and_a_stalled_catalogue_still_answers() {
+    let np = json!({"name": "np", "type": 1});
+    let fake = Arc::new(Fake::default());
+    let failing = Replies(Mutex::default(), Mutex::default(), true, None);
+    let failed = answer(Arc::clone(&fake) as _, failing, (Some(20), 2), np.clone()).await;
+    assert_eq!(*failed.1.lock().unwrap(), ["defer"]);
+    assert!(fake.2.lock().unwrap().is_empty() && failed.0.lock().unwrap().is_empty());
+    let down = answer(Arc::new(Stalled), Replies::default(), (Some(20), 2), np).await;
+    assert_eq!(text(&down.0.lock().unwrap()[0]), UNAVAILABLE);
+    let option = json!({"name": "song", "type": 3, "value": "x", "focused": true});
+    let sub = json!({"name": "play", "type": 1, "options": [option]});
+    let start = tokio::time::Instant::now();
+    let turn = (Some(20), 4);
+    answer(Arc::new(Stalled), Replies::default(), turn, sub.clone()).await;
+    assert_eq!(start.elapsed(), SUGGEST);
+    let fake = Arc::new(Fake::default());
+    let queued = aged(Arc::clone(&fake) as _, 60_000, sub.clone()).await;
+    assert!(fake.2.lock().unwrap().is_empty() && queued.1.lock().unwrap().is_empty());
+    let at = |ms| UNIX_EPOCH + Duration::from_millis(DISCORD_EPOCH_MS + ms);
+    assert_eq!(window_left(5_000 << 22, at(6_500)).as_millis(), 1_500);
+    assert_eq!(window_left(5_000 << 22, at(4_000)).as_millis(), 3_000);
+    let start = tokio::time::Instant::now();
+    aged(Arc::new(Stalled), 1_500, sub.clone()).await;
+    assert!(start.elapsed() < SUGGEST);
+    let commands = commands(Arc::new(Fake::default()));
+    let mut two = interaction(2, "10", "music", json!({"name": "skip", "type": 1}));
+    if let Some(InteractionData::ApplicationCommand(data)) = &mut two.data {
+        data.options.push(data.options[0].clone());
+    }
+    assert!(commands.accept(&two, &cache(Some(20))).is_none());
+    let start = tokio::time::Instant::now();
+    let slow = answer(Arc::new(Stalled), gate(), turn, sub).await;
+    assert!(start.elapsed() <= Duration::from_secs(3) && slow.0.lock().unwrap().is_empty());
+    let other = json!({"name": "other", "type": 3, "value": "x"});
+    let number = json!({"name": "song", "type": 4, "value": "1", "focused": true});
+    let page = json!({"name": "page", "type": 4, "value": 2});
+    let song = json!({"name": "song", "type": 3, "value": "x"});
+    for (kind, name, options) in [
+        (2, "play", json!([other])),
+        (4, "play", json!([other])),
+        (4, "play", json!([number])),
+        (2, "queue", json!([other])),
+        (2, "np", json!([page])),
+        (2, "play", json!([song, page])),
+    ] {
+        let sub = json!({"name": name, "type": 1, "options": options});
+        let interaction = interaction(kind, "10", "music", sub);
+        assert!(commands.accept(&interaction, &cache(Some(20))).is_none());
+    }
+}
+
+#[tokio::test]
+async fn one_member_holds_one_slot_and_another_member_still_answers() {
+    let commands = MusicCommands {
+        replies: Arc::new(gate()),
+        ..commands(Arc::new(Fake::default()))
+    };
+    let from = |member, kind, sub| {
+        let mut at = interaction(kind, "10", "music", sub);
+        at.member.as_mut().unwrap().user.as_mut().unwrap().id = twilight_model::id::Id::new(member);
+        Event::InteractionCreate(Box::new(InteractionCreate(at)))
+    };
+    let np = json!({"name": "np", "type": 1});
+    let option = json!({"name": "song", "type": 3, "value": "x", "focused": true});
+    let play = json!({"name": "play", "type": 1, "options": [option]});
+    for _ in 0..2 {
+        commands.observe(&from(7, 4, play.clone()), &cache(None));
+    }
+    assert_eq!(commands.jobs.available_permits(), JOBS - 1);
+    for _ in 0..3 {
+        commands.observe(&from(7, 2, np.clone()), &cache(None));
+    }
+    assert_eq!(commands.jobs.available_permits(), JOBS - 2);
+    commands.observe(&from(8, 2, np), &cache(None));
+    assert_eq!(commands.jobs.available_permits(), JOBS - 3);
 }
 
 /// Records staff changes and answers with fixed settings.
