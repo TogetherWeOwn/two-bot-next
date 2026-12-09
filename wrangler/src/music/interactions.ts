@@ -7,7 +7,7 @@ import type { FollowupOutcome } from "./discord-followups.ts";
 import { type QueueComponents, queueSelection } from "./history.ts";
 
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|add_song|lyrics|browse|settings|playlists|toggle_247|unavailable|top[1-4]|remove[1-4]|restore|autoplay|join)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|add_song|lyrics|browse|settings|playlists|toggle_247|unavailable|restore|autoplay|join)$/;
 // The Player options menu's values are card actions: its `twm:<marker>:<revision>:options` press becomes one.
 const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)options$/;
 const OPTION_ACTIONS = new Map([

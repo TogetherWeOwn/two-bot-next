@@ -214,11 +214,7 @@ struct Session {
     seeks: u64,
     /// The open page of the in-place queue view, or the player.
     queue_page: Option<usize>,
-    /// Counts row button edits, which redraw the card at once.
-    row_edits: u64,
     published_card: Option<(u64, u64)>,
-    /// The queue revision and page (0 for the player) the delivered card was drawn from.
-    published_queue: (u64, usize),
     opened: Instant,
     joined: bool,
     /// What the ended card can restore, taken as the session stops.
@@ -270,8 +266,6 @@ impl Session {
             position: self.queue.position().unwrap_or_default(),
             play: self.play,
             seeks: self.seeks,
-            queue_revision: self.queue.revision(),
-            row_edits: self.row_edits,
             // Only a member's own pause counts down; 24/7 and an empty room follow other rules.
             leaves_at: (self.paused && !self.room_hold && !self.stay_247).then(|| {
                 let idle_at = self.activity.duration_since(self.opened) + IDLE;
@@ -340,9 +334,7 @@ impl Session {
             play: 0,
             seeks: 0,
             queue_page: None,
-            row_edits: 0,
             published_card: None,
-            published_queue: (0, 0),
             opened: Instant::now(),
             joined: false,
             restore: Vec::new(),
@@ -584,23 +576,6 @@ impl Session {
             return Err(StatusCode::PRECONDITION_FAILED);
         }
         let playing = self.queue.current().is_some();
-        if let Some((to_top, row)) = button.queue_row() {
-            // The queue or page may have moved under the card: never edit an unseen song.
-            let page = self
-                .queue_page
-                .map(|page| page.min(self.queue_pages()))
-                .filter(|page| self.published_queue == (self.queue.revision(), *page))
-                .ok_or(StatusCode::PRECONDITION_FAILED)?;
-            let from = u8::try_from((page - 1) * music_core::card::QUEUE_PAGE + row + 1)
-                .map_err(|_| StatusCode::CONFLICT)?;
-            self.apply(if to_top {
-                Control::Move { from, to: 1 }
-            } else {
-                Control::Remove { from }
-            })?;
-            self.row_edits += 1;
-            return Ok(StatusCode::NO_CONTENT.into_response());
-        }
         let command = match button {
             Action::Pause if playing && !self.paused => Control::Pause,
             Action::Play if playing && self.paused => Control::Resume,
@@ -1445,7 +1420,7 @@ pub async fn serve(
                 config,
                 client.clone(),
                 move || Some(shared.session.lock().ok()?.card_view()),
-                move |body, revision, (play, queue)| {
+                move |body, revision, play| {
                     let card_state = card_state.clone();
                     let request = http
                         .post("https://music.internal/card")
@@ -1463,7 +1438,6 @@ pub async fn serve(
                         if delivery == Delivery::Delivered {
                             if let Ok(mut session) = card_state.lock() {
                                 session.published_card = Some((revision, play));
-                                session.published_queue = queue;
                             }
                         }
                         delivery

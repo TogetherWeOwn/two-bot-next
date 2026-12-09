@@ -112,34 +112,8 @@ pub(super) fn post(
 }
 
 #[test]
-fn queue_row_buttons_edit_only_the_queue_the_card_showed() {
+fn a_member_pause_counts_down_to_leaving_unless_stay_247() {
     let mut session = queued_session();
-    let track = session.queue.current().unwrap().clone();
-    for requester in 2..9 {
-        session.queue.add(requester, track.clone(), false).unwrap();
-    }
-    session.published_card = Some((7, session.play));
-    session.published_queue = (session.queue.revision(), 1);
-    session.queue_page = Some(2);
-    assert_eq!(
-        session.card_command("7", Action::Remove1).unwrap_err(),
-        StatusCode::PRECONDITION_FAILED,
-        "the card on screen still shows page one"
-    );
-    session.published_queue.1 = 2;
-    let requesters = |s: &Session| s.queue.upcoming_requesters().flatten().collect::<Vec<_>>();
-    // Page two, first row: the fifth waiting song moves to the top.
-    assert!(session.card_command("7", Action::Top1).is_ok());
-    assert_eq!(requesters(&session), [6, 2, 3, 4, 5, 7, 8]);
-    assert_eq!(
-        session.card_command("7", Action::Remove1).unwrap_err(),
-        StatusCode::PRECONDITION_FAILED,
-        "the card still shows the order before the move"
-    );
-    session.published_queue.0 = session.queue.revision();
-    assert!(session.card_command("7", Action::Remove2).is_ok());
-    assert_eq!(requesters(&session), [6, 2, 3, 4, 5, 8]);
-
     session.paused = true;
     let leaves = session.card_view().leaves_at.unwrap();
     let remaining = u128::from(leaves) * 1000 - session.opened_ms;

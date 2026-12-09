@@ -8,7 +8,6 @@ use crate::queue::LoopMode;
 
 const COMPONENTS_V2: u32 = 1 << 15;
 /// Songs per page of the in-place queue view.
-/// Four rows with their buttons stay inside Discord's 40-component limit.
 pub const QUEUE_PAGE: usize = 4;
 const TEXT_CHARS: usize = 100;
 /// The player card cuts a title or artist line here: the first 37 characters and `...`.
@@ -275,20 +274,6 @@ fn render_queue(
     }));
     if !lines.is_empty() {
         parts.push(text(&lines.join("\n")));
-        // One button per listed song in each row, numbered like the list.
-        for (action, asset, label) in [
-            ("top", Some("PageUp"), "Top"),
-            ("remove", Some("Delete"), "Remove"),
-        ] {
-            let buttons: Vec<_> = (0..lines.len().min(QUEUE_PAGE))
-                .map(|row| {
-                    let number = format!("{label} {:02}", start + row as u64);
-                    let already = action == "top" && first && row == 0;
-                    nav(&format!("{action}{}", row + 1), asset, &number, already)
-                })
-                .collect();
-            parts.push(json!({"type": 1, "components": buttons}));
-        }
     }
     parts.push(json!({"type": 14}));
     parts.extend(controls(card, track));
