@@ -1050,8 +1050,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if ([accent, small_art, stay_247, pause_when_empty].some((value) => value !== undefined)) {
       const live = this.#rows<{ identity: number; epoch: number }>("SELECT identity, epoch FROM slots WHERE stopping = 0 AND expires > ? AND identity <= ?",
         Date.now(), poolSize(this.env));
-      // A card that misses this still follows at its next heartbeat.
-      await Promise.all(live.map(({ identity, epoch }) => this.#bot(identity).refreshSettings(epoch).catch(() => {})));
+      // Not awaited: the reply must not wait on a slow player, and one that misses this catches up at its next heartbeat.
+      for (const { identity, epoch } of live) void this.#bot(identity).refreshSettings(epoch).catch(() => {});
     }
     return this.settings();
   }
