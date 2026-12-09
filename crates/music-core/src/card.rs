@@ -15,6 +15,8 @@ const LINE_CHARS: usize = 40;
 const ROW_CHARS: usize = 30;
 /// Discord's limit for a select option label.
 const RADIO_CHARS: usize = 100;
+/// A history row's note for a song picked from members' favorites.
+pub const RADIO: &str = "Community Radio · from a member's favorites";
 const IDLE: &str = "Use `/music play` to add more songs to the queue\n\u{200b}";
 const PLAYER_URL: &str = "https://two.gg/";
 pub const REFUSED: &str =
@@ -81,6 +83,12 @@ pub enum View {
         page: usize,
         pages: usize,
     },
+    /// One page of the songs played before, `songs` in all; `Card::rows` holds that page.
+    History {
+        page: usize,
+        pages: usize,
+        songs: usize,
+    },
 }
 
 pub struct Row<'a> {
@@ -90,6 +98,8 @@ pub struct Row<'a> {
     pub artists: &'a str,
     /// The member who asked for it.
     pub member: Option<u64>,
+    /// How it was picked when no member asked, or empty.
+    pub note: &'a str,
 }
 
 /// The queue view's page count and the waiting songs `page` lists. Positions fall into groups of
@@ -102,6 +112,13 @@ pub fn queue_page(song: usize, waiting: usize, page: usize) -> (usize, Range<usi
     let group = first + page - 1;
     let start = (QUEUE_PAGE * (group - 1)).saturating_sub(song);
     (pages, start..(QUEUE_PAGE * group - song).min(waiting))
+}
+
+/// The history view's page count and the history songs `page` lists, six to a page.
+pub fn history_page(songs: usize, page: usize) -> (usize, Range<usize>) {
+    let pages = songs.div_ceil(QUEUE_PAGE).max(1);
+    let start = (page.clamp(1, pages) - 1) * QUEUE_PAGE;
+    (pages, start..(start + QUEUE_PAGE).min(songs))
 }
 
 pub struct Card<'a> {
@@ -169,7 +186,7 @@ pub fn render(card: &Card) -> Rendered {
         Accent::Cover => track.cover_dominant_color.and_then(cover_accent),
         Accent::Off => None,
     };
-    if let View::Queue { page, pages } = card.view {
+    if let View::Queue { page, pages } | View::History { page, pages, .. } = card.view {
         return render_queue(
             card,
             (page, pages),
@@ -230,7 +247,7 @@ fn idle_buttons(card: &Card) -> Vec<Value> {
     }
 }
 
-/// The queue view: Manage queue and paging up top, this page's songs, then the usual controls.
+/// The queue and history views: Manage queue and paging up top, this page's songs, then the usual controls.
 fn render_queue(
     card: &Card,
     (page, pages): (usize, usize),
@@ -256,14 +273,27 @@ fn render_queue(
         button["disabled"] = json!(off);
         button
     };
-    let history = labelled(button(card, "history", "History", "History", 2), "History");
+    let played = matches!(card.view, View::History { .. });
+    let history = labelled(
+        button(
+            card,
+            "history",
+            "History",
+            "History",
+            if played { 3 } else { 2 },
+        ),
+        "History",
+    );
     let (first, last) = (page <= 1, page >= pages);
     let jump = if first {
         nav("queue_last", "PageBottom", "Last page", 2, last)
     } else {
         nav("queue_first", "PageTop", "First page", 1, false)
     };
-    let songs = card.queued + 1;
+    let (name, songs) = match card.view {
+        View::History { songs, .. } => ("HISTORY", songs),
+        _ => ("QUEUE", card.queued + 1),
+    };
     let mut parts = vec![
         json!({"type": 1, "components": [manage]}),
         json!({"type": 1, "components": [
@@ -273,12 +303,12 @@ fn render_queue(
             jump,
         ]}),
         text(&format!(
-            "QUEUE・{songs} song{}",
+            "{name}・{songs} song{}",
             if songs == 1 { "" } else { "s" }
         )),
         json!({"type": 14}),
     ];
-    if first {
+    if first && !played {
         let details = text(&player_text(card, track));
         parts.push(match cover {
             Some(url) => section(vec![details], url),
@@ -294,7 +324,10 @@ fn render_queue(
         parts.push(text(&format!(
             "**{}**{by}\n-# {}",
             short(row.title, ROW_CHARS),
-            requester_tag(row.position, row.member)
+            match (row.member, row.note) {
+                (None, note) if !note.is_empty() => format!("`{:02}`・{note}", row.position),
+                (member, _) => requester_tag(row.position, member),
+            }
         )));
         parts.push(json!({"type": 14}));
     }
@@ -331,7 +364,7 @@ fn player_text(card: &Card, track: &Track) -> String {
     let tag = match track.source {
         Source::Request(member) => requester_tag(card.song, Some(member)),
         Source::Autoplay => source("Autoplay"),
-        Source::Favorites => source("Community Radio · from a member's favorites"),
+        Source::Favorites => source(RADIO),
         Source::NamedFavorites(member) => {
             source(&format!("Community Radio · from <@{member}>'s favorites"))
         }
@@ -394,7 +427,7 @@ fn controls(card: &Card, track: &Track) -> Vec<Value> {
             "queue",
             "Queue",
             "Queue",
-            lit(matches!(card.view, View::Queue { .. })),
+            lit(!matches!(card.view, View::Player)),
         ),
     ];
     let option = |label: &str, value: &str, icon_name: &str| {

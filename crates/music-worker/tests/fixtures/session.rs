@@ -1005,7 +1005,10 @@ async fn overlapping_enqueue_requests_only_add_one_pending_copy() {
 async fn control_bounds_body_size_and_read_time() {
     let app = router();
     assert_eq!(
-        post(&app, KEY, &" ".repeat(1025)).await.unwrap().status(),
+        post(&app, KEY, &" ".repeat(CONTROL_BYTES + 1))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
     let stalled = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
@@ -1399,6 +1402,49 @@ async fn card_queue_view_pages_in_place_and_closes() {
     assert_eq!(page(), Some((1, 2)));
     press("queue").await.unwrap();
     assert_eq!(page(), None);
+}
+
+#[tokio::test]
+async fn card_history_view_pages_its_songs_and_closes_with_the_queue_view() {
+    let shared = Arc::new(shared(Session::new(), String::new()));
+    let router = app(shared.clone());
+    post(&router, KEY, &enqueue_body()).await.unwrap();
+    shared.lock().unwrap().published_card = Some((9, 1));
+    let songs: Vec<_> = (0..8)
+        .map(|n| {
+            json!({"recording_mbid": format!("10000000-0000-4000-8000-{n:012x}"),
+            "requester_user_id": (n == 0).then_some(REQUESTER), "source": "radio"})
+        })
+        .collect();
+    let press = |button, history: Option<&Vec<serde_json::Value>>| {
+        let body = json!({"action": "card", "button": button, "revision": "9", "history": history});
+        post(&router, KEY, &body.to_string())
+    };
+    let view = || {
+        let session = shared.lock().unwrap();
+        let view = session.card_view();
+        (
+            view.queue_page,
+            view.history,
+            view.upcoming.len(),
+            view.notes.len(),
+        )
+    };
+    // History is a button of the queue view, and needs its songs.
+    assert_eq!(press("history", Some(&songs)).await.unwrap().status(), 412);
+    press("queue", None).await.unwrap();
+    assert_eq!(press("history", None).await.unwrap().status(), 412);
+    assert_eq!(press("history", Some(&songs)).await.unwrap().status(), 204);
+    assert_eq!(view(), (Some((1, 2)), Some(8), 6, 6));
+    press("queue_next", None).await.unwrap();
+    assert_eq!(view(), (Some((2, 2)), Some(8), 2, 2));
+    // Pressing it again goes back to the queue's first page, dropping the songs.
+    assert_eq!(press("history", None).await.unwrap().status(), 204);
+    assert_eq!(view().1, None);
+    press("history", Some(&songs)).await.unwrap();
+    press("queue", None).await.unwrap();
+    assert_eq!(view().0, None);
+    assert!(shared.lock().unwrap().history.is_none());
 }
 
 #[test]
