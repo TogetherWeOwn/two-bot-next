@@ -31,7 +31,6 @@ pub enum Action {
     LoopQueue,
     SeekBack,
     SeekForward,
-    Favorite,
     /// The queue view's buttons, numbered by row on the open page.
     Top1,
     Top2,
@@ -64,7 +63,7 @@ impl Action {
     }
 }
 
-const ACTIONS: [(&str, Action); 28] = [
+const ACTIONS: [(&str, Action); 27] = [
     ("previous", Action::Previous),
     ("play", Action::Play),
     ("pause", Action::Pause),
@@ -81,7 +80,6 @@ const ACTIONS: [(&str, Action); 28] = [
     ("loop_queue", Action::LoopQueue),
     ("seek_back", Action::SeekBack),
     ("seek_forward", Action::SeekForward),
-    ("favorite", Action::Favorite),
     ("top1", Action::Top1),
     ("top2", Action::Top2),
     ("top3", Action::Top3),

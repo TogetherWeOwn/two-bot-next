@@ -12,6 +12,8 @@ pub const UP_NEXT: usize = 3;
 /// Four rows with their buttons stay inside Discord's 40-component limit.
 pub const QUEUE_PAGE: usize = 4;
 const TEXT_CHARS: usize = 100;
+/// The player card cuts a title or artist line here: the first 37 characters and `...`.
+const LINE_CHARS: usize = 40;
 /// Discord's limit for a select option label.
 const RADIO_CHARS: usize = 100;
 const IDLE: &str = "Use `/music play` to add more songs to the queue\n\u{200b}";
@@ -45,11 +47,7 @@ pub enum Art<'a> {
 }
 
 pub enum Source {
-    Queue,
-    Request {
-        position: u64,
-        member: u64,
-    },
+    Request(u64),
     Autoplay,
     Favorites,
     /// Only when `confirm` returned `show_name` on.
@@ -99,6 +97,8 @@ pub struct Card<'a> {
     pub channel: Option<u64>,
     /// This session's song count, starting at one.
     pub song: u64,
+    /// The session would accept Previous.
+    pub has_previous: bool,
     /// Queued songs beyond `up_next`.
     pub more: usize,
     /// One row per song, already `Title — Artist`, with the member who requested it.
@@ -151,12 +151,11 @@ pub fn render(card: &Card) -> Rendered {
     if let Some(page) = card.queue {
         return render_queue(card, page, track, image, accent, art_contract_failure);
     }
-    let details = details(track, card.song);
-    let mut parts = vec![text(&status_line(card, track))];
-    match image {
-        Some(url) => parts.push(section(details, url)),
-        None => parts.extend(details),
-    }
+    let details = text(&player_text(card, track));
+    let mut parts = vec![match image {
+        Some(url) => section(vec![details], url),
+        None => details,
+    }];
     if let (Some(at), Status::Paused) = (card.leaves_at, card.status) {
         let room = card
             .channel
@@ -319,39 +318,40 @@ fn cover_accent(raw: &str) -> Option<u32> {
         .flatten()
 }
 
-fn status_line(card: &Card, track: &Track) -> String {
-    let (asset, label) = match card.status {
-        Status::Playing => ("NowPlaying", "Playing"),
-        Status::Paused => ("Pause", "Paused"),
-        Status::Stopped => ("Stop", "Stopped"),
-    };
-    let label = format!("**{label}**");
-    let mut line = match (card.emoji)(asset) {
-        Some(id) => format!("<:{asset}:{id}> {label}"),
-        None => label,
-    };
-    if let Some(channel) = card.channel {
-        line += &format!(" in <#{channel}>");
-    }
+/// The heading, artists, time and where the song came from, as one Text Display.
+fn player_text(card: &Card, track: &Track) -> String {
     let total = format_duration(track.duration);
-    match card.status {
-        Status::Playing => line += &format!("\n-# {total}"),
-        Status::Paused => {
-            let elapsed = format_duration(card.position.min(track.duration));
-            line += &format!("\n-# {elapsed} / {total}");
-        }
-        Status::Stopped => {}
-    }
-    let source = match track.source {
-        Source::Queue => return line,
-        Source::Request { position, member } => requester_tag(position, Some(member)),
-        Source::Autoplay => "Autoplay".to_owned(),
-        Source::Favorites => "Community Radio · from a member's favorites".to_owned(),
+    let time = match card.status {
+        Status::Paused => format!(
+            "{} / {total}",
+            format_duration(card.position.min(track.duration))
+        ),
+        _ => total,
+    };
+    let looping = match card.loop_mode {
+        LoopMode::Track => emoji_tag(card, "LoopSongEnabled"),
+        _ => String::new(),
+    };
+    let source = |source: &str| format!("`{:02}`・{source}", card.song);
+    let tag = match track.source {
+        Source::Request(member) => requester_tag(card.song, Some(member)),
+        Source::Autoplay => source("Autoplay"),
+        Source::Favorites => source("Community Radio · from a member's favorites"),
         Source::NamedFavorites(member) => {
-            format!("Community Radio · from <@{member}>'s favorites")
+            source(&format!("Community Radio · from <@{member}>'s favorites"))
         }
     };
-    line + &format!("\n-# {source}")
+    let lines = [
+        format!("## {looping}{}", short(track.title)),
+        short(track.artists),
+        format!("-# {time}"),
+        format!("-# {tag}"),
+    ];
+    lines
+        .into_iter()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn up_next_row(position: u64, (row, member): &(&str, Option<u64>)) -> String {
@@ -373,16 +373,6 @@ pub fn format_duration(duration: Duration) -> String {
     }
 }
 
-fn details(track: &Track, song: u64) -> Vec<Value> {
-    let heading = format!("### {}\n{}", clean(track.title), clean(track.artists));
-    let lines = [heading, format!("Song `{song:02}` in this session")];
-    lines
-        .iter()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| text(line))
-        .collect()
-}
-
 /// The partial emoji of a button or menu option, absent when the icon was never provisioned.
 fn icon(card: &Card, name: &str) -> Option<Value> {
     (card.emoji)(name).map(|id| json!({"id": id.to_string(), "name": name}))
@@ -391,7 +381,7 @@ fn icon(card: &Card, name: &str) -> Option<Value> {
 fn controls(card: &Card, track: &Track) -> Vec<Value> {
     let lit = |on: bool| if on { 3 } else { 2 };
     let mut previous = button(card, "previous", "Previous", "Back", 2);
-    previous["disabled"] = json!(card.song <= 1);
+    previous["disabled"] = json!(!card.has_previous);
     let toggle = match card.status {
         Status::Playing => button(card, "pause", "Pause", "Pause", 2),
         _ => button(card, "play", "Play", "Play", 1),
@@ -443,6 +433,11 @@ fn controls(card: &Card, track: &Track) -> Vec<Value> {
     ]
 }
 
+/// An inline custom emoji and the space after it, empty when the icon was never provisioned.
+fn emoji_tag(card: &Card, name: &str) -> String {
+    (card.emoji)(name).map_or_else(String::new, |id| format!("<:{name}:{id}> "))
+}
+
 fn id(card: &Card, action: &str) -> String {
     format!("twm:{}:{}:{action}", card.marker, card.revision)
 }
@@ -473,7 +468,7 @@ fn bottom_row(card: &Card) -> Value {
 }
 
 fn section(details: Vec<Value>, url: &str) -> Value {
-    let thumbnail = json!({"type": 11, "media": {"url": url}, "description": "Cover art"});
+    let thumbnail = json!({"type": 11, "media": {"url": url}});
     json!({"type": 9, "components": details, "accessory": thumbnail})
 }
 
@@ -505,7 +500,16 @@ fn escape(line: &str) -> String {
     out
 }
 
-/// NNTune and member text is data: one line, bounded, escaped.
+/// A player card line: the first `LINE_CHARS - 3` characters and `...` when it is longer.
+fn short(value: &str) -> String {
+    let line = flat(value);
+    match line.chars().count() > LINE_CHARS {
+        true => escape(&line.chars().take(LINE_CHARS - 3).collect::<String>()) + "...",
+        false => escape(&line),
+    }
+}
+
+/// A queue row: bounded and escaped.
 fn clean(value: &str) -> String {
     let line = flat(value);
     match line.chars().count() > TEXT_CHARS {

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -251,9 +250,9 @@ test("signed card presses ACK first and hand results to RPC without a Worker fet
   assert.equal(failed.fetch.mock.callCount(), 0);
   refused.env.DISCORD_FOLLOWUPS.deliverOutcome = async () => { throw Error(`RPC failed for ${TOKEN}`); };
   await refused.send(click());
-  const saved = await endpoint(t, async () => ({ message: "Saved to your favorites." }));
+  const saved = await endpoint(t, async () => ({ message: "Queued." }));
   await saved.send(click());
-  assert.deepEqual(saved.deliveries, [[APP, TOKEN, "Saved to your favorites."]]);
+  assert.deepEqual(saved.deliveries, [[APP, TOKEN, "Queued."]]);
   assert.equal(saved.fetch.mock.callCount(), 0);
   const refusal = (reason: string) => [JSON.stringify({ event: "music_interaction_refused", request_id: REQUEST_ID, reason })];
   const logged = refusal("refused");
@@ -690,44 +689,4 @@ test("MusicBot hands a press to its own epoch's running process and bounds the r
   for (const answer of [() => Response.json({ refusal: "[Log in](https://evil.example)" }), () => Response.json({ refusal: "constructor" }),
     () => Response.json({ refusal: "dj", pad: "x".repeat(256) }), () => new Response("not json"), status(500), () => { throw Error("container gone"); },
   ]) assert.equal(await bot(answer).instance.press(3, PRESS, LIVE), UNAVAILABLE);
-});
-
-test("card buttons use the typed player command and Favorite saves the selected track", async () => {
-  const recording = "10000000-0000-4000-8000-000000000001";
-  const playing = bot(() => Response.json({ recording_mbid: recording }));
-  const key = Buffer.alloc(32, 1);
-  const writes: Request[] = [];
-  Object.assign(playing.instance, { env: {
-    MUSIC_CONTROL_HMAC: key.toString("hex"),
-    TWO_BOT: { fetch: async (request: Request) => {
-      writes.push(request);
-      const { pathname, search } = new URL(request.url);
-      const length = (value: number) => {
-        const bytes = Buffer.alloc(8);
-        bytes.writeBigUInt64BE(BigInt(value));
-        return bytes;
-      };
-      const time = Number(request.headers.get("x-music-timestamp"));
-      assert.ok(Math.abs(Math.floor(Date.now() / 1000) - time) <= 60);
-      const nonce = request.headers.get("x-music-nonce") ?? "";
-      assert.match(nonce, /^[0-9a-f]{32}$/);
-      const mac = createHmac("sha256", key).update("two-music-control-v1\x02");
-      for (const field of [request.method, pathname + search]) mac.update(length(Buffer.byteLength(field))).update(field);
-      const digest = createHash("sha256").update(Buffer.from(await request.clone().arrayBuffer())).digest();
-      mac.update(digest).update(length(time)).update(Buffer.from(nonce, "hex"));
-      assert.equal(request.headers.get("x-music-signature"), mac.digest("hex"));
-      return status(204)();
-    } },
-  } });
-  const favorite = { ...PRESS, customId: ID.replace("pause", "favorite") };
-  assert.deepEqual(await playing.instance.press(3, favorite, LIVE), { message: "Saved to your favorites." });
-  assert.equal(writes.length, 1);
-  assert.equal(new URL(writes[0]!.url).pathname, "/internal/music/favorite");
-  assert.deepEqual(await writes[0]!.json(), {
-    guild_id: GUILD, user_id: USER, recording_mbid: recording, interaction_id: PRESS_ID, action: "add",
-  });
-  assert.deepEqual(await playing.sent[0]!.json(), { action: "card", revision: "41", button: "favorite" });
-  Object.assign(playing.instance.env.TWO_BOT!, { fetch: async () => status(409)() });
-  assert.equal(await playing.instance.press(3, favorite, LIVE), "Couldn't confirm that your favorite was saved.");
-  assert.equal(await bot(status(204)).instance.press(3, favorite, LIVE), UNAVAILABLE);
 });

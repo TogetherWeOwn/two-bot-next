@@ -184,10 +184,6 @@ async fn card_controls_apply_only_to_the_displayed_playback() {
         post(&router, KEY, &body)
     };
     let send = |button| press(button, "41");
-    let read = async |response: Response| {
-        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
-        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
-    };
     assert_eq!(send("pause").await.unwrap().status(), 412);
     {
         let mut session = shared.lock().unwrap();
@@ -199,10 +195,6 @@ async fn card_controls_apply_only_to_the_displayed_playback() {
     assert_eq!(send("pause").await.unwrap().status(), 412);
     assert_eq!(send("play").await.unwrap().status(), 204);
     assert!(!shared.lock().unwrap().paused);
-    assert_eq!(
-        read(send("favorite").await.unwrap()).await,
-        json!({"recording_mbid": RECORDING})
-    );
     assert_eq!(send("previous").await.unwrap().status(), 409);
 
     assert_eq!(
@@ -226,7 +218,6 @@ async fn card_controls_apply_only_to_the_displayed_playback() {
         assert_eq!(shared.lock().unwrap().queue.loop_mode(), mode);
     }
     assert_eq!(send("skip").await.unwrap().status(), 204);
-    assert_eq!(send("favorite").await.unwrap().status(), 412);
     assert_eq!(send("skip").await.unwrap().status(), 412);
     {
         let mut session = shared.lock().unwrap();
@@ -245,7 +236,7 @@ async fn card_controls_apply_only_to_the_displayed_playback() {
         session.published_card = Some((43, session.play));
     }
     assert_eq!(press("stop", "43").await.unwrap().status(), 204);
-    assert_eq!(press("favorite", "43").await.unwrap().status(), 410);
+    assert_eq!(press("pause", "43").await.unwrap().status(), 410);
 }
 
 fn env(name: &str) -> Option<String> {
@@ -451,7 +442,7 @@ async fn a_live_enqueue_shows_its_hint_on_the_card_until_audio_frames_flow() {
         seen.into_inner()
     };
     let before = card().await;
-    assert!(before.contains("### Fresh"), "{before}");
+    assert!(before.contains("## Fresh"), "{before}");
 
     let runtime = tokio::runtime::Handle::current();
     let mut frames = 0;
@@ -468,7 +459,7 @@ async fn a_live_enqueue_shows_its_hint_on_the_card_until_audio_frames_flow() {
     .unwrap();
     let after = card().await;
     assert!(
-        after.contains("### Fresh") && after.contains("Playing"),
+        after.contains("## Fresh") && after.contains(":pause"),
         "{after}"
     );
     let more = live.playback_frame(&client, &runtime, None, 1);

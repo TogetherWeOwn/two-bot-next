@@ -87,6 +87,7 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         queue: None,
         shuffle: false,
         loop_mode: LoopMode::Off,
+        has_previous: true,
         restorable: false,
         refused: false,
         placeholder: Some(&PLACEHOLDER_IMAGE),

@@ -4,7 +4,7 @@ use std::time::Duration;
 use music_core::card::*;
 use music_core::queue::LoopMode;
 
-pub const ACTIONS: [&str; 31] = [
+pub const ACTIONS: [&str; 30] = [
     "previous",
     "play",
     "pause",
@@ -21,7 +21,6 @@ pub const ACTIONS: [&str; 31] = [
     "loop_queue",
     "seek_back",
     "seek_forward",
-    "favorite",
     "top1",
     "top2",
     "top3",
@@ -78,8 +77,6 @@ pub fn allowed(parent: u64) -> &'static [u64] {
         _ => &[],
     }
 }
-pub const PLAYING_STATUS: &str = "<:NowPlaying:9001> **Playing** in <#481516234000000001>\n-# 4:05";
-pub const PAUSED_STATUS: &str = "<:Pause:9002> **Paused** in <#481516234000000001>\n-# 2:34 / 4:05";
 /// Image values NNTune must never return: each is a contract failure.
 pub const MALFORMED: [&str; 30] = [
     "",

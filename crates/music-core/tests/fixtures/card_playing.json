@@ -8,27 +8,18 @@
       "type": 17,
       "components": [
         {
-          "type": 10,
-          "content": "<:NowPlaying:9001> **Playing** in <#481516234000000001>\n-# 4:05\n-# Community Radio · from <@123456789012345678>'s favorites"
-        },
-        {
           "type": 9,
           "components": [
             {
               "type": 10,
-              "content": "### Night \\<\\@123\\> Drive \\@everyone \\<t\\:1\\:R\\>\n1\\. The Example & Friend"
-            },
-            {
-              "type": 10,
-              "content": "Song `03` in this session"
+              "content": "## Night \\<\\@123\\> Drive \\@everyone \\<t\\:1\\:R\\>\n1\\. The Example & Friend\n-# 4:05\n-# `03`・Community Radio · from <@123456789012345678>'s favorites"
             }
           ],
           "accessory": {
             "type": 11,
             "media": {
               "url": "https://img.nntune.example/v1/art/9f3c?w=600&sig=a%2Bb"
-            },
-            "description": "Cover art"
+            }
           }
         },
         {
