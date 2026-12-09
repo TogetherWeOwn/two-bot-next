@@ -15,10 +15,11 @@ use two_bot_core::metrics::{
     FEED_FETCH_ERROR_CLASSES, FEED_FETCH_OUTCOMES, INTERNAL_ACTION_FAMILIES,
     INTERNAL_ACTION_OUTCOMES, JOBS, JOB_ERROR_CLASSES, JOB_OUTCOMES,
     MODERATION_ENFORCEMENT_OUTCOMES, MODERATION_VERBS, PREFIX_TRIGGER_REFUSED_REASONS,
-    PRESENCE_CAPTURE_OUTCOMES, REST_ROUTES, RESULTS, SEND_ADMISSION_OUTCOMES,
-    TICKET_LIFECYCLE_EVENTS, TICKET_LIFECYCLE_OUTCOMES, VOICE_DEAD_ACTIONS,
-    VOICE_JOIN_OCCUPANCY_BUCKETS, VOICE_JOIN_REFUSAL_REASONS, VOICE_NAME_OUTCOMES,
-    VOICE_OPERATIONS, VOICE_OUTCOMES, VOICE_RECONCILE_ACTIONS, VOICE_VOTE_KICK_OUTCOMES,
+    PRESENCE_CAPTURE_OUTCOMES, REST_ROUTES, RESULTS, SEND_ADMISSION_BLOCKED_ROUTE_CLASSES,
+    SEND_ADMISSION_OUTCOMES, TICKET_LIFECYCLE_EVENTS, TICKET_LIFECYCLE_OUTCOMES,
+    VOICE_DEAD_ACTIONS, VOICE_JOIN_OCCUPANCY_BUCKETS, VOICE_JOIN_REFUSAL_REASONS,
+    VOICE_NAME_OUTCOMES, VOICE_OPERATIONS, VOICE_OUTCOMES, VOICE_RECONCILE_ACTIONS,
+    VOICE_VOTE_KICK_OUTCOMES,
 };
 
 fn repository_root() -> PathBuf {
@@ -227,6 +228,7 @@ fn allowlisted_labels(name: &str) -> Vec<&'static str> {
         "two_bot_db_errors_total" => vec!["op"],
         "two_bot_containment_store_errors_total" => vec!["op"],
         "two_bot_send_admissions_total" => vec!["outcome"],
+        "two_bot_send_admission_blocked_total" => vec!["route_class"],
         "two_bot_gateway_prefix_trigger_refused_total" => vec!["reason"],
         "two_bot_voice_join_refused_total" => vec!["reason"],
         "two_bot_dispatch_drops_total" => vec!["lane"],
@@ -287,6 +289,9 @@ fn expected_values(name: &str) -> Vec<(&'static str, Vec<&'static str>)> {
         "two_bot_containment_store_errors_total" => vec![("op", CONTAINMENT_STORE_OPS.to_vec())],
         "two_bot_send_admissions_total" => {
             vec![("outcome", SEND_ADMISSION_OUTCOMES.to_vec())]
+        }
+        "two_bot_send_admission_blocked_total" => {
+            vec![("route_class", SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.to_vec())]
         }
         "two_bot_gateway_prefix_trigger_refused_total" => {
             vec![("reason", PREFIX_TRIGGER_REFUSED_REASONS.to_vec())]
@@ -414,6 +419,7 @@ const KNOWN_COUNTERS: &[&str] = &[
     "two_bot_db_errors_total",
     "two_bot_containment_store_errors_total",
     "two_bot_send_admissions_total",
+    "two_bot_send_admission_blocked_total",
     "two_bot_gateway_prefix_trigger_refused_total",
     "two_bot_dispatch_drops_total",
     "two_bot_interaction_outcomes_total",
