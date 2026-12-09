@@ -253,7 +253,11 @@ every minute meanwhile: the player sends no heartbeats, so the SDK would stop th
 container after `sleepAfter` (5 minutes). With a soak, the gate fails the run unless
 the sender shows no gap above 40 ms, a p99 gap bucket of 25 ms or less, no underrun and
 at least 99 % of the soak's frames (`soak_seconds` x 50) sent and of `frames_expected`.
-Every number is in the run summary for a before and after table.
+The listener counts the arrival gaps of the player's datagrams (monotonic time at
+receipt, nothing decrypted) in the same buckets and prints them in its result line as
+`arrival`. Its network is noisy, so it fails the run only on a gap above 250 ms, 0.5 %
+or more of gaps above 100 ms, or fewer than 98 % of the sent frames heard; its p99 and
+max are reported, not gated. Every number is in the run summary for a before and after table.
 
 ## Phase 12 saturation rehearsal
 

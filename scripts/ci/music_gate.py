@@ -4,7 +4,7 @@
 Passes (exit 0) only with exactly one receipt per join 1..N, every receipt measured, >=98%
 sent and heard on the same joins, zero 4017 and player ingress, and a listener that
 stayed without a 4017. With soak seconds as a third argument it also gates the sender's send cadence
-(docs/music-voice-node-spike.md)."""
+and the listener's arrival gaps (docs/music-voice-node-spike.md)."""
 import json
 import sys
 from pathlib import Path
@@ -16,7 +16,7 @@ STATUSES = {"000", "200", "401", "404", "409", "502", "503"}
 LISTENER_LIMIT = 1024
 MAX_LATENCY_MS = (1 << 64) - 1
 MAX_SOAK_SECONDS = 900
-# music-worker cadence.rs GAP_MS: the send gaps are counted in these buckets, the last being "above 250".
+# music-worker cadence.rs GAP_MS: both sides count gaps in these buckets, the last being "above 250".
 GAP_MS = [21, 25, 30, 40, 60, 100, 250]
 
 
@@ -61,6 +61,14 @@ def sender_soak(cadence, seconds: int) -> dict:
     ok = (gap["over_40"] == 0 and gap["p99_ms"] is not None and gap["p99_ms"] <= 25 and counters["underruns"] == 0
           and sent * 100 >= wanted * 99 and sent * 100 >= counters["frames_expected"] * 99)
     return {**gap, **{k: counters[k] for k in keys}, "frames_wanted": wanted, "ok": ok}
+
+
+def listener_soak(listener: dict, sent: int) -> bool:
+    """A GitHub runner's network is noisy, so only a real outage fails: no gap above 250 ms, under 0.5% above
+    100 ms, and at least 98% of the sent frames heard."""
+    arrival, heard = listener.get("arrival"), listener.get("media_datagrams")
+    return (arrival is not None and arrival["gaps"] > 0 and arrival["over_250"] == 0
+            and arrival["over_100"] * 200 < arrival["gaps"] and heard is not None and heard * 100 >= sent * 98)
 
 
 def valid_ssrc(value) -> bool:
@@ -109,9 +117,11 @@ def heard(text: str, joins: int) -> tuple[dict, set[int] | None]:
     if (not count(total) or not isinstance(ssrcs, list) or not len(ssrcs) == total <= joins
             or not all(valid_ssrc(ssrc) for ssrc in ssrcs) or len(set(ssrcs)) != total):
         ssrcs = None
-    closes = value.get("close_4017")
+    closes, media = value.get("close_4017"), value.get("media_datagrams")
     return ({"ok": value.get("ok") if type(value.get("ok")) is bool else None,
              "close_4017": closes if count(closes) else None,
+             "media_datagrams": media if count(media) else None,
+             "arrival": gaps(value.get("arrival")),
              "joins_heard": total if ssrcs is not None else None},
             set(ssrcs) if ssrcs is not None else None)
 
@@ -151,8 +161,9 @@ def verdict(lines: list, joins: int, listener: dict, heard_ssrcs: set[int] | Non
         # One join: the soak's own receipt is the sender's evidence.
         cadence = measured[0][1].get("cadence") if len(measured) == 1 else None
         sender = sender_soak(cadence, soak)
-        out["soak"] = {"seconds": soak, "sender": sender}
-        out["pass"] = out["pass"] and sender["ok"]
+        sent = sender.get("frames_sent", 0)
+        out["soak"] = {"seconds": soak, "sender": sender, "listener_ok": listener_soak(listener, sent)}
+        out["pass"] = out["pass"] and sender["ok"] and out["soak"]["listener_ok"]
     return out
 
 
