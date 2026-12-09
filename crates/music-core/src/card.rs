@@ -6,10 +6,6 @@ use serde_json::{json, Value};
 
 use crate::queue::LoopMode;
 
-pub const PLAYING_ACCENT: u32 = 0x3B8F57;
-pub const IDLE_ACCENT: u32 = 0xD45656;
-const LIGHT_SURFACE: [u8; 3] = [0xF2, 0xF3, 0xF5];
-const DARK_SURFACE: [u8; 3] = [0x31, 0x33, 0x38];
 const COMPONENTS_V2: u32 = 1 << 15;
 pub const UP_NEXT: usize = 3;
 /// Songs per page of the in-place queue view.
@@ -28,13 +24,15 @@ pub enum Status {
     Stopped,
 }
 
-/// The guild's choice of now-playing card accent.
+/// Whether the card takes its accent colour from the cover. The guild's choice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Accent {
+    /// `state` is the previous release's name for this default. Remove the alias a release after it.
     #[default]
-    State,
+    #[serde(alias = "state")]
     Cover,
+    Off,
 }
 
 /// NNTune's image field: absent, or the value exactly as returned.
@@ -130,10 +128,7 @@ pub fn render(card: &Card) -> Rendered {
         return render_ended(card);
     }
     let mut art_contract_failure = false;
-    let mut accent = match card.status {
-        Status::Playing => PLAYING_ACCENT,
-        Status::Paused | Status::Stopped => IDLE_ACCENT,
-    };
+    let mut accent = None;
     let mut parts = vec![text(&status_line(card))];
     let mut cover = None;
     match &card.track {
@@ -143,20 +138,15 @@ pub fn render(card: &Card) -> Rendered {
             let placeholder = card.placeholder.map(|image| image.0.as_str());
             let image = match track.art {
                 Art::Absent => placeholder,
-                Art::Returned(url) if https(url) => {
-                    if card.accent == Accent::Cover && Some(url) != placeholder {
-                        accent = track
-                            .cover_dominant_color
-                            .and_then(cover_accent)
-                            .unwrap_or(accent);
-                    }
-                    Some(url)
-                }
+                Art::Returned(url) if https(url) => Some(url),
                 Art::Returned(_) => {
                     art_contract_failure = true;
                     None
                 }
             };
+            if card.accent == Accent::Cover {
+                accent = track.cover_dominant_color.and_then(cover_accent);
+            }
             cover = image;
             match image {
                 Some(url) => parts.push(section(details, url)),
@@ -190,15 +180,22 @@ pub fn render(card: &Card) -> Rendered {
     }
     parts.push(json!({"type": 14}));
     parts.extend(controls(card));
-    let body = json!({
-        "flags": COMPONENTS_V2,
-        "allowed_mentions": {"parse": []},
-        "components": [{"type": 17, "accent_color": accent, "components": parts}],
-    });
     Rendered {
-        body,
+        body: container(parts, accent),
         art_contract_failure,
     }
+}
+
+fn container(parts: Vec<Value>, accent: Option<u32>) -> Value {
+    let mut container = json!({"type": 17, "components": parts});
+    if let Some(accent) = accent {
+        container["accent_color"] = json!(accent);
+    }
+    json!({
+        "flags": COMPONENTS_V2,
+        "allowed_mentions": {"parse": []},
+        "components": [container],
+    })
 }
 
 fn render_ended(card: &Card) -> Rendered {
@@ -218,7 +215,7 @@ fn render_ended(card: &Card) -> Rendered {
     let room = card
         .channel
         .map_or_else(|| "the voice channel".to_owned(), |id| format!("<#{id}>"));
-    let parts = [
+    let parts = vec![
         text(&format!("**Session ended** · {songs}")),
         text(&format!("The bot left {room}.")),
         json!({"type": 1, "components": [
@@ -228,11 +225,7 @@ fn render_ended(card: &Card) -> Rendered {
         ]}),
     ];
     Rendered {
-        body: json!({
-            "flags": COMPONENTS_V2,
-            "allowed_mentions": {"parse": []},
-            "components": [{"type": 17, "accent_color": IDLE_ACCENT, "components": parts}],
-        }),
+        body: container(parts, None),
         art_contract_failure: false,
     }
 }
@@ -243,7 +236,7 @@ fn render_queue(
     page: QueuePage,
     track: &Track,
     cover: Option<&str>,
-    accent: u32,
+    accent: Option<u32>,
     art_contract_failure: bool,
 ) -> Rendered {
     let id = |action: &str| format!("twm:{}:{}:{action}", card.marker, card.revision);
@@ -331,61 +324,17 @@ fn render_queue(
     parts.push(json!({"type": 14}));
     parts.extend(controls(card));
     Rendered {
-        body: json!({
-            "flags": COMPONENTS_V2,
-            "allowed_mentions": {"parse": []},
-            "components": [{"type": 17, "accent_color": accent, "components": parts}],
-        }),
+        body: container(parts, accent),
         art_contract_failure,
     }
 }
 
+/// A card colour NNTune reported as `#RRGGBB`, exactly as given.
 fn cover_accent(raw: &str) -> Option<u32> {
     let hex = raw.strip_prefix('#')?;
-    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let [_, red, green, blue] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
-    let rgb = clamp_lightness([red, green, blue]);
-    let luminance = relative_luminance(rgb);
-    [LIGHT_SURFACE, DARK_SURFACE]
-        .into_iter()
-        .all(|surface| {
-            let surface = relative_luminance(surface);
-            (luminance.max(surface) + 0.05) / (luminance.min(surface) + 0.05) >= 3.0
-        })
-        .then(|| u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]))
-}
-
-fn clamp_lightness(rgb: [u8; 3]) -> [u8; 3] {
-    let channels = rgb.map(|channel| f64::from(channel) / 255.0);
-    let [red, green, blue] = channels;
-    let min = red.min(green).min(blue);
-    let max = red.max(green).max(blue);
-    let lightness = (max + min) / 2.0;
-    let clamped = lightness.clamp(0.35, 0.65);
-    if (0.35..=0.65).contains(&lightness) {
-        return rgb;
-    }
-    if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
-        return [(clamped * 255.0).round() as u8; 3];
-    }
-    // At fixed HSL hue and saturation, each channel's distance from lightness
-    // scales with the available chroma at the new lightness.
-    let chroma_scale = clamped.min(1.0 - clamped) / lightness.min(1.0 - lightness);
-    channels.map(|channel| ((clamped + (channel - lightness) * chroma_scale) * 255.0).round() as u8)
-}
-
-fn relative_luminance(rgb: [u8; 3]) -> f64 {
-    let [red, green, blue] = rgb.map(|channel| {
-        let value = f64::from(channel) / 255.0;
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    });
-    0.2126 * red + 0.7152 * green + 0.0722 * blue
+    (hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
 }
 
 fn status_line(card: &Card) -> String {

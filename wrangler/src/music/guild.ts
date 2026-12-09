@@ -91,7 +91,7 @@ type ActiveAutoplay = Exclude<AutoplayMode, "off">;
 // Preserve the two legacy switch values. Older Workers also read 2 as disabled.
 const AUTOPLAY_SETTING = { off: 0, radio: 1, similar: 2 } as const;
 export type MusicSettings = {
-  stay_247: boolean; pause_when_empty: boolean; autoplay_mode: AutoplayMode; accent: "state" | "cover";
+  stay_247: boolean; pause_when_empty: boolean; autoplay_mode: AutoplayMode; accent: "cover" | "off";
 };
 
 const MINUTE = 60_000;
@@ -242,7 +242,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         channel TEXT NOT NULL, started INTEGER NOT NULL, begun INTEGER, state TEXT NOT NULL, message TEXT, ended INTEGER, due INTEGER,
         failures INTEGER NOT NULL DEFAULT 0, cursor TEXT, scan INTEGER, alerted INTEGER NOT NULL DEFAULT 0, proofs INTEGER NOT NULL DEFAULT 0)`,
       "CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, autoplay INTEGER NOT NULL, accent TEXT NOT NULL)",
-      "INSERT OR IGNORE INTO settings (id, autoplay, accent) VALUES (1, 0, 'state')",
+      "INSERT OR IGNORE INTO settings (id, autoplay, accent) VALUES (1, 0, 'cover')",
       "CREATE TABLE IF NOT EXISTS autoplay_turn (id INTEGER PRIMARY KEY, identity INTEGER NOT NULL, epoch INTEGER NOT NULL, attempt TEXT NOT NULL, expires INTEGER NOT NULL)",
       // Live plays started per UTC day and member; earlier days are ignored and cleared on the next counted play.
       "CREATE TABLE IF NOT EXISTS live_plays (day INTEGER NOT NULL, member TEXT NOT NULL, used INTEGER NOT NULL, PRIMARY KEY (day, member))",
@@ -1005,7 +1005,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       "SELECT stay_247, pause_when_empty, autoplay, accent FROM settings").one();
     const autoplay_mode = row.autoplay === AUTOPLAY_SETTING.radio ? "radio" : row.autoplay === AUTOPLAY_SETTING.similar ? "similar" : "off";
     return { stay_247: row.stay_247 === 1, pause_when_empty: row.pause_when_empty === 1,
-      autoplay_mode, accent: row.accent };
+      autoplay_mode, accent: row.accent === "off" ? "off" : "cover" };
   }
 
   autoplayRevision(identity: number, epoch: number, mode: ActiveAutoplay = "radio"): number | null {
@@ -1044,11 +1044,13 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   /** A staff change; two-bot checks Manage Server first. No actor is stored. */
   async updateSettings(guild: string, change: Partial<MusicSettings>): Promise<MusicSettings> {
     this.#bind(guild);
-    const { autoplay_mode, stay_247, pause_when_empty, accent } = change;
+    const { autoplay_mode, stay_247, pause_when_empty } = change;
+    // The previous release's bot still sends `state` for this default. Remove it a release after.
+    const accent = (change.accent as string | undefined) === "state" ? "cover" : change.accent;
     if (autoplay_mode !== undefined && autoplay_mode !== "off" && autoplay_mode !== "similar" && autoplay_mode !== "radio") throw RangeError("invalid autoplay");
     if (stay_247 !== undefined && typeof stay_247 !== "boolean") throw RangeError("invalid 24/7 mode");
     if (pause_when_empty !== undefined && typeof pause_when_empty !== "boolean") throw RangeError("invalid pause mode");
-    if (accent !== undefined && accent !== "state" && accent !== "cover") throw RangeError("invalid accent");
+    if (accent !== undefined && accent !== "cover" && accent !== "off") throw RangeError("invalid accent");
     const turn = autoplay_mode === undefined ? undefined : this.#autoplayTurn();
     if (turn) {
       this.#switchWriters++;

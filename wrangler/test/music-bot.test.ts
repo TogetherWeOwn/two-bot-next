@@ -19,7 +19,7 @@ function bot(session?: object, running = true, fence?: number, renewed = (epoch:
   const calls: string[] = [];
   const runtime = { running };
   const env = { MUSIC_BOT_TOKEN_1: "token-1", MUSIC_BOT_TOKEN_2: "token-2", GUILD_MUSIC: { getByName: (name: string) => ({
-    settings: async () => ({ accent: "state" }),
+    settings: async () => ({ accent: "cover" }),
     renew: async (identity: number, epoch: number) => (calls.push(`renew ${name} ${identity} ${epoch}`), renewed(epoch)),
     release: async (identity: number, epoch: number) => { calls.push(`release ${name} ${identity} ${epoch}`); },
     interruptResume: async () => {},
@@ -87,7 +87,7 @@ test("occupancy reads are scoped to the live launch and return no roster", async
   const { instance, values } = bot(SESSION);
   instance.env.MUSIC_CONTROL_HMAC = "11".repeat(32);
   instance.env.GUILD_MUSIC.getByName = () => ({ settings: async () => ({
-    stay_247: true, pause_when_empty: true, autoplay_mode: "radio", accent: "state",
+    stay_247: true, pause_when_empty: true, autoplay_mode: "radio", accent: "cover",
   }) }) as never;
   let calls = 0;
   instance.env.TWO_BOT = { fetch: async (request: Request) => {
@@ -431,8 +431,8 @@ test("only the chosen application inventory reaches a normal launch, with its gu
     assert.equal(vars.MUSIC_CARD_ACCENT, "cover");
     assert.match(vars.MUSIC_CARD_MARKER, /^[0-9a-f]{20}$/);
     const { key } = fresh.values.get("session") as { key: string };
-    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "state" }) }) as never;
-    assert.equal(await fresh.instance.heartbeat(4, key, true), "state");
+    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "off" }) }) as never;
+    assert.equal(await fresh.instance.heartbeat(4, key, true), "off");
   }
 });
 

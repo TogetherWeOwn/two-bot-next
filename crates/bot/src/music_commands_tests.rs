@@ -1893,12 +1893,12 @@ async fn settings_travel_signed_in_the_body_and_answers_decode_strictly() {
     // A positional, repeated, unknown, missing or out-of-range field fails
     // closed, and so does an answer that doesn't show the requested change.
     for body in [
-        r#"[true,true,"radio","state"]"#,
-        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"off","accent":"state"}"#,
-        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","autoplay_mode":"radio","accent":"state"}"#,
+        r#"[true,true,"radio","off"]"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"off","accent":"off"}"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","autoplay_mode":"radio","accent":"off"}"#,
         r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","accent":"red"}"#,
         r#"{"autoplay_mode":"radio"}"#,
-        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","accent":"state","actor":"7"}"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","accent":"off","actor":"7"}"#,
     ] {
         let (music, _served) = serve("200 OK", body.into()).await;
         let answer = music

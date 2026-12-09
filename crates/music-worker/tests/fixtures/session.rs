@@ -1306,7 +1306,6 @@ fn card_view_distinguishes_idle_playing_paused_and_stopped() {
 
 #[tokio::test(start_paused = true)]
 async fn card_retry_uses_the_latest_accent_and_stops_on_refusal() {
-    use music_core::card::PLAYING_ACCENT;
     use std::{cell::RefCell, future::ready};
 
     let config = CardConfig::from_env(&|key| match key {
@@ -1339,12 +1338,12 @@ async fn card_retry_uses_the_latest_accent_and_stops_on_refusal() {
             sent.push((body, now.elapsed()));
             let outcome = match sent.len() {
                 1 => {
-                    config.refresh_accent(&HeaderValue::from_static("cover"));
+                    config.refresh_accent(&HeaderValue::from_static("off"));
                     config.refresh_accent(&HeaderValue::from_static("unknown"));
                     Delivery::Backoff(delay)
                 }
                 2 => {
-                    config.refresh_accent(&HeaderValue::from_static("state"));
+                    config.refresh_accent(&HeaderValue::from_static("cover"));
                     Delivery::Delivered
                 }
                 3 => Delivery::End,
@@ -1362,7 +1361,7 @@ async fn card_retry_uses_the_latest_accent_and_stops_on_refusal() {
     assert_eq!(sent[2].0["create"], false);
     assert!(sent[1].1 - sent[0].1 >= delay);
     let accent = |index: usize| &sent[index].0["body"]["components"][0]["accent_color"];
-    assert_eq!(accent(0), &json!(PLAYING_ACCENT));
+    assert_eq!(accent(0), &json!(0x9090D0));
     assert_ne!(accent(1), accent(0));
     assert_eq!(accent(2), accent(0));
 }

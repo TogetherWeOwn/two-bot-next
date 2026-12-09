@@ -460,10 +460,7 @@ pub fn music_commands_with_lyrics(enabled: bool) -> Vec<CommandDefinition> {
                     CommandOptionType::String,
                 )
                 .required()
-                .choices(vec![
-                    choice("Playback state", "state"),
-                    choice("Cover color", "cover"),
-                ]),
+                .choices(vec![choice("Cover color", "cover"), choice("Off", "off")]),
             ]),
         ]),
     ];

@@ -44,7 +44,7 @@ impl CardConfig {
         let assets = env("MUSIC_CARD_EMOJIS")
             .and_then(|inventory| serde_json::from_str(&inventory).ok())
             .unwrap_or_default();
-        let cover = AtomicBool::new(env("MUSIC_CARD_ACCENT").as_deref() == Some("cover"));
+        let cover = AtomicBool::new(env("MUSIC_CARD_ACCENT").as_deref() != Some("off"));
         Some(Arc::new(Self {
             marker,
             placeholder,
@@ -63,7 +63,7 @@ impl CardConfig {
     pub fn refresh_accent(&self, accent: &HeaderValue) {
         match accent.as_bytes() {
             b"cover" => self.cover.store(true, Ordering::Relaxed),
-            b"state" => self.cover.store(false, Ordering::Relaxed),
+            b"off" => self.cover.store(false, Ordering::Relaxed),
             _ => {}
         }
     }
@@ -72,7 +72,7 @@ impl CardConfig {
         if self.cover.load(Ordering::Relaxed) {
             Accent::Cover
         } else {
-            Accent::State
+            Accent::Off
         }
     }
 }
@@ -804,12 +804,7 @@ async fn playback_edits(
             }
         }
         assert!(!update["fallback"].to_string().contains("NowPlaying"));
-        let expected = match status {
-            Status::Playing | Status::Paused if cover.is_some() => 0x8282CA,
-            Status::Playing => music_core::card::PLAYING_ACCENT,
-            Status::Paused | Status::Stopped => music_core::card::IDLE_ACCENT,
-        };
-        assert_eq!(card["accent_color"], expected);
+        assert_eq!(card["accent_color"], 0x9090D0);
     }
 }
 
@@ -897,16 +892,7 @@ mod edit_budget_tests {
         view.upcoming_live = vec![Some(hint("Later"))];
         view.fetching = true;
         let card = |view: &View| {
-            payload(
-                &config,
-                view,
-                &HashMap::new(),
-                None,
-                Accent::State,
-                1,
-                false,
-            )["body"]
-                .to_string()
+            payload(&config, view, &HashMap::new(), None, Accent::Off, 1, false)["body"].to_string()
         };
         let fetching = card(&view);
         assert!(fetching.contains("Getting this track..."), "{fetching}");

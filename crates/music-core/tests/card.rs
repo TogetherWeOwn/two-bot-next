@@ -198,8 +198,6 @@ fn absent_art_and_placeholder_use_the_text_only_fixture() {
     };
     let mut card = card(Status::Playing, track(Art::Absent, request));
     card.placeholder = None;
-    card.accent = Accent::Cover;
-    card.track.as_mut().unwrap().cover_dominant_color = Some("#9090d0");
     let rendered = render(&card);
     validate(&rendered.body, REVISION);
     assert!(!rendered.art_contract_failure);
@@ -231,15 +229,13 @@ fn image_urls_are_used_exactly_as_returned() {
 }
 
 #[test]
-fn one_edit_swaps_play_pause_status_and_accent() {
+fn one_edit_swaps_play_pause_and_status() {
     let mut card = card(Status::Playing, track(Art::Absent, Source::Queue));
     let playing = render(&card).body;
     card.status = Status::Paused;
     card.revision += 1;
     let paused = render(&card).body;
     validate(&paused, REVISION + 1);
-    assert_eq!(playing["components"][0]["accent_color"], PLAYING_ACCENT);
-    assert_eq!(paused["components"][0]["accent_color"], IDLE_ACCENT);
     let status = |body| parts(body)[0]["content"].clone();
     assert_eq!(status(&playing), PLAYING_STATUS);
     assert_eq!(status(&paused), PAUSED_STATUS);
@@ -271,62 +267,33 @@ fn one_edit_swaps_play_pause_status_and_accent() {
 }
 
 #[test]
-fn cover_accent_clamps_lightness_and_keeps_playback_status() {
-    let accent = |body: &Value| body["components"][0]["accent_color"].as_u64();
-    let mut track = track(Art::Returned(COVER), Source::Queue).unwrap();
-    track.cover_dominant_color = Some("#9090d0");
-    let mut card = card(Status::Playing, Some(track));
-    assert_eq!(accent(&render(&card).body), Some(u64::from(PLAYING_ACCENT)));
-
-    card.accent = Accent::Cover;
-    let playing = render(&card).body;
-    assert_eq!(accent(&playing), Some(0x8282CA));
-    assert_eq!(parts(&playing)[0]["content"], PLAYING_STATUS);
-    card.status = Status::Paused;
-    let paused = render(&card).body;
-    assert_eq!(accent(&paused), Some(0x8282CA));
-    assert_eq!(parts(&paused)[0]["content"], PAUSED_STATUS);
-    assert_eq!(toggle(&paused)["label"], "Play");
-
-    card.track.as_mut().unwrap().cover_dominant_color = Some("#FF0000");
-    card.status = Status::Playing;
-    assert_eq!(accent(&render(&card).body), Some(0xFF0000));
-    card.status = Status::Stopped;
-    card.track = None;
-    assert_eq!(accent(&render(&card).body), Some(u64::from(IDLE_ACCENT)));
+fn the_previous_release_name_for_the_default_accent_still_reads() {
+    let read = |name: &str| serde_json::from_value::<Accent>(json!(name)).unwrap();
+    assert_eq!(
+        (read("state"), read("cover"), read("off")),
+        (Accent::Cover, Accent::Cover, Accent::Off)
+    );
 }
 
 #[test]
-fn cover_accent_falls_back_when_metadata_or_artwork_cannot_be_used() {
-    let mut art = track(Art::Returned(COVER), Source::Queue).unwrap();
-    art.cover_dominant_color = Some("#0a2814");
-    let mut card = card(Status::Paused, Some(art));
-    card.accent = Accent::Cover;
-    let accent = |card: &Card| render(card).body["components"][0]["accent_color"].as_u64();
-    assert_eq!(accent(&card), Some(0x248F47));
-
+fn the_cover_colour_is_the_accent_exactly_as_given() {
+    let accent = |color: Option<&'static str>, mode| {
+        let mut track = track(Art::Returned(COVER), Source::Queue).unwrap();
+        track.cover_dominant_color = color;
+        let mut card = card(Status::Playing, Some(track));
+        card.accent = mode;
+        render(&card).body["components"][0]["accent_color"].as_u64()
+    };
+    assert_eq!(accent(Some("#0D0C0D"), Accent::Cover), Some(0x0D0C0D));
+    assert_eq!(accent(Some("#FFFFFF"), Accent::Cover), Some(0xFFFFFF));
+    assert_eq!(accent(Some("#0D0C0D"), Accent::Off), None);
     for color in [
         None,
         Some("#f00"),
         Some("#+f0000"),
-        Some("#ff0000 "),
         Some(" ff0000"),
         Some("#FＦ000"),
-        Some("#27fac0"), // Too little contrast on the light surface.
-        Some("#0000ff"), // Too little contrast on the dark surface.
-        Some("#000000"),
-        Some("#ffffff"),
     ] {
-        card.track.as_mut().unwrap().cover_dominant_color = color;
-        assert_eq!(accent(&card), Some(u64::from(IDLE_ACCENT)), "{color:?}");
-    }
-    card.track.as_mut().unwrap().cover_dominant_color = Some("#ff0000");
-    for art in [
-        Art::Absent,
-        Art::Returned(PLACEHOLDER),
-        Art::Returned("http://invalid.example/cover"),
-    ] {
-        card.track.as_mut().unwrap().art = art;
-        assert_eq!(accent(&card), Some(u64::from(IDLE_ACCENT)));
+        assert_eq!(accent(color, Accent::Cover), None, "{color:?}");
     }
 }
