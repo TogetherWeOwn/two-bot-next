@@ -72,10 +72,12 @@ RELEASE_INPUTS = (
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
 )
 PRODUCTION_TITLE = re.compile(r"music (release|production|drain) ([0-9a-f]{40})")
-# Reviewed first-launch exit after the protected staging drain. The digest
-# binds the namespace, application, actor and exact UTC transition timestamp.
-# Other inactive records still need a positive stopped observation.
-FIRST_LAUNCH_INACTIVE_EXIT = "8c677eee4de1fac55ae199ce5bcd0b4952edaf3ba859a0894915b075d46c92d5"
+# A staging player that never started has no VM to stop: its record reads inactive
+# with no start time and no location, and the staging rollout that follows every
+# qualification run leaves exactly that. It counts as exited once it has stayed so
+# longer than a launch can take (the allocator waits up to 45 s); a younger one may
+# still be about to start.
+INACTIVE_SETTLED = timedelta(minutes=10)
 
 
 class Refused(Exception):
@@ -387,20 +389,20 @@ def evidence_time(value: object) -> datetime:
     raise Refused("Cloudflare staging player evidence has an invalid timestamp")
 
 
-def terminal_record(row: object, actor: str, application: str, namespace: str) -> tuple[str, datetime]:
+def terminal_record(row: object, actor: str, application: str) -> tuple[str, datetime]:
     if isinstance(row, dict) and row.get("id") == actor and row.get("application_id") == application:
         status = row.get("status")
         state = status.get("state") if isinstance(status, dict) else None
         if state in ("stopped", "inactive"):
             updated = evidence_time(status.get("updated_at"))
             started = row.get("started_at")
-            if updated <= datetime.now(timezone.utc):
+            now = datetime.now(timezone.utc)
+            if updated <= now:
                 if state == "stopped" and (started is None or evidence_time(started) <= updated):
                     return state, updated
-                if state == "inactive" and started is None and row.get("location") is None:
-                    claim = f"{namespace}:{application}:{actor}:{updated.isoformat()}"
-                    if hashlib.sha256(claim.encode()).hexdigest() == FIRST_LAUNCH_INACTIVE_EXIT:
-                        return state, updated
+                if state == "inactive" and started is None and row.get("location") is None \
+                        and now - updated > INACTIVE_SETTLED:
+                    return state, updated
     raise Refused("a staging music player is active or lacks current exit evidence")
 
 
@@ -425,7 +427,7 @@ def verify_player_exits(namespace: str, application: str) -> None:
         actor = row.get("id")
         if not isinstance(actor, str) or not OBJECT_ID.fullmatch(actor) or actor in listed:
             raise Refused("Cloudflare staging player instance inventory is malformed")
-        listed[actor] = terminal_record(row, actor, application, namespace)
+        listed[actor] = terminal_record(row, actor, application)
     known.update(listed)
     if not known:
         raise Refused("Cloudflare is missing exit evidence for staging music players")
@@ -433,7 +435,7 @@ def verify_player_exits(namespace: str, application: str) -> None:
         # A direct read covers actors missing from the list and corroborates
         # the listed stop time when both observations are available.
         latest = cloudflare_evidence(f"{path}/instances/{actor}").get("result")
-        current = terminal_record(latest, actor, application, namespace)
+        current = terminal_record(latest, actor, application)
         previous = listed.get(actor)
         if (current[0] == "inactive" or (previous and previous[0] == "inactive")) and current != previous:
             raise Refused("the reviewed inactive staging player record needs matching list and direct evidence")
