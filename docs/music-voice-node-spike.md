@@ -209,14 +209,18 @@ Run log: link the staging run record here when the Operator card completes.
 
 `deploy-music-staging.yml` runs the transport half of the Phase 4c gate on `two-
 music-staging` only, with `joins` (1 to 50) and a TWO Staging voice
-`channel_id`. It refuses unless `deploy-music-production.yml` never ran a
-production or drain action and `two-music-production` does not exist in the
-account serving `two-bot-next-production` (the apps are shared). It uploads
-staging armed (the S1 token, pool 1, a per-run `MUSIC_SMOKE_AUTH` and
-workers.dev on). DAVE keys a group only once a second member is in the call, so
-a player alone never sends audio. The run first seats S2 in the channel as a
-silent DAVE listener (the same worker image with `MUSIC_ROLE=listen`, run on the
-Actions runner; S2 never reaches Cloudflare). It then sends one keyed
+`channel_id`. Production serves one identity, S1, so a one-room run never reads
+S1's token: staging's identity 1 plays with the S2 app's token and S3 listens. It
+refuses unless Cloudflare shows `two-music-production` (read with the read-only
+probe token) absent or serving `MUSIC_POOL_SIZE` 1 or less, and `main` committing
+no more than 1 (`music-deploy.py qualify --production-holds 1`); the shared
+`deploy-music` queue keeps a production upload from landing mid-run. The saturation
+rehearsal needs all three apps, so it still requires production never uploaded.
+It uploads staging armed (the S2 token as identity 1, pool 1, a per-run
+`MUSIC_SMOKE_AUTH` and workers.dev on). DAVE keys a group only once a second member
+is in the call, so a player alone never sends audio. The run first seats S3 in the
+channel as a silent DAVE listener (the same worker image with `MUSIC_ROLE=listen`,
+run on the Actions runner; S3 never reaches Cloudflare). It then sends one keyed
 `POST /smoke` per join (lease, launch, epoch-checked `/receipt`, confirmed stop,
 release). Each launch gives Cloudflare's allocator up to 45 seconds for SDK
 startup polling within the same lease. Receipt polling gets up to 125 seconds
@@ -241,11 +245,23 @@ the run summary as numbers only. Dropouts show as `frames_sent` below `frames_ex
 `gap` (send to send, ms), `late_sends` and `underruns` (the output channel ran dry
 unpaused). Causes: `lag` (a 5 ms sleep's lateness on the voice runtime) and `cpu`
 (cgroup throttling, process CPU, VM steal). Silences of 1 s or more count as pauses.
-`soak_seconds` (1 to 240, default 0) on `deploy-music-staging` loops the fixture in
-real time through the production encode path: it is decoded and Opus-encoded live into
-a 16-frame channel, the decoder seeking to the start instead of reopening, so a `lite`
-container carries a track's CPU load. `MusicBot` passes it as `MUSIC_SOAK_SECONDS` and
-widens the receipt wait by the same time.
+`soak_seconds` (1 to 900 with `joins` 1, default 0) on `deploy-music-staging` loops the
+fixture in real time through the production encode path: it is decoded and Opus-encoded
+live into a 16-frame channel, the decoder seeking to the start instead of reopening, so
+a `lite` container carries a track's CPU load. The clock starts at the first frame the
+voice loop pulls, so the join is not in it. `MusicBot` passes it as `MUSIC_SOAK_SECONDS`,
+widens the receipt wait by the same time, and renews its activity timer every minute
+while it waits: the qualification player sends no heartbeats and the wait is no proxied
+request, so the SDK would otherwise stop the container after `sleepAfter` (5 minutes).
+
+The listener counts the arrival gaps of the player's datagrams (monotonic time at
+receipt, nothing decrypted) in the same buckets as the sender's `gap` and prints them
+in its result line as `arrival`. With a soak, the gate fails the run unless the
+sender shows no gap above 40 ms, a p99 gap bucket of 25 ms or less, no underrun and at
+least 99 % of the soak's frames (`soak_seconds` x 50) sent and of `frames_expected`.
+The listener's network is noisy, so it fails only on a gap above 250 ms, 0.5 % or more of
+gaps above 100 ms, or fewer than 98 % of the sent frames heard; its p99 and max are
+reported, not gated. Every number is in the run summary for a before and after table.
 
 ## Phase 12 saturation rehearsal
 

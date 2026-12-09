@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { MUSIC_HOST } from "../src/music-bridge.ts";
 import { MusicBot } from "../src/music/bot.ts";
 import { sendCard, type CardUpdate } from "../src/music/card.ts";
@@ -644,6 +644,27 @@ test("a receipt comes only from this epoch's running process, under its own epoc
   }
   const starting = bot({ ...SESSION, phase: "starting" });
   assert.equal(await starting.instance.receipt(3), null);
+});
+
+test("a long receipt wait keeps the container's activity timer renewed until the receipt arrives", async () => {
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const live = bot(SESSION);
+    let answer!: () => void;
+    Object.assign(live.runtime, { getTcpPort: () => ({ fetch: () => new Promise<Response>((resolve) => {
+      answer = () => resolve(new Response("{}", { headers: { "x-music-epoch": "3" } }));
+    }) }) });
+    const receipt = live.instance.receipt(3);
+    await new Promise((resolve) => setImmediate(resolve));
+    mock.timers.tick(10 * 60_000);
+    assert.equal(live.calls.filter((call) => call === "activity").length, 10);
+    answer();
+    assert.deepEqual(await receipt, { status: 200, body: "{}" });
+    mock.timers.tick(10 * 60_000);
+    assert.equal(live.calls.filter((call) => call === "activity").length, 10);
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 test("a command's cold start retries one failed start within the same epoch and lease, inside its deadline", async () => {

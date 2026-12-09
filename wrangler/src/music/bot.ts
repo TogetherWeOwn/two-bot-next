@@ -17,10 +17,10 @@ const FENCE = "fence";
 // Leave time for stop and release within the staging request's 180 s limit.
 const QUALIFICATION_START_MS = 45_000;
 const RECEIPT_MS = 125_000;
-/** The qualification soak in seconds, at most 240 so it ends inside `sleepAfter`; 0 plays the fixture once. */
+/** The qualification soak in seconds, 1 to 900; 0 plays the fixture once. */
 const soakSeconds = (env: MusicEnv) => {
   const seconds = Number(env.MUSIC_SOAK_SECONDS);
-  return Number.isInteger(seconds) && seconds > 0 && seconds <= 240 ? seconds : 0;
+  return Number.isInteger(seconds) && seconds > 0 && seconds <= 900 ? seconds : 0;
 };
 // music-worker session.rs MAX_RESUME_BYTES: a save must fit back into its replacement.
 const RESUME_BYTES = 256 * 1024;
@@ -568,6 +568,9 @@ export class MusicBot extends Container<MusicEnv> {
     const session = await MusicBot.#session(this);
     const container = this.ctx.container;
     if (session?.epoch !== epoch || session.phase !== "running" || this.stopped >= epoch || !container?.running) return null;
+    // This wait is no proxied request and the qualification player sends no heartbeats,
+    // so without renewals the SDK stops the container `sleepAfter` into a long soak.
+    const alive = setInterval(() => this.renewActivityTimeout(), 60_000);
     try {
       const response = await container.getTcpPort(this.defaultPort).fetch("http://music/receipt", { signal: AbortSignal.timeout(RECEIPT_MS + soakSeconds(this.env) * 1000) });
       const body = response.headers.get("x-music-epoch") === String(epoch)
@@ -576,6 +579,8 @@ export class MusicBot extends Container<MusicEnv> {
       return body ? { status: response.status, body: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body) } : null;
     } catch {
       return null;
+    } finally {
+      clearInterval(alive);
     }
   }
 

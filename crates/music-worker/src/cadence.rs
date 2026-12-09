@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 use tokio::{task::JoinHandle, time::Instant};
 
 pub static CADENCE: Cadence = Cadence::new();
+/// Listener only: gaps between the player's media datagrams as they arrive.
+pub static ARRIVALS: Hist = Hist::new(GAP_MS);
 
 const FRAME: Duration = Duration::from_millis(20);
 /// A send finishing later than this after its tick is late.
@@ -19,6 +21,7 @@ const LATE: Duration = Duration::from_millis(5);
 /// A longer silence is a pause or a track change: it is no missed tick.
 const BREAK: Duration = Duration::from_secs(1);
 const PROBE: Duration = Duration::from_millis(5);
+const GAP_MS: &[u64] = &[21, 25, 30, 40, 60, 100, 250];
 
 macro_rules! metrics {
     ($($metric:ident $name:literal,)*) => {
@@ -64,7 +67,7 @@ impl Hist {
         self.max_us.fetch_max(us, Relaxed);
     }
 
-    fn json(&self) -> Value {
+    pub fn json(&self) -> Value {
         let n: Vec<_> = self.counts[..=self.le_ms.len()]
             .iter()
             .map(|n| n.load(Relaxed))
@@ -84,7 +87,7 @@ pub struct Cadence {
 impl Cadence {
     const fn new() -> Self {
         Self {
-            gap: Hist::new(&[21, 25, 30, 40, 60, 100, 250]),
+            gap: Hist::new(GAP_MS),
             lag: Hist::new(&[1, 2, 5, 10, 25, 50, 100]),
             values: [const { AtomicU64::new(0) }; NAMES.len()],
         }
@@ -113,6 +116,23 @@ impl Cadence {
             "guild": env("MUSIC_GUILD_ID"), "slot": env("MUSIC_IDENTITY"), "counters": counters,
             "gap": self.gap.json(), "lag": self.lag.json(), "cpu": cpu(),
         })
+    }
+}
+
+/// Times the arrivals of one stream's datagrams; a new stream starts afresh.
+#[derive(Default)]
+pub struct Arrival(Option<Instant>);
+
+impl Arrival {
+    pub fn restart(&mut self) {
+        self.0 = None;
+    }
+
+    pub fn datagram(&mut self, gaps: &Hist) {
+        let now = Instant::now();
+        if let Some(last) = self.0.replace(now) {
+            gaps.record(now - last);
+        }
     }
 }
 
@@ -272,6 +292,21 @@ mod tests {
         serde_json::from_value::<Vec<u64>>(cadence.gap.json()["n"].clone()).unwrap()[4..]
             .iter()
             .sum()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_datagram_is_one_arrival_gap_and_a_new_stream_starts_afresh() {
+        let (gaps, mut arrival) = (Hist::new(GAP_MS), Arrival::default());
+        for wait in [0, 20, 20, 300, 20] {
+            tokio::time::advance(Duration::from_millis(wait)).await;
+            arrival.datagram(&gaps);
+        }
+        arrival.restart();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        arrival.datagram(&gaps);
+        let json = gaps.json();
+        assert_eq!(json["n"], json!([3, 0, 0, 0, 0, 0, 0, 1]));
+        assert_eq!(json["max_us"], 300_000);
     }
 
     #[tokio::test(start_paused = true)]

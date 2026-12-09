@@ -61,6 +61,7 @@ pub async fn play_fixture(env: impl Fn(&str) -> Option<String>) -> Played {
 
 /// Play the fixture on a loop for `seconds` in real time, encoded while it plays
 /// like a streamed track, so decode and encode load the container as they do live.
+/// The clock starts when the voice loop first asks for audio, so the join is not in it.
 async fn soak_fixture(
     token: &Secret<String>,
     guild: u64,
@@ -68,19 +69,25 @@ async fn soak_fixture(
     seconds: u64,
     stats: &mut Stats,
 ) -> Result<usize, Failure> {
-    let (send, mut frames) = tokio::sync::mpsc::channel(16);
-    let end = Instant::now() + Duration::from_secs(seconds);
-    tokio::task::spawn_blocking(move || {
-        encode_with_quality(
-            Fixture,
-            Duration::ZERO,
-            |_| {},
-            true,
-            |packet| Ok(send.blocking_send(packet).is_ok() && Instant::now() < end),
-        )
-    });
+    let mut frames = None;
     let mut dry = Dry::default();
-    let next = move |_| match frames.try_recv() {
+    let next = move |_| match frames
+        .get_or_insert_with(|| {
+            let (send, frames) = tokio::sync::mpsc::channel(16);
+            let end = Instant::now() + Duration::from_secs(seconds);
+            tokio::task::spawn_blocking(move || {
+                encode_with_quality(
+                    Fixture,
+                    Duration::ZERO,
+                    |_| {},
+                    true,
+                    |packet| Ok(send.blocking_send(packet).is_ok() && Instant::now() < end),
+                )
+            });
+            frames
+        })
+        .try_recv()
+    {
         Ok(packet) => {
             dry.packet(&CADENCE);
             Frame::Audio(packet)
