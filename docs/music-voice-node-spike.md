@@ -241,8 +241,8 @@ The player counts its own Opus sends (`crates/music-worker/src/cadence.rs`) in t
 `music_cadence` log event (`cadence` is a JSON string, every 30 s while playing and
 when a voice session ends) and in the receipt's `cadence`, which the gate copies into
 the run summary as numbers only. Dropouts show as `frames_sent` below `frames_expected`,
-`gap` (send to send, ms), `late_sends` and `underruns` (the output channel ran dry
-unpaused). Causes: `lag` (a 5 ms sleep's lateness on the voice runtime) and `cpu`
+`gap` (send to send, ms), `late_sends`, `underruns` (the output channel ran dry
+unpaused), `idle_ticks` (ticks with nothing to send) and `clock_resets` (a tick over 100 ms late). Causes: `lag` (a 5 ms sleep's lateness on the voice runtime) and `cpu`
 (cgroup throttling, process CPU, VM steal). A pause, seek, skip or new track resets the gap clock, so only unplanned silence counts.
 `soak_seconds` (1 to 900 with `joins` 1, default 0) loops the fixture in real time
 through the production encode path (decoded and Opus-encoded live, the decoder seeking
