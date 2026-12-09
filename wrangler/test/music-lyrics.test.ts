@@ -204,7 +204,9 @@ test("synced previews follow position, and full pages preserve plain or synced-o
     { ...untimed, plain: "🎵".repeat(1_200) + "\n#<@123> *last*" }];
   t.mock.method(globalThis, "fetch", async () => Response.json(bodies.shift()));
   const synced = await fetchLyrics(env, ID.toUpperCase());
-  assert.deepEqual(playbackPosition({ current: ID.toUpperCase(), position_ms: 999 }), { track: ID, positionMs: 999 });
+  assert.deepEqual(playbackPosition({ current: ID.toUpperCase(), position_ms: 999 }), { track: ID, positionMs: 999, durationMs: null });
+  assert.equal(playbackPosition({ current: ID, position_ms: 999, duration_ms: 354_000 })?.durationMs, 354_000);
+  assert.throws(() => playbackPosition({ current: ID, position_ms: 999, duration_ms: 0 }), /invalid playback position/);
   assert.equal(playbackPosition({ current: null, position_ms: null }), null);
   assert.throws(() => playbackPosition({ current: ID, position_ms: -1 }), /invalid playback position/);
   assert.equal(lyricPreview(synced, 999), "**Next** First line");

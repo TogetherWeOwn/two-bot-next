@@ -10,6 +10,7 @@ import { DiscordFollowups, deliverFollowup } from "../src/music/discord-followup
 import { control, interaction, type InteractionEnv, type Press } from "../src/music/interactions.ts";
 import worker from "../src/music/index.ts";
 import { REQUEST_ID_HEADER } from "../src/request-id.ts";
+import emojis from "../src/music/emojis.json" with { type: "json" };
 
 const [GUILD, CHANNEL, OTHER, USER, APP, MESSAGE, ROLE, PRESS_ID] = ["100000000000000001", "200000000000000001", "200000000000000002",
   "300000000000000001", "400000000000000001", "500000000000000001", "600000000000000001", "700000000000000001"];
@@ -44,11 +45,11 @@ test("every control on the real Rust card decodes, and Player options values rea
     const data = { component_type: 3, custom_id: menu.custom_id, values: [value] };
     const reply = await send(click({ data }));
     const action = actions[value as keyof typeof actions];
-    // Card actions reach the container; Lyrics is flag-gated here; the rest answer with a pointer.
+    // Card actions reach the container; Lyrics is flag-gated here; Seek Controls opens its panel; the rest answer with a pointer.
     assert.deepEqual(reply.json.type, action ? 6 : 4, value);
     if (action) assert.equal(control(presses.pop()!.customId)?.action, action);
     else if (value === "add_song") assert.match(reply.json.data.content, /`\/music add song`/);
-    else if (!value.includes("lyrics")) assert.match(reply.json.data.content, /isn't available/);
+    else if (!value.includes("lyrics") && value !== "seek") assert.match(reply.json.data.content, /isn't available/);
   }
   const off = { component_type: 3, custom_id: menu.custom_id, values: ["loop_off"] };
   assert.deepEqual(await send(click({ data: off })), { status: 200, json: { type: 6 } });
@@ -111,6 +112,25 @@ test("the card's gear opens Settings; tabs redraw it and only server staff flip 
     assert.equal((await send(click(refused))).json.data.content, ENDED);
   }
   assert.equal(presses.length, 0);
+});
+
+test("Seek Controls opens a private container with the two seek buttons, in the card's colour", async (t) => {
+  const { send, presses, env } = await endpoint(t);
+  const options = { component_type: 3, custom_id: ID.replace(":pause", ":options"), values: ["seek"] };
+  let application_id = APP;
+  const open = async () => (await send(click({ application_id, message: { id: MESSAGE, components: [{ type: 17, accent_color: 0xf6f4f4, components: [] }] }, data: options }))).json;
+  const seek = (action: string) => ({ type: 2, style: 2, custom_id: ID.replace(":pause", `:${action}`) });
+  assert.deepEqual(await open(), { type: 4, data: { flags: 64 | 32768, allowed_mentions: { parse: [] }, components: [{ type: 17, accent_color: 0xf6f4f4, components: [
+    { type: 1, components: [{ ...seek("seek_back"), label: "Back 10 seconds" }, { ...seek("seek_forward"), label: "Forward 30 seconds" }] }] }] } });
+  const [app, icons] = Object.entries(emojis)[0]!;
+  Object.assign(env, { MUSIC_BOT_APP_1: app });
+  application_id = app;
+  const [{ components: [row] }] = (await open()).data.components;
+  assert.deepEqual(row.components, [{ ...seek("seek_back"), emoji: { id: icons.SeekBack10, name: "SeekBack10" } },
+    { ...seek("seek_forward"), emoji: { id: icons.SeekForward30, name: "SeekForward30" } }]);
+  // A press on either button is an ordinary card press, answered without a visible reply.
+  assert.deepEqual(await send(click({ application_id, message: { id: OTHER }, data: { component_type: 2, custom_id: ID.replace(":pause", ":seek_forward") } })), { status: 200, json: { type: 6 } });
+  assert.equal(presses.pop()!.customId, ID.replace(":pause", ":seek_forward"));
 });
 
 test("the real Rust queue view decodes: paging and History reach the container path, Manage queue values become card actions", async (t) => {
@@ -693,6 +713,22 @@ test("GuildMusic forwards a press only from the live session's channel and a lis
   assert.equal(await music.press(fresh()), ENDED);
 });
 
+test("a Seek Controls press follows the live card by marker, from the panel's own message", async (t) => {
+  let next = 1n;
+  const seek = (change: Partial<Press> = {}) => ({ ...PRESS, id: String(BigInt(PRESS_ID) + next++), message: OTHER, customId: ID.replace(":pause", ":seek_back"), ...change });
+  const { music, forwarded } = guild(t, () => Response.json({ user_id: USER, channel_id: CHANNEL }));
+  await music.lease(GUILD, CHANNEL);
+  assert.equal(await music.press(seek()), STALE); // the card has not been posted
+  await music.cardBegin(1, 1, MARKER);
+  await music.cardSettled(1, 1, MARKER, MESSAGE);
+  const first = seek();
+  assert.equal(await music.press(first), null);
+  assert.deepEqual(forwarded, [[1, first]]);
+  assert.equal(await music.press(seek({ customId: ID.replace(MARKER, "0".repeat(20)).replace(":pause", ":seek_forward") })), STALE); // another card's panel
+  assert.equal(await music.press(seek({ customId: ID })), STALE); // any other button still needs the card's own message
+  assert.equal(forwarded.length, 1);
+});
+
 function bot(answer: () => Response, phase = "running", running = true, stopped = 0) {
   const sent: Request[] = [];
   const session = { guild: GUILD, channel: CHANNEL, identity: 1, epoch: 3, key: "ab".repeat(16), phase, cardMarker: MARKER };
@@ -725,4 +761,23 @@ test("MusicBot hands a press to its own epoch's running process and bounds the r
   for (const answer of [() => Response.json({ refusal: "[Log in](https://evil.example)" }), () => Response.json({ refusal: "constructor" }),
     () => Response.json({ refusal: "dj", pad: "x".repeat(256) }), () => new Response("not json"), status(500), () => { throw Error("container gone"); },
   ]) assert.equal(await bot(answer).instance.press(3, PRESS, LIVE), UNAVAILABLE);
+});
+
+test("Seek Controls read the clock, then seek 10 s back or 30 s forward and skip past the end", async () => {
+  const track = "10000000-0000-4000-8000-000000000001";
+  const press = async (action: string, clock: object, answer = 204) => {
+    let calls = 0;
+    const seek = bot(() => calls++ === 0 ? Response.json(clock) : status(answer)());
+    const result = await seek.instance.press(3, { ...PRESS, customId: ID.replace("pause", action) }, LIVE);
+    return { result, sent: await Promise.all(seek.sent.map((request) => request.json())) };
+  };
+  const at = (position_ms: number, duration_ms = 200_000) => ({ current: track, position_ms, duration_ms });
+  assert.deepEqual((await press("seek_back", at(65_000))).sent.at(-1), { action: "seek", seconds: 55 });
+  assert.deepEqual((await press("seek_back", at(4_000))).sent.at(-1), { action: "seek", seconds: 0 });
+  assert.deepEqual((await press("seek_forward", at(65_000))).sent.at(-1), { action: "seek", seconds: 95 });
+  assert.deepEqual((await press("seek_forward", at(171_000))).sent.at(-1), { action: "skip" });
+  assert.equal((await press("seek_forward", at(65_000))).result, null);
+  assert.equal((await press("seek_forward", { current: null, position_ms: null })).result, "Nothing is playing.");
+  assert.equal((await press("seek_forward", at(65_000), 500)).result, UNAVAILABLE);
+  assert.equal((await press("seek_forward", { current: track, position_ms: 1 })).result, UNAVAILABLE); // no length to bound the jump
 });

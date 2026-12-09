@@ -5,15 +5,16 @@ import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 import { validInteractionToken } from "./discord-ids.ts";
 import type { FollowupOutcome } from "./discord-followups.ts";
 import { cardStay247, settingsResponse } from "./settings.ts";
+import { cardAccent, seekPanel } from "./panel.ts";
 
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
-const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|queue_first|history|reverse_queue|clear_queue|clear_history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|add_song|lyrics|browse|settings|playlists|toggle_247|unavailable|restore|autoplay|join)$/;
+const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|queue_first|history|reverse_queue|clear_queue|clear_history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|seek|add_song|lyrics|browse|settings|playlists|toggle_247|unavailable|restore|autoplay|join)$/;
 // A menu's values are card actions: its `twm:<marker>:<revision>:options` (or `manage`) press becomes one.
 const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)(options|manage)$/;
 const OPTION_ACTIONS = new Map([
   ["add_song", "add_song"], ["lyrics", "lyrics"], ["synced_lyrics", "lyrics"], ["loop_off", "loop_off"],
   ["loop_queue", "loop_queue"], ["loop_track", "loop_track"], ["stop", "stop"],
-  ["autoplay", "unavailable"], ["smart_shuffle", "unavailable"], ["radio", "unavailable"], ["seek", "unavailable"], ["reconnect", "unavailable"],
+  ["autoplay", "unavailable"], ["smart_shuffle", "unavailable"], ["radio", "unavailable"], ["seek", "seek"], ["reconnect", "unavailable"],
   // The previous release's menu entries, for cards still on screen. Remove them a release after.
   ["seek_back", "unavailable"], ["seek_forward", "unavailable"], ["favorite", "add_song"],
 ]);
@@ -155,9 +156,11 @@ export async function interaction(
     })());
     return Response.json({ type: 5, data: { flags: EPHEMERAL } });
   }
-  if (control(pressed.customId)?.action === "settings") return await settingsResponse(payload, env, identity, until, true).catch(unavailable) ?? unavailable();
-  if (control(pressed.customId)?.action === "toggle_247") return await cardStay247(payload, env, until).catch(unavailable);
-  const pointer = INFO[control(pressed.customId)?.action ?? ""];
+  const opened = control(pressed.customId);
+  if (opened?.action === "settings") return await settingsResponse(payload, env, identity, until, true).catch(unavailable) ?? unavailable();
+  if (opened?.action === "toggle_247") return await cardStay247(payload, env, until).catch(unavailable);
+  if (opened?.action === "seek") return Response.json({ type: 4, data: seekPanel(env, identity, opened.marker, opened.revision, cardAccent(payload.message)) });
+  const pointer = INFO[opened?.action ?? ""];
   if (pointer) return Response.json({ type: 4, data: { content: pointer, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   ctx.waitUntil((async () => {
     let result: PressResult;

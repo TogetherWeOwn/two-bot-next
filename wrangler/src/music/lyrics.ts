@@ -16,7 +16,7 @@ export type Lyrics = Found | { kind: "none" } | { kind: "unavailable" };
 type DisplayLyrics = { lyrics: Lyrics; refresh?: { after: number; read: () => Promise<DisplayLyrics> } };
 type ValidatedLyrics = { lyrics: Found; tag: string };
 export type LyricsEnv = NntuneEnv & { TWO_MUSIC_LYRICS_ENABLED?: string };
-export type PlaybackPosition = { track: string; positionMs: number };
+export type PlaybackPosition = { track: string; positionMs: number; durationMs: number | null };
 const NONE = { kind: "none" } as const;
 const UNAVAILABLE = { kind: "unavailable" } as const;
 // Retry-After is shared by displays on this binding within the current isolate.
@@ -28,11 +28,12 @@ export function lyricsEnabled(env: Pick<LyricsEnv, "TWO_MUSIC_LYRICS_ENABLED">):
 
 /** Reuses /control status, which reads the same queue position as the card clock. */
 export function playbackPosition(status: unknown): PlaybackPosition | null {
-  const { current, position_ms: positionMs } = (status ?? {}) as Record<string, unknown>;
+  const { current, position_ms: positionMs, duration_ms: durationMs = null } = (status ?? {}) as Record<string, unknown>;
   if (current === null && positionMs === null) return null;
   if (typeof current !== "string" || !TRACK_ID.test(current) || typeof positionMs !== "number"
-    || !Number.isSafeInteger(positionMs) || positionMs < 0) throw Error("invalid playback position");
-  return { track: current.toLowerCase(), positionMs };
+    || !Number.isSafeInteger(positionMs) || positionMs < 0
+    || !(durationMs === null || (typeof durationMs === "number" && Number.isSafeInteger(durationMs) && durationMs > 0))) throw Error("invalid playback position");
+  return { track: current.toLowerCase(), positionMs, durationMs };
 }
 
 // The 200 body of NNTune's getTrackLyrics (nntunev2 workers/api/openapi.yaml).
