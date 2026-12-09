@@ -95,6 +95,10 @@ pub struct View {
     pub live: Option<LiveHint>,
     /// `(page, pages)` while the queue view is open; `upcoming` then holds that page.
     pub queue_page: Option<(usize, usize)>,
+    /// With a page open, the number of songs in the history view that `upcoming` lists a page of.
+    pub history: Option<usize>,
+    /// How each `upcoming` row of the history view was picked: empty, or one note per row.
+    pub notes: Vec<&'static str>,
     /// Every song waiting, including those beyond the visible `upcoming` rows.
     pub queued: usize,
     pub shuffle: bool,
@@ -111,6 +115,7 @@ impl View {
             && self.seeks == other.seeks
             && self.leaves_at == other.leaves_at
             && self.queue_page.map(|(page, _)| page) == other.queue_page.map(|(page, _)| page)
+            && self.history == other.history
             && self.status == other.status
             && self.track == other.track
             && self.favorites == other.favorites
@@ -167,11 +172,16 @@ fn payload(
             _ => Source::Autoplay,
         },
     });
-    // Row positions continue the song count after the playing song, from the page's first waiting song.
+    // Queue rows continue the song count after the playing song; history rows count from the newest.
     let song = usize::try_from(view.play).unwrap_or(usize::MAX);
-    let first = view.queue_page.map_or(0, |(page, _)| {
-        card::queue_page(song, view.queued, page).1.start
-    });
+    let (first, base) = match (view.queue_page, view.history) {
+        (Some((page, _)), Some(songs)) => (card::history_page(songs, page).1.start, 1),
+        (Some((page, _)), None) => (
+            card::queue_page(song, view.queued, page).1.start,
+            view.play + 1,
+        ),
+        _ => (0, 0),
+    };
     let upcoming: Vec<_> = view
         .upcoming
         .iter()
@@ -186,17 +196,19 @@ fn payload(
             let field = |name| row.and_then(|row| row[name].as_str()).unwrap_or("");
             let title = Some(field("title")).filter(|title| !title.is_empty());
             let title = title.unwrap_or("Unknown track").to_owned();
-            let position = view.play + 1 + (first + index) as u64;
+            let position = base + (first + index) as u64;
             (position, title, field("artist").to_owned(), *member)
         })
         .collect();
     let rows: Vec<_> = upcoming
         .iter()
-        .map(|(position, title, artists, member)| Row {
+        .enumerate()
+        .map(|(index, (position, title, artists, member))| Row {
             position: *position,
             title,
             artists,
             member: *member,
+            note: view.notes.get(index).copied().unwrap_or(""),
         })
         .collect();
     // A refused key keeps its own notice: nothing would play after a button.
@@ -213,12 +225,11 @@ fn payload(
         song: view.play,
         has_previous: view.has_previous,
         queued: view.queued,
-        view: view
-            .queue_page
-            .map_or(CardView::Player, |(page, pages)| CardView::Queue {
-                page,
-                pages,
-            }),
+        view: match (view.queue_page, view.history) {
+            (Some((page, pages)), Some(songs)) => CardView::History { page, pages, songs },
+            (Some((page, pages)), None) => CardView::Queue { page, pages },
+            _ => CardView::Player,
+        },
         rows: &rows,
         shuffle: view.shuffle,
         loop_mode: view.loop_mode,
@@ -493,6 +504,8 @@ async fn refusal_before_the_first_card_posts_one_notice_card() {
             restore: Vec::new(),
             queued: 0,
             queue_page: None,
+            history: None,
+            notes: Vec::new(),
             opened_ms: 0,
             upcoming: Vec::new(),
             upcoming_live: Vec::new(),
@@ -606,6 +619,8 @@ async fn playback_edits(
                     .collect(),
                 queued: usize::from(updated),
                 queue_page: None,
+                history: None,
+                notes: Vec::new(),
                 track: (!terminal).then(|| Queued {
                     recording_mbid: MBID.into(),
                     duration: Duration::from_secs(60),
@@ -770,6 +785,8 @@ mod edit_budget_tests {
             restore: Vec::new(),
             queued: usize::from(upcoming.is_some()),
             queue_page: None,
+            history: None,
+            notes: Vec::new(),
             upcoming: upcoming.into_iter().map(|id| (track(id), None)).collect(),
             upcoming_live: Vec::new(),
             live: None,

@@ -127,6 +127,7 @@ fn rows(positions: std::ops::RangeInclusive<u64>) -> Vec<Row<'static>> {
             title: "A Rather Long Song Title That Needs Cutting",
             artists: "Short",
             member: (position % 2 == 0).then_some(MEMBER),
+            note: "",
         })
         .collect()
 }
@@ -181,6 +182,42 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
     let mut parts_used = 0;
     walk(&render(&card).body, 0, &mut |_| parts_used += 1);
     assert!(parts_used < 40, "{parts_used}");
+}
+
+#[test]
+fn history_view_lists_played_songs_without_the_playing_one() {
+    let mut card = card(
+        Status::Playing,
+        track(Art::Returned(COVER), Source::Autoplay),
+    );
+    let played = rows(1..=2);
+    card.rows = &played;
+    card.view = View::History {
+        page: 1,
+        pages: 1,
+        songs: 2,
+    };
+    let body = render(&card).body;
+    validate(&body, REVISION);
+    let text = text_of(&body);
+    assert!(
+        text.contains("HISTORY・2 songs") && !text.contains("### "),
+        "{text}"
+    );
+    assert!(
+        text.contains("-# `01`\n") && text.contains("-# `02`・<@123456789012345678>"),
+        "{text}"
+    );
+    assert_eq!(button_for(&body, "history")["style"], 3);
+    assert_eq!(button_for(&body, "queue")["style"], 3);
+    let radio = [Row {
+        note: RADIO,
+        ..rows(5..=5).remove(0)
+    }];
+    card.rows = &radio;
+    let text = text_of(&render(&card).body);
+    assert!(text.contains(&format!("-# `05`・{RADIO}")), "{text}");
+    assert_eq!(history_page(14, 3), (3, 12..14));
 }
 
 #[test]

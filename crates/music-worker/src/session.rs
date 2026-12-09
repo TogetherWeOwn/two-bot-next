@@ -120,12 +120,29 @@ struct Resume {
     queue: SavedQueue,
 }
 
+/// One song of the server's history, as the Worker read it from the database.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Played {
+    recording_mbid: String,
+    requester_user_id: Option<String>,
+    source: String,
+}
+
+/// The most history songs the Worker hands over (the database keeps at most 200).
+const MAX_HISTORY: usize = 200;
+/// Largest control body: a History press carries up to `MAX_HISTORY` songs.
+const CONTROL_BYTES: usize = 32 * 1024;
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Control {
     Card {
         revision: String,
         button: Action,
+        /// The History button's songs; the view keeps them until it closes.
+        #[serde(default)]
+        history: Option<Vec<Played>>,
     },
     ReserveAutoplay {
         confirmation: Confirmation,
@@ -212,8 +229,10 @@ struct Session {
     dry: Dry,
     play: u64,
     seeks: u64,
-    /// The open page of the in-place queue view, or the player.
+    /// The open page of the in-place queue or history view, or the player.
     queue_page: Option<usize>,
+    /// Set while the history view is open: the songs it pages through, newest first.
+    history: Option<Vec<Played>>,
     published_card: Option<(u64, u64)>,
     opened: Instant,
     joined: bool,
@@ -248,7 +267,11 @@ impl Session {
     fn card_view(&self) -> View {
         let track = self.queue.current().cloned();
         let page = self.queue_page.filter(|_| track.is_some());
-        let (pages, rows) = self.queue_window(page.unwrap_or(1));
+        let played = self.history.as_ref().filter(|_| page.is_some());
+        let (pages, rows) = match played {
+            Some(played) => music_core::card::history_page(played.len(), page.unwrap_or(1)),
+            None => self.queue_window(page.unwrap_or(1)),
+        };
         let shown = if page.is_some() { rows } else { 0..0 };
         let status = match (self.stopped || track.is_none(), self.is_paused()) {
             (true, _) => Status::Stopped,
@@ -282,21 +305,52 @@ impl Session {
             opened_ms: self.opened_ms,
             requester: self.queue.current_requester(),
             queue_page: page.map(|page| (page.min(pages), pages)),
-            upcoming: self
-                .queue
-                .upcoming()
-                .cloned()
-                .zip(self.queue.upcoming_requesters())
-                .skip(shown.start)
-                .take(shown.len())
-                .collect(),
-            upcoming_live: self
-                .queue
-                .upcoming_live()
-                .skip(shown.start)
-                .take(shown.len())
-                .map(|live| live.cloned())
-                .collect(),
+            history: played.map(Vec::len),
+            notes: played.map_or_else(Vec::new, |played| {
+                played[shown.clone()]
+                    .iter()
+                    .map(|song| match song.source.as_str() {
+                        "similar" => "Autoplay",
+                        "radio" => music_core::card::RADIO,
+                        _ => "",
+                    })
+                    .collect()
+            }),
+            upcoming: match played {
+                Some(played) => played[shown.clone()]
+                    .iter()
+                    .map(|song| {
+                        let track = Track {
+                            recording_mbid: song.recording_mbid.clone(),
+                            duration: Duration::ZERO,
+                        };
+                        (
+                            track,
+                            song.requester_user_id
+                                .as_deref()
+                                .and_then(|id| id.parse().ok()),
+                        )
+                    })
+                    .collect(),
+                None => self
+                    .queue
+                    .upcoming()
+                    .cloned()
+                    .zip(self.queue.upcoming_requesters())
+                    .skip(shown.start)
+                    .take(shown.len())
+                    .collect(),
+            },
+            upcoming_live: match played {
+                Some(_) => Vec::new(),
+                None => self
+                    .queue
+                    .upcoming_live()
+                    .skip(shown.start)
+                    .take(shown.len())
+                    .map(|live| live.cloned())
+                    .collect(),
+            },
             shuffle: self.queue.shuffle_enabled(),
             loop_mode: self.queue.loop_mode(),
             has_previous: self.can_go_previous(),
@@ -331,6 +385,7 @@ impl Session {
             play: 0,
             seeks: 0,
             queue_page: None,
+            history: None,
             published_card: None,
             opened: Instant::now(),
             joined: false,
@@ -565,7 +620,12 @@ impl Session {
         Ok(Applied::Done)
     }
 
-    fn card_command(&mut self, revision: &str, button: Action) -> Result<Response, StatusCode> {
+    fn card_command(
+        &mut self,
+        revision: &str,
+        button: Action,
+        history: Option<Vec<Played>>,
+    ) -> Result<Response, StatusCode> {
         let revision = revision
             .parse::<u64>()
             .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -611,12 +671,26 @@ impl Session {
             }
             Action::Queue if playing => {
                 self.queue_page = self.queue_page.map_or(Some(1), |_| None);
+                self.history = None;
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            // The History button swaps between the queue and the songs played before.
+            Action::History if playing && self.queue_page.is_some() => {
+                self.history = match (self.history.take(), history) {
+                    (None, Some(songs)) if songs.len() <= MAX_HISTORY => Some(songs),
+                    (None, _) => return Err(StatusCode::PRECONDITION_FAILED),
+                    (Some(_), _) => None,
+                };
+                self.queue_page = Some(1);
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             Action::QueuePrev | Action::QueueNext | Action::QueueFirst | Action::QueueLast
                 if playing =>
             {
-                let (pages, _) = self.queue_window(1);
+                let pages = match &self.history {
+                    Some(played) => music_core::card::history_page(played.len(), 1).0,
+                    None => self.queue_window(1).0,
+                };
                 let page = self
                     .queue_page
                     .ok_or(StatusCode::PRECONDITION_FAILED)?
@@ -641,6 +715,7 @@ impl Session {
         }
         self.stopped = true;
         self.queue_page = None;
+        self.history = None;
         self.pick = None;
         self.attribution = None;
         self.pending_start_play.store(0, Ordering::Relaxed);
@@ -652,6 +727,7 @@ impl Session {
     fn changed_track(&mut self) {
         if self.queue.current().is_none() {
             self.queue_page = None;
+            self.history = None;
         }
         self.attribution = None;
         self.accept_current();
@@ -1184,10 +1260,13 @@ async fn control(
                 .ok_or(StatusCode::BAD_REQUEST)
         })
         .transpose()?;
-    let body = timeout(Duration::from_secs(2), to_bytes(request.into_body(), 1024))
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let body = timeout(
+        Duration::from_secs(2),
+        to_bytes(request.into_body(), CONTROL_BYTES),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     let command = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     if let Control::ReserveAutoplay { confirmation } = command {
         shared.lock()?.reserve(&confirmation)?;
@@ -1212,6 +1291,7 @@ async fn control(
                             | Control::Card {
                                 button: Action::Stop
                                     | Action::Queue
+                                    | Action::History
                                     | Action::QueuePrev
                                     | Action::QueueNext
                                     | Action::QueueLast,
@@ -1249,8 +1329,13 @@ async fn control(
     }
     let before = session.autoplay_revision();
     let joining = matches!(command, Control::Join);
-    let response = if let Control::Card { revision, button } = command {
-        session.card_command(&revision, button)?
+    let response = if let Control::Card {
+        revision,
+        button,
+        history,
+    } = command
+    {
+        session.card_command(&revision, button, history)?
     } else {
         if session.apply(command)? == Applied::AlreadyQueued {
             return Ok((
