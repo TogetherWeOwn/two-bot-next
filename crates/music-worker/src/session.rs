@@ -727,7 +727,7 @@ impl Session {
                 packet
             });
             if paused {
-                self.dry.idle();
+                self.dry.idle(&CADENCE);
             }
             if let Some(packet) = packet {
                 self.activity = Instant::now();
@@ -776,6 +776,7 @@ impl Session {
         if let Some(track) = self.queue.current().cloned() {
             let (send, frames) = mpsc::channel(16);
             self.dry = Dry::default();
+            CADENCE.mark_break();
             let client = client.clone();
             let start = self.queue.position().unwrap_or_default();
             let quality = Arc::new(OnceLock::new());

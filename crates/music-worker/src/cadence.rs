@@ -16,8 +16,6 @@ pub static CADENCE: Cadence = Cadence::new();
 const FRAME: Duration = Duration::from_millis(20);
 /// A send finishing later than this after its tick is late.
 const LATE: Duration = Duration::from_millis(5);
-/// A longer silence is a pause or a track change: it is no missed tick.
-const BREAK: Duration = Duration::from_secs(1);
 const PROBE: Duration = Duration::from_millis(5);
 
 macro_rules! metrics {
@@ -79,6 +77,8 @@ pub struct Cadence {
     /// How late a 5 ms sleep on the voice runtime wakes.
     pub lag: Hist,
     values: [AtomicU64; NAMES.len()],
+    /// Bumped when silence is deliberate (pause, new stream), so it is no dropout.
+    breaks: AtomicU64,
 }
 
 impl Cadence {
@@ -87,7 +87,12 @@ impl Cadence {
             gap: Hist::new(&[21, 25, 30, 40, 60, 100, 250]),
             lag: Hist::new(&[1, 2, 5, 10, 25, 50, 100]),
             values: [const { AtomicU64::new(0) }; NAMES.len()],
+            breaks: AtomicU64::new(0),
         }
+    }
+
+    pub fn mark_break(&self) {
+        self.breaks.fetch_add(1, Relaxed);
     }
 
     pub fn add(&self, metric: Metric, by: u64) {
@@ -120,6 +125,7 @@ impl Cadence {
 #[derive(Default)]
 pub struct Pace {
     last: Option<Instant>,
+    breaks: u64,
 }
 
 impl Pace {
@@ -130,11 +136,12 @@ impl Pace {
         cadence.add(Metric::FramesSent, 1);
         cadence.add(Metric::LateSends, u64::from(late > LATE));
         cadence.max(Metric::LateMaxUs, late);
-        let gap = self
-            .last
-            .replace(now)
-            .map(|last| now - last)
-            .filter(|gap| *gap < BREAK);
+        let breaks = cadence.breaks.load(Relaxed);
+        if breaks != self.breaks {
+            self.breaks = breaks;
+            self.last = None;
+        }
+        let gap = self.last.replace(now).map(|last| now - last);
         let frames = gap.map_or(1, |gap| (gap + FRAME / 2).as_micros() / FRAME.as_micros());
         cadence.add(
             Metric::FramesExpected,
@@ -168,8 +175,9 @@ impl Dry {
     }
 
     /// Paused or stopped: the silence is deliberate.
-    pub fn idle(&mut self) {
+    pub fn idle(&mut self, cadence: &Cadence) {
         self.since = None;
+        cadence.mark_break();
     }
 }
 
@@ -300,5 +308,17 @@ mod tests {
         assert_eq!(stalled.get(Metric::LateMaxUs), 100_000);
         assert_eq!(stalled.get(Metric::Underruns), 1);
         assert_eq!(stalled.get(Metric::UnderrunUs), 100_000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deliberate_break_is_no_dropout() {
+        let cadence = Cadence::new();
+        let (mut tick, mut pace) = (crate::voice::timer(FRAME), Pace::default());
+        pace.sent(&cadence, tick.tick().await);
+        Dry::default().idle(&cadence);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        pace.sent(&cadence, tick.tick().await);
+        assert_eq!(over_40_ms(&cadence), 0);
+        assert_eq!(cadence.get(Metric::FramesExpected), 2);
     }
 }
