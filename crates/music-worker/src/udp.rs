@@ -5,7 +5,10 @@ use music_worker_dave::Session;
 use tokio::net::UdpSocket;
 use two_bot_voice_probe::discovery::{decode_response, encode_request, DISCOVERY_LEN};
 
-use crate::Failure;
+use crate::{
+    cadence::{Metric, CADENCE},
+    Failure,
+};
 
 pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
 
@@ -112,6 +115,11 @@ impl VoiceUdp {
         let media = datagram != self.ssrc.to_be_bytes()
             && decode_response(datagram, self.ssrc).is_err()
             && !receiver_report(datagram);
+        if media {
+            let rtcp = matches!(datagram, [_, 200..=207, ..]);
+            CADENCE.add(Metric::IngressRtcp, u64::from(rtcp));
+            CADENCE.add(Metric::IngressFull, u64::from(size == CONTROL));
+        }
         Ok(media.then(|| rtp_ssrc(datagram).unwrap_or(0)))
     }
 
