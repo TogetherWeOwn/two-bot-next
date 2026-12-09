@@ -240,7 +240,7 @@ when a voice session ends) and in the receipt's `cadence`, which the gate copies
 the run summary as numbers only. Dropouts show as `frames_sent` below `frames_expected`,
 `gap` (send to send, ms), `late_sends` and `underruns` (the output channel ran dry
 unpaused). Causes: `lag` (a 5 ms sleep's lateness on the voice runtime) and `cpu`
-(cgroup throttling, process CPU, VM steal). Silences of 1 s or more count as pauses.
+(cgroup throttling, process CPU, VM steal). A pause, seek, skip or new track resets the gap clock, so only unplanned silence counts.
 
 ## Phase 12 saturation rehearsal
 
