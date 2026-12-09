@@ -129,7 +129,7 @@ pub fn track(
             total: range.total(),
             rest: receive(range),
         };
-        encode_with_quality(ranges, start, opened, |packet| {
+        encode_with_quality(ranges, start, opened, false, |packet| {
             runtime.block_on(async {
                 let permit = loop {
                     maintain().await.map_err(|_| Failure::Audio)?;

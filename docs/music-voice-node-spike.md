@@ -209,14 +209,17 @@ Run log: link the staging run record here when the Operator card completes.
 
 `deploy-music-staging.yml` runs the transport half of the Phase 4c gate on `two-
 music-staging` only, with `joins` (1 to 50) and a TWO Staging voice
-`channel_id`. It refuses unless `deploy-music-production.yml` never ran a
-production or drain action and `two-music-production` does not exist in the
-account serving `two-bot-next-production` (the apps are shared). It uploads
-staging armed (the S1 token, pool 1, a per-run `MUSIC_SMOKE_AUTH` and
-workers.dev on). DAVE keys a group only once a second member is in the call, so
-a player alone never sends audio. The run first seats S2 in the channel as a
-silent DAVE listener (the same worker image with `MUSIC_ROLE=listen`, run on the
-Actions runner; S2 never reaches Cloudflare). It then sends one keyed
+`channel_id`. Production serves one identity, S1, so a one-room run never reads
+S1's token: staging's identity 1 plays as S2 and S3 listens. It refuses unless
+Cloudflare shows `two-music-production` absent or serving `MUSIC_POOL_SIZE` 1 or less
+and `main` commits no more than 1 (`music-deploy.py qualify --production-holds 1`); the
+shared `deploy-music` queue keeps a production upload from landing mid-run. The
+saturation rehearsal needs all three apps, so it still requires production never
+uploaded. It uploads staging armed (pool 1, a per-run `MUSIC_SMOKE_AUTH` and workers.dev on).
+DAVE keys a group only once a second member is in the call, so a player alone never
+sends audio. The run first seats S3 in the channel as a silent DAVE listener (the same
+worker image with `MUSIC_ROLE=listen`, run on the Actions runner; S3 never reaches
+Cloudflare). It then sends one keyed
 `POST /smoke` per join (lease, launch, epoch-checked `/receipt`, confirmed stop,
 release). Each launch gives Cloudflare's allocator up to 45 seconds for SDK
 startup polling within the same lease. Receipt polling gets up to 125 seconds
@@ -241,6 +244,16 @@ the run summary as numbers only. Dropouts show as `frames_sent` below `frames_ex
 `gap` (send to send, ms), `late_sends` and `underruns` (the output channel ran dry
 unpaused). Causes: `lag` (a 5 ms sleep's lateness on the voice runtime) and `cpu`
 (cgroup throttling, process CPU, VM steal). A pause, seek, skip or new track resets the gap clock, so only unplanned silence counts.
+`soak_seconds` (1 to 900 with `joins` 1, default 0) loops the fixture in real time
+through the production encode path (decoded and Opus-encoded live, the decoder seeking
+to the start instead of reopening), so a `lite` container carries a track's CPU load.
+The clock starts at the first frame the voice loop pulls. `MusicBot` passes it as
+`MUSIC_SOAK_SECONDS`, widens the receipt wait to match, and renews its activity timer
+every minute meanwhile: the player sends no heartbeats, so the SDK would stop the
+container after `sleepAfter` (5 minutes). With a soak, the gate fails the run unless
+the sender shows no gap above 40 ms, a p99 gap bucket of 25 ms or less, no underrun and
+at least 99 % of the soak's frames (`soak_seconds` x 50) sent and of `frames_expected`.
+Every number is in the run summary for a before and after table.
 
 ## Phase 12 saturation rehearsal
 
