@@ -105,8 +105,6 @@ pub fn track(art: Art<'static>, source: Source) -> Option<Track<'static>> {
     Some(Track {
         title: "Night <@123> Drive @everyone <t:1:R>",
         artists: "1. The Example\u{2028}& Friend\u{202e}",
-        album: Some("Long Roads"),
-        year: Some(2024),
         duration: Duration::from_secs(4 * 60 + 5),
         art,
         cover_dominant_color: None,

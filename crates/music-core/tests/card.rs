@@ -179,18 +179,6 @@ fn refused_stopped_card_replaces_the_idle_hint_with_the_notice() {
 }
 
 #[test]
-fn a_live_track_shows_getting_it_until_its_first_audio() {
-    let status = |fetching| {
-        let mut card = card(Status::Playing, track(Art::Absent, Source::Queue));
-        card.fetching = fetching;
-        parts(&render(&card).body)[0]["content"].to_string()
-    };
-    let fetching = status(true);
-    assert!(fetching.contains("**Getting this track...**"));
-    assert!(status(false).contains("**Playing**"));
-}
-
-#[test]
 fn absent_art_and_placeholder_use_the_text_only_fixture() {
     let request = Source::Request {
         position: 3,
@@ -209,8 +197,7 @@ fn absent_art_and_placeholder_use_the_text_only_fixture() {
 #[test]
 fn image_urls_are_used_exactly_as_returned() {
     let thumbnail = |art| {
-        let mut card = card(Status::Playing, track(art, Source::Queue));
-        card.quality = " "; // An empty line must not become an empty Text Display.
+        let card = card(Status::Playing, track(art, Source::Queue));
         let rendered = render(&card);
         validate(&rendered.body, REVISION);
         let url = parts(&rendered.body)[1]["accessory"]["media"]["url"].as_str();

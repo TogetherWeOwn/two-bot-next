@@ -8,7 +8,6 @@ use music_core::queue::LoopMode;
 pub const MARKER: &str = "k3v9q2m7x4c8b1n5z6w0";
 pub const REVISION: u64 = 41;
 pub const PLACEHOLDER: &str = "https://cdn.example.test/music/placeholder.png";
-pub const QUALITY: &str = "FLAC 24-bit/96 kHz → Opus 384 kbps";
 pub const MEMBER: u64 = 123456789012345678;
 pub const UP_NEXT: [(&str, Option<u64>); 4] = [
     ("Second Song", Some(MEMBER)),
@@ -57,7 +56,6 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         marker: MARKER,
         revision: REVISION,
         status,
-        fetching: false,
         accent: Accent::default(),
         track,
         position: Duration::from_secs(154),
@@ -71,7 +69,6 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         shuffle: false,
         loop_mode: LoopMode::Off,
         resumable: true,
-        quality: QUALITY,
         refused: false,
         placeholder: Some(&PLACEHOLDER_IMAGE),
         emoji: &emoji,
