@@ -2,7 +2,7 @@
 """Offline tests for music-deploy.py and the committed production music config."""
 
 import contextlib
-import hashlib
+from datetime import datetime, timedelta, timezone
 import hmac
 import importlib.util
 import io
@@ -57,6 +57,9 @@ def stage_binding(**overrides):
 
 def staging(*bindings):
     return version(bindings=list(bindings) + [stage_binding()]) | {"id": VERSION}
+
+
+MINUTE_AGO = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(timespec="seconds")
 
 
 def player(actor, *, state="stopped", stopped=STOP, **overrides):
@@ -216,7 +219,7 @@ class MusicDeployTest(unittest.TestCase):
             (INSTANCES, envelope([], page_token="wrong-page"), "incomplete"),
             (INSTANCES, envelope([player(S1), player(S2, state="running")]), "active"),
             (INSTANCES, envelope([player(S1), player(S2, state="stopping")]), "active"),
-            (INSTANCES, envelope([player(S1), player(S2, state="inactive")]), "active"),
+            (INSTANCES, envelope([player(S1), player(S2, state="inactive", stopped=MINUTE_AGO)]), "active"),
             (INSTANCES, envelope([player(S1), player(S2, application_id="production")]), "active"),
             (INSTANCES, envelope([player(S1), player(S2, started_at="2026-01-03T00:00:00Z")]), "current"),
             (f"{APP_PATH}/instances/{S2}", envelope(None), "current"),
@@ -235,13 +238,11 @@ class MusicDeployTest(unittest.TestCase):
                     self.assertRaisesRegex(music.Refused, expected):
                 music.require_handoff(3, candidate)
 
-    def test_reviewed_inactive_exit_requires_the_same_live_record_in_both_reads(self):
-        approved = hashlib.sha256(f"{NS}:{APP}:{S2}:2026-01-02T03:04:05+00:00".encode()).hexdigest()
+    def test_a_settled_inactive_exit_requires_the_same_live_record_in_both_reads(self):
         inactive = player(S2, state="inactive")
         direct = f"{APP_PATH}/instances/{S2}"
         evidence = player_evidence() | {INSTANCES: envelope([player(S1), inactive]), direct: envelope(inactive)}
-        with mock.patch.object(music, "FIRST_LAUNCH_INACTIVE_EXIT", approved, create=True), \
-                mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__):
+        with mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__):
             music.verify_player_exits(NS, APP)
             rejected = (
                 {direct: envelope(player(S2, state="inactive", stopped="2026-01-02T03:04:06Z"))},
