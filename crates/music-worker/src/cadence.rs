@@ -145,6 +145,7 @@ impl Arrival {
 #[derive(Default)]
 pub struct Pace {
     last: Option<Instant>,
+    last_due: Option<Instant>,
     breaks: u64,
 }
 
@@ -160,9 +161,13 @@ impl Pace {
         if breaks != self.breaks {
             self.breaks = breaks;
             self.last = None;
+            self.last_due = None;
         }
         let gap = self.last.replace(now).map(|last| now - last);
-        let frames = gap.map_or(1, |gap| (gap + FRAME / 2).as_micros() / FRAME.as_micros());
+        // Expected frames follow the schedule, so a catch-up burst counts each frame once.
+        let frames = self.last_due.replace(due).map_or(1, |last| {
+            ((due - last) + FRAME / 2).as_micros() / FRAME.as_micros()
+        });
         cadence.add(
             Metric::FramesExpected,
             u64::try_from(frames).unwrap_or(1).max(1),
@@ -336,8 +341,8 @@ mod tests {
         assert_eq!(over_40_ms(&stalled), 1);
         assert_eq!(stalled.gap.json()["max_us"], 120_000);
         assert_eq!(
-            stalled.get(Metric::FramesExpected) - stalled.get(Metric::FramesSent),
-            5
+            stalled.get(Metric::FramesExpected),
+            stalled.get(Metric::FramesSent)
         );
         assert_eq!(stalled.get(Metric::LateSends), 5);
         assert_eq!(stalled.get(Metric::LateMaxUs), 100_000);

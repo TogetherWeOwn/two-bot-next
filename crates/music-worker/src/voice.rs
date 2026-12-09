@@ -117,6 +117,14 @@ pub(crate) fn frame_timer() -> time::Interval {
 /// How far behind the clock may fall before it is restarted instead of bursting.
 const CATCH_UP: Duration = Duration::from_millis(100);
 
+async fn next_frame(clock: &mut time::Interval) -> time::Instant {
+    let due = clock.tick().await;
+    if due.elapsed() > CATCH_UP {
+        clock.reset();
+    }
+    due
+}
+
 pub enum Frame {
     Audio(Vec<u8>),
     FirstAudio(Vec<u8>, StartToAudio),
@@ -493,9 +501,8 @@ async fn session(
                 voice_state(false)?;
                 drain.as_mut().reset(time::Instant::now() + Duration::from_secs(5));
             }
-            due = frame.tick(), if !listening && !resuming && draining.is_none() && dave.ready() => {
+            due = next_frame(&mut frame), if !listening && !resuming && draining.is_none() && dave.ready() => {
                 stall.as_mut().reset(time::Instant::now() + STALL);
-                if due.elapsed() > CATCH_UP { frame.reset(); }
                 let pulled = time::Instant::now();
                 let frame = if silence == 0 { next(sent) } else { Frame::End };
                 CADENCE.max(Metric::NextMaxUs, pulled.elapsed());
@@ -542,10 +549,7 @@ async fn a_short_stall_does_not_lose_frames_from_the_send_clock() {
         let start = time::Instant::now();
         let mut sent = 0;
         while start.elapsed() < Duration::from_secs(10) {
-            let due = clock.tick().await;
-            if due.elapsed() > CATCH_UP {
-                clock.reset();
-            }
+            next_frame(&mut clock).await;
             sent += 1;
             if sent % 10 == 0 {
                 // A 60 ms stall of the whole container, as steal time causes.
