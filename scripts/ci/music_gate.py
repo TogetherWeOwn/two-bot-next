@@ -35,7 +35,7 @@ def numbers(value):
 
 def gaps(hist) -> dict | None:
     """A gap histogram in the GAP_MS buckets as numbers; a gap counts as over a bound when its bucket lies above it."""
-    if not isinstance(hist, dict) or hist.get("le_ms") != GAP_MS or not count(hist.get("max_us")):
+    if not isinstance(hist, dict) or hist.get("le_ms") != GAP_MS or not count(hist.get("max_us")) or hist["max_us"] > 10**12:
         return None
     n = hist.get("n")
     if not isinstance(n, list) or len(n) != len(GAP_MS) + 1 or not all(count(c) for c in n):

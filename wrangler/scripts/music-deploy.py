@@ -473,7 +473,11 @@ def production_pool() -> int | None:
     except (OSError, ValueError, RecursionError, HTTPException) as error:
         raise Refused("could not read the production music pool") from error
     result = payload.get("result") if isinstance(payload, dict) and payload.get("success") is True else None
-    return live_pool({"resources": {"bindings": result.get("bindings") if isinstance(result, dict) else None}})
+    bindings = result.get("bindings") if isinstance(result, dict) else None
+    # The real Worker always binds MUSIC_BOT; an empty answer is no proof of an empty pool.
+    if not isinstance(bindings, list) or not any(isinstance(b, dict) and b.get("name") == "MUSIC_BOT" for b in bindings):
+        return None
+    return live_pool({"resources": {"bindings": bindings}})
 
 
 def served(env: str, config: str = CONFIG) -> dict:

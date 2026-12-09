@@ -86,8 +86,8 @@ jobs:
           # and JOINS must be proven decimal before any arithmetic reads it.
           if ! [[ "$JOINS" =~ ^[1-9][0-9]?$ ]]; then echo "::error::joins must be 1 to 50"; exit 1; fi
           if (( JOINS > 50 )); then echo "::error::joins must be 1 to 50"; exit 1; fi
-          if ! [[ "$SOAK_SECONDS" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( SOAK_SECONDS > 900 || SOAK_SECONDS > 0 && JOINS != 1 )); then
-            echo "::error::soak_seconds must be 0 to 900, with joins 1"; exit 1
+          if ! [[ "$SOAK_SECONDS" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( SOAK_SECONDS > 900 || SOAK_SECONDS > 0 && (JOINS != 1 || ${#SATURATION_CHANNELS} > 0) )); then
+            echo "::error::soak_seconds must be 0 to 900, with joins 1 and no saturation"; exit 1
           fi
           if ! [[ "$MUSIC_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ && "$MUSIC_SMOKE_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
           if [[ -z "$MUSIC_BOT_TOKEN_2" || -z "$MUSIC_BOT_TOKEN_3" ]]; then exit 1; fi
@@ -97,7 +97,7 @@ jobs:
           if [[ -n "$SATURATION_CHANNELS" ]]; then
             if [[ "$JOINS" != 1 || -z "$player_1" || "$player_1" == disarmed ]] ||
                ! [[ "$SATURATION_CHANNELS" =~ ^[1-9][0-9]{16,19}(,[1-9][0-9]{16,19}){2}$ ]]; then
-              echo "::error::saturation needs joins=1, S3 and three additional staging voice IDs"; exit 1
+              echo "::error::saturation needs joins=1, S1 and three additional staging voice IDs"; exit 1
             fi
             MUSIC_SMOKE_CHANNEL_ID+=",$SATURATION_CHANNELS"
             if [[ $(tr ',' '\n' <<< "$MUSIC_SMOKE_CHANNEL_ID" | sort -u | wc -l) != 4 ]]; then exit 1; fi
@@ -212,7 +212,7 @@ jobs:
           docker logs music-listener 2> /dev/null | grep '^{"listener"' | head -c 1025 > "$scratch/listener"
           docker rm music-listener > /dev/null
           # Phase 4c transport gate; the listener hearing the player's SSRC shows each join reached a member.
-          # A soak also gates the send cadence and the listener's arrival gaps.
+          # A soak also gates the send cadence.
           soak=(); if (( SOAK_SECONDS > 0 )); then soak=("$SOAK_SECONDS"); fi
           python3 ../scripts/ci/music_gate.py "$JOINS" "$scratch/listener" "${soak[@]}" < "$scratch/receipts" > "$scratch/verdict" && gate=0 || gate=$?
           { echo '```json'; jq . "$scratch/verdict"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"

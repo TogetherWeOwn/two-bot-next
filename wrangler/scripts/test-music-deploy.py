@@ -338,12 +338,14 @@ class MusicDeployTest(unittest.TestCase):
                 self.assertEqual(read_production.call_count, int(committed == 0))
 
     def test_qualify_beside_a_live_production_needs_a_pool_within_what_it_holds(self):
-        def settings(*bindings, success=True):
-            return contextlib.nullcontext(io.BytesIO(json.dumps({"success": success, "result": {"bindings": list(bindings)}}).encode()))
+        def settings(*bindings, success=True, bot=True):
+            bound = [{"name": "MUSIC_BOT", "type": "durable_object_namespace"}] * bot + list(bindings)
+            return contextlib.nullcontext(io.BytesIO(json.dumps({"success": success, "result": {"bindings": bound}}).encode()))
         env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40}
         # (committed, served settings, --production-holds, exit code): production holds S1 only, so S2 and S3 are free.
         for committed, served_settings, holds, code in [
             (1, settings(pool("1")), "1", 0), (1, settings(pool("0")), "1", 0), (1, settings(), "1", 0),
+            (1, settings(bot=False), "1", 1),  # no MUSIC_BOT binding: not the production Worker's answer
             (1, settings(pool("2")), "1", 1), (1, settings(pool("3")), "1", 1), (1, settings(pool("1"), success=False), "1", 1),
             (2, settings(pool("1")), "1", 1),  # main already commits more than production holds
             (1, settings(pool("1")), "0", 1),  # the default still refuses any production Worker
