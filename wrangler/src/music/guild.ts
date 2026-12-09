@@ -636,7 +636,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       if (response?.status !== 204) return UNAVAILABLE;
       if (action !== "clear_history") return null; // the card shows the new queue by itself
       this.sql.exec("INSERT OR REPLACE INTO history_clear VALUES (1, ?)", cutoff);
-      return this.#bot(identity).press(epoch, press, expires); // so an open History view empties
+      await this.#bot(identity).press(epoch, press, expires); // so an open History view empties; the clear already committed
+      return null;
     };
     return action === "clear_history" ? this.#historyChange(mutate) : mutate();
   }
