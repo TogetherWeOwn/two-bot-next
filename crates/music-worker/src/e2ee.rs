@@ -12,7 +12,8 @@ const MAX_MEMBERS: usize = 1024;
 const MAX_PROPOSALS: usize = 256;
 
 /// Where a DAVE refusal came from, by the code `refuse` logs and keeps in the cadence.
-const SITES: [&str; 21] = [
+pub(crate) const PROTECT: usize = 21;
+const SITES: [&str; 22] = [
     "",
     "session_new",
     "recognize_start",
@@ -34,10 +35,11 @@ const SITES: [&str; 21] = [
     "prepare_replaces_pending",
     "not_ready",
     "session_missing",
+    "protect",
 ];
 
 /// Every DAVE refusal ends the voice session, so it says which check refused.
-fn refuse(site: usize) -> Failure {
+pub(crate) fn refuse(site: usize) -> Failure {
     tracing::warn!(site = SITES[site], "music dave refused");
     cadence::CADENCE.set(cadence::Metric::DaveRefusedAt, site as u64);
     Failure::Dave
