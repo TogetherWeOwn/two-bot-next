@@ -21,7 +21,7 @@ use tokio_websockets::{
 use two_bot_core::Secret;
 
 use crate::{
-    cadence::{Metric, Pace, CADENCE},
+    cadence::{Arrival, Metric, Pace, ARRIVALS, CADENCE},
     e2ee::Dave,
     endpoint::{public, voice_url},
     json_message, play_to_audio_ms, start_to_audio_ms,
@@ -306,6 +306,7 @@ async fn session(
     let (mut stop, player) = listen.unzip();
     // The player's current SSRC, and whether its media has arrived yet.
     let mut speaker: Option<(u32, bool)> = None;
+    let mut arrival = Arrival::default();
     let stall = time::sleep(STALL);
     tokio::pin!(stall);
     // After the last frame, leave and keep counting ingress until Discord confirms it.
@@ -413,6 +414,7 @@ async fn session(
                             let ssrc = d["ssrc"].as_u64().and_then(|ssrc| u32::try_from(ssrc).ok()).ok_or(Failure::Protocol)?;
                             // A new SSRC within one join moves attribution but cannot earn that join a second credit.
                             match speaker.as_mut() { Some((known, _)) => *known = ssrc, None => speaker = Some((ssrc, false)) }
+                            arrival.restart();
                         }
                         2 | 4 | 8 | 9 => return Err(Failure::Protocol),
                         _ => if let Some(reply) = dave.control(op, &d)? { send(&mut socket, reply).await?; },
@@ -441,6 +443,7 @@ async fn session(
                     // Credit only once this listener is itself an MLS member of the call.
                     (Some(ssrc), Some((known, heard))) if ssrc == *known && ssrc != 0 && dave.ready() => {
                         stats.add_media(1);
+                        arrival.datagram(&ARRIVALS);
                         if !*heard {
                             if stats.heard_ssrcs.len() == 50 { return Err(Failure::Protocol); }
                             stats.heard_ssrcs.push(ssrc);

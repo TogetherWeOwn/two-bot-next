@@ -54,10 +54,12 @@ def hist(*n, max_us):
 CLEAN = {"counters": {"frames_sent": 30000, "frames_expected": 30000, "underruns": 0}, "gap": hist(29000, 990, 9, max_us=30500)}
 DROPOUT = {"counters": {"frames_sent": 29994, "frames_expected": 30000, "underruns": 1},
            "gap": hist(29000, 990, 3, 0, 1, max_us=120000)}
+HEARD = {"media_datagrams": 29990, "arrival": hist(28000, 1990, 9, 0, 0, 0, 1, max_us=180000)}
 
 
-def soaked(cadence=CLEAN, seconds=600):
-    return summary_for(lines([{**DELIVERED, "cadence": cadence}], {1: "200"}), joins=1, soak=seconds)
+def soaked(cadence=CLEAN, heard=HEARD, seconds=600):
+    rows = lines([{**DELIVERED, "cadence": cadence}], {1: "200"})
+    return summary_for(rows, joins=1, listener=listener_result([1], **heard), soak=seconds)
 
 
 class MusicGateTests(unittest.TestCase):
@@ -112,6 +114,7 @@ class MusicGateTests(unittest.TestCase):
         self.assertEqual(clean["soak"]["sender"], {"gaps": 29999, "over_40": 0, "over_100": 0, "over_250": 0, "max_ms": 30.5,
                                                    "p99_ms": 25, "frames_sent": 30000, "frames_expected": 30000,
                                                    "underruns": 0, "frames_wanted": 30000, "ok": True})
+        self.assertEqual(clean["listener"]["arrival"]["over_100"], 1)
         # The same receipt without a soak is judged as before, and a dropout is still a transport pass.
         self.assertTrue(summary_for(lines([{**DELIVERED, "cadence": DROPOUT}], {1: "200"}), joins=1)["pass"])
         for name, cadence in {
@@ -127,6 +130,18 @@ class MusicGateTests(unittest.TestCase):
                 self.assertFalse(soaked(cadence)["pass"])
         self.assertTrue(soaked(CLEAN, seconds=599)["pass"])
         self.assertFalse(soaked(DROPOUT, seconds=600)["soak"]["sender"]["ok"])
+
+    def test_a_soak_listener_tolerates_jitter_but_not_an_outage_or_loss(self):
+        for name, heard, passed in [
+            ("jitter", {**HEARD, "arrival": hist(20000, 7000, 1500, 400, 80, 19, max_us=240000)}, True),
+            ("a gap above 250 ms", {**HEARD, "arrival": hist(28000, 1990, 9, 0, 0, 0, 0, 1, max_us=300000)}, False),
+            ("0.5% of gaps above 100 ms", {**HEARD, "arrival": hist(28000, 1000, 0, 0, 0, 0, 150, max_us=200000)}, False),
+            ("loss", {**HEARD, "media_datagrams": 29300}, False),
+            ("no arrivals", {**HEARD, "arrival": hist(max_us=0)}, False),
+            ("no arrival report", {"media_datagrams": 29990}, False),
+        ]:
+            with self.subTest(name):
+                self.assertIs(soaked(heard=heard)["pass"], passed)
 
     def test_one_measured_miss_passes_but_two_misses_4017_or_media_fail(self):
         self.assertTrue(gate(lines([DELIVERED] * 50)))
