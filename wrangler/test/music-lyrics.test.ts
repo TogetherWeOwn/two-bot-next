@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  fetchLyrics, fetchLyricsForDisplay, followLyrics, LYRICS_UNAVAILABLE, lyricPage, lyricPages, lyricPreview, lyricsEnabled, MAX_LYRICS_PAGES, NO_LYRICS, playbackPosition,
+  fetchLyrics, fetchLyricsForDisplay, followLyrics, LYRICS_UNAVAILABLE, lyricPage, lyricPages, lyricsEnabled, lyricText, MAX_LYRICS_PAGES, NO_LYRICS, playbackPosition, syncedView,
 } from "../src/music/lyrics.ts";
 
 const track = (n: number) => `01234567-abcd-0000-0000-${String(n).padStart(12, "0")}`;
@@ -29,7 +29,7 @@ test("lyrics accept only a recording ID on the configured NNTune origin and neve
   }
   assert.deepEqual(await fetchLyrics(env, "//lrclib.net"), { kind: "unavailable" });
   assert.equal(outbound.mock.callCount(), 0);
-  assert.equal(lyricPreview(await fetchLyrics(env, ID), 0), LYRICS_UNAVAILABLE);
+  assert.equal(lyricText(await fetchLyrics(env, ID), 4_000), LYRICS_UNAVAILABLE);
   assert.equal(outbound.mock.callCount(), 1);
   const [url, init] = outbound.mock.calls[0]!.arguments;
   assert.equal(url.href, `https://nntune.com/v1/tracks/${ID}/lyrics`);
@@ -39,14 +39,18 @@ test("lyrics accept only a recording ID on the configured NNTune origin and neve
 });
 
 test("the timed view holds while paused, follows seeks and stops when the track changes", async () => {
-  const reads = [1_000, 1_000, 3_400, 0].map((positionMs) => ({ track: ID, positionMs }));
-  const edits: [string, boolean][] = [];
-  await followLyrics({ track: ID, positionMs: 0 }, async () => ({
+  const reads = [1_000, 1_000, 3_400, 0].map((positionMs) => ({ track: ID, positionMs, durationMs: 10_000 }));
+  const edits: [string[], boolean][] = [];
+  await followLyrics({ track: ID, positionMs: 0, durationMs: 10_000 }, async () => ({
     lyrics: { kind: "found", lines: [...fixture.lines].reverse(), plain: fixture.plain },
-  }), async () => reads.shift() ?? { track: track(2), positionMs: 0 },
-  async (text, initial) => (edits.push([text, initial]), true), Date.now() + 5_000, async () => {});
-  assert.deepEqual(edits, [["**Now** First line\n**Next** Second line", true], ["**Now** Second line", false],
-    ["**Next** First line", false], ["Playback moved on. Press Lyrics on the card for the current song.", false]]);
+  }), async () => reads.shift() ?? { track: track(2), positionMs: 0, durationMs: 10_000 },
+  async ({ parts }, initial) => (edits.push([parts, initial]), true), Date.now() + 5_000, 4_000, async () => {});
+  // The second read (same line, same second) changes nothing; the bar alone is not re-edited within five seconds.
+  assert.deepEqual(edits, [
+    [["-# Synced lyrics\n## First line\n### Second line", `-# 0:01 ${"=".repeat(3)}${"-".repeat(31)} 0:10`], true],
+    [["-# Synced lyrics\n-# First line\n## Second line", `-# 0:03 ${"=".repeat(12)}${"-".repeat(22)} 0:10`], false],
+    [["-# Synced lyrics\n### First line\nSecond line", `-# 0:00 ${"-".repeat(34)} 0:10`], false],
+    [["-# Synced lyrics", "Playback moved on. Open Synced lyrics again for the current song."], false]]);
 });
 
 test("each display fetches fresh lyrics even when NNTune sends cache headers", async (t) => {
@@ -88,15 +92,15 @@ test("a synced view revalidates once per minute and stops editing when lyrics ar
       calls.push([now - start, new Headers(init.headers).get("if-none-match"), init.cache]);
       return replies.shift()!;
     });
-    const current = { track: ID, positionMs: 1_000 };
-    const edits: [number, string, boolean][] = [];
+    const current = { track: ID, positionMs: 1_000, durationMs: null };
+    const edits: [number, string[], boolean][] = [];
     await followLyrics(current, (id) => fetchLyricsForDisplay(env, id), async () => {
       assert.ok(replies.length, "the takedown ends playback polling");
       return { ...current, positionMs: now < start + 120_000 ? 1_000 : 3_400 };
-    }, async (text, initial) => (edits.push([now - start, text, initial]), true),
-    start + 180_000, async (ms) => { now += ms; });
+    }, async ({ parts }, initial) => (edits.push([now - start, parts, initial]), true),
+    start + 180_000, 4_000, async (ms) => { now += ms; });
     assert.deepEqual(calls, [[0, null, "no-store"], [60_000, validator, "no-store"], [120_000, validator, "no-store"]], name);
-    assert.deepEqual(edits, [[0, "**Now** First line\n**Next** Second line", true], [120_000, NO_LYRICS, false]], name);
+    assert.deepEqual(edits, [[0, ["-# Synced lyrics\n## First line\n### Second line"], true], [120_000, ["-# Synced lyrics", NO_LYRICS], false]], name);
     assert.equal(now - start, 120_000, name);
     outbound.mock.restore();
   }
@@ -105,15 +109,15 @@ test("a synced view revalidates once per minute and stops editing when lyrics ar
 test("a track change during a plain load or timed refresh never displays those lyrics", async () => {
   const lyrics = { kind: "found" as const, lines: fixture.lines, plain: fixture.plain };
   for (const timed of [false, true]) {
-    const initial = { track: ID, positionMs: 1_000 };
+    const initial = { track: ID, positionMs: 1_000, durationMs: null };
     let current = initial;
     const moved = () => { current = { ...initial, track: track(2) }; return { lyrics }; };
-    const edits: string[] = [];
+    const edits: string[][] = [];
     await followLyrics(initial, async () => timed ? { lyrics, refresh: { after: 0, read: async () => moved() } }
       : { lyrics: { ...moved().lyrics, lines: [] } }, async () => current,
-    async (text) => (edits.push(text), true), Date.now() + 5_000, async () => {});
+    async ({ parts }) => (edits.push(parts), true), Date.now() + 5_000, 4_000, async () => {});
     assert.equal(edits.length, timed ? 2 : 1);
-    assert.equal(edits.at(-1), "Playback moved on. Press Lyrics on the card for the current song.");
+    assert.match(edits.at(-1)!.at(-1)!, /^Playback moved on/);
   }
 });
 
@@ -124,14 +128,14 @@ test("a playback read that crosses the view deadline cannot start a refresh", as
   t.mock.method(Date, "now", () => now);
   const outbound = t.mock.method(globalThis, "fetch", async () =>
     Response.json(fixture, { headers: { etag: '"fixture"' } }));
-  const current = { track: ID, positionMs: 1_000 };
-  const edits: string[] = [];
+  const current = { track: ID, positionMs: 1_000, durationMs: null };
+  const edits: string[][] = [];
   await followLyrics(current, (id) => fetchLyricsForDisplay(env, id), async () => {
     if (edits.length) now = until;
     return current;
-  }, async (text) => (edits.push(text), true), until, async (ms) => { now += ms; });
+  }, async ({ parts }) => (edits.push(parts), true), until, 4_000, async (ms) => { now += ms; });
   assert.equal(outbound.mock.callCount(), 1);
-  assert.deepEqual(edits, ["**Now** First line\n**Next** Second line"]);
+  assert.deepEqual(edits, [["-# Synced lyrics\n## First line\n### Second line"]]);
 });
 
 test("a 304 can disable conditional refresh without losing the revalidated lyrics", async (t) => {
@@ -158,7 +162,7 @@ test("429 delays further requests for the binding until Retry-After expires", as
     const binding = { ...env };
     outbound.mock.mockImplementationOnce(async () => new Response(null, { status: 429, headers: { "retry-after": header } }));
     const before = outbound.mock.callCount();
-    assert.equal(lyricPreview(await fetchLyrics(binding, ID), 0), LYRICS_UNAVAILABLE);
+    assert.equal(lyricText(await fetchLyrics(binding, ID), 4_000), LYRICS_UNAVAILABLE);
     const start = now;
     now += 11_999;
     assert.equal((await fetchLyrics(binding, track(2))).kind, "unavailable");
@@ -209,12 +213,18 @@ test("synced previews follow position, and full pages preserve plain or synced-o
   assert.throws(() => playbackPosition({ current: ID, position_ms: 999, duration_ms: 0 }), /invalid playback position/);
   assert.equal(playbackPosition({ current: null, position_ms: null }), null);
   assert.throws(() => playbackPosition({ current: ID, position_ms: -1 }), /invalid playback position/);
-  assert.equal(lyricPreview(synced, 999), "**Next** First line");
-  assert.equal(lyricPreview(synced, 1000), "**Now** First line\n**Next** Second line");
-  assert.equal(lyricPreview(synced, 3400), "**Now** Second line");
+  const window = (position: number) => syncedView(synced, position, null, 4_000).parts[0];
+  assert.equal(window(999), "-# Synced lyrics\n### First line\nSecond line");
+  assert.equal(window(1000), "-# Synced lyrics\n## First line\n### Second line");
+  assert.equal(window(3400), "-# Synced lyrics\n-# First line\n## Second line");
+  // The bar is 34 cells, rounded to the nearest, and the length gains hours from 1:00:00 (Euphony's 5:29 of 5:54 shows 32 filled).
+  assert.deepEqual(syncedView(synced, 329_000, 354_000, 4_000).parts[1], `-# 5:29 ${"=".repeat(32)}-- 5:54`);
+  assert.deepEqual(syncedView(synced, 0, 354_000, 4_000).parts[1], `-# 0:00 ${"-".repeat(34)} 5:54`);
+  assert.deepEqual(syncedView(synced, 9_999_999, 3_725_000, 4_000).parts[1], `-# 1:02:05 ${"=".repeat(34)} 1:02:05`);
   assert.deepEqual(lyricPages(synced), [fixture.plain]);
   assert.deepEqual(lyricPages(await fetchLyrics(env, ID)), ["First line\nSecond line"]);
-  assert.equal(lyricPreview(await fetchLyrics(env, ID), 0), "Opening\nSecond line\nThird line");
+  // Without timed lines the synced view is the full text, with the seek buttons like Lyrics.
+  assert.deepEqual(syncedView(await fetchLyrics(env, ID), 0, 354_000, 4_000), { parts: ["-# Lyrics:", "Opening\nSecond line\nThird line\nLast line"], seek: true });
   const long = await fetchLyrics(env, ID);
   const pages = lyricPages(long);
   assert.equal(pages.length, 2);

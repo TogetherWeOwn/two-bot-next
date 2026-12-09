@@ -154,17 +154,6 @@ export async function showLyrics(
   await edit({ parts: ["-# Lyrics:", text], seek: true }, true);
 }
 
-export function lyricPreview(lyrics: Lyrics, positionMs: number): string {
-  if (lyrics.kind !== "found") return lyrics.kind === "none" ? NO_LYRICS : LYRICS_UNAVAILABLE;
-  if (!lyrics.lines.length) {
-    return clip(lyrics.plain.split(/\r?\n/).filter((line) => line.trim()).slice(0, 3).join("\n"), 1_800);
-  }
-  const next = lyrics.lines.findIndex((cue) => cue.tMs > positionMs);
-  const current = lyrics.lines[(next === -1 ? lyrics.lines.length : next) - 1];
-  return [current && `**Now** ${clip(current.text, 880)}`,
-    next >= 0 && `**Next** ${clip(lyrics.lines[next]!.text, 880)}`].filter(Boolean).join("\n");
-}
-
 export function lyricPages(lyrics: Lyrics): string[] {
   if (lyrics.kind !== "found") return [lyrics.kind === "none" ? NO_LYRICS : LYRICS_UNAVAILABLE];
   const text = lyrics.plain || lyrics.lines.map((cue) => cue.text).join("\n");
@@ -188,6 +177,35 @@ export function lyricPage(lyrics: Lyrics, requested: number) {
   return { kind: "lyrics", description: pages[page - 1]!, page, pages: pages.length };
 }
 
+const SYNCED = "-# Synced lyrics";
+const MOVED_ON = "Playback moved on. Open Synced lyrics again for the current song.";
+const LINE_UNITS = 300;
+const BAR_CELLS = 34;
+// Lines are edited as they change; the elapsed time and bar only this often, which keeps a long song well under Discord's edit limits.
+const CLOCK_EDIT_MS = 5_000;
+
+/** m:ss, or h:mm:ss from an hour on, as the card shows a length. */
+function clock(ms: number): string {
+  const seconds = Math.floor(ms / 1_000), pad = (n: number) => String(n).padStart(2, "0");
+  return seconds >= 3_600 ? `${Math.floor(seconds / 3_600)}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}` : `${Math.floor(seconds / 60)}:${pad(seconds % 60)}`;
+}
+
+/**
+ * The synced view at `positionMs`: the line before, the current line, the next line and two after it, then the elapsed
+ * time, a 34-cell bar and the length. Songs with plain text only show the full text, like Lyrics.
+ */
+export function syncedView(lyrics: Lyrics, positionMs: number, durationMs: number | null, limit: number): Shown {
+  if (lyrics.kind !== "found") return { parts: [SYNCED, lyricText(lyrics, limit)], seek: false };
+  if (!lyrics.lines.length) return { parts: ["-# Lyrics:", lyricText(lyrics, limit)], seek: true };
+  const next = lyrics.lines.findIndex((cue) => cue.tMs > positionMs);
+  const now = (next === -1 ? lyrics.lines.length : next) - 1;
+  const at = (index: number, prefix = "") => lyrics.lines[index] ? prefix + clip(lyrics.lines[index]!.text, LINE_UNITS) : "";
+  const window = [SYNCED, at(now - 1, "-# "), at(now, "## "), at(now + 1, "### "), at(now + 2), at(now + 3)].filter(Boolean).join("\n");
+  if (durationMs === null) return { parts: [window], seek: false };
+  const elapsed = Math.min(positionMs, durationMs), filled = Math.round(elapsed / durationMs * BAR_CELLS);
+  return { parts: [window, `-# ${clock(elapsed)} ${"=".repeat(filled)}${"-".repeat(BAR_CELLS - filled)} ${clock(durationMs)}`], seek: false };
+}
+
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export async function readPosition(response: Response): Promise<PlaybackPosition | null> {
@@ -204,11 +222,11 @@ export async function readPosition(response: Response): Promise<PlaybackPosition
 /** Follow this song on the actual playback clock for the interaction token's lifetime. */
 export async function followLyrics(
   initial: PlaybackPosition | null, load: (track: string) => Promise<DisplayLyrics>, read: () => Promise<PlaybackPosition | null>,
-  edit: (text: string, initial: boolean) => Promise<boolean>, until: number, wait = delay,
+  edit: (shown: Shown, initial: boolean) => Promise<boolean>, until: number, limit: number, wait = delay,
 ): Promise<void> {
-  if (!initial) return void await edit(NO_LYRICS, true);
+  if (!initial) return void await edit({ parts: [SYNCED, NO_LYRICS], seek: false }, true);
   let display = await load(initial.track);
-  let shown: string | undefined;
+  let shown: string | undefined, lastBar: string | undefined, editedAt = 0;
   while (Date.now() < until) {
     let current = await read();
     if (Date.now() >= until) return;
@@ -217,12 +235,12 @@ export async function followLyrics(
       if (display.lyrics.kind === "found") current = await read();
     }
     if (Date.now() >= until) return;
-    const positionMs = current?.track === initial.track ? current.positionMs : undefined;
-    const text = positionMs === undefined ? "Playback moved on. Press Lyrics on the card for the current song."
-      : lyricPreview(display.lyrics, positionMs);
-    if (text !== shown && !await edit(text, shown === undefined)) return;
-    if (positionMs === undefined || display.lyrics.kind !== "found" || !display.lyrics.lines.length) return;
-    shown = text;
+    const live = current?.track === initial.track ? current : undefined;
+    const view = live ? syncedView(display.lyrics, live.positionMs, live.durationMs ?? initial.durationMs, limit) : { parts: [SYNCED, MOVED_ON], seek: false };
+    const changed = view.parts[0] !== shown || (view.parts.length > 1 && Date.now() - editedAt >= CLOCK_EDIT_MS && view.parts[1] !== lastBar);
+    if (changed && !await edit(view, shown === undefined)) return;
+    if (!live || display.lyrics.kind !== "found" || !display.lyrics.lines.length) return;
+    if (changed) [shown, lastBar, editedAt] = [view.parts[0], view.parts[1], Date.now()];
     await wait(1_500);
   }
 }
