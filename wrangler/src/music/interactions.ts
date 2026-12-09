@@ -5,7 +5,7 @@ import { ensureRequestId, REQUEST_ID_HEADER } from "../request-id.ts";
 import { validInteractionToken } from "./discord-ids.ts";
 import type { FollowupOutcome } from "./discord-followups.ts";
 import { type QueueComponents, queueSelection } from "./history.ts";
-import { settingsResponse } from "./settings.ts";
+import { cardStay247, settingsResponse } from "./settings.ts";
 
 // Container controls match music-core's parser. Lyrics is handled entirely in this Worker.
 const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|queue_first|history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|add_song|lyrics|browse|settings|playlists|toggle_247|unavailable|restore|autoplay|join)$/;
@@ -33,7 +33,6 @@ const INFO: Record<string, string> = {
   unavailable: NOT_YET,
   playlists: "Use `/music playlist list` to see your playlists.",
   add_song: "Use `/music add song` to save the current song to a playlist.",
-  toggle_247: "Server staff turn 24/7 mode on or off with `/music 247`.",
   browse: "Find a song with `/music play`: start typing a title or artist.",
 };
 // Discord invalidates an interaction not ACKed within 3 s; leave room for the response itself.
@@ -164,6 +163,7 @@ export async function interaction(
     return Response.json({ type: 5, data: { flags: EPHEMERAL } });
   }
   if (control(pressed.customId)?.action === "settings") return await settingsResponse(payload, env, identity, until, true).catch(unavailable) ?? unavailable();
+  if (control(pressed.customId)?.action === "toggle_247") return await cardStay247(payload, env, until).catch(unavailable);
   const pointer = INFO[control(pressed.customId)?.action ?? ""];
   if (pointer) return Response.json({ type: 4, data: { content: pointer, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   ctx.waitUntil((async () => {

@@ -12,7 +12,7 @@ import { Catalogue } from "../src/music/index.ts";
 const RPC = new Map<Function, string[]>([
   [Catalogue, ["alarm", "fetch", "similar"]],
   [GuildMusic, ["admitAutoplay", "alarm", "autoplayRevision", "cardBegin", "cardSettled", "endResume", "fetch", "interruptResume", "lease", "lyricView", "press", "publishCard", "release", "renew", "reportPlayback", "saveResume", "settings", "settleAutoplay", "toggleSetting", "updateSettings"]],
-  [MusicBot, ["checkpoint", "command", "confirmAutoplay", "enqueue", "fetch", "heartbeat", "join", "launch", "lyricPosition", "occupancy", "onStop", "press", "publishCard", "receipt", "reportPlayback", "reserveAutoplay", "restore", "stopAndConfirm"]],
+  [MusicBot, ["checkpoint", "command", "confirmAutoplay", "enqueue", "fetch", "heartbeat", "join", "launch", "lyricPosition", "occupancy", "onStop", "press", "publishCard", "receipt", "refreshSettings", "reportPlayback", "reserveAutoplay", "restore", "stopAndConfirm"]],
 ]);
 
 test("music Durable Objects define only their intended RPC methods", () => {

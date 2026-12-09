@@ -389,7 +389,10 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   Size needs the same Manage Server or Administrator bit, read from the signed
   interaction. Small Album Art Size exists only here: two-bot's signed route
   refuses it and its replies omit it, because two-bot rejects unknown fields.
-  The player learns the art size at launch and from each heartbeat answer.
+  The paused card's 24/7 button turns 24/7 on for staff. As in Euphony,
+  turning Auto Pause on also turns 24/7 on. Any change except autoplay asks
+  live players to re-read the settings at once; the 30-second heartbeat and
+  room check still catch a missed request.
 - Neither Worker serves these routes publicly. Each hop forwards only
   `GET`/`POST` under `/internal/`, the exact target, `content-type`, the
   `x-music-*` headers and at most 64 KiB each way; failures are bare 503s.
@@ -441,7 +444,7 @@ cards use available track artwork. Tracks without artwork use text and keep the
 same controls. The Worker passes only the selected application's inventory to
 its playback container. A missing inventory uses button labels, and a card
 Discord refuses is resent once with labels only. Active
-publishers refresh the guild accent on their next 30-second heartbeat.
+publishers refresh the card look when a setting changes and on each heartbeat.
 
 ### Session leases (Phase 5a.1)
 

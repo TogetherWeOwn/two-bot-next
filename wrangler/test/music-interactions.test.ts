@@ -63,7 +63,7 @@ test("every control on the real Rust card decodes, and Player options values rea
     assert.equal(refused.json.type, 4); // not a card press: answered as an ended player
   }
   assert.equal(presses.length, 0);
-  for (const [action, pointer] of [["browse", /\/music /], ["toggle_247", /\/music 247/], ["playlists", /`\/music playlist list`/]] as const) {
+  for (const [action, pointer] of [["browse", /\/music /], ["playlists", /`\/music playlist list`/]] as const) {
     const reply = await send(click({ data: { component_type: 2, custom_id: ID.replace(":pause", `:${action}`) } }));
     assert.equal(reply.json.type, 4);
     assert.match(reply.json.data.content, pointer);
@@ -71,13 +71,14 @@ test("every control on the real Rust card decodes, and Player options values rea
   assert.equal(presses.length, 0);
 });
 
-test("the card's gear opens Settings; tabs redraw it and only server staff flip a setting, saved for the server", async (t) => {
+test("the card's gear opens Settings; tabs redraw it and only server staff flip a setting or press the card's 24/7, saved for the server", async (t) => {
   const { send, env, presses } = await endpoint(t);
   let saved = { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "cover", small_art: true };
   const changes: unknown[] = [];
   env.GUILD_MUSIC.getByName = ((name: string) => ({
     settings: async () => (assert.equal(name, GUILD), saved),
-    toggleSetting: async (guild: string, setting: keyof typeof saved) => (changes.push([guild, setting]), saved = { ...saved, [setting]: !saved[setting] }),
+    toggleSetting: async (guild: string, setting: keyof typeof saved, _press: unknown, to?: boolean) =>
+      (changes.push(to === undefined ? [guild, setting] : [guild, setting, to]), saved = { ...saved, [setting]: to ?? !saved[setting] }),
   })) as unknown as MusicEnv["GUILD_MUSIC"]["getByName"];
   const panel = (json: { data: { components: { components: Record<string, any>[] }[] } }) => {
     const [heading, tabs, , ...rows] = json.data.components[0]!.components;
@@ -102,6 +103,10 @@ test("the card's gear opens Settings; tabs redraw it and only server staff flip 
     assert.equal(panel(flipped).rows[0]![2], saved.small_art ? "ToggledOn" : "ToggledOff");
   }
   assert.deepEqual(changes, [[GUILD, "small_art"], [GUILD, "small_art"]]);
+  const card247 = ID.replace(":pause", ":toggle_247");
+  assert.equal((await press(card247, "0")).json.data.content, "Only server staff can change TWO Music settings.");
+  assert.deepEqual((await press(card247)).json, { type: 6 });
+  assert.deepEqual(changes.slice(2), [[GUILD, "stay_247", true]]);
   for (const refused of [{ data: { component_type: 2, custom_id: "twms:tab:nope" } }, { guild_id: OTHER, data: { component_type: 2, custom_id: "twms:tab:display" } },
     { data: { component_type: 2, custom_id: "twms:toggle:accent" } }]) {
     assert.equal((await send(click(refused))).json.data.content, ENDED);
