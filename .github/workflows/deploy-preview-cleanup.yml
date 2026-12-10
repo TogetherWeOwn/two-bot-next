@@ -1,8 +1,11 @@
 name: Clean up preview
 
-# Returns staging to main when `preview` is removed or the PR closes, and
-# retries for closed labeled PRs on dispatch. A label stays on a PR only while
-# its teardown is outstanding, so the retry lists exactly the failures.
+# Returns staging to main when `preview` is removed or the PR closes, and on
+# dispatch restores it whenever no labeled PR is open, which also retries the
+# closed labeled PRs. A label stays on a PR only while its teardown is
+# outstanding, so the retry lists exactly the failures. Restoring means
+# deploying main, taking staging over for it and ending the preview's use
+# window, so staging idles and the staging observers read it as idle.
 #
 # This runs under pull_request_target, so the workflow and the code it deploys
 # come from the default branch. No PR code runs here, which is why a PR cannot
@@ -85,6 +88,44 @@ jobs:
           environment: staging
           command: deploy --env staging --message ${{ github.sha }} --var CONTAINER_RELEASE:${{ github.sha }}
 
+      - name: Read the restored staging version
+        id: after
+        if: steps.others.outputs.others == ''
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          workingDirectory: wrangler
+          apiToken: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          environment: staging
+          quiet: true
+          command: deployments status --json
+
+      # Without this the restored Worker owns nothing and the last preview's
+      # use window outlives it, so the five-minute staging observers fail
+      # until that window expires. Staging ends up owned by main and idle.
+      - name: Take over staging and end the preview's use window
+        if: steps.others.outputs.others == ''
+        working-directory: wrangler
+        env:
+          AFTER: ${{ steps.after.outputs.command-output }}
+          OWNERSHIP_ACTOR: github-actions:${{ github.run_id }}:${{ github.sha }}
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.STAGING_OWNERSHIP_CONTROL_TOKEN }}
+          STAGING_USE_RECEIPT: ${{ runner.temp }}/staging-use.jsonl
+        run: |
+          set -euo pipefail
+          version="$(python3 - <<'PY'
+          import json, os, sys
+          raw = os.environ["AFTER"]
+          versions = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])["versions"]
+          if len(versions) != 1 or versions[0]["percentage"] != 100:
+              sys.exit("::error::no single Worker version serves 100% of traffic")
+          print(versions[0]["version_id"])
+          PY
+          )"
+          OWNERSHIP_EXPECTED_DEPLOYMENT="$version" node scripts/ownership-control.mjs deployment-takeover
+          node scripts/staging-use-pipeline.mjs retire
+
       # Only reached after a successful restore. A failed one keeps the label,
       # so a dispatch of this workflow picks the PR up again.
       - name: Clear the teardown marker
@@ -99,7 +140,7 @@ jobs:
         run: gh pr edit "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --add-label preview
 
   retry_closed:
-    name: Retry teardown for closed previews
+    name: Restore staging to main on dispatch
     if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     concurrency:
       group: two-bot-preview
@@ -131,26 +172,26 @@ jobs:
           echo "open=$(printf '%s' "$open" | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
 
       - name: Checkout default branch
-        if: steps.list.outputs.closed != '' && steps.list.outputs.open == ''
+        if: steps.list.outputs.open == ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Setup Node
-        if: steps.list.outputs.closed != '' && steps.list.outputs.open == ''
+        if: steps.list.outputs.open == ''
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           package-manager-cache: false
 
       - name: Install Wrangler
-        if: steps.list.outputs.closed != '' && steps.list.outputs.open == ''
+        if: steps.list.outputs.open == ''
         working-directory: wrangler
         run: npm ci
 
       - name: Deploy main to staging
-        if: steps.list.outputs.closed != '' && steps.list.outputs.open == ''
+        if: steps.list.outputs.open == ''
         uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
         with:
           workingDirectory: wrangler
@@ -159,8 +200,46 @@ jobs:
           environment: staging
           command: deploy --env staging --message ${{ github.sha }} --var CONTAINER_RELEASE:${{ github.sha }}
 
+      - name: Read the restored staging version
+        id: after
+        if: steps.list.outputs.open == ''
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          workingDirectory: wrangler
+          apiToken: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          environment: staging
+          quiet: true
+          command: deployments status --json
+
+      # Without this the restored Worker owns nothing and the last preview's
+      # use window outlives it, so the five-minute staging observers fail
+      # until that window expires. Staging ends up owned by main and idle.
+      - name: Take over staging and end the preview's use window
+        if: steps.list.outputs.open == ''
+        working-directory: wrangler
+        env:
+          AFTER: ${{ steps.after.outputs.command-output }}
+          OWNERSHIP_ACTOR: github-actions:${{ github.run_id }}:${{ github.sha }}
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          OWNERSHIP_CONTROL_TOKEN: ${{ secrets.STAGING_OWNERSHIP_CONTROL_TOKEN }}
+          STAGING_USE_RECEIPT: ${{ runner.temp }}/staging-use.jsonl
+        run: |
+          set -euo pipefail
+          version="$(python3 - <<'PY'
+          import json, os, sys
+          raw = os.environ["AFTER"]
+          versions = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])["versions"]
+          if len(versions) != 1 or versions[0]["percentage"] != 100:
+              sys.exit("::error::no single Worker version serves 100% of traffic")
+          print(versions[0]["version_id"])
+          PY
+          )"
+          OWNERSHIP_EXPECTED_DEPLOYMENT="$version" node scripts/ownership-control.mjs deployment-takeover
+          node scripts/staging-use-pipeline.mjs retire
+
       - name: Clear the teardown markers
-        if: steps.list.outputs.closed != '' && steps.list.outputs.open == ''
+        if: steps.list.outputs.open == ''
         env:
           CLOSED: ${{ steps.list.outputs.closed }}
         run: |

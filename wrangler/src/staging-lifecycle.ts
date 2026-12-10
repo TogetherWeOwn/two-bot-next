@@ -240,7 +240,8 @@ export class StagingLifecycle {
     const { voiceMove: _voiceMove, ...ended } = use;
     const released = { ...ended, phase: "released" as const };
     // Keep the tombstone even after a confirmed stop. Repeat cleanup is safe;
-    // cleanup from an old run can never stop a newer run's container.
+    // a release must name the window's own run, so only `retire` after a
+    // takeover can end another run's superseded window.
     await this.write(released);
     await stop();
     return released;

@@ -124,7 +124,8 @@ function window(state, args, now, phase = "active") {
 }
 
 /** Status never starts a container. All other actions pin caller-supplied build
- * and run identities; in particular release never stops some other run's use. */
+ * and run identities; release is bound to the window's own run (the pipeline's
+ * `retire` passes a superseded owner's run after a takeover). */
 export async function stagingUse(args, send = fetch, pause = wait, now = Date.now) {
   const base = origin(args.url);
   require(typeof args.token === "string" && args.token.length >= 32, "staging_token_missing");
