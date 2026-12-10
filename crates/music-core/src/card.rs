@@ -297,8 +297,21 @@ fn render_queue(
         "History",
     );
     let (first, last) = (page <= 1, page >= pages);
+    // Euphony's rule from its captures: the queue leaves Previous on, history leaves Next on
+    // and lights its jump button. A press with nowhere to go stays on the page.
+    let (prev_off, next_off) = if played {
+        (first, false)
+    } else {
+        (false, last)
+    };
     let jump = if first {
-        nav("queue_last", "PageBottom", "Last page", 2, last)
+        nav(
+            "queue_last",
+            "PageBottom",
+            "Last page",
+            if played { 1 } else { 2 },
+            last,
+        )
     } else {
         nav("queue_first", "PageTop", "First page", 1, false)
     };
@@ -310,8 +323,8 @@ fn render_queue(
         json!({"type": 1, "components": [manage]}),
         json!({"type": 1, "components": [
             history,
-            nav("queue_prev", "PageUp", "Previous page", 2, first),
-            nav("queue_next", "PageDown", "Next page", 2, last),
+            nav("queue_prev", "PageUp", "Previous page", 2, prev_off),
+            nav("queue_next", "PageDown", "Next page", 2, next_off),
             jump,
         ]}),
         text(&format!(
