@@ -113,7 +113,7 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             &report([0x81, 205, 0, 3])[..36], // a NACK
             &report([0x81, 201, 0, 5]),       // a shorter first packet in a compound
             &one_block[..51],
-            &report([0x81, 201, 0, 8]), // wrong length
+            &report([0x81, 201, 0, 8]), // declared length overruns the datagram
             &report([0xa1, 201, 0, 7]), // padding set
             &report([0x41, 201, 0, 7]), // wrong version
             &report([0x81, 208, 0, 7]), // wrong type
