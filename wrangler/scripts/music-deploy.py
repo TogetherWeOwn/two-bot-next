@@ -78,10 +78,19 @@ PRODUCTION_TITLE = re.compile(r"music (release|production|drain) ([0-9a-f]{40})"
 # longer than a launch can take (the allocator waits up to 45 s); a younger one may
 # still be about to start.
 INACTIVE_SETTLED = timedelta(minutes=10)
+REFUSED_EXIT_EVIDENCE = "a staging music player is active or lacks current exit evidence"
 
 
 class Refused(Exception):
     pass
+
+
+class Settling(Refused):
+    """The one refusal that only time cures: an exit record younger than INACTIVE_SETTLED."""
+
+    def __init__(self, message: str, ready_at: datetime):
+        super().__init__(message)
+        self.ready_at = ready_at
 
 
 def single_version(status: dict) -> str:
@@ -168,7 +177,7 @@ def require_handoff(production_pool: int, staging_version: dict | None) -> None:
         raise Refused("the serving staging version ID is missing")
     namespace = staging_player_namespace(staging_version)
     application = staging_player_application(namespace)
-    verify_player_exits(namespace, application)
+    verify_player_exits_once_settled(namespace, application)
     if served("staging").get("id") != version_id:
         raise Refused("the serving staging version changed during player exit verification")
 
@@ -400,10 +409,25 @@ def terminal_record(row: object, actor: str, application: str) -> tuple[str, dat
             if updated <= now:
                 if state == "stopped" and (started is None or evidence_time(started) <= updated):
                     return state, updated
-                if state == "inactive" and started is None and row.get("location") is None \
-                        and now - updated > INACTIVE_SETTLED:
-                    return state, updated
-    raise Refused("a staging music player is active or lacks current exit evidence")
+                if state == "inactive" and started is None and row.get("location") is None:
+                    if now - updated > INACTIVE_SETTLED:
+                        return state, updated
+                    raise Settling(REFUSED_EXIT_EVIDENCE, updated + INACTIVE_SETTLED)
+    raise Refused(REFUSED_EXIT_EVIDENCE)
+
+
+def verify_player_exits_once_settled(namespace: str, application: str, attempts: int = 3) -> None:
+    # The staging rollout right before the promote leaves a fresh inactive record that
+    # passes only after INACTIVE_SETTLED, so wait for exactly that, never for anything else.
+    for attempt in range(attempts):
+        try:
+            return verify_player_exits(namespace, application)
+        except Settling as settling:
+            wait = (settling.ready_at - datetime.now(timezone.utc)).total_seconds()
+            if attempt == attempts - 1 or wait > INACTIVE_SETTLED.total_seconds():
+                raise
+            print(f"a staging player record settles in {max(wait, 0):.0f}s; waiting")
+            time.sleep(max(wait, 0) + 1)
 
 
 def verify_player_exits(namespace: str, application: str) -> None:

@@ -235,8 +235,32 @@ class MusicDeployTest(unittest.TestCase):
                 evidence[f"{OBJECTS}&cursor=repeated"] = replacement
             with self.subTest(path=path, expected=expected), \
                     mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__), \
+                    mock.patch.object(music.time, "sleep"), \
                     self.assertRaisesRegex(music.Refused, expected):
                 music.require_handoff(3, candidate)
+
+    def test_a_fresh_inactive_record_is_waited_for_until_it_settles_and_nothing_else_is(self):
+        direct = f"{APP_PATH}/instances/{S2}"
+        age = lambda seconds: (datetime.now(timezone.utc) - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        fresh = player(S2, state="inactive", stopped=age(30))
+        settled = player(S2, state="inactive", stopped=age(700))
+        young = player_evidence() | {INSTANCES: envelope([player(S1), fresh]), direct: envelope(fresh)}
+        old = player_evidence() | {INSTANCES: envelope([player(S1), settled]), direct: envelope(settled)}
+        current = [young]
+        def evidence(path):
+            return current[0][path]
+        def sleep(seconds):
+            self.assertTrue(500 < seconds < 600)
+            current[0] = old
+        with mock.patch.object(music, "cloudflare_evidence", side_effect=evidence), \
+                mock.patch.object(music.time, "sleep", side_effect=sleep) as slept:
+            music.verify_player_exits_once_settled(NS, APP)
+        slept.assert_called_once()
+        running = player_evidence() | {INSTANCES: envelope([player(S1), player(S2, state="running")])}
+        with mock.patch.object(music, "cloudflare_evidence", side_effect=running.__getitem__), \
+                mock.patch.object(music.time, "sleep") as slept, self.assertRaises(music.Refused):
+            music.verify_player_exits_once_settled(NS, APP)
+        slept.assert_not_called()
 
     def test_a_settled_inactive_exit_requires_the_same_live_record_in_both_reads(self):
         inactive = player(S2, state="inactive")
