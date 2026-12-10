@@ -3,7 +3,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from production_statbot_backfill import invocation, require_capture
+from production_statbot_backfill import RECEIPT, invocation, require_capture
 from schema_gate_common import Refused
 
 class ProductionStatbotBackfillTests(unittest.TestCase):
@@ -49,6 +49,25 @@ class ProductionStatbotBackfillTests(unittest.TestCase):
                 invocation(env | invalid)
         with self.assertRaises(Refused):
             invocation(self.env | {"RESTORE_RECEIPT": receipt})
+
+    def test_summary_accepts_each_cursor_state_and_nothing_else(self):
+        receipt = "2026-12-05T17:00:00.123456Z " + "a" * 64 + " 100 3"
+        for line in ("dry-run: 0 source rows, no history writes. Stored cursor: start (unset).",
+                     "dry-run: 100 source rows, no history writes. Stored cursor: 1234567890123456789 (in progress).",
+                     "apply: 0 source rows, no history writes. Stored cursor: 1234567890123456789 (done).",
+                     "Scoped backfill restore verified.",
+                     "Scoped restore rehearsed. Committed 100 source rows. New cursor: 1234567890123456789 "
+                     f"(in progress). Restore receipt: {receipt}"):
+            with self.subTest(line=line):
+                self.assertTrue(RECEIPT.fullmatch(line))
+        for line in ("dry-run: 1 source rows, no history writes.",
+                     "dry-run: 1 source rows, no history writes. Stored cursor: 0 (done).",
+                     "dry-run: 1 source rows, no history writes. Stored cursor: 12 (stalled).",
+                     "dry-run: 1 source rows, no history writes. Stored cursor: 12 (done). author 42",
+                     "dry-run: 1 source rows, no history writes. Stored cursor: start (done).",
+                     f"Scoped restore rehearsed. Committed 1 source rows. Restore receipt: {receipt}"):
+            with self.subTest(line=line):
+                self.assertIsNone(RECEIPT.fullmatch(line))
 
     def test_only_a_live_production_capture_readiness_reply_passes(self):
         worker = "https://two-bot-next-production.5150.workers.dev"
