@@ -64,11 +64,12 @@ export async function pipelineUse(args, invoke = stagingUse, now = Date.now, emi
     return call("assert", { sha: state.sha, deploymentId: state.deploymentId, expiresAt: args.expiresAt });
   }
   if (args.action === "retire") {
-    // Restoring main supersedes whatever window the previous consumer held and
-    // can never use it again; end it so staging reads idle. Release is bound
-    // to the window's own run, so a window already over needs nothing.
+    // Restoring main supersedes a window bound to the previous owner, which
+    // can never be used again; end it so staging reads idle. A window already
+    // over, or one on the current owner (a newer run's), is left alone.
     const use = state.use;
-    if (!use || use.phase === "released" || now() >= use.expiresAt) return state;
+    if (!use || use.phase === "released" || now() >= use.expiresAt
+      || (use.deploymentId === state.deploymentId && use.epoch === state.epoch)) return state;
     return call("release", { sha: state.sha, deploymentId: state.deploymentId,
       runId: use.runId, runAttempt: use.runAttempt, expiresAt: use.expiresAt });
   }
