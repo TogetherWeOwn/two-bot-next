@@ -161,7 +161,7 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
     );
     let disabled = |body: &Value, action: &str| button_for(body, action)["disabled"] == true;
     assert!(
-        disabled(&first, "queue_prev")
+        !disabled(&first, "queue_prev")
             && !disabled(&first, "queue_next")
             && !disabled(&first, "queue_last")
     );
@@ -211,6 +211,10 @@ fn history_view_lists_played_songs_without_the_playing_one() {
     );
     assert_eq!(button_for(&body, "history")["style"], 3);
     assert_eq!(button_for(&body, "queue")["style"], 3);
+    // One page of history: Previous is off, Next stays on, the jump button is lit and off.
+    let off = |action: &str| button_for(&body, action)["disabled"] == true;
+    assert!(off("queue_prev") && !off("queue_next") && off("queue_last"));
+    assert_eq!(button_for(&body, "queue_last")["style"], 1);
     let radio = [Row {
         note: RADIO,
         ..rows(5..=5).remove(0)

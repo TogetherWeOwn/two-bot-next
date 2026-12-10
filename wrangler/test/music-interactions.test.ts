@@ -124,7 +124,7 @@ test("Seek Controls opens a private container with the two seek buttons, in the 
   let application_id = APP;
   const open = async () => (await send(click({ application_id, message: { id: MESSAGE, components: [{ type: 17, accent_color: 0xf6f4f4, components: [] }] }, data: options }))).json;
   const seek = (action: string) => ({ type: 2, style: 2, custom_id: ID.replace(":pause", `:${action}`) });
-  assert.deepEqual(await open(), { type: 4, data: { flags: 64 | 32768, allowed_mentions: { parse: [] }, components: [{ type: 17, accent_color: 0xf6f4f4, components: [
+  assert.deepEqual(await open(), { type: 4, data: { flags: 64 | 1 << 12 | 32768, allowed_mentions: { parse: [] }, components: [{ type: 17, accent_color: 0xf6f4f4, components: [
     { type: 1, components: [{ ...seek("seek_back"), label: "Back 10 seconds" }, { ...seek("seek_forward"), label: "Forward 30 seconds" }] }] }] } });
   const [app, icons] = Object.entries(emojis)[0]!;
   Object.assign(env, { MUSIC_BOT_APP_1: app });

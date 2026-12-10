@@ -44,7 +44,8 @@ export function seekRow(env: MusicEnv, identity: number, marker: string, revisio
 
 /** The ephemeral reply to the Player options menu's Seek Controls entry. */
 export function seekPanel(env: MusicEnv, identity: number, marker: string, revision: string, accent?: number) {
-  return { flags: PANEL_FLAGS, components: [container([seekRow(env, identity, marker, revision)], accent)], allowed_mentions: { parse: [] } };
+  // Euphony sends this one silently; its Lyrics reply is not.
+  return { flags: PANEL_FLAGS | (1 << 12), components: [container([seekRow(env, identity, marker, revision)], accent)], allowed_mentions: { parse: [] } };
 }
 
 /** A lyrics view: the song header and cover, a separator, one text display per part, and the seek buttons when asked. */
