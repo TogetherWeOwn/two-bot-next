@@ -91,6 +91,7 @@ pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
         restorable: false,
         refused: false,
         placeholder: Some(&PLACEHOLDER_IMAGE),
+        music_command: None,
         emoji: &emoji,
     }
 }

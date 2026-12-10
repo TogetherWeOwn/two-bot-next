@@ -336,6 +336,10 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   reads until a new full guild snapshot is applied. The gap increments
   `two_bot_gateway_missed_events_total`. Phase 11a.1 connects the channel-empty
   hint and periodic reconciliation to playback.
+- `POST /internal/music/command` takes `guild_id` and returns the `/music`
+  command's ID as `{"music": "<id>"}`, or 404 until the gateway has published
+  it. A player launch asks once and passes the ID as `MUSIC_COMMAND_ID`, so the
+  idle card can mention `</music play:ID>`; without it the card keeps plain text.
 - `POST /internal/music/confirm` takes the guild, user, recording, candidate
   version and an `attempt_id` equal to the signing nonce. Under the music
   member-write and erasure locks it sends the same body in a signed

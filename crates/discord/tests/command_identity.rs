@@ -65,6 +65,27 @@ fn registered_id_wins_and_unknown_ids_cannot_spoof_known_names() {
 }
 
 #[test]
+fn a_slash_command_mention_needs_its_confirmed_id() {
+    let identities = CommandIdentities::default();
+    let mut context_menu = registered("ping", Some(9003));
+    context_menu.kind = CommandType::User;
+    identities
+        .replace_guild(
+            1111,
+            2222,
+            &[
+                registered("ping", Some(9001)),
+                registered("help", None),
+                context_menu,
+            ],
+        )
+        .unwrap();
+    assert_eq!(identities.slash_id(2222, "ping"), Some(9001));
+    assert_eq!(identities.slash_id(2222, "help"), None);
+    assert_eq!(identities.slash_id(4444, "ping"), None);
+}
+
+#[test]
 fn command_type_application_and_registration_guild_are_fenced() {
     let identities = CommandIdentities::default();
     let mut context_menu = registered("ping", Some(9002));

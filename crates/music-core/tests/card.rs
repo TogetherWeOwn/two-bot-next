@@ -284,6 +284,10 @@ fn layouts_match_fixtures_and_discord_limits() {
         format!("twm:{MARKER}:{REVISION}:join")
     );
     assert!(join_only["components"][0].get("accent_color").is_none());
+    assert!(text_of(&join_only).contains("Use `/music play` to add"));
+    ended.music_command = Some(1234);
+    assert!(text_of(&render(&ended).body).contains("Use </music play:1234> to add"));
+    ended.music_command = None;
     ended.restorable = true;
     let restorable = render(&ended).body;
     validate(&restorable, REVISION);

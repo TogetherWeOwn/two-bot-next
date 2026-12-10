@@ -798,6 +798,19 @@ async fn a_song_nntune_cannot_source_is_unavailable_and_never_requested() {
     assert_eq!(button.label.as_deref(), Some("Support"));
     assert_eq!(button.style, ButtonStyle::Link);
     assert_eq!(button.url.as_deref(), Some(SUPPORT_URL));
+    let music = Arc::new(Asks(
+        Vec::new(),
+        Err(ControlError::Unavailable),
+        Mutex::default(),
+    ));
+    let sent = said_to(music, 2, "play", "https://example.com/a").await;
+    assert_eq!(text(&sent), "Couldn't find anything for that link");
+    let embed = &sent.data.as_ref().unwrap().embeds.as_ref().unwrap()[0];
+    assert!(embed
+        .description
+        .as_deref()
+        .unwrap()
+        .starts_with("It may be private"));
 }
 
 #[tokio::test]

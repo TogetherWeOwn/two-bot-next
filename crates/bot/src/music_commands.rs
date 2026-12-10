@@ -1593,13 +1593,20 @@ fn added(song: &Song) -> Embed {
     embed(ADDED_COLOR, format!("Added to queue:\n`{name}`"), None)
 }
 
-fn no_match(extras: &mut Extras) {
-    let hint =
-        "Try a different title or artist. If you think this is a problem, let server staff know.";
+fn no_match(extras: &mut Extras, link: bool) {
+    let ask = "If you think this is a problem, let us know in our support server.";
+    let (title, hint) = if link {
+        (
+            "that link",
+            "It may be private, or a kind of link we don't support.",
+        )
+    } else {
+        ("that search", "Try a different title or artist.")
+    };
     extras.embed = Some(embed(
         NOT_FOUND_COLOR,
-        "Couldn't find anything for that search".to_owned(),
-        Some(hint.to_owned()),
+        format!("Couldn't find anything for {title}"),
+        Some(format!("{hint} {ask}")),
     ));
     extras.components = vec![Component::ActionRow(ActionRow {
         components: vec![Component::Button(Button {
@@ -1644,7 +1651,10 @@ async fn execute(
                     match songs.iter().find(|song| song.available) {
                         Some(found) => *song = found.mbid.clone(),
                         None if songs.is_empty() => {
-                            no_match(extras);
+                            let link = ["http://", "https://"]
+                                .iter()
+                                .any(|scheme| song.trim_start().starts_with(scheme));
+                            no_match(extras, link);
                             return String::new();
                         }
                         None => {

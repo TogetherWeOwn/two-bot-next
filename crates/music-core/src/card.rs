@@ -17,7 +17,6 @@ const ROW_CHARS: usize = 30;
 const RADIO_CHARS: usize = 100;
 /// A history row's note for a song picked from members' favorites.
 pub const RADIO: &str = "Community Radio · from a member's favorites";
-const IDLE: &str = "Use `/music play` to add more songs to the queue\n\u{200b}";
 const PLAYER_URL: &str = "https://two.gg/";
 pub const REFUSED: &str =
     "Music is unavailable right now: the music service refused access, so playback has stopped.";
@@ -159,6 +158,8 @@ pub struct Card<'a> {
     /// NNTune refused the account key; an empty card shows `REFUSED`, not the idle hint.
     pub refused: bool,
     pub placeholder: Option<&'a Placeholder>,
+    /// The ID of the guild's `/music` command, so the idle text can mention it.
+    pub music_command: Option<u64>,
     /// The card's own application emoji id for an icon name, when it was provisioned.
     pub emoji: &'a dyn Fn(&str) -> Option<u64>,
 }
@@ -169,10 +170,21 @@ pub struct Rendered {
     pub art_contract_failure: bool,
 }
 
+fn idle(music_command: Option<u64>) -> String {
+    let play = music_command.map_or("`/music play`".to_owned(), |id| {
+        format!("</music play:{id}>")
+    });
+    format!("Use {play} to add more songs to the queue\n\u{200b}")
+}
+
 pub fn render(card: &Card) -> Rendered {
     let Some(track) = card.track.as_ref().filter(|_| !card.ended) else {
         let parts = vec![
-            text(if card.refused { REFUSED } else { IDLE }),
+            text(&if card.refused {
+                REFUSED.to_owned()
+            } else {
+                idle(card.music_command)
+            }),
             json!({"type": 1, "components": idle_buttons(card)}),
             bottom_row(card),
         ];
