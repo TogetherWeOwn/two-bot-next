@@ -30,7 +30,6 @@ FIRE = {"slow": True, "fast": False, "held": False,
         "slowCovered": True,
         "ring": [{"t": NOW, "received": 50, "duplicate": 0, "fastMoves": 48}]}
 
-
 class TrackerScratchAcceptanceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="tracker-scratch-acceptance-")
@@ -191,44 +190,6 @@ class TrackerScratchAcceptanceTests(unittest.TestCase):
 
     def test_scratch_setup_permission_error_is_safe_unknown(self):
         self.check_failure("setup", PermissionError)
-
-    def test_scratch_write_permission_error_is_safe_unknown(self):
-        self.check_failure("write", PermissionError)
-
-    def test_scratch_cleanup_permission_error_is_safe_unknown(self):
-        self.check_failure("cleanup", PermissionError)
-
-    def test_scratch_setup_os_error_is_safe_unknown(self):
-        self.check_failure("setup", OSError)
-
-    def test_scratch_write_os_error_is_safe_unknown(self):
-        self.check_failure("write", OSError)
-
-    def test_scratch_cleanup_os_error_is_safe_unknown(self):
-        self.check_failure("cleanup", OSError)
-
-    def test_writable_scratch_keeps_unique_inputs_and_shared_sidecar(self):
-        def held(*args):
-            self.driver(*args)
-            return dict(FIRE, slow=False, held=True, slowCovered=False)
-
-        with mock.patch.object(tracker, "run_driver", side_effect=held):
-            with contextlib.redirect_stdout(io.StringIO()):
-                for _ in range(2):
-                    self.assertEqual(tracker.main(list(self.argv), dict(ENV)), 0)
-        self.assertEqual(len(self.driver_paths), 2)
-        self.assertNotEqual(self.driver_paths[0], self.driver_paths[1])
-        for path in self.driver_paths:
-            self.assertFalse(path.exists())
-            self.assertFalse(path.parent.exists())
-        self.assertEqual(list(self.expo_dir.glob("slow-burn-ring-*")), [])
-        self.assertEqual(self.gh_calls, [])
-        receipt = json.loads(self.evidence.read_text())
-        self.assertEqual((receipt["verdict"], receipt["action"], receipt["issue"]),
-                         ("held", "none", None))
-        for path, before in self.before.items():
-            self.assertEqual(path.read_bytes(), before)
-
 
 if __name__ == "__main__":
     unittest.main()

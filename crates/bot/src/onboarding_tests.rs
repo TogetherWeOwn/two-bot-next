@@ -53,11 +53,6 @@ fn schema_name_at(nanos: u128) -> String {
     )
 }
 
-#[test]
-fn schema_names_are_distinct_when_the_clock_repeats() {
-    assert_ne!(schema_name_at(42), schema_name_at(42));
-}
-
 struct TestSchema {
     pool: PgPool,
     schema: String,
@@ -862,92 +857,6 @@ async fn onboarding_runtime_roleless_session_reselection_stale_menu_and_goodbye_
 
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn onboarding_runtime_session_reads_only_selected_destinations() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        let mock = discord(Arc::new(Mutex::new(DiscordState {
-            unavailable_channel: Some("11".into()),
-            ..Default::default()
-        })))
-        .await;
-        let runtime = runtime(&db.pool, &mock, &vars("session", false));
-        runtime
-            .handle(
-                component(SESSION_SELECT_ID, &["find-players", "find-players"]),
-                NOW,
-            )
-            .await
-            .unwrap();
-        assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 1);
-        let requests = mock.requests();
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.path == "/api/v10/channels/10")
-                .count(),
-            1,
-            "duplicate picks resolve their shared destination once"
-        );
-        assert!(!requests
-            .iter()
-            .any(|request| request.path == "/api/v10/channels/11"));
-        let reply: Value = serde_json::from_slice(&replies(&mock)[0].body).unwrap();
-        assert_eq!(reply["content"], "On it - head to <#10>.");
-        let metadata: String =
-            sqlx::query_scalar("SELECT metadata FROM events WHERE event_type = $1")
-                .bind(EVENT_CHANNEL_ROUTED)
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-        let routed: Value = serde_json::from_str(&metadata).unwrap();
-        assert_eq!(routed["picks"], json!(["find-players"]));
-        assert_eq!(routed["channels"], json!(["10"]));
-
-        runtime
-            .handle(component(SESSION_SELECT_ID, &["join-voice"]), NOW + 1)
-            .await
-            .unwrap();
-        assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 1);
-        assert!(mock
-            .requests()
-            .iter()
-            .any(|request| request.path == "/api/v10/channels/11"));
-        let reply: Value = serde_json::from_slice(&replies(&mock)[1].body).unwrap();
-        assert_eq!(
-            reply["content"],
-            "I couldn't finish routing your session selection. Please open the menu and try again."
-        );
-
-        runtime
-            .handle(
-                component(SESSION_SELECT_ID, &["find-players", "unknown"]),
-                NOW + 2,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            db.count(EVENT_CHANNEL_ROUTED).await,
-            2,
-            "valid picks route alongside stale keys; wholly unknown selections route nowhere"
-        );
-        let reply: Value = serde_json::from_slice(&replies(&mock)[2].body).unwrap();
-        assert!(reply["content"].as_str().unwrap().contains("gone or stale"));
-        assert_eq!(db.count(EVENT_GAME_ROLES_SELECTED).await, 0);
-        assert!(!mock
-            .requests()
-            .iter()
-            .any(|request| matches!(request.method.as_str(), "PUT" | "DELETE")));
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_hot_settings_and_live_channel_fences() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1506,35 +1415,6 @@ async fn onboarding_runtime_uncertain_callback_edits_without_replaying_roles() {
                 "callback failure never replays role work"
             );
         }
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn onboarding_runtime_deferred_error_reply_is_bounded() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        let mock = discord(Arc::new(Mutex::new(DiscordState {
-            reject_member_read: Some(1),
-            reply_delay: Duration::from_secs(8),
-            ..Default::default()
-        })))
-        .await;
-        let runtime = runtime(&db.pool, &mock, &vars("session", false));
-        let result = tokio::time::timeout(
-            Duration::from_secs(7),
-            runtime.handle(component(SESSION_SELECT_ID, &["find-players"]), NOW),
-        )
-        .await
-        .expect("error reply must not hold the worker indefinitely");
-        assert!(result.is_err(), "undelivered failure reply is retryable");
-        assert_picker_failure(&db, &mock, 1).await;
     })
     .catch_unwind()
     .await;

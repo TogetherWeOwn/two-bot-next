@@ -1,21 +1,25 @@
 //! Components V2 now-playing card. Pure: callers send the bodies it returns.
 //! Each edit carries the whole card, so controls, indicator, status and accent change together.
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 use serde_json::{json, Value};
 
 use crate::queue::LoopMode;
 
-pub const PLAYING_ACCENT: u32 = 0x3B8F57;
-pub const IDLE_ACCENT: u32 = 0xD45656;
-const LIGHT_SURFACE: [u8; 3] = [0xF2, 0xF3, 0xF5];
-const DARK_SURFACE: [u8; 3] = [0x31, 0x33, 0x38];
 const COMPONENTS_V2: u32 = 1 << 15;
-pub const UP_NEXT: usize = 3;
-/// Songs per page of the in-place queue view.
-pub const QUEUE_PAGE: usize = 5;
-const TEXT_CHARS: usize = 100;
-const IDLE: &str = "Queue something with `/music play`.";
+/// Positions per page of the in-place queue view.
+pub const QUEUE_PAGE: usize = 6;
+/// The player card and the playing song cut a title or artist line here: the first 37 characters and `...`.
+const LINE_CHARS: usize = 40;
+/// A queue row cuts its title and its artists here: the first 27 characters and `...`.
+const ROW_CHARS: usize = 30;
+/// Discord's limit for a select option label.
+const RADIO_CHARS: usize = 100;
+/// A history row's note for a song picked from members' favorites.
+pub const RADIO: &str = "Community Radio · from a member's favorites";
+const PLAYER_URL: &str = "https://two.gg/";
+pub const REFUSED: &str =
+    "Music is unavailable right now: the music service refused access, so playback has stopped.";
 const MARKDOWN: &str = "\\*_~`|><#[]()-+.:@";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,13 +29,23 @@ pub enum Status {
     Stopped,
 }
 
-/// The guild's choice of now-playing card accent.
+/// Euphony's "Small Album Art Size": the cover as a thumbnail beside the title, or full width above it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArtSize {
+    #[default]
+    Small,
+    Large,
+}
+
+/// Whether the card takes its accent colour from the cover. The guild's choice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Accent {
+    /// `state` is the previous release's name for this default. Remove the alias a release after it.
     #[default]
-    State,
+    #[serde(alias = "state")]
     Cover,
+    Off,
 }
 
 /// NNTune's image field: absent, or the value exactly as returned.
@@ -40,29 +54,22 @@ pub enum Art<'a> {
     Returned(&'a str),
 }
 
-pub enum Source<'a> {
-    Queue,
+pub enum Source {
+    Request(u64),
+    Autoplay,
     Favorites,
     /// Only when `confirm` returned `show_name` on.
-    NamedFavorites(&'a str),
-}
-
-/// A provisioned application emoji for the asset name that was looked up.
-pub struct Emoji {
-    pub id: u64,
-    pub animated: bool,
+    NamedFavorites(u64),
 }
 
 pub struct Track<'a> {
     pub title: &'a str,
     pub artists: &'a str,
-    pub album: Option<&'a str>,
-    pub year: Option<u16>,
     pub duration: Duration,
     pub art: Art<'a>,
     /// NNTune's optional `cover_dominant_color` for this image revision.
     pub cover_dominant_color: Option<&'a str>,
-    pub source: Source<'a>,
+    pub source: Source,
 }
 
 /// The fixed image for an absent NNTune field, checked once at startup.
@@ -74,11 +81,51 @@ impl Placeholder {
     }
 }
 
-/// The card showing its queue instead of the player's up-next list.
+/// What the card shows below its menus.
 #[derive(Clone, Copy)]
-pub struct QueuePage {
-    pub page: usize,
-    pub pages: usize,
+pub enum View {
+    Player,
+    /// One page of the queue; `Card::rows` holds that page's songs.
+    Queue {
+        page: usize,
+        pages: usize,
+    },
+    /// One page of the songs played before, `songs` in all; `Card::rows` holds that page.
+    History {
+        page: usize,
+        pages: usize,
+        songs: usize,
+    },
+}
+
+pub struct Row<'a> {
+    /// Its place in this session's song count, as the player card numbers the playing song.
+    pub position: u64,
+    pub title: &'a str,
+    pub artists: &'a str,
+    /// The member who asked for it.
+    pub member: Option<u64>,
+    /// How it was picked when no member asked, or empty.
+    pub note: &'a str,
+}
+
+/// The queue view's page count and the waiting songs `page` lists. Positions fall into groups of
+/// [`QUEUE_PAGE`] from the first song; page one is the rest of the playing `song`'s group.
+pub fn queue_page(song: usize, waiting: usize, page: usize) -> (usize, Range<usize>) {
+    let song = song.max(1);
+    let first = song.div_ceil(QUEUE_PAGE);
+    let pages = (song + waiting).div_ceil(QUEUE_PAGE) - first + 1;
+    let page = page.clamp(1, pages);
+    let group = first + page - 1;
+    let start = (QUEUE_PAGE * (group - 1)).saturating_sub(song);
+    (pages, start..(QUEUE_PAGE * group - song).min(waiting))
+}
+
+/// The history view's page count and the history songs `page` lists, six to a page.
+pub fn history_page(songs: usize, page: usize) -> (usize, Range<usize>) {
+    let pages = songs.div_ceil(QUEUE_PAGE).max(1);
+    let start = (page.clamp(1, pages) - 1) * QUEUE_PAGE;
+    (pages, start..(start + QUEUE_PAGE).min(songs))
 }
 
 pub struct Card<'a> {
@@ -88,25 +135,33 @@ pub struct Card<'a> {
     pub revision: u64,
     pub status: Status,
     pub accent: Accent,
+    pub art_size: ArtSize,
     pub track: Option<Track<'a>>,
-    /// Unix seconds; shown only while playing.
-    pub ends_at: Option<u64>,
-    /// The voice channel the player is in, shown as a mention.
-    pub channel: Option<u64>,
+    pub position: Duration,
+    /// The session is over: show what can be done next instead of a player.
+    pub ended: bool,
+    /// Unix seconds when a member's pause ends the session; the client counts down.
+    pub leaves_at: Option<u64>,
     /// This session's song count, starting at one.
     pub song: u64,
-    /// Queued songs beyond `up_next`.
-    pub more: usize,
-    /// One row per song, already `Title — Artist`.
-    pub up_next: &'a [&'a str],
-    /// Set while the queue view is open; `up_next` then holds this page's rows.
-    pub queue: Option<QueuePage>,
+    /// The session would accept Previous.
+    pub has_previous: bool,
+    /// Songs waiting after the playing one.
+    pub queued: usize,
+    pub view: View,
+    /// The open queue page's songs.
+    pub rows: &'a [Row<'a>],
     pub shuffle: bool,
     pub loop_mode: LoopMode,
-    pub resumable: bool,
-    pub quality: &'a str,
+    /// The ended card holds a queue to put back.
+    pub restorable: bool,
+    /// NNTune refused the account key; an empty card shows `REFUSED`, not the idle hint.
+    pub refused: bool,
     pub placeholder: Option<&'a Placeholder>,
-    pub emoji: &'a dyn Fn(&str) -> Option<Emoji>,
+    /// The ID of the guild's `/music` command, so the idle text can mention it.
+    pub music_command: Option<u64>,
+    /// The card's own application emoji id for an icon name, when it was provisioned.
+    pub emoji: &'a dyn Fn(&str) -> Option<u64>,
 }
 
 pub struct Rendered {
@@ -115,335 +170,433 @@ pub struct Rendered {
     pub art_contract_failure: bool,
 }
 
+fn idle(music_command: Option<u64>) -> String {
+    let play = music_command.map_or("`/music play`".to_owned(), |id| {
+        format!("</music play:{id}>")
+    });
+    format!("Use {play} to add more songs to the queue\n\u{200b}")
+}
+
 pub fn render(card: &Card) -> Rendered {
-    let mut art_contract_failure = false;
-    let mut accent = match card.status {
-        Status::Playing => PLAYING_ACCENT,
-        Status::Paused | Status::Stopped => IDLE_ACCENT,
-    };
-    let mut parts = vec![text(&status_line(card))];
-    match &card.track {
-        None => parts.push(text(IDLE)),
-        Some(track) => {
-            let details = details(track, card.quality, card.song);
-            let placeholder = card.placeholder.map(|image| image.0.as_str());
-            let image = match track.art {
-                Art::Absent => placeholder,
-                Art::Returned(url) if https(url) => {
-                    if card.accent == Accent::Cover && Some(url) != placeholder {
-                        accent = track
-                            .cover_dominant_color
-                            .and_then(cover_accent)
-                            .unwrap_or(accent);
-                    }
-                    Some(url)
-                }
-                Art::Returned(_) => {
-                    art_contract_failure = true;
-                    None
-                }
-            };
-            match image {
-                Some(url) => parts.push(section(details, url)),
-                None => parts.extend(details),
-            }
-        }
-    }
-    let queue = card.queue.filter(|_| card.track.is_some());
-    if let (Some(page), Some(track)) = (queue, &card.track) {
-        return render_queue(card, page, track, accent, art_contract_failure);
-    }
-    if !card.up_next.is_empty() {
-        let titles = card.up_next.iter().take(UP_NEXT).enumerate();
-        let lines: Vec<_> = titles
-            .map(|(i, t)| format!("`{:02}` {}", card.song + 1 + i as u64, clean(t)))
-            .collect();
-        let more = match card.more {
-            0 => String::new(),
-            more => format!("\n+ {more} more · press Queue"),
+    let Some(track) = card.track.as_ref().filter(|_| !card.ended) else {
+        let parts = vec![
+            text(&if card.refused {
+                REFUSED.to_owned()
+            } else {
+                idle(card.music_command)
+            }),
+            json!({"type": 1, "components": idle_buttons(card)}),
+            bottom_row(card),
+        ];
+        return Rendered {
+            body: container(parts, None),
+            art_contract_failure: false,
         };
-        parts.push(json!({"type": 14}));
-        parts.push(text(&format!("**UP NEXT**\n{}{more}", lines.join("\n"))));
+    };
+    let mut art_contract_failure = false;
+    let placeholder = card.placeholder.map(|image| image.0.as_str());
+    let image = match track.art {
+        Art::Absent => placeholder,
+        Art::Returned(url) if https(url) => Some(url),
+        Art::Returned(_) => {
+            art_contract_failure = true;
+            None
+        }
+    };
+    let accent = match card.accent {
+        Accent::Cover => track.cover_dominant_color.and_then(cover_accent),
+        Accent::Off => None,
+    };
+    if let View::Queue { page, pages } | View::History { page, pages, .. } = card.view {
+        return render_queue(
+            card,
+            (page, pages),
+            track,
+            image,
+            accent,
+            art_contract_failure,
+        );
     }
+    let (heading, tag) = player_text(card, track);
+    let mut parts = match (image, card.art_size) {
+        (Some(url), ArtSize::Large) => vec![
+            text(&tag),
+            json!({"type": 12, "items": [{"media": {"url": url}}]}),
+            text(&heading),
+        ],
+        (Some(url), ArtSize::Small) => vec![section(vec![text(&format!("{heading}\n{tag}"))], url)],
+        (None, _) => vec![text(&format!("{heading}\n{tag}"))],
+    };
     parts.push(json!({"type": 14}));
-    parts.extend(controls(card));
-    let body = json!({
+    parts.extend(controls(card, track));
+    if let (Some(at), Status::Paused) = (card.leaves_at, card.status) {
+        parts.push(text(&format!("-# Disconnects <t:{at}:R>")));
+        parts.push(text(
+            "-# Want TWO Music to stay connected? Turn on 24/7 mode.",
+        ));
+        parts.push(
+            json!({"type": 1, "components": [button(card, "toggle_247", "ToggledOff", "24/7", 2)]}),
+        );
+    }
+    Rendered {
+        body: container(parts, accent),
+        art_contract_failure,
+    }
+}
+
+fn container(parts: Vec<Value>, accent: Option<u32>) -> Value {
+    let mut container = json!({"type": 17, "components": parts});
+    if let Some(accent) = accent {
+        container["accent_color"] = json!(accent);
+    }
+    json!({
         "flags": COMPONENTS_V2,
         "allowed_mentions": {"parse": []},
-        "components": [{"type": 17, "accent_color": accent, "components": parts}],
-    });
-    Rendered {
-        body,
-        art_contract_failure,
+        "components": [container],
+    })
+}
+
+/// The idle card's buttons: Disconnect while a player is up, what comes next once the session ended.
+fn idle_buttons(card: &Card) -> Vec<Value> {
+    let labelled =
+        |action, icon, label, style| labelled(button(card, action, icon, label, style), label);
+    match (card.ended, card.restorable) {
+        (false, _) => vec![labelled("stop", "Disconnect", "Disconnect bot", 4)],
+        (true, true) => vec![
+            labelled("autoplay", "Autoplay", "Start Autoplay", 1),
+            labelled("restore", "QueueResume", "Restore Queue", 2),
+            labelled("join", "Join", "Join Voice", 1),
+        ],
+        (true, false) => vec![labelled("join", "Join", "Join Voice", 1)],
     }
 }
 
-/// The queue view: Manage queue and paging up top, this page's songs, then the usual controls.
+/// The queue and history views: Manage queue and paging up top, this page's songs, then the usual controls.
 fn render_queue(
     card: &Card,
-    page: QueuePage,
+    (page, pages): (usize, usize),
     track: &Track,
-    accent: u32,
+    cover: Option<&str>,
+    accent: Option<u32>,
     art_contract_failure: bool,
 ) -> Rendered {
-    let id = |action: &str| format!("twm:{}:{}:{action}", card.marker, card.revision);
-    let nav = |action: &str, label: &str, off: bool| json!({"type": 2, "style": 2, "label": label, "custom_id": id(action), "disabled": off});
-    let (first, last) = (page.page <= 1, page.page >= page.pages);
-    let manage = json!({"type": 3, "custom_id": id("manage"), "placeholder": "Manage queue", "options": [
-        {"label": "Reverse queue", "value": "reverse_queue", "description": "Play the queue in the opposite order"},
-        {"label": "Clear queue", "value": "clear_queue", "description": "Remove every waiting song"},
-        {"label": "Clear history", "value": "clear_history", "description": "Forget this server's played songs"},
-    ]});
-    let songs = card.more + card.up_next.len() + 1;
-    let mut tag = format!(
-        "**QUEUE** · {songs} song{}",
-        if songs == 1 { "" } else { "s" }
+    let option = |label, value, asset| {
+        let mut option = json!({"label": label, "value": value});
+        if let Some(emoji) = icon(card, asset) {
+            option["emoji"] = emoji;
+        }
+        option
+    };
+    // Clear History is offered unless the open History view is empty; the queue view cannot tell.
+    let mut options = vec![
+        option("Reverse Queue", "reverse_queue", "ReverseOrder"),
+        option("Clear Queue", "clear_queue", "DeleteQueue"),
+    ];
+    if !matches!(card.view, View::History { songs: 0, .. }) {
+        options.push(option("Clear History", "clear_history", "HistoryDelete"));
+    }
+    let manage = json!({"type": 3, "custom_id": id(card, "manage"), "placeholder": "Manage queue", "options": options});
+    let nav = |action, asset, label, style, off| {
+        let mut button = button(card, action, asset, label, style);
+        button["disabled"] = json!(off);
+        button
+    };
+    let played = matches!(card.view, View::History { .. });
+    let history = labelled(
+        button(
+            card,
+            "history",
+            "History",
+            "History",
+            if played { 3 } else { 2 },
+        ),
+        "History",
     );
-    if card.shuffle {
-        tag += " · Shuffled";
+    let (first, last) = (page <= 1, page >= pages);
+    // Euphony's rule from its captures: the queue leaves Previous on, history leaves Next on
+    // and lights its jump button. A press with nowhere to go stays on the page.
+    let (prev_off, next_off) = if played {
+        (first, false)
+    } else {
+        (false, last)
+    };
+    let jump = if first {
+        nav(
+            "queue_last",
+            "PageBottom",
+            "Last page",
+            if played { 1 } else { 2 },
+            last,
+        )
+    } else {
+        nav("queue_first", "PageTop", "First page", 1, false)
+    };
+    let (name, songs) = match card.view {
+        View::History { songs, .. } => ("HISTORY", songs),
+        _ => ("QUEUE", card.queued + 1),
+    };
+    let mut parts = Vec::new();
+    // Euphony titles an empty history, and says so under the count.
+    let empty = matches!(card.view, View::History { songs: 0, .. });
+    if empty {
+        let icon = (card.emoji)("History")
+            .map_or_else(String::new, |id| format!("<:History:{id}>\u{2000}"));
+        parts.push(text(&format!("### {icon}History")));
     }
-    match card.loop_mode {
-        LoopMode::Off => {}
-        LoopMode::Track => tag += " · Looping song",
-        LoopMode::Queue => tag += " · Looping queue",
-    }
-    tag += &format!(" · page {}/{}", page.page, page.pages);
-    let start = card.song + 1 + ((page.page - 1) * QUEUE_PAGE) as u64;
-    let mut lines = Vec::new();
-    if page.page == 1 {
-        let artists = clean(track.artists);
-        let by = if artists.is_empty() {
-            String::new()
-        } else {
-            format!(" — {artists}")
-        };
-        lines.push(format!(
-            "`{:02}` ▶ **{}**{by}",
-            card.song,
-            clean(track.title)
-        ));
-    }
-    lines.extend(
-        card.up_next
-            .iter()
-            .enumerate()
-            .map(|(i, t)| format!("`{:02}` {}", start + i as u64, clean(t))),
-    );
-    let mut parts = vec![
+    parts.extend([
         json!({"type": 1, "components": [manage]}),
         json!({"type": 1, "components": [
-            nav("history", "History", false),
-            nav("queue_prev", "Previous", first),
-            nav("queue_next", "Next", last),
-            nav("queue_last", "Last page", last),
+            history,
+            nav("queue_prev", "PageUp", "Previous page", 2, prev_off),
+            nav("queue_next", "PageDown", "Next page", 2, next_off),
+            jump,
         ]}),
+        text(&format!(
+            "{name}・{songs} song{}",
+            if songs == 1 { "" } else { "s" }
+        )),
         json!({"type": 14}),
-        text(&tag),
-    ];
-    parts.push(text(&lines.join("\n")));
-    parts.push(json!({"type": 14}));
-    parts.extend(controls(card));
+    ]);
+    if first && !played {
+        let (heading, tag) = player_text(card, track);
+        let details = text(&format!("{heading}\n{tag}"));
+        parts.push(match cover {
+            Some(url) => section(vec![details], url),
+            None => details,
+        });
+        parts.push(json!({"type": 14}));
+    }
+    for row in card.rows {
+        let by = match flat(row.artists).trim().is_empty() {
+            true => String::new(),
+            false => format!(" - {}", short(row.artists, ROW_CHARS)),
+        };
+        parts.push(text(&format!(
+            "**{}**{by}\n-# {}",
+            short(row.title, ROW_CHARS),
+            match (row.member, row.note) {
+                (None, note) if !note.is_empty() => format!("`{:02}`・{note}", row.position),
+                (member, _) => requester_tag(row.position, member),
+            }
+        )));
+        parts.push(json!({"type": 14}));
+    }
+    if empty {
+        parts.push(text("No recently played tracks"));
+    }
+    parts.extend(controls(card, track));
     Rendered {
-        body: json!({
-            "flags": COMPONENTS_V2,
-            "allowed_mentions": {"parse": []},
-            "components": [{"type": 17, "accent_color": accent, "components": parts}],
-        }),
+        body: container(parts, accent),
         art_contract_failure,
     }
 }
 
+/// A card colour NNTune reported as `#RRGGBB`, exactly as given.
 fn cover_accent(raw: &str) -> Option<u32> {
     let hex = raw.strip_prefix('#')?;
-    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let [_, red, green, blue] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
-    let rgb = clamp_lightness([red, green, blue]);
-    let luminance = relative_luminance(rgb);
-    [LIGHT_SURFACE, DARK_SURFACE]
-        .into_iter()
-        .all(|surface| {
-            let surface = relative_luminance(surface);
-            (luminance.max(surface) + 0.05) / (luminance.min(surface) + 0.05) >= 3.0
-        })
-        .then(|| u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]))
+    (hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
 }
 
-fn clamp_lightness(rgb: [u8; 3]) -> [u8; 3] {
-    let channels = rgb.map(|channel| f64::from(channel) / 255.0);
-    let [red, green, blue] = channels;
-    let min = red.min(green).min(blue);
-    let max = red.max(green).max(blue);
-    let lightness = (max + min) / 2.0;
-    let clamped = lightness.clamp(0.35, 0.65);
-    if (0.35..=0.65).contains(&lightness) {
-        return rgb;
-    }
-    if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
-        return [(clamped * 255.0).round() as u8; 3];
-    }
-    // At fixed HSL hue and saturation, each channel's distance from lightness
-    // scales with the available chroma at the new lightness.
-    let chroma_scale = clamped.min(1.0 - clamped) / lightness.min(1.0 - lightness);
-    channels.map(|channel| ((clamped + (channel - lightness) * chroma_scale) * 255.0).round() as u8)
-}
-
-fn relative_luminance(rgb: [u8; 3]) -> f64 {
-    let [red, green, blue] = rgb.map(|channel| {
-        let value = f64::from(channel) / 255.0;
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
+/// The title block (title, artists, time), and the `01・@member` line shown under or above it.
+fn player_text(card: &Card, track: &Track) -> (String, String) {
+    let total = format_duration(track.duration);
+    let time = match card.status {
+        Status::Paused if matches!(card.view, View::Player) => format!(
+            "{} / {total}",
+            format_duration(card.position.min(track.duration))
+        ),
+        _ => total,
+    };
+    let looping = match card.loop_mode {
+        LoopMode::Track => emoji_tag(card, "LoopSongEnabled"),
+        _ => String::new(),
+    };
+    let source = |source: &str| format!("`{:02}`・{source}", card.song);
+    let tag = match track.source {
+        Source::Request(member) => requester_tag(card.song, Some(member)),
+        Source::Autoplay => source("Autoplay"),
+        Source::Favorites => source(RADIO),
+        Source::NamedFavorites(member) => {
+            source(&format!("Community Radio · from <@{member}>'s favorites"))
         }
-    });
-    0.2126 * red + 0.7152 * green + 0.0722 * blue
+    };
+    let title = short(track.title, LINE_CHARS);
+    let heading = match (card.view, emoji_tag(card, "NowPlaying")) {
+        (View::Player, _) => format!("## {looping}{title}"),
+        (_, playing) if playing.is_empty() => format!("### {title}"),
+        // Two no-break spaces keep the gap the icon needs in a heading.
+        (_, playing) => format!("### {}\u{a0}\u{a0}{title}", playing.trim_end()),
+    };
+    let lines = [
+        heading,
+        short(track.artists, LINE_CHARS),
+        format!("-# {time}"),
+    ];
+    let heading = lines
+        .into_iter()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (heading, format!("-# {tag}"))
 }
 
-fn status_line(card: &Card) -> String {
-    let (asset, label) = match (card.status, &card.track) {
-        (Status::Playing, _) => ("nt_playing", "Playing"),
-        (Status::Paused, _) => ("nt_playing_still", "Paused"),
-        (Status::Stopped, Some(_)) => ("nt_playing_still", "Stopped"),
-        (Status::Stopped, None) => ("nt_playing_still", "Nothing playing"),
-    };
-    let label = format!("**{label}**");
-    let mut line = match (card.emoji)(asset) {
-        Some(Emoji { id, animated: true }) => format!("<a:{asset}:{id}> {label}"),
-        Some(Emoji { id, .. }) => format!("<:{asset}:{id}> {label}"),
-        None => label,
-    };
-    if let (Some(channel), true) = (card.channel, card.track.is_some()) {
-        line += &format!(" in <#{channel}>");
-    }
-    if let (Status::Playing, Some(at)) = (card.status, card.ends_at) {
-        line += &format!(" · ends <t:{at}:R>");
-    }
-    line
+pub fn requester_tag(position: u64, member: Option<u64>) -> String {
+    member.map_or_else(
+        || format!("`{position:02}`"),
+        |id| format!("`{position:02}`・<@{id}>"),
+    )
 }
 
-fn details(track: &Track, quality: &str, song: u64) -> Vec<Value> {
-    let mut facts: Vec<String> = track.album.map(clean).into_iter().collect();
-    facts.extend(track.year.map(|year| year.to_string()));
-    let secs = track.duration.as_secs();
-    facts.push(match secs / 3600 {
+pub fn format_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    match secs / 3600 {
         0 => format!("{}:{:02}", secs / 60, secs % 60),
         hours => format!("{hours}:{:02}:{:02}", secs / 60 % 60, secs % 60),
-    });
-    // Inline code needs no escaping; backticks and newlines cannot leave it.
-    let quality = quality.replace(['`', '\n', '\r'], "");
-    // A section holds at most three text displays, so the last one carries several lines.
-    let mut last = format!("Song `{song:02}` in this session");
-    if !quality.trim().is_empty() {
-        last += &format!("\n`{}`", quality.trim());
     }
-    match track.source {
-        Source::Queue => {}
-        Source::Favorites => last += "\nFrom a member's favorites",
-        Source::NamedFavorites(name) => last += &format!("\nFrom {}'s favorites", clean(name)),
-    }
-    let heading = format!("### {}\n{}", clean(track.title), clean(track.artists));
-    let mut lines = vec![heading, facts.join(" · "), last];
-    lines.retain(|line| !line.trim().is_empty());
-    lines.iter().map(|line| text(line)).collect()
 }
 
-fn controls(card: &Card) -> Vec<Value> {
-    let idle = card.track.is_none();
+/// The partial emoji of a button or menu option, absent when the icon was never provisioned.
+fn icon(card: &Card, name: &str) -> Option<Value> {
+    (card.emoji)(name).map(|id| json!({"id": id.to_string(), "name": name}))
+}
+
+fn controls(card: &Card, track: &Track) -> Vec<Value> {
+    let lit = |on: bool| if on { 3 } else { 2 };
+    let mut previous = button(card, "previous", "Previous", "Back", 2);
+    previous["disabled"] = json!(!card.has_previous);
     let toggle = match card.status {
-        Status::Playing => ("pause", "nt_pause", "Pause", false),
-        _ => ("play", "nt_play", "Play", !card.resumable),
+        Status::Playing => button(card, "pause", "Pause", "Pause", 2),
+        _ => button(card, "play", "Play", "Play", 1),
     };
-    let id = |action: &str| format!("twm:{}:{}:{action}", card.marker, card.revision);
-    let button = |action, asset, label, style, disabled| {
-        let mut button =
-            json!({"type": 2, "style": style, "label": label, "custom_id": id(action)});
-        button["disabled"] = json!(disabled);
-        if let Some(Emoji { id, animated }) = (card.emoji)(asset) {
-            button["emoji"] = json!({"id": id.to_string(), "name": asset, "animated": animated});
-        }
-        button
-    };
-    let option = |value, label: &str, hint: &str, current: bool| {
-        let hint = if current { "Current setting" } else { hint };
-        json!({"label": label, "value": value, "description": hint})
-    };
-    let loops = card.loop_mode;
-    let options = [
-        option(
-            "favorite",
-            "Add to favorites",
-            "Save this song to your favorites",
-            false,
+    let transport = [
+        button(card, "shuffle", "Shuffle", "Shuffle", lit(card.shuffle)),
+        previous,
+        toggle,
+        button(card, "skip", "SkipNext", "Skip", 2),
+        button(
+            card,
+            "queue",
+            "Queue",
+            "Queue",
+            lit(!matches!(card.view, View::Player)),
         ),
-        option(
-            "loop_off",
-            "Loop: off",
-            "Play on without repeating",
-            loops == LoopMode::Off,
-        ),
-        option(
-            "loop_track",
-            "Loop: track",
-            "Repeat this song",
-            loops == LoopMode::Track,
-        ),
-        option(
-            "loop_queue",
-            "Loop: queue",
-            "Repeat the whole queue",
-            loops == LoopMode::Queue,
-        ),
-        option("seek_back", "Back 10 seconds", "Rewind a little", false),
-        option("seek_forward", "Forward 30 seconds", "Skip ahead", false),
     ];
-    let shuffle = if card.shuffle { 3 } else { 2 };
-    let mut rows = vec![json!({"type": 1, "components": [
-        button("previous", "nt_previous", "Back", 2, false),
-        button(toggle.0, toggle.1, toggle.2, 1, toggle.3),
-        button("skip", "nt_skip", "Skip", 2, idle),
-        button("stop", "nt_stop", "Stop", 4, false),
-        button("queue", "nt_queue", "Queue", if card.queue.is_some() { 3 } else { 2 }, idle),
-    ]})];
-    if !idle {
-        let menu = json!({"type": 3, "custom_id": id("options"), "placeholder": "Player options", "options": options});
-        rows.push(json!({"type": 1, "components": [menu]}));
+    let option = |label: &str, value: &str, icon_name: &str| {
+        let mut option = json!({"label": label, "value": value});
+        if let Some(emoji) = icon(card, icon_name) {
+            option["emoji"] = emoji;
+        }
+        option
+    };
+    // A loop setting that is on swaps its own value and icon, so picking it turns the loop off.
+    let looped = |label, on: bool, value, icon_name, enabled| match on {
+        true => option(label, "loop_off", enabled),
+        false => option(label, value, icon_name),
+    };
+    let artists = flat(track.artists);
+    let radio = match artists.is_empty() {
+        true => "Start radio".to_owned(),
+        false => format!("Start radio: {artists}")
+            .chars()
+            .take(RADIO_CHARS)
+            .collect(),
+    };
+    let menu = json!({"type": 3, "custom_id": id(card, "options"), "placeholder": "Player options", "options": [
+        option("Add song to playlist", "add_song", "AddSong"),
+        option("Lyrics", "lyrics", "Lyrics"),
+        option("Synced lyrics", "synced_lyrics", "Lyrics"),
+        option("Autoplay", "autoplay", "Autoplay"),
+        looped("Loop queue", card.loop_mode == LoopMode::Queue, "loop_queue", "LoopQueue", "LoopQueueEnabled"),
+        option("Smart Shuffle", "smart_shuffle", "SmartShuffle"),
+        option(&radio, "radio", "Artist"),
+        looped("Loop song", card.loop_mode == LoopMode::Track, "loop_track", "LoopSong", "LoopSongEnabled"),
+        option("Seek Controls", "seek", "SeekForward30"),
+        option("Reconnect", "reconnect", "ResetBot"),
+        option("Stop", "stop", "Stop"),
+    ]});
+    vec![
+        json!({"type": 1, "components": transport}),
+        json!({"type": 1, "components": [menu]}),
+        bottom_row(card),
+    ]
+}
+
+/// An inline custom emoji and the space after it, empty when the icon was never provisioned.
+fn emoji_tag(card: &Card, name: &str) -> String {
+    (card.emoji)(name).map_or_else(String::new, |id| format!("<:{name}:{id}> "))
+}
+
+fn id(card: &Card, action: &str) -> String {
+    format!("twm:{}:{}:{action}", card.marker, card.revision)
+}
+
+/// An icon button; without the icon it shows `label` so it stays usable.
+fn button(card: &Card, action: &str, icon_name: &str, label: &str, style: u8) -> Value {
+    let mut button = json!({"type": 2, "style": style, "custom_id": id(card, action)});
+    match icon(card, icon_name) {
+        Some(emoji) => button["emoji"] = emoji,
+        None => button["label"] = json!(label),
     }
-    rows.push(json!({"type": 1, "components": [
-        button("shuffle", if card.shuffle { "nt_shuffle_on" } else { "nt_shuffle_off" }, "Shuffle", shuffle, false),
-        button("favorite", "nt_favorite", "Favorite", 2, idle),
-        button("browse", "nt_browse", "Browse", 2, false),
-        button("settings", "nt_settings", "Settings", 2, false),
-    ]}));
-    rows
+    button
+}
+
+fn labelled(mut button: Value, label: &str) -> Value {
+    button["label"] = json!(label);
+    button
+}
+
+fn bottom_row(card: &Card) -> Value {
+    let player = json!({"type": 2, "style": 5, "label": "Player", "url": PLAYER_URL});
+    json!({"type": 1, "components": [
+        labelled(button(card, "playlists", "MyLibrary", "Playlists", 2), "Playlists"),
+        labelled(button(card, "browse", "Browse", "Browse", 2), "Browse"),
+        player,
+        button(card, "settings", "Settings", "Settings", 2),
+    ]})
 }
 
 fn section(details: Vec<Value>, url: &str) -> Value {
-    let thumbnail = json!({"type": 11, "media": {"url": url}, "description": "Cover art"});
+    let thumbnail = json!({"type": 11, "media": {"url": url}});
     json!({"type": 9, "components": details, "accessory": thumbnail})
+}
+
+/// One line of NNTune text: controls become spaces and bidi controls are dropped (they could
+/// reorder the fixed text around a name).
+fn flat(value: &str) -> String {
+    let bidi = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}'..='\u{200f}');
+    let space = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{61c}');
+    value
+        .chars()
+        .filter(|c| !bidi(*c))
+        .map(|c| if space(c) { ' ' } else { c })
+        .collect()
 }
 
 fn text(content: &str) -> Value {
     json!({"type": 10, "content": content})
 }
 
-/// NNTune and member text is data: one line, bounded, bidi controls dropped (they could reorder
-/// the fixed text around a name), Markdown, mentions and timestamps escaped.
-fn clean(value: &str) -> String {
+/// Markdown, mentions and timestamps in member and NNTune text stay text.
+fn escape(line: &str) -> String {
     let mut out = String::new();
-    for (i, c) in value.chars().enumerate() {
-        match c {
-            _ if i == TEXT_CHARS => return out + "…",
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}'..='\u{200f}' => {}
-            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{61c}') => {
-                out.push(' ')
-            }
-            c if MARKDOWN.contains(c) => out.extend(['\\', c]),
-            c => out.push(c),
+    for c in line.chars() {
+        if MARKDOWN.contains(c) {
+            out.push('\\');
         }
+        out.push(c);
     }
     out
+}
+
+/// A card line: the first `limit - 3` characters and `...` when it is longer than `limit`.
+fn short(value: &str, limit: usize) -> String {
+    let line = flat(value);
+    match line.chars().count() > limit {
+        true => escape(&line.chars().take(limit - 3).collect::<String>()) + "...",
+        false => escape(&line),
+    }
 }
 
 /// An absolute HTTPS URL with valid DNS labels and only visible ASCII. The raw value is sent

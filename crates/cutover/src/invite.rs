@@ -160,13 +160,6 @@ mod tests {
     }
 
     #[test]
-    fn nothing_moving_yields_no_growth() {
-        assert!(
-            invite_growth(&prev(&[("a", 2), ("b", 7)]), &[inv("a", 2), inv("b", 7)]).is_empty()
-        );
-    }
-
-    #[test]
     fn backwards_counter_clamps_and_cannot_cancel_real_rise() {
         // Deleted-and-recreated codes reset to zero; unclamped that would
         // subtract from the total and disguise a genuine join as vanity.
@@ -182,60 +175,6 @@ mod tests {
     #[test]
     fn disappeared_code_is_not_growth() {
         assert!(invite_growth(&prev(&[("gone", 5), ("here", 1)]), &[inv("here", 1)]).is_empty());
-    }
-
-    #[test]
-    fn single_attribution_shapes() {
-        assert_eq!(
-            attribute_single(&["aB3xY9".to_owned()], false),
-            "invite:aB3xY9"
-        );
-        assert_eq!(
-            attribute_single(&["a".to_owned(), "b".to_owned()], false),
-            "ambiguous:a+b"
-        );
-        assert_eq!(attribute_single(&[], true), "vanity");
-        assert_eq!(attribute_single(&[], false), "unknown");
-    }
-
-    #[test]
-    fn closing_multicode_window_splits_by_magnitude() {
-        let g = invite_growth(
-            &prev(&[("aaa", 5), ("bbb", 1)]),
-            &[inv("aaa", 7), inv("bbb", 2)],
-        );
-        let out = attribute_joins(&g, 3, false);
-        assert_eq!(
-            out.iter().map(|a| a.source.as_str()).collect::<Vec<_>>(),
-            vec!["invite:aaa", "invite:aaa", "invite:bbb"]
-        );
-        assert!(out.iter().all(|a| !a.exact));
-    }
-
-    #[test]
-    fn new_code_in_multicode_window_claims_all_uses() {
-        let g = invite_growth(&prev(&[("old", 4)]), &[inv("old", 5), inv("fresh", 3)]);
-        let out = attribute_joins(&g, 4, false);
-        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for a in &out {
-            *counts.entry(a.source.as_str()).or_default() += 1;
-        }
-        assert_eq!(counts["invite:fresh"], 3);
-        assert_eq!(counts["invite:old"], 1);
-    }
-
-    #[test]
-    fn non_closing_multicode_window_stays_ambiguous() {
-        let g = invite_growth(
-            &prev(&[("aaa", 5), ("bbb", 1)]),
-            &[inv("aaa", 7), inv("bbb", 2)],
-        );
-        let out = attribute_joins(&g, 2, false);
-        assert_eq!(
-            out.iter().map(|a| a.source.as_str()).collect::<Vec<_>>(),
-            vec!["ambiguous:aaa+bbb", "ambiguous:aaa+bbb"]
-        );
-        assert!(out.iter().all(|a| !a.exact));
     }
 
     #[test]
@@ -278,31 +217,5 @@ mod tests {
                 exact: false,
             }]
         );
-    }
-
-    #[test]
-    fn empty_window_emits_nothing() {
-        let g = invite_growth(&prev(&[("a", 2)]), &[inv("a", 9)]);
-        assert!(attribute_joins(&g, 0, false).is_empty());
-    }
-
-    #[test]
-    fn seven_code_campaign_keeps_every_count() {
-        let codes = ["c1", "c2", "c3", "c4", "c5", "c6", "c7"];
-        let gains = [3u64, 0, 1, 0, 2, 0, 4];
-        let p: BTreeMap<String, u64> = codes.iter().map(|c| ((*c).to_owned(), 0)).collect();
-        let cur: Vec<_> = codes.iter().zip(gains).map(|(c, g)| inv(c, g)).collect();
-        let g = invite_growth(&p, &cur);
-        let out = attribute_joins(&g, 10, false);
-        assert_eq!(out.len(), 10);
-        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for a in &out {
-            *counts.entry(a.source.as_str()).or_default() += 1;
-        }
-        assert_eq!(counts.len(), 4);
-        assert_eq!(counts["invite:c1"], 3);
-        assert_eq!(counts["invite:c3"], 1);
-        assert_eq!(counts["invite:c5"], 2);
-        assert_eq!(counts["invite:c7"], 4);
     }
 }

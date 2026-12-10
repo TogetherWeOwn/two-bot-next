@@ -6,15 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// Protected acceptance: the four operational safety CLIs in scripts/ must run
+// Protected acceptance: the three operational safety CLIs in scripts/ must run
 // their existing gate under every invocation form an operator or workflow can
 // plausibly use — absolute path, cwd-relative path, a symlink to the file, a
 // path containing spaces (whose URL form percent-escapes them), and a symlink
 // inside a spaced directory. None may silently exit 0 without executing.
 // Every case runs a real `node` subprocess against the real script files; no
 // token used here is real and no case reaches the network (refusals fire
-// before any fetch, and the one success case for the status CLI is served by
-// an in-process fetch stub injected with --import).
+// before any fetch).
 
 const WRANGLER_DIR = fileURLToPath(new URL("..", import.meta.url));
 const SCRIPTS_DIR = join(WRANGLER_DIR, "scripts");
@@ -23,7 +22,6 @@ const ENTRYPOINTS = [
   "check-readyz.mjs",
   "ownership-control.mjs",
   "production-ownership-control.mjs",
-  "staging-ownership-status.mjs",
 ] as const;
 type Entrypoint = (typeof ENTRYPOINTS)[number];
 
@@ -89,19 +87,6 @@ writeFileSync(PARKED_FILE, JSON.stringify(parkedBody));
 writeFileSync(DATABASE_DOWN_FILE, JSON.stringify(databaseDownBody));
 writeFileSync(MALFORMED_FILE, JSON.stringify({ error: "ownership_refused" }));
 
-// Offline fetch stub: one well-formed ownership status answer, injected into
-// the child with --import so the status CLI's success path runs with no
-// service call. The deployment/owner ids below are fixtures, not real ids.
-const FETCH_STUB = join(ROOT, "fetch-stub.mjs");
-writeFileSync(
-  FETCH_STUB,
-  "globalThis.fetch = async () => new Response(JSON.stringify({" +
-    'deploymentId: "dep-1",' +
-    'owner: { deploymentId: "dep-1", epoch: 2, phase: "active", actor: "ci",' +
-    ' timestamp: "2026-01-01T00:00:00.000Z", oldEpoch: 1, oldDeploymentId: null },' +
-    'running: false }), { status: 200, headers: { "content-type": "application/json" } });\n',
-);
-
 // Importer harness: importing a CLI module must stay side-effect-free.
 const IMPORTER = join(ROOT, "importer.mjs");
 writeFileSync(IMPORTER, 'await import(process.argv[2]);\nconsole.log("import-ok");\n');
@@ -117,7 +102,7 @@ const CONFIG_KEYS = [
 
 // A syntactically valid stand-in, built at runtime so no credential-shaped
 // literal lands in the repo. It only ever reaches offline validation paths
-// (preflight / refusals / the fetch stub) and must never be printed.
+// (preflight / refusals) and must never be printed.
 const DUMMY_TOKEN = "x".repeat(32);
 const STAGING_URL = "https://two-bot-next-staging.testaccount.workers.dev";
 const PRODUCTION_URL = "https://two-bot-next.testaccount.workers.dev";
@@ -291,39 +276,6 @@ const SCENARIOS: Record<Entrypoint, Scenario[]> = {
       env: { PRODUCTION_WORKER_URL: PRODUCTION_URL, OWNERSHIP_CONTROL_TOKEN: DUMMY_TOKEN },
       expectStatus: 0,
       expectStdout: '{"configured":true}\n',
-      expectStderr: "",
-    },
-  ],
-  "staging-ownership-status.mjs": [
-    {
-      name: "unsupported argument refuses",
-      args: ["extra"],
-      expectStatus: 1,
-      expectStdout: "",
-      expectStderr: "Ownership status takes no arguments; stop without substituting credentials\n",
-    },
-    {
-      name: "missing configuration refuses",
-      args: [],
-      expectStatus: 1,
-      expectStdout: "",
-      expectStderr: "Ownership status is not configured; stop without substituting credentials\n",
-    },
-    {
-      name: "unapproved origin refuses",
-      args: [],
-      env: { STAGING_WORKER_URL: "https://example.com", OWNERSHIP_CONTROL_TOKEN: DUMMY_TOKEN },
-      expectStatus: 1,
-      expectStdout: "",
-      expectStderr: STAGING_ORIGIN_REFUSAL,
-    },
-    {
-      name: "valid status read passes offline",
-      args: [],
-      env: { STAGING_WORKER_URL: STAGING_URL, OWNERSHIP_CONTROL_TOKEN: DUMMY_TOKEN },
-      nodeArgs: ["--import", pathToFileURL(FETCH_STUB).href],
-      expectStatus: 0,
-      expectStdoutMatch: /^\{"owner_id":"dep-1","observed_at":"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z"\}\n$/,
       expectStderr: "",
     },
   ],

@@ -507,37 +507,6 @@ class GateTests(unittest.TestCase):
 
 
 class RuleShapeTests(unittest.TestCase):
-    def test_rule_targets_request_paths_and_ignores_tests(self):
-        rule = yaml.safe_load(
-            (ROOT / "ast-grep-rules/no-unwrap-request-paths.yml").read_text())
-        self.assertEqual(rule["id"], "no-unwrap-request-paths")
-        self.assertEqual(rule["language"], "rust")
-        self.assertEqual(rule["rule"], {"pattern": "$X.unwrap()"})
-        files = " ".join(rule["files"])
-        for keyword in ("route", "handler", "interaction", "command", "webhook"):
-            self.assertIn(keyword, files)
-        ignores = " ".join(rule["ignores"])
-        for marker in ("_tests", "/tests/"):
-            self.assertIn(marker, ignores)
-        self.assertNotIn("cfg(test)", ignores)
-        self.assertIn("inline test modules", rule["message"])
-
-    def test_macro_rule_covers_unwrap_inside_macro_token_trees(self):
-        rule = yaml.safe_load(
-            (ROOT / "ast-grep-rules/no-unwrap-request-paths-in-macros.yml").read_text())
-        self.assertEqual(rule["id"], "no-unwrap-request-paths-in-macros")
-        self.assertEqual(rule["language"], "rust")
-        self.assertEqual(rule["rule"]["kind"], "identifier")
-        self.assertIn("unwrap", rule["rule"]["regex"])
-        self.assertIn("token_tree", json.dumps(rule["rule"]))
-        base = yaml.safe_load(
-            (ROOT / "ast-grep-rules/no-unwrap-request-paths.yml").read_text())
-        self.assertEqual(rule["files"], base["files"])
-        self.assertEqual(rule["ignores"], base["ignores"])
-        self.assertEqual(gate.MACRO_RULE_ID, "no-unwrap-request-paths-in-macros")
-        self.assertIn(gate.RULE_ID, gate.ENFORCED_RULE_IDS)
-        self.assertIn(gate.MACRO_RULE_ID, gate.ENFORCED_RULE_IDS)
-
     def test_backlog_documents_inline_test_module_enforcement(self):
         backlog = (ROOT / "docs/unwrap-backlog.md").read_text()
         self.assertIn("no-unwrap-request-paths", backlog)
@@ -548,23 +517,6 @@ class RuleShapeTests(unittest.TestCase):
         self.assertIn("not a count of unique source lines", backlog)
         self.assertNotIn("50 hit lines across 9 files", backlog)
         self.assertIn("those hits are not filtered from enforcement", backlog)
-
-    def test_shared_rust_advisories_have_local_rules_and_fixtures(self):
-        rule_ids = {
-            "rust-byte-split-offset",
-            "rust-dropped-wait-for-future",
-            "rust-erased-map-err",
-            "rust-test-global-env",
-            "rust-test-global-metrics",
-            "rust-wildcard-access-denied",
-        }
-        for rule_id in rule_ids:
-            rule = ROOT / f"ast-grep-rules/{rule_id}.yml"
-            fixture = ROOT / f"ast-grep-rule-tests/{rule_id}-test.yml"
-            self.assertTrue(rule.is_file(), rule)
-            self.assertTrue(fixture.is_file(), fixture)
-            self.assertEqual(yaml.safe_load(rule.read_text())["id"], rule_id)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -507,7 +507,7 @@ const METRICS_FETCH_TIMEOUT_MS = 6000;
 // Prometheus exposition is small; cap the proxied body so a compromised or
 // wedged container cannot exhaust the isolate reading it.
 const MAX_OPS_BODY_BYTES = 64 * 1024;
-const MAX_METRICS_BODY_BYTES = 96 * 1024;
+const MAX_METRICS_BODY_BYTES = 128 * 1024;
 // The DO serves the summary roll-up from inside blockConcurrencyWhile, so
 // the container fetch must be bounded well below the 30s DO gate.
 const SUMMARY_FETCH_TIMEOUT_MS = 6000;
@@ -597,13 +597,14 @@ function backfillProgressRefusal(request: Request): Response | null {
 
 // SDK failures do not carry a trustworthy Rust startup class. Never serialize
 // arbitrary exception text (or claim stderr crossed the Container boundary).
-function containerUnavailable(workerVersionId: unknown): Response {
+function containerUnavailable(workerVersionId: unknown, requestId: string): Response {
   console.error(JSON.stringify({
     event: "container_probe_failed",
     error_class: "container_unavailable",
     release: releaseTag(null),
     worker_version: workerVersionTag(workerVersionId),
     log_url: LOG_QUERY_URL,
+    request_id: requestId,
   }));
   return Response.json({ ready: false, error_class: "container_unavailable" }, { status: 500, headers: withSecurityHeaders() });
 }
@@ -1593,20 +1594,21 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         // can still produce the fixed refusal.
         const probeSignal = AbortSignal.timeout(6000);
         const probe = new Request(request, { signal: probeSignal, redirect: preview ? "manual" : request.redirect });
+        const probeRequestId = ensureRequestId(request.headers.get(REQUEST_ID_HEADER));
         if (preview) admitted = await this.previewUse(request);
         for (const name of [PREVIEW_HEADER, "authorization"]) probe.headers.delete(name);
         try {
           const probeResponse = await deadlineFetch(this.fetchPublicProbe(probe), probeSignal);
           if (probeSignal.aborted || !isBotProbeResponse(probeResponse)) {
             releaseBody(probeResponse);
-            return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
+            return containerUnavailable(this.env.CF_VERSION_METADATA?.id, probeRequestId);
           }
           const body = await readBoundedBytes(probeResponse, MAX_PROBE_BODY_BYTES, probeSignal);
-          if (body === null || probeSignal.aborted) return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
+          if (body === null || probeSignal.aborted) return containerUnavailable(this.env.CF_VERSION_METADATA?.id, probeRequestId);
           await this.armKeepalive();
           return new Response(probeResponse.body ? body : null, probeResponse);
         } catch {
-          return containerUnavailable(this.env.CF_VERSION_METADATA?.id);
+          return containerUnavailable(this.env.CF_VERSION_METADATA?.id, probeRequestId);
         }
       });
       return admitted && response.status === 200 ? await this.stagingPreview(request, admitted, response) : response;
@@ -3161,13 +3163,13 @@ const worker = {
         // A stalling cancel hook must not hold the fixed refusal.
         if (!isBotProbeResponse(upstream)) {
           releaseBody(upstream);
-          response = containerUnavailable(env.CF_VERSION_METADATA?.id);
+          response = containerUnavailable(env.CF_VERSION_METADATA?.id, requestId);
         } else {
           response = upstream;
         }
       } catch {
         // Includes DO construction/binding failures before its fetch handler.
-        response = containerUnavailable(env.CF_VERSION_METADATA?.id);
+        response = containerUnavailable(env.CF_VERSION_METADATA?.id, requestId);
       }
       // The outer Worker owns provenance, not the container or DO version.
       // Copy the response to get mutable headers without changing status/body.

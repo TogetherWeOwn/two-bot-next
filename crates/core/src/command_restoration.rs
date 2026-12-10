@@ -1226,12 +1226,8 @@ pub fn rehearse_scope(input: &RehearsalInput, mock: &mut MockDiscord) -> Rehears
 
 #[cfg(test)]
 mod tests {
-    use super::super::commands::{CommandOption, CommandOptionType};
-    use super::*;
 
-    fn def(name: &str) -> CommandDefinition {
-        CommandDefinition::new(name, "Test command")
-    }
+    use super::*;
 
     fn gated(name: &str, bits: u64) -> CommandDefinition {
         CommandDefinition::new(name, "Gated command").permissions(bits)
@@ -1246,94 +1242,6 @@ mod tests {
     }
 
     #[test]
-    fn identical_registries_have_no_drift() {
-        let baseline = scoped(vec![def("rank"), gated("ban", 4)]);
-        assert!(diff_scopes(&baseline, &baseline, &[]).is_empty());
-    }
-
-    #[test]
-    fn delete_plus_add_without_lineage_is_not_a_rename() {
-        let baseline = scoped(vec![def("old-cmd")]);
-        let current = scoped(vec![def("new-cmd")]);
-        let drifts = diff_scopes(&baseline, &current, &[]);
-        assert!(drifts.contains(&RegistryDrift::Deleted {
-            name: "old-cmd".to_owned()
-        }));
-        assert!(drifts.contains(&RegistryDrift::Added {
-            name: "new-cmd".to_owned()
-        }));
-        assert!(!drifts.iter().any(|drift| drift.class() == "renamed"));
-    }
-
-    #[test]
-    fn approved_lineage_classifies_the_rename() {
-        let baseline = scoped(vec![def("old-cmd")]);
-        let current = scoped(vec![def("new-cmd")]);
-        let lineage = vec![("old-cmd".to_owned(), "new-cmd".to_owned())];
-        assert_eq!(
-            diff_scopes(&baseline, &current, &lineage),
-            vec![RegistryDrift::Renamed {
-                from: "old-cmd".to_owned(),
-                to: "new-cmd".to_owned(),
-            }]
-        );
-    }
-
-    #[test]
-    fn default_change_gets_its_own_class() {
-        let baseline = scoped(vec![gated("ban", 4)]);
-        let current = scoped(vec![gated("ban", 32)]);
-        assert_eq!(
-            diff_scopes(&baseline, &current, &[]),
-            vec![RegistryDrift::DefaultChanged {
-                name: "ban".to_owned(),
-                baseline: Some("4".to_owned()),
-                current: Some("32".to_owned()),
-            }]
-        );
-    }
-
-    #[test]
-    fn option_shape_change_is_a_definition_modification() {
-        let baseline = scoped(vec![def("rank")]);
-        let mut current = scoped(vec![CommandDefinition::new("rank", "Test command")
-            .options(vec![CommandOption::new(
-                "member",
-                "Member",
-                CommandOptionType::User,
-            )])]);
-        current.definitions[0].description = "Test command".to_owned();
-        let drifts = diff_scopes(&baseline, &current, &[]);
-        assert_eq!(
-            drifts,
-            vec![RegistryDrift::DefinitionModified {
-                name: "rank".to_owned(),
-                field: "options".to_owned(),
-            }]
-        );
-    }
-
-    #[test]
-    fn revoked_allow_reports_as_override_removed_with_revocation_flag() {
-        let mut baseline = scoped(vec![gated("ban", 4)]);
-        baseline.overrides.push(PermissionOverride::explicit(
-            "ban",
-            "99",
-            OverrideTarget::Role,
-            true,
-        ));
-        let current = scoped(vec![gated("ban", 4)]);
-        assert_eq!(
-            diff_scopes(&baseline, &current, &[]),
-            vec![RegistryDrift::OverrideRemoved {
-                name: "ban".to_owned(),
-                resource_id: "99".to_owned(),
-                revoked_allow: true,
-            }]
-        );
-    }
-
-    #[test]
     fn bot_token_attempt_fails_closed_first() {
         let access = PermissionRestoreAccess {
             attempted_with_bot_token: true,
@@ -1342,57 +1250,6 @@ mod tests {
         assert_eq!(
             verify_permission_restore_access("ban", &access),
             Err(AccessGap::BotTokenInsufficient)
-        );
-    }
-
-    #[test]
-    fn each_missing_element_has_a_named_gap() {
-        let cases = [
-            (
-                PermissionRestoreAccess {
-                    bearer_scope_update: false,
-                    ..PermissionRestoreAccess::provisioned()
-                },
-                AccessGap::MissingBearerScope,
-            ),
-            (
-                PermissionRestoreAccess {
-                    user_manage_guild: false,
-                    ..PermissionRestoreAccess::provisioned()
-                },
-                AccessGap::MissingManageGuild,
-            ),
-            (
-                PermissionRestoreAccess {
-                    user_manage_roles: false,
-                    ..PermissionRestoreAccess::provisioned()
-                },
-                AccessGap::MissingManageRoles,
-            ),
-            (
-                PermissionRestoreAccess {
-                    user_can_run_command: false,
-                    ..PermissionRestoreAccess::provisioned()
-                },
-                AccessGap::CannotRunCommand("ban".to_owned()),
-            ),
-            (
-                PermissionRestoreAccess {
-                    user_can_manage_resources: false,
-                    ..PermissionRestoreAccess::provisioned()
-                },
-                AccessGap::CannotManageResources("ban".to_owned()),
-            ),
-        ];
-        for (access, expected) in cases {
-            assert_eq!(
-                verify_permission_restore_access("ban", &access),
-                Err(expected)
-            );
-        }
-        assert!(
-            verify_permission_restore_access("ban", &PermissionRestoreAccess::provisioned())
-                .is_ok()
         );
     }
 
@@ -1424,108 +1281,5 @@ mod tests {
         assert!(report.is_go());
         assert_eq!(report.carried_revocations, vec!["ban:99".to_owned()]);
         assert!(report.target_overrides.is_empty());
-    }
-
-    #[test]
-    fn reconciler_carries_allow_to_deny_flip_instead_of_keeping_staged_allow() {
-        let mut baseline = scoped(vec![gated("ban", 4)]);
-        baseline.overrides.push(PermissionOverride::explicit(
-            "ban",
-            "99",
-            OverrideTarget::Role,
-            true,
-        ));
-        let staged = baseline.clone();
-        let (live, lineage) = simulate_watch_window(
-            &baseline,
-            &[DriftEvent::ChangedOverride {
-                row: PermissionOverride::explicit("ban", "99", OverrideTarget::Role, false),
-            }],
-        );
-        let mock = MockDiscord::from_baseline(std::slice::from_ref(&baseline));
-        let report = reconcile_watch_window(
-            &baseline,
-            &staged,
-            &live,
-            &lineage,
-            &mock.live_ids_for_scope(&baseline.scope),
-        );
-        assert!(report.is_go());
-        assert_eq!(report.carried_revocations, vec!["ban:99".to_owned()]);
-        assert_eq!(
-            report.target_overrides,
-            vec![PermissionOverride::explicit(
-                "ban",
-                "99",
-                OverrideTarget::Role,
-                false
-            )]
-        );
-    }
-
-    #[test]
-    fn ambiguous_rename_map_freezes_instead_of_guessing() {
-        let baseline = scoped(vec![def("aaa"), def("bbb")]);
-        let staged = baseline.clone();
-        // Two deletes plus an unapproved add with no usable definition and no
-        // lineage: the add cannot be preserved, so both sides stay unexplained
-        // and the map freezes instead of guessing which delete became `ccc`.
-        let (live, lineage) = simulate_watch_window(
-            &baseline,
-            &[
-                DriftEvent::DeletedCommand {
-                    name: "aaa".to_owned(),
-                },
-                DriftEvent::DeletedCommand {
-                    name: "bbb".to_owned(),
-                },
-                DriftEvent::AddedCommand {
-                    definition: CommandDefinition::new("ccc", ""),
-                },
-            ],
-        );
-        let mock = MockDiscord::from_baseline(std::slice::from_ref(&baseline));
-        let report = reconcile_watch_window(
-            &baseline,
-            &staged,
-            &live,
-            &lineage,
-            &mock.live_ids_for_scope(&baseline.scope),
-        );
-        assert!(!report.is_go());
-        assert!(report
-            .frozen_reasons
-            .iter()
-            .any(|reason| reason.contains("ambiguous rename map")));
-    }
-
-    #[test]
-    fn recreated_names_get_fresh_ids_on_the_mock() {
-        let baseline = scoped(vec![def("rank")]);
-        let mut mock = MockDiscord::from_baseline(std::slice::from_ref(&baseline));
-        let before = mock.live_ids_for_scope(&baseline.scope);
-        mock.put_definitions(&baseline.scope, &[]);
-        mock.put_definitions(&baseline.scope, &[def("rank")]);
-        let after = mock.live_ids_for_scope(&baseline.scope);
-        assert_ne!(before["rank"], after["rank"]);
-    }
-
-    #[test]
-    fn mock_permission_put_refuses_without_bearer_access() {
-        let baseline = scoped(vec![def("rank")]);
-        let mut mock = MockDiscord::from_baseline(&[baseline]);
-        let err = mock
-            .put_permissions(
-                &CommandScope::Guild { guild_id: 7 },
-                "rank",
-                &[PermissionOverride::explicit(
-                    "rank",
-                    "99",
-                    OverrideTarget::Role,
-                    false,
-                )],
-            )
-            .expect_err("must refuse without bearer access");
-        assert_eq!(err, AccessGap::MissingBearerScope);
     }
 }

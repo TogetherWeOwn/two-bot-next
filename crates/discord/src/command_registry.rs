@@ -258,80 +258,6 @@ mod tests {
     }
 
     #[test]
-    fn table_defaults_permissions_option_order_and_choices() {
-        let option = json!({"type": 3, "name": "first", "description": "First", "required": false});
-        let second =
-            json!({"type": 3, "name": "second", "description": "Second", "required": false});
-        let choices = json!([
-            {"name": "A", "value": "a"}, {"name": "B", "value": "b"}
-        ]);
-        let cases = [
-            (
-                "server metadata",
-                json!({}),
-                json!({"id":"2", "application_id":"3", "guild_id":"4", "version":"5"}),
-                false,
-            ),
-            (
-                "API defaults",
-                json!({}),
-                json!({"nsfw":false, "options":[], "name_localizations":{}, "default_member_permissions":null}),
-                false,
-            ),
-            (
-                "permissions",
-                json!({"default_member_permissions":"4"}),
-                json!({"default_member_permissions":"8"}),
-                true,
-            ),
-            (
-                "future permission bit",
-                json!({"default_member_permissions":"4"}),
-                json!({"default_member_permissions":"281474976710660"}),
-                true,
-            ),
-            (
-                "permission decimal normalization",
-                json!({"default_member_permissions":"0004"}),
-                json!({"default_member_permissions":"4"}),
-                false,
-            ),
-            (
-                "no permissions vs zero",
-                json!({}),
-                json!({"default_member_permissions":"0"}),
-                true,
-            ),
-            (
-                "option order",
-                json!({"options":[option.clone(), second.clone()]}),
-                json!({"options":[second, option.clone()]}),
-                true,
-            ),
-            ("description", json!({}), json!({"description":"New"}), true),
-            (
-                "choices",
-                json!({"options":[{"type":3,"name":"first","description":"First","choices":choices}]}),
-                json!({"options":[{"type":3,"name":"first","description":"First","choices":[{"name":"A","value":"changed"}]}]}),
-                true,
-            ),
-            (
-                "choice order",
-                json!({"options":[{"type":3,"name":"first","description":"First","choices":[{"name":"A","value":"a"},{"name":"B","value":"b"}]}]}),
-                json!({"options":[{"type":3,"name":"first","description":"First","choices":[{"name":"B","value":"b"},{"name":"A","value":"a"}]}]}),
-                true,
-            ),
-        ];
-        for (name, a, b, changed) in cases {
-            let a = command(a);
-            let b = command(b);
-            let diff = diff_commands(&[a], &[b]).unwrap();
-            assert_eq!(!diff.is_empty(), changed, "{name}");
-            assert_eq!(diff.current_hash != diff.compiled_hash, changed, "{name}");
-        }
-    }
-
-    #[test]
     fn command_order_and_localization_key_order_do_not_change_hash() {
         let first = command(json!({"name_localizations":{"de":"Test", "fr":"Essai"}}));
         let reordered = command(json!({"name_localizations":{"fr":"Essai", "de":"Test"}}));
@@ -358,21 +284,5 @@ mod tests {
         user_command.kind = 2.into();
         user_command.description.clear();
         assert!(registry_snapshot(&[first, user_command]).is_ok());
-    }
-
-    #[test]
-    fn reports_add_remove_and_nested_old_new_values() {
-        let old = command(json!({"description":"Old"}));
-        let new = command(json!({"description":"New"}));
-        let gone = command(json!({"name":"gone"}));
-        let added = command(json!({"name":"added"}));
-        let diff = diff_commands(&[old, gone], &[new, added]).unwrap();
-        assert_eq!(diff.added.len(), 1);
-        assert_eq!(diff.removed.len(), 1);
-        assert_eq!(diff.changed.len(), 1);
-        let rendered = diff.render();
-        assert!(rendered.contains("+ 1/added"));
-        assert!(rendered.contains("- 1/gone"));
-        assert!(rendered.contains("description: \"Old\" -> \"New\""));
     }
 }

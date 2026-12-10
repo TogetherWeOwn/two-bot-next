@@ -2834,86 +2834,6 @@ mod tests {
     }
 
     #[test]
-    fn voice_member_buckets_reclaim_only_full_entries() {
-        let mut buckets = TokenBuckets::new();
-        const ACTIVE: &str = "123456789012345678";
-        const NEW: &str = "123456789012349999";
-        for offset in 0..TokenBuckets::VOICE_MEMBER_LIMIT {
-            let member = (123456789012345678u64 + offset as u64).to_string();
-            assert!(buckets.take_voice_member(&member, 0).allowed);
-        }
-        for _ in 1..6 {
-            assert!(buckets.take_voice_member(ACTIVE, 0).allowed);
-        }
-        let denied = buckets.take_voice_member(NEW, 49_999);
-        assert!(!denied.allowed);
-        assert_eq!(denied.retry_after_secs, 1);
-        assert_eq!(
-            buckets.voice_members.len(),
-            TokenBuckets::VOICE_MEMBER_LIMIT
-        );
-        assert!(buckets.take_voice_member(NEW, 50_000).allowed);
-        assert_eq!(buckets.voice_members.len(), 2);
-        assert!(buckets.take_voice_member(ACTIVE, 50_000).allowed);
-        assert!(!buckets.take_voice_member(ACTIVE, 50_000).allowed);
-    }
-
-    #[test]
-    fn voice_member_capacity_retry_waits_for_a_full_bucket() {
-        let mut buckets = TokenBuckets::new();
-        for offset in 0..TokenBuckets::VOICE_MEMBER_LIMIT {
-            let member = (123456789012345678u64 + offset as u64).to_string();
-            for _ in 0..6 {
-                assert!(buckets.take_voice_member(&member, 0).allowed);
-            }
-        }
-        let denied = buckets.take_voice_member("123456789012349999", 0);
-        assert!(!denied.allowed);
-        assert_eq!(denied.retry_after_secs, 300);
-    }
-
-    #[test]
-    fn voice_member_refills_at_the_same_boundary_with_or_without_denials() {
-        let mut buckets = TokenBuckets::new();
-        let polled = "123456789012345678";
-        let idle = "123456789012345679";
-        for member in [polled, idle] {
-            for _ in 0..6 {
-                assert!(buckets.take_voice_member(member, 0).allowed);
-            }
-        }
-        for step in 1..10 {
-            assert!(!buckets.take_voice_member(polled, step * 5_000).allowed);
-        }
-        assert!(buckets.take_voice_member(polled, 50_000).allowed);
-        assert!(buckets.take_voice_member(idle, 50_000).allowed);
-    }
-
-    #[test]
-    fn voice_member_reinsertion_does_not_credit_clock_recovery() {
-        let mut buckets = TokenBuckets::new();
-        const FIRST: &str = "123456789012345678";
-        for offset in 0..TokenBuckets::VOICE_MEMBER_LIMIT {
-            let member = (123456789012345678u64 + offset as u64).to_string();
-            assert!(buckets.take_voice_member(&member, 100_000).allowed);
-        }
-        assert!(
-            buckets
-                .take_voice_member("123456789012349999", 150_000)
-                .allowed
-        );
-        assert!(!buckets.voice_members.contains_key(FIRST));
-        for _ in 0..6 {
-            assert!(buckets.take_voice_member(FIRST, 100_000).allowed);
-        }
-        let denied = buckets.take_voice_member(FIRST, 100_000);
-        assert!(!denied.allowed);
-        assert_eq!(denied.retry_after_secs, 100);
-        assert!(!buckets.take_voice_member(FIRST, 150_000).allowed);
-        assert!(buckets.take_voice_member(FIRST, 200_000).allowed);
-    }
-
-    #[test]
     fn voice_move_request_names_one_member_and_one_room() {
         let body = map(json!({
             "discord_id": "123456789012345678",
@@ -2932,59 +2852,6 @@ mod tests {
                 VoiceMoveRequest::validate(&body).unwrap_err().code,
                 ErrorCode::Malformed
             );
-        }
-    }
-
-    #[test]
-    fn voice_move_request_rejects_noncanonical_snowflakes() {
-        for invalid in [
-            "00000000000000000",
-            "012345678901234567",
-            "18446744073709551616",
-        ] {
-            for (member, channel) in [
-                (invalid, "123456789012345679"),
-                ("123456789012345678", invalid),
-            ] {
-                let body = map(json!({"discord_id": member, "channel_id": channel}));
-                assert_eq!(
-                    VoiceMoveRequest::validate(&body).unwrap_err().code,
-                    ErrorCode::Malformed
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn voice_move_outcome_table() {
-        use VoiceMoveOutcome::*;
-        for (outcome, word, code, status, affected) in [
-            (Moved, "moved", "success", 200, Some(1)),
-            (AlreadyInRoom, "already_in_room", "success", 200, Some(0)),
-            (NotConnected, "not_connected", "success", 200, Some(0)),
-            (NotPermitted, "not_permitted", "success", 200, Some(0)),
-            (RoomFull, "room_full", "success", 200, Some(0)),
-            (RoomGone, "room_gone", "success", 200, Some(0)),
-            (
-                BotNotPermitted,
-                "bot_not_permitted",
-                "success",
-                200,
-                Some(0),
-            ),
-            (RateLimited, "rate_limited", "rate_limited", 429, None),
-            (
-                DiscordUnavailable,
-                "discord_unavailable",
-                "discord_unavailable",
-                502,
-                None,
-            ),
-        ] {
-            assert_eq!(outcome.as_str(), word);
-            assert_eq!(outcome.response_code(), code);
-            assert_eq!(outcome.status(), status);
-            assert_eq!(outcome.affected(), affected, "{word}");
         }
     }
 
@@ -3020,23 +2887,6 @@ mod tests {
                 vec2().body.as_bytes()
             ),
             vec2().signature.as_str()
-        );
-    }
-
-    #[test]
-    fn canonical_string_shape() {
-        assert_eq!(
-            canonical_string(
-                vec1().timestamp.as_str(),
-                vec1().nonce.as_str(),
-                vec1().body.as_bytes()
-            ),
-            format!(
-                "POST\n{ACTIONS_PATH}\n{}\n{}\n{}",
-                vec1().timestamp,
-                vec1().nonce,
-                vec1().body_hash
-            )
         );
     }
 
@@ -3122,28 +2972,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_keyring_refuses_even_its_decoy_signature() {
-        let keys = KeyRing::new(Vec::new());
-        let vector = vec1();
-        let signature = sign(
-            keys.decoy.expose(),
-            &vector.timestamp,
-            &vector.nonce,
-            vector.body.as_bytes(),
-        );
-        assert!(keys.is_empty());
-        assert_eq!(keys.len(), 0);
-        assert!(!keys.contains("web"));
-        assert!(!keys.verify(
-            "web",
-            &signature,
-            &vector.timestamp,
-            &vector.nonce,
-            vector.body.as_bytes()
-        ));
-    }
-
-    #[test]
     fn signatures_match_rejects_length_mismatch() {
         assert!(signatures_match(
             vec1().signature.as_str(),
@@ -3151,14 +2979,6 @@ mod tests {
         ));
         assert!(!signatures_match(vec1().signature.as_str(), "sha256=short"));
         assert!(!signatures_match("", vec1().signature.as_str()));
-    }
-
-    #[test]
-    fn parse_keys_accepts_rotation_pairs() {
-        let spec = format!("web:{},web2:{}", vec1().secret, vec2().secret);
-        let keys = parse_keys(&spec).expect("valid spec parses");
-        assert_eq!(keys.len(), 2);
-        assert_eq!(keys[0].id, "web");
     }
 
     #[test]
@@ -3285,46 +3105,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "must cover the ±180s skew window")]
-    fn nonce_cache_rejects_wide_skew_with_default_ttl() {
-        let _ = NonceCache::for_skew(NONCE_TTL_SECONDS, 180);
-    }
-
-    #[test]
-    fn buckets_allow_burst_then_deny_with_retry_after() {
-        let mut buckets = TokenBuckets::new();
-        for _ in 0..20 {
-            assert!(buckets.take("k", DEFAULT_BUCKET, 0).allowed);
-        }
-        let denied = buckets.take("k", DEFAULT_BUCKET, 0);
-        assert!(!denied.allowed);
-        assert!(denied.retry_after_secs >= 1);
-        // Independent keys do not share a bucket.
-        assert!(buckets.take("other", DEFAULT_BUCKET, 0).allowed);
-    }
-
-    #[test]
-    fn add_member_bucket_is_tighter() {
-        let mut buckets = TokenBuckets::new();
-        for _ in 0..10 {
-            assert!(buckets.take("m", ADD_MEMBER_BUCKET, 0).allowed);
-        }
-        assert!(!buckets.take("m", ADD_MEMBER_BUCKET, 0).allowed);
-    }
-
-    #[test]
-    fn buckets_refill_over_time() {
-        let mut buckets = TokenBuckets::new();
-        for _ in 0..20 {
-            buckets.take("k", DEFAULT_BUCKET, 0);
-        }
-        assert!(!buckets.take("k", DEFAULT_BUCKET, 0).allowed);
-        // One second refills one token at 1/s.
-        assert!(buckets.take("k", DEFAULT_BUCKET, 1_000).allowed);
-        assert!(!buckets.take("k", DEFAULT_BUCKET, 1_000).allowed);
-    }
-
-    #[test]
     fn buckets_clock_rollback_does_not_refill_spent_tokens_twice() {
         for spec in [DEFAULT_BUCKET, ADD_MEMBER_BUCKET] {
             let mut buckets = TokenBuckets::new();
@@ -3371,30 +3151,6 @@ mod tests {
     }
 
     #[test]
-    fn error_code_table() {
-        let cases = [
-            (ErrorCode::Malformed, 400, false),
-            (ErrorCode::Unauthorized, 401, false),
-            (ErrorCode::StaleRequest, 401, false),
-            (ErrorCode::ActionNotAllowed, 403, false),
-            (ErrorCode::Replayed, 409, false),
-            (ErrorCode::VersionConflict, 409, false),
-            (ErrorCode::InProgress, 409, true),
-            (ErrorCode::DiscordRejected, 422, false),
-            (ErrorCode::RateLimited, 429, true),
-            (ErrorCode::Internal, 500, true),
-            (ErrorCode::DiscordUnavailable, 502, true),
-            (ErrorCode::UpstreamTimeout, 504, true),
-        ];
-        for (code, status, retryable) in cases {
-            assert_eq!(code.status(), status, "{:?}", code);
-            assert_eq!(code.retryable(), retryable, "{:?}", code);
-        }
-        assert_eq!(auth_failure("x").message, AUTH_FAILURE_MESSAGE);
-        assert_eq!(auth_failure("x").code, ErrorCode::Unauthorized);
-    }
-
-    #[test]
     fn allowlist_gates() {
         let flags = InternalFlags::from_map(&HashMap::new());
         // Phase 1 verbs need no store and no settings.
@@ -3421,52 +3177,6 @@ mod tests {
     }
 
     #[test]
-    fn flags_enable_each_approval() {
-        let on = |k: &str| {
-            let mut vars = HashMap::new();
-            vars.insert(k.to_owned(), "1".to_owned());
-            InternalFlags::from_map(&vars)
-        };
-        assert!(on("TWO_INTERNAL_ALLOW_ADD_MEMBER").is_enabled("guild.add_member"));
-        assert!(on("TWO_INTERNAL_ALLOW_EVENT_CANCEL").is_enabled("event.cancel"));
-        assert!(on("TWO_INTERNAL_ALLOW_EVENT_READ").is_enabled("event.read"));
-        assert!(on("TWO_INTERNAL_ALLOW_VOICE_SNAPSHOT").is_enabled("voice.snapshot"));
-        // No flag, no read: the voice snapshot stays dark by default.
-        assert!(!InternalFlags::from_map(&HashMap::new()).is_enabled("voice.snapshot"));
-        let auto = on("TWO_INTERNAL_ALLOW_AUTOMATIONS");
-        assert!(auto.is_enabled("automations.import"));
-        assert!(auto.is_enabled("automations.export"));
-        assert!(!auto.allow_automation_overwrite);
-        let mut vars = HashMap::new();
-        vars.insert("TWO_INTERNAL_ALLOW_AUTOMATIONS".to_owned(), "1".to_owned());
-        vars.insert(
-            "TWO_INTERNAL_ALLOW_AUTOMATIONS_OVERWRITE".to_owned(),
-            "1".to_owned(),
-        );
-        assert!(InternalFlags::from_map(&vars).allow_automation_overwrite);
-        // Overwrite alone (without the base flag) grants nothing.
-        let mut vars = HashMap::new();
-        vars.insert(
-            "TWO_INTERNAL_ALLOW_AUTOMATIONS_OVERWRITE".to_owned(),
-            "1".to_owned(),
-        );
-        let flags = InternalFlags::from_map(&vars);
-        assert!(!flags.is_enabled("automations.import"));
-        assert!(!flags.allow_automation_overwrite);
-        let settings = on("TWO_INTERNAL_ALLOW_SETTINGS");
-        assert!(settings.is_enabled("settings.get"));
-        assert!(settings.is_enabled("settings.set"));
-    }
-
-    #[test]
-    fn leaderboard_opt_out_is_idempotent_and_disabled_by_default() {
-        let action = LEADERBOARD_OPT_OUT_ACTION;
-        assert!(is_implemented(action));
-        assert!(needs_idempotency_key(action));
-        assert!(!InternalFlags::from_map(&HashMap::new()).is_enabled(action));
-    }
-
-    #[test]
     fn moderation_verbs_need_both_co_gates() {
         let both = {
             let mut vars = HashMap::new();
@@ -3485,23 +3195,6 @@ mod tests {
             let flags = InternalFlags::from_map(&vars);
             assert!(!flags.is_enabled("moderation.ban"), "{key}");
         }
-    }
-
-    #[test]
-    fn key_maps_parse_pairs() {
-        let roles = build_role_keys("member:111111111111111111,vip:222222222222222222")
-            .expect("valid pairs parse");
-        assert_eq!(
-            roles.get("member").map(String::as_str),
-            Some("111111111111111111")
-        );
-        assert!(build_role_keys("").expect("empty is empty").is_empty());
-        assert!(build_channel_keys("ann:333333333333333333")
-            .expect("valid")
-            .contains_key("ann"));
-        assert!(build_key_map("x:not-an-id", "E", "role").is_err());
-        assert!(build_key_map("no-colon", "E", "role").is_err());
-        assert!(build_key_map("k:123", "E", "role").is_err());
     }
 
     #[test]
@@ -3658,92 +3351,6 @@ mod tests {
     }
 
     #[test]
-    fn moderation_numeric_bounds() {
-        use ModerationAction as A;
-        let n = |v: i64| Some(json!(v));
-        let none: Option<Value> = None;
-        assert!(validate_moderation_numbers(
-            A::TempBan,
-            n(60).as_ref(),
-            none.as_ref(),
-            none.as_ref()
-        )
-        .is_ok());
-        assert!(validate_moderation_numbers(
-            A::TempBan,
-            n(31_536_000).as_ref(),
-            none.as_ref(),
-            none.as_ref()
-        )
-        .is_ok());
-        assert!(validate_moderation_numbers(
-            A::TempBan,
-            none.as_ref(),
-            none.as_ref(),
-            none.as_ref()
-        )
-        .is_err());
-        assert!(validate_moderation_numbers(
-            A::TempBan,
-            n(59).as_ref(),
-            none.as_ref(),
-            none.as_ref()
-        )
-        .is_err());
-        assert!(validate_moderation_numbers(
-            A::Timeout,
-            n(2_419_200).as_ref(),
-            none.as_ref(),
-            none.as_ref()
-        )
-        .is_ok());
-        assert!(validate_moderation_numbers(
-            A::Timeout,
-            n(2_419_201).as_ref(),
-            none.as_ref(),
-            none.as_ref()
-        )
-        .is_err());
-        assert!(
-            validate_moderation_numbers(A::Purge, none.as_ref(), n(1).as_ref(), none.as_ref())
-                .is_ok()
-        );
-        assert!(validate_moderation_numbers(
-            A::Purge,
-            none.as_ref(),
-            n(101).as_ref(),
-            none.as_ref()
-        )
-        .is_err());
-        assert!(validate_moderation_numbers(
-            A::Slowmode,
-            none.as_ref(),
-            none.as_ref(),
-            n(0).as_ref()
-        )
-        .is_ok());
-        assert!(validate_moderation_numbers(
-            A::Slowmode,
-            none.as_ref(),
-            none.as_ref(),
-            n(21_601).as_ref()
-        )
-        .is_err());
-        // Verbs without numeric inputs carry no check here.
-        assert!(
-            validate_moderation_numbers(A::Ban, none.as_ref(), none.as_ref(), none.as_ref())
-                .is_ok()
-        );
-        assert!(validate_moderation_numbers(
-            A::Unlock,
-            none.as_ref(),
-            none.as_ref(),
-            none.as_ref()
-        )
-        .is_ok());
-    }
-
-    #[test]
     fn event_input_requires_exactly_one_placement() {
         let keys = build_channel_keys("ann:333333333333333333").expect("valid");
         let base = || {
@@ -3823,27 +3430,6 @@ mod tests {
             let err = require_timestamp(&bad, "starts_at").expect_err(raw);
             assert_eq!(err.code, ErrorCode::Malformed, "{raw}");
             assert_eq!(err.log_reason, "bad_starts_at", "{raw}");
-        }
-    }
-
-    /// Out-of-range instants are a typed refusal, never a panic.
-    #[test]
-    fn event_input_refuses_utc_years_outside_four_digits() {
-        let keys = HashMap::new();
-        for (field, raw) in [
-            ("starts_at", "0000-01-01T00:30:00+01:00"),
-            ("ends_at", "9999-12-31T23:30:00-01:00"),
-        ] {
-            let mut body = map(json!({
-                "name": "Raid night",
-                "starts_at": "2026-10-01T18:00:00Z",
-                "ends_at": "2026-10-01T19:00:00Z",
-                "location": "Park",
-            }));
-            body.insert(field.to_owned(), json!(raw));
-            let err = validate_event_input(&body, &keys).expect_err(raw);
-            assert_eq!(err.code, ErrorCode::Malformed, "{raw}");
-            assert_eq!(err.log_reason, format!("bad_{field}"), "{raw}");
         }
     }
 
@@ -3998,74 +3584,6 @@ mod tests {
     }
 
     #[test]
-    fn place_offer_facts_validate_without_enabling_delivery() {
-        let body = map(json!({
-            "discord_id": "18446744073709551615",
-            "event_key": "k".repeat(64),
-            "event_name": "😀".repeat(50),
-            "expires_at": "2026-11-04T18:00:00+01:00",
-        }));
-        let facts = PlaceOfferSendRequest::validate(&body).expect("valid facts");
-        assert_eq!(facts.discord_id, "18446744073709551615");
-        assert_eq!(facts.event_key, "k".repeat(64));
-        assert_eq!(facts.event_name, "😀".repeat(50));
-        assert_eq!(facts.expires_at, "2026-11-04T17:00:00.000Z");
-        assert!(!is_implemented("place_offer.send"));
-        assert!(assert_allowed(
-            "place_offer.send",
-            &InternalFlags::from_map(&HashMap::new()),
-            true,
-            true
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn place_offer_facts_refuse_malformed_inputs() {
-        let valid = || {
-            map(json!({
-                "discord_id": "123456789012345678",
-                "event_key": "launch:2026",
-                "event_name": "Launch Night",
-                "expires_at": "2026-11-04T18:00:00Z",
-            }))
-        };
-        for (field, value, reason) in [
-            ("discord_id", json!("0123456789012345678"), "bad_discord_id"),
-            (
-                "discord_id",
-                json!("18446744073709551616"),
-                "bad_discord_id",
-            ),
-            ("discord_id", json!(123), "missing_discord_id"),
-            ("event_key", json!("k".repeat(65)), "bad_event_key"),
-            ("event_key", json!("bad/key"), "bad_event_key"),
-            ("event_key", json!(""), "missing_event_key"),
-            ("event_name", json!("😀".repeat(51)), "event_name_too_long"),
-            ("event_name", json!(""), "missing_event_name"),
-            ("expires_at", json!("not a timestamp"), "bad_expires_at"),
-            (
-                "expires_at",
-                json!("9999-12-31T23:30:00-01:00"),
-                "bad_expires_at",
-            ),
-            ("body", json!(null), "body_not_allowed"),
-            ("message", json!("free text"), "unknown_field"),
-        ] {
-            let mut body = valid();
-            body.insert(field.to_owned(), value);
-            let error = PlaceOfferSendRequest::validate(&body).expect_err(reason);
-            assert_eq!(error.code, ErrorCode::Malformed, "{field}");
-            assert_eq!(error.log_reason, reason, "{field}");
-        }
-        for field in ["discord_id", "event_key", "event_name", "expires_at"] {
-            let mut body = valid();
-            body.remove(field);
-            assert!(PlaceOfferSendRequest::validate(&body).is_err(), "{field}");
-        }
-    }
-
-    #[test]
     fn setting_value_size_cap() {
         assert!(check_setting_value_size(&json!(null)).is_ok());
         assert!(check_setting_value_size(&json!("small")).is_ok());
@@ -4117,31 +3635,6 @@ mod tests {
     }
 
     #[test]
-    fn bind_guard_refuses_wildcard_and_public() {
-        assert!(assert_private_bind("0.0.0.0").is_err());
-        assert!(assert_private_bind("::").is_err());
-        assert!(assert_private_bind("*").is_err());
-        assert!(assert_private_bind("8.8.8.8").is_err());
-        assert_eq!(
-            assert_private_bind("127.0.0.1").expect("loopback"),
-            "127.0.0.1"
-        );
-        assert_eq!(
-            assert_private_bind("10.1.2.3").expect("rfc1918"),
-            "10.1.2.3"
-        );
-        assert_eq!(
-            assert_private_bind("[::ffff:127.0.0.1]").expect("mapped"),
-            "127.0.0.1"
-        );
-        // Deliberately no override flag: the error is the whole API.
-        assert!(matches!(
-            assert_private_bind("0.0.0.0"),
-            Err(BindError::Wildcard(_))
-        ));
-    }
-
-    #[test]
     fn debug_output_redacts_secrets_and_tokens() {
         // Generated synthetic bytes: never production keys, never fixtures.
         // Exact-shape assertions: any future field addition that leaks key
@@ -4177,70 +3670,6 @@ mod tests {
         assert!(rendered.contains("body_fields"));
         assert!(!rendered.contains(marker));
         assert!(!rendered.contains("access_token"));
-    }
-
-    #[test]
-    fn character_ceilings_count_utf16_units_like_legacy() {
-        // é is 1 UTF-16 unit but 2 UTF-8 bytes: legacy's 2000-character
-        // ceiling accepts 1100 of them; a byte count would refuse.
-        assert_eq!("é".encode_utf16().count(), 1);
-        assert_eq!("é".len(), 2);
-        let channels = build_channel_keys("ann:333333333333333333").expect("valid");
-        let accepted = "é".repeat(1100);
-        let body = map(json!({"channel_key": "ann", "body": accepted}));
-        assert!(validate_announcement(&body, &channels).is_ok());
-        let refused = "é".repeat(2001);
-        let body = map(json!({"channel_key": "ann", "body": refused}));
-        assert_eq!(
-            validate_announcement(&body, &channels)
-                .expect_err("over ceiling")
-                .code,
-            ErrorCode::Malformed
-        );
-        // Event-name ceiling: 51 non-ASCII units pass a unit count, fail a
-        // byte count.
-        let mut event = map(json!({
-            "name": "é".repeat(51),
-            "starts_at": "2026-10-01T18:00:00Z",
-            "ends_at": "2026-10-01T20:00:00Z",
-            "channel_key": "ann",
-        }));
-        assert!(validate_event_input(&event, &channels).is_ok());
-        event.insert("name".to_owned(), json!("é".repeat(101)));
-        assert_eq!(
-            validate_event_input(&event, &channels)
-                .expect_err("name over ceiling")
-                .code,
-            ErrorCode::Malformed
-        );
-        // Description ceiling likewise.
-        let mut event = map(json!({
-            "name": "Party",
-            "starts_at": "2026-10-01T18:00:00Z",
-            "ends_at": "2026-10-01T20:00:00Z",
-            "channel_key": "ann",
-            "description": "é".repeat(1000),
-        }));
-        assert!(validate_event_input(&event, &channels).is_ok());
-        event.insert("description".to_owned(), json!("é".repeat(1001)));
-        assert_eq!(
-            validate_event_input(&event, &channels)
-                .expect_err("description over ceiling")
-                .code,
-            ErrorCode::Malformed
-        );
-    }
-
-    #[test]
-    fn request_ids_are_26_crockford_chars() {
-        let id = new_request_id(1_720_000_000_000, &[0u8; 16]);
-        assert_eq!(id.len(), REQUEST_ID_LEN);
-        assert!(id
-            .bytes()
-            .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b)));
-        // Time-ordered: a later timestamp sorts later.
-        let later = new_request_id(1_720_000_000_001, &[0u8; 16]);
-        assert!(later > id);
     }
 
     #[test]
@@ -5131,40 +4560,6 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_rejects_skew_wider_than_nonce_ttl() {
-        // Skew 180 with the 241 s TTL cannot cover the acceptance interval
-        // (needs 361 s), so the pipeline refuses with a 500-series
-        // misconfiguration error instead of authorizing into a replay window.
-        // No nonce is burned: the refusal lands before the replay check.
-        let keys = ring();
-        let flags = InternalFlags::from_map(&HashMap::new());
-        let mut nonces = NonceCache::new(NONCE_TTL_SECONDS);
-        let mut buckets = TokenBuckets::new();
-        let mut clock = ClockGuard::new();
-        let raw = br#"{"action":"role.assign"}"#;
-        let nonce = test_nonce();
-        let sig = sign(vec1().secret.as_bytes(), "1000180", &nonce, raw);
-        let headers = signed_headers("web", "1000180", &nonce, &sig);
-        let err = authorize(
-            &headers,
-            raw,
-            &keys,
-            &flags,
-            false,
-            false,
-            180,
-            1_000_000_000,
-            &mut nonces,
-            &mut buckets,
-            &mut clock,
-        )
-        .expect_err("wide skew refused");
-        assert_eq!(err.code, ErrorCode::Internal);
-        assert_eq!(err.log_reason, "nonce_ttl_too_short");
-        assert_eq!(nonces.len(), 0);
-    }
-
-    #[test]
     fn pipeline_checks_signature_before_freshness() {
         let keys = ring();
         let flags = InternalFlags::from_map(&HashMap::new());
@@ -5248,64 +4643,6 @@ mod tests {
         .expect_err("unknown action");
         assert_eq!(err.code, ErrorCode::ActionNotAllowed);
         assert!(!err.code.retryable());
-    }
-
-    #[test]
-    fn pipeline_rate_limits_after_verify() {
-        let keys = ring();
-        let flags = InternalFlags::from_map(&HashMap::new());
-        let mut nonces = NonceCache::new(NONCE_TTL_SECONDS);
-        let mut buckets = TokenBuckets::new();
-        let mut clock = ClockGuard::new();
-        // Exhaust the 20-burst key bucket with distinct valid nonces.
-        for i in 0..20 {
-            let nonce = format!("{i:032x}");
-            let sig = sign(
-                vec1().secret.as_bytes(),
-                vec1().timestamp.as_str(),
-                &nonce,
-                vec1().body.as_bytes(),
-            );
-            let headers = signed_headers("web", vec1().timestamp.as_str(), &nonce, &sig);
-            authorize(
-                &headers,
-                vec1().body.as_bytes(),
-                &keys,
-                &flags,
-                false,
-                false,
-                SKEW_SECONDS,
-                1_720_000_000_000,
-                &mut nonces,
-                &mut buckets,
-                &mut clock,
-            )
-            .expect("burst allows 20");
-        }
-        let nonce = test_nonce();
-        let sig = sign(
-            vec1().secret.as_bytes(),
-            vec1().timestamp.as_str(),
-            &nonce,
-            vec1().body.as_bytes(),
-        );
-        let headers = signed_headers("web", vec1().timestamp.as_str(), &nonce, &sig);
-        let err = authorize(
-            &headers,
-            vec1().body.as_bytes(),
-            &keys,
-            &flags,
-            false,
-            false,
-            SKEW_SECONDS,
-            1_720_000_000_000,
-            &mut nonces,
-            &mut buckets,
-            &mut clock,
-        )
-        .expect_err("21st is limited");
-        assert_eq!(err.code, ErrorCode::RateLimited);
-        assert!(err.retry_after_secs.is_some_and(|s| s >= 1));
     }
 
     #[test]

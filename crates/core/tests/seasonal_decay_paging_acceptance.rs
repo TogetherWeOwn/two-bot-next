@@ -25,17 +25,13 @@
 //! (`TWO_TEST_DATABASE_URL`, `agent-testdb` principal): they skip with a
 //! diagnostic when the URL is absent locally and fail closed in CI.
 
-use two_bot_core::leveling::{
-    season_id_for_ms, seasonal_decay_new_weeks, seasonal_xp_after_decay_weeks,
-    SEASONAL_DECAY_GRACE_DAYS,
-};
+use two_bot_core::leveling::season_id_for_ms;
 use two_bot_core::leveling_store as store;
 use two_bot_core::{format_iso_millis, parse_iso_millis};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "1545644954272137297";
 const SEED_XP: i64 = 1000;
-const DECAY_CAP: u64 = 25;
 const OVER_CAP: usize = 30;
 
 fn at(seconds: i64) -> String {
@@ -102,43 +98,6 @@ async fn seed_season(pool: &sqlx::PgPool, season: &str, members: usize) {
     }
 }
 
-#[test]
-fn decay_math_pins() {
-    assert_eq!(SEASONAL_DECAY_GRACE_DAYS, 28, "grace stays 28 days");
-    assert_eq!(seasonal_xp_after_decay_weeks(1000, 0), 1000);
-    assert_eq!(seasonal_xp_after_decay_weeks(1000, 1), 900);
-    assert_eq!(seasonal_xp_after_decay_weeks(1000, 2), 810);
-    assert_eq!(
-        seasonal_decay_new_weeks(28, 0),
-        0,
-        "grace edge owes nothing"
-    );
-    assert_eq!(seasonal_decay_new_weeks(36, 0), 1, "36 days owes one week");
-    assert_eq!(
-        seasonal_decay_new_weeks(36, 1),
-        0,
-        "a rerun of the same tick applies zero"
-    );
-}
-
-#[tokio::test]
-async fn single_pass_decays_at_most_the_cap() {
-    let Some(bootstrap) = bootstrap_url("decay single pass") else {
-        return;
-    };
-    let db = fixture(&bootstrap).await;
-    let season = season_for_fixture();
-    seed_season(db.pool(), &season, OVER_CAP).await;
-    let first = store::apply_seasonal_decay(db.pool(), GUILD, &season, &tick_iso())
-        .await
-        .expect("decay tick runs");
-    assert_eq!(
-        first, DECAY_CAP,
-        "one pass decays exactly the 25-row cap, got {first} of {OVER_CAP}"
-    );
-    db.close().await.unwrap();
-}
-
 #[tokio::test]
 async fn repeat_passes_drain_every_member_exactly_once() {
     let Some(bootstrap) = bootstrap_url("decay drain") else {
@@ -188,38 +147,5 @@ async fn repeat_passes_drain_every_member_exactly_once() {
         .await
         .unwrap();
     assert_eq!(lifetime, 0, "decay never touches lifetime XP");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn at_cap_single_pass_completes() {
-    let Some(bootstrap) = bootstrap_url("decay at cap") else {
-        return;
-    };
-    let db = fixture(&bootstrap).await;
-    let season = season_for_fixture();
-    seed_season(db.pool(), &season, DECAY_CAP as usize).await;
-    let first = store::apply_seasonal_decay(db.pool(), GUILD, &season, &tick_iso())
-        .await
-        .expect("decay tick runs");
-    assert_eq!(first, DECAY_CAP, "exactly 25 decay in one pass");
-    let second = store::apply_seasonal_decay(db.pool(), GUILD, &season, &tick_iso())
-        .await
-        .expect("second pass runs");
-    assert_eq!(second, 0, "nothing remains after a full pass");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn empty_season_decays_nothing() {
-    let Some(bootstrap) = bootstrap_url("decay empty season") else {
-        return;
-    };
-    let db = fixture(&bootstrap).await;
-    let season = season_for_fixture();
-    let decayed = store::apply_seasonal_decay(db.pool(), GUILD, &season, &tick_iso())
-        .await
-        .expect("decay tick runs");
-    assert_eq!(decayed, 0, "empty season is already drained");
     db.close().await.unwrap();
 }

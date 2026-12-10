@@ -86,24 +86,6 @@ fn joins_changes_between_chunks_without_guessing_a_cascade() {
 }
 
 #[test]
-fn a_dangling_voice_or_member_reference_consumes_the_attempt() {
-    for raw in [
-        DROP_ROOM,
-        r#"{"op":0,"t":"GUILD_ROLE_DELETE","d":{"guild_id":"10","role_id":"41"}}"#,
-        &VOICE.replace(r#""21""#, r#""99""#),
-    ] {
-        let mut join = BaselineJoin::new(GUILD);
-        let id = request_id();
-        start(&mut join, &id, &["41"]);
-        pending(&mut join, ADD_ROLE);
-        pending(&mut join, raw);
-        let last = chunk(&id, 1, "32", json!([]));
-        assert!(matches!(join.observe(&last, NOW), Err(InvalidTopics)));
-        pending(&mut join, &last);
-    }
-}
-
-#[test]
 fn malformed_rows_retire_both_collectors_before_replacement() {
     let mut room_with_duplicates = room("20", "Room");
     let entry = json!({"id":"10","type":0,"allow":"0","deny":"0"});

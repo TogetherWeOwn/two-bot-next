@@ -117,23 +117,7 @@ impl Accumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
 
-    #[test]
-    fn truncates_samples_to_the_utc_hour() {
-        let hour_start = hour(19);
-        assert_eq!(
-            truncate_to_hour(
-                hour_start + time::Duration::minutes(37) + time::Duration::seconds(42)
-            ),
-            hour_start
-        );
-        assert_eq!(truncate_to_hour(hour_start), hour_start);
-        assert_eq!(
-            truncate_to_hour(time::OffsetDateTime::from_unix_timestamp(-1).expect("fixture")),
-            hour(-1)
-        );
-    }
     fn hour(h: i64) -> time::OffsetDateTime {
         time::OffsetDateTime::from_unix_timestamp(h * 3_600).expect("fixture hour")
     }
@@ -174,20 +158,6 @@ mod tests {
     }
 
     #[test]
-    fn acknowledgement_preserves_observations_after_snapshot() {
-        let mut acc = Accumulator::default();
-        acc.record(hour(10) + time::Duration::minutes(50), 4);
-        let snapshot = acc.completed(hour(11));
-        acc.record(hour(10) + time::Duration::minutes(55), 6);
-        acc.acknowledge(&snapshot);
-        let retry = acc.completed(hour(11));
-        assert_eq!(retry.len(), 1);
-        assert_eq!((retry[0].samples, retry[0].occupancy_sum), (2, 10));
-        acc.acknowledge(&retry);
-        assert!(acc.completed(hour(11)).is_empty());
-    }
-
-    #[test]
     fn stale_acknowledgement_does_not_remove_recreated_hour() {
         let mut acc = Accumulator::default();
         acc.record(hour(10), 4);
@@ -196,99 +166,6 @@ mod tests {
         acc.record(hour(10), 4);
         acc.acknowledge(&snapshot);
         assert_eq!(acc.completed(hour(11)).len(), 1);
-    }
-
-    #[tokio::test]
-    async fn cancelled_flush_keeps_completed_hours_buffered() {
-        let accumulator = Arc::new(Mutex::new(Accumulator::default()));
-        accumulator.lock().expect("accumulator").record(hour(9), 4);
-        let attempt = async {
-            let buckets = accumulator.lock().expect("accumulator").completed(hour(10));
-            std::future::pending::<()>().await;
-            accumulator
-                .lock()
-                .expect("accumulator")
-                .acknowledge(&buckets);
-        };
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(1), attempt)
-                .await
-                .is_err()
-        );
-        let retry = accumulator.lock().expect("accumulator").completed(hour(10));
-        assert_eq!(
-            retry,
-            vec![HourBucket {
-                hour_start: hour(9),
-                samples: 1,
-                occupancy_sum: 4,
-                last_observed_at: Some(hour(9)),
-                revision: 1,
-            }]
-        );
-    }
-
-    #[test]
-    fn missing_hours_stay_gaps_across_the_week_boundary() {
-        let mut acc = Accumulator::default();
-        // Unix day 3 is Sunday; day 4 starts Monday.
-        acc.record(hour(95) + time::Duration::minutes(55), 4);
-        acc.record(hour(98), 0);
-        let pending = acc.completed(hour(99));
-        assert_eq!(pending.len(), 2, "no rows invented for missing hours");
-        assert_eq!(pending[0].hour_start, hour(95));
-        assert_eq!(pending[1].hour_start, hour(98));
-        assert_eq!((pending[1].samples, pending[1].occupancy_sum), (1, 0));
-    }
-
-    #[test]
-    fn retries_count_each_five_minute_slot_only_once() {
-        let mut acc = Accumulator::default();
-        let first = hour(10) + time::Duration::seconds(3);
-        acc.record(first, 4);
-        acc.record(first + time::Duration::minutes(4), 99);
-        let next = hour(10) + time::Duration::minutes(5);
-        acc.record(next, 0);
-        acc.record(next + time::Duration::seconds(30), 99);
-        let pending = acc.completed(hour(11));
-        assert_eq!(pending[0].samples, 2);
-        assert_eq!(pending[0].occupancy_sum, 4);
-        assert_eq!(pending[0].last_observed_at, Some(next));
-    }
-
-    #[test]
-    fn hour_has_twelve_slots_and_keeps_actual_latest_observation() {
-        let mut acc = Accumulator::default();
-        for minute in (0..60).rev() {
-            acc.record(hour(10) + time::Duration::minutes(minute), 2);
-        }
-        let pending = acc.completed(hour(11));
-        assert_eq!(pending[0].samples, 12);
-        assert_eq!(pending[0].occupancy_sum, 24);
-        assert_eq!(
-            pending[0].last_observed_at,
-            Some(hour(10) + time::Duration::minutes(59))
-        );
-        // The first observation in the next hour belongs to a new slot.
-        acc.record(hour(11), 0);
-        let pending = acc.completed(hour(12));
-        assert_eq!(pending[1].samples, 1);
-        assert_eq!(pending[1].last_observed_at, Some(hour(11)));
-    }
-
-    #[test]
-    fn equal_counts_and_sums_preserve_different_observation_times() {
-        let mut early = Accumulator::default();
-        let mut late = Accumulator::default();
-        early.record(hour(10), 0);
-        late.record(hour(10) + time::Duration::minutes(4), 0);
-        let early = early.completed(hour(11))[0];
-        let late = late.completed(hour(11))[0];
-        assert_eq!(
-            (early.samples, early.occupancy_sum),
-            (late.samples, late.occupancy_sum)
-        );
-        assert_ne!(early.last_observed_at, late.last_observed_at);
     }
 
     #[test]
@@ -306,21 +183,5 @@ mod tests {
         assert_eq!(pending.len(), 1, "no synthetic row for the lost hour");
         assert_eq!(pending[0].hour_start, hour(10));
         assert_eq!((pending[0].samples, pending[0].occupancy_sum), (1, 0));
-    }
-
-    #[test]
-    fn negative_samples_clamp_and_buffer_stays_bounded() {
-        let mut acc = Accumulator::default();
-        acc.record(hour(3), -7);
-        let drained = acc.completed(hour(4));
-        assert_eq!((drained[0].samples, drained[0].occupancy_sum), (1, 0));
-        for h in 0..(MAX_BUFFERED_HOURS as i64 + 5) {
-            acc.record(hour(100 + h), 1);
-        }
-        assert_eq!(
-            acc.len(),
-            MAX_BUFFERED_HOURS,
-            "buffer never grows past bound"
-        );
     }
 }

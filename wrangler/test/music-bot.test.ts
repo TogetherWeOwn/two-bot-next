@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { MUSIC_HOST } from "../src/music-bridge.ts";
 import { MusicBot } from "../src/music/bot.ts";
 import { sendCard, type CardUpdate } from "../src/music/card.ts";
+import emojis from "../src/music/emojis.json" with { type: "json" };
 
 const GUILD = "100000000000000001";
 const A = "200000000000000001";
@@ -18,9 +19,10 @@ function bot(session?: object, running = true, fence?: number, renewed = (epoch:
   const calls: string[] = [];
   const runtime = { running };
   const env = { MUSIC_BOT_TOKEN_1: "token-1", MUSIC_BOT_TOKEN_2: "token-2", GUILD_MUSIC: { getByName: (name: string) => ({
-    settings: async () => ({ accent: "state" }),
+    settings: async () => ({ accent: "cover", small_art: true }),
     renew: async (identity: number, epoch: number) => (calls.push(`renew ${name} ${identity} ${epoch}`), renewed(epoch)),
     release: async (identity: number, epoch: number) => { calls.push(`release ${name} ${identity} ${epoch}`); },
+    interruptResume: async () => {},
   }) } };
   const put = async (key: string | Record<string, unknown>, value?: unknown) => {
     for (const [k, v] of Object.entries(typeof key === "string" ? { [key]: value } : key)) values.set(k, v);
@@ -85,7 +87,7 @@ test("occupancy reads are scoped to the live launch and return no roster", async
   const { instance, values } = bot(SESSION);
   instance.env.MUSIC_CONTROL_HMAC = "11".repeat(32);
   instance.env.GUILD_MUSIC.getByName = () => ({ settings: async () => ({
-    stay_247: true, pause_when_empty: true, autoplay_mode: "radio", accent: "state",
+    stay_247: true, pause_when_empty: true, autoplay_mode: "radio", accent: "cover",
   }) }) as never;
   let calls = 0;
   instance.env.TWO_BOT = { fetch: async (request: Request) => {
@@ -409,16 +411,20 @@ test("a launch hands its container the complete NNTune configuration", async () 
 });
 
 test("only the chosen application inventory reaches a normal launch, with its guild accent", async () => {
-  const assets = { nt_play: { id: APP, animated: false } };
+  const [app, other] = Object.keys(emojis) as [keyof typeof emojis, keyof typeof emojis];
+  const assets = emojis[app];
   for (const qualification of [undefined, true] as const) {
     const fresh = bot(undefined, false, 3, (epoch) => epoch === 4);
     Object.assign(fresh.instance.env, {
-      MUSIC_BOT_APP_1: APP, MUSIC_BOT_APP_2: OTHER_APP,
-      MUSIC_PLACEHOLDER_IMAGE_URL: "https://example.com/art",
-      MUSIC_APPLICATION_EMOJIS: JSON.stringify({ [APP]: assets, [OTHER_APP]: { nt_stop: { id: OTHER_APP } } }),
+      MUSIC_BOT_APP_1: app, MUSIC_BOT_APP_2: other,
+      MUSIC_PLACEHOLDER_IMAGE_URL: "https://example.com/art", MUSIC_CONTROL_HMAC: "ab".repeat(32),
+      TWO_BOT: { fetch: async (request: Request) => {
+        assert.equal(new URL(request.url).pathname, "/internal/music/command");
+        return Response.json({ music: "1448076000000000001" });
+      } },
     });
     const guild = fresh.instance.env.GUILD_MUSIC.getByName(GUILD);
-    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "cover" }) }) as never;
+    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "cover", small_art: true }) }) as never;
     await fresh.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4, qualification });
     const vars = JSON.parse(fresh.calls[0]!).startOptions.envVars;
     if (qualification) {
@@ -427,18 +433,28 @@ test("only the chosen application inventory reaches a normal launch, with its gu
     }
     assert.deepEqual(JSON.parse(vars.MUSIC_CARD_EMOJIS), assets);
     assert.equal(vars.MUSIC_CARD_ACCENT, "cover");
+    assert.equal(vars.MUSIC_CARD_ART, "small");
+    assert.equal(vars.MUSIC_COMMAND_ID, "1448076000000000001");
     assert.match(vars.MUSIC_CARD_MARKER, /^[0-9a-f]{20}$/);
     const { key } = fresh.values.get("session") as { key: string };
-    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "state" }) }) as never;
-    assert.equal(await fresh.instance.heartbeat(4, key, true), "state");
+    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "off", small_art: false }) }) as never;
+    assert.deepEqual(await fresh.instance.heartbeat(4, key, true), { accent: "off", art: "large" });
   }
+});
+
+test("a launch whose /music command ID is unreadable still starts, without the ID", async () => {
+  const fresh = bot(undefined, false, 3, (epoch) => epoch === 4);
+  Object.assign(fresh.instance.env, { MUSIC_BOT_APP_1: Object.keys(emojis)[0], MUSIC_CONTROL_HMAC: "ab".repeat(32),
+    TWO_BOT: { fetch: async () => new Response(null, { status: 404 }) } });
+  await fresh.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4 });
+  assert.equal(JSON.parse(fresh.calls[0]!).startOptions.envVars.MUSIC_COMMAND_ID, undefined);
 });
 
 test("player launches publish and control cover, placeholder, and text-only cards", async (t) => {
   const placeholder = "https://example.com/placeholder.png";
   const invalid = "http://example.com/placeholder.png";
   const fixture = readFileSync(new URL("../../crates/music-core/tests/fixtures/card_playing.json", import.meta.url), "utf8");
-  const cover = JSON.parse(fixture).components[0].components[1].accessory.media.url as string;
+  const cover = JSON.parse(fixture).components[0].components[0].accessory.media.url as string;
   const message = "300000000000000001";
   const endpoint = `https://discord.com/api/v10/channels/${A}/messages`;
   const writes: { url: string; method: string | undefined; body: ReturnType<typeof JSON.parse> }[] = [];
@@ -456,7 +472,7 @@ test("player launches publish and control cover, placeholder, and text-only card
     instance.env.GUILD_MUSIC.getByName = (guild) => {
       assert.equal(guild, GUILD);
       return {
-        settings: async () => ({ accent: "cover" }),
+        settings: async () => ({ accent: "cover", small_art: true }),
         publishCard: async (identity: number, epoch: number, update: CardUpdate) => {
           assert.deepEqual([identity, epoch], [1, 3]);
           const response = await sendCard("token-1", A, update.create ? null : message, update, () => true);
@@ -470,6 +486,7 @@ test("player launches publish and control cover, placeholder, and text-only card
     assert.match(marker, /^[0-9a-f]{20}$/);
     assert.equal(vars.MUSIC_CARD_MARKER, marker);
     assert.equal(vars.MUSIC_CARD_ACCENT, "cover");
+    assert.equal(vars.MUSIC_CARD_ART, "small");
     assert.equal(vars.MUSIC_PLACEHOLDER_IMAGE_URL, setting === placeholder ? placeholder : undefined);
 
     const presses: unknown[] = [];
@@ -484,11 +501,10 @@ test("player launches publish and control cover, placeholder, and text-only card
       const { components } = JSON.parse(fixture.replaceAll("twm:k3v9q2m7x4c8b1n5z6w0:41:", `twm:${marker}:${revision}:`)
         .replace(`:${revision}:pause`, `:${revision}:${toggle}`));
       const parts = components[0].components;
-      if (artwork) parts[1].accessory.media.url = artwork;
-      else parts.splice(1, 1, ...parts[1].components);
+      if (artwork) parts[0].accessory.media.url = artwork;
+      else parts.splice(0, 1, ...parts[0].components);
       const rows = parts.filter((part: { type: number }) => part.type === 1);
       const ids = rows.map((row: { components: { custom_id: string }[] }) => row.components.map((button) => button.custom_id));
-      rows[0].components[1].label = toggle === "pause" ? "Pause" : "Play";
       const create = revision === 1;
       const response = await instance.publishCard(3, key, new Request("http://music.internal/card", {
         method: "POST", body: JSON.stringify({ marker, create, body: { components }, fallback: null }),
@@ -505,7 +521,7 @@ test("player launches publish and control cover, placeholder, and text-only card
       const sentRows = sent.filter((part: { type: number }) => part.type === 1);
       assert.deepEqual(sentRows.map((row: { components: { custom_id: string }[] }) =>
         row.components.map((button: { custom_id: string }) => button.custom_id)), ids);
-      return sentRows[0].components[1].custom_id as string;
+      return sentRows[0].components[2].custom_id as string;
     };
     const customId = await publish(1, "pause");
     const until = Date.now() + 10_000;

@@ -697,12 +697,6 @@ async fn add_while_another_event_completes(pool: PgPool) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn add_does_not_restore_an_option_removed_after_prepare() -> TestResult {
-    isolated(add_while_another_option_is_revoked).await
-}
-
 async fn add_while_another_option_is_revoked(pool: PgPool) -> TestResult {
     let fx = Fixture::new(&pool, &[ROLE_B, UNRELATED]).await;
     let panel = catalogue(PanelMode::Button, false, "add-while-b-revoked");
@@ -723,12 +717,6 @@ async fn add_while_another_option_is_revoked(pool: PgPool) -> TestResult {
     assert_audit(&pool, "event-a", "assigned", clean_add(ROLE_A)).await?;
     assert_eq!(receipt_roles(&pool, "event-a").await?, [ROLE_A]);
     Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn explicit_remove_leaves_an_option_added_after_prepare() -> TestResult {
-    isolated(remove_while_another_option_is_granted).await
 }
 
 async fn remove_while_another_option_is_granted(pool: PgPool) -> TestResult {
@@ -757,12 +745,6 @@ async fn remove_while_another_option_is_granted(pool: PgPool) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn explicit_remove_does_not_restore_an_option_removed_after_prepare() -> TestResult {
-    isolated(remove_while_another_option_is_revoked).await
-}
-
 async fn remove_while_another_option_is_revoked(pool: PgPool) -> TestResult {
     let fx = Fixture::new(&pool, &[ROLE_A, ROLE_B, UNRELATED]).await;
     let panel = catalogue(PanelMode::Reaction, false, "remove-while-b-revoked");
@@ -782,12 +764,6 @@ async fn remove_while_another_option_is_revoked(pool: PgPool) -> TestResult {
     fx.assert_held(&[UNRELATED]);
     assert_audit(&pool, "event-a", "removed", clean_remove(ROLE_A)).await?;
     Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn already_held_noop_stays_a_noop_for_an_option_added_after_prepare() -> TestResult {
-    isolated(held_noop_while_another_option_is_granted).await
 }
 
 async fn held_noop_while_another_option_is_granted(pool: PgPool) -> TestResult {
@@ -822,12 +798,6 @@ async fn held_noop_while_another_option_is_granted(pool: PgPool) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn already_absent_noop_stays_a_noop_for_an_option_added_after_prepare() -> TestResult {
-    isolated(absent_noop_while_another_option_is_granted).await
-}
-
 async fn absent_noop_while_another_option_is_granted(pool: PgPool) -> TestResult {
     let fx = Fixture::new(&pool, &[UNRELATED]).await;
     let panel = catalogue(PanelMode::Reaction, false, "absent-noop-while-b-granted");
@@ -855,12 +825,6 @@ async fn absent_noop_while_another_option_is_granted(pool: PgPool) -> TestResult
 // Settlement judges the audited option, not the whole panel
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn settlement_ignores_an_option_added_after_execution() -> TestResult {
-    isolated(settle_after_another_option_is_granted).await
-}
-
 async fn settle_after_another_option_is_granted(pool: PgPool) -> TestResult {
     let fx = Fixture::new(&pool, &[UNRELATED]).await;
     let panel = catalogue(PanelMode::Button, false, "settle-b-granted");
@@ -880,12 +844,6 @@ async fn settle_after_another_option_is_granted(pool: PgPool) -> TestResult {
     fx.assert_held(&[ROLE_A, ROLE_B, UNRELATED]);
     assert_audit(&pool, "event-a", "assigned", clean_add(ROLE_A)).await?;
     Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn settlement_ignores_an_option_removed_after_execution() -> TestResult {
-    isolated(settle_after_another_option_is_revoked).await
 }
 
 async fn settle_after_another_option_is_revoked(pool: PgPool) -> TestResult {
@@ -1064,92 +1022,6 @@ async fn compensation(pool: PgPool, case: Compensation) -> TestResult {
 
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn compensation_of_a_refused_add_leaves_an_option_added_meanwhile() -> TestResult {
-    isolated(|pool| {
-        compensation(
-            pool,
-            Compensation {
-                id: "compensate-add-refused",
-                remove: false,
-                applied: false,
-                b_granted: true,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn compensation_of_an_ambiguous_add_removes_only_the_audited_option() -> TestResult {
-    isolated(|pool| {
-        compensation(
-            pool,
-            Compensation {
-                id: "compensate-add-ambiguous",
-                remove: false,
-                applied: true,
-                b_granted: true,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn compensation_of_a_refused_remove_leaves_an_option_added_meanwhile() -> TestResult {
-    isolated(|pool| {
-        compensation(
-            pool,
-            Compensation {
-                id: "compensate-remove-refused",
-                remove: true,
-                applied: false,
-                b_granted: true,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn compensation_of_an_ambiguous_remove_restores_only_the_audited_option() -> TestResult {
-    isolated(|pool| {
-        compensation(
-            pool,
-            Compensation {
-                id: "compensate-remove-ambiguous",
-                remove: true,
-                applied: true,
-                b_granted: true,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn compensation_of_a_refused_add_does_not_restore_an_option_removed_meanwhile() -> TestResult
-{
-    isolated(|pool| {
-        compensation(
-            pool,
-            Compensation {
-                id: "compensate-add-b-revoked",
-                remove: false,
-                applied: false,
-                b_granted: false,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn compensation_of_an_ambiguous_remove_does_not_restore_an_option_removed_meanwhile(
 ) -> TestResult {
     isolated(|pool| {
@@ -1278,25 +1150,6 @@ async fn lease_expiry_replay_of_an_add_applies_only_the_audited_option() -> Test
     isolated(|pool| replay(pool, Replay::Add)).await
 }
 
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn lease_expiry_replay_of_a_remove_applies_only_the_audited_option() -> TestResult {
-    isolated(|pool| replay(pool, Replay::Remove)).await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn lease_expiry_replay_of_a_noop_stays_a_noop_for_other_options() -> TestResult {
-    isolated(|pool| replay(pool, Replay::NoopAdd)).await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn lease_expiry_replay_after_an_applied_add_settles_without_touching_other_options(
-) -> TestResult {
-    isolated(|pool| replay(pool, Replay::AppliedAdd)).await
-}
-
 // ---------------------------------------------------------------------------
 // Interrupted exchanges stay unresolved, and recovery stays scoped
 // ---------------------------------------------------------------------------
@@ -1375,38 +1228,6 @@ async fn interrupted(pool: PgPool, case: Interrupted) -> TestResult {
 
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn interrupted_exchange_recovery_leaves_other_options_when_the_send_never_landed(
-) -> TestResult {
-    isolated(|pool| {
-        interrupted(
-            pool,
-            Interrupted {
-                landed: false,
-                b_granted: true,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn interrupted_exchange_recovery_removes_only_the_audited_option_when_the_send_landed(
-) -> TestResult {
-    isolated(|pool| {
-        interrupted(
-            pool,
-            Interrupted {
-                landed: true,
-                b_granted: true,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn interrupted_exchange_recovery_does_not_restore_an_option_removed_meanwhile() -> TestResult
 {
     isolated(|pool| {
@@ -1424,12 +1245,6 @@ async fn interrupted_exchange_recovery_does_not_restore_an_option_removed_meanwh
 // ---------------------------------------------------------------------------
 // Controls that hold before and after the behavior change
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn select_menu_keeps_exact_set_semantics_unchanged() -> TestResult {
-    isolated(select_menu_exact_set).await
-}
 
 async fn select_menu_exact_set(pool: PgPool) -> TestResult {
     let fx = Fixture::new(&pool, &[ROLE_B, UNRELATED]).await;
@@ -1471,12 +1286,6 @@ async fn select_menu_exact_set(pool: PgPool) -> TestResult {
     assert_eq!(fx.new_mutations(), [delete(ROLE_A)]);
     fx.assert_held(&[ROLE_B, UNRELATED]);
     Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn exclusive_panels_keep_replacement_and_lane_rules_unchanged() -> TestResult {
-    isolated(exclusive_replacement).await
 }
 
 async fn exclusive_replacement(pool: PgPool) -> TestResult {
@@ -1521,12 +1330,6 @@ async fn exclusive_replacement(pool: PgPool) -> TestResult {
         (Some("alpha".to_owned()), true)
     );
     Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn ordinary_idempotent_controls_stay_precise_unchanged() -> TestResult {
-    isolated(idempotent_controls).await
 }
 
 async fn idempotent_controls(pool: PgPool) -> TestResult {

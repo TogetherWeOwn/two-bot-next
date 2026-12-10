@@ -3,7 +3,8 @@
 {join, status, at, body} with the Worker's answer raw, and the DAVE listener's result file.
 Passes (exit 0) only with exactly one receipt per join 1..N, every receipt measured, >=98%
 sent and heard on the same joins, zero 4017 and player ingress, and a listener that
-stayed without a 4017."""
+stayed without a 4017. With soak seconds as a third argument it also gates the sender's send cadence
+and the listener's arrival gaps (docs/music-voice-node-spike.md)."""
 import json
 import sys
 from pathlib import Path
@@ -14,10 +15,60 @@ COUNTERS = ("opus_frames_sent", "close_4017", "media_datagrams")
 STATUSES = {"000", "200", "401", "404", "409", "502", "503"}
 LISTENER_LIMIT = 1024
 MAX_LATENCY_MS = (1 << 64) - 1
+MAX_SOAK_SECONDS = 900
+# music-worker cadence.rs GAP_MS: both sides count gaps in these buckets, the last being "above 250".
+GAP_MS = [21, 25, 30, 40, 60, 100, 250]
 
 
 def count(value) -> bool:
     return type(value) is int and value >= 0
+
+
+def numbers(value):
+    """The numbers in a container's cadence summary, and the lists and objects of them; nothing else."""
+    if type(value) in (int, float) or isinstance(value, list) and all(type(n) in (int, float) for n in value):
+        return value
+    if isinstance(value, dict):
+        return {k: n for k, v in value.items() if (n := numbers(v)) is not None}
+    return None
+
+
+def gaps(hist) -> dict | None:
+    """A gap histogram in the GAP_MS buckets as numbers; a gap counts as over a bound when its bucket lies above it."""
+    if not isinstance(hist, dict) or hist.get("le_ms") != GAP_MS or not count(hist.get("max_us")) or hist["max_us"] > 10**12:
+        return None
+    n = hist.get("n")
+    if not isinstance(n, list) or len(n) != len(GAP_MS) + 1 or not all(count(c) for c in n):
+        return None
+    total, seen, p99 = sum(n), 0, None
+    for bound, c in zip([*GAP_MS, hist["max_us"] / 1000], n):
+        seen += c
+        if total and p99 is None and seen * 100 >= total * 99:
+            p99 = bound
+    return {"gaps": total, "over_40": sum(n[4:]), "over_100": sum(n[6:]), "over_250": n[7],
+            "max_ms": hist["max_us"] / 1000, "p99_ms": p99}
+
+
+def sender_soak(cadence, seconds: int) -> dict:
+    """The send cadence over a soak: no gap above 40 ms, p99 gap bucket at most 25 ms, no underrun, and at least
+    99% of the soak's frames sent (and of those the container itself expected)."""
+    counters = cadence.get("counters") if isinstance(cadence, dict) else None
+    gap = gaps(cadence.get("gap")) if isinstance(cadence, dict) else None
+    keys = ("frames_sent", "frames_expected", "underruns")
+    if gap is None or not isinstance(counters, dict) or not all(count(counters.get(k)) for k in keys):
+        return {"ok": False}
+    sent, wanted = counters["frames_sent"], seconds * 50
+    ok = (gap["over_40"] == 0 and gap["p99_ms"] is not None and gap["p99_ms"] <= 25 and counters["underruns"] == 0
+          and sent * 100 >= wanted * 99 and sent * 100 >= counters["frames_expected"] * 99)
+    return {**gap, **{k: counters[k] for k in keys}, "frames_wanted": wanted, "ok": ok}
+
+
+def listener_soak(listener: dict, sent: int) -> bool:
+    """A GitHub runner's network is noisy, so only a real outage fails: no gap above 250 ms, under 0.5% above
+    100 ms, and at least 98% of the sent frames heard."""
+    arrival, heard = listener.get("arrival"), listener.get("media_datagrams")
+    return (arrival is not None and arrival["gaps"] > 0 and arrival["over_250"] == 0
+            and arrival["over_100"] * 200 < arrival["gaps"] and heard is not None and heard * 100 >= sent * 98)
 
 
 def valid_ssrc(value) -> bool:
@@ -31,6 +82,18 @@ def strict(text) -> dict | None:
     except (ValueError, RecursionError):  # past the nesting limit is unmeasured, not a crash
         return None
     return value if isinstance(value, dict) else None
+
+
+def unmeasured(line: dict) -> dict:
+    """What an unmeasured join still says: the player's failure name (letters only) and its
+    cadence numbers, whenever the Worker's answer carries a receipt that parses."""
+    raw = line.get("body")
+    answer = strict(raw) if isinstance(raw, str) and len(raw.encode()) <= 4096 else None
+    body = strict(answer.get("receipt")) if answer else None
+    failure = body.get("failure") if body else None
+    return {"measured": False,
+            **({"failure": failure} if isinstance(failure, str) and failure.isalpha() and failure.isascii() and len(failure) <= 24 else {}),
+            **({"cadence": numbers(body.get("cadence"))} if body and isinstance(body.get("cadence"), dict) else {})}
 
 
 def receipt(line: dict) -> dict | None:
@@ -66,14 +129,16 @@ def heard(text: str, joins: int) -> tuple[dict, set[int] | None]:
     if (not count(total) or not isinstance(ssrcs, list) or not len(ssrcs) == total <= joins
             or not all(valid_ssrc(ssrc) for ssrc in ssrcs) or len(set(ssrcs)) != total):
         ssrcs = None
-    closes = value.get("close_4017")
+    closes, media = value.get("close_4017"), value.get("media_datagrams")
     return ({"ok": value.get("ok") if type(value.get("ok")) is bool else None,
              "close_4017": closes if count(closes) else None,
+             "media_datagrams": media if count(media) else None,
+             "arrival": gaps(value.get("arrival")),
              "joins_heard": total if ssrcs is not None else None},
             set(ssrcs) if ssrcs is not None else None)
 
 
-def verdict(lines: list, joins: int, listener: dict, heard_ssrcs: set[int] | None) -> dict:
+def verdict(lines: list, joins: int, listener: dict, heard_ssrcs: set[int] | None, soak: int = 0) -> dict:
     ids = [line.get("join") for line in lines]
     measured = [(line, r) for line in lines if (r := receipt(line)) is not None]
     player_ssrcs = [r["ssrc"] for _, r in measured if r["ssrc"] is not None]
@@ -96,14 +161,21 @@ def verdict(lines: list, joins: int, listener: dict, heard_ssrcs: set[int] | Non
     # Typed evidence per join; the raw bodies stay out of the log and summary.
     out["receipts"] = [{"join": line.get("join") if type(line.get("join")) is int else None,
                         "status": line.get("status") if line.get("status") in STATUSES else None,
-                        **({k: r[k] for k in ("self_deaf", *COUNTERS, "start_to_audio_ms")}
-                           if (r := receipt(line)) else {"measured": False})}
+                        **({**{k: r[k] for k in ("self_deaf", *COUNTERS, "start_to_audio_ms")}, "cadence": numbers(r.get("cadence"))}
+                           if (r := receipt(line)) else unmeasured(line))}
                        for line in lines]
     out["listener"] = listener
     stayed = listener["ok"] is True and listener["close_4017"] == 0
     out["pass"] = (out["every_join_once"] and out["unmeasured"] == 0
                    and out["close_4017"] == 0 and out["media_datagrams"] == 0
                    and stayed and matched is not None and matched * 50 >= joins * 49)
+    if soak:
+        # One join: the soak's own receipt is the sender's evidence.
+        cadence = measured[0][1].get("cadence") if len(measured) == 1 else None
+        sender = sender_soak(cadence, soak)
+        sent = sender.get("frames_sent", 0)
+        out["soak"] = {"seconds": soak, "sender": sender, "listener_ok": listener_soak(listener, sent)}
+        out["pass"] = out["pass"] and sender["ok"] and out["soak"]["listener_ok"]
     return out
 
 
@@ -136,9 +208,12 @@ if __name__ == "__main__":
         report = saturation(sys.argv[2], raw)
         print(json.dumps(report))
         sys.exit(0 if report["pass"] else 1)
-    joins = int(sys.argv[1]) if len(sys.argv) == 3 and sys.argv[1].isdigit() else 0
+    joins = int(sys.argv[1]) if len(sys.argv) in (3, 4) and sys.argv[1].isdigit() else 0
     if not 1 <= joins <= 50:
         sys.exit("joins must be 1 to 50")
+    soak = int(sys.argv[3]) if len(sys.argv) == 4 and sys.argv[3].isdigit() else 0
+    if len(sys.argv) == 4 and not (1 <= soak <= MAX_SOAK_SECONDS and joins == 1):
+        sys.exit("a soak is 1 to 900 seconds of one join")
     lines = [decode_json(line) for line in sys.stdin if line.strip()]
     try:
         with Path(sys.argv[2]).open("rb") as file:
@@ -146,6 +221,6 @@ if __name__ == "__main__":
         listener = data.decode("utf-8") if len(data) <= LISTENER_LIMIT else ""
     except (OSError, UnicodeDecodeError):
         listener = ""
-    summary = verdict([line if isinstance(line, dict) else {} for line in lines], joins, *heard(listener, joins))
+    summary = verdict([line if isinstance(line, dict) else {} for line in lines], joins, *heard(listener, joins), soak)
     print(json.dumps(summary))
     sys.exit(0 if summary["pass"] else 1)

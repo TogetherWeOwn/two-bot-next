@@ -232,6 +232,25 @@ class GhTests(unittest.TestCase):
                 code = deploy_id.main(argv)
         return code, out.getvalue(), calls
 
+    def test_a_github_5xx_is_retried_and_a_4xx_is_not(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if len(calls) < 3:
+                return subprocess.CompletedProcess(cmd, 1, "", "gh: Server Error (HTTP 500)")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        with patch.object(subprocess, "run", side_effect=fake_run), patch.object(deploy_id.time, "sleep"):
+            self.assertEqual(deploy_id._gh_api(["repos/o/r"]), {})
+        self.assertEqual(len(calls), 3)
+        calls.clear()
+        refused = subprocess.CompletedProcess([], 1, "", "gh: Not Found (HTTP 404)")
+        with patch.object(subprocess, "run", return_value=refused) as run, patch.object(deploy_id.time, "sleep"):
+            with self.assertRaises(deploy_id.DeployIdError):
+                deploy_id._gh_api(["repos/o/r"])
+        self.assertEqual(run.call_count, 1)
+
     def test_next_lists_pages_and_prints_the_env_line(self):
         page = [row("2026-10-21T08:00:00Z")]
         with patch.dict("os.environ", {"GITHUB_REPOSITORY": "owner/repo"}, clear=False):

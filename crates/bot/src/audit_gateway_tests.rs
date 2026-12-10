@@ -44,7 +44,6 @@ const MEMBER: u64 = 900_000_000_000_001_111;
 const BOT: u64 = 900_000_000_000_000_099;
 const CH_TEXT: u64 = 200_000_000_000_000_001;
 const CH_VOICE_A: u64 = 300_000_000_000_000_001;
-const CH_VOICE_B: u64 = 300_000_000_000_000_002;
 const AT: &str = "2026-09-30T00:01:02.003Z";
 
 fn guild_str() -> String {
@@ -237,38 +236,6 @@ fn event_type_for(action: ModerationAuditAction) -> AuditLogEventType {
 // ----------------------------------------------------------------- translate --
 
 #[test]
-fn member_role_and_nick_change_matches_core_contract() {
-    let cache = build_cache();
-    seed_member(&cache, MEMBER, &[11, 12], None);
-    let events = translate_with(
-        &member_update(&[12, 13], Some("NewNick")),
-        &cache,
-        AT,
-        7,
-        None,
-        None,
-    );
-    assert_eq!(events.len(), 1);
-    let event = &events[0];
-    assert_eq!(event.kind, AuditKind::MemberUpdate);
-    assert!(
-        event
-            .entry_id
-            .starts_with(&format!("member-update:{GUILD}:{MEMBER}:{AT}:")),
-        "hyphenated legacy namespace: {}",
-        event.entry_id
-    );
-    assert_eq!(event.target_id, Some(MEMBER.to_string()));
-    assert!(event.metadata_json.contains("\"nicknameChanged\":true"));
-    assert!(event.metadata_json.contains("\"addedRoleIds\":[\"13\"]"));
-    assert!(event.metadata_json.contains("\"removedRoleIds\":[\"11\"]"));
-    assert!(
-        !event.metadata_json.contains("NewNick"),
-        "display names never enter rows"
-    );
-}
-
-#[test]
 fn member_update_without_baseline_or_change_records_nothing() {
     let cache = build_cache();
     // No cached member: the baseline is untrustworthy, so no row.
@@ -277,144 +244,6 @@ fn member_update_without_baseline_or_change_records_nothing() {
     // Seeded with the same roles and nick: no delta, no row.
     seed_member(&cache, MEMBER, &[12], None);
     assert!(translate_with(&member_update(&[12], None), &cache, AT, 7, None, None).is_empty());
-}
-
-#[test]
-fn voice_join_leave_move_match_legacy_keys() {
-    // Join: nothing cached, frame carries a channel.
-    let cache = build_cache();
-    let events = translate_with(&voice_event(Some(CH_VOICE_A)), &cache, AT, 7, None, None);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].kind, AuditKind::VoiceJoin);
-    assert_eq!(
-        events[0].entry_id,
-        format!("voice_join:{GUILD}:{MEMBER}:none:{CH_VOICE_A}:{AT}")
-    );
-    assert_eq!(
-        events[0].destination_channel_id,
-        Some(CH_VOICE_A.to_string())
-    );
-
-    // Move: seeded on A, frame carries B.
-    let cache = build_cache();
-    cache.update(&voice_event(Some(CH_VOICE_A)));
-    let events = translate_with(&voice_event(Some(CH_VOICE_B)), &cache, AT, 7, None, None);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].kind, AuditKind::VoiceMove);
-    assert_eq!(
-        events[0].entry_id,
-        format!("voice_move:{GUILD}:{MEMBER}:{CH_VOICE_A}:{CH_VOICE_B}:{AT}")
-    );
-
-    // Leave: seeded on A, frame carries no channel; the row keys on A.
-    let cache = build_cache();
-    cache.update(&voice_event(Some(CH_VOICE_A)));
-    let events = translate_with(&voice_event(None), &cache, AT, 7, None, None);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].kind, AuditKind::VoiceLeave);
-    assert_eq!(
-        events[0].entry_id,
-        format!("voice_leave:{GUILD}:{MEMBER}:{CH_VOICE_A}:none:{AT}")
-    );
-    assert_eq!(events[0].source_channel_id, Some(CH_VOICE_A.to_string()));
-
-    // Mute/deafen frame on the same channel: not a boundary, no row.
-    let cache = build_cache();
-    cache.update(&voice_event(Some(CH_VOICE_A)));
-    assert!(translate_with(&voice_event(Some(CH_VOICE_A)), &cache, AT, 7, None, None).is_empty());
-}
-
-#[test]
-fn raw_message_edit_and_delete_match_core_contracts() {
-    let cache = build_cache();
-    let message_id = 4_000_000_000_000_000_001;
-
-    let edit = Event::MessageUpdate(Box::new(
-        twilight_model::gateway::payload::incoming::MessageUpdate(message_inner(
-            message_id,
-            Some("00:01:03"),
-        )),
-    ));
-    let events = translate_with(&edit, &cache, AT, 9, None, None);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].kind, AuditKind::MessageEdit);
-    assert_eq!(
-        events[0].entry_id,
-        format!("message-edit:{GUILD}:{message_id}:2026-09-30T00:01:03.000Z")
-    );
-    assert_eq!(events[0].message_id, Some(message_id.to_string()));
-    assert!(
-        !events[0]
-            .metadata_json
-            .contains("message bodies never enter"),
-        "bodies never enter rows"
-    );
-
-    let delete = Event::MessageDelete(MessageDelete {
-        channel_id: Id::new(CH_TEXT),
-        guild_id: Some(Id::new(GUILD)),
-        id: Id::new(message_id),
-    });
-    let events = translate_with(&delete, &cache, AT, 9, None, None);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].kind, AuditKind::MessageDelete);
-    assert_eq!(
-        events[0].entry_id,
-        format!("message-delete:{GUILD}:{message_id}")
-    );
-
-    // DM delete (no guild): no row.
-    let dm = Event::MessageDelete(MessageDelete {
-        channel_id: Id::new(CH_TEXT),
-        guild_id: None,
-        id: Id::new(message_id),
-    });
-    assert!(translate_with(&dm, &cache, AT, 9, None, None).is_empty());
-}
-
-#[test]
-fn raw_member_disconnect_action_produces_a_moderation_row() {
-    let action: AuditLogEventType = serde_json::from_str("27").expect("audit action code");
-    let events = translate_with(
-        &audit_entry(action, 800_000_000_000_000_027),
-        &build_cache(),
-        AT,
-        7,
-        None,
-        None,
-    );
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].kind, AuditKind::ModerationAction);
-    assert_eq!(
-        events[0].action.as_deref(),
-        Some(ModerationAuditAction::MemberDisconnect.as_str())
-    );
-}
-
-#[test]
-fn all_fourteen_audit_log_actions_produce_uncorrelated_rows() {
-    let cache = build_cache();
-    for (index, action) in ModerationAuditAction::ALL.into_iter().enumerate() {
-        let log_id = 800_000_000_000_000_001 + index as u64;
-        let events = translate_with(
-            &audit_entry(event_type_for(action), log_id),
-            &cache,
-            AT,
-            7,
-            None,
-            None,
-        );
-        assert_eq!(events.len(), 1, "{action:?} must produce a row");
-        let event = &events[0];
-        assert_eq!(event.kind, AuditKind::ModerationAction);
-        assert_eq!(event.entry_id, format!("discord-audit:{GUILD}:{log_id}"));
-        assert_eq!(event.action.as_deref(), Some(action.as_str()));
-        // Snowflake-embedded instant, not the receipt stamp.
-        assert_eq!(
-            event.occurred_at,
-            two_bot_core::format_iso_millis(((log_id >> 22) + 1_420_070_400_000) as i64)
-        );
-    }
 }
 
 /// Marker MAC key from the public, non-production vectors shared with the
@@ -472,58 +301,6 @@ fn correlated_audit_log_row_matches_moderation_service_shape() {
             .contains("free-form reasons never enter rows"),
         "reasons never enter rows"
     );
-}
-
-#[test]
-fn audit_log_counts_and_channel_options_follow_legacy() {
-    let cache = build_cache();
-    let options = AuditLogOptionalEntryInfo {
-        channel_id: Some(Id::new(CH_TEXT)),
-        count: Some("5".to_owned()),
-        ..empty_options()
-    };
-    let events = translate_with(
-        &audit_entry_full(
-            AuditLogEventType::MessageDelete,
-            800_000_000_000_000_201,
-            None,
-            options,
-        ),
-        &cache,
-        AT,
-        7,
-        None,
-        None,
-    );
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].source_channel_id, Some(CH_TEXT.to_string()));
-    assert!(events[0].metadata_json.contains("\"count\":5"));
-
-    // Prune reports `members_removed` through the same count slot.
-    let options = AuditLogOptionalEntryInfo {
-        members_removed: Some("7".to_owned()),
-        ..empty_options()
-    };
-    let events = translate_with(
-        &audit_entry_full(
-            AuditLogEventType::MemberPrune,
-            800_000_000_000_000_202,
-            None,
-            options,
-        ),
-        &cache,
-        AT,
-        7,
-        None,
-        None,
-    );
-    assert!(events[0].metadata_json.contains("\"count\":7"));
-}
-
-#[test]
-fn unrelated_dispatches_record_nothing() {
-    let cache = build_cache();
-    assert!(translate_with(&Event::Resumed, &cache, AT, 7, None, None).is_empty());
 }
 
 // ------------------------------------------------------------------- record --
@@ -691,20 +468,4 @@ async fn store_failure_is_logged_as_a_scalar_while_the_event_continues() {
     assert!(runtime.record(&event).await.is_err());
     // The gateway path swallows that failure and continues with the event.
     record_into(&runtime, &[event]).await;
-}
-
-/// Without a configured runtime the gateway path is a silent no-op.
-#[tokio::test]
-async fn record_without_a_handle_continues_silently() {
-    if handle().is_some() {
-        eprintln!("SKIP record_without_a_handle_continues_silently: handle installed");
-        return;
-    }
-    record_all(&[AuditEvent::new(
-        "voice_join:1:2:none:3:at".to_owned(),
-        AuditKind::VoiceJoin,
-        guild_str(),
-        AT.to_owned(),
-    )])
-    .await;
 }

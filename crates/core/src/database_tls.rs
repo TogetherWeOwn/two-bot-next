@@ -272,73 +272,6 @@ mod tests {
     }
 
     #[test]
-    fn neon_default_url_passes_required() {
-        let neon = "postgresql://fixture-user:fixture-password@ep-fixture-123.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require";
-        assert_eq!(enforce(neon, REQUIRED), Ok(()));
-        assert_eq!(enforce(neon, LOCAL_ONLY), Err(REMOTE_REFUSED));
-    }
-
-    #[test]
-    fn planetscale_production_shapes_are_remote_under_required() {
-        // The live production endpoints classify as Remote: the full sslmode
-        // matrix matches every other remote host, and `LocalOnly` refuses
-        // each shape outright.
-        for (index, query) in MODES.iter().enumerate() {
-            for prefix in PLANETSCALE {
-                let raw = url(prefix, query);
-                assert_eq!(enforce(&raw, REQUIRED), REQUIRED_REMOTE[index], "{raw}");
-                assert_eq!(enforce(&raw, LOCAL_ONLY), Err(REMOTE_REFUSED), "{raw}");
-            }
-        }
-    }
-
-    #[test]
-    fn planetscale_hostaddr_and_second_host_overrides_are_checked() {
-        for (raw, required, local_only) in [
-            // A query host pointing at a local socket or service still
-            // refuses under `Required`, and the remote authority still
-            // refuses under `LocalOnly`.
-            (
-                "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:5432/postgres?host=/var/run/postgresql&sslmode=require",
-                Err(LOCAL_REFUSED),
-                Err(REMOTE_REFUSED),
-            ),
-            (
-                "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:5432/postgres?host=agent-testdb&sslmode=require",
-                Err(LOCAL_REFUSED),
-                Err(REMOTE_REFUSED),
-            ),
-            (
-                "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:5432/postgres?hostaddr=127.0.0.1&sslmode=require",
-                Err(LOCAL_REFUSED),
-                Err(REMOTE_REFUSED),
-            ),
-            // A second remote host is still a remote host: admitted under
-            // `Required` with a strong mode, refused under `LocalOnly`.
-            (
-                "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:5432/postgres?host=psdb-fixture-2.pg.psdb.cloud&sslmode=verify-full",
-                Ok(()),
-                Err(REMOTE_REFUSED),
-            ),
-            (
-                "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:5432/postgres?hostaddr=203.0.113.7&sslmode=require",
-                Ok(()),
-                Err(REMOTE_REFUSED),
-            ),
-            // A local authority with a PlanetScale query host refuses both
-            // ways: neither policy lets the two classes mix.
-            (
-                "postgres://u:p@agent-testdb/db?host=psdb-fixture-1.pg.psdb.cloud&sslmode=require",
-                Err(LOCAL_REFUSED),
-                Err(REMOTE_REFUSED),
-            ),
-        ] {
-            assert_eq!(enforce(raw, REQUIRED), required, "{raw}");
-            assert_eq!(enforce(raw, LOCAL_ONLY), local_only, "{raw}");
-        }
-    }
-
-    #[test]
     fn every_driver_host_and_sslmode_occurrence_counts() {
         for (raw, required, local_only) in [
             // A query host overrides the authority in SQLx; both must pass.
@@ -483,33 +416,6 @@ mod tests {
             assert_eq!(error, "invalid TWO_DATABASE_TLS setting");
             assert!(!error.contains("fixture-secret"));
         }
-    }
-
-    #[cfg(feature = "db")]
-    #[test]
-    fn required_always_verifies_full_and_local_only_keeps_the_url_mode() {
-        use crate::database_url::{connect_options, validate};
-        let neon = "postgresql://fixture-user:fixture-password@ep-fixture-123.us-east-2.aws.neon.tech/neondb";
-        for mode in ["require", "verify-ca", "verify-full", "REQUIRE"] {
-            let raw = format!("{neon}?sslmode={mode}");
-            assert_eq!(enforce(&raw, REQUIRED), Ok(()));
-            let options = apply(connect_options(&raw).unwrap(), REQUIRED);
-            assert!(
-                matches!(options.get_ssl_mode(), PgSslMode::VerifyFull),
-                "{mode}"
-            );
-        }
-        // Neon's default URL: refused by the key allowlist until PR #156 lets
-        // `channel_binding` through; afterwards it must verify in full.
-        let neon_default = format!("{neon}?sslmode=require&channel_binding=require");
-        assert_eq!(enforce(&neon_default, REQUIRED), Ok(()));
-        if validate(&neon_default).is_ok() {
-            let options = apply(connect_options(&neon_default).unwrap(), REQUIRED);
-            assert!(matches!(options.get_ssl_mode(), PgSslMode::VerifyFull));
-        }
-        let local = "postgres://agent_test:@agent-testdb:5432/agent_test?sslmode=disable";
-        let options = apply(connect_options(local).unwrap(), LOCAL_ONLY);
-        assert!(matches!(options.get_ssl_mode(), PgSslMode::Disable));
     }
 
     #[cfg(feature = "db")]

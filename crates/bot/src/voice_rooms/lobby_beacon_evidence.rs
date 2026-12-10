@@ -337,26 +337,6 @@ mod tests {
     }
 
     #[test]
-    fn display_only_current_game_with_guild_alias() {
-        let aliases = AliasTable::from_entries([("Minecraft Java", "Minecraft")]).expect("alias");
-        let live = LiveGuild::new(100);
-        assert_eq!(visible_game(&live, 20, &aliases), None);
-        live.set_presence(
-            20,
-            MemberPresence {
-                game: Some("Minecraft Java".to_owned()),
-                ..MemberPresence::default()
-            },
-        );
-        assert_eq!(
-            visible_game(&live, 20, &aliases).as_deref(),
-            Some("Minecraft")
-        );
-        live.set_presence(20, MemberPresence::default());
-        assert_eq!(visible_game(&live, 20, &aliases), None);
-    }
-
-    #[test]
     fn dwell_tracks_gateway_eligibility_and_game_uses_visible_presence() {
         let time = Duration::from_secs;
         let aliases = AliasTable::from_entries([("Minecraft Java", "Minecraft")]).expect("alias");

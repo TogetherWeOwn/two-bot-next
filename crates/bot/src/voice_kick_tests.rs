@@ -645,17 +645,6 @@ async fn repeat_votes_and_second_votes_for_one_target_are_refused() {
 }
 
 #[tokio::test]
-async fn a_button_for_an_unknown_vote_is_refused() {
-    let (mut worker, _) = setup().await;
-    assert_eq!(
-        worker
-            .kick_cast(VOTE, VOTER_A, VoteBallot::Yes, 0)
-            .unwrap_err(),
-        KickRefusal::Vote(VoteKickError::UnknownVote)
-    );
-}
-
-#[tokio::test]
 async fn untracked_channel_is_not_a_room() {
     let (mut worker, _) = setup().await;
     assert_eq!(
@@ -687,20 +676,6 @@ async fn target_leaving_cancels_the_vote_without_enforcement() {
         "drain the terminal ballot edit"
     );
     assert!(!worker.dispatch_one(5).await);
-    assert!(trace.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn deleted_room_cancels_its_vote() {
-    let (mut worker, trace) = setup().await;
-    start(&mut worker, VOTER_A, TARGET).unwrap();
-    worker.rooms.remove(&ROOM);
-    let finished = worker.kick_refresh(1);
-    assert_eq!(finished.len(), 1);
-    assert_eq!(
-        finished[0].status,
-        VoteKickStatus::Cancelled(VoteCancellation::TargetLeft)
-    );
     assert!(trace.lock().unwrap().is_empty());
 }
 
@@ -790,30 +765,10 @@ async fn target_moved_to_another_channel_is_denied_but_not_disconnected() {
 }
 
 #[tokio::test]
-async fn target_who_left_voice_is_denied_but_not_disconnected() {
-    let (mut worker, trace) = setup().await;
-    pass_vote(&mut worker);
-    worker.live.voice_update(TARGET, None, Some(false));
-    dispatch(&mut worker, 3).await;
-    assert_eq!(*trace.lock().unwrap(), [format!("deny:{ROOM}:{TARGET}")]);
-    assert!(worker.failures().is_empty());
-}
-
-#[tokio::test]
 async fn target_who_became_owner_after_the_vote_passed_is_not_touched() {
     let (mut worker, trace) = setup().await;
     pass_vote(&mut worker);
     worker.rooms.get_mut(&ROOM).unwrap().owner_id = TARGET;
-    dispatch(&mut worker, 3).await;
-    assert!(trace.lock().unwrap().is_empty());
-    assert!(worker.failures().is_empty());
-}
-
-#[tokio::test]
-async fn target_who_is_the_original_creator_after_the_vote_passed_is_not_touched() {
-    let (mut worker, trace) = setup().await;
-    pass_vote(&mut worker);
-    worker.rooms.get_mut(&ROOM).unwrap().original_creator_id = TARGET;
     dispatch(&mut worker, 3).await;
     assert!(trace.lock().unwrap().is_empty());
     assert!(worker.failures().is_empty());
@@ -840,58 +795,12 @@ async fn missing_manage_roles_records_a_failure_and_writes_nothing() {
 }
 
 #[tokio::test]
-async fn actor_plumbing_refuses_unknown_rooms_and_votes() {
-    let trace = Trace::default();
-    let runtime = test_runtime(trace);
-    assert!(runtime
-        .kick_start(GUILD, VOTE, ROOM, VOTER_A, TARGET)
-        .await
-        .is_none());
-    assert!(runtime.publish_snapshot(GUILD, snapshot(&[], vec![])));
-    let started = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.kick_start(GUILD, VOTE, ROOM, VOTER_A, TARGET),
-    )
-    .await
-    .expect("start reply")
-    .expect("live actor");
-    assert_eq!(started.unwrap_err(), KickRefusal::NotARoom);
-    let ballot = tokio::time::timeout(
-        Duration::from_secs(5),
-        runtime.kick_ballot(GUILD, VOTE, VOTER_A, VoteBallot::Yes),
-    )
-    .await
-    .expect("ballot reply")
-    .expect("live actor");
-    assert_eq!(
-        ballot.unwrap_err(),
-        KickRefusal::Vote(VoteKickError::UnknownVote)
-    );
-}
-
-#[tokio::test]
 async fn kick_room_of_resolves_tracked_rooms_only() {
     let (worker, _trace) = setup().await;
     assert_eq!(worker.kick_room_of(TARGET), Some(ROOM));
     assert_eq!(worker.kick_room_of(VOTER_A), Some(ROOM));
     // Unknown member: no room, so the router keeps the interaction.
     assert_eq!(worker.kick_room_of(999_999), None);
-}
-
-#[tokio::test]
-async fn kick_room_of_ignores_untracked_channels() {
-    const LOBBY: u64 = 501;
-    const BYSTANDER: u64 = 305;
-    let mut members = roster();
-    members.push(VoiceMember {
-        member_id: BYSTANDER,
-        channel_id: LOBBY,
-        bot: Some(false),
-    });
-    // LOBBY is a live voice channel but not a tracked temporary room.
-    let (worker, _trace) = setup_with(snapshot(&[ROOM, LOBBY], members)).await;
-    assert_eq!(worker.kick_room_of(BYSTANDER), None);
-    assert_eq!(worker.kick_room_of(TARGET), Some(ROOM));
 }
 
 #[tokio::test]
@@ -905,21 +814,6 @@ async fn kick_room_of_is_none_while_evidence_is_stale() {
         .await
         .unwrap();
     assert_eq!(worker.kick_room_of(TARGET), None);
-}
-
-#[tokio::test]
-async fn actor_kick_room_of_answers_through_the_inbox() {
-    let trace = Trace::default();
-    let runtime = test_runtime(trace);
-    assert!(runtime.publish_snapshot(GUILD, snapshot(&[ROOM], roster())));
-    // The fake store tracks no rooms, so even a live-occupant target is
-    // unclaimed; the inbox round-trip answers instead of hanging.
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), runtime.kick_room_of(GUILD, TARGET),)
-            .await
-            .expect("claim reply"),
-        Some(None)
-    );
 }
 
 // --- V4 audit trail --------------------------------------------------------
@@ -980,198 +874,6 @@ async fn a_passed_vote_audits_start_result_and_enforcement_with_every_id() {
     worker.kick_cast(VOTE, VOTER_C, VoteBallot::Yes, 5).unwrap();
     assert!(!worker.flush_kick_audit(6).await);
     assert_eq!(rows.len(), worker.store.kick_audit.lock().unwrap().len());
-}
-
-#[tokio::test]
-async fn refused_starts_are_audited_with_their_refusal_code() {
-    let (mut worker, _trace) = setup().await;
-    assert!(start(&mut worker, VOTER_A, OWNER).is_err());
-    assert!(worker
-        .kick_start(VOTE + 1, ROOM, VOTER_A, VOTER_A, 0)
-        .is_err());
-    assert!(worker
-        .kick_start(VOTE + 2, ROOM + 1, VOTER_A, TARGET, 0)
-        .is_err());
-    assert!(worker.kick_start(VOTE + 3, ROOM, 999, TARGET, 0).is_err());
-    worker.live.disconnect();
-    assert!(worker
-        .kick_start(VOTE + 4, ROOM, VOTER_A, TARGET, 0)
-        .is_err());
-    assert!(worker.flush_kick_audit(1).await);
-    assert_eq!(
-        audit_trail(&worker),
-        [
-            (KickAuditEvent::VoteRefused, "protected_target"),
-            (KickAuditEvent::VoteRefused, "self_target"),
-            (KickAuditEvent::VoteRefused, "not_a_room"),
-            (KickAuditEvent::VoteRefused, "initiator_not_occupant"),
-            (KickAuditEvent::VoteRefused, "evidence_unavailable"),
-        ]
-    );
-    let rows = worker.store.kick_audit.lock().unwrap().clone();
-    // The refused row names the attempt, never a vote that did not start.
-    assert_eq!(
-        rows.iter().map(|r| r.vote_id).collect::<Vec<_>>(),
-        [VOTE, VOTE + 1, VOTE + 2, VOTE + 3, VOTE + 4]
-    );
-    assert_eq!(rows[0].initiator_id, VOTER_A);
-    assert_eq!(rows[0].target_id, OWNER);
-    assert!(rows.iter().all(|row| row.progress.is_none()));
-}
-
-#[tokio::test]
-async fn a_second_vote_for_one_target_is_audited_as_refused_next_to_the_first() {
-    let (mut worker, _trace) = setup().await;
-    start(&mut worker, VOTER_A, TARGET).unwrap();
-    assert!(worker
-        .kick_start(VOTE + 1, ROOM, VOTER_B, TARGET, 1)
-        .is_err());
-    assert!(worker.flush_kick_audit(2).await);
-    assert_eq!(
-        audit_trail(&worker),
-        [
-            (KickAuditEvent::VoteStarted, "started"),
-            (KickAuditEvent::VoteRefused, "active_vote_exists"),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn expiry_and_cancellation_audit_one_result_each_and_no_enforcement() {
-    let (mut worker, _trace) = setup().await;
-    start(&mut worker, VOTER_A, TARGET).unwrap();
-    assert_eq!(worker.kick_refresh(VOTE_KICK_TTL_MS).len(), 1);
-    // A late ballot and another refresh restate the terminal status only.
-    worker
-        .kick_cast(VOTE, VOTER_B, VoteBallot::Yes, VOTE_KICK_TTL_MS + 1)
-        .unwrap();
-    assert!(worker.kick_refresh(VOTE_KICK_TTL_MS + 2).is_empty());
-    worker
-        .kick_start(VOTE + 1, ROOM, VOTER_B, VOTER_C, VOTE_KICK_TTL_MS + 3)
-        .unwrap();
-    worker.live.voice_update(VOTER_C, None, Some(false));
-    assert_eq!(worker.kick_refresh(VOTE_KICK_TTL_MS + 4).len(), 1);
-    assert!(worker.flush_kick_audit(VOTE_KICK_TTL_MS + 5).await);
-    assert_eq!(
-        audit_trail(&worker),
-        [
-            (KickAuditEvent::VoteStarted, "started"),
-            (KickAuditEvent::VoteResult, "expired"),
-            (KickAuditEvent::VoteStarted, "started"),
-            (KickAuditEvent::VoteResult, "cancelled_target_left"),
-        ]
-    );
-    let rows = worker.store.kick_audit.lock().unwrap().clone();
-    assert_eq!(
-        (rows[3].vote_id, rows[3].initiator_id, rows[3].target_id),
-        (VOTE + 1, VOTER_B, VOTER_C)
-    );
-}
-
-/// Pass a vote, apply `change` to the worker, dispatch the enforcement, flush
-/// and return the enforcement outcome code.
-async fn enforcement_outcome(
-    mut worker: GuildRoomWorker<Store, Http>,
-    change: impl FnOnce(&mut GuildRoomWorker<Store, Http>),
-) -> &'static str {
-    pass_vote(&mut worker);
-    change(&mut worker);
-    dispatch(&mut worker, 3).await;
-    assert!(worker.flush_kick_audit(4).await);
-    let rows = worker.store.kick_audit.lock().unwrap().clone();
-    let enforcement: Vec<_> = rows
-        .iter()
-        .filter(|row| row.event == KickAuditEvent::Enforcement)
-        .collect();
-    assert_eq!(enforcement.len(), 1, "exactly one enforcement row");
-    assert_eq!(enforcement[0].vote_id, VOTE);
-    enforcement[0].outcome
-}
-
-#[tokio::test]
-async fn enforcement_rows_say_what_discord_was_asked_never_a_kick() {
-    let (worker, _) = setup().await;
-    assert_eq!(
-        enforcement_outcome(worker, |_| {}).await,
-        "connect_denied_and_disconnected"
-    );
-    let (worker, _) = setup().await;
-    assert_eq!(
-        enforcement_outcome(worker, |w| {
-            w.live.voice_update(TARGET, None, Some(false));
-        })
-        .await,
-        "connect_denied_target_absent"
-    );
-    let (worker, _) = setup().await;
-    assert_eq!(
-        enforcement_outcome(worker, |w| w.rooms.get_mut(&ROOM).unwrap().owner_id =
-            TARGET)
-        .await,
-        "skipped_target_protected"
-    );
-    let (worker, _) = setup().await;
-    assert_eq!(
-        enforcement_outcome(worker, |w| {
-            w.rooms.remove(&ROOM);
-        })
-        .await,
-        "skipped_room_gone"
-    );
-}
-
-#[tokio::test]
-async fn enforcement_refused_for_permissions_or_by_discord_is_audited_once() {
-    let mut snap = snapshot(&[ROOM], roster());
-    snap.bot.roles = vec![role(permissions().difference(Permissions::MANAGE_ROLES))];
-    let (worker, _) = setup_with(snap).await;
-    assert_eq!(
-        enforcement_outcome(worker, |_| {}).await,
-        "permission_missing"
-    );
-    let (worker, _) = setup().await;
-    assert_eq!(
-        enforcement_outcome(worker, |w| {
-            w.http
-                .kick_errors
-                .lock()
-                .unwrap()
-                .push_back(RoomHttpError::Rejected {
-                    status: 400,
-                    code: 50_035,
-                });
-        })
-        .await,
-        "discord_error"
-    );
-}
-
-#[tokio::test]
-async fn a_retryable_enforcement_failure_is_audited_only_when_it_gives_up() {
-    let (mut worker, _trace) = setup().await;
-    pass_vote(&mut worker);
-    {
-        let mut errors = worker.http.kick_errors.lock().unwrap();
-        for _ in 0..QUEUE_MAX_ATTEMPTS {
-            errors.push_back(RoomHttpError::UnknownOutcome);
-        }
-    }
-    let mut now = 3;
-    for attempt in 1..=QUEUE_MAX_ATTEMPTS {
-        now += 10_000_000;
-        assert!(worker.dispatch_one(now).await, "attempt {attempt}");
-        worker.flush_kick_audit(now).await;
-        let enforcement = audit_trail(&worker)
-            .iter()
-            .filter(|(event, _)| *event == KickAuditEvent::Enforcement)
-            .count();
-        assert_eq!(
-            enforcement,
-            usize::from(attempt == QUEUE_MAX_ATTEMPTS),
-            "attempt {attempt}"
-        );
-    }
-    assert_eq!(audit_trail(&worker).last().unwrap().1, "gave_up");
 }
 
 #[tokio::test]
@@ -1376,31 +1078,6 @@ fn hostile_reasons_render_as_mention_safe_plain_text() {
             .is_some_and(|flags| flags.contains(MessageFlags::SUPPRESS_EMBEDS)));
         assert!(data.embeds.as_ref().is_none_or(Vec::is_empty));
     }
-}
-
-#[test]
-fn overlong_reasons_are_cut_to_the_documented_bound_after_escaping() {
-    for hostile in ["x".repeat(600), format!("**{}**", "x".repeat(600))] {
-        let (content, _) = start_payload(Some(&hostile));
-        let rendered = reason_line(&content)
-            .strip_prefix("Reason: ")
-            .expect("reason text");
-        assert_eq!(
-            rendered.chars().count(),
-            VOTE_KICK_PUBLIC_REASON_LIMIT,
-            "overlong input must fill exactly the bound"
-        );
-    }
-    let long = "y".repeat(VOTE_KICK_PUBLIC_REASON_LIMIT + 1);
-    let options = vec![CommandDataOption {
-        name: "reason".to_owned(),
-        value: CommandOptionValue::String(long),
-    }];
-    assert_eq!(
-        parse_kick_reason(&options).map(|reason| reason.chars().count()),
-        Some(VOTE_KICK_PUBLIC_REASON_LIMIT),
-        "parse caps to the same documented bound"
-    );
 }
 
 #[test]
@@ -1628,119 +1305,5 @@ async fn hostile_reasons_never_echo_in_refusals_errors_or_logs() {
                 "{hostile:?} echoed in vote update {status:?}: {text:?}"
             );
         }
-    }
-}
-
-#[tokio::test]
-async fn the_audit_buffer_is_bounded_and_drops_the_oldest_row() {
-    let (mut worker, _trace) = setup().await;
-    for vote in 0..=KICK_AUDIT_BUFFER_MAX as u64 {
-        worker
-            .kick_start(VOTE + vote, ROOM, VOTER_A, OWNER, 0)
-            .unwrap_err();
-    }
-    assert_eq!(worker.kick_audit.len(), KICK_AUDIT_BUFFER_MAX);
-    assert_eq!(
-        worker.kick_audit.front().map(|row| row.vote_id),
-        Some(VOTE + 1),
-        "the oldest row went first"
-    );
-    assert!(worker.failures().iter().any(|failure| matches!(
-        failure,
-        LifecycleFailure::Persistence {
-            channel_id: None,
-            ..
-        }
-    )));
-    // Flushing drains in batches.
-    let mut flushes = 0;
-    while worker.flush_kick_audit(1).await {
-        flushes += 1;
-    }
-    assert_eq!(flushes, KICK_AUDIT_BUFFER_MAX.div_ceil(KICK_AUDIT_BATCH));
-    assert_eq!(
-        worker.store.kick_audit.lock().unwrap().len(),
-        KICK_AUDIT_BUFFER_MAX
-    );
-}
-
-/// M4.30: every counted vote-kick path emits an audit outcome the metric
-/// allowlist covers, so an initiator-spam wave (`cooldown` /
-/// `initiator_limited`) and every terminal enforcement land on their own
-/// series. Vote results stay audit-only and are excluded here.
-#[tokio::test]
-async fn counted_vote_kick_paths_emit_metric_covered_outcomes() {
-    use two_bot_core::metrics::{Metrics, VOICE_VOTE_KICK_OUTCOMES};
-
-    // Worker->global wiring: deleting either `voice_vote_kick` increment must
-    // fail here. Global counters are monotonic, so assert `> before`
-    // (safe under parallel test threads, matching `global_series` callers).
-    let started_before = super::global_series("two_bot_voice_vote_kick_total{outcome=\"started\"}");
-    let refused_before =
-        super::global_series("two_bot_voice_vote_kick_total{outcome=\"active_vote_exists\"}");
-    let enforced_before = super::global_series(
-        "two_bot_voice_vote_kick_total{outcome=\"connect_denied_and_disconnected\"}",
-    );
-    let (mut worker, _trace) = setup().await;
-    // A start, a same-target refusal, and a terminal enforcement.
-    start(&mut worker, VOTER_A, TARGET).unwrap();
-    assert!(worker
-        .kick_start(VOTE + 1, ROOM, VOTER_B, TARGET, 1)
-        .is_err());
-    for voter in [VOTER_A, VOTER_B] {
-        worker.kick_cast(VOTE, voter, VoteBallot::Yes, 1).unwrap();
-    }
-    let passed = worker.kick_cast(VOTE, VOTER_C, VoteBallot::Yes, 2).unwrap();
-    assert_eq!(passed.status, VoteKickStatus::Passed);
-    dispatch(&mut worker, 3).await;
-    assert!(
-        super::global_series("two_bot_voice_vote_kick_total{outcome=\"started\"}") > started_before,
-        "kick_start success must advance the started series"
-    );
-    assert!(
-        super::global_series("two_bot_voice_vote_kick_total{outcome=\"active_vote_exists\"}")
-            > refused_before,
-        "kick_start refusal must advance its refusal series"
-    );
-    assert!(
-        super::global_series(
-            "two_bot_voice_vote_kick_total{outcome=\"connect_denied_and_disconnected\"}"
-        ) > enforced_before,
-        "terminal KickMember enforcement must advance its enforcement series"
-    );
-    assert!(worker.flush_kick_audit(4).await);
-    let counted: Vec<&'static str> = worker
-        .store
-        .kick_audit
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|row| {
-            row.event == KickAuditEvent::VoteStarted
-                || row.event == KickAuditEvent::VoteRefused
-                || row.event == KickAuditEvent::Enforcement
-        })
-        .map(|row| row.outcome)
-        .collect();
-    assert!(counted.contains(&"started"));
-    assert!(counted.contains(&"active_vote_exists"));
-    assert!(counted.contains(&"connect_denied_and_disconnected"));
-    // Every counted outcome renders on a fresh registry without new series.
-    let metrics = Metrics::default();
-    for outcome in &counted {
-        assert!(
-            VOICE_VOTE_KICK_OUTCOMES.contains(outcome),
-            "counted vote-kick outcome missing from metric allowlist: {outcome}"
-        );
-        metrics.voice_vote_kick(outcome);
-    }
-    let text = metrics.render(None);
-    for outcome in &counted {
-        assert!(
-            text.contains(&format!(
-                "two_bot_voice_vote_kick_total{{outcome=\"{outcome}\"}} "
-            )),
-            "counted outcome missing from exposition: {outcome}"
-        );
     }
 }

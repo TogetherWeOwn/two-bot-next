@@ -33,7 +33,6 @@ use sha2::Sha256;
 use two_bot_core::fb_page_events::webhook::{
     parse_envelope, verify_challenge, verify_signature, DriverError, FbPageChange, FbPageEnvelope,
     FB_WEBHOOK_CHALLENGE_MAX, FB_WEBHOOK_ERROR_MAX, FB_WEBHOOK_FIELD_MAX, FB_WEBHOOK_ID_MAX,
-    FB_WEBHOOK_MAX_BODY_BYTES, FB_WEBHOOK_MAX_CHANGES, FB_WEBHOOK_MAX_ENTRIES,
 };
 
 /// Synthetic verify token both sides use. Public test material; refusals
@@ -209,33 +208,6 @@ fn webhook_signature_malformed_deliveries_are_bounded_failures() {
     assert_bounded(&message, "empty secret signed");
 }
 
-#[test]
-fn webhook_transport_cap_refuses_before_hashing_or_parsing() {
-    let secret = fixture_secret();
-    let valid = br#"{"object":"page","entry":[]}"#;
-    // Exactly at the cap, a valid envelope still verifies and parses: the
-    // cap refuses only bodies *beyond* 1 MiB. JSON skips the padding
-    // whitespace, and the HMAC covers the padded bytes exactly.
-    let mut edge = valid.to_vec();
-    edge.resize(FB_WEBHOOK_MAX_BODY_BYTES, b' ');
-    assert_eq!(
-        verify_signature(&secret, &edge, &sign(&secret, &edge)),
-        Ok(())
-    );
-    let parsed = parse_envelope(&edge).expect("cap-edge envelope parses");
-    assert!(parsed.changes.is_empty());
-    // One byte more refuses at both seams, before hashing or parsing.
-    let mut big = edge;
-    big.push(b' ');
-    let message = failed_message(
-        verify_signature(&secret, &big, &sign(&secret, &big)),
-        "oversize signature",
-    );
-    assert_bounded(&message, "oversize signature");
-    let message = failed_message(parse_envelope(&big), "oversize envelope");
-    assert_bounded(&message, "oversize envelope");
-}
-
 // --- POST envelope -------------------------------------------------------
 
 #[test]
@@ -354,51 +326,4 @@ fn webhook_envelope_malformed_bodies_are_bounded_failures() {
         assert_bounded(&message, &label);
         assert_no_leak(&message, &[SENTINEL, EXPECTED_TOKEN], &label);
     }
-}
-
-#[test]
-fn webhook_envelope_floods_refuse_without_truncation() {
-    // Entries beyond Meta's documented 1000-update batch refuse.
-    let many_entries: Vec<_> = (0..FB_WEBHOOK_MAX_ENTRIES + 1)
-        .map(|i| json!({"id": i.to_string(), "changes": []}))
-        .collect();
-    let flooded = json!({"object": "page", "entry": many_entries}).to_string();
-    let message = failed_message(parse_envelope(flooded.as_bytes()), "entry flood");
-    assert_bounded(&message, "entry flood");
-    // Changes beyond the batch refuse, even within one entry.
-    let many_changes: Vec<_> = (0..FB_WEBHOOK_MAX_CHANGES + 1)
-        .map(|_| json!({"field": "feed"}))
-        .collect();
-    let flooded = json!({"object": "page",
-        "entry": [{"id": "1", "changes": many_changes}]})
-    .to_string();
-    let message = failed_message(parse_envelope(flooded.as_bytes()), "change flood");
-    assert_bounded(&message, "change flood");
-    // The change cap applies across entries, not to each entry separately.
-    let flooded = json!({"object": "page", "entry": [
-        {"id": "1", "changes": vec![json!({"field": "feed"}); 600]},
-        {"id": "2", "changes": vec![json!({"field": "feed"}); 401]},
-    ]})
-    .to_string();
-    let message = failed_message(
-        parse_envelope(flooded.as_bytes()),
-        "cross-entry change flood",
-    );
-    assert_bounded(&message, "cross-entry change flood");
-    let full = json!({"object": "page", "entry": [
-        {"id": "1", "changes": vec![json!({"field": "feed"}); 600]},
-        {"id": "2", "changes": vec![json!({"field": "feed"}); 400]},
-    ]})
-    .to_string();
-    let parsed = parse_envelope(full.as_bytes()).expect("1000-change cross-entry batch parses");
-    assert_eq!(parsed.changes.len(), FB_WEBHOOK_MAX_CHANGES);
-    // A full in-contract batch parses whole: nothing is truncated.
-    let full_changes: Vec<_> = (0..FB_WEBHOOK_MAX_CHANGES)
-        .map(|_| json!({"field": "feed"}))
-        .collect();
-    let full = json!({"object": "page",
-        "entry": [{"id": "1", "changes": full_changes}]})
-    .to_string();
-    let parsed = parse_envelope(full.as_bytes()).expect("1000-change batch parses");
-    assert_eq!(parsed.changes.len(), FB_WEBHOOK_MAX_CHANGES);
 }

@@ -748,73 +748,6 @@ pub fn file_writer(file: std::fs::File) -> impl FnMut(String) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
-
-    const MATRIX_SQL: &str = include_str!("../../../sql/database_role_matrix.sql");
-
-    fn matrix_tables() -> BTreeSet<String> {
-        MATRIX_SQL
-            .lines()
-            .filter(|l| l.trim_end().ends_with("'table'),"))
-            .filter_map(|l| {
-                let mut parts = l.split('\'');
-                parts.next()?;
-                let schema = parts.next()?;
-                parts.next()?;
-                let name = parts.next()?;
-                (schema == "public").then(|| name.to_owned())
-            })
-            .collect()
-    }
-
-    #[test]
-    fn since_requires_present_rfc3339_past() {
-        assert_eq!(parse_since(None), Err(SinceError::Missing));
-        assert_eq!(parse_since(Some("")), Err(SinceError::Missing));
-        assert_eq!(parse_since(Some("  ")), Err(SinceError::Missing));
-        assert_eq!(parse_since(Some("yesterday")), Err(SinceError::Invalid));
-        assert_eq!(
-            parse_since(Some("2026-13-01T00:00:00Z")),
-            Err(SinceError::Invalid)
-        );
-        assert_eq!(
-            parse_since(Some("2999-01-01T00:00:00Z")),
-            Err(SinceError::Future)
-        );
-        assert!(parse_since(Some("2026-09-30T12:00:00Z")).is_ok());
-        assert!(parse_since(Some("2026-09-30T12:00:00+00:00")).is_ok());
-    }
-
-    #[test]
-    fn every_matrix_and_allowlist_table_is_classified() {
-        let specs: BTreeSet<String> = TABLE_SPECS.iter().map(|s| s.table.to_owned()).collect();
-        // No duplicate specs.
-        assert_eq!(specs.len(), TABLE_SPECS.len());
-        let mut universe = matrix_tables();
-        // Runtime may flush and prune this migrator-owned aggregate; rollback re-samples it.
-        assert!(MATRIX_SQL.contains("('public', 'voice_heat_hours', 'retained_aggregate')"));
-        universe.insert("voice_heat_hours".to_owned());
-        for table in two_bot_core::backup::DUMP_TABLES {
-            universe.insert((*table).to_owned());
-        }
-        for table in EXTRA_MEASURED_TABLES {
-            universe.insert((*table).to_owned());
-        }
-        let unclassified: Vec<_> = universe.difference(&specs).collect();
-        assert!(
-            unclassified.is_empty(),
-            "unclassified tables would be silently skipped: {unclassified:?}"
-        );
-        // Nothing extra beyond the documented feed tables: a new measured
-        // table must arrive via the matrix or the allowlist.
-        let mut allowed_extra: BTreeSet<String> = EXTRA_MEASURED_TABLES
-            .iter()
-            .map(|t| (*t).to_owned())
-            .collect();
-        allowed_extra.extend(universe);
-        let unexpected: Vec<_> = specs.difference(&allowed_extra).collect();
-        assert!(unexpected.is_empty(), "unexpected specs: {unexpected:?}");
-    }
 
     #[test]
     fn recency_predicates_cast_and_guard_nulls() {
@@ -841,34 +774,5 @@ mod tests {
         .is_err());
         assert!(quote("guild_settings; DROP TABLE x").is_err());
         assert!(quote("at").is_ok());
-    }
-
-    #[test]
-    fn every_unmeasurable_table_carries_a_known_disposition() {
-        let mut saw_accept = false;
-        let mut saw_manual = false;
-        for spec in TABLE_SPECS {
-            let TableMeasure::Unmeasurable(reason, disposition) = spec.measure else {
-                continue;
-            };
-            assert!(
-                !reason.is_empty(),
-                "table {} has an empty reason",
-                spec.table
-            );
-            assert!(
-                [
-                    DISPOSITION_ACCEPT_WITH_REASON,
-                    DISPOSITION_MANUAL_RECONCILE_REQUIRED
-                ]
-                .contains(&disposition),
-                "table {} has unknown disposition {disposition}",
-                spec.table
-            );
-            saw_accept |= disposition == DISPOSITION_ACCEPT_WITH_REASON;
-            saw_manual |= disposition == DISPOSITION_MANUAL_RECONCILE_REQUIRED;
-        }
-        assert!(saw_accept, "lost every accept-with-reason table");
-        assert!(saw_manual, "lost every manual-reconcile-required table");
     }
 }

@@ -371,6 +371,11 @@ Dispatch `dry-run` first through the live bot's Discord REST admission lane.
 Pin the capture-start snowflake as the exclusive `before` in the Environment
 and dispatch to keep history behind live capture.
 Use `start` for the first apply and the exact stored checkpoint for later pages.
+Every dry-run line ends `Stored cursor: start (unset).`, `Stored cursor: <id> (in progress).`
+or `Stored cursor: <id> (done).` (the channel start or the 365-day window was reached;
+apply nothing more). Pass `<id>` as the next `cursor`. An apply report names the cursor
+it committed (`New cursor: <id> (in progress).`) before its restore receipt, and the
+pending step receipt repeats it. The cursor is only a message ID and a fixed state word.
 Each dispatch caps at 100 source rows and 120 seconds. The page and cursor
 commit together. After a failure, compare the cursor's `updated_at` with the
 pending step receipt before retrying. Keep the receipt and backup reference.
@@ -382,7 +387,7 @@ backup and count raw rows and daily buckets using the
 
 Before apply, restore a fresh backup to an isolated PlanetScale branch with
 fresh credentials. Pin the backup reference, UTC time, branch ID and copy
-credential. Follow the [restore evidence procedure](production-deploy.md#restore-evidence-for-release-approval)
+credential. Follow the [restore evidence procedure](production-deploy.md)
 for isolated Bot and Web readbacks and same-day cleanup. The runner rehearses
 the page and inverse, compares the cursor and daily preimage, raw keys and daily
 projection, and refuses a live commit on mismatch. The report includes counts

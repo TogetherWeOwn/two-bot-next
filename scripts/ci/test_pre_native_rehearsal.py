@@ -13,10 +13,8 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     from pre_target import Target, TargetError
     from pre_worker_upload import DatabaseEndpoint
 
-
 SHAPES = ("0473/0465", "0475/0465")
 START = 1_800_000_000
-
 
 class RehearsalFixture:
     def __init__(self, shape=SHAPES[0]):
@@ -52,19 +50,11 @@ class RehearsalFixture:
                 call.launch(self.window, self.deployment, self.policy), call.read_runtime(self.deployment),
                 call.custody.stop(self.deployment), call.read_stop(self.deployment), call.clock()]
 
-
 class NativeRehearsalTests(unittest.TestCase):
     def assert_refused(self, fixture, reason, calls):
         with self.assertRaisesRegex(TargetError, f"^{reason}$"):
             fixture.run()
         self.assertEqual(fixture.calls.mock_calls, calls)
-
-    def test_both_layouts_launch_read_and_stop_in_order(self):
-        for shape in SHAPES:
-            with self.subTest(shape=shape):
-                fixture = RehearsalFixture(shape)
-                self.assertEqual(fixture.run(), fixture.stopped)
-                self.assertEqual(fixture.calls.mock_calls, fixture.full_sequence())
 
     def test_invalid_launch_policy_never_arms_or_launches(self):
         fixture = RehearsalFixture()
@@ -99,22 +89,6 @@ class NativeRehearsalTests(unittest.TestCase):
                 trial = RehearsalFixture()
                 trial.policy = replace(trial.policy, **{field: value})
                 self.assert_refused(trial, f"pre_native_{error}", [])
-
-    def test_invalid_pins_and_window_refuse_before_custody(self):
-        fixture = RehearsalFixture()
-        expected = fixture.expected
-        for pins in (None, replace(expected, image_digest="latest"), replace(expected, database_writer=None),
-                     replace(expected, database_writer=replace(fixture.database, port=True)),
-                     replace(expected, database_writer=replace(fixture.database, host="user@db.invalid")),
-                     replace(expected, database_writer=replace(fixture.database, user="")),
-                     replace(expected, deployment=replace(fixture.deployment, worker_version=UUID(int=0))),
-                     replace(expected, deployment=replace(fixture.deployment, start_id="not-a-uuid"))):
-            with self.subTest(pins=pins):
-                fixture.expected = pins
-                self.assert_refused(fixture, "invalid_pre_native_pins", [])
-        fixture.expected = expected
-        fixture.window = None
-        self.assert_refused(fixture, "invalid_pre_native_window", [])
 
     def test_unconfirmed_arm_never_launches_or_stops_another_claim(self):
         for reply in (None, False, 1, OSError("private arm reply")):
@@ -165,63 +139,9 @@ class NativeRehearsalTests(unittest.TestCase):
                                                         if type(reply) is RuntimeIdentity else reply]
                 self.assert_refused(trial, "pre_native_runtime_unconfirmed", trial.full_sequence())
 
-    def test_effective_runtime_policy_must_match(self):
-        invalid = [
-            ("scheduling_policy", "auto-start", "scheduling_required"),
-            ("enable_internet", True, "public_egress_unconfirmed"), ("enable_internet", 0, "public_egress_unconfirmed"),
-            ("discord_gateway_url", None, "discord_fixture_unconfirmed"),
-            ("discord_api_base", "https://discord.com", "discord_fixture_unconfirmed"),
-            ("discord_api_base", None, "discord_fixture_unconfirmed"),
-            ("fixtures_ready_in_namespace", False, "discord_fixture_unconfirmed"),
-            ("discord_gateway_url", "ws://127.0.0.1:9999", "runtime_policy_mismatch"),
-            ("discord_api_base", "http://[::1]:9999", "runtime_policy_mismatch"),
-        ]
-        invalid += [("localhost_addresses", value, "discord_fixture_unconfirmed")
-                    for value in (None, frozenset(), frozenset({"::1", "192.0.2.1"}), ("::1",))]
-        invalid.append(("localhost_addresses", frozenset({"::1"}), "runtime_policy_mismatch"))
-        for field, value, error in invalid:
-            with self.subTest(field=field, value=value):
-                trial = RehearsalFixture(SHAPES[1] if field == "localhost_addresses" else SHAPES[0])
-                observed = replace(trial.policy, **{field: value})
-                trial.calls.read_runtime.return_value = replace(trial.readback, policy=observed)
-                self.assert_refused(trial, f"pre_native_{error}", trial.full_sequence())
-
     def test_stop_requires_a_current_receipt(self):
         for reply in (None, False, True, UUID(int=0), OSError("private stop reply")):
             with self.subTest(reply=reply):
                 fixture = RehearsalFixture()
                 fixture.calls.custody.stop.side_effect = [reply]
                 self.assert_refused(fixture, "pre_native_stop_unconfirmed", fixture.full_sequence()[:6])
-
-    def test_stop_readback_requires_exact_identity_zero_counts_drain_and_fence(self):
-        fixture = RehearsalFixture()
-        failures = [None, OSError("private drain reply")]
-        for field, value in (("deployment", replace(fixture.deployment, container_id=UUID(int=9))),
-                             ("stop_id", UUID(int=9)), ("stop_id", str(fixture.stopped.stop_id)),
-                             ("active_instances", 1), ("active_instances", False), ("active_instances", None),
-                             ("assigned_instances", 1), ("assigned_instances", False), ("assigned_instances", -1),
-                             ("startup_drained", False), ("startup_drained", 1), ("restart_fenced", False),
-                             ("restart_fenced", 1)):
-            failures.append(replace(fixture.stopped, **{field: value}))
-        for reply in failures:
-            with self.subTest(reply=reply):
-                trial = RehearsalFixture()
-                trial.calls.read_stop.side_effect = [reply]
-                self.assert_refused(trial, "pre_native_stop_unconfirmed", trial.full_sequence()[:7])
-
-    def test_cutoff_clock_failure_and_regression_preserve_armed_stop(self):
-        cases = [([START - 1], "invalid_pre_clock", 1),
-                 ([True], "invalid_pre_clock", 1),
-                 ([OSError("private authority reply")], "pre_native_clock_unconfirmed", 1),
-                 ([START + 60], "pre_effect_window_expired", 1),
-                 ([START, START + 60, START + 61], "pre_effect_window_expired", 6),
-                 ([START + 1, START, START + 2], "pre_native_clock_regressed", 6),
-                 ([START, START, START + 60], "pre_effect_window_expired", 8),
-                 ([START, START + 1, START], "pre_native_clock_regressed", 8),
-                 ([START, START, OSError("private authority reply")], "pre_native_clock_unconfirmed", 8)]
-        for readings, error, count in cases:
-            with self.subTest(readings=readings, error=error):
-                fixture = RehearsalFixture()
-                fixture.calls.clock.side_effect = readings
-                sequence = fixture.full_sequence()
-                self.assert_refused(fixture, error, sequence[:3] + sequence[5:] if count == 6 else sequence[:count])

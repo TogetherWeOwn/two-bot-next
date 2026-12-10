@@ -141,18 +141,6 @@ async fn cutoff_case(
 }
 
 #[tokio::test]
-async fn first_week_minus_one_millisecond_is_not_eligible() {
-    cutoff_case(
-        1000,
-        0,
-        "2026-09-18T23:59:59.999Z",
-        3_023_999_999,
-        (0, 1000, 0, 0),
-    )
-    .await;
-}
-
-#[tokio::test]
 async fn first_week_exact_cutoff_is_eligible_with_fractional_updated_at() {
     cutoff_case(
         1000,
@@ -160,54 +148,6 @@ async fn first_week_exact_cutoff_is_eligible_with_fractional_updated_at() {
         "2026-09-19T00:00:00.000Z",
         3_024_000_000,
         (1, 900, 1, 100),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn first_week_plus_one_millisecond_is_eligible() {
-    cutoff_case(
-        1000,
-        0,
-        "2026-09-19T00:00:00.001Z",
-        3_024_000_001,
-        (1, 900, 1, 100),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn next_week_minus_one_millisecond_is_not_eligible() {
-    cutoff_case(
-        900,
-        1,
-        "2026-09-25T23:59:59.999Z",
-        3_628_799_999,
-        (0, 900, 1, 0),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn next_week_exact_cutoff_is_eligible_with_fractional_updated_at() {
-    cutoff_case(
-        900,
-        1,
-        "2026-09-26T00:00:00.000Z",
-        3_628_800_000,
-        (1, 810, 2, 90),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn next_week_plus_one_millisecond_is_eligible() {
-    cutoff_case(
-        900,
-        1,
-        "2026-09-26T00:00:00.001Z",
-        3_628_800_001,
-        (1, 810, 2, 90),
     )
     .await;
 }

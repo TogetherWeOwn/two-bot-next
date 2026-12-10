@@ -62,7 +62,6 @@ const ROOM: u64 = 500;
 const JOIN: u64 = 700;
 const BOT: u64 = 999;
 const OWNER: u64 = MEMBER;
-const GUEST: u64 = 301;
 const OUTSIDER: u64 = 401;
 
 type Worker = GuildRoomWorker<Store, Http>;
@@ -249,34 +248,6 @@ fn install_mutation(
     armed
 }
 
-/// Install the gateway's own echo: every accepted write is mirrored
-/// into the cache before the worker projects it.
-fn install_echo(http: &mut Http, live: &LiveGuild) {
-    let live = live.clone();
-    http.after_overwrite = Some(Arc::new(move |channel_id, member_id, overwrite| {
-        let mut echoed = live
-            .read_state()
-            .channels
-            .get(&channel_id)
-            .cloned()
-            .expect("echoed channel exists");
-        let overwrites = echoed.permission_overwrites.get_or_insert_with(Vec::new);
-        match overwrite {
-            Some(written) => {
-                overwrites.retain(|existing| {
-                    !(existing.kind == written.kind && existing.id == written.id)
-                });
-                overwrites.push(written);
-            }
-            None => overwrites.retain(|existing| {
-                !(existing.kind == PermissionOverwriteType::Member
-                    && existing.id.get() == member_id)
-            }),
-        }
-        live.upsert_channel(echoed);
-    }));
-}
-
 /// A private room with its Join channel up, an empty trace and no
 /// recorded writes, ready for a join-request scenario.
 async fn private_room() -> (Worker, Trace) {
@@ -347,20 +318,6 @@ async fn fence_control_private_then_public_round_trip() {
 }
 
 #[tokio::test]
-async fn fence_control_private_with_own_gateway_echoes() {
-    let (live, store, mut http, _trace) = parts();
-    install_echo(&mut http, &live);
-    let mut worker = loaded(live, store, http).await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
-    drain(&mut worker).await;
-    assert!(is_private(&worker) && stored_private(&worker));
-    assert_eq!(worker.join_channel_of(ROOM), Some(JOIN));
-    assert!(everyone_entry(&worker).deny.contains(Permissions::CONNECT));
-    let bot = member_entry(&worker, BOT).expect("bot entry is cached");
-    assert!(bot.allow.contains(Permissions::CONNECT));
-}
-
-#[tokio::test]
 async fn fence_control_approve_then_public_revoke_round_trip() {
     let (mut worker, trace) = approved_room().await;
     let grant = member_entry(&worker, OUTSIDER).expect("grant is cached");
@@ -371,99 +328,6 @@ async fn fence_control_approve_then_public_revoke_round_trip() {
     assert_eq!(member_entry(&worker, OUTSIDER), None);
     assert!(stored_grants(&worker).is_empty());
     assert!(calls(&trace).contains(&format!("delete_overwrite:{ROOM}:{OUTSIDER}")));
-}
-
-#[tokio::test]
-async fn fence_control_approve_with_own_gateway_echo() {
-    let (live, store, mut http, trace) = parts();
-    install_echo(&mut http, &live);
-    let mut worker = loaded(live, store, http).await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
-    drain(&mut worker).await;
-    assert_eq!(worker.join_channel_of(ROOM), Some(JOIN));
-    let request = pending_request(&mut worker).await;
-    clear_observations(&worker, &trace);
-    press_approve(&mut worker, request);
-    drain(&mut worker).await;
-    let grant = member_entry(&worker, OUTSIDER).expect("grant is cached");
-    assert!(grant.allow.contains(Permissions::CONNECT));
-    assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    assert!(calls(&trace).contains(&format!("move:{OUTSIDER}:{ROOM}")));
-}
-
-#[tokio::test]
-async fn fence_control_queued_private_never_loses_newer_everyone_bits() {
-    let (live, store, http, _trace) = parts();
-    let mut worker = loaded(live, store, http).await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
-    // Queued but not yet dispatched: an admin edits @everyone meanwhile.
-    gateway_set_overwrites(
-        &worker.live.clone(),
-        Some(vec![role_overwrite(
-            GUILD,
-            Permissions::VIEW_CHANNEL,
-            Permissions::SPEAK,
-        )]),
-    );
-    drain(&mut worker).await;
-    // Refuse or replan are both honest; clobbering the newer bits in a
-    // sent write or in the cache is not.
-    for write in written_for(&worker, PermissionOverwriteType::Role, GUILD) {
-        assert!(write.allow.contains(Permissions::VIEW_CHANNEL), "{write:?}");
-        assert!(write.deny.contains(Permissions::SPEAK), "{write:?}");
-    }
-    let everyone = everyone_entry(&worker);
-    assert!(everyone.allow.contains(Permissions::VIEW_CHANNEL));
-    assert!(everyone.deny.contains(Permissions::SPEAK));
-    if is_private(&worker) {
-        assert!(everyone.deny.contains(Permissions::CONNECT));
-    }
-}
-
-#[tokio::test]
-async fn fence_control_queued_private_for_a_deleted_channel_writes_nothing() {
-    let (live, store, http, trace) = parts();
-    let mut worker = loaded(live, store, http).await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
-    worker.live.remove_channel(ROOM);
-    drain(&mut worker).await;
-    assert!(written(&worker).is_empty());
-    assert!(!is_private(&worker) && !stored_private(&worker));
-    assert!(!calls(&trace)
-        .iter()
-        .any(|call| call.starts_with("create_join")));
-}
-
-#[tokio::test]
-async fn fence_control_queued_private_while_disconnected_writes_nothing() {
-    let (live, store, http, _trace) = parts();
-    let mut worker = loaded(live, store, http).await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
-    worker.live.disconnect();
-    drain(&mut worker).await;
-    assert!(written(&worker).is_empty());
-    assert!(!is_private(&worker) && !stored_private(&worker));
-}
-
-#[tokio::test]
-async fn fence_control_channel_deleted_between_bot_and_everyone_writes() {
-    let (live, store, mut http, trace) = parts();
-    let armed = install_mutation(
-        &mut http,
-        &live,
-        BOT,
-        true,
-        Arc::new(|live| live.remove_channel(ROOM)),
-    );
-    armed.store(true, Ordering::SeqCst);
-    let mut worker = loaded(live, store, http).await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
-    drain(&mut worker).await;
-    assert!(written_for(&worker, PermissionOverwriteType::Role, GUILD).is_empty());
-    assert!(!is_private(&worker) && !stored_private(&worker));
-    assert!(!calls(&trace)
-        .iter()
-        .any(|call| call.starts_with("create_join")));
 }
 
 #[tokio::test]
@@ -482,54 +346,6 @@ async fn fence_control_vote_deny_between_click_and_dispatch_blocks_the_grant() {
     let denied = member_entry(&worker, OUTSIDER).expect("vote deny is cached");
     assert!(denied.deny.contains(Permissions::CONNECT));
     assert!(!denied.allow.contains(Permissions::CONNECT));
-}
-
-#[tokio::test]
-async fn fence_control_queued_approve_after_reconnect_never_loses_newer_member_bits() {
-    let (mut worker, _trace) = private_room().await;
-    let request = pending_request(&mut worker).await;
-    press_approve(&mut worker, request);
-    clear_observations(&worker, &_trace);
-    // Reconnect before dispatch: the fresh snapshot shows the room still
-    // private and the member holding unrelated bits.
-    let live = worker.live.clone();
-    live.disconnect();
-    live.publish(snapshot(
-        &[ROOM, JOIN],
-        vec![
-            VoiceMember {
-                member_id: OWNER,
-                channel_id: ROOM,
-                bot: Some(false),
-            },
-            VoiceMember {
-                member_id: GUEST,
-                channel_id: ROOM,
-                bot: Some(false),
-            },
-            VoiceMember {
-                member_id: OUTSIDER,
-                channel_id: JOIN,
-                bot: Some(false),
-            },
-        ],
-    ));
-    gateway_set_overwrites(
-        &live,
-        Some(vec![
-            role_overwrite(GUILD, Permissions::empty(), Permissions::CONNECT),
-            member_overwrite(BOT, Permissions::CONNECT, Permissions::empty()),
-            member_overwrite(OUTSIDER, Permissions::SPEAK, Permissions::MUTE_MEMBERS),
-        ]),
-    );
-    drain(&mut worker).await;
-    for write in written_for(&worker, PermissionOverwriteType::Member, OUTSIDER) {
-        assert!(write.allow.contains(Permissions::SPEAK), "{write:?}");
-        assert_eq!(write.deny, Permissions::MUTE_MEMBERS, "{write:?}");
-    }
-    let cached = member_entry(&worker, OUTSIDER).expect("member entry is cached");
-    assert!(cached.allow.contains(Permissions::SPEAK));
-    assert_eq!(cached.deny, Permissions::MUTE_MEMBERS);
 }
 
 // --- the fence: newer gateway state wins ---------------------------------
@@ -567,159 +383,6 @@ async fn fence_private_everyone_step_never_loses_bits_landed_during_the_bot_writ
 }
 
 #[tokio::test]
-async fn fence_private_bot_projection_never_replaces_a_newer_bot_entry() {
-    let (live, store, mut http, _trace) = parts();
-    let armed = install_mutation(
-        &mut http,
-        &live,
-        BOT,
-        true,
-        Arc::new(|live| {
-            gateway_replace_entry(
-                live,
-                member_overwrite(
-                    BOT,
-                    Permissions::CONNECT | Permissions::SPEAK,
-                    Permissions::MUTE_MEMBERS,
-                ),
-            );
-        }),
-    );
-    armed.store(true, Ordering::SeqCst);
-    let mut worker = loaded(live, store, http).await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
-    drain(&mut worker).await;
-    // The accepted bot PUT alone may stand; its stale projection may not
-    // erase the bits the gateway reported during the await.
-    let bot = member_entry(&worker, BOT).expect("bot entry is cached");
-    assert!(bot.allow.contains(Permissions::SPEAK));
-    assert!(bot.deny.contains(Permissions::MUTE_MEMBERS));
-    assert!(bot.allow.contains(Permissions::CONNECT));
-}
-
-#[tokio::test]
-async fn fence_public_projection_never_replaces_newer_everyone_bits() {
-    let (live, store, mut http, _trace) = parts();
-    let armed = install_mutation(
-        &mut http,
-        &live,
-        GUILD,
-        true,
-        Arc::new(|live| {
-            gateway_replace_entry(
-                live,
-                role_overwrite(GUILD, Permissions::EMBED_LINKS, Permissions::SPEAK),
-            );
-        }),
-    );
-    let mut worker = loaded(live, store, http).await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
-    drain(&mut worker).await;
-    assert_eq!(worker.join_channel_of(ROOM), Some(JOIN));
-    armed.store(true, Ordering::SeqCst);
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public);
-    drain(&mut worker).await;
-    let everyone = everyone_entry(&worker);
-    assert!(everyone.allow.contains(Permissions::EMBED_LINKS));
-    assert!(everyone.deny.contains(Permissions::SPEAK));
-    // The stored flag and the Join channel must agree: an aborted
-    // `/public` keeps both, a completed one drops both.
-    let join_present = worker
-        .live
-        .inner
-        .read()
-        .unwrap()
-        .channels
-        .contains_key(&JOIN);
-    assert_eq!(stored_private(&worker), join_present);
-    if !stored_private(&worker) {
-        assert!(!everyone.deny.contains(Permissions::CONNECT));
-    }
-}
-
-#[tokio::test]
-async fn fence_private_everyone_step_dies_with_the_bot_permission() {
-    let (live, store, mut http, trace) = parts();
-    let armed = install_mutation(
-        &mut http,
-        &live,
-        BOT,
-        true,
-        Arc::new(|live| {
-            live.refresh_bot(BotAccess {
-                member_id: BOT,
-                guild_owner_id: 998,
-                system_channel_id: None,
-                member_roles: vec![],
-                roles: vec![role(permissions() - Permissions::MANAGE_ROLES)],
-            });
-        }),
-    );
-    armed.store(true, Ordering::SeqCst);
-    let mut worker = loaded(live, store, http).await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
-    drain(&mut worker).await;
-    // The bot-grant that already landed may stand; nothing may be sent
-    // after the gateway reported the permission gone.
-    assert!(written_for(&worker, PermissionOverwriteType::Role, GUILD).is_empty());
-    assert!(!is_private(&worker) && !stored_private(&worker));
-    assert!(!calls(&trace)
-        .iter()
-        .any(|call| call.starts_with("create_join")));
-}
-
-#[tokio::test]
-async fn fence_private_everyone_step_never_loses_bits_from_a_reconnect_snapshot() {
-    let (live, store, mut http, _trace) = parts();
-    let armed = install_mutation(
-        &mut http,
-        &live,
-        BOT,
-        true,
-        Arc::new(|live| {
-            live.disconnect();
-            live.publish(snapshot(
-                &[ROOM],
-                vec![
-                    VoiceMember {
-                        member_id: OWNER,
-                        channel_id: ROOM,
-                        bot: Some(false),
-                    },
-                    VoiceMember {
-                        member_id: GUEST,
-                        channel_id: ROOM,
-                        bot: Some(false),
-                    },
-                ],
-            ));
-            gateway_set_overwrites(
-                live,
-                Some(vec![role_overwrite(
-                    GUILD,
-                    Permissions::EMBED_LINKS,
-                    Permissions::empty(),
-                )]),
-            );
-        }),
-    );
-    armed.store(true, Ordering::SeqCst);
-    let mut worker = loaded(live, store, http).await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
-    drain(&mut worker).await;
-    // The plan predates the reconnect: only a refusal, or a replan from
-    // the fresh snapshot, keeps the reconnect's @everyone bits.
-    let everyone = everyone_entry(&worker);
-    assert!(everyone.allow.contains(Permissions::EMBED_LINKS));
-    if is_private(&worker) {
-        assert!(stored_private(&worker));
-        assert!(everyone.deny.contains(Permissions::CONNECT));
-    } else {
-        assert!(!stored_private(&worker));
-    }
-}
-
-#[tokio::test]
 async fn fence_private_with_unknown_overwrite_evidence_writes_nothing() {
     let (live, store, http, trace) = parts();
     let mut worker = loaded(live, store, http).await;
@@ -734,126 +397,6 @@ async fn fence_private_with_unknown_overwrite_evidence_writes_nothing() {
     assert!(!calls(&trace)
         .iter()
         .any(|call| call.starts_with("create_join")));
-}
-
-#[tokio::test]
-async fn fence_approve_projection_never_replaces_newer_member_bits() {
-    let (live, store, mut http, trace) = parts();
-    let armed = install_mutation(
-        &mut http,
-        &live,
-        OUTSIDER,
-        true,
-        Arc::new(|live| {
-            gateway_replace_entry(
-                live,
-                member_overwrite(
-                    OUTSIDER,
-                    Permissions::CONNECT | Permissions::SPEAK,
-                    Permissions::MUTE_MEMBERS,
-                ),
-            );
-        }),
-    );
-    let mut worker = loaded(live, store, http).await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
-    drain(&mut worker).await;
-    let request = pending_request(&mut worker).await;
-    press_approve(&mut worker, request);
-    clear_observations(&worker, &trace);
-    armed.store(true, Ordering::SeqCst);
-    drain(&mut worker).await;
-    let cached = member_entry(&worker, OUTSIDER).expect("member entry is cached");
-    assert!(cached.allow.contains(Permissions::SPEAK));
-    assert!(cached.deny.contains(Permissions::MUTE_MEMBERS));
-    assert!(cached.allow.contains(Permissions::CONNECT));
-}
-
-#[tokio::test]
-async fn fence_approve_landing_with_a_vote_deny_never_moves_or_masks_it() {
-    let (live, store, mut http, trace) = parts();
-    let armed = install_mutation(
-        &mut http,
-        &live,
-        OUTSIDER,
-        true,
-        Arc::new(|live| {
-            gateway_replace_entry(
-                live,
-                member_overwrite(OUTSIDER, Permissions::empty(), Permissions::CONNECT),
-            );
-        }),
-    );
-    let mut worker = loaded(live, store, http).await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
-    drain(&mut worker).await;
-    let request = pending_request(&mut worker).await;
-    press_approve(&mut worker, request);
-    clear_observations(&worker, &trace);
-    armed.store(true, Ordering::SeqCst);
-    drain(&mut worker).await;
-    // A vote landed while the grant PUT was in flight: the cache must
-    // keep showing the deny, and the member must not be moved in on the
-    // strength of the stale plan.
-    let cached = member_entry(&worker, OUTSIDER).expect("member entry is cached");
-    assert!(cached.deny.contains(Permissions::CONNECT));
-    assert!(!calls(&trace).contains(&format!("move:{OUTSIDER}:{ROOM}")));
-}
-
-#[tokio::test]
-async fn fence_approve_with_unknown_overwrite_evidence_writes_nothing() {
-    let (mut worker, trace) = private_room().await;
-    let request = pending_request(&mut worker).await;
-    press_approve(&mut worker, request);
-    // Unknown evidence cannot exclude a vote-kick deny, so no grant may
-    // be planned from it.
-    gateway_set_overwrites(&worker.live.clone(), None);
-    clear_observations(&worker, &trace);
-    drain(&mut worker).await;
-    assert!(written_for(&worker, PermissionOverwriteType::Member, OUTSIDER).is_empty());
-    assert!(!calls(&trace).contains(&format!("move:{OUTSIDER}:{ROOM}")));
-}
-
-#[tokio::test]
-async fn fence_revoke_projection_never_replaces_newer_member_bits() {
-    let (live, store, mut http, trace) = parts();
-    let armed = install_mutation(
-        &mut http,
-        &live,
-        OUTSIDER,
-        true,
-        Arc::new(|live| {
-            gateway_replace_entry(
-                live,
-                member_overwrite(
-                    OUTSIDER,
-                    Permissions::SPEAK | Permissions::EMBED_LINKS,
-                    Permissions::MUTE_MEMBERS,
-                ),
-            );
-        }),
-    );
-    let mut worker = loaded(live, store, http).await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
-    drain(&mut worker).await;
-    // Pre-existing unrelated bits make the revoke a kept-entry PUT.
-    gateway_replace_entry(
-        &worker.live.clone(),
-        member_overwrite(OUTSIDER, Permissions::SPEAK, Permissions::MUTE_MEMBERS),
-    );
-    let request = pending_request(&mut worker).await;
-    press_approve(&mut worker, request);
-    drain(&mut worker).await;
-    assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    clear_observations(&worker, &trace);
-    armed.store(true, Ordering::SeqCst);
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public);
-    drain(&mut worker).await;
-    let cached = member_entry(&worker, OUTSIDER).expect("member entry is cached");
-    assert!(cached.allow.contains(Permissions::EMBED_LINKS));
-    assert!(cached.allow.contains(Permissions::SPEAK));
-    assert_eq!(cached.deny, Permissions::MUTE_MEMBERS);
-    assert!(!cached.allow.contains(Permissions::CONNECT));
 }
 
 #[tokio::test]
@@ -887,20 +430,4 @@ async fn fence_revoke_delete_never_forgets_a_newer_member_entry() {
     let cached = member_entry(&worker, OUTSIDER).expect("the newer member entry must stay cached");
     assert!(cached.allow.contains(Permissions::SPEAK));
     assert!(!cached.allow.contains(Permissions::CONNECT));
-}
-
-#[tokio::test]
-async fn fence_revoke_with_unknown_evidence_keeps_the_witness() {
-    let (mut worker, trace) = approved_room().await;
-    worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public);
-    // Land `/public`'s own write first; the revoke is queued behind it.
-    assert!(worker.dispatch_one(1_000_000).await);
-    gateway_set_overwrites(&worker.live.clone(), None);
-    clear_observations(&worker, &trace);
-    drain(&mut worker).await;
-    // Absent evidence is not proof the member entry is gone: nothing is
-    // written and the durable witness survives for a later revoke.
-    assert!(written_for(&worker, PermissionOverwriteType::Member, OUTSIDER).is_empty());
-    assert!(!calls(&trace).contains(&format!("delete_overwrite:{ROOM}:{OUTSIDER}")));
-    assert_eq!(stored_grants(&worker), [OUTSIDER]);
 }

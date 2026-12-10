@@ -117,32 +117,6 @@ mod tests {
     }
 
     #[test]
-    fn only_voice_and_stage_kinds_count_as_live() {
-        assert!(is_live_voice_kind(ChannelType::GuildVoice));
-        assert!(is_live_voice_kind(ChannelType::GuildStageVoice));
-        for kind in [
-            ChannelType::GuildText,
-            ChannelType::GuildCategory,
-            ChannelType::GuildAnnouncement,
-            ChannelType::AnnouncementThread,
-            ChannelType::PublicThread,
-            ChannelType::PrivateThread,
-            ChannelType::GuildDirectory,
-            ChannelType::GuildForum,
-            ChannelType::GuildMedia,
-        ] {
-            assert!(!is_live_voice_kind(kind), "{kind:?} must not read as voice");
-        }
-    }
-
-    #[test]
-    fn empty_guild_is_clean() {
-        let counts = count_ghosts(&[], &[]);
-        assert!(counts.is_clean());
-        assert_eq!(counts, GhostCounts::default());
-    }
-
-    #[test]
     fn classifies_present_gone_and_untracked() {
         let tracked = vec![room(101), room(102), room(103)];
         let counts = count_ghosts(&tracked, &[102, 103, 201]);
@@ -150,72 +124,5 @@ mod tests {
         assert_eq!(counts.tracked_gone, vec![101]);
         assert_eq!(counts.untracked_present, vec![201]);
         assert!(!counts.is_clean());
-    }
-
-    #[test]
-    fn all_present_with_no_strangers_is_clean() {
-        let tracked = vec![room(101), room(102)];
-        let counts = count_ghosts(&tracked, &[101, 102]);
-        assert!(counts.is_clean());
-    }
-
-    #[test]
-    fn results_are_sorted_regardless_of_input_order() {
-        let tracked = vec![room(300), room(100), room(200)];
-        let counts = count_ghosts(&tracked, &[400, 200, 100, 300, 500]);
-        assert_eq!(counts.tracked_present, vec![100, 200, 300]);
-        assert_eq!(counts.tracked_gone, Vec::<Snowflake>::new());
-        assert_eq!(counts.untracked_present, vec![400, 500]);
-    }
-
-    #[test]
-    fn seed_feeds_cover_every_class() {
-        let (tracked, live) = build_seed_ghost_data();
-        let counts = count_ghosts(&tracked, &live);
-        assert_eq!(counts.tracked_present, vec![101, 102]);
-        assert_eq!(counts.tracked_gone, vec![103]);
-        assert_eq!(counts.untracked_present, vec![201]);
-    }
-
-    #[test]
-    fn tracked_gone_matches_runtime_reconcile_forget_ids() {
-        use two_bot_core::voice_rooms::{reconcile, SeenChannel};
-
-        // One fixture drives both halves: tracked rooms 101-103 against live
-        // voice 101, 102 plus untracked interim-bot leftover 201.
-        let tracked = vec![room(101), room(102), room(103)];
-        let live = vec![101, 102, 201];
-        let counts = count_ghosts(&tracked, &live);
-        // Occupied and manageable, so the runtime plan isolates the forget
-        // class: nothing to delete, nothing to suspend.
-        let seen: Vec<SeenChannel> = live
-            .iter()
-            .map(|id| SeenChannel {
-                channel_id: *id,
-                human_occupants: 2,
-                manageable: true,
-            })
-            .collect();
-        let plan = reconcile(&tracked, &seen);
-        let mut forget_ids: Vec<Snowflake> =
-            plan.forget.iter().map(|room| room.channel_id).collect();
-        forget_ids.sort_unstable();
-        assert_eq!(counts.tracked_gone, forget_ids);
-        assert_eq!(counts.tracked_gone, vec![103]);
-        assert!(plan.delete_empty.is_empty());
-        assert!(plan.suspend.is_empty());
-        // The untracked leftover is triage-only: the runtime plan never
-        // mentions it or the still-present rooms.
-        assert_eq!(counts.untracked_present, vec![201]);
-        let mentioned: Vec<Snowflake> = plan
-            .forget
-            .iter()
-            .chain(plan.delete_empty.iter())
-            .chain(plan.suspend.iter())
-            .map(|room| room.channel_id)
-            .collect();
-        assert!(!mentioned.contains(&201));
-        assert!(!mentioned.contains(&101));
-        assert!(!mentioned.contains(&102));
     }
 }

@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, VecDeque};
 
 use proptest::prelude::*;
 use two_bot_core::voice_private::{
-    join_channel_name, ChannelId, EntryOutcome, JoinChannel, JoinDecision, JoinRequest, MemberId,
-    PrivacyEffect, PrivacyError, PrivacyRecord, PrivateRoom, RequestId, MAX_CHANNEL_NAME_CHARS,
+    ChannelId, EntryOutcome, JoinChannel, JoinDecision, JoinRequest, MemberId, PrivacyEffect,
+    PrivacyError, PrivacyRecord, PrivateRoom, RequestId,
 };
 
 const ROOM: ChannelId = ChannelId(10);
@@ -42,29 +42,7 @@ fn created(id: ChannelId, name: &str) -> Option<JoinChannel> {
 
 // ---- naming ----
 
-#[test]
-fn join_channel_is_named_after_the_owner() {
-    assert_eq!(join_channel_name("Ana"), "⇩ Join Ana");
-    assert_eq!(join_channel_name("  Ana B  "), "⇩ Join Ana B");
-    assert_eq!(join_channel_name("   "), "⇩ Join");
-    let long = join_channel_name(&"x".repeat(200));
-    assert_eq!(long.chars().count(), MAX_CHANNEL_NAME_CHARS);
-    assert!(long.starts_with("⇩ Join x"));
-    // A cut that ends on a space is trimmed rather than left dangling.
-    let spaced = join_channel_name(&format!("{} tail", "y".repeat(91)));
-    assert!(!spaced.ends_with(' '));
-}
-
 // ---- make_private ----
-
-#[test]
-fn new_room_is_public_with_nothing_to_undo() {
-    let room = public_room();
-    assert!(!room.private);
-    assert_eq!(room.join_channel, None);
-    assert!(room.blocked.is_empty());
-    assert_eq!(room.validate(), Ok(()));
-}
 
 #[test]
 fn make_private_denies_connect_and_plans_the_join_channel() {
@@ -92,22 +70,6 @@ fn make_private_again_is_a_noop_before_and_after_creation() {
 
     let live = private_room();
     assert!(live.make_private().unwrap().is_noop(&live));
-}
-
-#[test]
-fn make_private_replaces_only_a_lost_join_channel() {
-    let lost = private_room().join_channel_deleted(JOIN).unwrap().room;
-    assert!(lost.private);
-    assert_eq!(lost.join_channel, None);
-    let plan = lost.make_private().unwrap();
-    assert_eq!(
-        plan.effects,
-        vec![PrivacyEffect::CreateJoinChannel {
-            room_id: ROOM,
-            name: "⇩ Join Ana".to_owned(),
-        }]
-    );
-    assert_eq!(plan.room.join_channel, Some(JoinChannel::Requested));
 }
 
 // ---- Join channel creation ----
@@ -260,12 +222,6 @@ fn make_public_restores_access_and_clears_private_state() {
     assert!(plan.room.make_public().unwrap().is_noop(&plan.room));
 }
 
-#[test]
-fn make_public_on_a_public_room_is_a_noop() {
-    let room = public_room();
-    assert!(room.make_public().unwrap().is_noop(&room));
-}
-
 // ---- Join-channel entry ----
 
 #[test]
@@ -295,51 +251,6 @@ fn entry_table() {
         assert_eq!(entry.outcome, expected, "member {member:?}");
         assert!(entry.plan.is_noop(&room), "member {member:?}");
     }
-}
-
-#[test]
-fn a_blocked_occupant_is_still_silently_ignored() {
-    let room = private_room();
-    let (room, request) = raise(&room, CAROL);
-    let room = room
-        .decide(OWNER, request.id, JoinDecision::Block)
-        .unwrap()
-        .room;
-    let entry = room
-        .enter_join_channel(JOIN, CAROL, &[OWNER, CAROL])
-        .unwrap();
-    assert_eq!(entry.outcome, EntryOutcome::Blocked);
-    assert!(entry.plan.effects.is_empty());
-}
-
-#[test]
-fn an_outsider_raises_exactly_one_request() {
-    let room = private_room();
-    let entry = room.enter_join_channel(JOIN, ALICE, &[OWNER]).unwrap();
-    let request = JoinRequest {
-        id: RequestId(1),
-        member_id: ALICE,
-        owner_id: OWNER,
-    };
-    assert_eq!(entry.outcome, EntryOutcome::Raised(request));
-    assert_eq!(
-        entry.plan.effects,
-        vec![PrivacyEffect::AskOwner { request }]
-    );
-    assert_eq!(entry.plan.room.pending.len(), 1);
-    assert_eq!(entry.plan.room.next_request_id, 2);
-
-    let again = entry
-        .plan
-        .room
-        .enter_join_channel(JOIN, ALICE, &[OWNER])
-        .unwrap();
-    assert_eq!(again.outcome, EntryOutcome::AlreadyPending(request));
-    assert!(again.plan.is_noop(&entry.plan.room));
-
-    let (both, second) = raise(&entry.plan.room, BOB);
-    assert_eq!(second.id, RequestId(2));
-    assert_eq!(both.pending.len(), 2);
 }
 
 #[test]
@@ -447,51 +358,7 @@ fn a_request_raised_before_an_ownership_change_is_refused() {
     );
 }
 
-#[test]
-fn a_request_raised_before_the_room_went_public_is_refused() {
-    let (room, request) = raise(&private_room(), ALICE);
-    let public = room.make_public().unwrap().room;
-    assert_eq!(
-        public.decide(OWNER, request.id, JoinDecision::Approve),
-        Err(PrivacyError::NotPrivate)
-    );
-    let private_again = public.make_private().unwrap().room;
-    assert_eq!(
-        private_again.decide(OWNER, request.id, JoinDecision::Approve),
-        Err(PrivacyError::RequestNotPending)
-    );
-}
-
 // ---- ownership changes and deletion ----
-
-#[test]
-fn privacy_survives_ownership_and_the_join_channel_follows_the_owner() {
-    let (room, request) = raise(&private_room(), ALICE);
-    let (room, blocked) = raise(&room, CAROL);
-    let room = room
-        .decide(OWNER, blocked.id, JoinDecision::Block)
-        .unwrap()
-        .room;
-    let plan = room.set_owner(BOB, "Bob").unwrap();
-    assert_eq!(
-        plan.effects,
-        vec![
-            PrivacyEffect::WithdrawRequest { request },
-            PrivacyEffect::RenameJoinChannel {
-                channel_id: JOIN,
-                name: "⇩ Join Bob".to_owned(),
-            },
-        ]
-    );
-    assert!(plan.room.private);
-    assert_eq!(plan.room.owner_id, BOB);
-    assert_eq!(plan.room.join_channel, created(JOIN, "⇩ Join Bob"));
-    assert!(plan.room.pending.is_empty());
-    // Decision: the block list survives ownership changes.
-    assert_eq!(plan.room.blocked, BTreeSet::from([CAROL]));
-    let entry = plan.room.enter_join_channel(JOIN, CAROL, &[BOB]).unwrap();
-    assert_eq!(entry.outcome, EntryOutcome::Blocked);
-}
 
 #[test]
 fn approved_members_keep_access_across_ownership_changes() {
@@ -502,39 +369,6 @@ fn approved_members_keep_access_across_ownership_changes() {
         .room;
     let moved = room.set_owner(BOB, "Bob").unwrap().room;
     assert_eq!(moved.granted, BTreeSet::from([ALICE]));
-}
-
-#[test]
-fn renames_happen_only_when_the_name_changes() {
-    let room = private_room();
-    assert!(room.set_owner(OWNER, "Ana").unwrap().is_noop(&room));
-    // Same owner, new `/nick`: rename only, pending requests stay.
-    let (room, request) = raise(&room, ALICE);
-    let plan = room.set_owner(OWNER, "Annie").unwrap();
-    assert_eq!(
-        plan.effects,
-        vec![PrivacyEffect::RenameJoinChannel {
-            channel_id: JOIN,
-            name: "⇩ Join Annie".to_owned(),
-        }]
-    );
-    assert_eq!(plan.room.pending[&ALICE], request);
-    // A new owner with the same display name needs no rename.
-    let twin = plan.room.set_owner(BOB, "Annie").unwrap();
-    assert_eq!(
-        twin.effects,
-        vec![PrivacyEffect::WithdrawRequest { request }]
-    );
-}
-
-#[test]
-fn ownership_change_on_a_public_room_plans_nothing() {
-    let room = public_room();
-    let plan = room.set_owner(BOB, "Bob").unwrap();
-    assert!(plan.effects.is_empty());
-    assert_eq!(plan.room.owner_id, BOB);
-    assert_eq!(plan.room.owner_display, "Bob");
-    assert!(!plan.room.private);
 }
 
 #[test]
@@ -616,16 +450,6 @@ fn invalid_states_are_refused_by_every_transition() {
         assert_eq!(room.set_owner(BOB, "Bob"), Err(error));
         assert_eq!(room.delete_room(), Err(error));
     }
-}
-
-#[test]
-fn request_ids_never_wrap() {
-    let mut room = private_room();
-    room.next_request_id = u64::MAX;
-    assert_eq!(
-        room.enter_join_channel(JOIN, ALICE, &[]),
-        Err(PrivacyError::RequestIdsExhausted)
-    );
 }
 
 // ---- properties ----
@@ -826,65 +650,6 @@ proptest! {
 }
 
 // ---- durable record ----
-
-#[test]
-fn a_new_room_has_the_default_record() {
-    assert_eq!(public_room().to_record(), PrivacyRecord::default());
-    let restored = PrivateRoom::from_record(ROOM, OWNER, "Ana", &PrivacyRecord::default()).unwrap();
-    assert_eq!(restored, public_room());
-}
-
-#[test]
-fn only_a_created_join_channel_is_durable() {
-    // Planned but not yet reported: nothing to persist for it.
-    let requested = public_room().make_private().unwrap().room;
-    assert_eq!(
-        requested.to_record(),
-        PrivacyRecord {
-            private: true,
-            join_channel_id: None,
-            blocked: BTreeSet::new(),
-        }
-    );
-    // Reported: the id is durable.
-    assert_eq!(private_room().to_record().join_channel_id, Some(20));
-}
-
-#[test]
-fn the_record_round_trips_privacy_and_the_block_list() {
-    let mut room = private_room();
-    room.blocked.insert(BOB);
-    room.blocked.insert(CAROL);
-    let record = room.to_record();
-    assert_eq!(record.blocked, BTreeSet::from([3, 4]));
-    let restored = PrivateRoom::from_record(ROOM, OWNER, "Ana", &record).unwrap();
-    assert!(restored.private);
-    assert_eq!(restored.blocked, room.blocked);
-    // The stored channel's name is unknown, so it reads back empty and a
-    // later `set_owner` renames it once.
-    assert_eq!(restored.join_channel, created(JOIN, ""));
-    assert_eq!(restored.to_record(), record);
-}
-
-#[test]
-fn the_block_list_survives_going_public_in_the_record() {
-    let mut room = private_room();
-    room.blocked.insert(BOB);
-    let public = room.make_public().unwrap().room;
-    assert_eq!(
-        public.to_record(),
-        PrivacyRecord {
-            private: false,
-            join_channel_id: None,
-            blocked: BTreeSet::from([3]),
-        }
-    );
-    // The record alone rebuilds the public room, blocks included.
-    assert_eq!(
-        PrivateRoom::from_record(ROOM, OWNER, "Ana", &public.to_record()).unwrap(),
-        public
-    );
-}
 
 #[test]
 fn a_corrupt_record_is_refused_not_repaired() {

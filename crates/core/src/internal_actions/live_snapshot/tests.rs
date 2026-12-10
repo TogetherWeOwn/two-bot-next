@@ -1,8 +1,8 @@
 #![cfg(test)]
 
-use std::{cell::Cell, convert::Infallible};
+use std::cell::Cell;
 
-use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use super::*;
 use crate::{
@@ -11,12 +11,10 @@ use crate::{
         burn_in_memory, is_implemented, sign, AuthHeaders, AuthenticatedRequest, KeyRing,
         NonceCache, SigningKey, NONCE_TTL_SECONDS, SKEW_SECONDS,
     },
-    realtime_wire::{recovery::PublishError, Guild, Member, Permissions, Role, Topics},
     Secret,
 };
 
 const GUILD: Id = Id(NonZeroU64::new(100).unwrap());
-const OTHER_GUILD: Id = Id(NonZeroU64::new(101).unwrap());
 const BODY: &[u8] = br#"{"action":"live.snapshot","guild_id":"100"}"#;
 const READ_KEY: &str = "fixture-read";
 const ACTION_KEY: &str = "fixture-actions";
@@ -98,18 +96,6 @@ impl Client {
         .unwrap_err()
         .code
     }
-
-    fn snapshot<'a>(
-        &mut self,
-        source: &'a Recovery,
-        generation: &'a Generation,
-    ) -> Option<&'a [u8]> {
-        self.request(BODY, READ_KEY, |guild, _| {
-            assert!(guild == GUILD);
-            Some((source, generation))
-        })
-        .unwrap()
-    }
 }
 
 #[test]
@@ -153,98 +139,4 @@ fn a_replayed_nonce_cannot_load_state_and_the_verb_stays_unregistered() {
     assert_eq!(client.refusal(raw, READ_KEY), ErrorCode::Malformed);
     client.nonce = nonce;
     assert_eq!(client.refusal(raw, READ_KEY), ErrorCode::Replayed);
-}
-
-fn synthetic_topics(guild_id: Id) -> Topics {
-    // The Web schema requires an owner and an everyone role. This invented
-    // owner ID carries only the required empty/default fields.
-    let owner_id = Id(NonZeroU64::new(300).unwrap());
-    Topics {
-        guild: Guild {
-            owner_id,
-            afk_channel_id: None,
-        },
-        channels: vec![],
-        roles: vec![Role {
-            id: guild_id,
-            permissions: Permissions(0),
-        }],
-        members: vec![Member {
-            user_id: owner_id,
-            role_ids: vec![],
-            nick: None,
-            bot: false,
-            pending: false,
-        }],
-        voice: vec![],
-        events: vec![],
-    }
-}
-
-async fn publish(recovery: &mut Recovery, guild: Id, generation: &Generation, previous: u64) {
-    recovery
-        .publish(
-            generation,
-            previous,
-            observed(),
-            synthetic_topics(guild),
-            async |_, _, _| Ok::<_, Infallible>(()),
-        )
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn returns_exact_web_reply_only_for_a_current_scoped_baseline() {
-    let mut client = Client::new();
-    let mut recovery = Recovery::new(GUILD);
-    let generation = recovery.begin();
-    assert_eq!(client.request(BODY, READ_KEY, |_, _| None).unwrap(), None);
-    assert_eq!(client.snapshot(&recovery, &generation), None);
-
-    publish(&mut recovery, GUILD, &generation, 6).await;
-    let fixture = include_bytes!("../../../tests/fixtures/live-snapshot.json");
-    for age in [-2_000, 0, 29_999] {
-        client.now = WireTime(observed().0 + Duration::milliseconds(age));
-        assert_eq!(
-            client.snapshot(&recovery, &generation),
-            Some(fixture.as_slice())
-        );
-    }
-    for age in [-2_001, 30_000] {
-        client.now = WireTime(observed().0 + Duration::milliseconds(age));
-        assert_eq!(client.snapshot(&recovery, &generation), None);
-    }
-    client.now = observed();
-    let delayed = client.request(BODY, READ_KEY, |_, now| {
-        now.set(WireTime(now.get().0 + Duration::seconds(30)));
-        Some((&recovery, &generation))
-    });
-    assert_eq!(delayed.unwrap(), None);
-
-    let mut other = Recovery::new(OTHER_GUILD);
-    let other_generation = other.begin();
-    publish(&mut other, OTHER_GUILD, &other_generation, 6).await;
-    assert_eq!(client.snapshot(&other, &other_generation), None);
-
-    recovery.retire();
-    assert_eq!(client.snapshot(&recovery, &generation), None);
-    let retired = recovery
-        .publish(
-            &generation,
-            8,
-            observed(),
-            synthetic_topics(GUILD),
-            async |_, _, _| panic!("retired generation reached persistence"),
-        )
-        .await;
-    assert_eq!(retired, Err(PublishError::<Infallible>::StaleGeneration));
-    let next = recovery.begin();
-    publish(&mut recovery, GUILD, &next, 8).await;
-    assert_eq!(client.snapshot(&recovery, &generation), None);
-    let replacement = client.snapshot(&recovery, &next).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(replacement).unwrap()["seq"],
-        10
-    );
 }

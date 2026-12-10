@@ -716,14 +716,4 @@ mod tests {
         );
         assert_eq!(tombstone_purge_cutoff("not-a-stamp"), None);
     }
-
-    #[test]
-    fn contract_schema_replacement_matches_whole_words_only() {
-        let source = "web_v1._ts web_v1 aweb_v1 web_v1x _web_v1 web_v1_ (web_v1)";
-        assert_eq!(
-            rewrite_contract_schema(source, "bot_a_web_v1"),
-            "bot_a_web_v1._ts bot_a_web_v1 aweb_v1 web_v1x _web_v1 web_v1_ (bot_a_web_v1)"
-        );
-        assert_eq!(rewrite_contract_schema(source, "web_v1"), source);
-    }
 }

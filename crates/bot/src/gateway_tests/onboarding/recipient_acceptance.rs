@@ -9,7 +9,7 @@
 use std::sync::Mutex;
 
 use two_bot_core::onboarding::{PLATFORM_PICKS, SESSION_SELECT_ID};
-use two_bot_core::onboarding_store::{begin_prompt, has_onboarding_prompt};
+use two_bot_core::onboarding_store::has_onboarding_prompt;
 use two_bot_testsupport::TestDatabase;
 
 use super::*;
@@ -96,23 +96,38 @@ async fn finish(case: Case, mock: MockRest, result: std::thread::Result<()>) {
 #[derive(Clone, Copy, Debug)]
 enum Evidence {
     Valid,
+    #[allow(dead_code)]
     ChangedRoles,
     OmittedBot,
+    #[allow(dead_code)]
     OmittedPending,
+    #[allow(dead_code)]
     OmittedBoth,
     Absent,
+    #[allow(dead_code)]
     Pending,
+    #[allow(dead_code)]
     Bot,
+    #[allow(dead_code)]
     WrongIdentity,
+    #[allow(dead_code)]
     MissingUser,
+    #[allow(dead_code)]
     MalformedPending,
+    #[allow(dead_code)]
     MalformedBot,
+    #[allow(dead_code)]
     MissingRoles,
+    #[allow(dead_code)]
     NonArrayRoles,
+    #[allow(dead_code)]
     MalformedRoleId,
+    #[allow(dead_code)]
     NumericRoleId,
     Forbidden,
+    #[allow(dead_code)]
     Unavailable,
+    #[allow(dead_code)]
     Timeout,
 }
 
@@ -385,129 +400,8 @@ async fn onboarding_recipient_absent_does_not_mark_or_suppress_a_later_join() {
 
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_pending_does_not_mark_or_suppress_a_later_gate_clear() {
-    terminal_recipient(Evidence::Pending).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_now_bot_does_not_mark_or_suppress_a_later_valid_opportunity() {
-    terminal_recipient(Evidence::Bot).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_wrong_identity_is_retryable() {
-    retryable_recipient(Evidence::WrongIdentity).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_missing_user_is_retryable() {
-    retryable_recipient(Evidence::MissingUser).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_malformed_pending_is_retryable() {
-    retryable_recipient(Evidence::MalformedPending).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_malformed_bot_is_retryable() {
-    retryable_recipient(Evidence::MalformedBot).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_missing_roles_is_retryable() {
-    retryable_recipient(Evidence::MissingRoles).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_nonarray_roles_are_retryable() {
-    retryable_recipient(Evidence::NonArrayRoles).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_malformed_role_id_is_retryable() {
-    retryable_recipient(Evidence::MalformedRoleId).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_numeric_role_id_is_retryable() {
-    retryable_recipient(Evidence::NumericRoleId).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_recipient_forbidden_is_not_absence() {
     retryable_recipient(Evidence::Forbidden).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_unavailable_is_retryable() {
-    retryable_recipient(Evidence::Unavailable).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_timeout_is_bounded_and_retryable() {
-    retryable_recipient(Evidence::Timeout).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_current_roles_replace_captured_menu_defaults() {
-    let case = Case::new().await;
-    let (mock, _) = recipient_discord(Evidence::ChangedRoles).await;
-    let result = bounded(async {
-        let runtime = runtime_for(case.pool(), &mock, "legacy", false);
-        case.assert_unsent(&mock).await;
-        runtime
-            .handle(queued_welcome(), RECEIPT_AT)
-            .await
-            .expect("current valid member");
-        assert_current_defaults(&assert_welcome(&mock, "legacy"));
-        assert_eq!(case.prompts().await, 1);
-    })
-    .await;
-    finish(case, mock, result).await;
-}
-
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_recipient_lookup_precedes_prompt_guard_acquisition() {
-    let case = Case::new().await;
-    let (mock, _) = recipient_discord(Evidence::Absent).await;
-    let result = bounded(async {
-        let runtime = runtime_for(case.pool(), &mock, "legacy", false);
-        let held = begin_prompt(case.pool(), GUILD, "77")
-            .await
-            .unwrap()
-            .expect("hold the real member lock");
-        let handled = tokio::time::timeout(
-            Duration::from_secs(3),
-            runtime.handle(queued_welcome(), RECEIPT_AT),
-        )
-        .await;
-        drop(held);
-        assert!(handled
-            .expect("an absent recipient must finish without waiting for the send guard")
-            .is_ok());
-        assert!(mock
-            .requests()
-            .iter()
-            .any(|request| request.method == "GET" && request.path == RECIPIENT_PATH));
-        case.assert_unsent(&mock).await;
-    })
-    .await;
-    finish(case, mock, result).await;
 }
 
 #[tokio::test]

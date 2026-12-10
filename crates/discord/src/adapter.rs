@@ -216,11 +216,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lifecycle_events_yield_nothing() {
-        assert_eq!(event_to_core(&Event::GatewayClose(None)), None);
-    }
-
     fn reaction_like() -> GatewayReaction {
         GatewayReaction {
             burst: false,

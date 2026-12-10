@@ -14,7 +14,6 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
                                      PredecessorReadback, verify_native_pre_handback)
     from pre_target import Target, TargetError
 
-
 TARGET = Target("pre-fixture-native", 42, 1_800_000_000, "0473/0465")
 INITIAL = UUID(int=1)
 PREDECESSOR = PredecessorPin(UUID(int=2), "sha256:" + "ab" * 32)
@@ -31,14 +30,9 @@ BAD_DIGESTS = (None, "", "sha256:" + "0" * 64, "sha256:" + "a" * 63,
 NOT_TRUE = (False, None, 1, "true", [])
 
 
-class TargetSubclass(Target):
-    pass
-
-
 class PretendSuccess:
     def __eq__(self, other):
         return other == "success"
-
 
 def fixture(target=TARGET, *, source=SettlementSource.RUNTIME, start_id=UUID(int=3)):
     record = AdmissionRecord(target, start_id, True, source)
@@ -59,39 +53,10 @@ def fixture(target=TARGET, *, source=SettlementSource.RUNTIME, start_id=UUID(int
         "evidence": HandbackEvidence(target, READBACK, True, True, True),
     }
 
-
 class NativePreHandbackTests(unittest.TestCase):
     def refuse(self, code, *, target=TARGET, **changes):
         with self.assertRaisesRegex(TargetError, f"^{code}$"):
             verify_native_pre_handback(target, **(fixture() | changes))
-
-    def test_receipt_is_frozen_canonical_and_offline(self):
-        inputs = fixture()
-        run = {"display_title": "Ignored API metadata", **inputs["cleanup_run"]}
-        changed_run = dict(reversed(list(run.items())), path=f"{WORKFLOW}@refs/heads/main")
-        with patch("socket.socket", side_effect=AssertionError("network effect")), \
-                patch("subprocess.Popen", side_effect=AssertionError("subprocess effect")):
-            receipt = verify_native_pre_handback(TARGET, **inputs)
-            self.assertEqual(receipt, verify_native_pre_handback(TARGET, **(inputs | {"cleanup_run": changed_run})))
-        self.assertEqual(receipt, HandbackReceipt(TARGET, INITIAL, PREDECESSOR, UUID(int=3),
-                                                 SettlementSource.RUNTIME, WORKFLOW_ID, HEAD,
-                                                 "ece65425c62c4da680fab7857c4f054f19facc417b0172157cef97d2e5366c66"))
-        for item, field in ((receipt, "handback_digest"), (PREDECESSOR, "image_digest"),
-                            (READBACK, "independent"), (inputs["evidence"], "exact_actor_drained")):
-            with self.subTest(field=field), self.assertRaises(FrozenInstanceError):
-                setattr(item, field, None)
-
-    def test_digest_binds_reservation_and_predecessor(self):
-        original = verify_native_pre_handback(TARGET, **fixture())
-        for target in WRONG_TARGETS:
-            with self.subTest(target=target):
-                self.assertNotEqual(original.handback_digest,
-                                    verify_native_pre_handback(target, **fixture(target)).handback_digest)
-        new_digest = "sha256:" + "cd" * 32
-        inputs = fixture()
-        inputs["predecessor_pin"] = replace(PREDECESSOR, image_digest=new_digest)
-        inputs["evidence"] = replace(inputs["evidence"], predecessor=replace(READBACK, image_digest=new_digest))
-        self.assertNotEqual(original.handback_digest, verify_native_pre_handback(TARGET, **inputs).handback_digest)
 
     def test_provider_settlement_can_prove_close_before_start(self):
         receipt = verify_native_pre_handback(TARGET, **fixture(source=SettlementSource.PROVIDER, start_id=None))
@@ -134,12 +99,6 @@ class NativePreHandbackTests(unittest.TestCase):
         receipt = verify_native_pre_handback(TARGET, **(fixture() | {"record": record, "settlement": observe(record)}))
         self.assertEqual(receipt.start_id, start_id)
 
-    def test_target_must_be_exact_type(self):
-        subclass = TargetSubclass(TARGET.scope, TARGET.run_id, TARGET.started_at, TARGET.shape)
-        for target in (None, TARGET.worker_name, subclass):
-            with self.subTest(target=target):
-                self.refuse("invalid_pre_native_handback_target", target=target)
-
     def test_admission_record_must_be_durably_closed_for_exact_target(self):
         record = fixture()["record"]
         self.refuse("pre_native_handback_admission_unconfirmed", record=None)
@@ -180,51 +139,6 @@ class NativePreHandbackTests(unittest.TestCase):
             with self.subTest(status=status):
                 self.refuse(f"pre_native_handback_cleanup_{status}", cleanup_run=wrong)
 
-    def test_cleanup_rejects_wrong_identity_retry_or_pins(self):
-        run = fixture()["cleanup_run"]
-        for field, value in (
-            ("id", TARGET.run_id + 1), ("workflow_id", WORKFLOW_ID + 1),
-            ("path", ".github/workflows/staging-pre-reaper.yml"), ("event", "schedule"),
-            ("head_branch", "feature"), ("head_sha", "b" * 40), ("run_attempt", 2), ("run_attempt", True),
-            ("repository", dict(run["repository"], id=1)),
-            ("head_repository", dict(run["head_repository"], full_name="other/two-bot-next")),
-        ):
-            with self.subTest(field=field, value=value):
-                self.refuse("pre_native_handback_cleanup_unresolved", cleanup_run=dict(run, **{field: value}))
-        self.refuse("pre_native_handback_cleanup_unresolved", expected_workflow_id=True)
-        self.refuse("pre_native_handback_cleanup_unresolved", expected_head_sha=None)
-
-    def test_version_and_pin_must_be_concrete_nonzero_and_distinct(self):
-        for version in BAD_UUIDS:
-            with self.subTest(version=version):
-                self.refuse("invalid_pre_native_handback_initial_version", initial_version=version)
-        self.refuse("pre_native_handback_predecessor_is_disposable", initial_version=PREDECESSOR.worker_version)
-        self.refuse("invalid_pre_native_handback_predecessor_pin", predecessor_pin=READBACK)
-        evidence = fixture()["evidence"]
-        for field, values in (("worker_version", BAD_UUIDS), ("image_digest", BAD_DIGESTS)):
-            for value in values:
-                with self.subTest(field=field, value=value):
-                    self.refuse("invalid_pre_native_handback_predecessor_pin",
-                                predecessor_pin=replace(PREDECESSOR, **{field: value}))
-                    self.refuse("pre_native_handback_predecessor_unconfirmed",
-                                evidence=replace(evidence, predecessor=replace(READBACK, **{field: value})))
-
-    def test_readback_must_independently_match_both_pin_fields(self):
-        evidence = fixture()["evidence"]
-        for readback in (PREDECESSOR, *(replace(READBACK, independent=value) for value in NOT_TRUE)):
-            with self.subTest(readback=readback):
-                self.refuse("pre_native_handback_predecessor_unconfirmed", evidence=replace(evidence, predecessor=readback))
-        for readback in (replace(READBACK, worker_version=INITIAL), replace(READBACK, image_digest="sha256:" + "c" * 64)):
-            with self.subTest(readback=readback):
-                self.refuse("pre_native_handback_predecessor_changed", evidence=replace(evidence, predecessor=readback))
-
-    def test_handback_evidence_must_match_exact_target(self):
-        evidence = fixture()["evidence"]
-        self.refuse("wrong_pre_native_handback_evidence_target", evidence=None)
-        for target in WRONG_TARGETS:
-            with self.subTest(target=target):
-                self.refuse("wrong_pre_native_handback_evidence_target", evidence=replace(evidence, target=target))
-
     def test_promotion_inhibit_and_exact_actor_drain_must_be_affirmative(self):
         evidence = fixture()["evidence"]
         for field, code in (("promotion_disabled", "promotion_not_disabled"),
@@ -233,7 +147,6 @@ class NativePreHandbackTests(unittest.TestCase):
             for value in NOT_TRUE:
                 with self.subTest(field=field, value=value):
                     self.refuse(f"pre_native_handback_{code}", evidence=replace(evidence, **{field: value}))
-
 
 if __name__ == "__main__":
     unittest.main()

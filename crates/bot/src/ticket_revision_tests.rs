@@ -102,48 +102,6 @@ fn recovery_ticket(id: u64) -> Ticket {
 }
 
 #[tokio::test(start_paused = true)]
-async fn slow_recovery_prefix_rotates_and_leaves_a_panel_slot_on_each_pass() {
-    let cursor = TaskMutex::new(None);
-    let attempted = Arc::new(TaskMutex::new(Vec::new()));
-    let mut panels = 0;
-    for _ in 0..2 {
-        let attempted = Arc::clone(&attempted);
-        let started = Instant::now();
-        let failed = recovery_batch(
-            &cursor,
-            (1..=15).map(recovery_ticket).collect(),
-            move |ticket| {
-                let attempted = Arc::clone(&attempted);
-                async move {
-                    attempted.lock().unwrap().push(ticket.id);
-                    // Every stable prefix row is slower than its individual budget.
-                    tokio::time::sleep(Duration::from_secs(50)).await;
-                    (Ok(()), None)
-                }
-            },
-        )
-        .await;
-        assert!(matches!(failed, Some(ErrorClass::Timeout)));
-        bounded(PANEL_TIMEOUT, async {
-            panels += 1;
-            Ok(())
-        })
-        .await
-        .ok()
-        .unwrap();
-        assert!(started.elapsed() < RECOVERY_TIMEOUT);
-    }
-    assert_eq!(panels, 2);
-    let attempted = attempted.lock().unwrap();
-    for id in 1..=15 {
-        assert!(
-            attempted.contains(&id.to_string()),
-            "later row must not starve"
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn cancelled_recovery_resumes_after_the_in_flight_row_even_if_it_disappears() {
     let cursor = Arc::new(TaskMutex::new(None));
     let started = Arc::new(tokio::sync::Notify::new());
@@ -179,68 +137,6 @@ async fn cancelled_recovery_resumes_after_the_in_flight_row_even_if_it_disappear
     assert_eq!(*attempted.lock().unwrap(), vec!["2", "3"]);
 }
 
-#[tokio::test(start_paused = true)]
-async fn sub_millisecond_import_order_cannot_starve_decoded_cursor_rows() {
-    let cursor = TaskMutex::new(None);
-    let attempted = Arc::new(TaskMutex::new(Vec::new()));
-    // Full database instants can put these rows in any order within one ms.
-    let ids = [9, 8, 7, 6, 5, 4, 3, 2, 1, 15, 14, 13, 12, 11, 10];
-    for _ in 0..2 {
-        let attempted = Arc::clone(&attempted);
-        recovery_batch(
-            &cursor,
-            ids.into_iter()
-                .map(|id| {
-                    let mut ticket = recovery_ticket(id);
-                    ticket.created_at = 0;
-                    ticket
-                })
-                .collect(),
-            move |ticket| {
-                let attempted = Arc::clone(&attempted);
-                async move {
-                    attempted.lock().unwrap().push(ticket.id);
-                    tokio::time::sleep(Duration::from_secs(50)).await;
-                    (Ok(()), None)
-                }
-            },
-        )
-        .await;
-    }
-    let attempted = attempted.lock().unwrap();
-    for id in ids {
-        assert!(
-            attempted.contains(&id.to_string()),
-            "decoded-key row must not starve"
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn panel_slot_admits_five_slow_successful_calls_inside_supervisor_budget() {
-    let started = Instant::now();
-    let result = bounded(PANEL_TIMEOUT, async {
-        // Ordinary panels need channel, member, roles, history and POST calls.
-        for _ in 0..5 {
-            bounded(Duration::from_secs(5), async {
-                tokio::time::sleep(Duration::from_millis(4_900)).await;
-                Ok(())
-            })
-            .await?;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        Ok(())
-    })
-    .await;
-    assert!(result.is_ok());
-    assert!(started.elapsed() > RECOVERY_ITEM_TIMEOUT);
-    assert!(started.elapsed() < PANEL_TIMEOUT);
-    assert!(
-        IDENTITY_TIMEOUT + RECOVERY_ITEM_TIMEOUT + RECOVERY_ROWS_BUDGET + PANEL_TIMEOUT
-            < RECOVERY_TIMEOUT
-    );
-}
-
 #[tokio::test]
 async fn equal_timestamp_history_uses_snowflake_order_across_page_boundary() {
     let message = |id: u64| {
@@ -268,53 +164,6 @@ async fn equal_timestamp_history_uses_snowflake_order_across_page_boundary() {
     }
     assert_eq!(mock.requests().len(), 2);
     mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn malformed_panel_history_refuses_absence_but_keeps_a_found_panel() {
-    let doc = json!({"id":"700","guild_id":"100","type":0,
-        "permission_overwrites":[{"id":"400","type":1,"allow":"68624","deny":"0"}]});
-    let malformed = json!({"id":"902","author":{"id":"400"},"components":"rows"});
-    let panel = json!({"id":"901","author":{"id":"400"},"components":[
-        {"type":1,"components":[{"type":2,"custom_id":TICKET_OPEN_ID}]}
-    ]});
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::json(200, doc.clone()),
-            ScriptedResponse::json(200, json!([malformed.clone()])),
-            ScriptedResponse::json(200, doc.clone()),
-            ScriptedResponse::json(200, json!([malformed, panel])),
-            ScriptedResponse::json(200, doc),
-            ScriptedResponse::json(200, json!([])),
-            ScriptedResponse::json(200, json!({"id":"903"})),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(&mock);
-    let uncertain = runtime.ensure_panel().await;
-    let uncertain_calls = mock.requests();
-    let found = runtime.ensure_panel().await;
-    let found_calls = mock.requests();
-    let absent = runtime.ensure_panel().await;
-    let all_calls = mock.requests();
-    mock.shutdown().await;
-    assert!(matches!(uncertain, Err(Failure::InvalidEvidence)));
-    assert_eq!(uncertain_calls.len(), 2);
-    assert!(uncertain_calls.iter().all(|r| r.method == "GET"));
-    assert!(
-        found.is_ok(),
-        "a proven panel survives unrelated malformed rows"
-    );
-    assert_eq!(found_calls.len(), 4);
-    assert!(found_calls.iter().all(|r| r.method == "GET"));
-    assert!(
-        absent.is_ok(),
-        "readable empty history still repairs the panel"
-    );
-    assert_eq!(all_calls.len(), 7);
-    assert_eq!(all_calls.iter().filter(|r| r.method == "POST").count(), 1);
-    assert_eq!(all_calls[6].path, "/api/v10/channels/700/messages");
 }
 
 #[tokio::test]

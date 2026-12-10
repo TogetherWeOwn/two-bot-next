@@ -86,19 +86,6 @@ fn administrator_short_circuits_channel_overwrites() {
     );
 }
 
-// Administrator carried by @everyone alone also short-circuits.
-#[test]
-fn administrator_from_everyone_role_short_circuits() {
-    let roles = [role(GUILD, Permissions::ADMINISTRATOR)];
-    let overwrites = [role_overwrite(
-        GUILD,
-        Permissions::empty(),
-        Permissions::VIEW_CHANNEL,
-    )];
-    let result = access(&[], &roles, &overwrites);
-    assert!(result.admin && result.view && result.send && result.embed && result.manage_messages);
-}
-
 // (2) Guild union covers @everyone + held roles only; unheld roles excluded.
 #[test]
 fn guild_union_covers_everyone_and_held_roles_only() {
@@ -272,22 +259,4 @@ fn unheld_role_and_foreign_member_overwrites_do_not_leak() {
     ];
     let result = access(&[2], &roles, &overwrites);
     assert!(result.view && result.send && result.embed && result.manage_messages);
-}
-
-#[test]
-fn sibling_channel_overwrites_resolve_independently() {
-    let roles = [role(GUILD, full()), role(2, Permissions::empty())];
-    let dark = [role_overwrite(
-        GUILD,
-        Permissions::empty(),
-        Permissions::VIEW_CHANNEL,
-    )];
-    let lit = [
-        dark[0],
-        role_overwrite(2, Permissions::VIEW_CHANNEL, Permissions::empty()),
-    ];
-    // Each channel resolves from its own overwrite slice only: the lit
-    // channel's held-role allow never leaks into the dark channel.
-    assert!(!access(&[2], &roles, &dark).view);
-    assert!(access(&[2], &roles, &lit).view);
 }

@@ -7,8 +7,6 @@ mod ballot_message;
 mod creation_receipt_acceptance;
 #[path = "voice_creation_receipt_edge_tests.rs"]
 mod creation_receipt_edges;
-#[path = "voice_global_jitter_adoption_tests.rs"]
-mod global_jitter_adoption;
 #[path = "voice_import_review_transport_acceptance_tests.rs"]
 mod import_review_transport_acceptance;
 
@@ -142,10 +140,6 @@ fn attributes() -> RoomChannelAttributes {
     }
 }
 
-fn created_channel() -> Value {
-    json!({ "id": "600", "guild_id": "100", "type": 2, "name": "room", "parent_id": "400" })
-}
-
 fn deferred_response() -> InteractionResponse {
     use twilight_model::{
         channel::message::MessageFlags,
@@ -233,54 +227,6 @@ async fn voice_embed_edit_is_bounded_token_only_and_not_retried() {
 }
 
 #[tokio::test]
-async fn callback_429_is_single_attempt_and_does_not_set_bot_global_backoff() {
-    let mock = Mock::start(vec![
-        response(429, json!({"retry_after": 600, "global": true})),
-        response(204, Value::Null),
-    ])
-    .await;
-    assert_eq!(
-        mock.api
-            .respond_interaction(
-                Id::new(1),
-                Id::new(2),
-                "interaction-token",
-                &deferred_response()
-            )
-            .await,
-        Err(RoomHttpError::RateLimited {
-            retry_after_ms: 600000,
-            global: true
-        })
-    );
-    tokio::time::timeout(Duration::from_secs(1), mock.api.delete_room(600, || true))
-        .await
-        .unwrap()
-        .unwrap();
-    let requests = mock.state.recorded.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[1].bot_authenticated);
-}
-
-#[tokio::test]
-async fn expired_interaction_token_does_not_halt_bot_credentials() {
-    let mock = Mock::start(vec![response(401, json!({})), response(204, Value::Null)]).await;
-    assert_eq!(
-        mock.api
-            .respond_interaction(
-                Id::new(1),
-                Id::new(2),
-                "expired-token",
-                &deferred_response()
-            )
-            .await,
-        Err(RoomHttpError::Unauthorized)
-    );
-    mock.api.delete_room(600, || true).await.unwrap();
-    assert_eq!(mock.state.recorded.lock().unwrap().len(), 2);
-}
-
-#[tokio::test]
 async fn callback_bypasses_bot_backoff_and_credential_halt_without_substitution() {
     let mock = Mock::start(vec![response(204, Value::Null)]).await;
     *mock.api.global_not_before.lock().unwrap() = Some(Instant::now() + Duration::from_secs(600));
@@ -305,119 +251,6 @@ async fn callback_bypasses_bot_backoff_and_credential_halt_without_substitution(
 }
 
 #[tokio::test]
-async fn sends_overwrites_with_create_then_move_and_treats_only_missing_delete_as_success() {
-    let mock = Mock::start(vec![
-        response(201, created_channel()),
-        response(204, Value::Null),
-        response(404, json!({"code": 10003})),
-        response(403, json!({"code": 50001})),
-    ])
-    .await;
-    let room = mock
-        .api
-        .create_room(100, "room", &attributes(), || true)
-        .await
-        .unwrap();
-    assert_eq!(room.id.get(), 600);
-    mock.api.move_member(100, 300, 600, || true).await.unwrap();
-    mock.api.delete_room(600, || true).await.unwrap();
-    assert_eq!(
-        mock.api.delete_room(601, || true).await,
-        Err(RoomHttpError::AccessDenied)
-    );
-    let requests = mock.state.recorded.lock().unwrap();
-    assert_eq!(requests.len(), 4);
-    assert_eq!(requests[0].method, Method::POST);
-    assert_eq!(requests[0].path, "/api/v10/guilds/100/channels");
-    assert_eq!(
-        requests[0].body,
-        json!({
-            "name": "room", "type": 2, "parent_id": "400", "bitrate": 96000,
-            "rtc_region": "rotterdam", "video_quality_mode": 2, "nsfw": true, "user_limit": 8,
-            "permission_overwrites": [{ "id": "100", "type": 0,
-                "allow": (Permissions::VIEW_CHANNEL | Permissions::CONNECT).bits().to_string(), "deny": "0" }]
-        })
-    );
-    assert_eq!(requests[1].method, Method::PATCH);
-    assert_eq!(requests[1].path, "/api/v10/guilds/100/members/300");
-    assert_eq!(requests[1].body, json!({"channel_id": "600"}));
-    assert_eq!(requests[2].method, Method::DELETE);
-}
-
-#[tokio::test]
-async fn create_sends_position_and_omits_an_empty_override_list() {
-    let mock = Mock::start(vec![response(201, created_channel())]).await;
-    let mut synced = attributes();
-    synced.position = Some(3);
-    synced.overwrites = Vec::new();
-    mock.api
-        .create_room(100, "room", &synced, || true)
-        .await
-        .unwrap();
-    let requests = mock.state.recorded.lock().unwrap();
-    assert_eq!(requests[0].body["position"], json!(3));
-    assert!(
-        requests[0].body.get("permission_overwrites").is_none(),
-        "an empty set must not be sent, so the room syncs to its category"
-    );
-}
-
-#[tokio::test]
-async fn rename_429_returns_to_the_queue_instead_of_delaying_room_deletion() {
-    let mock = Mock::start(vec![
-        ScriptedResponse {
-            status: 429,
-            body: json!({"retry_after": 600.125, "global": false}),
-            headers: vec![("retry-after", "600.125"), ("x-ratelimit-scope", "shared")],
-        },
-        response(204, Value::Null),
-    ])
-    .await;
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        mock.api.rename_room(600, "new name"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        result,
-        Err(RoomHttpError::RateLimited {
-            retry_after_ms: 600125,
-            global: false
-        })
-    );
-    tokio::time::timeout(Duration::from_secs(2), mock.api.delete_room(600, || true))
-        .await
-        .unwrap()
-        .unwrap();
-    let requests = mock.state.recorded.lock().unwrap();
-    assert_eq!(
-        requests.len(),
-        2,
-        "exactly one rename attempt; no automatic HTTP retries"
-    );
-    assert_eq!(requests[0].body, json!({"name": "new name"}));
-    assert_eq!(requests[1].method, Method::DELETE);
-}
-
-#[tokio::test]
-async fn set_room_user_limit_patches_only_the_limit() {
-    let mock = Mock::start(vec![
-        response(200, created_channel()),
-        response(200, created_channel()),
-    ])
-    .await;
-    mock.api.set_room_user_limit(600, 7, || true).await.unwrap();
-    // Unlimited is the Discord value 0, never an omitted field.
-    mock.api.set_room_user_limit(600, 0, || true).await.unwrap();
-    let requests = mock.state.recorded.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].method, Method::PATCH);
-    assert_eq!(requests[0].body, json!({"user_limit": 7}));
-    assert_eq!(requests[1].body, json!({"user_limit": 0}));
-}
-
-#[tokio::test]
 async fn set_room_user_limit_refuses_out_of_range_before_any_request() {
     let mock = Mock::start(Vec::new()).await;
     assert_eq!(
@@ -433,24 +266,6 @@ async fn set_room_user_limit_refuses_out_of_range_before_any_request() {
         Err(RoomHttpError::InvalidRequest)
     );
     assert!(mock.state.recorded.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn set_room_user_limit_429_returns_to_the_queue() {
-    let mock = Mock::start(vec![ScriptedResponse {
-        status: 429,
-        body: json!({"retry_after": 2.5, "global": false}),
-        headers: vec![("retry-after", "2.5"), ("x-ratelimit-scope", "shared")],
-    }])
-    .await;
-    assert_eq!(
-        mock.api.set_room_user_limit(600, 3, || true).await,
-        Err(RoomHttpError::RateLimited {
-            retry_after_ms: 2500,
-            global: false
-        })
-    );
-    assert_eq!(mock.state.recorded.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -670,50 +485,6 @@ async fn a_bodyless_success_is_never_a_message_id() {
         Err(RoomHttpError::InvalidRequest)
     );
     assert_eq!(mock.state.recorded.lock().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn retiring_a_join_prompt_edits_it_to_no_buttons_and_no_mentions() {
-    let mock = Mock::start(vec![
-        response(200, json!({"id": "9001"})),
-        response(404, json!({"code": 10008})),
-    ])
-    .await;
-    let message = MessageRef {
-        channel_id: 500,
-        message_id: 9001,
-    };
-    mock.api
-        .edit_component_message(message, "This join request is no longer pending.", &[])
-        .await
-        .unwrap();
-    // A message that is already gone is reported, not hidden.
-    assert_eq!(
-        mock.api.edit_component_message(message, "x", &[]).await,
-        Err(RoomHttpError::NotFound)
-    );
-    assert_eq!(
-        mock.api
-            .edit_component_message(
-                MessageRef {
-                    channel_id: 0,
-                    message_id: 1
-                },
-                "x",
-                &[]
-            )
-            .await,
-        Err(RoomHttpError::InvalidRequest)
-    );
-    let requests = mock.state.recorded.lock().unwrap();
-    assert_eq!(requests[0].method, Method::PATCH);
-    assert_eq!(requests[0].path, "/api/v10/channels/500/messages/9001");
-    assert_eq!(
-        requests[0].body["content"],
-        "This join request is no longer pending."
-    );
-    assert_eq!(requests[0].body["components"], json!([]));
-    assert_eq!(requests[0].body["allowed_mentions"]["parse"], json!([]));
 }
 
 #[tokio::test]

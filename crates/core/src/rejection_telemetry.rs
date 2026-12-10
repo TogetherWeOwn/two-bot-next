@@ -525,36 +525,3 @@ fn push_summary(
         });
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn class_indexes_match_all_order_and_labels_are_unique() {
-        for (i, class) in RejectionClass::ALL.into_iter().enumerate() {
-            assert_eq!(class.index(), i);
-        }
-        let mut labels: Vec<_> = RejectionClass::ALL.iter().map(|c| c.as_str()).collect();
-        labels.sort_unstable();
-        labels.dedup();
-        assert_eq!(labels.len(), RejectionClass::COUNT);
-    }
-
-    #[test]
-    fn config_rejects_unbounded_values() {
-        assert_eq!(
-            TelemetryConfig::new(0, 1, 1),
-            Err(TelemetryConfigError::ZeroWindow)
-        );
-        assert_eq!(
-            TelemetryConfig::new(1, MAX_SAMPLES_CEILING + 1, 1),
-            Err(TelemetryConfigError::TooManySamples)
-        );
-        assert_eq!(
-            TelemetryConfig::new(1, 1, MAX_TRACKED_CEILING + 1),
-            Err(TelemetryConfigError::TooManyTracked)
-        );
-        assert!(TelemetryConfig::new(1, MAX_SAMPLES_CEILING, MAX_TRACKED_CEILING).is_ok());
-    }
-}

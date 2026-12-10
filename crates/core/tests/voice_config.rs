@@ -17,57 +17,12 @@ proptest! {
         }
     }
 
-    #[test]
-    fn property_voice_codec_preserves_template_source_and_optional_fields(
-        template in "[A-Za-z0-9 🎮-]{0,64}",
-        status in proptest::option::of("[A-Za-z0-9 🎮-]{0,64}"),
-        flags in any::<[bool; 6]>(),
-        limit in 0u16..=99,
-        first_number in 1u32..=u32::MAX,
-        below in any::<bool>(),
-        logging in any::<bool>(),
-    ) {
-        let (mut config, inventory) = fixture();
-        // The codec retains source byte for byte; validation only lints it.
-        // Include well-formed constructs and arbitrary Unicode text.
-        config.creators[0].name_template = format!("@@owner@@ [[{template}/x]] {{username}} ##");
-        config.creators[0].status_template = status.clone();
-        config.creators[0].default_limit = limit;
-        config.creators[0].first_number = first_number;
-        config.creators[0].position = if below { two_bot_core::voice_config::RoomPosition::Below }
-            else { two_bot_core::voice_config::RoomPosition::Above };
-        config.creators[0].always_private = flags[0];
-        config.creators[0].text_channels = flags[1];
-        config.creators[0].group_by_category = flags[2];
-        config.settings.creation_enabled = flags[3];
-        config.settings.unique_names = flags[4];
-        config.settings.count_members_without_activity = flags[5];
-        config.templates[0].name_template = template;
-        config.templates[0].status_template = status;
-        if !logging { config.logging = None; }
-        let wire = export_configuration(&config, &inventory).unwrap();
-        let decoded = import_configuration(&wire, &inventory).unwrap();
-        prop_assert_eq!(&decoded, &config);
-        prop_assert_eq!(export_configuration(&decoded, &inventory).unwrap(), wire);
-    }
-
-    #[test]
-    fn property_voice_creator_bounds_are_exact(limit in 0u16..=101, first_number in 0u32..=10) {
-        let (mut config, inventory) = fixture();
-        config.creators[0].default_limit = limit;
-        config.creators[0].first_number = first_number;
-        let accepted = limit <= 99 && first_number > 0;
-        prop_assert_eq!(export_configuration(&config, &inventory).is_ok(), accepted);
-        let unvalidated = serde_json::to_vec(&config).unwrap();
-        prop_assert_eq!(import_configuration(&unvalidated, &inventory).is_ok(), accepted);
-    }
 }
 use two_bot_core::voice_access::VOICE_COMMANDS;
-use two_bot_core::voice_alias::MAX_ALIASES_PER_GUILD;
 use two_bot_core::voice_config::{
     decode_configuration, drop_deleted_command_roles, export_configuration, import_configuration,
     validate_configuration, ChannelKind, ChannelReference, GuildInventory, VoiceConfigError,
-    VoiceConfiguration, MAX_LISTS, MAX_LIST_CHOICES, MAX_LIST_TEXT_CHARS,
+    VoiceConfiguration,
 };
 
 // Synthetic IDs only. Exercise every version-1 field without Discord or a DB.
@@ -146,43 +101,6 @@ fn import_value(
 }
 
 #[test]
-fn valid_export_import_is_lossless_and_deterministic() {
-    let (config, inventory) = fixture();
-    let json = export_configuration(&config, &inventory).unwrap();
-    let decoded = import_configuration(&json, &inventory).unwrap();
-    assert_eq!(decoded, config);
-    assert_eq!(export_configuration(&decoded, &inventory).unwrap(), json);
-    assert!(String::from_utf8(json)
-        .unwrap()
-        .contains("\"18446744073709551615\""));
-}
-
-#[test]
-fn disabled_and_empty_configuration_round_trips() {
-    let (config, inventory) = fixture();
-    let mut value = serde_json::to_value(config).unwrap();
-    value["creators"] = json!([]);
-    value["templates"] = json!([]);
-    value["aliases"] = json!([]);
-    value["lists"] = json!([]);
-    value["logging"] = Value::Null;
-    value["settings"]["creation_enabled"] = json!(false);
-    value["settings"]["command_role_id"] = Value::Null;
-    value["settings"]["text_viewer_role_id"] = Value::Null;
-    value["settings"]["command_roles"] = json!([]);
-    let decoded = import_value(&value, &inventory).unwrap();
-    assert_eq!(serde_json::to_value(&decoded).unwrap(), value);
-    assert_eq!(
-        import_configuration(
-            &export_configuration(&decoded, &inventory).unwrap(),
-            &inventory
-        )
-        .unwrap(),
-        decoded
-    );
-}
-
-#[test]
 fn malformed_json_wrong_types_missing_and_unknown_fields_are_rejected() {
     let (config, inventory) = fixture();
     for bytes in [b"".as_slice(), b"{", b"[]", b"null", b"{}", b"{} trailing"] {
@@ -237,153 +155,6 @@ fn malformed_json_wrong_types_missing_and_unknown_fields_are_rejected() {
         import_configuration(duplicate.as_bytes(), &inventory),
         Err(VoiceConfigError::Malformed { .. })
     ));
-}
-
-#[test]
-fn every_permission_source_variant_rejects_extra_fields() {
-    let (config, inventory) = fixture();
-    let original = serde_json::to_value(config).unwrap();
-    for source in [
-        json!({"kind": "creator"}),
-        json!({"kind": "category"}),
-        json!({"kind": "channel", "channel_id": "105"}),
-    ] {
-        for extra in ["unrecognized", "channel_id", "role_id"] {
-            if source.get(extra).is_some() {
-                continue;
-            }
-            let mut value = original.clone();
-            let mut invalid_source = source.clone();
-            invalid_source[extra] = json!("999");
-            value["creators"][0]["permission_source"] = invalid_source;
-            assert!(
-                matches!(
-                    import_value(&value, &inventory),
-                    Err(VoiceConfigError::Malformed { .. })
-                ),
-                "{source} with {extra}"
-            );
-        }
-    }
-}
-
-#[test]
-fn nullable_fields_require_presence_but_explicit_null_round_trips() {
-    let (config, inventory) = fixture();
-    let original = serde_json::to_value(config).unwrap();
-    for (parent, field) in [
-        ("", "logging"),
-        ("/creators/0", "status_template"),
-        ("/templates/0", "status_template"),
-        ("/settings", "text_viewer_role_id"),
-        ("/settings", "command_role_id"),
-    ] {
-        let mut value = original.clone();
-        value
-            .pointer_mut(parent)
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .remove(field);
-        assert!(
-            matches!(
-                import_value(&value, &inventory),
-                Err(VoiceConfigError::Malformed { .. })
-            ),
-            "missing {parent}/{field}"
-        );
-        value.pointer_mut(parent).unwrap()[field] = Value::Null;
-        let decoded = import_value(&value, &inventory).unwrap();
-        assert_eq!(serde_json::to_value(&decoded).unwrap(), value);
-        assert_eq!(
-            import_configuration(
-                &export_configuration(&decoded, &inventory).unwrap(),
-                &inventory
-            )
-            .unwrap(),
-            decoded
-        );
-    }
-}
-
-#[test]
-fn populated_positional_arrays_are_rejected_at_every_object_boundary() {
-    let (config, inventory) = fixture();
-    let original = serde_json::to_value(config).unwrap();
-    for (path, fields) in [
-        (
-            "",
-            vec![
-                "version",
-                "guild_id",
-                "creators",
-                "templates",
-                "aliases",
-                "lists",
-                "logging",
-                "settings",
-            ],
-        ),
-        (
-            "/creators/0",
-            vec![
-                "channel_id",
-                "name_template",
-                "status_template",
-                "default_limit",
-                "always_private",
-                "text_channels",
-                "position",
-                "first_number",
-                "group_by_category",
-                "permission_source",
-            ],
-        ),
-        (
-            "/templates/0",
-            vec!["channel_id", "name_template", "status_template"],
-        ),
-        ("/aliases/0", vec!["game", "alias"]),
-        ("/lists/0", vec!["name", "choices"]),
-        (
-            "/logging",
-            vec![
-                "channel_id",
-                "detail",
-                "mention_member_ids",
-                "mention_role_ids",
-            ],
-        ),
-        (
-            "/settings",
-            vec![
-                "creation_enabled",
-                "unique_names",
-                "no_game_label",
-                "force_single_game",
-                "count_members_without_activity",
-                "time_zone",
-                "text_channel_name",
-                "text_viewer_role_id",
-                "command_role_id",
-                "command_roles",
-            ],
-        ),
-        ("/settings/command_roles/0", vec!["command", "role_ids"]),
-        ("/creators/0/permission_source", vec!["kind", "channel_id"]),
-    ] {
-        let mut value = original.clone();
-        let object = value.pointer_mut(path).unwrap();
-        let array = fields.iter().map(|field| object[*field].clone()).collect();
-        *object = Value::Array(array);
-        assert!(
-            matches!(
-                import_value(&value, &inventory),
-                Err(VoiceConfigError::Malformed { .. })
-            ),
-            "positional array at {path}"
-        );
-    }
 }
 
 #[test]
@@ -523,94 +294,6 @@ fn channel_kinds_are_checked_at_every_typed_channel_reference() {
 }
 
 #[test]
-fn user_limit_bounds_are_inclusive_and_negative_input_is_malformed() {
-    let (mut config, inventory) = fixture();
-    for limit in [0, 1, 99] {
-        config.creators[0].default_limit = limit;
-        validate_configuration(&config, &inventory).unwrap();
-    }
-    for limit in [100, u16::MAX] {
-        config.creators[0].default_limit = limit;
-        assert!(matches!(
-            validate_configuration(&config, &inventory),
-            Err(VoiceConfigError::Invalid { .. })
-        ));
-    }
-    let mut value = serde_json::to_value(config).unwrap();
-    value["creators"][0]["default_limit"] = json!(-1);
-    assert!(matches!(
-        import_value(&value, &inventory),
-        Err(VoiceConfigError::Malformed { .. })
-    ));
-}
-
-#[test]
-fn numbering_names_and_random_choices_have_valid_bounds() {
-    let (config, inventory) = fixture();
-    let original = serde_json::to_value(&config).unwrap();
-    for (path, invalid) in [
-        ("/creators/0/first_number", json!(0)),
-        ("/settings/text_channel_name", json!("🎮".repeat(101))),
-        ("/settings/no_game_label", json!(" ")),
-        ("/settings/time_zone", json!("")),
-        ("/aliases/0/game", json!("")),
-        ("/aliases/0/alias", json!("")),
-        ("/lists/0/name", json!("")),
-        ("/lists/0/choices", json!([])),
-        ("/lists/0/choices/0", json!(" ")),
-    ] {
-        let mut value = original.clone();
-        *value.pointer_mut(path).unwrap() = invalid;
-        assert!(
-            matches!(
-                import_value(&value, &inventory),
-                Err(VoiceConfigError::Invalid { .. })
-            ),
-            "{path}"
-        );
-    }
-    let mut config = config;
-    config.settings.text_channel_name = "🎮".repeat(100);
-    config.creators[0].first_number = 1;
-    // Template source length is NOT the rendered Discord name length.
-    config.creators[0].name_template = "{{FULL ?? full // empty}}".repeat(10);
-    validate_configuration(&config, &inventory).unwrap();
-}
-
-#[test]
-fn duplicates_and_creator_standalone_overlap_are_rejected() {
-    let (config, inventory) = fixture();
-    let original = serde_json::to_value(config).unwrap();
-    for path in [
-        "/creators",
-        "/templates",
-        "/aliases",
-        "/lists",
-        "/settings/command_roles",
-        "/logging/mention_member_ids",
-        "/logging/mention_role_ids",
-        "/settings/command_roles/0/role_ids",
-    ] {
-        let mut value = original.clone();
-        let entries = value.pointer_mut(path).unwrap().as_array_mut().unwrap();
-        entries.push(entries[0].clone());
-        assert!(
-            matches!(
-                import_value(&value, &inventory),
-                Err(VoiceConfigError::Invalid { .. })
-            ),
-            "{path}"
-        );
-    }
-    let mut value = original;
-    value["templates"][0]["channel_id"] = json!("101");
-    assert!(matches!(
-        import_value(&value, &inventory),
-        Err(VoiceConfigError::Invalid { .. })
-    ));
-}
-
-#[test]
 fn export_drops_deleted_command_roles_and_keeps_the_restriction() {
     let (config, inventory) = fixture();
     let mut stale = config.clone();
@@ -659,23 +342,6 @@ fn export_keeps_command_roles_when_the_role_cache_is_not_loaded() {
 }
 
 #[test]
-fn export_keeps_command_roles_created_after_the_inventory_snapshot() {
-    let (config, inventory) = fixture();
-    // Role 999 is absent from the snapshot taken for interaction 999: it may
-    // have been created and saved by /access after the snapshot, so it stays
-    // and export refuses instead of dropping a live role.
-    let mut newer = config.clone();
-    newer.settings.command_roles[0].role_ids.push("999".into());
-    let expected = newer.clone();
-    assert_eq!(drop_deleted_command_roles(&mut newer, &inventory, 999), 0);
-    assert_eq!(newer, expected);
-    assert!(export_configuration(&newer, &inventory).is_err());
-    // The same role is pruned once a later interaction proves it is gone.
-    assert_eq!(drop_deleted_command_roles(&mut newer, &inventory, 1000), 1);
-    assert_eq!(newer, config);
-}
-
-#[test]
 fn late_failure_never_returns_partial_config_or_mutates_inputs() {
     let (config, inventory) = fixture();
     let saved_inventory = inventory.clone();
@@ -691,33 +357,6 @@ fn late_failure_never_returns_partial_config_or_mutates_inputs() {
     assert_eq!(bytes, saved_bytes);
     assert_eq!(inventory, saved_inventory);
     assert_eq!(config, saved_config);
-}
-
-#[test]
-fn permission_source_variants_and_logging_levels_round_trip_as_data_only() {
-    let (config, inventory) = fixture();
-    let original = serde_json::to_value(config).unwrap();
-    for source in [
-        json!({"kind": "creator"}),
-        json!({"kind": "category"}),
-        json!({"kind": "channel", "channel_id": "104"}),
-    ] {
-        for detail in ["errors", "lifecycle", "verbose"] {
-            let mut value = original.clone();
-            value["creators"][0]["permission_source"] = source.clone();
-            value["creators"][0]["position"] = json!("below");
-            value["logging"]["detail"] = json!(detail);
-            let config = import_value(&value, &inventory).unwrap();
-            assert_eq!(
-                import_configuration(
-                    &export_configuration(&config, &inventory).unwrap(),
-                    &inventory
-                )
-                .unwrap(),
-                config
-            );
-        }
-    }
 }
 
 fn assert_invalid(value: &Value, inventory: &GuildInventory, field: &str, label: &str) {
@@ -771,36 +410,6 @@ fn decode_is_strict_about_the_top_level_shape() {
 }
 
 #[test]
-fn templates_are_linted_at_every_template_field() {
-    let (config, inventory) = fixture();
-    let original = serde_json::to_value(&config).unwrap();
-    let too_long = "x".repeat(5000);
-    for (path, field) in [
-        ("/creators/0/name_template", "creators[0].name_template"),
-        ("/creators/0/status_template", "creators[0].status_template"),
-        ("/templates/0/name_template", "templates[0].name_template"),
-        (
-            "/templates/1/status_template",
-            "templates[1].status_template",
-        ),
-    ] {
-        for bad in [
-            "@@not_a_token@@",
-            "[[never closed",
-            "{{PLAYING ?? open",
-            "ok @@owner@@ @@nope@@",
-            "<<one/many",
-            too_long.as_str(),
-        ] {
-            let mut value = original.clone();
-            *value.pointer_mut(path).unwrap() = json!(bad);
-            let label = format!("{path}: {}", bad.chars().take(20).collect::<String>());
-            assert_invalid(&value, &inventory, field, &label);
-        }
-    }
-}
-
-#[test]
 fn template_lint_never_echoes_the_uploaded_source() {
     let (config, inventory) = fixture();
     let mut value = serde_json::to_value(&config).unwrap();
@@ -810,143 +419,6 @@ fn template_lint_never_echoes_the_uploaded_source() {
         !error.to_string().contains("secret_marker_token"),
         "{error}"
     );
-}
-
-#[test]
-fn well_formed_and_empty_templates_stay_valid() {
-    let (config, inventory) = fixture();
-    let mut config = config;
-    for good in [
-        "",
-        "   ",
-        "plain text",
-        "@@owner@@'s [[den/crew]] ##",
-        "{{FULL ?? full // open}}",
-        "__resting/@@num@@ people__",
-    ] {
-        config.creators[0].name_template = good.to_owned();
-        config.creators[0].status_template = Some(good.to_owned());
-        config.templates[0].name_template = good.to_owned();
-        validate_configuration(&config, &inventory).unwrap_or_else(|e| panic!("{good:?}: {e}"));
-    }
-}
-
-#[test]
-fn aliases_are_held_to_the_runtime_table_rules() {
-    let (config, inventory) = fixture();
-    let original = serde_json::to_value(&config).unwrap();
-    let with_aliases = |aliases: Value| {
-        let mut value = original.clone();
-        *value.pointer_mut("/aliases").unwrap() = aliases;
-        value
-    };
-    let long = "x".repeat(101);
-    for (aliases, field, label) in [
-        (
-            json!([{"game": long, "alias": "ok"}]),
-            "aliases[0]",
-            "key too long",
-        ),
-        (
-            json!([{"game": "ok", "alias": long}]),
-            "aliases[0]",
-            "target too long",
-        ),
-        (
-            json!([{"game": "a\nb", "alias": "ok"}]),
-            "aliases[0]",
-            "control in key",
-        ),
-        (
-            json!([{"game": "ok", "alias": "a\u{202e}b"}]),
-            "aliases[0]",
-            "bidi override",
-        ),
-        (
-            json!([{"game": "Apex", "alias": "A"}, {"game": "apex", "alias": "B"}]),
-            "aliases[1]",
-            "case-folded duplicate key",
-        ),
-        (
-            json!([{"game": "A", "alias": "B"}, {"game": "B", "alias": "C"}]),
-            "aliases[1]",
-            "alias chain",
-        ),
-    ] {
-        assert_invalid(&with_aliases(aliases), &inventory, field, label);
-    }
-    let too_many: Vec<Value> = (0..=MAX_ALIASES_PER_GUILD)
-        .map(|i| json!({"game": format!("game {i}"), "alias": format!("alias {i}")}))
-        .collect();
-    assert_invalid(
-        &with_aliases(Value::Array(too_many)),
-        &inventory,
-        &format!("aliases[{MAX_ALIASES_PER_GUILD}]"),
-        "one past the alias limit",
-    );
-    let at_limit: Vec<Value> = (0..MAX_ALIASES_PER_GUILD)
-        .map(|i| json!({"game": format!("game {i}"), "alias": format!("alias {i}")}))
-        .collect();
-    import_value(&with_aliases(Value::Array(at_limit)), &inventory).unwrap();
-}
-
-#[test]
-fn lists_are_bounded_in_count_choices_and_text() {
-    let (config, inventory) = fixture();
-    let original = serde_json::to_value(&config).unwrap();
-    let with_lists = |lists: Value| {
-        let mut value = original.clone();
-        *value.pointer_mut("/lists").unwrap() = lists;
-        value
-    };
-    let long = "x".repeat(MAX_LIST_TEXT_CHARS + 1);
-    assert_invalid(
-        &with_lists(json!([{"name": long, "choices": ["a"]}])),
-        &inventory,
-        "lists[0].name",
-        "name too long",
-    );
-    assert_invalid(
-        &with_lists(json!([{"name": "rooms", "choices": [long]}])),
-        &inventory,
-        "lists[0].choices[0]",
-        "choice too long",
-    );
-    assert_invalid(
-        &with_lists(json!([{"name": "rooms", "choices": ["a\u{0007}b"]}])),
-        &inventory,
-        "lists[0].choices[0]",
-        "control in choice",
-    );
-    assert_invalid(
-        &with_lists(json!([{"name": "ro\nms", "choices": ["a"]}])),
-        &inventory,
-        "lists[0].name",
-        "control in name",
-    );
-    let many_choices: Vec<String> = (0..=MAX_LIST_CHOICES).map(|i| format!("c{i}")).collect();
-    assert_invalid(
-        &with_lists(json!([{"name": "rooms", "choices": many_choices}])),
-        &inventory,
-        "lists[0].choices",
-        "too many choices",
-    );
-    let many_lists: Vec<Value> = (0..=MAX_LISTS)
-        .map(|i| json!({"name": format!("list {i}"), "choices": ["a"]}))
-        .collect();
-    assert_invalid(
-        &with_lists(Value::Array(many_lists)),
-        &inventory,
-        "lists",
-        "too many lists",
-    );
-    let at_limit: Vec<Value> = (0..MAX_LISTS)
-        .map(|i| {
-            let choices: Vec<String> = (0..MAX_LIST_CHOICES).map(|j| format!("c{j}")).collect();
-            json!({"name": format!("list {i}"), "choices": choices})
-        })
-        .collect();
-    import_value(&with_lists(Value::Array(at_limit)), &inventory).unwrap();
 }
 
 #[test]

@@ -407,13 +407,13 @@ test("unparseable exposition still fails once as decode_failed", async () => {
 });
 
 test("an over-cap exposition is refused at once as decode_failed", async () => {
-  // Merge pin with the 64 KiB intake cap: a body the bounded reader
+  // Merge pin with the 128 KiB intake cap: a body the bounded reader
   // refuses is deterministic, so it fails on the first attempt (no bearer
   // re-send) with the fixed decode_failed code, never remote bytes.
   const base = `${restBody(100, 0)}\n`;
-  const pad = 64 * 1024 + 1 - Buffer.byteLength(base, "utf8") - 2;
+  const pad = 128 * 1024 + 1 - Buffer.byteLength(base, "utf8") - 2;
   const over = `${base}#${"x".repeat(pad)}\n`;
-  assert.equal(Buffer.byteLength(over, "utf8"), 64 * 1024 + 1);
+  assert.equal(Buffer.byteLength(over, "utf8"), 128 * 1024 + 1);
   let calls = 0;
   const fetchImpl = async () => {
     calls += 1;

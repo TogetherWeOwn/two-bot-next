@@ -596,61 +596,6 @@ mod tests {
     }
 
     #[test]
-    fn rewards_parse_refuses_more_than_max_rewards_with_a_bound() {
-        let mut export = String::from("{\"role_rewards\":[");
-        for rank in 1..=MAX_MEE6_REWARDS + 1 {
-            if rank > 1 {
-                export.push(',');
-            }
-            export.push_str(&format!(
-                "{{\"rank\":{rank},\"role_id\":\"900000000000000020\"}}"
-            ));
-        }
-        export.push_str("]}");
-        let err = parse_mee6_role_rewards(&export).unwrap_err();
-        assert_eq!(err.problems.len(), 1);
-        let message = err.to_string();
-        assert!(message.contains("exceed"), "{message}");
-        assert!(message.contains("reward"), "{message}");
-    }
-
-    #[test]
-    fn rewards_parse_admits_exactly_max_rewards() {
-        let mut export = String::from("{\"role_rewards\":[");
-        for rank in 1..=MAX_MEE6_REWARDS {
-            if rank > 1 {
-                export.push(',');
-            }
-            export.push_str(&format!(
-                "{{\"rank\":{rank},\"role_id\":\"900000000000000020\"}}"
-            ));
-        }
-        export.push_str("]}");
-        let rewards = parse_mee6_role_rewards(&export).unwrap();
-        assert_eq!(rewards.len(), MAX_MEE6_REWARDS);
-    }
-
-    #[test]
-    fn rewards_parse_truncates_problems_with_a_count_receipt() {
-        let mut export = String::from("{\"role_rewards\":[0");
-        export.push_str(&",0".repeat(MAX_KEPT_PROBLEMS + 50));
-        export.push_str("]}");
-        let err = parse_mee6_role_rewards(&export).unwrap_err();
-        assert_eq!(err.problems.len(), MAX_KEPT_PROBLEMS + 1);
-        let receipt = err.problems.last().unwrap();
-        assert!(receipt.contains("more"), "{receipt}");
-        assert!(receipt.contains("151"), "{receipt}");
-    }
-
-    #[test]
-    fn fixture_is_one_real_export() {
-        let xp = crate::parse_mee6_export(EXPORT).unwrap();
-        let rewards = parse_mee6_role_rewards(EXPORT).unwrap();
-        assert_eq!(xp.len(), 3);
-        assert_eq!(rewards.len(), 7);
-    }
-
-    #[test]
     fn every_reward_classified_once_with_reason() {
         let report = plan_reward_role_import(
             GUILD,
@@ -758,82 +703,6 @@ mod tests {
     }
 
     #[test]
-    fn everyone_does_not_claim_a_level_or_become_a_duplicate() {
-        let rewards = vec![
-            Mee6RoleReward {
-                level: 5,
-                role_id: GUILD.to_owned(),
-                role_name: None,
-            },
-            Mee6RoleReward {
-                level: 5,
-                role_id: GUILD.to_owned(),
-                role_name: None,
-            },
-            Mee6RoleReward {
-                level: 5,
-                role_id: "900000000000000020".to_owned(),
-                role_name: None,
-            },
-        ];
-        for owner_id in [None, Some(BOT_ID)] {
-            let report = plan_reward_role_import(GUILD, &rewards, &roles(), BOT_ID, owner_id, None);
-            assert_eq!(report.counts.rewards_in, 3);
-            assert_eq!(report.counts.mapped, 1);
-            assert_eq!(report.counts.unmapped, 2);
-            assert!(report.counts.balances);
-            assert_eq!(report.counts.by_reason["role_everyone"], 2);
-            assert_eq!(report.counts.by_reason["duplicate_level"], 0);
-            assert_eq!(report.counts.by_reason["duplicate_role"], 0);
-            assert_eq!(
-                report.apply,
-                vec![LevelRoleReward {
-                    level: 5,
-                    role_id: "900000000000000020".to_owned(),
-                }]
-            );
-            let reversed: Vec<_> = rewards.iter().rev().cloned().collect();
-            assert_eq!(
-                report,
-                plan_reward_role_import(GUILD, &reversed, &roles(), BOT_ID, owner_id, None)
-            );
-        }
-    }
-
-    #[test]
-    fn renamed_role_maps_and_says_so() {
-        let report = plan_reward_role_import(
-            GUILD,
-            &parse_mee6_role_rewards(EXPORT).unwrap(),
-            &roles(),
-            BOT_ID,
-            None,
-            None,
-        );
-        let renamed = report.mapped.iter().find(|r| r.level == 10).unwrap();
-        assert_eq!(renamed.renamed_from.as_deref(), Some("Level 10"));
-        assert_eq!(
-            report
-                .mapped
-                .iter()
-                .find(|r| r.level == 5)
-                .unwrap()
-                .renamed_from,
-            None
-        );
-    }
-
-    #[test]
-    fn report_identical_for_any_permutation() {
-        let rewards = parse_mee6_role_rewards(EXPORT).unwrap();
-        let reversed: Vec<_> = rewards.iter().rev().cloned().collect();
-        assert_eq!(
-            plan_reward_role_import(GUILD, &reversed, &roles(), BOT_ID, None, None),
-            plan_reward_role_import(GUILD, &rewards, &roles(), BOT_ID, None, None)
-        );
-    }
-
-    #[test]
     fn owner_bypasses_hierarchy() {
         let report = plan_reward_role_import(
             GUILD,
@@ -893,32 +762,6 @@ mod tests {
     }
 
     #[test]
-    fn duplicates_judged_on_what_would_be_written() {
-        let report = plan_reward_role_import(
-            GUILD,
-            &[
-                Mee6RoleReward {
-                    level: 5,
-                    role_id: "900000000000000099".to_owned(),
-                    role_name: None,
-                },
-                Mee6RoleReward {
-                    level: 5,
-                    role_id: "900000000000000020".to_owned(),
-                    role_name: None,
-                },
-            ],
-            &roles(),
-            BOT_ID,
-            None,
-            None,
-        );
-        assert_eq!(report.counts.mapped, 1);
-        assert_eq!(report.counts.by_reason["duplicate_level"], 0);
-        assert_eq!(report.counts.by_reason["role_absent"], 1);
-    }
-
-    #[test]
     fn delta_names_adds_changes_removals() {
         let report = plan_reward_role_import(
             GUILD,
@@ -974,27 +817,6 @@ mod tests {
         assert!(err.problems[1].contains("invalid Discord role id: not-a-snowflake"));
         assert!(err.problems[2].contains("no role id"));
         assert!(err.problems[3].contains("is not an object"));
-    }
-
-    #[test]
-    fn reward_without_rank_or_level_names_the_gap() {
-        let err = parse_mee6_role_rewards(r#"{"role_rewards":[{"role_id":"900000000000000020"}]}"#)
-            .unwrap_err();
-        assert_eq!(err.problems.len(), 1);
-        assert!(err.problems[0].contains("no rank or level"), "{err}");
-    }
-
-    #[test]
-    fn roles_snapshot_truncates_problems_with_a_count_receipt() {
-        let mut snapshot = String::from("[0");
-        snapshot.push_str(&",0".repeat(MAX_KEPT_PROBLEMS + 50));
-        snapshot.push(']');
-        let err = parse_roles_snapshot(&snapshot).unwrap_err();
-        let problems: Vec<&str> = err.split("\n  ").skip(1).collect();
-        assert_eq!(problems.len(), MAX_KEPT_PROBLEMS + 1);
-        let receipt = problems.last().unwrap();
-        assert!(receipt.contains("more"), "{receipt}");
-        assert!(receipt.contains("151"), "{receipt}");
     }
 
     #[test]

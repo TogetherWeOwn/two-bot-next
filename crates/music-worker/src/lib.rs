@@ -1,5 +1,6 @@
 //! Outbound DAVE and UDP transport for the music worker.
 
+pub mod cadence;
 pub mod e2ee;
 pub mod endpoint;
 pub mod gateway;
@@ -8,7 +9,10 @@ pub mod stream;
 pub mod udp;
 pub mod voice;
 
-use std::{io, time::Instant};
+use std::{
+    io,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 use serde_json::{json, Value};
 use tokio_websockets::Message;
@@ -27,7 +31,7 @@ pub const LOG_FILTER: &str = "off,music_worker=info";
 pub struct Stats {
     /// Voice gateway closes with 4017 (DAVE required), retried or not.
     pub close_4017: u32,
-    /// Inbound UDP datagrams other than keepalive echoes, discovery replies and receiver reports.
+    /// Inbound UDP datagrams other than keepalive echoes, discovery replies and RTCP.
     /// The listener counts only the player's announced-SSRC media read after DAVE is ready and
     /// after discovery.
     pub media_datagrams: u64,
@@ -65,9 +69,22 @@ pub fn start_to_audio_ms(accepted: Instant, sent: Instant) -> u64 {
     u64::try_from(sent.duration_since(accepted).as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Milliseconds from a member's request (Unix milliseconds) to the first audio send.
+pub fn play_to_audio_ms(requested_at_ms: u64, sent: SystemTime) -> u64 {
+    let sent = sent
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    u64::try_from(sent)
+        .unwrap_or(u64::MAX)
+        .saturating_sub(requested_at_ms)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Failure {
     Audio,
+    /// NNTune refused the account key, so no track in this channel can play.
+    Refused,
     Config,
     Gateway,
     Timeout,

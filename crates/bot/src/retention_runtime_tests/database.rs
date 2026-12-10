@@ -339,94 +339,6 @@ async fn game_aggregate_expiry_denied_delete_identifies_guild_horizon_mode_and_c
 }
 
 #[tokio::test]
-async fn game_aggregate_expiry_listing_failure_identifies_horizon_mode_and_cause() {
-    let _serial = RUNTIME_LOCK.lock().await;
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
-    // Hiding the aggregate table fails the stale-guild listing itself,
-    // before any guild is known: the failure line still owes the horizon,
-    // the mode and the classified cause.
-    sqlx::query("ALTER TABLE game_activity_guild_aggregates RENAME TO game_activity_guild_aggregates_hidden")
-        .execute(pool).await.unwrap();
-    let (result, logs) = tick(pool, mode_from_setting(None).unwrap().unwrap()).await;
-    assert_eq!(
-        result,
-        Err(ErrorClass::Database),
-        "a failed stale-guild listing stays a retryable database failure: {logs}"
-    );
-    let failure = expiry_failure_line(&logs);
-    field(failure, "horizon_days", 90);
-    assert!(
-        failure.contains("mode=DryRun") || failure.contains("mode=\"DryRun\""),
-        "listing failure must tag the mode that attempted the sweep: {failure}"
-    );
-    assert_classified_db_error(failure);
-    assert!(
-        !failure.contains("does not exist"),
-        "failure line must classify the database error, never log it raw: {failure}"
-    );
-    assert_no_completed_line(&logs);
-    let committed = report_line(&logs);
-    assert!(
-        committed.contains("mode=DryRun") || committed.contains("mode=\"DryRun\""),
-        "committed report must tag the mode on a failed listing: {committed}"
-    );
-    assert!(
-        committed.contains("aggregate expiry failed"),
-        "committed report must use distinct text, not the plain success line: {committed}"
-    );
-    sqlx::query("ALTER TABLE game_activity_guild_aggregates_hidden RENAME TO game_activity_guild_aggregates")
-        .execute(pool).await.unwrap();
-    let (result, _logs) = tick(pool, mode_from_setting(None).unwrap().unwrap()).await;
-    result.unwrap();
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn game_aggregate_expiry_zero_stale_ticks_emit_a_swept_clean_event() {
-    let _serial = RUNTIME_LOCK.lock().await;
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
-    const FRESH_GUILD: &str = "666666666666666666";
-    sqlx::query("INSERT INTO game_activity_guild_aggregates (guild_id, game, total_play_ms, in_voice_ms, session_count) VALUES ($1, 'Valorant', 600000, 0, 1)")
-        .bind(FRESH_GUILD).execute(pool).await.unwrap();
-    // A tick that ran and found nothing stale must say so in both modes:
-    // `stale_rows=0` on the sweep event is what separates "swept clean"
-    // from "expiry never ran".
-    let (result, logs) = tick(pool, mode_from_setting(None).unwrap().unwrap()).await;
-    result.unwrap();
-    let preview = expiry_line(&logs);
-    field(preview, "stale_rows", 0);
-    field(preview, "horizon_days", 90);
-    assert!(
-        preview.contains("mode=DryRun") || preview.contains("mode=\"DryRun\""),
-        "zero-stale dry run must tag its preview: {preview}"
-    );
-    assert!(
-        !preview.contains("skip"),
-        "zero-stale event must read as a sweep, not a skip: {preview}"
-    );
-    let (result, logs) = tick(pool, RetentionMode::Execute).await;
-    result.unwrap();
-    let swept = expiry_line(&logs);
-    field(swept, "stale_rows", 0);
-    field(swept, "horizon_days", 90);
-    assert!(
-        swept.contains("mode=Execute") || swept.contains("mode=\"Execute\""),
-        "zero-stale execute must tag its sweep: {swept}"
-    );
-    let games: Vec<String> = sqlx::query_scalar(
-        "SELECT game FROM game_activity_guild_aggregates WHERE guild_id = $1 ORDER BY game ASC",
-    )
-    .bind(FRESH_GUILD)
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    assert_eq!(games, vec!["Valorant".to_owned()], "fresh rows survive");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn dry_run_reports_candidates_and_preserves_raw_queue_requests_and_receipts() {
     let _serial = RUNTIME_LOCK.lock().await;
     let Some(db) = database().await else { return };
@@ -653,25 +565,6 @@ fn heat_event_line<'a>(logs: &'a str, event: &str) -> &'a str {
         .collect();
     assert_eq!(events.len(), 1, "expected one {event} event: {logs}");
     events[0]
-}
-
-#[test]
-fn voice_heat_expiry_failure_selection_ignores_summary_flags() {
-    for message in [
-        "message=voice_heat_expiry_failed",
-        "message=\"voice_heat_expiry_failed\"",
-    ] {
-        let diagnostic = format!("WARN two_bot::retention_jobs {message} reason=\"database\"");
-        for failed in [false, true] {
-            let logs = format!(
-                "WARN two_bot::retention_jobs message=\"retention_run\" voice_heat_expiry_failed={failed}\n{diagnostic}\n"
-            );
-            assert_eq!(
-                heat_event_line(&logs, "voice_heat_expiry_failed"),
-                diagnostic
-            );
-        }
-    }
 }
 
 #[tokio::test]

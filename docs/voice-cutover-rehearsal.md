@@ -317,6 +317,7 @@ so production voice stays an Operator-approved binding.
   built. The deployed registry read-back is staging acceptance. Live
   create/move/delete practice (§4) also needs a second human account in the
   staging guild.
-- **Rollback.** Delete the `TWO_VOICE` line and redeploy `deploy-staging`.
-  Tracked rooms stay in the database; any whose channel has gone are
-  forgotten by the first reconcile after the gate is back on.
+- **Rollback.** Delete the `TWO_VOICE` line and redeploy staging (label a
+  PR `preview`, or merge to `main` and let `deploy-preview-cleanup.yml`
+  redeploy it). Tracked rooms stay in the database; any whose channel has
+  gone are forgotten by the first reconcile after the gate is back on.

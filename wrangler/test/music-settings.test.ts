@@ -28,11 +28,14 @@ function signed(body: string, { target = TARGET, time = NOW, key = KEY } = {}) {
   });
 }
 
-function setup(t: TestContext, overrides: Partial<MusicEnv> = {}, { legacyRadio = false, now = () => NOW * 1000 } = {}) {
-  const db = new DatabaseSync(":memory:");
+function setup(t: TestContext, overrides: Partial<MusicEnv> = {}, { legacyRadio = false, now = () => NOW * 1000, shared = undefined as DatabaseSync | undefined } = {}) {
+  // A `shared` database and its clock belong to the caller, so one fixture can restart the object over the same storage.
+  const db = shared ?? new DatabaseSync(":memory:");
   if (legacyRadio) db.exec("CREATE TABLE settings (id INTEGER PRIMARY KEY, autoplay INTEGER NOT NULL, accent TEXT NOT NULL); INSERT INTO settings VALUES (1, 1, 'cover')");
-  t.after(() => db.close());
-  t.mock.method(Date, "now", now);
+  if (!shared) {
+    t.after(() => db.close());
+    t.mock.method(Date, "now", now);
+  }
   const storage = {
     sql: { exec: (query: string, ...args: (string | number | null)[]) => {
       const rows = db.prepare(query).all(...args);
@@ -90,7 +93,7 @@ test("signed play admits one channel lease and passes only track metadata and th
   assert.equal(refused.status, 409);
   assert.equal(await refused.text(), "");
   assert.deepEqual(calls, [false, true, false, true, false].map((next) => [`${GUILD}:1`, {
-    guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next, undefined]));
+    guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next, undefined, undefined]));
 });
 
 function playFixture(t: TestContext) {
@@ -102,27 +105,122 @@ function playFixture(t: TestContext) {
   let stopConfirmed = false;
   const enqueue = t.mock.fn((_room: { identity: number; epoch: number }) => enqueueStatus);
   const stop = t.mock.fn((_epoch: number) => stopConfirmed);
-  const music = setup(t, {
+  const database = new DatabaseSync(":memory:");
+  t.after(() => database.close());
+  t.mock.method(Date, "now", () => now);
+  const build = () => setup(t, {
     MUSIC_POOL_SIZE: "2", NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
     NNTUNE_API_KEY: "ntk_fixture", MUSIC_BOT: { getByName: () => ({ enqueue, stopAndConfirm: stop }) } as never,
-  }, { now: () => now });
+  }, { shared: database });
+  let music = build();
   const env = (music as unknown as { env: MusicEnv }).env;
   const control = new MusicControl({} as ExecutionContext, {
     MUSIC_GUILD_ID: GUILD, GUILD_MUSIC: { getByName: () => music },
   } as never);
   const metadata = t.mock.method(globalThis, "fetch", async () =>
     Response.json({ mbid: recording_mbid, title: "Title", artist: "Artist", duration_ms: 1000 }));
-  const play = (channel_id: string, play_next = false, key = KEY) => {
-    const body = JSON.stringify({ guild_id: GUILD, channel_id, member_id, recording_mbid, play_next, expires_at_ms: now + 50_000 });
+  const play = (channel_id: string, play_next = false, key = KEY, live = false, live_limit?: number) => {
+    const body = JSON.stringify({ guild_id: GUILD, channel_id, member_id, recording_mbid, play_next, expires_at_ms: now + 50_000,
+      ...(live && { live }), ...(live_limit !== undefined && { live_limit }) });
     const request = signed(body, { key, target: PLAY_ROUTE, time: Math.floor(now / 1000) });
     return forwardControl(request, control as unknown as Fetcher, "https://two-music.internal");
   };
   return { first, second, third, play, enqueue, stop, env, metadata,
+    restart: () => { music = build(); },
     advance: (ms: number) => { now += ms; },
     setEnqueueStatus: (status: number) => { enqueueStatus = status; },
     confirmStop: () => { stopConfirmed = true; },
   };
 }
+
+test("a live play asks NNTune first and answers only fixed kinds", async (t) => {
+  const { first, play, enqueue, stop, metadata } = playFixture(t);
+  const mbid = "10000000-0000-4000-8000-000000000001";
+  const track = { id: mbid, title: "Title", artist: "Artist", album: "Album", art_url: "https://art.example/a", duration_ms: 2000 };
+  const answer = (status: number, body: object = {}) => metadata.mock.mockImplementationOnce(async (url: URL, init: RequestInit) => {
+    assert.equal(url.href, "https://api.nntune.com/v1/live-requests");
+    assert.equal(init.body, JSON.stringify({ mbid }));
+    return Response.json(body, { status });
+  });
+  const kind = async (response: Response) => (assert.equal(response.status, 200), await response.json());
+  answer(200, { status: "not_available" });
+  assert.deepEqual(await kind(await play(first, false, KEY, true)), { kind: "not_available" });
+  answer(404);
+  assert.deepEqual(await kind(await play(first, false, KEY, true)), { kind: "not_available" });
+  answer(402, { error: { code: "plan_limit" } });
+  assert.deepEqual(await kind(await play(first, false, KEY, true)), { kind: "request_limit" });
+  for (const status of [429, 500, 503]) {
+    answer(status);
+    assert.equal((await play(first, false, KEY, true)).status, 503);
+  }
+  metadata.mock.mockImplementationOnce(async () => { throw new DOMException("timed out", "TimeoutError"); });
+  assert.equal((await play(first, false, KEY, true)).status, 503, "an NNTune timeout is the same 503");
+  assert.equal(enqueue.mock.callCount(), 0);
+  answer(200, { status: "live", request_id: "r", track });
+  assert.deepEqual(await kind(await play(first, false, KEY, true)), { kind: "live_started" });
+  assert.deepEqual(enqueue.mock.calls[0]!.arguments.slice(2, 4), [mbid, 2000]);
+  assert.deepEqual(enqueue.mock.calls[0]!.arguments[7], { title: "Title", artist: "Artist", release: "Album", art_url: "https://art.example/a" });
+  answer(200, { status: "available", track });
+  assert.equal((await play(first, false, KEY, true)).status, 204);
+  assert.equal(enqueue.mock.calls[1]!.arguments[7], undefined);
+  // NNTune sends duration_ms: null when it does not know it; the metadata route supplies it.
+  const unknown = { ...track, duration_ms: null };
+  answer(200, { status: "available", track: unknown });
+  // The call after the live request: Once impls registered together would share one call index.
+  const then = (impl: () => Promise<Response>) => metadata.mock.mockImplementationOnce(impl, metadata.mock.callCount() + 1);
+  then(async () => Response.json({ mbid, title: "Title", artist: "Artist", duration_ms: 3000 }));
+  assert.equal((await play(first, false, KEY, true)).status, 204);
+  assert.equal(enqueue.mock.calls[2]!.arguments[3], 3000);
+  answer(200, { status: "live", track: unknown });
+  then(async () => new Response(null, { status: 404 }));
+  assert.equal((await play(first, false, KEY, true)).status, 422, "no duration anywhere plays nothing");
+  answer(200, { status: "live", track: { ...track, duration_ms: 0 } });
+  assert.equal((await play(first, false, KEY, true)).status, 503, "a zero duration is malformed");
+  assert.equal(stop.mock.callCount(), 0);
+});
+
+test("a live play keeps NNTune's own answer when it takes up to 15 s", async (t) => {
+  const { first, play, metadata } = playFixture(t);
+  const budgets = new WeakMap<AbortSignal, number>();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const signal = timeout(ms);
+    budgets.set(signal, ms);
+    return signal;
+  });
+  // NNTune answering after `ms`: the call fails if its own deadline is shorter.
+  const answerAfter = (ms: number) => metadata.mock.mockImplementationOnce(async (_url: URL, init: RequestInit) => {
+    if (ms >= budgets.get(init.signal!)!) throw new DOMException("timed out", "TimeoutError");
+    return Response.json({ status: "not_available" });
+  });
+  answerAfter(12_800);
+  const slow = await play(first, false, KEY, true);
+  assert.equal(slow.status, 200);
+  assert.deepEqual(await slow.json(), { kind: "not_available" });
+  answerAfter(15_000);
+  assert.equal((await play(first, false, KEY, true)).status, 503);
+});
+
+test("a live play with every player busy never spends an NNTune request", async (t) => {
+  const { first, second, third, play, enqueue, metadata } = playFixture(t);
+  assert.equal((await play(first)).status, 204);
+  assert.equal((await play(second)).status, 204);
+  const requests = () => metadata.mock.calls.filter((call) => String((call.arguments[0] as URL).href).endsWith("/v1/live-requests")).length;
+  const response = await play(third, false, KEY, true);
+  assert.equal(await response.text(), '{"kind":"pool_busy"}');
+  assert.equal(requests(), 0);
+  assert.equal(enqueue.mock.callCount(), 2);
+});
+
+test("a member can start more live plays in a UTC day than the retired cap of ten, with or without live_limit", async (t) => {
+  const { first, play, metadata } = playFixture(t);
+  const mbid = "10000000-0000-4000-8000-000000000001";
+  metadata.mock.mockImplementation(async () => Response.json({ status: "live", track: { id: mbid, title: "Title", artist: "Artist", duration_ms: 2000 } }));
+  for (let n = 0; n < 12; n++) {
+    const response = await play(first, false, KEY, true, n % 2 ? 1 : undefined);
+    assert.equal(((await response.json()) as { kind: string }).kind, "live_started", `live play ${n + 1}`);
+  }
+});
 
 test("the signed play relay returns only a fixed capacity outcome for a full pool", async (t) => {
   const { first, second, third, play, enqueue, stop } = playFixture(t);
@@ -187,11 +285,11 @@ test("a signed staff change is applied once; unsigned, stale and malformed ones 
   const body = JSON.stringify({ guild_id: GUILD, autoplay: true });
   const once = signed(body);
   const replay = once.clone();
-  assert.deepEqual(await (await music.fetch(once)).json(), { autoplay: true, accent: "state" });
+  assert.deepEqual(await (await music.fetch(once)).json(), { autoplay: true, accent: "cover" });
   assert.equal((await music.fetch(replay)).status, 401, "a nonce is claimed once");
-  const cover = await music.fetch(signed(JSON.stringify({ guild_id: GUILD, accent: "cover" })));
-  assert.deepEqual(await cover.json(), { autoplay: true, accent: "cover" });
-  await music.updateSettings(GUILD, { autoplay_mode: "off", accent: "state" });
+  const off = await music.fetch(signed(JSON.stringify({ guild_id: GUILD, accent: "off" })));
+  assert.deepEqual(await off.json(), { autoplay: true, accent: "off" });
+  await music.updateSettings(GUILD, { autoplay_mode: "off", accent: "cover" });
   const refused = [
     [signed(body, { key: Buffer.alloc(32, 8) }), 401],
     [signed(body, { time: NOW - 61 }), 401],
@@ -211,17 +309,17 @@ test("a signed staff change is applied once; unsigned, stale and malformed ones 
   for (const [request, status] of refused) {
     assert.equal((await music.fetch(request)).status, status, `${request.url} ${status}`);
   }
-  assert.deepEqual(await music.settings(), { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "state" });
+  assert.deepEqual(await music.settings(), { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "cover", small_art: true });
 });
 
 test("signed v2 settings preserve an existing radio preference and reject invalid changes", async (t) => {
   const music = setup(t, {}, { legacyRadio: true });
   const defaults = { stay_247: false, pause_when_empty: true, autoplay_mode: "radio", accent: "cover" };
-  assert.deepEqual(await music.settings(), defaults);
+  assert.deepEqual(await music.settings(), { ...defaults, small_art: true });
   const change = (setting: object) => music.fetch(signed(JSON.stringify({ guild_id: GUILD, ...setting }), { target: SETTINGS_ROUTE }));
   assert.deepEqual(await (await change({ stay_247: true })).json(), { ...defaults, stay_247: true });
   for (const invalid of [{ stay_247: "on" }, { autoplay_mode: "yes" }, { pause_when_empty: null },
-    { autoplay_mode: "off", stay_247: false }, { autoplay: false }, { stay_247: false, "": 0 }]) {
+    { autoplay_mode: "off", stay_247: false }, { autoplay: false }, { stay_247: false, "": 0 }, { small_art: false }]) {
     assert.equal((await change(invalid)).status, 400);
   }
   assert.deepEqual(await (await change({ autoplay_mode: "similar" })).json(), { ...defaults, stay_247: true, autoplay_mode: "similar" });
@@ -268,7 +366,7 @@ test("signed playback controls stay on one existing channel and return only boun
   });
   t.mock.method(globalThis, "fetch", async (url: URL) => {
     if (url.pathname === `/v1/tracks/${available[0]}/lyrics`) {
-      return Response.json({ track_id: available[0], synced: null, plain: "Fixture lyric", instrumental: false, source: "LRCLIB", fetched_at: "2026-12-04T23:30:00Z" });
+      return Response.json({ trackId: available[0], source: "lrclib", instrumental: false, synced: false, lines: [], plain: "Fixture lyric" });
     }
     const mbid = url.pathname.split("/").at(-1)!;
     assert.ok(available.includes(mbid));
@@ -321,6 +419,30 @@ test("signed playback controls stay on one existing channel and return only boun
   const lease = { guild: GUILD, channel: channel_id, epoch: 1, identity: 1 };
   assert.deepEqual(calls, [{ action: "pause" }, { action: "status" }, { action: "status" }, { action: "status" }, ...edits]
     .map((command) => [`${GUILD}:1`, lease, member_id, command, expires_at_ms]));
+});
+
+test("timestamp reads the live position without issuing a player edit or allocating a lease", async (t) => {
+  const channel_id = "200000000000000001", member_id = "300000000000000001";
+  const current = "10000000-0000-4000-8000-000000000001";
+  const commands: unknown[] = [];
+  let position_ms: unknown = 354_000;
+  const music = setup(t, {
+    MUSIC_POOL_SIZE: "1",
+    MUSIC_BOT: { getByName: () => ({ command: (_room: unknown, _member: string, command: unknown) => {
+      commands.push(command);
+      return Response.json({ current, upcoming: [], position_ms, duration_ms: 429_000 });
+    } }) } as never,
+  });
+  const request = () => signed(JSON.stringify({ guild_id: GUILD, channel_id, member_id, action: "timestamp",
+    expires_at_ms: NOW * 1000 + 8_000 }), { target: SESSION_ROUTE });
+  assert.deepEqual(await (await music.fetch(request())).json(), { kind: "timestamp", time: null });
+  assert.deepEqual(commands, []);
+  await music.lease(GUILD, channel_id);
+  assert.deepEqual(await (await music.fetch(request())).json(),
+    { kind: "timestamp", time: { position_ms: 354_000, duration_ms: 429_000 } });
+  position_ms = "354000";
+  assert.equal((await music.fetch(request())).status, 503);
+  assert.deepEqual(commands, [{ action: "status" }, { action: "status" }]);
 });
 
 test("the control entrypoint routes settings to the deployment guild's object only", async () => {

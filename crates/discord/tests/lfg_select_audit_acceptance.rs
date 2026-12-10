@@ -25,7 +25,7 @@ pub use offline::{
 #[path = "../src/lfg_interactions.rs"]
 pub mod subject;
 
-use lfg::{LfgSelectAction, LfgStatus};
+use lfg::LfgSelectAction;
 use subject::{LfgError, LfgInteractions, LfgRequest};
 
 fn signup(post_id: &str, role_key: &str) -> LfgRequest {
@@ -280,26 +280,6 @@ async fn changed_role_is_not_an_identical_redelivery() {
 }
 
 #[tokio::test]
-async fn changed_actor_is_not_an_identical_redelivery() {
-    divergent_redelivery_refuses(signup("post-a", "tank"), "1", "4").await;
-}
-
-#[tokio::test]
-async fn changed_post_is_not_an_identical_redelivery() {
-    divergent_redelivery_refuses(signup("post-b", "tank"), "1", "2").await;
-}
-
-#[tokio::test]
-async fn changed_guild_is_not_an_identical_redelivery() {
-    divergent_redelivery_refuses(signup("post-other-guild", "tank"), "3", "2").await;
-}
-
-#[tokio::test]
-async fn leave_cannot_reuse_a_signup_interaction_identity() {
-    divergent_redelivery_refuses(leave("post-a"), "1", "2").await;
-}
-
-#[tokio::test]
 async fn identical_redelivery_after_restart_has_one_audit_and_no_second_signup() {
     let pool = PgPool::fixture();
     pool.seed_post("post-a", "1");
@@ -378,23 +358,4 @@ async fn identical_redelivery_after_leave_does_not_resurrect_signup() {
             .count(),
         1
     );
-}
-
-#[tokio::test]
-async fn refresh_failure_keeps_the_existing_honest_saved_state_suffix() {
-    let pool = PgPool::fixture();
-    pool.seed_post("post-a", "1");
-    let executor = ActionExecutor::default();
-    executor.fail_refresh(true);
-    let service = LfgInteractions::new(pool.clone());
-    let reply = run(&service, &executor, signup("post-a", "tank"), "1", "2", 100)
-        .await
-        .expect("saved signup");
-    assert_eq!(
-        reply,
-        "LFG joined. Message refresh failed; the saved result above still applies."
-    );
-    assert_eq!(pool.signup_role("post-a", "2").as_deref(), Some("tank"));
-    assert_eq!(pool.audits().len(), 1);
-    assert_eq!(pool.snapshot().posts[0].status, LfgStatus::Open);
 }

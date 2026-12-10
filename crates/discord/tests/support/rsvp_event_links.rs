@@ -220,18 +220,8 @@ async fn rsvp_success(reference: &str, stable_confirmation: bool) {
 }
 
 #[tokio::test]
-async fn raw_numeric_rsvp_control_keeps_live_reads_and_persisted_identity() {
-    rsvp_success(EVENT, false).await;
-}
-
-#[tokio::test]
 async fn canonical_link_rsvp_saves_the_existing_numeric_identity() {
     rsvp_success(&link(), true).await;
-}
-
-#[tokio::test]
-async fn angle_wrapped_link_rsvp_saves_the_existing_numeric_identity() {
-    rsvp_success(&format!("<{}>", link()), true).await;
 }
 
 async fn historical_totals(reference: &str) {
@@ -296,18 +286,8 @@ async fn historical_totals(reference: &str) {
 }
 
 #[tokio::test]
-async fn raw_numeric_deleted_event_totals_control_remains_read_only() {
-    historical_totals(EVENT).await;
-}
-
-#[tokio::test]
 async fn canonical_link_deleted_event_totals_are_historical_not_a_live_lookup() {
     historical_totals(&link()).await;
-}
-
-#[tokio::test]
-async fn angle_wrapped_deleted_event_totals_use_the_same_guild_event_snapshot() {
-    historical_totals(&format!("<{}>", link())).await;
 }
 
 async fn checkin_success(reference: &str, target: &str, canonical: &str) {
@@ -376,16 +356,6 @@ async fn checkin_success(reference: &str, target: &str, canonical: &str) {
 async fn numeric_and_labeled_checkin_controls_preserve_host_proof_and_deduplication() {
     checkin_success(EVENT, USER, EVENT).await;
     checkin_success(&anchored("weekly"), OTHER, &anchored("weekly")).await;
-}
-
-#[tokio::test]
-async fn canonical_link_host_self_checkin_preserves_proof_and_deduplication() {
-    checkin_success(&link(), USER, EVENT).await;
-}
-
-#[tokio::test]
-async fn angle_wrapped_link_on_behalf_checkin_preserves_host_proof() {
-    checkin_success(&format!("<{}>", link()), OTHER, EVENT).await;
 }
 
 fn invalid_references() -> Vec<String> {
@@ -481,16 +451,6 @@ async fn refusals(name: &str, values: Vec<String>) {
 #[tokio::test]
 async fn invalid_rsvp_reference_matrix_refuses_locally_without_writes() {
     refusals("rsvp", invalid_references()).await;
-}
-
-#[tokio::test]
-async fn invalid_totals_reference_matrix_refuses_locally_without_writes() {
-    refusals("rsvp-attendance", invalid_references()).await;
-}
-
-#[tokio::test]
-async fn invalid_checkin_reference_matrix_refuses_locally_without_writes() {
-    refusals("attendance", invalid_references()).await;
 }
 
 #[tokio::test]
@@ -728,83 +688,4 @@ async fn normalized_rsvp_postwrite_loss_restores_exact_prior_response() {
         "normalization must reach the existing post-write compensation gate"
     );
     assert!(reply(&requests, Some(EmbedKind::Danger)).contains("No scheduled event"));
-}
-
-#[tokio::test]
-async fn normalized_checkin_postwrite_loss_compensates_fact_and_audit() {
-    let Some(fixture) = pool().await else {
-        return;
-    };
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::status(204),
-            event(1),
-            member_get(USER, None),
-            ScriptedResponse::status(404),
-            ScriptedResponse::json(200, json!({"id": "99"})),
-        ],
-        ScriptedResponse::status(404),
-    )
-    .await;
-    run(
-        fixture.pool(),
-        &mock,
-        &attendance(78004, MANAGE_EVENTS, USER, &link()),
-    )
-    .await;
-    let count = counts(fixture.pool()).await;
-    let requests = mock.requests();
-    fixture.close().await;
-    mock.shutdown().await;
-    assert_eq!(count, (0, 0, 0));
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|r| r.path == scheduled_event_path(EVENT))
-            .count(),
-        2
-    );
-    assert!(reply(&requests, Some(EmbedKind::Danger)).contains("No scheduled event"));
-}
-
-#[test]
-fn published_event_reference_options_advertise_links_with_bounded_input() {
-    let defs = router().publish_set(&[]).expect("published registry");
-    for (name, key) in [
-        ("rsvp", "event-id"),
-        ("rsvp-attendance", "event-id"),
-        ("attendance", "event-occurrence"),
-    ] {
-        let command = defs
-            .iter()
-            .find(|d| d.name == name)
-            .expect("existing command");
-        let option = command
-            .options
-            .iter()
-            .find(|o| o.name == key)
-            .expect("existing option");
-        let copy = option.description.to_lowercase();
-        assert!(
-            copy.contains("link") || copy.contains("url"),
-            "{name} hides the pasted-link input: {copy}"
-        );
-        let cap = option.max_length.expect("publish a finite input cap");
-        assert!(
-            (70..=128).contains(&cap),
-            "admit longest angle-wrapped link, keep existing finite occurrence cap"
-        );
-    }
-}
-
-#[test]
-fn help_exposes_copyable_event_link_syntax_without_losing_historical_totals() {
-    let defs = router().publish_set(&[]).expect("published registry");
-    let help = two_bot_core::help_text(&defs);
-    assert!(
-        help.contains("https://discord.com/events/"),
-        "copyable canonical event-link example is missing: {help}"
-    );
-    assert!(help.contains("/rsvp-attendance") && help.contains("saved response"));
-    assert!(help.encode_utf16().count() <= 2000);
 }

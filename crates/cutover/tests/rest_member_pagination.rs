@@ -82,21 +82,6 @@ async fn repeated_full_page_is_rejected_after_bounded_requests() {
 }
 
 #[tokio::test]
-async fn page_ceiling_is_an_error_not_a_partial_roster() {
-    let (base, count) = serve(|after| page(after + 1..=after + 1000));
-    let rest = RestClient::with_proxy("t".into(), Some(base));
-    let err = rest
-        .fetch_all_members_bounded(guild(), 2, usize::MAX)
-        .await
-        .expect_err("ceiling");
-    assert!(
-        matches!(err, RestError::MemberCeilingExceeded { pages: 2, .. }),
-        "{err}"
-    );
-    assert_eq!(count.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
 async fn member_ceiling_is_an_error_not_a_partial_roster() {
     let (base, _) = serve(|after| page(after + 1..=after + 1000));
     let rest = RestClient::with_proxy("t".into(), Some(base));

@@ -6,10 +6,7 @@ name: voice-synthetic
 # creator, owner grants, status line, delete after leaving), so no human has to
 # join to verify temp voice. Staging only; the script refuses any other guild.
 #
-# When it runs:
-#   - after every deploy-staging (called from deploy-staging.yml, so a failing
-#     synthetic fails the staging deploy and blocks promotion to production);
-#   - by hand.
+# It runs by hand.
 # On pull requests only the offline suite runs, and only when voice inputs
 # change (ci.yml): a PR's code is not on staging yet.
 #

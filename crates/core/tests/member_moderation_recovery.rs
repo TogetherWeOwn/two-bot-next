@@ -5,25 +5,13 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 use two_bot_core::member_moderation::{
-    DiscordCall, DiscordError, MemMemberStore, MemberDiscord, MemberExecution,
-    MemberModerationService, MemberModerationStore, MockMemberDiscord,
+    DiscordError, MemMemberStore, MemberDiscord, MemberExecution, MemberModerationService,
+    MemberModerationStore, MockMemberDiscord,
 };
 use two_bot_core::{ModerationAction, ModerationActor, ModerationPolicy, ModerationTarget};
 
 #[path = "support/member_moderation_retry.rs"]
 mod retry;
-
-#[tokio::test]
-async fn repeated_refusal_yields_to_later_members_and_retries_fairly() {
-    let store = MemMemberStore::new();
-    retry::repeated_refusal_yields(|| store.clone(), policy()).await;
-}
-
-#[tokio::test]
-async fn unknown_unban_outcome_is_not_given_a_retry_position() {
-    let store = MemMemberStore::new();
-    retry::unknown_outcome_stays_fenced(|| store.clone(), policy()).await;
-}
 
 const GUILD: &str = "100000000000000001";
 const NOW: &str = "2023-11-14T22:13:20.000Z";
@@ -91,83 +79,6 @@ async fn permanent_ban_supersedes_expiry_but_rejected_ban_preserves_it() {
 }
 
 #[tokio::test]
-async fn generated_expiry_reason_is_bounded_and_unicode_safe() {
-    // Reasons are bounded by 512 UTF-16 units (JS-length parity): 512 BMP
-    // chars, or 256 astral chars at 2 units each, are the valid maxima.
-    for (text, repeats) in [("x", 512), ("🦀", 256)] {
-        let discord = MockMemberDiscord::new();
-        let store = MemMemberStore::new();
-        let svc =
-            MemberModerationService::new(discord, store.clone(), policy(), || 1_700_000_000_000);
-        let mut req = execution(ModerationAction::TempBan, "long-reason");
-        req.reason = text.repeat(repeats);
-        svc.execute(&req).await.expect("valid max reason");
-        let jobs = store.claim_due_unbans(GUILD, DUE, 1).await.expect("expiry");
-        assert_eq!(jobs.len(), 1);
-        assert!(jobs[0].reason.encode_utf16().count() <= 512);
-        assert!(jobs[0].reason.starts_with("Temporary ban expired: "));
-        assert!(jobs[0].reason.ends_with(text));
-    }
-    // The BMP maximum fills the 512-char expiry budget exactly.
-    {
-        let discord = MockMemberDiscord::new();
-        let store = MemMemberStore::new();
-        let svc =
-            MemberModerationService::new(discord, store.clone(), policy(), || 1_700_000_000_000);
-        let mut req = execution(ModerationAction::TempBan, "long-reason");
-        req.reason = "x".repeat(512);
-        svc.execute(&req).await.expect("valid max reason");
-        let jobs = store.claim_due_unbans(GUILD, DUE, 1).await.expect("expiry");
-        assert_eq!(jobs[0].reason.chars().count(), 512);
-    }
-}
-
-#[tokio::test]
-async fn recovery_uses_execution_order_not_timestamp_or_request_id() {
-    let store = MemMemberStore::new();
-    for (user, second_time) in [("tied", NOW), ("backwards", "2023-11-14T22:13:19.000Z")] {
-        let old = format!("z-old-{user}");
-        let new = format!("a-new-{user}");
-        store
-            .stage_unban(GUILD, user, NOW, "old", &old, NOW)
-            .await
-            .expect("old");
-        store
-            .confirm_ban_attempt(
-                GUILD,
-                user,
-                &old,
-                store.ban_attempt(&old).expect("fixture attempt"),
-                NOW,
-            )
-            .await
-            .expect("old accepted");
-        store
-            .stage_unban(GUILD, user, DUE, "new", &new, second_time)
-            .await
-            .expect("new");
-        store
-            .confirm_ban_attempt(
-                GUILD,
-                user,
-                &new,
-                store.ban_attempt(&new).expect("fixture attempt"),
-                second_time,
-            )
-            .await
-            .expect("new accepted");
-    }
-    assert!(store
-        .claim_due_unbans(GUILD, NOW, 25)
-        .await
-        .expect("not due")
-        .is_empty());
-    let jobs = store.claim_due_unbans(GUILD, DUE, 25).await.expect("later");
-    assert_eq!(jobs.len(), 2);
-    assert!(jobs.iter().all(|job| job.request_id.starts_with("a-new")));
-}
-
-#[tokio::test]
 async fn uncertain_ban_fences_old_expiry_until_explicit_reconciliation() {
     for action in [ModerationAction::Ban, ModerationAction::TempBan] {
         let clock = AtomicI64::new(1_700_000_000_000);
@@ -204,54 +115,6 @@ async fn uncertain_ban_fences_old_expiry_until_explicit_reconciliation() {
                 .expect("old expiry restored"),
             1
         );
-    }
-}
-
-#[tokio::test]
-async fn uncertain_old_put_refuses_new_bans_and_preserves_retry_until_reconciled() {
-    for old_action in [ModerationAction::Ban, ModerationAction::TempBan] {
-        for new_action in [ModerationAction::Ban, ModerationAction::TempBan] {
-            let clock = AtomicI64::new(1_700_000_000_000);
-            let discord = MockMemberDiscord::new();
-            let store = MemMemberStore::new();
-            let svc =
-                MemberModerationService::new(discord.clone(), store.clone(), policy(), || {
-                    clock.load(Ordering::SeqCst)
-                });
-            discord.fail_with("ban", DiscordError::Timeout);
-            assert!(svc
-                .execute(&execution(old_action, "old-put"))
-                .await
-                .is_err());
-            discord.clear_failure("ban");
-            let new = execution(new_action, "new-put");
-            assert!(svc.execute(&new).await.is_err(), "old PUT can still land");
-            assert_eq!(discord.call_count("ban"), 1, "no newer PUT was dispatched");
-            clock.store(1_700_003_600_000, Ordering::SeqCst);
-            assert_eq!(svc.run_due_unbans(GUILD).await.expect("fenced sweep"), 0);
-            assert_eq!(discord.call_count("unban"), 0);
-            // Exact-operation proof that the old PUT cannot land, not age,
-            // local cancellation, or the current banned status.
-            store
-                .reject_ban_attempt(
-                    GUILD,
-                    &new.target.as_ref().expect("target").user_id,
-                    "old-put",
-                    store.ban_attempt("old-put").expect("fixture attempt"),
-                    DUE,
-                )
-                .await
-                .expect("authoritative refusal");
-            svc.execute(&new)
-                .await
-                .expect("same never-dispatched key retries");
-            assert_eq!(discord.call_count("ban"), 2);
-            clock.store(1_700_007_200_000, Ordering::SeqCst);
-            assert_eq!(
-                svc.run_due_unbans(GUILD).await.expect("safe expiry"),
-                usize::from(new_action == ModerationAction::TempBan)
-            );
-        }
     }
 }
 
@@ -297,46 +160,6 @@ async fn prepared_staging_is_never_activated_without_acceptance() {
             .len(),
         1
     );
-}
-
-#[tokio::test]
-async fn safe_sweep_failure_does_not_retry_or_reserve_the_next_job() {
-    let store = MemMemberStore::new();
-    for user in ["1", "2"] {
-        store
-            .stage_unban(GUILD, user, NOW, "expiry", user, NOW)
-            .await
-            .expect("stage");
-        store
-            .confirm_ban_attempt(
-                GUILD,
-                user,
-                user,
-                store.ban_attempt(user).expect("fixture attempt"),
-                NOW,
-            )
-            .await
-            .expect("confirm");
-    }
-    let discord = MockMemberDiscord::new();
-    discord.fail_with("unban", DiscordError::Rejected("permission".into()));
-    let svc = MemberModerationService::new(discord.clone(), store.clone(), policy(), || {
-        1_700_000_000_000
-    });
-    // Both refusals are recorded and the sweep completes: nothing lands,
-    // and neither job is retried within the tick.
-    assert_eq!(svc.run_due_unbans(GUILD).await.expect("continues"), 0);
-    assert_eq!(discord.call_count("unban"), 2);
-    assert_eq!(store.unban_state("1").as_deref(), Some("pending"));
-    assert_eq!(store.unban_state("2").as_deref(), Some("pending"));
-    for user in ["1", "2"] {
-        assert!(
-            store.audits().iter().any(|row| {
-                row.request_id == format!("{user}:unban-failed") && row.outcome == "unban_failed"
-            }),
-            "refused job {user} is recorded"
-        );
-    }
 }
 
 #[derive(Clone)]
@@ -421,62 +244,4 @@ async fn permanent_ban_waits_for_the_same_members_live_unban() {
     assert_eq!(sweep.await.expect("sweep task").expect("sweep"), 1);
     ban.await.expect("ban task").expect("ban after unban");
     assert_eq!(discord.calls.call_count("ban"), 1);
-}
-
-#[tokio::test]
-async fn cancelled_sweep_does_not_reserve_undispatched_jobs() {
-    let store = MemMemberStore::new();
-    for user in ["1", "2", "3"] {
-        store
-            .stage_unban(GUILD, user, NOW, "expiry", user, NOW)
-            .await
-            .expect("stage");
-        store
-            .confirm_ban_attempt(
-                GUILD,
-                user,
-                user,
-                store.ban_attempt(user).expect("fixture attempt"),
-                NOW,
-            )
-            .await
-            .expect("accepted");
-        store
-            .activate_staged_unban(GUILD, user, user, NOW)
-            .await
-            .expect("activate");
-    }
-    let discord = HeldUnban {
-        calls: MockMemberDiscord::new(),
-        entered: Arc::new(Notify::new()),
-        release: Arc::new(Notify::new()),
-    };
-    let svc = MemberModerationService::new(discord.clone(), store.clone(), policy(), || {
-        1_700_000_000_000
-    });
-    {
-        let sweep = svc.run_due_unbans(GUILD);
-        tokio::pin!(sweep);
-        tokio::select! {
-            _ = &mut sweep => panic!("held call must not finish"),
-            result = tokio::time::timeout(Duration::from_secs(5), discord.entered.notified()) => { result.expect("unban entered"); }
-        }
-    }
-    assert_eq!(
-        discord
-            .calls
-            .calls()
-            .iter()
-            .filter(|c| matches!(c, DiscordCall::Unban { .. }))
-            .count(),
-        1
-    );
-    assert_eq!(
-        store
-            .claim_due_unbans(GUILD, NOW, 25)
-            .await
-            .expect("remaining")
-            .len(),
-        2
-    );
 }

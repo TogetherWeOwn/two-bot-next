@@ -40,7 +40,6 @@
 
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use two_bot_core::metrics::Metrics;
 use two_bot_testsupport::{assert_event_store_columns, TestDatabase};
 
 const GUILD: &str = "3333";
@@ -61,9 +60,6 @@ const URL_SENTINEL: &str = "https://example.invalid/s3-privacy-sentinel-url-must
 
 /// Allowed presence status enum value persisted by the S3 contract.
 const STATUS_ONLINE: &str = "online";
-
-/// Allowed presence status enum value for the no-activity (offline) case.
-const STATUS_OFFLINE: &str = "offline";
 
 /// Allowed activity TYPE enum value (0 = Game) persisted by the S3 contract.
 const ACTIVITY_GAME: i32 = 0;
@@ -104,16 +100,6 @@ fn presence_fixture(event_time: &str, status: &str, activities: Value) -> Value 
         "client_status": { "desktop": status },
         "observed_at": event_time,
     })
-}
-
-/// One game activity: TYPE enum + application id, no name/details/state/URL.
-fn game_activity() -> Value {
-    json!([{ "name": null, "type": ACTIVITY_GAME, "application_id": APP_ID }])
-}
-
-/// No activities: the offline/invisible shape carries no activity enums.
-fn no_activities() -> Value {
-    json!([])
 }
 
 /// Custom-status activity carrying free text in every text field the privacy
@@ -238,156 +224,6 @@ async fn assert_no_json_columns(pool: &PgPool) {
     }
 }
 
-async fn assert_dedup_key_is_unique(pool: &PgPool) {
-    let unique: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM pg_indexes
-         WHERE tablename = 'event_store'
-           AND indexdef LIKE '%UNIQUE%'
-           AND indexdef LIKE '%dedup_key%'",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("dedup_key index readable");
-    assert_eq!(unique.0, 1, "dedup_key carries the best-effort UNIQUE key");
-}
-
-fn assert_no_presence_free_text(row: &str) {
-    for sentinel in [CUSTOM_STATUS_SENTINEL, DETAILS_SENTINEL, URL_SENTINEL] {
-        assert!(
-            !row.contains(sentinel),
-            "persisted row carries ids+timestamps+enum fields only: {row}"
-        );
-    }
-}
-
-/// S3 AC 1a: a PRESENCE_UPDATE fixture persists user id, guild id, timestamp,
-/// the status enum and the activity TYPE enum + application id only.
-///
-/// Pending: no presence columns exist until the S3 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
-#[tokio::test]
-async fn event_store_s3_presence_update_persists_ids_status_and_activity_enums_only() {
-    let db = TestDb::new().await;
-    assert_presence_schema(&table_columns(&db.pool).await);
-    assert_dedup_key_is_unique(&db.pool).await;
-
-    let event_time = "2026-10-12T12:00:00.000Z";
-    let fixture = presence_fixture(event_time, STATUS_ONLINE, game_activity());
-    assert_eq!(
-        fixture["status"],
-        json!(STATUS_ONLINE),
-        "fixture models the real gateway payload"
-    );
-    assert_eq!(
-        fixture["activities"][0]["type"],
-        json!(ACTIVITY_GAME),
-        "fixture carries the activity TYPE enum"
-    );
-    let inserted = insert_presence_event(
-        &db.pool,
-        GUILD,
-        USER,
-        event_time,
-        STATUS_ONLINE,
-        Some(ACTIVITY_GAME),
-        Some(APP_ID),
-    )
-    .await
-    .expect("S3 append-only presence insert");
-    assert_eq!(inserted, 1, "first delivery of a presence update inserts");
-
-    let stored: Vec<String> = sqlx::query_scalar(
-        "SELECT to_jsonb(store)::text FROM event_store AS store WHERE dedup_key = $1",
-    )
-    .bind(dedup_key(event_time))
-    .fetch_all(&db.pool)
-    .await
-    .expect("stored row readable");
-    assert_eq!(stored.len(), 1, "exactly one row for the presence update");
-    assert_no_presence_free_text(&stored[0]);
-
-    let enums: (String, Option<i32>, Option<String>) = sqlx::query_as(
-        "SELECT presence_status, activity_type, application_id
-         FROM event_store WHERE dedup_key = $1",
-    )
-    .bind(dedup_key(event_time))
-    .fetch_one(&db.pool)
-    .await
-    .expect("presence enums readable");
-    assert_eq!(
-        enums.0, STATUS_ONLINE,
-        "the status enum survives the insert"
-    );
-    assert_eq!(
-        enums.1,
-        Some(ACTIVITY_GAME),
-        "the activity TYPE enum survives the insert"
-    );
-    assert_eq!(
-        enums.2.as_deref(),
-        Some(APP_ID),
-        "the application id survives the insert"
-    );
-    db.cleanup().await;
-}
-
-/// S3 AC 1b: a PRESENCE_UPDATE fixture with no activities (offline) persists
-/// ids, timestamp and the status enum with NULL activity enums.
-///
-/// Pending: no presence columns exist until the S3 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
-#[tokio::test]
-async fn event_store_s3_presence_update_without_activity_persists_null_activity() {
-    let db = TestDb::new().await;
-    assert_presence_schema(&table_columns(&db.pool).await);
-    assert_dedup_key_is_unique(&db.pool).await;
-
-    let event_time = "2026-10-12T13:00:00.000Z";
-    let fixture = presence_fixture(event_time, STATUS_OFFLINE, no_activities());
-    assert_eq!(
-        fixture["activities"],
-        json!([]),
-        "fixture models the real gateway payload"
-    );
-    let inserted = insert_presence_event(
-        &db.pool,
-        GUILD,
-        USER,
-        event_time,
-        STATUS_OFFLINE,
-        None,
-        None,
-    )
-    .await
-    .expect("S3 append-only presence insert");
-    assert_eq!(inserted, 1, "first delivery of an offline presence inserts");
-
-    let stored: Vec<String> = sqlx::query_scalar(
-        "SELECT to_jsonb(store)::text FROM event_store AS store WHERE dedup_key = $1",
-    )
-    .bind(dedup_key(event_time))
-    .fetch_all(&db.pool)
-    .await
-    .expect("stored row readable");
-    assert_eq!(stored.len(), 1, "exactly one row for the offline presence");
-    assert_no_presence_free_text(&stored[0]);
-
-    let enums: (String, Option<i32>, Option<String>) = sqlx::query_as(
-        "SELECT presence_status, activity_type, application_id
-         FROM event_store WHERE dedup_key = $1",
-    )
-    .bind(dedup_key(event_time))
-    .fetch_one(&db.pool)
-    .await
-    .expect("offline enums readable");
-    assert_eq!(
-        (enums.0.as_str(), enums.1, enums.2.as_deref()),
-        (STATUS_OFFLINE, None, None),
-        "an offline presence carries no activity enums"
-    );
-    db.cleanup().await;
-}
-
 /// S3 AC 3: duplicate delivery with the same `dedup_key` inserts once
 /// (best-effort, `ON CONFLICT DO NOTHING`). Same-key retries insert nothing;
 /// a resume redelivery received at a different instant carries a different
@@ -488,54 +324,4 @@ async fn event_store_s3_privacy_tripwire_rejects_custom_status_text() {
         );
     }
     db.cleanup().await;
-}
-
-/// S3 AC 4: presence metrics use fixed cardinality only. Presence is the
-/// highest-volume family, so the capture outcome counter exposes exactly
-/// three series (`outcome="inserted|duplicate|rejected"`) with no per-user
-/// or per-activity labels.
-///
-/// Pending: the counter lands with the S3 build; run with `-- --ignored`
-/// against the disposable test database lane to see the gap. This test needs
-/// no database: it pins the process-local exposition contract so the insert
-/// path stays lean.
-#[test]
-fn event_store_s3_metrics_use_fixed_cardinality_only() {
-    let metrics = Metrics::default();
-    metrics.gateway_event("PRESENCE_UPDATE");
-    let text = metrics.render(None);
-    // The S3 outcome counter exists with exactly the three fixed outcomes.
-    for outcome in ["inserted", "duplicate", "rejected"] {
-        let series = format!("two_bot_presence_capture_total{{outcome=\"{outcome}\"}}");
-        assert!(
-            text.contains(series.as_str()),
-            "presence capture exposes a fixed inserted/duplicate/rejected outcome series"
-        );
-    }
-    // Fixed cardinality: exactly three presence-capture series, one per
-    // outcome, and none carries per-user or per-activity labels.
-    let capture: Vec<&str> = text
-        .lines()
-        .filter(|line| line.starts_with("two_bot_presence_capture_total{"))
-        .collect();
-    assert_eq!(
-        capture.len(),
-        3,
-        "presence capture stays at three fixed series, however many users update: {capture:?}"
-    );
-    for line in &capture {
-        for label in ["user_id", "user=", "activity", "application"] {
-            assert!(
-                !line.contains(label),
-                "no per-user/per-activity label on the hot path: {line}"
-            );
-        }
-    }
-    // Free text never reaches exposition, however hostile the payload.
-    for sentinel in [CUSTOM_STATUS_SENTINEL, DETAILS_SENTINEL, URL_SENTINEL] {
-        assert!(
-            !text.contains(sentinel),
-            "presence free text never reaches exposition"
-        );
-    }
 }

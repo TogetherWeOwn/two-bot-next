@@ -8,11 +8,13 @@ pub const SINGLES: [&str; 3] = [
     "DISCORD_SESSION_LOBBY_VOICE_CHANNEL_ID",
 ];
 pub const LISTS: [&str; 2] = ["DISCORD_LANDING_CHANNEL_IDS", "DISCORD_GOODBYE_CHANNEL_IDS"];
+#[allow(dead_code)]
 pub const ALL: [&str; 5] = [SINGLES[0], SINGLES[1], SINGLES[2], LISTS[0], LISTS[1]];
 
 /// Each tuple is (stored JSON, literal env rendering, literal parsed IDs).
 /// Booleans and flat arrays deliberately follow the existing renderer, not a
 /// newly invented JSON schema. Empty/null CSV elements are omitted by readers.
+#[allow(dead_code)]
 pub fn valid(key: &str) -> Vec<(Value, &'static str, Vec<u64>)> {
     let mut cases = vec![
         (json!(42), "42", vec![42]),

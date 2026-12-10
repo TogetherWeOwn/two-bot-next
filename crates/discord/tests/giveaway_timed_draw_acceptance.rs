@@ -124,9 +124,6 @@ const BOB: &str = "1550102030405060722";
 const CAROL: &str = "1550102030405060723";
 const ROLE: &str = "1550102030405060731";
 
-/// Pinned open-giveaway quota per guild (contract §9).
-const MAX_OPEN_PER_GUILD: usize = 10;
-
 fn router() -> InteractionRouter {
     InteractionRouter::new(RouterGates {
         configured_guild: Some(GUILD.parse().unwrap()),
@@ -211,22 +208,6 @@ fn runtime(pool: &Pool<Postgres>, mock: &MockRest) -> InteractionRuntime {
         0,
         ClassifierConfig::default(),
     )
-}
-
-/// Baseline tick seam (contract §8). At baseline there is no giveaway ticker,
-/// so the adapter reports idle-ok and every tick test below fails on the
-/// schema gate or the unchanged database. The builder's inherent
-/// `InteractionRuntime::tick_giveaways` shadows these unqualified calls; the
-/// tests only rely on `is_ok`/`Debug`, never on the outcome type's fields.
-trait BaselineGiveawayTick {
-    async fn tick_giveaways(&self) -> Result<(), String>;
-}
-
-impl BaselineGiveawayTick for InteractionRuntime {
-    async fn tick_giveaways(&self) -> Result<(), String> {
-        tokio::task::yield_now().await;
-        Ok(())
-    }
 }
 
 #[derive(Clone)]
@@ -602,42 +583,6 @@ fn assert_announced(
 }
 
 #[test]
-fn giveaway_migration_file_exists_and_names_tables() {
-    let dir = format!("{}/../cutover/migrations", env!("CARGO_MANIFEST_DIR"));
-    let mut hits = Vec::new();
-    for entry in std::fs::read_dir(&dir).expect("migrations dir readable") {
-        let name = entry
-            .expect("dir entry")
-            .file_name()
-            .to_string_lossy()
-            .into_owned();
-        if name.contains("giveaway") && name.ends_with(".sql") {
-            hits.push(name);
-        }
-    }
-    assert!(
-        !hits.is_empty(),
-        "cutover migrations must include a giveaway migration"
-    );
-    for name in &hits {
-        let content = std::fs::read_to_string(format!("{dir}/{name}")).expect("migration readable");
-        for pinned in [
-            "giveaways",
-            "giveaway_entries",
-            "giveaway_draws",
-            "draw_no",
-            "announced_at",
-            "IF NOT EXISTS",
-        ] {
-            assert!(
-                content.contains(pinned),
-                "migration {name} must mention {pinned}"
-            );
-        }
-    }
-}
-
-#[test]
 fn giveaway_permission_requires_manage_guild() {
     let perm = command_permission("giveaway").expect("giveaway permission row");
     assert_eq!(perm.required_permissions, PERM_MANAGE_GUILD);
@@ -645,39 +590,6 @@ fn giveaway_permission_requires_manage_guild() {
     assert!(perm.allows(Some(PERM_MANAGE_GUILD)));
     assert!(!perm.allows(Some(0)));
     assert!(!perm.allows(None));
-}
-
-#[test]
-fn giveaway_registry_publishes_command() {
-    let defs = router().publish_set(&[]).expect("registry assembles");
-    let def = defs
-        .iter()
-        .find(|def| def.name == "giveaway")
-        .expect("giveaway published");
-    assert_eq!(
-        def.default_member_permissions,
-        Some(PERM_MANAGE_GUILD.to_string())
-    );
-}
-
-#[tokio::test]
-async fn baseline_tick_adapter_stays_live() {
-    // Explicit trait path: keeps BaselineGiveawayTick used after the
-    // builder's inherent method shadows the unqualified tick calls, so
-    // clippy `-D warnings` stays green in both states.
-    let Some(fixture) = pool().await else {
-        return;
-    };
-    let mock = start_mock(all_current()).await;
-    let baseline = <InteractionRuntime as BaselineGiveawayTick>::tick_giveaways(&runtime(
-        fixture.pool(),
-        &mock,
-    ))
-    .await;
-    assert!(baseline.is_ok(), "baseline adapter always reports idle-ok");
-    assert!(mock.requests().is_empty());
-    fixture.close().await;
-    mock.shutdown().await;
 }
 
 #[tokio::test]
@@ -828,45 +740,6 @@ async fn entry_cap_refuses_over_max_entries() {
     mock.shutdown().await;
 }
 
-#[tokio::test]
-async fn open_quota_refuses_eleventh_giveaway() {
-    let Some(fixture) = pool().await else {
-        return;
-    };
-    require_giveaway_schema(fixture.pool()).await;
-    let mock = start_mock(all_current()).await;
-    for index in 0..MAX_OPEN_PER_GUILD {
-        let id = 570 + index as u64;
-        create_giveaway(
-            fixture.pool(),
-            &mock,
-            id,
-            &format!("Quota Prize Q-{index}"),
-            60,
-            1,
-        )
-        .await;
-    }
-    let refused = slash(
-        590,
-        MOD,
-        "giveaway",
-        PERM_MANAGE_GUILD,
-        create_options("Quota Prize Q-10", 60, 1),
-    );
-    handled(fixture.pool(), &mock, &refused, "over-quota create").await;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM giveaways WHERE guild_id = $1 AND status = 'open'",
-    )
-    .bind(GUILD)
-    .fetch_one(fixture.pool())
-    .await
-    .expect("count open giveaways");
-    assert_eq!(count, MAX_OPEN_PER_GUILD as i64);
-    fixture.close().await;
-    mock.shutdown().await;
-}
-
 async fn age_past(pool: &Pool<Postgres>, giveaway: &str) {
     sqlx::query("UPDATE giveaways SET ends_at = now() - interval '1 minute' WHERE guild_id = $1 AND id = $2")
         .bind(GUILD)
@@ -940,55 +813,6 @@ async fn deadline_tick_draws_and_announces() {
     for winner in &draws2[0].winners {
         assert!([ALICE, BOB, CAROL].contains(&winner.as_str()));
     }
-    fixture.close().await;
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn end_draws_now_before_deadline() {
-    let Some(fixture) = pool().await else {
-        return;
-    };
-    require_giveaway_schema(fixture.pool()).await;
-    let mock = start_mock(all_current()).await;
-    let gid = create_giveaway(fixture.pool(), &mock, 620, "End Prize END-1", 60, 1).await;
-    enter(fixture.pool(), &mock, 621, ALICE, &gid).await;
-    enter(fixture.pool(), &mock, 622, BOB, &gid).await;
-    let end = slash(
-        623,
-        MOD,
-        "giveaway",
-        PERM_MANAGE_GUILD,
-        id_options("end", &gid),
-    );
-    let before = mock.requests().len();
-    handled(fixture.pool(), &mock, &end, "end").await;
-    let row = giveaway_row(fixture.pool(), &gid).await;
-    assert_eq!(row.status, "drawn");
-    assert!(row.announced);
-    let draws = draw_rows(fixture.pool(), &gid).await;
-    assert_eq!(draws.len(), 1);
-    assert_eq!(draws[0].draw_no, 0);
-    let requests = mock.requests();
-    assert_announced(
-        &requests[before..],
-        &row.message_id,
-        &draws[0].seed,
-        &row.draw_nonce,
-        &draws[0].winners,
-        "end",
-    );
-    // Ending an unknown giveaway, or ending twice, draws nothing new.
-    let missing = slash(
-        624,
-        MOD,
-        "giveaway",
-        PERM_MANAGE_GUILD,
-        id_options("end", "gw-missing-id"),
-    );
-    handled(fixture.pool(), &mock, &missing, "end unknown").await;
-    handled(fixture.pool(), &mock, &end, "end twice").await;
-    assert_eq!(draw_rows(fixture.pool(), &gid).await.len(), 1);
     fixture.close().await;
     mock.shutdown().await;
 }

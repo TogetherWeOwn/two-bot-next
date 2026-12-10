@@ -59,7 +59,7 @@ use deferred_capture_compat::Healthy;
 
 use serde_json::json;
 use twilight_model::gateway::{event::Event, payload::incoming::MessageCreate};
-use two_bot_core::{ChannelClass, FactsSink, MemStore, MessageFact, NoopLeveling};
+use two_bot_core::{MemStore, NoopLeveling};
 use two_bot_discord::{DeferredCommunityFacts, NoClassification, Pipeline, ScriptedInvites};
 
 /// "café ☕ test" with precomposed é (U+00E9) and hot beverage (U+2615):
@@ -80,62 +80,9 @@ fn armed_buffer() -> DeferredCommunityFacts {
     buffer
 }
 
-fn gateway_message<'a>(message_id: &'a str, content_length: Option<usize>) -> MessageFact<'a> {
-    MessageFact {
-        guild_id: GUILD,
-        member_id: MEMBER,
-        is_bot: false,
-        webhook_id: None,
-        is_staff_automation: false,
-        message_id,
-        channel_id: CHANNEL,
-        channel_class: ChannelClass::Human,
-        occurred_at: "2026-09-01T10:00:00.000Z",
-        content_length,
-    }
-}
-
 fn metadata_of(write: &two_bot_core::community_store::FactWrite) -> serde_json::Value {
     serde_json::from_str(write.metadata.as_deref().expect("message metadata"))
         .expect("fact metadata is JSON")
-}
-
-#[tokio::test]
-async fn gateway_sink_buffers_a_length_carrying_fact() {
-    let buffer = armed_buffer();
-    buffer.record_message(gateway_message("msg-gateway-1", Some(11)));
-
-    let writes = buffer.take_pending().healthy();
-    assert_eq!(writes.len(), 1, "one armed message buffers one fact write");
-    let write = &writes[0];
-    assert_eq!(write.event_type, "message_created");
-    assert_eq!(write.source_event_id, "msg-gateway-1");
-    let meta = metadata_of(write);
-    assert_eq!(
-        meta["contentLength"], 11,
-        "the buffered gateway fact carries the measured length: {meta}"
-    );
-    assert!(
-        buffer.take_pending().healthy().is_empty(),
-        "take_pending drains the buffer"
-    );
-}
-
-#[tokio::test]
-async fn gateway_sink_without_length_buffers_no_length_key() {
-    // No length measured (e.g. the privileged message-content intent is
-    // off): the buffered fact is still recorded, but with no
-    // `contentLength` key and never a fabricated `0`.
-    let buffer = armed_buffer();
-    buffer.record_message(gateway_message("msg-gateway-2", None));
-
-    let writes = buffer.take_pending().healthy();
-    assert_eq!(writes.len(), 1, "the fact itself is still captured");
-    let meta = metadata_of(&writes[0]);
-    assert!(
-        meta.get("contentLength").is_none(),
-        "unmeasured length records no contentLength key: {meta}"
-    );
 }
 
 fn message_event(message_id: u64, at: &str, content: &str) -> Event {

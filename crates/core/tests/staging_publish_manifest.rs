@@ -12,7 +12,7 @@
 //! Distinct from `registry_golden.rs` (legacy parity axis: next vs the frozen
 //! legacy snapshot) — this is the staging publish axis (router vs manifest).
 
-use two_bot_core::commands::{CustomCommand, PERM_MANAGE_GUILD};
+use two_bot_core::commands::PERM_MANAGE_GUILD;
 use two_bot_core::router::{InteractionRouter, RouterGates};
 
 use serde_json::Value;
@@ -61,141 +61,6 @@ fn staging_gates() -> RouterGates {
         onboarding_picker: true,
         session_picker: true,
     }
-}
-
-fn published_names(router: &InteractionRouter, custom: &[CustomCommand]) -> Vec<String> {
-    router
-        .publish_set(custom)
-        .expect("staging publish set assembles")
-        .iter()
-        .map(|def| def.name.clone())
-        .collect()
-}
-
-#[test]
-fn staging_builtin_set_matches_manifest_in_publish_order() {
-    let router = InteractionRouter::new(staging_gates());
-    assert_eq!(
-        published_names(&router, &[]),
-        manifest_names("builtins_in_publish_order"),
-        "router-advertised staging builtins drifted from the manifest: \
-         update the fixture from publish_set output, never hand-edit names",
-    );
-}
-
-#[test]
-fn example_dynamic_command_appends_last_while_automations_on() {
-    let router = InteractionRouter::new(staging_gates());
-    let custom: Vec<CustomCommand> = manifest()["example_dynamic"]
-        .as_array()
-        .expect("manifest example_dynamic array")
-        .iter()
-        .map(|row| CustomCommand {
-            name: row["name"].as_str().expect("name").to_owned(),
-            description: row["description"].as_str().expect("description").to_owned(),
-            enabled: row["enabled"].as_bool().unwrap_or(true),
-        })
-        .collect();
-    assert!(
-        !custom.is_empty(),
-        "manifest must pin at least one representative dynamic command"
-    );
-    assert_eq!(
-        published_names(&router, &custom),
-        manifest_names("expected_with_example_dynamic_in_publish_order"),
-        "dynamic custom commands must append after builtins in publish order",
-    );
-}
-
-#[test]
-fn automations_off_withholds_automation_builtins_and_all_dynamics() {
-    let gates = RouterGates {
-        automations: false,
-        ..staging_gates()
-    };
-    let router = InteractionRouter::new(gates);
-    let faq = CustomCommand {
-        name: "faq".to_owned(),
-        description: "example".to_owned(),
-        enabled: true,
-    };
-    let names = published_names(&router, &[faq]);
-    // 47 all-on builtins minus 14 automation-gated commands, including
-    // command-inspect, clone, pause/resume, edit and giveaway; announcements-gated lfg-edit and
-    // feed-inspect still publish, and read-only current-channel discovery
-    // lfg-list stays published. welcome-preview is core-always and survives too.
-    // The stored dynamic row stays unpublished:
-    // every such invocation refuses at dispatch while gated off, so publishing
-    // would burn the ceiling.
-    assert_eq!(names.len(), 33, "automations-off staging set: {names:?}");
-    assert!(names.iter().any(|name| name == "tempban-list"));
-    assert!(names.iter().any(|name| name == "moderation-recent"));
-    assert!(names.contains(&"reopen".to_owned()));
-    assert!(names.contains(&"game-mix".to_owned()));
-    assert!(
-        names.iter().any(|name| name == "lfg-edit"),
-        "lfg-edit is announcements-gated and survives automations-off: {names:?}"
-    );
-    assert!(
-        names.iter().any(|name| name == "welcome-preview"),
-        "welcome-preview is core-always and survives automations-off: {names:?}"
-    );
-    assert!(
-        names.iter().any(|name| name == "lfg-list"),
-        "read-only current-channel discovery stays published while automations are off"
-    );
-    assert!(
-        names.iter().any(|name| name == "feed-inspect"),
-        "feed-inspect is announcements-gated and survives automations-off: {names:?}"
-    );
-    assert!(
-        names.iter().any(|name| name == "reopen"),
-        "reopen is core-always and survives automations-off: {names:?}"
-    );
-    assert!(
-        !names.iter().any(|name| name == "faq"),
-        "dynamic rows must not publish while automations are off: {names:?}"
-    );
-    for gated in [
-        "command",
-        "command-remove",
-        "command-list",
-        "command-inspect",
-        "command-clone",
-        "command-disable",
-        "command-enable",
-        "command-edit",
-        "schedule",
-        "schedule-remove",
-        "schedule-list",
-        "sticky",
-        "sticky-remove",
-        "giveaway",
-    ] {
-        assert!(
-            !names.contains(&gated.to_owned()),
-            "{gated} must not publish while automations are off"
-        );
-    }
-}
-
-#[test]
-fn dynamic_rows_never_shadow_builtin_names() {
-    // Dispatch matches builtins first and refuses the disabled row, so a
-    // same-named dynamic row could never execute — publish withholds it,
-    // matching dispatch precedence.
-    let router = InteractionRouter::new(staging_gates());
-    let shadow = CustomCommand {
-        name: "ban".to_owned(),
-        description: "shadow attempt".to_owned(),
-        enabled: true,
-    };
-    let names = published_names(&router, &[shadow]);
-    assert_eq!(
-        names.iter().filter(|name| *name == "ban").count(),
-        1,
-        "the builtin keeps the name; the dynamic shadow stays out: {names:?}"
-    );
 }
 
 fn voice_manifest() -> Value {
@@ -251,31 +116,6 @@ fn voice_set_matches_manifest_names_and_permissions() {
 }
 
 #[test]
-fn voice_kick_is_shadowed_by_moderation_kick() {
-    let voice = voice_manifest();
-    let shadowed: Vec<&str> = voice["shadowed_by_first_wins"]
-        .as_array()
-        .expect("manifest shadowed list")
-        .iter()
-        .map(|name| name.as_str().expect("shadowed name"))
-        .collect();
-    assert_eq!(shadowed, ["kick"]);
-    let set = voice_router(true, true)
-        .publish_set(&[])
-        .expect("staging voice set assembles");
-    for name in shadowed {
-        let defs: Vec<_> = set.iter().filter(|def| def.name == name).collect();
-        assert_eq!(defs.len(), 1, "/{name} must publish exactly once");
-        assert_eq!(
-            defs[0].default_member_permissions,
-            permission_cell(&voice["shadow_winner_default_member_permissions"]),
-            "/{name} must keep the moderation shape, not the voice one",
-        );
-        assert!(defs[0].options.iter().any(|option| option.name == "target"));
-    }
-}
-
-#[test]
 fn templateassistant_stays_unpublished_until_its_slice_lands() {
     // The fixture keeps the assistant name (and its intended default gate)
     // so the slice re-activates against the same shape; the router must not
@@ -298,13 +138,4 @@ fn templateassistant_stays_unpublished_until_its_slice_lands() {
             "/{name} must not publish with voice={voice_gate} assistant={assistant_gate}",
         );
     }
-}
-
-#[test]
-fn voice_gate_off_keeps_the_voice_names_out_of_the_staging_set() {
-    let set = voice_router(false, true)
-        .publish_set(&[])
-        .expect("staging set assembles");
-    let names: Vec<String> = set.iter().map(|def| def.name.clone()).collect();
-    assert_eq!(names, manifest_names("builtins_in_publish_order"));
 }

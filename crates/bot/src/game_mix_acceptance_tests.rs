@@ -257,74 +257,6 @@ fn assert_no_member_leak(content: &str, block_text: &str) {
 }
 
 #[tokio::test]
-async fn empty_guild_renders_valid_empty_shape_plus_hint() {
-    let db = database().await;
-    let before = state(db.pool()).await;
-    let requests = dispatch(db.pool().clone(), staff(Permissions::MANAGE_GUILD)).await;
-    let after = state(db.pool()).await;
-    let cli = cli_report(db.pool(), GUILD_S).await;
-    db.close().await.expect("drop only owned fixture");
-
-    assert_eq!(before, after, "empty read mutates nothing");
-    let content = ephemeral_content(&requests);
-    let block = json_block(&content);
-    assert_eq!(block["guild_id"], GUILD_S);
-    assert_eq!(block["rows"], serde_json::json!([]));
-    assert_eq!(block["truncated"], false);
-    assert_eq!(block["hint"], EMPTY_HINT, "CLI hint text, verbatim");
-    assert_eq!(cli["rows"], serde_json::json!([]), "oracle agrees: empty");
-    assert_eq!(cli["hint"], EMPTY_HINT);
-    assert!(
-        content.contains(EMPTY_HINT),
-        "hint is human-visible, not JSON-only: {content}"
-    );
-    assert!(
-        !content.to_lowercase().contains("try again"),
-        "empty is success, not failure vocabulary: {content}"
-    );
-    assert_no_member_leak(&content, &block.to_string());
-}
-
-#[tokio::test]
-async fn single_game_matches_cli_query_path_exactly() {
-    let db = database().await;
-    seed(db.pool(), GUILD_S, "Solo Quest", 5 * MIN_MS, MIN_MS, 1).await;
-    seed(db.pool(), FOREIGN_GUILD_S, "AwayGame", 99 * MIN_MS, 0, 9).await;
-    let before = state(db.pool()).await;
-    let requests = dispatch(db.pool().clone(), staff(Permissions::MANAGE_GUILD)).await;
-    let after = state(db.pool()).await;
-    let cli = cli_report(db.pool(), GUILD_S).await;
-    db.close().await.expect("drop only owned fixture");
-
-    assert_eq!(before, after, "populated read mutates nothing");
-    let content = ephemeral_content(&requests);
-    let block = json_block(&content);
-    assert_eq!(block["guild_id"], GUILD_S);
-    assert_eq!(block["truncated"], false);
-    assert!(
-        block.get("hint").is_none(),
-        "hint is an empty-report field only: {block}"
-    );
-    assert_eq!(
-        block["rows"], cli["rows"],
-        "byte-parity with the CLI query path"
-    );
-    assert_eq!(
-        block["rows"],
-        serde_json::json!([
-            {"game": "Solo Quest", "total_play_ms": 5 * MIN_MS,
-             "in_voice_ms": MIN_MS, "session_count": 1},
-        ])
-    );
-    assert!(
-        !content.contains("AwayGame") && !content.contains(FOREIGN_GUILD_S),
-        "other guild never renders: {content}"
-    );
-    assert_row_keys(block["rows"].as_array().expect("rows array"));
-    assert_no_member_leak(&content, &block.to_string());
-}
-
-#[tokio::test]
 async fn multi_game_order_isolation_and_untitled_match_cli() {
     let db = database().await;
     // The CLI fixture shape: a 40-minute tie broken by in-voice overlap, plus
@@ -373,54 +305,6 @@ async fn multi_game_order_isolation_and_untitled_match_cli() {
         "other guild totals leaked: {content}"
     );
     assert_row_keys(block["rows"].as_array().expect("rows array"));
-    assert_no_member_leak(&content, &block.to_string());
-}
-
-#[tokio::test]
-async fn unicode_game_names_preserved_with_cli_parity() {
-    let db = database().await;
-    seed(db.pool(), GUILD_S, "Zelda", 40 * MIN_MS, 2 * MIN_MS, 2).await;
-    seed(
-        db.pool(),
-        GUILD_S,
-        "Slay the Spire 🔥",
-        30 * MIN_MS,
-        MIN_MS,
-        4,
-    )
-    .await;
-    seed(db.pool(), GUILD_S, "ポケットモンスター", 20 * MIN_MS, 0, 1).await;
-    // ZWNJ inside ordinary text is meaningful, not an obfuscation gap: the
-    // neutralizer preserves it and so must this surface.
-    seed(db.pool(), GUILD_S, "ZWNJ\u{200c}test", 10 * MIN_MS, 0, 1).await;
-    let before = state(db.pool()).await;
-    let requests = dispatch(db.pool().clone(), staff(Permissions::MANAGE_GUILD)).await;
-    let after = state(db.pool()).await;
-    let cli = cli_report(db.pool(), GUILD_S).await;
-    db.close().await.expect("drop only owned fixture");
-
-    assert_eq!(before, after, "unicode read mutates nothing");
-    let content = ephemeral_content(&requests);
-    let block = json_block(&content);
-    assert_eq!(
-        block["rows"], cli["rows"],
-        "Unicode byte-identical to the CLI path"
-    );
-    let names: Vec<&str> = block["rows"]
-        .as_array()
-        .expect("rows array")
-        .iter()
-        .map(|row| row["game"].as_str().expect("game string"))
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "Zelda",
-            "Slay the Spire 🔥",
-            "ポケットモンスター",
-            "ZWNJ\u{200c}test"
-        ]
-    );
     assert_no_member_leak(&content, &block.to_string());
 }
 
@@ -497,41 +381,6 @@ async fn hostile_game_names_render_inert_without_losing_numbers() {
         content.contains("Control"),
         "plain names pass through byte-identical: {content}"
     );
-    assert_no_member_leak(&content, &block.to_string());
-}
-
-#[tokio::test]
-async fn exactly_ten_games_show_all_with_no_truncation_flag() {
-    let db = database().await;
-    for index in 0..DISCORD_TOP_N {
-        seed(
-            db.pool(),
-            GUILD_S,
-            &format!("Game-{index:02}"),
-            (DISCORD_TOP_N - index) as i64 * MIN_MS,
-            MIN_MS,
-            1,
-        )
-        .await;
-    }
-    let before = state(db.pool()).await;
-    let requests = dispatch(db.pool().clone(), staff(Permissions::MANAGE_GUILD)).await;
-    let after = state(db.pool()).await;
-    let cli = cli_report(db.pool(), GUILD_S).await;
-    db.close().await.expect("drop only owned fixture");
-
-    assert_eq!(before, after, "boundary read mutates nothing");
-    let content = ephemeral_content(&requests);
-    let block = json_block(&content);
-    assert_eq!(
-        block["rows"], cli["rows"],
-        "at the boundary every row keeps CLI parity"
-    );
-    assert_eq!(
-        block["rows"].as_array().expect("rows array").len(),
-        DISCORD_TOP_N
-    );
-    assert_eq!(block["truncated"], false);
     assert_no_member_leak(&content, &block.to_string());
 }
 

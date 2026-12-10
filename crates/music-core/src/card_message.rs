@@ -24,17 +24,23 @@ pub enum Action {
     QueuePrev,
     QueueNext,
     QueueLast,
+    QueueFirst,
     History,
+    /// The Worker cleared the server history: an open History view empties.
+    ClearHistory,
     Shuffle,
     LoopOff,
     LoopTrack,
     LoopQueue,
     SeekBack,
     SeekForward,
-    Favorite,
+    /// The ended card's buttons, which the Worker answers: no player is left.
+    Restore,
+    Autoplay,
+    Join,
 }
 
-const ACTIONS: [(&str, Action); 17] = [
+const ACTIONS: [(&str, Action); 21] = [
     ("previous", Action::Previous),
     ("play", Action::Play),
     ("pause", Action::Pause),
@@ -44,14 +50,18 @@ const ACTIONS: [(&str, Action); 17] = [
     ("queue_prev", Action::QueuePrev),
     ("queue_next", Action::QueueNext),
     ("queue_last", Action::QueueLast),
+    ("queue_first", Action::QueueFirst),
     ("history", Action::History),
+    ("clear_history", Action::ClearHistory),
     ("shuffle", Action::Shuffle),
     ("loop_off", Action::LoopOff),
     ("loop_track", Action::LoopTrack),
     ("loop_queue", Action::LoopQueue),
     ("seek_back", Action::SeekBack),
     ("seek_forward", Action::SeekForward),
-    ("favorite", Action::Favorite),
+    ("restore", Action::Restore),
+    ("autoplay", Action::Autoplay),
+    ("join", Action::Join),
 ];
 
 /// A fresh random marker for one session's card. Record it durably with the lease before the

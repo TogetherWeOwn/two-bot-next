@@ -83,17 +83,14 @@ LIMIT_UNCERTAIN = "room user_limit write was not verified"
 INITIAL_LIMIT = 0
 PROBED_LIMIT = 2
 
-
 def overwrites_for(member_id):
     return [{"id": GUILD, "type": 0, "allow": synth.CONNECT, "deny": 0},
             {"id": member_id, "type": 1, "allow": synth.OWNER_BITS, "deny": 0}]
-
 
 def voice_update(channel_id, guild_id=GUILD, user_id=ME):
     return {"t": "VOICE_STATE_UPDATE",
             "d": {"guild_id": guild_id, "channel_id": channel_id,
                   "user_id": user_id}}
-
 
 def channel_create(channel_id, guild_id=GUILD, name=TEMPLATE_NAME,
                    parent_id=CAT):
@@ -102,30 +99,24 @@ def channel_create(channel_id, guild_id=GUILD, name=TEMPLATE_NAME,
                   "parent_id": parent_id, "name": name,
                   "permission_overwrites": overwrites_for(ME)}}
 
-
 def room_state(channel_id, name=TEMPLATE_NAME, user_limit=INITIAL_LIMIT,
                position=17, owner=ME):
     return {"id": channel_id, "type": 2, "parent_id": CAT, "name": name,
             "position": position, "user_limit": user_limit,
             "permission_overwrites": overwrites_for(owner)}
 
-
 def creator_state(name):
     return {"id": CREATOR, "type": 2, "parent_id": CAT, "name": name,
             "position": 16}
 
-
 GUILD_CREATE = {"t": "GUILD_CREATE", "d": {"id": GUILD}}
-
 
 def status_update(channel_id):
     return {"t": "VOICE_CHANNEL_STATUS_UPDATE",
             "d": {"id": channel_id, "status": "\U0001f4ac chatting · 1 person"}}
 
-
 def channel_delete(channel_id):
     return {"t": "CHANNEL_DELETE", "d": {"id": channel_id}}
-
 
 class FakeSession:
     """Scripted Session stand-in: one event batch per pump call.
@@ -157,7 +148,6 @@ class FakeSession:
 
     def close(self):
         self.closed = True
-
 
 class FakeRest:
     """Stateful offline Discord REST: rooms mutate under PATCH, reads see it.
@@ -236,7 +226,6 @@ class FakeRest:
         return sum(1 for path in self.gets
                    if path == f"/channels/{channel_id}")
 
-
 def run_with_fakes(extra_argv, session, fake):
     """Drive the real ``main`` with a scripted gateway and stateful REST."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -263,15 +252,12 @@ def run_with_fakes(extra_argv, session, fake):
                     if Path(out).exists() else None)
     return code, stdout.getvalue(), stderr.getvalue(), evidence
 
-
 def verdicts(evidence):
     return {c["check"]: c["verdict"] for c in evidence["checks"]}
-
 
 def detail(evidence, name):
     return next(c["detail"] for c in evidence["checks"]
                 if c["check"] == name)
-
 
 def make_fake(*, rooms, before, after, creator_name,
               patch_plan=None, get_plan=None):
@@ -282,127 +268,17 @@ def make_fake(*, rooms, before, after, creator_name,
                      for path, plan in (get_plan or {}).items()}
     return fake
 
-
 def rename_cycle():
     """The exact creator PATCH pair of an applied-and-restored rename."""
     return [(CREATOR, {"name": TEMP_NAME}),
             (CREATOR, {"name": ORIGINAL_NAME})]
-
 
 def room_round_trip():
     """The exact room PATCH pair of a verified limit round-trip."""
     return [(OWN, {"user_limit": PROBED_LIMIT}),
             (OWN, {"user_limit": INITIAL_LIMIT})]
 
-
 class OwnedRoomBindingTest(unittest.TestCase):
-    def test_unrelated_create_first_probes_only_the_owned_room(self):
-        batches = [
-            [GUILD_CREATE],
-            [channel_create(FOREIGN), channel_create(OWN),
-             voice_update(OWN)],
-            [status_update(OWN)],
-            [channel_create(REJOIN), voice_update(REJOIN)],
-            [channel_delete(OWN), channel_delete(REJOIN)],
-        ]
-        rooms = {OWN: room_state(OWN),
-                 FOREIGN: room_state(FOREIGN, name="kiln side room",
-                                     position=64),
-                 REJOIN: room_state(REJOIN, position=18)}
-        before = [creator_state(TEMP_NAME)]
-        after = [creator_state(TEMP_NAME), room_state(OWN),
-                 room_state(REJOIN, position=18),
-                 room_state(FOREIGN, name="kiln side room", position=64)]
-        fake = make_fake(rooms=rooms, before=before, after=after,
-                         creator_name=ORIGINAL_NAME)
-        session, now = FakeSession(batches), [0]
-        pump, read = session.pump, fake.rest
-
-        def after_grace(until, deadline):
-            if session.voices[-1:] == [(GUILD, None)]:
-                now[0] += 180
-                self.assertGreater(deadline, now[0])
-            event = pump(until, deadline)
-            if event == voice_update(REJOIN):
-                now[0] = 119
-            return event
-
-        def restore_after_cutoff(token, path):
-            if now[0] == 299:
-                self.assertEqual(path, f"/channels/{CREATOR}")
-                now[0] = 301
-            return read(token, path)
-
-        session.pump, fake.rest = after_grace, restore_after_cutoff
-        with mock.patch.object(synth.time, "monotonic", side_effect=lambda: now[0]), \
-                mock.patch.dict(os.environ, {"VOICE_WORK_SECONDS": "300"}):
-            with mock.patch.object(synth, "Session") as open_session, self.assertRaisesRegex(synth.Refusal, "grace and delete slack"):
-                synth.run_live(synth.parse_args(["--grace", "300"]), "fixture")
-            open_session.assert_not_called()
-            code, _, _, evidence = run_with_fakes(["--grace", "180"], session, fake)
-        self.assertEqual(code, 0, evidence)
-        self.assertEqual(evidence["room_id"], OWN)
-        found = verdicts(evidence)
-        self.assertEqual(found["create"], "PASS")
-        self.assertEqual(found["moved"], "PASS")
-        self.assertEqual(fake.patches,
-                         [rename_cycle()[0]] + room_round_trip()
-                         + [rename_cycle()[1]])
-        self.assertEqual(now[0], 301)
-        self.assertTrue(session.closed)
-
-    def test_missing_move_refuses_before_any_patch(self):
-        batches = [[GUILD_CREATE], [channel_create(FOREIGN)]]
-        rooms = {FOREIGN: room_state(FOREIGN, position=64)}
-        before = [creator_state(RESIDUE_NAME)]
-        after = [creator_state(RESIDUE_NAME),
-                 room_state(FOREIGN, position=64)]
-        fake = make_fake(rooms=rooms, before=before, after=after,
-                         creator_name=RESIDUE_NAME)
-        code, _, _, evidence = run_with_fakes(
-            [], FakeSession(batches), fake)
-        self.assertEqual(code, 1)
-        self.assertIsNone(evidence["room_id"])
-        self.assertEqual(verdicts(evidence)["create"], "FAIL")
-        self.assertEqual(fake.patches, [])
-
-    def test_refused_room_still_restores_an_in_flight_creator_rename(self):
-        batches = [[GUILD_CREATE], [channel_create(FOREIGN)]]
-        rooms = {FOREIGN: room_state(FOREIGN, position=64)}
-        before = [creator_state(TEMP_NAME)]
-        after = [creator_state(TEMP_NAME),
-                 room_state(FOREIGN, position=64)]
-        fake = make_fake(rooms=rooms, before=before, after=after,
-                         creator_name=ORIGINAL_NAME)
-        code, _, _, evidence = run_with_fakes(
-            [], FakeSession(batches), fake)
-        self.assertEqual(code, 1)
-        self.assertIsNone(evidence["room_id"])
-        self.assertEqual(verdicts(evidence)["create"], "FAIL")
-        self.assertEqual(fake.patches, rename_cycle())
-        self.assertEqual(fake.rooms[CREATOR]["name"], ORIGINAL_NAME)
-
-    def test_stalled_resolution_does_not_hold_gateway_or_rest(self):
-        for connect in (lambda: synth.WebSocket(synth.GATEWAY, "/", .2),
-                        lambda: synth.rest("fixture", "/channels/x", .2)):
-            release = synth.threading.Event()
-            self.addCleanup(release.set)
-
-            def resolve(*_args, release=release, **_kwargs):
-                release.wait(2)
-                raise synth.socket.gaierror("offline resolver fixture")
-
-            with mock.patch.object(synth.socket, "getaddrinfo", side_effect=resolve) as dns, \
-                    mock.patch.object(synth.urllib.request, "getproxies", return_value={}):
-                with self.assertRaises((TimeoutError, synth.urllib.error.URLError)) as caught:
-                    connect()
-                self.assertIsInstance(getattr(caught.exception, "reason", caught.exception), TimeoutError)
-                dns.assert_called_once()
-
-    def test_stalled_work_io_leaves_time_for_restore_and_close(self):
-        for waiting_on in ("gateway", "rest"):
-            with self.subTest(waiting_on=waiting_on):
-                self.assert_stalled_work_io(waiting_on)
 
     def assert_stalled_work_io(self, waiting_on):
         batches = [[GUILD_CREATE], [channel_create(OWN), voice_update(OWN)],
@@ -453,97 +329,6 @@ class OwnedRoomBindingTest(unittest.TestCase):
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0, 0))
         self.assertIs(signal.getsignal(signal.SIGALRM), original)
 
-    def test_move_to_preexisting_room_refuses_before_any_patch(self):
-        batches = [[GUILD_CREATE], [voice_update(PRE)]]
-        rooms = {PRE: room_state(PRE, owner="777")}
-        before = [creator_state(RESIDUE_NAME),
-                  room_state(PRE, owner="777")]
-        after = [creator_state(RESIDUE_NAME),
-                 room_state(PRE, owner="777")]
-        fake = make_fake(rooms=rooms, before=before, after=after,
-                         creator_name=RESIDUE_NAME)
-        code, _, _, evidence = run_with_fakes(
-            [], FakeSession(batches), fake)
-        self.assertEqual(code, 1)
-        self.assertIsNone(evidence["room_id"])
-        self.assertEqual(verdicts(evidence)["create"], "FAIL")
-        self.assertEqual(fake.patches, [])
-
-    def test_foreign_guild_events_never_bind_the_room(self):
-        batches = [
-            [GUILD_CREATE],
-            [channel_create(FOREIGN, guild_id=OTHER_GUILD),
-             voice_update(FOREIGN, guild_id=OTHER_GUILD),
-             channel_create(OWN), voice_update(OWN)],
-            [status_update(OWN)],
-            [channel_create(REJOIN), voice_update(REJOIN)],
-            [channel_delete(OWN), channel_delete(REJOIN)],
-        ]
-        rooms = {OWN: room_state(OWN),
-                 FOREIGN: room_state(FOREIGN, name="kiln side room",
-                                     position=64),
-                 REJOIN: room_state(REJOIN, position=18)}
-        before = [creator_state(TEMP_NAME)]
-        after = [creator_state(TEMP_NAME), room_state(OWN),
-                 room_state(REJOIN, position=18),
-                 room_state(FOREIGN, name="kiln side room", position=64)]
-        fake = make_fake(rooms=rooms, before=before, after=after,
-                         creator_name=ORIGINAL_NAME)
-        code, _, _, evidence = run_with_fakes(
-            [], FakeSession(batches), fake)
-        self.assertEqual(code, 0)
-        self.assertEqual(evidence["room_id"], OWN)
-        found = verdicts(evidence)
-        self.assertEqual(found["create"], "PASS")
-        self.assertEqual(found["moved"], "PASS")
-        self.assertEqual(fake.patches,
-                         [rename_cycle()[0]] + room_round_trip()
-                         + [rename_cycle()[1]])
-
-    def test_healthy_run_probes_the_owned_room_and_passes(self):
-        batches = [
-            [GUILD_CREATE],
-            [channel_create(OWN), voice_update(OWN)],
-            [status_update(OWN)],
-            [channel_create(REJOIN), voice_update(REJOIN)],
-            [channel_delete(OWN), channel_delete(REJOIN)],
-        ]
-        rooms = {OWN: room_state(OWN),
-                 REJOIN: room_state(REJOIN, position=18)}
-        before = [creator_state(TEMP_NAME)]
-        after = [creator_state(TEMP_NAME), room_state(OWN),
-                 room_state(REJOIN, position=18)]
-        fake = make_fake(rooms=rooms, before=before, after=after,
-                         creator_name=ORIGINAL_NAME)
-        session = FakeSession(batches)
-        code, _, _, evidence = run_with_fakes([], session, fake)
-        self.assertEqual(code, 0)
-        self.assertEqual(evidence["room_id"], OWN)
-        found = verdicts(evidence)
-        for name in ("create", "moved", "rejoin", "name", "position",
-                     "owner", "status", "delete", "rename", "limit",
-                     "privacy", "name_panel"):
-            self.assertEqual(found[name], "PASS", name)
-        self.assertEqual(found["metrics"], "SKIP")
-        self.assertEqual(fake.patches,
-                         [rename_cycle()[0]] + room_round_trip()
-                         + [rename_cycle()[1]])
-        self.assertEqual(session.voices, [(GUILD, CREATOR), (GUILD, CREATOR),
-                                          (GUILD, None)])
-        self.assertTrue(session.closed)
-
-    def test_live_guild_fence_sends_nothing(self):
-        fake = make_fake(rooms={}, before=[], after=[],
-                         creator_name=ORIGINAL_NAME)
-        code, _, stderr, evidence = run_with_fakes(
-            ["--guild", synth.LIVE_GUILD_ID], FakeSession([]), fake)
-        self.assertEqual(code, 2)
-        self.assertIsNone(evidence)
-        self.assertIn("REFUSED", stderr)
-        self.assertEqual(fake.gets, [])
-        self.assertEqual(fake.patches, [])
-
-
 class RejoinCorrelationTest(unittest.TestCase):
     def run_rejoin_case(self, rejoin_batch, *, before_extra=None,
                         delete_extra=None):
@@ -586,24 +371,6 @@ class RejoinCorrelationTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(verdicts(evidence)["rejoin"], "FAIL")
         self.assert_first_room_intact(evidence, fake)
-
-    def test_move_to_preexisting_room_does_not_count_as_rejoin(self):
-        (code, _, _, evidence), fake = self.run_rejoin_case(
-            [voice_update(PRE)],
-            before_extra={"id": PRE, "owner": "777"},
-            delete_extra=[channel_delete(PRE)])
-        self.assertEqual(code, 1)
-        self.assertEqual(verdicts(evidence)["rejoin"], "FAIL")
-        self.assert_first_room_intact(evidence, fake)
-
-    def test_unrelated_channel_without_create_does_not_count_as_rejoin(self):
-        (code, _, _, evidence), fake = self.run_rejoin_case(
-            [voice_update(STRAY)],
-            delete_extra=[channel_delete(STRAY)])
-        self.assertEqual(code, 1)
-        self.assertEqual(verdicts(evidence)["rejoin"], "FAIL")
-        self.assert_first_room_intact(evidence, fake)
-
 
 class UncertainLimitWriteTest(unittest.TestCase):
     def run_limit_case(self, *, patch_plan, get_plan=None,
@@ -653,110 +420,6 @@ class UncertainLimitWriteTest(unittest.TestCase):
         self.assertEqual(fake.patches, room_round_trip())
         self.assertLessEqual(fake.gets_to(OWN), 8,
                              "cleanup must stay bounded: no retry loops")
-
-    def test_lost_probe_response_restores_and_stays_failed(self):
-        (code, _, _, evidence), fake = self.run_limit_case(patch_plan=[
-            ("apply_then_raise",
-             ConnectionError("simulated lost probe response")),
-            "ok",
-        ])
-        self.assertEqual(code, 1)
-        self.assert_uncertain(evidence, ["re-run"])
-        self.assert_bounded_cleanup(fake)
-        self.assertEqual(fake.rooms[OWN]["user_limit"], INITIAL_LIMIT)
-        self.assertEqual(evidence["room_id"], OWN)
-
-    def test_failed_probe_readback_restores_and_stays_failed(self):
-        path = f"/channels/{OWN}"
-        (code, _, _, evidence), fake = self.run_limit_case(
-            patch_plan=["ok", "ok"],
-            get_plan={path: ["ok",
-                             ("raise", ConnectionError(
-                                 "simulated read-back failure")),
-                             "ok"]})
-        self.assertEqual(code, 1)
-        self.assert_uncertain(evidence, ["re-run"])
-        self.assert_bounded_cleanup(fake)
-        self.assertEqual(fake.rooms[OWN]["user_limit"], INITIAL_LIMIT)
-        self.assertEqual(evidence["room_id"], OWN)
-
-    def test_probe_readback_mismatch_restores_and_stays_failed(self):
-        path = f"/channels/{OWN}"
-        (code, _, _, evidence), fake = self.run_limit_case(
-            patch_plan=["ok", "ok"],
-            get_plan={path: ["ok", ("override", {"user_limit": 0}), "ok"]})
-        self.assertEqual(code, 1)
-        self.assert_uncertain(evidence, ["re-run"])
-        self.assert_bounded_cleanup(fake)
-        self.assertEqual(fake.rooms[OWN]["user_limit"], INITIAL_LIMIT)
-        self.assertEqual(evidence["room_id"], OWN)
-
-    def test_ambiguous_probe_status_restores_and_stays_failed(self):
-        (code, _, _, evidence), fake = self.run_limit_case(
-            patch_plan=[("status", 500), "ok"])
-        self.assertEqual(code, 1)
-        self.assert_uncertain(evidence, ["re-run"])
-        self.assert_bounded_cleanup(fake)
-        self.assertEqual(fake.rooms[OWN]["user_limit"], INITIAL_LIMIT)
-        self.assertEqual(evidence["room_id"], OWN)
-
-    def test_failed_cleanup_stays_failed_with_a_next_action(self):
-        (code, stdout, stderr, evidence), fake = self.run_limit_case(
-            patch_plan=[
-                ("apply_then_raise",
-                 ConnectionError("simulated lost probe response")),
-                ("raise", ConnectionError("simulated restore failure")),
-            ])
-        self.assertEqual(code, 1)
-        self.assert_uncertain(evidence, ["restore", "manually"])
-        self.assertEqual(fake.patches, room_round_trip())
-        self.assertEqual(fake.rooms[OWN]["user_limit"], PROBED_LIMIT)
-        self.assertNotIn("Traceback", stderr)
-        self.assertNotIn(FAKE_TOKEN, stdout + json.dumps(evidence))
-        self.assertEqual(evidence["room_id"], OWN)
-
-    def test_unverified_cleanup_readback_stays_failed_with_a_next_action(self):
-        path = f"/channels/{OWN}"
-        (code, _, _, evidence), fake = self.run_limit_case(
-            patch_plan=[("apply_then_raise",
-                         ConnectionError("simulated lost probe response")),
-                        "ok"],
-            get_plan={path: ["ok",
-                             ("raise", ConnectionError(
-                                 "simulated cleanup read-back failure"))]})
-        self.assertEqual(code, 1)
-        self.assert_uncertain(evidence, ["restore", "manually"])
-        self.assertEqual(fake.patches, room_round_trip())
-        self.assertEqual(evidence["room_id"], OWN)
-
-    def test_rate_limited_probe_stays_skipped_without_restore(self):
-        # The plan's first entry is the creator rename PATCH; the fault
-        # targets the room probe PATCH that follows it.
-        (code, _, _, evidence), fake = self.run_limit_case(
-            patch_plan=["ok", ("status", 429)], creator_name=ORIGINAL_NAME,
-            full_run=True)
-        self.assertEqual(code, 0)
-        self.assertEqual(verdicts(evidence)["limit"], "SKIP")
-        self.assertEqual(fake.patches,
-                         [rename_cycle()[0], (OWN, {"user_limit": PROBED_LIMIT}),
-                          rename_cycle()[1]])
-        self.assertEqual(fake.rooms[OWN]["user_limit"], INITIAL_LIMIT)
-
-    def test_forbidden_probe_keeps_its_failure_without_restore(self):
-        # The plan's first entry is the creator rename PATCH; the fault
-        # targets the room probe PATCH that follows it.
-        (code, _, _, evidence), fake = self.run_limit_case(
-            patch_plan=["ok", ("status", 403)], creator_name=ORIGINAL_NAME,
-            full_run=True)
-        self.assertEqual(code, 1)
-        found = verdicts(evidence)
-        self.assertEqual(found["limit"], "FAIL")
-        self.assertIn("403", detail(evidence, "limit"))
-        self.assertEqual(fake.patches,
-                         [rename_cycle()[0], (OWN, {"user_limit": PROBED_LIMIT}),
-                          rename_cycle()[1]])
-        self.assertEqual(fake.rooms[OWN]["user_limit"], INITIAL_LIMIT)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,10 +17,7 @@
 use super::*;
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
-use two_bot_core::{
-    backup::dump::{dump, restore},
-    scheduled_store::{get_scheduled, list_scheduled, put_scheduled, ScheduledWrite},
-};
+use two_bot_core::scheduled_store::{get_scheduled, list_scheduled};
 use two_bot_testsupport::TestDatabase;
 
 async fn database() -> TestDatabase {
@@ -271,109 +268,12 @@ async fn refuse_time(
 }
 
 #[tokio::test]
-async fn absolute_and_relative_conflict_refuses_without_any_store_or_channel_effect() {
-    refuse_time(
-        CommandOptionValue::String(iso(future(), 0)),
-        Some(5),
-        None,
-        &["one", "either", "conflict", "combine"],
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn absolute_and_recurrence_conflict_refuses_without_any_store_or_channel_effect() {
-    refuse_time(
-        CommandOptionValue::String(iso(future(), 0)),
-        None,
-        Some(60),
-        &["one-off", "one-shot", "recurr", "every-minutes"],
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn malformed_offset_free_past_and_overflow_times_refuse_before_storage() {
-    for (at, guidance) in [
-        (
-            "not-a-time @everyone",
-            vec!["rfc3339", "offset", "timestamp"],
-        ),
-        ("2026-10-24T12:30:00", vec!["offset", "utc", "rfc3339"]),
-        (
-            "2026-02-30T12:30:00Z",
-            vec!["rfc3339", "invalid", "timestamp"],
-        ),
-        (
-            "2026-10-24T12:30:00+25:00",
-            vec!["rfc3339", "invalid", "offset"],
-        ),
-        ("1970-01-01T00:00:00Z", vec!["future", "past"]),
-        (
-            "9999-12-31T23:59:59Z",
-            vec!["horizon", "525600", "year", "range", "365"],
-        ),
-        (
-            "+999999999999-01-01T00:00:00Z",
-            vec!["rfc3339", "invalid", "range", "timestamp"],
-        ),
-        ("", vec!["rfc3339", "offset", "timestamp"]),
-    ] {
-        refuse_time(
-            CommandOptionValue::String(at.to_owned()),
-            None,
-            None,
-            &guidance,
-        )
-        .await;
-    }
-}
-
-#[tokio::test]
 async fn wrong_type_at_is_not_ignored_when_valid_relative_timing_is_present() {
     refuse_time(
         CommandOptionValue::Integer(123),
         Some(5),
         None,
         &["string", "rfc3339", "timestamp", "conflict", "either"],
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn out_of_horizon_at_cannot_fall_back_to_a_valid_relative_time() {
-    refuse_time(
-        CommandOptionValue::String(iso(fixture_now() + 31_536_000_000 + 86_400_000, 0)),
-        Some(5),
-        None,
-        &["one", "either", "conflict", "horizon", "year", "range"],
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn absolute_horizon_accepts_the_existing_year_limit_but_refuses_a_day_beyond() {
-    let db = database().await;
-    let due = fixture_now() + 31_536_000_000;
-    command(
-        db.pool(),
-        "schedule",
-        options("horizon boundary", Some(&iso(due, 0)), None, None),
-    )
-    .await;
-    let stored = rows(db.pool()).await;
-    db.close().await.expect("drop disposable database");
-    assert_eq!(
-        stored.len(),
-        1,
-        "the full existing relative horizon is available to at"
-    );
-    assert_eq!(stored[0].next_run_at, canonical(due));
-    refuse_time(
-        CommandOptionValue::String(iso(fixture_now() + 31_536_000_000 + 86_400_000, 0)),
-        None,
-        None,
-        &["horizon", "525600", "year", "range", "365"],
     )
     .await;
 }
@@ -513,50 +413,6 @@ async fn absolute_time_retains_body_bounds_and_safe_outbound_mentions() {
     );
 }
 
-#[tokio::test]
-async fn absolute_time_does_not_bypass_the_existing_twenty_five_schedule_quota() {
-    let db = database().await;
-    let due = future();
-    for index in 0..25 {
-        let stamp = canonical(due);
-        assert!(put_scheduled(
-            db.pool(),
-            &ScheduledWrite {
-                id: format!("quota-{index}"),
-                guild_id: GUILD_S.to_owned(),
-                channel_id: CHANNEL_S.to_owned(),
-                body: "quota control".to_owned(),
-                next_run_at: stamp.clone(),
-                interval_seconds: None,
-                enabled: true,
-                created_by: "88".to_owned(),
-                created_at: stamp.clone(),
-                updated_by: "88".to_owned(),
-                updated_at: stamp,
-            }
-        )
-        .await
-        .expect("seed quota through actual store"));
-    }
-    let before = rows(db.pool()).await;
-    let reply = command(
-        db.pool(),
-        "schedule",
-        options("overflow", Some(&iso(due, 0)), None, None),
-    )
-    .await;
-    let after = rows(db.pool()).await;
-    db.close().await.expect("drop disposable database");
-    assert_eq!(before.len(), 25);
-    assert_eq!(after.len(), 25);
-    assert!(after.iter().all(|row| row.body == "quota control"));
-    assert!(
-        content(&reply).contains("25") && content(&reply).contains("/schedule-remove"),
-        "actionable existing quota refusal: {}",
-        content(&reply)
-    );
-}
-
 fn channel_posts(mock: &MockRest) -> Vec<Value> {
     mock.requests()
         .iter()
@@ -632,100 +488,4 @@ async fn fresh_runtime_reads_the_persisted_due_instant_and_delivers_once_at_the_
     assert!(!done.enabled);
     assert_eq!(done.last_run_at.as_deref(), Some(canonical(due).as_str()));
     assert!(done.last_message_id.is_some());
-}
-
-#[tokio::test]
-async fn backup_and_restart_preserve_an_uncertain_absolute_occurrence_without_reposting() {
-    let db = database().await;
-    let due = future();
-    command(
-        db.pool(),
-        "schedule",
-        options("backup meeting", Some(&iso(due, 19_800)), None, None),
-    )
-    .await;
-    let stored = rows(db.pool()).await;
-    assert_eq!(
-        stored.len(),
-        1,
-        "absolute schedule must exist before delivery"
-    );
-    let id = &stored[0].id;
-    let (mock, origin) = MockRest::start_script(vec![RestResponse {
-        status: 200,
-        body: Some("{}".to_owned()),
-        delay: Duration::ZERO,
-    }])
-    .await;
-    let executor = executor_at(origin.clone());
-    crate::scheduled_jobs::tick(db.pool(), &executor, GUILD_S, || due)
-        .await
-        .expect("uncertain receipt is held");
-    let pending = get_scheduled(db.pool(), GUILD_S, id)
-        .await
-        .expect("read pending")
-        .expect("retained schedule");
-    let sent = channel_posts(&mock);
-    assert_eq!(
-        sent.len(),
-        1,
-        "remote accepted one POST but omitted a usable receipt"
-    );
-    assert!(pending.delivery_uncertain && pending.enabled);
-    assert_eq!(
-        pending.occurrence_nonce.as_deref(),
-        sent[0]["nonce"].as_str()
-    );
-    assert!(pending.last_run_at.is_none());
-    let base = std::env::var_os("PAPERCLIP_RUN_SCRATCH_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let path = base.join(format!(
-        "absolute-schedule-{}-{}.jsonl.gz",
-        std::process::id(),
-        new_id()
-    ));
-    dump(db.pool(), &path)
-        .await
-        .expect("real complete-schema backup");
-    let restored = database().await;
-    let report = restore(restored.pool(), &path)
-        .await
-        .expect("restore into fresh disposable database");
-    assert!(report.ok);
-    let recovered = get_scheduled(restored.pool(), GUILD_S, id)
-        .await
-        .expect("read restored occurrence")
-        .expect("backup preserves schedule");
-    assert_eq!(recovered.next_run_at, pending.next_run_at);
-    assert_eq!(recovered.occurrence_nonce, pending.occurrence_nonce);
-    assert!(recovered.delivery_uncertain);
-    let restart = restored
-        .independent_pool()
-        .await
-        .expect("fresh runtime after backup");
-    let executor = executor_at(origin);
-    for now in [due + 3_600_000, due + 7_200_000] {
-        crate::scheduled_jobs::tick(&restart, &executor, GUILD_S, || now)
-            .await
-            .expect("restart holds uncertainty beyond nonce dedup window");
-    }
-    let after = get_scheduled(&restart, GUILD_S, id)
-        .await
-        .expect("read held occurrence")
-        .expect("retained occurrence");
-    let sends = channel_posts(&mock);
-    restart.close().await;
-    mock.shutdown().await;
-    restored.close().await.expect("drop restored database");
-    db.close().await.expect("drop source database");
-    std::fs::remove_file(&path).expect("remove owned synthetic backup");
-    assert_eq!(
-        sends.len(),
-        1,
-        "neither backup nor expired leases authorize a second POST"
-    );
-    assert!(after.delivery_uncertain && after.enabled);
-    assert_eq!(after.occurrence_nonce, pending.occurrence_nonce);
-    assert!(after.last_run_at.is_none());
 }

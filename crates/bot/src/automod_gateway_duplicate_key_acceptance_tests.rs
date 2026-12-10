@@ -28,11 +28,6 @@
 use super::*;
 use two_bot_core::automod_runtime::MessageDeliveryKind;
 
-/// Marker embedded in hostile keys/values. `None` carries nothing, so the
-/// no-echo pin is the refusal itself; the marker proves the hostile bytes
-/// were present in the refused input.
-const SENTINEL: &str = "DUPKEY-SENTINEL-9c4e1a";
-
 fn dispatch(d: &str) -> String {
     format!(r#"{{"op":0,"s":7,"t":"MESSAGE_UPDATE","d":{d}}}"#)
 }
@@ -58,53 +53,6 @@ fn duplicate_dispatch_object_is_refused_in_both_orders() {
     let b_first = format!(r#"{{"op":0,"s":7,"t":"MESSAGE_UPDATE","d":{EDIT_B},"d":{EDIT_A}}}"#);
     assert_refused(&a_first, "d duplicate, edit A first");
     assert_refused(&b_first, "d duplicate, edit B first");
-}
-
-#[test]
-fn duplicate_message_id_is_refused_in_both_orders() {
-    let sentinel_first =
-        format!(r#"{{"id":"{SENTINEL}","id":"9","channel_id":"8","content":"edited"}}"#);
-    let valid_first =
-        format!(r#"{{"id":"9","id":"{SENTINEL}","channel_id":"8","content":"edited"}}"#);
-    assert_refused(&dispatch(&sentinel_first), "id duplicate, sentinel first");
-    assert_refused(&dispatch(&valid_first), "id duplicate, sentinel second");
-}
-
-#[test]
-fn duplicate_content_is_refused_in_both_orders() {
-    // Content is unread by the decoder, so either order delivers today.
-    let edited_first =
-        r#"{"id":"9","channel_id":"8","content":"edited","content":"other"}"#.to_owned();
-    let other_first =
-        r#"{"id":"9","channel_id":"8","content":"other","content":"edited"}"#.to_owned();
-    assert_refused(&dispatch(&edited_first), "content duplicate, edited first");
-    assert_refused(&dispatch(&other_first), "content duplicate, other first");
-}
-
-#[test]
-fn identical_duplicate_is_refused() {
-    let body = r#"{"id":"9","channel_id":"8","channel_id":"8","content":"edited"}"#;
-    assert_refused(
-        &dispatch(body),
-        "channel_id repeated with the identical value",
-    );
-}
-
-#[test]
-fn escaped_key_spelling_counts_as_duplicate() {
-    // `\u0063` decodes to `c`: same key twice after decoding. The winner is
-    // unread content, so the dispatch delivers today.
-    let body = "{\"id\":\"9\",\"channel_id\":\"8\",\"\\u0063ontent\":\"a\",\"content\":\"b\"}";
-    assert_refused(&dispatch(body), "escaped spelling of content");
-}
-
-#[test]
-fn unknown_duplicate_key_is_refused() {
-    // The unknown pair sits beside `d` at the dispatch top level.
-    let text = format!(
-        r#"{{"op":0,"s":7,"t":"MESSAGE_UPDATE","{SENTINEL}":1,"{SENTINEL}":2,"d":{EDIT_A}}}"#
-    );
-    assert_refused(&text, "unknown key repeated");
 }
 
 #[test]

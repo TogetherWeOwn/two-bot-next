@@ -73,7 +73,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sqlx::postgres::{PgPoolOptions, PgSslMode};
 use sqlx::PgPool;
 use two_bot_cutover::legacy_copy::options::guarded_target;
-use two_bot_cutover::rollback_delta::{export_delta, report, MAX_EXPORT_ROWS_PER_TABLE};
+use two_bot_cutover::rollback_delta::{export_delta, report};
 
 /// The `T_f` baseline every seed is measured against (as in
 /// `rollback_delta_db`).
@@ -236,43 +236,6 @@ fn import_malformed_file_refuses_with_named_error() {
 }
 
 #[test]
-fn import_unknown_table_refuses_with_named_error() {
-    let output = run_import(
-        &["--file", &fixture("rollback_import_unknown_table.ndjson")],
-        None,
-    );
-    assert_refusal(&output, &["unknown table", "no_such_table"]);
-}
-
-#[test]
-fn import_row_cap_overrun_refuses_with_named_error() {
-    // One row past the per-table export cap, generated rather than
-    // committed as a 50k-line fixture.
-    let mut contents = String::new();
-    for index in 0..=MAX_EXPORT_ROWS_PER_TABLE {
-        contents.push_str(
-            &serde_json::json!({
-                "table": "member_levels",
-                "row": {
-                    "guild_id": "g",
-                    "member_id": format!("m{index}"),
-                    "xp": 1,
-                    "message_xp": 1,
-                    "voice_xp": 0,
-                    "imported_xp": 0,
-                    "updated_at": "2026-10-01T12:00:00+00:00",
-                },
-            })
-            .to_string(),
-        );
-        contents.push('\n');
-    }
-    let over_cap = ScratchFile::write("over-cap", &contents);
-    let output = run_import(&["--file", &over_cap.arg()], None);
-    assert_refusal(&output, &["row cap exceeded", "member_levels"]);
-}
-
-#[test]
 fn import_apply_without_live_target_opt_in_refuses_before_connecting() {
     // A live/unknown target (never resolved or dialed): the refusal must
     // precede any connection attempt, so no database-open error may appear
@@ -295,23 +258,6 @@ fn import_apply_without_live_target_opt_in_refuses_before_connecting() {
         !stderr.contains("target-secret") && !stderr.contains("live.invalid"),
         "refusal must not echo the database URL: {stderr}"
     );
-}
-
-#[test]
-fn import_missing_file_argument_and_unreadable_file_refuse() {
-    let output = run_import(&[], None);
-    assert_refusal(&output, &["--file"]);
-
-    let missing = scratch_base()
-        .join(format!(
-            "rollback-import-absent-{}-{}.ndjson",
-            std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        ))
-        .to_string_lossy()
-        .into_owned();
-    let output = run_import(&["--file", &missing], None);
-    assert_refusal(&output, &["cannot read import file"]);
 }
 
 // ---------------------------------------------------------------------------

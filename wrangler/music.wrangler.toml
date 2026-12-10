@@ -48,7 +48,7 @@ class_name = "MusicBot"
 class_name = "MusicBot"
 image = "../crates/music-worker/Dockerfile"
 image_build_context = ".."
-instance_type = "lite"
+instance_type = "basic"
 max_instances = 3
 
 [[env.staging.migrations]]
@@ -102,7 +102,7 @@ class_name = "MusicBot"
 class_name = "MusicBot"
 image = "../crates/music-worker/Dockerfile"
 image_build_context = ".."
-instance_type = "lite"
+instance_type = "basic"
 max_instances = 1
 
 [[env.production.migrations]]

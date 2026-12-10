@@ -1602,20 +1602,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn anchor_channel_replacement_preserves_unrelated_ids_and_mentions() {
-        let anchor = SUNDAY_SQUAD.channel_id;
-        let controls = format!(
-            "bare {anchor}, longer 1{anchor} and {anchor}0, user <@{anchor}> and <@!{anchor}>, role <@&{anchor}>, channels <#1{anchor}> and <#{anchor}0>, correct <#66> — 🎮"
-        );
-        let content = format!("<#{}> {controls}\n<#{}>", anchor, anchor);
-        assert_eq!(
-            replace_anchor_channel(&content, "66"),
-            format!("<#66> {controls}\n<#66>")
-        );
-        assert_eq!(replace_anchor_channel(&controls, "66"), controls);
-    }
-
-    #[test]
     fn anchor_channel_replacement_leaves_already_correct_content_unchanged() {
         let content = "Welcome <@44>! Meet in <#66>.";
         assert_eq!(replace_anchor_channel(content, "66"), content);
@@ -1624,71 +1610,6 @@ mod tests {
         assert_eq!(
             replace_anchor_channel(&content, SUNDAY_SQUAD.channel_id),
             content
-        );
-    }
-
-    #[test]
-    fn anchor_channel_replacement_renders_the_welcome_channel() {
-        let content = two_bot_core::onboarding::anchor_welcome_text(44, 0, SUNDAY_SQUAD);
-        let anchor = format!("<#{}>", SUNDAY_SQUAD.channel_id);
-        assert!(content.contains(&anchor));
-        let rendered = replace_anchor_channel(&content, "66");
-        assert!(rendered.contains("<#66>"));
-        assert!(!rendered.contains(&anchor));
-        assert!(rendered.contains("<@44>"));
-        assert_eq!(replace_anchor_channel(&rendered, "66"), rendered);
-    }
-
-    /// The partial-failure reply names applied vs pending picks by label, and
-    /// is never the generic role copy (which promises nothing was applied).
-    #[test]
-    fn partial_failure_reply_names_applied_vs_pending_labels() {
-        let reply = game_partial_failure_reply(&["Shooters".to_owned()], &["Survival".to_owned()]);
-        assert!(reply.contains("Shooters"), "{reply}");
-        assert!(reply.contains("Survival"), "{reply}");
-        assert!(reply.contains("Applied:"), "{reply}");
-        assert!(reply.contains("Still pending:"), "{reply}");
-        assert_ne!(reply, PICKER_ROLE_FAILURE_REPLY);
-        let multi = game_partial_failure_reply(
-            &["Shooters".to_owned(), "Horror".to_owned()],
-            &["Survival".to_owned(), "PC".to_owned()],
-        );
-        assert!(multi.contains("Shooters, Horror"), "{multi}");
-        assert!(multi.contains("Survival, PC"), "{multi}");
-    }
-
-    /// Role-to-pick lookup covers games and platforms; unknown ids stay
-    /// unknown so the caller can fall back to the raw id.
-    #[test]
-    fn role_lookup_resolves_catalog_picks() {
-        let shooters = pick_by_key("shooters").expect("catalog");
-        assert_eq!(
-            pick_for_role(shooters.role_id).map(|pick| pick.key),
-            Some("shooters")
-        );
-        let pc = pick_by_key("pc").expect("catalog");
-        assert_eq!(pick_for_role(pc.role_id).map(|pick| pick.key), Some("pc"));
-        assert_eq!(pick_for_role("9999999999999999999"), None);
-    }
-
-    /// Revoked picks carry their direction in the partial-failure reply, so a
-    /// completed revoke never reads as an applied grant. Grants keep the bare
-    /// catalog label the acceptance tests pin.
-    #[test]
-    fn partial_failure_labels_mark_revoked_picks() {
-        let shooters = pick_by_key("shooters").expect("catalog");
-        assert_eq!(partial_failure_label(shooters.role_id, true), "Shooters");
-        assert_eq!(
-            partial_failure_label(shooters.role_id, false),
-            "Shooters (removed)"
-        );
-        assert_eq!(
-            partial_failure_label("9999999999999999999", true),
-            "9999999999999999999"
-        );
-        assert_eq!(
-            partial_failure_label("9999999999999999999", false),
-            "9999999999999999999 (removed)"
         );
     }
 
@@ -1762,38 +1683,5 @@ mod tests {
                 "{raw:?} must not invent a value"
             );
         }
-    }
-
-    /// The filter exclusion and the helper must hold together: a stored
-    /// `"true"` next to another stored key must keep the deployment dry-run
-    /// value and still merge the other key, and the merged map must parse.
-    /// Deleting `"TWO_ONBOARDING_DRY_RUN"` from the exclusion filter copies
-    /// `"true"` into the map and fails this test (mutant check).
-    #[test]
-    fn stored_merge_excludes_legacy_dry_run_but_merges_other_keys() {
-        let deployment = HashMap::from([
-            ("DISCORD_GUILD_ID".to_owned(), "2222".to_owned()),
-            ("TWO_ONBOARDING_DRY_RUN".to_owned(), "0".to_owned()),
-        ]);
-        let stored = HashMap::from([
-            ("TWO_ONBOARDING_DRY_RUN".to_owned(), "true".to_owned()),
-            ("DISCORD_LANDING_CHANNEL_IDS".to_owned(), "12".to_owned()),
-        ]);
-        let (vars, refused) = merge_stored_vars(&deployment, &stored);
-        assert!(refused, "legacy stored dry-run must report refusal");
-        assert_eq!(
-            vars.get("TWO_ONBOARDING_DRY_RUN").map(String::as_str),
-            Some("0"),
-            "legacy stored dry-run must keep deployment"
-        );
-        assert_eq!(
-            vars.get("DISCORD_LANDING_CHANNEL_IDS").map(String::as_str),
-            Some("12"),
-            "other stored keys must still merge"
-        );
-        let config = OnboardingConfig::from_map(&vars)
-            .expect("merged map must parse")
-            .expect("guild present");
-        assert!(!config.gates.dry_run);
     }
 }

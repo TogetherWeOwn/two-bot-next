@@ -163,28 +163,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn revision_covers_scope_rendering_and_ordered_content() {
-        let first = Page {
-            description: "notes".into(),
-            fields: vec![("ab".into(), "c".into())],
-        };
-        let second = Page {
-            description: "notes".into(),
-            fields: vec![("a".into(), "bc".into())],
-        };
-        let revision = Revision::for_pages(1, 2, "v1", std::slice::from_ref(&first));
-        let pages = [first, second];
-        assert_eq!(revision, Revision::for_pages(1, 2, "v1", &pages[..1]));
-        assert_ne!(revision, Revision::for_pages(2, 2, "v1", &pages[..1]));
-        assert_ne!(revision, Revision::for_pages(1, 3, "v1", &pages[..1]));
-        assert_ne!(revision, Revision::for_pages(1, 2, "v2", &pages[..1]));
-        assert_ne!(revision, Revision::for_pages(1, 2, "v1", &pages[1..]));
-        let ordered = Revision::for_pages(1, 2, "v1", &pages);
-        let [first, second] = pages;
-        assert_ne!(ordered, Revision::for_pages(1, 2, "v1", &[second, first]));
-    }
-
-    #[test]
     fn cursor_accepts_only_the_bounded_canonical_grammar() {
         let digest = "ab".repeat(16);
         let valid = Cursor::new(

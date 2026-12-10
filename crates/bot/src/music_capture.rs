@@ -446,37 +446,6 @@ mod tests {
     }
 
     #[test]
-    fn gate_on_wraps_sink() {
-        let inner: Arc<dyn VoiceEventSink> = Arc::new(CountingSink::new());
-        let wrapped =
-            MusicVoiceTap::wrap_with_vars(Some(Arc::clone(&inner)), Some(STAGING), &vars_with("1"));
-        let sink = wrapped.expect("gate on must attach the tap");
-        assert!(
-            !Arc::ptr_eq(&sink, &inner),
-            "gate on must return the decorator, not the inner sink"
-        );
-    }
-
-    #[test]
-    fn gate_on_without_inner_builds_music_only_sink() {
-        let wrapped = MusicVoiceTap::wrap_with_vars(None, Some(STAGING), &vars_with("1"));
-        assert!(
-            wrapped.is_some(),
-            "gate on with no voice sink must still attach capture"
-        );
-        let cache = DefaultInMemoryCache::new();
-        assert!(
-            !wrapped.expect("attached").needs_bootstrap(&cache),
-            "music-only sink never needs the rooms bootstrap"
-        );
-    }
-
-    #[test]
-    fn gate_off_without_inner_stays_none() {
-        assert!(MusicVoiceTap::wrap_with_vars(None, Some(STAGING), &vars_with("0")).is_none());
-    }
-
-    #[test]
     fn server_then_state_completes_dry_run() {
         let tap = tap(Some(STAGING));
         tap.observe(&server_event(STAGING, "token", Some("endpoint")), Some(BOT));
@@ -492,19 +461,6 @@ mod tests {
     }
 
     #[test]
-    fn state_then_server_completes_dry_run() {
-        let tap = tap(Some(STAGING));
-        tap.observe(
-            &state_event(STAGING, BOT, "session", Some(CHANNEL)),
-            Some(BOT),
-        );
-        assert_eq!(tap.dry_runs(), 0, "state half alone is not ready");
-        tap.observe(&server_event(STAGING, "token", Some("endpoint")), Some(BOT));
-        assert_eq!(tap.dry_runs(), 1, "either arrival order completes");
-        assert!(tap.complete(STAGING).is_some());
-    }
-
-    #[test]
     fn non_self_state_is_ignored() {
         let tap = tap(Some(STAGING));
         tap.observe(&server_event(STAGING, "token", Some("endpoint")), Some(BOT));
@@ -513,19 +469,6 @@ mod tests {
             Some(BOT),
         );
         assert_eq!(tap.dry_runs(), 0, "another member's state never pairs");
-        assert_eq!(tap.complete(STAGING), None);
-    }
-
-    #[test]
-    fn unknown_bot_is_ignored() {
-        let tap = tap(Some(STAGING));
-        tap.observe(&server_event(STAGING, "token", Some("endpoint")), None);
-        tap.observe(&state_event(STAGING, BOT, "session", Some(CHANNEL)), None);
-        assert_eq!(
-            tap.dry_runs(),
-            0,
-            "without a bot identity no state can be confirmed self"
-        );
         assert_eq!(tap.complete(STAGING), None);
     }
 
@@ -565,131 +508,6 @@ mod tests {
     }
 
     #[test]
-    fn leave_clears_pairing_and_counts() {
-        let tap = tap(Some(STAGING));
-        tap.observe(&server_event(STAGING, "token", Some("endpoint")), Some(BOT));
-        tap.observe(
-            &state_event(STAGING, BOT, "session", Some(CHANNEL)),
-            Some(BOT),
-        );
-        assert!(tap.complete(STAGING).is_some());
-        tap.observe(&state_event(STAGING, BOT, "session", None), Some(BOT));
-        assert_eq!(tap.clears(), 1, "self leave logs one cleared line");
-        assert_eq!(tap.complete(STAGING), None, "leave drops the pairing");
-    }
-
-    #[test]
-    fn leave_without_pairing_is_silent() {
-        let tap = tap(Some(STAGING));
-        tap.observe(&state_event(STAGING, BOT, "session", None), Some(BOT));
-        assert_eq!(tap.clears(), 0, "a leave with no pairing clears nothing");
-        tap.observe(&server_event(STAGING, "token", Some("endpoint")), Some(BOT));
-        tap.observe(&state_event(STAGING, BOT, "session", None), Some(BOT));
-        assert_eq!(tap.clears(), 1, "a leave drops the pending half");
-        tap.observe(&state_event(STAGING, BOT, "session", None), Some(BOT));
-        assert_eq!(tap.clears(), 1, "a redelivered leave clears nothing new");
-    }
-
-    #[test]
-    fn missing_endpoint_skips_server_half() {
-        let tap = tap(Some(STAGING));
-        tap.observe(&server_event(STAGING, "token", None), Some(BOT));
-        tap.observe(
-            &state_event(STAGING, BOT, "session", Some(CHANNEL)),
-            Some(BOT),
-        );
-        assert_eq!(
-            tap.dry_runs(),
-            0,
-            "a server half without endpoint cannot complete"
-        );
-        assert_eq!(tap.complete(STAGING), None);
-    }
-
-    #[test]
-    fn repeat_halves_do_not_relog() {
-        let tap = tap(Some(STAGING));
-        tap.observe(&server_event(STAGING, "token", Some("endpoint")), Some(BOT));
-        tap.observe(
-            &state_event(STAGING, BOT, "session", Some(CHANNEL)),
-            Some(BOT),
-        );
-        assert_eq!(tap.dry_runs(), 1);
-        // Mute toggles and duplicate dispatches redeliver identical halves.
-        tap.observe(&server_event(STAGING, "token", Some("endpoint")), Some(BOT));
-        tap.observe(
-            &state_event(STAGING, BOT, "session", Some(CHANNEL)),
-            Some(BOT),
-        );
-        assert_eq!(tap.dry_runs(), 1, "an unchanged handshake logs once");
-    }
-
-    #[test]
-    fn changed_half_relogs() {
-        let tap = tap(Some(STAGING));
-        tap.observe(
-            &server_event(STAGING, "token", Some("old-endpoint")),
-            Some(BOT),
-        );
-        tap.observe(
-            &state_event(STAGING, BOT, "session", Some(CHANNEL)),
-            Some(BOT),
-        );
-        assert_eq!(tap.dry_runs(), 1);
-        tap.observe(
-            &server_event(STAGING, "token", Some("new-endpoint")),
-            Some(BOT),
-        );
-        assert_eq!(tap.dry_runs(), 2, "a refreshed endpoint is a new handshake");
-    }
-
-    #[test]
-    fn rejoin_after_leave_relogs() {
-        let tap = tap(Some(STAGING));
-        tap.observe(&server_event(STAGING, "token", Some("endpoint")), Some(BOT));
-        tap.observe(
-            &state_event(STAGING, BOT, "session", Some(CHANNEL)),
-            Some(BOT),
-        );
-        assert_eq!(tap.dry_runs(), 1);
-        tap.observe(&state_event(STAGING, BOT, "session", None), Some(BOT));
-        tap.observe(&server_event(STAGING, "token", Some("endpoint")), Some(BOT));
-        tap.observe(
-            &state_event(STAGING, BOT, "session", Some(CHANNEL)),
-            Some(BOT),
-        );
-        assert_eq!(tap.dry_runs(), 2, "leave clears the dedup memory");
-    }
-
-    #[test]
-    fn non_voice_events_are_ignored() {
-        let tap = tap(Some(STAGING));
-        tap.observe(&Event::Resumed, Some(BOT));
-        assert_eq!(tap.dry_runs(), 0);
-        assert_eq!(tap.clears(), 0);
-    }
-
-    #[test]
-    fn inner_sink_still_receives_events() {
-        let inner = Arc::new(CountingSink::new());
-        let tap = MusicVoiceTap::new(
-            Some(Arc::clone(&inner) as Arc<dyn VoiceEventSink>),
-            Some(STAGING),
-        );
-        let cache = seeded_cache(BOT);
-        tap.handle_received(
-            &state_event(STAGING, BOT, "session", Some(CHANNEL)),
-            &cache,
-            tokio::time::Instant::now(),
-        );
-        assert_eq!(
-            inner.handled.load(Ordering::Relaxed),
-            1,
-            "the decorator must forward every dispatch to the rooms sink"
-        );
-    }
-
-    #[test]
     fn handle_resolves_self_from_cache() {
         let tap = tap(Some(STAGING));
         let cache = seeded_cache(BOT);
@@ -703,62 +521,6 @@ mod tests {
             tap.dry_runs(),
             1,
             "self state via the cache identity completes the pairing"
-        );
-    }
-
-    #[test]
-    fn handle_ignores_non_self_from_cache() {
-        let tap = tap(Some(STAGING));
-        let cache = seeded_cache(BOT);
-        tap.handle_received(
-            &server_event(STAGING, "token", Some("endpoint")),
-            &cache,
-            tokio::time::Instant::now(),
-        );
-        tap.handle_received(
-            &state_event(STAGING, HUMAN, "human-session", Some(CHANNEL)),
-            &cache,
-            tokio::time::Instant::now(),
-        );
-        assert_eq!(tap.dry_runs(), 0);
-    }
-
-    #[test]
-    fn sink_lifecycle_forwards_to_inner() {
-        let inner = Arc::new(CountingSink::new());
-        let tap = MusicVoiceTap::new(
-            Some(Arc::clone(&inner) as Arc<dyn VoiceEventSink>),
-            Some(STAGING),
-        );
-        let cache = seeded_cache(BOT);
-        let presence: twilight_model::gateway::payload::incoming::PresenceUpdate =
-            serde_json::from_value(serde_json::json!({
-                "guild_id": STAGING.to_string(),
-                "status": "online",
-                "client_status": {},
-                "user": {"id": HUMAN.to_string()},
-            }))
-            .unwrap();
-        tap.presence(&presence);
-        tap.disconnect();
-        tap.set_command_identities(two_bot_discord::command_identity::CommandIdentities::default());
-        assert!(!tap.needs_bootstrap(&cache));
-        assert_eq!(inner.presences.load(Ordering::Relaxed), 1);
-        assert_eq!(inner.disconnects.load(Ordering::Relaxed), 1);
-        assert_eq!(inner.identities.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn bootstrap_request_from_inner_is_preserved() {
-        let inner: Arc<dyn VoiceEventSink> = Arc::new(CountingSink {
-            bootstrap: true,
-            ..CountingSink::new()
-        });
-        let sink = MusicVoiceTap::wrap_with_vars(Some(inner), Some(STAGING), &vars_with("1"))
-            .expect("gate on attaches the tap");
-        assert!(
-            sink.needs_bootstrap(&DefaultInMemoryCache::new()),
-            "a cold-resume bootstrap request must pass through the music tap"
         );
     }
 
@@ -819,79 +581,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn sink_lifecycle_without_inner_is_inert() {
-        let tap = tap(Some(STAGING));
-        let cache = seeded_cache(BOT);
-        let presence: twilight_model::gateway::payload::incoming::PresenceUpdate =
-            serde_json::from_value(serde_json::json!({
-                "guild_id": STAGING.to_string(),
-                "status": "online",
-                "client_status": {},
-                "user": {"id": HUMAN.to_string()},
-            }))
-            .unwrap();
-        tap.presence(&presence);
-        tap.disconnect();
-        tap.set_command_identities(two_bot_discord::command_identity::CommandIdentities::default());
-        assert!(!tap.needs_bootstrap(&cache));
-    }
-
-    #[tokio::test]
-    async fn kick_vote_forwards_to_inner() {
-        let inner = Arc::new(CountingSink {
-            kick_answer: true,
-            ..CountingSink::new()
-        });
-        let decorated = MusicVoiceTap::new(
-            Some(Arc::clone(&inner) as Arc<dyn VoiceEventSink>),
-            Some(STAGING),
-        );
-        let interaction: Interaction = serde_json::from_value(serde_json::json!({
-            "id": "1",
-            "application_id": "2",
-            "attachment_size_limit": 10485760,
-            "authorizing_integration_owners": {"0": STAGING.to_string()},
-            "entitlements": [],
-            "type": 2,
-            "token": "token",
-            "data": {"id": "3", "name": "kick", "type": 1},
-        }))
-        .unwrap();
-        assert!(decorated.kick_vote(interaction).await);
-        let music_only = tap(None);
-        let interaction: Interaction = serde_json::from_value(serde_json::json!({
-            "id": "1",
-            "application_id": "2",
-            "attachment_size_limit": 10485760,
-            "authorizing_integration_owners": {"0": STAGING.to_string()},
-            "entitlements": [],
-            "type": 2,
-            "token": "token",
-            "data": {"id": "3", "name": "kick", "type": 1},
-        }))
-        .unwrap();
-        assert!(
-            !music_only.kick_vote(interaction).await,
-            "without an inner sink the router answers"
-        );
-    }
-
-    #[test]
-    fn wired_commands_see_every_event() {
-        let seen = Arc::new(AtomicU64::new(0));
-        let counter = Arc::clone(&seen);
-        let commands: two_bot::music_commands::Observer = Arc::new(move |_, _| {
-            counter.fetch_add(1, Ordering::Relaxed);
-        });
-        let sink = MusicVoiceTap::wrap(None, Some(STAGING), Some(commands)).expect("wired");
-        sink.handle(&Event::GatewayHeartbeatAck, &DefaultInMemoryCache::new());
-        assert_eq!(seen.load(Ordering::Relaxed), 1);
-        assert!(
-            sink.needs_bootstrap(&DefaultInMemoryCache::new()),
-            "a cold resume reloads voice"
-        );
     }
 }

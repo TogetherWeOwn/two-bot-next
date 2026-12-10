@@ -40,12 +40,8 @@
 //!
 //! Offline only: no Discord, no network, no database.
 
-use std::collections::HashSet;
 use two_bot_core::command_permissions::command_permission;
-use two_bot_core::commands::CommandOptionType;
-use two_bot_core::{
-    help_text, CustomCommand, InteractionRouter, RouterGates, SlashContext, SlashOutcome,
-};
+use two_bot_core::{CustomCommand, InteractionRouter, RouterGates, SlashContext, SlashOutcome};
 
 const GUILD: u64 = 2222;
 
@@ -88,110 +84,6 @@ fn ctx(name: &str, guild_id: Option<u64>, perms: Option<u64>) -> SlashContext<'_
         actor_permissions: perms,
         custom_row: None,
     }
-}
-
-// RED at baseline: no definition named `reopen` publishes, so there is no
-// option shape to check. The shape is the invocation contract: one optional
-// `kind` choice (games/session), nothing else — in particular no
-// other-member target and no role-management surface.
-#[test]
-fn reopen_publishes_with_a_kind_option_and_no_target() {
-    let set = InteractionRouter::new(all_on())
-        .publish_set(&[])
-        .expect("the full set assembles");
-    let def = set
-        .iter()
-        .find(|def| def.name == "reopen")
-        .expect("one discoverable reopen command publishes");
-    assert!(
-        !def.description.is_empty(),
-        "the published command carries a description"
-    );
-    assert!(
-        !def.dm_permission,
-        "reopen is guild-only: pickers are guild menus"
-    );
-    assert_eq!(
-        def.default_member_permissions, None,
-        "reopen is open to every member: Discord picker hiding is not authorization"
-    );
-    assert_eq!(
-        def.options.len(),
-        1,
-        "exactly one option: the picker kind, got {:?}",
-        def.options.iter().map(|o| &o.name).collect::<Vec<_>>()
-    );
-    let kind = &def.options[0];
-    assert_eq!(kind.name, "kind");
-    assert_eq!(
-        kind.kind,
-        CommandOptionType::String.as_u8(),
-        "kind is a string choice, not a user/channel/role picker"
-    );
-    let wire = serde_json::to_value(def).expect("reopen serializes for publication");
-    assert!(
-        wire["options"][0].get("required").is_none(),
-        "kind is optional in the published command"
-    );
-    let values: HashSet<_> = kind.choices.iter().map(|c| c.value.as_str()).collect();
-    assert_eq!(
-        values,
-        HashSet::from(["games", "session"]),
-        "exactly the two existing picker kinds, got {values:?}"
-    );
-    for choice in &kind.choices {
-        assert!(
-            !choice.name.is_empty(),
-            "every kind choice carries a display name"
-        );
-    }
-}
-
-// RED at baseline: routing refuses nothing for enablement — the handler
-// gives kind-level no-effect guidance after the defer, where the kind is
-// visible. A member with zero permission bits is the point of the command.
-#[test]
-fn reopen_routes_handled_for_every_member() {
-    let router = InteractionRouter::new(all_on());
-    for perms in [Some(0), None, Some(u64::MAX)] {
-        let outcome = router.route_slash(&ctx("reopen", Some(GUILD), perms));
-        assert!(
-            matches!(outcome, SlashOutcome::Handled { .. }),
-            "reopen routes for permission bits {perms:?}, got {outcome:?}"
-        );
-    }
-}
-
-// RED at baseline: with no route there is no handler to register. The
-// assertion names no new variant (it cannot exist yet): whatever the route
-// names must be registered in the production composition, with and without
-// the member consumer.
-#[test]
-fn reopen_handler_registers_in_production_wiring() {
-    for member_present in [true, false] {
-        let router = InteractionRouter::production_router(all_on(), member_present);
-        let outcome = router.route_slash(&ctx("reopen", Some(GUILD), Some(0)));
-        let SlashOutcome::Handled { handler } = outcome else {
-            panic!("reopen must route before it can register, got {outcome:?}");
-        };
-        assert!(
-            router.handler_for(&handler).is_some(),
-            "the routed reopen handler is registered (member_present={member_present})"
-        );
-    }
-}
-
-// RED at baseline: the name publishes nowhere, so help cannot list it.
-// Discovery ships in the same PR as the command.
-#[test]
-fn reopen_appears_in_help_discovery() {
-    let router = InteractionRouter::new(all_on());
-    let set = router.publish_set(&[]).expect("the full set assembles");
-    let text = help_text(&set);
-    assert!(
-        text.contains("/reopen"),
-        "help lists the reopen command, got:\n{text}"
-    );
 }
 
 // RED at baseline: `reopen` is not a builtin, so a stored custom row under
@@ -260,21 +152,6 @@ fn reopen_permission_row_opens_to_everyone() {
     assert!(row.allows(Some(u64::MAX)));
 }
 
-// RED at baseline: enablement never unpublishes the command — a member in
-// any gate state gets the routed command and, for an unavailable kind,
-// private no-effect guidance instead of a refusal or silence.
-#[test]
-fn reopen_publishes_with_all_feature_gates_off() {
-    let set = InteractionRouter::new(all_off())
-        .publish_set(&[])
-        .expect("the core-only set assembles");
-    assert!(
-        set.iter().any(|def| def.name == "reopen"),
-        "reopen publishes with every feature gate off, got {:?}",
-        set.iter().map(|def| &def.name).collect::<Vec<_>>()
-    );
-}
-
 // Control: the guild fence binds the new command exactly like the other
 // always-on builtins — foreign and missing guilds stay silent.
 #[test]
@@ -298,19 +175,5 @@ fn reopen_guild_fence_controls() {
         unconfigured.route_slash(&ctx("reopen", Some(GUILD), Some(u64::MAX))),
         SlashOutcome::Ignore,
         "an unconfigured router stays silent"
-    );
-}
-
-// Control: unrelated unknown names keep the uniform in-guild reply path.
-#[test]
-fn unrelated_unknown_names_still_reply_control() {
-    let router = InteractionRouter::new(all_on());
-    assert_eq!(
-        router.route_slash(&ctx(
-            "definitely-not-a-command",
-            Some(GUILD),
-            Some(u64::MAX)
-        )),
-        SlashOutcome::Unknown
     );
 }

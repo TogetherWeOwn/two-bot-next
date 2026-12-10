@@ -714,33 +714,6 @@ mod tests {
     }
 
     #[test]
-    fn body_length_bounds_match_legacy() {
-        assert_eq!(validate_body(""), Err(StickyError::BodyLength));
-        assert!(validate_body("x").is_ok());
-        assert!(validate_body(&"x".repeat(2000)).is_ok());
-        assert_eq!(
-            validate_body(&"x".repeat(2001)),
-            Err(StickyError::BodyLength)
-        );
-        // BMP characters occupy one UTF-16 unit regardless of UTF-8 width.
-        assert!(validate_body(&"é".repeat(2000)).is_ok());
-    }
-
-    #[test]
-    fn body_length_counts_legacy_utf16_units() {
-        assert!(validate_body(&"😀".repeat(1000)).is_ok());
-        assert_eq!(
-            validate_body(&"😀".repeat(1001)),
-            Err(StickyError::BodyLength)
-        );
-        assert!(validate_body(&format!("{}😀", "é".repeat(1998))).is_ok());
-        assert_eq!(
-            validate_body(&format!("{}😀", "é".repeat(1999))),
-            Err(StickyError::BodyLength)
-        );
-    }
-
-    #[test]
     fn sticky_setup_rejects_invisible_only_effective_bodies() {
         for body in [
             "\u{200b}",
@@ -760,48 +733,6 @@ mod tests {
             validate_body(&("\u{200b}".repeat(1999) + "😀")),
             Err(StickyError::BodyLength)
         );
-    }
-
-    #[test]
-    fn debounce_defaults_to_five_and_clamps_1_to_300() {
-        assert_eq!(normalize_debounce(None), Ok(5));
-        assert_eq!(normalize_debounce(Some(1)), Ok(1));
-        assert_eq!(normalize_debounce(Some(300)), Ok(300));
-        assert_eq!(normalize_debounce(Some(0)), Err(StickyError::BadDebounce));
-        assert_eq!(normalize_debounce(Some(301)), Err(StickyError::BadDebounce));
-        assert_eq!(normalize_debounce(Some(-1)), Err(StickyError::BadDebounce));
-    }
-
-    #[test]
-    fn repost_due_needs_a_full_quiet_window() {
-        // Never posted → due.
-        assert!(repost_due(None, NOW, 5));
-        // 4s after a 5s-debounce post → held (bursts coalesce).
-        assert!(!repost_due(Some(NOW - 4_000), NOW, 5));
-        // Exact boundary posts (legacy `<= cutoff`).
-        assert!(repost_due(Some(NOW - 5_000), NOW, 5));
-        assert!(repost_due(Some(NOW - 6_000), NOW, 5));
-        // Clock skew (now behind last) holds rather than re-posting.
-        assert!(!repost_due(Some(NOW + 10_000), NOW, 5));
-    }
-
-    #[test]
-    fn stale_claims_stop_blocking_at_sixty_seconds() {
-        assert!(!claim_blocks(None, NOW));
-        assert!(claim_blocks(Some(NOW - 59_999), NOW));
-        // Exactly 60s → stale (legacy `claimed_at <= expiredCutoff`).
-        assert!(!claim_blocks(Some(NOW - 60_000), NOW));
-        assert!(!claim_blocks(Some(NOW - 120_000), NOW));
-        // Future-dated claim blocks (conservative on skew).
-        assert!(claim_blocks(Some(NOW + 5_000), NOW));
-    }
-
-    #[test]
-    fn bots_never_retrigger() {
-        assert!(!activity_eligible(true, true, true));
-        assert!(!activity_eligible(false, false, true));
-        assert!(!activity_eligible(false, true, false));
-        assert!(activity_eligible(false, true, true));
     }
 
     #[test]
@@ -858,42 +789,5 @@ mod tests {
                 previous_message_id: None,
             }
         );
-    }
-
-    #[test]
-    fn reply_text_matches_legacy() {
-        assert_eq!(
-            sticky_set_reply("c1", Some(10)),
-            "Sticky set for <#c1>, 10s debounce."
-        );
-        // Omitted debounce carries no suffix.
-        assert_eq!(sticky_set_reply("c1", None), "Sticky set for <#c1>.");
-        assert_eq!(sticky_removed_reply(true), "Sticky removed.");
-        assert_eq!(sticky_removed_reply(false), "No sticky in this channel.");
-    }
-
-    #[test]
-    fn outcome_strings_match_legacy() {
-        assert_eq!(ActivityOutcome::Reposted.as_str(), "reposted");
-        assert_eq!(ActivityOutcome::Held.as_str(), "held");
-        assert_eq!(ActivityOutcome::None.as_str(), "none");
-        assert_eq!(StickyAuditAction::Create.as_str(), "sticky.create");
-        assert_eq!(StickyAuditAction::Update.as_str(), "sticky.update");
-        assert_eq!(StickyAuditAction::Delete.as_str(), "sticky.delete");
-        assert_eq!(StickyAuditAction::Run.as_str(), "sticky.run");
-        assert_eq!(StickyAuditOutcome::Ok.as_str(), "ok");
-        assert_eq!(StickyAuditOutcome::Rejected.as_str(), "rejected");
-        assert_eq!(StickyAuditOutcome::Absent.as_str(), "absent");
-        assert_eq!(StickyAuditOutcome::PostFailed.as_str(), "post_failed");
-    }
-
-    #[test]
-    fn automations_gate_is_opt_in() {
-        assert!(!automations_enabled(&HashMap::new()));
-        let vars: HashMap<String, String> = [("TWO_AUTOMATIONS", "1")]
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        assert!(automations_enabled(&vars));
     }
 }

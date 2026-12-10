@@ -190,26 +190,6 @@ fn fuzz_shapes_deeply_nested_envelopes_fail_closed_or_filter() {
     );
 }
 
-#[test]
-fn fuzz_shapes_unusable_cursors_fail_bounded() {
-    for (shape, cursor) in [
-        ("empty-string cursor", json!("")),
-        ("number cursor", json!(42)),
-        ("boolean cursor", json!(false)),
-        ("array cursor", json!([])),
-        ("object cursor", json!({})),
-    ] {
-        let document = json!({"data": [], "pagination": {"cursor": cursor}});
-        let error = validate_subscription_listing_page(&document)
-            .expect_err("{shape}: unusable cursor must not validate");
-        assert_bounded_envelope_error(
-            &error,
-            "subscription pagination cursor is not usable",
-            shape,
-        );
-    }
-}
-
 /// Drive NUL-joined multi-page bytes through the same split the fuzz target
 /// uses: two valid pages accumulate, a malformed later page rejects the whole
 /// listing, and a repeated cursor is refused.

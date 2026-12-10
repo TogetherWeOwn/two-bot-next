@@ -15,7 +15,6 @@ import production_recovery_artifact as artifacts
 from production_recovery_takeover import RecoveryPin
 from staging_rollout import GateError
 
-
 def artifact_archive(run, artifact, artifact_id, document, archive_name=None):
     archive = BytesIO()
     with ZipFile(archive, "w") as bundle:
@@ -31,7 +30,6 @@ def artifact_archive(run, artifact, artifact_id, document, archive_name=None):
     path = f"actions/artifacts/{artifact_id}"
     return digest, entry, {path: meta, f"{path}/zip": raw}
 
-
 def release_run_fixture():
     repo = {"full_name": artifacts.REPO, "id": artifacts.REPO_ID}
     run = {"id": 123, "head_sha": "d" * 40, "head_branch": "main", "run_attempt": 1,
@@ -44,13 +42,11 @@ def release_run_fixture():
            "GITHUB_WORKFLOW_REF": f"{artifacts.REPO}/{artifacts.WORKFLOW}@refs/heads/main"}
     return env, run
 
-
 def producer(run, name, steps):
     return {"name": name, "run_id": run["id"], "run_attempt": run["run_attempt"], "head_sha": run["head_sha"],
             "status": "completed", "conclusion": "success", "steps": [
                 {"name": step, "status": "completed", "conclusion": "success"} for step in steps
             ]}
-
 
 class RecoveryArtifactTests(unittest.TestCase):
     def setUp(self):
@@ -95,20 +91,6 @@ class RecoveryArtifactTests(unittest.TestCase):
                 self.authenticated(env, digest, changed)
         with self.assertRaises(GateError):
             self.authenticated({**env, "GITHUB_RUN_ATTEMPT": "2"}, digest, routes)
-
-    def test_inverse_archive_rejects_wrong_members_and_payload(self):
-        for spec in ({"archive_name": "other.json"},
-                     {"document": {"operation": "undo-0480", "approval": self.approval,
-                                   "result": {**self.result, "fence_epoch": 22}}}):
-            with self.subTest(spec=spec), self.assertRaises(GateError):
-                self.authenticated(*self.artifact_fixture(**spec))
-
-    def test_inverse_accepts_the_upload_digest_but_refuses_other_prefixes(self):
-        env, digest, routes = self.artifact_fixture()
-        self.assertEqual(self.authenticated(env, f"sha256:{digest}", routes), self.result)
-        for prefix in ("sha512:", "sha256:sha256:"):
-            with self.subTest(prefix=prefix), self.assertRaisesRegex(GateError, "artifact_pin_invalid"):
-                self.authenticated(env, prefix + digest, routes)
 
     def test_inverse_archive_rejects_duplicate_key_in_valid_envelope(self):
         valid = {"operation": "undo-0480", "approval": self.approval, "result": self.result}

@@ -29,6 +29,9 @@ impl MusicControl for Fake {
         let reply = self.1.clone().unwrap_or(Reply::Done);
         Box::pin(async { Ok(reply) })
     }
+    fn known(&self, mbid: &str) -> Option<Song> {
+        self.0.iter().find(|song| song.mbid == mbid).cloned()
+    }
 }
 
 /// Sent replies, the ordered calls, whether `defer` fails, and a gate `complete` waits on.
@@ -54,6 +57,26 @@ impl InteractionReplies for Replies {
 }
 
 impl MusicReplies for Replies {
+    async fn complete_embed(
+        &self,
+        interaction: &Interaction,
+        embed: Embed,
+        components: Vec<Component>,
+    ) -> Done {
+        self.complete(
+            interaction,
+            Sent {
+                kind: InteractionResponseType::UpdateMessage,
+                data: Some(InteractionResponseData {
+                    embeds: Some(vec![embed]),
+                    components: Some(components),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+    }
+
     async fn complete_lyrics(&self, interaction: &Interaction, embed: Embed) -> Done {
         self.complete(
             interaction,
@@ -191,9 +214,13 @@ fn music_only() -> Owns {
     )
 }
 
+/// The reply's text, or the title of its embed.
 fn text(sent: &Sent) -> &str {
     let data = sent.data.as_ref();
-    data.and_then(|data| data.content.as_deref()).unwrap_or("")
+    let embed = data.and_then(|data| data.embeds.as_ref()?.first()?.title.as_deref());
+    data.and_then(|data| data.content.as_deref())
+        .or(embed)
+        .unwrap_or("")
 }
 
 fn playlist_sub(group: &str, action: &str, options: Json) -> Json {
@@ -256,7 +283,7 @@ async fn playlist_play_and_saves_send_only_recording_ids() {
     let id = json!([{"name":"id","type":3,"value":"103"}]);
     let name = json!([{"name":"name","type":3,"value":"private name sentinel"}]);
     let accept = |voice, sub| commands.accept(&interaction(2, "10", "music", sub), &cache(voice));
-    let away = "Join a voice channel first.";
+    let away = "Please join a voice channel first.";
     let play = playlist_sub("playlist", "play", id);
     assert!(matches!(accept(None, play.clone()), Some(Job::Playlist(10, 7, Err(m))) if m == away));
     let queue = playlist_sub("add", "queue", name.clone());
@@ -376,7 +403,10 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
     let name = |value| json!({"name":"name","type":3,"value":value});
     let add = playlist_sub("add", "song", json!([name("private *mix*")]));
     let list = playlist_sub("playlist", "list", json!([]));
-    assert_eq!(run(add.clone(), None).await, "Join a voice channel first.");
+    assert_eq!(
+        run(add.clone(), None).await,
+        "Please join a voice channel first."
+    );
     assert_eq!(
         run(add.clone(), Some(20)).await,
         "Song saved to your playlist."
@@ -421,6 +451,11 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
         .await
         .unwrap();
     assert_eq!(names, ["other owner", "other guild"]);
+    let empty = playlist_sub("add", "history", json!([name("from history")]));
+    assert_eq!(
+        run(empty, Some(20)).await,
+        "This server has no recent plays."
+    );
     sqlx::query(
         "INSERT INTO music_play_history (guild_id, recording_mbid, requester_user_id, played_at, source)
          VALUES ('10', $1::uuid, '8', now(), 'queue'),
@@ -431,7 +466,7 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
     let history = playlist_sub("add", "history", json!([name("from history")]));
     assert_eq!(
         run(history.clone(), None).await,
-        "Join a voice channel first."
+        "Please join a voice channel first."
     );
     assert_eq!(
         run(history, Some(20)).await,
@@ -446,6 +481,18 @@ async fn playlist_commands_scope_reads_and_writes_and_save_only_the_current_reco
     .await
     .unwrap();
     assert_eq!(saved, [MBID]);
+    sqlx::query(
+        "INSERT INTO music_playlists (id, guild_id, owner_user_id, name) OVERRIDING SYSTEM VALUE
+         SELECT 1000 + n, '10', '7', 'filler ' || n FROM generate_series(1, 99) AS n",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let overflow = playlist_sub("add", "history", json!([name("overflow")]));
+    assert_eq!(
+        run(overflow, Some(20)).await,
+        "Your playlist or collection is full."
+    );
     sqlx::raw_sql("INSERT INTO music_playlists (guild_id, owner_user_id, name) VALUES ('10', '7', 'pending erasure');
         INSERT INTO retention_deletion_requests (request_id, guild_id, user_id) VALUES ('playlist-test', '10', '7');")
         .execute(pool).await.unwrap();
@@ -526,7 +573,7 @@ async fn favorite_removal_changes_only_the_invokers_saved_tracks() {
 #[tokio::test]
 async fn only_this_guild_music_is_owned_and_voice_is_required_first() {
     let (sent, calls) = reply(Fake::default(), None, 2, json!({"name": "skip", "type": 1})).await;
-    assert_eq!(text(&sent), "Join a voice channel first.");
+    assert_eq!(text(&sent), "Please join a voice channel first.");
     assert!(calls.is_empty());
     let commands = commands(Arc::new(Fake::default()));
     for (guild, name) in [("11", "music"), ("10", "kick")] {
@@ -576,7 +623,15 @@ async fn play_text_resolves_the_top_local_match_for_the_member_channel() {
     let option = json!({"name": "song", "type": 3, "value": "good song"});
     let sub = json!({"name": "play", "type": 1, "options": [option]});
     let (sent, calls) = reply(fake, Some(20), 2, sub).await;
-    assert_eq!(text(&sent), "Added to the queue.");
+    let data = sent.data.as_ref().unwrap();
+    let embed = &data.embeds.as_ref().unwrap()[0];
+    assert_eq!(
+        embed.title.as_deref(),
+        Some("Added to queue:\n`Good by Artist`")
+    );
+    assert_eq!(embed.color, Some(65280));
+    assert!(embed.description.is_none() && embed.footer.is_none());
+    assert!(data.content.is_none());
     let (at, control) = &calls[1];
     assert_eq!((at.guild_id, at.channel_id, at.member_id), (10, 20, 7));
     assert_eq!(at.roles, [5]);
@@ -599,8 +654,249 @@ async fn autocomplete_offers_only_valid_local_ids_with_bounded_names() {
     let choices = sent.data.unwrap().choices.unwrap();
     assert_eq!(removal.data.unwrap().choices.unwrap(), choices);
     let id = CommandOptionChoiceValue::String(MBID.to_owned());
-    assert_eq!((choices.len(), choices[0].name.chars().count()), (1, 100));
+    assert_eq!((choices.len(), choices[0].name.chars().count()), (1, 90));
     assert!(choices[0].value == id && sent.kind == ApplicationCommandAutocompleteResult);
+}
+
+/// Finds `songs`, answers each request as scripted and logs the IDs asked for; it can't play.
+struct Asks(
+    Vec<Song>,
+    Result<Requested, ControlError>,
+    Mutex<Vec<String>>,
+);
+
+impl MusicControl for Asks {
+    fn search<'a>(&'a self, _: &'a str, _: Instant) -> Pending<'a, Vec<Song>> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+    fn control(&self, _: Invocation, control: Control) -> Pending<'_, Reply> {
+        let live = matches!(control, Control::LivePlay(..));
+        Box::pin(async move {
+            Ok(if live {
+                Reply::NotAvailable
+            } else {
+                Reply::Done
+            })
+        })
+    }
+    fn request<'a>(&'a self, mbid: &'a str) -> Pending<'a, Requested> {
+        self.2.lock().unwrap().push(mbid.to_owned());
+        Box::pin(async { self.1.clone() })
+    }
+}
+
+fn missing(mbid: &str, title: &str) -> Song {
+    Song {
+        available: false,
+        ..song(mbid, title)
+    }
+}
+
+const OTHER: &str = "11111111-2222-4333-8444-555555555555";
+
+async fn said_to(music: Arc<dyn MusicControl>, kind: u8, name: &str, song: &str) -> Sent {
+    let option = json!({"name": "song", "type": 3, "value": song, "focused": kind == 4});
+    let sub = json!({"name": name, "type": 1, "options": [option]});
+    let replies = answer(music, Replies::default(), (Some(20), kind), sub).await;
+    let sent = replies.0.lock().unwrap().pop().expect("one reply");
+    sent
+}
+
+#[tokio::test]
+async fn autocomplete_offers_songs_nntune_lacks_only_where_asked() {
+    let have_song = Song {
+        duration_ms: Some(235_000),
+        explicit: true,
+        ..song(MBID, "Have")
+    };
+    let songs = vec![have_song, missing(OTHER, "Lack")];
+    let asks = || {
+        Arc::new(Asks(
+            songs.clone(),
+            Err(ControlError::Unavailable),
+            Mutex::default(),
+        ))
+    };
+    let names = |sent: Sent| -> Vec<(String, CommandOptionChoiceValue)> {
+        let choices = sent.data.unwrap().choices.unwrap();
+        choices.into_iter().map(|c| (c.name, c.value)).collect()
+    };
+    let value = |text: &str| CommandOptionChoiceValue::String(text.to_owned());
+    let have = (
+        "Have \u{a0}\u{1F174}\u{a0} \u{2013} Artist\u{a0} [3:55]".to_owned(),
+        value(MBID),
+    );
+    let lack = (
+        "Lack  \u{2013} Artist".to_owned(),
+        value(&format!("request:{OTHER}")),
+    );
+    for name in ["play", "play-next"] {
+        assert_eq!(
+            names(said_to(asks(), 4, name, "x").await),
+            [have.clone(), lack.clone()]
+        );
+    }
+    assert_eq!(
+        names(said_to(asks(), 4, "remove-favorite", "x").await),
+        [have]
+    );
+}
+
+#[tokio::test]
+async fn play_text_prefers_songs_nntune_has_and_leaves_an_unclear_miss_to_the_suggestions() {
+    let asks = |songs| {
+        Arc::new(Asks(
+            songs,
+            Err(ControlError::Unavailable),
+            Mutex::default(),
+        ))
+    };
+    let said = |music: Arc<Asks>| async move {
+        text(&said_to(music, 2, "play", "good song").await).to_owned()
+    };
+    let music = asks(vec![missing(OTHER, "Lack"), song(MBID, "Have")]);
+    assert_eq!(said(Arc::clone(&music)).await, "Added to the queue.");
+    assert!(music.2.lock().unwrap().is_empty(), "playing never requests");
+    let music = asks(vec![missing(OTHER, "Lack")]);
+    assert_eq!(
+        said(Arc::clone(&music)).await,
+        "That song isn't in the library yet. Choose the one you meant to play it."
+    );
+    assert!(
+        music.2.lock().unwrap().is_empty(),
+        "free text that is not a clear match never requests"
+    );
+}
+
+#[tokio::test]
+async fn a_song_nntune_cannot_source_is_unavailable_and_never_requested() {
+    for name in ["play", "play-next"] {
+        let music = Arc::new(Asks(
+            Vec::new(),
+            Err(ControlError::Unavailable),
+            Mutex::default(),
+        ));
+        let sent = said_to(
+            Arc::clone(&music) as _,
+            2,
+            name,
+            &format!("request:{OTHER}"),
+        )
+        .await;
+        assert_eq!(text(&sent), "That song isn't available.");
+        assert!(music.2.lock().unwrap().is_empty(), "no allowance is spent");
+    }
+    // Anything but a recording ID after the prefix is searched like any other text.
+    let music = Arc::new(Asks(
+        Vec::new(),
+        Err(ControlError::Unavailable),
+        Mutex::default(),
+    ));
+    let sent = said_to(music, 2, "play", "request:not-an-id").await;
+    assert_eq!(text(&sent), "Couldn't find anything for that search");
+    let data = sent.data.as_ref().unwrap();
+    let embed = &data.embeds.as_ref().unwrap()[0];
+    assert_eq!(embed.color, Some(16758079));
+    let [Component::ActionRow(row)] = data.components.as_deref().unwrap() else {
+        panic!("one row of buttons");
+    };
+    let [Component::Button(button)] = row.components.as_slice() else {
+        panic!("one Support button");
+    };
+    assert_eq!(button.label.as_deref(), Some("Support"));
+    assert_eq!(button.style, ButtonStyle::Link);
+    assert_eq!(button.url.as_deref(), Some(SUPPORT_URL));
+    let music = Arc::new(Asks(
+        Vec::new(),
+        Err(ControlError::Unavailable),
+        Mutex::default(),
+    ));
+    let sent = said_to(music, 2, "play", "https://example.com/a").await;
+    assert_eq!(text(&sent), "Couldn't find anything for that link");
+    let embed = &sent.data.as_ref().unwrap().embeds.as_ref().unwrap()[0];
+    assert!(embed
+        .description
+        .as_deref()
+        .unwrap()
+        .starts_with("It may be private"));
+}
+
+#[tokio::test]
+async fn request_calls_sign_the_recording_and_map_each_status() {
+    let accepted = r#"{"outcome":"joined","title":"Lack","artist":"Artist"}"#;
+    let (music, served) = serve("200 OK", accepted.to_owned()).await;
+    let answer = RequestAnswer {
+        outcome: RequestOutcome::Joined,
+        title: "Lack".into(),
+        artist: "Artist".into(),
+    };
+    assert_eq!(
+        music.request(&OTHER.to_uppercase()).await,
+        Ok(Requested::Accepted(answer))
+    );
+    let request = served.await.unwrap();
+    assert!(request.starts_with("POST /internal/request HTTP/1.1\r\n"));
+    assert!(request.contains("x-music-signature: "));
+    let body: Json = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["mbid"], OTHER);
+    assert_eq!(
+        body.as_object().unwrap().len(),
+        2,
+        "mbid and expires_at_ms only"
+    );
+    assert!(body["expires_at_ms"].is_u64());
+    for (status, expected) in [
+        ("402 Payment Required", Ok(Requested::LimitReached)),
+        ("403 Forbidden", Ok(Requested::NotAllowed)),
+        ("409 Conflict", Ok(Requested::Conflict)),
+        ("503 Service Unavailable", Err(ControlError::Unavailable)),
+        ("401 Unauthorized", Err(ControlError::Unavailable)),
+    ] {
+        let (music, _served) = serve(status, String::new()).await;
+        assert_eq!(music.request(OTHER).await, expected, "{status}");
+    }
+    for body in [
+        "{",
+        r#"{"outcome":"queued","title":"T","artist":"A"}"#,
+        r#"{"outcome":"created","title":"T","artist":"A","x":1}"#,
+    ] {
+        let (music, _served) = serve("200 OK", body.to_owned()).await;
+        assert_eq!(
+            music.request(OTHER).await,
+            Err(ControlError::Unavailable),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn search_rows_say_whether_nntune_can_play_them() {
+    let rows = r#"[{"mbid":"a","title":"T","artist":"A","release":"R","available":false},
+        {"mbid":"b","title":"T","artist":"A","release":"R","available":true},
+        {"mbid":"c","title":"T","artist":"A","release":"R","duration_ms":235000,"explicit":true}]"#;
+    let (music, _served) = serve("200 OK", rows.to_owned()).await;
+    let songs = music.search("x", soon()).await.unwrap();
+    assert_eq!(
+        songs.iter().map(|song| song.available).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+    assert_eq!(songs[2].duration_ms, Some(235_000));
+    assert!(songs[2].explicit && !songs[1].explicit && songs[1].duration_ms.is_none());
+    // A play names a song its search returned, and only that one.
+    let known = music.known("b").unwrap();
+    assert_eq!(
+        added(&known).title.as_deref(),
+        Some("Added to queue:\n`T by A`")
+    );
+    assert!(music.known("zzz").is_none());
+}
+
+#[test]
+fn a_long_song_name_keeps_the_closing_backtick_within_the_title_limit() {
+    let long = song(MBID, &"🎵".repeat(300));
+    let title = added(&long).title.unwrap();
+    assert!(text_len(&title) <= EMBED_TITLE_LIMIT);
+    assert!(title.ends_with("…`"));
 }
 
 /// Records how long each search may wait, and finds nothing.
@@ -657,6 +953,29 @@ async fn said(name: &str, option: Json, answer: Option<Reply>) -> String {
     let sub = json!({"name": name, "type": 1, "options": options});
     let (sent, _) = reply(Fake(Vec::new(), answer, Mutex::default()), Some(20), 2, sub).await;
     text(&sent).to_owned()
+}
+
+#[tokio::test]
+async fn timestamp_reports_ten_cells_and_handles_idle_playback() {
+    for (position_ms, bar, start) in [
+        (0, "----------", "0:00"),
+        (174_000, "====------", "2:54"),
+        (354_000, "========--", "5:54"),
+        (429_000, "==========", "7:09"),
+    ] {
+        let reply = Reply::Timestamp(Some(PlaybackTime {
+            position_ms,
+            duration_ms: 429_000,
+        }));
+        assert_eq!(
+            said("timestamp", Json::Null, Some(reply)).await,
+            format!("{start} {bar} 7:09"),
+        );
+    }
+    assert_eq!(
+        said("timestamp", Json::Null, Some(Reply::Timestamp(None))).await,
+        "Nothing is playing.",
+    );
 }
 
 #[tokio::test]
@@ -728,7 +1047,7 @@ async fn each_control_reports_its_reply_and_escapes_catalogue_markdown() {
     let unmatched = json!({"name": "song", "type": 3, "value": "zzz"});
     assert_eq!(
         said("play", unmatched, None).await,
-        "No song matches that search."
+        "Couldn't find anything for that search"
     );
 }
 
@@ -1078,7 +1397,10 @@ async fn play_conflicts_and_upstream_failures_keep_their_existing_messages() {
             ("200 OK", r#"{"kind":"pool_busy","channel":"20"}"#),
         ] {
             let (music, served) = serve(status, body.to_owned()).await;
-            assert_eq!(execute(&music, at.clone(), control.clone()).await, expected);
+            assert_eq!(
+                execute(&music, at.clone(), control.clone(), &mut Extras::default()).await,
+                expected
+            );
             served.await.unwrap();
         }
     }
@@ -1138,6 +1460,23 @@ async fn signed_player_controls_require_acknowledgment_and_match_the_readback_ki
             Ok(Reply::NowPlaying(None)),
         ),
         (
+            Control::Timestamp,
+            "timestamp",
+            "200 OK",
+            r#"{"kind":"timestamp","time":{"position_ms":354000,"duration_ms":429000}}"#,
+            Ok(Reply::Timestamp(Some(PlaybackTime {
+                position_ms: 354_000,
+                duration_ms: 429_000,
+            }))),
+        ),
+        (
+            Control::Timestamp,
+            "timestamp",
+            "200 OK",
+            r#"{"kind":"timestamp","time":{"position_ms":2,"duration_ms":1}}"#,
+            Err(ControlError::Unavailable),
+        ),
+        (
             Control::Queue(3),
             "queue",
             "200 OK",
@@ -1168,7 +1507,7 @@ async fn signed_player_controls_require_acknowledgment_and_match_the_readback_ki
         }
     }
     assert_eq!(
-        execute(&Stalled, at, Control::Skip).await,
+        execute(&Stalled, at, Control::Skip, &mut Extras::default()).await,
         "Couldn't confirm the skip. Check what's playing before trying again."
     );
 }
@@ -1433,6 +1772,68 @@ async fn one_member_holds_one_slot_and_another_member_still_answers() {
     assert_eq!(commands.jobs.available_permits(), JOBS - 3);
 }
 
+/// Holds a search for the query "slow" until the test lets it go; other queries find a song.
+struct SlowThenFast(Notify, Mutex<Vec<String>>);
+
+impl MusicControl for SlowThenFast {
+    fn search<'a>(&'a self, query: &'a str, _: Instant) -> Pending<'a, Vec<Song>> {
+        self.1.lock().unwrap().push(query.to_owned());
+        Box::pin(async move {
+            if query == "slow" {
+                self.0.notified().await;
+            }
+            Ok(vec![song(MBID, query)])
+        })
+    }
+    fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
+        unreachable!("autocomplete never reaches a session")
+    }
+}
+
+#[tokio::test]
+async fn a_newer_autocomplete_replaces_the_search_still_running() {
+    let music = Arc::new(SlowThenFast(Notify::new(), Mutex::default()));
+    let commands = MusicCommands {
+        replies: Arc::new(Replies::default()),
+        ..commands(Arc::clone(&music) as _)
+    };
+    let typed = |text: &str, id: u64| {
+        let option = json!({"name": "song", "type": 3, "value": text, "focused": true});
+        let play = json!({"name": "play", "type": 1, "options": [option]});
+        let mut at = interaction(4, "10", "music", play);
+        at.id = twilight_model::id::Id::new(at.id.get() + id);
+        Event::InteractionCreate(Box::new(InteractionCreate(at)))
+    };
+    commands.observe(&typed("slow", 1), &cache(Some(20)));
+    while music.1.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(commands.jobs.available_permits(), JOBS - 1);
+    commands.observe(&typed("slower", 2), &cache(Some(20)));
+    assert_eq!(
+        commands.jobs.available_permits(),
+        JOBS - 1,
+        "one slot per member"
+    );
+    let command = commands.jobs.try_acquire_many(7);
+    assert!(
+        command.is_ok(),
+        "every slot but the member's stays free for commands"
+    );
+    drop(command);
+    while commands.jobs.available_permits() < JOBS {
+        tokio::task::yield_now().await;
+    }
+    let replies = commands.replies.0.lock().unwrap();
+    let [reply] = replies.as_slice() else {
+        panic!("the newest keystroke gets one reply, got {}", replies.len());
+    };
+    let choices = reply.data.as_ref().unwrap().choices.as_ref().unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(music.1.lock().unwrap().as_slice(), ["slow", "slower"]);
+    assert!(commands.busy.lock().unwrap().is_empty());
+}
+
 /// Records staff changes and answers with fixed settings.
 #[derive(Default)]
 struct Staffed(Mutex<Vec<(u64, Setting)>>);
@@ -1577,12 +1978,12 @@ async fn settings_travel_signed_in_the_body_and_answers_decode_strictly() {
     // A positional, repeated, unknown, missing or out-of-range field fails
     // closed, and so does an answer that doesn't show the requested change.
     for body in [
-        r#"[true,true,"radio","state"]"#,
-        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"off","accent":"state"}"#,
-        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","autoplay_mode":"radio","accent":"state"}"#,
+        r#"[true,true,"radio","off"]"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"off","accent":"off"}"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","autoplay_mode":"radio","accent":"off"}"#,
         r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","accent":"red"}"#,
         r#"{"autoplay_mode":"radio"}"#,
-        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","accent":"state","actor":"7"}"#,
+        r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"radio","accent":"off","actor":"7"}"#,
     ] {
         let (music, _served) = serve("200 OK", body.into()).await;
         let answer = music
@@ -1590,4 +1991,212 @@ async fn settings_travel_signed_in_the_body_and_answers_decode_strictly() {
             .await;
         assert_eq!(answer, Err(ControlError::Unavailable));
     }
+}
+
+/// `/music` runs in its own spawned task, so `observe` opens the flow: an
+/// unconfirmed control ends with the flow's exact `Ref:`, a success has none.
+#[tokio::test]
+async fn music_failure_in_a_flow_shows_its_reference_and_success_does_not() {
+    for (music, failed) in [
+        (Arc::new(Stalled) as Arc<dyn MusicControl>, true),
+        (Arc::new(Fake::default()), false),
+    ] {
+        let commands = commands(music);
+        let interaction = interaction(2, "10", "music", json!({"name": "skip", "type": 1}));
+        let reference = two_bot_core::reference::Reference::from_snowflake(interaction.id.get());
+        let event = Event::InteractionCreate(Box::new(InteractionCreate(interaction)));
+        commands.observe(&event, &cache(Some(20)));
+        while commands.jobs.available_permits() < JOBS {
+            tokio::task::yield_now().await;
+        }
+        let sent = commands.replies.0.lock().unwrap().pop().expect("one reply");
+        if failed {
+            let expected = "Couldn't confirm the skip. Check what's playing before trying again.";
+            assert_eq!(text(&sent), format!("{expected}\n-# Ref: {reference}"));
+        } else {
+            assert_eq!(text(&sent), "Skipped.");
+        }
+    }
+}
+
+const THIRD: &str = "22222222-3333-4444-8555-666666666666";
+
+fn lacks(mbid: &str, title: &str, artist: &str) -> Song {
+    Song {
+        artist: artist.into(),
+        ..missing(mbid, title)
+    }
+}
+
+#[test]
+fn only_one_exact_title_or_title_and_artist_match_is_confident() {
+    let rows = [
+        lacks(MBID, "Don't Stop", "Queen"),
+        lacks(OTHER, "Don't Stop", "Other"),
+        lacks(THIRD, "Dont Stop Believin'", "Journey"),
+    ];
+    for query in [
+        "don't stop queen",
+        "Queen - Don't  Stop!",
+        "DONT STOP, Queen",
+    ] {
+        assert_eq!(confident(query, &rows), Some(&rows[0]), "{query}");
+    }
+    assert_eq!(confident("dont stop believin", &rows), Some(&rows[2]));
+    for query in ["dont stop", "don stop", "journey", ""] {
+        assert_eq!(confident(query, &rows), None, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn a_missing_song_plays_live_when_one_candidate_is_clearly_meant() {
+    let rows = || {
+        vec![
+            lacks(OTHER, "Lack", "Artist"),
+            lacks(MBID, "Other", "Artist"),
+        ]
+    };
+    for (name, next) in [("play", false), ("play-next", true)] {
+        let fake = Fake(rows(), Some(Reply::LiveStarted), Mutex::default());
+        let sub = json!({"name": name, "type": 1, "options": [{"name": "song", "type": 3, "value": "lack artist"}]});
+        let (sent, calls) = reply(fake, Some(20), 2, sub).await;
+        assert!(
+            text(&sent).contains("may take a few seconds"),
+            "{}",
+            text(&sent)
+        );
+        let (at, control) = &calls[1];
+        assert_eq!(control, &Control::LivePlay(OTHER.into(), next));
+        assert!(at.requested_at_ms.is_some());
+    }
+    let fake = Fake(rows(), Some(Reply::RequestLimit), Mutex::default());
+    let sub = json!({"name": "play", "type": 1, "options": [{"name": "song", "type": 3, "value": format!("request:{OTHER}")}]});
+    let (sent, calls) = reply(fake, Some(20), 2, sub).await;
+    assert_eq!(
+        text(&sent),
+        "Live plays are used up for now. Try again later."
+    );
+    assert_eq!(calls[0].1, Control::LivePlay(OTHER.into(), false));
+}
+
+#[tokio::test]
+async fn live_plays_sign_the_live_flag_and_decode_the_worker_kinds() {
+    let at = Invocation {
+        guild_id: 10,
+        channel_id: 20,
+        member_id: 30,
+        roles: Vec::new(),
+        requested_at_ms: Some(1_800_000_000_000),
+    };
+    for (kind, expected) in [
+        ("live_started", Reply::LiveStarted),
+        ("not_available", Reply::NotAvailable),
+        ("request_limit", Reply::RequestLimit),
+    ] {
+        let (music, served) = serve("200 OK", format!(r#"{{"kind":"{kind}"}}"#)).await;
+        let live = Control::LivePlay(MBID.to_uppercase(), true);
+        assert_eq!(music.control(at.clone(), live).await, Ok(expected));
+        let wire = served.await.unwrap();
+        let body: Json = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["live"], true);
+        assert!(
+            body.get("live_limit").is_none(),
+            "the Worker keeps no daily cap"
+        );
+        assert_eq!(body["play_next"], true);
+        assert_eq!(body["recording_mbid"], MBID);
+        assert_eq!(body["requested_at_ms"], 1_800_000_000_000u64);
+    }
+}
+
+fn recording(n: u8) -> String {
+    format!("00000000-0000-4000-8000-00000000000{n}")
+}
+
+fn press(custom_id: &str) -> Interaction {
+    let mut value = serde_json::to_value(interaction(
+        2,
+        "10",
+        "music",
+        json!({"name": "skip", "type": 1}),
+    ))
+    .unwrap();
+    value["type"] = 3.into();
+    value["data"] = json!({"custom_id": custom_id, "component_type": 2});
+    serde_json::from_value(value).unwrap()
+}
+
+#[tokio::test]
+async fn an_unclear_miss_offers_three_buttons_with_exact_matches_first() {
+    let rows = vec![
+        lacks(&recording(1), "Other", "Artist"),
+        lacks(&recording(2), "Song", "One"),
+        lacks(&recording(3), "Song", "Two"),
+        lacks(&recording(2), "Song", "One"),
+        lacks(&recording(4), "Another", "Artist"),
+    ];
+    let fake = Fake(rows, None, Mutex::default());
+    let sub = json!({"name": "play-next", "type": 1, "options": [{"name": "song", "type": 3, "value": "song"}]});
+    let (sent, _) = reply(fake, Some(20), 2, sub).await;
+    let Some(Component::ActionRow(row)) = sent.data.unwrap().components.unwrap().pop() else {
+        panic!("expected one row of buttons");
+    };
+    let ids: Vec<_> = row
+        .components
+        .iter()
+        .map(|button| match button {
+            Component::Button(button) => button.custom_id.clone().unwrap(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let want = [2, 3, 1].map(|n| format!("twmp:7:n:{}", recording(n)));
+    assert_eq!(ids, want);
+}
+
+#[tokio::test]
+async fn pressing_a_pick_plays_it_live_for_its_member_only() {
+    let owner = MusicCommands {
+        owns: Arc::new(is_pick),
+        ..commands(Arc::new(Fake(
+            Vec::new(),
+            Some(Reply::LiveStarted),
+            Mutex::default(),
+        )))
+    };
+    let id = format!("twmp:7:n:{OTHER}");
+    assert!(is_pick(&press(&id)) && !is_pick(&press("other")));
+    let Some(Job::Run(Some(_), control)) = owner.accept(&press(&id), &cache(Some(20))) else {
+        panic!("expected a live play");
+    };
+    assert_eq!(control, Control::LivePlay(OTHER.into(), true));
+    for refused in [format!("twmp:8:n:{OTHER}"), format!("twmp:7:x:{OTHER}")] {
+        assert!(
+            owner.accept(&press(&refused), &cache(Some(20))).is_none(),
+            "{refused}"
+        );
+    }
+    let press = press(&id);
+    let job = owner.accept(&press, &cache(Some(20))).unwrap();
+    MusicCommands::run(owner.music, Arc::clone(&owner.replies), press, job).await;
+    // The press empties the buttons before the song is fetched, then the answer lands on the same message.
+    assert_eq!(*owner.replies.1.lock().unwrap(), ["respond", "complete"]);
+    let clear = owner.replies.0.lock().unwrap().remove(0);
+    assert_eq!(clear.kind, InteractionResponseType::UpdateMessage);
+    let clear = clear.data.unwrap();
+    assert_eq!(clear.components, Some(Vec::new()));
+    assert_eq!(clear.content.as_deref(), Some("Getting that song..."));
+    let sent = owner.replies.0.lock().unwrap().pop().unwrap();
+    assert!(
+        text(&sent).starts_with("Queued to play next."),
+        "{}",
+        text(&sent)
+    );
+}
+
+#[tokio::test]
+async fn a_live_play_the_worker_cannot_start_tells_the_member_to_try_again() {
+    // The Worker answers 503 when NNTune answers 5xx or times out.
+    let (music, _) = serve("503 Service Unavailable", String::new()).await;
+    let at = Invocation::default();
+    assert_eq!(live_play(&music, at, MBID, false).await, LIVE_UNAVAILABLE);
 }

@@ -32,7 +32,13 @@ are outside this implementation's scope.
   similar or radio) and, when permitted, the queue requester's Discord ID.
   Retention deletes plays older than 90 days, and reads enforce the same limit.
   `/privacy delete`, operator erasure and leaving remove the member's plays.
-  Clear history and guild purge remove the guild's plays. The live queue stays in memory.
+  Clear history and guild purge remove the guild's plays.
+- The live queue is held in the player's memory. So that a release can bring it
+  back, the Music Worker's Durable Object keeps one copy per live session: song
+  IDs and lengths, position, loop, shuffle and pause state, the voice channel ID
+  and requesters' Discord IDs. A playing player overwrites it every 5 seconds.
+  It is deleted when the session ends or the queue has been restored, and no
+  later than about 3 minutes after the player stops saving.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions
@@ -263,56 +269,6 @@ from this sandbox on 2026-10-12 was blocked after the redirect chain
 (301, then 307, then 403 bot detection), so this document makes no claim
 about the policy's current text. Before citing Discord policy in a member
 answer, open the live page and quote what it says that day.
-
-### Staging verification read (fixture pairs, CI route)
-
-The manual `staging-privacy-verify-read` workflow reads all-time per-pair
-counts for one fixture member in one staging guild, without handing any
-agent a database credential. The dispatcher chooses only the guild alias
-(`g` for TWO Staging, `h` for the second guild); the script maps the alias
-to its pinned guild and refuses anything else. The `h` pin travels the
-normal config path: until `STAGING_PRIVACY_VERIFY_H_GUILD_ID` is set,
-recorded and verified not-live, every `h` read refuses. The fixture member
-comes only from the `STAGING_FIXTURE_MEMBER_ID` environment secret, never
-from an input, so a dispatch cannot aim the read at another member.
-
-The read-only login `TWO_BOT_STAGING_PRIVACY_RO_DATABASE_URL` must name
-role `two_bot_privacy_verify_ro` on database `two_bot` at the host pinned
-in `STAGING_PRIVACY_VERIFY_EXPECTED_HOST`. The role holds column-limited
-`SELECT` on exactly six tables, covering every column the queries read:
-`events` (`guild_id`, `member_id`, `metadata`, `idempotency_key`),
-`members` (`guild_id`, `member_id`), `invite_snapshots` (`guild_id`,
-`inviter_id`), `community_facts` (`guild_id`, `actor_id`, `metadata`,
-`source_event_id`, `idempotency_key`), `privacy_opt_outs` (`guild_id`,
-`member_id`), and `privacy_opt_out_audit` (`guild_id`, `member_id`,
-`actor`, `opted_out_at`, `id`; `actor` and `opted_out_at` are projected,
-`id` orders the receipts), and nothing else. Every statement runs in a
-`READ ONLY` transaction with a 10 s
-statement timeout after a `current_user`/`current_database()` identity
-probe.
-
-The six equality-count queries project `COUNT(*)` only. Disposable database
-tests verify the `event_store` purge separately from this staging read. Two
-sweep queries apply the reviewed `member_erasure` manifest predicates for
-`events` and `community_facts` to non-owned rows, and likewise project only counts: a zero
-sweep proves the purge touches only directly owned rows. One capped receipt
-query returns actor labels plus `opted_out_at` (at most 10 rows plus an
-overflow witness; the receipt count stays exact). Every count above
-1,000,000 fails closed: a single fixture pair cannot legitimately reach it,
-so a larger count means the predicates matched beyond the pair. The
-15-minute window of the events-smoke read does not apply here; purge
-verification needs all-time counts.
-
-The run uploads `staging-privacy-verify-read-<run_id>.json` (14 days):
-guild alias, collection timestamp, the six counts, the two sweep counts,
-and the capped receipt rows. Only the exact identity-free actor labels
-`member:self-serve` and `operator:fixture-check` may be published. Any other
-actor fails the whole read without an artifact or summary, even if it has
-a valid service shape or occurs only in the overflow witness. Labels are
-not normalized or replaced. The independent artifact validator enforces
-the same closed allowlist without needing member or guild bindings. Member,
-guild pins, sources and metadata never reach the artifact, the log or the
-step summary.
 
 ## Retention and explicit exceptions
 

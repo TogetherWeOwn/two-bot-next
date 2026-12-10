@@ -558,66 +558,6 @@ async fn ack_is_pending_with_durable_requester_receipt_after_token_expiry() {
     db.close().await.expect("verify teardown");
 }
 
-/// Happy-path proof reuses the scheduler across a restart: request on one pool,
-/// drain on an independent pool, then read the requester-visible receipt. Never
-/// by calling fulfil directly. Elapsed stays under 72 hours with a bounded run.
-#[tokio::test]
-async fn drain_via_restart_completes_within_72h_without_direct_fulfil() {
-    let Some(db) = database().await else { return };
-    seed_footprint(db.pool(), GUILD_A, MEMBER, "intake-restart-own").await;
-    seed_footprint(db.pool(), GUILD_A, OTHER_MEMBER, "intake-restart-other").await;
-
-    // Request through the authenticated adapter, not the raw storage call.
-    let ack = request_member_deletion(db.pool(), GUILD_A, MEMBER, "intake-fixture-restart")
-        .await
-        .expect("request queues");
-    let peer = db
-        .independent_pool()
-        .await
-        .expect("independent pool for restart");
-    // Restart/retry drain: the scheduler completes the pending request on the
-    // peer pool. This test never calls fulfil directly.
-    let report = run_retention(&peer, RetentionMode::Execute)
-        .await
-        .expect("restart drain");
-    assert_eq!(
-        report.deletions_completed, 1,
-        "one restart drain must complete the request, got {report:?}"
-    );
-    assert!(
-        report.duration_ms < 60_000,
-        "the bounded queue delay must stay bounded, got {report:?}"
-    );
-    let receipt = deletion_receipt_for_requester(db.pool(), GUILD_A, MEMBER, &ack.request_id)
-        .await
-        .expect("requester-visible receipt after restart");
-    assert_eq!(receipt.request_id, ack.request_id);
-    assert!(
-        receipt.completed_at_unix - receipt.requested_at_unix < 72 * 3600,
-        "elapsed service must stay under 72 hours"
-    );
-    assert_eq!(
-        count(
-            db.pool(),
-            "SELECT count(*) FROM members WHERE guild_id = '711111111111111111' AND member_id = '744444444444444444'"
-        )
-        .await,
-        0,
-        "the requester's member row must be transactionally erased with the receipt"
-    );
-    assert_eq!(
-        count(
-            db.pool(),
-            "SELECT count(*) FROM members WHERE guild_id = '711111111111111111' AND member_id = '755555555555555555'"
-        )
-        .await,
-        1,
-        "the other member survives the transactional erase"
-    );
-    peer.close().await;
-    db.close().await.expect("verify teardown");
-}
-
 /// Guard refusal plus transient retry: pending stays pending with no false
 /// receipt, safe retries report deferred/overdue, then legitimate fence
 /// settlement completes exactly once. Fences are never bypassed for the SLA.

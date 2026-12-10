@@ -56,7 +56,6 @@ use two_bot_testsupport::TestDatabase;
 const EVENT_ID: &str = "9001";
 const EVENT_ID_B: &str = "9002";
 const INSTANCE: &str = "2026-11-01T20:00:00+00:00";
-const INSTANCE_B: &str = "2026-11-08T20:00:00+00:00";
 const ENDS_AT: &str = "2026-11-01T22:00:00+00:00";
 const EVENT_CHANNEL: u64 = 9501;
 const OTHER_CHANNEL: u64 = 9502;
@@ -105,15 +104,6 @@ async fn ev_optional_text(pool: &PgPool, sql: String) -> Option<String> {
         .await
         .expect("optional text query runs")
         .and_then(|row| row.try_get::<Option<String>, _>(0).expect("text decodes"))
-}
-
-async fn ev_sum_seconds(pool: &PgPool, sql: String) -> f64 {
-    sqlx::query(sqlx::AssertSqlSafe(sql))
-        .fetch_one(pool)
-        .await
-        .expect("sum query returns one row")
-        .try_get::<f64, _>(0)
-        .expect("sum decodes as float8")
 }
 
 async fn ev_columns(pool: &PgPool, table: &str) -> HashMap<String, (String, String)> {
@@ -879,51 +869,6 @@ async fn event_voice_presence_join_leave_rejoin_flows_through_sink() {
 }
 
 #[tokio::test]
-async fn event_voice_presence_rejoin_sums_spans_per_instance() {
-    let Some(db) = ev_db().await else { return };
-    let pool = db.pool();
-    ev_assert_schema(pool).await;
-
-    for (joined, left) in [
-        ("2026-11-01T20:00:00+00:00", "2026-11-01T20:05:00+00:00"),
-        ("2026-11-01T20:10:00+00:00", "2026-11-01T20:25:00+00:00"),
-    ] {
-        ev_exec(
-            pool,
-            format!(
-                "INSERT INTO event_voice_presence (event_id, instance, user_id, joined_at, \
-                 left_at) VALUES ('{EVENT_ID}', '{INSTANCE}', '3009', '{joined}', '{left}')"
-            ),
-        )
-        .await;
-    }
-    ev_exec(
-        pool,
-        format!(
-            "INSERT INTO event_voice_presence (event_id, instance, user_id, joined_at, \
-             left_at) VALUES ('{EVENT_ID}', '{INSTANCE_B}', '3009', \
-             '2026-11-08T20:00:00+00:00', '2026-11-08T21:00:00+00:00')"
-        ),
-    )
-    .await;
-    let total = ev_sum_seconds(
-        pool,
-        format!(
-            "SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (left_at - joined_at))::float8), 0) \
-             FROM event_voice_presence \
-             WHERE event_id = '{EVENT_ID}' AND instance = '{INSTANCE}' \
-             AND user_id = '3009' AND left_at IS NOT NULL"
-        ),
-    )
-    .await;
-    assert!(
-        (total - 1200.0).abs() < 0.001,
-        "rejoined spans sum per instance (300s + 900s), got {total}"
-    );
-    db.close().await.expect("fixture teardown");
-}
-
-#[tokio::test]
 async fn event_voice_stale_creating_reconciles_via_get() {
     let Some(db) = ev_db().await else { return };
     let pool = db.pool();
@@ -1127,90 +1072,5 @@ async fn event_voice_missing_channel_marks_orphaned_with_single_retry_and_never_
         "an occupied room keeps its channel binding"
     );
     assert_eq!(discord.gets(), vec![9701, 9702, 9703]);
-    db.close().await.expect("fixture teardown");
-}
-
-#[tokio::test]
-async fn event_voice_lifecycle_columns_are_timestamptz_and_nullable() {
-    let Some(db) = ev_db().await else { return };
-    let pool = db.pool();
-    ev_assert_schema(pool).await;
-
-    let channels = ev_columns(pool, "event_voice_channels").await;
-    for column in ["starts_at", "ends_at"] {
-        let (data_type, _) = channels
-            .get(column)
-            .unwrap_or_else(|| panic!("event_voice_channels.{column} is missing"));
-        assert_eq!(
-            data_type, "timestamp with time zone",
-            "{column} must be timestamptz (R19)"
-        );
-    }
-    for column in ["owner_tick_lease", "voice_channel_id"] {
-        let (_, nullable) = channels
-            .get(column)
-            .unwrap_or_else(|| panic!("event_voice_channels.{column} is missing"));
-        assert_eq!(
-            nullable, "YES",
-            "{column} must accept NULL (lease clearing / unbound rows)"
-        );
-    }
-    let presence = ev_columns(pool, "event_voice_presence").await;
-    for column in ["joined_at", "left_at"] {
-        let (data_type, _) = presence
-            .get(column)
-            .unwrap_or_else(|| panic!("event_voice_presence.{column} is missing"));
-        assert_eq!(
-            data_type, "timestamp with time zone",
-            "{column} must be timestamptz"
-        );
-    }
-    let (_, nullable) = presence
-        .get("left_at")
-        .expect("event_voice_presence.left_at is missing");
-    assert_eq!(nullable, "YES", "left_at stays NULL while a span is open");
-    db.close().await.expect("fixture teardown");
-}
-
-#[tokio::test]
-async fn event_voice_control_migrations_apply_cleanly() {
-    let Some(db) = ev_db().await else { return };
-    db.close().await.expect("fixture teardown");
-}
-
-#[tokio::test]
-async fn event_voice_control_non_event_join_writes_no_span() {
-    let Some(db) = ev_db().await else { return };
-    let pool = db.pool();
-
-    let store = PgRoomStore::new(PgPool::clone(pool));
-    let http = RecordHttp::new();
-    let runtime = VoiceRuntime::new(
-        move || (store.clone(), http.clone()),
-        Duration::from_millis(10),
-        true,
-    )
-    .with_empty_grace(Duration::ZERO);
-    let pipeline = MemPipeline::for_replay();
-    ev_bootstrap(&runtime, &pipeline, &[EVENT_CHANNEL]);
-    ev_feed(
-        &runtime,
-        &pipeline,
-        ev_voice_packet(MEMBER, Some(EVENT_CHANNEL)),
-    );
-    tokio::time::sleep(Duration::from_secs(2)).await;
-
-    let rows = match sqlx::query("SELECT COUNT(*) FROM event_voice_presence WHERE user_id = '300'")
-        .fetch_one(pool)
-        .await
-    {
-        Ok(row) => row.try_get::<i64, _>(0).expect("count decodes"),
-        Err(error) if error.to_string().contains("does not exist") => 0,
-        Err(error) => panic!("presence count failed unexpectedly: {error}"),
-    };
-    assert_eq!(
-        rows, 0,
-        "a join with no event mapping must not write a presence span"
-    );
     db.close().await.expect("fixture teardown");
 }

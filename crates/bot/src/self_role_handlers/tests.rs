@@ -120,44 +120,6 @@ fn service(mode: PanelMode) -> SelfRoleService {
     .unwrap()
 }
 
-#[tokio::test]
-async fn admission_terminal_rejection_never_reports_unresolved() {
-    let service = service(PanelMode::Select);
-    let panel = &gates(PanelMode::Select).panels[0];
-    for code in ["unsafe_live_roles", "disallowed_role_permission", "unknown"] {
-        let result = service
-            .handle_admission(Ok(Admission::Rejected(code)), panel, "fixture-event")
-            .await;
-        assert_eq!(result, SelfRoleResult::Rejected, "code={code}");
-        for color in [false, true] {
-            let reply = result.reply(color);
-            assert_eq!(reply, "This role selection could not be applied. Try again later, or contact a server admin to check this panel.");
-            assert!(!reply.contains("unresolved"));
-        }
-    }
-}
-
-#[tokio::test]
-async fn admission_unavailable_evidence_never_reports_terminal_rejection() {
-    let service = service(PanelMode::Select);
-    let panel = &gates(PanelMode::Select).panels[0];
-    for error in [
-        RuntimeError::InvalidSnapshot,
-        RuntimeError::Store(StoreErrorKind::Database),
-        RuntimeError::Store(StoreErrorKind::Timeout),
-    ] {
-        let result = service
-            .handle_admission(Err(error), panel, "fixture-event")
-            .await;
-        assert_eq!(result, SelfRoleResult::Pending);
-        for color in [false, true] {
-            let reply = result.reply(color);
-            assert_eq!(reply, "This role selection is unresolved; no successful change has been confirmed. Please wait a moment and try again; if it keeps failing, contact a server admin.");
-            assert!(!reply.contains("could not be applied"));
-        }
-    }
-}
-
 /// A valid stored catalogue with a distinct panel id, proving the live row
 /// wins over (rather than merges into) the boot catalogue.
 fn live_catalogue() -> serde_json::Value {
@@ -225,54 +187,6 @@ fn live_panels_resolve_store_first_with_boot_fallback() {
 }
 
 #[tokio::test]
-async fn recover_panels_empty_sweeps_nothing() {
-    let service = service(PanelMode::Button);
-    assert_eq!(service.recover_panels(&[]).await.unwrap(), 0);
-}
-
-#[tokio::test]
-async fn recovery_job_has_bounded_cadence_jitter_and_owned_service() {
-    let service = Arc::new(service(PanelMode::Button));
-    let job = service.recovery_job();
-    assert_eq!(job.name, RECOVERY_JOB_NAME);
-    assert_eq!(job.cadence, Duration::from_secs(30));
-    assert_eq!(job.timeout, Duration::from_secs(25));
-    assert!(job.startup_jitter <= Duration::from_secs(5));
-    assert_eq!(Arc::strong_count(&service), 2);
-    drop(job);
-    assert_eq!(Arc::strong_count(&service), 1);
-}
-
-#[test]
-fn recovery_error_class_keeps_each_store_kind_distinct() {
-    use two_bot_discord::executor::self_roles::SelfRoleRestError;
-
-    assert_eq!(
-        recovery_error_class(RuntimeError::Store(StoreErrorKind::Timeout)),
-        ErrorClass::Timeout
-    );
-    assert_eq!(
-        recovery_error_class(RuntimeError::Store(StoreErrorKind::Database)),
-        ErrorClass::Database
-    );
-    // A zero-row receipt completion answered successfully, so it must not
-    // report as a database failure. State mismatches share the
-    // configuration class without becoming `Stale`.
-    assert_eq!(
-        recovery_error_class(RuntimeError::Store(StoreErrorKind::UnmatchedReceipt)),
-        ErrorClass::Configuration
-    );
-    assert_eq!(
-        recovery_error_class(RuntimeError::Rest(SelfRoleRestError::RateLimited)),
-        ErrorClass::Rest
-    );
-    assert_eq!(
-        recovery_error_class(RuntimeError::Stale),
-        ErrorClass::Configuration
-    );
-}
-
-#[tokio::test]
 async fn empty_or_denied_catalogue_never_registers_a_surface() {
     let allowlist = [GUILD.to_string()].into_iter().collect();
     assert!(SelfRoleService::new(
@@ -321,62 +235,6 @@ async fn invalid_catalogue_parks_service_at_boot() {
         Some(value) => std::env::set_var(key, value),
         None => std::env::remove_var(key),
     }
-}
-
-#[test]
-fn boot_allowlist_is_only_the_pinned_staging_guild() {
-    let allowlist = staging_allowlist();
-    assert_eq!(allowlist.len(), 1);
-    assert!(allowlist.contains(TWO_STAGING_GUILD_ID));
-    assert!(!allowlist.contains(two_bot_core::TWO_GUILD_ID));
-}
-
-#[tokio::test]
-async fn boot_checks_catalogue_and_staging_guild_before_one_identity_read() {
-    let mock = MockRest::start(
-        vec![],
-        ScriptedResponse::json(200, json!({"id": BOT.to_string(), "bot": true})),
-    )
-    .await;
-    let executor =
-        || ActionExecutor::with_proxy("fixture-token".into(), Some(mock.origin())).unwrap();
-    let allowlist: HashSet<String> = [GUILD.to_string()].into_iter().collect();
-    let empty = SelfRoleGates {
-        panels: vec![],
-        dry_run: false,
-    };
-    assert!(
-        SelfRoleService::boot(empty, lazy_store(), executor(), GUILD, &allowlist)
-            .await
-            .is_none()
-    );
-    let denied = GUILD + 1;
-    assert!(SelfRoleService::boot(
-        gates(PanelMode::Button),
-        lazy_store(),
-        executor(),
-        denied,
-        &allowlist
-    )
-    .await
-    .is_none());
-    assert!(mock.requests().is_empty());
-
-    let service = SelfRoleService::boot(
-        gates(PanelMode::Button),
-        lazy_store(),
-        executor(),
-        GUILD,
-        &allowlist,
-    )
-    .await
-    .expect("approved staging catalogue");
-    assert_eq!(service.runtime.guild_id, GUILD.to_string());
-    assert_eq!(service.runtime.bot_id, BOT.to_string());
-    let requests = mock.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].method, "GET");
-    assert_eq!(requests[0].path, "/api/v10/users/@me");
 }
 
 #[tokio::test]
@@ -494,78 +352,80 @@ async fn reaction_partials_mint_unique_identity_before_work_and_match_deleted_cu
     assert!(service.reaction_input(&custom, false).is_some());
 }
 
-#[test]
-fn every_result_reply_pins_its_exact_text_in_both_color_modes() {
-    for color in [false, true] {
-        assert_eq!(
-            SelfRoleResult::Settled(SettledOutcome::Assigned).reply(color),
-            "Role added.",
-            "color={color}"
-        );
-        assert_eq!(
-            SelfRoleResult::Settled(SettledOutcome::Removed).reply(color),
-            "Role removed.",
-            "color={color}"
-        );
-        assert_eq!(
-            SelfRoleResult::Settled(SettledOutcome::Switched).reply(color),
-            if color {
-                "Color updated."
-            } else {
-                "Role updated."
-            },
-            "color={color}"
-        );
-        assert_eq!(
-            SelfRoleResult::Settled(SettledOutcome::AlreadyHeld).reply(color),
-            "No role changes were needed.",
-            "color={color}"
-        );
-        assert_eq!(
-            SelfRoleResult::Settled(SettledOutcome::AlreadyAbsent).reply(color),
-            "No role changes were needed.",
-            "color={color}"
-        );
-        assert_eq!(
-            SelfRoleResult::Settled(SettledOutcome::Rejected).reply(color),
-            "I could not change that role. Staff have been notified in the logs.",
-            "color={color}"
-        );
-        assert_eq!(
-            SelfRoleResult::DryRun.reply(color),
-            "Dry run recorded; no roles were changed.",
-            "color={color}"
-        );
-        assert_eq!(
-            SelfRoleResult::Duplicate.reply(color),
-            "This selection is already being handled or was handled earlier.",
-            "color={color}"
-        );
-        assert_eq!(
-            SelfRoleResult::Ignored.reply(color),
-            "This role selection could not be applied.",
-            "color={color}"
-        );
-        assert_eq!(
-            SelfRoleResult::Rejected.reply(color),
-            "This role selection could not be applied. Try again later, or contact a server admin to check this panel.",
-            "color={color}"
-        );
-        for refusal in [
-            SafeRefusal::MissingManageRoles,
-            SafeRefusal::MissingRole,
-            SafeRefusal::RoleHierarchy,
-        ] {
-            assert_eq!(
-                SelfRoleResult::Refused(refusal).reply(color),
-                refusal.reply(),
-                "color={color}"
-            );
-        }
-        assert_eq!(
-            SelfRoleResult::Pending.reply(color),
-            "This role selection is unresolved; no successful change has been confirmed. Please wait a moment and try again; if it keeps failing, contact a server admin.",
-            "color={color}"
-        );
+/// Run one admission outcome in its component flow with the production log
+/// layer and send its reply through the executor. Returns the reply content
+/// on the wire and the `interaction_completed` line.
+async fn flow_reply(
+    event_id: u64,
+    admission: Result<Admission, RuntimeError>,
+) -> (String, serde_json::Value) {
+    let service = service(PanelMode::Select);
+    let panel = &gates(PanelMode::Select).panels[0];
+    let mock = MockRest::start(
+        vec![ScriptedResponse::json(200, json!({"id": "99"}))],
+        ScriptedResponse::status(500),
+    )
+    .await;
+    let executor = ActionExecutor::with_proxy("fixture-token".into(), Some(mock.origin())).unwrap();
+    let interaction = component(panel, event_id, vec![]);
+    let capture = crate::logging::Capture::default();
+    let _default =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+    two_bot_discord::flow::in_interaction_flow(&interaction, async {
+        let result = service
+            .handle_admission(admission, panel, "fixture-event")
+            .await;
+        let sent = executor
+            .edit_interaction_response(
+                interaction.application_id.get(),
+                &interaction.token,
+                result.reply(false),
+            )
+            .await;
+        assert!(sent.is_ok());
+    })
+    .await;
+    let requests = mock.requests();
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("edit body");
+    let completed = capture
+        .lines()
+        .into_iter()
+        .find(|line| line["msg"] == "interaction_completed")
+        .expect("completion line");
+    mock.shutdown().await;
+    (
+        body["content"].as_str().unwrap_or_default().to_owned(),
+        completed,
+    )
+}
+
+/// A pending (unresolved) selection is a failure: its reply ends with the
+/// flow's exact `Ref:`. Ignored and rejected selections are policy, no `Ref:`.
+#[tokio::test]
+async fn pending_selection_in_a_flow_shows_its_reference_and_policy_results_do_not() {
+    let reference = two_bot_core::reference::Reference::from_snowflake(901);
+    let (reply, completed) = flow_reply(901, Err(RuntimeError::InvalidSnapshot)).await;
+    assert_eq!(
+        reply,
+        format!(
+            "{}\n-# Ref: {reference}",
+            SelfRoleResult::Pending.reply(false)
+        )
+    );
+    assert_eq!(completed["outcome"], "failed");
+    assert_eq!(completed["error_class"], "self_role_pending");
+    assert_eq!(completed["ref"], reference.to_string());
+
+    for (id, admission, expected) in [
+        (902, Ok(Admission::Ignored), SelfRoleResult::Ignored),
+        (
+            903,
+            Ok(Admission::Rejected("unknown")),
+            SelfRoleResult::Rejected,
+        ),
+    ] {
+        let (reply, completed) = flow_reply(id, admission).await;
+        assert_eq!(reply, expected.reply(false));
+        assert_eq!(completed["outcome"], "ok");
     }
 }

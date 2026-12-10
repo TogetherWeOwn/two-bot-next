@@ -1,7 +1,7 @@
 //! Signed voice and member data callbacks for the music service.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -31,16 +31,18 @@ use two_bot::music_commands::SignedMusic;
 use two_bot_core::{internal_actions::NonceCache, ClockGuard, Secret};
 use two_bot_cutover::music_history::{self, HistoryEntry};
 use two_bot_cutover::music_member::{self, Candidate, MusicWrite};
-use two_bot_discord::SharedCache;
+use two_bot_discord::{command_identity::CommandIdentities, SharedCache};
 
 use crate::gateway::GatewayState;
 
 const PATH: &str = "/internal/music/channel-members";
 const HUMANS: &str = "/internal/music/humans-present";
+const REQUESTERS: &str = "/internal/music/requesters";
 const FAVORITES: &str = "/internal/music/favorites-for";
 const FAVORITE: &str = "/internal/music/favorite";
 const CONFIRM: &str = "/internal/music/confirm";
 const HISTORY: &str = "/internal/music/history";
+const COMMAND: &str = "/internal/music/command";
 const MAX_NONCES: usize = 1024;
 const MAX_MEMBERS: usize = 1024;
 // 350 records with a 20-digit user, UUID and 64 hex digits fit the relay's 64 KiB.
@@ -54,6 +56,8 @@ pub(crate) struct Readback {
     replay: Mutex<(ClockGuard, NonceCache)>,
     capacity: Semaphore,
     actor: Option<Actor>,
+    /// The published guild commands, known once the gateway's command runtime exists.
+    identities: OnceLock<CommandIdentities>,
 }
 
 enum Actor {
@@ -69,6 +73,12 @@ struct Target {
     channel_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Guild {
+    guild_id: String,
+}
+
 #[derive(Serialize)]
 struct Roster {
     user_ids: Vec<String>,
@@ -79,6 +89,14 @@ struct Roster {
 struct Favorites {
     guild_id: String,
     user_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Requesters {
+    guild_id: String,
+    user_ids: Vec<String>,
+    opened_ms: i64,
 }
 
 #[derive(Deserialize)]
@@ -136,7 +154,12 @@ impl Readback {
             replay: Mutex::new((ClockGuard::new(), NonceCache::for_skew(121, 60))),
             capacity: Semaphore::new(4),
             actor: None,
+            identities: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn set_identities(&self, identities: CommandIdentities) {
+        let _ = self.identities.set(identities);
     }
 
     fn authorized(&self, path: &str, headers: &HeaderMap, body: &[u8], now_ms: u64) -> Option<()> {
@@ -247,9 +270,11 @@ pub(crate) fn router(
         .route(PATH, post(handle))
         .route(HUMANS, post(handle))
         .route(FAVORITES, post(handle))
+        .route(REQUESTERS, post(handle))
         .route(FAVORITE, post(handle))
         .route(CONFIRM, post(handle))
         .route(HISTORY, post(handle))
+        .route(COMMAND, post(handle))
         .with_state((readback, gateway, pool))
 }
 
@@ -281,7 +306,7 @@ async fn serve(
     let path = parts.uri.path();
     let limit = match path {
         FAVORITES => 24 * 1024,
-        CONFIRM => 384,
+        CONFIRM | REQUESTERS => 384,
         HISTORY => 512,
         _ => 256,
     };
@@ -303,7 +328,7 @@ async fn serve(
     if path != PATH && path != HUMANS {
         return tokio::time::timeout(
             DB_BUDGET,
-            member_data(readback, pool, path, &bytes, &parts.headers),
+            member_data(readback, pool, path, &bytes, &parts.headers, now),
         )
         .await
         .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
@@ -333,10 +358,42 @@ async fn member_data(
     path: &str,
     bytes: &[u8],
     headers: &HeaderMap,
+    now: u64,
 ) -> Result<Response, StatusCode> {
     use StatusCode as Code;
     if path == HISTORY {
         return history(readback.guild, pool, bytes).await;
+    }
+    if path == COMMAND {
+        let input: Guild = serde_json::from_slice(bytes).map_err(|_| Code::BAD_REQUEST)?;
+        if snowflake(&input.guild_id) != Some(readback.guild) {
+            return Err(Code::BAD_REQUEST);
+        }
+        let id = readback
+            .identities
+            .get()
+            .and_then(|identities| identities.slash_id(readback.guild, "music"))
+            .ok_or(Code::NOT_FOUND)?;
+        return Ok(Json(json!({"music": id.to_string()})).into_response());
+    }
+    if path == REQUESTERS {
+        let input: Requesters = serde_json::from_slice(bytes).map_err(|_| Code::BAD_REQUEST)?;
+        if snowflake(&input.guild_id) != Some(readback.guild)
+            || input.user_ids.len() > 6
+            || input.user_ids.iter().any(|id| snowflake(id).is_none())
+            || !(1..=now.saturating_add(1_000) as i64).contains(&input.opened_ms)
+        {
+            return Err(Code::BAD_REQUEST);
+        }
+        let visible = music_member::visible_requesters(
+            pool.ok_or(Code::SERVICE_UNAVAILABLE)?,
+            &input.guild_id,
+            &input.user_ids,
+            input.opened_ms,
+        )
+        .await
+        .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+        return Ok(Json(visible).into_response());
     }
     if path == FAVORITE {
         let input: Favorite = serde_json::from_slice(bytes).map_err(|_| Code::BAD_REQUEST)?;
@@ -530,6 +587,47 @@ mod tests {
         db.close().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn command_callback_names_the_published_music_command() {
+        let key = rand::random();
+        let reader = Arc::new(Readback::new(100, key, Arc::default()));
+        let app = router(
+            Some(Arc::clone(&reader)),
+            Arc::new(RwLock::new(GatewayState::Connected)),
+            None,
+        );
+        let ask = |guild, nonce| {
+            let body = json!({"guild_id": guild}).to_string();
+            app.clone()
+                .oneshot(fixture::signed(COMMAND, body, &key, nonce))
+        };
+        let status = |response: Response| response.status();
+        assert_eq!(
+            status(ask("100", rand::random()).await.unwrap()),
+            StatusCode::NOT_FOUND
+        );
+        let mut music = two_bot_discord::publish_commands(&[two_bot_core::CommandDefinition::new(
+            "music",
+            "Play music",
+        )])
+        .remove(0);
+        music.id = Some(Id::new(9001));
+        music.application_id = Some(Id::new(7));
+        music.guild_id = Some(Id::new(100));
+        let identities = CommandIdentities::default();
+        identities.replace_guild(7, 100, &[music]).unwrap();
+        reader.set_identities(identities);
+        let found = ask("100", rand::random()).await.unwrap();
+        assert_eq!(
+            fixture::json_response(found).await,
+            json!({"music": "9001"})
+        );
+        assert_eq!(
+            status(ask("101", rand::random()).await.unwrap()),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
     #[test]
     fn callback_authentication_binds_direction_body_and_nonce() {
         let key = rand::random();
@@ -624,6 +722,42 @@ mod tests {
             *version
         );
         assert_eq!(status(stale).await, StatusCode::CONFLICT);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn signed_requester_display_checks_pending_and_fulfilled_erasure() {
+        use two_bot_cutover::{
+            deletion_intake::request_member_deletion, retention::fulfill_user_deletion,
+        };
+
+        let Some(db) = fixture::database().await else {
+            return;
+        };
+        let pool = db.pool();
+        let guild = "100000000000000001";
+        let member = "200000000000000001";
+        let other = "200000000000000002";
+        let key = rand::random();
+        let reader = Readback::new(guild.parse().unwrap(), key, Arc::default());
+        let app = router(
+            Some(Arc::new(reader)),
+            Arc::new(RwLock::new(GatewayState::Connected)),
+            Some(pool.clone()),
+        );
+        let body = json!({"guild_id":guild,"user_ids":[member,other],"opened_ms":UNIX_EPOCH.elapsed().unwrap().as_millis()}).to_string();
+        let visible = || async {
+            let req = fixture::signed(REQUESTERS, body.clone(), &key, rand::random());
+            fixture::json_response(app.clone().oneshot(req).await.unwrap()).await
+        };
+        assert_eq!(visible().await, json!([member, other]));
+        let request_id = request_member_deletion(pool, guild, member, "300")
+            .await
+            .unwrap()
+            .request_id;
+        assert_eq!(visible().await, json!([other]));
+        fulfill_user_deletion(pool, &request_id).await.unwrap();
+        assert_eq!(visible().await, json!([other]));
         db.close().await.unwrap();
     }
 

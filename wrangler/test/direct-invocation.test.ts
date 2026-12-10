@@ -34,7 +34,6 @@ const REFUSALS = {
   "check-readyz.mjs": "Readiness gate failed: expected the bot's component breakdown, never an ownership refusal\n",
   "ownership-control.mjs": "Ownership control failed; stop and report without substituting credentials\n",
   "production-ownership-control.mjs": "PRODUCTION_WORKER_URL is not a valid URL; stop before deployment\n",
-  "staging-ownership-status.mjs": "Ownership status is not configured; stop without substituting credentials\n",
 };
 
 for (const [file, refusal] of Object.entries(REFUSALS)) {

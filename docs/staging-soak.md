@@ -57,16 +57,15 @@ creates a duplicate activation/data/fixture tree.
 
 ### Bounded event-read evidence contract
 
-The existing [processed-event collector](evidence-route.md) strictly parses
-psql CSV and rejects malformed quoting, impossible UTC instants and rows outside
-its inclusive SQL `BETWEEN` window before writing any artifact or step summary.
-That check includes the 61st returned truncation witness; the artifact validator
-also checks real, ordered window bounds (at most 15 minutes) and every kept row.
-Rows retain SQL ID order, not chronological order. Zero rows are a valid read,
-not proof of zero loss; more than 60 rows retains `truncated: true` and UNKNOWN
-coverage. The offline acceptance matrix is
-`scripts/test_staging_events_read_acceptance.py`. Passing it proves this bounded
-contract only: it neither authorizes a new live read nor closes the four-family,
+The retired `staging-events-read` collector strictly parsed psql CSV, rejected
+malformed quoting, impossible UTC instants and rows outside its inclusive SQL
+`BETWEEN` window, and counted the 61st returned row as a truncation witness.
+That workflow and its offline tests are gone, so none of those checks is
+exercised today. What remains is `scripts/sanitize_evidence_rows.py` and its
+tests, which convert operator-pasted rows into the sanitized shape in
+[evidence-route.md](evidence-route.md). Zero rows are a valid read, not proof
+of zero loss; `truncated: true` reads as UNKNOWN coverage. Passing the
+sanitizer tests neither authorizes a new live read nor closes the four-family,
 ACTIVE-hour or one-minute-sample evidence gaps above.
 
 ## Deployment interruption and recovery gap
@@ -90,7 +89,8 @@ Secrets are GitHub Actions secrets on the repo and Worker secrets per
 environment. Names only — values never go in cards, logs, or PRs:
 
 - `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` — `staging` Environment
-  secrets (no repository-scope copies), used by `deploy-staging.yml`.
+  secrets (no repository-scope copies), used by `deploy-preview.yml` and
+  `deploy-preview-cleanup.yml`.
 - `DISCORD_TOKEN` — Worker secret (staged with `wrangler versions secret put
   --env staging DISCORD_TOKEN --message <sha>`, then `wrangler versions deploy --env staging`),
   the staging bot token.
@@ -119,15 +119,18 @@ in `docs/production-deploy.md`).
 
 ## Bounded staging use
 
-The [no-always-on staging rule](staging-rollout-gate.md#no-always-on-staging-rule-and-activation-hold)
-applies to the soak too. Reserve a finite pipeline-owned use window covering
-startup, every required ACTIVE hour and cleanup. Independently verify the exact
-SHA/environment and readiness before starting qualification. Keep native runtime
-expiry as the runner-loss backstop; release on success, failure and cancellation.
-Inventory DO alarms, Containers, database compute/suspend and shared consumers;
-a stopped bot alone is not zero idle cost. Policy activation is by merge through the
-[roll-forward bootstrap](staging-rollout-gate.md#first-activation-roll-forward-bootstrap);
-this does not record activation or satisfy any unverified precondition above.
+The no-always-on staging rule applies to the soak too. Reserve a finite
+pipeline-owned use window covering startup, every required ACTIVE hour and
+cleanup. Independently verify the exact SHA/environment and readiness before
+starting qualification. Keep native runtime expiry as the runner-loss
+backstop; release on success, failure and cancellation. Inventory DO alarms,
+Containers, database compute/suspend and shared consumers; a stopped bot
+alone is not zero idle cost. Policy activation is by merge through the
+roll-forward bootstrap; this does not record activation or satisfy any
+unverified precondition above. (The doc that previously defined the
+no-always-on rule and roll-forward bootstrap, `staging-rollout-gate.md`,
+described the now-removed `deploy-staging.yml` and is deleted; this still
+needs a new owning reference.)
 
 **No long-use grant means no start.** The original 40-minute automatic-promotion
 holder does not authorize four-hour B2 use. Before any separately authorized

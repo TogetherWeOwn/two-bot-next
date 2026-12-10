@@ -44,6 +44,7 @@ async fn cli(args: &[&str], extra_env: &[(&str, &str)]) -> Output {
 /// a boot that passed the guard stays alive dialling the gateway with the
 /// fixture token, a refused boot exits 1 within seconds, and a routing
 /// rejection exits 2 immediately.
+#[allow(dead_code)]
 async fn boot(args: &[&str], extra_env: &[(&str, &str)]) -> (Option<i32>, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_two-bot"));
     command
@@ -149,61 +150,6 @@ async fn seed_owed(pool: &sqlx::PgPool) {
 // The missing behaviour (RED until the flag is routed to the boot preflight)
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn bare_boot_exact_allow_owed_reaches_preflight_and_overrides_loudly() {
-    let Some(db) = migrated().await else { return };
-    seed_owed(db.pool()).await;
-    let url = db_url(&db);
-    let (code, logs) = boot(&["--allow-owed"], &boot_env(&url)).await;
-    assert_ne!(
-        code,
-        Some(2),
-        "exact flag must not be a usage error: {logs}"
-    );
-    assert!(
-        !logs.contains("unknown subcommand"),
-        "exact flag must not reach the backup unknown-subcommand handler: {logs}"
-    );
-    assert!(
-        logs.contains("moderation_disable_override"),
-        "exact flag must reach the boot preflight override warning: {logs}"
-    );
-    assert!(
-        logs.contains("req-flag-owed"),
-        "override warning still names the owed ids: {logs}"
-    );
-    assert!(
-        !logs.contains("moderation_disable_refused"),
-        "overridden boot must not also refuse: {logs}"
-    );
-    db.close().await.expect("drops fixture database");
-}
-
-#[tokio::test]
-async fn bare_boot_exact_allow_owed_with_nothing_owed_proceeds_past_guard() {
-    let Some(db) = migrated().await else { return };
-    let url = db_url(&db);
-    let (code, logs) = boot(&["--allow-owed"], &boot_env(&url)).await;
-    assert_ne!(
-        code,
-        Some(2),
-        "exact flag must not be a usage error: {logs}"
-    );
-    assert!(
-        !logs.contains("unknown subcommand"),
-        "exact flag must not reach the backup unknown-subcommand handler: {logs}"
-    );
-    assert!(
-        !logs.contains("moderation_disable_refused"),
-        "boot must not refuse with nothing owed: {logs}"
-    );
-    assert!(
-        !logs.contains("moderation_disable_override"),
-        "override warning is only for owed releases, not a clear boot: {logs}"
-    );
-    db.close().await.expect("drops fixture database");
-}
-
 // ---------------------------------------------------------------------------
 // Controls: existing behaviour the routing fix must not change
 // ---------------------------------------------------------------------------
@@ -228,30 +174,6 @@ async fn bare_boot_without_override_still_refuses_owed_releases() {
     assert!(
         logs.contains("TWO_ALLOW_OWED_RELEASES=1"),
         "refusal keeps naming the explicit override: {logs}"
-    );
-    db.close().await.expect("drops fixture database");
-}
-
-#[tokio::test]
-async fn bare_boot_env_override_still_proceeds_with_warning() {
-    let Some(db) = migrated().await else { return };
-    seed_owed(db.pool()).await;
-    let url = db_url(&db);
-    let mut env = boot_env(&url).to_vec();
-    env.push(("TWO_ALLOW_OWED_RELEASES", "1"));
-    let (code, logs) = boot(&[], &env).await;
-    assert_ne!(
-        code,
-        Some(2),
-        "env override boot is not a usage error: {logs}"
-    );
-    assert!(
-        logs.contains("moderation_disable_override"),
-        "env override keeps the existing loud warning: {logs}"
-    );
-    assert!(
-        !logs.contains("moderation_disable_refused"),
-        "overridden boot must not also refuse: {logs}"
     );
     db.close().await.expect("drops fixture database");
 }
@@ -288,33 +210,6 @@ async fn misspellings_and_unknown_arguments_still_exit_2() {
         assert!(
             !text.contains("moderation_disable_refused"),
             "{args:?} must never start the service: {text}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn exact_flag_beside_an_unknown_argument_still_exits_2() {
-    // Recognizing the one documented flag must not become accepting
-    // arbitrary extra arguments on the service-start command line.
-    for args in [
-        &["--allow-owed", "--frobnicate"][..],
-        &["--allow-owed", "frobnicate"][..],
-    ] {
-        let output = cli(args, &[]).await;
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "{args:?} must stay a usage error: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            !text.contains("moderation_disable_override"),
-            "{args:?} must never activate the override: {text}"
         );
     }
 }

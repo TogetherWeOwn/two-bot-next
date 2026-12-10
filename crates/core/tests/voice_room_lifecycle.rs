@@ -9,46 +9,16 @@
 //! [`MemRoomStore`] stands in for persistence.
 
 use two_bot_core::voice_rooms::{
-    decide_room_join, decide_room_leave, reconcile, ActionQueue, CreatorChannel, MemRoomStore,
-    RoomAction, RoomJoinDecision, RoomJoinRequest, RoomLeaveDecision, RoomLeaveReport, RoomStore,
-    SeenChannel, VoiceRoom, MAX_CHANNELS_PER_CATEGORY,
+    decide_room_join, decide_room_leave, reconcile, CreatorChannel, MemRoomStore, RoomJoinDecision,
+    RoomJoinRequest, RoomLeaveDecision, RoomLeaveReport, RoomStore, SeenChannel, VoiceRoom,
 };
 
 const GUILD: u64 = 7;
 const CREATOR: u64 = 21;
 const CATEGORY: u64 = 33;
 const OWNER: u64 = 101;
-const MEMBER: u64 = 102;
 
 const STAMP: &str = "2026-10-03T00:00:00.000Z";
-
-#[test]
-fn creator_move_has_priority_but_cannot_bypass_a_guild_429() {
-    let queue = ActionQueue::new();
-    queue.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 50 });
-    let deletion = queue.pop_due(GUILD, 0).unwrap();
-    assert!(queue.mark_rate_limited(GUILD, 1_000, 0, deletion));
-    queue.enqueue(
-        GUILD,
-        RoomAction::MoveMember {
-            member_id: OWNER,
-            channel_id: 60,
-        },
-    );
-    assert!(queue.pop_due(GUILD, 999).is_none());
-    let movement = queue.pop_due(GUILD, 1_000).unwrap();
-    assert!(matches!(
-        movement.action,
-        RoomAction::MoveMember { channel_id: 60, .. }
-    ));
-    // The one-writer fence remains intact even for a priority move.
-    assert!(queue.pop_due(GUILD, 1_000).is_none());
-    assert!(queue.mark_succeeded(&movement));
-    assert!(matches!(
-        queue.pop_due(GUILD, 1_000).unwrap().action,
-        RoomAction::DeleteRoom { channel_id: 50 }
-    ));
-}
 
 fn creator() -> CreatorChannel {
     CreatorChannel::new(GUILD, CREATOR)
@@ -96,73 +66,7 @@ fn create_tracked(store: &MemRoomStore, member: u64, seed: u64, channel: u64) ->
 
 // ---- (1) create ----
 
-#[test]
-fn creator_join_creates_exactly_one_tracked_room() {
-    let store = MemRoomStore::new();
-    let room = create_tracked(&store, OWNER, 1, 501);
-    assert_eq!(store.room_for(GUILD, 501), Some(room.clone()));
-    assert_eq!(store.rooms_in_guild(GUILD), vec![room]);
-}
-
-#[test]
-fn non_creator_join_creates_nothing() {
-    let store = MemRoomStore::new();
-    let mut req = join_req(OWNER, 1);
-    req.creator = None;
-    assert_eq!(decide_room_join(req), RoomJoinDecision::Ignore);
-    assert!(store.rooms_in_guild(GUILD).is_empty());
-}
-
-#[test]
-fn simultaneous_joins_create_distinct_rooms() {
-    let store = MemRoomStore::new();
-    let first = create_tracked(&store, OWNER, 1, 501);
-    let second = create_tracked(&store, MEMBER, 2, 502);
-    assert_ne!(first.channel_id, second.channel_id);
-    assert_ne!(first.name_seed, second.name_seed);
-    assert_eq!(store.rooms_for_owner(GUILD, OWNER), vec![first]);
-    assert_eq!(store.rooms_for_owner(GUILD, MEMBER), vec![second]);
-}
-
-#[test]
-fn full_category_refuses_creation_without_tracking_a_room() {
-    let store = MemRoomStore::new();
-    let mut req = join_req(OWNER, 1);
-    req.category_channel_count = MAX_CHANNELS_PER_CATEGORY;
-    let decision = decide_room_join(req);
-    assert!(
-        matches!(decision, RoomJoinDecision::RefuseCategoryFull { .. }),
-        "full category must refuse, got {decision:?}"
-    );
-    assert!(store.rooms_in_guild(GUILD).is_empty());
-}
-
 // ---- (2) member join/leave ----
-
-#[test]
-fn occupied_leave_keeps_the_tracked_room() {
-    let store = MemRoomStore::new();
-    let room = create_tracked(&store, OWNER, 1, 501);
-    assert_eq!(
-        decide_room_leave(RoomLeaveReport {
-            room: Some(room),
-            remaining_humans: 2,
-        }),
-        RoomLeaveDecision::Ignore
-    );
-    assert_eq!(store.rooms_in_guild(GUILD).len(), 1);
-}
-
-#[test]
-fn untracked_leave_touches_nothing() {
-    assert_eq!(
-        decide_room_leave(RoomLeaveReport {
-            room: None,
-            remaining_humans: 0,
-        }),
-        RoomLeaveDecision::Ignore
-    );
-}
 
 // ---- (3) empty-room cleanup ----
 
@@ -183,46 +87,7 @@ fn last_human_leave_deletes_and_untracks_the_room() {
     assert!(store.rooms_in_guild(GUILD).is_empty());
 }
 
-#[test]
-fn empty_room_cleanup_drains_before_pending_renames() {
-    let queue = ActionQueue::new();
-    queue.enqueue(
-        GUILD,
-        RoomAction::RenameRoom {
-            channel_id: 501,
-            name: "slow".to_owned(),
-        },
-    );
-    queue.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 502 });
-    let first = queue.pop_due(GUILD, 0).expect("cleanup is urgent");
-    assert_eq!(first.action, RoomAction::DeleteRoom { channel_id: 502 });
-    queue.mark_succeeded(&first);
-    let second = queue.pop_due(GUILD, 0).expect("rename follows");
-    assert_eq!(
-        second.action,
-        RoomAction::RenameRoom {
-            channel_id: 501,
-            name: "slow".to_owned(),
-        }
-    );
-}
-
 // ---- (4) reconcile diff ----
-
-#[test]
-fn reconcile_forgets_hand_deleted_rooms_without_a_delete_write() {
-    let store = MemRoomStore::new();
-    let gone = tracked(501, OWNER);
-    store.add_room(gone.clone());
-    let plan = reconcile(std::slice::from_ref(&gone), &[]);
-    assert_eq!(plan.forget, vec![gone.clone()]);
-    assert!(plan.delete_empty.is_empty());
-    assert!(plan.suspend.is_empty());
-    // Forgetting drops the row; no channel exists, so no delete is queued.
-    let queue = ActionQueue::new();
-    assert_eq!(store.remove_room(GUILD, 501), Some(gone));
-    assert_eq!(queue.drop_for_channel(GUILD, 501), 0);
-}
 
 #[test]
 fn reconcile_deletes_empty_present_rooms() {

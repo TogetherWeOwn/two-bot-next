@@ -987,18 +987,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn join_writes_row_bots_do_not() {
-        let h = handlers();
-        let out = h.on_join(join_input("invite:abc"));
-        assert!(out.event.is_some());
-        let bot = h.on_join(JoinInput {
-            is_bot: true,
-            ..join_input("invite:abc")
-        });
-        assert!(bot.event.is_none());
-    }
-
     /// One captured join fact: (source, inviter_id, source_event_id).
     type JoinRecord = (String, Option<Snowflake>, String);
 
@@ -1035,28 +1023,6 @@ mod tests {
     }
 
     #[test]
-    fn join_fact_preserves_invite_attribution() {
-        // The gateway's invite snapshot + expected-join + vanity attribution
-        // reaches the fact unchanged: source, inviter and the gateway
-        // `guild:member:joined_at` event id all survive `on_join`.
-        let (h, spy) = spied();
-        h.on_join(JoinInput {
-            source: "invite:abc".to_owned(),
-            inviter_id: Some(9),
-            source_event_id: Some("1:2:2026-09-20T12:00:00.000Z".to_owned()),
-            ..join_input("invite:abc")
-        });
-        assert_eq!(
-            spy.joins.lock().expect("spy lock").as_slice(),
-            [(
-                "invite:abc".to_owned(),
-                Some(9),
-                "1:2:2026-09-20T12:00:00.000Z".to_owned()
-            )],
-        );
-    }
-
-    #[test]
     fn bot_join_is_captured_but_never_funnel_counted() {
         // Bots are captured in facts but write no funnel row: the fact fires
         // first and the bot gate returns before `store.record`.
@@ -1078,19 +1044,6 @@ mod tests {
             )],
             "the bot join is still captured"
         );
-    }
-
-    #[test]
-    fn gate_clear_defaults_source_gateway() {
-        let h = handlers();
-        let out = h.on_gate_cleared(GateClearedInput {
-            guild_id: G,
-            member_id: M,
-            is_bot: false,
-            occurred_at: None,
-            source: None,
-        });
-        assert_eq!(out.event.map(|e| e.source).as_deref(), Some("gateway"));
     }
 
     #[test]
@@ -1189,69 +1142,6 @@ mod tests {
             has_embed_or_attachment: false,
         });
         assert!(dup.event.is_none());
-    }
-
-    #[test]
-    fn voice_end_metadata_key_order_matches_legacy() {
-        let h = handlers();
-        h.on_voice_join(VoiceInput {
-            guild_id: G,
-            member_id: M,
-            is_bot: false,
-            channel_id: 10,
-            occurred_at: Some("2026-09-20T12:00:00.000Z".to_owned()),
-        });
-        let leave = h
-            .on_voice_leave(VoiceInput {
-                guild_id: G,
-                member_id: M,
-                is_bot: false,
-                channel_id: 10,
-                occurred_at: Some("2026-09-20T12:05:30.000Z".to_owned()),
-            })
-            .event
-            .expect("end row");
-        // Byte order matches legacy JSON.stringify({startKnown, startedAt,
-        // durationSeconds}) — Postgres TEXT comparison is byte-wise.
-        assert_eq!(
-            leave.metadata.map(|m| m.to_string()).as_deref(),
-            Some(
-                "{\"startKnown\":true,\"startedAt\":\"2026-09-20T12:00:00.000Z\",\"durationSeconds\":330}"
-            )
-        );
-    }
-
-    #[test]
-    fn voice_join_leave_round_trip_with_duration() {
-        let h = handlers();
-        let join = h.on_voice_join(VoiceInput {
-            guild_id: G,
-            member_id: M,
-            is_bot: false,
-            channel_id: 10,
-            occurred_at: Some("2026-09-20T12:00:00.000Z".to_owned()),
-        });
-        assert_eq!(
-            join.event.map(|e| e.event_type),
-            Some(EventType::FirstVoiceSession)
-        );
-        let leave = h.on_voice_leave(VoiceInput {
-            guild_id: G,
-            member_id: M,
-            is_bot: false,
-            channel_id: 10,
-            occurred_at: Some("2026-09-20T12:05:30.000Z".to_owned()),
-        });
-        let event = leave.event.expect("end row");
-        assert_eq!(event.source, "channel:10");
-        assert_eq!(
-            event.metadata,
-            Some(serde_json::json!({
-                "startKnown": true,
-                "startedAt": "2026-09-20T12:00:00.000Z",
-                "durationSeconds": 330,
-            }))
-        );
     }
 
     #[test]

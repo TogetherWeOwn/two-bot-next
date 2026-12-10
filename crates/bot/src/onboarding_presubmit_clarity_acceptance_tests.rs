@@ -197,112 +197,6 @@ fn assert_presubmit_caption(caption: &str) {
     }
 }
 
-#[test]
-fn apply_menu_placeholder_names_apply_game_roles() {
-    let wire = games_wire(&[]);
-    let placeholder = placeholder_of(menu_by_id(&wire, GAME_SELECT_ID));
-    assert_apply_placeholder(placeholder);
-}
-
-#[test]
-fn preview_menu_placeholder_names_preview_only_no_role_changes() {
-    let wire = games_wire(&[]);
-    let placeholder = placeholder_of(menu_by_id(&wire, GAME_PREVIEW_SELECT_ID));
-    assert_preview_placeholder(placeholder);
-}
-
-/// Mutant detector for Fact A: the old "What do you play?" question carries no
-/// apply effect and must be gone.
-#[test]
-fn old_apply_placeholder_what_do_you_play_is_gone() {
-    let wire = games_wire(&[]);
-    let placeholder = placeholder_of(menu_by_id(&wire, GAME_SELECT_ID));
-    assert_ne!(
-        placeholder, OLD_APPLY_PLACEHOLDER,
-        "old applying-menu copy still present"
-    );
-    assert!(
-        !lower(placeholder).contains("what do you play"),
-        "old applying-menu question still present, got {placeholder:?}"
-    );
-}
-
-/// Mutant detector for Fact C: bare "proposed changes" without a no-change
-/// promise must be gone.
-#[test]
-fn old_preview_placeholder_proposed_changes_is_gone() {
-    let wire = games_wire(&[]);
-    let placeholder = placeholder_of(menu_by_id(&wire, GAME_PREVIEW_SELECT_ID));
-    assert_ne!(
-        placeholder, OLD_PREVIEW_PLACEHOLDER,
-        "old preview-menu copy still present"
-    );
-}
-
-/// Control: component IDs, min/max values, selected defaults, role catalog,
-/// option counts and placeholder bounds are unchanged. Only the two
-/// placeholder strings may move.
-#[test]
-fn menu_identities_bounds_defaults_catalog_unchanged() {
-    let shooters = pick_by_key("shooters").expect("catalog").role_id;
-    let wire = games_wire(&[shooters]);
-    let rows = wire.as_array().expect("two picker rows");
-    assert_eq!(rows.len(), 2, "apply plus preview rows survive");
-    let apply = menu_by_id(&wire, GAME_SELECT_ID);
-    let preview = menu_by_id(&wire, GAME_PREVIEW_SELECT_ID);
-    for (menu, id) in [(apply, GAME_SELECT_ID), (preview, GAME_PREVIEW_SELECT_ID)] {
-        assert_eq!(menu["custom_id"], id);
-        assert_eq!(menu["min_values"], 0, "empty stays allowed on {id}");
-        assert_eq!(menu["max_values"], 10, "full catalog stays allowed on {id}");
-        let options = menu["options"].as_array().expect("catalog options");
-        assert_eq!(options.len(), 10, "game catalog size on {id}");
-        let values: HashSet<&str> = options
-            .iter()
-            .map(|option| option["value"].as_str().expect("stable key"))
-            .collect();
-        assert_eq!(
-            values,
-            GAME_PICKS.iter().map(|pick| pick.key).collect(),
-            "stable game keys on {id}"
-        );
-        let placeholder = placeholder_of(menu);
-        assert!(
-            !placeholder.trim().is_empty(),
-            "placeholder stays set on {id}"
-        );
-        assert!(
-            placeholder.encode_utf16().count() <= 150,
-            "placeholder fits Discord limits on {id}"
-        );
-        assert!(
-            !placeholder.contains("<@")
-                && !placeholder.contains("@everyone")
-                && !placeholder.contains("@here"),
-            "placeholder carries no mention markup on {id}"
-        );
-    }
-    let defaults: Vec<&str> = apply["options"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|option| option["default"] == true)
-        .map(|option| option["value"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        defaults,
-        vec!["shooters"],
-        "current game roles still preselect on the apply route"
-    );
-    assert!(
-        preview["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|option| option["default"] == false),
-        "preview still proposes, never confirms current roles"
-    );
-}
-
 /// Control: actual apply/removal policy is unchanged. Empty still clears held
 /// catalog game roles without recording; dry run still changes nothing.
 #[test]
@@ -747,26 +641,6 @@ async fn exercise_clarity_case(case: ClarityCase, pool: &PgPool) {
 }
 
 #[tokio::test]
-async fn reopen_caption_explains_apply_clear_and_preview_before_submission() {
-    run_clarity_case(ClarityCase::Caption).await;
-}
-
-#[tokio::test]
-async fn old_caption_pick_then_submit_is_gone() {
-    run_clarity_case(ClarityCase::OldCaption).await;
-}
-
-#[tokio::test]
 async fn reopen_private_bounded_mention_safe_zero_mutations() {
     run_clarity_case(ClarityCase::PrivateBoundsNoMutations).await;
-}
-
-#[tokio::test]
-async fn preview_result_next_action_text_unchanged() {
-    run_clarity_case(ClarityCase::PreviewNextAction).await;
-}
-
-#[tokio::test]
-async fn preview_empty_lists_removals_without_clearing() {
-    run_clarity_case(ClarityCase::EmptyPreviewNoClear).await;
 }

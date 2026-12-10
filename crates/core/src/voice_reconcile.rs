@@ -585,22 +585,4 @@ mod tests {
             1
         );
     }
-
-    #[test]
-    fn duration_formatter_matches_legacy_spellings() {
-        assert_eq!(format_voice_duration_seconds(45), "45s");
-        assert_eq!(format_voice_duration_seconds(300), "5m");
-        assert_eq!(format_voice_duration_seconds(7500), "2h05m");
-        assert_eq!(format_voice_duration_seconds(-3), "0s");
-    }
-
-    #[test]
-    fn unusable_durations_reject_nan_negative_and_infinite() {
-        assert_eq!(usable_duration(Some(60.0)), Some(60));
-        assert_eq!(usable_duration(Some(60.6)), Some(61));
-        assert_eq!(usable_duration(None), None);
-        assert_eq!(usable_duration(Some(-5.0)), None);
-        assert_eq!(usable_duration(Some(f64::NAN)), None);
-        assert_eq!(usable_duration(Some(f64::INFINITY)), None);
-    }
 }

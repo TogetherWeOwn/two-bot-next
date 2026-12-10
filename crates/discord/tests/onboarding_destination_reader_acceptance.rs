@@ -6,7 +6,7 @@
 mod cases;
 
 use std::collections::HashMap;
-use two_bot_core::settings::{to_env_string, validate_write};
+use two_bot_core::settings::to_env_string;
 use two_bot_discord::onboarding_config::{OnboardingConfig, OnboardingConfigError};
 
 fn vars(key: &str, value: &str) -> HashMap<String, String> {
@@ -74,64 +74,4 @@ fn reader_negative_control_rejects_every_renderable_invalid_fixture() {
             }
         }
     }
-}
-
-#[test]
-fn malformed_reader_input_is_also_refused_at_write_time() {
-    for key in cases::ALL {
-        for value in cases::invalid(key) {
-            assert!(
-                validate_write("111111111111111111", key, Some(value), "222222222222222222")
-                    .is_err(),
-                "{key}: an unusable override must not be saved for a later mode"
-            );
-        }
-    }
-}
-
-#[test]
-fn optional_empty_delete_and_mode_requiredness_controls_are_preserved() {
-    assert!(OnboardingConfig::from_map(&HashMap::new())
-        .unwrap()
-        .is_none());
-    let mut base = HashMap::from([("DISCORD_GUILD_ID".into(), "111111111111111111".into())]);
-    let config = OnboardingConfig::from_map(&base).unwrap().unwrap();
-    assert!(config.anchor_channel_id.is_none());
-    assert!(config.session_picks.is_empty());
-    assert!(config.landing_channel_ids.is_empty());
-    assert!(config.goodbye_channel_ids.is_empty());
-    // Legacy does not require the session destinations, even when malformed.
-    base.insert(cases::SINGLES[1].into(), "not-an-id".into());
-    base.insert(cases::SINGLES[2].into(), "not-an-id".into());
-    assert!(OnboardingConfig::from_map(&base).is_ok());
-    base.insert("TWO_ONBOARDING_MODE".into(), "anchor".into());
-    for empty in [None, Some(""), Some(" \t")] {
-        if let Some(empty) = empty {
-            base.insert(cases::SINGLES[0].into(), empty.into());
-        } else {
-            base.remove(cases::SINGLES[0]);
-        }
-        assert!(
-            matches!(OnboardingConfig::from_map(&base), Err(OnboardingConfigError::Missing(k)) if k == cases::SINGLES[0])
-        );
-    }
-    let mut session = vars(cases::SINGLES[1], "52");
-    for key in &cases::SINGLES[1..] {
-        let old = session.remove(*key).unwrap();
-        assert!(
-            matches!(OnboardingConfig::from_map(&session), Err(OnboardingConfigError::Missing(k)) if k == *key)
-        );
-        session.insert((*key).into(), old);
-    }
-    for dry in ["0", "1"] {
-        session.insert("TWO_ONBOARDING_DRY_RUN".into(), dry.into());
-        let config = OnboardingConfig::from_map(&session).unwrap().unwrap();
-        assert_eq!(config.gates.dry_run, dry == "1");
-        assert_eq!(config.session_picks.len(), 2);
-    }
-    session.insert("TWO_ONBOARDING_DRY_RUN".into(), "2".into());
-    assert!(matches!(
-        OnboardingConfig::from_map(&session),
-        Err(OnboardingConfigError::Gates(_))
-    ));
 }

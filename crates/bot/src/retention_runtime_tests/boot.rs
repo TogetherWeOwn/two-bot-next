@@ -23,6 +23,8 @@ fn boot_registers_safe_modes_and_parks_invalid_disabled_or_missing_database() {
         return;
     };
     two_bot_testsupport::guard_database_url(&url).expect("guard bootstrap before child process");
+    // Each child owns its database and listener, so all modes run at once.
+    let mut children = Vec::new();
     for mode in [
         "missing",
         "dry-run",
@@ -49,15 +51,39 @@ fn boot_registers_safe_modes_and_parks_invalid_disabled_or_missing_database() {
         if setting != "missing" {
             command.env(crate::retention_jobs::MODE_SETTING, setting);
         }
-        let output = command.output().expect("run isolated retention boot probe");
+        let child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run isolated retention boot probe");
+        children.push((mode, child));
+    }
+    // Reap every child before asserting so a failure cannot orphan the rest.
+    let outputs: Vec<_> = children
+        .into_iter()
+        .map(|(mode, child)| {
+            let output = child
+                .wait_with_output()
+                .expect("run isolated retention boot probe");
+            (mode, output)
+        })
+        .collect();
+    for (mode, output) in outputs {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
-            "boot mode {mode} failed:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            "boot mode {mode} failed:\n{stdout}\n{stderr}"
         );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"));
-        assert!(String::from_utf8_lossy(&output.stderr).contains("retention boot probe completed"));
+        assert!(
+            stdout.contains("running 1 test"),
+            "boot mode {mode}: {stdout}"
+        );
+        assert!(
+            stderr.contains("retention boot probe completed"),
+            "boot mode {mode}: {stderr}"
+        );
     }
 }
 

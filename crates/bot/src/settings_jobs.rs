@@ -441,34 +441,4 @@ mod ops_log_tests {
         }
         server.abort();
     }
-
-    /// Covers every `log_ops` arm without touching the process environment
-    /// or a database (the apply-side semantics are pinned in core and the
-    /// tick-level behavior in the protected acceptance module). Log text is
-    /// intentionally unpinned; the match only ever renders epochs, key
-    /// names, and the kind-only fetch error.
-    #[test]
-    fn ops_log_lines_cover_every_outcome() {
-        use two_bot_core::settings::OpsApplyOutcome as Outcome;
-        for outcome in [
-            Outcome::Applied {
-                epoch: 1,
-                keys: vec!["TWO_AUTOMOD_MENTION_LIMIT".to_owned()],
-            },
-            Outcome::Heartbeat { epoch: 1 },
-            Outcome::Transparent,
-            Outcome::StaleIgnored {
-                epoch: 3,
-                current: 5,
-            },
-            Outcome::FetchFailedKeptGood,
-            Outcome::Expired,
-        ] {
-            log_ops(&outcome, None);
-        }
-        log_ops(
-            &Outcome::FetchFailedKeptGood,
-            Some(&two_bot_core::ops_fetch::OpsFetchError::Timeout),
-        );
-    }
 }

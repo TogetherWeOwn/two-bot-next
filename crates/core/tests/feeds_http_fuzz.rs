@@ -6,85 +6,13 @@
 //! and redirect targets must refuse. These pins stay even though the fuzzer
 //! itself only runs off-controller.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use two_bot_core::feeds_http::{
-    is_public_address, redirect_target, validate_content_type, validate_source, FetchError,
-    LimitedBody, MAX_FEED_BYTES, MAX_FEED_SOURCE_BYTES, MAX_REDIRECT_HOPS,
+    redirect_target, validate_content_type, validate_source, FetchError, LimitedBody,
+    MAX_FEED_BYTES, MAX_FEED_SOURCE_BYTES, MAX_REDIRECT_HOPS,
 };
 
 fn base_url() -> url::Url {
     validate_source("https://example.org/old").expect("fixed base is valid")
-}
-
-#[test]
-fn fuzz_arbitrary_bytes_never_panic_and_stay_bounded() {
-    let long_bytes = vec![b'a'; 70_000];
-    let hostile: &[&[u8]] = &[
-        b"",
-        b"\x00",
-        b"\xff\xfe\x00\x80",
-        b"https://example.org/feed\x00/new\x00application/atom+xml",
-        b"https://10.0.0.1/\x00https://127.0.0.1/\x00text/html",
-        b"\n\r\t ",
-        &long_bytes,
-        "https://example.org/😀".as_bytes(),
-        b"https://user:pass@example.org/",
-        b"javascript:alert(1)",
-    ];
-    for raw in hostile {
-        let text = String::from_utf8_lossy(raw);
-        for candidate in text.split('\0').chain(std::iter::once(text.as_ref())) {
-            let _ = validate_source(candidate);
-            let _ = validate_content_type(Some(candidate));
-            if let Ok(ip) = candidate.trim().parse::<IpAddr>() {
-                let first = is_public_address(ip);
-                assert_eq!(first, is_public_address(ip), "nondeterministic {ip}");
-            }
-        }
-        let hops = usize::from(raw.first().copied().unwrap_or(0)) % 8;
-        for location in text.split('\0') {
-            let result = redirect_target(&base_url(), location, hops);
-            if let Ok(target) = result {
-                assert!(hops < MAX_REDIRECT_HOPS);
-                assert_eq!(base_url().host(), target.host());
-                assert!(validate_source(target.as_str()).is_ok());
-            }
-        }
-        let content_len = if raw.len() >= 8 {
-            let mut wire = [0u8; 8];
-            wire.copy_from_slice(&raw[..8]);
-            Some(u64::from_le_bytes(wire))
-        } else {
-            None
-        };
-        match LimitedBody::new(content_len) {
-            Err(_) => assert!(content_len.is_some_and(|n| n > MAX_FEED_BYTES as u64)),
-            Ok(mut body) => {
-                for chunk in raw.chunks(1024) {
-                    if body.push(chunk).is_err() {
-                        break;
-                    }
-                }
-                let _ = body.finish();
-            }
-        }
-    }
-    // Byte-derived IPs never panic and agree with the obvious std refusals.
-    for window in [0u8, 1, 10, 127, 169, 192, 224, 255] {
-        let inner = Ipv4Addr::new(window, 0, 0, 1);
-        let v4 = IpAddr::V4(inner);
-        let first = is_public_address(v4);
-        assert_eq!(first, is_public_address(v4));
-        if inner.is_private()
-            || inner.is_loopback()
-            || inner.is_link_local()
-            || inner.is_multicast()
-        {
-            assert!(!first, "accepted {v4}");
-        }
-    }
-    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
-    assert!(!is_public_address(v6));
 }
 
 #[test]

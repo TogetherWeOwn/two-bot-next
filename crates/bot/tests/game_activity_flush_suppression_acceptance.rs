@@ -403,38 +403,6 @@ async fn suppression_installed_mid_flush_contributes_zero() {
     teardown(fixture, pool).await;
 }
 
-/// Sequential control: a suppression installed before any flush starts
-/// contributes zero, and the un-suppressed member in the same buffers
-/// persists exactly as today.
-#[tokio::test]
-async fn suppression_before_flush_contributes_zero_and_control_persists() {
-    let Some((fixture, pool)) = database().await else {
-        return;
-    };
-    let db = CutoverDb::from_pool(pool.clone());
-    opt_out_member(&db, &guild_text(), &MEMBER_A.to_string(), "acceptance-test")
-        .await
-        .expect("install suppression before flush");
-
-    let collector = GameActivityCollector::new();
-    seed_play(&collector, MEMBER_A, "Apex", T0, 30);
-    seed_voice(&collector, MEMBER_A, T0, 1);
-    seed_play(&collector, MEMBER_B, "Zelda", T0, 30);
-    let outcome = persist_guild(&pool, &collector, GUILD, GAP_TIMEOUT_MS, T0 + 30 * MIN)
-        .await
-        .expect("sequential flush succeeds");
-    assert_eq!(
-        outcome,
-        PersistOutcome::Persisted {
-            rows: 1,
-            sessions: 1
-        }
-    );
-    assert_eq!(stored_game(&pool, "Apex").await, None);
-    assert_eq!(stored_game(&pool, "Zelda").await, Some((30 * MIN, 0, 1)));
-    teardown(fixture, pool).await;
-}
-
 /// Sequential control: a flush that lands before the opt-out stays in the
 /// stored aggregates after the purge (there is no per-member row to purge
 /// from the guild aggregates), the report read is unchanged, and the

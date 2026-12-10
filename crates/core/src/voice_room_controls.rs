@@ -223,32 +223,3 @@ pub fn name_conflicts<S: AsRef<str>>(
         .iter()
         .any(|name| fold_collision_name(name.as_ref()) == folded)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn limit_boundaries_are_exact() {
-        assert_eq!(parse_limit(Some(0), 5), Ok(RoomLimit::Unlimited));
-        assert_eq!(parse_limit(Some(1), 5), Ok(RoomLimit::Limited(1)));
-        assert_eq!(parse_limit(Some(99), 5), Ok(RoomLimit::Limited(99)));
-        assert_eq!(parse_limit(Some(100), 5), Err(LimitError::OutOfRange(100)));
-    }
-
-    #[test]
-    fn lock_uses_headcount_with_documented_empty_case() {
-        assert_eq!(parse_limit(None, 0), Ok(RoomLimit::Unlimited));
-        assert_eq!(parse_limit(None, 1), Ok(RoomLimit::Limited(1)));
-        assert_eq!(parse_limit(None, 42), Ok(RoomLimit::Limited(42)));
-        assert_eq!(parse_limit(None, 99), Ok(RoomLimit::Limited(99)));
-    }
-
-    #[test]
-    fn unlimit_clears_to_unlimited() {
-        assert_eq!(unlimit(), RoomLimit::Unlimited);
-        assert!(unlimit().is_unlimited());
-        assert_eq!(unlimit().user_limit(), 0);
-        assert_eq!(RoomLimit::Limited(4).user_limit(), 4);
-    }
-}

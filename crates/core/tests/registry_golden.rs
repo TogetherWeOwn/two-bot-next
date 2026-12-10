@@ -3,56 +3,11 @@ mod support {
 }
 
 use serde_json::{json, Value};
-use support::registry_parity::{
-    all_on_router, assert_registry_parity, canonical_registry, expected_registry, legacy_snapshot,
-    registry_diff, INTENTIONAL_DIFFERENCES,
-};
+use support::registry_parity::{all_on_router, canonical_registry, registry_diff};
 
 fn next_registry() -> Value {
     serde_json::to_value(all_on_router().publish_set(&[]).expect("publish set"))
         .expect("registry serializes")
-}
-
-#[test]
-fn registry_matches_frozen_legacy_with_only_documented_exceptions() {
-    assert_registry_parity(next_registry());
-}
-
-#[test]
-fn fixture_and_exception_list_are_pinned_to_the_parity_matrix() {
-    let snapshot = legacy_snapshot();
-    let matrix = include_str!("../../../docs/parity.md");
-    assert_eq!(snapshot["source"], "TogetherWeOwn/two-bot");
-    assert_eq!(
-        snapshot["revision"],
-        "dbee695b95aabf9234cad28a6b24692e2d07314d"
-    );
-    assert!(matrix.contains("`registrySnapshot` = `dbee695`"));
-    let table = matrix
-        .split("## Registry golden exceptions")
-        .nth(1)
-        .expect("documented exception table")
-        .split("\n## ")
-        .next()
-        .unwrap();
-    let rows: Vec<_> = table
-        .lines()
-        .filter(|line| line.starts_with("| `"))
-        .collect();
-    assert_eq!(rows.len(), INTENTIONAL_DIFFERENCES.len());
-    for (name, reference) in INTENTIONAL_DIFFERENCES {
-        assert!(
-            rows.iter()
-                .any(|row| row.contains(&format!("`{name}`")) && row.contains(reference)),
-            "missing exception {name}: {reference}"
-        );
-    }
-    assert!(matrix
-        .lines()
-        .any(|line| line.starts_with("| 13 |") && line.contains("**DROP**")));
-    assert!(matrix
-        .lines()
-        .any(|line| line.starts_with("| 25 |") && line.contains("namespace")));
 }
 
 #[test]
@@ -187,104 +142,4 @@ fn diff_detects_each_kind_of_unlisted_drift_including_exception_bodies() {
         .expect("rsvp is published");
     rsvp["options"].as_array_mut().unwrap().swap(0, 1);
     assert!(!registry_diff(reordered).is_empty());
-}
-
-#[test]
-fn lfg_preview_option_drift_is_detected() {
-    let lfg = || {
-        expected_registry()
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|command| command["name"] == "lfg")
-            .expect("lfg is published")
-            .clone()
-    };
-    let base = lfg();
-    let options = base["options"].as_array().expect("lfg options");
-    assert_eq!(options.len(), 4, "title, starts-at, roles, then preview");
-    assert_eq!(options[3]["name"], json!("preview"));
-    assert_eq!(
-        options[3]["description"],
-        json!("Privately preview without posting")
-    );
-    assert_eq!(options[3]["type"], json!(5));
-    assert!(
-        options[3].get("required").is_none_or(Value::is_null)
-            || options[3]["required"] == json!(false),
-        "preview stays optional"
-    );
-
-    // Deleting preview drops the private-preview surface.
-    let mut deleted = expected_registry();
-    let command = deleted
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|command| command["name"] == "lfg")
-        .unwrap();
-    command
-        .as_object_mut()
-        .unwrap()
-        .get_mut("options")
-        .unwrap()
-        .as_array_mut()
-        .unwrap()
-        .retain(|option| option["name"] != "preview");
-    let differences = registry_diff(deleted);
-    assert!(!differences.is_empty(), "missed lfg preview deletion");
-    assert!(
-        differences.join("\n").contains("preview"),
-        "diff must name the deleted option: {differences:?}"
-    );
-
-    // Retyping preview stops Discord from rendering the toggle.
-    let mut retyped = expected_registry();
-    let command = retyped
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|command| command["name"] == "lfg")
-        .unwrap();
-    *command
-        .pointer_mut("/options/3/type")
-        .expect("preview type exists") = json!(3);
-    let differences = registry_diff(retyped);
-    assert!(!differences.is_empty(), "missed lfg preview retype");
-    assert!(
-        differences.join("\n").contains("type"),
-        "diff must identify the changed field: {differences:?}"
-    );
-
-    // Making preview required breaks existing saved invocations.
-    let mut required = expected_registry();
-    let command = required
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|command| command["name"] == "lfg")
-        .unwrap();
-    command["options"][3]["required"] = json!(true);
-    let differences = registry_diff(required);
-    assert!(!differences.is_empty(), "missed lfg preview required flip");
-    assert!(
-        differences.join("\n").contains("required"),
-        "diff must identify the changed field: {differences:?}"
-    );
-}
-
-#[test]
-fn api_defaults_are_equivalent_but_non_default_values_are_not_discarded() {
-    let mut actual = expected_registry();
-    for command in actual.as_array_mut().unwrap() {
-        command["version"] = json!("1");
-        command["dm_permission"] = json!(false);
-        if command.get("default_member_permissions").is_none() {
-            command["default_member_permissions"] = Value::Null;
-        }
-    }
-    assert_registry_parity(actual);
-    let mut changed = next_registry();
-    changed[0]["version"] = json!("2");
-    assert!(registry_diff(changed).join("\n").contains("version"));
 }

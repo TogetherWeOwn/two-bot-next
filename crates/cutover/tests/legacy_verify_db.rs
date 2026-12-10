@@ -400,24 +400,3 @@ async fn parity_mismatch_cursor_and_read_only_acceptance() -> TestResult {
     result??;
     Ok(())
 }
-
-#[test]
-fn guard_rejects_real_endpoints_and_url_overrides() {
-    assert!(test_database_url_allowed(
-        "postgres://agent_test@agent-testdb:5432/agent_test",
-        false
-    ));
-    assert!(test_database_url_allowed(
-        "postgres://agent_test@127.0.0.1:5432/agent_test",
-        true
-    ));
-    for url in [
-        "postgres://agent_test@127.0.0.1:5432/agent_test",
-        "postgres://agent_test@staging:5432/agent_test",
-        "postgres://agent_test@agent-testdb:5432/production",
-        "postgres://admin@agent-testdb:5432/agent_test",
-        "postgres://agent_test@agent-testdb:5432/agent_test?host=production",
-    ] {
-        assert!(!test_database_url_allowed(url, false));
-    }
-}

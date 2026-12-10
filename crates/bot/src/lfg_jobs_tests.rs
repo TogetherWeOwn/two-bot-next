@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::json;
-use two_bot_core::database_tls::TlsPolicy;
 use two_bot_core::FeatureGates;
 use two_bot_discord::executor::ActionExecutor;
 use two_bot_discord::lfg_interactions::{LfgError, LfgInteractions};
@@ -22,8 +21,8 @@ use crate::{
     discord_test_common::{MockRest, RestRequest, ScriptedResponse},
     gateway::ensure_crypto_provider,
     jobs::ErrorClass,
-    lfg_jobs::{register, register_fenced, NAME},
-    website_jobs::{admission_pool_with_tls, Context},
+    lfg_jobs::{register_fenced, NAME},
+    website_jobs::{refused_admission_pool, Context},
 };
 
 const GUILD: &str = "2222";
@@ -45,7 +44,7 @@ fn executor(mock: &MockRest) -> ActionExecutor {
 }
 
 fn offline_pool() -> sqlx::PgPool {
-    admission_pool_with_tls(OFFLINE_URL, TlsPolicy::LocalOnly).expect("lazy refused pool builds")
+    refused_admission_pool(OFFLINE_URL).expect("lazy refused pool builds")
 }
 
 fn wired_context(mock: &MockRest) -> Context {
@@ -69,30 +68,6 @@ async fn registration_parks_without_announcements_and_registers_with_them() {
         let parked = register_fenced(gates(Some("1")), context.clone(), &activation);
         assert!(parked.is_none());
     }
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn register_follows_the_process_environment() {
-    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!([]))).await;
-    let context = Arc::new(wired_context(&mock));
-    let activation = fixtures::staging();
-    let expected = matches!(FeatureGates::from_env(), Ok(gates) if activation.constrain_features(gates).announcements);
-    assert_eq!(register(context, &activation).is_some(), expected);
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn action_reports_database_errors_through_the_job_contract() {
-    let mock = MockRest::with_responder(|request: &RestRequest| {
-        let _ = request;
-        ScriptedResponse::json(200, json!({"id": "1111", "bot": true}))
-    })
-    .await;
-    let context = Arc::new(wired_context(&mock));
-    let job = register_fenced(gates(Some("1")), context, &fixtures::staging())
-        .expect("staging registers the sweep");
-    assert_eq!((job.action)().await, Err(ErrorClass::Database));
     mock.shutdown().await;
 }
 

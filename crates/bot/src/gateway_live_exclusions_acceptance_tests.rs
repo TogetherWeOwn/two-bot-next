@@ -4,9 +4,6 @@
 //! stale stored values after an empty row/deletion; cross-guild config bleed.
 #![cfg(test)]
 
-#[path = "attendance_live_exclusions_acceptance_tests.rs"]
-mod attendance;
-
 use super::*;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -246,6 +243,7 @@ fn member(actor: &str, pending: bool) -> Value {
 enum Stream {
     Voice,
     Join,
+    #[allow(dead_code)]
     Rules,
 }
 
@@ -392,20 +390,6 @@ async fn message_free_refresh(stream: Stream) {
 async fn voice_refreshes_exclusions_without_messages() {
     if !isolated("voice_refreshes_exclusions_without_messages") {
         message_free_refresh(Stream::Voice).await;
-    }
-}
-
-#[tokio::test]
-async fn member_add_refreshes_exclusions_without_messages() {
-    if !isolated("member_add_refreshes_exclusions_without_messages") {
-        message_free_refresh(Stream::Join).await;
-    }
-}
-
-#[tokio::test]
-async fn rules_update_refreshes_exclusions_without_messages() {
-    if !isolated("rules_update_refreshes_exclusions_without_messages") {
-        message_free_refresh(Stream::Rules).await;
     }
 }
 

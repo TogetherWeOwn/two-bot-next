@@ -18,20 +18,22 @@ Companions: [staging-soak.md](staging-soak.md) (lifecycle and acceptance),
 - Staging only: the TWO Staging guild and the staging bot identity. The
   production bot and production guild are never touched.
 - No tests, SQL, probes, migrations, imports, backup or restore against
-  staging/production databases, except the single read-only query that the
-  `staging-events-read` workflow runs ([evidence-route.md](evidence-route.md)
-  step 2).
+  staging/production databases, except a read-only events query run through a separately reviewed route
+  ([evidence-route.md](evidence-route.md) step 2).
 - After any credential denial: stop, record the exact error and owner, never
   substitute another credential.
 
 ## Gate 1 — container healthy at a pinned SHA
 
 The staging deployment serves the pinned `main` SHA, and the process answers
-truthfully. A merge does not prove staging deployment or qualification. Consult
-`deploy-staging.yml` at the relevant ref for its triggers. If qualifying evidence
-for the intended SHA is absent, keep the gate closed and promotion held. Follow
-only the separately authorized
-[qualification/recovery procedure](staging-rollout-gate.md#full-window-workflow-and-recovery-semantics).
+truthfully. A merge does not prove staging deployment or qualification.
+**Open question (flagged, not resolved by this edit):** `deploy-staging.yml`,
+the workflow this gate used to verify, is removed; staging is now only
+updated by `deploy-preview.yml`/`deploy-preview-cleanup.yml`, which do not
+track every `main` merge. How to re-verify "staging serves the pinned SHA"
+under that model needs an owner decision before this gate can be used again.
+If qualifying evidence for the intended SHA is absent, keep the gate closed
+and promotion held.
 
 | Check | Verification command | Expected value |
 |---|---|---|

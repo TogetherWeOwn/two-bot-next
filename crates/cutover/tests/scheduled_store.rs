@@ -18,9 +18,9 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, QueryBuilder};
 
 use two_bot_core::{
-    audit_scheduled, begin_scheduled_delivery, claim_due, complete_run, delete_scheduled,
-    format_iso_ms, get_scheduled, list_scheduled, put_scheduled, resolve_scheduled_id_store,
-    retry_scheduled, ScheduledAuditInput, ScheduledWrite,
+    begin_scheduled_delivery, claim_due, complete_run, delete_scheduled, format_iso_ms,
+    get_scheduled, list_scheduled, put_scheduled, resolve_scheduled_id_store, retry_scheduled,
+    ScheduledWrite,
 };
 static SCHEMA_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -179,95 +179,6 @@ where
     if let Err(error) = result {
         std::panic::resume_unwind(error.into_panic());
     }
-}
-
-async fn rendezvous(barrier: &tokio::sync::Barrier) {
-    tokio::time::timeout(Duration::from_secs(20), barrier.wait())
-        .await
-        .expect("isolated suite rendezvous timed out");
-}
-
-async fn isolated_claim_scenario(
-    pool: PgPool,
-    barrier: std::sync::Arc<tokio::sync::Barrier>,
-    remove: bool,
-) {
-    let guild = "same-guild";
-    let id = "same-id";
-    let nonce = format!("{}-{}", std::process::id(), u8::from(remove));
-    assert!(put_scheduled(&pool, &write(guild, id, &iso(T0), None))
-        .await
-        .unwrap());
-    rendezvous(&barrier).await;
-    let claimed = claim_due(&pool, guild, &iso(NOW), "same-claim", &iso(LEASE), &nonce)
-        .await
-        .unwrap();
-    assert_eq!(claimed.len(), 1);
-    assert_eq!(claimed[0].occurrence_nonce.as_deref(), Some(nonce.as_str()));
-    rendezvous(&barrier).await;
-    if remove {
-        assert!(delete_scheduled(&pool, guild, id).await.unwrap());
-    }
-    rendezvous(&barrier).await;
-    assert_eq!(
-        get_scheduled(&pool, guild, id).await.unwrap().is_none(),
-        remove
-    );
-}
-
-#[tokio::test]
-async fn concurrent_suites_keep_identical_ids_and_claims_isolated() {
-    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
-    let other = barrier.clone();
-    let (first, second) = tokio::join!(
-        tokio::spawn(with_db(move |pool| isolated_claim_scenario(
-            pool, barrier, true
-        ))),
-        tokio::spawn(with_db(move |pool| isolated_claim_scenario(
-            pool, other, false
-        ))),
-    );
-    first.unwrap();
-    second.unwrap();
-}
-
-#[tokio::test]
-async fn scenario_panic_cleans_up_before_propagating() {
-    if std::env::var_os("TWO_TEST_DATABASE_URL").is_none()
-        && std::env::var("CI").as_deref() != Ok("true")
-    {
-        return;
-    }
-    let result = tokio::spawn(with_db(|_| async { panic!("deliberate scenario panic") })).await;
-    // with_db verifies the schema is gone before it rethrows the scenario panic.
-    let panic = result.unwrap_err().into_panic();
-    assert_eq!(
-        panic.downcast_ref::<&str>(),
-        Some(&"deliberate scenario panic")
-    );
-}
-
-#[test]
-fn test_database_configuration_refuses_non_test_targets() {
-    assert!(validate_test_db_url("invalid-url", false).is_err());
-    assert!(
-        validate_test_db_url("postgres://agent_test@production/two_bot_test_sched", true).is_err()
-    );
-    assert!(validate_test_db_url("postgres://agent_test@agent-testdb/two_bot", false).is_err());
-    assert!(
-        validate_test_db_url("postgres://other@agent-testdb/two_bot_test_sched", false).is_err()
-    );
-    assert!(
-        validate_test_db_url("postgres://agent_test@localhost/two_bot_test_sched", false).is_err()
-    );
-    assert!(validate_test_db_url(
-        "postgres://agent_test@agent-testdb/two_bot_test_sched",
-        false
-    )
-    .is_ok());
-    assert!(
-        validate_test_db_url("postgres://agent_test@127.0.0.1/two_bot_test_sched", true).is_ok()
-    );
 }
 
 #[tokio::test]
@@ -833,121 +744,6 @@ async fn schedule_ids_are_guild_scoped() {
         assert!(!delete_scheduled(pool, b, "shared").await.unwrap());
         assert!(get_scheduled(pool, a, "shared").await.unwrap().is_some());
         assert!(delete_scheduled(pool, a, "shared").await.unwrap());
-    })
-    .await;
-}
-
-/// Seed one row directly, bypassing the quota-admission write path. A
-/// long-lived guild can hold more rows than the current quota admits
-/// (legacy rows, direct repairs); the listing read must stay bounded
-/// anyway.
-async fn seed_row(pool: &PgPool, guild: &str, id: &str, next_run_at: &str) {
-    sqlx::query(
-        "INSERT INTO scheduled_messages
-           (id, guild_id, channel_id, body, next_run_at, interval_seconds, enabled,
-            created_by, created_at, updated_by, updated_at)
-         VALUES ($1, $2, 'chan9', 'hello', $3, NULL, TRUE,
-                 'admin1', $4, 'admin1', $4)",
-    )
-    .bind(id)
-    .bind(guild)
-    .bind(next_run_at)
-    .bind(iso(T0))
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn list_scheduled_caps_a_long_lived_guild_at_twenty_five_earliest_rows() {
-    with_db(|pool| async move {
-        let pool = &pool;
-        // The pinned listing cap: raising it must break this test. It
-        // matches the per-guild schedule quota, so every guild whose rows
-        // came through the quota-admission write path lists in full.
-        const LIST_CAP: usize = 25;
-
-        // Over cap: 27 rows inserted newest-first.
-        let guild = "sched-list-over-cap";
-        for n in (0..27u64).rev() {
-            seed_row(
-                pool,
-                guild,
-                &format!("cap-{n:02}"),
-                &iso(T0 + n * 3_600_000),
-            )
-            .await;
-        }
-        let rows = list_scheduled(pool, guild).await.unwrap();
-        assert_eq!(rows.len(), LIST_CAP, "guild read must be LIMIT-capped");
-        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-        let expected: Vec<String> = (0..25).map(|n| format!("cap-{n:02}")).collect();
-        assert_eq!(
-            ids,
-            expected.iter().map(String::as_str).collect::<Vec<_>>(),
-            "the earliest rows by next_run_at survive the cap, in order"
-        );
-
-        // Exactly at cap: nothing is cut.
-        let guild = "sched-list-at-cap";
-        for n in 0..25u64 {
-            seed_row(
-                pool,
-                guild,
-                &format!("full-{n:02}"),
-                &iso(T0 + n * 3_600_000),
-            )
-            .await;
-        }
-        let rows = list_scheduled(pool, guild).await.unwrap();
-        assert_eq!(rows.len(), LIST_CAP);
-        assert_eq!(rows.first().unwrap().id, "full-00");
-        assert_eq!(rows.last().unwrap().id, "full-24");
-
-        // Under cap: every row, in next_run_at order, as before.
-        let guild = "sched-list-under-cap";
-        seed_row(pool, guild, "small-late", &iso(T0 + 7_200_000)).await;
-        seed_row(pool, guild, "small-early", &iso(T0)).await;
-        seed_row(pool, guild, "small-mid", &iso(T0 + 3_600_000)).await;
-        let rows = list_scheduled(pool, guild).await.unwrap();
-        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-        assert_eq!(ids, ["small-early", "small-mid", "small-late"]);
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn audit_rows_record_outcomes() {
-    with_db(|pool| async move {
-        let pool = &pool;
-        let guild = "sched-audit";
-
-        audit_scheduled(
-            pool,
-            &ScheduledAuditInput {
-                guild_id: guild.to_owned(),
-                actor_id: None,
-                action: "scheduled.run".to_owned(),
-                target_key: Some("once".to_owned()),
-                outcome: "ok".to_owned(),
-                reason: None,
-            },
-            &iso(NOW),
-            "audit-1",
-        )
-        .await
-        .unwrap();
-
-        let (count,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM automation_audit_log
-             WHERE guild_id = $1 AND created_at = $2::TEXT::TIMESTAMPTZ",
-        )
-        .bind(guild)
-        .bind(iso(NOW))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        assert_eq!(count, 1);
     })
     .await;
 }

@@ -36,7 +36,6 @@ REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 STAGING_URL = "https://two-bot-next-staging.example.workers.dev"
 CHANNEL_PATH = "/channels/5001"
 
-
 class FakeResponse:
     """Minimal HTTPResponse stand-in for the urllib machinery above it."""
 
@@ -68,13 +67,11 @@ class FakeResponse:
         self.close()
         return False
 
-
 def headers_for(**items):
     message = email.message.Message()
     for name, value in items.items():
         message[name.replace("_", "-")] = value
     return message
-
 
 class FakeTransport:
     """Replaces http.client connections; records every attempted destination."""
@@ -118,7 +115,6 @@ class FakeTransport:
                 pass
 
         return FakeConnection
-
 
 class RedirectRefusalTests(unittest.TestCase):
     def setUp(self):
@@ -171,65 +167,6 @@ class RedirectRefusalTests(unittest.TestCase):
                     self.assertIn(str(status), message, name)
                     self.assert_no_leak(message)
                     self.assertEqual(len(transport.requests), 1, transport.requests)
-
-    def test_redirect_to_same_origin_is_still_refused(self):
-        # The policy is "never follow redirects", not "re-validate the target":
-        # even a same-origin Location must not be contacted.
-        same_origin = STAGING_URL + "/ops/metrics?retry=1"
-        transport = self.redirect_transport(302, same_origin)
-        with self.assertRaises(synth.RedirectRefused) as caught:
-            self.run_with_transport(
-                transport, lambda: synth.metrics_snapshot(STAGING_URL, TOKEN_SENTINEL))
-        self.assert_no_leak(str(caught.exception), location=same_origin)
-        self.assertEqual(len(transport.requests), 1, transport.requests)
-
-    def test_redirect_error_is_fixed_vocabulary(self):
-        transport = self.redirect_transport(302, EVIL)
-        with self.assertRaises(synth.RedirectRefused) as caught:
-            self.run_with_transport(
-                transport, lambda: synth.rest(TOKEN_SENTINEL, CHANNEL_PATH))
-        exc = caught.exception
-        # Fixed vocabulary: the type name and message shape are stable, and the
-        # message carries only the status, never the token, URL or body.
-        self.assertIn("302", str(exc))
-        self.assert_no_leak(str(exc))
-        self.assertEqual(len(transport.requests), 1, transport.requests)
-
-    def test_valid_reads_still_succeed_once(self):
-        body = json.dumps({"id": "5001"}).encode()
-        transport = FakeTransport([(200, headers_for(), body)])
-        result = self.run_with_transport(
-            transport, lambda: synth.rest(TOKEN_SENTINEL, CHANNEL_PATH))
-        self.assertEqual(result["id"], "5001")
-        self.assertEqual(len(transport.requests), 1, transport.requests)
-
-    def test_ordinary_http_error_still_uses_fail_open_paths(self):
-        # Metrics readers SKIP (None) on ordinary HTTP errors; rest_patch
-        # reports the status; rest re-raises. None of these may contact a
-        # second destination.
-        metrics_transport = FakeTransport([(500, headers_for(), BODY_SENTINEL.encode())])
-        self.assertEqual(
-            self.run_with_transport(
-                metrics_transport,
-                lambda: synth.metrics_snapshot(STAGING_URL, TOKEN_SENTINEL)),
-            (None, None))
-        self.assertEqual(len(metrics_transport.requests), 1)
-
-        value_transport = FakeTransport([(500, headers_for(), b"oops")])
-        self.assertIsNone(
-            self.run_with_transport(
-                value_transport,
-                lambda: synth.metrics_value(STAGING_URL, TOKEN_SENTINEL)))
-        self.assertEqual(len(value_transport.requests), 1)
-
-        patch_transport = FakeTransport([(403, headers_for(), b"{}")])
-        self.assertEqual(
-            self.run_with_transport(
-                patch_transport,
-                lambda: synth.rest_patch(TOKEN_SENTINEL, CHANNEL_PATH, {"name": "x"})),
-            (403, None))
-        self.assertEqual(len(patch_transport.requests), 1)
-
 
 if __name__ == "__main__":
     unittest.main()

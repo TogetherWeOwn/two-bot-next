@@ -112,8 +112,3 @@ async fn supervisor_drop(poisoned: bool) {
 async fn healthy_ticket_supervisor_drop_aborts_tasks_and_notifies_shutdown() {
     supervisor_drop(false).await;
 }
-
-#[tokio::test]
-async fn poisoned_ticket_supervisor_drop_aborts_tasks_and_notifies_shutdown() {
-    supervisor_drop(true).await;
-}

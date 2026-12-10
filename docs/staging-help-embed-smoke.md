@@ -146,21 +146,12 @@ client's display and icon fetch remain separate observations.
 
 ## CI gate and provisioning
 
-`.github/workflows/help-embed-synthetic.yml` runs only from `main`, by manual
-dispatch or as the `help-embed-synthetic` job called by `deploy-staging` after
-the deploy. Failed assertions fail that staging run and prevent
-`certify-promotion` from certifying it.
-
-Before consumption, a separate main-only `staging-window` job in the existing
-`staging` environment checks the [finite-use grant and exact readiness](staging-rollout-gate.md#full-window-workflow-and-recovery-semantics).
-The smoke job needs that job and keeps only its test-bot credential. A called run
-uses the deploy's exact SHA/deployment/expiry under a disjoint nested group and
-never acquires or releases the parent's grant. A standalone run owns the canonical
-workflow lock, acquires at most 45 minutes, and releases after smoke success or
-failure. Start/assert and cleanup receipts are retained for 14 days. Re-run all
-jobs, not only failed jobs; the latter changes the attempt and fails binding.
-This source wiring is not activation: the linked inventory, rollback and
-live-acceptance holds still apply.
+`.github/workflows/help-embed-synthetic.yml`, the workflow that ran this
+smoke from `main` (by manual dispatch or after a staging deploy), is removed.
+There is currently no workflow that dispatches
+`scripts/staging_help_embed_smoke.py` live; the bindings and boot reconcile
+below are kept because the script, its offline tests and the boot-time
+channel setup are still live code, in case the live gate is revived.
 
 No new credential is created or copied for this smoke. Only an operator or
 staging guild admin may place the bindings; agents must never receive, copy
@@ -219,9 +210,10 @@ name, held only in the smoke step's environment and then only in the Python
 process environment. It is never a command-line argument, never written to
 evidence and never included in error output.
 
-To run it by hand after provisioning, dispatch **help-embed-synthetic** from
-`main`. For a local offline check, run the Python fixtures; they use a fake
-Discord transport and make no network calls:
+To run it by hand after provisioning, invoke
+`scripts/staging_help_embed_smoke.py` directly with the staging bindings; there
+is no workflow dispatch for it anymore. For a local offline check, run the
+Python fixtures; they use a fake Discord transport and make no network calls:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_staging_help_embed_smoke.py' -v

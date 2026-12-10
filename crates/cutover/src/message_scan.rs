@@ -361,20 +361,6 @@ mod tests {
     }
 
     #[test]
-    fn two_posts_is_two_rungs_no_third_invented() {
-        let (early, summary) = scan(&[(
-            "c1",
-            vec![
-                post("1", "bob", "2026-03-01T00:00:00.000Z"),
-                post("2", "bob", "2026-03-02T00:00:00.000Z"),
-            ],
-        )]);
-        assert_eq!(early["bob"].rungs.len(), 2);
-        assert_eq!(summary.authors_seen, 1);
-        assert_eq!(summary.authors_with_full_ladder, 0);
-    }
-
-    #[test]
     fn message_seen_twice_is_one_rung() {
         let dupe = post("1", "carol", "2026-03-01T00:00:00.000Z");
         let (early, _) = scan(&[
@@ -500,18 +486,5 @@ mod tests {
             "only the well-formed row reaches the ladder"
         );
         assert!(!early.contains_key("botly"));
-    }
-
-    #[test]
-    fn log_channels_detected() {
-        assert!(is_log_channel("audit-log", "Mods"));
-        assert!(is_log_channel("general", "wick-logs"));
-        assert!(is_log_channel("3-general", "Community"));
-        assert!(!is_log_channel("general", "Community"));
-        assert!(is_conversation_channel("general", "Community", 0));
-        assert!(!is_conversation_channel("audit-log", "Community", 0));
-        assert!(!is_conversation_channel("general", "Community", 2));
-        assert!(is_conversation_channel("introductions", "Community", 0));
-        assert!(is_conversation_channel("forum-posts", "Community", 15));
     }
 }

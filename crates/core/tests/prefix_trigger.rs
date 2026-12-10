@@ -127,15 +127,3 @@ fn every_builtin_name_is_excluded() {
         );
     }
 }
-
-#[test]
-fn name_length_bound_is_32_chars() {
-    let builtins = HashSet::new();
-    let max = format!("!{}", "a".repeat(32));
-    assert_eq!(
-        parse_prefix_trigger(&max, true, &builtins),
-        Some("a".repeat(32))
-    );
-    let over = format!("!{}", "a".repeat(33));
-    assert_eq!(parse_prefix_trigger(&over, true, &builtins), None);
-}

@@ -33,8 +33,8 @@ import { parseAlertScrape } from "../src/metrics-scrape.ts";
 
 const MAX_CACHE_BYTES = 1024 * 1024;
 // Exposition cap mirrors the Worker scrape (MAX_METRICS_BODY_BYTES in
-// wrangler/src/index.ts): every sibling reader refuses bodies over 64 KiB.
-const MAX_EXPOSITION_BYTES = 64 * 1024;
+// wrangler/src/index.ts): every sibling reader refuses bodies over 128 KiB.
+const MAX_EXPOSITION_BYTES = 128 * 1024;
 
 function usage() {
   console.error(

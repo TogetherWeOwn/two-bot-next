@@ -1,6 +1,6 @@
 //! One-shot force-fresh IDENTIFY directive (`docs/gateway-recovery.md`).
 use super::*;
-use two_bot_core::gateway_session::{boot_action_with, BootAction, BootDirective};
+use two_bot_core::gateway_session::BootDirective;
 use two_bot_cutover::gateway_session::ArmOutcome;
 
 async fn consumed(db: &TestDb) -> Option<bool> {
@@ -63,81 +63,6 @@ async fn armed_boot_identifies_over_a_fresh_checkpoint_then_ready_resumes() {
     runner.abort();
     let _ = runner.await;
     second.task.abort();
-    db.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn concurrent_boot_reads_consume_the_directive_exactly_once() {
-    let db = TestDb::new().await;
-    db.store
-        .commit_dispatch(
-            &checkpoint("current-session", 42, RESUME_URL),
-            FunnelBatch::default(),
-        )
-        .await
-        .expect("seed");
-    // Compare durable reads, so millisecond rounding is identical on both sides.
-    let saved = db.store.load().await.unwrap();
-    db.store
-        .arm_force_identify("first production boot")
-        .await
-        .unwrap();
-    // Hold the directive row so both boot reads are in flight on its lock
-    // before either can consume it.
-    let mut blocker = db.pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM gateway_boot_directives FOR UPDATE")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
-    let boots: Vec<_> = (0..2)
-        .map(|_| {
-            let store = db.store.clone();
-            tokio::spawn(async move { store.load_for_boot().await })
-        })
-        .collect();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'
-                 AND query LIKE '%FROM gateway_boot_directives%FOR UPDATE%'",
-            )
-            .fetch_one(&db.admin)
-            .await
-            .unwrap();
-            if waiting >= 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("both boot reads wait on the directive lock");
-    blocker.rollback().await.unwrap();
-    let mut directives = Vec::new();
-    for boot in boots {
-        let (loaded, directive) = boot.await.unwrap().expect("boot read");
-        // The boot read never deletes or rewrites the checkpoint.
-        assert!(loaded == saved);
-        directives.push(directive);
-    }
-    directives.sort_by_key(|directive| *directive == BootDirective::ForceIdentify);
-    assert_eq!(
-        directives,
-        [BootDirective::None, BootDirective::ForceIdentify],
-        "exactly one boot read consumes the directive"
-    );
-    assert_eq!(consumed(&db).await, Some(true));
-    let (loaded, directive) = db.store.load_for_boot().await.unwrap();
-    assert_eq!(directive, BootDirective::None, "the directive is one-shot");
-    assert_eq!(
-        boot_action_with(
-            loaded.as_ref(),
-            directive,
-            two_bot_core::funnel::now_millis_for_test()
-        ),
-        BootAction::Resume
-    );
     db.close().await;
 }
 

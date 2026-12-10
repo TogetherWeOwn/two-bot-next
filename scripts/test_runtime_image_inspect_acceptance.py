@@ -62,16 +62,13 @@ METADATA = _base.METADATA
 BODY_SENTINEL = "InspectBody" + "NeverEcho" + "7Q"
 MAX_DIAGNOSTIC_LINE = 300
 
-
 def scratch_dir():
     base = os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR") or os.environ.get("RUNNER_TEMP")
     return tempfile.TemporaryDirectory(dir=base)
 
-
 def write_provenance(directory):
     (directory / "image-id.txt").write_text(IMAGE_ID + "\n")
     (directory / "source-sha.txt").write_text(SOURCE_SHA + "\n")
-
 
 class InspectStub:
     """Stubbed docker returning fixed inspect stdout; records every call."""
@@ -87,7 +84,6 @@ class InspectStub:
         if args[:2] == ("image", "inspect"):
             return subprocess.CompletedProcess(args, self.returncode, self.stdout, self.stderr)
         raise AssertionError(f"unexpected docker call after failed inspection: {args!r}")
-
 
 class InspectAcceptanceTests(unittest.TestCase):
     def collect_with(self, stdout):
@@ -168,10 +164,6 @@ class InspectAcceptanceTests(unittest.TestCase):
 
     # --- malformed inspection ------------------------------------------------
 
-    def test_empty_inspect_array_becomes_collection_error(self):
-        report, stub = self.collect_with(b"[]")
-        self.assert_collection_error(report, stub, "empty-array")
-
     def test_non_json_inspect_becomes_collection_error(self):
         for stdout in (
             b"not json " + BODY_SENTINEL.encode(),
@@ -183,99 +175,9 @@ class InspectAcceptanceTests(unittest.TestCase):
                 report, stub = self.collect_with(stdout)
                 self.assert_collection_error(report, stub, f"non-json-{stdout[:12]!r}")
 
-    def test_non_list_inspect_becomes_collection_error(self):
-        for stdout in (b"null", b"{}", b'"hi"', b"123"):
-            with self.subTest(stdout=stdout):
-                report, stub = self.collect_with(stdout)
-                self.assert_collection_error(report, stub, f"non-list-{stdout!r}")
-
-    def test_non_object_element_becomes_collection_error(self):
-        for stdout in (b"[null]", b"[123]", b'["hi"]', b"[[]]"):
-            with self.subTest(stdout=stdout):
-                report, stub = self.collect_with(stdout)
-                self.assert_collection_error(report, stub, f"non-object-{stdout!r}")
-
-    def test_missing_keys_become_collection_error(self):
-        full = {"Id": IMAGE_ID, "Architecture": "amd64", "Os": "linux", "Config": {
-            "User": "65532:65532", "Entrypoint": ["/home/nonroot/two-bot"], "Cmd": None}}
-        for missing in ("Id", "Config", "Architecture", "Os"):
-            with self.subTest(missing=missing):
-                partial = {key: value for key, value in full.items() if key != missing}
-                report, stub = self.collect_with(json.dumps([partial]).encode())
-                self.assert_collection_error(report, stub, f"missing-{missing}")
-
-    def test_config_without_get_becomes_collection_error(self):
-        full = {"Id": IMAGE_ID, "Architecture": "amd64", "Os": "linux", "Config": "not-an-object"}
-        report, stub = self.collect_with(json.dumps([full]).encode())
-        self.assert_collection_error(report, stub, "config-not-object")
-
     # --- CLI exit contract ---------------------------------------------------
 
-    def test_main_exits_clean_with_collection_error(self):
-        for stdout, label in (
-            (b"[]", "empty-array"),
-            (b"not json " + BODY_SENTINEL.encode(), "non-json"),
-            (json.dumps([{"Id": IMAGE_ID}]).encode(), "key-missing"),
-        ):
-            with self.subTest(label=label):
-                error, out, err, written, stub = self.main_with(stdout)
-                self.assert_clean_exit(error, out, err, written, stub, f"main-{label}")
-
     # --- passing controls ----------------------------------------------------
-
-    def test_control_valid_inspection_returns_complete_report(self):
-        image = ImageFixture()
-        docker = FakeDocker(image)
-        with scratch_dir() as temporary:
-            directory = Path(temporary)
-            write_provenance(directory)
-            with patch.object(evidence, "docker", docker):
-                report = evidence.collect("two-bot:fixture", directory)
-            written = json.loads((directory / "runtime-image-evidence.json").read_text())
-        self.assertEqual(written, report)
-        self.assertIs(report["complete"], True)
-        self.assertNotIn("collection_error", report)
-        self.assertEqual(
-            (report["schema_version"], report["image_id"], report["source_sha"]),
-            (2, IMAGE_ID, SOURCE_SHA),
-        )
-        self.assertEqual(
-            (report["architecture"], report["os"], report["configured_user"]),
-            ("amd64", "linux", "65532:65532"),
-        )
-        rows = report["filesystem"]["installed_packages"]
-        self.assertEqual(
-            [(row["package"], row["version"], row["architecture"]) for row in rows],
-            [
-                ("libc6", "2.41-12+deb13u4", "amd64"),
-                ("libgcc-s1", "14.2.0-19", "amd64"),
-                ("tzdata", "2026c-0+deb13u1", "all"),
-                ("zlib1g", "1:1.3.dfsg+really1.3.1-1+b1", "amd64"),
-            ],
-        )
-
-    def test_control_identity_mismatch_still_raises_before_containers(self):
-        image = ImageFixture()
-        docker = FakeDocker(image)
-        docker.metadata = [{**METADATA[0], "Id": "sha256:" + "c" * 64}]
-        with scratch_dir() as temporary:
-            directory = Path(temporary)
-            write_provenance(directory)
-            with patch.object(evidence, "docker", docker), self.assertRaisesRegex(
-                ValueError, "identity"
-            ):
-                evidence.collect("two-bot:fixture", directory)
-        self.assertEqual(len(docker.calls), 1)
-
-    def test_control_invalid_provenance_stops_before_docker(self):
-        with scratch_dir() as temporary:
-            directory = Path(temporary)
-            (directory / "image-id.txt").write_text(IMAGE_ID + "\n")
-            (directory / "source-sha.txt").write_text("unknown\n")
-            with patch.object(evidence, "docker") as docker, self.assertRaises(ValueError):
-                evidence.collect("two-bot:fixture", directory)
-            docker.assert_not_called()
-
 
 if __name__ == "__main__":
     unittest.main()

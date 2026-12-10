@@ -49,6 +49,12 @@ No Gatus or third-party monitor is used.
 | `two-music-production` | [`music.wrangler.toml`](../wrangler/music.wrangler.toml) | Full invocation logs, 10% trace sampling, query redaction. The committed pool is 0 and Workers.dev is off. | Its HTTP entrypoint serves Discord interaction JSON, the staging smoke route, and empty refusals. |
 | `two-music-followups-production` | [`music-followups.wrangler.toml`](../wrangler/music-followups.wrangler.toml) | Telemetry disabled across the private service. | Service binding only. |
 
+The inventory above is complete for this repository: the three Workers are the
+only production Workers, and `wrangler/test/observability-config.test.ts` and
+`scripts/test_immutable_bot_promotion.py` pin their telemetry, including the
+rendered production deploy config. Follow-ups stays off by design, so it is the
+one documented exception to Logs and Traces.
+
 The private `DiscordFollowups` RPC entrypoint sends the webhook URL. Fetch spans
 would capture its credential even with query redaction. On the public Music
 Worker, find a card reply or initial Lyrics edit by `request_id`. Logs use
@@ -62,14 +68,18 @@ after retries, or `rpc_failure` for binding, transport or relay input failures.
 The protected workflow deploys the relay before the caller. If recovery crosses
 this RPC change, use the protected Music drain before switching to the older
 pair. Rolling back the relay alone while the new caller serves leaves the outcome
-methods unavailable. See [TWO Music recovery](production-deploy.md#two-music).
+methods unavailable. See [TWO Music recovery](production-deploy.md).
 
 HTTP responses from both Worker entrypoints carry `x-request-id`. The edge
 forwards a valid inbound ID or uses `RAY0000000` followed by the uppercase
 Ray ID, with a generated ID as the fallback. To query native invocation
 logs, strip `RAY0000000` and lowercase the remainder. Sampled HTTP root spans
-carry the full `request_id` attribute. Browser GET errors on invite routes,
-unexpected HTTP exceptions and dashboard polling errors show `Ref:` with the response ID.
+carry the full `request_id` attribute. Every small plain-text GET error from the bot Worker (404, 401, 429, 5xx)
+shows `Ref:` with the response ID; `withRequestId` adds it, so signed POST
+bodies, JSON and larger bodies stay unchanged. `container_probe_failed` logs the
+same `request_id`. Unexpected HTTP exceptions and dashboard polls show `Ref:`
+too, as do Music Lyrics; a card refusal shows plain text and logs `music_interaction_refused`, which carries a
+bounded `reason` (`refused` or `rpc_failure`).
 Redirect failure logs and `worker_request_failed` include the full ID and a
 bounded error class. For Music refusals, search for the full ID in
 `music_interaction_refused`. Shared Discord router refusals carry a `Ref:`
@@ -100,7 +110,7 @@ launch evidence.
 ### Use the verified deploy output
 
 Use the first attempt of the successful `deploy-music-production` workflow
-dispatched from `main` with the `production` action. Take the full Music source
+dispatched from `main` with the `release` or `production` action. Take the full Music source
 SHA from the dispatch input in the run title. Set `run_id` and `music_sha`
 from that run. The capture command selects the successful `music production`
 job from the run's first attempt.
@@ -127,9 +137,10 @@ rate of 1, Traces enabled at 0.1, and query-string redaction enabled.
 set -euo pipefail
 job_id=$(gh run view "$run_id" -R TogetherWeOwn/two-bot-next --attempt 1 \
   --json workflowName,event,headBranch,conclusion,displayTitle,jobs |
-  jq -er --arg title "music production $music_sha" '
+  jq -er --arg sha "$music_sha" '
     select(.workflowName == "deploy-music-production" and .event == "workflow_dispatch"
-      and .headBranch == "main" and .conclusion == "success" and .displayTitle == $title)
+      and .headBranch == "main" and .conclusion == "success"
+      and (.displayTitle == "music release \($sha)" or .displayTitle == "music production \($sha)"))
     | [.jobs[] | select(.name == "music production" and .conclusion == "success")]
     | select(length == 1) | .[0].databaseId')
 
@@ -160,14 +171,16 @@ settings and correlation fields.
 
 ### Join an expired playback card to Logs and Traces
 
-During the live Music watch, click an expired playback card and record the
-`Ref:` value from the ephemeral refusal. Pass that value as `--card-ref` when
-generating the receipt. The script fills in lookup fields from the supplied
-reference. Record the actual matches from the live watch alongside the receipt.
+During the live Music watch, click an expired playback card and note the UTC
+time. The refusal is plain text without a `Ref:`, so read the `request_id` of the
+`music_interaction_refused` entry in the public Worker Logs for that press. Pass
+that value as `--card-ref` when generating the receipt. The script fills in
+lookup fields from the supplied reference. Record the actual matches from the
+live watch alongside the receipt.
 
 | Evidence | Field to record |
 | --- | --- |
-| Discord refusal | The 26-character value after `Ref:` |
+| Discord refusal | The press time, and the 26-character `request_id` of its log entry |
 | Worker response captured by the signed fixture | The matching `x-request-id` |
 | Public Worker Logs | `event = music_interaction_refused` and `request_id = <Ref>` |
 | Public Worker Traces | Ray ID and sampled trace ID from the matching invocation |
@@ -184,7 +197,7 @@ interaction payloads and raw span attributes out of the evidence.
 ### Reproduce with sanitized fixtures
 
 The offline example uses synthetic deploy lines and public settings with the
-`Ref:` from the [signed relay fixture](../wrangler/test/music-interactions.test.ts).
+request ID from the [signed relay fixture](../wrangler/test/music-interactions.test.ts).
 That fixture uses a supplied request ID, so the example emits a null Ray ID.
 CI runs the Python fixture tests in its offline soak evidence check.
 
@@ -293,11 +306,9 @@ a Cloudflare pricing change that moves the seven-day default.
 3. Read `/readyz` and, when authorized, the read-only `/ops/gateway` summary.
    Capture `build_revision` and `build_id` from the response. Never treat the
    Worker version ID as the Git SHA.
-4. In GitHub, compare the observed `build_revision` with the successful
-   `deploy-staging` run (staging) or gated `deploy-production` run (production)
-   for that exact SHA. The production run summary records the SHA and Worker
-   version; staging rollout evidence is in the `staging-rollout-evidence`
-   workflow artifact and emitted verification record. Open
+4. In GitHub, compare the observed `build_revision` with the `deploy-production`
+   run (production) or the `deploy-preview` run (staging preview) for that
+   exact SHA. The run summary records the SHA and old/new Worker version. Open
    the commit's PR list / commit details to identify the merged change; inspect
    the deployment's exact commit, not merely the newest `main` commit.
 5. Compare the last known-good build and the first failing observation. A
@@ -498,7 +509,7 @@ claim them as shipped acceptance:
   `production-error-rate-gate.json`), failing the stage into the same
   auto-rollback; live enforcement needs the `PRODUCTION_METRICS_SCRAPE_TOKEN`
   secret, else a recorded skip. Production has no drill input, guard binding
-  or rehearsal flag. The [on-demand staging proof](production-deploy.md#on-demand-staging-proof)
+  or rehearsal flag. The [on-demand staging proof](production-deploy.md)
   exercises automatic rollback on staging only; a failed proof opens an incident.
 - The shared central gradual-promotion action promotes 5-50-100% with
   per-stage health gates and automatic rollback to the recorded pre-promote

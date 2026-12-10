@@ -150,9 +150,12 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     if mode == "dry-run" || page.is_empty() {
+        // An empty page under the stored cursor means the channel start was reached.
+        let exhausted = page.is_empty() && cursor == Some(before);
         return write_history_summary(format_args!(
-            "{mode}: {} source rows, no history writes.",
-            page.len()
+            "{mode}: {} source rows, no history writes. Stored cursor: {}.",
+            page.len(),
+            cursor_report(cursor, exhausted)
         ));
     }
     let copy = isolated_copy().await?;
@@ -245,9 +248,10 @@ async fn apply_history_page(
     page: &[HistoricalMessage],
     summary: &Path,
 ) -> Result<String, String> {
+    let next = page.last().map(|row| row.id);
     let receipt =
         backfill_metadata_restore::rehearse_and_apply(live, copy, scope, cursor, page, |receipt| {
-            record_pending_receipt(summary, receipt)
+            record_pending_receipt(summary, receipt, next)
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -256,8 +260,9 @@ async fn apply_history_page(
         .format(&Rfc3339)
         .map_err(|_| "Cannot format receipt.")?;
     Ok(format!(
-        "Scoped restore rehearsed. Committed {} source rows. Restore receipt: {} {} {} {}",
+        "Scoped restore rehearsed. Committed {} source rows. New cursor: {}. Restore receipt: {} {} {} {}",
         page.len(),
+        cursor_report(next, false),
         instant,
         receipt.baseline,
         receipt.change.raw,
@@ -305,12 +310,26 @@ fn capture_ready(output: &[u8]) -> bool {
         })
 }
 
+/// The checkpoint an operator passes back as `--expected-cursor`: `start` before the
+/// first page, else the stored message ID. A message ID carries no member data.
+fn cursor_report(cursor: Option<Id<MessageMarker>>, exhausted: bool) -> String {
+    match cursor {
+        None => "start (unset)".into(),
+        Some(id) if exhausted || backfill_history::past_window(id) => format!("{id} (done)"),
+        Some(id) => format!("{id} (in progress)"),
+    }
+}
+
 fn write_history_summary(summary: std::fmt::Arguments<'_>) -> Result<(), String> {
     writeln!(std::io::stdout().lock(), "{summary}")
         .map_err(|_| "Cannot write history summary.".into())
 }
 
-fn record_pending_receipt(path: &Path, receipt: &PageReceipt) -> Result<(), HistoryError> {
+fn record_pending_receipt(
+    path: &Path,
+    receipt: &PageReceipt,
+    cursor: Option<Id<MessageMarker>>,
+) -> Result<(), HistoryError> {
     let mut file = OpenOptions::new()
         .append(true)
         .open(path)
@@ -321,8 +340,12 @@ fn record_pending_receipt(path: &Path, receipt: &PageReceipt) -> Result<(), Hist
         .map_err(|_| HistoryError::Invalid)?;
     writeln!(
         file,
-        "Pending restore receipt. Verify the cursor timestamp before restoring.\n\n`{} {} {} {}`",
-        instant, receipt.baseline, receipt.change.raw, receipt.change.days
+        "Pending restore receipt. Verify the cursor timestamp before restoring.\n\nStored cursor after this page: {}.\n\n`{} {} {} {}`",
+        cursor_report(cursor, false),
+        instant,
+        receipt.baseline,
+        receipt.change.raw,
+        receipt.change.days
     )
     .and_then(|()| file.sync_data())
     .map_err(|_| HistoryError::Invalid)
@@ -413,9 +436,13 @@ mod tests {
         let (status, receipt) = report.split_once("Restore receipt: ").unwrap();
         assert_eq!(
             status,
-            "Scoped restore rehearsed. Committed 1 source rows. "
+            format!("Scoped restore rehearsed. Committed 1 source rows. New cursor: {id} (in progress). ")
         );
-        assert!(pending.unwrap().ends_with(&format!("`{receipt}`\n")));
+        let pending = pending.unwrap();
+        assert!(pending.contains(&format!(
+            "Stored cursor after this page: {id} (in progress)."
+        )));
+        assert!(pending.ends_with(&format!("`{receipt}`\n")));
         let receipt = parse_receipt(receipt).unwrap();
         assert_eq!((receipt.change.raw, receipt.change.days), (1, 0));
         assert_eq!(scope.cursor(live.pool()).await.unwrap(), Some(id));
@@ -526,6 +553,33 @@ mod tests {
         );
         assert_eq!(scope.cursor(live.pool()).await.unwrap(), Some(stored));
         live.close().await.unwrap();
+    }
+
+    #[test]
+    fn cursor_report_names_unset_in_progress_and_done() {
+        let day = |days: i64| {
+            let at = OffsetDateTime::now_utc() - time::Duration::days(days);
+            let millis = (at.unix_timestamp_nanos() / 1_000_000).try_into().unwrap();
+            two_bot_cutover::date_to_snowflake(millis)
+                .parse::<Id<MessageMarker>>()
+                .unwrap()
+        };
+        let recent = day(1);
+        let expired = day(i64::from(two_bot_cutover::backfill_metadata::MAX_AGE_DAYS) + 1);
+
+        assert_eq!(cursor_report(None, false), "start (unset)");
+        assert_eq!(
+            cursor_report(Some(recent), false),
+            format!("{recent} (in progress)")
+        );
+        assert_eq!(
+            cursor_report(Some(recent), true),
+            format!("{recent} (done)")
+        );
+        assert_eq!(
+            cursor_report(Some(expired), false),
+            format!("{expired} (done)")
+        );
     }
 
     #[test]

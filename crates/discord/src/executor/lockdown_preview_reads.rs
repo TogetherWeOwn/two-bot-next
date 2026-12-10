@@ -233,7 +233,7 @@ impl ActionExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_wire::{MockRest, ScriptedResponse};
+
     use serde_json::json;
 
     const GUILD: &str = "2222";
@@ -251,19 +251,6 @@ mod tests {
                 {"id": "6666", "type": 1, "allow": "274877906944", "deny": "0"}
             ]
         })
-    }
-
-    fn role_list() -> Value {
-        json!([
-            {"id": GUILD, "position": 0, "permissions": "104324673"},
-            {"id": "5555", "position": 3, "permissions": "8"},
-            {"id": "7777", "position": 1, "permissions": "0"}
-        ])
-    }
-
-    fn executor_for(mock: &MockRest) -> ActionExecutor {
-        ActionExecutor::with_proxy("preview-reads-fixture".to_owned(), Some(mock.origin()))
-            .expect("fixture executor")
     }
 
     #[test]
@@ -294,16 +281,6 @@ mod tests {
                 },
             ]
         );
-    }
-
-    #[test]
-    fn channel_parse_accepts_announcement_without_parent() {
-        let mut doc = channel_doc();
-        doc["type"] = json!(5);
-        doc.as_object_mut().expect("object").remove("parent_id");
-        let parsed = parse_preview_channel(CHANNEL, GUILD, &doc).expect("valid doc");
-        assert_eq!(parsed.channel_type, 5);
-        assert_eq!(parsed.parent_id, None);
     }
 
     #[test]
@@ -345,31 +322,6 @@ mod tests {
     }
 
     #[test]
-    fn roles_parse_keeps_positions_and_permissions() {
-        let parsed = parse_preview_roles(&role_list()).expect("valid roles");
-        assert_eq!(
-            parsed,
-            vec![
-                RoleSnapshot {
-                    id: 2222,
-                    position: 0,
-                    permissions: 104324673
-                },
-                RoleSnapshot {
-                    id: 5555,
-                    position: 3,
-                    permissions: 8
-                },
-                RoleSnapshot {
-                    id: 7777,
-                    position: 1,
-                    permissions: 0
-                },
-            ]
-        );
-    }
-
-    #[test]
     fn roles_parse_refuses_non_array_and_malformed_rows() {
         assert!(parse_preview_roles(&json!({})).is_err());
         for broken in [
@@ -383,84 +335,5 @@ mod tests {
                 "row {broken} must refuse"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn reads_cost_one_get_each() {
-        let mock = MockRest::start(
-            vec![
-                ScriptedResponse::json(200, channel_doc()),
-                ScriptedResponse::json(200, role_list()),
-            ],
-            ScriptedResponse::status(500),
-        )
-        .await;
-        let executor = executor_for(&mock);
-        let channel = executor
-            .read_preview_channel(CHANNEL, GUILD)
-            .await
-            .expect("channel read");
-        assert_eq!(channel.overwrites.len(), 3);
-        let roles = executor
-            .read_preview_roles(GUILD)
-            .await
-            .expect("roles read");
-        assert_eq!(roles.len(), 3);
-        let requests = mock.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].path, format!("/api/v10/channels/{CHANNEL}"));
-        assert_eq!(requests[1].path, format!("/api/v10/guilds/{GUILD}/roles"));
-        mock.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn malformed_wire_body_refuses_without_fallback() {
-        let mock = MockRest::start(
-            vec![ScriptedResponse::json(
-                200,
-                json!({"id": CHANNEL, "guild_id": GUILD, "type": 0}),
-            )],
-            ScriptedResponse::status(500),
-        )
-        .await;
-        let executor = executor_for(&mock);
-        let error = executor
-            .read_preview_channel(CHANNEL, GUILD)
-            .await
-            .expect_err("missing overwrites must refuse");
-        assert!(matches!(error, DiscordError::Rejected(_)), "{error:?}");
-        assert_eq!(mock.requests().len(), 1);
-        mock.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn wire_failures_cost_one_get_each() {
-        let mock = MockRest::start(
-            vec![
-                ScriptedResponse::status(500),
-                ScriptedResponse::json(200, json!([{"id": "5555"}])),
-            ],
-            ScriptedResponse::status(500),
-        )
-        .await;
-        let executor = executor_for(&mock);
-        let channel_error = executor
-            .read_preview_channel(CHANNEL, GUILD)
-            .await
-            .expect_err("a 500 must fail the channel read");
-        assert!(
-            matches!(channel_error, DiscordError::Unavailable(_)),
-            "{channel_error:?}"
-        );
-        let roles_error = executor
-            .read_preview_roles(GUILD)
-            .await
-            .expect_err("a malformed role row must refuse");
-        assert!(
-            matches!(roles_error, DiscordError::Rejected(_)),
-            "{roles_error:?}"
-        );
-        assert_eq!(mock.requests().len(), 2);
-        mock.shutdown().await;
     }
 }

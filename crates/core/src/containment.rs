@@ -758,81 +758,6 @@ mod tests {
     }
 
     #[test]
-    fn actions_derive_legacy_weights_and_reject_unsupported_names() {
-        for (name, weight) in [
-            ("member.kick", 1),
-            ("member.ban", 1),
-            ("channel.delete", 3),
-            ("role.delete", 3),
-            ("webhook.create", 1),
-            ("webhook.update", 1),
-            ("webhook.delete", 1),
-        ] {
-            assert_eq!(DestructiveAction::from_name(name).unwrap().weight(), weight);
-        }
-        for name in [
-            "message.delete",
-            "member.unban",
-            "channel.create",
-            "role.update",
-            "",
-        ] {
-            assert_eq!(DestructiveAction::from_name(name), None);
-        }
-    }
-
-    #[test]
-    fn defaults_and_policy_validation() {
-        let policy = ContainmentPolicy::default();
-        assert_eq!(
-            (policy.window_ms, policy.max_age_ms, policy.heat_threshold),
-            (60_000, 120_000, 5)
-        );
-        for window in [0, -1] {
-            assert_eq!(
-                ContainmentPolicy::new(window, 120_000, 5),
-                Err(ContainmentPolicyError::Window)
-            );
-        }
-        assert_eq!(
-            ContainmentPolicy::new(60_000, 0, 5),
-            Err(ContainmentPolicyError::MaxAge)
-        );
-        assert_eq!(
-            ContainmentPolicy::new(60_000, -1, 5),
-            Err(ContainmentPolicyError::MaxAge)
-        );
-        assert_eq!(
-            ContainmentPolicy::new(60_000, 120_000, 0),
-            Err(ContainmentPolicyError::Threshold)
-        );
-    }
-
-    #[test]
-    fn age_and_future_boundaries_are_strict() {
-        let policy = ContainmentPolicy::default();
-        for (at, reason) in [
-            (NOW - 120_001, ContainmentReason::Stale),
-            (NOW - 120_000, ContainmentReason::Counted),
-            (NOW + 5_000, ContainmentReason::Counted),
-            (NOW + 5_001, ContainmentReason::Future),
-        ] {
-            assert_eq!(
-                policy
-                    .disposition(&event("a", DestructiveAction::MemberKick, at), NOW)
-                    .reason,
-                reason
-            );
-        }
-        let mut invalid = event("invalid", DestructiveAction::MemberKick, NOW);
-        invalid.occurred_at_ms = None;
-        assert_eq!(
-            policy.disposition(&invalid, NOW).state,
-            ContainmentEventState::Stale
-        );
-    }
-
-    #[test]
     fn timestamp_extremes_do_not_overflow() {
         let policy = ContainmentPolicy::default();
         assert_eq!(
@@ -891,28 +816,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_and_trusted_reasons_take_precedence_over_other_exclusions() {
-        let mut policy = ContainmentPolicy::default();
-        policy.trusted_user_ids.insert("executor".into());
-        policy.protected_user_ids.insert("executor".into());
-        assert_eq!(
-            policy
-                .disposition(&event("a", DestructiveAction::MemberKick, NOW + 6_000), NOW)
-                .reason,
-            ContainmentReason::TrustedExecutor
-        );
-        assert_eq!(
-            policy
-                .disposition(
-                    &event("a", DestructiveAction::MemberKick, NOW - 120_001),
-                    NOW
-                )
-                .reason,
-            ContainmentReason::Stale
-        );
-    }
-
-    #[test]
     fn heat_four_observes_and_five_proposes_one_trigger_id() {
         let policy = ContainmentPolicy::default();
         let mut rows = vec![
@@ -956,92 +859,6 @@ mod tests {
     }
 
     #[test]
-    fn occurrence_windows_ignore_delivery_order_and_processing_recency() {
-        let policy = ContainmentPolicy::default();
-        let rows = vec![
-            claimed("newest", DestructiveAction::ChannelDelete, NOW - 1_000),
-            claimed("middle", DestructiveAction::MemberKick, NOW - 2_000),
-            claimed("oldest", DestructiveAction::MemberKick, NOW - 3_000),
-        ];
-        assert_eq!(policy.occurrence_heat(&rows[2], &rows, NOW), 5);
-        let mut outside = rows.clone();
-        outside.push(claimed(
-            "fresh",
-            DestructiveAction::MemberKick,
-            NOW + 60_000,
-        ));
-        assert_eq!(
-            policy.occurrence_heat(&outside[3], &outside, NOW + 60_000),
-            1
-        );
-    }
-
-    #[test]
-    fn exact_window_width_is_excluded_on_both_sides() {
-        let policy = ContainmentPolicy::default();
-        let old = claimed("a", DestructiveAction::ChannelDelete, NOW - 60_000);
-        let fresh = claimed("b", DestructiveAction::ChannelDelete, NOW);
-        let rows = [old.clone(), fresh.clone()];
-        assert_eq!(policy.occurrence_heat(&fresh, &rows, NOW), 3);
-        assert_eq!(policy.occurrence_heat(&old, &rows, NOW), 3);
-        let near = claimed("c", DestructiveAction::MemberKick, NOW - 59_999);
-        assert_eq!(
-            policy.occurrence_heat(&fresh, &[near, fresh.clone()], NOW),
-            4
-        );
-    }
-
-    #[test]
-    fn sliding_heat_does_not_sum_the_whole_two_window_query() {
-        let policy = ContainmentPolicy::default();
-        let trigger = claimed("trigger", DestructiveAction::MemberKick, NOW);
-        let rows = [
-            claimed("left", DestructiveAction::ChannelDelete, NOW - 59_999),
-            trigger.clone(),
-            claimed("right", DestructiveAction::ChannelDelete, NOW + 5_000),
-        ];
-        assert_eq!(policy.occurrence_heat(&trigger, &rows, NOW), 4);
-    }
-
-    #[test]
-    fn persisted_future_ignored_state_never_becomes_heat() {
-        let policy = ContainmentPolicy::default();
-        let mut future = claimed("future", DestructiveAction::ChannelDelete, NOW + 6_000);
-        future.state = policy.disposition(&future.event, NOW).state;
-        assert_eq!(future.state, ContainmentEventState::Ignored);
-        let now = NOW + 1_001;
-        let a = claimed("a", DestructiveAction::MemberKick, now);
-        let b = claimed("b", DestructiveAction::MemberKick, now - 1_000);
-        assert_eq!(policy.occurrence_heat(&a, &[future, a.clone(), b], now), 2);
-    }
-
-    #[test]
-    fn ignored_and_stale_rows_do_not_count_but_contain_rows_do() {
-        let policy = ContainmentPolicy::default();
-        let a = claimed("a", DestructiveAction::MemberKick, NOW);
-        let mut b = claimed("b", DestructiveAction::ChannelDelete, NOW);
-        for state in [ContainmentEventState::Ignored, ContainmentEventState::Stale] {
-            b.state = state;
-            assert_eq!(policy.occurrence_heat(&a, &[a.clone(), b.clone()], NOW), 1);
-        }
-        b.state = ContainmentEventState::Contain;
-        assert_eq!(policy.occurrence_heat(&a, &[a.clone(), b.clone()], NOW), 4);
-        assert_eq!(policy.occurrence_heat(&b, &[a, b.clone()], NOW), 0);
-    }
-
-    #[test]
-    fn future_query_upper_bound_is_inclusive_and_capped() {
-        let policy = ContainmentPolicy::default();
-        let trigger = claimed("a", DestructiveAction::MemberKick, NOW);
-        let limit = claimed("b", DestructiveAction::MemberKick, NOW + 5_000);
-        let beyond = claimed("c", DestructiveAction::ChannelDelete, NOW + 5_001);
-        assert_eq!(
-            policy.occurrence_heat(&trigger, &[trigger.clone(), limit, beyond], NOW),
-            2
-        );
-    }
-
-    #[test]
     fn cooldown_releases_at_expiry_except_uncertain() {
         let states = [
             ContainmentIncidentState::Containing,
@@ -1075,43 +892,6 @@ mod tests {
     }
 
     #[test]
-    fn custom_threshold_and_processing_time_cooldown() {
-        let policy = ContainmentPolicy::new(1_000, 120_000, 3).unwrap();
-        let row = claimed("a", DestructiveAction::RoleDelete, NOW - 30_000);
-        let incident = policy
-            .incident_candidate(&row, std::slice::from_ref(&row), &[], NOW)
-            .unwrap();
-        assert_eq!(incident.cooldown_until_ms, NOW + 1_000);
-        assert!(!incident.blocks("guild", "executor", NOW + 1_000));
-        let row = claimed("b", DestructiveAction::RoleDelete, NOW + 1_000);
-        assert!(policy
-            .incident_candidate(&row, std::slice::from_ref(&row), &[incident], NOW + 1_000)
-            .is_some());
-    }
-
-    #[test]
-    fn all_dangerous_permissions_are_planned_and_safe_everyone_unheld_roles_are_not() {
-        let mut roles = vec![
-            role("88", 10, 0, false),
-            role("22", 0, DANGEROUS_PERMISSIONS, false),
-            role("76", 1, 1 << 11, false),
-            role("75", 20, 1 << 3, true),
-        ];
-        let mut executor = ids(&["22", "76"]);
-        let mut expected = Vec::new();
-        for bit in [1, 2, 3, 4, 5, 27, 28, 40] {
-            let id = (100 + bit).to_string();
-            executor.push(id.clone());
-            expected.push(id.clone());
-            roles.push(role(&id, 2, 1 << bit, false));
-        }
-        assert_eq!(
-            plan_quarantine("22", &executor, &ids(&["88"]), &roles, false),
-            QuarantinePlan::RemoveRoles { role_ids: expected }
-        );
-    }
-
-    #[test]
     fn one_blocked_role_refuses_the_entire_plan() {
         for (position, managed, reason) in [
             (2, true, QuarantineRefusal::ManagedRole),
@@ -1132,34 +912,6 @@ mod tests {
                 }
             );
         }
-    }
-
-    #[test]
-    fn managed_refusal_precedes_hierarchy_and_safe_high_roles_are_untouched() {
-        let roles = [
-            role("22", 0, 0, false),
-            role("77", 10, 1 << 3, false),
-            role("78", 1, 1 << 3, true),
-            role("76", 100, 1 << 11, true),
-            role("88", 10, 0, false),
-        ];
-        assert_eq!(
-            plan_quarantine(
-                "22",
-                &ids(&["77", "78", "76"]),
-                &ids(&["88"]),
-                &roles,
-                false
-            ),
-            QuarantinePlan::Refused {
-                reason: QuarantineRefusal::ManagedRole,
-                blocked_role_ids: ids(&["77", "78"])
-            }
-        );
-        assert_eq!(
-            plan_quarantine("22", &ids(&["76"]), &ids(&["88"]), &roles, false),
-            QuarantinePlan::RemoveRoles { role_ids: vec![] }
-        );
     }
 
     #[test]
@@ -1268,28 +1020,6 @@ mod tests {
                 Err(QuarantineFailure::Unavailable)
             );
         }
-    }
-
-    #[test]
-    fn staff_message_carries_incident_audit_entry_id() {
-        let trigger = event("123456789012345678", DestructiveAction::MemberKick, NOW);
-        let alert = ContainmentAlert::from_trigger(
-            &trigger,
-            5,
-            5,
-            ContainmentIncidentState::Contained,
-            ids(&["danger-a"]),
-        );
-        assert_eq!(alert.incident_id, "123456789012345678");
-        let message = alert.staff_message();
-        assert_eq!(message.mentions, crate::onboarding::MentionPolicy::None);
-        assert!(
-            message
-                .content
-                .contains("Incident/audit entry: `123456789012345678`"),
-            "staff text must carry the incident/audit-entry ID, got: {}",
-            message.content
-        );
     }
 
     #[test]

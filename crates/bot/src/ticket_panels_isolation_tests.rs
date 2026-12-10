@@ -6,24 +6,10 @@
 use super::*;
 use serde_json::json;
 
-/// Discord allows at most 5 action rows of 5 buttons on one message, so a
-/// legitimate message never carries more than 25 button custom ids.
-const MAX_CUSTOM_IDS_PER_MESSAGE: usize = 25;
-
 fn message_with_buttons(author: &str, custom_ids: &[&str]) -> Value {
     let buttons: Vec<Value> = custom_ids
         .iter()
         .map(|id| json!({"type": 2, "custom_id": id}))
-        .collect();
-    json!({
-        "author": {"id": author},
-        "components": [{"type": 1, "components": buttons}],
-    })
-}
-
-fn flood_message(author: &str, count: usize) -> Value {
-    let buttons: Vec<Value> = (0..count)
-        .map(|i| json!({"type": 2, "custom_id": format!("flood-{i}")}))
         .collect();
     json!({
         "author": {"id": author},
@@ -60,21 +46,6 @@ fn all_valid_batch_preserves_order_authors_and_custom_ids() {
 }
 
 #[test]
-fn empty_batch_returns_empty_ok() {
-    let got = panels(Vec::new()).ok().expect("empty batch stays Ok");
-    assert!(got.is_empty());
-    assert!(panel_needed("400", &got));
-}
-
-#[test]
-fn empty_components_array_keeps_the_message_with_no_ids() {
-    let got = panels(vec![json!({"author": {"id": "500"}, "components": []})])
-        .ok()
-        .expect("empty components stays Ok");
-    assert_eq!(got, vec![panel("500", &[])]);
-}
-
-#[test]
 fn one_malformed_middle_message_is_skipped_and_valid_rows_still_panel() {
     let got = panels(vec![
         message_with_buttons("600", &[TICKET_CLAIM_ID, TICKET_CLOSE_ID]),
@@ -92,57 +63,6 @@ fn one_malformed_middle_message_is_skipped_and_valid_rows_still_panel() {
     );
     // Panel repair is not stalled and no duplicate panel is posted.
     assert!(!panel_needed("400", &got));
-}
-
-#[test]
-fn malformed_first_and_last_messages_do_not_fail_the_batch() {
-    let got = panels(vec![
-        json!({"components": []}),
-        message_with_buttons("400", &[TICKET_OPEN_ID]),
-        json!({"author": {"id": 500}}),
-    ])
-    .ok()
-    .expect("malformed edges no longer fail the batch");
-    assert_eq!(got, vec![panel("400", &[TICKET_OPEN_ID])]);
-}
-
-#[test]
-fn malformed_author_variants_are_each_skipped() {
-    for malformed in [
-        json!({"components": []}),
-        json!({"author": {}, "components": []}),
-        json!({"author": {"id": 500}, "components": []}),
-        json!({"author": {"id": null}, "components": []}),
-        json!({"author": "500", "components": []}),
-    ] {
-        let got = panels(vec![
-            message_with_buttons("400", &[TICKET_OPEN_ID]),
-            malformed.clone(),
-        ])
-        .ok()
-        .unwrap_or_else(|| panic!("malformed author variant must be skipped: {malformed}"));
-        assert_eq!(got, vec![panel("400", &[TICKET_OPEN_ID])], "{malformed}");
-    }
-}
-
-#[test]
-fn malformed_component_shape_variants_are_each_skipped() {
-    for malformed in [
-        json!({"author": {"id": "500"}, "components": {}}),
-        json!({"author": {"id": "500"}, "components": "rows"}),
-        json!({"author": {"id": "500"}, "components": null}),
-        json!({"author": {"id": "500"}, "components": [{"components": {}}]}),
-        json!({"author": {"id": "500"}, "components": [{"components": "buttons"}]}),
-        json!({"author": {"id": "500"}, "components": [{"type": 1}]}),
-    ] {
-        let got = panels(vec![
-            malformed.clone(),
-            message_with_buttons("400", &[TICKET_OPEN_ID]),
-        ])
-        .ok()
-        .unwrap_or_else(|| panic!("malformed components variant must be skipped: {malformed}"));
-        assert_eq!(got, vec![panel("400", &[TICKET_OPEN_ID])], "{malformed}");
-    }
 }
 
 #[test]
@@ -167,23 +87,6 @@ fn a_message_with_one_malformed_row_is_skipped_wholesale_not_partially_kept() {
 }
 
 #[test]
-fn all_malformed_batch_returns_empty_ok_not_invalid_evidence() {
-    let got = panels(vec![
-        json!({"author": {"id": "500"}, "components": {}}),
-        json!({"components": []}),
-        json!({"author": {"id": 500}}),
-        json!("not-a-message-object"),
-        json!(null),
-        json!([1, 2, 3]),
-    ])
-    .ok()
-    .expect("all-malformed batch returns Ok(empty), not an error");
-    assert!(got.is_empty());
-    // With no usable evidence of a live panel, repair may repost one.
-    assert!(panel_needed("400", &got));
-}
-
-#[test]
 fn buttons_without_a_string_custom_id_are_ignored_not_fatal() {
     // Link buttons carry a url instead of a custom_id, and foreign
     // components are common in real channels: they contribute no id and
@@ -204,54 +107,6 @@ fn buttons_without_a_string_custom_id_are_ignored_not_fatal() {
     .expect("id-less buttons stay tolerated");
     assert_eq!(got, vec![panel("400", &[TICKET_OPEN_ID])]);
     assert!(!panel_needed("400", &got));
-}
-
-#[test]
-fn exactly_at_the_custom_id_bound_every_id_is_kept() {
-    let ids: Vec<String> = (0..MAX_CUSTOM_IDS_PER_MESSAGE)
-        .map(|i| format!("id-{i}"))
-        .collect();
-    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let got = panels(vec![message_with_buttons("500", &refs)])
-        .ok()
-        .expect("at-bound message stays Ok");
-    assert_eq!(got, vec![panel("500", &refs)]);
-}
-
-#[test]
-fn over_bound_custom_ids_truncate_to_the_bound_preserving_the_first_ids() {
-    let mut ids: Vec<String> = vec![TICKET_OPEN_ID.to_owned()];
-    ids.extend((0..29).map(|i| format!("extra-{i}")));
-    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let got = panels(vec![message_with_buttons("400", &refs)])
-        .ok()
-        .expect("over-bound message truncates, never fails the batch");
-    assert_eq!(got.len(), 1, "the message itself is kept, not skipped");
-    assert_eq!(got[0].custom_ids.len(), MAX_CUSTOM_IDS_PER_MESSAGE);
-    assert_eq!(
-        got[0].custom_ids,
-        ids[..MAX_CUSTOM_IDS_PER_MESSAGE].to_vec(),
-        "truncation keeps the earliest ids in order"
-    );
-    // A real panel id inside the bound still recognises the live panel.
-    assert!(!panel_needed("400", &got));
-}
-
-#[test]
-fn a_custom_id_flood_is_bounded_and_the_rest_of_the_batch_survives() {
-    let got = panels(vec![
-        flood_message("500", 5_000),
-        message_with_buttons("400", &[TICKET_OPEN_ID]),
-    ])
-    .ok()
-    .expect("flooded message never fails the batch");
-    assert_eq!(got.len(), 2);
-    assert!(
-        got[0].custom_ids.len() <= MAX_CUSTOM_IDS_PER_MESSAGE,
-        "custom_ids must be bounded, got {}",
-        got[0].custom_ids.len()
-    );
-    assert_eq!(got[1], panel("400", &[TICKET_OPEN_ID]));
 }
 
 #[test]

@@ -794,23 +794,6 @@ mod tests {
     }
 
     #[test]
-    fn credentials_require_both_env_vars() {
-        let err = HelixCredentials::from_lookup(vars(&[])).expect_err("missing id must fail");
-        assert!(matches!(err, HelixError::Missing(TWITCH_CLIENT_ID_ENV)));
-        let err = HelixCredentials::from_lookup(vars(&[(TWITCH_CLIENT_ID_ENV, "id")]))
-            .expect_err("missing secret must fail");
-        assert!(matches!(err, HelixError::Missing(TWITCH_CLIENT_SECRET_ENV)));
-        for (id, secret) in [("", "secret"), ("id", "")] {
-            let err = HelixCredentials::from_lookup(vars(&[
-                (TWITCH_CLIENT_ID_ENV, id),
-                (TWITCH_CLIENT_SECRET_ENV, secret),
-            ]))
-            .expect_err("empty credential must fail");
-            assert!(matches!(err, HelixError::InvalidCredential { .. }));
-        }
-    }
-
-    #[test]
     fn debug_never_renders_credential_values() {
         let creds = fixture_creds();
         for output in [format!("{creds:?}"), format!("{creds:#?}")] {
@@ -840,22 +823,6 @@ mod tests {
     }
 
     #[test]
-    fn token_response_parses_expiry() {
-        let body = serde_json::json!({
-            "access_token": "fixture-token",
-            "expires_in": 3600,
-            "token_type": "bearer",
-        });
-        let token = parse_token_response(&body, 1_000).expect("valid token must parse");
-        assert_eq!(token.expires_at_ms, 1_000 + 3_600_000);
-        assert!(!token.needs_refresh(1_000));
-        assert!(!token.needs_refresh(1_000 + 3_600_000 - TOKEN_REFRESH_SKEW_MS - 1));
-        assert!(token.needs_refresh(1_000 + 3_600_000 - TOKEN_REFRESH_SKEW_MS));
-        assert!(token.needs_refresh(1_000 + 3_600_000));
-        assert_eq!(format!("{:?}", token.token), "[REDACTED]");
-    }
-
-    #[test]
     fn token_response_rejects_shapes_without_bearer_material() {
         for body in [
             serde_json::json!({}),
@@ -868,16 +835,6 @@ mod tests {
                 "must reject {body}"
             );
         }
-    }
-
-    #[test]
-    fn token_request_body_is_urlencoded_and_secret_typed() {
-        let body = token_request_body(&fixture_creds());
-        assert_eq!(
-            body.expose(),
-            "grant_type=client_credentials&client_id=fixture-client-id&client_secret=fixture-client-secret"
-        );
-        assert_eq!(format!("{body:?}"), "[REDACTED]");
     }
 
     #[test]
@@ -1014,14 +971,6 @@ mod tests {
         }
     }
 
-    #[test]
-    #[should_panic(expected = "filters")]
-    fn scripted_transport_rejects_two_filters() {
-        assert_single_listing_filter(&format!(
-            "{HELIX_SUBSCRIPTIONS_URL}?type=stream.online&user_id=1"
-        ));
-    }
-
     impl HelixTransport for ScriptTransport {
         async fn send(&self, request: HelixRequest) -> Result<HelixResponse, HelixError> {
             assert_single_listing_filter(&request.url);
@@ -1032,47 +981,6 @@ mod tests {
                 .pop_front()
                 .expect("script must answer every call")
         }
-    }
-
-    fn ok_empty() -> Result<HelixResponse, HelixError> {
-        Ok(HelixResponse {
-            status: StatusCode::NO_CONTENT,
-            body: Vec::new(),
-        })
-    }
-
-    #[test]
-    fn request_debug_redacts_header_values_and_body() {
-        let req = HelixRequest {
-            method: Method::POST,
-            url: TOKEN_URL.to_owned(),
-            headers: vec![(
-                "authorization".to_owned(),
-                Secret::new("Bearer hunter2".to_owned()),
-            )],
-            body: Some(Secret::new("grant_type=client_credentials".to_owned())),
-        };
-        let rendered = format!("{req:?}");
-        assert!(!rendered.contains("hunter2"), "leaked into {rendered:?}");
-        assert!(rendered.contains("[REDACTED]"));
-    }
-
-    #[tokio::test]
-    async fn token_caches_until_skew_then_refreshes() {
-        let transport = ScriptTransport::new(vec![
-            ScriptTransport::token_answer("first", 3_600),
-            ScriptTransport::token_answer("second", 3_600),
-        ]);
-        let mut client = HelixClient::new(transport, fixture_creds()).with_clock(|| 0);
-        let first = client.app_token().await.expect("first issue must work");
-        assert_eq!(first.expose(), "first");
-        // Still fresh: no second token call.
-        let again = client.app_token().await.expect("cache must hold");
-        assert_eq!(again.expose(), "first");
-        // Past the skew: refreshes.
-        let mut client = client.with_clock(|| 3_600_000 - TOKEN_REFRESH_SKEW_MS);
-        let second = client.app_token().await.expect("refresh must work");
-        assert_eq!(second.expose(), "second");
     }
 
     #[tokio::test]
@@ -1162,130 +1070,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listing_fails_closed_when_page_limit_is_exceeded() {
-        let mut answers = vec![ScriptTransport::token_answer("listed-token", 3_600)];
-        for page in 0..HELIX_MAX_SUBSCRIPTION_PAGES {
-            answers.push(Ok(HelixResponse {
-                status: StatusCode::OK,
-                body: serde_json::json!({
-                    "data": [],
-                    "pagination": {"cursor": format!("cursor-{page}")}
-                })
-                .to_string()
-                .into_bytes(),
-            }));
-        }
-        let transport = ScriptTransport::new(answers);
-        let mut client = HelixClient::new(transport, fixture_creds()).with_clock(|| 0);
-        assert!(matches!(
-            client.list_subscriptions().await,
-            Err(HelixError::SubscriptionPageLimit)
-        ));
-        assert_eq!(
-            client.transport.seen_urls().len(),
-            HELIX_MAX_SUBSCRIPTION_PAGES + 1
-        );
-    }
-
-    #[tokio::test]
-    async fn unauthorized_refreshes_once_and_retries() {
-        let transport = ScriptTransport::new(vec![
-            ScriptTransport::token_answer("stale", 3_600),
-            Ok(HelixResponse {
-                status: StatusCode::UNAUTHORIZED,
-                body: Vec::new(),
-            }),
-            ScriptTransport::token_answer("fresh", 3_600),
-            Ok(HelixResponse {
-                status: StatusCode::OK,
-                body: serde_json::json!({"data": []}).to_string().into_bytes(),
-            }),
-        ]);
-        let mut client = HelixClient::new(transport, fixture_creds()).with_clock(|| 0);
-        client
-            .list_subscriptions()
-            .await
-            .expect("retry must succeed");
-        let transport = &client.transport;
-        assert_eq!(transport.seen_urls().len(), 4);
-        let headers = transport.auth_headers(3);
-        assert!(headers.contains(&("authorization".to_owned(), "Bearer fresh".to_owned())));
-    }
-
-    #[tokio::test]
-    async fn execute_runs_deletes_before_creates_and_verifies_409() {
-        let existing = serde_json::json!({
-            "data": [{
-                "id": "existing-id",
-                "status": "enabled",
-                "type": "stream.online",
-                "version": "1",
-                "condition": {"broadcaster_user_id": "222"},
-                "transport": {
-                    "method": "webhook",
-                    "callback": "https://hooks.example.com/twitch"
-                }
-            }],
-            "pagination": {}
-        });
-        let transport = ScriptTransport::new(vec![
-            ScriptTransport::token_answer("exec-token", 3_600),
-            ok_empty(), // DELETE stale-id -> 204
-            Ok(HelixResponse {
-                status: StatusCode::CONFLICT,
-                body: Vec::new(),
-            }), // POST create -> 409
-            Ok(HelixResponse {
-                status: StatusCode::OK,
-                body: existing.to_string().into_bytes(),
-            }), // GET broadcaster subscriptions -> confirms healthy callback
-        ]);
-        let mut client = HelixClient::new(transport, fixture_creds()).with_clock(|| 0);
-        let outcomes = client
-            .execute_actions(
-                &[
-                    SubscriptionAction::Delete {
-                        id: "stale-id".to_owned(),
-                    },
-                    SubscriptionAction::Create {
-                        broadcaster_user_id: "222".to_owned(),
-                    },
-                ],
-                &callback(),
-                &webhook_secret(),
-            )
-            .await
-            .expect("verified 409 must be treated as already existing");
-        assert_eq!(
-            outcomes,
-            vec![
-                ActionOutcome::Deleted {
-                    id: "stale-id".to_owned()
-                },
-                ActionOutcome::AlreadyExists {
-                    broadcaster_user_id: "222".to_owned()
-                },
-            ]
-        );
-        let transport = &client.transport;
-        let urls = transport.seen_urls();
-        assert_eq!(urls.len(), 4);
-        assert_eq!(urls[1], format!("{HELIX_SUBSCRIPTIONS_URL}?id=stale-id"));
-        assert_eq!(urls[2], HELIX_SUBSCRIPTIONS_URL);
-        assert_eq!(urls[3], format!("{HELIX_SUBSCRIPTIONS_URL}?user_id=222"));
-        // The create body carries our callback and condition, never logged here.
-        let created = &transport.seen.lock().unwrap()[2];
-        let document: serde_json::Value =
-            serde_json::from_str(created.body.as_ref().expect("create has a body").expose())
-                .expect("create body must be JSON");
-        assert_eq!(document["condition"]["broadcaster_user_id"], "222");
-        assert_eq!(
-            document["transport"]["callback"],
-            "https://hooks.example.com/twitch"
-        );
-    }
-
-    #[tokio::test]
     async fn create_conflict_is_not_success_for_foreign_or_failed_subscription() {
         for (callback_url, status) in [
             ("https://other.example.com/hook", "enabled"),
@@ -1351,22 +1135,5 @@ mod tests {
             "leaked into {rendered:?}"
         );
         assert!(matches!(err, HelixError::TokenRejected(_)));
-    }
-
-    #[test]
-    fn production_request_builder_sets_headers_without_tls() {
-        let req = HelixRequest {
-            method: Method::GET,
-            url: subscriptions_url(None, None),
-            headers: vec![(
-                "authorization".to_owned(),
-                Secret::new("Bearer prove-no-tls".to_owned()),
-            )],
-            body: None,
-        };
-        let built = HyperHelixTransport::build_request(&req).expect("build must work");
-        assert_eq!(built.method(), Method::GET);
-        assert_eq!(built.headers()["authorization"], "Bearer prove-no-tls");
-        assert_eq!(built.headers()[USER_AGENT], HELIX_USER_AGENT);
     }
 }

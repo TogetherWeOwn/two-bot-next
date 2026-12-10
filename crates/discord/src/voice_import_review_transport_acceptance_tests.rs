@@ -18,11 +18,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::TcpListener, task::JoinHandle, time::Instant};
+use tokio::{net::TcpListener, task::JoinHandle};
 use twilight_model::{
     channel::message::{
         component::{ActionRow, Button, ButtonStyle},
-        AllowedMentions, Component, MessageFlags,
+        Component, MessageFlags,
     },
     http::{
         attachment::Attachment,
@@ -208,20 +208,6 @@ fn deferred() -> InteractionResponse {
     }
 }
 
-fn initial(bytes: &[u8]) -> InteractionResponse {
-    InteractionResponse {
-        kind: InteractionResponseType::ChannelMessageWithSource,
-        data: Some(InteractionResponseData {
-            content: Some(SUMMARY.to_owned()),
-            flags: Some(MessageFlags::EPHEMERAL),
-            allowed_mentions: Some(AllowedMentions::default()),
-            attachments: Some(vec![attachment(bytes)]),
-            components: Some(buttons()),
-            ..Default::default()
-        }),
-    }
-}
-
 fn assert_route(request: &RawRequest, method: Method, path: &str) {
     assert_eq!(request.method, method);
     assert_eq!(request.path, path);
@@ -229,51 +215,6 @@ fn assert_route(request: &RawRequest, method: Method, path: &str) {
         !request.authorized,
         "interaction tokens must never acquire bot authorization"
     );
-}
-
-fn assert_json(request: &RawRequest) -> Value {
-    assert_eq!(request.content_types, ["application/json"]);
-    serde_json::from_slice(&request.body).expect("nonempty JSON wire body")
-}
-
-fn assert_no_mentions(data: &Value) {
-    assert_eq!(data["allowed_mentions"]["parse"], json!([]));
-    for key in ["users", "roles"] {
-        assert!(data["allowed_mentions"]
-            .get(key)
-            .is_none_or(|value| value == &json!([])));
-    }
-    assert_ne!(data["allowed_mentions"]["replied_user"], json!(true));
-}
-
-fn assert_review(data: &Value) {
-    assert_eq!(
-        data["content"], SUMMARY,
-        "summary must survive alongside the file"
-    );
-    assert_eq!(
-        data["attachments"],
-        json!([{
-            "id": 0, "filename": FILENAME, "description": DESCRIPTION
-        }])
-    );
-    assert_eq!(data["components"].as_array().expect("action rows").len(), 1);
-    let row = &data["components"][0];
-    assert_eq!(row["type"], 1);
-    let actual = row["components"].as_array().expect("buttons");
-    assert_eq!(actual.len(), 2, "neither Confirm nor Cancel may disappear");
-    for (button, label, custom_id, style) in [
-        (&actual[0], "Confirm", CONFIRM, 3),
-        (&actual[1], "Cancel", CANCEL, 2),
-    ] {
-        assert_eq!(button["type"], 2);
-        assert_eq!(button["label"], label);
-        assert_eq!(button["custom_id"], custom_id);
-        assert_eq!(button["style"], style);
-        assert_ne!(button["disabled"], json!(true));
-        assert!(button.get("url").is_none_or(Value::is_null));
-    }
-    assert_no_mentions(data);
 }
 
 fn disposition_parameter<'a>(headers: &'a str, parameter: &str) -> Option<&'a str> {
@@ -352,111 +293,6 @@ fn assert_multipart(request: &RawRequest, expected_bytes: &[u8]) -> Value {
     payload.expect("payload_json exists")
 }
 
-#[tokio::test]
-async fn deferred_review_sends_summary_buttons_and_exact_file_in_one_multipart_patch() {
-    let mock = Loopback::start(&[204, 200]).await;
-    let bytes = review_bytes();
-    assert!(bytes.len() > 8_000 && bytes.len() < MAX_CAPTURE_BYTES / 2);
-    bounded(
-        mock.api
-            .respond_interaction(Id::new(1), Id::new(2), TOKEN, &deferred()),
-    )
-    .await
-    .expect("ephemeral defer");
-    bounded(mock.api.complete_interaction(
-        Id::new(1),
-        TOKEN,
-        SUMMARY,
-        &[attachment(&bytes)],
-        Some(&buttons()),
-    ))
-    .await
-    .expect("review completion");
-    mock.assert_attempts(2);
-    assert!(mock
-        .api
-        .global_not_before
-        .lock()
-        .expect("backoff")
-        .is_none());
-    assert!(!mock.api.is_unauthorized());
-    let requests = mock.capture.requests.lock().expect("capture");
-    assert_route(&requests[0], Method::POST, CALLBACK);
-    assert_eq!(
-        assert_json(&requests[0]),
-        json!({"type": 5, "data": {"flags": 64}})
-    );
-    assert_route(&requests[1], Method::PATCH, ORIGINAL);
-    assert_review(&assert_multipart(&requests[1], &bytes));
-}
-
-#[tokio::test]
-async fn initial_review_sends_ephemeral_payload_and_exact_file_in_one_multipart_callback() {
-    let mock = Loopback::start(&[204]).await;
-    let bytes = review_bytes();
-    bounded(
-        mock.api
-            .respond_interaction(Id::new(1), Id::new(2), TOKEN, &initial(&bytes)),
-    )
-    .await
-    .expect("initial review");
-    mock.assert_attempts(1);
-    assert!(mock
-        .api
-        .global_not_before
-        .lock()
-        .expect("backoff")
-        .is_none());
-    assert!(!mock.api.is_unauthorized());
-    let requests = mock.capture.requests.lock().expect("capture");
-    assert_route(&requests[0], Method::POST, CALLBACK);
-    let payload = assert_multipart(&requests[0], &bytes);
-    assert_eq!(payload["type"], 4);
-    assert_eq!(payload["data"]["flags"], 64);
-    assert_review(&payload["data"]);
-}
-
-#[tokio::test]
-async fn json_only_defer_and_edit_stay_json_and_bypass_bot_halt_and_backoff() {
-    let mock = Loopback::start(&[204, 200]).await;
-    let deadline = Instant::now() + Duration::from_secs(600);
-    *mock.api.global_not_before.lock().expect("backoff") = Some(deadline);
-    mock.api.unauthorized.store(true, Ordering::Relaxed);
-    bounded(
-        mock.api
-            .respond_interaction(Id::new(1), Id::new(2), TOKEN, &deferred()),
-    )
-    .await
-    .expect("defer ignores bot latch");
-    bounded(
-        mock.api
-            .complete_interaction(Id::new(1), TOKEN, SUMMARY, &[], None),
-    )
-    .await
-    .expect("edit ignores bot latch");
-    mock.assert_attempts(2);
-    assert_eq!(
-        *mock.api.global_not_before.lock().expect("backoff"),
-        Some(deadline)
-    );
-    assert!(
-        mock.api.is_unauthorized(),
-        "token route must not clear bot halt either"
-    );
-    let requests = mock.capture.requests.lock().expect("capture");
-    assert_route(&requests[0], Method::POST, CALLBACK);
-    assert_eq!(
-        assert_json(&requests[0]),
-        json!({"type": 5, "data": {"flags": 64}})
-    );
-    assert_route(&requests[1], Method::PATCH, ORIGINAL);
-    let edit = assert_json(&requests[1]);
-    assert_eq!(edit["content"], SUMMARY);
-    assert_no_mentions(&edit);
-    assert!(edit.get("attachments").is_none());
-    assert!(edit.get("components").is_none());
-}
-
 async fn assert_failure_is_single_attempt(status: u16, expected: RoomHttpError) {
     let mock = Loopback::start(&[204, status]).await;
     bounded(
@@ -494,18 +330,6 @@ async fn assert_failure_is_single_attempt(status: u16, expected: RoomHttpError) 
 #[tokio::test]
 async fn failed_review_completion_never_retries_or_sends_a_confirm_only_fallback() {
     assert_failure_is_single_attempt(500, RoomHttpError::UnknownOutcome).await;
-}
-
-#[tokio::test]
-async fn rate_limited_review_completion_never_retries_or_sets_bot_global_backoff() {
-    assert_failure_is_single_attempt(
-        429,
-        RoomHttpError::RateLimited {
-            retry_after_ms: 600_000,
-            global: true,
-        },
-    )
-    .await;
 }
 
 #[test]

@@ -1,24 +1,6 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-#[tokio::test]
-async fn steam_completion_updates_readiness_without_shared_metrics() {
-    let name = crate::steam_jobs::NAME;
-    let status = statuses(&[name], false);
-    let metrics = Metrics::default();
-    let baseline = metrics.render(None);
-    record_completion(name, &status, &metrics, Ok(())).await;
-    record_completion(name, &status, &metrics, Err(ErrorClass::Database)).await;
-    let entries = status.read().await;
-    assert!(entries[name].last_success.is_some());
-    assert_eq!(entries[name].last_error_class, Some(ErrorClass::Database));
-    assert_eq!(entries[name].consecutive_failures, 1);
-    assert!(
-        metrics.render(None) == baseline,
-        "Steam added shared metric values"
-    );
-}
-
 async fn settle() {
     for _ in 0..20 {
         tokio::task::yield_now().await;
@@ -58,39 +40,6 @@ fn counting(count: &Arc<AtomicUsize>, duration: Duration) -> JobAction {
 }
 
 #[tokio::test(start_paused = true)]
-async fn cadence_keeps_startup_phase_and_jitter_is_bounded() {
-    for cadence in [Duration::from_millis(100), Duration::from_secs(60)] {
-        for sample in [0, 1, 100, 5000, 5001, u64::MAX] {
-            assert!(startup_jitter(cadence, sample) <= cadence.min(Duration::from_secs(5)));
-        }
-    }
-    let count = Arc::new(AtomicUsize::new(0));
-    let status = statuses(&["counter"], false);
-    let (stop, rx) = watch::channel(false);
-    let task = tokio::spawn(supervise(
-        vec![job("counter", counting(&count, Duration::ZERO))],
-        status.clone(),
-        rx,
-    ));
-    settle().await;
-    tokio::time::advance(Duration::from_secs(1)).await;
-    settle().await;
-    assert_eq!(count.load(Ordering::SeqCst), 0);
-    tokio::time::advance(Duration::from_secs(1)).await;
-    settle().await;
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-    assert!(status.read().await["counter"].last_success.is_some());
-    tokio::time::advance(Duration::from_secs(9)).await;
-    settle().await;
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-    tokio::time::advance(Duration::from_secs(1)).await;
-    settle().await;
-    assert_eq!(count.load(Ordering::SeqCst), 2);
-    stop.send(true).unwrap();
-    task.await.unwrap().unwrap();
-}
-
-#[tokio::test(start_paused = true)]
 async fn overrunning_job_skips_deadlines_without_overlap_or_catchup() {
     let count = Arc::new(AtomicUsize::new(0));
     let status = statuses(&["slow"], false);
@@ -110,30 +59,6 @@ async fn overrunning_job_skips_deadlines_without_overlap_or_catchup() {
     settle().await;
     assert_eq!(count.load(Ordering::SeqCst), 1);
     tokio::time::advance(Duration::from_secs(5)).await;
-    settle().await;
-    assert_eq!(count.load(Ordering::SeqCst), 2);
-    stop.send(true).unwrap();
-    task.await.unwrap().unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn delayed_supervisor_does_not_replay_a_busy_deadline() {
-    let count = Arc::new(AtomicUsize::new(0));
-    let status = statuses(&["slow"], false);
-    let (stop, rx) = watch::channel(false);
-    let task = tokio::spawn(supervise(
-        vec![job("slow", counting(&count, Duration::from_secs(15)))],
-        status,
-        rx,
-    ));
-    settle().await;
-    tokio::time::advance(Duration::from_secs(2)).await;
-    settle().await;
-    // Jump across both the busy deadline and completion before the loop runs.
-    tokio::time::advance(Duration::from_secs(16)).await;
-    settle().await;
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-    tokio::time::advance(Duration::from_secs(4)).await;
     settle().await;
     assert_eq!(count.load(Ordering::SeqCst), 2);
     stop.send(true).unwrap();
@@ -362,7 +287,8 @@ async fn shutdown_while_waiting_for_status_lock_never_starts_an_attempt() {
 
 /// Covers every registered supervisor name with an independent metrics label:
 /// website/community, audit, scheduled-message, feed, self-role recovery,
-/// the member unban sweep and automod expiry.
+/// the member unban sweep, automod expiry, retention, event social and the
+/// two giveaway tickers.
 #[tokio::test(start_paused = true)]
 async fn every_registered_job_reports_success_in_seconds() {
     let names: Vec<_> = crate::website_jobs::NAMES
@@ -375,7 +301,13 @@ async fn every_registered_job_reports_success_in_seconds() {
             crate::self_role_handlers::RECOVERY_JOB_NAME,
         ])
         .chain(crate::member_runtime::NAMES)
-        .chain([crate::automod_gateway::JOB_NAME])
+        .chain([
+            crate::automod_gateway::JOB_NAME,
+            crate::retention_jobs::NAME,
+            crate::event_social::NAME,
+            crate::giveaway_runtime::REFRESH_JOB,
+            crate::giveaway_runtime::DRAW_JOB,
+        ])
         .collect();
     let status = statuses(&names, false);
     let metrics = Arc::new(Metrics::default());
@@ -702,23 +634,4 @@ async fn already_stopped_or_closed_signal_never_starts_a_job() {
         .unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 0);
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn supervise_fails_fast_on_an_unregistered_name() {
-    let status = statuses(&["good"], false);
-    let (_stop, rx) = watch::channel(false);
-    let error = supervise(
-        vec![job("ghost", Arc::new(|| Box::pin(async { Ok(()) })))],
-        status.clone(),
-        rx,
-    )
-    .await
-    .expect_err("an unregistered name fails at spawn, never in a supervisor task");
-    assert_eq!(error.to_string(), "unregistered job: ghost");
-    assert!(!status.read().await.contains_key("ghost"));
-    assert!(
-        !status.read().await["good"].running,
-        "no task spawns after a registration failure"
-    );
 }

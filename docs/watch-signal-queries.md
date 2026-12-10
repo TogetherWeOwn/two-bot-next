@@ -193,7 +193,7 @@ the window rather than firing. A slow trickle below that burst stays silent
 here; `two_bot_job_consecutive_failures` covers failed jobs, not every
 storage path. When
 this sketch disagrees with the runbook or the budgets in
-[production-deploy](production-deploy.md#signal-thresholds-budgets-and-rollback-triggers),
+[production-deploy](production-deploy.md),
 those win. Runbook: [runbook](runbook.md) (DB errors section).
 
 ## 7. Send-admission decisions
@@ -227,7 +227,7 @@ windows with *new* `blocked` refusals arrive in 3 consecutive keepalive
 samples; one busy tick stays silent, and an idle or self-clearing burst never
 pages. Storage failures of the admission SQL page once via the DB-error rule
 above, not here. When this sketch disagrees with the runbook or the budgets
-in [production-deploy](production-deploy.md#signal-thresholds-budgets-and-rollback-triggers),
+in [production-deploy](production-deploy.md),
 those win. Runbook: [runbook](runbook.md) (send admission blocked section).
 ## 8. Gateway disconnects and missed events
 

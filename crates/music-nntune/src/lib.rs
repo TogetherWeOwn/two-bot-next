@@ -1,7 +1,10 @@
 //! NNTune playback for one assigned voice channel per container.
 
 use std::{
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -31,6 +34,8 @@ pub enum Error {
     Closed,
     Contract,
     Transport,
+    /// NNTune refused the account key (401 or 403); retrying cannot succeed.
+    Refused(StatusCode),
     Status(StatusCode),
 }
 
@@ -44,6 +49,8 @@ pub struct Client {
     access: Option<(header::HeaderValue, header::HeaderValue)>,
     key: String,
     session_id: Option<String>,
+    /// The status of the first play-path refusal of this key, or zero.
+    refused: AtomicU16,
     http: reqwest::Client,
     #[cfg(any(test, feature = "fixture"))]
     capture: Option<Capture>,
@@ -77,6 +84,7 @@ impl Client {
             access: None,
             key: key.to_owned(),
             session_id: None,
+            refused: AtomicU16::new(0),
             http,
             #[cfg(any(test, feature = "fixture"))]
             capture: None,
@@ -109,11 +117,6 @@ impl Client {
             .await
     }
 
-    pub async fn release(&self, id: &str) -> Result<Value, Error> {
-        self.api(&format!("/v1/releases/{}", catalogue_id(id)?), None)
-            .await
-    }
-
     /// Use the same opaque session for every playback by one pool identity.
     pub fn with_session_id(mut self, id: &str) -> Result<Self, Error> {
         if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -121,6 +124,11 @@ impl Client {
         }
         self.session_id = Some(id.to_owned());
         Ok(self)
+    }
+
+    /// NNTune refused this key on a play, heartbeat or end; no later play can succeed.
+    pub fn refused(&self) -> Option<StatusCode> {
+        StatusCode::from_u16(self.refused.load(Ordering::Relaxed)).ok()
     }
 
     async fn api<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> Result<T, Error> {
@@ -140,6 +148,9 @@ impl Client {
         let body = match response.status() {
             StatusCode::OK => bounded(response, 64 * 1024).await?,
             StatusCode::TOO_MANY_REQUESTS => return Err(Error::Busy),
+            status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                return Err(Error::Refused(status))
+            }
             status => return Err(Error::Status(status)),
         };
         serde_json::from_slice(&body).map_err(|_| Error::Contract)
@@ -296,8 +307,9 @@ impl Playback {
             payload["play_id"] = json!(play.play_id);
         }
         self.fence(previous.as_ref().map(Play::receipt));
-        let result = self.client.api("/v1/plays", Some(payload)).await;
-        if matches!(result, Err(Error::Busy)) && previous.is_none() {
+        let result = self.call("/v1/plays", payload).await;
+        // Neither a busy nor a refused start created a play to end.
+        if matches!(result, Err(Error::Busy | Error::Refused(_))) && previous.is_none() {
             self.uncertain = None;
         }
         let mut play: Play = result?;
@@ -371,9 +383,7 @@ impl Playback {
         if time + TIMEOUT + 1 >= play.expires_at {
             return self.issue(&play.track.clone(), Some(play)).await;
         }
-        let client = &self.client;
-        let receipt = play.receipt();
-        let ack: Value = client.api("/v1/plays/heartbeat", Some(receipt)).await?;
+        let ack: Value = self.call("/v1/plays/heartbeat", play.receipt()).await?;
         let expiry = ack["lease_expires_at"].as_u64().unwrap_or_default();
         let active = ack["lease"] == "active" && ack["lease_epoch"] == play.lease_epoch;
         if !active || !(1..=LEASE_TTL).contains(&expiry.saturating_sub(now())) {
@@ -408,6 +418,17 @@ impl Playback {
         }
     }
 
+    /// Every play-path request records a key refusal on the shared client.
+    async fn call<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T, Error> {
+        let result = self.client.api(path, Some(body)).await;
+        if let Err(Error::Refused(status)) = result {
+            let refused = &self.client.refused;
+            let _ =
+                refused.compare_exchange(0, status.as_u16(), Ordering::Relaxed, Ordering::Relaxed);
+        }
+        result
+    }
+
     fn fence(&mut self, receipt: Option<Value>) {
         let window = Duration::from_secs(TIMEOUT + LEASE_TTL);
         self.uncertain = Some((Instant::now() + window, receipt));
@@ -426,7 +447,7 @@ impl Playback {
             let epoch = receipt["lease_epoch"].as_u64().ok_or(Error::Contract)?;
             let path = format!("/v1/plays/{id}/end");
             let body = json!({"session_id": receipt["session_id"], "lease_epoch": epoch});
-            let ack: EndAck = self.client.api(&path, Some(body)).await?;
+            let ack: EndAck = self.call(&path, body).await?;
             if !matches!(ack.lease, EndState::Superseded) && ack.lease_epoch != epoch {
                 return Err(Error::Contract);
             }
@@ -440,53 +461,84 @@ impl Playback {
         self.end().await
     }
 
-    /// Return up to 4 MiB at an offset and the total size. Empty bytes indicate EOF.
-    pub async fn read(&mut self, offset: u64) -> Result<(Vec<u8>, u64), Error> {
+    /// Request up to 4 MiB at an offset. This returns once the response headers
+    /// pass; the body follows through [`Range::chunk`] without borrowing `self`.
+    pub async fn range(&mut self, offset: u64) -> Result<Range, Error> {
         self.maintain().await?;
         let play = self.play.as_ref().ok_or(Error::Closed)?;
-        let end = offset.saturating_add(RANGE - 1);
         let expires = Duration::from_secs(play.expires_at.min(play.lease_expires_at));
         let since_epoch = UNIX_EPOCH.elapsed().unwrap_or_default();
-        let deadline = TokioInstant::now() + RANGE_BUDGET.min(expires.saturating_sub(since_epoch));
-        let client = &self.client;
-        let range = format!("bytes={offset}-{end}");
-        let mut backoffs = RANGE_BACKOFF_MS.into_iter();
-        // Keep the entire read on this play, including its validated stream URL and grant.
-        // The deadline covers requests, body reads, and backoff.
+        // Keep the entire range on this play, including its validated stream URL and grant.
+        let mut range = Range {
+            client: self.client.clone(),
+            url: play.stream_url.clone(),
+            grant: play.grant.clone(),
+            next: offset,
+            last: offset.saturating_add(RANGE - 1),
+            end: offset,
+            total: None,
+            response: None,
+            deadline: TokioInstant::now() + RANGE_BUDGET.min(expires.saturating_sub(since_epoch)),
+            backoffs: RANGE_BACKOFF_MS.into_iter(),
+        };
+        range.retrying(false).await?;
+        Ok(range)
+    }
+}
+
+/// One range of the current play whose status and `Content-Range` passed.
+pub struct Range {
+    client: Arc<Client>,
+    url: String,
+    grant: String,
+    /// Offset of the next byte to hand over; a retry resumes here.
+    next: u64,
+    last: u64,
+    end: u64,
+    total: Option<u64>,
+    response: Option<Response>,
+    deadline: TokioInstant,
+    backoffs: std::array::IntoIter<u64, 3>,
+}
+
+impl Range {
+    /// The offset after this range's last byte. Equal to its start at EOF.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// Size of the whole stream.
+    pub fn total(&self) -> u64 {
+        self.total.unwrap_or_default()
+    }
+
+    /// The next bytes of the body as they arrive, or `None` after the last one.
+    /// A body that is longer or shorter than declared is an error, and the last
+    /// bytes are handed over only once the body ends exactly there.
+    pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        if self.next == self.end {
+            return Ok(None);
+        }
+        self.retrying(true).await
+    }
+
+    /// The deadline covers requests, body reads, and backoff.
+    async fn retrying(&mut self, body: bool) -> Result<Option<Vec<u8>>, Error> {
         loop {
+            let deadline = self.deadline;
             if TokioInstant::now() >= deadline {
                 return Err(Error::Transport);
             }
-            let request = client
-                .http
-                .get(&play.stream_url)
-                .bearer_auth(&play.grant)
-                .header(header::RANGE, range.as_str());
             let mut after = None;
-            let result = timeout_at(deadline, async {
-                let response = client.send(request).await?;
-                let status = response.status();
-                if matches!(
-                    status,
-                    StatusCode::REQUEST_TIMEOUT
-                        | StatusCode::TOO_MANY_REQUESTS
-                        | StatusCode::INTERNAL_SERVER_ERROR
-                        | StatusCode::BAD_GATEWAY
-                        | StatusCode::SERVICE_UNAVAILABLE
-                        | StatusCode::GATEWAY_TIMEOUT
-                ) {
-                    after = retry_after(response.headers(), SystemTime::now());
-                    return Err(Error::Status(status));
-                }
-                checked_range(response, offset, end).await
-            })
-            .await
-            .map_err(|_| Error::Transport)?;
+            let result = timeout_at(deadline, self.attempt(body, &mut after))
+                .await
+                .map_err(|_| Error::Transport)?;
             let error = match result {
                 Err(error @ (Error::Transport | Error::Status(_))) => error,
                 complete => return complete,
             };
-            let Some(backoff) = backoffs.next() else {
+            self.response = None;
+            let Some(backoff) = self.backoffs.next() else {
                 return Err(error);
             };
             let wait = after.unwrap_or(Duration::from_millis(backoff));
@@ -496,6 +548,70 @@ impl Playback {
             sleep(wait).await;
         }
     }
+
+    async fn attempt(
+        &mut self,
+        body: bool,
+        after: &mut Option<Duration>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if self.response.is_none() {
+            self.connect(after).await?;
+        }
+        let Some(response) = self.response.as_mut().filter(|_| body) else {
+            return Ok(None);
+        };
+        let left = self.end - self.next;
+        let bytes = piece(response).await?.ok_or(Error::Contract)?;
+        let size = bytes.len() as u64;
+        if size > left || (size == left && piece(response).await?.is_some()) {
+            return Err(Error::Contract);
+        }
+        self.next += size;
+        Ok(Some(bytes))
+    }
+
+    async fn connect(&mut self, after: &mut Option<Duration>) -> Result<(), Error> {
+        let request = self
+            .client
+            .http
+            .get(&self.url)
+            .bearer_auth(&self.grant)
+            .header(header::RANGE, format!("bytes={}-{}", self.next, self.last));
+        let response = self.client.send(request).await?;
+        let status = response.status();
+        if matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT
+                | StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::INTERNAL_SERVER_ERROR
+                | StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+        ) {
+            *after = retry_after(response.headers(), SystemTime::now());
+            return Err(Error::Status(status));
+        }
+        let (end, total) = checked_range(&response, self.next, self.last)?;
+        if self
+            .total
+            .replace(total)
+            .is_some_and(|known| known != total)
+        {
+            return Err(Error::Contract);
+        }
+        self.end = end;
+        self.response = Some(response);
+        Ok(())
+    }
+}
+
+async fn piece(response: &mut Response) -> Result<Option<Vec<u8>>, Error> {
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
+        if !chunk.is_empty() {
+            return Ok(Some(chunk.into()));
+        }
+    }
+    Ok(None)
 }
 
 fn retry_after(headers: &header::HeaderMap, received_at: SystemTime) -> Option<Duration> {
@@ -507,7 +623,8 @@ fn retry_after(headers: &header::HeaderMap, received_at: SystemTime) -> Option<D
     Some(at.duration_since(received_at).unwrap_or_default())
 }
 
-async fn checked_range(response: Response, offset: u64, end: u64) -> Result<(Vec<u8>, u64), Error> {
+/// The offset after the answered bytes, and the stream size.
+fn checked_range(response: &Response, offset: u64, last: u64) -> Result<(u64, u64), Error> {
     let mut ranges = response
         .headers()
         .get_all(header::CONTENT_RANGE)
@@ -523,20 +640,16 @@ async fn checked_range(response: Response, offset: u64, end: u64) -> Result<(Vec
     let total: u64 = total.parse().map_err(|_| Error::Contract)?;
     let status = response.status();
     if status == StatusCode::RANGE_NOT_SATISFIABLE && bounds == "*" && offset >= total {
-        return Ok((Vec::new(), total));
+        return Ok((offset, total));
     }
-    let end = end.min(total.saturating_sub(1));
+    let last = last.min(total.saturating_sub(1));
     if status != StatusCode::PARTIAL_CONTENT
         || total <= offset
-        || bounds != format!("{offset}-{end}")
+        || bounds != format!("{offset}-{last}")
     {
         return Err(Error::Contract);
     }
-    let size = (end - offset + 1) as usize;
-    let range = (bounded(response, size).await?, total);
-    (range.0.len() == size)
-        .then_some(range)
-        .ok_or(Error::Contract)
+    Ok((last + 1, total))
 }
 
 #[cfg(test)]

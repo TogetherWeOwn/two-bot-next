@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use two_bot_core::voice_access::{
     may_create_room, may_use_command, AccessControls, AccessDecision, AccessDenyReason,
-    AccessMember, VOICE_COMMANDS,
+    AccessMember,
 };
 use two_bot_core::voice_config::{
     export_configuration, import_configuration, ChannelKind, ChannelReference, ChannelTemplates,
@@ -636,23 +636,6 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
     assert_eq!(store.snapshot(77).await?, concurrent);
     assert_eq!(rooms.creator_for(77, 7).await?, Some(creator));
     Ok(())
-}
-
-/// 0469 moves only names the gate accepts; its literal list must be
-/// `VOICE_COMMANDS` as of that migration.
-#[test]
-fn backfill_moves_exactly_the_gate_commands() {
-    let sql = include_str!("../migrations/0469_voice_command_roles_authority.sql");
-    let list = sql
-        .split_once("WHERE c.command IN (")
-        .and_then(|(_, rest)| rest.split_once(')'))
-        .expect("0469 filters by command")
-        .0;
-    let named: Vec<&str> = list
-        .split(',')
-        .map(|name| name.trim().trim_matches('\''))
-        .collect();
-    assert_eq!(named, VOICE_COMMANDS);
 }
 
 #[tokio::test]

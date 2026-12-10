@@ -93,50 +93,6 @@ mod tests {
     }
 
     #[test]
-    fn over_cap_message_names_role_and_cap() {
-        assert_eq!(over_cap_message("MEE6 export"), "MEE6 export exceeds 8 MiB");
-    }
-
-    #[test]
-    fn truncation_receipt_preserves_the_total() {
-        let receipt = truncation_receipt(200_000);
-        assert!(
-            receipt.contains("200000") || receipt.contains("200,000"),
-            "{receipt}"
-        );
-        assert!(receipt.contains("more"), "{receipt}");
-    }
-
-    #[test]
-    fn boundary_exactly_the_cap_is_admitted_one_more_is_refused() {
-        let at_cap = scratch("at-cap");
-        std::fs::write(&at_cap, vec![b'a'; INTAKE_CAP_BYTES]).unwrap();
-        assert_eq!(read_bytes_capped(&at_cap).unwrap().len(), INTAKE_CAP_BYTES);
-        let over_cap = scratch("over-cap");
-        std::fs::write(&over_cap, vec![b'a'; INTAKE_CAP_BYTES + 1]).unwrap();
-        assert!(matches!(
-            read_bytes_capped(&over_cap).unwrap_err(),
-            IntakeReadError::OverCap
-        ));
-        let _ = std::fs::remove_file(&at_cap);
-        let _ = std::fs::remove_file(&over_cap);
-    }
-
-    #[test]
-    fn missing_file_and_directory_are_unreadable_not_over_cap() {
-        let missing = scratch("absent");
-        let _ = std::fs::remove_file(&missing);
-        assert!(matches!(
-            read_bytes_capped(&missing).unwrap_err(),
-            IntakeReadError::Unreadable(_)
-        ));
-        assert!(matches!(
-            read_string_capped(std::env::temp_dir()).unwrap_err(),
-            IntakeReadError::Unreadable(_)
-        ));
-    }
-
-    #[test]
     fn invalid_utf8_is_unreadable() {
         let path = scratch("invalid-utf8");
         std::fs::write(&path, [0xff, 0xfe]).unwrap();

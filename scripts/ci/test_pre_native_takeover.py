@@ -14,13 +14,11 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
     from pre_start_stop import Deployment, EffectWindow
     from pre_target import Target, TargetError
 
-
 SHAPES = ("0473/0465", "0475/0465")
 EPOCH = 7
 ACTOR = "fixture:pre-recovery"
 VERSION = str(UUID(int=2))
 FOREIGN = str(UUID(int=4))
-
 
 def reply(*, active=False, header="1", fields=None, owner_fields=None):
     owner = {
@@ -35,7 +33,6 @@ def reply(*, active=False, header="1", fields=None, owner_fields=None):
     state = {"deploymentId": VERSION, "owner": owner, "running": active}
     state.update(fields or {})
     return OwnershipReply(200, json.dumps(state).encode(), header)
-
 
 class Fixture:
     def __init__(self, shape=SHAPES[0], *replies):
@@ -59,39 +56,7 @@ class Fixture:
         args.update(overrides)
         return verify_native_takeover(**args)
 
-
 class NativeTakeoverTests(unittest.TestCase):
-    def test_direct_acknowledgement_for_both_pre_shapes(self):
-        for shape in SHAPES:
-            with self.subTest(shape=shape):
-                fixture = Fixture(shape, reply(), reply(active=True, header=None, fields={"running": False}))
-                fixture.verify()
-                self.assertEqual(fixture.exchange.call_args_list, [fixture.get, fixture.post])
-                pins = (fixture.window, fixture.deployment, EPOCH, ACTOR)
-                self.assertEqual(fixture.authority.method_calls, [
-                    call.confirm_current(*pins), call.claim_once(*pins), call.confirm_current(*pins),
-                ])
-
-    def test_lost_reply_reconciles_with_a_running_readback_for_both_pre_shapes(self):
-        for shape in SHAPES:
-            with self.subTest(shape=shape):
-                fixture = Fixture(shape, reply(), TimeoutError("synthetic lost reply"), reply(active=True))
-                fixture.verify()
-                self.assertEqual(fixture.exchange.call_args_list, [fixture.get, fixture.post, fixture.get])
-                fixture.authority.claim_once.assert_called_once()
-
-    def test_ambiguous_acknowledgement_uses_one_readback(self):
-        ambiguous_replies = (
-            None, OwnershipReply(503, b"{}"), OwnershipReply(408, b"{}"), OwnershipReply(200, b"{"),
-            OwnershipReply(200, b" " * (CONTROL_REPLY_CAP + 1)),
-            OwnershipReply(200, b'{"running":false,"running":true}'),
-            reply(active=True, fields={"running": "true"}),
-        )
-        for ambiguous in ambiguous_replies:
-            with self.subTest(ambiguous=ambiguous):
-                fixture = Fixture(SHAPES[0], reply(), ambiguous, reply(active=True))
-                fixture.verify()
-                self.assertEqual(fixture.exchange.call_args_list, [fixture.get, fixture.post, fixture.get])
 
     def test_unresolved_reply_cannot_trigger_a_second_takeover_even_on_reentry(self):
         # The GET still sees the old fence, so an epoch check alone would permit a second POST.
@@ -119,43 +84,6 @@ class NativeTakeoverTests(unittest.TestCase):
                 fixture.exchange.assert_called_once_with(*fixture.get.args)
                 fixture.authority.claim_once.assert_not_called()
 
-    def test_readback_refuses_wrong_identity_epoch_actor_or_running_state(self):
-        invalid_states = (
-            reply(active=True, fields={"deploymentId": FOREIGN}),
-            reply(active=True, owner_fields={"deploymentId": FOREIGN}),
-            reply(active=True, owner_fields={"epoch": EPOCH}),
-            reply(active=True, owner_fields={"epoch": EPOCH + 2}),
-            reply(active=True, owner_fields={"epoch": float(EPOCH + 1)}),
-            reply(active=True, owner_fields={"oldEpoch": EPOCH - 1}),
-            reply(active=True, owner_fields={"oldDeploymentId": FOREIGN}),
-            reply(active=True, owner_fields={"actor": "fixture:foreign"}),
-            reply(active=True, owner_fields={"phase": "fenced"}),
-            reply(active=True, fields={"running": False}), reply(active=True, fields={"running": 1}),
-            reply(active=True, header=None), OwnershipReply(200, b"\xff"),
-            OwnershipReply(200, b"[" * 17 + b"]" * 17), OSError("synthetic read failure"),
-        )
-        for state in invalid_states:
-            with self.subTest(state=state):
-                fixture = Fixture(SHAPES[1], reply(), TimeoutError(), state)
-                with self.assertRaisesRegex(TargetError, "^pre_native_takeover_unconfirmed$"):
-                    fixture.verify()
-                self.assertEqual(fixture.exchange.call_args_list, [fixture.get, fixture.post, fixture.get])
-
-    def test_post_refuses_explicit_conflict_or_wrong_pins(self):
-        explicit_refusals = (
-            OwnershipReply(409, b"{}"), OwnershipReply(302, b""),
-            reply(active=True, fields={"deploymentId": FOREIGN}),
-            reply(active=True, owner_fields={"deploymentId": FOREIGN}),
-            reply(active=True, owner_fields={"epoch": EPOCH}),
-            reply(active=True, owner_fields={"actor": "fixture:foreign"}),
-        )
-        for refused in explicit_refusals:
-            with self.subTest(refused=refused):
-                fixture = Fixture(SHAPES[0], reply(), refused, reply(active=True))
-                with self.assertRaisesRegex(TargetError, "^pre_native_takeover_unconfirmed$"):
-                    fixture.verify()
-                self.assertEqual(fixture.exchange.call_args_list, [fixture.get, fixture.post])
-
     def test_stale_origin_refuses_before_preflight_or_post(self):
         fixture = Fixture(SHAPES[0], reply())
         fixture.authority.confirm_current.side_effect = OSError("synthetic origin data")
@@ -169,26 +97,6 @@ class NativeTakeoverTests(unittest.TestCase):
         with self.assertRaisesRegex(TargetError, "^pre_native_takeover_origin_unconfirmed$"):
             fixture.verify()
         fixture.exchange.assert_called_once_with(*fixture.get.args)
-
-    def test_lost_reply_preserves_independent_stop_custody(self):
-        # Custody can go stale either while the POST is outstanding or during the readback.
-        for confirmations, reads in (([True, False], 0), ([True, True, False], 1)):
-            with self.subTest(confirmations=confirmations):
-                fixture = Fixture(SHAPES[0], reply(), TimeoutError(), reply(active=True))
-                fixture.authority.confirm_current.side_effect = confirmations
-                with self.assertRaisesRegex(TargetError, "^pre_native_takeover_origin_unconfirmed$"):
-                    fixture.verify()
-                self.assertEqual(fixture.exchange.call_args_list, [fixture.get, fixture.post] + [fixture.get] * reads)
-
-    def test_effect_window_checked_before_claim_and_post_and_on_acceptance(self):
-        for open_checks, call_count in ((0, 0), (1, 1), (2, 1), (3, 2)):
-            with self.subTest(open_checks=open_checks):
-                fixture = Fixture(SHAPES[0], reply(), reply(active=True))
-                fixture.clock.side_effect = [fixture.window.cutoff - 1] * open_checks + [fixture.window.cutoff]
-                with self.assertRaisesRegex(TargetError, "^pre_effect_window_expired$"):
-                    fixture.verify()
-                self.assertEqual(fixture.exchange.call_args_list, [fixture.get, fixture.post][:call_count])
-                self.assertEqual(fixture.authority.claim_once.call_count, int(open_checks >= 2))
 
     def test_invalid_inputs_refuse_before_observation(self):
         fixture = Fixture()

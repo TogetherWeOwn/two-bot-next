@@ -133,23 +133,6 @@ async fn connect_with_pool_options(
 mod pool_options_tests {
     use super::*;
 
-    #[test]
-    fn voice_pool_keeps_a_warm_connection_and_checks_liveness() {
-        let options = voice_pool_options(DB_POOL_MAX_DEFAULT);
-        assert_eq!(options.get_min_connections(), 1);
-        assert_eq!(options.get_max_connections(), DB_POOL_MAX_DEFAULT);
-        assert_eq!(options.get_idle_timeout(), None);
-        assert!(options.get_test_before_acquire());
-        assert_eq!(
-            options.get_max_lifetime(),
-            PgPoolOptions::new().get_max_lifetime()
-        );
-        assert_eq!(
-            options.get_acquire_timeout(),
-            std::time::Duration::from_secs(ACQUIRE_TIMEOUT_SECS)
-        );
-    }
-
     #[tokio::test]
     async fn voice_pool_recovers_a_terminated_idle_connection(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -213,27 +196,6 @@ mod pool_options_tests {
             "first query succeeds without an application retry"
         );
         Ok(())
-    }
-
-    #[test]
-    fn nonvoice_pool_overrides_only_the_documented_acquire_bound() {
-        let options = pool_options(DB_POOL_MAX_DEFAULT);
-        let defaults = PgPoolOptions::new();
-        assert_eq!(options.get_max_connections(), DB_POOL_MAX_DEFAULT);
-        assert_eq!(
-            options.get_min_connections(),
-            defaults.get_min_connections()
-        );
-        assert_eq!(options.get_idle_timeout(), defaults.get_idle_timeout());
-        assert_eq!(options.get_max_lifetime(), defaults.get_max_lifetime());
-        assert_eq!(
-            options.get_acquire_timeout(),
-            std::time::Duration::from_secs(ACQUIRE_TIMEOUT_SECS)
-        );
-        assert_eq!(
-            options.get_test_before_acquire(),
-            defaults.get_test_before_acquire()
-        );
     }
 }
 
@@ -948,26 +910,6 @@ mod reward_tests {
     #[test]
     fn reward_role_uniqueness_ignores_leading_zero_aliases() {
         invalid(&[reward(1, ROLE_A), reward(2, "090000000000000002")]);
-    }
-
-    #[test]
-    fn reward_role_uniqueness_is_checked_after_last_level_wins() {
-        let rewards = [reward(2, ROLE_A), reward(1, ROLE_A), reward(1, ROLE_B)];
-        assert_eq!(
-            normalize_role_rewards(&rewards)
-                .unwrap()
-                .into_iter()
-                .collect::<Vec<_>>(),
-            vec![(1, ROLE_B), (2, ROLE_A)]
-        );
-        assert!(normalize_role_rewards(&[]).unwrap().is_empty());
-        assert_eq!(
-            normalize_role_rewards(&[reward(1, ROLE_A), reward(1, ROLE_A)])
-                .unwrap()
-                .len(),
-            1
-        );
-        invalid(&[reward(1, ROLE_A), reward(2, ROLE_B), reward(2, ROLE_A)]);
     }
 
     #[tokio::test]

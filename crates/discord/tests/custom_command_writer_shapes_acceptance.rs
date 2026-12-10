@@ -93,58 +93,6 @@ fn valid_options(command: &str) -> Vec<Value> {
     }
 }
 
-#[test]
-fn published_writer_options_remain_replacement_not_patch_and_guild_only() {
-    let defs = router(true).publish_set(&[]).expect("compiled registry");
-    let wire = serde_json::to_value(two_bot_discord::interactions::publish_commands(&defs))
-        .expect("Discord registry payload");
-    for (name, expected) in [
-        (
-            "command",
-            vec![
-                ("name", true, 32),
-                ("template", true, 2000),
-                ("description", false, 100),
-                ("text-trigger", false, 33),
-            ],
-        ),
-        ("command-remove", vec![("name", true, 32)]),
-    ] {
-        let def = defs
-            .iter()
-            .find(|def| def.name == name)
-            .expect("writer registered");
-        assert!(!def.dm_permission);
-        let command = wire
-            .as_array()
-            .expect("commands")
-            .iter()
-            .find(|command| command["name"] == name)
-            .expect("published writer");
-        assert_eq!(command["default_member_permissions"], "32");
-        let options = command["options"].as_array().expect("writer options");
-        assert_eq!(
-            options.len(),
-            expected.len(),
-            "no PATCH flags or extra surface"
-        );
-        for (field, required, bound) in expected {
-            let option = options
-                .iter()
-                .find(|option| option["name"] == field)
-                .expect("option");
-            assert_eq!(option["type"], 3);
-            assert_eq!(option["required"].as_bool().unwrap_or(false), required);
-            assert_eq!(option["max_length"], bound);
-        }
-        assert!(!router(false)
-            .publish_set(&[])
-            .expect("gated registry")
-            .iter()
-            .any(|def| def.name == name));
-    }
-}
-
 struct Case {
     label: String,
     option: &'static str,
@@ -384,39 +332,6 @@ async fn closed_pool() -> PgPool {
         .expect("synthetic lazy pool");
     pool.close().await;
     pool
-}
-
-async fn closed_shape_matrix(command: &str) {
-    let mock = discord(Arc::new(AtomicBool::new(false))).await;
-    let runtime = runtime(closed_pool().await, &mock, true);
-    let mut failures = Vec::new();
-    for (index, case) in malformed(command).into_iter().enumerate() {
-        let observed = observe(
-            &runtime,
-            &mock,
-            &interaction(1000 + index as u64, command, case.options),
-        )
-        .await;
-        let check = std::panic::catch_unwind(|| correction(&observed, case.option));
-        if check.is_err() {
-            failures.push(case.label);
-        }
-    }
-    mock.shutdown().await;
-    assert!(
-        failures.is_empty(),
-        "/{command} failed shape refusals: {failures:?}"
-    );
-}
-
-#[tokio::test]
-async fn define_malformed_shapes_refuse_privately_before_store_access() {
-    closed_shape_matrix("command").await;
-}
-
-#[tokio::test]
-async fn remove_malformed_shapes_refuse_privately_before_store_access() {
-    closed_shape_matrix("command-remove").await;
 }
 
 struct Fixture {

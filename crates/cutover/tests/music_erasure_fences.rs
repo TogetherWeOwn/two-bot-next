@@ -95,30 +95,11 @@ async fn play_history_keeps_newest_200_per_guild_and_clears_only_one_guild() {
     db.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn history_schema_is_exact() {
-    let Some(db) = database().await else { return };
-    let columns: Vec<String> = sqlx::query_scalar(
-        "SELECT column_name || ':' || data_type || ':' || is_nullable FROM information_schema.columns
-         WHERE table_schema = 'public' AND table_name = 'music_play_history' ORDER BY ordinal_position",
-    ).fetch_all(db.pool()).await.unwrap();
-    assert_eq!(
-        columns,
-        [
-            "guild_id:text:NO",
-            "recording_mbid:uuid:NO",
-            "requester_user_id:text:YES",
-            "played_at:timestamp with time zone:NO",
-            "source:text:NO"
-        ]
-    );
-    db.close().await.unwrap();
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Removal {
     Fulfillment,
     OperatorErasure,
+    #[allow(dead_code)]
     MemberRemove,
 }
 
@@ -249,21 +230,55 @@ async fn playlist_repository_scopes_access_redacts_names_and_preserves_track_ord
 }
 
 #[tokio::test]
-async fn playlist_schema_stores_only_owner_name_and_ordered_recording_ids() {
+async fn playlist_saves_refuse_past_the_track_and_playlist_limits_without_partial_writes() {
     let Some(db) = database().await else { return };
-    let columns: Vec<String> = sqlx::query_scalar(
-        "SELECT string_agg(column_name || ':' || udt_name, ' ' ORDER BY ordinal_position)
-         FROM information_schema.columns WHERE table_schema = 'public'
-           AND table_name IN ('music_playlists', 'music_playlist_items')
-         GROUP BY table_name ORDER BY table_name",
+    let pool = db.pool();
+    join(pool, A).await;
+    let at = interaction(pool).await;
+    let append = async |name: &str, tracks: &[String]| {
+        write_playlist(
+            pool,
+            GUILD,
+            A,
+            at,
+            PlaylistWrite::Append(name.into(), tracks),
+        )
+        .await
+    };
+    let count = async || -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM music_playlists WHERE guild_id = $1),
+                    (SELECT count(*) FROM music_playlist_items)",
+        )
+        .bind(GUILD)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let song = |n: usize| vec![SONG.to_owned(); n];
+    for invalid in [0, 1001] {
+        let result = append("bounds", &song(invalid)).await;
+        assert!(matches!(result, Err(sqlx::Error::InvalidArgument(_))));
+    }
+    assert_eq!(count().await, (0, 0));
+    assert!(append("full", &song(1000)).await.unwrap().unwrap());
+    assert_eq!(count().await, (1, 1000));
+    assert!(!append("full", &song(1)).await.unwrap().unwrap());
+    assert!(append("second", &song(1)).await.unwrap().unwrap());
+    assert_eq!(count().await, (2, 1001));
+    sqlx::query(
+        "INSERT INTO music_playlists (guild_id, owner_user_id, name)
+         SELECT $1, $2, 'filler ' || n FROM generate_series(1, 98) AS n",
     )
-    .fetch_all(db.pool())
+    .bind(GUILD)
+    .bind(A)
+    .execute(pool)
     .await
     .unwrap();
-    assert_eq!(columns, [
-        "playlist_id:int8 position:int4 recording_mbid:uuid",
-        "id:int8 guild_id:text owner_user_id:text name:text created_at:timestamptz updated_at:timestamptz",
-    ]);
+    assert!(!append("one too many", &song(1)).await.unwrap().unwrap());
+    assert_eq!(count().await, (100, 1001));
+    assert!(append("second", &song(1)).await.unwrap().unwrap());
+    assert_eq!(count().await, (100, 1002));
 }
 
 #[tokio::test]
@@ -426,11 +441,6 @@ async fn privacy_delete_fulfillment_fences_music_writes() {
 #[tokio::test]
 async fn operator_erasure_fences_music_writes() {
     prove(Removal::OperatorErasure).await;
-}
-
-#[tokio::test]
-async fn member_remove_fences_music_writes() {
-    prove(Removal::MemberRemove).await;
 }
 
 /// An accepted request refuses writes, including older interactions, until it

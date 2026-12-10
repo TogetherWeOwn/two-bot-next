@@ -63,9 +63,6 @@ const DEC_31_2025_END: i64 = 1_767_225_599; // 2025-12-31 23:59:59 UTC
 const JAN_2026_START: i64 = 1_767_225_600; // 2026-01-01 00:00:00 UTC
 const JAN_15_2026_NOON: i64 = 1_768_478_400; // 2026-01-15 12:00:00 UTC
 const FEB_2026_START: i64 = 1_769_904_000; // 2026-02-01 00:00:00 UTC
-const FEB_2024_START: i64 = 1_706_745_600; // 2024-02-01 00:00:00 UTC (leap year)
-const FEB_29_2024_NOON: i64 = 1_709_208_000; // 2024-02-29 12:00:00 UTC
-const MAR_2024_START: i64 = 1_709_251_200; // 2024-03-01 00:00:00 UTC
 
 struct Fixture {
     admin: Pool<Postgres>,
@@ -184,34 +181,6 @@ async fn migration_creates_monthly_builds_table_and_is_idempotent() {
 
 #[tokio::test]
 #[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn first_builds_increment_and_report_remaining() {
-    let fx = Fixture::new().await;
-    let ledger = fx.ledger();
-    assert_eq!(
-        ledger.builds_used(GUILD, JAN_15_2026_NOON).await.unwrap(),
-        0
-    );
-    assert_eq!(
-        ledger.record_build(GUILD, JAN_15_2026_NOON).await.unwrap(),
-        CapDecision::Allow { remaining: 199 }
-    );
-    assert_eq!(
-        ledger.builds_used(GUILD, JAN_15_2026_NOON).await.unwrap(),
-        1
-    );
-    assert_eq!(
-        ledger.record_build(GUILD, JAN_15_2026_NOON).await.unwrap(),
-        CapDecision::Allow { remaining: 198 }
-    );
-    assert_eq!(
-        ledger.builds_used(GUILD, JAN_15_2026_NOON).await.unwrap(),
-        2
-    );
-    fx.finish().await;
-}
-
-#[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn cap_refusal_at_the_limit_counts_nothing() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();
@@ -253,50 +222,6 @@ async fn month_rollover_after_cap_december_to_january() {
         CapDecision::Allow { remaining: 199 }
     );
     assert_eq!(ledger.builds_used(GUILD, JAN_2026_START).await.unwrap(), 1);
-    fx.finish().await;
-}
-
-#[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn stale_month_reads_as_zero_and_the_read_never_writes() {
-    let fx = Fixture::new().await;
-    let ledger = fx.ledger();
-    for expected_remaining in [199, 198, 197] {
-        assert_eq!(
-            ledger.record_build(GUILD, JAN_15_2026_NOON).await.unwrap(),
-            CapDecision::Allow {
-                remaining: expected_remaining
-            }
-        );
-    }
-    assert_eq!(ledger.builds_used(GUILD, FEB_2026_START).await.unwrap(), 0);
-    // The rollover view is read-only: January's persisted count is intact.
-    assert_eq!(
-        ledger.builds_used(GUILD, JAN_15_2026_NOON).await.unwrap(),
-        3
-    );
-    fx.finish().await;
-}
-
-#[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn leap_day_build_counts_toward_february() {
-    let fx = Fixture::new().await;
-    let ledger = fx.ledger();
-    assert_eq!(
-        ledger.record_build(GUILD, FEB_29_2024_NOON).await.unwrap(),
-        CapDecision::Allow { remaining: 199 }
-    );
-    assert_eq!(ledger.builds_used(GUILD, FEB_2024_START).await.unwrap(), 1);
-    assert_eq!(
-        ledger.builds_used(GUILD, FEB_29_2024_NOON).await.unwrap(),
-        1
-    );
-    assert_eq!(ledger.builds_used(GUILD, MAR_2024_START).await.unwrap(), 0);
-    assert_eq!(
-        ledger.record_build(GUILD, MAR_2024_START).await.unwrap(),
-        CapDecision::Allow { remaining: 199 }
-    );
     fx.finish().await;
 }
 

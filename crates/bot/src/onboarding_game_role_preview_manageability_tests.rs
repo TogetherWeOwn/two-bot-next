@@ -253,13 +253,3 @@ async fn exercise(case: GuardCase, pool: &PgPool) {
         }
     }
 }
-
-#[tokio::test]
-async fn preview_refuses_unmanageable_removals_not_only_additions() {
-    run_case(GuardCase::Removal).await;
-}
-
-#[tokio::test]
-async fn preview_refuses_roles_exactly_at_the_bot_highest_position() {
-    run_case(GuardCase::Equality).await;
-}

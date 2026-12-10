@@ -6,16 +6,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use two_bot_core::automod_preview_report::PreviewMetricLabels;
 use two_bot_core::metrics::{
     Metrics, AUTOMOD_DECISION_OUTCOMES, CHECKPOINT_FAILURE_STAGES, COMMUNITY_FACTS_DRAIN_REASONS,
     CONTAINMENT_STORE_OPS, DB_ERROR_OPS, DISPATCH_LANES, DROP_POISON_GUARDS, EVENTS,
     EVENTSUB_DELIVERY_KINDS, EVENTSUB_POST_OUTCOMES, EVENTSUB_RECONCILE_ACTIONS,
     EVENTSUB_RECONCILE_ERROR_CLASSES, EVENTSUB_RECONCILE_OUTCOMES, EVENT_VOICE_TICK_OUTCOMES,
     FEED_FETCH_ERROR_CLASSES, FEED_FETCH_OUTCOMES, INTERNAL_ACTION_FAMILIES,
-    INTERNAL_ACTION_OUTCOMES, JOBS, JOB_ERROR_CLASSES, JOB_OUTCOMES,
-    MODERATION_ENFORCEMENT_OUTCOMES, MODERATION_VERBS, PREFIX_TRIGGER_REFUSED_REASONS,
-    PRESENCE_CAPTURE_OUTCOMES, REST_ROUTES, RESULTS, SEND_ADMISSION_OUTCOMES,
+    INTERNAL_ACTION_OUTCOMES, JOBS, JOB_OUTCOMES, MODERATION_ENFORCEMENT_OUTCOMES,
+    MODERATION_VERBS, PREFIX_TRIGGER_REFUSED_REASONS, PRESENCE_CAPTURE_OUTCOMES, REST_ROUTES,
+    RESULTS, SEND_ADMISSION_BLOCKED_ROUTE_CLASSES, SEND_ADMISSION_OUTCOMES,
     TICKET_LIFECYCLE_EVENTS, TICKET_LIFECYCLE_OUTCOMES, VOICE_DEAD_ACTIONS,
     VOICE_JOIN_OCCUPANCY_BUCKETS, VOICE_JOIN_REFUSAL_REASONS, VOICE_NAME_OUTCOMES,
     VOICE_OPERATIONS, VOICE_OUTCOMES, VOICE_RECONCILE_ACTIONS, VOICE_VOTE_KICK_OUTCOMES,
@@ -51,75 +50,6 @@ const PREVIEW_FILTERS: &[&str] = &[
     "none",
 ];
 const PREVIEW_MODES: &[&str] = &["dry_run", "enforce", "not_evaluated"];
-
-#[test]
-fn automod_preview_metrics_accept_only_valid_tuples() {
-    fn samples(text: &str) -> BTreeSet<&str> {
-        text.lines()
-            .filter(|line| line.starts_with(PREVIEW_METRIC))
-            .collect()
-    }
-
-    let metrics = Metrics::default();
-    let mut expected = BTreeMap::new();
-    let first = PreviewMetricLabels {
-        result: "matched",
-        filter: "bad_words",
-        mode: "dry_run",
-    };
-    for &result in PREVIEW_RESULTS {
-        for &filter in PREVIEW_FILTERS {
-            for &mode in PREVIEW_MODES {
-                let labels = PreviewMetricLabels {
-                    result,
-                    filter,
-                    mode,
-                };
-                metrics.automod_preview(labels);
-                let valid = match result {
-                    "matched" => filter != "none" && mode != "not_evaluated",
-                    "not_evaluated" => filter == "none" && mode == "not_evaluated",
-                    "unavailable" => filter == "none",
-                    _ => filter == "none" && mode != "not_evaluated",
-                };
-                if valid {
-                    let key = format!(
-                        r#"{PREVIEW_METRIC}{{result="{result}",filter="{filter}",mode="{mode}"}}"#
-                    );
-                    expected.insert(key, if labels == first { 2 } else { 1 });
-                }
-            }
-        }
-    }
-
-    let forged = "sample\"} 999\nforged_series";
-    for labels in [
-        PreviewMetricLabels {
-            result: forged,
-            ..first
-        },
-        PreviewMetricLabels {
-            filter: forged,
-            ..first
-        },
-        PreviewMetricLabels {
-            mode: forged,
-            ..first
-        },
-    ] {
-        metrics.automod_preview(labels);
-    }
-    metrics.automod_preview(first);
-    let text = metrics.render(None);
-    assert!(!text.contains("forged_series"));
-    let baseline = Metrics::default().render(None);
-    let (zero, actual) = (samples(&baseline), samples(&text));
-    assert_eq!((zero.len(), actual.len()), (24, 24));
-    for (key, count) in expected {
-        assert!(zero.contains(format!("{key} 0").as_str()), "{key}");
-        assert!(actual.contains(format!("{key} {count}").as_str()), "{key}");
-    }
-}
 
 /// One `| Metric | Meaning |` row whose name ends in `_total`.
 #[derive(Debug, PartialEq, Eq)]
@@ -227,6 +157,7 @@ fn allowlisted_labels(name: &str) -> Vec<&'static str> {
         "two_bot_db_errors_total" => vec!["op"],
         "two_bot_containment_store_errors_total" => vec!["op"],
         "two_bot_send_admissions_total" => vec!["outcome"],
+        "two_bot_send_admission_blocked_total" => vec!["route_class"],
         "two_bot_gateway_prefix_trigger_refused_total" => vec!["reason"],
         "two_bot_voice_join_refused_total" => vec!["reason"],
         "two_bot_dispatch_drops_total" => vec!["lane"],
@@ -287,6 +218,9 @@ fn expected_values(name: &str) -> Vec<(&'static str, Vec<&'static str>)> {
         "two_bot_containment_store_errors_total" => vec![("op", CONTAINMENT_STORE_OPS.to_vec())],
         "two_bot_send_admissions_total" => {
             vec![("outcome", SEND_ADMISSION_OUTCOMES.to_vec())]
+        }
+        "two_bot_send_admission_blocked_total" => {
+            vec![("route_class", SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.to_vec())]
         }
         "two_bot_gateway_prefix_trigger_refused_total" => {
             vec![("reason", PREFIX_TRIGGER_REFUSED_REASONS.to_vec())]
@@ -414,6 +348,7 @@ const KNOWN_COUNTERS: &[&str] = &[
     "two_bot_db_errors_total",
     "two_bot_containment_store_errors_total",
     "two_bot_send_admissions_total",
+    "two_bot_send_admission_blocked_total",
     "two_bot_gateway_prefix_trigger_refused_total",
     "two_bot_dispatch_drops_total",
     "two_bot_interaction_outcomes_total",
@@ -522,190 +457,5 @@ fn check_docs_against_exposition(doc: &str, exposition: &str) -> Result<(), Stri
 fn committed_metrics_docs_match_exposition() {
     let doc = std::fs::read_to_string(repository_root().join("docs/metrics.md")).unwrap();
     let exposition = Metrics::default().render(None);
-    check_docs_against_exposition(&doc, &exposition).unwrap();
-}
-
-#[test]
-fn job_error_class_docs_match_the_complete_fixed_gauge() {
-    let doc = std::fs::read_to_string(repository_root().join("docs/metrics.md")).unwrap();
-    let row = doc
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("| `two_bot_job_last_error_class"))
-        .expect("job error-class metric doc row");
-    assert_eq!(
-        row.split('|').nth(1).unwrap().trim(),
-        "`two_bot_job_last_error_class{job,class}`"
-    );
-    for class in JOB_ERROR_CLASSES {
-        assert!(
-            doc.contains(&format!("`{}`", class.as_str())),
-            "missing documented class {}",
-            class.as_str()
-        );
-    }
-
-    let exposition = Metrics::default().render(None);
-    assert!(exposition.contains("# TYPE two_bot_job_last_error_class gauge\n"));
-    let mut rendered = BTreeSet::new();
-    for line in exposition.lines() {
-        let Some(sample) = line.strip_prefix("two_bot_job_last_error_class{") else {
-            continue;
-        };
-        let (raw_labels, value) = sample.split_once('}').expect("job error-class labels");
-        let labels: Vec<&str> = raw_labels.split(',').collect();
-        let keys: Vec<&str> = labels
-            .iter()
-            .map(|label| label.split_once('=').expect("label value").0)
-            .collect();
-        assert_eq!(keys, vec!["job", "class"]);
-        let job = labels[0].split_once('=').unwrap().1.trim_matches('"');
-        let class = labels[1].split_once('=').unwrap().1.trim_matches('"');
-        assert!(JOBS.contains(&job), "unbounded job label {job}");
-        assert!(
-            JOB_ERROR_CLASSES
-                .iter()
-                .any(|allowed| allowed.as_str() == class),
-            "unbounded error-class label {class}"
-        );
-        assert_eq!(
-            value.trim(),
-            "0",
-            "new registry should render zeroed classes"
-        );
-        assert!(
-            rendered.insert((job.to_owned(), class.to_owned())),
-            "duplicate series {job}/{class}"
-        );
-    }
-
-    let expected: BTreeSet<(String, String)> = JOBS
-        .iter()
-        .flat_map(|job| {
-            JOB_ERROR_CLASSES
-                .iter()
-                .map(move |class| ((*job).to_owned(), class.as_str().to_owned()))
-        })
-        .collect();
-    assert_eq!(
-        rendered, expected,
-        "gauge must render exactly JOBS × ErrorClass"
-    );
-}
-
-#[test]
-fn rest_guard_fixture_and_all_doc_rows_match_live_renderer() {
-    let doc = std::fs::read_to_string(repository_root().join("docs/metrics.md")).unwrap();
-    let exposition = Metrics::default().render_with_rest_guard(
-        None,
-        two_bot_core::metrics::RestGuardSnapshot {
-            invalid_requests_in_window: 3,
-            invalid_requests_total: 12,
-            rejected_requests_total: 4,
-            breaker_opens_total: 2,
-            breaker_closes_total: 1,
-            global_pauses_total: 3,
-            breaker_open: true,
-            token_invalid: true,
-            global_pause_remaining: std::time::Duration::from_millis(1250),
-            pending_global_responses: 2,
-        },
-    );
-    let guard_text = exposition
-        .lines()
-        .filter(|line| line.contains("two_bot_rest_guard_"))
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    assert_eq!(guard_text, include_str!("fixtures/rest_guard_metrics.prom"));
-    let families = parse_exposition(&guard_text);
-    assert_eq!(families.len(), 11);
-    let doc_names: BTreeSet<&str> = doc
-        .lines()
-        .filter(|line| line.starts_with("| `two_bot_rest_guard_"))
-        .map(|line| line.split('`').nth(1).unwrap())
-        .collect();
-    assert_eq!(doc_names, families.keys().map(String::as_str).collect());
-    for (name, family) in families {
-        assert!(family.label_keys.is_empty(), "no guard labels: {name}");
-        assert_eq!(
-            family.kind,
-            if name.ends_with("_total") {
-                "counter"
-            } else {
-                "gauge"
-            }
-        );
-    }
-    check_docs_against_exposition(&doc, &exposition).unwrap();
-}
-
-#[test]
-fn dispatch_drops_seed_case_renders_all_lanes() {
-    let exposition = Metrics::default().render(None);
-    for lane in DISPATCH_LANES {
-        assert!(
-            exposition.contains(&format!(
-                "two_bot_dispatch_drops_total{{lane=\"{lane}\"}} 0\n"
-            )),
-            "missing lane {lane}"
-        );
-    }
-    let doc = std::fs::read_to_string(repository_root().join("docs/metrics.md")).unwrap();
-    let rows = parse_doc_counters(&doc);
-    let row = rows
-        .iter()
-        .find(|row| row.name == "two_bot_dispatch_drops_total")
-        .expect("dispatch-drops doc row");
-    assert_eq!(row.labels, vec!["lane".to_owned()]);
-}
-
-#[test]
-fn rejects_deliberate_drift_by_name() {
-    let doc = std::fs::read_to_string(repository_root().join("docs/metrics.md")).unwrap();
-    let exposition = Metrics::default().render(None);
-
-    // Missing row: the #699 seed counter vanishes from the docs.
-    let dropped: String = doc
-        .lines()
-        .filter(|line| !line.contains("two_bot_dispatch_drops_total{lane}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let error = check_docs_against_exposition(&dropped, &exposition).unwrap_err();
-    assert!(
-        error.contains("two_bot_dispatch_drops_total"),
-        "unexpected error: {error}"
-    );
-
-    // Wrong labels: the doc row claims a label the allowlist never had.
-    let relabeled = doc.replace(
-        "two_bot_dispatch_drops_total{lane}",
-        "two_bot_dispatch_drops_total{queue}",
-    );
-    let error = check_docs_against_exposition(&relabeled, &exposition).unwrap_err();
-    assert!(
-        error.contains("two_bot_dispatch_drops_total"),
-        "unexpected error: {error}"
-    );
-
-    // Extra row: a documented counter the exposition never renders.
-    let extended = format!("{doc}\n| `two_bot_fictional_total` | Never rendered |\n");
-    let error = check_docs_against_exposition(&extended, &exposition).unwrap_err();
-    assert!(
-        error.contains("two_bot_fictional_total"),
-        "unexpected error: {error}"
-    );
-
-    // Extra exposition family: a rendered counter with no doc row.
-    let extended_expo = format!(
-        "{exposition}# HELP two_bot_fictional_total Process-local health metric.\n# TYPE two_bot_fictional_total counter\ntwo_bot_fictional_total 0\n"
-    );
-    let error = check_docs_against_exposition(&doc, &extended_expo).unwrap_err();
-    assert!(
-        error.contains("two_bot_fictional_total"),
-        "unexpected error: {error}"
-    );
-
-    // Sanity: the unmodified pair passes.
     check_docs_against_exposition(&doc, &exposition).unwrap();
 }

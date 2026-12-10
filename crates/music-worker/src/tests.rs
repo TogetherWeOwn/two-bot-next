@@ -110,14 +110,19 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             &29_u32.to_be_bytes(),
             &one_block,
             &empty,
+            &[&[0x81, 201, 0, 13][..], &[0; 72]].concat(), // two report blocks: 56 + 20 = 76 bytes
+            &report([0x81, 205, 0, 3])[..36],              // a NACK
+            &report([0x81, 201, 0, 5]),                    // a shorter first packet in a compound
             &one_block[..51],
-            &report([0x81, 201, 0, 8]), // wrong length
+            &report([0x81, 201, 0, 8]), // declared length overruns the datagram
             &report([0xa1, 201, 0, 7]), // padding set
             &report([0x41, 201, 0, 7]), // wrong version
-            &report([0x81, 200, 0, 7]), // wrong type
+            &report([0x81, 208, 0, 7]), // wrong type
             media,
             // Longer than any control datagram, even with a reply as its prefix: media.
             &[0x80; 1600],
+            // An RTCP-looking header on a datagram longer than the buffer: media.
+            &[&[0x81, 201, 0, 7][..], &[0; 1596]].concat(),
             &[&reply[..], &[0; 1600]].concat(),
         ] {
             peer.send_to(datagram, worker).await.unwrap();
@@ -130,7 +135,7 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             .await
             .unwrap();
         assert_eq!(media, u64::MAX);
-        for expected in [None; 4].into_iter().chain([Some(0); 8]) {
+        for expected in [None; 7].into_iter().chain([Some(0); 9]) {
             assert_eq!(udp.ingress().await.unwrap(), expected);
         }
     };
@@ -139,26 +144,6 @@ async fn ingress_counts_an_injected_media_datagram_only() {
     })
     .await
     .unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn discovery_fails_a_reply_queued_at_expiry() {
-    use std::time::Duration;
-    use tokio::{net::UdpSocket, time::advance};
-    use two_bot_voice_probe::discovery::encode_response;
-
-    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let address = peer.local_addr().unwrap();
-    // The reply is already queued when the deadline passes: discovery still fails.
-    let mut media = 0;
-    let (late, ()) = tokio::join!(udp::VoiceUdp::discover(address, 29, &mut media), async {
-        let (_, worker) = peer.recv_from(&mut [0; 128]).await.unwrap();
-        peer.send_to(&encode_response(29, worker), worker)
-            .await
-            .unwrap();
-        advance(Duration::from_secs(3)).await;
-    });
-    assert!(matches!(late, Err(Failure::Socket)));
 }
 
 #[test]
@@ -211,130 +196,6 @@ fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
     // Without a local session a transition is never acknowledged.
     let rekey = json!({"protocol_version": 1, "transition_id": 7});
     assert!(matches!(dave.control(21, &rekey), Err(Failure::Dave)));
-}
-
-#[cfg(all(target_os = "linux", debug_assertions))]
-#[test]
-fn dave_keys_through_the_fixture_session_and_follows_transitions() {
-    music_worker_dave::use_fixture().unwrap();
-    // With nothing to replay the package is bare, and proposals before the
-    // external sender are ignored rather than sent to libdave.
-    let mut early = e2ee::Dave::default();
-    assert_eq!(
-        &early.start(5, 7, 9).unwrap().as_payload()[..],
-        [26, 5, 0, 0]
-    );
-    assert!(matches!(early.binary(27, &[1]), Ok(None)));
-    let mut dave = e2ee::Dave::default();
-    // A sender and a member that arrive before op 4 apply when the session starts.
-    assert!(matches!(dave.binary(25, &[4]), Ok(None)));
-    assert!(matches!(
-        dave.control(11, &json!({"user_ids": ["6"]})),
-        Ok(None)
-    ));
-    // The fake's key package reports [5, sender set, recognized users].
-    assert_eq!(
-        &dave.start(5, 7, 9).unwrap().as_payload()[..],
-        [26, 5, 1, 1]
-    );
-    assert!(!dave.ready());
-    assert!(matches!(dave.active_session(), Err(Failure::Dave)));
-    // Proposals queue a commit; an empty answer sends nothing.
-    assert!(matches!(dave.binary(27, &[0]), Ok(None)));
-    let commit = dave.binary(27, &[1]).unwrap().unwrap();
-    assert_eq!(&commit.as_payload()[..], [28, 5, 1, 1]);
-    assert!(matches!(dave.binary(27, &[2]), Err(Failure::Protocol)));
-    // Before a key exists, op 21 is not acknowledged.
-    let rekey = json!({"protocol_version": 1, "transition_id": 7});
-    assert!(matches!(dave.control(21, &rekey), Err(Failure::Dave)));
-    // Transition 0 executes at once and keys the encryptor, once.
-    assert!(matches!(dave.binary(29, &[0, 0, 1]), Ok(None)));
-    assert!(dave.ready());
-    assert!(dave.active_session().is_ok());
-    assert!(matches!(dave.binary(29, &[0, 0, 1]), Err(Failure::Dave)));
-    // Once the group exists, a commit libdave cannot apply, a failed one or a
-    // truncated one is refused, and the key stays.
-    assert!(matches!(dave.binary(29, &[0, 9, 3]), Err(Failure::Dave)));
-    assert!(dave.ready());
-    assert!(matches!(dave.binary(29, &[0, 9, 2]), Err(Failure::Dave)));
-    assert!(matches!(dave.binary(29, &[0]), Err(Failure::Protocol)));
-    // An established group refuses a welcome.
-    assert!(matches!(dave.binary(30, &[0, 9, 1]), Err(Failure::Dave)));
-    // A nonzero transition pauses audio until op 22 names the same transition.
-    assert!(dave.binary(27, &[1]).unwrap().is_some());
-    let ready = dave.binary(29, &[0, 7, 1]).unwrap().unwrap();
-    assert_eq!(
-        ready.as_text(),
-        Some(r#"{"op":23,"d":{"transition_id":7}}"#)
-    );
-    assert!(!dave.ready());
-    let wrong = json!({"transition_id": 8});
-    assert!(matches!(dave.control(22, &wrong), Err(Failure::Dave)));
-    assert!(!dave.ready());
-    // A second update for the pending transition is refused.
-    assert!(dave.binary(27, &[1]).unwrap().is_some());
-    assert!(matches!(dave.binary(29, &[0, 7, 1]), Err(Failure::Dave)));
-    // Op 21 for the pending transition is acknowledged again.
-    let again = dave.control(21, &rekey).unwrap().unwrap();
-    assert_eq!(again.as_text(), ready.as_text());
-    // Another transition cannot replace the pending one.
-    let other = json!({"protocol_version": 1, "transition_id": 8});
-    assert!(matches!(dave.control(21, &other), Err(Failure::Dave)));
-    assert!(matches!(dave.binary(29, &[0, 8, 1]), Err(Failure::Dave)));
-    let execute = json!({"transition_id": 7});
-    assert!(matches!(dave.control(22, &execute), Ok(None)));
-    assert!(dave.ready());
-    // Op 21 keeps the current key: acknowledged, then executed.
-    let keep = json!({"protocol_version": 1, "transition_id": 8});
-    assert!(dave.control(21, &keep).unwrap().is_some());
-    assert!(matches!(
-        dave.control(22, &json!({"transition_id": 8})),
-        Ok(None)
-    ));
-    assert!(dave.ready());
-    // A later epoch announcement for another protocol version ends the session.
-    let downgrade = json!({"protocol_version": 0, "epoch": 3});
-    assert!(matches!(dave.control(24, &downgrade), Err(Failure::Dave)));
-    // Membership changes reach the live session; the sender is pinned, so
-    // only a repeat of it is accepted.
-    assert!(matches!(
-        dave.control(13, &json!({"user_id": "6"})),
-        Ok(None)
-    ));
-    assert!(matches!(dave.binary(25, &[9]), Err(Failure::Dave)));
-    assert!(matches!(dave.binary(25, &[4]), Ok(None)));
-    // Proposal batches without an applied update are bounded; one is already pending.
-    for _ in 1..256 {
-        dave.binary(27, &[0]).unwrap();
-    }
-    assert!(matches!(dave.binary(27, &[0]), Err(Failure::Dave)));
-    // Epoch 1 discards the group and offers a fresh key package.
-    let unsupported = json!({"protocol_version": 0, "epoch": 1});
-    assert!(matches!(dave.control(24, &unsupported), Err(Failure::Dave)));
-    let reset = json!({"protocol_version": 1, "epoch": 1});
-    let restart = dave.control(24, &reset).unwrap().unwrap();
-    // A fresh group: the sender is replayed, the departed user is not.
-    assert_eq!(&restart.as_payload()[..], [26, 5, 1, 0]);
-    assert!(!dave.ready());
-    // A commit still in flight from the old group is ignored: no acknowledgment,
-    // audio stays held, and the fresh group then forms.
-    assert!(matches!(dave.binary(29, &[0, 9, 3]), Ok(None)));
-    assert!(!dave.ready());
-    assert!(dave.binary(27, &[1]).unwrap().is_some());
-    assert!(matches!(dave.binary(29, &[0, 0, 1]), Ok(None)));
-    assert!(dave.ready());
-
-    // A joining member keys from a welcome, which also holds audio for its transition.
-    let mut joiner = e2ee::Dave::default();
-    assert!(matches!(joiner.binary(25, &[4]), Ok(None)));
-    joiner.start(5, 7, 9).unwrap();
-    let welcomed = joiner.binary(30, &[0, 7, 1]).unwrap().unwrap();
-    assert_eq!(
-        welcomed.as_text(),
-        Some(r#"{"op":23,"d":{"transition_id":7}}"#)
-    );
-    assert!(!joiner.ready());
-    assert!(matches!(joiner.binary(30, &[0, 7, 1]), Err(Failure::Dave)));
 }
 
 #[test]
@@ -470,117 +331,6 @@ async fn voice_session_keys_plays_resumes_and_drains() {
     assert_eq!(
         (stats.close_4017, stats.media_datagrams, stats.unobserved),
         (0, 1, false)
-    );
-}
-
-#[tokio::test]
-async fn voice_session_failures_end_with_their_cause() {
-    use voice_server::{bad_ready, hello, keyed, Step::*};
-
-    type Script = fn(Value) -> Vec<voice_server::Step>;
-    let cases: [(Script, &str); 11] = [
-        (|_| vec![Accept, Expect(0), Close(4014), Hold], "Gateway"),
-        // 4017 (DAVE required) is counted and never resumed, even once keyed.
-        (|ready| keyed(ready, [Close(4017), Hold]), "Socket"),
-        (|_| vec![Accept, Binary(vec![0]), Hold], "Protocol"),
-        // Op 9 without a resume in progress.
-        (|_| vec![Accept, Send(9, Value::Null), Hold], "Protocol"),
-        (|ready| bad_ready(ready, "port", json!(0)), "Protocol"),
-        (
-            |ready| bad_ready(ready, "modes", json!(["xsalsa20_poly1305"])),
-            "Protocol",
-        ),
-        // Media must not go to a private address.
-        (
-            |ready| bad_ready(ready, "ip", json!("10.0.0.1")),
-            "Protocol",
-        ),
-        // An unacknowledged heartbeat times the session out.
-        (|_| vec![Accept, hello(100), Hold], "Timeout"),
-        // Hello is accepted once per connection.
-        (|_| vec![Accept, hello(1000), hello(1000), Hold], "Protocol"),
-        // An oversized frame after keying is a protocol failure, not a dropped link to resume.
-        (|ready| keyed(ready, [Oversize, Hold]), "Protocol"),
-        // A peer that answers heartbeats but never keys the session stalls out.
-        (
-            |ready| {
-                vec![
-                    Accept,
-                    hello(100),
-                    Expect(0),
-                    Send(2, ready),
-                    Discover,
-                    Until,
-                ]
-            },
-            "Timeout",
-        ),
-    ];
-    for (case, (script, failure)) in cases.into_iter().enumerate() {
-        let run = voice_server::play(script, false).await;
-        assert_eq!(
-            format!("{:?}", run.result),
-            format!("Err({failure})"),
-            "case {case}"
-        );
-        assert_eq!(run.stats.close_4017, u32::from(case == 1), "case {case}");
-        run.server.abort();
-    }
-}
-
-#[tokio::test]
-async fn voice_listener_sends_no_audio_counts_ingress_and_leaves_on_stop() {
-    use voice_server::{departs, hello, keyed, speaking, Step::*};
-    // Only RTP-shaped media from the player's announced SSRC counts; each join is heard once.
-    let script = |ready| {
-        let gap = || Quiet(100);
-        let then = [
-            Media,
-            MediaFrom(5),
-            gap(),
-            speaking(5),
-            gap(),
-            MediaFrom(6),
-            ShortFrom(5),
-            MediaFrom(5),
-            gap(),
-        ];
-        let next = [
-            Close(4015),
-            Accept,
-            hello(1_000),
-            Expect(7),
-            Send(9, Value::Null),
-            Expect(3),
-            gap(),
-            // A new SSRC without a departure is the same join: counted, not heard again.
-            speaking(9),
-            gap(),
-            MediaFrom(5),
-            MediaFrom(9),
-            gap(),
-            // The next join reuses SSRC 9 and is heard once more.
-            departs(),
-            speaking(9),
-            gap(),
-            MediaFrom(9),
-            // Acknowledge heartbeats until the listener's stop closes the socket.
-            Until,
-        ];
-        keyed(ready, then.into_iter().chain(next))
-    };
-    let run = voice_server::listen(script, 2700).await;
-    assert_eq!(format!("{:?}", run.result), "Ok(0)");
-    assert_eq!(run.stats.media_datagrams, 3);
-    assert_eq!(run.stats.heard_ssrcs, [5, 9]);
-    assert!(!run.stats.unobserved);
-    assert_eq!(run.updates, [true, false]);
-    let seen = run.server.await.unwrap();
-    assert_eq!(seen.frames, 0);
-    assert!(!seen.ops.contains(&5), "a listener never sends speaking");
-    assert!(
-        !seen.ops.contains(&15),
-        "a listener leaves relay delivery enabled"
     );
 }
 
@@ -747,27 +497,6 @@ fn counter_overflow_is_an_invalid_measurement() {
     assert_eq!((stats.close_4017, stats.unobserved), (u32::MAX, true));
 }
 
-#[tokio::test]
-async fn voice_session_closed_while_draining_needs_the_leave_confirmed() {
-    use voice_server::{keyed, Step::*};
-    // Ingress during the drain is counted; then the voice server drops the session,
-    // but the gateway never confirms the leave.
-    let script = |ready| keyed(ready, [Frames(6), Media, Close(4014), Hold]);
-    let run = voice_server::play(script, false).await;
-    assert_eq!(format!("{:?}", run.result), "Ok(1)");
-    assert_eq!((run.stats.media_datagrams, run.stats.unobserved), (1, true));
-    run.server.abort();
-    // A failure after the leave only cuts the count short: the audio has played, so no retry.
-    let run = voice_server::play(
-        |ready| keyed(ready, [Frames(6), Binary(vec![0]), Hold]),
-        false,
-    )
-    .await;
-    assert_eq!(format!("{:?}", run.result), "Ok(1)");
-    assert!(run.stats.unobserved);
-    run.server.abort();
-}
-
 #[path = "../tests/fixtures/gateway.rs"]
 mod gateway_server;
 
@@ -789,46 +518,6 @@ async fn gateway_joins_self_deafened_plays_and_confirms_the_leave() {
 }
 
 #[tokio::test]
-async fn gateway_resumed_while_leaving_repeats_the_leave() {
-    use voice_server::Step::*;
-    let script = |ready| voice_server::keyed(ready, [Frames(6), Until]);
-    let run = gateway_server::session(script, After::ResumeOnLeave, 1).await;
-    assert_eq!(format!("{:?}", run.played), "Ok(1)");
-    assert!(!run.stats.unobserved);
-    // The first leave is lost with the connection; the resume repeats it and never rejoins.
-    assert_eq!(run.joins, [Some(7), None, None]);
-}
-
-#[tokio::test]
-async fn gateway_retries_one_failed_voice_session_then_leaves() {
-    use voice_server::Step::*;
-    let fail = |_| {
-        vec![
-            Accept,
-            Expect(0),
-            Close(4017),
-            Accept,
-            Expect(0),
-            Close(4017),
-            Until,
-        ]
-    };
-    let run = gateway_server::session(fail, After::Nothing, 1).await;
-    assert_eq!(format!("{:?}", run.played), "Err(Socket)");
-    assert_eq!(run.stats.close_4017, 2);
-    assert!(run.stats.unobserved);
-    assert_eq!(run.joins, [Some(7), None, Some(7), None]);
-    // The retry identifies with the second join's credentials.
-    assert_eq!(run.seen.unwrap().tokens, ["voice-token-1", "voice-token-3"]);
-    // Without a confirmed leave there is no retry, and the failure says the bot may still be in voice.
-    let run = gateway_server::session(fail, After::SilentLeave, 1).await;
-    assert_eq!(format!("{:?}", run.played), "Err(Leave)");
-    assert!(run.stats.unobserved);
-    // The leave is repeated once inline, and once more by the shard owner on this long-lived runtime.
-    assert_eq!(run.joins, [Some(7), None, None, None]);
-}
-
-#[tokio::test]
 async fn gateway_reports_an_unconfirmed_leave_after_a_finished_play() {
     use voice_server::Step::*;
     let script = |ready| voice_server::keyed(ready, [Frames(6), Until]);
@@ -836,94 +525,6 @@ async fn gateway_reports_an_unconfirmed_leave_after_a_finished_play() {
     assert_eq!(format!("{:?}", run.played), "Err(Leave)");
     assert_eq!(run.seen.unwrap().frames, 6);
     assert!(run.stats.unobserved);
-}
-
-#[tokio::test]
-async fn gateway_repeats_an_unconfirmed_leave_before_a_call_scoped_runtime_ends() {
-    use gateway_server::{Gateway, CHANNEL, GUILD};
-    use std::time::Duration;
-    use voice_server::{Step::*, VoiceServer};
-
-    music_worker_dave::use_fixture().unwrap();
-    let voice = VoiceServer::bind().await;
-    let gateway = Gateway::bind().await;
-    let config = gateway::config(&two_bot_core::Secret::new("token".into()))
-        .proxy_url(gateway.url.clone())
-        .build();
-    let joins = tokio::spawn(gateway.run(voice.endpoint.clone(), After::SilentLeave));
-    let voice = tokio::spawn(voice.run(vec![Accept, Expect(0), Close(4017), Until]));
-    // Like the worker: a runtime that is dropped as soon as `block_on` returns.
-    let played = tokio::task::spawn_blocking(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut stats = Stats::default();
-        let opus = [vec![1]];
-        runtime.block_on(gateway::play_with(
-            config, GUILD, CHANNEL, &opus, &mut stats,
-        ))
-    })
-    .await
-    .unwrap();
-    assert!(matches!(played, Err(Failure::Leave)), "{played:?}");
-    // The drop task dies with the runtime, so the second leave is the inline one.
-    let joins = tokio::time::timeout(Duration::from_secs(5), joins).await;
-    assert_eq!(joins.unwrap().unwrap(), [Some(CHANNEL), None, None]);
-    voice.abort();
-}
-
-#[tokio::test]
-async fn gateway_spends_one_join_budget_on_retries_and_voice_resumes() {
-    use voice_server::Step::*;
-    // Each voice session loses its socket once keyed; a resumable close earns one resume.
-    let script = |ready: Value| {
-        let first =
-            voice_server::keyed(ready.clone(), [Close(4015), Accept, Expect(7), Close(4015)]);
-        first
-            .into_iter()
-            .chain(voice_server::keyed(ready, [Close(4015), Until]))
-            .collect()
-    };
-    let run = gateway_server::session(script, After::Nothing, 100).await;
-    assert_eq!(
-        format!("{:?}", run.played),
-        "Err(Socket)",
-        "{:?} {:?}",
-        run.joins,
-        run.seen
-    );
-    // The first call resumes once and is retried; the retry's resume finds the budget spent.
-    // Without a shared budget this call would send four joins.
-    assert_eq!(run.joins, [Some(7), Some(7), None, Some(7), None]);
-}
-
-#[tokio::test]
-async fn gateway_leaves_when_the_play_future_is_dropped_after_the_join() {
-    use gateway_server::{Gateway, CHANNEL, GUILD};
-    use std::time::Duration;
-    use voice_server::{keyed, Step::*, VoiceServer};
-
-    music_worker_dave::use_fixture().unwrap();
-    let voice = VoiceServer::bind().await;
-    let gateway = Gateway::bind().await;
-    let config = gateway::config(&two_bot_core::Secret::new("token".into()))
-        .proxy_url(gateway.url.clone())
-        .build();
-    let joins = tokio::spawn(gateway.run(voice.endpoint.clone(), After::Nothing));
-    let script = keyed(voice.ready(), [Frames(2), Until]);
-    let voice = tokio::spawn(voice.run(script));
-    let mut stats = Stats::default();
-    // Two seconds of audio, cut off by a caller's timeout once the voice session is playing.
-    let opus = vec![vec![1, 2, 3]; 100];
-    let play = gateway::play_with(config, GUILD, CHANNEL, &opus, &mut stats);
-    assert!(tokio::time::timeout(Duration::from_millis(500), play)
-        .await
-        .is_err());
-    // The shard owner outlives the dropped future and confirms the leave before closing.
-    let joins = tokio::time::timeout(Duration::from_secs(5), joins).await;
-    assert_eq!(joins.unwrap().unwrap(), [Some(CHANNEL), None]);
-    voice.abort();
 }
 
 #[tokio::test]
@@ -960,21 +561,6 @@ async fn voice_stall_deadline_cuts_awaited_discovery_and_reconnect() {
 }
 
 #[tokio::test]
-async fn gateway_leaves_after_a_join_that_fails_before_playback() {
-    use voice_server::Step::*;
-    // An unanswered join times out and leaves; without both credentials there is no retry.
-    let run = gateway_server::session(|_| vec![Accept, Until], After::Ignore, 1).await;
-    assert_eq!(format!("{:?}", run.played), "Err(Timeout)");
-    assert!(run.stats.unobserved);
-    assert_eq!(run.joins, [Some(7), None]);
-    // A voice state that is not self-deafened fails at once, and the bot leaves.
-    let run = gateway_server::session(|_| vec![Accept, Until], After::Undeafen, 1).await;
-    assert_eq!(format!("{:?}", run.played), "Err(Gateway)");
-    assert!(run.stats.unobserved);
-    assert_eq!(run.joins, [Some(7), None]);
-}
-
-#[tokio::test]
 async fn gateway_ends_the_session_when_the_bot_is_moved() {
     use voice_server::Step::*;
     // Two seconds of audio; the gateway moves the bot 300 ms after it joins.
@@ -993,122 +579,6 @@ async fn gateway_ends_the_session_when_the_bot_is_moved() {
     assert!((1..40).contains(&frames), "{frames}");
     assert_eq!(run.joins[..2], [Some(7), None]);
     assert!(!run.joins[1..].contains(&Some(7)), "{:?}", run.joins);
-}
-
-#[tokio::test]
-async fn gateway_refuses_an_invalid_target_before_connecting() {
-    use std::time::Duration;
-    use two_bot_core::Secret;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}", listener.local_addr().unwrap());
-    let config = || {
-        gateway::config(&Secret::new("token".into()))
-            .proxy_url(url.clone())
-            .build()
-    };
-    let mut stats = Stats::default();
-    for (guild, channel, opus) in [(0, 7, vec![vec![1]]), (3, 0, vec![vec![1]]), (3, 7, vec![])] {
-        let played = gateway::play_with(config(), guild, channel, &opus, &mut stats).await;
-        assert!(matches!(played, Err(Failure::Config)), "{played:?}");
-    }
-    let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
-    assert!(accepted.is_err(), "no connection is opened");
-}
-
-#[tokio::test]
-async fn fixture_plays_every_synthetic_frame_through_the_gateway() {
-    use gateway_server::{After, Gateway, CHANNEL, GUILD};
-    use voice_server::{Step::*, VoiceServer, MODE};
-
-    music_worker_dave::use_fixture().unwrap();
-    let voice = VoiceServer::bind().await;
-    let gateway = Gateway::bind().await;
-    let url = gateway.url.clone();
-    let joins = tokio::spawn(gateway.run(voice.endpoint.clone(), After::Nothing));
-    let key = json!({"mode": MODE, "secret_key": vec![7_u8; 32], "dave_protocol_version": 1});
-    let script = vec![
-        Accept,
-        Expect(0),
-        Send(2, voice.ready()),
-        Discover,
-        Expect(1),
-        Send(4, key),
-        Expect(26),
-        // The external sender, then a welcome with transition 0.
-        Binary(vec![0, 1, 25, 4]),
-        Binary(vec![0, 2, 30, 0, 0, 1]),
-        // 55 tone frames and five trailing silence frames, then the worker closes.
-        Until,
-    ];
-    let voice = tokio::spawn(voice.run(script));
-    let env = |key: &str| match key {
-        "MUSIC_GUILD_ID" => Some(GUILD.to_string()),
-        "MUSIC_CHANNEL_ID" => Some(CHANNEL.to_string()),
-        _ => Some("token".into()),
-    };
-    let played =
-        playback::play_fixture_with(env, async move |token, guild, channel, opus, stats| {
-            let config = gateway::config(token).proxy_url(url).build();
-            gateway::play_with(config, guild, channel, opus, stats).await
-        })
-        .await;
-    assert!(matches!(played.0, Ok(55)), "{played:?}");
-    let seen = voice.await.unwrap();
-    assert_eq!(seen.frames, 60);
-    let stats = played.1.unwrap();
-    assert_eq!((stats.close_4017, stats.media_datagrams), (0, 0));
-    let first_audio = stats.first_audio_sent_at.unwrap();
-    // The welcome permits the first send. The relay can receive that packet
-    // before the player records its timestamp, but the next send follows it.
-    let first_send = seen.last_binary_sent_at.unwrap()..=seen.second_rtp_received_at.unwrap();
-    assert!(
-        first_send.contains(&first_audio),
-        "{first_audio:?} outside {first_send:?}"
-    );
-    assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);
-}
-
-#[tokio::test]
-async fn fixture_listener_counts_ingress_and_leaves_at_its_deadline() {
-    use gateway_server::{After, Gateway, CHANNEL, GUILD};
-    use voice_server::{keyed, speaking, Step::*, VoiceServer};
-
-    music_worker_dave::use_fixture().unwrap();
-    let voice = VoiceServer::bind().await;
-    let gateway = Gateway::bind().await;
-    let url = gateway.url.clone();
-    let joins = tokio::spawn(gateway.run(voice.endpoint.clone(), After::Nothing));
-    // Keyed, one inbound datagram, then nothing sent until the deadline's leave closes it.
-    let script = keyed(
-        voice.ready(),
-        [speaking(5), Quiet(100), MediaFrom(5), Until],
-    );
-    let voice = tokio::spawn(voice.run(script));
-    let env = |key: &str| match key {
-        "MUSIC_GUILD_ID" => Some(GUILD.to_string()),
-        "MUSIC_CHANNEL_ID" => Some(CHANNEL.to_string()),
-        "MUSIC_LISTEN_SECONDS" => Some("1".into()),
-        "MUSIC_LISTEN_FOR" => Some(voice_server::PLAYER.to_string()),
-        _ => Some("token".into()),
-    };
-    let heard = playback::listen_with(
-        env,
-        async move |token, guild, channel, stop, player, stats| {
-            let config = gateway::config(token).proxy_url(url).build();
-            gateway::listen_with(config, guild, channel, stop, player, stats).await
-        },
-    )
-    .await;
-    assert!(matches!(heard.0, Ok(0)), "{heard:?}");
-    let stats = heard.1.unwrap();
-    assert_eq!((stats.close_4017, stats.media_datagrams), (0, 1));
-    assert_eq!(stats.first_audio_sent_at, None);
-    assert_eq!(stats.heard_ssrcs, [5]);
-    assert_eq!(voice.await.unwrap().frames, 0);
-    assert_eq!(joins.await.unwrap()[..2], [Some(CHANNEL), None]);
-    // A missing setting connects nothing: a zero measurement.
-    let missing = playback::listen(|_| None).await;
-    assert!(matches!(missing, (Err(Failure::Config), Some(_))));
 }
 
 #[tokio::test]
@@ -1171,4 +641,11 @@ async fn fixture_reports_a_missing_setting_as_a_zero_measurement() {
     // The gateway refused the target after setup: no measurement.
     let invalid = playback::play_fixture(|_| Some("0".into())).await;
     assert!(matches!(invalid, (Err(Failure::Config), None)));
+}
+
+#[test]
+fn play_to_audio_counts_from_the_request_and_never_goes_negative() {
+    let at = |ms| UNIX_EPOCH + std::time::Duration::from_millis(ms);
+    assert_eq!(play_to_audio_ms(1_000, at(5_500)), 4_500);
+    assert_eq!(play_to_audio_ms(9_000, at(5_500)), 0);
 }

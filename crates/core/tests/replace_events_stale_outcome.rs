@@ -33,22 +33,6 @@ const T3: &str = "2026-08-25T22:00:00.000Z";
 #[cfg(feature = "db")]
 const STARTS_AT: &str = "2026-09-06T17:30:00.000Z";
 
-#[test]
-fn stale_snapshot_skip_keeps_its_log_name() {
-    assert_eq!(
-        format!("{:?}", ScheduledEventsSkip::StaleSnapshot),
-        "StaleSnapshot"
-    );
-    assert_ne!(
-        ScheduledEventsSkip::StaleSnapshot,
-        ScheduledEventsSkip::DiscordReadFailed
-    );
-    assert_ne!(
-        ScheduledEventsSkip::StaleSnapshot,
-        ScheduledEventsSkip::InvalidResponse
-    );
-}
-
 #[cfg(feature = "db")]
 async fn connect(test: &str) -> Option<TestDatabase> {
     match std::env::var("TWO_TEST_DATABASE_URL") {

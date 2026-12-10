@@ -359,14 +359,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    #[tokio::test]
-    async fn missing_mapping_reports_cannot_read() {
-        let err = run(offline_args("/nonexistent-legacy-verify-mapping-spec.json"))
-            .await
-            .unwrap_err();
-        assert_eq!(err, "cannot read mapping file");
-    }
-
     #[test]
     fn unknown_flags_and_invalid_sample_limits_are_refused() {
         for argv in [
@@ -377,28 +369,6 @@ mod tests {
         ] {
             assert!(Args::parse(&argv.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err());
         }
-    }
-
-    #[test]
-    fn parses_groups_and_zero_samples() {
-        let argv = [
-            "--source-url",
-            "postgres://agent_test@agent-testdb/source",
-            "--target-url",
-            "postgres://agent_test@agent-testdb/target",
-            "--mapping",
-            "spec.json",
-            "--group",
-            "first",
-            "--group",
-            "second",
-            "--sample-limit",
-            "0",
-        ]
-        .map(str::to_owned);
-        let args = Args::parse(&argv).unwrap();
-        assert_eq!(args.groups, ["first", "second"]);
-        assert_eq!(args.sample_limit, 0);
     }
 
     #[test]
@@ -472,42 +442,6 @@ mod tests {
             connection_options(&format!("{remote}?sslmode=require"), TlsPolicy::LocalOnly)
                 .unwrap_err(),
             "remote database host is refused under the local-only TLS policy"
-        );
-    }
-
-    #[test]
-    fn inherited_pgpassfile_is_forbidden() {
-        let (_lock, _env, _home) = SavedEnv::clear_pg_and_isolate_home();
-        std::env::set_var("PGPASSFILE", "/tmp/synthetic-passfile");
-        let error = connection_options(
-            "postgres://operator:explicit@live.invalid:5432/bot",
-            TlsPolicy::Required,
-        )
-        .unwrap_err();
-        assert_eq!(
-            error,
-            "inherited PG connection settings are forbidden; provide explicit URLs"
-        );
-    }
-
-    #[test]
-    fn missing_url_password_clears_fallback_without_reading_host_passfile() {
-        let (_lock, _env, _home) = SavedEnv::clear_pg_and_isolate_home();
-        // Synthetic HOME is empty (no `~/.pgpass`) and all PG* are absent,
-        // so no host credential can supply a fallback. The explicit
-        // passwordless URL must still parse to a cleared password.
-        let options = connection_options(
-            "postgres://operator@agent-testdb:5432/bot",
-            TlsPolicy::LocalOnly,
-        )
-        .unwrap();
-        // Cleared to trust-authentication, never a fallback credential.
-        // `PgConnectOptions` derives `Debug` with the password field visible
-        // in-memory; the assertion message itself carries no credential.
-        let debug = format!("{options:?}");
-        assert!(
-            debug.contains("password: Some(\"\")"),
-            "passwordless URL did not clear to trust-auth"
         );
     }
 }

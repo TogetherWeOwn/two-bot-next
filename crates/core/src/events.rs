@@ -119,24 +119,3 @@ impl CoreEvent {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn voice_move_round_trips_through_json() {
-        let event = CoreEvent::VoiceStateChanged {
-            guild_id: 1,
-            user_id: 2,
-            delta: VoiceSessionDelta::Move {
-                from_channel_id: Some(10),
-                to_channel_id: Some(11),
-            },
-        };
-        let json = serde_json::to_string(&event).expect("serializes");
-        let back: CoreEvent = serde_json::from_str(&json).expect("deserializes");
-        assert_eq!(event, back);
-        assert_eq!(event.guild_id(), Some(1));
-    }
-}

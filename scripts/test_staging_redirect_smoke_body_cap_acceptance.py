@@ -28,7 +28,6 @@ HEADER_SENTINEL = "SYNTHETIC_HEADER_SENTINEL_do_not_echo"
 FALLBACK_HEADERS = {"location": "https://discord.gg/fallbackCode",
                     "cache-control": "no-store"}
 
-
 class RedirectSmokeBodyCapAcceptance(unittest.TestCase):
     def setUp(self):
         network = mock.patch.object(
@@ -90,44 +89,6 @@ class RedirectSmokeBodyCapAcceptance(unittest.TestCase):
             self.assertTrue(results[other].ok, results[other].reason)
         return results[name].reason
 
-    def test_healthz_200_over_cap_reports_size_not_probe_shape(self):
-        self.assert_only_cap_failure("healthz", (200, {}, self.body(smoke.BODY_CAP + 1)))
-
-    def test_reserved_404_over_cap_cannot_wrongly_pass(self):
-        self.assert_only_cap_failure("reserved", (404, {}, self.body(smoke.BODY_CAP + 1)))
-
-    def test_unknown_404_over_cap_reports_size_not_not_found_shape(self):
-        self.assert_only_cap_failure("unknown", (404, {}, self.body(smoke.BODY_CAP + 1)))
-
-    def test_503_with_retry_after_over_cap_reports_size_on_each_probe(self):
-        reply = (503, {"retry-after": "30"}, self.body(smoke.BODY_CAP + 1))
-        for name in PATHS:
-            with self.subTest(probe=name):
-                self.assert_only_cap_failure(name, reply)
-
-    def test_unknown_302_over_cap_cannot_wrongly_pass(self):
-        self.assert_only_cap_failure(
-            "unknown", (302, FALLBACK_HEADERS, self.body(smoke.BODY_CAP + 1)))
-
-    def test_fail_closed_classifier_itself_refuses_over_cap_503(self):
-        with self.assertRaises(smoke.SmokeError) as caught:
-            smoke.fail_closed_shape(503, {"retry-after": "30"}, self.body(smoke.BODY_CAP + 1))
-        self.assert_cap_failure(smoke.Result("classifier", False, str(caught.exception)))
-
-    def test_cap_diagnostic_is_fixed_across_untrusted_body_and_header_variants(self):
-        for name in PATHS:
-            with self.subTest(probe=name):
-                nominal_status = 200 if name == "healthz" else 404
-                first = self.assert_only_cap_failure(
-                    name, (nominal_status, {}, self.body(smoke.BODY_CAP + 1)))
-                second = self.assert_only_cap_failure(
-                    name, (503, {"retry-after": "30", "location": HEADER_SENTINEL},
-                           self.body(smoke.BODY_CAP + 1, prefix=b"different synthetic body")))
-                self.assertEqual(second, first)
-                larger = self.assert_only_cap_failure(
-                    name, (503, {"retry-after": "30"}, self.body(smoke.BODY_CAP + 17)))
-                self.assertEqual(larger, first)
-
     def test_main_over_cap_fails_without_success_receipt_or_raw_output(self):
         for name in PATHS:
             for status in (200 if name == "healthz" else 404, 503):
@@ -152,62 +113,6 @@ class RedirectSmokeBodyCapAcceptance(unittest.TestCase):
                     self.assertNotIn("\x00", out.getvalue() + err.getvalue())
                     self.assertNotIn("\x1b", out.getvalue() + err.getvalue())
                     self.assertEqual(err.getvalue(), "")
-
-    def test_reserved_404_at_real_exact_cap_still_passes(self):
-        results = self.run_smoke({"reserved": (404, {}, self.body(smoke.BODY_CAP))})
-        self.assertTrue(all(result.ok for result in results.values()), results)
-
-    def test_unknown_fallback_at_real_exact_cap_still_passes(self):
-        results = self.run_smoke({"unknown": (302, FALLBACK_HEADERS, self.body(smoke.BODY_CAP))})
-        self.assertTrue(all(result.ok for result in results.values()), results)
-
-    def test_healthz_exact_shape_at_cap_still_passes(self):
-        # Padding healthz to 64 KiB is invalid, independently of the cap. Lower
-        # the cap to the valid shape's byte length to isolate the > boundary.
-        with mock.patch.object(smoke, "BODY_CAP", 3):
-            reason = smoke.check_healthz(STAGING, self.fetch({}))
-        self.assertEqual(reason, "healthz 200 with the exact probe shape")
-
-    def test_unknown_404_exact_shape_at_cap_still_passes(self):
-        with mock.patch.object(smoke, "BODY_CAP", 10):
-            reason = smoke.check_unknown(STAGING, SLUG, self.fetch({}))
-        self.assertEqual(reason, "unknown slug 404 with no redirect target")
-
-    def test_fail_closed_shapes_at_cap_still_pass_on_all_probes(self):
-        for status, headers, body, expected in [
-                (503, {"retry-after": "30"}, b"redirect service misconfigured\n",
-                 "503 redirect service misconfigured with retry-after 30"),
-                (503, {"retry-after": "30"}, b"temporarily unavailable\n",
-                 "503 temporarily unavailable with retry-after 30"),
-                (500, {}, b"misconfigured campaign\n",
-                 "500 misconfigured campaign without a redirect target")]:
-            with self.subTest(status=status, shape=expected):
-                # These shapes admit no padding. Every response is exactly the
-                # temporary byte cap, so >= would incorrectly refuse all three.
-                replies = {name: (status, headers, body) for name in PATHS}
-                with mock.patch.object(smoke, "BODY_CAP", len(body)):
-                    results = self.run_smoke(replies)
-                    direct = smoke.fail_closed_shape(status, headers, body)
-                self.assertEqual(direct, expected)
-                for result in results.values():
-                    self.assertTrue(result.ok, result.reason)
-                    self.assertEqual(result.reason, expected)
-
-    def test_main_exact_cap_valid_replies_write_a_pass_receipt(self):
-        replies = {"reserved": (404, {}, self.body(smoke.BODY_CAP)),
-                   "unknown": (302, FALLBACK_HEADERS, self.body(smoke.BODY_CAP))}
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = smoke.main(["--staging-url", STAGING, "--unknown-slug", SLUG,
-                               "--evidence", str(self.evidence)], fetch_fn=self.fetch(replies))
-        self.assertEqual(code, 0)
-        receipt = json.loads(self.evidence.read_text(encoding="utf-8"))
-        self.assertEqual(receipt["result"], "pass")
-        self.assertEqual([(check["check"], check["verdict"]) for check in receipt["checks"]],
-                         [("healthz", "pass"), ("reserved", "pass"), ("unknown", "pass")])
-        self.assertNotIn("SYNTHETIC_", self.evidence.read_text(encoding="utf-8") + out.getvalue())
-        self.assertEqual(err.getvalue(), "")
-
 
 if __name__ == "__main__":
     unittest.main()

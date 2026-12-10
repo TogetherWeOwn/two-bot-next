@@ -53,9 +53,9 @@ repair, no line; it has no counter to cross-check). Treat a missing name as
 
 - Code presence: the five `voice_event` literals are pinned in source and
   covered by unit fixtures.
-- Serving build: the staging rollout gate proves the intended Worker
+- Serving build: the staging deploy proves the intended Worker
   version, immutable image digest, and `/readyz` 200 with the exact
-  compiled revision/build ID (see `docs/staging-rollout-gate.md`).
+  compiled revision/build ID.
 - Activity counters (not event names): the authenticated `/ops/metrics`
   scrape exposes `two_bot_voice_operations_total{op,outcome}`,
   `two_bot_voice_reconcile_actions_total{action}`,
@@ -114,8 +114,6 @@ This page authorizes none of that.
   `docs/startup-diagnostics.md` (Reading container stdout).
 - Metrics names and the authenticated off-container scrape:
   `docs/metrics.md` (log fields, off-container scrape and alert rules).
-- Staging rollout provenance and readiness:
-  `docs/staging-rollout-gate.md`.
 - Cloudflare documentation read for this page:
   [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/),
   [Workers Logpush](https://developers.cloudflare.com/workers/observability/logs/logpush/),

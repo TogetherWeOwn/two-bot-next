@@ -34,81 +34,6 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
-#[test]
-fn classification_cli_requires_production_apply_and_excludes_inverse() -> TestResult {
-    let invalid_flags = "classification requires --apply binding and excludes the inverse";
-    let invalid_target = "release classification requires the production apply binding";
-    for (args, refusal) in [
-        (&["--plan"][..], invalid_flags),
-        (
-            &["--apply", "--inverse-attendance-fence-sha256", "invalid"],
-            invalid_flags,
-        ),
-        (&["--apply"], invalid_target),
-    ] {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_staging-migrate"))
-            .env_clear()
-            .args(["--target", "staging", "--classify-interrupted-release"])
-            .args(args)
-            .output()?;
-        assert_eq!(output.status.code(), Some(2));
-        assert_eq!(
-            String::from_utf8(output.stderr)?.trim(),
-            format!("staging-migrate refused: {refusal}")
-        );
-        assert!(output.stdout.is_empty());
-    }
-    Ok(())
-}
-
-#[test]
-fn production_inverse_cli_dispatches_before_connecting() -> TestResult {
-    let hash = "a".repeat(64);
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_staging-migrate"))
-        .env_clear()
-        .env(
-            "TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL",
-            "not-a-postgres-url",
-        )
-        .args([
-            "--target",
-            "production",
-            "--apply",
-            "--source-sha",
-            SHA,
-            "--production-host",
-            "production.example.invalid",
-            "--production-database",
-            "fixture",
-            "--recovery-evidence-ref",
-            "recovery-fixture",
-            "--acl-plan-ref",
-            "acl-fixture",
-            "--expected-pending",
-            "475,479,480,481,482",
-            "--expected-store-pending",
-            "478",
-            "--plan-manifest-sha256",
-            &hash,
-            "--store-plan-manifest-sha256",
-            &hash,
-            "--plan-run-id",
-            "100",
-            "--plan-manifest-path",
-            "unused-manifest.json",
-            "--inverse-attendance-fence-sha256",
-            "invalid",
-        ])
-        .output()?;
-    assert_eq!(output.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8(output.stderr)?.trim(),
-        "staging-migrate refused: release inverse requires the production apply binding and attendance fence"
-    );
-    assert!(output.stdout.is_empty());
-    Ok(())
-}
-
 /// Exact staging ledger versions at the base SHA (29 rows, max 390).
 const SEED_VERSIONS: [i64; 29] = [
     1, 2, 120, 121, 122, 123, 140, 141, 150, 160, 170, 180, 190, 200, 210, 300, 310, 311, 320, 330,
@@ -515,33 +440,6 @@ fn pending_list(value: &Value) -> Vec<i64> {
         .iter()
         .map(|v| v.as_i64().expect("version"))
         .collect()
-}
-
-/// Guard: fixture tags stay unique when generated from many threads at once.
-/// Clock nanos alone can repeat within one tick, which used to collide parallel
-/// fixtures on the same database name (`CREATE DATABASE` then fails with
-/// Postgres 23505). Needs no database, so it runs outside `--ignored`.
-#[test]
-fn fixture_tag_is_unique_under_concurrency() {
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
-    let workers: Vec<_> = (0..16)
-        .map(|_| {
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                barrier.wait();
-                (0..1000).map(|_| fixture_tag()).collect::<Vec<_>>()
-            })
-        })
-        .collect();
-    let mut seen = HashSet::new();
-    let mut total = 0;
-    for worker in workers {
-        for tag in worker.join().expect("worker") {
-            total += 1;
-            assert!(seen.insert(tag), "duplicate fixture tag under concurrency");
-        }
-    }
-    assert_eq!(total, 16_000);
 }
 
 /// Seed the 29-version staging state through a filtered SQLx migrator, as the

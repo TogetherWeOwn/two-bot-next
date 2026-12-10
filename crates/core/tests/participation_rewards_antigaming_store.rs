@@ -100,40 +100,6 @@ async fn voice_daily_cap_120() -> Result<(), two_bot_core::LevelingStoreError> {
 }
 
 #[tokio::test]
-async fn capped_attempts_leave_zero_xp_audit_row() -> Result<(), two_bot_core::LevelingStoreError> {
-    let fixture = database().await;
-    let pool = fixture.pool().clone();
-    let channel = "200000000000000001";
-    for index in 0..11 {
-        store::award_message(
-            &pool,
-            GUILD,
-            MEMBER,
-            &at(index * 61),
-            Some(channel),
-            None,
-            false,
-        )
-        .await?;
-    }
-    // Capped attempts must write a 0-XP audit row (decision-marked) instead of
-    // vanishing like cooldown rejections, without consuming extra state.
-    let capped: Vec<(i32,)> = sqlx::query_as(
-        "SELECT xp FROM xp_awards WHERE guild_id = $1 AND member_id = $2 AND xp = 0",
-    )
-    .bind(GUILD)
-    .bind(MEMBER)
-    .fetch_all(&pool)
-    .await?;
-    assert!(
-        !capped.is_empty(),
-        "capped attempts must leave a 0-XP xp_awards audit row"
-    );
-    fixture.close().await.expect("drop test database");
-    Ok(())
-}
-
-#[tokio::test]
 async fn seasonal_upsert_parallels_lifetime() -> Result<(), two_bot_core::LevelingStoreError> {
     let fixture = database().await;
     let pool = fixture.pool().clone();

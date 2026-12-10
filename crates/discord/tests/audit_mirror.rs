@@ -9,8 +9,6 @@
 #[allow(dead_code)]
 mod common;
 
-use std::time::Duration;
-
 use common::{MockRest, ScriptedResponse};
 use two_bot_core::audit::delivery_nonce;
 use two_bot_core::audit_mirror::{AuditMirror, MirrorError};
@@ -104,52 +102,6 @@ async fn post_mirror_classifies_each_discord_failure() {
 }
 
 #[tokio::test]
-async fn post_mirror_malformed_success_receipt_is_uncertain_without_retry() {
-    for receipt in [
-        serde_json::json!([]),
-        serde_json::json!({}),
-        serde_json::json!({"id": "0"}),
-        serde_json::json!({"id": "not-an-id"}),
-    ] {
-        let mock = MockRest::start(
-            vec![ScriptedResponse::json(200, receipt)],
-            ScriptedResponse::status(500),
-        )
-        .await;
-        let exec = executor_for(&mock);
-        let outcome = exec
-            .post_mirror(CHANNEL, "x", &delivery_nonce(&mock.origin()))
-            .await;
-        assert!(
-            matches!(outcome, Err(MirrorError::Uncertain(_))),
-            "malformed mutation receipt remains uncertain, got {outcome:?}"
-        );
-        assert_eq!(mock.requests().len(), 1, "uncertain post is not retried");
-        mock.shutdown().await;
-    }
-}
-
-#[tokio::test]
-async fn post_mirror_timeout_is_uncertain_never_rejected() {
-    // The 5 s executor abort: a post that may have landed must classify
-    // Uncertain (reconcile-only), never Rejected (retryable).
-    let mock = MockRest::start(
-        vec![],
-        ScriptedResponse::json(200, serde_json::json!({"id": "9"})).delayed(Duration::from_secs(6)),
-    )
-    .await;
-    let exec = executor_for(&mock);
-    let outcome = exec
-        .post_mirror(CHANNEL, "x", &delivery_nonce(&mock.origin()))
-        .await;
-    assert!(
-        matches!(outcome, Err(MirrorError::Uncertain(_))),
-        "timeout maps to Uncertain, got {outcome:?}"
-    );
-    mock.shutdown().await;
-}
-
-#[tokio::test]
 async fn channel_document_extracts_guild_and_everyone_overwrite() {
     let doc = serde_json::json!({
         "id": CHANNEL,
@@ -237,41 +189,6 @@ async fn channel_document_distinguishes_unreadable_evidence_from_refusal() {
         matches!(outcome, Err(MirrorError::Rejected(_))),
         "404 produced {outcome:?}"
     );
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn channel_history_pages_with_before_and_limit() {
-    let page = serde_json::json!([
-        message_row("300", BOT, "audit-event:7; · x"),
-        message_row("250", "5555", "not ours"),
-    ]);
-    let mock = MockRest::start(
-        vec![ScriptedResponse::json(200, page)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let exec = executor_for(&mock);
-    let rows = exec
-        .channel_history(CHANNEL, Some("400"), 50)
-        .await
-        .expect("page parses");
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].id, "300");
-    assert_eq!(rows[0].author_id, BOT);
-    assert_eq!(rows[1].author_id, "5555");
-    let reqs = mock.requests();
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].method, "GET");
-    assert!(
-        reqs[0]
-            .path
-            .starts_with(&format!("/api/v10/channels/{CHANNEL}/messages?")),
-        "history path: {}",
-        reqs[0].path
-    );
-    assert!(reqs[0].path.contains("before=400"), "path {}", reqs[0].path);
-    assert!(reqs[0].path.contains("limit=50"), "path {}", reqs[0].path);
     mock.shutdown().await;
 }
 

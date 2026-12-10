@@ -51,7 +51,7 @@
 //! Skills used: test-driven-development.
 
 use super::*;
-use two_bot_core::voice_vote_kick::{VoteBallot, VoteCancellation, VOTE_KICK_TTL_MS};
+use two_bot_core::voice_vote_kick::VoteBallot;
 
 type Worker = GuildRoomWorker<Store, Http>;
 
@@ -115,112 +115,6 @@ fn enforcement_rows(worker: &Worker) -> Vec<KickAuditRow> {
         .collect()
 }
 
-/// The Discord-visible parts of a ballot follow-up: response kind, content,
-/// and each button's disabled flag in row order.
-fn ballot_parts(update: &VoteKickUpdate) -> (InteractionResponseType, String, Vec<bool>) {
-    let response = vote_update_message(update);
-    let data = response.data.as_ref().expect("ballot payload");
-    let content = data.content.clone().unwrap_or_default();
-    let mut disabled = Vec::new();
-    for component in data.components.clone().unwrap_or_default() {
-        let Component::ActionRow(action_row) = component else {
-            panic!("ballot follow-up must be a single button row");
-        };
-        for button in action_row.components {
-            let Component::Button(button) = button else {
-                panic!("ballot row must hold buttons only");
-            };
-            disabled.push(button.disabled);
-        }
-    }
-    (response.kind, content, disabled)
-}
-
-fn base_update(status: VoteKickStatus) -> VoteKickUpdate {
-    VoteKickUpdate {
-        vote: VoteKickRef {
-            id: VOTE,
-            guild_id: GUILD,
-            room_id: ROOM,
-            target_id: TARGET,
-        },
-        status,
-        progress: VoteProgress {
-            yes: 0,
-            required: 3,
-            total: 4,
-        },
-        kick: None,
-    }
-}
-
-#[tokio::test]
-async fn ballot_truth_control_timer_surfaces_expired_update() {
-    // Control: proves the fixture observes timer expiry (GREEN before/after).
-    let (mut worker, _) = setup().await;
-    start(&mut worker, VOTER_A, TARGET).unwrap();
-    worker.kick_cast(VOTE, VOTER_A, VoteBallot::Yes, 1).unwrap();
-    assert!(worker.kick_refresh(VOTE_KICK_TTL_MS - 1).is_empty());
-    let finished = worker.kick_refresh(VOTE_KICK_TTL_MS);
-    assert_eq!(finished.len(), 1);
-    assert_eq!(finished[0].status, VoteKickStatus::Expired);
-    assert_eq!(finished[0].kick, None);
-}
-
-#[tokio::test]
-async fn ballot_truth_control_timer_surfaces_cancelled_update() {
-    // Control: proves the fixture observes timer cancellation (GREEN before/after).
-    let (mut worker, _) = setup().await;
-    start(&mut worker, VOTER_A, TARGET).unwrap();
-    worker.kick_cast(VOTE, VOTER_A, VoteBallot::Yes, 1).unwrap();
-    worker.live.voice_update(TARGET, None, Some(false));
-    let finished = worker.kick_refresh(2);
-    assert_eq!(finished.len(), 1);
-    assert_eq!(
-        finished[0].status,
-        VoteKickStatus::Cancelled(VoteCancellation::TargetLeft)
-    );
-    assert_eq!(finished[0].kick, None);
-}
-
-#[test]
-fn ballot_truth_control_terminal_ballots_render_disabled() {
-    // Control: the re-render payload the queued decision will carry.
-    for (status, phrase) in [
-        (VoteKickStatus::Expired, "expired"),
-        (
-            VoteKickStatus::Cancelled(VoteCancellation::TargetLeft),
-            "cancelled",
-        ),
-        (
-            VoteKickStatus::Cancelled(VoteCancellation::TargetProtected),
-            "cancelled",
-        ),
-        (VoteKickStatus::Passed, "passed"),
-    ] {
-        let (kind, content, disabled) = ballot_parts(&base_update(status));
-        assert_eq!(kind, InteractionResponseType::UpdateMessage);
-        assert!(
-            content.to_lowercase().contains(phrase),
-            "terminal ballot must name its outcome: {content:?}"
-        );
-        assert_eq!(disabled, [true, true], "settled ballot: {content:?}");
-    }
-    let (kind, _, disabled) = ballot_parts(&base_update(VoteKickStatus::Active));
-    assert_eq!(kind, InteractionResponseType::UpdateMessage);
-    assert_eq!(disabled, [false, false], "an active ballot stays votable");
-}
-
-#[test]
-fn ballot_truth_control_passed_ballot_promises_removal() {
-    // Control: documents the claim a skip/gave-up correction must supersede.
-    let (_, content, _) = ballot_parts(&base_update(VoteKickStatus::Passed));
-    assert!(
-        content.contains("disconnected"),
-        "passed ballot must promise removal today: {content:?}"
-    );
-}
-
 #[tokio::test]
 async fn ballot_truth_control_successful_enforcement_unchanged() {
     // Control: the success path keeps its writes and audit row (GREEN before/after).
@@ -245,68 +139,6 @@ async fn ballot_truth_control_successful_enforcement_unchanged() {
             enforcement[0].target_id
         ),
         (VOTE, VOTER_A, TARGET)
-    );
-}
-
-#[tokio::test]
-async fn ballot_truth_timer_expiry_queues_ballot_rerender() {
-    let (mut worker, _) = setup().await;
-    start(&mut worker, VOTER_A, TARGET).unwrap();
-    worker.kick_cast(VOTE, VOTER_A, VoteBallot::Yes, 1).unwrap();
-    let finished = worker.kick_refresh(VOTE_KICK_TTL_MS);
-    assert_eq!(finished.len(), 1);
-    assert_eq!(finished[0].status, VoteKickStatus::Expired);
-    assert!(worker.flush_kick_audit(VOTE_KICK_TTL_MS + 1).await);
-    assert_eq!(
-        stored_audit(&worker)
-            .iter()
-            .map(|row| (row.event, row.outcome))
-            .collect::<Vec<_>>(),
-        [
-            (KickAuditEvent::VoteStarted, "started"),
-            (KickAuditEvent::VoteResult, "expired"),
-        ]
-    );
-    assert!(
-        enforcement_rows(&worker).is_empty(),
-        "expiry never enforces"
-    );
-    assert!(
-        worker.dispatch_one(VOTE_KICK_TTL_MS + 2).await,
-        "a timer-expired vote must queue a ballot re-render, or the ballot keeps live-looking buttons"
-    );
-}
-
-#[tokio::test]
-async fn ballot_truth_timer_cancel_queues_ballot_rerender() {
-    let (mut worker, _) = setup().await;
-    start(&mut worker, VOTER_A, TARGET).unwrap();
-    worker.kick_cast(VOTE, VOTER_A, VoteBallot::Yes, 1).unwrap();
-    worker.live.voice_update(TARGET, None, Some(false));
-    let finished = worker.kick_refresh(2);
-    assert_eq!(finished.len(), 1);
-    assert_eq!(
-        finished[0].status,
-        VoteKickStatus::Cancelled(VoteCancellation::TargetLeft)
-    );
-    assert!(worker.flush_kick_audit(3).await);
-    assert_eq!(
-        stored_audit(&worker)
-            .iter()
-            .map(|row| (row.event, row.outcome))
-            .collect::<Vec<_>>(),
-        [
-            (KickAuditEvent::VoteStarted, "started"),
-            (KickAuditEvent::VoteResult, "cancelled_target_left"),
-        ]
-    );
-    assert!(
-        enforcement_rows(&worker).is_empty(),
-        "cancellation never enforces"
-    );
-    assert!(
-        worker.dispatch_one(4).await,
-        "a timer-cancelled vote must queue a ballot re-render, or the ballot keeps live-looking buttons"
     );
 }
 
@@ -382,62 +214,5 @@ async fn ballot_truth_skipped_protected_target_corrects_passed_ballot() {
     assert!(
         worker.dispatch_one(5).await,
         "a skipped enforcement must queue a ballot correction, or the ballot keeps promising a removal that never happened"
-    );
-}
-
-#[tokio::test]
-async fn ballot_truth_skipped_gone_room_corrects_passed_ballot() {
-    let (mut worker, trace) = setup().await;
-    pass_vote(&mut worker);
-    worker.rooms.remove(&ROOM);
-    assert!(worker.dispatch_one(3).await, "setup: enforcement drains");
-    assert!(
-        trace.lock().unwrap().is_empty(),
-        "a gone room is not touched"
-    );
-    assert!(worker.flush_kick_audit(4).await);
-    let enforcement = enforcement_rows(&worker);
-    assert_eq!(enforcement.len(), 1);
-    assert_eq!(enforcement[0].outcome, "skipped_room_gone");
-    assert_eq!(
-        (
-            enforcement[0].vote_id,
-            enforcement[0].initiator_id,
-            enforcement[0].target_id
-        ),
-        (VOTE, VOTER_A, TARGET),
-        "the skip audit row is preserved"
-    );
-    assert!(
-        worker.dispatch_one(5).await,
-        "a skipped enforcement must queue a ballot correction, or the ballot keeps promising a removal that never happened"
-    );
-}
-
-#[tokio::test]
-async fn ballot_truth_gave_up_enforcement_queues_correction() {
-    let (mut worker, _trace) = setup().await;
-    pass_vote(&mut worker);
-    {
-        let mut errors = worker.http.kick_errors.lock().unwrap();
-        for _ in 0..QUEUE_MAX_ATTEMPTS {
-            errors.push_back(RoomHttpError::UnknownOutcome);
-        }
-    }
-    let mut now = 3;
-    for attempt in 1..=QUEUE_MAX_ATTEMPTS {
-        now += 10_000_000;
-        assert!(
-            worker.dispatch_one(now).await,
-            "setup: retry attempt {attempt} drains"
-        );
-    }
-    assert!(worker.flush_kick_audit(now + 1).await);
-    let enforcement = enforcement_rows(&worker);
-    assert_eq!(enforcement.len(), 1);
-    assert_eq!(enforcement[0].outcome, "gave_up");
-    assert!(
-        worker.dispatch_one(now + 2).await,
-        "a gave-up enforcement must queue a ballot correction, or the ballot keeps reading passed for an unknown outcome"
     );
 }

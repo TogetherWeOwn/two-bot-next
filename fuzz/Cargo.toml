@@ -19,10 +19,10 @@ hmac = "0.13"
 libfuzzer-sys = "=0.4.13"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
-two-bot-core = { version = "0.4.0", path = "../crates/core", default-features = false } # x-release-please-version
-two-bot-cutover = { version = "0.4.0", path = "../crates/cutover" } # x-release-please-version
-two-bot = { version = "0.4.0", path = "../crates/bot" } # x-release-please-version
-two-bot-discord = { version = "0.4.0", path = "../crates/discord", features = ["db"] } # x-release-please-version
+two-bot-core = { version = "0.4.0", path = "../crates/core", default-features = false }
+two-bot-cutover = { version = "0.4.0", path = "../crates/cutover" }
+two-bot = { version = "0.4.0", path = "../crates/bot" }
+two-bot-discord = { version = "0.4.0", path = "../crates/discord", features = ["db"] }
 url = "2.5.8"
 
 [[bin]]

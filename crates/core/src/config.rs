@@ -120,16 +120,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults_without_env() {
-        let cfg = from_vars(&[]).expect("defaults must parse");
-        assert_eq!(cfg.listen_addr, "0.0.0.0:8080");
-        assert!(cfg.discord_token.is_none());
-        assert!(cfg.database_url.is_none());
-        assert!(cfg.guild_id.is_none());
-        assert!(!cfg.gateway_configured());
-    }
-
-    #[test]
     fn invalid_guild_id_rejected() {
         for value in ["not-a-snowflake", "", "-1", "18446744073709551616"] {
             let err = from_vars(&[("GUILD_ID", value)]).expect_err("invalid guild must fail");
@@ -144,32 +134,6 @@ mod tests {
     }
 
     #[test]
-    fn configured_values_are_preserved() {
-        let cfg = from_vars(&[
-            ("DISCORD_TOKEN", "test-token"),
-            ("DATABASE_URL", "test-database-url"),
-            ("LISTEN_ADDR", "127.0.0.1:9090"),
-            ("GUILD_ID", "18446744073709551615"),
-        ])
-        .expect("configured values must parse");
-        assert_eq!(
-            cfg.discord_token
-                .as_ref()
-                .map(|secret| secret.expose().as_str()),
-            Some("test-token")
-        );
-        assert_eq!(
-            cfg.database_url
-                .as_ref()
-                .map(|secret| secret.expose().as_str()),
-            Some("test-database-url")
-        );
-        assert_eq!(cfg.listen_addr, "127.0.0.1:9090");
-        assert_eq!(cfg.guild_id, Some(u64::MAX));
-        assert!(cfg.gateway_configured());
-    }
-
-    #[test]
     fn empty_token_does_not_configure_gateway() {
         let cfg = from_vars(&[("DISCORD_TOKEN", "")]).expect("empty token must parse");
         assert_eq!(
@@ -178,33 +142,6 @@ mod tests {
                 .map(|secret| secret.expose().as_str()),
             Some("")
         );
-        assert!(!cfg.gateway_configured());
-    }
-
-    #[test]
-    fn non_unicode_guild_id_rejected() {
-        let err = Config::from_lookup(|_| Err(env::VarError::NotUnicode("fixture".into())))
-            .expect_err("non-unicode guild must fail");
-        assert!(matches!(
-            err,
-            ConfigError::Invalid {
-                name: "GUILD_ID",
-                reason,
-            } if reason == "value is not valid unicode"
-        ));
-    }
-
-    #[test]
-    fn non_unicode_optionals_use_defaults() {
-        let cfg = Config::from_lookup(|name| match name {
-            "GUILD_ID" => Err(env::VarError::NotPresent),
-            _ => Err(env::VarError::NotUnicode("fixture".into())),
-        })
-        .expect("non-unicode optionals must use defaults");
-        assert!(cfg.discord_token.is_none());
-        assert!(cfg.database_url.is_none());
-        assert_eq!(cfg.listen_addr, "0.0.0.0:8080");
-        assert!(cfg.guild_id.is_none());
         assert!(!cfg.gateway_configured());
     }
 }

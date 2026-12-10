@@ -6,11 +6,22 @@ use rand::seq::SliceRandom;
 use rand::RngExt;
 
 const RECENT_TRACKS: usize = 50;
+/// What an ended card can bring back: one member's queue limit.
+const RESTORE_TRACKS: usize = 10;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Track {
     pub recording_mbid: String,
     pub duration: Duration,
+}
+
+/// What the card shows for a track NNTune is still fetching and cannot describe yet.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct LiveHint {
+    pub title: String,
+    pub artist: String,
+    pub release: Option<String>,
+    pub art_url: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -36,15 +47,75 @@ pub enum AddError {
     MemberCap,
 }
 
+/// A queue as a replacement player rebuilds it. The next release restores this one's save,
+/// so a field added later needs `#[serde(default)]`.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct SavedQueue {
+    current: Option<SavedEntry>,
+    position_ms: u64,
+    upcoming: Vec<SavedEntry>,
+    loop_mode: LoopMode,
+    shuffle: bool,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct SavedEntry {
+    recording_mbid: String,
+    duration_ms: u64,
+    // A string: the Worker carries the save as JSON, where a snowflake number loses digits.
+    requester: Option<String>,
+    priority: bool,
+    requested_at_ms: Option<u64>,
+    live: Option<LiveHint>,
+}
+
+impl SavedQueue {
+    pub fn recordings(&self) -> impl Iterator<Item = &str> {
+        self.current
+            .iter()
+            .chain(&self.upcoming)
+            .map(|entry| entry.recording_mbid.as_str())
+    }
+}
+
+impl From<&Entry> for SavedEntry {
+    fn from(entry: &Entry) -> Self {
+        Self {
+            recording_mbid: entry.track.recording_mbid.clone(),
+            duration_ms: u64::try_from(entry.track.duration.as_millis()).unwrap_or(u64::MAX),
+            requester: entry.requester.map(|id| id.to_string()),
+            priority: entry.priority,
+            requested_at_ms: entry.requested_at_ms,
+            live: entry.live.as_deref().cloned(),
+        }
+    }
+}
+
+impl From<SavedEntry> for Entry {
+    fn from(saved: SavedEntry) -> Self {
+        Self {
+            track: Arc::new(Track {
+                recording_mbid: saved.recording_mbid,
+                duration: Duration::from_millis(saved.duration_ms),
+            }),
+            requester: saved.requester.and_then(|id| id.parse().ok()),
+            priority: saved.priority,
+            requested_at_ms: saved.requested_at_ms,
+            live: saved.live.map(Arc::new),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     track: Arc<Track>,
     requester: Option<u64>,
     priority: bool,
     requested_at_ms: Option<u64>,
+    live: Option<Arc<LiveHint>>,
 }
 
-/// Public views expose tracks without their requesters. Drop or stop on session teardown.
+/// Live queue. Drop or stop on session teardown.
 pub struct Queue {
     loop_mode: LoopMode,
     shuffle_enabled: bool,
@@ -53,7 +124,7 @@ pub struct Queue {
     upcoming: VecDeque<Entry>,
     current: Option<Entry>,
     previous: Option<Entry>,
-    recent: VecDeque<String>,
+    recent: VecDeque<Arc<Track>>,
     position: Duration,
 }
 
@@ -74,7 +145,7 @@ impl Queue {
 
     /// Place the track in the next slot when `play_next` is set.
     pub fn add(&mut self, requester: u64, track: Track, play_next: bool) -> Result<(), AddError> {
-        self.add_requested(requester, track, play_next, None)
+        self.add_requested(requester, track, play_next, None, None)
     }
 
     pub fn add_requested(
@@ -83,6 +154,7 @@ impl Queue {
         track: Track,
         play_next: bool,
         requested_at_ms: Option<u64>,
+        live: Option<LiveHint>,
     ) -> Result<(), AddError> {
         self.check_length(&track)?;
         if self.has_pending_request(requester, &track.recording_mbid) {
@@ -96,6 +168,7 @@ impl Queue {
             requester: Some(requester),
             priority: play_next,
             requested_at_ms,
+            live: live.map(Arc::new),
         };
         if play_next {
             self.upcoming.push_front(entry);
@@ -174,6 +247,23 @@ impl Queue {
     pub fn current_request(&self) -> Option<(u64, Option<u64>)> {
         let entry = self.current.as_ref()?;
         Some((entry.requester?, entry.requested_at_ms))
+    }
+
+    /// Set while the playing track was queued as a live fetch.
+    pub fn current_live(&self) -> Option<&LiveHint> {
+        self.current.as_ref()?.live.as_deref()
+    }
+
+    pub fn current_requester(&self) -> Option<u64> {
+        self.current_request().map(|(requester, _)| requester)
+    }
+
+    pub fn upcoming_live(&self) -> impl ExactSizeIterator<Item = Option<&LiveHint>> + '_ {
+        self.upcoming.iter().map(|entry| entry.live.as_deref())
+    }
+
+    pub fn upcoming_requesters(&self) -> impl ExactSizeIterator<Item = Option<u64>> + '_ {
+        self.upcoming.iter().map(|entry| entry.requester)
     }
 
     /// Queue positions are zero-based, excluding the playing track.
@@ -283,7 +373,9 @@ impl Queue {
     }
 
     fn advance(&mut self, loop_mode: LoopMode) -> Option<&Track> {
-        if let Some(finished) = self.current.take() {
+        if let Some(mut finished) = self.current.take() {
+            // A replay comes from NNTune's own copy, not the live fetch.
+            finished.live = None;
             if loop_mode == LoopMode::Track
                 && (finished.requester.is_some() || self.upcoming.is_empty())
             {
@@ -301,17 +393,23 @@ impl Queue {
         self.start_next()
     }
 
+    /// Whether [`Queue::previous`] has a song to bring back.
+    pub fn has_previous(&self) -> bool {
+        self.previous.as_ref().is_some_and(|previous| {
+            let requested = previous
+                .requester
+                .is_some_and(|requester| self.request_count(requester) >= self.limits.per_member);
+            !requested
+                || self
+                    .upcoming
+                    .iter()
+                    .any(|queued| Arc::ptr_eq(&queued.track, &previous.track))
+        })
+    }
+
     /// Rewind one track. Resume the interrupted track next, from its start.
     pub fn previous(&mut self) -> Option<&Track> {
-        let previous = self.previous.as_ref()?;
-        if previous
-            .requester
-            .is_some_and(|requester| self.request_count(requester) >= self.limits.per_member)
-            && !self
-                .upcoming
-                .iter()
-                .any(|queued| Arc::ptr_eq(&queued.track, &previous.track))
-        {
+        if !self.has_previous() {
             return None;
         }
         let entry = self.previous.take()?;
@@ -325,16 +423,69 @@ impl Queue {
         Some(self.start(entry))
     }
 
+    /// Nothing when there is no song to bring back.
+    pub fn save(&self) -> Option<SavedQueue> {
+        (self.current.is_some() || !self.upcoming.is_empty()).then(|| SavedQueue {
+            current: self.current.as_ref().map(SavedEntry::from),
+            position_ms: u64::try_from(self.position.as_millis()).unwrap_or(u64::MAX),
+            upcoming: self.upcoming.iter().map(SavedEntry::from).collect(),
+            loop_mode: self.loop_mode,
+            shuffle: self.shuffle_enabled,
+        })
+    }
+
+    /// Rebuild a saved queue, keeping its order and the playing song's position.
+    /// A song queued before the restore arrived keeps playing, ahead of the saved ones.
+    pub fn restore(&mut self, saved: SavedQueue, max_upcoming: usize) {
+        let entries =
+            |list: Vec<SavedEntry>| list.into_iter().map(Entry::from).collect::<VecDeque<_>>();
+        let current = saved.current.map(Entry::from);
+        let mut upcoming = entries(saved.upcoming);
+        let fits = |entry: &Entry| self.check_length(&entry.track).is_ok();
+        upcoming.retain(fits);
+        let current = current.filter(fits);
+        if self.current.is_some() || !self.upcoming.is_empty() {
+            self.upcoming.extend(current.into_iter().chain(upcoming));
+        } else {
+            self.loop_mode = saved.loop_mode;
+            self.shuffle_enabled = saved.shuffle;
+            self.upcoming = upcoming;
+            if let Some(entry) = current {
+                let position = Duration::from_millis(saved.position_ms).min(entry.track.duration);
+                self.start(entry);
+                self.position = position;
+            }
+        }
+        self.upcoming.truncate(max_upcoming);
+        self.bump();
+    }
+
     pub fn autoplay_revision(&self) -> Option<u64> {
         (self.current.is_none() && self.upcoming.is_empty()).then_some(self.revision)
     }
 
     pub fn recently_played(&self, recording_mbid: &str) -> bool {
-        self.recent.iter().any(|id| id == recording_mbid)
+        self.recent
+            .iter()
+            .any(|track| track.recording_mbid == recording_mbid)
     }
 
     pub fn last_played_mbid(&self) -> Option<&str> {
-        self.recent.front().map(String::as_str)
+        self.recent
+            .front()
+            .map(|track| track.recording_mbid.as_str())
+    }
+
+    /// The unplayed songs, else the ones just played, in play order.
+    pub fn restorable(&self) -> Vec<Arc<Track>> {
+        let unplayed = self.current.iter().chain(&self.upcoming);
+        let mut songs: Vec<_> = unplayed.map(|entry| entry.track.clone()).collect();
+        if songs.is_empty() {
+            let played = self.recent.iter().take(RESTORE_TRACKS).rev();
+            songs = played.cloned().collect();
+        }
+        songs.truncate(RESTORE_TRACKS);
+        songs
     }
 
     pub fn commit_autoplay(&mut self, revision: u64, track: Track) -> Option<&Track> {
@@ -349,15 +500,16 @@ impl Queue {
             track: Arc::new(track),
             requester: None,
             requested_at_ms: None,
+            live: None,
         }))
     }
 
     fn start(&mut self, entry: Entry) -> &Track {
         self.bump();
         let id = &entry.track.recording_mbid;
-        self.recent.retain(|recent| recent != id);
+        self.recent.retain(|recent| &recent.recording_mbid != id);
         self.recent.truncate(RECENT_TRACKS - 1);
-        self.recent.push_front(id.clone());
+        self.recent.push_front(entry.track.clone());
         self.position = Duration::ZERO;
         self.current.insert(entry).track.as_ref()
     }

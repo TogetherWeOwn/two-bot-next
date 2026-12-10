@@ -209,14 +209,17 @@ Run log: link the staging run record here when the Operator card completes.
 
 `deploy-music-staging.yml` runs the transport half of the Phase 4c gate on `two-
 music-staging` only, with `joins` (1 to 50) and a TWO Staging voice
-`channel_id`. It refuses unless `deploy-music-production.yml` never ran a
-production or drain action and `two-music-production` does not exist in the
-account serving `two-bot-next-production` (the apps are shared). It uploads
-staging armed (the S1 token, pool 1, a per-run `MUSIC_SMOKE_AUTH` and
-workers.dev on). DAVE keys a group only once a second member is in the call, so
-a player alone never sends audio. The run first seats S2 in the channel as a
-silent DAVE listener (the same worker image with `MUSIC_ROLE=listen`, run on the
-Actions runner; S2 never reaches Cloudflare). It then sends one keyed
+`channel_id`. Production serves one identity, S1, so a one-room run never reads
+S1's token: staging's identity 1 plays as S2 and S3 listens. It refuses unless
+Cloudflare shows `two-music-production` absent or serving `MUSIC_POOL_SIZE` 1 or less
+and `main` commits no more than 1 (`music-deploy.py qualify --production-holds 1`); the
+shared `deploy-music` queue keeps a production upload from landing mid-run. The
+saturation rehearsal needs all three apps, so it still requires production never
+uploaded. It uploads staging armed (pool 1, a per-run `MUSIC_SMOKE_AUTH` and workers.dev on).
+DAVE keys a group only once a second member is in the call, so a player alone never
+sends audio. The run first seats S3 in the channel as a silent DAVE listener (the same
+worker image with `MUSIC_ROLE=listen`, run on the Actions runner; S3 never reaches
+Cloudflare). It then sends one keyed
 `POST /smoke` per join (lease, launch, epoch-checked `/receipt`, confirmed stop,
 release). Each launch gives Cloudflare's allocator up to 45 seconds for SDK
 startup polling within the same lease. Receipt polling gets up to 125 seconds
@@ -231,6 +234,30 @@ It always re-uploads disarmed from the committed config (pool 0, key replaced,
 tokens overwritten, workers.dev off) and verifies pool 0; `joins` 0 runs only
 that disarm. Listener ingress proves delivery to a member, not audibility;
 audibility, rekeys and sustained playback still need a person in the channel.
+
+### Send cadence
+
+The player counts its own Opus sends (`crates/music-worker/src/cadence.rs`) in the
+`music_cadence` log event (`cadence` is a JSON string, every 30 s while playing and
+when a voice session ends) and in the receipt's `cadence`, which the gate copies into
+the run summary as numbers only. Dropouts show as `frames_sent` below `frames_expected`,
+`gap` (send to send, ms), `late_sends`, `underruns` (the output channel ran dry
+unpaused), `idle_ticks` (ticks with nothing to send) and `clock_resets` (a tick over 100 ms late; the first tick after a join or resume counts). `ingress_rtcp` counts the player's unrecognised inbound datagrams after IP discovery that are RTCP-shaped, and `ingress_first`, `ingress_type` and `ingress_len` hold the first byte, RTCP type and length of the last one (the length stops at the 75-byte receive buffer, so 75 means 75 or more). `dave_hold_max_us` is the longest audio hold for a DAVE key transition (acknowledged to executed), and `dave_refused_at` is the index of the last check that ended the voice session as `Dave` (`SITES` in `e2ee.rs`; the same name is logged as `music dave refused`). Causes: `lag` (a 5 ms sleep's lateness on the voice runtime) and `cpu`
+(cgroup throttling, process CPU, VM steal). A pause, seek, skip or new track resets the gap clock, so only unplanned silence counts.
+`soak_seconds` (1 to 900 with `joins` 1, default 0) loops the fixture in real time
+through the production encode path (decoded and Opus-encoded live, the decoder seeking
+to the start instead of reopening), so the container carries a track's CPU load.
+The clock starts at the first frame the voice loop pulls. `MusicBot` passes it as
+`MUSIC_SOAK_SECONDS`, widens the receipt wait to match, and renews its activity timer
+every minute meanwhile: the player sends no heartbeats, so the SDK would stop the
+container after `sleepAfter` (5 minutes). With a soak, the gate fails the run unless
+the sender shows no gap above 40 ms, a p99 gap bucket of 25 ms or less, no underrun and
+at least 99 % of the soak's frames (`soak_seconds` x 50) sent and of `frames_expected`.
+The listener counts the arrival gaps of the player's datagrams (monotonic time at
+receipt, nothing decrypted) in the same buckets and prints them in its result line as
+`arrival`. Its network is noisy, so it fails the run only on a gap above 250 ms, 0.5 %
+or more of gaps above 100 ms, or fewer than 98 % of the sent frames heard; its p99 and
+max are reported, not gated. Every number is in the run summary for a before and after table.
 
 ## Phase 12 saturation rehearsal
 
@@ -309,6 +336,10 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   reads until a new full guild snapshot is applied. The gap increments
   `two_bot_gateway_missed_events_total`. Phase 11a.1 connects the channel-empty
   hint and periodic reconciliation to playback.
+- `POST /internal/music/command` takes `guild_id` and returns the `/music`
+  command's ID as `{"music": "<id>"}`, or 404 until the gateway has published
+  it. A player launch asks once and passes the ID as `MUSIC_COMMAND_ID`, so the
+  idle card can mention `</music play:ID>`; without it the card keeps plain text.
 - `POST /internal/music/confirm` takes the guild, user, recording, candidate
   version and an `attempt_id` equal to the signing nonce. Under the music
   member-write and erasure locks it sends the same body in a signed
@@ -340,6 +371,16 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   The expiry is the first refused millisecond. Both clocks are the host's: a
   bot clock behind the Worker's by more than the wait fails the search closed,
   and an expiry more than 10 s past the Worker's clock gets 400 (#3027).
+- A search is live: the Catalogue asks NNTune's `GET /v1/search?type=track`
+  and returns each row with `available`. A song NNTune lacks is offered as a
+  "Request:" autocomplete choice whose value is `request:<recording ID>`.
+  Choosing it sends `POST /internal/request` (`{"mbid": "...",
+  "expires_at_ms": ...}`) to the Catalogue, which creates the request in
+  NNTune and answers 200 with `outcome`, `title` and `artist`, or the bare
+  status 402 (limit reached), 403 (not allowed), 409 (already available or not
+  found) or 502. Only an NNTune outage (5xx, 429, unreachable) falls back to
+  the local index, whose rows are all playable. Requests count against the bot
+  key's plan, not the member's. Free-text play skips songs NNTune lacks.
 - `/music 247`, `/music autoplay` and `/music accent` require Manage Server or
   Administrator and work outside voice. They send `POST /internal/settings/v2`
   with `guild_id` and one setting. `GuildMusic` verifies the signed change,
@@ -347,6 +388,15 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
   preferences without storing the actor. During a rolling deploy, the legacy
   settings endpoint still accepts a boolean autoplay switch and maps it to
   Community Radio or Off.
+- The card's Settings gear opens a private panel answered by the Music Worker
+  itself. Members can open it; toggling 24/7, Auto Pause or Small Album Art
+  Size needs the same Manage Server or Administrator bit, read from the signed
+  interaction. Small Album Art Size exists only here: two-bot's signed route
+  refuses it and its replies omit it, because two-bot rejects unknown fields.
+  The paused card's 24/7 button turns 24/7 on for staff. As in Euphony,
+  turning Auto Pause on also turns 24/7 on. Any change except autoplay asks
+  live players to re-read the settings at once; the 30-second heartbeat and
+  room check still catch a missed request.
 - Neither Worker serves these routes publicly. Each hop forwards only
   `GET`/`POST` under `/internal/`, the exact target, `content-type`, the
   `x-music-*` headers and at most 64 KiB each way; failures are bare 503s.
@@ -368,38 +418,37 @@ Signed and private, and dark unless `TWO_MUSIC_ENABLED` is exactly `"1"`;
 
 ### Application emojis (Phase 8.3)
 
-The card uses a separate emoji inventory per Discord application. Keep each
-inventory with the application ID as staging identities are renamed for
-production. In the approved rollout window, run this once per identity with
-its bot token injected as `MUSIC_DISCORD_BOT_TOKEN`.
+The card's buttons and menus use Euphony's icon set as Discord
+application emojis, one inventory per application, keyed by icon name (`Play`,
+`Pause`, `SkipNext`, `NowPlaying` and so on). Keep each inventory with the
+application ID as staging identities are renamed for production. When an icon
+is added, run this once per identity with its bot token injected as
+`MUSIC_DISCORD_BOT_TOKEN`.
 
 ```sh
 python3 scripts/provision_music_emojis.py "$application_id" --apply assets/music-emojis
 ```
 
-The [reviewed exports](../assets/music-emojis/) are transparent 128 × 128 PNGs
-plus the animated `nt_playing.gif`, up to 256 KiB each. The GIF moves three
-bars on a fixed baseline and starts on the still indicator's pose. The
-[stencils](../assets/music-emojis/stencils.svg) use the music service's 24-unit transport
-glyphs, round linework and periwinkle accent. Rebuild them with
-`python3 scripts/export_music_emojis.py` using FFmpeg with librsvg and Pillow.
-The tool checks the token's application, creates only missing assets
-and verifies the resulting inventory before emitting the app ID, emoji IDs
-and animation flags as JSON. Run one instance at a time for each application.
-If Discord refuses an upload, fix the cause and rerun. The next run inventories
-the application again before deciding what to upload.
+The [icons](../assets/music-emojis/) are static 128 × 128 PNGs. The Euphony
+brand icon and every other piece of Euphony branding stay out. The tool checks
+the token's application, creates only missing icons and verifies the resulting
+inventory before printing `{application_id: {name: id}}` as JSON. Run one instance at a
+time for each application. If Discord refuses an upload, fix the cause and rerun. The
+next run inventories the application again before deciding what to upload.
 
 Omit `--apply` to verify the inventory before rollout. That mode performs
 reads and exits unsuccessfully if the inventory is incomplete or ambiguous.
 The map contains public IDs. Keep the bot token in the credential channel.
 
 Combine the inventories under their application IDs in
-`MUSIC_APPLICATION_EMOJIS`. Set `MUSIC_PLACEHOLDER_IMAGE_URL` to the approved
+`wrangler/src/music/emojis.json`, which the Worker bundles. A variable would hit
+Cloudflare's 5 KB cap. Set `MUSIC_PLACEHOLDER_IMAGE_URL` to the approved
 HTTPS fallback artwork for playback cards. If the setting is absent or invalid,
 cards use available track artwork. Tracks without artwork use text and keep the
 same controls. The Worker passes only the selected application's inventory to
-its playback container. A missing inventory uses button labels. Active
-publishers refresh the guild accent on their next 30-second heartbeat.
+its playback container. A missing inventory uses button labels, and a card
+Discord refuses is resent once with labels only. Active
+publishers refresh the card look when a setting changes and on each heartbeat.
 
 ### Session leases (Phase 5a.1)
 
@@ -431,13 +480,37 @@ publishers refresh the guild accent on their next 30-second heartbeat.
   verified exit, plus the DO billable-duration measurement, once the staging
   worker image and Container config land.
 
+### Resume after a replacement
+
+A release replaces the container, so the queue must outlive the process. The
+player posts its session to `music.internal/resume` every 5 s and once more on
+SIGTERM. A save is restored only when its player says `replaced` or its process
+exits non-zero, so a lost message never brings back a session that ended on
+purpose, and a drain discards. Periodic saves also cover a crash or a SIGKILL,
+where no last word is sent. A lease reaped without an exit is not restored.
+
+- New Worker code goes live before the old container is replaced, and either
+  side may be a release older after a rollback. A field added to the save needs
+  a default, and the Worker passes the save through unread.
+- A replaced player says `replaced` after leaving voice, and the Worker ends the
+  lease then rather than waiting for the process to exit.
+- The Worker restores only when two-bot confirms a listener; an unverifiable
+  answer is retried until the save goes stale. A restored session keeps its
+  original open time, so members erased during it stay hidden.
+- A restored song is not recorded in history a second time, and a restore that
+  dies within a minute is not restored again.
+
 ### Card cleanup and guild settings (Phase 5a.1b)
 
 - A live lease records its card's marker with `GuildMusic` before the create
   (`cardBegin`, at most 4 per lease and 256 per guild), then the message ID or
   a definitive failure (`cardSettled`). Records hold no member data.
 - When the lease ends, the alarm deletes the card with that identity's token.
-  A card is this bot's message with a `twm:<marker>:<revision>:<action>`
+  A delivered ended card is the exception: its record also holds up to 10 song
+  IDs and lengths (no member data), so it stays 10 minutes for Restore Queue,
+  Start Autoplay and Join Voice, or until a new card starts in the
+  channel or one of its buttons succeeds. While the channel's
+  queue is coming back, Restore Queue only waits for it. A card is this bot's message with a `twm:<marker>:<revision>:<action>`
   button. A recorded ID is deleted only after reading it back as the card.
   Then every copy found in history from the create boundary is deleted. The
   record is retired only after two separate passes that the bot could read
@@ -457,12 +530,10 @@ publishers refresh the guild accent on their next 30-second heartbeat.
   per window (24 h and 6 h) when `OPS_ALERT_FORWARDING=on`.
 - Guild settings include `stay_247` (off), `pause_when_empty` (on),
   `autoplay_mode` (`off`, `similar` or `radio`, default `off`), and card accent
-  (`state` or `cover`, default `state`). An existing enabled favorites switch
+  (`cover` or `off`, default `cover`; an older `state` value reads as `cover`). An existing enabled favorites switch
   carries over as Community Radio. Similar has no candidates until its local
   catalogue picker is wired.
-- The Rust card renderer can take that accent choice and the music service's optional
-  `cover_dominant_color` alongside the track's artwork. It clamps HSL lightness
-  to 35–65% and uses the color only when it reaches 3:1 contrast on both Discord
-  reference surfaces. Missing or invalid artwork or color uses the playback
-  state color. The playback session owns passing live settings and metadata to
+- The Rust card renderer takes the music service's optional `cover_dominant_color`
+  as the player card's accent, exactly as given. With no color, or accent `off`,
+  the card has no accent. The playback session owns passing live settings and metadata to
   the renderer and refreshing active cards after a setting change.

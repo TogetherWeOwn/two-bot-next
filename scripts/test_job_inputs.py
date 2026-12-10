@@ -133,7 +133,7 @@ class SelectionTests(unittest.TestCase):
     def test_changed_path_fixture_matrix(self):
         # Fixture matrix: docs-only vs code vs asset PRs. Docs/asset-only
         # skips the heavy Rust matrix and the supply-chain scan; the
-        # always-run `check` and `ci-ok` aggregators still report success.
+        # always-run `check` aggregator still reports success.
         # Docs-only: skips Rust and supply, keeps worker (docs/ listing
         # assertion). `docs` is informational only and gates nothing.
         self.assertEqual(
@@ -1236,7 +1236,7 @@ class WorkflowSurfaceTests(unittest.TestCase):
         for job in ("check", "rust-tests", "coverage-plan", "coverage-shard",
                     "patch-coverage", "ignored-db-stores",
                     "ignored-db-runtime",
-                    "worker", "supply-chain", "ci-ok",
+                    "worker", "supply-chain",
                     "fuzz-compile"):
             head = self.text.split(f"\n  {job}:")[1].split("steps:", 1)[0]
             with self.subTest(job=job):
@@ -1247,34 +1247,6 @@ class WorkflowSurfaceTests(unittest.TestCase):
         # `supply` area changed; docs-only and worker-UI-only PRs skip it.
         head = self.text.split("\n  supply-chain:")[1].split("steps:", 1)[0]
         self.assertIn("needs.job-inputs.outputs.supply != 'false'", head)
-
-    def test_ci_ok_supply_gate_is_conditional(self):
-        # A skipped supply-chain job must not fail the aggregator; the gate
-        # only tolerates the skip the selector itself produced. (The old
-        # per-job guard in `check` was dropped when `check` stopped waiting
-        # on the slow jobs; scripts/ci/test_required_checks.py executes the
-        # aggregator for every result/selector combination.)
-        body = self.text.split("\n  ci-ok:")[1]
-        self.assertIn(
-            '("supply-chain", "SUPPLY_CHAIN_RESULT", "SUPPLY_SELECTED")', body)
-        self.assertIn('result == "skipped" and selected == "false"', body)
-
-    def test_ci_ok_aggregator_exists_and_is_always_run(self):
-        # CI standard rule 3 (TOG-14881): one required aggregator named
-        # `ci-ok`, running on every event, passing only when every needed
-        # job succeeded or was legitimately skipped.
-        head = self.text.split("\n  ci-ok:")[1].split("steps:", 1)[0]
-        self.assertIn("always()", head)
-        for job in ("job-inputs", "container-inputs", "supply-chain", "check", "rust-tests",
-                    "coverage-plan", "coverage-shard", "patch-coverage",
-                    "ignored-db-stores", "ignored-db-runtime", "worker",
-                    "parity-docs",
-                    "fuzz-compile"):
-            self.assertIn(job, head)
-        body = self.text.split("\n  ci-ok:")[1]
-        self.assertIn("SUPPLY_SELECTED", body)
-        self.assertIn("FUZZ_COMPILE_RESULT", body)
-        self.assertIn("ci-ok passed", body)
 
     def test_weekly_full_run_schedule_exists(self):
         # CI standard rules 5-6 (TOG-14881): push to main plus a scheduled
@@ -1401,8 +1373,7 @@ class WorkflowSurfaceTests(unittest.TestCase):
 
     def test_rust_test_lanes_skip_at_the_job_level(self):
         # No Rust inputs (docs-only, worker-UI-only): the lanes never start,
-        # so no runner, container or service is spent; ci-ok accepts the skip
-        # only because the selector deselected them.
+        # so no runner, container or service is spent.
         for job in self.RUST_LANES:
             with self.subTest(job=job):
                 head = self.job_text(self.text, job).split("\n    steps:\n", 1)[0]
@@ -1419,7 +1390,6 @@ class WorkflowSurfaceTests(unittest.TestCase):
         # the job level like the test lanes, and the merge skips too — its
         # fail-closed `always()` form still requires the rust selector plus a
         # successful plan, so a partial shard set can never read as measured.
-        # ci-ok accepts the skips only because the selector deselected them.
         plan = self.job_text(self.text, "coverage-plan").split("\n    steps:\n", 1)[0]
         self.assertIn(f"\n    {self.LANE_GUARD}\n", plan)
         self.assertIn("job-inputs", plan)

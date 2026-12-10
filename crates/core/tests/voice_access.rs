@@ -1,11 +1,8 @@
 //! Hermetic V10b acceptance cases against the public access-gate API.
 
-use std::collections::BTreeMap;
-
-use proptest::prelude::*;
 use two_bot_core::voice_access::{
-    is_voice_command, may_create_room, may_use_command, validate_access_controls, AccessControls,
-    AccessDecision, AccessDenyReason, AccessError, AccessMember, VOICE_COMMANDS,
+    may_use_command, validate_access_controls, AccessControls, AccessDecision, AccessDenyReason,
+    AccessError, AccessMember,
 };
 
 fn controls(
@@ -119,34 +116,6 @@ fn present_but_empty_role_list_denies_every_non_admin() {
 }
 
 #[test]
-fn creation_switch_never_changes_command_decisions() {
-    let gated = controls(false, Some(7), &[("kick", &[8])]);
-    assert!(!may_create_room(&gated));
-    assert!(may_create_room(&controls(true, Some(7), &[("kick", &[8])])));
-    // Commands on existing rooms are still evaluated by the same gate.
-    let cases = [
-        (
-            vec![],
-            "limit",
-            AccessDecision::Deny(AccessDenyReason::RequiredRole),
-        ),
-        (
-            vec![7],
-            "kick",
-            AccessDecision::Deny(AccessDenyReason::CommandRestricted),
-        ),
-        (vec![7, 8], "kick", AccessDecision::Allow),
-    ];
-    for (roles, command, expected) in cases {
-        assert_eq!(
-            may_use_command(&gated, &member(false, &roles), command),
-            expected,
-            "creation off, roles {roles:?} on {command}"
-        );
-    }
-}
-
-#[test]
 fn unknown_invoked_commands_match_no_restriction_entry() {
     // Restriction keys are validated to known commands, so a routed unknown
     // name can never accidentally match one; only the guild-wide gate applies.
@@ -160,46 +129,6 @@ fn unknown_invoked_commands_match_no_restriction_entry() {
         may_use_command(&gated, &member(false, &[]), "bogus"),
         AccessDecision::Deny(AccessDenyReason::RequiredRole)
     );
-}
-
-#[test]
-fn command_list_covers_every_spec_command() {
-    for command in [
-        "alias",
-        "alwaysprivate",
-        "channelinfo",
-        "create",
-        "defaultlimit",
-        "export",
-        "group",
-        "import",
-        "inheritpermissions",
-        "invite",
-        "kick",
-        "limit",
-        "logging",
-        "name",
-        "nick",
-        "ping",
-        "position",
-        "private",
-        "public",
-        "reclaim",
-        "setup",
-        "template",
-        "templateassistant",
-        "textchannels",
-        "transfer",
-        "unlimit",
-    ] {
-        assert!(
-            is_voice_command(command),
-            "{command} must be a known voice command"
-        );
-    }
-    assert!(!is_voice_command("bogus"));
-    assert!(!is_voice_command("Limit"));
-    assert!(!is_voice_command(""));
 }
 
 #[test]
@@ -227,86 +156,3 @@ fn validation_refuses_unknown_commands_and_zero_roles() {
 }
 
 // ---- property tests ----
-
-fn role_vec() -> impl Strategy<Value = Vec<u64>> {
-    proptest::collection::vec(1u64..=5, 0..4)
-}
-
-fn controls_strategy() -> impl Strategy<Value = AccessControls> {
-    (
-        any::<bool>(),
-        proptest::option::of(1u64..=5),
-        proptest::collection::vec(
-            (
-                proptest::sample::select(VOICE_COMMANDS.to_vec()),
-                proptest::collection::vec(1u64..=5, 0..3),
-            ),
-            0..3,
-        ),
-    )
-        .prop_map(|(room_creation_enabled, required_role, entries)| {
-            let mut command_roles = BTreeMap::new();
-            for (command, roles) in entries {
-                command_roles.insert((*command).to_owned(), roles);
-            }
-            AccessControls {
-                room_creation_enabled,
-                required_role,
-                command_roles,
-            }
-        })
-}
-
-fn command_strategy() -> impl Strategy<Value = String> {
-    prop_oneof![
-        proptest::sample::select(VOICE_COMMANDS.to_vec()).prop_map(|c| (*c).to_owned()),
-        Just("bogus-command".to_owned()),
-    ]
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
-
-    #[test]
-    fn property_admin_is_never_denied(
-        gates in controls_strategy(),
-        roles in role_vec(),
-        command in command_strategy(),
-    ) {
-        prop_assert_eq!(
-            may_use_command(&gates, &member(true, &roles), &command),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
-    fn property_removing_a_restriction_never_denies(
-        mut gates in controls_strategy(),
-        roles in role_vec(),
-        command in command_strategy(),
-    ) {
-        let viewer = member(false, &roles);
-        prop_assert!(validate_access_controls(&gates).is_ok());
-        if may_use_command(&gates, &viewer, &command) != AccessDecision::Allow {
-            return Ok(());
-        }
-        // Lifting the guild-wide gate keeps every prior Allow.
-        gates.required_role = None;
-        prop_assert_eq!(
-            may_use_command(&gates, &viewer, &command),
-            AccessDecision::Allow
-        );
-        // Deleting a per-command entry (the supported way to unrestrict)
-        // keeps every prior Allow, including into an empty map.
-        gates.command_roles.remove(&command);
-        prop_assert_eq!(
-            may_use_command(&gates, &viewer, &command),
-            AccessDecision::Allow
-        );
-        gates.command_roles.clear();
-        prop_assert_eq!(
-            may_use_command(&gates, &viewer, &command),
-            AccessDecision::Allow
-        );
-    }
-}

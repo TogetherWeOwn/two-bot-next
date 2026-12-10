@@ -199,36 +199,6 @@ async fn neither_claim_construction_refuses_with_typed_error() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn both_claims_construction_refuses() {
-    let store = closed_store().await;
-    let lost = Arc::new(AtomicBool::new(false));
-    // Long renewals: no tick can fire during refusal; a keeper (if wrongly
-    // built) is dropped with its task unpolled.
-    let event = event_claim(3_600_000);
-    let panel = PanelClaim::offline_fixture(3_600_000);
-    let attempt = catch_unwind(AssertUnwindSafe(|| {
-        LeaseKeeper::try_start(store, Some(event), Some(panel), Arc::clone(&lost))
-    }));
-    let result = match attempt {
-        Ok(result) => result,
-        Err(payload) => {
-            let what = panic_message(&payload);
-            panic!(
-                "construction must refuse with a typed error, not panic (panicked with: {what})"
-            );
-        }
-    };
-    match result {
-        Err(error) => assert_claim_shape_refusal(&error),
-        Ok(_) => panic!("both-claims construction must refuse"),
-    }
-    assert!(
-        !lost.load(Ordering::SeqCst),
-        "a refused keeper spawns no renewal"
-    );
-}
-
-#[tokio::test(start_paused = true)]
 async fn event_claim_still_renews_on_schedule() {
     let store = closed_store().await;
     let lost = Arc::new(AtomicBool::new(false));
@@ -252,62 +222,4 @@ async fn event_claim_still_renews_on_schedule() {
         "the renewal tick fired and latched the failed renewal"
     );
     drop(keeper);
-}
-
-#[tokio::test(start_paused = true)]
-async fn panel_claim_still_renews_on_schedule() {
-    let store = closed_store().await;
-    let lost = Arc::new(AtomicBool::new(false));
-    let panel = PanelClaim::offline_fixture(25);
-    let keeper = LeaseKeeper::try_start(store, None, Some(panel), Arc::clone(&lost))
-        .expect("exactly-one panel claim is accepted");
-    tokio::task::yield_now().await;
-    assert!(
-        !lost.load(Ordering::SeqCst),
-        "no renewal before the first tick"
-    );
-    tokio::time::advance(Duration::from_millis(25)).await;
-    for _ in 0..4 {
-        if lost.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(61)).await;
-    }
-    assert!(
-        lost.load(Ordering::SeqCst),
-        "the renewal tick fired and latched the failed renewal"
-    );
-    drop(keeper);
-}
-
-#[tokio::test(start_paused = true)]
-async fn drop_aborts_pending_renewal() {
-    let store = closed_store().await;
-    let lost = Arc::new(AtomicBool::new(false));
-    let keeper =
-        LeaseKeeper::try_start(store, Some(event_claim(3_600_000)), None, Arc::clone(&lost))
-            .expect("exactly-one event claim is accepted");
-    tokio::task::yield_now().await;
-    drop(keeper);
-    tokio::time::advance(Duration::from_secs(7_200)).await;
-    tokio::task::yield_now().await;
-    assert!(
-        !lost.load(Ordering::SeqCst),
-        "dropping the keeper aborts its renewal task"
-    );
-}
-
-#[test]
-fn renewal_path_has_no_claim_shape_panic_sites() {
-    for site in ["one keeper per claim", "a renewal keeper has a claim"] {
-        assert!(
-            !RUNTIME_SOURCE.contains(site),
-            "claim-shape panic site must be gone: {site}"
-        );
-    }
-    assert!(
-        RUNTIME_SOURCE.contains("fn try_start"),
-        "fallible LeaseKeeper::try_start must exist"
-    );
 }

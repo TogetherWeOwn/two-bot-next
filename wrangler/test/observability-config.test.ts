@@ -13,7 +13,7 @@ import { experimental_readRawConfig, unstable_readConfig } from "wrangler";
 const CONFIG = fileURLToPath(new URL("../wrangler.toml", import.meta.url));
 const MUSIC_CONFIG = fileURLToPath(new URL("../music.wrangler.toml", import.meta.url));
 const FOLLOWUPS_CONFIG = fileURLToPath(new URL("../music-followups.wrangler.toml", import.meta.url));
-// staging: deploy-staging.yml; production: B4 (TOG-9699). Any other [env.*] is checked too.
+// staging: deploy-preview.yml; production: B4 (TOG-9699). Any other [env.*] is checked too.
 const REQUIRED_ENVS = ["staging", "production"];
 
 const MISSING = "missing (an inherited top-level block does not count)";
@@ -92,6 +92,13 @@ test("named envs deploy full Logs, sampled Traces and query redaction", () => {
     // observabilityErrors above bounds each env's trace sample rate.
     assert.equal(resolved?.traces?.enabled, true, env);
   }
+});
+
+test("each bot environment carries its own Web Analytics site tag for the dashboard beacon", () => {
+  const raw = experimental_readRawConfig({ config: CONFIG }).rawConfig as RawConfig;
+  const tags = REQUIRED_ENVS.map((env) => raw.env?.[env]?.vars?.WEB_ANALYTICS_SITE_TAG);
+  for (const tag of tags) assert.match(String(tag), /^[a-f0-9]{32}$/, "the page drops the beacon without a valid tag");
+  assert.notEqual(tags[0], tags[1], "staging and production must not share a site");
 });
 
 test("Music observes the control Worker and binds only the private unobserved follow-up service", () => {

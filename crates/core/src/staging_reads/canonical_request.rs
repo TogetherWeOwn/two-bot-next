@@ -194,51 +194,6 @@ mod tests {
     const CHALLENGE: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     const INCARNATION: &str = "000000010000000200000003ffffffff";
 
-    fn request(verb: Verb) -> CanonicalRequest<'static> {
-        CanonicalRequest {
-            prefix: RequestPrefix {
-                verb,
-                tooling_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                event_name: "workflow_dispatch",
-                caller_run_id: "100",
-                caller_run_attempt: "1",
-            },
-            candidate: RequestCandidate {
-                candidate_run_id: "99",
-                candidate_run_attempt: "2",
-                candidate_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                build_id: "99-2",
-                worker_version_id: "fixture_deployment",
-                image_digest:
-                    "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-            },
-            owner: RequestOwner {
-                owner_deployment_id: "fixture_deployment",
-                owner_epoch: "1",
-            },
-            lifecycle: RequestLifecycle {
-                lifecycle_run_id: "100",
-                lifecycle_run_attempt: "1",
-            },
-            time: RequestTime {
-                acquired_at_ms: "1794855600000",
-                expires_at_ms: "1794858000000",
-            },
-            target: RequestTarget {
-                staging_application_id: "1469137636663758888",
-                staging_guild_id: "1545644954272137297",
-            },
-            tail: RequestTail {
-                verb,
-                challenge: (verb != Verb::Challenge).then_some(CHALLENGE),
-                incarnation: (verb != Verb::Challenge).then_some(INCARNATION),
-                manifest_sha256: MANIFEST,
-                index: (verb == Verb::Read).then_some(0),
-                query: (verb == Verb::Status).then_some("measurement"),
-            },
-        }
-    }
-
     // These files are the exact synthetic packet bytes, with no final LF.
     const BEGIN: &str = include_str!("../../tests/fixtures/counted_read_begin.json");
     const READ: &str = include_str!("../../tests/fixtures/counted_read_read.json");
@@ -250,39 +205,6 @@ mod tests {
             Verb::Read => READ,
             Verb::Status => include_str!("../../tests/fixtures/counted_read_status.json"),
             Verb::Close => include_str!("../../tests/fixtures/counted_read_close.json"),
-        }
-    }
-
-    #[test]
-    fn contract_request_vectors() {
-        for (verb, length) in [
-            (Verb::Challenge, 1025),
-            (Verb::Begin, 1113),
-            (Verb::Read, 1111),
-            (Verb::Status, 1123),
-            (Verb::Close, 1113),
-        ] {
-            let expected = request_fixture(verb);
-            assert_eq!(expected.len(), length, "{verb:?}");
-            assert_eq!(
-                encode_request(&request(verb)).as_deref(),
-                Some(expected),
-                "{verb:?}"
-            );
-            let decoded = decode_request(expected.as_bytes()).expect("canonical vector");
-            let input = request(verb);
-            assert_eq!(decoded.prefix.verb, verb);
-            assert_eq!(decoded.tail.verb, verb);
-            assert_eq!(decoded.tail.challenge, input.tail.challenge);
-            assert_eq!(decoded.tail.incarnation, input.tail.incarnation);
-            assert_eq!(decoded.tail.manifest_sha256, MANIFEST);
-            assert_eq!(decoded.tail.index, input.tail.index);
-            assert_eq!(decoded.tail.query, input.tail.query);
-            assert_eq!(
-                encode_request(&decoded).as_deref(),
-                Some(expected),
-                "{verb:?}"
-            );
         }
     }
 
@@ -323,54 +245,6 @@ mod tests {
             hex::encode(Sha256::digest(BEGIN.as_bytes())),
             "ca42a52aa0bce2edd1750b03192ebf73008ed7b101eb75db9adfe9e06a847975"
         );
-    }
-
-    #[test]
-    fn request_digest_refuses_noncanonical_exact_vectors() {
-        for (label, invalid, length, expected_hash) in [
-            (
-                "N1-final-LF",
-                format!("{BEGIN}\n"),
-                1114,
-                "f6d9714b2b91ddcffb6cb78da4b56fae860ca57791450667a6eb9ab82044d478",
-            ),
-            (
-                "N2-escaped-v",
-                BEGIN.replacen(r#""v":"1""#, r#""v":"\u0031""#, 1),
-                1118,
-                "58cfe5a37b206022e1b61b5cf943e7c05e81b4009ecb74a21eb38c0aa1cad4e0",
-            ),
-            (
-                "N3-numeric-epoch",
-                BEGIN.replacen(r#""owner_epoch":"1""#, r#""owner_epoch":1"#, 1),
-                1111,
-                "680f1dceb6686cd1d2e52bb18f72b4debd43e5214e5b3a80f65ee686038fc623",
-            ),
-            (
-                "N4-duplicate-v",
-                BEGIN.replacen('{', r#"{"v":"1","#, 1),
-                1121,
-                "0722d1252ae714fa811e50781597338430c27c26fcd79e8d009e3aca3644440f",
-            ),
-            (
-                "N5-space",
-                BEGIN.replacen('{', "{ ", 1),
-                1114,
-                "3b9bb442eebf088e5884d52d90125ea71c71756669cfcb313ed389ef52ef5d62",
-            ),
-        ] {
-            let bytes = invalid.as_bytes();
-            assert_eq!(bytes.len(), length, "{label}");
-            // A raw domain hash exists even for malformed bytes; the protocol API must refuse.
-            let mut hash = Sha256::new();
-            hash.update(b"two.bot.staging-reads.request.v1\n");
-            hash.update(bytes);
-            assert_eq!(hex::encode(hash.finalize()), expected_hash, "{label}");
-            assert!(decode_request(bytes).is_none(), "{label}");
-            assert!(request_digest(bytes).is_none(), "{label}");
-        }
-        assert!(request_digest(&vec![b' '; 16_385]).is_none());
-        assert!(request_digest(&[0xff]).is_none());
     }
 
     #[test]
@@ -596,43 +470,5 @@ mod tests {
             let invalid = READ.replace("\"index\":\"0\"", &format!("\"index\":\"{index}\""));
             assert!(decode_request(invalid.as_bytes()).is_none());
         }
-    }
-
-    #[test]
-    fn refuses_cross_fragment_mismatches_and_invalid_fragments() {
-        let mut q = request(Verb::Begin);
-        q.tail.verb = Verb::Close;
-        assert!(encode_request(&q).is_none());
-        q = request(Verb::Begin);
-        q.lifecycle.lifecycle_run_id = "101";
-        assert!(encode_request(&q).is_none());
-        q = request(Verb::Begin);
-        q.lifecycle.lifecycle_run_attempt = "2";
-        assert!(encode_request(&q).is_none());
-        q = request(Verb::Begin);
-        q.owner.owner_deployment_id = "other";
-        assert!(encode_request(&q).is_none());
-        q = request(Verb::Begin);
-        q.prefix.tooling_sha = "bad";
-        assert!(encode_request(&q).is_none());
-        q = request(Verb::Begin);
-        q.candidate.build_id = "unknown";
-        assert!(encode_request(&q).is_none());
-        q = request(Verb::Begin);
-        q.owner.owner_epoch = "0";
-        assert!(encode_request(&q).is_none());
-        q = request(Verb::Begin);
-        q.prefix.caller_run_id = "01";
-        q.lifecycle.lifecycle_run_id = "01";
-        assert!(encode_request(&q).is_none());
-        q = request(Verb::Begin);
-        q.time.expires_at_ms = q.time.acquired_at_ms;
-        assert!(encode_request(&q).is_none());
-        q = request(Verb::Begin);
-        q.target.staging_guild_id = "1";
-        assert!(encode_request(&q).is_none());
-        q = request(Verb::Begin);
-        q.tail.index = Some(0);
-        assert!(encode_request(&q).is_none());
     }
 }

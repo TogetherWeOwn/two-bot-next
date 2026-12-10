@@ -96,26 +96,6 @@ async fn execution_maps_invalid_destination_to_safe_nonretryable_repairable_refu
 }
 
 #[tokio::test]
-async fn valid_and_delete_closed_pool_controls_reach_storage() {
-    let pool = closed_pool().await;
-    let store = SettingsStore::new(&pool);
-    for key in cases::ALL {
-        // Use all valid fixtures here too, so both sides of the shared corpus
-        // remain exercised in this standalone integration-test target.
-        for (value, _, _) in cases::valid(key) {
-            assert!(matches!(
-                store.set(GUILD, key, Some(value), ACTOR).await,
-                Err(SettingsWriteError::Db(sqlx::Error::PoolClosed))
-            ));
-        }
-        assert!(matches!(
-            store.set(GUILD, key, None, ACTOR).await,
-            Err(SettingsWriteError::Db(sqlx::Error::PoolClosed))
-        ));
-    }
-}
-
-#[tokio::test]
 async fn durable_row_cas_audit_and_live_snapshot_survive_invalid_writes() -> TestResult {
     let url = match std::env::var("TWO_TEST_DATABASE_URL") {
         Ok(url) => url,

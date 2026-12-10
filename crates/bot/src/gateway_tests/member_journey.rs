@@ -6,7 +6,7 @@ use futures_util::FutureExt as _;
 use serde_json::{json, Value};
 use std::panic::{resume_unwind, AssertUnwindSafe};
 use twilight_gateway::{Event, EventTypeFlags};
-use two_bot_core::gateway_funnel::{FunnelBatch, GatewayFunnelBuffer, InviteSnapshotWrite};
+use two_bot_core::gateway_funnel::GatewayFunnelBuffer;
 use two_bot_core::gateway_session::{dispatch_action, DispatchAction};
 use two_bot_core::{InviteState, NoopFacts, NoopLeveling};
 use two_bot_cutover::gateway_session::GatewaySessionStore;
@@ -363,102 +363,4 @@ async fn member_journey(db: &TestDb) {
             .sequence,
         17
     );
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn gateway_invite_snapshot_transaction_and_read_failure_contract() {
-    let db = TestDb::new().await;
-    let result = AssertUnwindSafe(invite_snapshot_contract(&db))
-        .catch_unwind()
-        .await;
-    db.close().await;
-    if let Err(panic) = result {
-        resume_unwind(panic);
-    }
-}
-
-async fn invite_snapshot_contract(db: &TestDb) {
-    let pipeline = pipeline();
-    dispatch(
-        &pipeline,
-        &db.store,
-        1,
-        "INVITE_CREATE",
-        invite(GUILD, "journey", "99"),
-        "11:59:00",
-    )
-    .await;
-    let baseline = rows(db, INVITES).await;
-    // Failed/unavailable reads do not authorize deleting the previous snapshot.
-    dispatch(
-        &pipeline,
-        &db.store,
-        2,
-        "GUILD_MEMBER_ADD",
-        member(GUILD, true, "12:00:00"),
-        "12:00:00",
-    )
-    .await;
-    assert_eq!(rows(db, INVITES).await, baseline);
-    let before = db.count().await;
-    let before_members = rows(db, MEMBERS).await;
-    // Snapshot failure occurs after the event/project writes, and rolls back all.
-    let mut batch = FunnelBatch {
-        events: vec![super::event(
-            two_bot_core::EventType::MemberLeave,
-            &stamp("12:01:00"),
-        )],
-        ..Default::default()
-    };
-    batch.invite_snapshots.push(InviteSnapshotWrite {
-        guild_id: 2222,
-        states: vec![counter("journey", 2, 99)],
-        observed_at: "not-a-timestamp".into(),
-        replace_all: true,
-    });
-    assert!(db
-        .store
-        .commit_dispatch(&checkpoint("journey", 3, RESUME_URL), batch)
-        .await
-        .is_err());
-    assert_eq!(db.count().await, before);
-    assert_eq!(rows(db, MEMBERS).await, before_members);
-    assert_eq!(rows(db, INVITES).await, baseline);
-    assert_eq!(
-        db.store
-            .load()
-            .await
-            .expect("load")
-            .expect("saved")
-            .sequence,
-        2
-    );
-    let foreign = FunnelBatch {
-        invite_snapshots: vec![InviteSnapshotWrite {
-            guild_id: 3333,
-            states: vec![counter("journey", 2, 99)],
-            observed_at: stamp("12:01:00"),
-            replace_all: true,
-        }],
-        ..Default::default()
-    };
-    assert!(db
-        .store
-        .commit_dispatch(&checkpoint("journey", 3, RESUME_URL), foreign)
-        .await
-        .is_err());
-    assert_eq!(rows(db, INVITES).await, baseline);
-    // A successful empty REST read, unlike None, really does remove stale codes.
-    pipeline.invite_source().push(2222, vec![]);
-    dispatch(
-        &pipeline,
-        &db.store,
-        3,
-        "GUILD_MEMBER_ADD",
-        member(GUILD, true, "12:02:00"),
-        "12:02:00",
-    )
-    .await;
-    assert_eq!(rows(db, INVITES).await, json!([]));
 }

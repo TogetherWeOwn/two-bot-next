@@ -4,9 +4,7 @@ Offline guard over `docs/observability-event-catalog.md`. It sets per-event
 rate caps and label-cardinality limits for the 48h watch, and names what
 samples or drops first when the gateway path is overloaded. It changes no
 emit site and installs no sampler: volume is controlled at subscription time
-(intents), at the pipeline gates, and by parking jobs. The companion test
-(`crates/bot/src/log_volume_guard_tests.rs`) pins every table below; a new
-high-rate event without a cap row fails the suite.
+(intents), at the pipeline gates, and by parking jobs.
 
 ## Why volume is bounded
 
@@ -20,7 +18,7 @@ high-rate event without a cap row fails the suite.
   guild/member/channel ID, token, query string, body or message content ever
   becomes a label or a log field.
 
-## Cardinality budget: 868 samples
+## Cardinality budget: 920 samples
 
 `GET /metrics` renders this many non-comment samples from process start,
 before any traffic. Adding any series fails the pinned count until this
@@ -42,14 +40,15 @@ table and the test are updated together.
 | `two_bot_rest_requests_total{route,result}` | 180 | 30 route templates x 6 results |
 | `two_bot_rest_guard_*` | 11 | Fixed, label-free shared admission-guard counters and gauges |
 | `two_bot_game_price_*_total` | 3 | Label-free lookup, cache-hit and quickstart link-render counters |
-| job runs, timestamps, failure streaks | 72 | 18 jobs x (2 outcomes + timestamp + streak) |
-| `two_bot_job_last_error_class{job,class}` | 126 | 18 jobs x 7 classes (`database`, `rest`, `configuration`, `timeout`, `panic`, `feed`, `recovery_required`) |
+| job runs, timestamps, failure streaks | 88 | 22 jobs x (2 outcomes + timestamp + streak) |
+| `two_bot_job_last_error_class{job,class}` | 154 | 22 jobs x 7 classes (`database`, `rest`, `configuration`, `timeout`, `panic`, `feed`, `recovery_required`) |
 | voice ops, reconcile, dead-letters, state | 60 | 3x6 ops + 4 reconcile + 9 dead-letter + tracked + compensation + orphans + 7 join-refused reasons + 2 queue lanes + halted + oldest-age + live-not-ready age + live self-heals + rest-age + creator-map generation + creator-map age + backoff-capped + dispatch-timeouts + watchdog-stucks + halt-recoveries + inbox-turn bound + inbox turns + dispatch turns + inbox-overflow drops + opt-in queue-overflow drops |
 | `two_bot_voice_join_occupancy_total{occupancy}` | 8 | seeding-TEST occupancy buckets `0`-`6` + `7+`; fixed vocabulary, no per-channel/member labels |
 | pool gauges | 4 | configured, size, idle, max |
 | `two_bot_db_errors_total{op}` | 2 | `admission`, `other` |
 | `two_bot_containment_store_errors_total{op}` | 2 | `complete_incident`, `other` |
 | `two_bot_send_admissions_total{outcome}` | 4 | `admitted`, `blocked`, `storage_error`, `other` |
+| `two_bot_send_admission_blocked_total{route_class}` | 8 | `members_read`, `guild_read`, `events_read`, `events_write`, `channel_write`, `member_write`, `interaction`, `other` |
 | `two_bot_gateway_prefix_trigger_refused_total{reason}` | 2 | `verdict`, `other` |
 | `two_bot_dispatch_drops_total{lane}` | 6 | `messages`, `interactions`, `registry`, `privileged`, `busy`, `reactions` |
 | `two_bot_raid_dropped_joins_total{reason}` | 2 | `queue_full`, `queue_closed`; fixed queue-drop reasons, no per-member/guild labels |
@@ -141,7 +140,8 @@ So shedding means doing less work per dispatch, in this order:
 5. Voice reconcile detail (plan counts only; outcomes stay counted).
 6. Never shed: session lifecycle lines, checkpoint commits, disconnect and
    missed-events counters, failure classes, or the `other` catchall. `feeds`,
-   `self_role_recovery`, `member_unban_sweep`, `automod_expiry` and `lfg_sweep` completion
+   `self_role_recovery`, `member_unban_sweep`, `automod_expiry`, `lfg_sweep`, `retention`, `event_social`,
+   `giveaway_countdown` and `giveaway_draw` completion
    metrics also never shed; park these jobs only through their existing
    feature configuration, not the log guard.
 

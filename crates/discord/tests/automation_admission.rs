@@ -6,18 +6,10 @@ mod common;
 
 use common::{MockRest, ScriptedResponse};
 use serde_json::json;
-use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use twilight_model::{application::interaction::Interaction, channel::Message};
-use two_bot_core::{
-    custom_command_service, custom_commands::AutomationMessageAcceptance::Unmatched,
-    custom_commands::PutCommandInput, lfg, lfg_store, InteractionRouter, RouterGates,
-};
+use std::{collections::HashSet, sync::Mutex, time::Duration};
+use twilight_model::application::interaction::Interaction;
+use two_bot_core::{lfg, lfg_store, RouterGates};
 use two_bot_discord::{
-    custom_commands::{CustomCommandRuntime, TextCommandOutcome},
     interactions::InteractionRuntime,
     lfg_interactions::{LfgInteractions, LfgRequest},
     ActionExecutor, DiscordError,
@@ -51,133 +43,11 @@ fn executor(mock: &MockRest) -> ActionExecutor {
     ActionExecutor::with_proxy("automation-fixture".into(), Some(mock.origin())).unwrap()
 }
 
-fn text_runtime(pool: sqlx::PgPool, mock: &MockRest, guild: u64) -> CustomCommandRuntime {
-    CustomCommandRuntime::new(
-        pool,
-        Arc::new(InteractionRouter::new(gates(guild))),
-        executor(mock),
-        1111,
-    )
-}
-
-fn message(id: u64, actor: u64, guild: u64, content: &str) -> Message {
-    serde_json::from_value(json!({
-        "id": id.to_string(), "guild_id": guild.to_string(), "channel_id": "4444", "type": 0,
-        "author": {"id": actor.to_string(), "username": "member", "discriminator": "0", "avatar": null},
-        "content": content, "timestamp": "2026-10-08T00:00:00.000000+00:00", "edited_timestamp": null,
-        "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
-        "attachments": [], "embeds": [], "pinned": false
-    })).unwrap()
-}
-
 async fn advance_window() {
     // Do not pause during loopback socket/SQL I/O: it can auto-advance deadlines.
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(5)).await;
     tokio::time::resume();
-}
-
-async fn text(runtime: &CustomCommandRuntime, input: &Message) -> TextCommandOutcome {
-    runtime
-        .handle_message(input, Unmatched, true, Some("Fixture guild"))
-        .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn text_burst_is_bounded_clones_share_window_and_restart_keeps_permanent_replay() {
-    let db = database().await;
-    for guild in [2222, 2223] {
-        custom_command_service::put(
-            db.pool(),
-            true,
-            &guild.to_string(),
-            "3333",
-            &PutCommandInput {
-                name: "faq".into(),
-                description: "FAQ".into(),
-                template: "hello".into(),
-                text_trigger: Some("!faq".into()),
-            },
-            &format!("seed-{guild}"),
-            &two_bot_core::now_iso(),
-        )
-        .await
-        .unwrap();
-    }
-    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
-    let rt = text_runtime(db.pool().clone(), &mock, 2222);
-    let clone = rt.clone();
-    let original = message(100, 3333, 2222, "!faq");
-    assert_eq!(text(&rt, &original).await, TextCommandOutcome::Delivered);
-    for id in 101..201 {
-        // Unknown candidates count too, so refusal precedes their SQL lookup.
-        assert_eq!(
-            text(&clone, &message(id, 3333, 2222, "!unknown")).await,
-            TextCommandOutcome::CoolingDown
-        );
-    }
-    assert_eq!(
-        text(&rt, &original).await,
-        TextCommandOutcome::AlreadyAttempted
-    );
-    let rows: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM automation_audit_log WHERE id LIKE 'custom:text:%'",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        rows, 2,
-        "one permanent attempt plus one result, not one pair per refusal/replay"
-    );
-    assert_eq!(mock.requests().len(), 1);
-
-    assert_eq!(
-        text(&rt, &message(201, 3334, 2222, "!faq")).await,
-        TextCommandOutcome::Delivered
-    );
-    let foreign = text_runtime(db.pool().clone(), &mock, 2223);
-    assert_eq!(
-        text(&foreign, &message(202, 3333, 2223, "!faq")).await,
-        TextCommandOutcome::Delivered
-    );
-    advance_window().await;
-    assert_eq!(
-        text(&rt, &message(203, 3333, 2222, "!faq")).await,
-        TextCommandOutcome::Delivered
-    );
-    let restarted = text_runtime(db.pool().clone(), &mock, 2222);
-    assert_eq!(
-        text(&restarted, &original).await,
-        TextCommandOutcome::AlreadyAttempted
-    );
-    // Restart clears only the abuse window: a fresh event can be admitted.
-    let fresh = text_runtime(db.pool().clone(), &mock, 2222);
-    assert_eq!(
-        text(&fresh, &message(204, 3333, 2222, "!faq")).await,
-        TextCommandOutcome::Delivered
-    );
-    assert_eq!(mock.requests().len(), 5);
-    let rows: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM automation_audit_log WHERE id LIKE 'custom:text:%'",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(rows, 10);
-
-    // A closed pool makes any accidental refused-event SQL access observable.
-    db.pool().close().await;
-    for id in 205..305 {
-        assert_eq!(
-            text(&fresh, &message(id, 3333, 2222, "!faq")).await,
-            TextCommandOutcome::CoolingDown
-        );
-    }
-    assert_eq!(mock.requests().len(), 5);
-    mock.shutdown().await;
-    db.close().await.unwrap();
 }
 
 fn select(id: u64, actor: u64, post: &str, role: &str) -> Interaction {

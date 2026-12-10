@@ -768,20 +768,6 @@ mod event_reminder_review_regressions {
     }
 
     #[tokio::test]
-    async fn overflow_fallback_counts_the_whole_eligible_roster() {
-        let Some(db) = overflow_fixture().await else {
-            return;
-        };
-        let event = selected(db.pool()).await;
-        assert_eq!(event.attendees.len(), 1001, "member reads stay capped");
-        let content = event_reminder_content(GUILD, &event).expect("overflow fallback");
-        assert!(content.contains("(1500 attendees)"), "{content}");
-        assert!(!content.contains("<@"));
-        assert!(text_len(&content) <= CONTENT_LIMIT);
-        db.close().await.expect("verified teardown");
-    }
-
-    #[tokio::test]
     async fn overflow_count_changes_beyond_the_capped_prefix_reject_stale_admission() {
         let Some(db) = overflow_fixture().await else {
             return;

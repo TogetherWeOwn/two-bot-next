@@ -1,8 +1,8 @@
 //! Runnable B2 soak reconciler (`docs/evidence-route.md` step 3).
 //!
 //! Reads (1) QA JSON `[{alias, family, event_type?, at, disposition?,
-//! reason?}]` (event kind required unless declared) and (2) sanitized rows from the
-//! staging-events-read workflow (`{rows: [{ordinal, event_type,
+//! reason?}]` (event kind required unless declared) and (2) sanitized rows
+//! (`{rows: [{ordinal, event_type,
 //! recorded_at}], truncated}`), builds an `EvidenceLedger` with the deployed
 //! revision, assigns opaque per-row keys (`r<ordinal>`), and writes `export()`
 //! to `evidence-soak_expected_committed-{window}.json`.

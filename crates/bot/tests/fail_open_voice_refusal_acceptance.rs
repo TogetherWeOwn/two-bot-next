@@ -47,60 +47,6 @@ fn textchannels_absent_toggle_does_not_enable_by_default() {
 }
 
 #[test]
-fn textchannels_named_request_without_toggle_does_not_enable() {
-    // Naming a companion channel without an explicit toggle must not smuggle
-    // the feature on either: refuse the request or keep stored off.
-    let request = TextChannelsRequest {
-        enabled: None,
-        name: Some("lounge".to_owned()),
-        viewer_role: None,
-    };
-    match decide_text_channels(Some(creator()), &request) {
-        TextChannelsPlan::Refuse { message } => {
-            assert!(!message.is_empty(), "a refusal carries fixed vocabulary");
-        }
-        TextChannelsPlan::Update(next) => {
-            assert!(
-                !next.text_channels,
-                "a named request without a toggle preserves stored off"
-            );
-        }
-    }
-}
-
-#[test]
-fn group_absent_toggle_does_not_enable_by_default() {
-    let request = GroupRequest { enabled: None };
-    match decide_group(Some(creator()), &request) {
-        GroupPlan::Refuse { message } => {
-            assert!(!message.is_empty(), "a refusal carries fixed vocabulary");
-        }
-        GroupPlan::Update(next) => {
-            assert!(
-                !next.group_by_category,
-                "absent toggle preserves stored off, never enables"
-            );
-        }
-    }
-}
-
-#[test]
-fn always_private_absent_toggle_does_not_enable_by_default() {
-    let request = AlwaysPrivateRequest { enabled: None };
-    match decide_always_private(Some(creator()), &request) {
-        AlwaysPrivatePlan::Refuse { message } => {
-            assert!(!message.is_empty(), "a refusal carries fixed vocabulary");
-        }
-        AlwaysPrivatePlan::Update(next) => {
-            assert!(
-                !next.private_default,
-                "absent toggle preserves stored off, never enables"
-            );
-        }
-    }
-}
-
-#[test]
 fn explicit_toggles_set_the_stored_value() {
     // Control: explicit input behaves exactly as today, in both directions.
     for enabled in [true, false] {

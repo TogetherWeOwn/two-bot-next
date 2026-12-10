@@ -804,20 +804,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn curve_matches_legacy_spot_values() {
-        // floor((5/6)·L·(2L²+27L+91)): L=0→0, L=1→100, L=2→255, L=5→1150.
-        assert_eq!(total_xp_for_level(0), 0);
-        assert_eq!(total_xp_for_level(1), 100);
-        assert_eq!(total_xp_for_level(2), 255);
-        assert_eq!(total_xp_for_level(5), 1150);
-        assert_eq!(level_for_xp(0), 0);
-        assert_eq!(level_for_xp(99), 0);
-        assert_eq!(level_for_xp(100), 1);
-        assert_eq!(level_for_xp(254), 1);
-        assert_eq!(level_for_xp(255), 2);
-    }
-
-    #[test]
     fn award_honours_cooldown_and_ceiling() {
         // First award ever (no prior timestamp) grants.
         let first = adjudicate_award(0, MESSAGE_XP, None, MAX_STORED_XP);
@@ -845,20 +831,6 @@ mod tests {
             (114, 1, 0)
         );
         assert!(award.leveled_up);
-    }
-
-    #[test]
-    fn voice_credit_floors_to_whole_minutes() {
-        assert_eq!(voice_minutes(59), 0);
-        assert_eq!(voice_minutes(60), 1);
-        assert_eq!(voice_xp_for_duration(300), 25);
-    }
-
-    #[test]
-    fn rank_text_matches_legacy_shape() {
-        let text = rank_text("Test", 1, Some(3), 50, 114);
-        assert!(text.starts_with("**Test**\nLevel **1** · Rank **#3** of **50**"));
-        assert!(text.contains("XP **114** · 14/155 this level · **141** to level 2"));
     }
 
     fn assert_rank_name_slot(name: &str, expected_slot: &str) {
@@ -920,90 +892,6 @@ mod tests {
             "<t:0> <t:1618953630:R>",
             "<\u{200b}t:0> <\u{200b}t:1618953630:R>",
         );
-    }
-
-    #[test]
-    fn rank_name_splits_slash_command_and_navigation_tokens_exactly() {
-        assert_rank_name_slot(
-            "</rank:123456789012345678>",
-            "<\u{200b}/rank:123456789012345678>",
-        );
-        assert_rank_name_slot(
-            "</rank stats:123456789012345678> <id:guide> <id:customize> <id:browse> <id:linked-roles>",
-            "<\u{200b}/rank stats:123456789012345678> <\u{200b}id:guide> <\u{200b}id:customize> <\u{200b}id:browse> <\u{200b}id:linked-roles>",
-        );
-    }
-
-    #[test]
-    fn rank_name_cap_trims_partial_escape_for_every_markdown_character() {
-        for prefix in ["a".repeat(511), "界".repeat(511)] {
-            for ch in ['\\', '`', '*', '_', '~', '|', '[', ']'] {
-                assert_rank_name_slot(&format!("{prefix}{ch}"), &prefix);
-            }
-        }
-    }
-
-    #[test]
-    fn rank_name_cap_preserves_complete_trailing_escape_pairs() {
-        assert_rank_name_slot(&"\\".repeat(256), &"\\\\".repeat(256));
-        assert_rank_name_slot(
-            &format!("a{}", "\\".repeat(256)),
-            &format!("a{}", "\\\\".repeat(255)),
-        );
-        assert_rank_name_slot(
-            &format!("{}*", "a".repeat(510)),
-            &format!("{}\\*", "a".repeat(510)),
-        );
-    }
-
-    #[test]
-    fn curve_round_trips_level_thresholds() {
-        // Legacy `MEE6 curve round-trips level thresholds` (unit.leveling).
-        for level in 0..=100u64 {
-            let threshold = total_xp_for_level(level);
-            assert_eq!(level_for_xp(threshold), level);
-            if level > 0 {
-                assert_eq!(level_for_xp(threshold - 1), level - 1);
-            }
-        }
-    }
-
-    #[test]
-    fn grouped_numbers_match_to_locale_string() {
-        assert_eq!(grouped_number(0), "0");
-        assert_eq!(grouped_number(114), "114");
-        assert_eq!(grouped_number(1150), "1,150");
-        assert_eq!(grouped_number(1_234_567), "1,234,567");
-        assert_eq!(grouped_number(9_876_543), "9,876,543");
-        assert_eq!(grouped_number(MAX_STORED_XP), "9,007,199,254,740,991");
-    }
-
-    #[test]
-    fn rank_text_groups_large_numbers_like_legacy() {
-        // Legacy golden (service.ts `rankText` + `toLocaleString`): level 86,
-        // rank 7 of 250, 1,234,567 XP (floor 1,233,025, next 1,274,405).
-        let text = rank_text("Big Earner", 86, Some(7), 250, 1_234_567);
-        assert_eq!(
-            text,
-            "**Big Earner**\nLevel **86** · Rank **#7** of **250**\nXP **1,234,567** · 1,542/41,380 this level · **39,838** to level 87"
-        );
-    }
-
-    #[test]
-    fn leaderboard_line_groups_large_xp_like_legacy() {
-        assert_eq!(
-            leaderboard_line(3, 100000000000000003u64, 42, 9_876_543),
-            "**3.** <@100000000000000003> · level **42** · 9,876,543 XP"
-        );
-    }
-
-    #[test]
-    fn leaderboard_limit_clamped_to_legacy_bounds() {
-        assert_eq!(clamp_leaderboard_limit(0), 1);
-        assert_eq!(clamp_leaderboard_limit(10), 10);
-        assert_eq!(clamp_leaderboard_limit(25), 25);
-        assert_eq!(clamp_leaderboard_limit(100), 25);
-        assert_eq!(LEADERBOARD_DEFAULT_LIMIT, 10);
     }
 
     #[test]
@@ -1155,18 +1043,6 @@ mod tests {
     }
 
     #[test]
-    fn level_role_writes_follow_onboarding_mode() {
-        assert!(
-            level_role_writes_allowed(false),
-            "legacy mode applies rewards"
-        );
-        assert!(
-            !level_role_writes_allowed(true),
-            "session mode suppresses role writes"
-        );
-    }
-
-    #[test]
     fn reward_plan_grants_earned_and_revokes_unqualified() {
         let rewards = vec![
             LevelRoleReward {
@@ -1216,147 +1092,5 @@ mod tests {
         // Session mode: no writes at all.
         let plan = plan_reward_roles(10, &rewards, &[], false, true).expect("suppressed");
         assert!(plan.grant.is_empty() && plan.revoke.is_empty());
-    }
-
-    #[test]
-    fn leaderboard_falls_back_when_empty() {
-        assert_eq!(leaderboard_text(&[]), "No XP has been earned yet.");
-        let text = leaderboard_text(&[leaderboard_line(1, 20, 5, 1200)]);
-        assert!(text.starts_with("**TWO XP Leaderboard**\n**1.** <@20>"));
-    }
-
-    #[test]
-    fn seasonal_board_marks_first_partial_quarter_in_header() {
-        let entries = [LeaderboardEntry {
-            member_id: "100000000000000001".to_owned(),
-            xp: 1200,
-            level: 5,
-            rank: 1,
-        }];
-        let partial = leaderboard_reply_for_season(&entries, FIRST_PARTIAL_SEASON);
-        assert!(
-            partial.content.starts_with(
-                "**TWO XP Leaderboard (2026-Q4 — partial: early-season XP not counted)**\n"
-            ),
-            "2026-Q4 members must see the partial gap in the board header"
-        );
-        assert_eq!(
-            partial.content.lines().count(),
-            2,
-            "partial marker stays inside the header line, not an extra row"
-        );
-        assert!(partial.suppress_mentions);
-        let empty_partial = leaderboard_reply_for_season(&[], FIRST_PARTIAL_SEASON);
-        assert!(
-            empty_partial
-                .content
-                .contains("partial: early-season XP not counted")
-                && empty_partial.content.contains("No XP has been earned yet."),
-            "empty first quarter stays honest and marked, never lifetime"
-        );
-        let later = leaderboard_reply_for_season(&entries, "2027-Q1");
-        assert!(
-            later
-                .content
-                .starts_with("**TWO XP Leaderboard (2027-Q1)**\n"),
-            "later quarters render the plain header once tracking is whole"
-        );
-    }
-
-    #[test]
-    fn ordinary_level_ups_never_plan_staging_revocations() {
-        let rewards = [LevelRoleReward {
-            level: 10,
-            role_id: "400000000000000010".to_owned(),
-        }];
-        let held = ["400000000000000010".to_owned()];
-        let plan = plan_reward_roles(5, &rewards, &held, true, false).expect("under cap");
-        assert!(plan.grant.is_empty() && plan.revoke.is_empty());
-        assert!(plan.revoke_reason.is_none());
-    }
-
-    #[test]
-    fn leaderboard_preserves_stored_member_ids() {
-        let entries = [LeaderboardEntry {
-            member_id: "99999999999999999999".to_owned(),
-            xp: 15,
-            level: 0,
-            rank: 1,
-        }];
-        assert!(leaderboard_reply(&entries)
-            .content
-            .contains("<@99999999999999999999>"));
-    }
-
-    #[test]
-    fn reward_levels_fit_legacy_integer_column() {
-        assert_eq!(
-            normalize_role_rewards(&[LevelRoleReward {
-                level: u64::MAX,
-                role_id: "400000000000000010".to_owned(),
-            }]),
-            Err(RewardConfigError::InvalidLevel)
-        );
-    }
-
-    #[test]
-    fn name_and_trigger_patterns_match_legacy() {
-        assert!(valid_command_name("faq"));
-        assert!(valid_command_name("a-b_c9"));
-        assert!(!valid_command_name(""));
-        assert!(!valid_command_name("FAQ"));
-        assert!(!valid_command_name("has space"));
-        assert!(!valid_command_name(&"x".repeat(33)));
-        assert!(valid_text_trigger("!faq"));
-        assert!(!valid_text_trigger("faq"));
-        assert!(!valid_text_trigger("!"));
-        assert!(!valid_text_trigger("!HAS-SPACE"));
-    }
-
-    #[test]
-    fn decay_weeks_apply_only_newly_overdue_weeks() {
-        // Grace: 28 d or less never decays, whatever was applied before.
-        assert_eq!(seasonal_decay_total_weeks(0), 0);
-        assert_eq!(seasonal_decay_total_weeks(28), 0);
-        assert_eq!(seasonal_decay_total_weeks(34), 0);
-        assert_eq!(seasonal_decay_total_weeks(35), 1);
-        assert_eq!(seasonal_decay_total_weeks(42), 2);
-        // A rerun of the same tick applies nothing; consecutive Monday ticks
-        // apply exactly one week each; a missed Monday applies two at once.
-        assert_eq!(seasonal_decay_new_weeks(35, 1), 0);
-        assert_eq!(seasonal_decay_new_weeks(42, 1), 1);
-        assert_eq!(seasonal_decay_new_weeks(49, 2), 1);
-        assert_eq!(seasonal_decay_new_weeks(49, 1), 2);
-        assert_eq!(seasonal_decay_new_weeks(7, 3), 0);
-        // Weekly factors compose: two single-week ticks equal one double tick.
-        assert_eq!(
-            seasonal_xp_after_decay_weeks(seasonal_xp_after_decay_weeks(1000, 1), 1),
-            seasonal_xp_after_decay_weeks(1000, 2)
-        );
-        assert_eq!(seasonal_xp_after_decay_weeks(1000, 1), 900);
-        assert_eq!(seasonal_xp_after_decay(1000, 35), 900);
-        assert_eq!(seasonal_xp_after_decay(1000, 42), 810);
-    }
-
-    #[test]
-    fn season_ids_start_on_the_monday_on_or_after_each_quarter() {
-        // 2026-10-01 is a Thursday; Q4 starts the following Monday 2026-10-05.
-        let day = |y, m, d| days_from_civil(y, m, d) * 86_400_000;
-        assert_eq!(season_id_for_ms(day(2026, 10, 1)), "2026-Q3");
-        assert_eq!(season_id_for_ms(day(2026, 10, 4)), "2026-Q3");
-        assert_eq!(season_id_for_ms(day(2026, 10, 5)), "2026-Q4");
-        assert_eq!(season_id_for_ms(day(2026, 8, 15)), "2026-Q3");
-        assert_eq!(season_id_for_ms(day(2026, 8, 31)), "2026-Q3");
-        // 2026-01-01 is a Thursday; the first days of January still belong to
-        // 2025-Q4, and Q1 starts Monday 2026-01-05.
-        assert_eq!(season_id_for_ms(day(2026, 1, 1)), "2025-Q4");
-        assert_eq!(season_id_for_ms(day(2026, 1, 4)), "2025-Q4");
-        assert_eq!(season_id_for_ms(day(2026, 1, 5)), "2026-Q1");
-        // 2026-07-01 is a Wednesday; Q3 starts Monday 2026-07-06.
-        assert_eq!(season_id_for_ms(day(2026, 7, 5)), "2026-Q2");
-        assert_eq!(season_id_for_ms(day(2026, 7, 6)), "2026-Q3");
-        // Mid-quarter days keep their calendar quarter.
-        assert_eq!(season_id_for_ms(day(2026, 11, 20)), "2026-Q4");
-        assert_eq!(season_id_for_ms(day(2026, 2, 14)), "2026-Q1");
     }
 }

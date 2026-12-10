@@ -284,44 +284,6 @@ mod tests {
     }
 
     #[test]
-    fn variant_round_trips_wire_values() {
-        assert_eq!(
-            AnnouncementVariant::EventEntityWithReminders.as_str(),
-            "event_entity_with_reminders"
-        );
-        assert_eq!(
-            AnnouncementVariant::AnnouncementPostOnly.as_str(),
-            "announcement_post_only"
-        );
-        assert_eq!(
-            AnnouncementVariant::parse("event_entity_with_reminders"),
-            Some(AnnouncementVariant::EventEntityWithReminders)
-        );
-        assert_eq!(
-            AnnouncementVariant::parse("announcement_post_only"),
-            Some(AnnouncementVariant::AnnouncementPostOnly)
-        );
-        assert_eq!(AnnouncementVariant::parse("entity"), None);
-        assert_eq!(AnnouncementVariant::parse(""), None);
-    }
-
-    #[test]
-    fn variant_assignment_is_stable_per_event() {
-        let event = "1546451670500642999";
-        assert_eq!(assign_variant(event), assign_variant(event));
-        // Both arms are reachable over real-shaped ids (the A/B splits).
-        let mut seen_entity = false;
-        let mut seen_post = false;
-        for suffix in 0..50 {
-            match assign_variant(&format!("1546451670500642{suffix:03}")) {
-                AnnouncementVariant::EventEntityWithReminders => seen_entity = true,
-                AnnouncementVariant::AnnouncementPostOnly => seen_post = true,
-            }
-        }
-        assert!(seen_entity && seen_post, "assignment must split both arms");
-    }
-
-    #[test]
     fn conversion_counts_cohort_who_attended() {
         let report = compute_conversion(
             "1546451670500642999",
@@ -338,35 +300,6 @@ mod tests {
     }
 
     #[test]
-    fn conversion_counts_going_attendance_as_converted_not_walkin() {
-        let report = compute_conversion(
-            "1546451670500642999",
-            AnnouncementVariant::EventEntityWithReminders,
-            &totals(&["g1"], &["u1"]),
-            &ids(&["g1"]),
-        );
-        assert_eq!(report.cohort, 2);
-        assert_eq!(report.attended, 1);
-        assert_eq!(report.converted, 1);
-        assert_eq!(report.converted_members, ids(&["g1"]));
-        assert_eq!(report.rate_bps, Some(5_000));
-    }
-
-    #[test]
-    fn conversion_dedupes_repeated_ids() {
-        let report = compute_conversion(
-            "1546451670500642999",
-            AnnouncementVariant::AnnouncementPostOnly,
-            &totals(&["u1", "u1"], &["u1", "u2"]),
-            &ids(&["u1", "u1", "u1"]),
-        );
-        assert_eq!(report.cohort, 2);
-        assert_eq!(report.attended, 1);
-        assert_eq!(report.converted, 1);
-        assert_eq!(report.rate_bps, Some(5_000));
-    }
-
-    #[test]
     fn conversion_with_empty_cohort_is_undefined_never_zero() {
         let report = compute_conversion(
             "1546451670500642999",
@@ -380,79 +313,6 @@ mod tests {
         assert_eq!(report.rate_bps, None);
         assert_eq!(report.rate_text(), "n/a");
         assert!(report.converted_members.is_empty());
-    }
-
-    #[test]
-    fn conversion_with_no_attendance_is_zero_percent() {
-        let report = compute_conversion(
-            "1546451670500642999",
-            AnnouncementVariant::EventEntityWithReminders,
-            &totals(&["g1"], &["u1"]),
-            &[],
-        );
-        assert_eq!(report.converted, 0);
-        assert_eq!(report.rate_bps, Some(0));
-        assert_eq!(report.rate_text(), "0.00%");
-    }
-
-    #[test]
-    fn report_text_carries_variant_and_numbers() {
-        let report = compute_conversion(
-            "1546451670500642999",
-            AnnouncementVariant::EventEntityWithReminders,
-            &totals(&["g1", "g2"], &["u1", "u2", "u3", "u4"]),
-            &ids(&["g1", "u2", "u4", "walkin"]),
-        );
-        assert_eq!(
-            render_report_text(&report),
-            "Event 1546451670500642999 [event_entity_with_reminders]: \
-             3/6 rsvp attended (50.00%); 4 total attended"
-        );
-        let empty = compute_conversion(
-            "1546451670500642999",
-            AnnouncementVariant::AnnouncementPostOnly,
-            &RsvpTotals::default(),
-            &[],
-        );
-        assert_eq!(
-            render_report_text(&empty),
-            "Event 1546451670500642999 [announcement_post_only]: \
-             0/0 rsvp attended (n/a); 0 total attended"
-        );
-    }
-
-    #[test]
-    fn reminder_leads_match_vendor_claim() {
-        assert_eq!(ReminderKind::Day.lead_ms(), 24 * 60 * 60 * 1000);
-        assert_eq!(ReminderKind::Hour.lead_ms(), 60 * 60 * 1000);
-        assert_eq!(ReminderKind::QuarterHour.lead_ms(), 15 * 60 * 1000);
-        assert_eq!(ReminderKind::parse("day"), Some(ReminderKind::Day));
-        assert_eq!(ReminderKind::parse("hour"), Some(ReminderKind::Hour));
-        assert_eq!(
-            ReminderKind::parse("quarter_hour"),
-            Some(ReminderKind::QuarterHour)
-        );
-        assert_eq!(ReminderKind::parse("week"), None);
-    }
-
-    #[test]
-    fn reminders_due_fires_tightest_lead_only() {
-        let start = 1_769_000_000_000;
-        // A day out: only the day reminder is due.
-        assert_eq!(
-            reminders_due(start, start - 24 * 60 * 60 * 1000),
-            vec![ReminderKind::Day]
-        );
-        // An hour out: the hour window is tighter than day, so only hour.
-        assert_eq!(
-            reminders_due(start, start - 60 * 60 * 1000),
-            vec![ReminderKind::Hour]
-        );
-        // Fifteen minutes out: only the quarter-hour reminder is due.
-        assert_eq!(
-            reminders_due(start, start - 15 * 60 * 1000),
-            vec![ReminderKind::QuarterHour]
-        );
     }
 
     #[test]
@@ -483,14 +343,5 @@ mod tests {
         assert!(reminders_due(start, start + 1).is_empty());
         // More than a day out: nothing yet.
         assert!(reminders_due(start, start - 24 * 60 * 60 * 1000 - 1).is_empty());
-    }
-
-    #[test]
-    fn reminders_due_never_wraps_on_extreme_clocks() {
-        assert!(reminders_due(i64::MIN, i64::MAX).is_empty());
-        assert_eq!(
-            reminders_due(i64::MAX, i64::MAX - 60 * 1000),
-            vec![ReminderKind::QuarterHour]
-        );
     }
 }

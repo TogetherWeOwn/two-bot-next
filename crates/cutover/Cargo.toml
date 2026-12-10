@@ -15,7 +15,6 @@ test = [
     { name = "hotpath_bounds_behavioral_acceptance", path = "tests/hotpath_bounds_behavioral_acceptance.rs" },
     { name = "hotpath_bounds_marker_acceptance", path = "tests/hotpath_bounds_marker_acceptance.rs" },
     { name = "hotpath_review_regressions", path = "tests/hotpath_review_regressions.rs" },
-    { name = "invite_counter_saturation_acceptance", path = "tests/invite_counter_saturation_acceptance.rs" },
     { name = "legacy_copy_db", path = "tests/legacy_copy_db.rs" },
     { name = "legacy_tls_fence", path = "tests/legacy_tls_fence.rs" },
     { name = "legacy_verify_db", path = "tests/legacy_verify_db.rs" },

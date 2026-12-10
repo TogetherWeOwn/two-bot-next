@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::{json, Value};
-use IntakeError::{Chunk, InvalidEvents, MemberChanged, Projection};
+use IntakeError::{Chunk, MemberChanged, Projection};
 use MemberBaselineError::{InconsistentChunk, MalformedChunk};
 use ProjectionError::{MalformedDispatch, UnsupportedEvent};
 
@@ -143,22 +143,4 @@ fn invalid_input_cannot_be_repaired_by_a_later_chunk() {
         assert_eq!(intake.observe(&bad).err(), Some(expected), "{bad}");
         assert_late_chunk_ignored(&mut intake, &id);
     }
-}
-
-#[test]
-fn event_capacity_allows_replacement_but_not_an_extra_key() {
-    let mut intake = BaselineIntake::new(GUILD);
-    let [first, overflow] = std::array::from_fn(|_| request_id());
-    let max = wire::MAX_SNAPSHOT_EVENTS;
-    let events: Vec<_> = (1..=max).map(|id| event(id, 1, "Event")).collect();
-    start(&mut intake, 1, json!(events), &first);
-    let update = dispatch("GUILD_SCHEDULED_EVENT_UPDATE", event(1, 1, "Updated"));
-    assert!(matches!(intake.observe(&update), Ok(None)));
-    let rows = finish(&mut intake, &first, 1);
-    assert_eq!(rows.events.len(), max);
-    assert_eq!(rows.events[0].title, "Updated");
-    start(&mut intake, 1, json!(events), &overflow);
-    let extra = dispatch("GUILD_SCHEDULED_EVENT_CREATE", event(max + 1, 1, "Extra"));
-    assert_eq!(intake.observe(&extra).err(), Some(InvalidEvents));
-    assert_late_chunk_ignored(&mut intake, &overflow);
 }

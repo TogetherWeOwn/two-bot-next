@@ -22,7 +22,7 @@ Consumes without repeating:
 - Window signals, freeze/drain, and rollback procedure:
   [cutover](cutover.md) (§48-hour watch, rollback section).
 - Watch header, rows, and budgets:
-  [production deploy](production-deploy.md#48-hour-watch-log-tog-9699).
+  [production deploy](production-deploy.md).
 - Operational detail channel format:
   [cutover](cutover.md#communication-template).
 

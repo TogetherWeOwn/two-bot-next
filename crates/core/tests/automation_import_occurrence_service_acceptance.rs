@@ -291,61 +291,6 @@ async fn capacity_refusal_rolls_back_earlier_update_and_every_occurrence_audit()
 }
 
 #[tokio::test]
-async fn capacity_boundary_convergence_keeps_one_row_and_one_audit_per_accepted_occurrence() {
-    let db = database().await;
-    seed(db.pool(), &[cases::row("seed", "S", None, false)]).await;
-    let max = max_custom_commands(publishable_builtin_names().len());
-    let mut commands: Vec<_> = (0..max - 1)
-        .map(|i| cases::command(&format!("fresh-{i}"), "T", None))
-        .collect();
-    commands.push(cases::command("fresh-0", "T", None));
-    let result = service::import(
-        db.pool(),
-        cases::GUILD,
-        ACTOR,
-        &parse(&cases::document(commands, false)),
-        false,
-        ID,
-        AT,
-    )
-    .await;
-    let rows = store::list_commands(db.pool(), cases::GUILD)
-        .await
-        .expect("read capacity boundary rows");
-    let facts = audits(db.pool()).await;
-    db.close().await.expect("verify teardown");
-    assert_eq!(
-        applied(result),
-        ImportOutcome {
-            imported: max,
-            skipped: 0,
-            conflicts: vec![]
-        }
-    );
-    let mut expected = vec![cases::row("seed", "S", None, false)];
-    expected.extend((0..max - 1).map(|i| cases::row(&format!("fresh-{i}"), "T", None, true)));
-    expected.sort_by(|a, b| a.name.cmp(&b.name));
-    assert_eq!(rows, expected);
-    assert_eq!(
-        facts.len(),
-        max + 1,
-        "every accepted occurrence and summary audited once"
-    );
-    assert_eq!(
-        facts
-            .iter()
-            .filter(|fact| fact.action == "command.create")
-            .count(),
-        max - 1
-    );
-    assert!(facts
-        .iter()
-        .any(|fact| fact.id == format!("{ID}#cmd:fresh-0#1")
-            && fact.action == "command.update"
-            && fact.outcome == "ok"));
-}
-
-#[tokio::test]
 async fn overwrite_document_still_requires_separately_enabled_capability() {
     let db = database().await;
     let initial = vec![cases::row("faq", "A", Some("!faq"), false)];

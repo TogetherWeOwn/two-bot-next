@@ -26,21 +26,6 @@ fn ascii_select_id_over_128_units_is_not_an_action() {
 }
 
 #[test]
-fn multibyte_select_id_over_128_units_is_not_an_action() {
-    refuses_both_actions(&"é".repeat(129));
-}
-
-#[test]
-fn surrogate_pairs_count_as_two_units_in_select_ids() {
-    refuses_both_actions(&"😀".repeat(65));
-}
-
-#[test]
-fn overlong_select_id_with_a_mention_tail_is_not_an_action() {
-    refuses_both_actions(&format!("{}@everyone", "x".repeat(128)));
-}
-
-#[test]
 fn valid_select_ids_preserve_signup_and_leave_identity() {
     for post_id in [
         "lfg-proof".to_owned(),

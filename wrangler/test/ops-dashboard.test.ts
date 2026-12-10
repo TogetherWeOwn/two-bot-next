@@ -199,7 +199,7 @@ test(`${OPS_DASHBOARD_PATH}: CSP authorizes only the page's inline blocks`, asyn
   // CSP hashes are header-only, so they do not rewrite the body. Re-pin when the static page changes.
   assert.equal(
     createHash("sha256").update(html).digest("hex"),
-    "5d6419cc68e9bc175dab7a5516efdc943f0afd4cbf5b94ea1c0d475b15e6bd21",
+    "c3e6f5e94c69fd5f8739635bac712573662bc417841a1af781b05a8474fa22f9",
   );
   const headers = new Headers(res.headers);
   assert.ok(isRequestId(headers.get(REQUEST_ID_HEADER) ?? ""));
@@ -333,7 +333,7 @@ test(`${OPS_DASHBOARD_PATH}: page poll renders 200 ready, 503 report, 401 and 50
     await hook.poll();
     assert.ok(elements["summary"]!.innerHTML!.includes(">READY<"), "200 must show READY");
     assert.ok(!elements["summary"]!.innerHTML!.includes("NOT READY"), "200 must not show NOT READY");
-    assert.ok(elements["status"]!.textContent!.startsWith("updated "), "200 must stamp updated");
+    assert.match(elements["status"]!.textContent!, new RegExp(`^updated .* · Ref: ${SUMMARY_REQUEST_ID}$`), "200 must stamp updated with the summary Ref");
   }
 
   {

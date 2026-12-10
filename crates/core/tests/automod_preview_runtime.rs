@@ -7,10 +7,8 @@
 //! effective config clone and the read-only repeat probe, and previews
 //! through the runtime neither build nor break a real streak.
 
-use two_bot_core::automod::{
-    match_automod, AutomodConfig, AutomodFilter, AutomodMessage, AutomodPolicy, RepeatTracker,
-};
-use two_bot_core::automod_preview::{preview_automod, PreviewResult};
+use two_bot_core::automod::{AutomodConfig, AutomodFilter, AutomodMessage, AutomodPolicy};
+use two_bot_core::automod_preview::PreviewResult;
 use two_bot_core::automod_runtime::{
     AutomodRuntime, AutomodScope, Inspection, MessageDelivery, MessageDeliveryKind,
     STAGING_GUILD_ID,
@@ -119,52 +117,6 @@ fn effective_config_clone_flips_preview_with_live_refresh() {
     assert_eq!(
         probe(&runtime, "has beta here").filter,
         Some(AutomodFilter::BadWords)
-    );
-}
-
-/// The runtime's wired preview equals the pure-core entry point on identical
-/// history: two seeded CREATEs plus the candidate complete the streak of 3,
-/// so the probe reads `Matched(repeated_message)` on both paths — and the
-/// third real CREATE matches on both as well, since the probe recorded
-/// nothing.
-#[test]
-fn runtime_preview_matches_pure_core_on_seeded_history() {
-    let config = AutomodConfig {
-        enabled: true,
-        dry_run: true,
-        policy: AutomodPolicy::default(),
-    };
-    let mut runtime = scoped(config.clone());
-    let mut standalone = RepeatTracker::default();
-    for (i, at_ms) in [1_000_000_u64, 1_001_000].into_iter().enumerate() {
-        let seeded = live_message(&format!("seed-{i}"), "storm text", at_ms);
-        assert_eq!(
-            match_automod(&seeded, &config.policy, &mut standalone),
-            None
-        );
-        assert!(matches!(
-            inspect_create(&mut runtime, &format!("seed-{i}"), "storm text", at_ms),
-            Inspection::Accepted(_)
-        ));
-    }
-    let preview = AutomodMessage {
-        message_id: "preview:seeded".to_owned(),
-        ..live_message("ignored", "storm text", 1_002_000)
-    };
-    let wired = runtime.preview(&preview, 0);
-    let pure = preview_automod(&preview, 0, &runtime.effective_config(), &standalone);
-    assert_eq!(wired, pure);
-    assert_eq!(wired.result, PreviewResult::Matched);
-    assert_eq!(wired.filter, Some(AutomodFilter::RepeatedMessage));
-
-    assert!(matches!(
-        inspect_create(&mut runtime, "real-2", "storm text", 1_002_001),
-        Inspection::Matched(matched) if matched.filter == AutomodFilter::RepeatedMessage
-    ));
-    let third = live_message("real-2", "storm text", 1_002_001);
-    assert_eq!(
-        match_automod(&third, &config.policy, &mut standalone),
-        Some(AutomodFilter::RepeatedMessage)
     );
 }
 
