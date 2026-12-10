@@ -883,15 +883,27 @@ pub struct MusicCommands<R> {
 }
 
 /// In-flight `(member, is a command)` pairs: one autocomplete and one command each.
-type Busy = Arc<Mutex<HashSet<(u64, bool)>>>;
+type Busy = Arc<Mutex<HashMap<(u64, bool), Flight>>>;
 
-/// Clears a member's in-flight mark when their answer ends, even on panic.
-struct InFlight(Busy, (u64, bool));
+/// A running answer and the slot it holds; the slot frees when the entry goes.
+struct Flight {
+    task: tokio::task::AbortHandle,
+    permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Clears a member's in-flight mark when their answer ends, even on panic or abort.
+/// A replaced answer finds its successor's entry and leaves it.
+struct InFlight(Busy, (u64, bool), tokio::task::Id);
 
 impl Drop for InFlight {
     fn drop(&mut self) {
         let mut busy = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        busy.remove(&self.1);
+        if busy
+            .get(&self.1)
+            .is_some_and(|flight| flight.task.id() == self.2)
+        {
+            busy.remove(&self.1);
+        }
     }
 }
 
@@ -958,31 +970,49 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
         else {
             return;
         };
+        let suggest = matches!(job, Job::Suggest(..));
+        let key = (member.get(), !suggest);
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
         let jobs = Arc::clone(&self.jobs);
-        // Autocomplete takes two slots at once and keeps one, so a command can still answer.
-        let permit = match job {
-            Job::Run(..) | Job::Configure(_) | Job::RemoveFavorites(..) | Job::Playlist(..) => {
-                jobs.try_acquire_owned().ok()
+        let permit = match busy.remove(&key) {
+            // A newer autocomplete takes over the older one's slot: only the latest text is worth an answer.
+            Some(old) if suggest => {
+                old.task.abort();
+                old.permit
             }
-            Job::Suggest(..) => jobs.try_acquire_many_owned(2).ok().map(|mut two| {
-                drop(two.split(1));
-                two
-            }),
+            Some(old) => {
+                busy.insert(key, old);
+                return;
+            }
+            // Autocomplete takes two slots at once and keeps one, so a command can still answer.
+            None if suggest => match jobs.try_acquire_many_owned(2) {
+                Ok(mut two) => {
+                    drop(two.split(1));
+                    two
+                }
+                Err(_) => return,
+            },
+            None => match jobs.try_acquire_owned() {
+                Ok(one) => one,
+                Err(_) => return,
+            },
         };
-        let key = (member.get(), !matches!(job, Job::Suggest(..)));
-        let busy = || self.busy.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(permit) = permit.filter(|_| busy().insert(key)) else {
-            return;
-        };
-        let flight = InFlight(Arc::clone(&self.busy), key);
         let (music, replies) = (Arc::clone(&self.music), Arc::clone(&self.replies));
         // A spawned task inherits no flow: open one so a failure shows its `Ref:`.
         let flow = two_bot_discord::flow::interaction_meta(&interaction.0);
         let run = Self::run(music, replies, interaction.0.clone(), job);
-        tokio::spawn(async move {
+        let flights = Arc::clone(&self.busy);
+        let task = tokio::spawn(async move {
+            let _flight = InFlight(flights, key, tokio::task::id());
             two_bot_discord::flow::in_flow(flow, run).await;
-            drop((permit, flight))
         });
+        busy.insert(
+            key,
+            Flight {
+                task: task.abort_handle(),
+                permit,
+            },
+        );
     }
 
     fn accept(&self, interaction: &Interaction, cache: &DefaultInMemoryCache) -> Option<Job> {
