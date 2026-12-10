@@ -7,7 +7,7 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { MusicBot } from "../src/music/bot.ts";
 import { ENDED, GuildMusic, LEASE_MS, type MusicEnv, notListening, STALE, UNAVAILABLE } from "../src/music/guild.ts";
 import { DiscordFollowups, deliverFollowup } from "../src/music/discord-followups.ts";
-import { control, interaction, type InteractionEnv, type Press } from "../src/music/interactions.ts";
+import { control, interaction, type InteractionEnv, NEEDS_HISTORY, type Press } from "../src/music/interactions.ts";
 import { cardLook, lyricsPanel } from "../src/music/panel.ts";
 import worker from "../src/music/index.ts";
 import { REQUEST_ID_HEADER } from "../src/request-id.ts";
@@ -717,6 +717,33 @@ test("without MUSIC_HISTORY, Reverse and Clear queue still work for a manager an
   for (const action of ["reverse_queue", "clear_queue", "clear_history"]) await send(press(action));
   assert.deepEqual(commands, ["reverse_queue", "clear_queue"]);
   assert.match(replies.at(-1)?.content, /^History isn.t turned on/);
+});
+
+test("PageUp on the queue's first page fetches the songs and presses again; without History it stays put", async (t) => {
+  const recording_mbid = "10000000-0000-4000-8000-000000000001", sent: (number | undefined)[] = [];
+  let reads = 0, needs = true;
+  const press = (id: number) => ({ ...PRESS, id: String(BigInt(PRESS_ID) + BigInt(id)), customId: ID.replace(":pause", ":queue_prev") });
+  const setup = async (env: Partial<MusicEnv>) => {
+    const { music } = guild(t, () => Response.json({ user_id: USER, channel_id: CHANNEL }), { ...env, MUSIC_BOT: { getByName: () => ({
+      press: async (_epoch: number, _press: Press, _expires: number, history?: unknown[]) => (sent.push(history?.length), needs && !history ? NEEDS_HISTORY : null),
+    }) } as MusicEnv["MUSIC_BOT"] });
+    await music.lease(GUILD, CHANNEL);
+    await music.cardBegin(1, 1, MARKER);
+    await music.cardSettled(1, 1, MARKER, MESSAGE);
+    return music;
+  };
+  const on = await setup({ MUSIC_HISTORY: "1", MUSIC_CONTROL_HMAC: "ab".repeat(32),
+    TWO_BOT: { fetch: async () => (reads++, Response.json([{ recording_mbid, requester_user_id: null, source: "radio" }])) } as Fetcher });
+  assert.equal(await on.press(press(1)), null);
+  assert.deepEqual([sent, reads], [[undefined, 1], 1]);
+  needs = false; // a later page pages up without reading the history
+  assert.equal(await on.press(press(2)), null);
+  assert.deepEqual([sent, reads], [[undefined, 1, undefined], 1]);
+  needs = true;
+  sent.length = 0;
+  const off = await setup({});
+  assert.equal(await off.press(press(3)), null);
+  assert.deepEqual(sent, [undefined]);
 });
 
 test("GuildMusic forwards a press only from the live session's channel and a listener in it", async (t) => {

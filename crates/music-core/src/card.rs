@@ -287,11 +287,15 @@ fn render_queue(
         }
         option
     };
-    let manage = json!({"type": 3, "custom_id": id(card, "manage"), "placeholder": "Manage queue", "options": [
+    // Clear History is offered unless the open History view is empty; the queue view cannot tell.
+    let mut options = vec![
         option("Reverse Queue", "reverse_queue", "ReverseOrder"),
         option("Clear Queue", "clear_queue", "DeleteQueue"),
-        option("Clear History", "clear_history", "HistoryDelete"),
-    ]});
+    ];
+    if !matches!(card.view, View::History { songs: 0, .. }) {
+        options.push(option("Clear History", "clear_history", "HistoryDelete"));
+    }
+    let manage = json!({"type": 3, "custom_id": id(card, "manage"), "placeholder": "Manage queue", "options": options});
     let nav = |action, asset, label, style, off| {
         let mut button = button(card, action, asset, label, style);
         button["disabled"] = json!(off);

@@ -4,7 +4,7 @@ import type { Catalogue } from "./index.ts";
 import { humansPresent } from "./autoplay.ts";
 import { cardMessage, MARKER, scrubCard, sendCard, visibleRequesters, type CardResult, type CardUpdate, type Restore } from "./card.ts";
 import { boundedBody, claimNonce, playerCommand, PLAY_ROUTE, PLAY_WINDOW_MS, SESSION_ROUTE, SESSION_WINDOW_MS, verifiedNonce } from "./control.ts";
-import { control, type Press, type PressResult } from "./interactions.ts";
+import { control, NEEDS_HISTORY, type Press, type PressResult } from "./interactions.ts";
 import { LIVE_REQUEST_TIMEOUT_MS, type LiveHint, nntuneContainerEnv, requestLive } from "./nntune.ts";
 import { fetchLyrics, fetchLyricsForDisplay, followLyrics, lyricPage, lyricsEnabled, readPosition, showLyrics, LYRICS_UNAVAILABLE, type Lyrics, type LyricsEnv, type Shown } from "./lyrics.ts";
 import { lyricsPanel, PANEL_TEXT_UNITS } from "./panel.ts";
@@ -618,17 +618,17 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!onCard(current.card_message)) return STALE;
     const { action } = button, { guild, channel, identity, user } = press, { epoch } = slot;
     const managing = action === "reverse_queue" || action === "clear_queue" || action === "clear_history";
-    if (action !== "history" && !managing) return this.#bot(identity).press(epoch, press, Math.min(press.until, current.expires!));
+    const history = () => this.#openHistory(press, epoch, current.expires!, isLiveCard);
+    if (action === "history") return history();
+    if (!managing) {
+      const result = await this.#bot(identity).press(epoch, press, Math.min(press.until, current.expires!));
+      // PageUp on the queue's first page opens History, which needs the songs; without History it stays put.
+      return result !== NEEDS_HISTORY ? result : this.env.MUSIC_HISTORY === "1" ? history() : null;
+    }
     const expires = Math.min(press.until, current.expires!, Date.now() + 8_000);
     const remaining = expires - Date.now();
     if (remaining <= 0) return ENDED;
     const signal = AbortSignal.timeout(remaining);
-    // The History button takes the songs along; the container keeps them while the view is open.
-    if (action === "history") {
-      const songs = await historySongs(this.env, guild, signal);
-      if (!isLiveCard(epoch)) return ENDED;
-      return songs ? this.#bot(identity).press(epoch, press, expires, songs) : UNAVAILABLE;
-    }
     const mutate = async () => {
       if (!await canManageQueue(this.env, press, signal)) return DJ_ONLY;
       if (signal.aborted || !isLiveCard(epoch)) return ENDED;
@@ -643,6 +643,15 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       return null;
     };
     return action === "clear_history" ? this.#historyChange(mutate) : mutate();
+  }
+
+  /** Hands the history songs to the card, which keeps them while its History view is open. */
+  async #openHistory(press: Press, epoch: number, leaseEnds: number, isLiveCard: (epoch: number) => boolean): Promise<PressResult> {
+    const expires = Math.min(press.until, leaseEnds, Date.now() + 8_000);
+    if (expires <= Date.now()) return ENDED;
+    const songs = await historySongs(this.env, press.guild, AbortSignal.timeout(expires - Date.now()));
+    if (!isLiveCard(epoch)) return ENDED;
+    return songs ? this.#bot(press.identity).press(epoch, press, expires, songs) : UNAVAILABLE;
   }
 
   /** The presser's voice channel, null when in none, undefined when Discord cannot say. */
