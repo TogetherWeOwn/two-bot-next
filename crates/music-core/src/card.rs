@@ -335,7 +335,15 @@ fn render_queue(
         View::History { songs, .. } => ("HISTORY", songs),
         _ => ("QUEUE", card.queued + 1),
     };
-    let mut parts = vec![
+    let mut parts = Vec::new();
+    // Euphony titles an empty history, and says so under the count.
+    let empty = matches!(card.view, View::History { songs: 0, .. });
+    if empty {
+        let icon = (card.emoji)("History")
+            .map_or_else(String::new, |id| format!("<:History:{id}>\u{2000}"));
+        parts.push(text(&format!("### {icon}History")));
+    }
+    parts.extend([
         json!({"type": 1, "components": [manage]}),
         json!({"type": 1, "components": [
             history,
@@ -348,7 +356,7 @@ fn render_queue(
             if songs == 1 { "" } else { "s" }
         )),
         json!({"type": 14}),
-    ];
+    ]);
     if first && !played {
         let (heading, tag) = player_text(card, track);
         let details = text(&format!("{heading}\n{tag}"));
@@ -372,6 +380,9 @@ fn render_queue(
             }
         )));
         parts.push(json!({"type": 14}));
+    }
+    if empty {
+        parts.push(text("No recently played tracks"));
     }
     parts.extend(controls(card, track));
     Rendered {

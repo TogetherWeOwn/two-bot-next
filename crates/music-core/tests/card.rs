@@ -234,6 +234,17 @@ fn history_view_lists_played_songs_without_the_playing_one() {
     let empty = render(&card).body;
     validate(&empty, REVISION);
     assert_eq!(manage(&empty), MANAGE[..2]);
+    // Euphony's empty history: a heading above Manage queue, and a line under the separator.
+    snapshot("card_history_empty", &empty);
+    let text = text_of(&empty);
+    assert!(
+        text.starts_with("### <:History:") && text.contains("\u{2000}History\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("HISTORY・0 songs\nNo recently played tracks"),
+        "{text}"
+    );
     card.rows = &played;
     let radio = [Row {
         note: RADIO,
