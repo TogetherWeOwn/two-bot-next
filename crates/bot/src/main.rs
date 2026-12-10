@@ -772,6 +772,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         let failure_slot = state.failure.clone();
         let privileged_intent_grants = Arc::clone(&state.privileged_intent_grants);
         let statbot_capture_writers = Arc::clone(&state.statbot_capture_writers);
+        let music_callback = state.music_callback();
         let state = Arc::clone(&gateway);
         let slot = Arc::clone(&automod_slot);
         let voice_cache = Arc::clone(&voice_cache);
@@ -1153,6 +1154,10 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         );
                         music.inspect(|_| runtime.enable_music())
                     });
+                    // The music service asks for the `/music` command ID to mention it on its cards.
+                    if let (Some(callback), Some(runtime)) = (&music_callback, runtime.as_ref()) {
+                        callback.set_identities(runtime.executor().command_identities());
+                    }
                     let voice = music_capture::MusicVoiceTap::wrap(voice, Some(guild_id), music);
 
                     let capture_flag = std::env::var("TWO_EVENT_STORE_CHANNEL_ACTIVITY").ok();

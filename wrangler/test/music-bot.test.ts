@@ -417,7 +417,11 @@ test("only the chosen application inventory reaches a normal launch, with its gu
     const fresh = bot(undefined, false, 3, (epoch) => epoch === 4);
     Object.assign(fresh.instance.env, {
       MUSIC_BOT_APP_1: app, MUSIC_BOT_APP_2: other,
-      MUSIC_PLACEHOLDER_IMAGE_URL: "https://example.com/art",
+      MUSIC_PLACEHOLDER_IMAGE_URL: "https://example.com/art", MUSIC_CONTROL_HMAC: "ab".repeat(32),
+      TWO_BOT: { fetch: async (request: Request) => {
+        assert.equal(new URL(request.url).pathname, "/internal/music/command");
+        return Response.json({ music: "1448076000000000001" });
+      } },
     });
     const guild = fresh.instance.env.GUILD_MUSIC.getByName(GUILD);
     fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "cover", small_art: true }) }) as never;
@@ -430,11 +434,20 @@ test("only the chosen application inventory reaches a normal launch, with its gu
     assert.deepEqual(JSON.parse(vars.MUSIC_CARD_EMOJIS), assets);
     assert.equal(vars.MUSIC_CARD_ACCENT, "cover");
     assert.equal(vars.MUSIC_CARD_ART, "small");
+    assert.equal(vars.MUSIC_COMMAND_ID, "1448076000000000001");
     assert.match(vars.MUSIC_CARD_MARKER, /^[0-9a-f]{20}$/);
     const { key } = fresh.values.get("session") as { key: string };
     fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "off", small_art: false }) }) as never;
     assert.deepEqual(await fresh.instance.heartbeat(4, key, true), { accent: "off", art: "large" });
   }
+});
+
+test("a launch whose /music command ID is unreadable still starts, without the ID", async () => {
+  const fresh = bot(undefined, false, 3, (epoch) => epoch === 4);
+  Object.assign(fresh.instance.env, { MUSIC_BOT_APP_1: Object.keys(emojis)[0], MUSIC_CONTROL_HMAC: "ab".repeat(32),
+    TWO_BOT: { fetch: async () => new Response(null, { status: 404 }) } });
+  await fresh.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4 });
+  assert.equal(JSON.parse(fresh.calls[0]!).startOptions.envVars.MUSIC_COMMAND_ID, undefined);
 });
 
 test("player launches publish and control cover, placeholder, and text-only cards", async (t) => {

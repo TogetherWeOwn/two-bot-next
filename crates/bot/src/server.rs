@@ -159,6 +159,10 @@ impl SharedState {
         self
     }
 
+    pub(crate) fn music_callback(&self) -> Option<Arc<crate::music_callback::Readback>> {
+        self.music_callback.clone()
+    }
+
     pub(crate) fn with_music_callback(
         mut self,
         readback: Option<crate::music_callback::Readback>,

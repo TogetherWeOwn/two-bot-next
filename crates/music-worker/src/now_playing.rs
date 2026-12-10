@@ -26,6 +26,7 @@ use tokio::time::{sleep, sleep_until, Instant};
 pub struct CardConfig {
     marker: String,
     placeholder: Option<Placeholder>,
+    music_command: Option<u64>,
     cover: AtomicBool,
     large_art: AtomicBool,
     assets: HashMap<String, String>,
@@ -52,11 +53,15 @@ impl CardConfig {
         let assets = env("MUSIC_CARD_EMOJIS")
             .and_then(|inventory| serde_json::from_str(&inventory).ok())
             .unwrap_or_default();
+        let music_command = env("MUSIC_COMMAND_ID")
+            .and_then(|id| id.parse().ok())
+            .filter(|id| *id != 0);
         let cover = AtomicBool::new(env("MUSIC_CARD_ACCENT").as_deref() != Some("off"));
         let large_art = AtomicBool::new(env("MUSIC_CARD_ART").as_deref() == Some("large"));
         Some(Arc::new(Self {
             marker,
             placeholder,
+            music_command,
             cover,
             large_art,
             assets,
@@ -260,6 +265,7 @@ fn payload(
         restorable: !view.restore.is_empty(),
         refused,
         placeholder: config.placeholder.as_ref(),
+        music_command: config.music_command,
         emoji: &|name| config.emoji(name),
     };
     let rendered = render(&card);

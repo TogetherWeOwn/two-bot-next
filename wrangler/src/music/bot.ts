@@ -4,7 +4,7 @@ import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, SNOWFLAKE, 
 import { control, type Press, type PressResult } from "./interactions.ts";
 import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
 import { lyricsEnabled, readPosition } from "./lyrics.ts";
-import { autoplayCandidates, eligibleVoice, humansPresent, privateJson, readback } from "./autoplay.ts";
+import { autoplayCandidates, eligibleVoice, humansPresent, musicCommandId, privateJson, readback } from "./autoplay.ts";
 import { type LiveHint, nntuneContainerEnv, nntunePlaybackSession } from "./nntune.ts";
 import { cardEnv, cardUpdate } from "./card.ts";
 import type { HistorySong } from "./history.ts";
@@ -124,6 +124,7 @@ export class MusicBot extends Container<MusicEnv> {
     if (!token || !SNOWFLAKE.test(session.guild) || !SNOWFLAKE.test(session.channel)) throw RangeError("invalid session");
     const card = session.qualification ? undefined : cardEnv(bot.env, session.identity);
     const look = card ? await cardLook(bot.env.GUILD_MUSIC.getByName(session.guild)) ?? DEFAULT_LOOK : DEFAULT_LOOK;
+    const play = card ? await musicCommandId(bot.env, session.guild) : undefined;
     const nntune: Record<string, string> = session.qualification ? {} : nntuneContainerEnv(bot.env);
     const app = bot.env[`MUSIC_BOT_APP_${session.identity}`];
     if (nntune.NNTUNE_API_KEY && app && SNOWFLAKE.test(app)) {
@@ -152,6 +153,7 @@ export class MusicBot extends Container<MusicEnv> {
       } } : {}),
       startOptions: { envVars: {
         ...(card ? { ...card, MUSIC_CARD_ACCENT: look.accent, MUSIC_CARD_ART: look.art } : {}),
+        ...(play ? { MUSIC_COMMAND_ID: play } : {}),
         ...(!session.qualification && hasListenBrainzToken(bot.env) ? { MUSIC_SCROBBLE: "1" } : {}),
         ...(!session.qualification && bot.env.MUSIC_HISTORY === "1" ? { MUSIC_HISTORY: "1" } : {}),
         MUSIC_DISCORD_TOKEN: token, MUSIC_GUILD_ID: session.guild, MUSIC_CHANNEL_ID: session.channel,

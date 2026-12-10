@@ -50,6 +50,17 @@ export async function humansPresent(env: { TWO_BOT?: Fetcher; MUSIC_CONTROL_HMAC
   }
 }
 
+/** The ID two-bot's `/music` command has in the guild, for the card's `</music play:ID>` mention; undefined when unknown. */
+export async function musicCommandId(env: { TWO_BOT?: Fetcher; MUSIC_CONTROL_HMAC?: string }, guild_id: string) {
+  const callback = env.TWO_BOT;
+  if (!callback) return;
+  try {
+    const response = await readback({ callback, secret: env.MUSIC_CONTROL_HMAC ?? "" }, "command", { guild_id }, AbortSignal.timeout(1_500));
+    const { music } = response.ok ? await response.json<{ music?: unknown }>() : {};
+    return typeof music === "string" && SNOWFLAKE.test(music) ? music : undefined;
+  } catch { /* the card keeps its plain text */ }
+}
+
 export async function autoplayCandidates(input: Readback, revision: number, live: () => Promise<boolean>) {
   const signal = AbortSignal.timeout(8_000);
   const { guild: guild_id, channel: channel_id } = input.room;
