@@ -287,7 +287,7 @@ jobs:
       ((inputs.action == 'release' && needs.staging.result == 'success') || inputs.action == 'production' ||
       inputs.action == 'drain' || inputs.action == 'catalogue-production')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30 # the promote check may wait up to ten minutes for the staging player record to settle
     environment: production
     permissions:
       contents: read
