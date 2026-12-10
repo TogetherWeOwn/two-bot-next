@@ -1772,6 +1772,68 @@ async fn one_member_holds_one_slot_and_another_member_still_answers() {
     assert_eq!(commands.jobs.available_permits(), JOBS - 3);
 }
 
+/// Holds a search for the query "slow" until the test lets it go; other queries find a song.
+struct SlowThenFast(Notify, Mutex<Vec<String>>);
+
+impl MusicControl for SlowThenFast {
+    fn search<'a>(&'a self, query: &'a str, _: Instant) -> Pending<'a, Vec<Song>> {
+        self.1.lock().unwrap().push(query.to_owned());
+        Box::pin(async move {
+            if query == "slow" {
+                self.0.notified().await;
+            }
+            Ok(vec![song(MBID, query)])
+        })
+    }
+    fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
+        unreachable!("autocomplete never reaches a session")
+    }
+}
+
+#[tokio::test]
+async fn a_newer_autocomplete_replaces_the_search_still_running() {
+    let music = Arc::new(SlowThenFast(Notify::new(), Mutex::default()));
+    let commands = MusicCommands {
+        replies: Arc::new(Replies::default()),
+        ..commands(Arc::clone(&music) as _)
+    };
+    let typed = |text: &str, id: u64| {
+        let option = json!({"name": "song", "type": 3, "value": text, "focused": true});
+        let play = json!({"name": "play", "type": 1, "options": [option]});
+        let mut at = interaction(4, "10", "music", play);
+        at.id = twilight_model::id::Id::new(at.id.get() + id);
+        Event::InteractionCreate(Box::new(InteractionCreate(at)))
+    };
+    commands.observe(&typed("slow", 1), &cache(Some(20)));
+    while music.1.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(commands.jobs.available_permits(), JOBS - 1);
+    commands.observe(&typed("slower", 2), &cache(Some(20)));
+    assert_eq!(
+        commands.jobs.available_permits(),
+        JOBS - 1,
+        "one slot per member"
+    );
+    let command = commands.jobs.try_acquire_many(7);
+    assert!(
+        command.is_ok(),
+        "every slot but the member's stays free for commands"
+    );
+    drop(command);
+    while commands.jobs.available_permits() < JOBS {
+        tokio::task::yield_now().await;
+    }
+    let replies = commands.replies.0.lock().unwrap();
+    let [reply] = replies.as_slice() else {
+        panic!("the newest keystroke gets one reply, got {}", replies.len());
+    };
+    let choices = reply.data.as_ref().unwrap().choices.as_ref().unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(music.1.lock().unwrap().as_slice(), ["slow", "slower"]);
+    assert!(commands.busy.lock().unwrap().is_empty());
+}
+
 /// Records staff changes and answers with fixed settings.
 #[derive(Default)]
 struct Staffed(Mutex<Vec<(u64, Setting)>>);
