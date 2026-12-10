@@ -1828,8 +1828,9 @@ const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 
 /// UTF-16 units for catalogue text, leaving room for the reply's own words.
 const BUDGET: usize = 1900;
-/// The longest an autocomplete search may take.
-const SUGGEST: Duration = Duration::from_secs(1);
+/// The longest an autocomplete search may take. NNTune's live search alone takes 0.7 to 1.4 s,
+/// so a one second budget returned no suggestions; Discord's three second window leaves about two.
+const SUGGEST: Duration = Duration::from_millis(1_800);
 
 const UNAVAILABLE: &str = "Music isn't available right now. Try again later.";
 const NOT_IN_VOICE: &str = "Please join a voice channel first.";
