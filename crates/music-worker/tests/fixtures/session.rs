@@ -1471,6 +1471,18 @@ async fn card_history_view_pages_its_songs_and_closes_with_the_queue_view() {
     assert_eq!(press("history", Some(&songs)).await.unwrap().status(), 412);
     press("queue", None).await.unwrap();
     assert_eq!(press("history", None).await.unwrap().status(), 412);
+    // PageUp on the queue's first page asks for the songs, then opens the same view.
+    assert_eq!(press("queue_prev", None).await.unwrap().status(), 409);
+    assert_eq!(view().1, None);
+    assert_eq!(
+        press("queue_prev", Some(&songs)).await.unwrap().status(),
+        204
+    );
+    assert_eq!(view(), (Some((1, 2)), Some(8), 6, 6));
+    assert_eq!(press("queue_prev", None).await.unwrap().status(), 204);
+    assert_eq!(view().0, Some((1, 2)));
+    assert_eq!(press("history", None).await.unwrap().status(), 204);
+    assert_eq!(view().1, None);
     assert_eq!(press("history", Some(&songs)).await.unwrap().status(), 204);
     assert_eq!(view(), (Some((1, 2)), Some(8), 6, 6));
     press("queue_next", None).await.unwrap();

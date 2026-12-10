@@ -1,7 +1,7 @@
 import { Container } from "@cloudflare/containers";
 import { MUSIC_HOST } from "../music-bridge.ts";
 import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
-import { control, type Press, type PressResult } from "./interactions.ts";
+import { control, NEEDS_HISTORY, type Press, type PressResult } from "./interactions.ts";
 import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
 import { lyricsEnabled, readPosition } from "./lyrics.ts";
 import { autoplayCandidates, eligibleVoice, humansPresent, musicCommandId, privateJson, readback } from "./autoplay.ts";
@@ -464,6 +464,7 @@ export class MusicBot extends Container<MusicEnv> {
       if (response.status === 412) return STALE;
       if (response.status === 410) return ENDED;
       if (response.status === 409 && button.action === "previous") return "The previous track is unavailable.";
+      if (response.status === 409 && button.action === "queue_prev") return NEEDS_HISTORY;
       return response.status === 204 ? null : UNAVAILABLE;
     } catch {
       return UNAVAILABLE;

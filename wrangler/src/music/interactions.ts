@@ -42,6 +42,8 @@ export type InteractionEnv = MusicEnv;
 export type Press = { id: string; until: number; identity: number; guild: string; channel: string; message: string; user: string;
   roles: string[]; permissions: string; customId: string; look?: CardLook };
 export type PressResult = string | { message: string } | null;
+/** The container's answer to PageUp on the queue's first page: it needs the history songs to open that view. */
+export const NEEDS_HISTORY = "needs history";
 
 type InteractionContext = Pick<ExecutionContext, "waitUntil"> & Partial<Pick<ExecutionContext, "tracing">>;
 

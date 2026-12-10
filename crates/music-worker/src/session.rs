@@ -140,7 +140,7 @@ enum Control {
     Card {
         revision: String,
         button: Action,
-        /// The History button's songs; the view keeps them until it closes.
+        /// The songs a History press or a PageUp past the queue's first page opens; the view keeps them until it closes.
         #[serde(default)]
         history: Option<Vec<Played>>,
     },
@@ -701,6 +701,16 @@ impl Session {
                     .queue_page
                     .ok_or(StatusCode::PRECONDITION_FAILED)?
                     .min(pages);
+                // Euphony lists the history before the queue: PageUp past the queue's first page
+                // opens it, so the Worker is asked for the songs when it did not send them.
+                if button == Action::QueuePrev && page == 1 && self.history.is_none() {
+                    self.history = match history {
+                        Some(songs) if songs.len() <= MAX_HISTORY => Some(songs),
+                        Some(_) => return Err(StatusCode::PRECONDITION_FAILED),
+                        None => return Err(StatusCode::CONFLICT),
+                    };
+                    return Ok(StatusCode::NO_CONTENT.into_response());
+                }
                 self.queue_page = Some(match button {
                     Action::QueuePrev => page.saturating_sub(1).max(1),
                     Action::QueueNext => (page + 1).min(pages),

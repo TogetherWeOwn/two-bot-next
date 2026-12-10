@@ -287,11 +287,15 @@ fn render_queue(
         }
         option
     };
-    let manage = json!({"type": 3, "custom_id": id(card, "manage"), "placeholder": "Manage queue", "options": [
+    // Clear History is offered unless the open History view is empty; the queue view cannot tell.
+    let mut options = vec![
         option("Reverse Queue", "reverse_queue", "ReverseOrder"),
         option("Clear Queue", "clear_queue", "DeleteQueue"),
-        option("Clear History", "clear_history", "HistoryDelete"),
-    ]});
+    ];
+    if !matches!(card.view, View::History { songs: 0, .. }) {
+        options.push(option("Clear History", "clear_history", "HistoryDelete"));
+    }
+    let manage = json!({"type": 3, "custom_id": id(card, "manage"), "placeholder": "Manage queue", "options": options});
     let nav = |action, asset, label, style, off| {
         let mut button = button(card, action, asset, label, style);
         button["disabled"] = json!(off);
@@ -331,7 +335,15 @@ fn render_queue(
         View::History { songs, .. } => ("HISTORY", songs),
         _ => ("QUEUE", card.queued + 1),
     };
-    let mut parts = vec![
+    let mut parts = Vec::new();
+    // Euphony titles an empty history, and says so under the count.
+    let empty = matches!(card.view, View::History { songs: 0, .. });
+    if empty {
+        let icon = (card.emoji)("History")
+            .map_or_else(String::new, |id| format!("<:History:{id}>\u{2000}"));
+        parts.push(text(&format!("### {icon}History")));
+    }
+    parts.extend([
         json!({"type": 1, "components": [manage]}),
         json!({"type": 1, "components": [
             history,
@@ -344,7 +356,7 @@ fn render_queue(
             if songs == 1 { "" } else { "s" }
         )),
         json!({"type": 14}),
-    ];
+    ]);
     if first && !played {
         let (heading, tag) = player_text(card, track);
         let details = text(&format!("{heading}\n{tag}"));
@@ -368,6 +380,9 @@ fn render_queue(
             }
         )));
         parts.push(json!({"type": 14}));
+    }
+    if empty {
+        parts.push(text("No recently played tracks"));
     }
     parts.extend(controls(card, track));
     Rendered {

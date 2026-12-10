@@ -215,6 +215,37 @@ fn history_view_lists_played_songs_without_the_playing_one() {
     let off = |action: &str| button_for(&body, action)["disabled"] == true;
     assert!(off("queue_prev") && !off("queue_next") && off("queue_last"));
     assert_eq!(button_for(&body, "queue_last")["style"], 1);
+    // Clear History is offered while the history has songs and left out of an empty history view.
+    let manage = |body: &Value| -> Vec<String> {
+        let menu = button_for(body, "manage");
+        let options = menu["options"].as_array().unwrap();
+        options
+            .iter()
+            .map(|o| o["value"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(manage(&body), MANAGE);
+    card.rows = &[];
+    card.view = View::History {
+        page: 1,
+        pages: 1,
+        songs: 0,
+    };
+    let empty = render(&card).body;
+    validate(&empty, REVISION);
+    assert_eq!(manage(&empty), MANAGE[..2]);
+    // Euphony's empty history: a heading above Manage queue, and a line under the separator.
+    snapshot("card_history_empty", &empty);
+    let text = text_of(&empty);
+    assert!(
+        text.starts_with("### <:History:") && text.contains("\u{2000}History\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("HISTORY・0 songs\nNo recently played tracks"),
+        "{text}"
+    );
+    card.rows = &played;
     let radio = [Row {
         note: RADIO,
         ..rows(5..=5).remove(0)
