@@ -398,7 +398,22 @@ def evidence_time(value: object) -> datetime:
     raise Refused("Cloudflare staging player evidence has an invalid timestamp")
 
 
+def record_summary(row: object) -> str:
+    """The record fields behind a refusal, so the log says why without Cloudflare access."""
+    status = row.get("status") if isinstance(row, dict) else None
+    status = status if isinstance(status, dict) else {}
+    updated = status.get("updated_at")
+    try:
+        age = f"{(datetime.now(timezone.utc) - evidence_time(updated)).total_seconds():.0f}s"
+    except Refused:
+        age = "unknown"
+    row = row if isinstance(row, dict) else {}
+    fields = {"state": status.get("state"), "started_at": row.get("started_at"), "location": row.get("location")}
+    return ", ".join(f"{name} {json.dumps(value)[:40]}" for name, value in fields.items()) + f", age {age}"
+
+
 def terminal_record(row: object, actor: str, application: str) -> tuple[str, datetime]:
+    refusal = f"{REFUSED_EXIT_EVIDENCE} (player {actor}: {record_summary(row)})"
     if isinstance(row, dict) and row.get("id") == actor and row.get("application_id") == application:
         status = row.get("status")
         state = status.get("state") if isinstance(status, dict) else None
@@ -412,8 +427,8 @@ def terminal_record(row: object, actor: str, application: str) -> tuple[str, dat
                 if state == "inactive" and started is None and row.get("location") is None:
                     if now - updated > INACTIVE_SETTLED:
                         return state, updated
-                    raise Settling(REFUSED_EXIT_EVIDENCE, updated + INACTIVE_SETTLED)
-    raise Refused(REFUSED_EXIT_EVIDENCE)
+                    raise Settling(refusal, updated + INACTIVE_SETTLED)
+    raise Refused(refusal)
 
 
 def verify_player_exits_once_settled(namespace: str, application: str, attempts: int = 3) -> None:

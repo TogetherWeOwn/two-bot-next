@@ -239,6 +239,17 @@ class MusicDeployTest(unittest.TestCase):
                     self.assertRaisesRegex(music.Refused, expected):
                 music.require_handoff(3, candidate)
 
+    def test_a_refusal_names_the_record_state_start_location_and_age(self):
+        began = (datetime.now(timezone.utc) - timedelta(seconds=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for row, expected in (
+                (player(S1, state="running", stopped=began, started_at=began, location="ENAM"),
+                 rf'state "running", started_at "{began}", location "ENAM", age 2\ds'),
+                (player(S1, state="inactive", stopped=began),
+                 r'state "inactive", started_at null, location null, age 2\ds'),
+                (None, r"state null, started_at null, location null, age unknown")):
+            with self.subTest(row=row), self.assertRaisesRegex(music.Refused, re.escape(S1) + ".*" + expected):
+                music.terminal_record(row, S1, APP)
+
     def test_a_fresh_inactive_record_is_waited_for_until_it_settles_and_nothing_else_is(self):
         direct = f"{APP_PATH}/instances/{S2}"
         age = lambda seconds: (datetime.now(timezone.utc) - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
