@@ -31,7 +31,7 @@ pub const LOG_FILTER: &str = "off,music_worker=info";
 pub struct Stats {
     /// Voice gateway closes with 4017 (DAVE required), retried or not.
     pub close_4017: u32,
-    /// Inbound UDP datagrams other than keepalive echoes, discovery replies and receiver reports.
+    /// Inbound UDP datagrams other than keepalive echoes, discovery replies and RTCP.
     /// The listener counts only the player's announced-SSRC media read after DAVE is ready and
     /// after discovery.
     pub media_datagrams: u64,
