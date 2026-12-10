@@ -140,7 +140,7 @@ jobs:
         run: gh pr edit "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --add-label preview
 
   retry_closed:
-    name: Retry teardown for closed previews
+    name: Restore staging to main on dispatch
     if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     concurrency:
       group: two-bot-preview
