@@ -20,17 +20,16 @@ const AEAD_OVERHEAD: usize = 16 + 4;
 /// truncated by the kernel, so at most this much of any media is ever copied.
 const CONTROL: usize = DISCOVERY_LEN + 1;
 
-/// Discord's SRTCP receiver report has a clear header and an AEAD tag and nonce
-/// after the report. Require the exact report length so a prefix is insufficient.
-/// The receive buffer can fit a complete report with at most one report block.
-fn receiver_report(datagram: &[u8]) -> bool {
-    let [flags, 201, high, low, ..] = datagram else {
+/// Discord's SRTCP packets (receiver reports, NACKs, other feedback) keep the first
+/// RTCP header clear and follow it with an AEAD tag and nonce. A packet whose version
+/// is 2, with no padding, that names an RTCP type and fits in the datagram is control,
+/// never audio; a longer compound packet is still control. Opus audio is RTP type 120.
+fn rtcp(datagram: &[u8]) -> bool {
+    let [flags, 200..=207, high, low, ..] = datagram else {
         return false;
     };
-    let bytes = 8 + 24 * usize::from(flags & 0x1f);
-    flags & 0xe0 == 0x80
-        && (usize::from(u16::from_be_bytes([*high, *low])) + 1) * 4 == bytes
-        && datagram.len() == bytes + AEAD_OVERHEAD
+    let bytes = (usize::from(u16::from_be_bytes([*high, *low])) + 1) * 4;
+    flags & 0xe0 == 0x80 && bytes + AEAD_OVERHEAD <= datagram.len()
 }
 
 /// The clear SSRC of an RTP v2 Opus datagram that can hold a header, sealed payload, tag and nonce.
@@ -107,7 +106,7 @@ impl VoiceUdp {
     }
 
     /// Reads one inbound datagram without decrypting or buffering it. Keepalive
-    /// echoes, discovery replies and receiver reports are control. For other
+    /// echoes, discovery replies and RTCP are control. For other
     /// datagrams, only a packet shaped like encrypted Opus RTP yields an SSRC.
     pub async fn ingress(&self) -> Result<Option<u32>, Failure> {
         let mut datagram = [0; CONTROL];
@@ -115,7 +114,7 @@ impl VoiceUdp {
         let datagram = &datagram[..size];
         let media = datagram != self.ssrc.to_be_bytes()
             && decode_response(datagram, self.ssrc).is_err()
-            && !receiver_report(datagram);
+            && !rtcp(datagram);
         if let (true, [first, kind @ 200..=207, ..]) = (media, datagram) {
             CADENCE.add(Metric::IngressRtcp, 1);
             CADENCE.set(Metric::IngressFirst, u64::from(*first));

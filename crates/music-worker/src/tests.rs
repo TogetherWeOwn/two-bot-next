@@ -110,11 +110,13 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             &29_u32.to_be_bytes(),
             &one_block,
             &empty,
+            &report([0x81, 205, 0, 3])[..36], // a NACK
+            &report([0x81, 201, 0, 5]),       // a shorter first packet in a compound
             &one_block[..51],
             &report([0x81, 201, 0, 8]), // wrong length
             &report([0xa1, 201, 0, 7]), // padding set
             &report([0x41, 201, 0, 7]), // wrong version
-            &report([0x81, 200, 0, 7]), // wrong type
+            &report([0x81, 208, 0, 7]), // wrong type
             media,
             // Longer than any control datagram, even with a reply as its prefix: media.
             &[0x80; 1600],
@@ -130,7 +132,7 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             .await
             .unwrap();
         assert_eq!(media, u64::MAX);
-        for expected in [None; 4].into_iter().chain([Some(0); 8]) {
+        for expected in [None; 6].into_iter().chain([Some(0); 8]) {
             assert_eq!(udp.ingress().await.unwrap(), expected);
         }
     };
