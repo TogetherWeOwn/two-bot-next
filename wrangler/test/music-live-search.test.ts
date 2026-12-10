@@ -59,8 +59,8 @@ test("search is live and marks playable tracks, falls back to the index only on 
   const found = await search("  night rain ");
   assert.equal(found.status, 200);
   assert.deepEqual(await found.json(), [
-    { mbid: track.mbid, title: "Song", artist: "Artist", release: "Album", available: false },
-    { mbid: "22222222-3333-4444-8555-666666666666", title: "Other", artist: "Artist", release: "Album", available: true },
+    { mbid: track.mbid, title: "Song", artist: "Artist", release: "Album", available: false, duration_ms: 1000 },
+    { mbid: "22222222-3333-4444-8555-666666666666", title: "Other", artist: "Artist", release: "Album", available: true, duration_ms: 1000 },
   ]);
   assert.equal(searches().at(-1)!.url.href, `${origin}/v1/search?q=night+rain&type=track&limit=25`);
   assert.equal(searches().at(-1)!.authorization, "Bearer ntk_fixture_only");
