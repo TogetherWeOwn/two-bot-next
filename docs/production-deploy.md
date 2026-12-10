@@ -154,9 +154,10 @@ whatever preview was there, so keep the `preview` label on one PR at a time.
 
 Removing the label or closing the PR runs `deploy-preview-cleanup.yml`, which
 redeploys `main` to staging — skipped while another open PR still carries the
-`preview` label, so staging is not pulled out from under it. It restores the
-code only: the gateway stays with the last preview's ownership record until the
-next preview takes it over.
+`preview` label, so staging is not pulled out from under it. It then takes
+staging over for `main` and ends the preview's use window, so staging idles
+until the next preview. Dispatching the workflow does the same whenever no
+labeled PR is open.
 
 The `staging` Environment's branch policy must allow `main` and
 `refs/pull/*/merge` for previews to run; the music deploy guard accepts exactly

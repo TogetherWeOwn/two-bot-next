@@ -15,7 +15,7 @@ const sameWindow = (use, args) => sameAttempt(use, args) && use.expiresAt === ar
  * The immutable expiry is an Actions output, never an untrusted HTTP field used
  * as a shell command. Native expiry remains authoritative if no cleanup runs. */
 export async function pipelineUse(args, invoke = stagingUse, now = Date.now, emit = () => {}) {
-  require(["begin", "consume", "restore-check", "rebind", "finish"].includes(args.action), "staging_pipeline_action_invalid");
+  require(["begin", "consume", "restore-check", "rebind", "finish", "retire"].includes(args.action), "staging_pipeline_action_invalid");
   require(typeof args.runId === "string" && /^[1-9][0-9]{0,19}$/.test(args.runId)
     && positive(args.runAttempt), "staging_run_invalid");
   require(args.voiceMove === undefined || (args.voiceMove === true && ["begin", "finish"].includes(args.action)),
@@ -27,7 +27,7 @@ export async function pipelineUse(args, invoke = stagingUse, now = Date.now, emi
     require(!args.voiceMove || !args.acquireOnly, "staging_voice_move_invalid");
     require(args.expectedSha === undefined || (typeof args.expectedSha === "string"
       && /^[0-9a-f]{40}$/.test(args.expectedSha)), "staging_identity_invalid");
-  } else require(positive(args.expiresAt), "staging_window_invalid");
+  } else if (args.action !== "retire") require(positive(args.expiresAt), "staging_window_invalid");
   if (args.action === "consume" || args.action === "rebind"
     || (args.action === "begin" && (args.sha !== undefined || args.deploymentId !== undefined))) {
     require(typeof args.sha === "string" && /^[0-9a-f]{40}$/.test(args.sha)
@@ -62,6 +62,15 @@ export async function pipelineUse(args, invoke = stagingUse, now = Date.now, emi
     // readiness belongs to the restored build, not the intentionally failed one.
     require(sameWindow(state.use, args) && state.use.phase === "active", "staging_window_mismatch");
     return call("assert", { sha: state.sha, deploymentId: state.deploymentId, expiresAt: args.expiresAt });
+  }
+  if (args.action === "retire") {
+    // Restoring main supersedes whatever window the previous consumer held and
+    // can never use it again; end it so staging reads idle. Release is bound
+    // to the window's own run, so a window already over needs nothing.
+    const use = state.use;
+    if (!use || use.phase === "released" || now() >= use.expiresAt) return state;
+    return call("release", { sha: state.sha, deploymentId: state.deploymentId,
+      runId: use.runId, runAttempt: use.runAttempt, expiresAt: use.expiresAt });
   }
   if (args.action === "finish") {
     // A begin can fail before publishing a grant. Cleanup records that fact but
