@@ -16,9 +16,13 @@ pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
 // XChaCha20-Poly1305 tag and the four-byte nonce suffix.
 const AEAD_OVERHEAD: usize = 16 + 4;
 
-/// Room for the largest control datagram plus one byte. A longer datagram is
+/// Room for the largest discovery datagram plus one byte. A longer datagram is
 /// truncated by the kernel, so at most this much of any media is ever copied.
 const CONTROL: usize = DISCOVERY_LEN + 1;
+
+/// Room for an RTCP packet with a few report blocks. A datagram that fills it may have
+/// been truncated, so it is never taken for control.
+const INBOUND: usize = 256;
 
 /// Discord's SRTCP packets (receiver reports, NACKs, other feedback) keep the first
 /// RTCP header clear and follow it with an AEAD tag and nonce. A packet whose version
@@ -29,7 +33,7 @@ fn rtcp(datagram: &[u8]) -> bool {
         return false;
     };
     let bytes = (usize::from(u16::from_be_bytes([*high, *low])) + 1) * 4;
-    flags & 0xe0 == 0x80 && bytes + AEAD_OVERHEAD <= datagram.len()
+    flags & 0xe0 == 0x80 && datagram.len() < INBOUND && bytes + AEAD_OVERHEAD <= datagram.len()
 }
 
 /// The clear SSRC of an RTP v2 Opus datagram that can hold a header, sealed payload, tag and nonce.
@@ -109,7 +113,7 @@ impl VoiceUdp {
     /// echoes, discovery replies and RTCP are control. For other
     /// datagrams, only a packet shaped like encrypted Opus RTP yields an SSRC.
     pub async fn ingress(&self) -> Result<Option<u32>, Failure> {
-        let mut datagram = [0; CONTROL];
+        let mut datagram = [0; INBOUND];
         let size = self.socket.recv(&mut datagram).await?;
         let datagram = &datagram[..size];
         let media = datagram != self.ssrc.to_be_bytes()

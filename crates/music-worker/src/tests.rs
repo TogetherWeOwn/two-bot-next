@@ -110,8 +110,9 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             &29_u32.to_be_bytes(),
             &one_block,
             &empty,
-            &report([0x81, 205, 0, 3])[..36], // a NACK
-            &report([0x81, 201, 0, 5]),       // a shorter first packet in a compound
+            &[&[0x81, 201, 0, 13][..], &[0; 72]].concat(), // two report blocks: 56 + 20 = 76 bytes
+            &report([0x81, 205, 0, 3])[..36],              // a NACK
+            &report([0x81, 201, 0, 5]),                    // a shorter first packet in a compound
             &one_block[..51],
             &report([0x81, 201, 0, 8]), // declared length overruns the datagram
             &report([0xa1, 201, 0, 7]), // padding set
@@ -120,6 +121,8 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             media,
             // Longer than any control datagram, even with a reply as its prefix: media.
             &[0x80; 1600],
+            // An RTCP-looking header on a datagram longer than the buffer: media.
+            &[&[0x81, 201, 0, 7][..], &[0; 1596]].concat(),
             &[&reply[..], &[0; 1600]].concat(),
         ] {
             peer.send_to(datagram, worker).await.unwrap();
@@ -132,7 +135,7 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             .await
             .unwrap();
         assert_eq!(media, u64::MAX);
-        for expected in [None; 6].into_iter().chain([Some(0); 8]) {
+        for expected in [None; 7].into_iter().chain([Some(0); 9]) {
             assert_eq!(udp.ingress().await.unwrap(), expected);
         }
     };
