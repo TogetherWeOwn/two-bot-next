@@ -74,7 +74,6 @@ fn snap(code: &str, uses: u64, inviter: Option<Snowflake>) -> InviteState {
         uses,
         inviter_id: inviter,
         channel_id: Some(CH_TEXT),
-        // Assertion-neutral (module docs): scripted counters carry no cap.
         max_uses: 0,
         temporary: false,
     }
@@ -332,7 +331,6 @@ fn single_growth_join_credits_inviter_end_to_end() {
         .find(|w| w.member_id == B)
         .expect("buffered join fact");
     assert_eq!(fact.inviter_id, Some(INVITER));
-    // RED: no attribution log is emitted today.
     let line = attribution_line(&logs, "invite:twodev01", B);
     assert!(
         line.contains(&INVITER.to_string()),
@@ -355,7 +353,6 @@ fn no_movement_join_files_vanity_or_unknown_never_an_invite() {
     assert_eq!(row.source, "vanity");
     assert_eq!(row.metadata, None, "vanity credits no inviter");
     assert_eq!(buffer.take_joins().healthy()[0].inviter_id, None);
-    // RED: no per-edge log today.
     let line = attribution_line(&logs, "vanity", A);
     assert!(
         !line.contains(&INVITER.to_string()),
@@ -383,7 +380,6 @@ fn deleted_before_check_files_unknown_never_stale_inviter() {
         .push(GUILD, vec![snap("gone01", 5, Some(INVITER))]);
     pipeline.handle_at(&join_event(A, "12:00:00"), &stamp("12:00:00"));
 
-    // Failed read: no snapshot queued → baseline kept, join still records.
     let logs = capture_logs(|| {
         pipeline.handle_at(&join_event(B, "12:30:00"), &stamp("12:30:00"));
     });
@@ -392,7 +388,6 @@ fn deleted_before_check_files_unknown_never_stale_inviter() {
     assert_eq!(row.metadata, None, "failed read credits no stale inviter");
     attribution_line(&logs, "unknown", B);
 
-    // Successful read with the code missing: pruned, not credited.
     pipeline.invite_source().push(GUILD, vec![]);
     let logs = capture_logs(|| {
         pipeline.handle_at(&join_event(C, "13:00:00"), &stamp("13:00:00"));

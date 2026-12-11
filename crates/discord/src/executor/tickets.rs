@@ -168,7 +168,6 @@ impl ActionExecutor {
         )?;
         let res = self.call_once_raw_paced(req, &[200, 201]).await?;
         let doc = ticket_json(&res).map_err(|_| invalid_ticket_receipt("malformed_document"))?;
-        // No fallback fetch: missing or contradictory 2xx evidence stays uncertain.
         input.verify_receipt(&doc)
     }
 
@@ -188,7 +187,6 @@ impl ActionExecutor {
         channel_id: &str,
     ) -> Result<ChannelPresence<Value>, DiscordError> {
         let req = Self::request_of(self.inner.factory.channel(snowflake(channel_id)?))?;
-        // Accept 404 only to inspect its structured code; generic 404 is NOT absence.
         let res = self.call_once_raw_paced(req, &[200, 404]).await?;
         if res.status == 404 {
             return if unknown_channel(&res) {
@@ -284,7 +282,6 @@ impl ActionExecutor {
                 permissions |= bits;
             }
         }
-        // An incomplete list could hide an administrator or a role grant.
         if !known.contains(&guild.get()) || !held.is_subset(&known) {
             return Err(invalid_ticket_permissions());
         }
@@ -394,8 +391,6 @@ impl ActionExecutor {
             body["components"] = json!([{"type":1,"components":buttons}]);
         }
         crate::message_safety::sanitize_message(&mut body);
-        // The ONLY notification opt-in: a validated opener id in a fixed template.
-        // No caller-supplied content or parse/role policy crosses this boundary.
         if let Some(opener) = opener {
             body["allowed_mentions"]["users"] = json!([opener]);
         }
@@ -435,7 +430,6 @@ fn invalid_ticket_receipt(reason: &'static str) -> DiscordError {
         retryable = false,
         "ticket creation receipt unproven"
     );
-    // A response was received after mutation: never classify it as proven unsent.
     DiscordError::Unavailable(format!("unproven ticket creation receipt: {reason}"))
 }
 

@@ -55,8 +55,6 @@ const GUILD: u64 = 1545644954272137297;
 const MEMBER: u64 = 100000000000000001;
 const CHANNEL: u64 = 300000000000000001;
 
-// Each test-local adapter shadows a future inherent method: calls resolve to
-// the trait on the baseline and to production once the builder lands it.
 trait AwardEvidence {
     fn committed_awards(&self) -> &[XpAward];
 }
@@ -171,8 +169,6 @@ async fn grant_refusal_preserves_committed_xp_and_level_up() {
         eprintln!("SKIP leveling role xp preservation: TWO_TEST_DATABASE_URL is not set");
         return;
     };
-    // Three rungs, member one message from level 3: the award commits
-    // 485 XP and levels up, then the second grant is refused midway.
     const FAILED: &str = "400000000000000002";
     let db = TestDb::new(&url).await;
     db.seed(
@@ -237,8 +233,6 @@ async fn grant_refusal_preserves_committed_xp_and_level_up() {
     );
     assert_eq!(award_count(&db.pool).await, 1);
 
-    // Fail-fast end to end: held-roles read, one applied PUT, one refused PUT,
-    // and the third role never attempted. Both PUTs carry the grant reason.
     let requests = mock.requests();
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[0].method, "GET");
@@ -304,8 +298,6 @@ async fn successful_grants_apply_and_report_the_level_up() {
 
 #[test]
 fn legacy_error_view_carries_no_awards() {
-    // Keeps [`AwardEvidence`] live after the inherent method shadows it: the
-    // qualified call always resolves to this fallback, which stays empty.
     let error = LevelingRuntimeError::InvalidInteraction;
     assert!(<LevelingRuntimeError as AwardEvidence>::committed_awards(&error).is_empty());
     assert!(error.committed_awards().is_empty());

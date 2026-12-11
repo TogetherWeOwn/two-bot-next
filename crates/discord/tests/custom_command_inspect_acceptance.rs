@@ -172,8 +172,6 @@ fn private_content(observed: &Observed) -> String {
     );
     let callback = format!("/interactions/{}/{TOKEN}/callback", observed.id);
     let edit = format!("/webhooks/1111/{TOKEN}/messages/@original");
-    // A DM, follow-up, channel send, registry read/write or second callback is
-    // not a private initial response. Check every request, not just the last.
     assert!(
         observed.requests.iter().all(|request| {
             (request.method == "POST" && request.path.ends_with(&callback))
@@ -275,7 +273,6 @@ async fn inspect_live_permission_and_automation_refusals_precede_lookup() {
             .password(""),
     );
     pool.close().await;
-    // A missed early gate sees a closed pool, never a real DB connection.
     for (enabled, permissions, expected) in [
         (true, 0, "Manage Server"),
         (true, 8, "Manage Server"),
@@ -327,8 +324,6 @@ async fn inspect_foreign_guild_dm_and_wrong_application_are_unowned_and_silent()
     mock.shutdown().await;
 }
 
-// Removing the draft-only view guard must not turn a saved-only view into a
-// successful draft preview, even though both view names pass option parsing.
 async fn draft_saved_only_view_refuses_without_sql_or_effects(view: &str) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -725,8 +720,6 @@ async fn inspect_preview_does_not_spend_text_cooldown_or_claim_and_ordinary_pref
     let preview_facts = execution_facts(db.pool()).await;
     let preview_definitions = definitions(db.pool()).await;
     let start = mock.requests().len();
-    // No clock advance: a preview mistakenly admitted to the actor execution
-    // window would turn this first real invocation into CoolingDown.
     let delivered = clone
         .handle_message(
             &prefix(482),

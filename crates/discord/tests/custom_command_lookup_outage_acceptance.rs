@@ -113,7 +113,6 @@ async fn foreign_and_gated_inputs_stay_silent_without_database_or_discord() {
     let pool = closed_pool().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let runtime = runtime(pool.clone(), &mock, true);
-    // A missed fence fails on the closed pool instead of leaking I/O.
     let mut foreign_app = slash(310, "faq", 0);
     foreign_app.application_id = Id::new(9999);
     let mut foreign_guild = slash(311, "faq", 0);

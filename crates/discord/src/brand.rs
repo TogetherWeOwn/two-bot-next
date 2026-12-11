@@ -176,6 +176,5 @@ pub(crate) fn rsvp_reply_embed(result: Result<String, String>) -> Embed {
         Ok(text) => (EmbedKind::Ok, text),
         Err(text) => (EmbedKind::Danger, text),
     };
-    // Preserve the existing content sanitizer and its 2000-character bound.
     ephemeral_reply_embed(kind, "Events", two_bot_core::message_safety::content(&text))
 }

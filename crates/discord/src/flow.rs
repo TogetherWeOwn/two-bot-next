@@ -88,7 +88,6 @@ fn slash_label(data: &CommandData) -> String {
 #[must_use]
 pub fn interaction_meta(interaction: &Interaction) -> Option<FlowMeta> {
     let (kind, command, command_static) = match (&interaction.kind, interaction.data.as_ref()) {
-        // Chat-input slash commands only; context-menu commands are not flows.
         (InteractionType::ApplicationCommand, Some(InteractionData::ApplicationCommand(data)))
             if data.kind == CommandType::ChatInput =>
         {

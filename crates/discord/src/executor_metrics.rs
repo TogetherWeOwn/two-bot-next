@@ -97,7 +97,6 @@ impl InteractionAck {
 
 pub(crate) fn route(request: &Request) -> &'static str {
     let path = request.path().split('?').next().unwrap_or_default();
-    // Fixed stack storage: even malformed/unbounded paths cannot grow the registry.
     let mut segments = path.trim_start_matches('/').split('/');
     let parts = [
         segments.next(),
@@ -323,7 +322,6 @@ mod tests {
                 complete: false,
             };
             attempt.finish(Some(429));
-            // Dropping after headers, even on body failure, must not count twice.
         }
         let text = metrics.render(None);
         assert!(text.contains("two_bot_rest_requests_total{route=\"GET /channels/:channel\",result=\"transport\"} 1\n"));
@@ -335,7 +333,6 @@ mod tests {
     #[tokio::test]
     async fn guild_command_publish_classifies_to_guild_template() {
         use twilight_http::request::TryIntoRequest;
-        // Real twilight builder: the exact request publish_guild_commands sends.
         // Needs a Tokio context: Client::builder spawns the ratelimit actor.
         let client = twilight_http::Client::builder().build();
         let request = client
@@ -355,9 +352,6 @@ mod tests {
     async fn member_self_and_interaction_edits_classify_to_allowlisted_templates() {
         use twilight_http::request::TryIntoRequest;
         use twilight_model::id::marker::UserMarker;
-        // Real twilight builders: the exact requests member_role_ids,
-        // current_bot_user_id and edit_interaction_response send. Needs a
-        // Tokio context: Client::builder spawns the ratelimit actor.
         let client = twilight_http::Client::builder().build();
         for (guild, member) in [(100u64, 300u64), (987654321098765432, 123456789012345678)] {
             let request = client
@@ -386,7 +380,6 @@ mod tests {
             );
             assert!(metrics::REST_ROUTES.contains(&route(&request)));
         }
-        // Snowflakes, tokens and query parameters never appear in labels.
         for (method, path, template) in [
             (Method::Get, "users/@me?limit=100", "GET /users/@me"),
             (
@@ -405,8 +398,6 @@ mod tests {
                 .unwrap();
             assert_eq!(route(&request), template, "path: {path}");
         }
-        // Unknown, wrong-method and extra/overlong shapes stay `other`: no
-        // dynamic registry, and followup/DM-adjacent shapes stay out of scope.
         for (method, path) in [
             (Method::Get, "users/123"),
             (Method::Get, "users/@me/guilds"),
@@ -423,7 +414,6 @@ mod tests {
                 .unwrap();
             assert_eq!(route(&request), "other", "path: {path}");
         }
-        // Representative 429/5xx counters render under the new templates.
         let metrics = metrics::Metrics::default();
         metrics.rest_response("GET /guilds/:guild/members/:member", Some(429));
         metrics.rest_response("GET /users/@me", Some(503));

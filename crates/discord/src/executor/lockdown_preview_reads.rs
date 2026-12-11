@@ -118,10 +118,6 @@ fn parse_preview_channel(
                     "permission_overwrites[{index}] has a non-role/member type"
                 ))
             })?;
-        // Every row carries a readable identity before it can count as "not
-        // @everyone": a malformed row must refuse, not silently drop a deny.
-        // Member-overwrite ids are user snowflakes; `GuildMarker` is only the
-        // phantom the shared validator needs, as in `read_everyone_overwrite`.
         let id = row
             .get("id")
             .ok_or_else(|| rejected(&format!("permission_overwrites[{index}] has no id")))

@@ -49,8 +49,6 @@ impl InternalChannelRequest {
         };
         let actor_id = require_snowflake(body, "actor_id")?.to_owned();
         let channel_id = require_snowflake(body, "channel_id")?.to_owned();
-        // Tighten the legacy shape check to canonical, nonzero u64 identities:
-        // ledger keys and REST identities must never refer to different channels.
         for id in [&actor_id, &channel_id] {
             if !canonical_id(id) {
                 return Err(error(ErrorCode::Malformed, "invalid Discord id"));
@@ -221,7 +219,6 @@ impl InternalChannelExecutor {
             action: request.action,
             actor: actor.clone(),
             target: None,
-            // Channel verbs skip member hierarchy entirely.
             bot_highest_role_position: 0,
             reason: request.reason.clone(),
             duration_seconds: None,
@@ -283,9 +280,6 @@ impl InternalChannelExecutor {
         {
             Ok(reserved) => reserved,
             Err(failure) => {
-                // A definitive rejection acquired no channel fence and sent no
-                // Discord request. Release only this generation's request claim;
-                // unknown completion must retain it for reconciliation.
                 if definitive_database_rejection(&failure)
                     && !self.store.release(&ticket).await.map_err(database_error)?
                 {
@@ -318,7 +312,6 @@ impl InternalChannelExecutor {
                 .to_string(),
             created_at: now.to_owned(),
         };
-        // Read-only failures are always proven pre-mutation, even timeouts.
         let current = match self
             .discord
             .get_guild_channel_overwrite(&request.channel_id, &self.config.guild_id)
@@ -388,8 +381,6 @@ impl InternalChannelExecutor {
                 let existing = match self.store.get_lockdown(&request.channel_id).await {
                     Ok(record) => record,
                     Err(failure) => {
-                        // Recovery lookup is read-only: preserve any seed, but
-                        // atomically release both reservations before returning.
                         self.abort(&ticket, &audit, None).await?;
                         return Err(database_error(failure));
                     }
@@ -417,9 +408,6 @@ impl InternalChannelExecutor {
                 {
                     Ok(record) => record,
                     Err(failure) => {
-                        // Only definitive SQL rejections prove no seed commit;
-                        // transport/unknown-completion errors remain fenced.
-                        // No Discord PUT was sent. Preserve any original seed.
                         if definitive_database_rejection(&failure) {
                             self.abort(&ticket, &audit, None).await?;
                         }
@@ -447,8 +435,6 @@ impl InternalChannelExecutor {
                 let record = match self.store.get_lockdown(&request.channel_id).await {
                     Ok(record) => record,
                     Err(failure) => {
-                        // Recovery lookup is read-only: preserve any seed, but
-                        // atomically release both reservations before returning.
                         self.abort(&ticket, &audit, None).await?;
                         return Err(database_error(failure));
                     }
@@ -507,8 +493,6 @@ impl InternalChannelExecutor {
                     self.abort(&ticket, &audit, clear_on_rejection.as_deref())
                         .await?;
                 } else {
-                    // Never release on uncertain writes. A later distinct-key
-                    // unlock/lockdown must not race a delayed Discord request.
                     self.store
                         .record_audit(&audit)
                         .await
@@ -645,8 +629,6 @@ fn discord_error(failure: DiscordError) -> ActionError {
         DiscordError::Timeout => ErrorCode::UpstreamTimeout,
         DiscordError::RateLimited => ErrorCode::RateLimited,
         DiscordError::Unavailable(_) => ErrorCode::DiscordUnavailable,
-        // Local guard refusals never reached the wire: a dead token is an
-        // outage, any other refusal is a retryable local pause.
         DiscordError::Guard(GuardError::TokenInvalid) => ErrorCode::DiscordUnavailable,
         DiscordError::Guard(_) => {
             return error(ErrorCode::RateLimited, failure.to_string()).with_retry_after(1);

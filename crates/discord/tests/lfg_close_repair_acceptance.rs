@@ -116,13 +116,11 @@ impl Fixture {
         let rest = MockRest::with_responder(move |r| {
             if is_edit(r) {
                 match mode.load(Ordering::SeqCst) {
-                    // A request reached Discord but its response is unconfirmed.
                     599 => ScriptedResponse::status(200).delayed(std::time::Duration::from_secs(6)),
                     404 => ScriptedResponse::json(
                         404,
                         json!({"code": 10008, "message": "Unknown Message"}),
                     ),
-                    // An unclassified 404 must not masquerade as Unknown Message.
                     498 => ScriptedResponse::json(404, json!({"message": "REMOTE_BODY_SENTINEL"})),
                     497 => {
                         if r.path.ends_with("/messages/5001") {
@@ -211,8 +209,6 @@ impl Fixture {
             .await
     }
 
-    // Every tick is a new service on a genuinely independent pool. No in-memory
-    // pending set, receipt cache or cloned pool can explain successful recovery.
     async fn tick_with(
         &self,
         executor: &ActionExecutor,

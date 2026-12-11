@@ -146,12 +146,10 @@ impl Fixture {
 async fn member_join_drains_one_fact_and_dedupes_repeats() {
     let fx = Fixture::new().await;
 
-    // Script one invite growth so the join attributes source + inviter.
     fx.pipeline.invite_source().push(GUILD, invite_snapshot(5));
     fx.pipeline.prime_invite_snapshot(GUILD);
     fx.pipeline.invite_source().push(GUILD, invite_snapshot(6));
 
-    // Pending arrival buffers a join fact only (no instant gate-clear).
     fx.pipeline.handle_at(
         &pending_join_event(MEMBER, "12:00:00"),
         "2026-09-20T12:10:00.000Z",
@@ -173,7 +171,6 @@ async fn member_join_drains_one_fact_and_dedupes_repeats() {
     assert_eq!(row.0, "member_joined");
     assert_eq!(row.1, format!("{GUILD}:{MEMBER}:2026-09-20T12:00:00.000Z"));
     assert_eq!(row.2, MEMBER.to_string());
-    // The fact carries Discord's joined_at, not the receipt time.
     assert_eq!(row.3, "2026-09-20T12:00:00.000Z");
     assert_eq!(row.4, "invite:twodev01");
     assert_eq!(
@@ -194,7 +191,6 @@ async fn member_join_drains_one_fact_and_dedupes_repeats() {
     .expect("classification reads back");
     assert_eq!(classification, "eligible_human");
 
-    // Redelivered burst: same join, same key — duplicate, no second row.
     fx.pipeline.handle_at(
         &pending_join_event(MEMBER, "12:00:00"),
         "2026-09-20T12:10:00.000Z",
@@ -212,14 +208,12 @@ async fn member_join_drains_one_fact_and_dedupes_repeats() {
             .expect("count reads back");
     assert_eq!(count, 1);
 
-    // A second member inserts under its own key (unattributed this time).
     fx.pipeline.handle_at(
         &pending_join_event(OTHER, "12:05:00"),
         "2026-09-20T12:10:00.000Z",
     );
     assert_eq!(fx.buffer.drain().await.expect("drain persists"), 1);
 
-    // A bot join is captured as `bot`.
     let mut bot_join = pending_join_event(BOT, "12:06:00");
     if let Event::MemberAdd(ref mut add) = bot_join {
         add.member.user.bot = true;

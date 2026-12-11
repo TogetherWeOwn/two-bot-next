@@ -173,8 +173,6 @@ struct RoleSnapshot {
 }
 
 impl ActionExecutor {
-    // Only building the request depends on its Twilight builder type. Keep the
-    // bounded exchange and refusal handling in one concrete async state machine.
     #[inline(never)]
     async fn member_request(
         &self,
@@ -325,7 +323,6 @@ impl ActionExecutor {
                     let body = evidence.response.body_retry_after_secs();
                     retry_after_ms = voice_move::retry_delay_ms(header, body);
                 }
-                // Modify Guild Member documents a 200 with the updated member.
                 let parse = |body| serde_json::from_slice::<Member>(body).ok();
                 let receipt = evidence.body.filter(|_| status == 200).and_then(parse);
                 receipt.is_some_and(|member| member_id.parse::<u64>() == Ok(member.user.id.get()))
@@ -387,8 +384,6 @@ impl ActionExecutor {
             200 | 204 => MemberOutcome::AlreadyMember,
             _ => return Err(unreadable().into()),
         };
-        // This endpoint's accepted status distinguishes added/already present;
-        // no message/resource id is consumed by the caller.
         response.complete().await;
         Ok(outcome)
     }
@@ -416,9 +411,6 @@ impl ActionExecutor {
         let user = numeric_id(request.discord_id())?.cast();
         let role = numeric_id(request.role_id())?.cast();
         numeric_id(bot_user_id)?;
-        // Legacy: failure to read the target is not proof of absence, but a
-        // redundant role PUT is naturally idempotent. A 429 must stop all further
-        // REST calls during cooldown. Policy reads still fail closed.
         match self
             .internal_member_roles(guild_id, request.discord_id())
             .await
@@ -444,7 +436,6 @@ impl ActionExecutor {
             .await?;
         let roles: Vec<RoleSnapshot> =
             serde_json::from_slice(&response.body).map_err(|_| unreadable())?;
-        // Reject malformed/duplicate snapshot IDs, including unknown bot roles.
         let mut ids = std::collections::HashSet::new();
         for snapshot in &roles {
             numeric_id(&snapshot.id).map_err(|_| unreadable())?;

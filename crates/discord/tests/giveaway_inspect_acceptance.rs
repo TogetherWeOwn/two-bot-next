@@ -88,8 +88,6 @@ async fn mock() -> MockRest {
         if request.path.contains("/interactions/") {
             ScriptedResponse::status(204)
         } else if request.method == "GET" {
-            // Any such read during inspection is a contract failure, even if
-            // the implementation swallows the failure and still renders a reply.
             ScriptedResponse::json(500, json!({"message": "PRIVATE_PROVIDER_DETAIL"}))
         } else {
             ScriptedResponse::json(200, json!({"id": "8001"}))
@@ -281,8 +279,6 @@ async fn unknown_foreign_and_other_channel_ids_share_one_private_miss_before_cou
             seed(pool, GUILD, "5555", "open", json!({})).await;
             seed(pool, "9999", CHANNEL, "open", json!({})).await;
             entries(pool, GUILD).await;
-            // A premature supplemental read cannot accidentally succeed. These
-            // fixture-only renames leave get_giveaway available but count/draw reads fail.
             sqlx::query("ALTER TABLE giveaway_entries RENAME TO inspect_blocked_entries")
                 .execute(pool)
                 .await
@@ -293,8 +289,6 @@ async fn unknown_foreign_and_other_channel_ids_share_one_private_miss_before_cou
                 .expect("draw-read tripwire");
             let hidden = inspect(pool, id_options("inspect", ID), 9030).await;
             let unknown = inspect(pool, id_options("inspect", "7999"), 9031).await;
-            // Renaming preserves the foreign key. Remove the fixture's child
-            // rows before its parent so the foreign-only case reaches its oracle.
             sqlx::query("DELETE FROM inspect_blocked_entries WHERE guild_id=$1 AND giveaway_id=$2")
                 .bind(GUILD)
                 .bind(ID)
@@ -418,7 +412,6 @@ async fn hostile_unicode_prize_cannot_overflow_or_consume_required_framing() {
                 json!({"roles":["6666"],"min_account_age_days":7,"min_guild_age_days":3}),
             )
             .await;
-            // Oversized saved data models drift/import corruption, not a larger create limit.
             let prize = format!(
                 "@everyone <@3333> <@&6666> ```\n{} END_OF_HOSTILE_PRIZE",
                 "🦀".repeat(2200)

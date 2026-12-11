@@ -71,10 +71,10 @@ async fn voice_patch_pre_wire_refusals_never_connect() {
     for (refusal, pace, flip, why) in [
         (Some(AdmissionError::Blocked), false, false, Blocked),
         (Some(AdmissionError::Storage), false, false, Storage),
-        (None, false, false, Guard),    // Closed before pacing.
-        (None, true, false, Deadline),  // Pacing lock is held.
-        (None, false, false, Deadline), // Durable claim not acknowledged.
-        (None, false, true, Guard),     // Guard closes during claim.
+        (None, false, false, Guard),
+        (None, true, false, Deadline),
+        (None, false, false, Deadline),
+        (None, false, true, Guard),
     ] {
         let (listener, origin) = loopback().await;
         let mut gate = Admission::new(TOKEN, None, refusal);
@@ -107,7 +107,6 @@ async fn voice_patch_pre_wire_refusals_never_connect() {
     }
 }
 
-// Unlike the receipt fixture, this refuses further claims until completion.
 #[derive(Debug)]
 struct ExclusiveLane {
     key: TokenKey,
@@ -148,7 +147,6 @@ impl SendAdmission for ExclusiveLane {
             self.acknowledge_strict.acquire().await.unwrap().forget();
             if let Some(at) = self.cross_cutoff {
                 assert!(Instant::now() < at);
-                // Cross cutoff within a single poll, not by resuming after it.
                 tokio::time::resume();
                 std::thread::sleep(
                     at.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
@@ -184,7 +182,7 @@ async fn voice_patch_revalidates_after_admission_before_dispatch() {
         (Some(false), false, Some(NotSent(Revalidation))),
         (Some(true), true, Some(NotSent(Guard))),
         (None, false, Some(NotSent(Deadline))),
-        (None, false, None), // Cancel an acknowledged permit during the check.
+        (None, false, None),
     ] {
         let (listener, origin) = loopback().await;
         let gate = Arc::new(ExclusiveLane::new());
@@ -224,7 +222,6 @@ async fn voice_patch_revalidates_after_admission_before_dispatch() {
             tokio::time::pause();
             tokio::time::advance(deadline.saturating_duration_since(Instant::now())).await;
         }
-        // In the cutoff case even a now-ready affirmative check is too late.
         release_check.add_permits(1);
         let actual = if expected == Moved {
             let (result, ()) = tokio::join!(sending, async {
@@ -281,7 +278,6 @@ mod postgres {
             .fetch_one(db.pool()).await.unwrap()
     }
 
-    // Pause only completion; claim and generation-checked settlement both use Postgres.
     #[derive(Debug, Default)]
     struct CompletionLatch {
         entered: tokio::sync::Notify,
@@ -419,7 +415,7 @@ mod postgres {
     async fn admission_voice_ambiguous_patch_keeps_durable_fence_after_lease_expiry() {
         let url = std::env::var("TWO_TEST_DATABASE_URL").expect("TWO_TEST_DATABASE_URL");
         for wire in [
-            String::new(), // Connection closes before response headers.
+            String::new(),
             response(503, "", 0, ""),
             response(307, "Location: /api/v10/guilds/1/members/9\r\n", 0, ""),
         ] {

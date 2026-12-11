@@ -178,22 +178,11 @@ pub fn announcement_embed(body: &str) -> Embed {
     use two_bot_core::message_safety::{
         neutralize_mentions, text_len, truncate, EMBED_DESCRIPTION_LIMIT, EMBED_TITLE_LIMIT,
     };
-    // The embed description ceiling bounds the neutralised text, not the
-    // 2000-unit message ceiling: neutralisation inserts a zero-width
-    // space per mass mention, so a body at the validation ceiling can
-    // neutralise past 2000 units, and bounding by the message ceiling
-    // here would silently drop its trailing characters.
     let safe = truncate(&neutralize_mentions(body), EMBED_DESCRIPTION_LIMIT);
     let mut lines = safe.lines();
     let first = lines.next().unwrap_or_default().trim_end();
     let rest_owned = lines.collect::<Vec<_>>().join("\n");
-    // Only the separator newlines between the title line and the body
-    // collapse. `trim_start()` would also strip the first body line's
-    // indentation (code blocks, lists), destroying its structure, so the
-    // description keeps its leading spaces.
     let rest = rest_owned.trim_start_matches('\n');
-    // Echo kind reads the composed first line even when it falls back to
-    // the description: the site composes `Echo · {event}` per the contract.
     let is_echo = first.starts_with(ECHO_TITLE_PREFIX);
     let (kind, surface) = if is_echo {
         (EmbedKind::Echo, "Echo")
@@ -203,8 +192,6 @@ pub fn announcement_embed(body: &str) -> Embed {
     let title_unrenderable = first.contains("<@")
         || first.contains("<#")
         || first.contains("](")
-        // Promoting an opening code fence to the title leaves the
-        // description without its opening fence, breaking the block.
         || first.trim_start().starts_with("```");
     let promote_to_title =
         !first.is_empty() && text_len(first) <= EMBED_TITLE_LIMIT && !title_unrenderable;
@@ -226,8 +213,6 @@ pub fn announcement_embed(body: &str) -> Embed {
     };
     if promote_to_title {
         embed.title = Some(first.to_owned());
-        // A whitespace-only remainder (trailing blank lines) is not a
-        // description; it would render as an empty-looking block.
         if !rest.trim().is_empty() {
             let description = truncate(rest, EMBED_DESCRIPTION_LIMIT);
             if !description.is_empty() {
@@ -235,9 +220,6 @@ pub fn announcement_embed(body: &str) -> Embed {
             }
         }
     } else {
-        // No title: the whole text is the description alone, so a single
-        // long paragraph or a markup-carrying first line keeps every
-        // character instead of truncating into the title.
         let full = safe.trim();
         if !full.is_empty() {
             embed.description = Some(truncate(full, EMBED_DESCRIPTION_LIMIT));
@@ -362,10 +344,8 @@ impl AnnouncementExecutor {
         }
         let outcome = self.post(body).await;
         if let ExecutionOutcome::RateLimited(cooldown) = outcome {
-            // Installed before returning, so no later intent can outrun it.
             self.governor.record(cooldown);
         }
-        // Only closed enums: no channel key, input, request, token or error source.
         tracing::info!(action = "announcement.post", outcome = ?outcome, "internal action completed");
         outcome
     }
@@ -374,7 +354,6 @@ impl AnnouncementExecutor {
         let channel = match validate_announcement(body, &self.channel_keys) {
             Ok(id) => id,
             Err(error) => {
-                // ActionError's text may echo an untrusted channel key. Drop it.
                 let refusal = if error.code == ErrorCode::ActionNotAllowed {
                     Refusal::ActionNotAllowed
                 } else {
@@ -383,8 +362,6 @@ impl AnnouncementExecutor {
                 return ExecutionOutcome::NoEffect(refusal);
             }
         };
-        // Maps may be supplied directly, not only via build_channel_keys. Domain
-        // snowflake shape alone also admits values above u64::MAX; fail closed.
         let channel_id = match parse_id::<ChannelMarker>(channel) {
             Some(id) => id,
             None => return ExecutionOutcome::NoEffect(Refusal::InvalidChannelConfiguration),
@@ -395,11 +372,6 @@ impl AnnouncementExecutor {
         if !two_bot_core::message_safety::has_message_text(&content) {
             return ExecutionOutcome::NoEffect(Refusal::Malformed);
         }
-        // Kit embed treatment (Discord spec §2–§3, §5): the validated text
-        // renders as one branded embed — ember for announcements, violet
-        // for composed Echo titles — instead of a plain message. Mentions
-        // stay suppressed by the explicit empty allowed_mentions below and
-        // by message-safety neutralization inside the builder.
         let embed = announcement_embed(body["body"].as_str().expect("core validated body"));
         let mentions = AllowedMentions::default();
         let request = match self
@@ -432,7 +404,6 @@ impl AnnouncementExecutor {
             Ok(request) => request,
             Err(_) => return ExecutionOutcome::NoEffect(Refusal::LocalConfiguration),
         };
-        // Refuse, never wait: a held intent is terminal, not queued.
         if !self.governor.admits(channel_id) {
             return ExecutionOutcome::NoEffect(Refusal::CoolingDown);
         }
@@ -460,9 +431,6 @@ impl AnnouncementExecutor {
                 }),
                 _ => None,
             };
-            // Unknown/cancelled effects retain the admission row, not just the
-            // receiver claim. A definitive 429 stays no-effect even if storage
-            // fails: the already-committed occupied row blocks other sends.
             if !matches!(outcome, ExecutionOutcome::Unknown(_))
                 && !matches!(
                     tokio::time::timeout_at(deadline, permit.complete(cooldown)).await,
@@ -496,9 +464,6 @@ impl AnnouncementExecutor {
         }
         let status = response.status().as_u16();
         match status {
-            // Shared confirmed-rejection allowlist (see
-            // `crate::executor::is_definitive_rejection`). 408, other statuses,
-            // redirects and 5xx are NOT proof of no message being created.
             status if crate::executor::is_definitive_rejection(status) => {
                 return ExecutionOutcome::NoEffect(Refusal::DiscordRejected);
             }
@@ -520,7 +485,6 @@ impl AnnouncementExecutor {
             Ok(Err(_)) => return ExecutionOutcome::Unknown(UnknownReason::InvalidResponse),
             Err(_) => return ExecutionOutcome::Unknown(UnknownReason::Timeout),
         };
-        // Deserialize only scalar IDs; do not retain content or OAuth fields.
         let wire: MessageIds = match serde_json::from_slice(&bytes) {
             Ok(ids) => ids,
             Err(_) => return ExecutionOutcome::Unknown(UnknownReason::InvalidResponse),
@@ -556,8 +520,6 @@ async fn rate_limit_cooldown(
     let header_channel = headers
         .get("x-ratelimit-scope")
         .is_some_and(|value| value == "user" || value == "shared");
-    // The status already proved no effect. Slow, broken or oversized error
-    // bodies must not discard known headers or turn this into an unknown effect.
     let body = tokio::time::timeout_at(
         deadline,
         Limited::new(response.into_body(), MAX_RESPONSE_BYTES).collect(),
@@ -576,14 +538,12 @@ async fn rate_limit_cooldown(
     let body_delay = body.and_then(|body| body.retry_after).and_then(delay_ms);
     RateLimitCooldown {
         scope,
-        // Never shorten a valid cooldown if header and body disagree.
         retry_after_ms: header_delay.max(body_delay),
     }
 }
 
 fn delay_ms(seconds: f64) -> Option<u64> {
     let milliseconds = (seconds * 1000.0).ceil();
-    // Do not cap long waits downward or interpret invalid timing as zero.
     (seconds.is_finite() && seconds >= 0.0 && milliseconds < u64::MAX as f64)
         .then_some(milliseconds as u64)
 }

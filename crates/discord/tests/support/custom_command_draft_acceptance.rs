@@ -21,8 +21,6 @@ fn proposed(id: u64, template: &str) -> Interaction {
 }
 
 async fn tripwire_pool() -> (sqlx::PgPool, tokio::net::TcpListener) {
-    // Retain the bound socket, rather than release a port another parallel test
-    // could claim. This listener is not a database and handles no SQL protocol.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind SQL-access tripwire");
@@ -248,8 +246,6 @@ async fn draft_repeated_preview_and_explicit_preview_work_with_an_unavailable_st
     mock.shutdown().await;
 }
 
-// Unchanged positive/negative controls: both authority gates precede validation,
-// and foreign events remain unowned. They must pass on the named RED baseline.
 #[tokio::test]
 async fn draft_control_staff_and_activation_gates_precede_validation_and_storage() {
     for (enabled, permissions, expected) in [
@@ -296,8 +292,6 @@ async fn draft_control_foreign_guild_dm_and_application_are_unowned_and_silent()
     mock.shutdown().await;
 }
 
-// Real persistence control: a preview is not an edit or enable operation, even
-// with disabled saved rows present. Both render paths must agree on fixed input.
 #[tokio::test]
 async fn draft_db_preserves_disabled_saved_definition_and_all_audits_with_saved_renderer_parity() {
     let db = database().await;

@@ -663,8 +663,6 @@ async fn toggle_failed_acknowledgement_never_changes_or_reactivates_saved_state(
 #[tokio::test]
 async fn toggle_committed_disable_blocks_stale_invocations_while_publication_is_in_flight() {
     let f = Fixture::new(true).await;
-    // Gate the transition's PUT, not a guessed sleep. The prior registry really
-    // contains faq; release it only after checking invocation against saved state.
     let initial = InteractionRouter::new(gates(true))
         .publish_set(&[
             StoredCommand {
@@ -765,13 +763,6 @@ async fn toggle_committed_disable_blocks_stale_invocations_while_publication_is_
     assert_full_set(&publications(&requests)[1], false);
 }
 
-// Capacity pins: the parser envelope is the guild ceiling (100); the planner
-// and PUT path refuse only past it, with a no-growth exception for rows
-// saved under an older budget. Publication withholds excess customs instead
-// of failing. The live custom budget derives from the publishable set via
-// `max_custom_commands` (squatted-but-unpublished names hold no slots), so
-// a new builtin never silently strands a catalog; the fixed 33-row catalog
-// below exercises the stranded-over-budget path.
 const STRANDED_CATALOG_ROWS: usize = 33;
 const STRANDED_CATALOG_PLUS_ONE: usize = 34;
 
@@ -853,16 +844,12 @@ fn custom_catalog_33_row_export_parses_and_diffs_without_growth() {
     assert_eq!(parsed.entries.len(), 33);
     assert_eq!(parsed.invalid_entries, 0);
     assert!(!parsed.overwrite);
-    // The planner budget follows the live publishable set; fresh growth
-    // past it is refused even though the envelope allows the parse.
     let budget = max_custom_commands(publishable_builtin_names().len());
     assert_eq!(
         transfer::diff_import(&[], &parsed, &reserved, false),
         Err(CommandError::OverCapacity(budget)),
         "33 fresh customs exceed the live budget"
     );
-    // The parser envelope is the guild ceiling; the per-guild custom budget
-    // is enforced in planning, where stored rows are known.
     assert_eq!(
         transfer::max_import_entries(),
         100,
@@ -892,7 +879,6 @@ fn custom_catalog_33_row_export_parses_and_diffs_without_growth() {
         Err(CommandError::OverCapacity(budget)),
         "101-row union overflows the planner budget"
     );
-    // ...while a full-ceiling catalog still re-imports unchanged.
     let stranded: Vec<StoredCommand> = (0..100).map(bulk_stored).collect();
     let stranded_body =
         serde_json::to_value(transfer::export_document(&stranded)).expect("export serializes");

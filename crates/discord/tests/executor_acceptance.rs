@@ -10,8 +10,6 @@
 //!
 //! Dev-only: never ships in the release binary.
 
-// `common` houses both the gateway double and the REST double; each test
-// target uses one half (matches the `interaction_routing` precedent).
 #[allow(dead_code)]
 mod common;
 #[allow(dead_code)]
@@ -39,8 +37,6 @@ fn kick_path() -> String {
 
 #[tokio::test]
 async fn kick_terminal_paths_hit_expected_route_with_audit_reason() {
-    // (scripted status, expected outcome): success and already-gone both end
-    // on the first attempt with zero retries.
     for (status, expected) in [
         (204u16, KickOutcome::Kicked),
         (404, KickOutcome::AlreadyGone),
@@ -137,7 +133,6 @@ async fn moderation_429_is_not_retried() {
 
 #[tokio::test]
 async fn unban_404_completes_and_audit_header_is_sent() {
-    // Legacy accepts 200/204/404 for unban; the audit reason rides along.
     let mock = MockRest::start(
         vec![ScriptedResponse::status(404)],
         ScriptedResponse::status(500),

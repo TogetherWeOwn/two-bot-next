@@ -56,8 +56,6 @@ async fn run(
 
 async fn invalid_id_refuses_before_io(post_id: &str, leaving: bool) {
     let pool = PgPool::fixture();
-    // Seed even malformed IDs: validation must precede lookup, not just happen
-    // to return missing when no row exists.
     pool.seed_post(post_id, "1");
     pool.seed_signup(post_id, "2", "tank");
     let service = LfgInteractions::new(pool.clone());
@@ -249,8 +247,6 @@ async fn divergent_redelivery_refuses(request: LfgRequest, guild: &str, actor: &
     let before = pool.snapshot();
     let audit_attempts = pool.audit_attempts();
     let edits = executor.edits().len();
-    // A fresh service excludes process-local cooldown/deduplication as proof of
-    // durable identity binding. The stored interaction is the replay authority.
     let restarted = LfgInteractions::new(pool.clone());
     let result = run(&restarted, &executor, request, guild, actor, 100).await;
     assert!(

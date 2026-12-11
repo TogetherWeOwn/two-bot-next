@@ -326,7 +326,6 @@ fn correction(observed: &Observed, field: &str) {
 }
 
 async fn closed_pool() -> PgPool {
-    // No connection is opened; any accidental store path gets PoolClosed.
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://agent_test:@agent-testdb:5432/two_bot_test_local")
         .expect("synthetic lazy pool");

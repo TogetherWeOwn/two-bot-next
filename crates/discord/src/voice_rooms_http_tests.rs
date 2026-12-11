@@ -185,7 +185,6 @@ async fn ephemeral_defer_then_edit_original_use_token_only_and_no_mentions() {
     );
     assert_eq!(requests[1].body["content"], "Created <#600>");
     assert_eq!(requests[1].body["allowed_mentions"]["parse"], json!([]));
-    // A plain text edit leaves attachments and components untouched.
     assert!(requests[1].body.get("attachments").is_none());
     assert!(requests[1].body.get("components").is_none());
     assert!(requests.iter().all(|request| !request.bot_authenticated));
@@ -287,8 +286,6 @@ async fn global_retry_after_is_shared_across_clones_and_occupancy_is_checked_aft
             global: true,
         })
     );
-    // A guild-200 operation sees the same global gate, and the predicate is
-    // evaluated after waiting, not just when the action was first queued.
     let deadline = Instant::now() + Duration::from_millis(20);
     assert_eq!(
         mock.api
@@ -352,7 +349,6 @@ async fn vote_kick_disconnect_clears_voice_channel_and_missing_member_is_success
     ])
     .await;
     mock.api.disconnect_member(100, 300, || true).await.unwrap();
-    // The target already left: the vote is cancelled, not failed.
     mock.api.disconnect_member(100, 301, || true).await.unwrap();
     assert_eq!(
         mock.api.disconnect_member(100, 302, || true).await,
@@ -449,7 +445,6 @@ async fn join_prompt_posts_buttons_pings_only_the_owner_and_returns_the_message(
     assert_eq!(requests[0].method, Method::POST);
     assert_eq!(requests[0].path, "/api/v10/channels/500/messages");
     assert_eq!(requests[0].body["content"], "<@300>, <@401> is waiting.");
-    // The owner is the only user who can be pinged by the text.
     assert_eq!(
         requests[0].body["allowed_mentions"]["users"],
         json!(["300"])
@@ -469,7 +464,6 @@ async fn a_bodyless_success_is_never_a_message_id() {
         response(200, json!({"id": "0"})),
     ])
     .await;
-    // A 2xx that names no message (or message zero) is an unknown outcome.
     for _ in 0..2 {
         assert_eq!(
             mock.api

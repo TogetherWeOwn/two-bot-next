@@ -51,7 +51,6 @@ pub(crate) async fn stall_watchdog_on<T>(
 ) -> Result<T, &'static str> {
     // Tokio cannot bound a future while its own clock is deliberately held, so
     // an independent thread watches the counter between wall-clock windows.
-    // Dropping the sender cancels the watcher without unpausing Tokio.
     let (_cancel, cancelled) = std::sync::mpsc::channel::<()>();
     let (elapsed, alarm) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {

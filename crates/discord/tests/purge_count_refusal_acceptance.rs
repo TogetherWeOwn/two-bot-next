@@ -36,7 +36,6 @@ fn planned_outcome() -> ActionOutcome {
 }
 
 async fn assert_execution_refuses(count: Option<u64>) {
-    // A healthy empty history distinguishes local refusal from a remote error.
     let mock = MockRest::start(
         vec![ScriptedResponse::json(200, serde_json::json!([]))],
         ScriptedResponse::status(500),

@@ -442,14 +442,9 @@ impl VoiceChains {
         let Some(entry) = chains.get_mut(&key) else {
             return;
         };
-        // A stale handle must not change a recreated entry.
         if !Arc::ptr_eq(&entry.lock, mutex) {
             return;
         }
-        // The decision and the accounting linearize under the map lock: the
-        // dropping handle releases its count here, while still alive, so
-        // concurrent drops serialize and exactly one observes zero.
-        // Saturating: a drop path must never panic.
         entry.handles = entry.handles.saturating_sub(1);
         if entry.retire_requested && entry.handles == 0 {
             chains.remove(&key);
@@ -665,7 +660,6 @@ fn voice_policy_guild(cache: &InMemoryCache, event: &Event) -> Option<Snowflake>
         | Event::MemberRemove(_)
         | Event::InteractionCreate(_) => true,
         Event::MemberChunk(chunk) => !chunk.members.is_empty(),
-        // Voice and message frames can overwrite the member baseline.
         Event::VoiceStateUpdate(v) => {
             let m = v.member.as_ref()?;
             changed(m.user.id, &m.roles, m.communication_disabled_until)
@@ -1057,10 +1051,6 @@ impl<
         deliver: bool,
     ) {
         match event {
-            // Fresh session after (re-)identify: first connect starts empty
-            // (no-op); a reconnect's open state is unproven and dropped.
-            // RESUMED and READY never double-drop (TOG-6123): twilight parses
-            // RESUMED as its own variant, READY only follows re-identify.
             Event::Ready(_) | Event::Resumed => {
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
                 self.drop_sessions_on_reconnect();
@@ -1080,13 +1070,10 @@ impl<
                         self.drop_sessions_for_guild(guild.id.get());
                     }
                 }
-                // Snapshot occupancy only updates cache; it never witnesses a
-                // measured start, including when an unavailable guild returns.
                 self.cache.update(event);
             }
             Event::GuildDelete(guild) => {
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
-                // Both unavailable=true and permanent removal break continuity.
                 self.drop_sessions_for_guild(guild.id.get());
                 self.cache.update(event);
             }
@@ -1110,11 +1097,7 @@ impl<
             Event::MemberAdd(add) => {
                 let guild_id = add.guild_id.get();
                 let member_id = add.user.id.get();
-                // Snapshot regardless of arrival path so counters stay current
-                // for the next organic join.
                 let grew = self.snapshot_invites(guild_id, observed_at);
-                // The web path's expected join beats the invite diff: a code
-                // that grew in the same window belongs to some other join.
                 let expected = self
                     .expected_joins
                     .lock()
@@ -1127,17 +1110,11 @@ impl<
                     .contains(&guild_id);
                 let expected_won = expected.is_some();
                 let source = expected.unwrap_or_else(|| self.invites.attribute(&grew, has_vanity));
-                // The web path's expected join has no inviter: a concurrently
-                // growing code belongs to some other join, never this one.
                 let inviter_id = if !expected_won && grew.len() == 1 {
                     self.invites.inviter_for(guild_id, &grew[0])
                 } else {
                     None
                 };
-                // Per-edge attribution log (snapshot-diff contract): exactly one
-                // INFO event per handled join, carrying the filed source and the
-                // joining member; the credited inviter rides along if and only
-                // if a single code grew for this (non-expected) join.
                 if let Some(inviter) = inviter_id {
                     tracing::info!(
                         source = %source,
@@ -1174,9 +1151,6 @@ impl<
                     inviter_id,
                     source_event_id: Some(source_event_id),
                 });
-                // Arrived with the gate already cleared (accepted on the
-                // invite screen): record it here too, or the fastest members
-                // go missing from the numerator.
                 if !add.member.pending {
                     self.handlers.on_gate_cleared(GateClearedInput {
                         guild_id,
@@ -1186,9 +1160,6 @@ impl<
                         source: None,
                     });
                 }
-                // Last, after the funnel rows: an observer problem must never
-                // cost the join record it is reporting on. Bots are never
-                // observed, and an unreadable timestamp is skipped, not guessed.
                 if let (Some(observer), false, Some(joined_at_ms)) =
                     (self.join_observer.get(), is_bot, joined_at_ms)
                 {
@@ -1203,11 +1174,6 @@ impl<
             Event::MemberUpdate(update) => {
                 let guild_id = update.guild_id.get();
                 let member_id = update.user.id.get();
-                // Read the PRE-update pending flag: the cache still holds the
-                // old member (update lands below), mirroring discord.js's
-                // (oldMember, newMember) pair. Members never seen (no
-                // GUILD_MEMBERS intent delivery yet) read as pending so a
-                // first sighting of a cleared member still clears the gate.
                 let was_pending = self
                     .cache()
                     .member(guild_id_key(guild_id), user_id_key(member_id))
@@ -1250,17 +1216,9 @@ impl<
             }
             Event::MessageCreate(msg) => {
                 let Some(guild_id) = msg.guild_id.map(|g| g.get()) else {
-                    return; // DMs dropped.
+                    return;
                 };
                 let channel_id = msg.channel_id.get();
-                // Minimal transient shape for the short-message rule: the
-                // trimmed scalar count plus an embed/attachment bit. The body
-                // itself is dropped with this statement and never persisted
-                // or logged. Lengths are measured only when MESSAGE_CONTENT
-                // was subscribed: without it Discord delivers content solely
-                // for bot mentions, whose lengths would be a biased sample.
-                // `None` is unknown shape (existing award preserved); `Some`
-                // includes zero for a known empty message.
                 let has_embed_or_attachment = !msg.attachments.is_empty() || !msg.embeds.is_empty();
                 let content_length = self
                     .content_delivered()
@@ -1285,9 +1243,6 @@ impl<
                 }
             }
             Event::VoiceStateUpdate(update) => {
-                // Room intervals span members, so the cache mutation and the
-                // observer's post-update roster must serialize across members,
-                // not just within the existing per-member funnel chain.
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
                 let Some(guild_id) = update.guild_id.map(|g| g.get()) else {
                     return;
@@ -1307,15 +1262,10 @@ impl<
                     .voice_state(user_id_key(member_id), guild_id_key(guild_id))
                     .map(|v| v.channel_id().get())
                     .filter(|_| new_channel.is_none() || in_roster != Some(false));
-                // Mute/deafen/camera frames are not session boundaries.
                 if old_channel == new_channel {
                     self.cache.update(event);
                     return;
                 }
-                // Bot flag: the frame's member, else non-bot. Member-less
-                // frames are rare (uncached user in a voice frame); legacy
-                // treats a missing member as non-bot, so the fallback is a
-                // plain `false` with no cache read.
                 let is_bot = update.member.as_ref().is_some_and(|m| m.user.bot);
                 let observation = self.voice_transition_observer.get().map(|observer| {
                     let previous_channel_confirmed = old_channel.is_some()
@@ -1328,10 +1278,6 @@ impl<
                     )
                 });
                 self.cache.update(event);
-                // Per-member serial chain (TOG-5981): hold the member's
-                // mutex across end(A)→start(B) so the pair stays atomic for
-                // this member. One timestamp for both halves so a move reads
-                // as one instant, not a gap.
                 let now_ms = two_bot_core::parse_iso_millis(observed_at).unwrap_or(0);
                 let chain = self.voice_chains.lock_for(guild_id, member_id, now_ms);
                 {
@@ -1356,11 +1302,6 @@ impl<
                         });
                     }
                 }
-                // Last, after the funnel rows: an observer problem must never
-                // cost the voice record it is reporting on. Mute frames return
-                // early above, so only witnessed session boundaries arrive.
-                // An unreadable receipt stamp travels as `None` so the clock
-                // drops the provable session instead of stamping a guess.
                 if let Some((observer, generation, previous_channel_confirmed)) = observation {
                     observer.observe_voice_transition(VoiceTransitionObservation {
                         generation,
@@ -1402,9 +1343,6 @@ impl<
                 );
                 self.cache.update(event);
             }
-            // Destructive-potential audit entries: evidence for the
-            // containment runtime, claimed and scored in its own store. No
-            // funnel row; an observer problem must never cost the entry.
             Event::GuildAuditLogEntryCreate(created) => {
                 self.cache.update(event);
                 if let (Some(observer), Some(guild_id)) =
@@ -1419,11 +1357,6 @@ impl<
                     });
                 }
             }
-            // Connection lifecycle and S4/S5 surfaces: no funnel row.
-            // (Reactions, interactions, bans, message updates/deletes are
-            // S4/S5 — parity matrix §§1–3. This match is
-            // exhaustive-by-construction: new twilight variants land here and
-            // must be triaged, never silently swallowed.)
             _ => {
                 self.cache.update(event);
             }
@@ -1476,8 +1409,6 @@ mod tests {
         let mut cache = SharedCache::default();
         cache.update(&lifecycle_available_guild());
         cache.before_twilight_update = Some(Box::new(move |cache| {
-            // A replacement for an already eligible guild must still refuse
-            // while the actual writer holds the fence.
             assert_eq!(cache.with_guild_snapshot(GUILD, |_| 42), None);
             observed.send(()).expect("record writer probe");
         }));
@@ -1495,10 +1426,6 @@ mod tests {
         assert!(cache.complete_guilds.try_write().is_ok());
     }
 
-    // A completed join whose handle outlives the leave's cleanup (the
-    // member-remove/inflight-join race): the leave still closes the session,
-    // and the last handle to drop retires the chain. Deterministic: no
-    // scheduler race, just handle lifetimes.
     #[test]
     fn completed_join_handle_does_not_strand_member_remove_chain() {
         let p = MemPipeline::for_replay();
@@ -1614,8 +1541,6 @@ mod tests {
         p.set_voice_transition_observer(observer.clone());
         p.handle_at(&lifecycle_available_guild(), "2026-10-19T11:59:00.000Z");
         p.handle_at(&lifecycle_voice(GUILD, 1, 10), "2026-10-19T12:00:00.000Z");
-        // A mute frame on the same channel is not a session boundary: the
-        // cache updates, but the observer hears nothing.
         p.handle_at(&lifecycle_mute(GUILD, 1, 10), "2026-10-19T12:00:05.000Z");
         p.handle_at(&lifecycle_voice(GUILD, 1, 11), "2026-10-19T12:00:10.000Z");
         p.handle_at(&lifecycle_leave(GUILD, 1), "2026-10-19T12:00:20.000Z");

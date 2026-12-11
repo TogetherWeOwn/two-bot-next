@@ -429,7 +429,6 @@ async fn recovery(mutation: Mutation) {
     let before = definitions(&f.observer).await;
     let before_audit = audit(&f.observer).await;
     let before_pending = pending(&f.observer, GUILD).await;
-    // Same runtime, executor and process. The double recovers after its one 403.
     let start = f.mock.requests().len();
     let result = f.runtime.sync_registry().await;
     let retried = f.mock.requests()[start..].to_vec();

@@ -111,7 +111,6 @@ fn lookup_error_class(error: Option<&sqlx::Error>) -> &'static str {
 /// One failure WARN for an answered lookup outage (class only, never the
 /// error text) and the flow mark that gives its fixed reply a `Ref:`.
 fn note_lookup_outage(class: &'static str) {
-    // Record first: the logging layer's own mark would name this module.
     two_bot_core::interaction_scope::record_failure("custom_command_lookup");
     tracing::warn!(
         error_class = class,
@@ -137,8 +136,6 @@ pub struct CustomCommandRuntime {
     router: Arc<InteractionRouter>,
     executor: ActionExecutor,
     application_id: u64,
-    // All clones serialize mutation + read + publish, not just the HTTP PUT.
-    // Otherwise an older full-set snapshot can overwrite a newer addition.
     registry: Arc<Mutex<()>>,
     text_cooldowns: Arc<Mutex<ActorCooldowns>>,
     /// Exact merged set from the last confirmed full-registry PUT. Clones share
@@ -216,9 +213,6 @@ impl CustomCommandRuntime {
                     .await
                     .is_err()
                 {
-                    // The picker IS synchronized; a surviving marker only
-                    // costs one redundant republish at the next opportunity.
-                    // A diagnostic WARN, so the member's flow stays `ok`.
                     tracing::warn!(
                         "custom-command registry published but pending resync marker was not cleared"
                     );
@@ -260,11 +254,6 @@ impl CustomCommandRuntime {
             .publish_set_capacity_deferred(&custom)
             .map_err(|_| CustomCommandError::Publication)?;
         if let Some(builtin) = withheld {
-            // Bounded, non-member-specific administrative notice: the guild's
-            // stored catalog still fits without the optional new builtin, so
-            // publication defers only it instead of failing the sync. The
-            // next serialized registry sync re-evaluates and re-admits it
-            // once capacity allows.
             tracing::warn!(
                 builtin,
                 "guild command registry at Discord's 100-command ceiling; optional builtin withheld this publication (custom commands preserved)"
@@ -295,9 +284,6 @@ impl CustomCommandRuntime {
         interaction: &Interaction,
         guild_name: Option<&str>,
     ) -> Result<bool, CustomCommandError> {
-        // Receipt-relative acknowledgement budget: the bounded pre-wire retry
-        // below must cover this lookup plus admission/transport, leaving margin
-        // below Discord's three-second initial deadline.
         let received = tokio::time::Instant::now();
         if interaction.application_id.get() != self.application_id
             || interaction.guild_id.map(|id| id.get()) != self.router.gates().configured_guild
@@ -320,7 +306,6 @@ impl CustomCommandRuntime {
                 | "command-edit"
         );
         let builtin = builtin_command_names().contains(&data.name);
-        // This reserved builtin is router-owned even while unpublished.
         if data.name == "automod-preview"
             || (data.name == "stats" && self.router.home_stats_enabled())
             || self.router.game_price_owns_command(&data.name)
@@ -342,11 +327,6 @@ impl CustomCommandRuntime {
             .await
             {
                 Ok(Ok(row)) => row,
-                // A lookup outage is not a definitive miss: unknown commands
-                // must stay silent, but a failed lookup cannot prove absence.
-                // Answer once with the fixed availability copy when the
-                // surface is in scope, instead of executing a cached or
-                // guessed definition.
                 Ok(Err(error)) => {
                     let class = lookup_error_class(Some(&error));
                     return self
@@ -369,9 +349,6 @@ impl CustomCommandRuntime {
         };
         match outcome {
             SlashOutcome::Refuse { refusal } => {
-                // Bounded retry for provably pre-wire Blocked contention only;
-                // the receipt-relative deadline covers the pre-defer lookup
-                // above. Uncertain sends are never retried.
                 tokio::time::timeout_at(
                     received + Duration::from_millis(crate::executor::RECEIPT_ADMISSION_BUDGET_MS),
                     self.executor.answer_interaction_with_blocked_retry(
@@ -396,10 +373,6 @@ impl CustomCommandRuntime {
                 let body = reply
                     .as_deref()
                     .unwrap_or("Custom-command operation failed. Please try again.");
-                // Inspect views show saved text exactly as stored: mention
-                // safety comes from the reply's explicit empty
-                // allowed_mentions, never from rewriting `@everyone`/`@here`.
-                // Every other completion keeps the neutralizing path.
                 if data.name == "command-inspect" {
                     self.complete_without_mention_neutralization(interaction, body)
                         .await?;
@@ -412,13 +385,6 @@ impl CustomCommandRuntime {
             SlashOutcome::Handled {
                 handler: HandlerId::AutomationCustom,
             } => {
-                // Capture lands here: the lookup-before-defer above is the
-                // one scoped read that precedes validation, and unknown,
-                // deleted, disabled or other-guild rows never reach this arm
-                // (they stay silent), so arguments are only ever read for a
-                // known enabled row. Malformed or over-long input refuses with
-                // a direct ephemeral correction — never via the public defer —
-                // and audits nothing.
                 let args = match single_string_option(data, ARGS_OPTION_NAME) {
                     SingleOption::Missing => String::new(),
                     SingleOption::Value(value) => value.to_owned(),
@@ -434,11 +400,6 @@ impl CustomCommandRuntime {
                         .await;
                 }
                 if let Err(defer_error) = self.defer(interaction, false, received).await {
-                    // A refused defer proves no Discord-side effect, so audit
-                    // the failed run: operators must distinguish "attempted
-                    // and refused" from "never attempted". An ambiguous defer
-                    // (uncertain wire outcome) stays unaudited so a later
-                    // retry of the same interaction cannot double-record.
                     if !matches!(defer_error, CustomCommandError::Delivery) {
                         return Err(defer_error);
                     }
@@ -464,20 +425,8 @@ impl CustomCommandRuntime {
                             username: actor.name.clone(),
                             server: server.to_owned(),
                             channel: format!("<#{}>", channel.id),
-                            // Validated above; substitutes literally in the
-                            // same single pass, never re-scanned.
                             args,
                         });
-                // A stored row can predate or bypass definition-time
-                // validation (import, corruption): re-validate before
-                // rendering, so invalid text never renders literally in
-                // front of members. The pure renderer stays literal; this
-                // boundary is what refuses. A refusal takes the existing
-                // content-free unavailable completion and `render_failed`
-                // fact below, and the saved row is left untouched. A render
-                // with no message text (for example an `{args}`-only
-                // template with no arguments) refuses the same way: the
-                // completion never carries an empty payload.
                 let rendered = context.as_ref().and_then(|context| {
                     validate_template(&row.template).ok()?;
                     render_template(&row.template, context)
@@ -495,11 +444,6 @@ impl CustomCommandRuntime {
                         Some("render_failed"),
                     ),
                 };
-                // An uncertain completion proves nothing about the run, so it
-                // stays unaudited (like an ambiguous defer): no definitive
-                // `delivery_failed` fact, and a later explicit retry of the
-                // same interaction records only its own outcome. A render or
-                // context failure is definitive and local, so it still audits.
                 if matches!(result, Err(CustomCommandError::DeliveryUnknown)) && reason.is_none() {
                     return Err(CustomCommandError::DeliveryUnknown);
                 }
@@ -575,8 +519,6 @@ impl CustomCommandRuntime {
             return Ok(TextCommandOutcome::Ignored);
         };
         let guild_id = message.guild_id.expect("fenced guild").get();
-        // Bound even unknown prefix candidates before their SQL lookup. Clones
-        // share the window; the permanent attempt claim below is unchanged.
         if !self.text_cooldowns.lock().await.admit(
             guild_id,
             message.author.id.get(),
@@ -592,7 +534,6 @@ impl CustomCommandRuntime {
         else {
             return Ok(TextCommandOutcome::Ignored);
         };
-        // Imported/custom rows must not execute a reserved slash name either.
         if builtin_command_names().contains(&row.name) {
             return Ok(TextCommandOutcome::Ignored);
         }
@@ -610,20 +551,8 @@ impl CustomCommandRuntime {
         {
             return Ok(TextCommandOutcome::AlreadyAttempted);
         }
-        // The committed attempt is never cleared, including on cancellation,
-        // rendering/audit failure, or an ambiguous network response. Nonce
-        // enforcement is additional protection, not our durable replay guard.
-        // Same stored-row re-validation as the slash boundary: an imported
-        // or corrupt template refuses as `Render` before any send, keeping
-        // the durable attempt/result pair and leaving the row untouched.
-        // The context check stays first, preserving `context_unavailable`;
-        // that ordering is pinned by the helper's unit tests.
         let user_mention = format!("<@{}>", message.author.id);
         let channel_mention = format!("<#{}>", message.channel_id);
-        // Remainder after the trigger token is the `{args}` input verbatim.
-        // The attempt is already claimed, so over-long input refuses before
-        // any send with a definitive failed result — no channel correction,
-        // mirroring render failures.
         let args = capture_prefix_args(&message.content);
         if validate_args(args).is_err() {
             let record =
@@ -657,9 +586,6 @@ impl CustomCommandRuntime {
                 {
                     Ok(_) => Ok(()),
                     Err(error) if error.is_safe_pre_mutation() => Err(CustomCommandError::Delivery),
-                    // Timeout/transport/5xx/429 cannot prove that no POST took
-                    // effect. Keep the attempt unresolved; never append a
-                    // definitive failed result or automatically resend it.
                     Err(_) => return Err(CustomCommandError::DeliveryUnknown),
                 };
                 let reason = result.as_ref().err().map(|_| "delivery_failed");
@@ -702,13 +628,8 @@ impl CustomCommandRuntime {
         };
         match outcome {
             SlashOutcome::Unknown if self.router.gates().automations => {
-                // Only an owned (replied) outage marks the flow failed.
                 note_lookup_outage(class);
                 let response = text_response(InteractionReply::new(LOOKUP_OUTAGE_REPLY, true));
-                // One attempt only, inside the receipt budget. The attempt's
-                // wire outcome (provably pre-wire or uncertain alike) is
-                // spent, never retried, and never propagated: ownership is
-                // decided by the failed lookup, not by the reply landing.
                 let _attempted = tokio::time::timeout_at(
                     received + Duration::from_millis(crate::executor::RECEIPT_ADMISSION_BUDGET_MS),
                     self.executor.answer_interaction_with_blocked_retry(
@@ -763,14 +684,6 @@ impl CustomCommandRuntime {
                 ..Default::default()
             }),
         };
-        // Same receipt-relative bounded pre-wire retry as the refusal path:
-        // a Blocked attempt never reached the wire, so retrying it cannot
-        // double-acknowledge. Uncertain sends are never retried.
-        //
-        // Receipt-deadline expiry is ambiguous: the defer may have landed.
-        // Only provably pre-wire failures map to `Delivery`; everything
-        // else is `DeliveryUnknown` and must stay unaudited so a later
-        // retry cannot double-record.
         tokio::time::timeout_at(
             received + Duration::from_millis(crate::executor::RECEIPT_ADMISSION_BUDGET_MS),
             self.executor.answer_interaction_with_blocked_retry(
@@ -808,15 +721,6 @@ impl CustomCommandRuntime {
         interaction: &Interaction,
         content: &str,
     ) -> Result<(), CustomCommandError> {
-        // Bounded retry for provably pre-wire Blocked contention only. The
-        // deferred completion carries no three-second deadline, but a Blocked
-        // attempt never reached the wire, so retrying it cannot repeat an
-        // accepted edit. Uncertain sends are never retried.
-        //
-        // A proven rejection maps to `Delivery`; an ambiguous transport
-        // outcome (timeout, transport failure, 5xx, 429 — including an
-        // accepted edit whose response is lost) maps to `DeliveryUnknown`,
-        // like the defer and prefix paths.
         self.executor
             .edit_interaction_response_with_blocked_retry(
                 self.application_id,
@@ -827,9 +731,6 @@ impl CustomCommandRuntime {
             .map_err(delivery_error)
     }
 
-    // Explicit re-entry still attempts Discord delivery and returns that
-    // attempt's outcome. The immutable slash fact is first-write-wins across
-    // both refusal and completion, never an execution claim or a resend loop.
     async fn audit_slash_run(
         &self,
         record: &AuditRecord,
@@ -892,9 +793,6 @@ impl CustomCommandRuntime {
                 None => return invalid_inspect_view_reply(Some(raw)),
             },
         };
-        // The validated sample is the preview `{args}` input (dry-run only:
-        // never sent, never audited). Slash and prefix runs substitute only
-        // captured invocation text.
         let sample_args = match single_string_option(data, ARGS_OPTION_NAME) {
             SingleOption::Missing => String::new(),
             SingleOption::Malformed => {
@@ -913,7 +811,6 @@ impl CustomCommandRuntime {
                 sample.to_owned()
             }
         };
-        // Both preview modes use invocation context plus the sample arguments.
         let context = || {
             interaction
                 .author()
@@ -973,8 +870,6 @@ impl CustomCommandRuntime {
         guild: &str,
         actor: &str,
     ) -> Result<String, CustomCommandError> {
-        // Forged options must not silently select a partial value or add a
-        // template, state or trigger override to this deliberately narrow API.
         if data
             .options
             .iter()
@@ -1019,9 +914,6 @@ impl CustomCommandRuntime {
             saved.name
         );
         if self.publish_locked().await.is_err() {
-            // The clone is committed and a durable pending marker is saved.
-            // Report the saved-but-not-yet-synchronized state with the same
-            // automatic-recovery suffix as every other management mutation.
             tracing::error!("custom-command clone committed but registry publication failed");
             return Ok(format!("{reply} {PENDING_RESYNC_SUFFIX}"));
         }
@@ -1036,9 +928,6 @@ impl CustomCommandRuntime {
         guild_name: Option<&str>,
     ) -> Result<String, CustomCommandError> {
         if data.name == "command-inspect" {
-            // Routing already enforced guild/application, ManageGuild and the
-            // feature gate. Reject forged types/duplicates before a store
-            // read; validate name/view/arguments before any lookup.
             return Ok(self.inspect(interaction, data, guild, guild_name).await);
         }
         let actor = interaction
@@ -1049,8 +938,6 @@ impl CustomCommandRuntime {
             return self.clone_saved(interaction, data, guild, &actor).await;
         }
         if data.name == "command-list" {
-            // Routing already enforced guild/application, ManageGuild and the
-            // feature gate. Reject forged types/duplicates before a store read.
             let mut options = data.options.iter().filter(|option| option.name == "page");
             let page = match options.next().map(|option| &option.value) {
                 None => 1,
@@ -1071,24 +958,11 @@ impl CustomCommandRuntime {
             return Ok(format_command_list_page(&rows, page).unwrap_or_else(str::to_owned));
         }
         if data.name == "command-disable" || data.name == "command-enable" {
-            // Routing already enforced guild/application, ManageGuild and the
-            // feature gate. The lifecycle takes exactly one text `name`:
-            // forged types, duplicates and extra options refuse before any
-            // store read or publication.
             return self.toggle(interaction, data, guild).await;
         }
         if data.name == "command-edit" {
-            // Routing already enforced guild/application, ManageGuild and the
-            // feature gate. Strict option decoding precedes the registry lock
-            // and every store access; `/command` keeps full replacement.
             return self.edit(interaction, data, guild).await;
         }
-        // The remaining management names are the two writers. Routing has
-        // already enforced guild/application, ManageGuild and the feature
-        // gate. Strictly decode their complete option shapes before the
-        // registry lock, any store access, audit or publication: a forged
-        // duplicate, wrong type, nested or unknown option must never let a
-        // first-matching value silently win.
         let is_define = data.name == "command";
         let allowed: &[&str] = if is_define {
             &["name", "template", "description", "text-trigger"]
@@ -1177,9 +1051,6 @@ impl CustomCommandRuntime {
             }
         };
         if resync && self.publish_locked().await.is_err() {
-            // The write is committed and a durable pending marker is saved.
-            // Report the partial outcome, never tell the admin to retry a
-            // destructive mutation as if nothing happened.
             tracing::error!("custom-command definition committed but registry publication failed");
             return Ok(format!("{reply} {PENDING_RESYNC_SUFFIX}"));
         }
@@ -1289,10 +1160,6 @@ impl CustomCommandRuntime {
             Err(error) => return Ok(error.to_string()),
         };
         if resync && self.publish_locked().await.is_err() {
-            // The patch is committed and a durable pending marker is saved.
-            // Report the saved-but-not-yet-synchronized state: never a delete
-            // or restart recommendation, and never a claim that repeating
-            // this edit repaired the picker.
             tracing::error!("custom-command edit committed but registry publication failed");
             return Ok(format!("{reply} {PENDING_RESYNC_SUFFIX}"));
         }
@@ -1360,10 +1227,6 @@ impl CustomCommandRuntime {
             Err(error) => return Ok(error.to_string()),
         };
         if resync && self.publish_locked().await.is_err() {
-            // The flip is committed and a durable pending marker is saved.
-            // Report the saved-but-not-yet-synchronized state: never a delete
-            // or restart recommendation, and never a claim that repeating
-            // this no-op toggle repaired the picker.
             tracing::error!("custom-command toggle committed but registry publication failed");
             return Ok(format!("{reply} {PENDING_RESYNC_SUFFIX}"));
         }

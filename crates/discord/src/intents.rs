@@ -112,12 +112,6 @@ mod tests {
 
     #[test]
     fn intent_bitfields_match_the_legacy_literals() {
-        // Literal bitfields, not a sum of names (legacy
-        // test/unit.stagingcapability.test.ts): a rename or reorder cannot
-        // quietly change what the gateway is asked for. Gated set 1735 is
-        // Guilds 1 + GuildMembers 2 + GuildModeration 4 + GuildInvites 64 +
-        // GuildVoiceStates 128 + GuildMessages 512 + GuildMessageReactions 1024;
-        // the full set adds MessageContent 32768.
         assert_eq!(gateway_intents(false).bits(), 1735);
         assert_eq!(gateway_intents(true).bits(), 34503);
         assert_eq!(
@@ -128,13 +122,9 @@ mod tests {
 
     #[test]
     fn needs_message_content_matches_legacy() {
-        // Automod on: justified regardless of tickets.
         assert!(needs_message_content("1", ["", "", ""]));
-        // Tickets configured (all three present): justified.
         assert!(needs_message_content("0", ["cat", "role", "panel"]));
-        // One ticket var missing: not justified.
         assert!(!needs_message_content("0", ["cat", "", "panel"]));
-        // Neither: the gateway never receives message bodies.
         assert!(!needs_message_content("0", ["", "", ""]));
         assert!(!needs_message_content("", ["", "", ""]));
     }

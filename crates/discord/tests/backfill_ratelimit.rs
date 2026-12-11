@@ -47,13 +47,6 @@ use two_bot_discord::{
     ActionExecutor,
 };
 
-// ── Lean loopback double ──────────────────────────────────────────────
-// Minimal scripted HTTP server: replays a response queue (status + headers +
-// body) while recording every request's method, path and mock-side arrival
-// time, plus the instant each response was about to be written. A gated
-// server accepts nothing until the test opens its gate. Everything defined
-// here is used below, so no lint waiver is needed.
-
 #[derive(Debug, Clone)]
 struct FakeResponse {
     status: u16,
@@ -150,8 +143,6 @@ impl FakeRest {
             let seen = Arc::clone(&seen);
             tokio::spawn(async move {
                 if let Some(gate) = gate {
-                    // A dropped gate opens too: the server never outlives
-                    // the test that holds it.
                     let _ = gate.await;
                 }
                 loop {
@@ -329,8 +320,6 @@ fn small_guard(threshold: usize) -> Arc<RateLimitGuard> {
     )
 }
 
-// ── Client attempt oracle ─────────────────────────────────────────────
-
 /// Per observed value of the summed client attempt counters: the start of the
 /// last read that still showed it and the end of the first read that showed it.
 /// The default single-threaded test runtime runs every increment and every
@@ -368,10 +357,6 @@ impl AttemptReads {
     }
 }
 
-// (3) Retry-After and X-RateLimit-Reset-After both drive sleep-then-retry,
-// with no request sent during the pause. Phase A holds the Retry-After path
-// with a value the 1 s no-header default cannot satisfy; phase B
-// (Reset-After only) holds the reset hint the same way.
 #[tokio::test]
 async fn reset_after_header_drives_sleep_then_retry_with_no_request_during_pause() {
     assert_retry_waits_out_the_pause(
@@ -424,8 +409,6 @@ async fn assert_retry_waits_out_the_pause(
         AttemptReads::default()
             .read_until(std::slice::from_ref(&exec), 1)
             .await;
-        // Injected stimulus, not synchronization: the first request already
-        // sits in the socket while the server observes nothing.
         tokio::time::sleep(delay).await;
         assert!(
             mock.requests().is_empty(),
@@ -434,8 +417,6 @@ async fn assert_retry_waits_out_the_pause(
     }
     gate.open();
     let answered_at = mock.answered(1).await;
-    // Read the attempt counter through the pause (the cadence only tightens
-    // the bound; a late read can never make an early retry look compliant).
     let mut retry_counted_by = None;
     let joined = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -451,9 +432,6 @@ async fn assert_retry_waits_out_the_pause(
     })
     .await
     .expect("retry terminates");
-    // If the join won the race before any read saw the retry, completion is
-    // the (looser, still sound) upper bound on the retry attempt; the 1 ms
-    // reads above are the primary oracle.
     let retry_counted_by = retry_counted_by.unwrap_or_else(Instant::now);
     let (data, evidence) = joined
         .expect("task join")
@@ -557,8 +535,6 @@ async fn shared_scope_429_does_not_spend_invalid_budget_while_others_do() {
     }
     mock.shutdown().await;
 
-    // A bot-token 401 tallies and latches `token_invalid`: later reads refuse
-    // without reaching the wire.
     let mock = FakeRest::start(
         vec![FakeResponse::status(401)],
         FakeResponse::json(200, serde_json::json!({"ok": true})),

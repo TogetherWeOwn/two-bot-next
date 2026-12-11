@@ -139,8 +139,6 @@ impl CommandIdentities {
             return None;
         }
         let guilds = self.guilds.read().ok()?;
-        // Once publication pins an application, another application's payload
-        // must not regain name fallback through an uninitialized scope.
         if !guilds.is_empty() && !guilds.keys().any(|(app, _)| *app == application) {
             return None;
         }
@@ -152,8 +150,6 @@ impl CommandIdentities {
             {
                 return (entry.kind == command.kind).then(|| entry.name.clone());
             }
-            // Fallback only for a registration whose ID is genuinely unknown,
-            // not an unknown/obsolete ID claiming a known voice command name.
             return registered
                 .iter()
                 .find(|entry| {
@@ -161,7 +157,6 @@ impl CommandIdentities {
                 })
                 .map(|entry| entry.name.clone());
         }
-        // A known ID cannot be replayed under a different registration scope.
         if guilds.values().any(|entries| {
             entries
                 .iter()

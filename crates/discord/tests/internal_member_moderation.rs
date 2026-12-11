@@ -30,11 +30,9 @@ const TARGET: &str = "333333333333333333";
 const STAFF_ROLE: &str = "444444444444444444";
 const OWEN_ID: &str = "123456789012345678";
 const BOT_ID: &str = "555555555555555555";
-// Fixed clock: 2023-11-14T22:13:20.000Z, so expiries assert exactly.
 const NOW_MS: i64 = 1_700_000_000_000;
 const NOW_ISO: &str = "2023-11-14T22:13:20.000Z";
 
-// Signing and verification share an ephemeral key, never a stored credential.
 static SECRET: LazyLock<String> = LazyLock::new(|| {
     let mut bytes = [0u8; 32];
     two_bot_testsupport::rustls_provider()
@@ -220,8 +218,6 @@ async fn all_five_verbs_execute_with_signed_wire_reason_and_plain_ledger() {
 
 #[tokio::test]
 async fn hierarchy_refusal_makes_no_claim_or_wire_call() {
-    // Queue one ban success: the refusal makes no wire call, so the same-key
-    // retry against the lower target consumes the single queued 204.
     let mock = MockRest::start(
         vec![ScriptedResponse::status(204)],
         ScriptedResponse::status(500),
@@ -246,8 +242,6 @@ async fn hierarchy_refusal_makes_no_claim_or_wire_call() {
     assert_eq!(err.code, ErrorCode::ActionNotAllowed);
     assert!(mock.requests().is_empty());
     assert_policy_denial(&store, "moderation.ban", "req-hierarchy", "key-hierarchy");
-    // Nothing was claimed: the same key succeeds once the target is lower,
-    // and the denied request-id suffix leaves room for its success audit.
     let result = exec
         .execute(
             &request("moderation.ban", json!({})),
@@ -423,8 +417,6 @@ async fn disabled_config_or_unresolved_identity_refuses_before_store() {
     mock.shutdown().await;
 }
 
-// --- disposable-DB acceptance -------------------------------------------------
-
 struct TestDb {
     fixture: TestDatabase,
 }
@@ -463,7 +455,6 @@ fn pg_executor(db: &TestDb, mock: &MockRest) -> InternalMemberExecutor<PgMemberM
 #[ignore = "requires agent-testdb or CI service container"]
 async fn postgres_all_five_verbs_write_ledger_and_replay() {
     let db = TestDb::new().await;
-    // One target per verb: bans fence later mutations on the same member.
     let targets = [
         "333333333333333331",
         "333333333333333332",
@@ -521,7 +512,6 @@ async fn postgres_all_five_verbs_write_ledger_and_replay() {
             (row.0.as_str(), row.1.as_str(), row.2.as_str()),
             (*verb, expected_outcome(verb), "spam")
         );
-        // Same-key replay returns the stored outcome without a second mutation.
         let replay = exec
             .execute(&parsed, &actor(), &target_member, 100, &req, &key, NOW_MS)
             .await
@@ -569,7 +559,6 @@ async fn postgres_tempban_schedules_pending_unban_with_exact_expiry() {
     .unwrap();
     assert_eq!(row, ("pending".to_owned(), true));
     assert_eq!(NOW_ISO, format_iso_millis(NOW_MS));
-    // The sweep owns dispatch: once due, the queued expiry completes.
     let discord = MockMemberDiscord::new();
     let sweep_policy = ModerationPolicy {
         bot_user_id: Some(BOT_ID.to_owned()),

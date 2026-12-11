@@ -515,7 +515,6 @@ async fn event_store_s5_bulk_delete_fans_out_one_row_per_id() {
         assert_no_message_body(&stored[0]);
     }
 
-    // Gateway resume redelivery of the same bulk dispatch: same per-id keys.
     for id in ids {
         let retry = insert_bulk_delete_row(&db.pool, id)
             .await
@@ -593,15 +592,7 @@ async fn event_store_s5_unicode_reaction_stores_enum_ref_only() {
 #[tokio::test]
 async fn event_store_s5_privacy_tripwire_rejects_message_bodies() {
     let db = TestDb::new().await;
-    // Fence part 1: the schema allowlist is the real fence. Any new free-form
-    // column (a body-carrying `raw_payload`, `message_content`, or similar)
-    // fails here, where a denylist would pass it.
     assert_message_schema(&table_columns(&db.pool).await);
-    // Fence part 2: a fixture carrying body + embed + attachment free text
-    // persists its ids only; the sentinels appear in no stored row. This pins
-    // the insert helpers' bound column list (a future edit binding body text
-    // fails here); it cannot catch schema additions by construction, so part 1
-    // carries that half.
     let event = MessageEvent {
         event_type: "MESSAGE_UPDATE",
         message_id: MESSAGE,

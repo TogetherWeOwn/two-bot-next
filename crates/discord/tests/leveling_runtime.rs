@@ -146,8 +146,6 @@ async fn routed_rank_optional_member_and_fixed_public_top_ten_match_legacy() {
         .handle_interaction(&interaction("leaderboard", false), HandlerId::Leaderboard)
         .await
         .unwrap();
-    // The routed board reads the current season only: lifetime stays empty,
-    // so every row below must come from `member_season_xp`.
     let season = season_id_for_ms(now_ms());
     for offset in 0..12_u64 {
         sqlx::query("INSERT INTO member_season_xp (guild_id,season_id,member_id,seasonal_xp,updated_at) VALUES ($1,$2,$3,$4,NOW())")
@@ -303,7 +301,6 @@ async fn ordered_gateway_concurrent_sources_award_once_and_read_back_rewards() {
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[1].method, "PUT");
     assert!(requests[1].path.ends_with(&format!("/roles/{ROLE}")));
-    // Fresh member-role readback produces no grants after the first plan applied.
     let ladder = store::role_rewards(&db.pool, &GUILD.to_string())
         .await
         .unwrap();
@@ -422,7 +419,6 @@ async fn dry_run_and_guild_fence_preserve_xp_without_private_interaction_dispatc
         twilight_model::gateway::payload::incoming::InteractionCreate(interaction("rank", false)),
     ));
     assert!(pipeline.handle(&event).await.unwrap().is_empty());
-    // Only CommandRuntime may route/respond; ordered awards must stay silent.
     assert!(mock.requests().is_empty());
     let profile = store::profile(&db.pool, &GUILD.to_string(), &MEMBER.to_string())
         .await
@@ -446,8 +442,6 @@ async fn gateway_reward_and_interaction_executor_errors_propagate() {
         .handle_at(&message(0), &at(0), MessageEligibility::default())
         .await
         .unwrap_err();
-    // The held-roles read fails after the award committed: the error says so
-    // and carries the committed award.
     assert_eq!(
         error.to_string(),
         "leveling role application failed after the XP award committed: role application Discord operation failed"
@@ -478,7 +472,6 @@ async fn community_voice_fact_capture_round_trip() {
     pipeline.enable_community_facts(db.pool.clone()).healthy();
     const VOICE_CHANNEL: u64 = 300000000000000002;
 
-    // Join: one start fact, and the durable session key travels with it.
     let requests = pipeline
         .collect_at(
             &voice(Some(VOICE_CHANNEL)),
@@ -508,16 +501,12 @@ async fn community_voice_fact_capture_round_trip() {
         "start carries its session key"
     );
 
-    // Leave 330 s later: one measured end with honest duration math.
     let requests = pipeline
         .collect_at(&voice(None), &at(340), MessageEligibility::default())
         .healthy();
     pipeline.drain(requests).await.unwrap();
     assert_eq!(pipeline.drain_facts().await.unwrap(), 1);
 
-    // Redelivered join at the original stamp reuses the same session key, so
-    // the `voice-start:{session_key}` row dedupes to zero inserts (a
-    // same-channel frame without a leave would never reach the sink at all).
     let requests = pipeline
         .collect_at(
             &voice(Some(VOICE_CHANNEL)),
@@ -562,7 +551,6 @@ async fn community_message_fact_capture_round_trip() {
     let pipeline = OrderedLevelingPipeline::new(MemStore::new(), None);
     pipeline.enable_community_facts(db.pool.clone()).healthy();
 
-    // Human message: one fact, and the classifier verdict travels with it.
     let requests = pipeline
         .collect_at(&message(10), &at(10), MessageEligibility::default())
         .healthy();
@@ -578,14 +566,12 @@ async fn community_message_fact_capture_round_trip() {
     assert!(row.1.contains("\"channelClass\""), "channel class travels");
     assert!(!row.1.contains("hello there"), "no message content stored");
 
-    // Duplicate delivery: the same message id dedupes to zero inserts.
     let requests = pipeline
         .collect_at(&message(10), &at(10), MessageEligibility::default())
         .healthy();
     pipeline.drain(requests).await.unwrap();
     assert_eq!(pipeline.drain_facts().await.unwrap(), 0);
 
-    // Bot message: captured as `bot` but queues no award.
     let mut bot = message(11);
     if let Event::MessageCreate(m) = &mut bot {
         m.author.bot = true;
@@ -597,7 +583,6 @@ async fn community_message_fact_capture_round_trip() {
     pipeline.drain(requests).await.unwrap();
     assert_eq!(pipeline.drain_facts().await.unwrap(), 1);
 
-    // DM: dropped in the pipeline, never reaches the sink.
     let mut dm = message(12);
     if let Event::MessageCreate(m) = &mut dm {
         m.guild_id = None;
@@ -623,12 +608,6 @@ async fn community_message_fact_capture_round_trip() {
     db.close().await;
 }
 
-// Foreign-guild zero-rows proof: reply silence alone does not prove that a
-// foreign guild left no persistence behind. These tests drive every leveling
-// entry point (`/rank`, `/leaderboard`, message XP, voice XP) from a guild
-// other than the runtime's configured guild and assert the store stays
-// empty, while an own-guild control proves the same composition still
-// writes. A test that would catch a removed guild fence must see rows here.
 const FOREIGN_GUILD: u64 = 1111111111111111111;
 
 async fn leveling_row_counts(pool: &PgPool, guild: u64) -> (i64, i64) {
@@ -691,8 +670,6 @@ async fn foreign_guild_rank_and_leaderboard_leave_zero_rows_and_no_reply() {
     .await;
     let runtime = runtime(db.pool.clone(), &mock, OnboardingMode::Legacy);
 
-    // Foreign-guild /rank (self and targeted) and /leaderboard, plus a
-    // missing-guild /rank: none is handled, none replies, none writes.
     for (interaction, handler) in [
         (foreign_interaction("rank", false), HandlerId::Rank),
         (foreign_interaction("rank", true), HandlerId::Rank),
@@ -726,8 +703,6 @@ async fn foreign_guild_rank_and_leaderboard_leave_zero_rows_and_no_reply() {
         "foreign-guild interactions leave zero member_levels/xp_awards rows"
     );
 
-    // Own-guild control: the same handlers run and reply, and the read paths
-    // themselves still write nothing.
     assert!(runtime
         .handle_interaction(&interaction("rank", false), HandlerId::Rank)
         .await
@@ -757,7 +732,6 @@ async fn foreign_guild_message_and_voice_xp_leave_zero_rows_own_guild_writes() {
         Some(runtime(db.pool.clone(), &mock, OnboardingMode::Legacy)),
     );
 
-    // Foreign-guild message XP: no award, no rows.
     assert!(pipeline
         .handle_at(&foreign_message(0), &at(0), MessageEligibility::default())
         .await
@@ -769,8 +743,6 @@ async fn foreign_guild_message_and_voice_xp_leave_zero_rows_own_guild_writes() {
         "foreign-guild message leaves zero rows"
     );
 
-    // Foreign-guild voice XP: a full ten-minute session awards nothing and
-    // writes nothing.
     pipeline
         .handle_at(
             &foreign_voice(Some(CHANNEL)),
@@ -795,9 +767,6 @@ async fn foreign_guild_message_and_voice_xp_leave_zero_rows_own_guild_writes() {
         "foreign-guild voice session leaves zero rows"
     );
 
-    // Own-guild control: the same pipeline and runtime do write. One message
-    // (15 XP) and one ten-minute voice session (10 min * 5 XP = 50 XP) land
-    // as one member_levels row and two xp_awards rows.
     let message_awards = pipeline
         .handle_at(&message(1200), &at(1200), MessageEligibility::default())
         .await
@@ -827,8 +796,6 @@ async fn foreign_guild_message_and_voice_xp_leave_zero_rows_own_guild_writes() {
         .unwrap();
     assert_eq!(own_xp, 65);
 
-    // Foreign attempts after the control add nothing and leave the
-    // own-guild row untouched.
     assert!(pipeline
         .handle_at(
             &foreign_message(2000),
@@ -866,15 +833,6 @@ async fn foreign_guild_message_and_voice_xp_leave_zero_rows_own_guild_writes() {
     mock.shutdown().await;
     db.close().await;
 }
-
-// Short-message rule from real gateway metadata: a trimmed message shorter
-// than 8 Unicode scalars with no embed/attachment earns zero while
-// consuming the message cooldown once. These tests drive real
-// `MessageCreate` events through the ordered pipeline into the store, so
-// the rule is proven gateway-to-store, not only in the pure policy. They
-// pin the existing public seams only (pipeline, store rows); the builder
-// chooses how the minimal transient shape is threaded internally. Message
-// bodies must never be persisted or logged to satisfy them.
 
 #[tokio::test]
 #[ignore = "requires a disposable test database"]

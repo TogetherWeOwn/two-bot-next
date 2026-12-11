@@ -33,10 +33,6 @@ fn bare_headers(retry_after: &str) -> http::HeaderMap {
     )])
 }
 
-// --- Shared guard state, observed directly through the public seam the ---
-// --- executor feeds on every response (`observe_bucket` in,           ---
-// --- `admit_route` out).                                               ---
-
 #[tokio::test]
 async fn bare_retry_after_gates_only_its_own_route() {
     let guard = guard();
@@ -49,7 +45,3 @@ async fn bare_retry_after_gates_only_its_own_route() {
         "a bare 429 on one route stalled an unrelated route: {waited:?}"
     );
 }
-
-// --- End to end over the loopback REST double: two executors, one guard. ---
-
-// --- Unchanged paths: these pin behavior that already holds today. ---

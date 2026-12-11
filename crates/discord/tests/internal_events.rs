@@ -781,7 +781,6 @@ mod database {
     use sqlx::{ConnectOptions, PgPool, Row};
     use std::str::FromStr;
 
-    // Same fail-closed effective-options guard as internal_action_store.rs.
     fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
         if url.contains(['?', '#']) {
             return Err("no test URL overrides");

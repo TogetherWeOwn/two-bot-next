@@ -178,9 +178,6 @@ impl DeferredLeveling {
         channel_id: u64,
         shape: two_bot_core::MessageShape,
     ) -> LevelOutcome {
-        // The hook is infallible, so a poisoned buffer latches: report no
-        // threshold crossing here and let the owning collection/drain refuse
-        // with the typed poison error instead of panicking.
         let Ok(mut pending) = self.0.lock() else {
             return LevelOutcome {
                 leveled_up: false,
@@ -196,7 +193,6 @@ impl DeferredLeveling {
             content_length: shape.content_length,
             has_embed_or_attachment: shape.has_embed_or_attachment,
         });
-        // Only the awaited store result can report a threshold crossing.
         LevelOutcome {
             leveled_up: false,
             level: 0,
@@ -211,7 +207,6 @@ impl DeferredLeveling {
         channel_id: u64,
         duration: Option<u64>,
     ) -> LevelOutcome {
-        // Same latch as `push_message`: never panic on a poisoned buffer.
         let Ok(mut pending) = self.0.lock() else {
             return LevelOutcome {
                 leveled_up: false,
@@ -227,7 +222,6 @@ impl DeferredLeveling {
             content_length: None,
             has_embed_or_attachment: false,
         });
-        // Only the awaited store result can report a threshold crossing.
         LevelOutcome {
             leveled_up: false,
             level: 0,
@@ -235,8 +229,6 @@ impl DeferredLeveling {
     }
 
     fn take(&self) -> Result<Vec<AwardRequest>, LevelingRuntimeError> {
-        // Never `into_inner` a poisoned buffer and never report its
-        // untrusted contents as an empty success: refuse typed.
         let mut pending = self
             .0
             .lock()
@@ -346,9 +338,6 @@ impl Drop for DrainRequeue {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        // The mutex guard derefs as one place, so the counters travel out
-        // and back instead of borrowing each queue and its counter in the
-        // same call.
         let mut dropped = (
             state.dropped_pending,
             state.dropped_rules,
@@ -664,9 +653,6 @@ fn voice_classify(
 }
 
 impl FactsSink for DeferredCommunityFacts {
-    // The sink is infallible, so every callback latches on a poisoned
-    // buffer: drop the one fact without panicking and let the owning
-    // collection/drain refuse typed. Nothing here claims accepted work.
     fn record_member_join(&self, fact: MemberJoinFact<'_>) {
         let Ok(mut state) = self.0.lock() else {
             return;
@@ -703,12 +689,6 @@ impl FactsSink for DeferredCommunityFacts {
         if state.pool.is_none() {
             return;
         }
-        // Content-minimized by construction: IDs plus the classifier verdict
-        // plus the channel class plus the measured content-length integer
-        // only, never message content. Bots, webhooks
-        // and staff automation are classified and captured here; the funnel
-        // gate in `on_message` already keeps them out of the XP/activity
-        // counts, so this sink never filters.
         let input = ClassifyInput {
             guild_id: fact.guild_id.to_string(),
             actor_id: fact.member_id.to_string(),
@@ -733,17 +713,10 @@ impl FactsSink for DeferredCommunityFacts {
     }
 
     fn record_voice_started(&self, fact: VoiceStartedFact<'_>) -> Option<String> {
-        // Latch like the other callbacks, and never fabricate a session
-        // key the drain cannot persist: poisoned means `None`.
         let Ok(mut state) = self.0.lock() else {
             return None;
         };
         state.pool.as_ref()?;
-        // Bots are classified and captured here; the funnel gate in
-        // `on_voice_join` already keeps them out of the XP/activity counts,
-        // so this sink never filters. The durable session key is generated
-        // now (guild:member:stamp:channel) so the tracker stores it before
-        // any database write; a redelivered join reuses the key and dedupes.
         let (input, verdict) =
             voice_classify(&state.config, fact.guild_id, fact.member_id, fact.is_bot);
         let (key, write) = voice_started_fact(
@@ -765,10 +738,6 @@ impl FactsSink for DeferredCommunityFacts {
         if state.pool.is_none() {
             return;
         }
-        // End-without-start stays honest: the handler supplies
-        // `started_at: None` / `duration: None` with an `unknown-start`
-        // session key, and `voice_ended_fact` records `startKnown: false`
-        // with nulls — never a fabricated start.
         let (input, verdict) =
             voice_classify(&state.config, fact.guild_id, fact.member_id, fact.is_bot);
         state.pending.push(voice_ended_fact(
@@ -950,8 +919,6 @@ impl LevelingRuntime {
             .ok_or(LevelingRuntimeError::InvalidInteraction)?
             .get()
             .to_string();
-        // Pure validation before the acknowledgement: resolving the rank
-        // target and the leaderboard season touches no store.
         let ephemeral = matches!(handler, HandlerId::Rank);
         let at_ms =
             two_bot_core::parse_iso_millis(at).ok_or(LevelingRuntimeError::InvalidInteraction)?;
@@ -1075,11 +1042,6 @@ impl LevelingRuntime {
                     LEADERBOARD_UNAVAILABLE_REPLY
                 };
                 two_bot_core::interaction_scope::record_failure("store_unavailable");
-                // Best-effort completion: attempt the edit, then report the
-                // store failure regardless. The store error is the root cause
-                // the caller must log; a simultaneous edit failure must not
-                // hide it (same precedence as the channel slice's
-                // Persistence-over-Edit return).
                 let _edit = self
                     .executor
                     .edit_interaction_response_with_blocked_retry(
@@ -1123,8 +1085,6 @@ impl<S: FunnelStore> OrderedLevelingPipeline<S> {
             NoInvites,
             classifier.clone(),
         );
-        // The live wrapper fails closed: no lengths are measured until the
-        // gateway runtime declares its `MESSAGE_CONTENT` subscription.
         pipeline.set_message_content_delivered(false);
         Self {
             pipeline,
@@ -1155,8 +1115,6 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
             classifier.clone(),
             snapshots,
         );
-        // Fail closed like `new`: the gateway runtime declares the real
-        // `MESSAGE_CONTENT` subscription before its shard runs.
         pipeline.set_message_content_delivered(false);
         Self {
             pipeline,
@@ -1195,8 +1153,6 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
             snapshots,
             cache,
         );
-        // Fail closed like `new`: the gateway runtime declares the real
-        // `MESSAGE_CONTENT` subscription before its shard runs.
         pipeline.set_message_content_delivered(false);
         Self {
             pipeline,
@@ -1219,9 +1175,6 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
     /// A poisoned facts buffer refuses typed and the classifier keeps its
     /// previous config, so the two still agree.
     pub fn enable_community_facts(&self, pool: PgPool) -> Result<(), CommunityFactsError> {
-        // One config load seeds both the facts sink and the channel
-        // classifier, so classification at record time and the stamped
-        // channel class always read the same sets.
         let config = ClassifierConfig::from_env();
         self.facts.enable_with_config(pool, config.clone())?;
         self.classifier.refresh(config);

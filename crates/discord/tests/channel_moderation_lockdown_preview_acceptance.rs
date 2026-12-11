@@ -152,7 +152,6 @@ async fn preview_validation_refusals_cost_no_reads_and_no_rows() {
     let db = Database::open().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let runtime = runtime(&db, &mock);
-    // Missing reason, wrong-only option, and an extra option beside reason.
     for (id, options) in [
         (102, json!([])),
         (103, json!([{"name": "count", "type": 4, "value": 5}])),
@@ -187,7 +186,6 @@ async fn preview_refuses_non_staff_wrong_guild_and_disabled_without_effects() {
     let db = Database::open().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let runtime = runtime(&db, &mock);
-    // Nobody (0) and ManageMessages-only staff: preview needs ManageChannels.
     for (id, permissions) in [(105, 0), (106, MANAGE_MESSAGES_ONLY)] {
         let request = interaction(id, reason_options(), permissions);
         let reply = handled(
@@ -218,7 +216,6 @@ async fn preview_refuses_non_staff_wrong_guild_and_disabled_without_effects() {
 #[tokio::test]
 async fn preview_read_failure_writes_no_audit_row() {
     let db = Database::open().await;
-    // Channel GET fails: no roles read, no audit row, retry guidance.
     let mock = MockRest::start(
         vec![ScriptedResponse::status(503)],
         ScriptedResponse::status(500),
@@ -281,9 +278,6 @@ async fn preview_redelivered_interaction_refuses_without_second_row() {
     );
     assert_eq!(reply.outcome, "lockdown_preview");
     assert_eq!(db.audit_count().await, 1);
-    // Same interaction id redelivered: same reads, zero new audit rows, and
-    // the failed replacement unwinds its own entry while restoring the
-    // first attempt's entry, so its Confirm survives the redelivery.
     let second = interaction(111, reason_options(), MANAGE_CHANNELS);
     let reply = handled(
         runtime.execute(&router, &second).await.unwrap(),
@@ -292,10 +286,6 @@ async fn preview_redelivered_interaction_refuses_without_second_row() {
     assert_eq!(reply.outcome, "refused");
     assert!(reply.digest32.is_none(), "redelivery renders nothing");
     assert_eq!(db.audit_count().await, 1, "redelivery writes no second row");
-    // A newer preview between the arming and the redelivery survives the
-    // redelivery's unwind: the redelivery restores the entry it displaced,
-    // so the newer Confirm keeps working; the store itself stays clean and
-    // arms the next preview.
     let newer = interaction(112, reason_options(), MANAGE_CHANNELS);
     let reply = handled(
         runtime.execute(&router, &newer).await.unwrap(),

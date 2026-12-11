@@ -125,8 +125,6 @@ async fn discord(publication_fails: bool) -> MockRest {
             } else {
                 let sent: Vec<Value> =
                     serde_json::from_slice(&request.body).expect("registry JSON");
-                // A bulk-overwrite receipt must have one valid command per item.
-                // Registry assertions below independently inspect the sent definitions.
                 ScriptedResponse::json(
                     200,
                     Value::Array(

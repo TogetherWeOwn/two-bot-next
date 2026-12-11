@@ -28,8 +28,6 @@ const OWNER: &str = "3333";
 const OLD: &str = "2000-01-01T00:00:00.000Z";
 const FUTURE: &str = "2199-01-01T00:00:00.000Z";
 
-// Baseline-only adapter: an inherent implementation wins method resolution.
-// Never simulate lifecycle changes in this compatibility seam.
 trait MissingLifecycleSweep {
     async fn sweep_lifecycle(
         &self,

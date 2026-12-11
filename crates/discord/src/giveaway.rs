@@ -113,16 +113,12 @@ enum DrawError {
     Data,
 }
 
-// Commands and the supervised ticker share one edit order in the single
-// always-on container.
 static EFFECTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug)]
 pub struct GiveawayRuntime {
     pool: PgPool,
     executor: ActionExecutor,
-    // Serialize count edits with entry/cancel, including the refresh supervisor.
-    // No spawned waiters: the existing command admission lane bounds callers.
     budgets: Mutex<HashMap<String, (Instant, u32)>>,
 }
 
@@ -151,8 +147,6 @@ impl GiveawayRuntime {
         let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
             return Ok(INVALID.into());
         };
-        // One strict decode before any store read, budget, audit, draw or
-        // Discord work; a refusal is a private reply with no other effect.
         let command = match options::decode(&data.options) {
             Ok(command) => command,
             Err(refusal) => return Ok(refusal.text()),
@@ -256,8 +250,6 @@ impl GiveawayRuntime {
         let Some(row) = store::get_giveaway(&self.pool, guild, id).await? else {
             return Ok(missing.into());
         };
-        // Resolve visibility from the saved scope, before any supplemental read.
-        // Neither Manage Guild nor a guessed ID grants cross-channel inspection.
         if row.guild_id != guild || row.channel_id != channel {
             return Ok(missing.into());
         }
@@ -279,8 +271,6 @@ impl GiveawayRuntime {
             return Ok(INVALID.into());
         }
         let now = OffsetDateTime::now_utc();
-        // The interaction id is an opaque correlation id, not an authorization
-        // capability. It makes a retried create fail closed before Discord I/O.
         let id = interaction.id.get().to_string();
         let input = NewGiveaway {
             guild_id: guild.into(),
@@ -305,9 +295,6 @@ impl GiveawayRuntime {
                 if matches!(store::attach_message(&self.pool, guild, &id, &message).await, Ok(true)) {
                     return Ok(format!("Giveaway `{id}` created."));
                 }
-                // A confirmed POST with a failed attach must not leave an
-                // enabled orphan. Govern exactly one DELETE of the known id;
-                // redelivery resolves exists-before-POST, so this never rePOSTs.
                 if self
                     .executor
                     .delete_message(
@@ -348,9 +335,6 @@ impl GiveawayRuntime {
             Ok(report) if report.kind == DrawKind::Raced => Ok("Giveaway drawn.".into()),
             Ok(report) if report.announced => Ok("Giveaway drawn.".into()),
             Ok(_) => {
-                // Either the announcement failed (the tick retries) or the row
-                // moved on while claimed (a cancel won the race): re-read so
-                // the reply names the actual state.
                 let status = store::get_giveaway(&self.pool, guild, id)
                     .await
                     .ok()
@@ -430,8 +414,6 @@ impl GiveawayRuntime {
                 let keep = giveaway::single_reroll_keep(&eligible, &latest_winners, target);
                 let pool = giveaway::single_reroll_pool(&eligible, &keep);
                 let replacement = giveaway::draw(&pool, &seed, 1);
-                // The round stores the whole next winner set, so kept winners
-                // survive and stay targetable by the next reroll.
                 (
                     giveaway::single_reroll_winners(&latest_winners, target, &replacement),
                     giveaway::reroll_kind_single(target),
@@ -518,8 +500,6 @@ impl GiveawayRuntime {
         if created_ms > now_ms {
             return Ok("Giveaway account age could not be verified.".into());
         }
-        // Missing or future membership evidence counts as zero days: a set age
-        // gate then refuses via adjudication, while an open gate passes.
         let guild_age_days = member
             .joined_at
             .filter(|at| at.as_secs() <= now.unix_timestamp())
@@ -654,9 +634,6 @@ impl GiveawayRuntime {
                 );
                 continue;
             };
-            // Idempotent heal: a crash between draw and audit left the row
-            // without its audit, and the deterministic id makes the rewrite
-            // a no-op instead of a conflict.
             if heal_draw_audit(&self.pool, guild, &row.id, latest, now)
                 .await
                 .is_err()
@@ -710,8 +687,6 @@ impl GiveawayRuntime {
             }
         };
         if let Some(latest) = draws.last() {
-            // Crash recovery: the draw row exists but the flip or the announce
-            // never landed. Complete the flip, heal the audit, announce.
             if !store::mark_drawn(
                 &self.pool,
                 &row.guild_id,
@@ -721,8 +696,6 @@ impl GiveawayRuntime {
             )
             .await?
             {
-                // The row moved on (cancelled, or a racing worker finished):
-                // stay silent instead of announcing a stale draw.
                 return Ok(settled(DrawKind::Skipped, false, false));
             }
             let now = OffsetDateTime::now_utc();
@@ -730,8 +703,6 @@ impl GiveawayRuntime {
                 .await
                 .is_err()
             {
-                // Never announce past a missing audit: the row stays
-                // unannounced, so the sweep retries both from the stored row.
                 return Ok(settled(DrawKind::Skipped, false, true));
             }
             let announced = self.announce(row, latest).await;
@@ -806,8 +777,6 @@ impl GiveawayRuntime {
                 return Err(DrawError::Database(error));
             }
         };
-        // Audit before announce: a crash here leaves announced_at NULL, so the
-        // next tick heals the audit and announces from the stored row.
         if let Err(error) =
             store::audit_draw(&self.pool, &row.guild_id, &row.id, draw.draw_no, actor, now).await
         {
@@ -871,8 +840,6 @@ impl GiveawayRuntime {
         user_id: &str,
         now: OffsetDateTime,
     ) -> Result<Option<MemberEvidence>, String> {
-        // Checked read: only 403/404 mean absent. A 429/5xx/unreadable answer
-        // is an error, so an outage aborts the draw instead of shrinking it.
         let member = self
             .executor
             .get_json_checked(&format!("/guilds/{guild}/members/{user_id}"))
@@ -892,8 +859,6 @@ impl GiveawayRuntime {
                     .collect()
             })
             .unwrap_or_default();
-        // Missing or unreadable membership timing counts as zero days: a set
-        // age gate then excludes via adjudication, while an open gate passes.
         let guild_age_days = member
             .get("joined_at")
             .and_then(serde_json::Value::as_str)
@@ -928,11 +893,6 @@ impl GiveawayRuntime {
         };
         let mut shown = row.clone();
         shown.status = "drawn".to_owned();
-        // The message edit is cosmetic: a row whose message never confirmed
-        // (`pending`) has nothing to edit, and a definitive refusal (deleted
-        // message, lost access) can never succeed on retry. Neither may hold
-        // the winners post hostage. Transient failures still retry the tick,
-        // keeping edit-before-post order whenever the message exists.
         if row.message_id != "pending" {
             match self
                 .executor
@@ -1249,7 +1209,6 @@ fn requirements_summary(row: &GiveawayRow) -> String {
     };
     let mut parts = Vec::new();
     if !requirements.roles.is_empty() {
-        // Role ids shown before the bounded overflow marker.
         const SHOWN_ROLES: usize = 10;
         let mut roles = requirements
             .roles
@@ -1398,7 +1357,6 @@ mod tests {
                 assert!(!rendered.contains("Everyone"));
             }
         }
-        // Boundary: ten years exactly still parses and renders as a rule.
         let row = saved_row(
             "Saved reward",
             serde_json::json!({"min_account_age_days": 3650}),

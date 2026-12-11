@@ -39,8 +39,6 @@ const PRIZE: &str = "private-prize-body-must-not-appear";
 const NONCE: &str = "private-draw-nonce-must-not-appear";
 const CLAIM: &str = "private-claim-capability-must-not-appear";
 const FAILURE: &str = "Giveaway unavailable; try again later.";
-// Keep unrelated cases from occupying the runtime effects mutex while a lock
-// witness waits. This does not serialize the independent workers within a case.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn at(seconds: i64) -> OffsetDateTime {
@@ -572,9 +570,6 @@ async fn control_live_draw_claim_refuses_pause_without_a_success_fact() {
     assert!(audit.is_empty());
 }
 
-// Runtime commands share an effects mutex. These witnesses deliberately hold a
-// database lock in an independent actor, so process-local serialization cannot
-// hide a read-before-lock/lost-update bug in the store.
 async fn locked_transition(action: &str) {
     let _serial = SERIAL.lock().await;
     let Some(db) = fixture().await else { return };

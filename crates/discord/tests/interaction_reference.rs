@@ -61,7 +61,6 @@ async fn router_followups_and_embed_edits_are_sanitized_and_decorated() {
         exec.edit_interaction_response_embed_with_blocked_retry(5555, token, &embed)
             .await
             .unwrap();
-        // A component edit may rewrite a live deferred-update message.
         exec.edit_interaction_response_with_components(5555, token, "Board", &[])
             .await
             .unwrap();

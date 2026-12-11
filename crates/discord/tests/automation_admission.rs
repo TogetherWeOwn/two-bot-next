@@ -104,7 +104,6 @@ async fn signup_burst_has_no_audit_or_refresh_and_leave_close_and_retry_remain_u
         ScriptedResponse::json(200, json!({"id": "5000"}))
     })
     .await;
-    // A resumed runtime has no bot identity. Signup must not perform GET /users/@me.
     let rt = InteractionRuntime::new(
         gates(2222),
         db.pool().clone(),
@@ -143,7 +142,6 @@ async fn signup_burst_has_no_audit_or_refresh_and_leave_close_and_retry_remain_u
         "tank"
     );
 
-    // Independent actors and leave recovery are not throttled.
     rt.handle(&select(1101, 3334, &post.id, "dps"))
         .await
         .unwrap();
@@ -159,8 +157,6 @@ async fn signup_burst_has_no_audit_or_refresh_and_leave_close_and_retry_remain_u
     assert_eq!(mock.requests().len(), before + 1, "no second completion");
     assert_eq!(channel_writes(&mock), refreshes, "no service execution");
 
-    // Direct service replay, also across runtime recreation, reuses the audit.
-    // It is distinct from routed replay rejected at Discord's acknowledgement.
     let service = LfgInteractions::new(db.pool().clone());
     let reply = service
         .execute(
@@ -201,7 +197,6 @@ async fn signup_burst_has_no_audit_or_refresh_and_leave_close_and_retry_remain_u
         2
     );
 
-    // Close is a privileged slash route, independent of the signup window.
     let close: Interaction = serde_json::from_value(json!({
         "id": "1104", "application_id": "1111", "type": 2, "guild_id": "2222", "channel": {"id": "4444", "type": 0},
         "member": {"user": {"id": "3333", "username": "member", "discriminator": "0", "avatar": null},
@@ -220,7 +215,6 @@ async fn signup_burst_has_no_audit_or_refresh_and_leave_close_and_retry_remain_u
         lfg::LfgStatus::Closed
     );
 
-    // Refusal still succeeds when the pool is closed, before connection admission.
     let before = channel_writes(&mock);
     db.pool().close().await;
     rt.handle(&select(1105, 3333, &post.id, "tank"))

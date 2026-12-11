@@ -1,5 +1,3 @@
-// Register integration suites here so Cargo links them into one harness.
-// Pass a suites::<module>:: filter to libtest to select a suite.
 mod backfill_ratelimit;
 mod channel_classification_acceptance;
 mod channel_moderation_preview_inspect_acceptance;

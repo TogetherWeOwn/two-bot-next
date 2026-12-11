@@ -98,8 +98,6 @@ fn runtime(pool: sqlx::PgPool, mock: &MockRest, enabled: bool) -> InteractionRun
 
 #[tokio::test]
 async fn unknown_bot_identity_never_proves_acceptance() {
-    // A resumed boot without tickets may not know the bot user yet: recovery
-    // must stay uncertain rather than read history against a guessed author.
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!([]))).await;
     let executor =
         ActionExecutor::with_proxy("lfg-test-token".into(), Some(mock.origin())).expect("executor");
@@ -154,8 +152,6 @@ struct TestDb {
 }
 impl TestDb {
     async fn new() -> Self {
-        // Fixed agent test endpoint or this job's disposable CI service only.
-        // Never read application URLs, secret env vars, or inherited credentials.
         let url = if std::env::var("TWO_LFG_TESTDB_CI").as_deref() == Ok("1") {
             "postgres://agent_test@127.0.0.1:5432/agent_test"
         } else {
@@ -166,7 +162,6 @@ impl TestDb {
             "lfg_runtime_{}",
             time::OffsetDateTime::now_utc().unix_timestamp_nanos()
         );
-        // Audited identifier: constant prefix + timestamp digits; no external input.
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
@@ -505,8 +500,6 @@ async fn router_recovers_ambiguous_post_by_own_nonce_without_duplicate_send() {
 #[ignore = "needs agent-testdb or the CI service container"]
 async fn router_cleans_failed_posts_but_preserves_unreadable_acceptance() {
     let db = TestDb::new().await;
-    // A definite rejection and an ambiguous failure with readable empty history
-    // clean up. A denied or malformed history response is never proof of absence.
     let cases = [
         (7401, ScriptedResponse::status(400), None, false),
         (
@@ -794,11 +787,6 @@ fn channel_requests_any(mock: &MockRest) -> usize {
 #[tokio::test]
 #[ignore = "needs agent-testdb or the CI service container"]
 async fn router_refuses_invalid_close_ids_without_store_or_channel_mutation() {
-    // S3: the /lfg-close interaction-edge guard (lfg_interactions.rs:153-164)
-    // refuses empty and over-128-UTF-16-unit ids before admission, SQL, audit
-    // or channel work. This sends the matrix through the actual router
-    // (InteractionRuntime::handle), not the pure resolver, so deleting the
-    // handler bound lets the stored 129-char post close and the test fails.
     const REFUSAL: &str = "LFG id must be between 1 and 128 characters.";
     const MISSING_ROW: &str = "LFG was already closed or missing.";
     const MISSING_OPTION: &str = "Missing id option.";
@@ -806,9 +794,6 @@ async fn router_refuses_invalid_close_ids_without_store_or_channel_mutation() {
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "5900"}))).await;
     let rt = runtime(db.pool.clone(), &mock, true);
 
-    // One ordinary post plus exact-boundary posts that must stay closable, plus
-    // a stored 129-char post that the guard must leave open. Seeded directly
-    // so the refusal matrix has durable rows to preserve.
     let main_post = lfg::LfgPost {
         id: "lfg-7801".into(),
         guild_id: GUILD.into(),
@@ -822,7 +807,7 @@ async fn router_refuses_invalid_close_ids_without_store_or_channel_mutation() {
         closed_at: None,
     };
     let ascii128 = "a".repeat(128);
-    let emoji64 = "😀".repeat(64); // 64 chars, 128 UTF-16 units (surrogate pairs count 2).
+    let emoji64 = "😀".repeat(64);
     let stored129 = "z".repeat(129);
     for id in [&main_post.id, &ascii128, &emoji64, &stored129] {
         let post = lfg::LfgPost {
@@ -860,10 +845,6 @@ async fn router_refuses_invalid_close_ids_without_store_or_channel_mutation() {
         .unwrap();
     assert_eq!(main_signups.len(), 1);
 
-    // Refusal matrix: empty, ASCII overlong, multibyte overlong (UTF-16, not
-    // chars or bytes), hostile mention tail, and the stored 129-char row.
-    // The 65-emoji case is 65 chars but 130 UTF-16 units, so a char-counting
-    // bound would wrongly admit it.
     let emoji65 = "😀".repeat(65);
     assert_eq!(emoji65.encode_utf16().count(), 130);
     let long_129 = "é".repeat(129);
@@ -889,17 +870,14 @@ async fn router_refuses_invalid_close_ids_without_store_or_channel_mutation() {
             .unwrap());
         next_id += 1;
         assert_eq!(last_reply(&mock), REFUSAL);
-        // Fixed literal: no echo of the hostile tail, mention-safe, bounded.
         let requests = mock.requests();
         let reply = body(requests.last().expect("refusal edit"));
         assert_eq!(reply["content"].as_str().unwrap(), REFUSAL);
         assert!(!reply["content"].as_str().unwrap().contains("@everyone"));
         assert_eq!(reply["allowed_mentions"]["parse"], json!([]));
         assert!(REFUSAL.encode_utf16().count() <= lfg::MAX_MESSAGE_CHARS);
-        // Exactly the deferred ack plus the ephemeral edit; no channel work.
         assert_eq!(requests.len() - requests_before, 2);
         assert_eq!(channel_requests_any(&mock) - channels_before, 0);
-        // Sessions, signups, roles and audit rows all unchanged.
         assert_eq!(store_counts(&db.pool).await, baseline);
         assert_eq!(
             store::list_lfg_signups(&db.pool, &main_post.id)
@@ -909,8 +887,6 @@ async fn router_refuses_invalid_close_ids_without_store_or_channel_mutation() {
             1
         );
     }
-    // The stored overlong row proves the handler bound: without it the router
-    // would have closed this post instead of refusing.
     assert_eq!(
         store::get_lfg(&db.pool, GUILD, &stored129)
             .await
@@ -920,8 +896,6 @@ async fn router_refuses_invalid_close_ids_without_store_or_channel_mutation() {
         lfg::LfgStatus::Open
     );
 
-    // Missing-option control: no id option at all. Same no-mutation shape with
-    // its own missing-option text.
     let requests_before = mock.requests().len();
     assert!(rt
         .handle(&close_without_id(next_id, PERM_MANAGE_EVENTS))
@@ -932,10 +906,6 @@ async fn router_refuses_invalid_close_ids_without_store_or_channel_mutation() {
     assert_eq!(mock.requests().len() - requests_before, 2);
     assert_eq!(store_counts(&db.pool).await, baseline);
 
-    // Guard-pass controls: 100 e-acutes are 100 UTF-16 units but 200 bytes, so
-    // a byte-counting bound would wrongly refuse them. They reach the store and
-    // report the existing missing-row outcome with one audit row, like any
-    // unknown id. Whitespace-only keeps that same missing-row behavior.
     let byte_control = "é".repeat(100);
     assert_eq!(byte_control.encode_utf16().count(), 100);
     assert_eq!(byte_control.len(), 200);
@@ -955,14 +925,11 @@ async fn router_refuses_invalid_close_ids_without_store_or_channel_mutation() {
         assert_eq!(last_reply(&mock), expected);
         assert_eq!(mock.requests().len() - requests_before, 2);
         assert_eq!(channel_requests_any(&mock) - channels_before, 0);
-        // No session/signup/role change; exactly one missing-row audit row.
         let after = store_counts(&db.pool).await;
         assert_eq!((after.0, after.1, after.2), (posts, roles, signups));
         assert_eq!(after.3, audits + 1);
     }
 
-    // Exact-boundary valid controls: 128 ASCII units and 64 emoji (128 units)
-    // close successfully, proving the bound is > 128, not >= 128, in UTF-16.
     for post_id in [&ascii128, &emoji64] {
         let (_, _, _, audits) = store_counts(&db.pool).await;
         assert!(rt
@@ -979,7 +946,6 @@ async fn router_refuses_invalid_close_ids_without_store_or_channel_mutation() {
                 .status,
             lfg::LfgStatus::Closed
         );
-        // Closing flips status without dropping signups; one close audit row.
         assert_eq!(
             store::list_lfg_signups(&db.pool, post_id)
                 .await
@@ -991,8 +957,6 @@ async fn router_refuses_invalid_close_ids_without_store_or_channel_mutation() {
         assert_eq!(after_audits, audits + 1);
     }
 
-    // Valid close lifecycle stays green: the ordinary post closes, then a
-    // second close reports the missing-row outcome.
     assert!(rt
         .handle(&close(next_id, &main_post.id, PERM_MANAGE_EVENTS))
         .await
@@ -1021,18 +985,6 @@ async fn router_refuses_invalid_close_ids_without_store_or_channel_mutation() {
     drop(rt);
     db.cleanup().await;
 }
-
-// ── Saved-state outcomes when audit or message refresh fails ────────────────
-// Standalone acceptance for the documented non-atomic boundary: store
-// mutations commit through the pool before the separate announcement audit,
-// and the audit is not atomic with the mutation. A rejected audit reports
-// the applied outcome and audit loss with no refresh; a failed refresh keeps
-// the saved mutation and says so. Direct-service replay of an audited signup
-// reuses the saved outcome without duplicating signup/audit rows or
-// resurrecting a member who left. (Routed gateway redelivery is not claimed
-// here: it still requires a valid initial acknowledgement, which Discord
-// rejects with 40060 once answered.) Tests-only: no production behavior,
-// copy, or recovery policy changes.
 
 /// One open post with a posted message id, so executions take the refresh path.
 async fn open_post_with_message(pool: &sqlx::PgPool, post_id: &str, message_id: &str) {
@@ -1098,7 +1050,6 @@ async fn rejected_signup_audit_reports_saved_join_and_audit_loss_without_refresh
     reject_lfg_audits(&db.pool).await;
     assert!(rt.handle(&select(8101, post, 3333, "tank")).await.unwrap());
     allow_lfg_audits(&db.pool).await;
-    // Report the applied join without pretending the separate audit succeeded.
     assert_eq!(
         last_reply(&mock),
         "LFG joined. Audit could not be recorded; check the saved state before retrying."
@@ -1107,7 +1058,6 @@ async fn rejected_signup_audit_reports_saved_join_and_audit_loss_without_refresh
         body(mock.requests().last().unwrap())["allowed_mentions"]["parse"],
         json!([])
     );
-    // An independent pool sees the saved signup and the missing audit.
     let fresh = db.fresh_pool().await;
     let signups = store::list_lfg_signups(&fresh, post).await.unwrap();
     assert_eq!(signups.len(), 1);
@@ -1121,7 +1071,6 @@ async fn rejected_signup_audit_reports_saved_join_and_audit_loss_without_refresh
             .unwrap();
     assert_eq!(audits, 0);
     fresh.close().await;
-    // No refresh follows the failed audit: nothing touches the channel.
     assert_eq!(channel_requests(&mock, "PATCH"), 0);
     assert_eq!(channel_requests(&mock, "POST"), 0);
     mock.shutdown().await;
@@ -1165,7 +1114,6 @@ async fn rejected_close_audit_reports_saved_closure_and_audit_loss_without_refre
         body(mock.requests().last().unwrap())["allowed_mentions"]["parse"],
         json!([])
     );
-    // The durable closure remains, verified through an independent pool.
     let fresh = db.fresh_pool().await;
     let stored = store::get_lfg(&fresh, GUILD, post).await.unwrap().unwrap();
     assert_eq!(stored.status, lfg::LfgStatus::Closed);
@@ -1191,8 +1139,6 @@ async fn failed_refresh_patch_keeps_saved_signup_and_audit_with_warning_and_no_p
     let db = TestDb::new().await;
     let post = "lfg-8301";
     open_post_with_message(&db.pool, post, "5000").await;
-    // Deferred callback succeeds, the refresh PATCH fails, the final webhook
-    // edit (default) succeeds.
     let mock = MockRest::start(
         vec![ScriptedResponse::status(204), ScriptedResponse::status(500)],
         ScriptedResponse::json(200, json!({"id": "5900"})),
@@ -1200,12 +1146,10 @@ async fn failed_refresh_patch_keeps_saved_signup_and_audit_with_warning_and_no_p
     .await;
     let rt = runtime(db.pool.clone(), &mock, true);
     assert!(rt.handle(&select(8301, post, 3333, "tank")).await.unwrap());
-    // The existing saved-state warning is returned unchanged.
     assert_eq!(
         last_reply(&mock),
         "LFG joined. Message refresh failed; the saved result above still applies."
     );
-    // Saved signup plus exactly one audit, visible from an independent pool.
     let fresh = db.fresh_pool().await;
     let signups = store::list_lfg_signups(&fresh, post).await.unwrap();
     assert_eq!(signups.len(), 1);
@@ -1218,7 +1162,6 @@ async fn failed_refresh_patch_keeps_saved_signup_and_audit_with_warning_and_no_p
             .unwrap();
     assert_eq!(audits, vec![("lfg.signup".to_owned(), "joined".to_owned())]);
     fresh.close().await;
-    // Exactly the one failed refresh PATCH; no replacement message POST.
     assert_eq!(channel_requests(&mock, "PATCH"), 1);
     assert_eq!(channel_requests(&mock, "POST"), 0);
     mock.shutdown().await;
@@ -1232,10 +1175,6 @@ async fn direct_replay_retries_refresh_without_duplicating_signup_audit_or_resur
     let db = TestDb::new().await;
     let post = "lfg-8401";
     open_post_with_message(&db.pool, post, "5000").await;
-    // Callback defers accept 204 or a 200 JSON receipt; the refresh PATCH
-    // needs only a 200 status; the follow-up webhook edit needs a 200 JSON
-    // receipt with an id. One scripted 204 plus the JSON default covers all
-    // six routed calls (callback, refresh, webhook edit per handle).
     let mock = MockRest::start(
         vec![ScriptedResponse::status(204)],
         ScriptedResponse::json(200, json!({"id": "5900"})),
@@ -1255,9 +1194,6 @@ async fn direct_replay_retries_refresh_without_duplicating_signup_audit_or_resur
         .is_empty());
     mock.shutdown().await;
     drop(rt);
-    // Recreated pool, executor double and service: the replay is a
-    // direct-service retry of the same audited interaction, not gateway
-    // redelivery (which still needs a valid initial acknowledgement).
     let fresh = db.fresh_pool().await;
     let replay_mock = MockRest::start(
         vec![ScriptedResponse::status(200)],
@@ -1282,7 +1218,6 @@ async fn direct_replay_retries_refresh_without_duplicating_signup_audit_or_resur
         .await
         .unwrap();
     assert_eq!(replayed, "LFG joined.");
-    // No duplicated signup or audit, and the member who left stays gone.
     assert!(store::list_lfg_signups(&fresh, post)
         .await
         .unwrap()
@@ -1295,7 +1230,6 @@ async fn direct_replay_retries_refresh_without_duplicating_signup_audit_or_resur
             .unwrap();
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0].0, "joined");
-    // The replay retried exactly the refresh, posting nothing new.
     assert_eq!(channel_requests(&replay_mock, "PATCH"), 1);
     assert_eq!(channel_requests(&replay_mock, "POST"), 0);
     replay_mock.shutdown().await;
@@ -1306,8 +1240,6 @@ async fn direct_replay_retries_refresh_without_duplicating_signup_audit_or_resur
 #[path = "support/lfg_preview_acceptance.rs"]
 mod preview_acceptance;
 
-// Real PostgreSQL counterparts to the offline acceptance suite. New cases use
-// the guarded disposable-database fixture and run in the normal db test lane.
 async fn durable_select_db() -> two_bot_testsupport::TestDatabase {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("test bootstrap required");
     two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
@@ -1348,8 +1280,6 @@ fn leave_action(post: &str) -> lfg::LfgSelectAction {
     }
 }
 
-// Compare complete rows, not just counts: a replay must not switch a role,
-// rewrite joined_at, close a post, or overwrite the original audit identity.
 async fn select_snapshot(pool: &sqlx::PgPool) -> Value {
     sqlx::query_scalar(
         "SELECT jsonb_build_object(
@@ -1388,7 +1318,6 @@ async fn refuse_divergent_select(
         }
     }
     if leaving {
-        // A different actor/target would have a real membership to remove.
         store::signup_lfg(
             db.pool(),
             GUILD,
@@ -1422,7 +1351,6 @@ async fn refuse_divergent_select(
     drop(service);
     mock.shutdown().await;
 
-    // A new service AND independent pool exclude cooldown/process-local state.
     let fresh = db.independent_pool().await.unwrap();
     let before = select_snapshot(&fresh).await;
     assert_eq!(before["audits"].as_array().unwrap().len(), 1);
@@ -1539,8 +1467,6 @@ durable_select_divergence!(
 async fn durable_select_legacy_null_reason_cannot_prove_request_identity() {
     let db = durable_select_db().await;
     replay_post(db.pool(), "replay-a", GUILD).await;
-    // Historical rows lack the role/action binding; matching the other fields
-    // and a prior joined outcome is not proof this request is identical.
     sqlx::query("INSERT INTO announcements_audit_log
         (id, guild_id, actor_id, action, target_key, outcome, reason, created_at)
         VALUES ('lfg:signup:8701', $1, '3333', 'lfg.signup', 'replay-a', 'joined', NULL, '2026-09-30T00:01:00Z')")
@@ -1656,12 +1582,9 @@ async fn durable_select_concurrent_different_posts_serialize_before_the_first_au
             )
             .await
     });
-    // Observe a real PostgreSQL waiter, not a wall-clock guess or a local
-    // semaphore: services, pools and REST executors are independent.
     let second_waiting = wait_for_select_lock(&observer, "advisory").await;
     let while_waiting = select_snapshot(&observer).await;
     let premature_requests = mock.requests();
-    // Always release the test-owned lock before assertions or joining workers.
     audit_gate.commit().await.unwrap();
     let first_result = first.await.unwrap();
     let second_result = second.await.unwrap();

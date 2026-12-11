@@ -99,7 +99,6 @@ fn assert_live_pass_intact(router: &InteractionRouter) {
 
 #[test]
 fn row8_ban_denied_paths_refuse_read_only() {
-    // Run-record row 8, probe A: member without Ban Members, gates on.
     let router = InteractionRouter::new(gates_with(true, true));
     let refusal = RouterRefusal::ModerationPermission(ModerationAction::Ban);
     let outcome = slash_outcome(&router, "ban", Some(0));
@@ -111,8 +110,6 @@ fn row8_ban_denied_paths_refuse_read_only() {
     assert_immediate_read_only_refusal(&outcome, refusal);
     assert_live_pass_intact(&router);
 
-    // Run-record row 8, probe B: moderation gate off. The gate check runs
-    // before permissions, so even a fully-privileged member is refused.
     let gated_off = InteractionRouter::new(gates_with(true, false));
     let outcome = slash_outcome(&gated_off, "ban", Some(u64::MAX));
     assert_eq!(

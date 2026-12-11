@@ -88,9 +88,6 @@ impl EventActionError {
             );
         }
         let (code, reason) = match self {
-            // Local guard refusals never reached the wire: a dead token is an
-            // outage, any other refusal is a retryable local pause. Neither is
-            // a Discord rejection.
             Self::Discord(DiscordError::Guard(GuardError::TokenInvalid)) => {
                 (ErrorCode::DiscordUnavailable, "discord_guard_refused")
             }
@@ -239,13 +236,9 @@ impl ActionExecutor {
         let request = request
             .build()
             .map_err(|error| DiscordError::Rejected(format!("build: {error}")))?;
-        // Legacy cancel does not swallow 404 or an already-cancelled 400.
-        // Idempotency is durable replay of the original claim, not a new PATCH.
         let mut response = self.call_once_raw(request, &[200, 201]).await?;
         let body: Value = serde_json::from_slice(&response.body)
             .map_err(|_| EventActionError::InvalidResponse)?;
-        // Bind every response to the requested guild and, when known, event
-        // before normalizing or completing a mutation's retained permit.
         let id = canonical_snowflake(&body["id"]).ok_or(EventActionError::InvalidResponse)?;
         if canonical_snowflake(&body["guild_id"]) != Some(guild_id)
             || expected_id.is_some_and(|expected| expected != id)
@@ -278,16 +271,7 @@ impl ActionExecutor {
         if matches!(call, EventCall::Cancel { .. }) && event.status != EventStatus::Cancelled {
             return Err(EventActionError::InvalidResponse);
         }
-        // The accepted outcome and required receipt are validated, so the
-        // mutation boundary now owns consuming completion. Reads already
-        // auto-completed in the transport; an invalid identity above drops
-        // the retained permit and keeps the token-wide lane held (fail
-        // closed) instead of authorizing a replay onto another resource.
         response.complete().await;
-        // Stamp the mirror write after Discord returned, not at the call
-        // site: the row's `updated_at` participates in last-observed-wins
-        // against the poller, so a mutation that took 400 ms must win over a
-        // snapshot whose GET was served from the pre-mutation row.
         let observed_at = stamp();
         mirror
             .upsert(guild_id, &observed_at, &event)

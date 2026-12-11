@@ -172,8 +172,6 @@ impl ActionExecutor {
         serde_json::from_slice(&response.body).map_err(|_| SelfRoleRestError::Snapshot)
     }
 
-    // Share acquisition across decoder types, but retain the reservation in the
-    // caller until decoding finishes and the response has been dropped.
     #[inline(never)]
     async fn self_role_read_response(
         &self,
@@ -187,13 +185,6 @@ impl ActionExecutor {
     > {
         let mut lane = self.paced_lane(false).await.map_err(guard_error)?;
         self.stamp_paced_lane(&mut lane, false);
-        // `send_admitted_within` skips lane locking: the reservation above is
-        // the pacing. The wire budget lives inside the transport — where a
-        // stalled GET releases its durable permit — so no outer timeout may
-        // wrap this call: an outer abort would drop the future with the
-        // permit taken and orphan the lane. It still collects the bounded
-        // body, so a truncated member document stays `Ambiguous`, never a
-        // parsed partial snapshot.
         let (response, _) = self
             .send_admitted_within(request, Duration::from_millis(MODERATION_TIMEOUT_MS))
             .await
@@ -389,8 +380,6 @@ impl ActionExecutor {
         if !owns().await? {
             return Err(SelfRoleRestError::StaleClaim);
         }
-        // A guard closed during the DB waits refuses instead of sleeping
-        // after the fresh fence (kick pattern): never send unfenced.
         if let Err(error) = self.inner.transport.guard.check_now(false) {
             return Err(guard_error(error));
         }
@@ -421,7 +410,6 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
-    // These probes run synchronously on each test's current-thread runtime.
     thread_local! {
         static DECODING_EXECUTOR: RefCell<Option<ActionExecutor>> = const { RefCell::new(None) };
         static DECODE_CALLS: Cell<usize> = const { Cell::new(0) };

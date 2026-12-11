@@ -216,9 +216,6 @@ impl LfgInteractions {
         bot_user_id: u64,
         pilot: Option<PilotPostScope<'_>>,
     ) -> Result<String, LfgError> {
-        // Preview answers before identity derivation, queue admission, locks,
-        // SQL, audit or channel effects: pure validation plus the creation
-        // body renderer, with no store dependency at all.
         if let LfgRequest::Preview {
             title,
             starts_at,
@@ -236,7 +233,6 @@ impl LfgInteractions {
         }
         let id = match &request {
             LfgRequest::Create { .. } => format!("lfg-{interaction_id}"),
-            // Preview returns above, before any persisted identity exists.
             LfgRequest::Preview { .. } => {
                 return Err(LfgError::Invalid("Invalid LFG preview.".into()));
             }
@@ -254,24 +250,15 @@ impl LfgInteractions {
                 post_id.clone()
             }
         };
-        // Apply only to signup/move, before queue admission, SQL, audit or
-        // channel refresh. Leave and close must remain usable for recovery.
         self.admit_signup(&request, guild_id, actor_id, interaction_id)
             .await?;
-        // Cap pool use before taking a connection: blocked lock waiters must not
-        // starve the lock holder or the gateway checkpoint writer. The queue is
-        // bounded too, so waiters cannot fill the shared interaction lane.
         let _admitted = self.admit().await?;
-        // Serialize store changes + refresh across runtime instances. This key is
-        // distinct from the capacity/close lock taken by the domain store.
         let mut guard = self.pool.begin().await?;
         let select_identity = match &request {
             LfgRequest::Select(select) => Some(select_fingerprint(select, guild_id, actor_id)),
             _ => None,
         };
         if select_identity.is_some() {
-            // Serialize the identity as well as the post: divergent deliveries
-            // can name different posts or guilds, including across processes.
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
                 .bind(format!("lfg-select:{interaction_id}"))
                 .execute(&mut *guard)
@@ -290,9 +277,6 @@ impl LfgInteractions {
                 return Err(LfgError::Invalid("This game post is unavailable.".into()));
             }
         }
-        // Find the interaction before filtering its request fields; otherwise
-        // divergence looks like a new request. Legacy rows without a binding
-        // cannot prove identical redelivery and are conservatively refused.
         let replay_outcome: Option<String> = if let Some(identity) = &select_identity {
             let audit_id = format!("lfg:signup:{interaction_id}");
             let outcome: Option<String> =
@@ -318,8 +302,6 @@ impl LfgInteractions {
         } else {
             None
         };
-        // Queue/lock waits may cross the start time. Judge a new signup at
-        // execution, not at arrival; a saved interaction receipt still wins.
         let now = time::OffsetDateTime::now_utc();
         let at = lfg::iso_millis_utc(now);
         let seat_edit = matches!(&request, LfgRequest::EditSeats { .. });
@@ -358,9 +340,6 @@ impl LfgInteractions {
                 if pilot.as_ref().is_some_and(|scope| !scope.admits(&post)) {
                     return Err(LfgError::Invalid("This game post is unavailable.".into()));
                 }
-                // A closed row is a replay fence, never permission to resend.
-                // Still recover an accepted message so a closed post does not
-                // retain stale signup controls after an uncertain delivery.
                 if post.status != LfgStatus::Open {
                     if post.message_id.is_none() && bot_user_id != 0 {
                         if let Some(message_id) = executor
@@ -377,8 +356,6 @@ impl LfgInteractions {
                         }
                     }
                     let reply = "This LFG is already closed; create a new post with /lfg.";
-                    // A prior recovery may have saved the ID before its edit
-                    // failed. Retry that edit too, without changing the result.
                     let reply = match self.refresh(executor, guild_id, &id).await {
                         Ok(()) => reply.into(),
                         Err(_) => format!(
@@ -438,8 +415,6 @@ impl LfgInteractions {
                                     if let Some(id) = recovered {
                                         id
                                     } else {
-                                        // Both definitive no-send paths share cleanup;
-                                        // unreadable recovery still retains the row.
                                         store::delete_lfg(&self.pool, guild_id, &id).await?;
                                         self.audit(
                                             guild_id,
@@ -479,7 +454,6 @@ impl LfgInteractions {
                     .map(lfg::validate_title)
                     .transpose()
                     .map_err(|error| LfgError::Invalid(error.to_string()))?;
-                // Use the clock after waiting for the post lock, not admission.
                 let starts_at = starts_at
                     .as_deref()
                     .map(|value| {
@@ -536,9 +510,6 @@ impl LfgInteractions {
                     reason: None,
                     created_at: at.clone(),
                 };
-                // Storage failures roll back the capacity transaction, so no
-                // seat count changed. Surface Database here; the runtime
-                // renders seat-edit storage failures without success language.
                 let result =
                     store::increase_lfg_seats(&self.pool, guild_id, &id, &role_key, seats, &audit)
                         .await?;
@@ -579,8 +550,6 @@ impl LfgInteractions {
                     true,
                 )
             }
-            // Preview returns before admission; reaching the store would be a
-            // routing defect, so fail closed without touching it.
             LfgRequest::Preview { .. } => {
                 return Err(LfgError::Invalid("Invalid LFG preview.".into()));
             }
@@ -631,7 +600,6 @@ impl LfgInteractions {
                 let outcome = match replay_outcome.as_ref() {
                     Some(outcome) => outcome.clone(),
                     None => {
-                        // leave_lfg is id-only: establish the guild fence first.
                         let exists = store::get_lfg(&self.pool, guild_id, &id).await?.is_some();
                         let removed = exists && store::leave_lfg(&self.pool, &id, actor_id).await?;
                         if removed { "left" } else { "not_signed_up" }.into()
@@ -641,13 +609,10 @@ impl LfgInteractions {
                 ("lfg.leave", outcome, reply, true)
             }
         };
-        // Seat edits commit their required audit atomically with capacity.
         let audited = if replay_outcome.is_some() || seat_edit {
             true
         } else {
             let audit = if let Some(identity) = select_identity {
-                // Keep the existing signup ID namespace, shared with leave so
-                // changing the action cannot evade the replay fence.
                 rsvp_store::write_audit(
                     &self.pool,
                     &RsvpAudit {
@@ -678,14 +643,11 @@ impl LfgInteractions {
             };
             match audit {
                 Ok(()) => true,
-                // Create/nonce recovery has its own failure contract.
                 Err(error) if action == "lfg.create" => return Err(error),
                 Err(_) => false,
             }
         };
         let result = if !audited {
-            // Store calls committed independently of this lock-only transaction.
-            // Do not turn applied state into a bare failure or claim an audit.
             if action == "lfg.edit" {
                 format!("{reply} Audit could not be recorded; the visible post could not be refreshed. Check the saved state before retrying.")
             } else {
@@ -732,7 +694,6 @@ impl LfgInteractions {
         if limit == 0 {
             return Ok(0);
         }
-        // Never treat an unresolved identity as evidence that a nonce is absent.
         if bot_user_id == 0 {
             return Err(LfgError::Uncertain);
         }
@@ -763,7 +724,6 @@ impl LfgInteractions {
                 Ok(false) => {}
                 Err(_) => {
                     processed += 1;
-                    // Never log raw SQL/REST errors or member-controlled text.
                     lifecycle_warning("lfg lifecycle row failed; continuing bounded batch");
                 }
             }
@@ -782,8 +742,6 @@ impl LfgInteractions {
     ) -> Result<bool, LfgError> {
         let _admitted = self.admit().await?;
         let mut guard = self.pool.begin().await?;
-        // Same lock as interaction refresh. A contended row is left for the
-        // next tick rather than holding the batch behind a live interaction.
         let locked: bool =
             sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
                 .bind(format!("lfg-runtime:{guild_id}:{id}"))
@@ -819,8 +777,6 @@ impl LfgInteractions {
                 }
                 Ok(None) => unrecovered = true,
                 Err(_) => {
-                    // Keep the durable row, but release its open-post capacity.
-                    // An unreadable channel is never permission to resend.
                     unrecovered = true;
                     lifecycle_warning("lfg orphan recovery unreadable; closing retained row");
                 }
@@ -829,7 +785,6 @@ impl LfgInteractions {
         if expired || unrecovered {
             store::close_lfg(&self.pool, guild_id, id, &lfg::iso_millis_utc(now)).await?;
         }
-        // A recovered expired post must also lose its signup controls.
         self.refresh(executor, guild_id, id).await?;
         guard.commit().await?;
         Ok(true)
@@ -848,8 +803,6 @@ impl LfgInteractions {
         post: &LfgPost,
         now: time::OffsetDateTime,
     ) -> Result<bool, LfgError> {
-        // The candidate scan already filtered to pending, due rows; re-check
-        // under the held runtime lock so a concurrent repair cannot double-PATCH.
         let state = store::get_lfg_close_refresh(&self.pool, guild_id, &post.id).await?;
         let eligible =
             state.is_some_and(|state| state.pending && state.next_at.is_none_or(|due| due <= now));
@@ -858,15 +811,11 @@ impl LfgInteractions {
         }
         let attempts = state.map(|state| state.attempts).unwrap_or(0);
         let Some(message_id) = post.message_id.as_deref() else {
-            // No saved message to repair: settle quietly without wire work.
-            // Uncertainty never authorizes a replacement send.
             store::clear_lfg_close_refresh(&self.pool, guild_id, &post.id).await?;
             return Ok(false);
         };
         let roles = store::list_lfg_roles(&self.pool, &post.id).await?;
         let signups = store::list_lfg_signups(&self.pool, &post.id).await?;
-        // Rebuilt from current saved state, never a stale open snapshot: a
-        // closed post always renders with its controls removed.
         let payload = message_payload(post, &roles, &signups);
         match executor
             .edit_message_for_close_refresh(
@@ -906,8 +855,6 @@ impl LfgInteractions {
                     now.saturating_add(close_refresh_backoff(attempts)),
                 )
                 .await?;
-                // Fixed-vocabulary classification only: never the error text
-                // (it can carry transport detail), member text or SQL.
                 tracing::warn!(
                     outcome = "retry_scheduled",
                     error_class = error.cause(),
@@ -929,7 +876,6 @@ impl LfgInteractions {
             return Ok(());
         };
         let Some(message_id) = post.message_id.as_deref() else {
-            // A closed post with no saved message has nothing to repair.
             if post.status == LfgStatus::Closed {
                 store::clear_lfg_close_refresh(&self.pool, guild_id, id).await?;
             }
@@ -946,8 +892,6 @@ impl LfgInteractions {
                 Self::payload_components(&payload),
             )
             .await?;
-        // A confirmed edit of a closed message satisfies any pending
-        // close-refresh intent armed by its close transition.
         if post.status == LfgStatus::Closed {
             store::clear_lfg_close_refresh(&self.pool, guild_id, id).await?;
         }
@@ -990,7 +934,6 @@ impl LfgInteractions {
     }
 }
 
-// One callsite for both constant warnings keeps tracing metadata shared.
 fn lifecycle_warning(message: &'static str) {
     tracing::warn!(message = message);
 }
@@ -1056,7 +999,6 @@ mod tests {
     use std::sync::{atomic::Ordering, Arc};
 
     fn service() -> Arc<LfgInteractions> {
-        // Never connects: admission happens before any pool use.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");

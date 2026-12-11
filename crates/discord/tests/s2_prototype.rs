@@ -9,8 +9,6 @@
 //!
 //! Dev-only: never ships in the release binary.
 
-// The shared double also serves the REST half (S4's tests); this target
-// only drives its gateway side, so the REST members read as unused here.
 #[allow(dead_code)]
 mod common;
 
@@ -60,7 +58,6 @@ async fn gateway_connect_register_answer_one_slash_command() {
     let mut mock = MockDiscord::start().await;
     let proxy_host = format!("{}:{}", mock.http_addr.ip(), mock.http_addr.port());
 
-    // 1. Register `/ping` through the real HTTP client against the double.
     let http = twilight_http::Client::builder()
         .token("s2-prototype-token".to_owned())
         .proxy(proxy_host, true)
@@ -77,7 +74,6 @@ async fn gateway_connect_register_answer_one_slash_command() {
         .expect("command body parses");
     assert_eq!(command.name, "ping");
 
-    // 2. Connect the real gateway shard through the mock gateway double.
     let config =
         twilight_gateway::ConfigBuilder::new("s2-prototype-token".to_owned(), Intents::GUILDS)
             .proxy_url(format!("ws://{addr}", addr = mock.gw_addr))
@@ -92,13 +88,11 @@ async fn gateway_connect_register_answer_one_slash_command() {
         .expect("READY parses");
     assert!(matches!(event, Event::Ready(_)), "first event is READY");
 
-    // 3. Idle window: settle, then sample idle RSS and CPU.
     tokio::time::sleep(Duration::from_secs(5)).await;
     let rss_idle = rss_mib();
     let idle_cpu_pct =
         (cpu_ticks() - cpu_start) as f64 / 100.0 / wall_start.elapsed().as_secs_f64() * 100.0;
 
-    // 4. Fire the interaction, answer `/ping` through the real client.
     mock.fire_interaction();
     let event = tokio::time::timeout(OP_TIMEOUT, shard.next_event(wanted))
         .await
@@ -128,7 +122,6 @@ async fn gateway_connect_register_answer_one_slash_command() {
         .expect("interaction callback posts");
     assert_eq!(callback.status().get(), 204);
 
-    // 5. Post-command peak RSS (a few samples; the answer path is synchronous).
     let mut rss_peak = rss_mib();
     for _ in 0..3 {
         tokio::time::sleep(Duration::from_millis(250)).await;

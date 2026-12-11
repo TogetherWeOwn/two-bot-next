@@ -240,7 +240,6 @@ async fn historical_totals(reference: &str) {
     )
     .await;
     let before = state(fixture.pool()).await;
-    // All possible live reads would fail: the saved event may have been deleted.
     let mock = MockRest::start(
         vec![
             ScriptedResponse::status(204),
@@ -408,7 +407,6 @@ async fn refusals(name: &str, values: Vec<String>) {
     let mut observed = Vec::new();
     for (i, value) in values.iter().enumerate() {
         let before = state(fixture.pool()).await;
-        // A wrongly accepted reference must reveal a GET, not hide behind 404.
         let mock = live_rest().await;
         run(
             fixture.pool(),

@@ -8,8 +8,6 @@
 //!
 //! Dev-only: never ships in the release binary.
 
-// `common` houses both the gateway double and the REST double; each test
-// target uses one half (matches the `interaction_routing` precedent).
 #[allow(dead_code)]
 mod common;
 
@@ -58,8 +56,6 @@ async fn ban_puts_guild_ban_with_audit_reason() {
 
 #[tokio::test]
 async fn unban_completes_gone_member() {
-    // Unbanning a non-banned user still completes the job (legacy accepts
-    // 200/204/404), with no second attempt.
     let mock = MockRest::start(
         vec![ScriptedResponse::status(404)],
         ScriptedResponse::status(500),
@@ -78,8 +74,6 @@ async fn unban_completes_gone_member() {
 
 #[tokio::test]
 async fn timeout_patches_communication_disabled_until() {
-    // The executor treats the PATCHed member object as the effect receipt, so
-    // a 200 without a member id is an uncertain outcome, not a completion.
     let mock = MockRest::start(
         vec![ScriptedResponse::json(
             200,
@@ -108,8 +102,6 @@ async fn timeout_patches_communication_disabled_until() {
 
 #[tokio::test]
 async fn refusal_maps_to_rejected_without_retry() {
-    // A definite Discord refusal proves no mutation happened: the claim is
-    // safe to release, and the moderation lane never retries it.
     let mock = MockRest::start(
         vec![ScriptedResponse::status(403)],
         ScriptedResponse::status(500),
@@ -129,10 +121,6 @@ async fn refusal_maps_to_rejected_without_retry() {
 
 #[tokio::test]
 async fn uncertain_failures_stay_uncertain_without_retry() {
-    // At this trait seam both map to their own variants with no in-lane
-    // retry: 5xx stays uncertain and fenced upstream, while a 429 proves no
-    // effect and releases only the failed attempt (see
-    // mutation_429_proves_no_effect_member.rs).
     let mock = MockRest::start(
         vec![ScriptedResponse::status(500), ScriptedResponse::status(429)],
         ScriptedResponse::status(500),
@@ -163,8 +151,6 @@ async fn uncertain_failures_stay_uncertain_without_retry() {
 
 #[tokio::test]
 async fn oversize_reason_rejects_before_wire() {
-    // The 512-char audit-log bound is enforced before any I/O: a refusal the
-    // claim can safely release, with nothing on the wire.
     let mock = MockRest::start(
         vec![ScriptedResponse::status(204)],
         ScriptedResponse::status(500),

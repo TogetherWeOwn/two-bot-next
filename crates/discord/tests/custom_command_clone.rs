@@ -732,13 +732,6 @@ async fn a_saved_reserved_source_is_not_a_backdoor_around_clone_name_validation(
 
 #[tokio::test]
 async fn invalid_saved_template_or_description_cannot_be_cloned() {
-    // No empty-template or empty-description case: the table CHECKs
-    // (length BETWEEN 1 AND 100 / 2000, migration 0130) make an empty legacy
-    // row impossible to store, and the validator's lower bound is the same
-    // 1 UTF-16 unit, so no storable-but-rejected lower-bound value exists
-    // (whitespace-only passes validation). The emoji cases stay storable:
-    // 51 / 1001 chars fit the CHECKs while 102 / 2002 UTF-16 units exceed
-    // the validator's 100 / 2000 bounds.
     for (template, description) in [
         ("{usre}".to_owned(), DESCRIPTION.to_owned()),
         (TEMPLATE.to_owned(), "😀".repeat(51)),
@@ -776,7 +769,6 @@ async fn invalid_saved_template_or_description_cannot_be_cloned() {
 #[tokio::test]
 async fn permission_and_feature_refusals_precede_store_access_and_are_private() {
     let f = Fixture::new(true).await;
-    // A missing table turns an accidental pre-refusal lookup into an error.
     sqlx::query("ALTER TABLE automation_commands RENAME TO clone_hidden_commands")
         .execute(f.db.pool())
         .await
@@ -972,7 +964,6 @@ async fn fill_to(f: &Fixture, count: usize) {
             .await
             .expect("guild count");
     for index in existing as usize..count {
-        // Disabled definitions still reserve capacity.
         seed(f.db.pool(), GUILD, &format!("filler-{index}"), false, None).await;
     }
 }
@@ -992,8 +983,6 @@ async fn race(final_slot: bool) {
             .await
             .expect("independent worker pool");
     let peer = runtime(peer_pool.clone(), f.executor.clone(), true);
-    // Hold the actual guild lock until both public calls have reached it. This
-    // is a contended test, not two sequential calls labeled as concurrent.
     let mut held = f.db.pool().begin().await.expect("guild lock holder");
     store::lock_command_capacity(&mut held, GUILD)
         .await

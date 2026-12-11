@@ -144,8 +144,6 @@ impl PgPool {
 
 pub mod postgres {
     use super::{Error, PgPool};
-    // Compatibility for the included service's existing admission unit tests.
-    // Unlike a lazy SQLx pool, this cannot open a socket at all.
     pub struct PgPoolOptions;
     impl Default for PgPoolOptions {
         fn default() -> Self {
@@ -328,7 +326,6 @@ impl Query {
         if state.closed {
             return Err(Error);
         }
-        // Fixtures execute sequentially; the transaction owns the only lock.
         Ok(true)
     }
 
@@ -389,8 +386,6 @@ pub mod lfg_store {
     use crate::automation_quota::QuotaWriteError;
     pub use crate::real_core::lfg_store::LfgSeatEditOutcome;
 
-    // Seat persistence and its atomic audit belong to the database acceptance
-    // slice. Compile against the real outcome type, but never invent success.
     pub async fn increase_lfg_seats(
         pool: &PgPool,
         _guild_id: &str,
@@ -517,8 +512,6 @@ pub mod lfg_store {
         post.closed_at = Some(at.into());
         Ok(true)
     }
-    // Close-message repair is outside this signup/audit acceptance slice.
-    // Reuse its production state type, but fail loudly if a test reaches I/O.
     pub use crate::real_core::lfg_store::CloseRefreshState;
 
     pub async fn get_lfg_close_refresh(
@@ -547,8 +540,6 @@ pub mod lfg_store {
         panic!("close repair is outside this offline acceptance slice")
     }
 
-    // The included service also compiles its metadata-edit branch. Keep that
-    // store boundary explicit without pretending this signup/audit double tests it.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum LfgEditOutcome {
         Missing,
@@ -567,8 +558,6 @@ pub mod lfg_store {
         panic!("metadata edit is outside this offline acceptance slice")
     }
 
-    // Create/nonce recovery is deliberately outside this acceptance slice.
-    // Fail loudly if a test accidentally invokes it instead of silently faking it.
     pub async fn put_lfg(
         _pool: &PgPool,
         _post: &LfgPost,

@@ -18,8 +18,6 @@ const LEVEL_REASON: &str = "deferred_leveling_poisoned";
 const FACT_REASON: &str = "deferred_community_facts_poisoned";
 const ACTION: &str = "supervisor_restart_inspection";
 
-// Accommodate either typed synchronous refusals or infallible hook latching.
-// Legacy values normalize to success, NEVER to the expected poison refusal.
 trait Observed {
     type Value;
     fn observed(self) -> Result<Self::Value, String>;
@@ -174,8 +172,6 @@ fn pipeline() -> OrderedLevelingPipeline<MemStore> {
     OrderedLevelingPipeline::new(MemStore::new(), None)
 }
 
-// Real clients are pinned to held, non-serving loopback sockets. A wrong path
-// cannot reach any database/Discord, and an attempted connection is observable.
 struct Tripwires {
     database: std::net::TcpListener,
     discord: std::net::TcpListener,
@@ -427,8 +423,6 @@ macro_rules! fact_config_test {
             let previous_io = Tripwires::new();
             let requested_io = Tripwires::new();
             let owner = pipeline();
-            // The implicit enable boundaries read this same config. Do not
-            // mutate process-global environment to make the fixture distinct.
             let requested = ClassifierConfig::from_env();
             let mut previous = requested.clone();
             previous.version.push_str("-protected-previous");
@@ -527,10 +521,6 @@ async fn healthy_instances_continue_after_an_unrelated_instance_is_poisoned() {
     let damaged = pipeline();
     poison(Arc::clone(&damaged.pending.0));
     poison(Arc::clone(&damaged.facts.0));
-    // Drive detection, not just poisoning: a broken global latch would only
-    // activate when one of these real hooks/drains first observes the fault.
-    // The refusal assertions live in the RED cases; this is the independent
-    // healthy control and must stay green even on the unfixed runtime.
     let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
         damaged.pending.award_voice(GUILD, MEMBER, 120, AT, CHANNEL)
     }));

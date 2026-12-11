@@ -145,8 +145,6 @@ fn message_event(channel_id: u64, seq: u64) -> Event {
 
 #[test]
 fn gateway_messages_cover_welcome_wins_and_unlisted_other() {
-    // The welcome channel is listed in both sets here: welcome must win
-    // on the gateway path too, not only in the pure function.
     let classifier = SettingsChannelClassifier::new(config(&[
         (
             "TWO_COMMUNITY_HUMAN_CHANNEL_IDS",
@@ -170,9 +168,6 @@ fn gateway_messages_cover_welcome_wins_and_unlisted_other() {
 
 #[test]
 fn malformed_settings_never_reach_gateway_classification() {
-    // The human value is junk around one valid id (the welcome channel);
-    // the welcome value is junk only. Neither may be fatal, and no
-    // malformed entry may classify.
     let classifier = SettingsChannelClassifier::new(config(&[
         (
             "TWO_COMMUNITY_HUMAN_CHANNEL_IDS",
@@ -197,22 +192,17 @@ fn malformed_settings_never_reach_gateway_classification() {
 
 #[test]
 fn settings_change_reclassifies_without_rebuilding_the_pipeline() {
-    // Start with empty settings: the human channel records `other`.
     let classifier = SettingsChannelClassifier::new(config(&[]));
     let (pipeline, sink) = pipeline_with(classifier.clone());
 
     pipeline.handle_at(&message_event(HUMAN_CHANNEL, 1), AT);
 
-    // A settings change lands through the handle the caller kept. The
-    // pipeline already holding its own clone must see it immediately:
-    // no new pipeline, no restart.
     classifier.refresh(config(&[(
         "TWO_COMMUNITY_HUMAN_CHANNEL_IDS",
         "200000000000000001",
     )]));
     pipeline.handle_at(&message_event(HUMAN_CHANNEL, 2), AT);
 
-    // Removing the setting again reclassifies back to `other` the same way.
     classifier.refresh(config(&[]));
     pipeline.handle_at(&message_event(HUMAN_CHANNEL, 3), AT);
 

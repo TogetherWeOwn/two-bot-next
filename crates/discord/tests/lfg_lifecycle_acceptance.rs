@@ -34,10 +34,6 @@ const OWNER: &str = "3333";
 const FUTURE: &str = "2199-01-01T00:00:00.000Z";
 const OLD: &str = "2000-01-01T00:00:00.000Z";
 
-// Baseline compatibility adapter, NOT a sweep implementation: the baseline has
-// no lifecycle entrypoint and therefore does no work. An inherent production
-// method with this signature takes precedence at every unqualified call below.
-// Returning a count without changing real rows / HTTP cannot satisfy the tests.
 trait MissingLifecycleSweep {
     async fn sweep_lifecycle(
         &self,
@@ -104,8 +100,6 @@ impl Fixture {
     async fn new(
         responder: impl Fn(&RestRequest) -> ScriptedResponse + Send + Sync + 'static,
     ) -> Self {
-        // The shared guard rejects production/staging, credentials and libpq
-        // overrides. Absence/setup failure is NOT silently counted as a pass.
         let url =
             std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test bootstrap required");
         let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
@@ -143,7 +137,6 @@ impl Fixture {
     }
 
     async fn sweep(&self, limit: usize) -> Result<usize, LfgError> {
-        // Keep the compatibility trait live after an inherent method is added.
         let _baseline_entrypoint = <LfgInteractions as MissingLifecycleSweep>::sweep_lifecycle;
         self.service
             .sweep_lifecycle(&self.executor, GUILD, BOT, clock(), limit)
@@ -180,8 +173,6 @@ fn signup(id: &str) -> LfgRequest {
 
 #[test]
 fn posted_message_exposes_the_identifier_needed_to_close_it() {
-    // Removing the visible ID strands a member even though the component's
-    // custom_id still contains it. Inspect member-visible content, not source.
     let row = post("lfg-47001", FUTURE, Some("5001"), OLD);
     let rendered = lfg::lfg_content(&row, &[], &[]);
     assert!(
@@ -319,7 +310,6 @@ async fn one_failed_message_refresh_does_not_stall_later_rows() {
     let attempts = AtomicUsize::new(0);
     let f = Fixture::new(move |r| {
         if r.method == "PATCH" && attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-            // Fail the first refresh regardless of database iteration order.
             ScriptedResponse::status(403)
         } else {
             ok_rest(r)

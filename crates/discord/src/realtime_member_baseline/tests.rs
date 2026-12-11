@@ -5,7 +5,7 @@ use super::{
 use serde_json::{json, to_value, Value};
 
 fn fixture_nonce() -> String {
-    std::process::id().to_string() // Stable across the independent fixtures in this test run.
+    std::process::id().to_string()
 }
 
 fn start(expected: u64) -> MemberBaseline {

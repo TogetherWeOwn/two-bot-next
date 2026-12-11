@@ -95,14 +95,8 @@ pub async fn prepare_rsvp_interaction(
     if !is_rsvp_command(name.as_str()) {
         return Ok(PreparedRsvp::ignored());
     }
-    // Per-invocation live overlay: the caller resolves the announcements bit
-    // from the live snapshot store-first over boot (this crate cannot read
-    // the bot's poller snapshot); a stored `0` refuses with the disabled
-    // reply before any defer.
     let outcome = live_gate_announcements_slash(outcome, announcements_live);
     if let Some(response) = response_for_slash(&outcome) {
-        // Receipt callbacks wait out brief governed-lane occupancy instead of
-        // dropping the acknowledgement; exhaustion still fails the command.
         executor
             .answer_interaction_with_blocked_retry(
                 interaction.id.get(),
@@ -220,9 +214,6 @@ enum Membership {
 }
 
 async fn guild_membership(executor: &ActionExecutor, guild_id: &str, user_id: &str) -> Membership {
-    // Mutation-free evidence: a pre-wire admission-Blocked attempt waits out
-    // brief governed-lane occupancy (mixed RSVP/custom contention) instead of
-    // refusing. Every other outcome keeps the RA-01 fail-closed mapping.
     match executor
         .get_json_strict_with_blocked_retry(&format!("/guilds/{guild_id}/members/{user_id}"))
         .await
@@ -261,7 +252,6 @@ async fn check_live_event(
         .get_scheduled_event(guild_id, event_id)
         .await?
         .ok_or("No scheduled event with that id exists in this server.")?;
-    // A malformed or mismatched response is not evidence of a live event.
     if event["id"].as_str() != Some(event_id) || event["guild_id"].as_str() != Some(guild_id) {
         return Err("Discord returned an invalid scheduled event status.".to_owned());
     }
@@ -327,10 +317,6 @@ async fn execute(
     classifier: &dyn ClassifierProvider,
     interaction: &Interaction,
 ) -> Result<RsvpReply, String> {
-    // Fail closed: only the RSVP handlers execute here. A foreign handler id
-    // (an unregistered or sibling-slice id reaching this dispatcher) refuses
-    // with the existing invalid-payload string before any store or network
-    // work, never a panic.
     if !matches!(
         handler,
         HandlerId::Rsvp | HandlerId::RsvpAttendance | HandlerId::ScorecardAttendance
@@ -344,11 +330,6 @@ async fn execute(
         .guild_id
         .ok_or("This command requires a guild.")?
         .to_string();
-    // Strict option decoding: exactly one option per name, at the expected
-    // type. A duplicated or mistyped option refuses with the existing
-    // missing/invalid text before any lookup or write — silently taking the
-    // first string match would let a forged duplicate smuggle a value past
-    // the member's visible picker state.
     let single_option = |name: &str| -> Result<&CommandOptionValue, String> {
         let mut found: Option<&CommandOptionValue> = None;
         for option in &data.options {
@@ -369,17 +350,12 @@ async fn execute(
     };
     match handler {
         HandlerId::Rsvp | HandlerId::RsvpAttendance => {
-            // A pasted event link normalizes to its numeric id; anything else
-            // falls through to the existing id validation, which refuses
-            // malformed input with the legacy error before any lookup or write.
             let raw_reference = string_option("event-id")?;
             let (reference, pasted_link) = match normalize_event_link(raw_reference, &guild_id) {
                 Some(event_id) => (event_id, true),
                 None => (raw_reference.to_owned(), false),
             };
             let event_id = validate_event_id(&reference).map_err(|e| e.to_string())?;
-            // Legacy totals read persisted responses even after cancellation or
-            // deletion; only an RSVP mutation requires live-event validation.
             if handler == HandlerId::RsvpAttendance {
                 let actor_id = interaction
                     .author_id()
@@ -388,8 +364,6 @@ async fn execute(
                 let rows = list_rsvps(pool, &guild_id, &event_id)
                     .await
                     .map_err(|_| "Unable to read RSVP totals.")?;
-                // Reuse the same guild/event snapshot as the totals: no extra
-                // query, live lookup, write or write-budget admission.
                 let personal = match rows.iter().find(|row| {
                     row.guild_id == guild_id && row.event_id == event_id && row.user_id == actor_id
                 }) {
@@ -421,8 +395,6 @@ async fn execute(
                 .author_id()
                 .ok_or("Missing command member.")?
                 .to_string();
-            // Membership precedes the event lookup so a departed member or a
-            // failed lookup learns nothing about the event and writes nothing.
             match guild_membership(executor, &guild_id, &actor_id).await {
                 Membership::Current => {}
                 Membership::Absent => {
@@ -440,9 +412,6 @@ async fn execute(
                 status,
                 responded_at: now_iso(),
             };
-            // The response and its required audit row commit in one
-            // transaction: a failed audit insert rolls the response back,
-            // so no partial write can survive this path.
             let audit_id = format!("rsvp:{}", interaction.id);
             let transition =
                 put_rsvp_with_audit(pool, &record, &RsvpAudit::for_rsvp(&audit_id, &record))
@@ -450,24 +419,12 @@ async fn execute(
                     .map_err(|err| match err {
                         RsvpStoreError::EventAtCapacity => rsvp_event_full_text(),
                         RsvpStoreError::RsvpRateLimited => rsvp_rate_limited_text(),
-                        // A failed audit insert refuses with the pre-existing
-                        // audit text; response-step failures keep the
-                        // pre-existing save text.
                         RsvpStoreError::AuditDb(_) => "Unable to audit RSVP.".to_owned(),
-                        // Occurrence capacity and retention floors cannot come
-                        // out of an RSVP write; transport/parse failures stay
-                        // generic. Every variant is mapped: a refused or failed
-                        // write is never reported as saved.
                         RsvpStoreError::OccurrenceAtCapacity
                         | RsvpStoreError::CutoffTooRecent
                         | RsvpStoreError::Db(_)
                         | RsvpStoreError::UnknownStatus(_) => "Unable to save RSVP.".to_owned(),
                     })?;
-            // RA-03 race fence: the event or membership may have vanished
-            // between the pre-write lookups and the commit. Re-read the same
-            // evidence; on loss or lookup failure compensate (a first
-            // response is removed, a re-response restores the member's exact
-            // prior row) and refuse.
             if let Err(refusal) = revalidate_rsvp(
                 executor,
                 &record.guild_id,
@@ -499,10 +456,6 @@ async fn execute(
             if let Some(webhook) = &executor.rsvp_webhook {
                 webhook.changed(&record, &transition, interaction.id.get());
             }
-            // The copy comes from the committed transition alone (first,
-            // changed or saved again). Pasted links confirm with the stable
-            // numeric identity they normalized to; a first response with a raw
-            // id keeps the legacy sentence byte-identical.
             let text = if pasted_link {
                 rsvp_saved_text_for_transition_with_event(&transition, &record.event_id)
             } else {
@@ -515,10 +468,6 @@ async fn execute(
             })
         }
         HandlerId::ScorecardAttendance => {
-            // RA-02: Manage Events first, for every host check-in including
-            // self-select. Selecting oneself takes this same path — there is
-            // no unprivileged self-check-in branch — and the proof below stays
-            // `HostCheckin` on all of them.
             require_manage_events(
                 interaction
                     .member
@@ -527,24 +476,15 @@ async fn execute(
                     .map_or(0, |p| p.bits()),
             )
             .map_err(|e| e.to_string())?;
-            // A pasted event link normalizes to its bare numeric id; anything
-            // else falls through to the existing occurrence parsing, which
-            // refuses bare slugs and malformed input before any network or
-            // store work.
             let raw_occurrence = string_option("event-occurrence")?;
             let reference = normalize_event_link(raw_occurrence, &guild_id)
                 .unwrap_or_else(|| raw_occurrence.to_owned());
             let occurrence = validate_occurrence_id(&reference).map_err(|e| e.to_string())?;
-            // Trusted guild-scoped occurrence form (RA-02): a bare event id or
-            // `{event_id}:{label}`. Bare slugs refuse here, before any network
-            // or store work.
             let resolved = parse_attendance_occurrence(&occurrence).map_err(|e| e.to_string())?;
             let member_id = match single_option("member")? {
                 CommandOptionValue::User(id) => *id,
                 _ => return Err("Missing or invalid member option.".to_owned()),
             };
-            // Discord resolves the selected User; fail closed before any
-            // network rather than looking up a forged id.
             let user_known = data
                 .resolved
                 .as_ref()
@@ -552,15 +492,10 @@ async fn execute(
             if !user_known {
                 return Err("Unable to resolve attendance member.".to_owned());
             }
-            // Trusted guild-scoped event binding (RA-02): the anchor must be a
-            // live scheduled event in this guild. Unknown, foreign, cancelled
-            // or unreadable events refuse with zero writes, mirroring the
-            // `/rsvp` event-gate replies.
             let event = executor
                 .get_scheduled_event(&guild_id, &resolved.anchor_event_id)
                 .await?
                 .ok_or("No scheduled event with that id exists in this server.")?;
-            // A malformed or mismatched response is not evidence of a live event.
             if event["id"].as_str() != Some(resolved.anchor_event_id.as_str())
                 || event["guild_id"].as_str() != Some(&guild_id)
             {
@@ -571,11 +506,6 @@ async fn execute(
                 Some(1..=3) => {}
                 _ => return Err("Discord returned an invalid scheduled event status.".to_owned()),
             }
-            // RA-01 acting-host gate: the invoker must currently belong to the
-            // interaction's guild. It runs after the landed RA-02 event
-            // binding so that block stays verbatim, and still precedes every
-            // attendance write. A self check-in skips this lookup: the live
-            // target read below verifies the same membership.
             let actor_id = interaction
                 .author_id()
                 .ok_or("Missing command member.")?
@@ -594,11 +524,6 @@ async fn execute(
                     }
                 }
             }
-            // Current guild membership, live (RA-02): the resolved User proves
-            // identity, not membership. A 404 is a departed, never-joined or
-            // cross-guild target; transport or shape failures fail closed. The
-            // bot flag comes from the same live read so a stale resolved copy
-            // can never smuggle a bot into human attendance.
             let member_id_str = member_id.to_string();
             let live_member = executor
                 .get_json_strict(&format!("/guilds/{guild_id}/members/{member_id_str}"))
@@ -614,8 +539,6 @@ async fn execute(
                 return Err("Unable to verify attendance member.".to_owned());
             }
             let member_is_bot = match live_user.get("bot") {
-                // Discord omits this optional field for humans, but a present
-                // non-boolean value cannot establish a classification.
                 None => false,
                 Some(value) => value
                     .as_bool()
@@ -635,11 +558,6 @@ async fn execute(
                     is_test: false,
                 },
             );
-            // The attendance fact and its required audit row commit in one
-            // transaction: a failed audit insert rolls the fact back, so no
-            // partial write can survive this path. The audit id carries the
-            // interaction id (`checkin:<interaction id>`), reusing the RSVP
-            // idempotency pattern.
             let occurred_at = now_iso();
             let audit_id = format!("checkin:{}", interaction.id);
             let (inserted, audit_inserted) = record_checkin_with_audit(
@@ -666,12 +584,6 @@ async fn execute(
             .await
             .map_err(|err| match err {
                 RsvpStoreError::OccurrenceAtCapacity => checkin_occurrence_full_text(),
-                // A failed audit insert refuses with the pre-existing
-                // unattributed text; fact-step failures keep it too. Event
-                // capacity, RSVP rate and retention floors cannot come out
-                // of a check-in write; transport failures stay generic.
-                // Every variant is mapped: a refused or failed write is never
-                // reported as recorded.
                 RsvpStoreError::EventAtCapacity
                 | RsvpStoreError::RsvpRateLimited
                 | RsvpStoreError::CutoffTooRecent
@@ -685,24 +597,12 @@ async fn execute(
                     &resolved.canonical_id,
                 )));
             }
-            // A retried audit id dedupes while the fact still records: name
-            // the collision at DEBUG instead of discarding the boolean. The
-            // fields carry only the audit id — never the interaction token.
             if !audit_inserted {
                 tracing::debug!(
                     msg = "checkin_audit_duplicate",
                     audit_id = %audit_id,
                 );
             }
-            // RA-03 race fence: the anchor event or target membership may have
-            // vanished between the pre-write RA-02 reads and the commit. The
-            // `record_checkin_with_audit` transaction only bounds the
-            // occurrence count — it cannot see Discord-side removal — so
-            // re-read the same live evidence here; on loss or lookup failure
-            // compensate (delete exactly this attempt's fact, plus its audit
-            // row only when this attempt inserted it — a deduped audit id
-            // belongs to the earlier attempt) and refuse. Duplicates return
-            // above without revalidation: they wrote nothing.
             if let Err(refusal) = revalidate_attendance(
                 executor,
                 &guild_id,
@@ -742,11 +642,6 @@ mod tests {
 
     #[tokio::test]
     async fn foreign_handler_id_fails_closed_without_writes_or_panic() {
-        // Real dispatcher (`execute`) with a foreign handler id: must refuse
-        // with the existing invalid-payload string, never panic. The pool is
-        // closed and the executor points at an unroutable loopback, so any
-        // store or network touch would fail differently — the refusal proves
-        // neither was reached.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");

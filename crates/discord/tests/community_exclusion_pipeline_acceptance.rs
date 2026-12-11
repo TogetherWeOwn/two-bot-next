@@ -123,8 +123,6 @@ impl FactsSink for RecordingSink {
     fn record_rules_accepted(&self, _fact: RulesAcceptedFact<'_>) {}
 
     fn record_message(&self, fact: MessageFact<'_>) {
-        // Exactly the `DeferredCommunityFacts::record_message` input shape:
-        // raid/staging/test come from the configured sets, never the event.
         let input = ClassifyInput {
             guild_id: fact.guild_id.to_string(),
             actor_id: fact.member_id.to_string(),
@@ -304,11 +302,6 @@ fn all_five_exclusion_sets_flip_subsequent_facts_together() {
     pipeline.handle_at(&plain_message(GUILD_A, STAGING_MEMBER, 3), AT);
     pipeline.handle_at(&plain_message(GUILD_A, TEST_MEMBER, 4), AT);
     pipeline.handle_at(&plain_message(GUILD_A, HUMAN_MEMBER, 5), AT);
-    // Staging-guild VALUE semantics under this one config: the listed guild
-    // stages every actor in it. Per-guild SNAPSHOT selection (which guild's
-    // rows layer for a message) is pinned in
-    // `per_guild_snapshots_isolate_pipeline_facts` and in the core
-    // per-guild test — production layers each message's own guild.
     pipeline.handle_at(
         &message_event(
             STAGING_GUILD_ID,
@@ -365,8 +358,6 @@ fn event_between_generations_keeps_its_verdict_without_rewrite() {
     );
     pipeline.handle_at(&plain_message(GUILD_A, TEST_MEMBER, 2), AT);
 
-    // Deleting the row flips the third message back without touching the
-    // first two records.
     writer.publish(&SettingsSnapshot {
         revision: 2,
         rows: vec![],
@@ -397,7 +388,6 @@ fn per_guild_snapshots_isolate_pipeline_facts() {
     let exclusions = SharedExclusions::new(ClassifierConfig::from_map(&boot));
     let (pipeline, sink) = pipeline_with(classifier.clone(), exclusions.clone());
 
-    // Guild A names the test actor; guild B names nothing.
     let (mut writer, live) = live_channel();
     writer.publish(&SettingsSnapshot {
         revision: 1,
@@ -409,7 +399,6 @@ fn per_guild_snapshots_isolate_pipeline_facts() {
         )],
     });
 
-    // Gateway per-message refresh: layer the message's own guild before it.
     let snap_a = live.env_snapshot(Some(&GUILD_A.to_string()));
     refresh_both(
         &classifier,
@@ -441,10 +430,6 @@ fn channel_classifier_and_sink_agree_on_one_generation() {
     let exclusions = SharedExclusions::new(ClassifierConfig::from_map(&boot));
     let (pipeline, sink) = pipeline_with(classifier.clone(), exclusions.clone());
 
-    // One snapshot carries a human channel AND a test exclusion. The single
-    // coherent refresh must stamp both: refreshing only the channels (the
-    // pre-slice overlay) would record (`human`, `eligible_human`) and fail
-    // the classification half.
     let (mut writer, live) = live_channel();
     writer.publish(&SettingsSnapshot {
         revision: 1,
@@ -505,8 +490,6 @@ fn control_bot_and_webhook_flags_win_over_configured_sets_on_the_pipeline() {
     let exclusions = SharedExclusions::new(config);
     let (pipeline, sink) = pipeline_with(classifier, exclusions);
 
-    // A bot in the automation set is still a bot; a webhook in the raid set
-    // is still a webhook.
     pipeline.handle_at(
         &message_event(GUILD_A, OTHER_CHANNEL, AUTOMATION_MEMBER, true, None, 1),
         AT,
@@ -541,7 +524,6 @@ fn refresh_failure_preserves_the_last_confirmed_generation() {
     let exclusions = SharedExclusions::new(ClassifierConfig::from_map(&boot));
     let (pipeline, sink) = pipeline_with(classifier.clone(), exclusions.clone());
 
-    // Generation 1 applies the stored test exclusion.
     let (mut writer, live) = live_channel();
     writer.publish(&SettingsSnapshot {
         revision: 1,
@@ -561,11 +543,6 @@ fn refresh_failure_preserves_the_last_confirmed_generation() {
     pipeline.handle_at(&plain_message(GUILD_A, TEST_MEMBER, 1), AT);
     assert_eq!(sink.recorded()[0].classification, "test");
 
-    // Refresh failure (parked poller: no live reader, boot empty) must keep
-    // generation 1 — the caller skips the refresh — instead of publishing
-    // boot-empty or a mixed subset. Layering boot here proves what the
-    // failure path must NOT publish; the pipeline keeps its config by not
-    // refreshing at all.
     let failed = ClassifierConfig::from_map(&boot);
     assert_eq!(
         classify(

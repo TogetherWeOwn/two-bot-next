@@ -120,8 +120,6 @@ fn runtime(pool: sqlx::PgPool, mock: &MockRest, enabled: bool) -> InteractionRun
 }
 
 async fn database() -> (tokio::sync::SemaphorePermit<'static>, TestDatabase) {
-    // Also bound fixture creation in the normal parallel CI integration run.
-    // The concurrency cases still use independent pools and runtime instances.
     static FIXTURES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let permit = FIXTURES.acquire().await.expect("fixture semaphore");
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test bootstrap required");
@@ -169,8 +167,6 @@ async fn seed_starts_at(pool: &sqlx::PgPool, id: &str, guild: &str, starts_at: &
     }
 }
 
-// Whole SQL rows preserve sub-millisecond signup identity. Tuple versions also
-// catch deleting/recreating identical rows or writing supposedly unchanged rows.
 async fn snapshot(pool: &sqlx::PgPool) -> Value {
     sqlx::query_scalar(
         "SELECT jsonb_build_object(
@@ -250,7 +246,6 @@ fn assert_edit_handled(handled: bool) {
 }
 
 fn assert_updated_time(text: &str) {
-    // Independent oracle: 2099-09-12 21:15 +02:00 = 19:15 UTC = 4092923700.
     assert!(
         text.contains(NEW_TIME)
             || text.contains("<t:4092923700:F>")
@@ -690,7 +685,6 @@ async fn saved_edit_failure(audit_failure: bool) {
     let (_serial, db) = database().await;
     seed(db.pool(), POST, GUILD).await;
     if audit_failure {
-        // The fault is after the independent metadata commit, not in its transaction.
         sqlx::query(
             "ALTER TABLE announcements_audit_log ADD CONSTRAINT edit_audit_fault CHECK (false)",
         )
@@ -757,7 +751,6 @@ async fn saved_edit_with_failed_audit_discloses_saved_metadata_audit_loss_and_st
     saved_edit_failure(true).await;
 }
 
-// Observe a real cross-pool lock waiter, not scheduling order or a local permit.
 async fn post_lock_waiter(pool: &sqlx::PgPool) -> bool {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -805,7 +798,6 @@ async fn serialized_operations(first: Operation, second: Operation) {
     let initial = snapshot(db.pool()).await;
     let peer = db.independent_pool().await.expect("second runtime pool");
     let observer = db.independent_pool().await.expect("observer pool");
-    // Callback succeeds, then the first operation's refresh remains unanswered.
     let (mock, gate) = MockRest::start_gated(
         vec![
             ScriptedResponse::status(204),
@@ -831,7 +823,6 @@ async fn serialized_operations(first: Operation, second: Operation) {
     let waiting = post_lock_waiter(&observer).await;
     let during_contention = snapshot(&observer).await;
     let premature_channel_requests = channel_requests(&mock.requests()).len();
-    // Always release the test-owned gate and join workers before RED assertions.
     gate.release();
     let first_result = tokio::time::timeout(Duration::from_secs(10), first_worker)
         .await

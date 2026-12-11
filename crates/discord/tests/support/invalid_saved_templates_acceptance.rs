@@ -25,8 +25,6 @@ enum Outcome {
     Prefix(TextCommandOutcome),
 }
 
-// The single input matrix also drives validator/preview parity. The shrinking
-// length cases catch a missing input guard even when rendered output fits.
 #[derive(Clone, Copy, Debug)]
 enum Case {
     Unknown,
@@ -63,8 +61,6 @@ impl Case {
 
     fn expected(self) -> String {
         match self {
-            // The slash fixture passes no `arguments` option, so `{args}`
-            // substitutes empty on that surface.
             Self::Args => format!("{MARKER} "),
             Self::FourVariables => "Hi <@3333> tester in Test guild <#4444>".to_owned(),
             Self::LiteralBraces => "Literal {User} {bad_name} {9} {unfinished".to_owned(),
@@ -75,8 +71,6 @@ impl Case {
 
     fn prefix_expected(self) -> String {
         match self {
-            // The prefix fixture invokes `!FaQ ignored arguments`, so the
-            // captured remainder renders through `{args}` on that surface.
             Self::Args => format!("{MARKER} ignored arguments"),
             _ => self.expected(),
         }
@@ -94,9 +88,6 @@ const VALID: [Case; 4] = [
 async fn database() -> TestDatabase {
     let url = match std::env::var("TWO_TEST_DATABASE_URL") {
         Ok(url) => url,
-        // The existing legacy target step prepares this bootstrap but does not
-        // export TWO_TEST_DATABASE_URL. Select it only under that explicit CI
-        // opt-in; TestDatabase still validates it. Never retry a failed URL.
         Err(std::env::VarError::NotPresent)
             if std::env::var("CI").as_deref() == Ok("true")
                 && std::env::var("TWO_CUSTOM_COMMAND_TEST_CI").as_deref() == Ok("1") =>
@@ -113,8 +104,6 @@ async fn database() -> TestDatabase {
 async fn seed(db: &TestDatabase, case: Case, enabled: bool) {
     let template = case.template();
     if template.is_empty() || template.chars().count() > 2000 {
-        // Model a corrupt/imported row only inside this owned disposable DB.
-        // Real migrations and validated service writers remain untouched.
         sqlx::query("ALTER TABLE automation_commands DROP CONSTRAINT automation_commands_template")
             .execute(db.pool())
             .await
@@ -338,8 +327,6 @@ fn audit(surface: Surface, rows: &[Value], outcome: &str, reason: Option<&str>) 
 }
 
 fn refusal_outcome(surface: Surface, result: &Result<Outcome, CustomCommandError>) {
-    // Successful fallback completion can report ownership rather than an error.
-    // The wire body and failed run fact, not a new return API, prove refusal.
     let refused = match surface {
         Surface::Slash => matches!(
             result,
@@ -572,8 +559,6 @@ async fn invalid_row_defer_refusal_and_ambiguity_keep_existing_audit_semantics()
         let first = facts(&db).await;
         let requests = mock.requests();
         mock.shutdown().await;
-        // Explicit re-entry after the wire error must not overwrite a definitive
-        // refusal, nor invent a fact for the earlier ambiguous acknowledgement.
         let mock = discord().await;
         let retry = invoke(
             &runtime(db.pool().clone(), &mock, true),

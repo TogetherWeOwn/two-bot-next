@@ -104,7 +104,6 @@ async fn seed(pool: &sqlx::PgPool, guild: &str, starts: &str) {
     store::put_lfg(pool, &post, &roles, true)
         .await
         .expect("seed post");
-    // Seed before the start even in the already-started eligibility fixture.
     for (user, role, joined) in [
         ("3334", "tank", "1999-09-30T00:01:00.123456Z"),
         ("3335", "healer", "1999-09-30T00:02:00.234567Z"),
@@ -245,8 +244,6 @@ fn truthful_audit(after: &Value, count: usize) {
     }
 }
 
-// Catches role replacement/cascade deletion, additive instead of absolute updates,
-// unrelated metadata rewrites, missing refresh, public replies and duplicate audits.
 #[tokio::test]
 async fn increase_preserves_signup_bytes_and_refreshes_only_the_original_message() {
     let (_serial, db) = database().await;
@@ -360,8 +357,6 @@ async fn equal_target_is_a_true_noop_and_a_replayed_increase_does_not_add_seats(
     safe_private(&requests[boundary..]);
 }
 
-// A valid title is deliberately included: silently dropping malformed new options
-// must not turn an invalid seat edit into a successful metadata-only edit.
 #[tokio::test]
 async fn malformed_duplicate_unknown_and_shrinking_targets_reject_before_any_mutation() {
     let (_serial, db) = database().await;
@@ -731,7 +726,6 @@ async fn contended(
     let waiting = lock_waiter(&observer).await;
     let during = snapshot(&observer).await;
     let premature = channels(&mock.requests()).len();
-    // Cleanup precedes assertions, including on the missing-feature RED baseline.
     gate.release();
     let a_result = tokio::time::timeout(Duration::from_secs(10), a)
         .await
@@ -835,8 +829,6 @@ async fn metadata_then_increase_uses_the_same_lock_and_preserves_saved_metadata(
     contended(Operation::Metadata, Operation::Seats(3), 3, false, false, 2).await;
 }
 
-// This holder uses the STORE lock, not the distinct runtime/refresh lock above.
-// Its committed state change happens only after observing a real blocked editor.
 async fn store_lock_recheck(close_while_waiting: bool) {
     let (_serial, db) = database().await;
     seed(db.pool(), GUILD, "2099-09-11T20:00:00Z").await;

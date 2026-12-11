@@ -128,8 +128,6 @@ async fn assert_review_row_is_unreadable(mut row: Value, later_page: bool) {
     }
 }
 
-// Separate tests keep every malformed form observable in the baseline RED run,
-// including rows reached only after a full, readable first page.
 macro_rules! unreadable_on_first_and_later_page {
     ($first:ident, $later:ident, $row:expr) => {
         #[tokio::test]
@@ -265,8 +263,6 @@ async fn malformed_rows_on_first_short_page_are_unavailable_not_absent() {
 
 #[tokio::test]
 async fn valid_rows_without_a_nonce_still_prove_absence_on_a_short_page() {
-    // Compatibility control: an absent (or null) nonce on an otherwise
-    // valid row is ordinary history, not malformed evidence.
     let mut null_nonce = valid_row(5003, OTHER_AUTHOR, None);
     null_nonce["nonce"] = Value::Null;
     let page = json!([
@@ -284,8 +280,6 @@ async fn valid_rows_without_a_nonce_still_prove_absence_on_a_short_page() {
 
 #[tokio::test]
 async fn valid_own_nonce_match_still_recovers_without_resending() {
-    // A foreign author's copy of the nonce never establishes acceptance;
-    // the bot's own row in the target channel does.
     let page = json!([
         valid_row(5001, OTHER_AUTHOR, Some(&nonce())),
         valid_row(5002, BOT, Some(&nonce())),
@@ -394,8 +388,6 @@ mod routed {
     }
     impl TestDb {
         async fn new() -> Self {
-            // Fixed agent test endpoint or this job's disposable CI service
-            // only. Never application URLs or inherited credentials.
             let url = if std::env::var("TWO_LFG_TESTDB_CI").as_deref() == Ok("1") {
                 "postgres://agent_test@127.0.0.1:5432/agent_test"
             } else {
@@ -406,7 +398,6 @@ mod routed {
                 "lfg_nonce_history_{}",
                 time::OffsetDateTime::now_utc().unix_timestamp_nanos()
             );
-            // Audited identifier: constant prefix + timestamp digits only.
             sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
                 .execute(&admin)
                 .await
@@ -490,7 +481,6 @@ mod routed {
         mock.shutdown().await;
         db.cleanup().await;
 
-        // Clean the disposable fixture even when the baseline deletes the post.
         let stored = stored.expect("unreadable nonce evidence must retain the uncertain post");
         assert!(
             stored.message_id.is_none(),

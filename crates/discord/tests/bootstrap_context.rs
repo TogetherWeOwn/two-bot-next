@@ -142,14 +142,11 @@ async fn boot_reads_wait_out_a_held_lane_instead_of_failing_the_gateway() {
         ScriptedResponse::status(500),
     )
     .await;
-    // Three refusals ahead of the first read: a startup job still holds the
-    // lane when the gateway's bootstrap asks for it.
     let (executor, lane) = governed_executor(&mock, 3);
 
     assert_eq!(executor.current_application_id().await.unwrap(), APP_ID);
     assert_eq!(executor.guild_name(GUILD_ID).await.unwrap(), "TWO");
 
-    // Refused attempts never reached the wire, so no read was resent.
     let requests = mock.requests();
     assert_eq!(requests.len(), 2, "one wire request per read");
     assert_eq!(requests[0].path, APPLICATION_PATH);

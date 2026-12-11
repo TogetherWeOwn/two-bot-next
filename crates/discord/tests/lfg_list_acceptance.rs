@@ -132,7 +132,6 @@ where
     let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
         .await
         .expect("guarded disposable database");
-    // Assertion failures must not abandon a migrated fixture at runtime shutdown.
     let result = AssertUnwindSafe(case(db.pool())).catch_unwind().await;
     db.close().await.expect("explicit fixture teardown");
     if let Err(panic) = result {
@@ -165,8 +164,6 @@ async fn seed(
 }
 
 async fn seed_pages(pool: &sqlx::PgPool, count: usize) {
-    // Reverse insertion plus identical timestamps makes the ID tie-break observable.
-    // Direct fixture inserts intentionally exceed today's creation quota in stress cases.
     for n in (0..count).rev() {
         seed(
             pool,
@@ -502,7 +499,7 @@ async fn hostile_titles_are_inert_and_preserved_as_whole_rows_without_silent_tru
     with_database(|pool| Box::pin(async move {
         let hostile = "@everyone <@123> <@&456> **bold** `code` [bait](https://evil.invalid)\n# heading 🦀";
         seed(pool, "p-00", GUILD, CHANNEL, Some("8000"), hostile).await;
-        let unicode = "🦀".repeat(50); // exactly 100 UTF-16 units, the existing title limit
+        let unicode = "🦀".repeat(50);
         seed(pool, "p-01", GUILD, CHANNEL, Some("8001"), &unicode).await;
         let reply = read(pool, 6401, GUILD, CHANNEL, None).await;
         assert_rows(&reply, &["p-00", "p-01"]);
