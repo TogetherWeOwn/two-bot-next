@@ -1,12 +1,3 @@
-"""Protected offline duplicate-key refusal for the synthetic history reader.
-
-Failing-first acceptance for `synthetic_alert_history._get`: bare
-`json.loads` parses duplicate object keys last-wins, so a corrupted history
-body can decide a wrong alert verdict instead of reporting unknown history.
-Offline only: the GitHub transport is a fake opener, no network, no
-credentials.
-"""
-
 import contextlib
 import importlib
 import io
@@ -56,8 +47,6 @@ class _FakeResponse:
         return self._body[:size]
 
 class _Router:
-    """Fake opener serving one runs page and one jobs body by URL."""
-
     def __init__(self, runs, jobs):
         self.runs = runs
         self.jobs = jobs

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Decide synthetic alert transitions from this workflow's recent probe runs."""
 
 import http.client
 import os
@@ -51,8 +50,6 @@ def _loads_bounded(raw, **kwargs):
 
 
 class HistoryError(Exception):
-    """A safe-to-report failure reading probe history."""
-
     code = "history_unknown"
     next_action = "inspect_workflow_history"
 
@@ -122,7 +119,6 @@ def _reject_duplicate_keys(pairs):
 
 
 def _advance(state, outcome, delivery):
-    """One chronological sample applied to (failures, incident, delivered)."""
     failures, incident, alert_delivered = state
     if outcome == "failure":
         failures += 1
@@ -157,13 +153,6 @@ def _replay(chronological, initial=(0, False, False)):
 
 
 def _checkpoint(outcomes):
-    """Whether newest-first `outcomes` fix the incident state by themselves.
-
-    True once replaying the suffix from every prior state (failure count
-    capped at the decision-relevant 0/1/2+, incident and delivered either
-    way) converges to one state: older history can then no longer change
-    the decision, so reconstruction may stop before it.
-    """
     chronological = list(reversed(outcomes))
     finals = {
         (min(failures, 2), incident, delivered)
@@ -178,21 +167,10 @@ def _checkpoint(outcomes):
 
 
 def incident_state(previous):
-    """Rebuild whether the recent incident was alerted and then recovered.
-
-    Only a post-step conclusion of "success" counts as delivered; "failure"
-    means undelivered. Any other conclusion ("skipped", None, cancelled)
-    is a no-op and leaves incident state unchanged, so a history-read
-    no-op can never close an open incident or fake a delivery. The two
-    synthetic exceptions come only from _run_outcome's decided-none
-    records: "closed", a known-closed checkpoint that resets the state,
-    and "open", a failed probe that decided no event with known history.
-    """
     return _replay(reversed(previous))
 
 
 def transition(current, previous, force_fail=False):
-    """Return incident transitions, retrying alerts that did not deliver."""
     if current not in ("success", "failure"):
         return None
     failures, incident, alert_delivered = incident_state(previous)
@@ -293,21 +271,6 @@ def _run_outcome(repo, run, environment, token):
 
 
 def previous_probe_outcomes(env, environment):
-    """Newest-first prior scheduled probe samples, rebuilt page by page.
-
-    Pages are read lazily and jobs newest-first; the scan stops early once
-    the collected suffix is a confirmed checkpoint (its incident state no
-    longer depends on older history, confirmed by one further sample). A
-    known-closed healthy sample is such a checkpoint on its own, and two
-    known-open samples are one together, so both the healthy steady state
-    and a long delivered outage stop after a couple of jobs reads instead
-    of scanning back to the incident boundary on every decision. If
-    MAX_HISTORY_RUNS prior runs are
-    scanned with no checkpoint and more history may exist, the state is
-    unknown: raise HistoryError rather than return a partial suffix that
-    would silently invent one — unless every collected sample is healthy
-    with no post step run, which settles closed as documented at the raise.
-    """
     token = env.get("GITHUB_TOKEN")
     repository = env.get("GITHUB_REPOSITORY")
     run_id = env.get("GITHUB_RUN_ID") or env.get("RUN_ID")

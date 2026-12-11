@@ -1,19 +1,3 @@
-"""Acceptance fixtures: incident delivery must survive history rollover.
-
-A long outage outlives any fixed history window. These offline fixtures
-drive the public seams (`synthetic_alert.decide_event`,
-`synthetic_alert_history.previous_probe_outcomes` / `transition`) against a
-mock paginated GitHub API shaped like the real one: the runs list is
-newest-first, pages are selected with `page`/`per_page`, and `per_page` is
-capped at 100 exactly as GitHub caps it. Stdlib only, no network access.
-
-Chronological sample shorthand below: each prior scheduled run is a
-``(probe_conclusion, alert_post_conclusion)`` pair, oldest first. The
-opening alert of an incident is decided on the second consecutive failure,
-so a delivered opening alert reads ``("failure", "success")`` at the second
-failure and ``("failure", "skipped")`` (post step never ran) after that.
-"""
-
 import importlib
 import re
 import sys
@@ -30,14 +14,11 @@ ENV_NAME = "staging"
 BASE_ID = 10_000
 
 def delivered_outage(failures):
-    """Chronological samples for one outage whose opening alert delivered."""
     samples = [("failure", "skipped"), ("failure", "success")]
     samples += [("failure", "skipped")] * (failures - 2)
     return samples
 
 class FakeGitHub:
-    """Paginated stand-in for the two GitHub reads history reconstruction uses."""
-
     def __init__(self, samples, extra_runs=(), fail_page=None, fail_first=False,
                  legacy_runs=0):
         self.samples = {}

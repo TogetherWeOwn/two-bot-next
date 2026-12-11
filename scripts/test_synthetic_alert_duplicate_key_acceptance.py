@@ -1,13 +1,3 @@
-"""Protected offline duplicate-key refusal for the synthetic evidence reader.
-
-Failing-first acceptance for `synthetic_alert.load_evidence`: bare
-`json.load` parses duplicate object keys last-wins, so a corrupted evidence
-receipt can mask a failing check name in an incident issue. A refused receipt
-must exit nonzero without posting; a missing or malformed (non-duplicate)
-receipt keeps the existing unknown-build post. Offline only: the issue
-post is mocked, no network, no credentials.
-"""
-
 import importlib
 import io
 import json

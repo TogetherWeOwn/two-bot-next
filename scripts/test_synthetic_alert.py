@@ -1,5 +1,3 @@
-"""Offline synthetic-alert fixtures; stdlib only, no network access."""
-
 import importlib
 import io
 import json
@@ -78,12 +76,6 @@ class SyntheticAlertTests(unittest.TestCase):
         self.assertEqual(alert.transition("success", delivered), "recovery")
 
     def fake_history(self, samples, decide="success", job_conclusions=None):
-        """Paginated fake for previous_probe_outcomes over chronological samples.
-
-        Each job carries the conclusion a normally finished job would have
-        ("failure" when the probe or decide step failed, else "success")
-        unless `job_conclusions` overrides it per chronological index.
-        """
         import re
         import urllib.parse
 
@@ -130,7 +122,6 @@ class SyntheticAlertTests(unittest.TestCase):
         return Fake()
 
     def serve_history(self, runs_body, jobs_body):
-        """Serve runs/jobs JSON over loopback HTTP for the real _get."""
         import http.server
         import threading
         import urllib.parse
@@ -173,7 +164,6 @@ class SyntheticAlertTests(unittest.TestCase):
         self.assertIn("incident sink context is missing", err.getvalue())
 
     def fake_github(self, open_issues=(), status=None):
-        """An opener standing in for api.github.com; records every request."""
         calls = []
 
         class FakeResponse:
@@ -205,18 +195,6 @@ class SyntheticAlertTests(unittest.TestCase):
         return opener, calls
 
 class MalformedHistoryAcceptanceTests(unittest.TestCase):
-    """Protected, offline history-admission and decision contract.
-
-    Check: python3 -m unittest discover -s scripts -p test_synthetic_alert.py -v
-    Admission failures are HistoryError(code="history_unknown",
-    next_action="inspect_workflow_history"); diagnostics never echo remote data.
-    Optional --decide-only --json emits one bounded JSON object on stdout:
-    schema_version=1, check_id=synthetic-user-flow:<env>, run_id=<current run>,
-    event=alert|recovery|null, history_known=bool, code=history_unknown|decision_ready,
-    next_action=inspect_workflow_history|none. GITHUB_OUTPUT remains event=<value>.
-    No JSON opt-in changes posting, debounce, history bounds or checkpoint policy.
-    """
-
     SENTINEL = "REMOTE_SECRET_SENTINEL_" + "untrusted-" * 512
 
     def setUp(self):
@@ -260,7 +238,6 @@ class MalformedHistoryAcceptanceTests(unittest.TestCase):
             ]}]}
 
     def malformed_cases(self, environment="staging"):
-        """Independent one-field mutations of complete Actions-shaped controls."""
         import copy
 
         cases = []

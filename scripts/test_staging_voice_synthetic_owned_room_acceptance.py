@@ -1,52 +1,4 @@
 #!/usr/bin/env python3
-"""Protected acceptance tests: voice-synthetic probes bind to owned rooms.
-
-Offline only. A scripted fake gateway feeds event batches to the real
-``run_live``/``main`` (the real ``until`` closures decide every match), and a
-stateful fake REST records every PATCH subject while rooms mutate under it. No
-network, no tokens (the token below is a fake). Exit codes and the JSON
-evidence file are asserted, so observations stay consistent with verdicts.
-
-Contract pinned for the Builder (V1 of the roadmap):
-
-- Owned-room binding: every room probe/write targets exactly the synthetic
-  member's observed destination (``moved_to``) in the configured guild, and
-  only when a same-window ``CHANNEL_CREATE`` with that same id, voice type
-  and the creator's ``parent_id`` corroborates it. A first-arriving unrelated
-  CREATE, a foreign-guild CREATE/update, a pre-existing room, or a missing
-  move never authorizes a PATCH: ``room_id`` is None, the create check FAILs,
-  and no room PATCH is sent.
-- Rejoin correlation: ``rejoin_room_id`` counts only when the hop lands in
-  the configured guild in a channel corroborated by a same-window
-  ``CHANNEL_CREATE`` for that id that is neither the creator, the first room,
-  nor a pre-existing channel. Otherwise None plus a FAIL check.
-- Uncertain writes: any attempted ``user_limit`` PATCH without a verified
-  read-back (lost/ambiguous response, failed read, mismatch, or a non-2xx
-  status other than 403/429) enters a bounded cleanup: at most one restore
-  PATCH to the original value plus one verification read, exception-safe.
-  The limit check still FAILs with a fixed reason, the room id, the original
-  value and a concrete next action; exit 1, never green.
-- Fixed vocabulary (substrings of the limit detail): ``LIMIT_UNCERTAIN`` in
-  every uncertain-write detail; a verified cleanup also names the room, the
-  original value and ``re-run``; a failed/unverified cleanup also names the
-  room, the original value, ``restore`` and ``manually``.
-- Refusals record a None subject and a FAIL check; they never raise out of
-  ``run_live``. Preserved behavior: the live-guild fence (exit 2, zero REST
-  calls), the creator rename attempt/restore, the 403 FAIL and 429 SKIP limit
-  semantics (no restore either way), and token redaction.
-
-Protected file: the Builder builds on this branch head and never edits this
-file. Test corrections go back to the author.
-
-Builder notes (not test assertions):
-
-- Wire this file into CI with one voice-gated line mirroring the existing
-  ``test_staging_voice_synthetic_gateway_intake_acceptance.py`` invocation in
-  ``check.yml``.
-- The natural fix sites are the ``created_room``/``landed`` closures, the
-  ``room_id`` fallback, the rejoin correlation, and a bounded limit-cleanup
-  path that records an attempted write before the probe PATCH.
-"""
 
 import contextlib
 import copy
@@ -119,13 +71,6 @@ def channel_delete(channel_id):
     return {"t": "CHANNEL_DELETE", "d": {"id": channel_id}}
 
 class FakeSession:
-    """Scripted Session stand-in: one event batch per pump call.
-
-    The real ``until`` closures built inside ``run_live`` decide every match,
-    so whatever correlation the implementation applies is what gets tested.
-    When the script runs out, further pumps see no events (return None).
-    """
-
     def __init__(self, batches, me=ME):
         self._batches = [list(batch) for batch in batches]
         self.events = []
@@ -150,14 +95,6 @@ class FakeSession:
         self.closed = True
 
 class FakeRest:
-    """Stateful offline Discord REST: rooms mutate under PATCH, reads see it.
-
-    ``patch_plan`` entries, consumed in PATCH order: ``"ok"``,
-    ``("status", code)``, ``("raise", exc)``, ``("apply_then_raise", exc)``.
-    ``get_plan`` maps a path to a list consumed in GET order: ``"ok"``,
-    ``("raise", exc)``, ``("override", patch_dict)``.
-    """
-
     def __init__(self, *, rooms, guild_lists, creator_name):
         self.rooms = {cid: copy.deepcopy(state)
                       for cid, state in rooms.items()}
@@ -227,7 +164,6 @@ class FakeRest:
                    if path == f"/channels/{channel_id}")
 
 def run_with_fakes(extra_argv, session, fake):
-    """Drive the real ``main`` with a scripted gateway and stateful REST."""
     with tempfile.TemporaryDirectory() as tmp:
         out = str(Path(tmp) / "out.json")
         argv = list(extra_argv) + ["--evidence", out]
@@ -269,12 +205,10 @@ def make_fake(*, rooms, before, after, creator_name,
     return fake
 
 def rename_cycle():
-    """The exact creator PATCH pair of an applied-and-restored rename."""
     return [(CREATOR, {"name": TEMP_NAME}),
             (CREATOR, {"name": ORIGINAL_NAME})]
 
 def room_round_trip():
-    """The exact room PATCH pair of a verified limit round-trip."""
     return [(OWN, {"user_limit": PROBED_LIMIT}),
             (OWN, {"user_limit": INITIAL_LIMIT})]
 

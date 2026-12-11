@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline fixtures for scripts/staging_voice_synthetic.py (no network, no token)."""
 
 import contextlib
 import io
@@ -529,7 +528,6 @@ class TimingInputTest(unittest.TestCase):
     BAD = ("nan", "NaN", "inf", "-inf", "0", "-1", "0.0", "601", "1e999", "abc", "")
 
     def parse_times(self, argv, grace_env=None):
-        """Parse the four timing flags with the env-sourced grace default."""
         env = {} if grace_env is None else {
             "TWO_STAGING_EMPTY_GRACE_SECONDS": grace_env}
         with mock.patch.dict(os.environ, env, clear=False):
@@ -544,7 +542,6 @@ class TimingInputTest(unittest.TestCase):
         return 0, stderr.getvalue(), args
 
     def refused(self, argv, grace_env=None):
-        """A bad timing value refuses with exit 2 and the fixed message."""
         code, stderr, _ = self.parse_times(argv, grace_env)
         self.assertEqual(code, 2)
         self.assertIn(synth.TIMING_REFUSAL, stderr)
@@ -826,8 +823,6 @@ class WebSocketFrameTest(unittest.TestCase):
 
 
 class _HandshakeScript:
-    """Scripted socket for the websocket handshake: bytes, then EOF."""
-
     def __init__(self, data):
         self._buf = bytearray(data)
         self.sent = []
@@ -845,8 +840,6 @@ class _HandshakeScript:
 
 
 class _RecordingSocket:
-    """Scripted socket logging every requested read size; EOF when exhausted."""
-
     def __init__(self, data):
         self._buf = bytearray(data)
         self.requested = []
@@ -921,15 +914,11 @@ class WebSocketHandshakeTest(unittest.TestCase):
 
 
 class _ScriptSock:
-    """Socket stand-in: pump only sets timeouts on it."""
-
     def settimeout(self, timeout):
         pass
 
 
 class _ScriptGateway:
-    """Scripted ``WebSocket`` stand-in returning parsed messages."""
-
     def __init__(self, script):
         self._script = list(script)
         self.sent = []
@@ -1221,8 +1210,6 @@ class HelloIntervalTest(unittest.TestCase):
 
 
 class OwnedRoomRegressionTest(unittest.TestCase):
-    """Additional regressions; the paired protected acceptance stays immutable."""
-
     def run_case(self, batches, *, creator_name=owned.ORIGINAL_NAME,
                  patch_plan=None):
         rooms = {owned.OWN: owned.room_state(owned.OWN),

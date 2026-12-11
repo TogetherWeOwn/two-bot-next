@@ -1,5 +1,3 @@
-"""Supplemental offline admission and JSON-mode boundary checks."""
-
 import copy
 import io
 import json

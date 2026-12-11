@@ -1,18 +1,3 @@
-"""Protected acceptance tests: the alert-history reader must refuse redirects.
-
-Offline only. The transport is faked at ``http.client`` so the real urllib
-opener/handler chain runs above it: on the unfixed reader a 3xx response is
-followed to a second destination, resending the GitHub Bearer token there,
-and a redirected 2xx is then parsed as workflow history. A correct reader
-refuses every redirect before any second destination is contacted and
-surfaces it as a fixed-vocabulary HistoryError, preserving the documented
-fail-open policy.
-
-No source strings are asserted, and ``urlopen`` is deliberately not mocked:
-the tests exercise whichever opener construction the reader uses, so long as
-it stays on the stdlib urllib/http.client stack.
-"""
-
 import email.message
 import http.client
 import importlib
@@ -35,8 +20,6 @@ REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 PATH = "/repos/owner/repo/actions/workflows/synthetic-user-flow.yml/runs?per_page=15"
 
 class FakeResponse:
-    """Minimal HTTPResponse stand-in for the urllib machinery above it."""
-
     def __init__(self, status, headers, body):
         self.status = status
         self.code = status
@@ -72,8 +55,6 @@ def headers_for(**items):
     return message
 
 class FakeTransport:
-    """Replaces http.client connections; records every attempted destination."""
-
     def __init__(self, script):
         self.script = list(script)
         self.requests = []

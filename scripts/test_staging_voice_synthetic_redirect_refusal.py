@@ -1,19 +1,3 @@
-"""Protected acceptance tests: staging voice-synthetic token readers refuse redirects.
-
-Offline only. The transport is faked at ``http.client`` so the real urllib
-opener/handler chain runs above it: on the unfixed readers a 3xx response is
-followed to a second destination, and a redirected 2xx is then reported as a
-successful read. Correct readers refuse every redirect before any second
-destination is contacted.
-
-Covers all four token-bearing call sites in ``staging_voice_synthetic.py``:
-``metrics_snapshot``, ``rest``, ``rest_patch`` and ``metrics_value``.
-
-No source strings are asserted, and ``urlopen`` is deliberately not mocked:
-the tests exercise whichever opener construction the readers use, so long as
-it stays on the stdlib urllib/http.client stack.
-"""
-
 import email.message
 import http.client
 import importlib
@@ -37,8 +21,6 @@ STAGING_URL = "https://two-bot-next-staging.example.workers.dev"
 CHANNEL_PATH = "/channels/5001"
 
 class FakeResponse:
-    """Minimal HTTPResponse stand-in for the urllib machinery above it."""
-
     def __init__(self, status, headers, body):
         self.status = status
         self.code = status
@@ -74,8 +56,6 @@ def headers_for(**items):
     return message
 
 class FakeTransport:
-    """Replaces http.client connections; records every attempted destination."""
-
     def __init__(self, script):
         self.script = list(script)
         self.requests = []

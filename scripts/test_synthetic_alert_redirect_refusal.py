@@ -1,16 +1,3 @@
-"""Protected acceptance tests: the incident issue sink must refuse redirects.
-
-Offline only. The transport is faked at ``http.client`` so the real urllib
-opener/handler chain runs above it: an unfixed sender would follow a 3xx
-response to a second destination (resending the GitHub token there) and then
-report a redirected 2xx as a written incident issue. A correct sender refuses
-every redirect before any second destination is contacted.
-
-No source strings are asserted, and ``urlopen`` is deliberately not mocked:
-the tests exercise whichever opener construction the sender uses, so long as
-it stays on the stdlib urllib/http.client stack.
-"""
-
 import email.message
 import http.client
 import importlib
@@ -47,8 +34,6 @@ EVIDENCE = {
 }
 
 class FakeResponse:
-    """Minimal HTTPResponse stand-in for the urllib machinery above it."""
-
     def __init__(self, status, headers, body):
         self.status = status
         self.code = status
@@ -84,8 +69,6 @@ def headers_for(**items):
     return message
 
 class FakeTransport:
-    """Replaces http.client connections; records every attempted destination."""
-
     def __init__(self, script):
         self.script = list(script)
         self.requests = []

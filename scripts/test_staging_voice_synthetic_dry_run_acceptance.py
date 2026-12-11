@@ -1,30 +1,4 @@
 #!/usr/bin/env python3
-"""Acceptance tests: preview staging voice-synthetic mutations with --dry-run.
-
-Protected acceptance file: the implementation change must satisfy these
-tests without editing them. Test defects are corrected here, not by
-weakening assertions in the build.
-
-Contract under test (``scripts/staging_voice_synthetic.py`` renames the
-staging creator and PATCHes room ``user_limit`` with no preview):
-
-* ``python3 scripts/staging_voice_synthetic.py --dry-run`` exits 0 and
-  prints a stable plan to stdout naming every mutation it would perform:
-  the creator rename (original, marker name, restore) and the ``user_limit``
-  PATCH round-trip plus its restore.
-* The plan is stable: two invocations print byte-identical stdout.
-* Zero mutations: no REST PATCH, no REST GET, no gateway session, no
-  urllib/socket call of any kind.
-* A dry run needs no bot token (a preview must not need the secret) and
-  never echoes one.
-* Fail-closed fences still apply: a non-staging guild, a non-staging
-  creator or an invalid timing input refuses exactly like the live path.
-* Well-formed live behavior passes through byte-identically (controls).
-
-Discord, the gateway and metrics are fully mocked: no token, no sockets.
-
-Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_staging_voice_synthetic_dry_run_acceptance.py' -v
-"""
 
 import argparse
 import contextlib
@@ -44,7 +18,6 @@ OWNER_ALLOW = str(synth.OWNER_BITS | (1 << 21))
 TOKEN = "dry-run-fake-token-not-a-secret"
 
 def run_synth(argv, env):
-    """Call synth.main() under a hermetic env; return (code, stdout, stderr)."""
     stdout, stderr = io.StringIO(), io.StringIO()
     with (
         patch.dict(os.environ, env, clear=True),
@@ -61,7 +34,6 @@ def run_synth(argv, env):
 
 @contextlib.contextmanager
 def no_discord():
-    """Refuse every Discord/gateway/metrics/network entry point."""
     with (
         patch.object(synth, "rest", side_effect=AssertionError("REST GET during --dry-run")),
         patch.object(synth, "rest_patch", side_effect=AssertionError("REST PATCH during --dry-run")),
@@ -121,8 +93,6 @@ class DryRunPlanTests(unittest.TestCase):
         self.assertEqual(code, 0, f"dry-run must not need a token; got {code}: {err[-300:]!r}")
 
 class LiveBehaviorControls(unittest.TestCase):
-    """Well-formed live behavior passes through byte-identically."""
-
     def test_fences_unchanged(self):
         synth.fence(synth.STAGING_GUILD_ID, synth.STAGING_CREATOR_ID, None)
         for guild, creator, url in (

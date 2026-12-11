@@ -124,7 +124,6 @@ TIMING_REFUSAL = ("timing input must be a finite number of seconds above 0 "
 
 
 def timing_seconds(raw):
-    """One finite, positive, bounded argparse type for the timing inputs."""
     try:
         value = float(raw)
     except (TypeError, ValueError):
@@ -234,14 +233,12 @@ def check(name, ok, detail, skip=False):
 
 
 def voice_order(channels, parent_id):
-    """Voice channels of one category in Discord's display order (position, id)."""
     rows = [c for c in channels if c.get("parent_id") == parent_id and c.get("type") in VOICE_TYPES]
     return sorted(rows, key=lambda c: (c.get("position", 0), int(c["id"])))
 
 
 def effective_permissions(guild_id, member_id, member_role_ids, roles, overwrites,
                           guild_owner_id=None):
-    """Compute Discord guild and channel permissions for one member."""
     if member_id == guild_owner_id:
         return (1 << 64) - 1
     role_ids = {str(role_id) for role_id in member_role_ids}
@@ -278,7 +275,6 @@ def effective_permissions(guild_id, member_id, member_role_ids, roles, overwrite
 
 
 def privacy_facts(channel, roles, member, guild_id, product_bot_id, guild_owner_id=None):
-    """Return the three read-only privacy assertions for the newly created room."""
     overwrites = channel.get("permission_overwrites", []) or []
     everyone = [o for o in overwrites
                 if int(o.get("type", -1)) == 0 and str(o.get("id")) == str(guild_id)]
@@ -309,11 +305,6 @@ def privacy_facts(channel, roles, member, guild_id, product_bot_id, guild_owner_
 
 
 def creator_block(channels_before, creator):
-    """The creator's existing rooms before the join, mirroring plan_placement:
-    a creator that already has rooms groups the new one at the end of that
-    block. A room is a voice channel carrying a member (type 1) overwrite that
-    grants Manage Channels (the owner grant); the block is the run of such
-    channels directly after the creator."""
     order = voice_order(channels_before, creator.get("parent_id"))
     ids = [c["id"] for c in order]
     if creator["id"] not in ids:
@@ -329,27 +320,6 @@ def creator_block(channels_before, creator):
 
 
 def evaluate(obs):
-    """Checks for one synthetic run. ``obs`` keys:
-
-    me, creator (channel dict), room_id, room_created (CHANNEL_CREATE payload or
-    None), moved_to (the channel the joiner's own voice state landed in after
-    joining the creator), rejoin_room_id (the room created when the joiner hopped
-    from their room back into the creator, or None), channels (guild channels
-    after the move), statuses (room status
-    strings seen), deleted (bool), delete_seconds, grace_seconds, metrics_delta
-    (int or None when unavailable), channels_before (guild channels before the
-    join; the creator's existing rooms move the expected slot to their end),
-    received_delta (joins-received delta or None when metrics are unavailable),
-    refused_delta (per-reason refused deltas, {} when unavailable),
-    limit_initial/limit_probed (user_limit before/probed), limit_set_ok and
-    limit_restored (each write verified by read-back), limit_forbidden (FAIL
-    reason: the owner Manage Channels grant was lost after creation) and
-    limit_rate_limited (SKIP reason), limit_note, privacy_public_baseline,
-    privacy_everyone_allow/deny/count (the raw @everyone facts behind the
-    baseline), privacy_product_bot_manage_roles, privacy_no_member_manage_roles,
-    privacy_product_bot_role (read-only privacy facts), privacy_note, panel_name
-    (the room's name read after the rename cycle) and panel_note.
-    """
     out = []
     creator, room_id = obs["creator"], obs.get("room_id")
     created = obs.get("room_created") or {}
@@ -481,9 +451,6 @@ def evaluate(obs):
 
 
 def refusal_suffix(obs):
-    """Name the refusal reason on a failed create: joins-received plus per-reason
-    refused deltas when metrics are available, or a metrics-unavailable note.
-    The next restart-cured stall must name its reason, not just room=None."""
     refused = obs.get("refused_delta") or {}
     total = sum(refused.values())
     received = obs.get("received_delta")
@@ -524,7 +491,6 @@ def fence(guild_id, creator_id, staging_url):
 
 
 def counter(text, outcome):
-    """Sum of two_bot_voice_names_total{outcome=...} samples in a Prometheus body."""
     total = 0.0
     for line in text.splitlines():
         if line.startswith("two_bot_voice_names_total{") and f'outcome="{outcome}"' in line:
@@ -536,7 +502,6 @@ def counter(text, outcome):
 
 
 def parse_received(text):
-    """Value of two_bot_voice_joins_received_total in a Prometheus body (0.0 when absent)."""
     for line in text.splitlines():
         if line.startswith("two_bot_voice_joins_received_total "):
             try:
@@ -547,7 +512,6 @@ def parse_received(text):
 
 
 def parse_refusals(text):
-    """Per-reason two_bot_voice_join_refused_total{reason=...} counts in a Prometheus body."""
     out = {}
     for line in text.splitlines():
         if not line.startswith("two_bot_voice_join_refused_total{"):
@@ -564,14 +528,6 @@ def parse_refusals(text):
 
 
 def metrics_snapshot(staging_url, token):
-    """One /ops/metrics fetch returning (received, refusals) or (None, None).
-
-    `received` is the joins-received counter, `refusals` maps each refusal
-    reason to its count. Unavailable metrics (no URL/token, HTTP error,
-    network failure) report (None, None) so the caller SKIPs the refusal
-    naming instead of guessing; an over-cap body raises BodyTooLarge like the
-    other readers.
-    """
     if not (staging_url and token):
         return None, None
     req = urllib.request.Request(f"{staging_url.rstrip('/')}/ops/metrics", headers={
@@ -642,17 +598,6 @@ class WebSocket:
             self.sock.sendall(head + mask + body)
 
     def recv(self):
-        """Next complete text message as JSON (answers pings; None on close).
-
-        Every frame payload and every reassembled message is capped at
-        MAX_BODY_BYTES, like the REST body cap: the declared length is
-        validated before the payload is read, so a huge length refuses
-        without an unbounded read, and continuation fragments refuse once
-        their running total passes the cap. Exact-cap input passes.
-        Control frames (ping, pong, close) carry at most 125 payload bytes
-        per RFC 6455 section 5.5; a longer control payload refuses as a
-        malformed frame instead of corrupting the pong encoder.
-        """
         parts = []
         total = 0
         while True:
@@ -724,12 +669,6 @@ def rest(token, path, timeout=20):
 
 
 def rest_patch(token, path, payload, timeout=20):
-    """PATCH a Discord resource with a JSON body under the same body cap.
-
-    Returns (status, parsed body or None). HTTP errors report their status
-    instead of raising (a 403 means the test bot may not rename); only an
-    over-cap body raises BodyTooLarge, like the GET path.
-    """
     data = json.dumps(payload).encode()
     req = urllib.request.Request(f"{API}{path}", data=data, headers={
         "Authorization": f"Bot {token}", "User-Agent": "two-bot-voice-synthetic (staging)",
@@ -778,8 +717,6 @@ def metrics_value(staging_url, token):
 
 
 class Session:
-    """Gateway session: identify, heartbeat, collect the events the checks need."""
-
     def __init__(self, token):
         self.token, self.events, self.me = token, [], None
         self.ws = WebSocket(GATEWAY, "/?v=10&encoding=json")
@@ -810,7 +747,6 @@ class Session:
                 return
 
     def pump(self, until, deadline):
-        """Read dispatches until ``until(event)`` is true or the deadline passes."""
         while time.monotonic() < deadline:
             self.ws.sock.settimeout(max(0.5, deadline - time.monotonic()))
             try:
@@ -894,7 +830,6 @@ def naming_interrupted(event, guild, room_id, bot_id):
 
 
 def observe_room_names(obs, session, guild, room_id, mark, move, pump, read_room):
-    """Confirm names with a voice echo, a scoped channel update and a REST read."""
     readbacks = obs["room_naming"]["readbacks"]
     occupied = False
     interrupted = False
@@ -1310,14 +1245,6 @@ def parse_args(argv=None):
 
 
 def print_dry_run_plan(args):
-    """Print the mutation plan without contacting Discord or the network.
-
-    Static text plus the fenced guild/creator: no room ids, tokens or
-    timestamps are generated, so the plan is byte-identical across runs.
-    Fences and timing validation run exactly as on the live path before
-    this prints; only the bot-token gate is skipped (a preview needs no
-    secret), and no token is ever echoed.
-    """
     print("\n".join((
         "dry-run plan for staging voice synthetic (no mutations performed)",
         f"guild: {args.guild}",
