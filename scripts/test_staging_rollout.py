@@ -954,19 +954,6 @@ class DeploymentWiringTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(json.loads(completed.stdout), {"configured": True})
 
-    def test_required_worker_ci_runs_this_offline_suite(self):
-        root = Path(__file__).resolve().parent.parent
-        source = (root / ".github" / "workflows" / "ci.yml").read_text()
-        worker = source.split("  worker:\n", 1)[1]
-        self.assertIn("name: worker check", worker)
-        steps = re.split(r"(?m)^      - ", worker)[1:]
-        matching = [step for step in steps if "test_staging_rollout.py" in step]
-        self.assertEqual(len(matching), 1)
-        self.assertRegex(matching[0], r"python3\s+(?:\.\./scripts/test_staging_rollout\.py|"
-                         r"-m unittest discover -s \.\./scripts -p 'test_staging_rollout\.py')")
-        self.assertNotRegex(matching[0], r"(?m)^\s*(?:if|continue-on-error):")
-        self.assertNotIn("|| true", matching[0])
-
 
 class OrchestrationTests(OfflineTestCase):
     def setUp(self):

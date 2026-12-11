@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ci-skip: needs the built image; the container smoke job runs it with --self-test and IMAGE_ID; expires 2027-12-31
 
 import json
 import re

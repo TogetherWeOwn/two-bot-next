@@ -14,8 +14,6 @@ manifests = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(manifests)
 
 ROOT = Path(__file__).resolve().parents[1]
-CHECK_YML = ROOT / ".github/workflows/ci.yml"
-
 SYNTHETIC_MANIFEST = """\
 [package]
 name = "fixture"
