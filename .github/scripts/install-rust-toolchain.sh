@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Hosted Ubuntu and the pinned rust containers already supply rustup. Refuse
-# missing tools instead of executing a network bootstrap or using a moving pin.
 set -euo pipefail
 command -v rustup
 command -v cargo
@@ -10,7 +8,6 @@ command -v rustc
   printf '%s\n' 'An exact Rust toolchain is required' >&2
   exit 1
 }
-# Match rustup's existing runner/container home, including a custom CARGO_HOME.
 export CARGO_HOME=${CARGO_HOME:-"$HOME/.cargo"}
 [[ $CARGO_HOME != *$'\n'* && $CARGO_HOME != *$'\r'* ]] || {
   printf '%s\n' 'Invalid Cargo home' >&2
@@ -26,7 +23,6 @@ if [[ ${TWO_RUSTUP_NO_UPDATE:-} == 1 && ${#components[@]} -eq 0 ]]; then
   flags+=(--no-update)
 fi
 export RUSTUP_PERMIT_COPY_RENAME=1
-# Match the pinned rust-toolchain action's bounded release-server retry policy.
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 for attempt in 1 2 3 4 5; do
@@ -45,8 +41,6 @@ done
 rustup default "$RUST_TOOLCHAIN" --force-non-host
 rustc +"$RUST_TOOLCHAIN" --version --verbose
 
-# Preserve the former setup action's environment for subsequent steps. The
-# home is single-line runner data; incremental/color defaults are fixed strings.
 printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
 if [[ ! -v CARGO_INCREMENTAL ]]; then
   printf '%s\n' 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
