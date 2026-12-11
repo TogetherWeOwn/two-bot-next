@@ -69,7 +69,6 @@ impl GatewayCommandConfig {
                 scorecard: vars
                     .get("TWO_COMMUNITY_SCORECARD")
                     .is_some_and(|v| v == "1"),
-                // Component handlers are not activated by this feature slice.
                 ..SurfaceFlags::default()
             },
         );
@@ -108,8 +107,6 @@ pub(crate) fn acceptance_for_verdict(
     match verdict {
         Some(FunnelDisposition::Accept) => AutomationMessageAcceptance::Unmatched,
         Some(FunnelDisposition::CaptureOnly) => AutomationMessageAcceptance::CaptureOnly,
-        // `None` dispositions belong to edits, never creates: a create carrying
-        // one is unexpected, so refuse it like a match.
         Some(FunnelDisposition::None) => AutomationMessageAcceptance::Matched,
         None => AutomationMessageAcceptance::Unavailable,
     }
@@ -119,8 +116,6 @@ fn effective_acceptance(
     configured: AutomationMessageAcceptance,
     verdict: Option<FunnelDisposition>,
 ) -> AutomationMessageAcceptance {
-    // `TWO_AUTOMOD=0` never waits for a verdict: the disabled fast path stays
-    // exactly as configured. Every other configuration needs the verdict.
     if configured == AutomationMessageAcceptance::AutomodDisabled {
         configured
     } else {
@@ -190,8 +185,6 @@ impl GatewayCommands {
             .configured_guild
             .and_then(Id::new_checked)
             .ok_or_else(config_error)?;
-        // The cause is a fixed token (never the error text), so a failed boot
-        // names the read and why without exposing provider or transport detail.
         let application_id = executor.current_application_id().await.map_err(|error| {
             tracing::warn!(
                 step = "application_lookup",
@@ -276,7 +269,6 @@ impl GatewayCommands {
         {
             Ok(handled) => handled,
             Err(error) => {
-                // Errors contain fixed codes only.
                 tracing::warn!(error = %error, "custom-command interaction finished without confirmed success");
                 true
             }
@@ -334,13 +326,11 @@ mod tests {
 
     #[test]
     fn automod_verdict_maps_to_trigger_acceptance() {
-        // Allow: an accepted create behaves like an unmatched inspection.
         assert_eq!(
             acceptance_for_verdict(Some(FunnelDisposition::Accept)),
             AutomationMessageAcceptance::Unmatched
         );
         assert!(acceptance_for_verdict(Some(FunnelDisposition::Accept)).permits_automations());
-        // Deny: containment and unexpected edit-like verdicts never run triggers.
         assert_eq!(
             acceptance_for_verdict(Some(FunnelDisposition::CaptureOnly)),
             AutomationMessageAcceptance::CaptureOnly
@@ -355,7 +345,6 @@ mod tests {
         ] {
             assert!(!acceptance_for_verdict(verdict).permits_automations());
         }
-        // Absent: a missing verdict fails closed.
         assert_eq!(
             acceptance_for_verdict(None),
             AutomationMessageAcceptance::Unavailable
@@ -385,7 +374,6 @@ mod tests {
 
     #[test]
     fn denied_moderation_never_reaches_strict_role_validation() {
-        // Stale comma-space value that permitted staging must refuse.
         let vars = HashMap::from([
             (
                 "TWO_MODERATION_PROTECTED_ROLE_IDS".to_owned(),
@@ -398,11 +386,9 @@ mod tests {
             ),
         ]);
         assert!(GatewayCommandConfig::from_map_for_activation(1, &vars, true).is_err());
-        // Denied capability: same stale value boots, moderation stays off.
         let denied = GatewayCommandConfig::from_map_for_activation(1, &vars, false)
             .expect("denied moderation ignores stale role value");
         assert!(!denied.gates.moderation);
-        // Permitted strict shape still boots.
         let strict = HashMap::from([
             (
                 "TWO_MODERATION_PROTECTED_ROLE_IDS".to_owned(),

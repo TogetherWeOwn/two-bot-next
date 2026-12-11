@@ -123,8 +123,6 @@ fn create(seq: u64, unavailable: bool) -> Value {
     let data = if unavailable {
         json!({"id":RETENTION_GUILD,"unavailable":true})
     } else {
-        // Rewrite guild/everyone-role references only; all fixture member and
-        // channel identities remain synthetic. Retention requires a snowflake.
         let fixture = include_str!("../../tests/fixtures/voice_guild.json")
             .replace("\"100\"", &format!("\"{RETENTION_GUILD}\""));
         let mut guild: Value = serde_json::from_str(&fixture).unwrap();
@@ -153,7 +151,6 @@ async fn start_runner(
         .with_resume_policy(two_bot_core::gateway_session::ResumePolicy::for_bootstrap(
             Some(&peer.url),
         ));
-    // Rebinding the synthetic websocket endpoint is fixture setup only.
     sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
         .bind(&peer.url)
         .execute(pool)
@@ -359,8 +356,6 @@ async fn queued_delete_then_create_is_ordered_before_durable_checkpoint() {
         .unwrap();
     peer.send(delete(2, None)).await;
     peer.send(create(3, false)).await;
-    // Observe a database lock waiter, not elapsed wall time. The writer must
-    // reach the queue and stop before either dispatch is acknowledged.
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'retention_guild_purge_queue'::regclass AND NOT granted)").fetch_one(pool).await.unwrap();
@@ -466,15 +461,7 @@ async fn missing_rejoin_cancel_grant_holds_cursor_but_delete_insert_commits() {
 
 #[tokio::test]
 async fn missing_queue_insert_grant_skips_real_delete_and_gateway_continues() {
-    // A 42501 on a real removal is a schema-gap skip: it advances the
-    // global replay-needed signal, so hold the serial lock to keep a
-    // sibling delta-measurement exact.
     let _replay_serial = replay_needed_serial().lock().await;
-    // The mirror of the rejoin hold above: a 42501 on a real GUILD_DELETE
-    // (INSERT denied) is still a schema-gap skip — the dispatch checkpoints,
-    // the gateway keeps running, and the Operator replay in docs/privacy.md
-    // owns the dropped queue write. Widening the 42501 hold beyond
-    // GUILD_CREATE would hold the cursor here and fail this test.
     let Some(db) = database().await else { return };
     let pool = db.pool();
     let (limited, role) = limited_pool(pool, "INSERT").await;
@@ -498,14 +485,7 @@ async fn missing_queue_insert_grant_skips_real_delete_and_gateway_continues() {
 
 #[tokio::test]
 async fn missing_retention_tables_do_not_stop_the_gateway() {
-    // The dropped queue turns the real removal below into a purge-skip,
-    // which advances the global replay-needed signal: hold the serial
-    // lock so a sibling delta-measurement stays exact.
     let _replay_serial = replay_needed_serial().lock().await;
-    // TOG-25067 staging reproduction: the 0438 retention queues are absent
-    // (an unapplied migration), so every queue/cancel write fails with 42P01.
-    // The gateway must skip the auxiliary write and commit the dispatch
-    // instead of holding the cursor and crash-looping on replay.
     let Some(db) = database().await else { return };
     let pool = db.pool();
     sqlx::query("DROP TABLE retention_guild_purge_queue")
@@ -541,17 +521,7 @@ fn schema_gap_capture() -> &'static crate::tracing_capture::Capture {
 
 #[tokio::test]
 async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge() {
-    // The dropped queue turns the real removal below into a purge-skip,
-    // which advances the global replay-needed signal: hold the serial
-    // lock so a sibling delta-measurement stays exact.
     let _replay_serial = replay_needed_serial().lock().await;
-    // Paperclip Review on #978: acking a schema-gapped real GUILD_DELETE must
-    // not silently drop the purge obligation. The gateway survives (the
-    // sequence advances), the skip is pinned at error level with the guild and
-    // SQLSTATE — forcing `is_real_guild_removal` false, downgrading `error!`
-    // to `warn!`, or dropping the `guild`/`error_code` fields fails this test —
-    // and the privacy.md Operator replay — the same insert the live path runs —
-    // restores the purge once the queue table exists.
     let Some(db) = database().await else { return };
     let pool = db.pool();
     sqlx::query("DROP TABLE retention_guild_purge_queue")
@@ -583,8 +553,6 @@ async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge()
             && line.contains("retention lifecycle skipped; schema gap, nothing to cancel")),
         "rejoin-cancel skip must warn instead of erroring, got:\n{logs}"
     );
-    // The migration lands: recreate exactly the 0438 queue table, still empty
-    // because the skip dropped the obligation.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS retention_guild_purge_queue (guild_id TEXT PRIMARY KEY, enqueued_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp())",
     )
@@ -596,8 +564,6 @@ async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge()
         0,
         "the skipped delete queues nothing by itself"
     );
-    // The documented Operator replay: the live queue insert for the removed
-    // guild from the error line.
     handle_guild_delete(pool, RETENTION_GUILD, None)
         .await
         .unwrap();
@@ -606,8 +572,6 @@ async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge()
         1,
         "operator replay must restore the skipped purge"
     );
-    // The queue is live again, so a later available rejoin cancels the
-    // replayed purge before any retention run can erase the guild's rows.
     peer.send(create(4, false)).await;
     wait_sequence(&store, 4).await;
     assert_eq!(
@@ -664,8 +628,6 @@ async fn failed_write_replays(cancel: bool, fail_checkpoint: bool) {
         1,
         "failed write and following packet cannot advance durable sequence"
     );
-    // A queue mutation may have committed before checkpoint failure; replay
-    // must repair it idempotently, so do not require a new multi-table API.
     if !fail_checkpoint {
         assert_eq!(queued(pool).await, i64::from(cancel));
     }
@@ -699,7 +661,6 @@ async fn failed_write_replays(cancel: bool, fail_checkpoint: bool) {
         .await;
     wait_sequence(&store, 3).await;
     assert_eq!(queued(pool).await, i64::from(!cancel));
-    // A rejoin after the replayed delete must not be undone by an old replay.
     replay.send(create(4, false)).await;
     wait_sequence(&store, 4).await;
     assert_eq!(queued(pool).await, 0);
@@ -738,38 +699,6 @@ async fn failed_checkpoint_after_delete_or_create_replays_without_losing_retenti
         failed_write_replays(cancel, true).await;
     }
 }
-
-// --- Retention replay-needed pollable signal (acceptance battery) ---
-//
-// Contract for the implementing change, stated here so no assertion below is
-// a hidden trap:
-// - The pollable surface is the existing `/metrics` render
-//   (`two_bot_core::metrics::Metrics::render`, served by
-//   `metrics_http::scrape`). A fresh `Metrics` renders the signal at zero;
-//   no new endpoint, file, or environment variable is the signal.
-// - The rendered metric name contains `retention_replay_needed` (the repo
-//   convention prefixes `two_bot_`; counter or gauge type is the
-//   implementer's choice). Labelled samples are summed by the parser below.
-// - Exactly the forced purge-skip path advances it: a real guild removal
-//   whose queue write hits the schema gap (the `42P01` error line pinned by
-//   `schema_gapped_real_delete_survives_and_operator_replay_restores_purge`).
-//   The rejoin-cancel skip ("nothing to cancel") and successful queue
-//   writes must not advance it.
-// - The increment call site in `gateway.rs` textually references
-//   `retention_replay_needed` (method or constant named after the metric,
-//   as `set_audit_delivery_halt` mirrors `two_bot_audit_delivery_halt`) and
-//   lives inside the function that emits the skip line, so confinement can
-//   be checked offline.
-// - `docs/privacy.md` points operators at the signal by name while keeping
-//   the manual replay insert.
-//
-// The database tests below share the process-global counter, and `cargo
-// test` / nextest run them on parallel threads. An exact delta is only
-// meaningful when no sibling test advances the signal mid-measurement, so
-// every test that can advance it (each real-removal purge-skip) and every
-// test that reads its delta holds `replay_needed_serial` for its whole
-// body. A `tokio::sync::Mutex` (not `std`) because the guard is held
-// across `.await`s.
 
 /// Process-wide serialiser for the global `retention_replay_needed`
 /// counter: holders run their purge-skip / delta-measurement alone, so a

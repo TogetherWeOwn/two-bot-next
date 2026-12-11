@@ -44,7 +44,6 @@ async fn a_late_dispatch_commit_never_moves_the_stamp_backwards() {
             .commit_dispatch(&seed, FunnelBatch::default())
             .await
             .expect("seed");
-        // Received before the ACK, committed after the refresh.
         let received = GatewaySession {
             sequence: 43,
             updated_at_ms: now - 5_000,
@@ -61,7 +60,6 @@ async fn a_late_dispatch_commit_never_moves_the_stamp_backwards() {
         assert_eq!(row.sequence, 43, "{label}: the dispatch still commits");
         assert_eq!(row.updated_at_ms, now, "{label}: the stamp stays forward");
 
-        // A newer reception time still moves the stamp forward.
         let newer = GatewaySession {
             sequence: 44,
             updated_at_ms: now + 1_000,
@@ -70,7 +68,6 @@ async fn a_late_dispatch_commit_never_moves_the_stamp_backwards() {
         commit(&db, with_job, &newer).await.expect(label);
         assert_eq!(stamp(&db).await.updated_at_ms, now + 1_000, "{label}");
 
-        // A replacement session keeps its own, earlier stamp.
         let replacement = GatewaySession {
             session_id: "replacement-session".into(),
             sequence: 50,

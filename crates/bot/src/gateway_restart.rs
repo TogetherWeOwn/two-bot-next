@@ -75,8 +75,6 @@ impl RestartObserver {
         self.active_cursor = None;
     }
 
-    // Called only for validated, non-duplicate sequence numbers. Until
-    // RESUMED, those in the saved session are replayed dispatches.
     pub(crate) fn dispatch(
         &mut self,
         cursor: &GatewaySession,

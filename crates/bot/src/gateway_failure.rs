@@ -224,7 +224,6 @@ mod tests {
             .error_code,
             "none"
         );
-        // Message text, URLs and lowercase codes never reach the field.
         for bad in [
             "permission denied for table foo",
             "postgres://user:hunter2@db.internal/app",

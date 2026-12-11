@@ -71,9 +71,6 @@ fn gates() -> RouterGates {
 async fn composition_rest(seen: Arc<AtomicBool>, hold: Duration) -> MockRest {
     let held = Arc::new(AtomicBool::new(false));
     MockRest::with_responder(move |request| {
-        // RA-01 live-membership gate precedes the live-event read: echo the
-        // requested user so the gate sees a current member and reaches the
-        // scheduled-events hold below.
         if request.method == "GET" && request.path.contains("/members/") {
             let user = request.path.rsplit('/').next().unwrap_or("77");
             let user = user.split('?').next().unwrap_or("77");
@@ -94,14 +91,10 @@ async fn composition_rest(seen: Arc<AtomicBool>, hold: Duration) -> MockRest {
             return ScriptedResponse::json(200, json!({"id":"1111"}));
         }
         if request.method == "GET" {
-            // RA-01 live-membership gate echoes the looked-up user id back
-            // inside `user.id`: answer member reads with that shape so the
-            // fenced RSVP passes. Other guild reads keep the bootstrap body.
             if request.path.contains("/members/") {
                 let user = request.path.rsplit('/').next().unwrap_or_default();
                 return ScriptedResponse::json(200, json!({"user": {"id": user}, "roles": []}));
             }
-            // Custom-command bootstrap guild read.
             return ScriptedResponse::json(200, json!({"id":GUILD,"name":"Bootstrap guild"}));
         }
         if request.method == "PUT" {
@@ -110,7 +103,6 @@ async fn composition_rest(seen: Arc<AtomicBool>, hold: Duration) -> MockRest {
         if request.path.ends_with("/callback") {
             return ScriptedResponse::status(204);
         }
-        // Deferred original edits require ID-bearing 200 receipts.
         ScriptedResponse::json(200, json!({"id":"99"}))
     })
     .await
@@ -254,8 +246,6 @@ async fn boot_registry_keeps_seeded_custom_row_on_fresh_ready() {
         spawn_governed_with_commands(&db, &gateway.url, &rest, "mock-token-custom-fresh", None)
             .await;
     assert_eq!(gateway.authentication().await["op"], 2);
-    // MockGateway answers IDENTIFY with READY + a leave; the boot PUT
-    // precedes gateway connect, so it is already recorded once READY lands.
     wait_sequence(&db.store, 2).await;
     let puts = wait_put(&rest).await;
     assert_eq!(
@@ -264,7 +254,6 @@ async fn boot_registry_keeps_seeded_custom_row_on_fresh_ready() {
         "one serialized boot owner; READY republishes nothing"
     );
     assert_merged_registry(&puts[0].body);
-    // The persisted row is still the enabled source of that published entry.
     let row = two_bot_core::custom_command_store::get_command(&db.pool, GUILD, "faq")
         .await
         .expect("custom row read")
@@ -360,7 +349,6 @@ async fn boot_then_pending_marker(
 
 async fn assert_one_retry_then_clear(db: &TestDb, rest: &MockRest) {
     wait_put_count(rest, 2).await;
-    // Let any duplicate publish land before pinning the count.
     tokio::time::sleep(Duration::from_millis(250)).await;
     let puts = registry_puts(rest);
     assert_eq!(puts.len(), 2, "one reconnect retry, no duplicate");
@@ -379,8 +367,6 @@ async fn resumed_republishes_full_set_when_registry_resync_pending() {
     seed_faq(&db).await;
     let rest = composition_rest(Arc::new(AtomicBool::new(false)), Duration::ZERO).await;
     let commands = boot_then_pending_marker(&db, &rest, "mock-token-resync-resumed").await;
-    // Governed production route: the gateway calls dispatch_remaining on
-    // reconnect whenever the ordered runtime exists.
     commands.dispatch_remaining(&Event::Resumed);
     assert_one_retry_then_clear(&db, &rest).await;
     rest.shutdown().await;

@@ -21,8 +21,6 @@ fn source(index: usize) -> String {
 }
 
 async fn snapshot(pool: &PgPool) -> Value {
-    // Snapshot every column and both guilds, not a projection that overlooks
-    // enabled/check timestamps, delivery receipts, or foreign-guild writes.
     sqlx::query_scalar(
         "SELECT jsonb_build_object(
             'relays', (SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY id), '[]'::jsonb) FROM feed_relays r),
@@ -35,7 +33,6 @@ async fn snapshot(pool: &PgPool) -> Value {
 }
 
 async fn seed_relays(pool: &PgPool, count: usize, hostile: bool) {
-    // Reverse insertion and equal timestamps exercise the existing id tie-break.
     for index in (1..=count).rev() {
         sqlx::query(
             "INSERT INTO feed_relays (id, guild_id, channel_id, kind, source, enabled, created_by, created_at, updated_at)
@@ -145,8 +142,6 @@ async fn exercise(
         contents.push(request_page(&db, &gateway, &rest, contents.len() + 1, option).await);
     }
     if walk {
-        // Missing metadata is asserted after teardown. The fallback still
-        // sends page 2 on RED, exposing a decoder that discards the option.
         let total = indicator(&contents[0]).map_or(2, |(_, total)| total);
         for page in 2..=total.min(count + 1) {
             contents.push(
@@ -173,8 +168,6 @@ async fn exercise(
             )
         })
         .collect();
-    // Await the shared runtime directly for the foreign-guild control, rather
-    // than racing a detached gateway task that might not have run at assertion.
     let mut foreign = packet(900, Some(page_option(1)));
     foreign["d"]["guild_id"] = json!("9999");
     let interaction =

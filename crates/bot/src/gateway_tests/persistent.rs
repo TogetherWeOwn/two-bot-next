@@ -115,7 +115,6 @@ async fn snapshot_case(db: &TestDb) {
     ));
     let visible: i64 = sqlx::query_scalar(view).fetch_one(&db.pool).await.unwrap();
     assert_eq!(visible, 0, "bot departure excluded from the human contract");
-    // Duplicate sequence may not mutate the invite baseline or classification.
     assert_eq!(
         db.store
             .commit_dispatch(

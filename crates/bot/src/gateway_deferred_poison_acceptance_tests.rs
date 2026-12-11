@@ -42,9 +42,6 @@ fn checkpoint(sequence: u64) -> GatewaySession {
     }
 }
 
-// Voice is already called between successful collection and the facts drain.
-// Inject in that existing synchronous boundary, never via a production hook,
-// process-global latch, detached thread or timing sleep.
 struct PoisonAfterCollect {
     facts: DeferredCommunityFacts,
     called: AtomicBool,
@@ -87,8 +84,6 @@ async fn exercise(boundary: Boundary, inject: bool) {
         .commit_dispatch(&baseline, FunnelBatch::default())
         .await
         .expect("seed cursor");
-    // Observe every checkpoint write, including an accidental same-value
-    // UPDATE. Cursor equality alone would miss such an attempted commit.
     sqlx::raw_sql(
         "CREATE TABLE acceptance_checkpoint_writes (n integer NOT NULL);
          CREATE FUNCTION acceptance_watch_checkpoint_write() RETURNS trigger
@@ -148,9 +143,6 @@ async fn exercise(boundary: Boundary, inject: bool) {
         .facts()
         .expect("real deferred sink")
         .clone();
-    // Leveling poison must not suppress an independent healthy facts writer.
-    // Keep capture disabled in that fixture rather than asserting the wrong
-    // cross-buffer contract. The other fixtures exercise the armed sink.
     if !matches!(boundary, Boundary::CollectLeveling) {
         facts
             .enable_with_config(pool.clone(), config)

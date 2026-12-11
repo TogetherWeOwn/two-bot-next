@@ -51,8 +51,6 @@ async fn onboarding_gateway_ingress_overflow_fails_closed_and_cancels_pending_ch
         let lock = lock_gateway(&db).await;
         ws.send(leave(2)).await;
         wait_unready(&runner).await;
-        // One more than the bounded writer backlog (DISPATCH_BACKLOG) plus the
-        // dispatch the writer already holds.
         for seq in 3..=(3 + crate::dispatch::DISPATCH_BACKLOG as u64 + 1) {
             ws.send(resumed(seq)).await;
         }
@@ -98,16 +96,12 @@ async fn onboarding_gateway_cooperative_shutdown_drains_accepted_selection() {
         .await;
         assert_eq!(ws.mock.authentication().await["op"], 2);
         wait_sequence(&store, 1).await;
-        // Hold the writer behind the gateway lock: the accepted selection is
-        // acknowledged and queued while its persistence waits on this lock.
         let lock = lock_gateway(&db).await;
         ws.send(component(2, "6202", "shutdown-test-token")).await;
         wait_unready(&runner).await;
         let callback_path = "/api/v10/interactions/6202/shutdown-test-token/callback";
         let response = wait_response(&mock, callback_path).await;
         assert_eq!(response.status, 204);
-        // Cooperative shutdown must persist the queued accepted work instead of
-        // discarding it at ingress closure.
         shutdown.send_replace(true);
         lock.rollback().await.unwrap();
         tokio::time::timeout(DEADLINE, &mut runner.task)

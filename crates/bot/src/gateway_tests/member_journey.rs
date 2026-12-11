@@ -80,7 +80,6 @@ async fn dispatch(
     clock: &str,
 ) -> DispatchAction {
     let saved = checkpoint("journey", seq, RESUME_URL);
-    // Same guard as the shard runner: redelivery must not mutate cache/trackers.
     if dispatch_action(
         store.load().await.expect("checkpoint").as_ref(),
         &saved.session_id,
@@ -243,7 +242,6 @@ async fn member_journey(db: &TestDb) {
         (8, "800", "12:04:00"),
         (9, "900", "12:05:00"),
     ] {
-        // Observation time intentionally differs: message.timestamp is truth.
         dispatch(
             &pipeline,
             &db.store,
