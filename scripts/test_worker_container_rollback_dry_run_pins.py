@@ -27,8 +27,6 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-# E402-safe by convention: every scripts/ test adds its own directory first,
-# then imports the sibling modules under test (no linter runs on scripts/).
 import test_worker_container_rollback_dry_run_acceptance as acc
 import worker_container_rollback as rollback
 

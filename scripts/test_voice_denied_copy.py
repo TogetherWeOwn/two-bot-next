@@ -23,7 +23,6 @@ EXPECTED_NAMES = {
 
 class DeniedCopyTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the classifier never fetches.
         guard = mock.patch("urllib.request.OpenerDirector.open",
                            side_effect=AssertionError("network access in a unit test"))
         guard.start()
@@ -33,8 +32,6 @@ class DeniedCopyTests(unittest.TestCase):
     def test_create_member_denial_matches_the_handler_source(self):
         self.assertIn(denied.CREATE_MEMBER_DENIAL, VOICE_ROOMS.read_text())
 
-# A unique marker, readable on purpose so a leak is unmistakable and no
-# credential-shaped literal is stored anywhere in this file.
 HOSTILE_SENTINEL = "VoiceDeniedNeverEcho4Z"
 
 TRUTHY_NON_STRINGS = (123, -1, 4.5, True, b"reply-bytes", ["not", "a", "string"],

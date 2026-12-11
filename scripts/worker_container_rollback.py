@@ -69,7 +69,6 @@ import time
 from urllib.request import Request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-# Same E402-safe convention as the other scripts/ tools (see test header).
 import staging_rollout as base
 
 from script_intake import (
@@ -92,8 +91,6 @@ def _reject_duplicate_keys(pairs):
 
 VERSION_ID = re.compile(base.UUID)
 SHA = re.compile(r"[0-9a-f]{40}")
-# Consecutive fully-passing gate polls required: ~10 s per poll, so 18 is the
-# >=3 min stability the release gate demands after takeover.
 STABLE_PASSES = 18
 POLL_SECONDS = 10
 WORKER_RESTORE_READS = 7
@@ -101,10 +98,7 @@ WORKER_RESTORE_POLL_SECONDS = 10
 ROLLOUT_TIMEOUT_SECONDS = 600
 GATE_TIMEOUT_SECONDS = 900
 CONTROL_TIMEOUT_SECONDS = 420
-# HTTP statuses that stop the run without retry (see the module docstring).
 AUTH_STATUSES = ("401", "403")
-# Above the control client's takeover window plus one attempt of two 15 s
-# requests, so a fence/takeover POST is never killed mid-flight.
 ACTOR = re.compile(r"[a-zA-Z0-9_.:@/-]{1,128}")
 SAFE_CONTROL_LINE = re.compile(
     r"(Ownership control failed \(HTTP [0-9]{3}\)|"
@@ -218,7 +212,7 @@ def deployments(client, worker):
             require(isinstance(version, str) and VERSION_ID.fullmatch(version), "invalid_version_id")
             result.append(version)
         else:
-            result.append(None)  # split traffic is never a rollback source or target
+            result.append(None)
     return result
 
 
@@ -270,10 +264,6 @@ def snapshot_state(client, worker, application):
         return {"has_previous": False, "worker": worker, "application": application}
     rows = app_rollouts(client, app["id"])
     prev = newest_completed_rollout(rows)
-    # The provenance receipt's SHA member: the serving version's stamped
-    # deploy message. An unstamped version (pre-stamp, or a secret change
-    # without --message) records None (the receipt is incomplete) instead
-    # of blocking the deploy this snapshot precedes.
     serving_sha = version_sha(client, worker, history[0])
     return {
         "has_previous": True,
@@ -478,13 +468,6 @@ def control_client(variant, token, worker_url, staging_url, actor, root=None):
             if match and any(f"HTTP {s}" in match.group(0) for s in AUTH_STATUSES):
                 raise GateError("ownership_auth_failed")
             detail = match.group(0) if match else None
-            # No operator release hint here: this client's takeover calls run
-            # with OWNERSHIP_RELEASE_FENCE=true, so the staging client never
-            # answers them with the fenced refusal (ownership-control.mjs
-            # throws it only when !releaseFence), and the production client
-            # throws the same prefix with a different release route. The
-            # scoped fence guidance lives in the deploy-staging takeover
-            # step, which runs with release_fence=false by default.
             raise GateError("ownership_control_failed", detail)
         try:
             return base.mapping(base._loads_bounded(result.stdout, object_pairs_hook=_reject_duplicate_keys))
@@ -704,14 +687,8 @@ class Rollback:
             return False, f"readyz={status} body=unreadable"
         revision = report.get("build_revision")
         if revision == "unknown" and report.get("build_id") == "unknown":
-            # Pre-stamp version: the restored build predates build identity.
-            # Recorded as a pass like the release gate, never a failure.
             self.evidence["pre_stamp_recorded"] = True
         elif self.expected_sha is not None and revision != self.expected_sha:
-            # The expected SHA is the receipt's: the dispatch's --expected-sha
-            # for a manual rollback, or the snapshot's recorded serving SHA
-            # for an auto-rollback. Only a pre-stamp snapshot carries none;
-            # identity then rests on the x-two-worker-version header above.
             return False, f"readyz={status} identity=mismatch"
         if gateway_state(report) != "ready":
             return False, f"readyz={status} gateway=not-ready"
@@ -741,15 +718,11 @@ class Rollback:
             self.evidence["staging_use"] = "retained-window-checked"
         self.stamp("rollback start")
         current = serving_version(self.client, self.worker)
-        # A previous attempt can have restored the Worker but left the wrong
-        # image. Fence staging before changing the image in that case too.
         if self.variant == "staging" or current != restore_version:
             self.take_over_fence_first()
         if current != restore_version:
             self.post_worker_restore(restore_version)
             if self.variant == "staging":
-                # An old but valid readback is not a failed POST. Keep the
-                # singleton fenced and submit the image leg without waiting.
                 require(serving_version(self.client, self.worker) in (current, restore_version),
                         "rollback_not_active")
             else:
@@ -889,18 +862,10 @@ def main(argv=None, *, environ=None, client_factory=RollbackClient):
                 f"/rollouts/{prev_rollout}"))
             require(row.get("id") == prev_rollout, "rollout_identity_drift")
             restore_image = rollout_image(row, application)
-            # The snapshot recorded the image it snapshotted; the live
-            # re-read of that same rollout must still name it.
             recorded_image = snap_state.get("serving_image")
             if recorded_image is not None:
                 require(recorded_image == restore_image,
                         "provenance_mismatch", "member=image")
-            # A complete snapshot carries the serving build's SHA: it
-            # becomes the stable gate's expected revision, and an explicit
-            # --expected-sha must agree with it. The receipt is then bound
-            # to live Cloudflare state exactly like a manual rollback's, so
-            # a stale or hand-edited snapshot refuses before any POST
-            # instead of at the stable gate after traffic moved.
             if recorded_sha is not None:
                 require(isinstance(recorded_sha, str) and SHA.fullmatch(recorded_sha),
                         "invalid_snapshot_sha")
@@ -912,10 +877,6 @@ def main(argv=None, *, environ=None, client_factory=RollbackClient):
                 validate_receipt_against_live(client, receipt)
                 expected_sha = receipt.sha
         else:
-            # A manual rollback is admitted only as a complete receipt:
-            # version, image and the SHA that version was deployed from,
-            # validated against live Cloudflare state below. No member is
-            # optional, so no arbitrary CI-green SHA can ride along.
             require(expected_sha is not None, "manual_rollback_needs_expected_sha")
             restore_version = args.target_version
             require(isinstance(restore_version, str) and VERSION_ID.fullmatch(restore_version),
@@ -927,9 +888,6 @@ def main(argv=None, *, environ=None, client_factory=RollbackClient):
         if args.variant == "staging":
             validate_staging_restore_policy(client, worker, restore_version, expected_sha)
         if args.dry_run:
-            # The receipt is validated identically to the live path above; the
-            # plan below reads the serving version only and never POSTs, never
-            # touches ownership control, and writes no evidence file.
             print_dry_run_plan(client=client, worker=worker, variant=args.variant,
                                restore_version=restore_version,
                                restore_image=restore_image,
@@ -941,7 +899,6 @@ def main(argv=None, *, environ=None, client_factory=RollbackClient):
         control = control_client(args.variant, token, url, args.staging_url, args.actor)
         if args.variant == "production":
             version = serving_version(client, worker)
-            # The unpinned status read retries while the routed version lags.
             state = control("status")
             require_ordinary_production_rollback(version_sha(client, worker, version), expected_sha, state)
         staging_use = (staging_restore_client(

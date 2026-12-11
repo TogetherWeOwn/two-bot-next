@@ -44,9 +44,6 @@ recorded on each fixture case, not here.
 import json
 from pathlib import Path
 
-# Pinned surfaces, transcribed from the authorities named above. The offline
-# suite asserts each literal still appears in its source file, so copy drift
-# fails the test instead of silently redefining the shape.
 CREATE_MEMBER_DENIAL = "You need Manage Channels to use /create."
 CREATE_BOT_DENIAL = (
     "I cannot create channels here: I need Manage Channels. "
@@ -77,7 +74,6 @@ JOIN_NOT_IN_ROOM_OUTCOME = "join_not_in_room"
 MOVE_BOT_DENIED = "move_bot_denied"
 GENERIC_FAILURE = "generic_failure"
 
-# Exact-reply outcomes: the harness must surface this byte-exact string.
 EXACT_REPLIES = {
     CREATE_MEMBER_DENIED: CREATE_MEMBER_DENIAL,
     CREATE_BOT_DENIED: CREATE_BOT_DENIAL,

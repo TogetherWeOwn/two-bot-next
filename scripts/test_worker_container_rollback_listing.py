@@ -72,8 +72,6 @@ class ImageRestoreListingTests(unittest.TestCase):
 
     def test_fenced_production_restore_accepts_applied_image_before_runtime_exists(self):
         row = self.row()
-        # The completed rollout of the stopped production writer reported
-        # active=0, healthy=1 and progress 1/1. Also cover a cold health report.
         row["health"]["instances"].update(active=0, healthy=1)
         self.assertEqual((row["progress"]["total_instances"], row["progress"]["updated_instances"]), (1, 1))
         rb, _, _ = fixtures.make_rollback(self.routes(row), variant="production")
@@ -174,7 +172,6 @@ class ImageRestoreListingTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             snapshot = Path(tmp) / "snapshot.json"
-            # Staging recovery requires a stamped, finite-use-safe target.
             snapshot.write_text(json.dumps({
                 "has_previous": True, "worker": fixtures.WORKER,
                 "application": fixtures.APPLICATION, "application_id": fixtures.APP_ID,
