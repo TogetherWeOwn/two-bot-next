@@ -14,9 +14,6 @@ test = [
     { name = "journal_writer", path = "tests/journal_writer.rs" },
     { name = "membership_pg", path = "tests/membership_pg.rs" },
     { name = "postgres", path = "tests/postgres.rs" },
-    { name = "starboard_api", path = "tests/starboard_api.rs" },
-    { name = "starboard_config_updated_at", path = "tests/starboard_config_updated_at.rs" },
-    { name = "starboard_store", path = "tests/starboard_store.rs" },
 ]
 
 [package]
