@@ -1,5 +1,3 @@
-// Verify the public wire vectors independently with the legacy node:crypto API.
-// Offline only: no environment keys, Discord client, database or network.
 import { strict as assert } from 'node:assert';
 import { createHash, createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';

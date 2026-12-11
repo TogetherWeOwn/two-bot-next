@@ -16,9 +16,6 @@ if (createHash('sha256').update(source).digest('hex') !== 'af49e90870379a62a3824
 const js = stripTypeScriptTypes(source, { mode: 'strip' });
 const { dump } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 
-// Mock driver results, matching frozen migrations 0001/0009/0015. Empty tables
-// intentionally have no columns: this is a minimal writer-format fixture, not
-// a complete migration/schema fixture. Never connects to a database or Discord.
 const rows = {
   events: [{
     id: 1, event_type: 'member_join', member_id: null, guild_id: 'fixture-guild',
