@@ -5571,4 +5571,28 @@ mod tests {
         };
         assert!(!is_unknown_message_response(&wrong_status));
     }
+
+    #[test]
+    fn an_unreadable_mutation_receipt_is_uncertain_never_an_empty_id() {
+        assert_eq!(
+            mutation_receipt_id(br#"{"id": "123"}"#).ok().as_deref(),
+            Some("123")
+        );
+        let unreadable: [&[u8]; 7] = [
+            b"",
+            b"not json",
+            b"{}",
+            br#"{"id": ""}"#,
+            br#"{"id": "0"}"#,
+            br#"{"id": 123}"#,
+            br#"{"id": "12a"}"#,
+        ];
+        for body in unreadable {
+            assert!(
+                matches!(mutation_receipt_id(body), Err(DiscordError::Unavailable(_))),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
 }
