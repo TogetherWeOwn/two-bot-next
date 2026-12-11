@@ -81,3 +81,31 @@ async fn successful_upload_never_prints_etag_echoed_authorization() {
         );
     }
 }
+
+#[tokio::test]
+async fn over_cap_dump_is_refused_before_buffering_but_an_at_cap_dump_is_not() {
+    use two_bot_core::backup::dump_file::MAX_DUMP_BYTES;
+    let root = std::env::var_os("PAPERCLIP_RUN_SCRATCH_DIR")
+        .or_else(|| std::env::var_os("PAPERCLIP_SCRATCH_DIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let scratch = Scratch(root.join(format!("s3-dump-cap-{}", std::process::id())));
+    std::fs::create_dir(&scratch.0).unwrap();
+    for (len, code) in [
+        (MAX_DUMP_BYTES + 1, "code=backup_upload_dump_too_large"),
+        (MAX_DUMP_BYTES, "code=backup_upload_s3_target"),
+    ] {
+        let dump = scratch.0.join(format!("sparse-{len}.dump"));
+        std::fs::File::create(&dump).unwrap().set_len(len).unwrap();
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_two-bot"))
+            .env_clear()
+            .arg("backup-upload")
+            .arg(&dump)
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(code), "{len} bytes: {stderr}");
+    }
+}
