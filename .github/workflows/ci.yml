@@ -89,6 +89,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          # HEAD^1 is the base the intake ratchet diffs against.
+          fetch-depth: 2
 
       - name: Job-container prerequisites
         shell: bash
@@ -109,6 +111,11 @@ jobs:
 
       - name: Markdown links resolve
         run: python3 scripts/ci/check_doc_links.py
+
+      - name: Ratchet Python script intake
+        run: |
+          python3 -m unittest discover -s scripts/ci -p 'test_check_python_intake.py'
+          python3 scripts/ci/check-python-intake.py --hard HEAD^1
 
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
