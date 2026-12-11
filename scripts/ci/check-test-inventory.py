@@ -47,11 +47,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# Targets no CI job may run, each with the reason it stays unrouted. A reason
-# is required: an orphan without one is a regression, not an exemption.
 EXEMPT = {
-    # Manual regen: rewrites docs/commands.md and docs/configuration.md in the
-    # checkout, so CI must never run it (ignored-db-runtime documents this).
     "reference_docs": "manual doc regen; rewrites committed files",
 }
 
@@ -69,9 +65,6 @@ _LOOP_RE = re.compile(
     r"(?P<body>.*?)\bdone\b",
     re.DOTALL,
 )
-# A --test argument only routes a Rust target when the same command invokes
-# cargo (directly, or via the cov_run llvm-cov wrapper); a `node --test`
-# script or a grep for the literal text must not count.
 _INVOCATION_RE = re.compile(r"\b(?:cargo|llvm-cov)\b")
 _FN_RE = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)")
 
@@ -279,7 +272,7 @@ def sweep_skip_lists(text):
     planner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(planner)
     [leg] = [leg for leg in planner.FULL_LEGS if leg["id"] == "sweep-ignored"]
-    if not SWEEP_RE.fullmatch(leg["command"]):  # no positional filter or narrowing flag
+    if not SWEEP_RE.fullmatch(leg["command"]):
         return []
     command = 'test_run "$COV" ' + leg["command"].removeprefix("cargo ")
     job = re.split(r"\n  [\w-]+:\n", text.partition("\n  coverage-shard:\n")[2], maxsplit=1)[0]
@@ -289,12 +282,12 @@ def sweep_skip_lists(text):
         return []
     depth, lines = 0, [" ".join(_strip_inline_comment(line).split())
                        for body in extract_run_blocks(step) for line in _logical_lines(body)]
-    for line, following in zip(lines, lines[1:]):  # reachable only at top level
+    for line, following in zip(lines, lines[1:]):
         if depth == 0 and (line, following) == ("if selected sweep-ignored; then", command):
             return [re.findall(r"--skip (\S+)", command)]
         if depth == 0 and re.match(r"(?:exit|return)\b", line):
             return []
-        code = re.sub(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'', '""', line)  # quoted words never nest
+        code = re.sub(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'', '""', line)
         depth += (len(re.findall(r"\b(?:then|do|case)\b|\{$|<<", code))
                   - len(re.findall(r"\b(?:fi|done|esac)\b|^\}$", code)))
     return []
@@ -391,11 +384,6 @@ def check(root=ROOT):
     except OSError as exc:
         return [f"workflows unreadable: {exc}"]
     routed, executable_texts = routed_targets(check_yml, nightly_yml)
-    # Lane-presence markers must be executable `run:` text, not a mention
-    # elsewhere in the workflow YAML (comment, step/job name, env value,
-    # echo/printf print). Reuse the same executable texts the routing
-    # analysis already computes so a stripped mention cannot keep the gate
-    # green while the lane no longer runs.
     check_exec = executable_texts[0]
     nightly_exec = executable_texts[1] if len(executable_texts) > 1 else ""
     blanket_routed = bool(_BLANKET_RE.search(check_exec))

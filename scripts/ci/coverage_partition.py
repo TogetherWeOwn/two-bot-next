@@ -37,8 +37,6 @@ INNER_RUNNER_ENV = "TWO_COV_INNER_RUNNER"
 # Linux caps argv+envp near 2 MiB; stay well below it.
 ARG_BUDGET = 1_000_000
 LIST_TIMEOUT_SECONDS = 300
-# A larger listing fails (SIGXFSZ) and a larger result log is rejected, instead
-# of filling memory.
 OUTPUT_CAP_BYTES = 64 * 1024 * 1024
 
 
@@ -158,9 +156,6 @@ def main(argv=None):
         return 0
     with tempfile.TemporaryDirectory(prefix="coverage-partition-") as scratch:
         results = os.path.join(scratch, "results.log")
-        # The result log is the run's receipt: a binary that exits 0 before
-        # finishing its selection fails here.
-        # No file-size limit here: the tests themselves may write large files.
         code = subprocess.run(final + ["--logfile", results]).returncode
         if code:
             return code if code > 0 else 1

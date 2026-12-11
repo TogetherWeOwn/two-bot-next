@@ -16,7 +16,6 @@ sys.path.pop(0)
 
 I64_MAX = 2**63 - 1
 SOURCE_SHA = re.compile(r"[0-9a-f]{40}")
-# Stable terminal vocabulary; never derive diagnostics or actions from input.
 RESULTS = {
     "schema_clean": ("clean", "proceed_with_deploy", 0),
     "schema_drift": ("drift", "run_reviewed_migration_then_retry", 1),
@@ -33,7 +32,6 @@ RESULTS = {
 }
 
 
-# CPython's old default recursion limit, which bounded the C JSON decoder.
 MAX_JSON_DEPTH = 1000
 
 
@@ -185,7 +183,7 @@ def write_manifest(path, manifest):
             try:
                 os.unlink(temporary)
             except OSError:
-                pass  # No rejected values or filesystem diagnostics in CLI output.
+                pass
 
 
 def result(code):
@@ -201,7 +199,6 @@ def cli(main):
     except Refused as error:
         code = error.code
     except Exception:
-        # Unexpected faults are not a clean verdict or permission to expose data.
         code = "gate_internal_error"
     print(f"schema gate failed: {code}", file=sys.stderr)
     return result(code)

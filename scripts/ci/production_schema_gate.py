@@ -35,20 +35,10 @@ from schema_gate_common import (
 )
 
 PLAN_URL_ENV = "TWO_BOT_PRODUCTION_PLAN_DATABASE_URL"
-# Non-secret expected production identity, wired in deploy-production.yml from
-# `vars.*` (never from the secret binding: a binding compared with itself
-# cannot mismatch). Names match the binary's
-# --production-host/database/branch-id flags; the binary re-checks the same
-# comparison in verify_target.
 EXPECTED_HOST_ENV = "TWO_BOT_PRODUCTION_HOST"
 EXPECTED_DATABASE_ENV = "TWO_BOT_PRODUCTION_DATABASE"
 EXPECTED_BRANCH_ENV = "TWO_BOT_PRODUCTION_BRANCH_ID"
-# Bare, non-secret provenance refs recorded in the plan manifest. The gate is
-# the evidence: a read-only plan needs no human review reference.
 GATE_REF = "deploy-production-schema-gate"
-# Mirror the staging-migrate plan warning (CONNECTION_WARN_PCT there):
-# strictly above 80% of the effective (non-superuser) ceiling warns,
-# never fails.
 CONNECTION_WARN_PCT = 80.0
 
 

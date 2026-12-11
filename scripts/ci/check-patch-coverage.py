@@ -177,9 +177,6 @@ def added_lines(base_ref, head_ref):
     header_seen = False
     for raw in proc.stdout.splitlines():
         if raw.startswith("diff --git "):
-            # Every file boundary resets the selected file: lines from a
-            # file whose header is missing or malformed must never be
-            # attributed to the preceding file.
             path, in_hunk, header_seen = None, False, False
             continue
         if not in_hunk and raw.startswith("+++"):
@@ -291,8 +288,6 @@ def _contains_fn_body(source):
                 cursor += 1
                 continue
             if ch == "'":
-                # Skip Rust char literals, but leave lifetimes (for example
-                # `'a`) to the normal signature scan.
                 char_end = cursor + 1
                 if char_end < total and source[char_end] == "\\":
                     char_end += 2
@@ -335,7 +330,6 @@ def has_instrumentable_function(path):
     try:
         source = (ROOT / path).read_text()
     except OSError:
-        # An unreadable changed source is not evidence that the gate may skip it.
         return True
     return _contains_fn_body(source)
 
@@ -350,9 +344,6 @@ def evaluate(hits, added):
         norm = normalize(path)
         file_cov = by_file.get(norm)
         if file_cov is None:
-            # No lcov record for this file at all. A changed source file the
-            # report must instrument counts as uncovered, so bin code or a new
-            # file can never pass as "nothing to measure".
             if is_measurable_source(norm) and has_instrumentable_function(norm):
                 uncovered.append((path, line))
             continue

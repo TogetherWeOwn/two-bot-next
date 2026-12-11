@@ -130,9 +130,6 @@ def parse_junit(path):
             status = "pass"
         flaky = (
             any(child.tag in FLAKY_TAGS for child in retries)
-            # Merged non-nextest JUnit only: repeated elements whose outcomes
-            # disagree mean a retry changed the result. Repeated identical
-            # failures are deterministic, not flakes.
             or (len(cases) > 1 and len(set(outcomes)) > 1)
         )
         time_ms = sum(

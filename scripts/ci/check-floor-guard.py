@@ -42,14 +42,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CONSTRAINTS = "CONSTRAINTS.md"
 
-# Bounded-subprocess policy: every child wait is finite so a stalled child
-# fails closed here instead of hanging until the external CI ceiling. Local Git
-# reads answer in well under a second; 30s bounds the stall without touching
-# valid runs.
 GIT_TIMEOUT_SECONDS = 30
 
-# Reuse the coverage gate's exact Git header decoding, including C quotes
-# and the trailing TAB Git emits for spaced paths.
 _COVERAGE_SPEC = importlib.util.spec_from_file_location(
     "patch_coverage", Path(__file__).with_name("check-patch-coverage.py")
 )
@@ -61,8 +55,6 @@ class NoMergeBase(Exception):
     """Raised when no merge base exists against the base ref."""
 
 
-# A waiver attribute only takes effect at the start of a line, so only that
-# position is flagged. Doc prose and fixture strings never sit there.
 # `expect` silences the same lints as `allow`, and a `cfg_attr` wrapper
 # silences them conditionally, so all three forms are waivers here. A
 # conditional ignore is reported as a waiver (one violation, not two).
@@ -171,14 +163,6 @@ def _pct_numbers(line):
 
 
 def _lowered(old, new):
-    # Thresholds are percents (``>= 80%``, ``at least 50%``); a bare
-    # operator count like ``>= 100 files`` is context, not the bar. Compare
-    # percents when the old row has them so a lowered bar cannot hide behind
-    # a large reference number; fall back to operator numbers, then to all
-    # numbers, for rows without one. A parenthetical like ``(was 80%)``
-    # keeps its number, so lowering plus a history note still reads as
-    # lowered, while raising with a note passes. Sorted ascending so a
-    # reordered pair compares like-for-like.
     old_pct = sorted(_pct_numbers(old))
     if old_pct:
         new_pct = sorted(_pct_numbers(new))
@@ -607,12 +591,6 @@ def collect(root, base, head_ref="HEAD"):
         old_path = next(changes)
         if change[:1] in ("R", "C"):
             new_path = next(changes)
-            # Test-to-test moves preserve the test; moving out of test scope
-            # deletes it even when Git reports an intact R100 rename. A rename
-            # inside tests/ to a non-runnable file type (markdown or a
-            # different suffix) also deletes the test. Moving a Rust integration
-            # target into src/ deletes that target even if the destination's
-            # name still looks like a test. Copies never delete the source.
             if (
                 change[0] == "R"
                 and TEST_PATH.search(old_path)

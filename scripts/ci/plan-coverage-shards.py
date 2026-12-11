@@ -28,8 +28,6 @@ ALL_CRATES = [
     "two-bot-next",
 ]
 
-# Match .github/workflows/check.yml's coverage-shard commands, including
-# sweep skip lists: 2 workspace sweeps + 15 dedicated cov legs.
 FULL_LEGS = [
     {
         "id": "sweep-nonignored",
@@ -248,8 +246,6 @@ FULL_LEGS = [
 ]
 
 SWEEP_LEGS = ["sweep-nonignored", "sweep-ignored"]
-# Keep guarded DB inventories required in focused plans when their former
-# standalone runs covered every Rust candidate.
 ALWAYS_ON_LEGS = [
     *SWEEP_LEGS,
     "core-channel_moderation",
@@ -268,17 +264,8 @@ ALWAYS_ON_LEGS = [
     "core-member_moderation_db",
 ]
 
-# Sweep test execution (~21 and ~24 min on one runner) outweighs the ~7.5 min
-# build, so each sweep runs as SWEEP_PARTITIONS libtest partitions
-# ("<leg>:<k>/<n>", scripts/ci/coverage_partition.py). Sweep shard k runs
-# non-ignored k and ignored n-1-k. Each shard repeats the ~7 min build, so
-# more partitions buy little wall time but cost runner time.
 SWEEP_PARTITIONS = 8
-# The once-per-run steps (serial re-runs, doc tests, lifecycle check, metrics
-# RSS) run on their own shard: on partition 0 they made it the slowest shard.
 EXTRAS_LEG = "sweep-extras"
-# The sweep-extras shard's gating runs, in order. The first one builds every
-# sweep test target, so the property budget times tests, not the build.
 EXTRAS_COMMANDS = [
     "cargo llvm-cov --no-report --workspace --lib --bins --tests "
     "--features two-bot-core/db --locked -- "
@@ -318,7 +305,6 @@ _PLANNER_FILES = frozenset(
 def classify_path(path):
     """Classify a repo-relative path for shard planning."""
     text = str(path)
-    # Widening triggers (full set): workspace-wide or planner-owned.
     if text in ("Cargo.lock", "Cargo.toml"):
         return "widen"
     if text.endswith("/Cargo.toml") or text.endswith("/Cargo.lock"):
@@ -335,10 +321,8 @@ def classify_path(path):
         return "widen"
     if "/migrations/" in text:
         return "widen"
-    # Docs: never affect coverage.
     if text.startswith("docs/") or text.endswith(".md"):
         return "docs"
-    # Crate paths.
     if crate_for_path(text) is not None:
         return "crate"
     return "unknown"
@@ -347,7 +331,6 @@ def classify_path(path):
 def crate_for_path(path):
     """Workspace package for a repo-relative path, or None."""
     text = str(path)
-    # Widen triggers never map to a crate, even under crates/.
     if text.endswith("build.rs") or "/migrations/" in text:
         return None
     if text.endswith("/Cargo.toml") or text.endswith("/Cargo.lock"):
@@ -390,8 +373,6 @@ def reverse_deps_from_metadata(metadata):
             id_to_name[pkg_id] = name
     if not package_names:
         raise ValueError("cargo metadata has no packages")
-    # Workspace members when available; else all listed packages (the
-    # acceptance stub has no workspace_members and lists only workspace).
     workspace_names = set(package_names)
     members = metadata.get("workspace_members")
     if isinstance(members, list) and members:
@@ -413,7 +394,6 @@ def reverse_deps_from_metadata(metadata):
             raise ValueError("cargo metadata node missing id/deps")
         node_name = id_to_name.get(node_id)
         if node_name is None:
-            # Acceptance stub: id is "<name> <version> (...)".
             first = node_id.split(" ", 1)[0]
             if first in package_names:
                 node_name = first
@@ -483,7 +463,6 @@ def execution_shards(result, partitions=SWEEP_PARTITIONS):
     for index in range(count):
         shard = []
         for position, sweep in enumerate(sweeps):
-            # Pair partition k of the first sweep with n-1-k of the second.
             part = index if position % 2 == 0 else count - 1 - index
             shard.append(partition_token(sweep, part, count))
         if shard:
@@ -507,12 +486,11 @@ def plan(changed_files, shard_count, *, event_name, ref, metadata):
             ref=ref,
             metadata=metadata,
         )
-    except Exception as exc:  # fail closed
+    except Exception as exc:
         return _full_plan(shard_count, f"planner error fails closed: {exc}")
 
 
 def _plan_inner(changed_files, shard_count, *, event_name, ref, metadata):
-    # Scheduled runs and pushes to main always run the full set.
     if event_name == "schedule":
         return _full_plan(shard_count, "schedule always runs the full set")
     if event_name == "push" and ref == "refs/heads/main":
@@ -551,7 +529,6 @@ def _plan_inner(changed_files, shard_count, *, event_name, ref, metadata):
         return _full_plan(
             shard_count, f"cargo metadata unreadable fails closed: {exc}"
         )
-    # Changed crates plus transitive reverse dependents.
     affected = set(changed_crates)
     queue = list(changed_crates)
     while queue:

@@ -39,8 +39,6 @@ ENFORCED_RULE_IDS = UNWRAP_RULE_IDS | SCHEMA_RULE_IDS
 BACKLOG_NAME = "docs/unwrap-backlog.md"
 MAX_ANNOTATIONS = 10
 
-# The schema ast-grep rules report the full literal. Match their SQL token
-# pattern here to find the actual DDL lines within a multiline literal.
 SQL_TRIVIA = (
     r'(?:\s|\\[nrt]|\\\r?\n'
     r'|--(?:[^\r\n\\]|\\[^\r\nn])*(?:\r?\n|\\n)'

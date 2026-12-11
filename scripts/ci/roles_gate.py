@@ -37,12 +37,7 @@ from production_schema_gate import verify_binding as verify_production_binding
 from staging_schema_gate import Refused as StagingRefused
 from staging_schema_gate import verify_binding as verify_staging_binding
 
-# Read-only audit login, shared with the migrate plan step: the gate bridges
-# this secret binding to TWO_DATABASE_URL for the child verify process only.
-# The value never appears in logs, errors or the manifest.
 DATABASE_URL_ENV = "TWO_DATABASE_URL"
-# Bare, non-secret provenance refs recorded in the gate manifest. The gate is
-# the evidence: a read-only verify needs no human review reference.
 GATE_REF = "deploy-roles-gate"
 TARGETS = ("staging", "production")
 

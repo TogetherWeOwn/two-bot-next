@@ -16,7 +16,6 @@ STATUSES = {"000", "200", "401", "404", "409", "502", "503"}
 LISTENER_LIMIT = 1024
 MAX_LATENCY_MS = (1 << 64) - 1
 MAX_SOAK_SECONDS = 900
-# music-worker cadence.rs GAP_MS: both sides count gaps in these buckets, the last being "above 250".
 GAP_MS = [21, 25, 30, 40, 60, 100, 250]
 
 
@@ -79,7 +78,7 @@ def strict(text) -> dict | None:
     """One JSON object, duplicate keys and non-finite numbers refused."""
     try:
         value = decode_json(text) if isinstance(text, str) else None
-    except (ValueError, RecursionError):  # past the nesting limit is unmeasured, not a crash
+    except (ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -99,7 +98,6 @@ def unmeasured(line: dict) -> dict:
 def receipt(line: dict) -> dict | None:
     """The container's receipt inside the Worker's {receipt, stop_confirmed} answer, only if every
     field it always sends has its exact type and the stop was confirmed."""
-    # Only the Worker's 200 or 503 carries a receipt; a body of at most 4 KiB, as curl bounds it.
     raw = line.get("body")
     if line.get("status") not in ("200", "503") or not isinstance(raw, str) or len(raw.encode()) > 4096:
         return None
@@ -158,7 +156,6 @@ def verdict(lines: list, joins: int, listener: dict, heard_ssrcs: set[int] | Non
            "close_4017": sum(r["close_4017"] for _, r in measured), "media_datagrams": sum(r["media_datagrams"] for _, r in measured),
            "start_to_audio": {"samples": len(samples), "failures": len(measured) - len(samples),
                               "p50_ms": percentile(50), "p95_ms": percentile(95)}}
-    # Typed evidence per join; the raw bodies stay out of the log and summary.
     out["receipts"] = [{"join": line.get("join") if type(line.get("join")) is int else None,
                         "status": line.get("status") if line.get("status") in STATUSES else None,
                         **({**{k: r[k] for k in ("self_deaf", *COUNTERS, "start_to_audio_ms")}, "cadence": numbers(r.get("cadence"))}
@@ -170,7 +167,6 @@ def verdict(lines: list, joins: int, listener: dict, heard_ssrcs: set[int] | Non
                    and out["close_4017"] == 0 and out["media_datagrams"] == 0
                    and stayed and matched is not None and matched * 50 >= joins * 49)
     if soak:
-        # One join: the soak's own receipt is the sender's evidence.
         cadence = measured[0][1].get("cadence") if len(measured) == 1 else None
         sender = sender_soak(cadence, soak)
         sent = sender.get("frames_sent", 0)

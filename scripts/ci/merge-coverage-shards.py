@@ -75,12 +75,11 @@ def check_leg_tokens(shard_legs):
         raise ValueError("a coverage leg runs more than once in the matrix")
     for leg, found in parts.items():
         count = found[0][1]
-        # Compare sizes first so a huge claimed n cannot drive the enumeration.
         if count != len(found) or sorted(found) != [(index, count) for index in range(count)]:
             raise ValueError(f"coverage leg {leg} does not run every partition exactly once")
 
 
-IDENTITY_CAP = 1024 * 1024  # bytes read from an inventory or identity file
+IDENTITY_CAP = 1024 * 1024
 
 
 def partitioned_legs(legs):
@@ -95,7 +94,6 @@ def shard_inventory(legs):
     for leg in partitioned_legs(legs):
         with Path(os.environ.get("TWO_COV_INVENTORY_DIR", ""), f"{leg}.tsv").open("rb") as rows:
             raw = rows.read(IDENTITY_CAP + 1)
-        # Reject overflow on the raw bytes, before splitting can drop any.
         lines = raw.decode("utf-8").splitlines() if len(raw) <= IDENTITY_CAP else []
         if not lines or not all(
                 re.fullmatch(r"[^\t]+\t[0-9]+\t[0-9a-f]{64}", line) for line in lines):
