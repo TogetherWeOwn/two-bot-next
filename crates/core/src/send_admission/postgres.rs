@@ -319,3 +319,20 @@ impl SendCompletion for PgCompletion {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrepresentable_cooldowns_hold_indefinitely_instead_of_wrapping() {
+        assert_eq!(
+            finite_delay(Some(SendCooldown::FiniteMs(1_500))),
+            Some(1_500)
+        );
+        for ms in [u64::MAX, i64::MAX as u64, i64::MAX as u64 / 2 + 1] {
+            assert_eq!(finite_delay(Some(SendCooldown::FiniteMs(ms))), None);
+        }
+        assert_eq!(finite_delay(Some(SendCooldown::Indefinite)), None);
+    }
+}
