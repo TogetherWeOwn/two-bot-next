@@ -123,6 +123,12 @@ poll, and `TYPING_START_ROLLUP` the name for `TYPING_START`. The lifecycle and
 channel-activity captures use the activity switch too. The cached audit-log
 capture ignores it, and no family here uses the presence switch.
 
+The collector flags are separate from these guild switches and a row needs
+both. `TWO_EVENT_STORE_VOICE_STATUS` reads only `VOICE_CHANNEL_STATUS_UPDATE`.
+`VOICE_CHANNEL_EFFECT_SEND` is collected under `TWO_EVENT_STORE_GUILD_METADATA`,
+so with that flag off it stores no row even while `voice_enabled` is on. Poll
+and typing frames use `TWO_EVENT_STORE_POLLS` and `TWO_EVENT_STORE_TYPING`.
+
 ### Reading `action_type`
 
 `event_store.action_type` is one numeric column shared by two meanings:
