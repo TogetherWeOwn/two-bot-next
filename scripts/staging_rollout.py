@@ -532,6 +532,7 @@ def save_forward_mismatch(args, code, headers, body, version, baseline, pinned, 
             "target_image_digest": image.rsplit("@", 1)[1],
         },
     }
+    # Stage privately on the same filesystem; publish only a complete record.
     with tempfile.TemporaryDirectory(dir=sidecar.parent, prefix=".readyz-mismatch-") as temporary:
         staged = Path(temporary) / "record.json"
         save(staged, record)
@@ -539,6 +540,7 @@ def save_forward_mismatch(args, code, headers, body, version, baseline, pinned, 
 
 
 def rollout_observation(row):
+    # Fixed vocabulary and integers only; configurations never reach the log.
     status = row.get("status")
     parts = [f"rollout={status if status in ('pending', 'progressing', 'completed') else 'unknown'}"]
     health = row.get("health")

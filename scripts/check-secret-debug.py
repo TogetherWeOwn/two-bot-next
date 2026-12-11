@@ -34,6 +34,8 @@ SENSITIVE = re.compile(
     r"|^(?:database_url|webhook_url|access_key_id|secret_access_key)$"
 )
 RAW = re.compile(r"\b(?:String|str|u8)\b")
+# Public one-way correlation hashes, NOT credentials. Exceptions are exact,
+# audited type.field pairs, never a wildcard path or generic token exemption.
 EXCEPTIONS = {
     ("crates/core/src/mac.rs", "ModerationMarker", "token"):
         "one-way moderation correlation hash, no authentication authority",

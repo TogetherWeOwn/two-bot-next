@@ -69,6 +69,9 @@ MAX_LAST_SUCCESS_AGE_SECONDS = {
 }
 MAX_DISPLAY_AGE_SECONDS = 9_999_999_999
 MAX_DISPLAY_FAILURES = 999_999_999
+# Only these last_error_class values may reach diagnostics; anything else is
+# reported as unrecognized, never echoed. Source: JobErrorClass,
+# crates/core/src/metrics.rs (serde snake_case); null means no failure yet.
 JOB_ERROR_CLASSES = frozenset({
     "database", "rest", "configuration", "timeout", "panic", "feed",
     "recovery_required",

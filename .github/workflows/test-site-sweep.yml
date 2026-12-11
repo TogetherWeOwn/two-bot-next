@@ -1,5 +1,9 @@
 name: test-site-sweep
 
+# Owner rule 2026-12-04: parallel test sites live on *.workers.dev only and are
+# deleted automatically. Deletes every `ts-two-bot-next-<key>` Worker with its D1, R2,
+# queues, KV and Hyperdrive once its PR is merged/closed, it is idle 24 h, or it
+# is 72 h old. Uses the shared TogetherWeOwn sweep without AI.
 on:
   schedule:
     - cron: "17 * * * *"

@@ -157,6 +157,7 @@ class Probe:
             self.fail(f"{method} {path}: answered over the body cap")
             return None
         except (OSError, http.client.HTTPException) as exc:
+            # Type only: exception text can echo hosts, headers or bodies.
             self.requests.append({"method": method, "path": path, "status": None, "error": type(exc).__name__})
             self.fail(f"{method} {path}: no response ({type(exc).__name__})")
             return None
