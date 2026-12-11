@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Bind native staging Environment approval to one migration request."""
 
 from datetime import datetime, timedelta, timezone
 import hashlib

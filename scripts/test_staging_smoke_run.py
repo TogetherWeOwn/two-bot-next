@@ -1,5 +1,3 @@
-"""Offline staging smoke-run fixtures; stdlib only, no network access."""
-
 import io
 import json
 import os

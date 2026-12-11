@@ -1,10 +1,3 @@
-"""Protected offline acceptance: refuse oversized redirect-smoke replies.
-
-Missing size checks must fail these tests even when status/headers would pass.
-An off-by-one refusal (>= instead of >) must fail the exact-cap controls.
-Only the transport is replaced; verdicts, CLI output and receipts are real.
-"""
-
 import argparse
 import contextlib
 import importlib

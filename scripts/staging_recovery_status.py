@@ -1,5 +1,3 @@
-"""Bracket no-start staging ownership and database evidence with provider reads."""
-
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO

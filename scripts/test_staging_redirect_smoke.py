@@ -1,5 +1,3 @@
-"""Offline redirect-smoke fixtures; stdlib only, no network access."""
-
 import contextlib
 import http.client
 import io

@@ -1,5 +1,3 @@
-"""Offline staging-gate fixtures; stdlib only, no Cloudflare, Docker or waits."""
-
 import argparse
 import contextlib
 import copy
@@ -107,12 +105,6 @@ def receipts():
 
 
 def real_shape_receipts():
-    """Record shapes written by Wrangler 4.168.0 when `wrangler-action` drives a deploy.
-
-    Field names follow workers-sdk `packages/wrangler/src/index.ts` (the `wrangler-session`
-    entry, written for EVERY invocation) and its deploy output entry; values are
-    synthetic. The first session is the action's `wrangler --version` probe.
-    """
     log = "/home/runner/.config/.wrangler/logs/wrangler-2026-10-03_01-22-59_123.log"
     return [
         {"version": 1, "type": "wrangler-session", "wrangler_version": "4.168.0",
@@ -203,7 +195,6 @@ class FakeClock:
 
 
 class FakeClient:
-    """Explicit routes only; queued snapshots, repeating the final response."""
 
     def __init__(self, api_routes=None, request_routes=None, deadline=110.0):
         self.api_routes = copy.deepcopy(api_routes or {})
@@ -3118,12 +3109,6 @@ class UserAgentTests(unittest.TestCase):
 
 
 class DeepNestingTests(OfflineTestCase):
-    """Excessively nested JSON fails closed as invalid_json, never RecursionError.
-
-    Fixtures stay under MAX_BODY so the byte cap cannot mask the decoder
-    backstop; shallow valid/malformed controls prove the shared decode path
-    still classifies ordinary input.
-    """
 
     ARRAY_DEPTH = 10000
     OBJECT_DEPTH = 10000
@@ -3166,7 +3151,6 @@ class DeepNestingTests(OfflineTestCase):
 
 
 class DeepNestingVerifyTests(OfflineTestCase):
-    """Fake-transport verify with decoder overflow: nonzero CLI, no receipt."""
 
     ARRAY_DEPTH = DeepNestingTests.ARRAY_DEPTH
 

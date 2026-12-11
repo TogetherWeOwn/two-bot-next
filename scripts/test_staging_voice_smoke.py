@@ -1,5 +1,3 @@
-"""Offline staging voice-smoke fixtures; stdlib only, no network access."""
-
 import http.server
 import io
 import json
@@ -196,7 +194,6 @@ class WorkerReadyzDuplicateTests(unittest.TestCase):
                                    ("gateway", "ready")])
 
 class _Loopback:
-    """Isolated 127.0.0.1 server that records every request it receives."""
 
     def __init__(self, handler_for):
         self.hits = []
@@ -225,7 +222,6 @@ class _Loopback:
         self.server.server_close()
 
 class RedirectTransportTests(unittest.TestCase):
-    """Real opener and handlers against loopback: no redirect is ever followed."""
 
     def setUp(self):
         env = mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"})

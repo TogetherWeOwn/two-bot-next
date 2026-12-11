@@ -1,5 +1,3 @@
-"""Offline help-embed-smoke fixtures; stdlib only, no network access."""
-
 import copy
 import io
 import json
@@ -62,7 +60,6 @@ def payloads(**overrides):
             **overrides}
 
 class FakeDiscord:
-    """Stateful in-memory Discord: posts land in a store, reads serve it."""
 
     def __init__(self, app=TEST_BOT, bot=True, bot_guilds=(STAGING_GUILD,),
                  channel_guild=STAGING_GUILD,

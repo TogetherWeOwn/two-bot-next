@@ -1,12 +1,3 @@
-"""Baseline domain follow-ups: `started` must be finite and positive, and
-file-based `receipt`/`verify` must refuse non-object JSON with the single
-baseline token instead of `invalid_api_schema`.
-
-Fresh file for the review round on top of the frozen receipt-validation
-acceptance suite; every case here is offline (stdlib only, no Cloudflare,
-Docker or waits).
-"""
-
 import argparse
 import contextlib
 import io

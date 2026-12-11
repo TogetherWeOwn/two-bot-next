@@ -1,69 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only staging-guild voice smoke harness: room-lifecycle probes (stdlib only).
-
-Readiness scaffolding for the staging-guild voice room-lifecycle smoke. It
-proves the preconditions the full two-human smoke will drive the moment the
-voice command set is registered, and stays green (with SKIP verdicts) until
-then. It never writes, never touches production, and sends no credentials
-anywhere except the Authorization header Discord itself requires.
-
-Phases, in order:
-
-  worker     optional staging Worker health/readyz (explicit agent, no
-             redirect, no credentials). Skipped when no --staging-url is
-             given; fails on an ownership refusal or a mistruthful breakdown.
-  registry   staging guild command list plus one per-command resource read
-             for the control (rank) and every voice surface below.
-  lifecycle  four room-lifecycle scaffolding probes evaluated against the
-             registry result (no extra network):
-
-    creator-create   needs /create; shape-checks its required name option.
-    join-move        needs /create; voice-state join/move itself needs a
-                     second human account in the staging voice channel, so
-                     this probe attests scaffolding readiness only.
-    kick-ballot      needs /kick in its voice (member) or moderation
-                     (target, first-wins) shape; the ballot runs only after
-                     an eligible moderation refusal in the latter case.
-    room-cleanup     needs /create; attests the empty-room reconcile
-                     expectation the full smoke will verify in the client.
-
-The 17 pinned voice names are the freeze-receipt publish order (create,
-setup, ping, invite, textchannels, access, reclaim, transfer, logging,
-export, import, position, group, inheritpermissions, defaultlimit,
-alwaysprivate, kick). The five newer room controls (name, private, public,
-limit, unlimit) ride along as extended surfaces so the harness stays
-accurate whether or not the pending registration includes them.
-
-Registration identity contract: the list is admitted for every targeted
-name before any resource is read: the name must appear on exactly one
-entry, its id must be a canonical snowflake (ASCII decimal 1..2**64-1,
-no sign, padding or path/query characters) carried by no other entry,
-and the entry must name the fenced guild (when it names one) and a
-canonical version. One malformed or ambiguous targeted entry fails that
-command and leaves every other admitted command unread, so no resource
-URL is built from an unadmitted id; a missing name skips only that
-voice surface. The resource read must repeat the admitted id and name
-and pass the same identity checks independently. Valid version drift
-between the two reads is allowed and the receipt records the resource
-(detail) version. Failure reasons are fixed vocabulary; stdout and the
-receipt carry only admitted ids and versions, never remote text.
-
-Guild fence (fail-closed, before any request): the run proceeds only when
-the guild id is exactly the TWO Staging guild. The live guild, any other
-guild, or a missing id refuses with exit 2 and no request is sent. The
-Worker origin fence allows only the two-bot-next-staging workers.dev
-origin; anything else refuses the same way.
-
-Usage (live, read-only GETs):
-  DISCORD_STAGING_BOT_TOKEN=... DISCORD_STAGING_GUILD_ID=... \\
-      python3 scripts/staging_voice_smoke.py [--staging-url URL] [--evidence FILE]
-
-Usage (offline fixtures, no network, no token):
-  python3 scripts/staging_voice_smoke.py --mock [--evidence FILE]
-
-Usage (offline room naming readbacks, no network, no token):
-  python3 scripts/staging_voice_smoke.py --naming-observations FILE [--evidence FILE]
-"""
+"""Read-only staging-guild voice smoke harness: room-lifecycle probes (stdlib only)."""
 
 import argparse
 from dataclasses import dataclass
@@ -143,7 +79,6 @@ class Result:
 
 
 def guild_fence(guild_id):
-    """Allowlist exactly the TWO Staging guild; refuse everything else unread."""
     if not guild_id:
         raise SmokeError("refusing: no staging guild id given ($DISCORD_STAGING_GUILD_ID)")
     if guild_id == LIVE_GUILD_ID:
@@ -160,7 +95,6 @@ def require_token(token):
 
 
 def staging_origin(url):
-    """Allowlist the staging Worker origin; refuse everything else unread."""
     if not url:
         raise SmokeError("no staging Worker URL given (--staging-url or $STAGING_WORKER_URL)")
     try:
@@ -179,7 +113,6 @@ def staging_origin(url):
 
 
 def make_fetch(token):
-    """Build the only Discord network function; the token never leaves this closure."""
 
     def fetch(url):
         request = urllib.request.Request(
@@ -203,7 +136,6 @@ def make_fetch(token):
 
 
 def fetch_worker(url):
-    """One Worker GET without redirects; returns (status, body bytes)."""
     opener = no_redirect_opener()
     request = urllib.request.Request(url, method="GET",
                                      headers={"User-Agent": WORKER_USER_AGENT,
@@ -216,7 +148,6 @@ def fetch_worker(url):
 
 
 def get_json(fetch_fn, url):
-    """One GET returning parsed JSON; transport/auth failures are SmokeErrors."""
     try:
         status, body = fetch_fn(url)
     except (OSError, http.client.HTTPException) as error:
@@ -240,7 +171,6 @@ def get_json(fetch_fn, url):
 
 
 def check_identity(fetch_fn):
-    """The token must belong to the staging application; anything else refuses."""
     me = get_json(fetch_fn, API + "/users/@me")
     if not isinstance(me, dict) or me.get("id") != STAGING_APPLICATION_ID:
         raise SmokeError("refusing: token is not the staging application")
@@ -255,18 +185,11 @@ SNOWFLAKE_MAX = (1 << 64) - 1
 
 
 def is_snowflake(value):
-    """Canonical ASCII decimal 1..2**64-1 only: safe in a URL path and a receipt."""
     return (isinstance(value, str) and SNOWFLAKE_RE.fullmatch(value) is not None
             and int(value) <= SNOWFLAKE_MAX)
 
 
 def identity_fault(command, guild_id):
-    """Fixed phrase for a command object with no usable identity, or None.
-
-    E1 scope is the registration binding (guild scope when named, canonical
-    version); the staging-application and slash-type pins stay on the
-    automation copy.
-    """
     if "guild_id" in command and command["guild_id"] != guild_id:
         return "is not scoped to the staging guild"
     if not is_snowflake(command.get("version")):
@@ -275,7 +198,6 @@ def identity_fault(command, guild_id):
 
 
 def admit_entry(guild_id, entries, name):
-    """List-stage admission: (command id, None) or (None, fixed failure reason)."""
     matches = [c for c in entries if isinstance(c, dict) and c.get("name") == name]
     if not matches:
         return None, NOT_REGISTERED
@@ -294,7 +216,6 @@ def admit_entry(guild_id, entries, name):
 
 
 def read_command(fetch_fn, app_id, guild_id, name, command_id):
-    """Read an admitted command's own resource and bind it to the list entry."""
     detail = get_json(
         fetch_fn,
         f"{API}/applications/{app_id}/guilds/{guild_id}/commands/{command_id}",
@@ -317,7 +238,6 @@ def read_command(fetch_fn, app_id, guild_id, name, command_id):
 
 
 def check_command(fetch_fn, app_id, guild_id, entries, name):
-    """Read one command's registration: list entry plus its own resource."""
     command_id, reason = admit_entry(guild_id, entries, name)
     if command_id is None:
         return Result(name, "fail", reason), None
@@ -325,7 +245,6 @@ def check_command(fetch_fn, app_id, guild_id, entries, name):
 
 
 def option_named(detail, option_name, option_type=None):
-    """Find one option by name (and optional Discord type int) in a command detail."""
     options = detail.get("options") if isinstance(detail, dict) else None
     if not isinstance(options, list):
         return None
@@ -339,13 +258,6 @@ def option_named(detail, option_name, option_type=None):
 
 
 def parse_worker_readyz(status, report):
-    """Validate the Worker /readyz breakdown and return the component state.
-
-    Duplicate component names are refused before any readiness analysis so a
-    later entry cannot mask an earlier one (last-wins would conceal a down).
-    Raises SmokeError with a fixed vocabulary reason; the response body is
-    never echoed.
-    """
     if isinstance(report, dict) and report.get("error"):
         raise SmokeError(f"GET /readyz refused with error {report.get('error')!r:.40}")
     components = report.get("components") if isinstance(report, dict) else None
@@ -367,7 +279,6 @@ def parse_worker_readyz(status, report):
 
 
 def check_worker(origin):
-    """Read-only Worker liveness + readiness shape; refusals and lies fail."""
     try:
         status, body = fetch_worker(origin + "/health")
     except (OSError, http.client.HTTPException) as error:
@@ -429,14 +340,6 @@ def check_worker(origin):
 
 
 def lifecycle_probes(details_by_name, present_names):
-    """Evaluate the four scaffolding probes against the registry result (no I/O).
-
-    `present_names` carries every command the list entry named, whether or
-    not its resource read succeeded; `details_by_name` carries only the
-    resources that read clean. A present-but-unreadable command is a FAIL in
-    the registry phase, so the lifecycle probes must not report it as
-    merely awaiting registration.
-    """
     probes = []
 
     def registered(name):
@@ -496,7 +399,6 @@ def lifecycle_probes(details_by_name, present_names):
 
 
 def fixture_entry(index, name):
-    """One mock registry entry with a stable fake id and version."""
     return {"id": f"{3000000000000000000 + index}", "name": name, "type": 1,
             "guild_id": STAGING_GUILD_ID, "version": f"{4000000000000000000 + index}",
             "options": MOCK_OPTIONS.get(name, [])}
@@ -513,13 +415,11 @@ MOCK_OPTIONS = {
 
 
 def fixture_commands():
-    """Mock registry: control plus the full voice and extended surfaces."""
     names = [CONTROL_COMMAND, *VOICE_COMMANDS, *EXTENDED_COMMANDS]
     return [fixture_entry(index, name) for index, name in enumerate(names)]
 
 
 def fixture_fetch(commands=None):
-    """Mock transport over local fixtures: URL in, (status, body) out."""
     entries = commands if commands is not None else fixture_commands()
     app_url = f"{API}/applications/{STAGING_APPLICATION_ID}/guilds/{STAGING_GUILD_ID}/commands"
     routes = {
@@ -539,7 +439,6 @@ def fixture_fetch(commands=None):
 
 
 def run(guild_id, token, fetch_fn, worker_url=None, worker_fetch=None):
-    """Fence first, then Worker (optional), identity, registry, lifecycle."""
     try:
         guild = guild_fence(guild_id)
     except SmokeError as error:
@@ -603,7 +502,6 @@ def run(guild_id, token, fetch_fn, worker_url=None, worker_fetch=None):
 
 
 def evidence_shape(results):
-    """Allowlisted receipt: names, verdicts and shape tokens only."""
     return [{"check": r.name, "verdict": r.verdict, "detail": r.reason,
              "command_id": r.command_id, "version": r.version} for r in results]
 

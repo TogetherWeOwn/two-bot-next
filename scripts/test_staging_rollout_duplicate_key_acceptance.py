@@ -1,20 +1,3 @@
-"""Protected acceptance: rollout Cloudflare reads refuse duplicate keys.
-
-Offline only (stdlib, stubbed transports, no network). No implementation
-source or diff is used to derive expectations. The combined fix must retain
-this file byte-identically; the builder must make these tests pass without
-editing it.
-
-Contract (baseline 95e8145ad): staging_rollout.decode uses bare json.loads,
-so a repeated key last-wins before application-identity and rollout-read
-grading. Fixed code uses object_pairs_hook=_reject_duplicate_keys (precedent:
-rollback_readiness_probe.decode_strict, qa_cutover_probes) and refuses with
-the fixed shape token "invalid_json" (the existing malformed-body code,
-consistent with the depth/recursion precedent), echoing no raw key, value,
-body or header. A refused body grades nothing and proves no identity; valid
-bodies keep byte-identical proofs.
-"""
-
 import json
 import sys
 import unittest

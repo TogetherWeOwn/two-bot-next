@@ -62,11 +62,6 @@ def _loads_bounded(raw, **kwargs):
 
 
 class GateError(Exception):
-    """Fixed diagnostic class only; never constructed from upstream text.
-
-    `detail` is optional and may only come from `receipt_shape` (allowlisted
-    record-type counts and version fields).
-    """
 
     def __init__(self, code, detail=None):
         super().__init__(code)
@@ -123,7 +118,6 @@ class Client:
         self.opener = no_redirect_opener()
 
     def stop_staging(self, url, version, revision):
-        """Use the deploy checkout's redacting client; never probe or renew here."""
         timeout = min(50, self.deadline - time.monotonic())
         require(timeout > 0, "rollout_timeout")
         keys = ("PATH", "OWNERSHIP_CONTROL_TOKEN", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
@@ -255,10 +249,6 @@ SAFE_FIELD = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,4}){0,3}(?:-[A-Za-z0-9.]{1,16})
 
 
 def session_kind(row):
-    """Classify a `wrangler-session` without echoing its arguments.
-
-    Returns one of "deploy", "probe" or "other"; only the counts are printed.
-    """
     args = command_line(row)
     if args is not None and args[:1] == ["deploy"]:
         return "deploy"
@@ -268,10 +258,6 @@ def session_kind(row):
 
 
 def receipt_shape(records):
-    """Allowlisted failure diagnostic: record-type counts and session version fields.
-
-    Never includes `command_line_args`, log paths, timestamps, IDs or any other value.
-    """
     def field(value):
         if type(value) is int and 0 <= value <= 9999 or isinstance(value, str) and SAFE_FIELD.fullmatch(value):
             return str(value)
@@ -354,15 +340,6 @@ BASELINE_BUILD_ID = re.compile(r"[0-9]+-[0-9]+")
 
 
 def validate_baseline(baseline):
-    """Refuse a malformed local baseline receipt before anyone acts on it.
-
-    Mirrors `ProvenanceReceipt.__post_init__`: every member is type- and
-    shape-checked, and any failure raises the single fixed token
-    `invalid_baseline_receipt` with no upstream text. In particular
-    `rollout_ids` must be a list of identifier-shaped strings — a string
-    would silently flip `select_rollout`'s membership test from list- to
-    substring-matching. Valid receipts pass through untouched.
-    """
     require(isinstance(baseline, dict), "invalid_baseline_receipt")
     started = baseline.get("started")
     require(isinstance(started, (int, float)) and not isinstance(started, bool),
@@ -405,13 +382,6 @@ def select_rollout(rows, baseline, image):
 
 
 def _rollout_shape(row, image, target_version):
-    """Shared identity and shape checks for a pinned rollout row.
-
-    Returns None while the rollout has not completed, otherwise the
-    (instance counts, progress-converged) pair. Every fail-closed `require`
-    matches `converged`, so identity drift, replaced rollouts and malformed
-    schemas fail identically on both acceptance paths.
-    """
     row = mapping(row)
     require(row.get("strategy") == "rolling" and row.get("kind") == "full_auto",
             "unsupported_rollout_profile")
@@ -459,11 +429,6 @@ LAG_COUNTS = (
 
 
 def active_lag(row, image, target_version):
-    """A completed rollout identical to `converged` except for one of the
-    `LAG_COUNTS` counter shapes. Only `verify` consults this, and only as a
-    provisional pass that still needs consecutive fully-passing exact-version
-    runtime probes before acceptance.
-    """
     shape = _rollout_shape(row, image, target_version)
     if shape is None:
         return False
@@ -472,7 +437,6 @@ def active_lag(row, image, target_version):
 
 
 def stopped_rollout_configured(row, image, target_version):
-    """A fully applied configuration with no live instance behind the fence."""
     shape = _rollout_shape(row, image, target_version)
     if shape is None:
         return False
@@ -514,7 +478,6 @@ def runtime_ready(status, headers, body, version, revision, build_id, deploy_id)
 
 def save_forward_mismatch(args, code, headers, body, version, baseline, pinned, image,
                           rollout_observed_at, sample_received_at):
-    """Retain only bounded identities, never probe text or configurations."""
     sidecar = Path(args.evidence).with_suffix(".readyz-mismatch.json")
     if sidecar.is_symlink():
         raise ValueError("mismatch evidence destination is a symlink")
@@ -741,18 +704,6 @@ UNPAIRED_FAULT_VAR = "TWO_GATEWAY_UNPAIRED_FAULT_INJECTION"
 
 
 def apply_gateway_fail_injection(config, enabled):
-    """Stage the rollback-drill injection in the GENERATED config only.
-
-    The committed TOML may never carry the switch or a deploy-env marker
-    outside staging (wrangler/scripts/check-env-bindings.py); this helper
-    refuses such a source again so a hand-generated config cannot smuggle
-    either past CI. When `enabled`, the staging fence marker must already
-    be exactly "staging" and only the staging vars of the generated config
-    gain the switch — top-level, production and every other environment
-    stay untouched, and the checked-in file is never modified. When not
-    enabled nothing is added, so a plain push deploy is byte-identical in
-    behavior to before the drill existed.
-    """
     envs = config.get("env") or {}
     tables = [("top-level", config.get("vars") or {})]
     tables += [(name, (env or {}).get("vars") or {}) for name, env in envs.items()]
@@ -772,18 +723,6 @@ def apply_gateway_fail_injection(config, enabled):
 
 
 def apply_remediation_fault_injection(config, voice_stall, unpaired_disconnect):
-    """Stage the remediation-drill switches in the GENERATED config only.
-
-    Same fence as the rollback-drill helper above: the committed TOML may
-    never carry either switch (wrangler/scripts/check-env-bindings.py), and
-    this helper refuses such a source again so a hand-generated config cannot
-    smuggle either past CI. When armed, the staging fence marker must already
-    be exactly "staging" and only the staging vars of the generated config
-    gain the requested switches — top-level, production and every other
-    environment stay untouched, and the checked-in file is never modified.
-    When neither drill is requested nothing is added, so a plain push deploy
-    is byte-identical in behavior to before the injector existed.
-    """
     envs = config.get("env") or {}
     tables = [("top-level", config.get("vars") or {})]
     tables += [(name, (env or {}).get("vars") or {}) for name, env in envs.items()]
@@ -863,7 +802,6 @@ def read_records(path):
 
 
 def receipt(args, client=None):
-    """Network-free: accept the Wrangler deploy receipt before ownership moves."""
     baseline = validate_baseline(decode(Path(args.receipt).read_bytes()))
     version = deploy_version(read_records(args.output), baseline["started"])
     save(args.evidence, {"worker_version": version})
@@ -871,15 +809,6 @@ def receipt(args, client=None):
 
 
 def image_drift_detail(client, app, row, image):
-    """Fixed-vocabulary diagnostic for `application_image_drift`.
-
-    Says where the application listing's image points relative to the pinned
-    rollout (`target`, its pre-deploy `baseline`, or `other`) and whether a
-    rollout created after the pinned one exists, with its target class. Tokens
-    and integers only; digests, configurations and ids never reach the log.
-    If a supplemental read fails, keep the listing tokens already collected;
-    return None only when no diagnostic can be built.
-    """
     def kind(candidate, before):
         return ("target" if candidate == image
                 else "baseline" if candidate is not None and candidate == before else "other")
@@ -910,7 +839,6 @@ def image_drift_detail(client, app, row, image):
 
 
 def deadline_aware_read(client, read, app, row, image, drift_candidate, verification_started):
-    """Classify stale-image drift and annotate an expired zero-instance poll."""
     try:
         return read()
     except GateError as error:

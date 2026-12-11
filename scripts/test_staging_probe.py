@@ -1,5 +1,3 @@
-"""Staging probe regressions: a local http.server fixture only, never the network."""
-
 import contextlib
 import io
 import json
@@ -20,7 +18,6 @@ READY = {"components": [["process", "ready"], ["gateway", "ready"], ["database",
 PARKED = {"components": [["process", "ready"], ["gateway", "starting"], ["database", "ready"]], "jobs": {}}
 
 class FakeWorker(BaseHTTPRequestHandler):
-    """The public contract of wrangler/src/index.ts + redirect.ts, plus overrides."""
 
     def log_message(self, *args):
         pass
@@ -257,7 +254,6 @@ class ProbeTests(unittest.TestCase):
         return {r["name"]: r for r in run_probes(fetch, unknown_slug=SLUG)}
 
 def _boundary_healthy_fetch(method, path):
-    """A fully green staging surface with no Location headers anywhere."""
     text = {"content-type": "text/plain"}
     if path == "/health":
         return staging_probe.Reply(200, {"content-type": "application/json"},
@@ -277,7 +273,6 @@ def _boundary_healthy_fetch(method, path):
 
 
 class BodyCapRefusalTests(unittest.TestCase):
-    """Oversized bodies are refused before decoding/parsing (M4.42)."""
 
     def setUp(self):
         self.fixture = Fixture()

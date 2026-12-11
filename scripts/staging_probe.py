@@ -1,34 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only staging probe for the two-bot-next Worker (TOG-12197).
-
-B4 (TOG-9699) needs staging E2E evidence on the tested revision before any
-production deploy. The deploy gate only checks /health and /readyz; this probe
-also exercises the public go.two.gg surface the Worker serves (reserved paths,
-fallback, ops metrics) and emits a JSON report with PASS/FAIL per probe.
-
-Read-only by construction: GET/HEAD only, no credentials, no request bodies,
-redirects are never followed, and unknown-slug checks use HEAD (never counted
-as a click, even if the slug existed).
-
-Host fence: the target comes only from --base-url and must be a bare https
-origin on STAGING_HOSTS. Production hosts (go.two.gg, the production Worker)
-are refused before any request. Widening the allowlist is a reviewed code
-change, never a flag.
-
-    python3 scripts/staging_probe.py \\
-        --base-url https://two-bot-next-staging.5150.workers.dev \\
-        --worker-version <Current Version ID from the deploy-staging run> \\
-        --report staging-probe.json
-
-Exit status: 0 PASS, 1 FAIL, 2 refused (fence or invalid arguments).
-
-Body-cap refusal contract: the transport reads at most MAX_BODY_BYTES+1
-bytes so a hidden suffix is detected. Any body longer than MAX_BODY_BYTES
-(64 KiB) is refused before decoding/parsing with the fixed message
-"<METHOD> <path>: answered over the body cap"; exact-cap valid input passes,
-and the extra byte never reaches a successful JSON path. Refusals never echo
-the body, headers, URL or parse exceptions.
-"""
+"""Read-only staging probe for the two-bot-next Worker (TOG-12197)."""
 
 from __future__ import annotations
 
@@ -105,7 +76,6 @@ def is_production_host(host: str) -> bool:
 
 
 def fence(base_url: str) -> str:
-    """Return the canonical staging origin, or raise FenceError before any I/O."""
     try:
         parts = urllib.parse.urlsplit(base_url)
         port = parts.port
@@ -128,7 +98,6 @@ def fence(base_url: str) -> str:
 
 
 def valid_timeout(value: float) -> bool:
-    """A --timeout is usable only when finite and within (0, 60]."""
     return math.isfinite(value) and 0 < value <= TIMEOUT_MAX_SECONDS
 
 
@@ -147,11 +116,6 @@ Fetch = Callable[[str, str], Reply]
 
 
 def make_fetch(origin: str, timeout: float = 20.0) -> Fetch:
-    """Bind a GET/HEAD transport to one origin. http.client never follows redirects.
-
-    main() only passes fenced https origins; the http branch serves the local
-    test fixture.
-    """
     parts = urllib.parse.urlsplit(origin)
     connection = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
 
@@ -174,7 +138,6 @@ def make_fetch(origin: str, timeout: float = 20.0) -> Fetch:
 
 
 class Probe:
-    """One named check: its requests, failures and a small observed summary."""
 
     def __init__(self, name: str, fetch: Fetch, seen: list[tuple[str, str, Reply]]):
         self.name = name
@@ -255,7 +218,6 @@ def probe_health(p: Probe) -> None:
 
 
 def probe_readyz(p: Probe, require_ready: bool) -> None:
-    """Truthful: 200 iff every component is ready, 503 otherwise, always JSON."""
     reply = p.request("GET", "/readyz")
     if reply is None:
         return
@@ -310,11 +272,6 @@ def probe_reserved_healthz(p: Probe) -> None:
 
 
 def probe_fallback(p: Probe, unknown_slug: str, expect_code: str | None) -> None:
-    """`/` and an unknown slug: 302 only to the configured invite, else 404.
-
-    The Worker serves the configured fallback for `/` and for lookup outages; an
-    unknown slug with a healthy store is 404 with no Location (no open redirect).
-    """
     root = p.request("HEAD", "/")
     unknown_path = f"/{unknown_slug}"
     unknown = p.request("HEAD", unknown_path)
@@ -365,7 +322,6 @@ def probe_ops_metrics(p: Probe) -> None:
 
 
 def probe_error_text(p: Probe, seen: list[tuple[str, str, Reply]]) -> None:
-    """No internal error text anywhere; no 5xx except the truthful /readyz 503."""
     p.observed["responses_checked"] = len(seen)
     for method, path, reply in seen:
         for name, pattern in INTERNAL_ERROR_PATTERNS.items():
