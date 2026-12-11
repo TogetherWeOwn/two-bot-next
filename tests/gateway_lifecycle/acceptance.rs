@@ -1,6 +1,3 @@
-// Protected offline acceptance template. prepare.py inserts current-source
-// scheduling, cache consumers and recovery items at the markers below.
-// Only persistence, wall clock and the durable-queue row are test doubles.
 
 mod flush_adapter {
     use std::cell::Cell;
@@ -43,7 +40,6 @@ mod flush_adapter {
         pub(super) type PgPool = super::Sink;
     }
 
-    // Real collector drain/sessionization; only the database write is replaced.
     async fn persist_guild(
         pool: &sqlx::PgPool,
         collector: &GameActivityCollector,
@@ -121,11 +117,6 @@ mod flush_adapter {
     }
 
     async fn finish(task: tokio::task::JoinHandle<()>) -> bool {
-        // Paused-time join: a wall-clock timeout never fires without an
-        // explicit advance, so yield the loop onto the latch, advance past
-        // the join budget, then read is_finished. The 1s advance stays
-        // inside the 300s poll interval, so it cannot trigger a periodic
-        // flush and skew the totals assertions.
         settle().await;
         tokio::time::advance(Duration::from_secs(1)).await;
         settle().await;
@@ -156,7 +147,6 @@ mod flush_adapter {
             })
     }
 
-    // Catches dropping a partial hourly interval on the first shutdown latch.
     #[tokio::test(start_paused = true)]
     async fn shutdown_persists_one_partial_interval_and_exits() {
         let (sink, collector, shutdown, receiver) = fixture();
@@ -209,8 +199,6 @@ mod cache_adapter {
     }
 
     fn interaction(id: u64) -> Box<Interaction> {
-        // Same proven shape as the gateway slash() packet: only the token
-        // differs, so the durable-marker assertion can detect leakage.
         Box::new(
             serde_json::from_value(serde_json::json!({
                 "id": id.to_string(), "application_id": "1111", "type": 2,
@@ -230,9 +218,6 @@ mod cache_adapter {
         )
     }
 
-    // Explicit test budget: production may choose a smaller cap, not a larger
-    // unbounded working set. Descending IDs distinguish arrival order from key
-    // order. Keeping all senders lets eviction prove the live ticket was freed.
     const BUDGET: usize = 1024;
     const BURST: usize = 1536;
 
