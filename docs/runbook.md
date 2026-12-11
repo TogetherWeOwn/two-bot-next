@@ -415,30 +415,17 @@ headers) are not counted here; they surface through job timeout classes.
 
 First response: read the hot route from the `route` label on
 `two_bot_rest_requests_total{route,result="5xx"}` via the authorized
-`/ops/metrics` scrape; confirm whether a deploy or promotion is in progress
-(check the staging workflow result and recent merges — a fresh deploy can
+`/ops/metrics` scrape; confirm whether a deploy is in progress
+(check the `deploy-production` run and recent merges — a fresh deploy can
 explain a new hot route). Do not replay uncertain writes: a 5xx leaves the
 effect unknown, so reconcile through the recorded disposition before retrying
 anything the burst may have executed twice.
 
 Evaluate rollback when the burst starts with the deployed revision: compare the
-alert's first-firing window with the staging-rollout evidence (or the gated
-production run) for that SHA. A 5xx share introduced by a promotion stage
-requires a manual rollback decision unless the staging `error_rate_gate`
-step invokes the `evaluatePromotionGate` helper
-(`wrangler/src/alert-rules.ts`, 5xx-only, via
-`wrangler/scripts/promotion-error-gate.mjs`) and fails on its verdict. When
-that gate fails, the existing staging auto-rollback restores the recorded
-pre-promote Worker version and container image; a manual rollback names the
-recorded Worker version and container image from the failed run's snapshot.
-The gate enforces live traffic only once the `STAGING_METRICS_SCRAPE_TOKEN`
-secret is provisioned — without it the step records a skip, and the
-dispatch-only `inject_error_rate_spike` input judges a rehearsal firing to
-prove the rollback chain (see `docs/runbook-observability.md` for the exact
-coverage limits). A live window with fewer than 10 REST requests records
-`insufficient_data`, never a pass, so only a `pass` with `rest_requests >= 10`
-counts as enforcement proof. Production has no error-rate gate: a burst on the
-production revision still needs a manual rollback decision. A burst on an
+alert's first-firing window with the merge that deployed that SHA. Only a failed
+deploy rolls back on its own (the `rollback` job in `deploy-production.yml`); a
+burst after a successful deploy needs a manual rollback decision (see
+[Redeploy and rollback](#redeploy-and-rollback)). A burst on an
 unchanged revision is a Discord incident or a dependency regression, not a
 rollback.
 

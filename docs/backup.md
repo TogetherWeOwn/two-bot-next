@@ -38,7 +38,7 @@ Reconcile both ledgers on the temporary copy against the pinned candidate
 and pre-change plan. Require a successful 0472 with its source checksum,
 0475 absent before apply and successful with its source checksum afterward,
 and only the reviewed changes to either ledger. A higher version can already
-be present. Use the existing [rollback checks](migrations.md#rollback-compatibility-at-promotion)
+be present. Use the existing [rollback checks](migrations.md#rollback-compatibility)
 for the full forward and previous app pair.
 
 Use a fresh clone-only Bot runtime login and a separately pinned direct

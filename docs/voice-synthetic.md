@@ -115,7 +115,7 @@ no permanent staging keepalive, host timer or new always-on cost is authorized.
 - On pull requests only the offline suites (`scripts/test_staging_voice_synthetic.py`,
   `scripts/test_staging_voice_synthetic_gateway_intake_acceptance.py` and
   `scripts/test_staging_voice_synthetic_owned_room_acceptance.py`)
-  run, and only when voice inputs change (`scripts/job-inputs.py` `voice`). A
+  run. A
   PR's code is not deployed to staging before merge, so a live run would test
   main, not the PR.
 

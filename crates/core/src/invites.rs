@@ -186,11 +186,8 @@ pub fn summarize_attribution_split(rows: &[(&str, u64)]) -> AttributionSplit {
 /// never attributed.
 ///
 /// Raw evidence, not credit decisions: each member counts at most once
-/// (first credited join wins, mirroring `referral_rewards` `DuplicateJoin`),
-/// and self-referrals (`member_id == inviter`) are skipped (mirroring
-/// `SelfReferral`). Consumers that award credit must evaluate through
-/// `referral_rewards::evaluate_referrals`; this seam never applies tenure or
-/// engagement rules.
+/// (first credited join wins), and self-referrals (`member_id == inviter`)
+/// are skipped. This seam never applies tenure or engagement rules.
 #[must_use]
 pub fn referral_counts(events: &[FunnelEvent]) -> HashMap<Snowflake, u64> {
     let mut out: HashMap<Snowflake, u64> = HashMap::new();

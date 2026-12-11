@@ -165,12 +165,8 @@ Nine endpoint families share one vocabulary
   page (`backfill-metadata --protected-history`) is the exception: it commits
   its own per-channel cursor in family `history-metadata:<guild>:<channel>`
   (see [Production](#production) below).
-- The member-catchup module defines a separate
-  `member_catchup_cursors` resume table (`member_catchup.rs:156-199`); its
-  database operations are exercised by tests, but no shipped binary or
-  runtime job currently invokes that worker path. The `members` row in
-  `backfill_cursors` is only a progress mirror in the module contract, not
-  the member worker's resume state.
+- The `member_catchup_cursors` table has no code reader or writer; the
+  `members` row in `backfill_cursors` is not a resume point.
 - The `backfill_cursors` SQL is byte-for-byte the acceptance target's
   literals (`PUT_SQL:43-46`, `GET_SQL:49`). Database fence:
   `cursor TEXT NOT NULL CHECK (length(cursor) > 0 AND cursor <> '0')` in

@@ -38,8 +38,7 @@ No Gatus or third-party monitor is used.
   header, which Workers fetch spans omit.
 - **Deploy identity:** `/readyz` reports the Container's `build_revision` and
   `build_id`; deploy workflows stamp these values and gate on the expected
-  revision. The Worker version ID is distinct from the Git SHA. Production
-  release tags are created by the successful promotion flow, not by hand.
+  revision. The Worker version ID is distinct from the Git SHA.
 
 ## Production Worker inventory
 
@@ -50,9 +49,8 @@ No Gatus or third-party monitor is used.
 | `two-music-followups-production` | [`music-followups.wrangler.toml`](../wrangler/music-followups.wrangler.toml) | Telemetry disabled across the private service. | Service binding only. |
 
 The inventory above is complete for this repository: the three Workers are the
-only production Workers, and `wrangler/test/observability-config.test.ts` and
-`scripts/test_immutable_bot_promotion.py` pin their telemetry, including the
-rendered production deploy config. Follow-ups stays off by design, so it is the
+only production Workers, and `wrangler/test/observability-config.test.ts` pins
+their telemetry. Follow-ups stays off by design, so it is the
 one documented exception to Logs and Traces.
 
 The private `DiscordFollowups` RPC entrypoint sends the webhook URL. Fetch spans
@@ -85,7 +83,7 @@ bounded error class. For Music refusals, search for the full ID in
 `music_interaction_refused`. Shared Discord router refusals carry a `Ref:`
 without incrementing the failed-command count.
 
-After promotion, use Cloudflare's Worker script settings API to read
+After a production deploy, use Cloudflare's Worker script settings API to read
 `observability` for each deployed bot script. Check the serving SHA and the
 `x-request-id` header on `/readyz`, then check the beacon on `/ops/dashboard`
 at the production origin.
@@ -275,8 +273,8 @@ The former 20 million events per month is a planning reference. Cloudflare
 now meters logs and spans together by uncompressed bytes, with 50 GB of
 ingestion and 10 GB-month of storage included per billing cycle on Paid.
 Allow about 6 GB of monthly ingestion for both bot environments together.
-Check account-wide **Billable Usage** for ingestion and storage before
-promotion. Measure the bot Workers and Container after 24 hours and record
+Check account-wide **Billable Usage** for ingestion and storage after a
+deploy that changes logging. Measure the bot Workers and Container after 24 hours and record
 GB/day in the project release log. If volume exceeds the planned share,
 reduce verbose log fields first. Keep command error counts in Analytics
 Engine independent of trace sampling.
@@ -552,57 +550,6 @@ claim them as shipped acceptance:
 - Error-rate detection is installed: `rest_5xx_rate` pages when 5xx exceed 10%
   of Discord REST requests between keepalive samples (minimum 10 requests),
   with the rollback evaluation in [Alert: REST 5xx](runbook.md#alert-rest-5xx).
-  The canary gate helper `evaluatePromotionGate` (in
-  `wrangler/src/alert-rules.ts`) fails a promotion stage only on that 5xx
-  firing; a 429-only burst passes. The staging `deploy` job invokes it in the
-  `error_rate_gate` step (`wrangler/scripts/promotion-error-gate.mjs`), and a
-  fail verdict fails the stage so the existing auto-rollback restores the
-  recorded pre-promote snapshot. Coverage limits, stated plainly: live
-  enforcement needs the `STAGING_METRICS_SCRAPE_TOKEN` secret, which is not
-  provisioned yet — without it the step records a skip (never a silent pass).
-  Until then, the `inject_error_rate_spike` dispatch input judges a rehearsal
-  5xx firing to prove the fail-to-rollback chain with no traffic. Do not claim
-  live 5xx enforcement on staging until a run shows a `live` verdict of `pass`
-  with `rest_requests >= 10` in `error-rate-gate.json`: a quieter window
-  records `insufficient_data` (exit 0 with a warning), which proves nothing
-  and must never be read as a healthy pass. Traffic between container boot
-  and the first scrape lands in the baseline and is not judged; only requests
-  between the two scrapes count. Production runs the same gate at the end of
-  the `production` job against live production `/ops/metrics` (evidence
-  `production-error-rate-gate.json`), failing the stage into the same
-  auto-rollback; live enforcement needs the `PRODUCTION_METRICS_SCRAPE_TOKEN`
-  secret, else a recorded skip. Production has no drill input, guard binding
-  or rehearsal flag. The [on-demand staging proof](production-deploy.md)
-  exercises automatic rollback on staging only; a failed proof opens an incident.
-
-## Promotion gate failure codes
-
-The promotion error-rate gate (`wrangler/scripts/promotion-error-gate.mjs`)
-fences its scrape destination to the configured staging/production Worker
-origins and fails closed with a stable code, a fixed next action and a JSON
-error receipt (`verdict: "error"`) when it cannot judge. The closed code
-vocabulary:
-
-- `usage_error` — bad flags; check the gate flags with `--help` and retry. Exit 2.
-- `invalid_metrics_origin` — `--metrics-url` is not a bare `https://` Worker
-  origin from the configured identities; fix the origin and retry. Exit 2.
-- `invalid_timeout` — `--scrape-timeout-seconds` is not a finite positive
-  value within the supported timer range; fix the value and retry. Exit 2.
-- `redirect_refused` — the scrape refused a redirect; the bearer is never
-  followed across redirects. Verify direct `/ops/metrics` and retry. Exit 1.
-- `auth_failed` — the Worker refused the scrape credentials (401/403);
-  verify the token is current and retry. Exit 1.
-- `transport_failed` — the scrape transport failed after 3 attempts; verify
-  the Worker is reachable and retry. Exit 1.
-- `decode_failed` — the exposition could not be decoded; verify valid output
-  at `/ops/metrics` and retry. Exit 1.
-
-Receipts and console text never carry remote bodies, URL credentials, the
-bearer or exception messages. Offline rehearsal (no network, no token):
-
-```sh
-node wrangler/scripts/promotion-error-gate.mjs --metrics-url https://two-bot-next-staging.5150.workers.dev --evidence /tmp/gate-evidence.json --rehearsal-firing '[]'
-```
 
 For the full health, metrics, and rollback procedures, see the
 [operations runbook](runbook.md), [metrics reference](metrics.md), and

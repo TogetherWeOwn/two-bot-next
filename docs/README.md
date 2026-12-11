@@ -16,7 +16,6 @@
 - [Commands](commands.md)
 - [Settings](configuration.md)
 - [Parity ledger](parity.md)
-- [Process](process-history-contract.md)
 
 ## Operations
 
