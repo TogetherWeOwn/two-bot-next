@@ -200,7 +200,6 @@ fn payload(
             _ => Source::Autoplay,
         },
     });
-    // Queue rows continue the song count after the playing song; history rows count from the newest.
     let song = usize::try_from(view.play).unwrap_or(usize::MAX);
     let (first, base) = match (view.queue_page, view.history) {
         (Some((page, _)), Some(songs)) => (card::history_page(songs, page).1.start, 1),
@@ -239,7 +238,6 @@ fn payload(
             note: view.notes.get(index).copied().unwrap_or(""),
         })
         .collect();
-    // A refused key keeps its own notice: nothing would play after a button.
     let ended = view.terminal && !refused;
     let card = Card {
         marker: &config.marker,
@@ -326,7 +324,6 @@ fn only_a_well_formed_inventory_id_becomes_an_icon() {
         [ids.emoji("Pause"), ids.emoji("Stop"), ids.emoji("Absent")],
         [None; 3]
     );
-    // An inventory that is not a name-to-id map is label-only, never half an icon set.
     for inventory in [r#"{"Play":"1","Queue":7}"#, "[]", "not json", ""] {
         assert_eq!(config(inventory).emoji("Play"), None, "{inventory}");
     }
@@ -399,7 +396,6 @@ pub async fn publish<F: Future<Output = Delivery>>(
     let mut revision = 0u64;
     let mut retry_delivery = false;
     while let Some(mut current) = view() {
-        // A refusal before the first card still posts its notice.
         let refused = current.terminal && client.refused().is_some();
         if first.is_none() && current.track.is_none() && !refused {
             if current.terminal {
@@ -455,7 +451,6 @@ pub async fn publish<F: Future<Output = Delivery>>(
                     last.needs_prompt_edit(&current, look)
                         || (now >= last.queue_edit_at
                             && (current.upcoming != last.view.upcoming
-                                // Only the queue view shows how many songs wait.
                                 || (current.queue_page.is_some()
                                     && current.queued != last.view.queued)
                                 || metadata_changed))
@@ -465,7 +460,6 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 let now = now.into_std();
                 let create = posted.is_none() && retry_create(Some(*first.get_or_insert(now)), now);
                 let mut update = payload(&config, &current, &metadata, look, revision, refused);
-                // Only the refusal notice creates a card for a terminal view.
                 update["create"] = json!(create && (!current.terminal || refused));
                 let delivery = send(update, revision, current.play).await;
                 if current.terminal {
@@ -474,8 +468,6 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 match delivery {
                     Delivery::End => return,
                     Delivery::Backoff(wait) => {
-                        // Take a fresh view when the bucket opens, even if the
-                        // failed edit's playback change has since been reversed.
                         retry_delivery = true;
                         sleep(wait).await;
                         continue;
@@ -568,7 +560,6 @@ async fn refusal_before_the_first_card_posts_one_notice_card() {
 async fn playback_edits_keep_controls_with_cover_placeholder_or_text() {
     const COVER: &str = "https://media.example/cover";
     const PLACEHOLDER: &str = "https://media.example/placeholder";
-    // This parses in the Worker, but is outside the renderer's DNS contract.
     const INVALID: &str = "https://localhost/placeholder";
     for (cover, placeholder, expected_image) in [
         (Some(COVER), None, Some(COVER)),
@@ -702,7 +693,6 @@ async fn playback_edits(
         assert_eq!(body["flags"], 1 << 15);
         assert_eq!(body["allowed_mentions"], json!({"parse": []}));
         if status == Status::Stopped {
-            // The last edit is the ended card, with what it can restore.
             let ended = body.to_string();
             assert!(ended.contains(":restore") && ended.contains(":join"));
             assert_eq!(update["restore"], json!([[MBID, 60_000]]));
@@ -880,7 +870,6 @@ mod edit_budget_tests {
                 if millis >= 12_000 {
                     return None;
                 }
-                // The player view carries no rows, only the count.
                 Some(View {
                     upcoming: Vec::new(),
                     ..playing((millis >= 500).then_some(2))

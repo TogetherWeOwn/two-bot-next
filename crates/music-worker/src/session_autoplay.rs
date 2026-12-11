@@ -263,7 +263,6 @@ impl Shared {
             candidate_version: favorite.version.to_owned(),
             attempt_id: attempt_id.clone(),
         };
-        // Start the actor's clock before GuildMusic starts its own turn.
         let now = TurnDeadline::now();
         let expires = now + TURN;
         let request = self

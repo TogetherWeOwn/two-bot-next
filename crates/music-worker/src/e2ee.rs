@@ -190,8 +190,6 @@ impl Dave {
             }
             (29 | 30, [high, low, mls @ ..]) => {
                 let id = u16::from_be_bytes([*high, *low]);
-                // One update per pending transition, and transition 0 only before
-                // the first key: either would otherwise switch keys without a hold.
                 if self.transition.is_some_and(|pending| pending != id)
                     || self.applied
                     || (id == 0 && session.ready())

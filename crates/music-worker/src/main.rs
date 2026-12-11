@@ -17,14 +17,12 @@ async fn main() -> Result<(), Failure> {
         .with_env_filter(LOG_FILTER)
         .json()
         .init();
-    // The qualification listener runs on the CI runner, not behind MusicBot: no receipt server.
     if std::env::var("MUSIC_ROLE").as_deref() == Ok("listen") {
         let line = listener_line(listen(|key| std::env::var(key).ok()).await);
         std::io::Write::write_all(&mut std::io::stdout().lock(), line.as_bytes())?;
         return Ok(());
     }
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
-    // MusicBot.launch's contract; the receipt echoes the epoch it was launched for.
     let epoch = std::env::var("MUSIC_EPOCH").map_err(|_| Failure::Config)?;
     let epoch = valid_epoch(&epoch).ok_or(Failure::Config)?;
     let qualification = std::env::var("MUSIC_QUALIFICATION");
@@ -90,7 +88,6 @@ fn receipt_app(
         }
     }
     .shared();
-    // Saturation starts all three fixtures from their receipt requests, once every container is ready.
     if eager {
         tokio::spawn(playback.clone());
     }

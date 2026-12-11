@@ -78,7 +78,6 @@ impl VoiceUdp {
             let size = tokio::time::timeout_at(deadline, socket.recv(&mut datagram))
                 .await
                 .map_err(|_| Failure::Socket)??;
-            // A datagram already queued at expiry must not complete discovery late.
             if tokio::time::Instant::now() >= deadline {
                 return Err(Failure::Socket);
             }

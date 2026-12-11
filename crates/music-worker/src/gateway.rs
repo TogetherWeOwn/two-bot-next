@@ -254,12 +254,9 @@ async fn run_with(
         if matches!(&role, Role::Listen(stop, _) if *stop.borrow()) {
             return Ok(0);
         }
-        // Every attempt starts with one join and fresh credentials.
         joins.spend();
         *joined = Some(target);
         link.shard.command(&target.state(Some(channel)));
-        // Only an attempt whose credentials both arrived may be retried: after a
-        // partial exchange, a late server update could pair with the next join.
         let (result, confirmed, paired) =
             match timeout(JOIN_DEADLINE, credentials(link, &target)).await {
                 Ok(Ok(join)) => {
@@ -277,7 +274,6 @@ async fn run_with(
         if confirmed {
             *joined = None;
         }
-        // A failed attempt stays unobserved after a retry.
         stats.unobserved |= result.is_err() || !confirmed;
         let retryable = matches!(
             result,
@@ -287,10 +283,7 @@ async fn run_with(
             retried = true;
             continue;
         }
-        // Without a confirmed leave the bot may still be in voice, which outranks any other
-        // outcome. On a runtime that keeps running, `owner` also tries again on drop.
         if !confirmed {
-            // The receipt names only `Leave`, so keep the outcome it replaces.
             tracing::warn!(outcome = ?result, "music leave unconfirmed");
         }
         return if confirmed {
@@ -319,7 +312,6 @@ async fn credentials(link: &mut Link, target: &Target) -> Result<Join, Failure> 
                     .endpoint
                     .map(|endpoint| (endpoint, Secret::new(update.token)));
             }
-            // A fresh gateway session must not pair with half the old credentials.
             Event::Ready(_) => return Err(Failure::Gateway),
             _ => {}
         }
@@ -350,7 +342,6 @@ async fn session(
     let leaving = Cell::new(false);
     let (left, departure) = tokio::sync::watch::channel(false);
     let mut play = Box::pin(voice::run(join, next, role, stats, departure, |rejoin| {
-        // A voice resume rejoins the channel, so it spends the same budget as a join.
         if rejoin {
             if !joins.left() {
                 return Err(Failure::Socket);
@@ -378,8 +369,6 @@ async fn session(
                 }
                 // A resumed session keeps its voice state; only a pending leave is repeated.
                 Ok(Event::Resumed) if leaving.get() => link.shard.command(&target.state(None)),
-                // Without the gateway a move or undeafen would go unseen, so stop sending.
-                // While leaving, no audio is sent and a resume repeats the leave.
                 Ok(Event::GatewayClose(_)) if !leaving.get() => break Err(Failure::Gateway),
                 Ok(Event::Ready(_)) | Err(_) => break Err(Failure::Gateway),
                 Ok(_) => {}
@@ -405,7 +394,6 @@ async fn leave(link: &mut Link, target: &Target) -> bool {
                 {
                     return true;
                 }
-                // A new or resumed session may have lost the leave.
                 Ok(Event::Ready(_) | Event::Resumed) => {
                     link.shard.command(&target.state(None));
                 }

@@ -129,7 +129,6 @@ pub(crate) async fn play_fixture_with(
     })();
     let (guild, channel, token, opus) = match prepared {
         Ok(prepared) => prepared,
-        // Nothing connected yet, so zero is a measurement.
         Err(failure) => return (Err(failure), Some(Stats::default())),
     };
     // libdave requires the MLS signaling calls to stay on one native thread.
@@ -183,13 +182,11 @@ pub(crate) async fn listen_with(
             .ok_or(Failure::Config)
     };
     let prepared = (|| {
-        // A zero or runaway duration is not a qualification run.
         let seconds = number("MUSIC_LISTEN_SECONDS")?;
         if !(1..=MAX_LISTEN_SECONDS).contains(&seconds) {
             return Err(Failure::Config);
         }
         let token = Secret::new(env("MUSIC_DISCORD_TOKEN").ok_or(Failure::Config)?);
-        // No user has ID 0, so it would count nothing and still pass for a listener.
         let player = number("MUSIC_LISTEN_FOR")?;
         if player == 0 {
             return Err(Failure::Config);
@@ -222,13 +219,11 @@ pub(crate) async fn listen_with(
                             () = tokio::time::sleep(Duration::from_secs(seconds)) => {}
                         }
                         let _ = stopper.send(true);
-                        // Keep the sender alive: a dropped one would also read as stop.
                         std::future::pending::<()>().await;
                     });
                     listen(&token, guild, channel, stop, player, &mut stats).await
                 })
             });
-        // An unconfirmed leave or cut-short count is no measurement: say so instead of reporting ok.
         let result = match result {
             Ok(_) if stats.unobserved => Err(Failure::Unobserved),
             other => other,
@@ -267,7 +262,6 @@ pub(crate) fn encode_with_quality(
     reader: impl RangeReader + 'static,
     start: Duration,
     opened: impl FnOnce(AudioQuality),
-    // Seek back to the start at the end, so a soak never reopens the decoder.
     repeat: bool,
     mut emit: impl FnMut(Vec<u8>) -> Result<bool, Failure>,
 ) -> Result<(), Failure> {

@@ -29,15 +29,13 @@ impl Audio {
         let Some(tag) = tag else {
             return Self(FLAC.into());
         };
-        // The last metadata block in this fixture is a Vorbis comment after
-        // the seek table. Its replacement leaves the original audio intact.
         assert_eq!(&FLAC[100..104], &[0x84, 0, 0, 40]);
         let comment = format!("REPLAYGAIN_TRACK_GAIN={tag}");
         let mut flac = FLAC[..100].to_vec();
         let mut header = (12 + comment.len() as u32).to_be_bytes();
         header[0] = 0x84;
         flac.extend(header);
-        flac.extend(0_u32.to_le_bytes()); // Empty vendor string.
+        flac.extend(0_u32.to_le_bytes());
         flac.extend(1_u32.to_le_bytes());
         flac.extend((comment.len() as u32).to_le_bytes());
         flac.extend(comment.as_bytes());

@@ -146,7 +146,6 @@ impl VoiceServer {
                 }
                 Step::Expect(op) => while read(ws.as_mut().unwrap(), &mut seen).await != op {},
                 Step::Discover => {
-                    // Skip RTP and keepalives that an earlier session left in the socket.
                     let from = loop {
                         let (size, from) = self.udp.recv_from(&mut datagram).await.unwrap();
                         if size == DISCOVERY_LEN {
@@ -178,7 +177,6 @@ impl VoiceServer {
                     let media = [
                         &[0x80, 0x78, 0, 1, 0, 0, 0, 0][..],
                         &ssrc.to_be_bytes(),
-                        // Opaque stand-ins for the sealed payload, AEAD tag and nonce suffix.
                         &[7; 24],
                     ]
                     .concat();
@@ -200,7 +198,6 @@ impl VoiceServer {
                     }
                 }
                 Step::Quiet(ms) => {
-                    // Count RTP that was already queued before this step began.
                     while let Ok(received) = self.udp.try_recv(&mut datagram) {
                         seen.observe_udp(received);
                     }
@@ -320,7 +317,6 @@ pub fn keyed_after(
         Expect(1),
         Send(4, key()),
         Expect(26),
-        // The external sender, then a welcome with transition 0.
         Binary(vec![0, 1, 25, 4]),
         Binary(vec![0, 2, 30, 0, 0, 1]),
     ];
