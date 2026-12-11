@@ -211,6 +211,15 @@ mod tests {
     }
 
     #[test]
+    fn a_short_reload_key_refuses_startup_instead_of_running_unrefreshable() {
+        let mut vars = vars();
+        vars.insert("TWO_EVENTSUB_RELOAD_KEY".to_owned(), "k".repeat(31));
+        assert!(load(&vars).is_err());
+        vars.insert("TWO_EVENTSUB_RELOAD_KEY".to_owned(), "k".repeat(32));
+        assert!(load(&vars).unwrap().is_some());
+    }
+
+    #[test]
     fn wildcard_needs_container_marker() {
         let mut vars = vars();
         vars.insert("TWO_EVENTSUB_BIND".to_owned(), "0.0.0.0:8092".to_owned());
