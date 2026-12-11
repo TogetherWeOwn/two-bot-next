@@ -155,6 +155,7 @@ async fn run() -> i32 {
         eprintln!("refusing database target (agent-testdb test databases only): {error}");
         std::process::exit(2);
     }
+    // Migrations off: an operator switch must never build schema by accident.
     let db = open_db(&args, true).await;
     let store = AuditStore::new(db.pool());
     let code = if args.has("halt") {

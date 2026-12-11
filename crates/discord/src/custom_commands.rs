@@ -385,6 +385,13 @@ impl CustomCommandRuntime {
             SlashOutcome::Handled {
                 handler: HandlerId::AutomationCustom,
             } => {
+                // Capture lands here: the lookup-before-defer above is the
+                // one scoped read that precedes validation, and unknown,
+                // deleted, disabled or other-guild rows never reach this arm
+                // (they stay silent), so arguments are only ever read for a
+                // known enabled row. Malformed or over-long input refuses with
+                // a direct ephemeral correction — never via the public defer —
+                // and audits nothing.
                 let args = match single_string_option(data, ARGS_OPTION_NAME) {
                     SingleOption::Missing => String::new(),
                     SingleOption::Value(value) => value.to_owned(),
@@ -553,6 +560,10 @@ impl CustomCommandRuntime {
         }
         let user_mention = format!("<@{}>", message.author.id);
         let channel_mention = format!("<#{}>", message.channel_id);
+        // Remainder after the trigger token is the `{args}` input verbatim.
+        // The attempt is already claimed, so over-long input refuses before
+        // any send with a definitive failed result — no channel correction,
+        // mirroring render failures.
         let args = capture_prefix_args(&message.content);
         if validate_args(args).is_err() {
             let record =
@@ -630,6 +641,10 @@ impl CustomCommandRuntime {
             SlashOutcome::Unknown if self.router.gates().automations => {
                 note_lookup_outage(class);
                 let response = text_response(InteractionReply::new(LOOKUP_OUTAGE_REPLY, true));
+                // One attempt only, inside the receipt budget. The attempt's
+                // wire outcome (provably pre-wire or uncertain alike) is
+                // spent, never retried, and never propagated: ownership is
+                // decided by the failed lookup, not by the reply landing.
                 let _attempted = tokio::time::timeout_at(
                     received + Duration::from_millis(crate::executor::RECEIPT_ADMISSION_BUDGET_MS),
                     self.executor.answer_interaction_with_blocked_retry(

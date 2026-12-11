@@ -665,6 +665,10 @@ async fn run_retention_core(
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
+            // Delivered go-live fences past the dedup horizon go in the same
+            // time-window stage: the store predicate keeps every row a live
+            // claim or send could reference, and this never runs on the send
+            // path.
             let live_expired =
                 expire_delivered_live(&mut *tx, DELIVERED_DEDUP_RETENTION_DAYS).await?;
             let overdue = count_overdue_deletions(&mut tx).await?;
@@ -1392,6 +1396,9 @@ async fn complete_request(
     Ok((receipt_id, requested_at_unix, completed_at_unix))
 }
 
+// Migrations preserve the admission ACL. INSERT on the erasure relation
+// deletes only settled reservations and returns one row per deletion.
+// Both callers hold the base table lock and have checked the replay guards.
 async fn erase_voice_reservations(
     conn: &mut sqlx::PgConnection,
     guild: &str,
@@ -1426,6 +1433,9 @@ async fn erase_voice_reservations(
     Ok(count)
 }
 
+// Non-member event authority is not part of member erasure. A guild purge
+// removes references before its durable fences, including omitted events.
+// Never purge these rows merely because the exact mirror drops an event.
 const EVENT_GUILD_PURGE_TABLES: &[&str] = &[
     "guild_event_tools",
     "event_voice_channels",
@@ -1550,6 +1560,8 @@ fn window_predicate(table: &str, days: &str, effective: &str) -> String {
         "operational_audit_log" => {
             let cohort = "LEAST(occurred_at, created_at)";
             let age = AUDIT.predicate("occurred_at", cohort, &daily, effective);
+            // Voice boundaries collected before v12 (or while v12 is inactive,
+            // so the v11 policy holds) keep the 30-day raw voice promise.
             let voice = format!("now() - make_interval(days => {VOICE_RAW_RETENTION_DAYS})");
             format!(
                 "CASE WHEN event_kind = 'moderation_action' THEN {age}

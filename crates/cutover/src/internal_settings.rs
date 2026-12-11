@@ -107,6 +107,8 @@ fn action_error(error: SettingsWriteError) -> ActionError {
                 log_reason,
             )
         }
+        // Postgres details can contain parameter/row values. Do not return,
+        // format or trace the original error at the internal-action boundary.
         SettingsWriteError::Db(_) => ActionError::new(
             ErrorCode::Internal,
             "The config store could not complete the action",

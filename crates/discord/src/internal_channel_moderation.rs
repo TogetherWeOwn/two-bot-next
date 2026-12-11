@@ -280,6 +280,9 @@ impl InternalChannelExecutor {
         {
             Ok(reserved) => reserved,
             Err(failure) => {
+                // A definitive rejection acquired no channel fence and sent no
+                // Discord request. Release only this generation's request claim;
+                // unknown completion must retain it for reconciliation.
                 if definitive_database_rejection(&failure)
                     && !self.store.release(&ticket).await.map_err(database_error)?
                 {
@@ -381,6 +384,8 @@ impl InternalChannelExecutor {
                 let existing = match self.store.get_lockdown(&request.channel_id).await {
                     Ok(record) => record,
                     Err(failure) => {
+                        // Recovery lookup is read-only: preserve any seed, but
+                        // atomically release both reservations before returning.
                         self.abort(&ticket, &audit, None).await?;
                         return Err(database_error(failure));
                     }
@@ -408,6 +413,9 @@ impl InternalChannelExecutor {
                 {
                     Ok(record) => record,
                     Err(failure) => {
+                        // Only definitive SQL rejections prove no seed commit;
+                        // transport/unknown-completion errors remain fenced.
+                        // No Discord PUT was sent. Preserve any original seed.
                         if definitive_database_rejection(&failure) {
                             self.abort(&ticket, &audit, None).await?;
                         }
@@ -493,6 +501,8 @@ impl InternalChannelExecutor {
                     self.abort(&ticket, &audit, clear_on_rejection.as_deref())
                         .await?;
                 } else {
+                    // Never release on uncertain writes. A later distinct-key
+                    // unlock/lockdown must not race a delayed Discord request.
                     self.store
                         .record_audit(&audit)
                         .await

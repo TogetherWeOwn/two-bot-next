@@ -374,6 +374,9 @@ impl ChannelModerationRuntime {
             Ok(Some(reply)) => reply.text.as_str(),
             _ => "The channel action requires reconciliation; do not repeat it.",
         };
+        // An armed lockdown preview carries its digest: attach the bound
+        // Confirm / Cancel buttons (the component path consumes the entry).
+        // The digest never enters logs or metrics; only the buttons do.
         let preview_buttons = match &result {
             Ok(Some(reply)) => reply.digest32.clone(),
             _ => None,
@@ -428,6 +431,8 @@ impl ChannelModerationRuntime {
                 )
                 .await
         } else if matches!(&result, Ok(Some(reply)) if reply.outcome == "channel_inspect") {
+            // Staff must see their bounded saved reason verbatim. The shared
+            // private-view edit still disables all allowed_mentions explicitly.
             self.executor
                 .edit_interaction_response_without_mention_neutralization_with_blocked_retry(
                     interaction.application_id.get(),
@@ -511,6 +516,7 @@ impl ChannelModerationRuntime {
             }
             _ => return Ok(None),
         };
+        // Reads never enter request/audit/claim/lease admission, even on refusal.
         if let Some(handler) = reads::handler(&name) {
             return Ok(Some(
                 reads::execute(self, router, interaction, handler, outcome).await,
@@ -533,6 +539,8 @@ impl ChannelModerationRuntime {
                 .await;
             return Ok(Some(reply));
         };
+        // Router authorization is authoritative, including for replays. A stale
+        // command cannot replay success to an actor who has since lost permission.
         let refusal = match outcome {
             SlashOutcome::Refuse { refusal } => Some(refusal.message()),
             SlashOutcome::Handled { handler }
@@ -613,6 +621,8 @@ impl ChannelModerationRuntime {
             .as_deref()
             .expect("validated channel");
         if !self.store.claim_channel(&ticket, channel).await? {
+            // This ticket has dispatched nothing. Release only its own generation.
+            // False (stale) is not permission to act or retry.
             let _released = self.store.release(&ticket).await?;
             let reply = ChannelReply::uncertain();
             self.audit_refusal(request, &reply).await?;
@@ -677,6 +687,8 @@ impl ChannelModerationRuntime {
                 (failure.refusal(), prepared.rejected_seed)
             }
             Err(_) => {
+                // Do not complete or release either claim. Audit uncertainty;
+                // neither a same-key retry nor a different key may mutate this lane.
                 request.row.outcome = "in_progress".to_owned();
                 self.store.record_audit(&request.row).await?;
                 return Ok(ChannelReply::uncertain());
@@ -800,6 +812,18 @@ impl ChannelModerationRuntime {
             snapshot.saved_present,
             expires_at,
         );
+        // Arm the pending entry before the audit row would double-count a
+        // redelivery: a new key at cap refuses PREVIEW_BUSY with no audit
+        // row, while a same-key replacement succeeds atomically. The
+        // displaced prior entry is held aside so a failed replacement
+        // (audit error or redelivery) restores it instead of leaving the
+        // earlier Confirm dead; only a newer same-key preview that
+        // superseded this attempt keeps the slot. The nonce makes ownership
+        // attempt-specific: concurrent redeliveries share the request id but
+        // mint distinct nonces, so a loser never removes the winner's entry.
+        // Restoration additionally requires the prior's audit to have
+        // committed, otherwise overlapping failures would revive an unaudited
+        // entry with no row behind it.
         let digest32 = plan.digest32().to_owned();
         let pending_key = (guild_id.get(), channel_num, actor.id.get());
         let interaction_id = interaction.id.to_string();
@@ -849,6 +873,12 @@ impl ChannelModerationRuntime {
                 .format(&time::format_description::well_known::Rfc3339)
                 .unwrap_or_default(),
         };
+        // Unwind only this attempt's own entry, matched by request id and
+        // per-attempt nonce, and restore the displaced preview only when its
+        // audit committed so the earlier Confirm survives the failed
+        // replacement. A newer same-key preview that superseded this attempt
+        // keeps its entry and row: the ownership check fails and nothing is
+        // restored.
         let recorded = match self.store.try_record_audit(&row).await {
             Ok(recorded) => recorded,
             Err(error) => {
@@ -1340,6 +1370,9 @@ impl ChannelModerationRuntime {
         action: ModerationAction,
         reply: &ChannelReply,
     ) {
+        // Preserve every known binding without inventing a member or channel.
+        // The shared schema uses non-null text for guild/actor; empty means
+        // unavailable here, never an authorization principal.
         let row = ChannelAuditRow {
             request_id: interaction.id.to_string(),
             guild_id: interaction
@@ -1386,6 +1419,7 @@ impl ChannelModerationRuntime {
     ) -> Result<bool, ChannelRuntimeError> {
         request.row.outcome = reply.outcome.clone();
         let result = serde_json::to_string(reply).map_err(|_| ChannelRuntimeError::StoredResult)?;
+        // Repeat only the atomic persistence step, never a successful Discord effect.
         for attempt in 0..3 {
             match self
                 .store

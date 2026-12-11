@@ -19,6 +19,8 @@ pub const MAX_SAMPLE_LIMIT: usize = 1000;
 pub enum VerifyError {
     #[error(transparent)]
     Mapping(#[from] MappingError),
+    // Cast errors may quote private source values. Never render SQLx's message
+    // or either connection URL in an operator report.
     #[error("database verification failed (database details omitted)")]
     Database(#[from] sqlx::Error),
     #[error("invalid JSON value during normalization")]
@@ -169,6 +171,8 @@ async fn inventory(
     source: bool,
 ) -> Result<Inventory, VerifyError> {
     let sql = select_sql(table, source)?;
+    // Server cursor bounds decoded row storage. Only key tuples, not all values,
+    // are retained for exact set differences; checksums are accumulated online.
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DECLARE legacy_verify_rows NO SCROLL CURSOR FOR {sql}"
     )))

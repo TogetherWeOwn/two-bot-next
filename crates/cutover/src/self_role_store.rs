@@ -996,6 +996,8 @@ impl SelfRoleStore {
             }
         };
         if let Some(claim) = &claim {
+            // INSERT may have waited on a conflicting uncommitted row. Grant a
+            // fresh lease only once this transaction owns the row.
             let expires = self.expiry(self.now(&mut tx).await?)?;
             sqlx::query("UPDATE self_role_audit SET processing_expires_at=$2 WHERE event_id=$1")
                 .bind(&claim.event_id)
@@ -1179,6 +1181,8 @@ impl SelfRoleStore {
             .execute(&mut *tx)
             .await?;
         }
+        // Superseding audits can also wait for locks. Start the winning lease
+        // only after all admission work, while we still own the panel row.
         let expires = self.expiry(self.now(&mut tx).await?)?;
         sqlx::query("UPDATE self_role_panel_claims SET processing_expires_at=$4 WHERE guild_id=$1 AND member_id=$2 AND panel_id=$3")
             .bind(&key.guild_id).bind(&key.member_id).bind(&key.panel_id)
@@ -1435,6 +1439,9 @@ impl SelfRoleStore {
                 return Ok(None);
             }
         }
+        // Fixed refusal before any insert: a capped guild/member/event or an
+        // oversized row refuses here, so a refused attempt never partially
+        // writes. The transaction rolls back on drop.
         enforce_acknowledgement_caps(&mut tx, claim, intent).await?;
         let ticket = insert_role_exchange(&mut tx, claim, intent).await?;
         tx.commit().await?;
@@ -1912,6 +1919,8 @@ impl SelfRoleStore {
         exchange_pending: Option<bool>,
         legacy_journal: bool,
     ) -> Result<bool, StoreError> {
+        // Read pending tickets only after the audit lock wait. A statement begun
+        // before a journal commits must not clear it using a pre-wait snapshot.
         let mut tx = self.pool.begin().await?;
         lock_event(&mut tx, claim).await?;
         let mut query = sqlx::query(
@@ -2046,6 +2055,8 @@ impl SelfRoleStore {
             return Err(StoreError::WrongPanel);
         }
         let mut tx = self.pool.begin().await?;
+        // Match lane admission's panel -> audit lock order. Check panel expiry
+        // only after BOTH locks; settlement must not wait after authorization.
         lock_panel(&mut tx, panel).await?;
         lock_event(&mut tx, claim).await?;
         let now = self.now(&mut tx).await?;
@@ -2171,6 +2182,9 @@ async fn check_panel_scope(
     Ok(guild)
 }
 
+// Audit locking serializes baseline capture with tracked and legacy journals.
+// Only the pre-ticket aggregate is captured; repeated calls never absorb ticket
+// uncertainty into the legacy floor. Missing upgrade attribution fails closed.
 async fn ensure_exchange_baseline(
     conn: &mut PgConnection,
     claim: &EventClaim,
@@ -2372,6 +2386,10 @@ fn retired_receipt_evidence(
     evidence
 }
 
+// Caller holds the audit lock and has checked every applicable live fence.
+// Receipt reads use a new post-lock snapshot. Completion takes no audit lock,
+// so a receipt arriving after this read is picked up by a later incorporation;
+// observing pending is conservative and never retires unknown work.
 async fn incorporate_exchange_evidence(
     conn: &mut PgConnection,
     claim: &EventClaim,
@@ -2491,6 +2509,9 @@ async fn owns_live_panel(
     Ok(owned)
 }
 
+// Caller holds the event lock (and a panel lock when required) and has checked
+// all applicable fences against one post-lock clock. No receipt is fabricated
+// for legacy aggregate uncertainty: pre-existing pending/effects stay intact.
 async fn insert_role_exchange(
     conn: &mut PgConnection,
     claim: &EventClaim,
@@ -2688,6 +2709,7 @@ async fn require_settleable_event(
     }
 }
 
+// Call only with the panel row locked and time sampled after all needed locks.
 async fn set_panel_option(
     conn: &mut PgConnection,
     claim: &PanelClaim,

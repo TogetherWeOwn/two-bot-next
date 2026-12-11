@@ -122,6 +122,7 @@ async fn inspect(runtime: &ChannelModerationRuntime, channel: &str, guild: &str)
         }
         let (locked_at, actor) = match runtime.store.get_lockdown_details(&record).await {
             Ok(Some(details)) => details,
+            // A concurrent change is unavailable evidence, never fabricated absence.
             _ => return unavailable(),
         };
         let date =

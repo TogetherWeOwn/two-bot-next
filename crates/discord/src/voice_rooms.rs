@@ -835,6 +835,9 @@ impl RoomHttp {
         {
             return Err(RoomHttpError::InvalidRequest);
         }
+        // The user URL is validated above exactly as supplied; only the
+        // transport target's scheme/authority come from `cdn_origin`
+        // (identity in production), preserving path and signed query.
         let path_and_query = uri
             .path_and_query()
             .map_or("/", http::uri::PathAndQuery::as_str);

@@ -195,6 +195,7 @@ pub(crate) async fn privacy_coverage_gaps(
         return Ok(gaps);
     }
     // Releasing this savepoint on execute keeps its locks until outer commit.
+    // A refused lock or read must not abort independent retention expiry.
     let mut probe = tx.begin().await?;
     let covered = prove_empty_history(&mut probe, dry_run, !gaps.is_empty()).await;
     match covered {
@@ -286,6 +287,8 @@ const REPLAY_GUARDS: &[(&str, &str)] = &[
     ),
     ("automod_delivery_claims", "result_json IS NULL"),
     ("containment_incidents", "state IN ('containing', 'uncertain')"),
+    // The reservation holds admission capacity and may be the only durable
+    // witness for compensating a Discord channel create after a restart.
     ("voice_create_reservations", "settled_at IS NULL"),
 ];
 

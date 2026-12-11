@@ -326,6 +326,7 @@ impl PgRoomStore {
             .execute(&mut *tx)
             .await?;
         }
+        // An intent-only mutation is also visible to rollback measurement.
         sqlx::query(
             "UPDATE voice_rooms SET owner_touched_at = now()
              WHERE guild_id = $1 AND channel_id = $2",

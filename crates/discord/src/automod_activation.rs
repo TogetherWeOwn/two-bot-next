@@ -207,6 +207,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                     Inspection::Matched(matched) => {
                         match self.ledger.ledger_preserve(&claim, &matched).await {
                             Ok(true) => (claim, matched),
+                            // Fail closed: never release an undecided match.
                             _ => return retain(&matched, RetainReason::PreserveRefused),
                         }
                     }
@@ -274,6 +275,8 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             Ok(violation) => violation,
             Err(error) => {
                 tracing::warn!(%error, "automod violation ledger failed");
+                // Release refuses a counted claim, so an ambiguous commit
+                // stays as reconciliation evidence.
                 if self.release(claim).await {
                     return activation(matched.funnel, ActivationOutcome::Unavailable);
                 }

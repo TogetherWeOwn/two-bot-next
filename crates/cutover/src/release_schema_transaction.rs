@@ -120,6 +120,8 @@ async fn ledgers(conn: &mut PgConnection) -> Result<(Vec<LedgerRow>, Vec<LedgerR
 }
 
 fn legacy_verifier() -> String {
+    // All existing grants stay in place. The inverse drops only these
+    // release-created objects, along with their grants.
     let matrix = MATRIX.trim_end().trim_end_matches(';');
     let legacy = format!(
         "SELECT * FROM ({matrix}) AS matrix WHERE (schema_name, name) NOT IN (

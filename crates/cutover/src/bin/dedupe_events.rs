@@ -68,6 +68,7 @@ async fn main() {
     let guild = require_guild(&args, "guild");
     let dry_run = !args.flags.contains("apply");
 
+    // A maintenance tool operates on existing schema, never migrates it.
     let db = open_db(&args, true).await;
     println!(
         "\nEvent de-duplication for guild {guild}{}",

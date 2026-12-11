@@ -37,6 +37,7 @@ pub(super) fn render_active_list(rows: &[GiveawayRow]) -> String {
         let framing = message_safety::text_len(&prefix) + message_safety::text_len(&suffix);
         let Some(prize_budget) = row_budget.checked_sub(framing).filter(|budget| *budget > 0)
         else {
+            // Corrupt saved facts must be unavailable, never a partial success.
             return FAILURE.into();
         };
         text.push_str(&prefix);

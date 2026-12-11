@@ -36,6 +36,11 @@ pub struct AttendanceSession {
     pub left_at: OffsetDateTime,
 }
 
+// The mapping, lifecycle, suppression and tagged sessions share one snapshot.
+// Historical capture never substitutes for a missing or repointed mapping.
+// Limit before decoding; oversized cells become invalid sentinels, not prefixes.
+// Only send timestamps in the supported calendar range to SQLx's decoder.
+// NULL in a required timestamp turns any invalid row into a whole-read error.
 const FINALIZED_SQL: &str = "WITH spans AS MATERIALIZED (
     SELECT s.id, w.starts_at, w.ends_at,
            CASE WHEN octet_length(s.member_id) <= 20 THEN s.member_id ELSE '' END AS member_id,

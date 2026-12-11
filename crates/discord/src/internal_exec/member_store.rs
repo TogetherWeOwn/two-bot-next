@@ -198,6 +198,10 @@ impl ActionExecutor {
                 })
             }
             Err(error @ MemberError::Guard(_)) => {
+                // Member actions have one mutation, last. A typed admission
+                // refusal therefore proves it was never dispatched, even if
+                // preceding hierarchy GETs succeeded. Do not release on a wire
+                // 429, timeout or transport failure.
                 store
                     .release_proven_not_sent(claim)
                     .await
@@ -214,6 +218,8 @@ impl ActionExecutor {
                         .await
                         .map_err(storage_error)?;
                 } else {
+                    // 429, 5xx, transport loss, timeout, or failed policy read:
+                    // conservative fenced uncertainty, never automatic replay.
                     store.mark_unknown(&claim).await.map_err(storage_error)?;
                 }
                 Err(error)

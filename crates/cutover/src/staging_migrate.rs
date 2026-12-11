@@ -745,8 +745,6 @@ fn verify_target(req: &Request, tls: TlsPolicy) -> Result<PgConnectOptions, RunE
     if host.contains("-pooler") {
         return refuse("pooler endpoints are refused; use the direct endpoint");
     }
-    // SQLx percent-decodes the username, so one `|` check covers both the
-    // raw and `%7C` forms.
     if req.target == Target::Production {
         if options.get_port() != 5432 {
             return refuse("production refuses a non-5432 binding port; use the direct endpoint");

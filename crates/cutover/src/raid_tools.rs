@@ -502,6 +502,8 @@ pub async fn remove_accounts(
                     (RemovalOutcome::Protected, None, attempt.attempts)
                 }
                 Err((_, attempt)) => {
+                    // Keep the new protection, but an earlier unavailable DELETE
+                    // can still apply. Do not report that refusal as a clean run.
                     stop = true;
                     (RemovalOutcome::Failed, None, attempt.attempts)
                 }

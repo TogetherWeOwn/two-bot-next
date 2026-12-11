@@ -445,6 +445,10 @@ impl VoiceChains {
         if !Arc::ptr_eq(&entry.lock, mutex) {
             return;
         }
+        // The decision and the accounting linearize under the map lock: the
+        // dropping handle releases its count here, while still alive, so
+        // concurrent drops serialize and exactly one observes zero.
+        // Saturating: a drop path must never panic.
         entry.handles = entry.handles.saturating_sub(1);
         if entry.retire_requested && entry.handles == 0 {
             chains.remove(&key);
@@ -1110,11 +1114,17 @@ impl<
                     .contains(&guild_id);
                 let expected_won = expected.is_some();
                 let source = expected.unwrap_or_else(|| self.invites.attribute(&grew, has_vanity));
+                // The web path's expected join has no inviter: a concurrently
+                // growing code belongs to some other join, never this one.
                 let inviter_id = if !expected_won && grew.len() == 1 {
                     self.invites.inviter_for(guild_id, &grew[0])
                 } else {
                     None
                 };
+                // Per-edge attribution log (snapshot-diff contract): exactly one
+                // INFO event per handled join, carrying the filed source and the
+                // joining member; the credited inviter rides along if and only
+                // if a single code grew for this (non-expected) join.
                 if let Some(inviter) = inviter_id {
                     tracing::info!(
                         source = %source,
@@ -1302,6 +1312,11 @@ impl<
                         });
                     }
                 }
+                // Last, after the funnel rows: an observer problem must never
+                // cost the voice record it is reporting on. Mute frames return
+                // early above, so only witnessed session boundaries arrive.
+                // An unreadable receipt stamp travels as `None` so the clock
+                // drops the provable session instead of stamping a guess.
                 if let Some((observer, generation, previous_channel_confirmed)) = observation {
                     observer.observe_voice_transition(VoiceTransitionObservation {
                         generation,

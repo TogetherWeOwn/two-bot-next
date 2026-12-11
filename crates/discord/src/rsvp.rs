@@ -317,6 +317,10 @@ async fn execute(
     classifier: &dyn ClassifierProvider,
     interaction: &Interaction,
 ) -> Result<RsvpReply, String> {
+    // Fail closed: only the RSVP handlers execute here. A foreign handler id
+    // (an unregistered or sibling-slice id reaching this dispatcher) refuses
+    // with the existing invalid-payload string before any store or network
+    // work, never a panic.
     if !matches!(
         handler,
         HandlerId::Rsvp | HandlerId::RsvpAttendance | HandlerId::ScorecardAttendance
@@ -330,6 +334,11 @@ async fn execute(
         .guild_id
         .ok_or("This command requires a guild.")?
         .to_string();
+    // Strict option decoding: exactly one option per name, at the expected
+    // type. A duplicated or mistyped option refuses with the existing
+    // missing/invalid text before any lookup or write — silently taking the
+    // first string match would let a forged duplicate smuggle a value past
+    // the member's visible picker state.
     let single_option = |name: &str| -> Result<&CommandOptionValue, String> {
         let mut found: Option<&CommandOptionValue> = None;
         for option in &data.options {
@@ -558,6 +567,11 @@ async fn execute(
                     is_test: false,
                 },
             );
+            // The attendance fact and its required audit row commit in one
+            // transaction: a failed audit insert rolls the fact back, so no
+            // partial write can survive this path. The audit id carries the
+            // interaction id (`checkin:<interaction id>`), reusing the RSVP
+            // idempotency pattern.
             let occurred_at = now_iso();
             let audit_id = format!("checkin:{}", interaction.id);
             let (inserted, audit_inserted) = record_checkin_with_audit(

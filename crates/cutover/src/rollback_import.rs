@@ -541,6 +541,10 @@ pub async fn apply_import(
     sqlx::query("SET LOCAL DateStyle TO 'ISO, YMD'")
         .execute(&mut *tx)
         .await?;
+    // Serial writers behind this import read `events_id_seq`; hold the table
+    // while its rows land so the post-insert reconciliation sees a stable
+    // maximum. Only when the file carries events rows and the target has the
+    // table (partially migrated targets may not).
     if rows.iter().any(|row| row.table == "events") {
         let events_exists: bool = sqlx::query_scalar("SELECT to_regclass('events') IS NOT NULL")
             .fetch_one(&mut *tx)

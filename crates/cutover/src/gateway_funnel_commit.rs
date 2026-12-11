@@ -93,6 +93,9 @@ impl GatewaySessionStore {
             write.append(&mut events, &mut touches);
         }
 
+        // Keep COMMIT as a separate client decision. A writer killed while
+        // the checkpoint is still blocked must leave the transaction open
+        // for PostgreSQL to roll back on disconnect.
         let mut tx = self.pool.begin().await?;
         let reply = sqlx::query_scalar::<_, sqlx::types::Json<CheckpointReply>>(
             "WITH gateway_funnel_input AS MATERIALIZED (

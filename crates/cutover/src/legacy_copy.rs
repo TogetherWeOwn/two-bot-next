@@ -346,6 +346,8 @@ pub async fn copy(
                     }
                     changed_payload.push(row.try_get::<Value, _>("payload").map_err(error)?);
                 }
+                // A lost commit acknowledgement is safe: unchanged batches
+                // replay without DML, including append-only settings audit.
                 let changed = if changed_payload.is_empty() {
                     0
                 } else {
@@ -357,6 +359,7 @@ pub async fn copy(
                         .rows_affected()
                 };
                 if let Some(sequence) = table.sequence {
+                    // Never move an allocated sequence backwards.
                     // setval is not transactional; rollback may leave a harmless forward gap.
                     // Source: postgresql.org/docs/18/functions-sequence.html
                     sqlx::query(sqlx::AssertSqlSafe(format!(

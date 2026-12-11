@@ -185,6 +185,13 @@ impl ActionExecutor {
     > {
         let mut lane = self.paced_lane(false).await.map_err(guard_error)?;
         self.stamp_paced_lane(&mut lane, false);
+        // `send_admitted_within` skips lane locking: the reservation above is
+        // the pacing. The wire budget lives inside the transport — where a
+        // stalled GET releases its durable permit — so no outer timeout may
+        // wrap this call: an outer abort would drop the future with the
+        // permit taken and orphan the lane. It still collects the bounded
+        // body, so a truncated member document stays `Ambiguous`, never a
+        // parsed partial snapshot.
         let (response, _) = self
             .send_admitted_within(request, Duration::from_millis(MODERATION_TIMEOUT_MS))
             .await
@@ -380,6 +387,8 @@ impl ActionExecutor {
         if !owns().await? {
             return Err(SelfRoleRestError::StaleClaim);
         }
+        // A guard closed during the DB waits refuses instead of sleeping
+        // after the fresh fence (kick pattern): never send unfenced.
         if let Err(error) = self.inner.transport.guard.check_now(false) {
             return Err(guard_error(error));
         }

@@ -33,6 +33,11 @@ impl Drop for PendingBegin {
     }
 }
 
+// Use the observation, at PostgreSQL precision, for the half-open grace
+// check. A late or future frame cannot backfill. A replay or unclosed
+// member span cannot write even the historical window. Keep mapping rows
+// locked through commit because mapping writers can repoint independently
+// of the lifecycle lock. A captured key never changes occurrence.
 const OPEN_SQL: &str = "
 WITH eligible AS MATERIALIZED (
     SELECT k.event_key, w.event_id, w.instance_starts_at, w.starts_at, w.ends_at,

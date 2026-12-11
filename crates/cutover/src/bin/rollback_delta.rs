@@ -72,6 +72,8 @@ async fn run(args: Args) -> Result<(), String> {
     let bound = since
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|_| "cannot normalize --since timestamp".to_owned())?;
+    // Read-only by construction: no migrations, and every query runs inside a
+    // READ ONLY snapshot transaction (see rollback_delta).
     let db = open_db(&args, true).await;
     let summary = report(db.pool(), &bound).await.map_err(|e| e.to_string())?;
     println!(

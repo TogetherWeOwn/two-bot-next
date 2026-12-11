@@ -113,6 +113,8 @@ enum DrawError {
     Data,
 }
 
+// Commands and the supervised ticker share one edit order in the single
+// always-on container.
 static EFFECTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug)]
@@ -271,6 +273,8 @@ impl GiveawayRuntime {
             return Ok(INVALID.into());
         }
         let now = OffsetDateTime::now_utc();
+        // The interaction id is an opaque correlation id, not an authorization
+        // capability. It makes a retried create fail closed before Discord I/O.
         let id = interaction.id.get().to_string();
         let input = NewGiveaway {
             guild_id: guild.into(),
@@ -295,6 +299,9 @@ impl GiveawayRuntime {
                 if matches!(store::attach_message(&self.pool, guild, &id, &message).await, Ok(true)) {
                     return Ok(format!("Giveaway `{id}` created."));
                 }
+                // A confirmed POST with a failed attach must not leave an
+                // enabled orphan. Govern exactly one DELETE of the known id;
+                // redelivery resolves exists-before-POST, so this never rePOSTs.
                 if self
                     .executor
                     .delete_message(

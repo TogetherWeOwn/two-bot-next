@@ -252,6 +252,9 @@ impl LfgInteractions {
         };
         self.admit_signup(&request, guild_id, actor_id, interaction_id)
             .await?;
+        // Cap pool use before taking a connection: blocked lock waiters must not
+        // starve the lock holder or the gateway checkpoint writer. The queue is
+        // bounded too, so waiters cannot fill the shared interaction lane.
         let _admitted = self.admit().await?;
         let mut guard = self.pool.begin().await?;
         let select_identity = match &request {
@@ -600,6 +603,7 @@ impl LfgInteractions {
                 let outcome = match replay_outcome.as_ref() {
                     Some(outcome) => outcome.clone(),
                     None => {
+                        // leave_lfg is id-only: establish the guild fence first.
                         let exists = store::get_lfg(&self.pool, guild_id, &id).await?.is_some();
                         let removed = exists && store::leave_lfg(&self.pool, &id, actor_id).await?;
                         if removed { "left" } else { "not_signed_up" }.into()
@@ -803,6 +807,8 @@ impl LfgInteractions {
         post: &LfgPost,
         now: time::OffsetDateTime,
     ) -> Result<bool, LfgError> {
+        // The candidate scan already filtered to pending, due rows; re-check
+        // under the held runtime lock so a concurrent repair cannot double-PATCH.
         let state = store::get_lfg_close_refresh(&self.pool, guild_id, &post.id).await?;
         let eligible =
             state.is_some_and(|state| state.pending && state.next_at.is_none_or(|due| due <= now));

@@ -110,6 +110,8 @@ impl PgVoiceConfigStore {
             ));
         }
         let mut tx = self.pool.begin().await?;
+        // One writer per guild: concurrent applies would otherwise interleave
+        // their DELETE/INSERT pairs and trip primary keys.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("voice_config:{guild}"))
             .execute(&mut *tx)
