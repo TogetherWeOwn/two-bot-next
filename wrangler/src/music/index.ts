@@ -30,16 +30,14 @@ const MAX_CATALOGUE_PAGES = 10_000;
 const COVERAGE_WINDOW = 10 * 60 * 1000;
 const MAX_QUERY_CHARS = 160;
 const CURSOR = /^[\x21-\x7e]{1,2048}$/;
-const MAX_LABELS = 8; // per kind, per recording
+const MAX_LABELS = 8;
 const MAX_LABEL_CHARS = 64;
-const LABEL_WINDOW = 8; // recordings read on each side of a random point in a label
+const LABEL_WINDOW = 8;
 
-/** A failure that says nothing about the cursor, so the refresh resumes from it. */
 class Transient extends Error {}
 
 function route({ url, method }: Request) {
   const target = new URL(url);
-  // Member-typed text travels only in the signed body, never the URL that logs record.
   if (method !== "POST" || target.href.includes("?")) return;
   if (target.pathname === "/internal/search") return "search";
   if (target.pathname === "/internal/request") return "request";
@@ -68,8 +66,6 @@ async function forwardCoverage(request: Request, env: Env) {
   return env.CATALOGUE.getByName("nntune").fetch(new Request(request, { body: proof.signed.body }));
 }
 
-// Internal control routes are reachable only through the MusicControl
-// service-binding entrypoint. The public release probe uses its own key.
 export default {
   fetch: (request: Request, env: SmokeEnv & InteractionEnv & Env, ctx: ExecutionContext) =>
     withRequestId(request, (incoming, requestId) => coverageRequest(incoming) && env.MUSIC_CATALOGUE_HMAC
@@ -77,27 +73,19 @@ export default {
       : isSmoke(incoming) ? smoke(incoming, env) : interaction(incoming, env, ctx, requestId), ctx),
 } satisfies ExportedHandler<SmokeEnv & InteractionEnv & Env>;
 
-/** two-bot's signed control calls arrive here over its MUSIC_CONTROL binding. */
 export class MusicControl extends WorkerEntrypoint<Env> {
   override fetch(request: Request) {
     const action = route(request);
     if (!action) return new Response(null, { status: 404 });
     if (action === "search" || action === "sync" || action === "request") return this.env.CATALOGUE.getByName("nntune").fetch(request);
-    // One deployment serves one guild, so its settings live in that guild's object.
     const guild = this.env.MUSIC_GUILD_ID ?? "";
     if (!SNOWFLAKE.test(guild)) return new Response(null, { status: 503 });
     return this.env.GUILD_MUSIC.getByName(guild).fetch(request);
   }
 }
 
-/** The longest a search may ask to stay rankable: the relay's own forward window. */
 export const MAX_SEARCH_TTL_MS = 10_000;
 
-/**
- * A `{"q": "...", "expires_at_ms": <unix ms>}` search body: at most
- * MAX_QUERY_CHARS characters, and an expiry no further out than
- * MAX_SEARCH_TTL_MS. A search with no expiry is refused.
- */
 function searchBody(body: Uint8Array, now: number): { q: string; expires: number } | undefined {
   try {
     const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body));
@@ -109,10 +97,9 @@ function searchBody(body: Uint8Array, now: number): { q: string; expires: number
     if (Number.isSafeInteger(expires) && (expires as number) > 0 && (expires as number) <= now + MAX_SEARCH_TTL_MS) {
       return { q, expires: expires as number };
     }
-  } catch { /* malformed */ }
+  } catch { }
 }
 
-/** A `{"mbid": "...", "expires_at_ms": <unix ms>}` request body, with the same expiry rule as a search. */
 function requestBody(body: Uint8Array, now: number): { mbid: string; expires: number } | undefined {
   try {
     const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body));
@@ -120,10 +107,9 @@ function requestBody(body: Uint8Array, now: number): { mbid: string; expires: nu
     const { mbid, expires_at_ms: expires } = parsed as { mbid: unknown; expires_at_ms: unknown };
     if (typeof mbid === "string" && MBID.test(mbid) && Number.isSafeInteger(expires) && (expires as number) > 0
       && (expires as number) <= now + MAX_SEARCH_TTL_MS) return { mbid: mbid.toLowerCase(), expires: expires as number };
-  } catch { /* malformed */ }
+  } catch { }
 }
 
-/** Whole, best-ranked rows that fit the control path's 64 KiB relay cap. */
 export function fitted(rows: unknown[]): string {
   let body = JSON.stringify(rows);
   while (utf8.encode(body).length > MAX_CONTROL_BODY) body = JSON.stringify(rows = rows.slice(0, -1));
@@ -135,7 +121,6 @@ function boundedText(value: unknown): string {
   return value;
 }
 
-/** Optional NNTune genre or tag names: normalized, bounded and deduplicated. Anything else is ignored. */
 function labels(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const found = new Set<string>();
@@ -146,10 +131,6 @@ function labels(value: unknown): string[] {
   return [...found];
 }
 
-/**
- * The search row, plus the optional `release_group_mbid`, `genres` and `tags` that autoplay uses when NNTune
- * supplies them. A missing or malformed optional field is dropped; it never fails the page.
- */
 function trackRow(value: Record<string, unknown>) {
   const ids = [value.mbid, value.release_mbid, value.artist_mbid ?? ""].map(boundedText);
   if (!MBID.test(ids[0]!) || !MBID.test(ids[1]!) || (ids[2] && !MBID.test(ids[2]))) throw Error("invalid catalogue ID");
@@ -180,8 +161,6 @@ async function page(env: Env, cursor: string | null) {
   } catch (cause) {
     throw new Transient("catalogue request failed", { cause });
   }
-  // Rate limits and server errors are upstream outages; any other refusal
-  // (a redirect, or a 4xx for an expired cursor) restarts the scan.
   if (response.status === 429 || response.status >= 500) throw new Transient("catalogue upstream unavailable");
   if (response.status !== 200 || !response.body) throw Error("catalogue response failed");
   const reader = response.body.getReader();
@@ -275,11 +254,6 @@ export class Catalogue extends DurableObject<Env> {
     ).one();
   }
 
-  /**
-   * Indexed lookups against the same publication that serves search: the seed's primary artist,
-   * release group, genres and tags, and recordings that share each. A tier is served only while
-   * its own index is complete, and null means the seed has none of them.
-   */
   similar(seed: string) {
     if (typeof seed !== "string" || !MBID.test(seed)) return null;
     const { published, synced } = this.#state();
@@ -297,7 +271,6 @@ export class Catalogue extends DurableObject<Env> {
       ? this.sql.exec<{ kind: string; label: string }>("SELECT kind, label FROM labels WHERE slot = ? AND mbid = ?", published, id).toArray()
       : [];
     if (!artist && !group && !own.length) return null;
-    // A window around a random point keeps a large genre from replaying its lowest IDs.
     const point = crypto.randomUUID();
     const window = (kind: string, label: string) => column(`
       SELECT v FROM (SELECT mbid AS v FROM labels WHERE slot = ? AND kind = ? AND label = ? AND mbid >= ? ORDER BY mbid LIMIT ?)
@@ -334,13 +307,10 @@ export class Catalogue extends DurableObject<Env> {
     const search = searchBody(signed.body, Date.now());
     if (search === undefined) return new Response(null, { status: 400 });
     if (!this.syncing && await this.ctx.storage.getAlarm() === null) await this.schedule(0);
-    // Checked last before ranking, so work queued behind the input gate after
-    // its caller stopped waiting costs no ranking.
     if (Date.now() >= search.expires) return new Response(null, { status: 408 });
     const live = await this.#live(search);
     if (live) return live;
     const { published, synced } = this.#state();
-    // The final page sets synced in the same transaction that publishes the slot.
     if (synced === 0) return new Response(null, { status: 503, headers: { "cache-control": "no-store" } });
     const tokens = search.q.normalize("NFKC").match(/[\p{L}\p{N}\p{M}]+/gu)?.slice(0, 8) ?? [];
     const table = published === 0 ? "tracks0" : "tracks1";
@@ -352,15 +322,10 @@ export class Catalogue extends DurableObject<Env> {
     return new Response(fitted(results), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
   }
 
-  /**
-   * NNTune's live search covers the whole MusicBrainz catalogue and says which tracks are playable. The local
-   * index answers only when NNTune is down (5xx, 429, unreachable), so playback search keeps working.
-   */
   async #live({ q, expires }: { q: string; expires: number }) {
     const query = [...q.trim()].slice(0, 100).join("");
     const headers = { "content-type": "application/json", "cache-control": "no-store" };
     if ([...query].length < 2) return new Response("[]", { headers });
-    // Keep a third of the member's wait for the local index to answer if NNTune stalls.
     const result = await searchTracks(this.env, query, Math.max(1, (expires - Date.now()) * 0.7));
     if (result.status === "transient") {
       console.warn("music_search_fallback");
@@ -429,11 +394,9 @@ export class Catalogue extends DurableObject<Env> {
 
   async #refresh() {
     const { cursor: pending, published, synced, alerted, started } = this.#state();
-    // An older Worker can continue a refresh without populating the artist index.
     const indexed = this.sql.exec<{ artists: string | null; traits: string | null }>(
       `SELECT (SELECT cursor FROM artist_state WHERE id = 1) AS artists,
               (SELECT cursor FROM similar_state WHERE id = 1) AS traits`).one();
-    // Resume only a well-formed cursor that the last committed page recorded in every index.
     const cursor = pending !== null && pending === indexed.artists && pending === indexed.traits && CURSOR.test(pending)
       && this.sql.exec("SELECT 1 FROM cursors WHERE cursor = ?", pending).toArray().length ? pending : null;
     const slot = published === 0 ? 1 : 0;
@@ -472,8 +435,6 @@ export class Catalogue extends DurableObject<Env> {
       });
       await this.schedule(next === null ? 6 * HOUR : 1);
     } catch (error) {
-      // The staged pages and their cursor survive an outage, but a scan stuck for
-      // a day starts over in case the cursor itself fails. The published slot is untouched either way.
       if (!(error instanceof Transient) || Date.now() - started >= 24 * HOUR) this.sql.exec("UPDATE state SET cursor = NULL");
       const now = Date.now();
       if (now - synced >= 24 * HOUR && now - alerted >= 6 * HOUR) {

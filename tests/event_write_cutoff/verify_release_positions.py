@@ -7,8 +7,8 @@ The Bot pins used by this verifier come from the serving and rollback records:
       "retained": {"image": "<repo>@sha256:<64 hex>", "source_revision": "<40 hex>"}
     }
 
-Prepare and run the admitted-image rehearsal as documented in
-docs/internal-event-executors.md. With its stdout and exit code:
+Prepare and run the admitted-image rehearsal (procedure in git history:
+docs/internal-event-executors.md at c7e8fa1d9a). With its stdout and exit code:
 
     python3 tests/event_write_cutoff/verify_release_positions.py \
         --pins selected.json --transcript cutoff.log --runner-exit-code "$result"

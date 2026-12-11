@@ -142,8 +142,6 @@ pub fn parse_moderation_audit_reason(
     let reason = reason?;
     let inner = reason.strip_prefix(MARKER_PREFIX)?;
     let end = inner.find(']')?;
-    // The marker is `[…]` followed by a space or end of string (legacy
-    // `(?: |$)`); anything else is a different bracketed text, not a marker.
     if !inner[end + 1..].is_empty() && !inner[end + 1..].starts_with(' ') {
         return None;
     }
@@ -266,9 +264,6 @@ pub fn moderation_audit_secret(
         .map(crate::Secret::new))
 }
 
-// ECMAScript TrimString uses WhiteSpace + LineTerminator, not Unicode
-// White_Space: it includes BOM (FEFF), but excludes NEL (0085).
-// https://tc39.es/ecma262/multipage/text-processing.html#sec-trimstring
 fn is_ecmascript_trim_space(c: char) -> bool {
     matches!(
         c,
@@ -337,7 +332,6 @@ mod tests {
             prop_assert_eq!(&marker, &ModerationMarker {
                 token: moderation_audit_token(&guild, &key), action: action.to_owned(), actor_id: actor.clone(),
             });
-            // Reason prose is not MAC-authenticated; only the marker fields are.
             let marker_only = wire.split("] ").next().unwrap().to_owned() + "]";
             prop_assert_eq!(parse_moderation_audit_reason(Some(&secret), &guild, Some(&marker_only)), Some(marker));
             let mut altered = wire.clone();
@@ -368,7 +362,6 @@ mod tests {
 
     #[test]
     fn marker_matches_independent_node_crypto_vector() {
-        // node:crypto createHash/createHmac; legacy moderationIdentity.ts.
         let vector = moderation_test_vectors().remove(0);
         let secret = vector.secret;
         let golden = vector.reason.as_str();
@@ -433,17 +426,14 @@ mod tests {
             ACTOR,
             "spam",
         );
-        // Wrong secret.
         assert_eq!(
             parse_moderation_audit_reason(Some(&wrong_secret), GUILD, Some(&reason)),
             None
         );
-        // Wrong guild.
         assert_eq!(
             parse_moderation_audit_reason(Some(&secret), "111111111111111111", Some(&reason)),
             None
         );
-        // Tampered MAC nibble.
         let mut tampered = reason.clone();
         let mac_start = tampered.find("987654321098765432:").unwrap() + 19;
         tampered.replace_range(
@@ -458,7 +448,6 @@ mod tests {
             parse_moderation_audit_reason(Some(&secret), GUILD, Some(&tampered)),
             None
         );
-        // Unknown action, short actor, missing trailing space discipline.
         assert_eq!(
             parse_moderation_audit_reason(Some(&secret), GUILD, Some("[two-audit:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:moderation.nuke:987654321098765432:bbbbbbbbbbbbbbbb] x")),
             None
@@ -531,12 +520,10 @@ mod tests {
             vectors[2].secret.clone(),
         )]
         .into();
-        // Credential file wins over env, trimmed.
         assert_eq!(
             moderation_audit_secret(&vars, Some(&dir)).expect("reads"),
             Some(crate::Secret::new(vectors[0].secret.clone()))
         );
-        // Missing and blank credential files retain the raw environment value.
         std::fs::write(&path, &vectors[2].secret).expect("blank fixture");
         assert_eq!(
             moderation_audit_secret(&vars, Some(&dir)).expect("reads"),
@@ -547,8 +534,6 @@ mod tests {
             moderation_audit_secret(&vars, Some(&dir)).expect("reads"),
             Some(crate::Secret::new(vectors[2].secret.clone()))
         );
-        // A credential path that exists but is not readable as a file must
-        // fail; never substitute the otherwise usable environment value.
         std::fs::create_dir(&path).expect("directory fixture");
         assert!(matches!(
             moderation_audit_secret(&vars, Some(&dir)),

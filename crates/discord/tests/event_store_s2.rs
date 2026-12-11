@@ -403,7 +403,6 @@ async fn event_store_s2_member_remove_persists_ids_only() {
         "a removal carries no premium/nick delta"
     );
 
-    // A later leave is a new sequence number, so it inserts a new row.
     let second = insert_member_event(
         &db.pool,
         MemberEvent {
@@ -420,7 +419,6 @@ async fn event_store_s2_member_remove_persists_ids_only() {
     .await
     .expect("later leave inserts");
     assert_eq!(second, 1, "a new sequence number is a new leave");
-    // Gateway resume redelivery of the first leave inserts nothing.
     let retry = insert_member_event(
         &db.pool,
         MemberEvent {
@@ -515,8 +513,6 @@ async fn event_store_s2_member_update_persists_nick_and_role_deltas_only() {
         "role-id delta stored as ids only"
     );
 
-    // Gateway resume redelivery of the same dispatch inserts nothing, even
-    // though the payload carries no timestamp to key on.
     let retry = insert_member_event(
         &db.pool,
         MemberEvent {
@@ -563,7 +559,6 @@ async fn event_store_s2_duplicate_delivery_inserts_once() {
     .await
     .expect("first delivery inserts");
     assert_eq!(first, 1, "first delivery inserts");
-    // Gateway resume redelivery of the same dispatch: same dedup_key.
     let retry = insert_member_event(
         &db.pool,
         MemberEvent {
@@ -596,12 +591,7 @@ async fn event_store_s2_duplicate_delivery_inserts_once() {
 #[tokio::test]
 async fn event_store_s2_privacy_tripwire_rejects_bio_text() {
     let db = TestDb::new().await;
-    // Tripwire part 1: the allowlist fails on any unreviewed column, so a
-    // raw-payload or free-text column cannot hide beside the contract.
     assert_member_schema(&table_columns(&db.pool).await);
-    // Tripwire part 2: a fixture carrying bio + about free text plus a
-    // nickname persists its ids and deltas only; the sentinels appear in no
-    // stored row.
     let mut fixture = member_update_fixture(Some(NICK_VALUE), &[ROLE_A]);
     fixture["bio"] = json!(BIO_SENTINEL);
     fixture["about"] = json!(ABOUT_SENTINEL);

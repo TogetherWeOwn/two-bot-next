@@ -63,12 +63,6 @@ REFRESH_SECONDS = 6 * 3600
 # this threshold the baseline is already pruned and the verdict stays
 # unknown. Warn instead of reading green.
 CADENCE_WARN_SECONDS = 600
-# Entry age alone cannot prove coverage: sub-600 s spacings (420 s steady,
-# 590 s steady, alternating 300/560 s) also leave the narrow baseline window
-# empty, so the verdict stays unknown with no warning. The tracker therefore
-# records the most recent covered moment beside the cached ring and warns
-# once the slow windows have gone this long without coverage: genuine burns
-# go unfiled and open cards stay unclosed while coverage is gone.
 UNCOVERED_WARN_SECONDS = int(6.5 * 3600)
 MARKER_RE = re.compile(r"<!-- slow-burn-tracker:last-update=([0-9]{1,19}) -->")
 # The staging edge answers the stdlib default agent with 403/error 1010, so
@@ -76,15 +70,10 @@ MARKER_RE = re.compile(r"<!-- slow-burn-tracker:last-update=([0-9]{1,19}) -->")
 # 401, never a 403).
 USER_AGENT = "two-bot-next-slow-burn-tracker/1.0"
 TIMEOUT_SECONDS = 6
-# The exposition grows with every fixed job label; match the Worker's metrics
-# cap (MAX_METRICS_BODY_BYTES in wrangler/src/index.ts).
 MAX_BODY_BYTES = 128 * 1024
-# Plenty for a six-hour ring or 50 ordinary issue rows. Check UTF-8 bytes,
-# not characters, before decoding any cached or subprocess JSON.
 MAX_JSON_BYTES = 1024 * 1024
 
 
-# CPython's old default recursion limit, which bounded the C JSON decoder.
 MAX_JSON_DEPTH = 1000
 
 
@@ -93,7 +82,6 @@ def _loads_bounded(raw, **kwargs):
 
 
 def _load_cache_json(path):
-    """Read a bounded cache; missing, oversized or malformed data rebuilds."""
     try:
         with Path(path).open("rb") as stream:
             raw = read_with_overflow(stream, MAX_JSON_BYTES)
@@ -105,7 +93,6 @@ def _load_cache_json(path):
 
 
 def _intake_json(raw, message):
-    """Decode a bounded subprocess answer without exposing remote error text."""
     try:
         if len(raw.encode("utf-8") if isinstance(raw, str) else raw) > MAX_JSON_BYTES:
             raise TrackError(message)
@@ -131,7 +118,6 @@ def _utc_now():
 
 
 def scrape_metrics(origin, token):
-    """GET {origin}/ops/metrics with the scrape bearer. Returns exposition text."""
     if not origin.startswith("https://"):
         raise TrackError("metrics origin refused: https only")
     url = origin.rstrip("/") + "/ops/metrics"
@@ -170,7 +156,6 @@ def load_ring(path):
 
 
 def ring_gap_seconds(ring, now):
-    """Seconds since the newest ring entry, or None for an empty ring."""
     newest = None
     for entry in ring if isinstance(ring, list) else []:
         tick = entry.get("t") if isinstance(entry, dict) else None
@@ -182,7 +167,6 @@ def ring_gap_seconds(ring, now):
 
 
 def _sidecar_tick(parsed, key):
-    """One valid positive epoch from the sidecar dict, or None."""
     if not isinstance(parsed, dict):
         return None
     tick = parsed.get(key)
@@ -194,7 +178,6 @@ def _sidecar_tick(parsed, key):
 
 
 def _load_sidecar_dict(path):
-    """Sidecar dict, or {} when missing/unreadable/malformed."""
     parsed = _load_cache_json(path)
     if isinstance(parsed, dict):
         return parsed
@@ -205,25 +188,14 @@ def _load_sidecar_dict(path):
 
 
 def load_covered_at(path):
-    """Most recent covered epoch from the coverage sidecar, or None.
-
-    A missing sidecar means coverage was never recorded (fresh install):
-    the caller seeds the tracking start instead of staying silent forever.
-    """
     return _sidecar_tick(_load_sidecar_dict(path), "last_covered")
 
 
 def load_tracking_since(path):
-    """First live unknown epoch from the coverage sidecar, or None."""
     return _sidecar_tick(_load_sidecar_dict(path), "tracking_since")
 
 
 def save_covered_at(path, now):
-    """Record a covered moment beside the cached ring.
-
-    Preserves an existing tracking start so a later loss still measures
-    from the most recent coverage, not from the install day.
-    """
     sidecar = _load_sidecar_dict(path)
     sidecar["last_covered"] = int(now)
     Path(path).write_text(json.dumps(sidecar, sort_keys=True) + "\n",
@@ -231,13 +203,6 @@ def save_covered_at(path, now):
 
 
 def seed_tracking_since(path, now):
-    """Seed the first-unknown moment when the sidecar has neither stamp.
-
-    A tracker that never reaches coverage has no covered moment to measure
-    from; without this seed it would stay green-unknown forever. Warm-up
-    takes about 6 h, so the 6.5 h warn threshold still leaves a healthy
-    install a margin before it can warn.
-    """
     sidecar = _load_sidecar_dict(path)
     if _sidecar_tick(sidecar, "last_covered") is not None:
         return sidecar
@@ -250,7 +215,6 @@ def seed_tracking_since(path, now):
 
 
 def run_driver(node, driver, exposition_path, ring_path, now):
-    """Ask the checked-in evaluator for the slow-burn verdict. Returns the verdict dict."""
     try:
         completed = subprocess.run(
             [node, str(driver), "--exposition", str(exposition_path),
@@ -272,17 +236,8 @@ def run_driver(node, driver, exposition_path, ring_path, now):
 
 
 def fixture_inputs(kind, now):
-    """Now-anchored (exposition, ring) fixture. `fire` burns at 8x, `clear` is healthy."""
     if kind not in ("fire", "clear"):
         raise TrackError("fixture refused: expected fire or clear")
-    # Five-minute steps at 8x burn (25 genuine, 1 slow each): all but the
-    # last form the restored ring and the last is the fresh scrape, because
-    # the evaluator lags receive counters one scrape behind moves. A ring
-    # that already contains the exposition has an empty common window and
-    # stays silent by design. The five-minute cadence is load-bearing: the
-    # slow long-window baseline sits one long window behind the previous
-    # scrape, so anything coarser than ten minutes prunes its own baseline
-    # and the ticket can never fire.
     step = 300
     snapshots = 84
     ring = []
@@ -298,8 +253,6 @@ def fixture_inputs(kind, now):
                 "duplicate": 0,
                 "fastMoves": fast,
             })
-    # Checked-in complete companions keep proof mode under the same strict
-    # scrape contract as live mode. The driver never fills missing live series.
     try:
         companions = (REPO_ROOT / "scripts" / "fixtures" / "slow-burn-companion.prom").read_text(
             encoding="utf-8")
@@ -314,7 +267,6 @@ def fixture_inputs(kind, now):
 
 
 def gh(args, repo, token_env):
-    """Run one `gh issue` command. Returns stdout text."""
     try:
         completed = subprocess.run(
             ["gh", "issue"] + args + ["--repo", repo],
@@ -331,11 +283,6 @@ def gh(args, repo, token_env):
 
 
 def gh_with_body(args, body, repo, token_env):
-    """Run one `gh issue` command whose `--body-file` lives in private scratch.
-
-    The body file never touches the working directory, so a run (or a test)
-    from a checkout leaves the tree clean.
-    """
     try:
         scratch = tempfile.TemporaryDirectory(prefix="slow-burn-gh-body-")
     except OSError:
@@ -351,8 +298,6 @@ def gh_with_body(args, body, repo, token_env):
         try:
             scratch.cleanup()
         except OSError:
-            # gh may already have accepted the write; a leftover scratch
-            # directory must not turn that into a failure with no receipt.
             pass
 
 
@@ -434,7 +379,6 @@ def refresh_comment(run_url):
 
 def reconcile(*, repo, token, label, prefix, origin, run_url, now,
               slow, fast_also, dry_run):
-    """File, refresh or resolve the tracking issue. Returns (action, issue_number|None)."""
     tracked = open_tracking_issues(repo, token, label, prefix)
     if slow:
         if not tracked:
@@ -581,9 +525,6 @@ def main(argv=None, env=None):
     next_ring = verdict["ring"]
     evidence["ring_size"] = len(next_ring)
     if verdict["held"]:
-        # The join series were unusable: the previous firing state holds, so
-        # this run decides nothing. It must not file, refresh, resolve, close
-        # or rewrite the ring; silence here is not recovery.
         evidence["verdict"] = "held"
         Path(args.evidence_out).write_text(json.dumps(evidence, indent=2) + "\n",
                                            encoding="utf-8")
@@ -595,10 +536,6 @@ def main(argv=None, env=None):
     elif slow_covered:
         evidence["verdict"] = "clear"
     else:
-        # The slow windows lack full history (late start, a coarse cadence,
-        # or a rebuilt ring): this is unknown, not a clear. The ring still
-        # persists so history rebuilds, but no issue is filed, refreshed or
-        # closed; silence here is not recovery.
         evidence["verdict"] = "unknown"
         if args.fixture == "live":
             Path(args.ring).write_text(json.dumps(next_ring) + "\n", encoding="utf-8")

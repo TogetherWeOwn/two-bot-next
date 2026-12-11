@@ -235,8 +235,6 @@ impl<'a> SettingsStore<'a> {
         .fetch_optional(&mut *tx)
         .await?;
 
-        // Zero is an absence precondition, not a row token: legacy direct
-        // writers could store zero before database-owned versions existed.
         if expected_version.is_some_and(|expected| match previous.as_ref() {
             None => expected != 0,
             Some((_, version)) => expected == 0 || expected != *version,
@@ -245,9 +243,6 @@ impl<'a> SettingsStore<'a> {
             return Err(SettingsWriteError::VersionConflict);
         }
 
-        // A retired catalogue must not strand admitted work. The shared
-        // revision lock orders this check with fresh self-role admission;
-        // active leases count too, not just work currently due for discovery.
         let catalogue_changed = key == "TWO_SELF_ROLE_PANELS"
             && match &validated.action {
                 WriteAction::Upsert(next) => {

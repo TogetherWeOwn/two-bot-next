@@ -25,16 +25,6 @@ use super::custom_commands::{ARGS_OPTION_NAME, MAX_ARGS_UNITS};
 /// `DISCORD_GUILD_COMMAND_LIMIT`).
 pub const GUILD_COMMAND_LIMIT: usize = 100;
 
-// ---------------------------------------------------------------------------
-// Moderation / automation runtime bounds (parity §1 + docs/property-tests.md).
-//
-// Builders advertise these minima (tempban/timeout deliberately expose no
-// `max_value` per legacy parity); the runtime validators in
-// `crate::moderation` enforce the maxima. Schedule and sticky builders expose
-// both ends because Discord itself clamps those options. Centralised here so
-// builders, validators and tests share one source of truth.
-// ---------------------------------------------------------------------------
-
 /// Shared floor for `tempban`/`timeout` `duration_seconds` (builders + runtime).
 pub const TEMPBAN_DURATION_MIN_SECONDS: i64 = 60;
 /// Runtime ceiling for `tempban` `duration_seconds`: 365 days (parity §1).
@@ -284,10 +274,6 @@ impl CommandDefinition {
     }
 }
 
-// Verified against the legacy tree's discord.js (`PermissionFlagsBits`):
-// BanMembers=4, KickMembers=2, ModerateMembers=2^40, ManageMessages=8192,
-// ManageChannels=16, ManageGuild=32, ManageEvents=2^33,
-// Administrator=8, CreateInstantInvite=1.
 pub const PERM_CREATE_INSTANT_INVITE: u64 = 1;
 pub const PERM_BAN_MEMBERS: u64 = 4;
 pub const PERM_ADMINISTRATOR: u64 = 8;
@@ -636,10 +622,6 @@ pub fn core_commands() -> Vec<CommandDefinition> {
             "Check where the bot can post the welcome without sending it",
             CommandOptionType::Boolean,
         )]),
-        // Optional browse selectors only: every call stays scoped to the
-        // invoking guild; there is deliberately no guild, member or
-        // live-guild override. The page ceiling mirrors
-        // `game_activity::GAME_MIX_MAX_PAGE` (pinned there for the runtime).
         CommandDefinition::new(
             "game-mix",
             "Show this server's aggregate game activity.",

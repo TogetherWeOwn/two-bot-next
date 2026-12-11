@@ -87,7 +87,6 @@ async fn strict_majority_passes_and_enforces_on_that_room_only() {
     let (mut worker, trace) = setup().await;
     let started = start(&mut worker, VOTER_A, TARGET).unwrap();
     assert_eq!(started.status, VoteKickStatus::Active);
-    // Four voters besides the target: three Yes votes are a strict majority.
     assert_eq!(started.progress.required_total_text(), "3/4");
     for voter in [VOTER_A, VOTER_B] {
         let update = worker.kick_cast(VOTE, voter, VoteBallot::Yes, 1).unwrap();
@@ -107,7 +106,6 @@ async fn strict_majority_passes_and_enforces_on_that_room_only() {
             format!("disconnect:{GUILD}:{TARGET}")
         ]
     );
-    // Replay of a settled vote never queues a second enforcement.
     let replay = worker.kick_cast(VOTE, VOTER_C, VoteBallot::Yes, 5).unwrap();
     assert_eq!(replay.status, VoteKickStatus::Passed);
     assert!(!worker.dispatch_one(6).await);
@@ -133,15 +131,11 @@ async fn timer_prune_reaps_evicted_vote_refs_past_the_cooldown_horizon() {
     worker.kick_cast(VOTE, VOTER_B, VoteBallot::Yes, 2).unwrap();
     let passed = worker.kick_cast(VOTE, VOTER_C, VoteBallot::Yes, 3).unwrap();
     assert_eq!(passed.status, VoteKickStatus::Passed);
-    // Through the horizon inclusive a stale button still replays terminal.
     let horizon_end = 3 + VOTE_KICK_COOLDOWN_MS;
     let replay = worker
         .kick_cast(VOTE, VOTER_C, VoteBallot::Yes, horizon_end)
         .unwrap();
     assert_eq!(replay.status, VoteKickStatus::Passed);
-    // Strictly past the horizon the timer reaps the core vote and this
-    // worker's ref maps: the stale button is unknown and the target is
-    // votable again with a fresh interaction ID.
     let after = horizon_end + 1;
     assert!(worker.kick_refresh(after).is_empty());
     assert!(!worker.vote_refs.contains_key(&VOTE));
@@ -158,8 +152,6 @@ async fn timer_prune_reaps_evicted_vote_refs_past_the_cooldown_horizon() {
 
 #[tokio::test]
 async fn command_path_eviction_reports_to_the_worker_maps() {
-    // VK-03 finding 1: a start whose own pass reaps an older vote must drop
-    // the worker's ref in the same call, without waiting for the timer.
     let (mut worker, _) = setup().await;
     pass_vote(&mut worker);
     let after = 2 + VOTE_KICK_COOLDOWN_MS + 1;
@@ -167,9 +159,7 @@ async fn command_path_eviction_reports_to_the_worker_maps() {
         .kick_start(VOTE + 1, ROOM, VOTER_B, VOTER_C, after)
         .unwrap();
     assert!(!worker.vote_refs.contains_key(&VOTE));
-    // The initiator stays fenced: its enforcement is still queued.
     assert_eq!(worker.vote_initiators.get(&VOTE), Some(&VOTER_A));
-    // Two timer passes change nothing: the maps were already reaped.
     assert!(worker.kick_refresh(after).is_empty());
     assert!(worker.kick_refresh(after + 1).is_empty());
     assert!(!worker.vote_refs.contains_key(&VOTE));
@@ -177,9 +167,6 @@ async fn command_path_eviction_reports_to_the_worker_maps() {
 
 #[tokio::test]
 async fn queued_enforcement_keeps_its_initiator_past_the_horizon() {
-    // VK-03 finding 2 (fence): a passed vote reaped while its enforcement is
-    // still queued keeps its initiator, so the enforcement audit names who
-    // started the vote instead of recording 0.
     let (mut worker, _) = setup().await;
     pass_vote(&mut worker);
     let after = 2 + VOTE_KICK_COOLDOWN_MS + 1;
@@ -194,16 +181,12 @@ async fn queued_enforcement_keeps_its_initiator_past_the_horizon() {
         .find(|row| row.event == KickAuditEvent::Enforcement)
         .expect("enforcement row");
     assert_eq!(enforcement.initiator_id, VOTER_A);
-    // With the fence released, the next reap drops the initiator too: no leak.
     assert!(worker.kick_refresh(after + 3).is_empty());
     assert!(!worker.vote_initiators.contains_key(&VOTE));
 }
 
 #[tokio::test]
 async fn outage_gates_reaping_and_reconnect_settles_before_it_reaps() {
-    // VK-03 finding 2 (gate): while evidence is not authoritative the timer
-    // neither settles nor reaps, and the first ready tick settles the elapsed
-    // vote (audited) before the reap drops it.
     let (mut worker, _) = setup().await;
     start(&mut worker, VOTER_A, TARGET).unwrap();
     worker.live.disconnect();
@@ -230,11 +213,6 @@ async fn outage_gates_reaping_and_reconnect_settles_before_it_reaps() {
 
 #[tokio::test]
 async fn long_outage_audits_every_expired_vote_not_just_the_first() {
-    // VK-03 review warning: after an outage past TTL + cooldown, the first
-    // ready tick used to audit only the first refreshed vote. The core's lazy
-    // sweep expires elapsed votes with a backdated deadline, so a sibling
-    // refreshed later in the same pass was already past the horizon: its
-    // refresh hit UnknownVote and the vote was dropped with no result row.
     let (mut worker, _) = setup().await;
     worker.kick_start(VOTE, ROOM, VOTER_A, TARGET, 0).unwrap();
     worker
@@ -259,7 +237,6 @@ async fn long_outage_audits_every_expired_vote_not_just_the_first() {
             (KickAuditEvent::VoteResult, "expired"),
         ]
     );
-    // Each result row names its own initiator and target.
     let rows = worker.store.kick_audit.lock().unwrap().clone();
     assert_eq!(
         rows.iter()
@@ -272,10 +249,6 @@ async fn long_outage_audits_every_expired_vote_not_just_the_first() {
 
 #[tokio::test]
 async fn start_before_first_ready_tick_does_not_swallow_the_expiry_audit() {
-    // Same backstop through the command path: a start that lands between
-    // reconnect and the first ready tick settles (but cannot evict) the
-    // elapsed vote, and the tick's own pass would otherwise reap it before
-    // its refresh turn.
     let (mut worker, _) = setup().await;
     worker.kick_start(VOTE, ROOM, VOTER_A, TARGET, 0).unwrap();
     worker.live.disconnect();
@@ -302,14 +275,6 @@ async fn start_before_first_ready_tick_does_not_swallow_the_expiry_audit() {
 
 #[tokio::test]
 async fn two_commands_before_first_ready_tick_keep_the_expiry_initiator() {
-    // VK-03 review warning: two commands landing between reconnect and the
-    // first ready tick used to audit the reaped vote's expiry with initiator
-    // 0. The first command's pass lazily expires the vote with a backdated
-    // deadline; the second command's pass evicts it and dropped the worker's
-    // initiator while the vote was still in `active_votes`, so the tick's
-    // UnknownVote backstop synthesized the row with the fallback. The ballot
-    // path shares the same drain (`drop_evicted_vote_maps`), so two starts
-    // pin the fence for both.
     let (mut worker, _) = setup().await;
     worker.kick_start(VOTE, ROOM, VOTER_A, TARGET, 0).unwrap();
     worker.live.disconnect();
@@ -334,8 +299,6 @@ async fn two_commands_before_first_ready_tick_keep_the_expiry_initiator() {
         .expect("expiry row for the reaped vote");
     assert_eq!(result.initiator_id, VOTER_A);
     assert_eq!(result.target_id, TARGET);
-    // The fence releases once the tick settles the vote and the terminal
-    // ballot edit drains: no leak.
     assert!(
         worker.dispatch_one(past_horizon + 4).await,
         "drain the terminal ballot edit"
@@ -357,8 +320,6 @@ async fn owner_original_creator_and_self_cannot_be_targeted() {
     );
     assert!(trace.lock().unwrap().is_empty());
 
-    // After a handoff the caretaker is the owner and the creator stays
-    // protected: neither can be targeted.
     let (mut worker, _) = setup().await;
     worker.rooms.get_mut(&ROOM).unwrap().owner_id = VOTER_A;
     assert_eq!(
@@ -377,10 +338,6 @@ async fn owner_original_creator_and_self_cannot_be_targeted() {
 
 #[tokio::test]
 async fn kick_members_and_administrator_targets_are_refused_with_no_effect() {
-    // VK-01 start path: each privileged class is denied separately in the
-    // interaction's guild, creating no vote, ballot, or enforcement effect.
-    // Each refusal writes one `vote_refused` audit row with the
-    // `privileged_target` outcome and no disconnect or permission edit.
     for (role, permissions) in [
         (KICK_ROLE, Permissions::KICK_MEMBERS),
         (ADMIN_ROLE, Permissions::ADMINISTRATOR),
@@ -392,7 +349,6 @@ async fn kick_members_and_administrator_targets_are_refused_with_no_effect() {
             KickRefusal::Vote(VoteKickError::PrivilegedTarget),
             "role {role}"
         );
-        // Refusal created no vote: a ballot is unknown and nothing is queued.
         assert_eq!(
             worker
                 .kick_cast(VOTE, VOTER_A, VoteBallot::Yes, 1)
@@ -401,9 +357,7 @@ async fn kick_members_and_administrator_targets_are_refused_with_no_effect() {
         );
         assert!(worker.kick_refresh(2).is_empty());
         assert!(!worker.dispatch_one(3).await);
-        // No disconnect and no room permission edit (deny) was written.
         assert!(trace.lock().unwrap().is_empty());
-        // The refusal is audited with its own code.
         assert!(worker.flush_kick_audit(4).await);
         let rows = worker.store.kick_audit.lock().unwrap().clone();
         assert_eq!(rows.len(), 1);
@@ -420,10 +374,6 @@ async fn kick_members_and_administrator_targets_are_refused_with_no_effect() {
 
 #[tokio::test]
 async fn unavailable_target_authority_fails_closed_with_no_effect() {
-    // VK-01 fail-closed: losing the guild-authority lookup refuses the start
-    // with no vote, ballot, or Discord write. The refusal writes one
-    // `vote_refused` audit row with the `authority_unavailable` outcome and
-    // no disconnect or permission edit.
     let (mut worker, trace) = setup().await;
     worker.live.set_member_roles(TARGET, None);
     assert_eq!(
@@ -438,7 +388,6 @@ async fn unavailable_target_authority_fails_closed_with_no_effect() {
     );
     assert!(worker.kick_refresh(2).is_empty());
     assert!(!worker.dispatch_one(3).await);
-    // No disconnect and no room permission edit (deny) was written.
     assert!(trace.lock().unwrap().is_empty());
     assert!(worker.flush_kick_audit(4).await);
     let rows = worker.store.kick_audit.lock().unwrap().clone();
@@ -455,11 +404,6 @@ async fn unavailable_target_authority_fails_closed_with_no_effect() {
 
 #[tokio::test]
 async fn promoted_target_mid_vote_cancels_and_enforces_nothing() {
-    // VK-01 recheck: a Kick Members grant after the start cancels the vote;
-    // the would-be passing ballot produces no kick/disconnect effect. The
-    // cancellation audits `vote_started` then `vote_result`
-    // `cancelled_target_protected` with no enforcement row and no disconnect
-    // or permission edit.
     let (mut worker, trace) = setup().await;
     start(&mut worker, VOTER_A, TARGET).unwrap();
     worker.kick_cast(VOTE, VOTER_A, VoteBallot::Yes, 1).unwrap();
@@ -471,7 +415,6 @@ async fn promoted_target_mid_vote_cancels_and_enforces_nothing() {
     );
     assert_eq!(update.kick, None);
     assert!(!worker.dispatch_one(3).await);
-    // No disconnect and no room permission edit (deny) was written.
     assert!(trace.lock().unwrap().is_empty());
     assert!(worker.flush_kick_audit(4).await);
     assert_eq!(
@@ -495,10 +438,6 @@ async fn promoted_target_mid_vote_cancels_and_enforces_nothing() {
 
 #[tokio::test]
 async fn unavailable_authority_mid_vote_cancels_and_enforces_nothing() {
-    // VK-01 fail-closed mid-vote: losing the guild-authority lookup cancels
-    // the vote rather than letting a later ballot pass it. The cancellation
-    // audits `vote_started` then `vote_result` `cancelled_target_protected`
-    // with no enforcement row and no disconnect or permission edit.
     let (mut worker, trace) = setup().await;
     start(&mut worker, VOTER_A, TARGET).unwrap();
     worker.kick_cast(VOTE, VOTER_A, VoteBallot::Yes, 1).unwrap();
@@ -510,7 +449,6 @@ async fn unavailable_authority_mid_vote_cancels_and_enforces_nothing() {
     );
     assert_eq!(update.kick, None);
     assert!(!worker.dispatch_one(3).await);
-    // No disconnect and no room permission edit (deny) was written.
     assert!(trace.lock().unwrap().is_empty());
     assert!(worker.flush_kick_audit(4).await);
     assert_eq!(
@@ -534,8 +472,6 @@ async fn unavailable_authority_mid_vote_cancels_and_enforces_nothing() {
 
 #[tokio::test]
 async fn promoted_target_after_pass_is_not_touched_on_dispatch() {
-    // A promotion landing between the pass and the Discord writes must still
-    // produce zero writes: the enforcement recheck fails closed.
     let (mut worker, trace) = setup().await;
     pass_vote(&mut worker);
     grant_guild_role(&worker, TARGET, ADMIN_ROLE, Permissions::ADMINISTRATOR);
@@ -558,9 +494,6 @@ async fn promoted_target_after_pass_is_not_touched_on_dispatch() {
 
 #[tokio::test]
 async fn unavailable_authority_after_pass_is_not_touched_on_dispatch() {
-    // An authority lookup going unavailable between the pass and the Discord
-    // writes must still produce zero writes: the enforcement recheck fails
-    // closed.
     let (mut worker, trace) = setup().await;
     pass_vote(&mut worker);
     worker.live.set_member_roles(TARGET, None);
@@ -583,8 +516,6 @@ async fn unavailable_authority_after_pass_is_not_touched_on_dispatch() {
 
 #[tokio::test]
 async fn ordinary_target_remains_votable_end_to_end() {
-    // An occupant with no privilege, who is not owner/creator/self, still
-    // passes and enforces on that room only.
     let (mut worker, trace) = setup().await;
     let started = start(&mut worker, VOTER_A, TARGET).unwrap();
     assert_eq!(started.status, VoteKickStatus::Active);
@@ -752,7 +683,6 @@ fn pass_vote(worker: &mut GuildRoomWorker<Store, Http>) {
 async fn target_moved_to_another_channel_is_denied_but_not_disconnected() {
     let (mut worker, trace) = setup().await;
     pass_vote(&mut worker);
-    // Between the pass and the dispatch the target joins a channel nobody voted in.
     worker
         .live
         .voice_update(TARGET, Some(ROOM + 1), Some(false));
@@ -799,7 +729,6 @@ async fn kick_room_of_resolves_tracked_rooms_only() {
     let (worker, _trace) = setup().await;
     assert_eq!(worker.kick_room_of(TARGET), Some(ROOM));
     assert_eq!(worker.kick_room_of(VOTER_A), Some(ROOM));
-    // Unknown member: no room, so the router keeps the interaction.
     assert_eq!(worker.kick_room_of(999_999), None);
 }
 
@@ -807,7 +736,6 @@ async fn kick_room_of_resolves_tracked_rooms_only() {
 async fn kick_room_of_is_none_while_evidence_is_stale() {
     let trace = Trace::default();
     let live = LiveGuild::new(GUILD);
-    // No snapshot published: evidence is not authoritative.
     let store = Store::new(trace.clone());
     store.rooms.lock().unwrap().insert(ROOM, room(ROOM));
     let worker = GuildRoomWorker::load(live, store, Http::new(trace.clone()))
@@ -815,8 +743,6 @@ async fn kick_room_of_is_none_while_evidence_is_stale() {
         .unwrap();
     assert_eq!(worker.kick_room_of(TARGET), None);
 }
-
-// --- V4 audit trail --------------------------------------------------------
 
 /// Everything appended so far, as (event, outcome) in append order.
 fn audit_trail(worker: &GuildRoomWorker<Store, Http>) -> Vec<(KickAuditEvent, &'static str)> {
@@ -870,7 +796,6 @@ async fn a_passed_vote_audits_start_result_and_enforcement_with_every_id() {
         .map(|row| row.progress.map(|p| (p.yes, p.required, p.total)))
         .collect();
     assert_eq!(progress, [Some((0, 3, 4)), Some((3, 3, 4)), None]);
-    // Replaying a settled vote adds nothing.
     worker.kick_cast(VOTE, VOTER_C, VoteBallot::Yes, 5).unwrap();
     assert!(!worker.flush_kick_audit(6).await);
     assert_eq!(rows.len(), worker.store.kick_audit.lock().unwrap().len());
@@ -897,11 +822,8 @@ async fn a_failed_flush_keeps_the_rows_backs_off_and_never_halts_the_worker() {
             error: StoreError::Unavailable
         }
     )));
-    // Inside the backoff nothing is attempted, so the second scripted error
-    // is still queued.
     assert!(!worker.flush_kick_audit(KICK_AUDIT_RETRY_MS - 1).await);
     assert_eq!(worker.store.kick_audit_errors.lock().unwrap().len(), 1);
-    // A refused credential (a grant not applied yet) must not halt rooms.
     assert!(!worker.flush_kick_audit(KICK_AUDIT_RETRY_MS).await);
     assert!(!worker.halted());
     assert!(worker.flush_kick_audit(KICK_AUDIT_RETRY_MS * 2).await);
@@ -1047,8 +969,6 @@ fn hostile_reasons_render_as_mention_safe_plain_text() {
         assert!(!line.contains("<a:"), "{hostile:?} -> {line:?}");
         assert!(!line.contains("://"), "{hostile:?} -> {line:?}");
         assert!(!line.contains("www."), "{hostile:?} -> {line:?}");
-        // Uppercase variants must not survive either: the `www.` scan and
-        // the bare-domain dot split are case-insensitive.
         let folded = line.to_lowercase();
         assert!(!folded.contains("www."), "{hostile:?} -> {line:?}");
         assert!(!folded.contains("discord.gg"), "{hostile:?} -> {line:?}");
@@ -1057,10 +977,7 @@ fn hostile_reasons_render_as_mention_safe_plain_text() {
         for markup in ["**", "__", "~~", "||", "[click here]("] {
             assert!(!line.contains(markup), "{hostile:?} -> {line:?}");
         }
-        // The reason is one folded line: no block markup can start a line.
         assert_eq!(content.lines().count(), 3, "{hostile:?} -> {content:?}");
-        // Payload fences hold for every hostile input: only the target may be
-        // pinged, embeds stay suppressed, and no embed object is attached.
         let data = response.data.as_ref().expect("response data");
         assert_eq!(
             data.allowed_mentions
@@ -1158,9 +1075,6 @@ async fn hostile_reasons_never_echo_in_refusals_errors_or_logs() {
         "the #692 matrix must stay pinned"
     );
     for hostile in HOSTILE_VOTE_REASONS.iter().copied() {
-        // The ballot fences for this input are asserted in
-        // `hostile_reasons_render_as_mention_safe_plain_text`; here the same
-        // input is in scope while the refusal/error/log paths run.
         let (content, _) = start_payload(Some(hostile));
         assert!(
             content.contains("Reason: "),
@@ -1170,7 +1084,6 @@ async fn hostile_reasons_never_echo_in_refusals_errors_or_logs() {
         start(&mut worker, VOTER_A, TARGET).unwrap();
         worker.kick_cast(VOTE, VOTER_A, VoteBallot::Yes, 1).unwrap();
 
-        // Repeat-vote refusal and second-vote-for-one-target refusal.
         let repeat = worker
             .kick_cast(VOTE, VOTER_A, VoteBallot::No, 2)
             .unwrap_err();
@@ -1207,8 +1120,6 @@ async fn hostile_reasons_never_echo_in_refusals_errors_or_logs() {
             }
         }
 
-        // `failure_line`: `CreateRefused` carries only `reason.code()` plus IDs
-        // and fixed user text, never initiator free text.
         for reason in admission_reasons {
             let message = reason.user_message(&admission);
             assert!(
@@ -1235,7 +1146,6 @@ async fn hostile_reasons_never_echo_in_refusals_errors_or_logs() {
             );
             assert_no_reason_echo(hostile, &rendered, "failure_line");
         }
-        // Other failure families carry IDs and typed errors only.
         let others = [
             LifecycleFailure::CategoryFull {
                 creator_id: ROOM,
@@ -1268,8 +1178,6 @@ async fn hostile_reasons_never_echo_in_refusals_errors_or_logs() {
             assert_no_reason_echo(hostile, &rendered, "failure_line");
         }
 
-        // Vote log sites: audit rows carry snowflakes and fixed codes only, and
-        // follow-up ballot edits never interpolate the reason.
         assert!(worker.flush_kick_audit(4).await, "{hostile:?}");
         let rows = worker.store.kick_audit.lock().unwrap().clone();
         for row in &rows {

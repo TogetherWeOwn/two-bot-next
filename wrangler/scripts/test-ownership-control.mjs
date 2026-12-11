@@ -1,4 +1,3 @@
-// Takeover retry contract: retry only 5xx; 4xx, auth, validation and the fenced phase are never retried.
 import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import test from 'node:test';
@@ -13,7 +12,6 @@ function owner(epoch) {
   return { deploymentId: 'new-deployment', epoch, phase: 'active' };
 }
 
-// Each scripted entry is one response; a string body is sent verbatim, anything else as JSON.
 function fixture(script) {
   const calls = [];
   const waits = [];
@@ -101,9 +99,6 @@ test('deployment-takeover refuses to re-post when the posted epoch is owned by a
 });
 
 test('deployment-takeover refuses to re-post into a stale version after our epoch committed', async () => {
-  // Stale-version repeat: our POST committed epoch 81 to the new deployment, but
-  // this retry read is answered by the old version. Posting at the fresh epoch
-  // would hand the stale version a further commit, so stop without posting.
   const staleAnswer = { status: 200, body: { deploymentId: 'old-deployment', owner: owner(81), running: false } };
   const f = fixture([ok(80), http(503), staleAnswer]);
   await assert.rejects(f.invoke({ action: 'deployment-takeover' }), /posted epoch is owned by another deployment/);
@@ -112,11 +107,6 @@ test('deployment-takeover refuses to re-post into a stale version after our epoc
 });
 
 test('deployment-takeover re-posts the forward handover to the expected deployment', async () => {
-  // Old version answers the first read and the POST commits epoch 81 to it, a
-  // 5xx follows (the outer Worker maps a DO stub exception to 503 when the
-  // object restarts for the code update), then the new version answers with the
-  // owner still on the old deployment. The answering version is the deployed
-  // one, so re-post at the fresh epoch and hand ownership over.
   const oldRead = { status: 200, body: { deploymentId: 'old-deployment', owner: { ...owner(80), deploymentId: 'old-deployment' }, running: false } };
   const newRead = { status: 200, body: { deploymentId: 'new-deployment', owner: { ...owner(81), deploymentId: 'old-deployment' }, running: false } };
   const handedOver = { status: 200, body: { deploymentId: 'new-deployment', owner: owner(82), running: false } };
@@ -129,9 +119,6 @@ test('deployment-takeover re-posts the forward handover to the expected deployme
 });
 
 test('deployment-takeover refuses a stale answer when the expected deployment is pinned', async () => {
-  // Our POST committed epoch 81 to the deployed version, but this retry read is
-  // answered by the old version. The answering version is not the deployed one,
-  // so stop without posting instead of handing the stale version a commit.
   const staleAnswer = { status: 200, body: { deploymentId: 'old-deployment', owner: owner(81), running: false } };
   const f = fixture([ok(80), http(503), staleAnswer]);
   await assert.rejects(f.invoke({ action: 'deployment-takeover', expectedDeploymentId: 'new-deployment' }), /posted epoch is owned by another deployment/);
@@ -148,8 +135,6 @@ test('deployment-takeover rejects an invalid expected deployment id before posti
 });
 
 test('deployment-takeover tolerates retry reads answered by converging versions', async () => {
-  // Reads from old and new versions are ordinary before anything committed: the
-  // fresh epoch is re-read every attempt, so version flaps never block the post.
   const stale = { status: 200, body: { deploymentId: 'old-deployment', owner: owner(80), running: false } };
   const f = fixture([ok(80), http(503), stale, ok(81)]);
   const result = await f.invoke({ action: 'deployment-takeover' });
@@ -159,9 +144,6 @@ test('deployment-takeover tolerates retry reads answered by converging versions'
 });
 
 test('deployment-takeover recovers across the old-to-new handover after a POST 503', async () => {
-  // Normal post-deploy convergence: the first read comes from the old version,
-  // the POST meets mixed-version 503, the next read comes from the new version,
-  // and the re-post commits. Version change alone must never fail the window.
   const oldRead = { status: 200, body: { deploymentId: 'old-deployment', owner: { ...owner(80), deploymentId: 'old-deployment' }, running: false } };
   const newRead = { status: 200, body: { deploymentId: 'new-deployment', owner: { ...owner(80), deploymentId: 'old-deployment' }, running: false } };
   const f = fixture([oldRead, http(503), newRead, ok(81)]);

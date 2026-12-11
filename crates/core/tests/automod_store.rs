@@ -11,10 +11,6 @@ use two_bot_core::automod_store::{
 };
 use two_bot_core::AutomodFilter;
 
-// No DATABASE_URL fallback. Tests can reach only the named disposable container,
-// or the explicitly opted-in CI service container (same user/empty password).
-// The CI service container only provisions the default `postgres` database, so
-// CI mode connects there; per-process schemas keep the suites isolated.
 fn test_options() -> PgConnectOptions {
     let (host, database) = if std::env::var("AUTOMOD_CI_TESTDB").as_deref() == Ok("1") {
         assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
@@ -60,8 +56,6 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
         .await
         .expect("agent-testdb must be available; never substitute credentials or another database");
     let schema = format!("automod_test_{}", std::process::id());
-    // This process owns this newly created schema; no IF NOT EXISTS hides a collision.
-    // Audited identifier: constant ASCII prefix + numeric process ID only.
     sqlx::QueryBuilder::<sqlx::Postgres>::new("CREATE SCHEMA ")
         .push(&schema)
         .build()
@@ -98,7 +92,6 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
     let store = AutomodStore::new(pool.clone());
     let at = "2026-09-30T00:00:00.000Z";
 
-    // Concurrent duplicate delivery has exactly one winner; others cannot execute.
     let mut tasks = Vec::new();
     for _ in 0..20 {
         let store = store.clone();
@@ -145,7 +138,6 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
         matches!(store.claim(&key("one", "revision", false)).await.unwrap(), ClaimResult::Replayed(r) if r == receipt)
     );
 
-    // Distinct edited deliveries can race, but the same message increments only once.
     let mut tasks = Vec::new();
     for i in 0..20 {
         let store = store.clone();
@@ -185,7 +177,6 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
         .await
         .is_err());
 
-    // Dry run is fenced at persistence, not just at the plan/executor seam.
     let dry = acquire(&store, &key("dry", "create", true)).await;
     assert!(
         store
@@ -227,7 +218,6 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
         ClaimResult::Acquired(_)
     ));
 
-    // Safe release allows retry but the previous token cannot complete/delete the new claim.
     let safe_key = key("safe", "revision", false);
     let old = acquire(&store, &safe_key).await;
     assert!(store.release_unmutated(&old).await.unwrap());
@@ -242,10 +232,6 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
     ));
     assert!(!store.release_unmutated(&new).await.unwrap());
 
-    // A counted claim survives safe release: no REST effect or mutation fence
-    // ran, but the ledger already holds this delivery. The retry replays the
-    // retained claim instead of acquiring a fresh one that plans
-    // AlreadyProcessed with no effects.
     let counted_key = key("counted", "revision", false);
     let counted = acquire(&store, &counted_key).await;
     let counted_record = store
@@ -272,17 +258,11 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
         store.claim(&counted_key).await.unwrap(),
         ClaimResult::Replayed(r) if r == counted_receipt
     ));
-    // Counting twice on the same retained claim is refused: the ledger commit
-    // and the counted fence are one transaction.
     assert!(store
         .record_violation(&counted, &subject("counted"), AutomodFilter::BadWords, at)
         .await
         .is_err());
 
-    // A released pre-count decision replays after unrelated traffic sweeps
-    // the mutable in-memory repeat history: preserve the inspect decision,
-    // release before counting, then the same-revision retry rotates ownership
-    // and replays the IDs/reason code without re-running the tracker.
     let preserved_key = key("preserved", "revision", false);
     let preserved_first = acquire(&store, &preserved_key).await;
     let preserved_match = AutomodMatch {
@@ -324,7 +304,6 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
         store.claim(&preserved_key).await.unwrap(),
         ClaimResult::Replayed(r) if r == preserved_receipt
     ));
-    // The released first token is stale: it cannot count, start, or settle.
     assert!(store
         .record_violation(
             &preserved_first,
@@ -340,9 +319,6 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
         .await
         .unwrap());
 
-    // IDs/reason codes only: neither legacy table has message content columns.
-    // Five processed messages: one/two/three plus the counted-reconciliation
-    // and preserved-decision messages above, all from the same author.
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM automod_processed_messages")
         .fetch_one(&pool)
         .await

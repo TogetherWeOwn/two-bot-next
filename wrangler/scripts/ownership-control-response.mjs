@@ -1,11 +1,8 @@
-// Successful control responses are untrusted, including audit/debug fields.
 const validDeploymentId = (value) => typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const has = (value, key) => Object.hasOwn(value, key);
 const OWNER_FIELDS = ["deploymentId", "epoch", "phase", "actor", "timestamp", "oldEpoch", "oldDeploymentId"];
 
-// Keep abbreviated historical records, but validate every supported supplied
-// field. Only an active legacy owner may omit epoch (the caller's zero fallback).
 export function parseOwnershipResponse(state) {
   if (!record(state) || !validDeploymentId(state.deploymentId) ||
       !has(state, "owner") || typeof state.running !== "boolean") return null;

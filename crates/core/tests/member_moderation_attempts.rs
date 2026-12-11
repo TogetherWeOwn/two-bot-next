@@ -17,8 +17,6 @@ async fn stale_acceptance_and_refusal_cannot_resolve_a_retried_put() {
             store.stage_ban(GUILD, USER, "retry", NOW).await
         }
         .unwrap();
-        // The unversioned compatibility API is not a reconciliation bypass,
-        // even on the first attempt.
         assert!(store.confirm_ban(GUILD, USER, "retry", NOW).await.is_err());
         assert!(store.reject_ban(GUILD, USER, "retry", NOW).await.is_err());
         store

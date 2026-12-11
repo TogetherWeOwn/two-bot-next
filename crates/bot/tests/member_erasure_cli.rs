@@ -68,7 +68,6 @@ async fn real_erasure_cli_validates_before_connection_and_redacts_failures() {
     .await;
     assert_eq!(missing_actor.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&missing_actor.stderr).contains("TWO_ERASURE_ACTOR"));
-    // An invalid parse fixture, not a credential or an attempted external call.
     let fake = "fixture-DO-NOT-LOG-private-value";
     let bad_url = format!("not-a-postgres-url:{fake}");
     let failure = cli(
@@ -123,10 +122,6 @@ async fn real_erasure_cli_dry_execute_and_second_execute_counts() {
         dry_lines.len(),
         two_bot_cutover::member_erasure::plan().tables.len()
     );
-    // The fixture seeds five event_store rows for the member (one presence row
-    // plus three S8 actor-only/target-only/user-only rows plus one S7
-    // inviter-only invite row) and one row in every other erasure table; see
-    // crates/cutover/tests/member_erasure.rs.
     for line in &dry_lines {
         let expected = if line.starts_with("event_store\t") {
             "\t5"

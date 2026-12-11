@@ -138,9 +138,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             ("Granted", &granted),
             ("Pending join requests", &pending),
         ];
-        // A room an `/alwaysprivate` creator made denies Connect to @everyone
-        // before any privacy record exists, so the flag alone cannot say the
-        // room is open: an observed deny also reads as private (as `/public`).
         let private =
             state.is_some_and(|s| s.private) || self.live_everyone_denies_connect(channel);
         match render_room_access(private, &lists, page) {

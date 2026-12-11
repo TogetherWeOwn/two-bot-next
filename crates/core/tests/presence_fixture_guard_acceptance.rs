@@ -20,27 +20,18 @@
 
 use two_bot_testsupport::guard_database_url;
 
-// ---------------------------------------------------------------------------
-// Guard controls: the contract the presence helper must inherit.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn wrong_principal_port_and_database_are_refused() {
     for url in [
-        // Wrong principal.
         "postgres://postgres:@agent-testdb:5432/two_bot_test_local",
         "postgres://agent:@agent-testdb:5432/two_bot_test_local",
-        // Wrong or missing explicit port.
         "postgres://agent_test:@agent-testdb:5433/two_bot_test_local",
         "postgres://agent_test:@agent-testdb/two_bot_test_local",
-        // Bootstrap-shaped names only: shared, production-shaped or
-        // malformed database names never reach a connection.
         "postgres://agent_test:@agent-testdb:5432/postgres",
         "postgres://agent_test:@agent-testdb:5432/two_bot",
         "postgres://agent_test:@agent-testdb:5432/two_bot_test_",
         "postgres://agent_test:@agent-testdb:5432/two_bot_test_Local",
         "postgres://agent_test:@agent-testdb:5432/two_bot_test_local_",
-        // Wrong host outright.
         "postgres://agent_test:@production:5432/two_bot_test_local",
         "postgres://agent_test:@staging:5432/two_bot_test_local",
     ] {
@@ -61,7 +52,3 @@ fn refusal_errors_never_echo_the_url_or_credentials() {
     assert!(!error.contains("private_password"), "error leaks secret");
     assert!(!error.contains("postgres://"), "error echoes URL");
 }
-
-// ---------------------------------------------------------------------------
-// Delegation: the presence helper itself, not just the shared validator.
-// ---------------------------------------------------------------------------

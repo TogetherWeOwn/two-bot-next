@@ -182,7 +182,6 @@ fn protected_must_be_subset_of_known() {
         err,
         ShapeError::UnknownReference("protected_channel_ids[2]".to_owned())
     );
-    // Empty protected list is allowed (nothing to sweep-protect); unknown is not.
     let mut empty = shape.clone();
     empty.protected_channel_ids.clear();
     validate_shape(&empty).unwrap();

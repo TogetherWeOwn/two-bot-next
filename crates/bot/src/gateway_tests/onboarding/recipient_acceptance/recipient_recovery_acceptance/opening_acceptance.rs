@@ -66,7 +66,6 @@ async fn controlled_gateway() -> (GatewayFixture, tokio::sync::oneshot::Receiver
 async fn seed_opening(case: &Case, url: &str, resume: bool) {
     seed(case, url, 2).await;
     if !resume {
-        // Losing only the session must not remove accepted durable work.
         case.store().clear().await.unwrap();
         assert!(case.store().load().await.unwrap().is_none());
     }
@@ -139,15 +138,11 @@ async fn opening_requires_dispatch(authentication: Authentication) {
             assert_eq!(auth["d"]["session_id"], SESSION);
             assert_eq!(auth["d"]["seq"], 2);
         }
-        // Receiving the auth frame, Hello, and even a heartbeat ACK does not
-        // demonstrate Discord accepted authentication. Only an op-0 dispatch can.
         ws.send(json!({"op":11,"d":null})).await;
         assert_opening_quiet(&case, &mock, &runner).await;
         ws.send(match authentication {
             Authentication::IdentifyReady => ready(&ws.mock.url, SESSION),
             Authentication::ResumeResumed => resumed(3),
-            // A valid-session replay is auth evidence even when the durable
-            // duplicate fence suppresses its side effects and cache update.
             Authentication::ResumeReplay => member_add(2, false, &joined_at_wire(RECEIPT_AT)),
         })
         .await;
@@ -203,8 +198,6 @@ async fn omitted_flags_recovery(evidence: Evidence) {
             .requests()
             .iter()
             .any(|r| r.method == "GET" && r.path == RECIPIENT_PATH));
-        // A later, genuinely queued welcome must be suppressed by that marker,
-        // not only by the gateway's same-sequence duplicate fence.
         ws.send(member_add(4, false, &joined_at_wire(RECEIPT_AT)))
             .await;
         wait_sequence(&case.store(), 4).await;

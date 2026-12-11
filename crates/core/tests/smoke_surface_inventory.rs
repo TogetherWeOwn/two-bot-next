@@ -35,10 +35,6 @@ fn fixture() -> Value {
     let mut fixture: Value =
         serde_json::from_str(include_str!("fixtures/smoke_surface_inventory.json"))
             .expect("smoke surface inventory fixture parses");
-    // Preserve the saved publication inventory (46 rows including clone, edit,
-    // welcome-preview, feed pause/resume, tempban-list and moderation-recent);
-    // extend only the compiled registry oracle with the
-    // lfg-edit companion. No smoke coverage or deployment is claimed for edit.
     assert_eq!(
         fixture["count"], 46,
         "saved inventory retains the feed pair and both staff reads"

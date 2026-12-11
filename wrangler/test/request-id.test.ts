@@ -1,9 +1,3 @@
-/**
- * End-to-end correlation id: the Worker stamps `x-request-id`, the Durable
- * Object forwards it, and the container honors it when it has a generated
- * shape. All fixtures are synthetic; nothing is contacted.
- * Run: node --import ./test/cloudflare-loader.mjs --test test/request-id.test.ts
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -17,7 +11,6 @@ import {
 } from "../src/request-id.ts";
 import { withRequestId } from "../src/worker-request-id.ts";
 
-// Hand-built 26-char Crockford fixture (no I/L/O/U, no lowercase).
 const FIXTURE = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 
 test("header name and length match the container contract", () => {
@@ -44,10 +37,10 @@ test("only generated shapes are honored", () => {
     null,
     "",
     "short",
-    "01ARZ3NDEKTSV4RRFFQ69G5FAV!", // 26 chars but `!` is outside the alphabet
-    "01arz3ndektsv4rrffq69g5fav", // lowercase is never generated
-    "01ARZ3NDEKTSV4RRFFQ69G5FAI", // `I` is excluded from Crockford
-    `${FIXTURE}X`, // 27 chars
+    "01ARZ3NDEKTSV4RRFFQ69G5FAV!",
+    "01arz3ndektsv4rrffq69g5fav",
+    "01ARZ3NDEKTSV4RRFFQ69G5FAI",
+    `${FIXTURE}X`,
     "Bearer synthetic-token-value",
     "https://user:synthetic-secret@example.invalid/",
   ]) {

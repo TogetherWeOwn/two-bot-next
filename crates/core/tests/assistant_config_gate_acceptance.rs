@@ -84,7 +84,6 @@ fn blank_and_malformed_endpoints_are_all_unconfigured_and_refused() {
         vars(&[("TWO_ASSISTANT_ENDPOINT", "assistant.invalid/v1")]),
         vars(&[("TWO_ASSISTANT_ENDPOINT", "https://a.invalid\n.evil")]),
         vars(&[("TWO_ASSISTANT_ENDPOINT", overlong.as_str())]),
-        // A model name alone never enables the assistant.
         vars(&[("TWO_ASSISTANT_MODEL", "synthetic-model")]),
     ];
     for case in &cases {
@@ -111,10 +110,7 @@ fn configured_and_under_cap_passes_with_the_config() {
 fn unconfigured_publishes_no_command_on_any_path() {
     let voice_on = VoiceGates::from_map(&vars(&[("TWO_VOICE", "1")]));
     assert!(voice_on.enabled);
-    // Voice on but assistant unconfigured: nothing is published, so the
-    // command path cannot even be reached.
     assert!(assistant_command_set(&voice_on, None).is_empty());
-    // Control: both gates on publishes exactly the one assistant command.
     let config = configured();
     let published = assistant_command_set(&voice_on, Some(&config));
     assert_eq!(published.len(), 1);

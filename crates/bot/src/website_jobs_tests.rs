@@ -186,7 +186,7 @@ async fn home_rank_tick_publishes_renamed_roles_and_refuses_nonnested_roster() {
     let before = read().await.unwrap();
     assert_eq!((&*before.0, before.1), ("legend", 1));
 
-    observation.watch.mark_dirty(); // a member changed in Discord
+    observation.watch.mark_dirty();
     assert_eq!(
         snapshot_once(
             Kind::Rank,
@@ -258,9 +258,6 @@ fn admission_lazy_pool_rejects_query_secrets_before_sqlx_logging() {
         rt.block_on(async {
             let error = admission_pool("postgres://fixture:fixture-password@127.0.0.1:1/fixture?api_key=fixture-admission-query-secret").unwrap_err();
             assert_eq!(error, "invalid admission authority");
-            // Remote plaintext is refused under either policy (weak mode under
-            // `Required`, remote host under `LocalOnly`), so the env wrapper
-            // reads as the same redacted code regardless of process policy.
             let error = admission_pool("postgres://fixture-user:fixture-db-password@ep-fixture-host.us-east-2.aws.neon.tech/fixture-db?sslmode=disable").unwrap_err();
             assert_eq!(error, "invalid admission authority");
             assert!(!error.contains("fixture"));
@@ -326,7 +323,6 @@ fn admission_pool_tls_fence_refuses_plaintext_and_wrong_hosts() {
                 assert_eq!(error, expected, "{url}");
                 assert!(!error.contains("fixture"), "TLS refusal echoed the URL");
             }
-            // Happy paths: no socket opens (lazy), so no database is needed.
             for (url, policy) in [
                 (
                     "postgres://fixture:fixture-password@127.0.0.1:1/fixture?sslmode=disable",
@@ -361,8 +357,6 @@ async fn tick(
     guild: &str,
     observation: &ObservationLane,
 ) -> Result<(), ErrorClass> {
-    // Tests exercise the permitted path by default; the refused-identity path
-    // goes through `tick_gated` with the real fence decision.
     tick_gated(kind, pool, rest, guild, observation, true).await
 }
 
@@ -653,9 +647,6 @@ async fn rank_heal_grants_missing_rungs_with_audit_reason() {
 
 #[tokio::test]
 async fn rank_heal_refuses_targets_at_or_above_the_bot() {
-    // The bot tops out at Soldier (position 3): a Veteran grant is refused,
-    // and so is a role with no position in the guild payload, both before
-    // any mutation.
     for (plan, roles) in [
         (
             vec![RankHeal {
@@ -692,8 +683,6 @@ async fn rank_heal_refuses_targets_at_or_above_the_bot() {
 
 #[tokio::test]
 async fn rank_heal_maps_grant_failures_to_precise_classes() {
-    // A confirmed refusal (403) is a configuration failure; a wire failure
-    // (500) stays retryable.
     for (put_status, expected) in [(403, ErrorClass::Configuration), (500, ErrorClass::Rest)] {
         let mock = start_heal_mock(put_status, vec!["10".to_owned()]).await;
         let (_stop, shutdown) = open_shutdown();
@@ -774,8 +763,6 @@ fn rank_tick_refused_identity_sends_no_put() {
                 sqlx::query("INSERT INTO members (guild_id, member_id, joined_at, is_bot) VALUES ($1,$2,$3::timestamptz,FALSE)")
                     .bind(guild).bind((9000 + index).to_string()).bind(start).execute(&pool).await.unwrap();
             }
-            // Member 1001 holds Member ("12") without Prospect ("11"): the
-            // same non-cumulative ladder the permitted path heals.
             let roster = json!([
                 member(1001, false, &["12"]),
                 member(9000, false, &[]),
@@ -839,7 +826,6 @@ async fn rank_diagnostic_capture_reproduces_collision_and_detects_same_case_leak
     let probe_id = u64::MAX.to_string();
     let probe_name = "rank-capture-private-role-<script>sentinel</script>";
     let mine = async {
-        // Reproduce the old short-id oracle failure without any role data.
         tracing::debug!(target: "sqlx::query", elapsed = "7.79999ms", "synthetic query timing");
         tokio::task::yield_now().await;
         tracing::warn!("Legend missing matches=0");
@@ -873,8 +859,6 @@ async fn rank_diagnostic_capture_reproduces_collision_and_detects_same_case_leak
         .text_for_case(Some("rank-diagnostic-absent"))
         .is_empty());
 
-    // Positive privacy control: attribution must retain a leak from this tick,
-    // including a dependency target, not just the expected application warning.
     async {
         tokio::task::yield_now().await;
         tracing::debug!(target: "synthetic_dependency", role_id = %probe_id, role_name = probe_name, "same-case role sentinel");
@@ -934,9 +918,6 @@ async fn rank_tick_missing_rung_names_the_rung_and_writes_nothing() {
         sqlx::query("INSERT INTO members (guild_id, member_id, joined_at, is_bot) VALUES ($1,$2,$3::timestamptz,FALSE)")
             .bind(guild).bind((9100 + index).to_string()).bind(start).execute(&pool).await.unwrap();
     }
-    // A full-width, parseable synthetic snowflake avoids the old five-digit
-    // probe's collision with ordinary dependency timings. Keep strict
-    // substring checks for both the complete id and the hostile role name.
     let probe_id = u64::MAX.to_string();
     let probe_name = "ladder-probe-evil-<script>alert(1)</script>";
     let members = json!([member(1000, false, &["11"])]);
@@ -1003,7 +984,6 @@ async fn rank_tick_missing_rung_names_the_rung_and_writes_nothing() {
 /// turns this red. Offline: no database.
 #[tokio::test]
 async fn rank_repair_member_rejects_misbound_user_id() {
-    // Wrong identity carrying nested Prospect-only roles.
     let mock = MockRest::start(
         vec![ScriptedResponse::json(
             200,
@@ -1018,7 +998,6 @@ async fn rank_repair_member_rejects_misbound_user_id() {
     );
     mock.shutdown().await;
 
-    // Sanity: correctly bound nested evidence verifies.
     let mock = MockRest::start(
         vec![ScriptedResponse::json(
             200,
@@ -1093,8 +1072,6 @@ async fn rank_tick_wrong_identity_with_nested_roles_fails_closed() {
             return ScriptedResponse::json(200, json!({"roles": ["10"]}));
         }
         if request.method == "GET" && route == "/guilds/2222/members/1001" {
-            // Misbound evidence with nested roles: without the user-id check
-            // the post-repair refresh would publish this as 1001.
             return ScriptedResponse::json(
                 200,
                 json!({"user": {"id": "1002", "bot": false}, "roles": ["11"]}),
@@ -1268,11 +1245,6 @@ async fn events_seam_stores_the_injected_stamp_and_keeps_newer_rows() {
     let newer_at = (now - time::Duration::seconds(10))
         .format(&Rfc3339)
         .unwrap();
-    // Guild 3333: seed event 3000 with a stamp newer than the snapshot's
-    // injected stamp but older than any store-time stamp, so a store-time
-    // regression wins the epoch claim and clobbers it while the injected
-    // stamp loses the claim and preserves it. Guild 2222 stays empty so the
-    // fresh row below witnesses a genesis claim through the seam.
     let mut seeded = event();
     seeded["guild_id"] = json!("3333");
     let seed = normalize_events(&[raw_event(&seeded, "3333").unwrap()]).unwrap();
@@ -1293,8 +1265,6 @@ async fn events_seam_stores_the_injected_stamp_and_keeps_newer_rows() {
     snapshot_events_once(pool, &executor(&mock), "2222", &shutdown, &observed_at)
         .await
         .unwrap();
-    // Still fresh, but older than guild 3333's committed epoch: the whole swap
-    // rolls back and the seam reports Ok (epoch skip), writing nothing.
     snapshot_events_once(pool, &executor(&mock), "3333", &shutdown, &observed_at)
         .await
         .unwrap();

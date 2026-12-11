@@ -9,11 +9,6 @@ type EntryEnv = Pick<Env, "TWO_DEPLOY_ENV" | "STAGING_RUNTIME_POLICY" | "OWNERSH
 type JobAuthority = Parameters<typeof runProtectedAutomodJob>[1];
 type Invoke = Parameters<typeof runProtectedAutomodJob>[2];
 
-/** Private in-process entry. Supply approval from authenticated protected job
- * context independent of the request, including its action, target and exact
- * original issued lease. Resolve the private caller lazily inside invoke so
- * refusals never acquire the Container or touch its state.
- */
 export async function invokeProtectedAutomodJob(request: Request, env: EntryEnv,
   approval: JobAuthority, invoke: Invoke,
 ) {
@@ -27,8 +22,6 @@ export async function invokeProtectedAutomodJob(request: Request, env: EntryEnv,
     body = await readControlBody(request, bytes => parseUniqueJson(decoder.decode(bytes))).catch(() => null);
   }
 
-  // Use the Worker binding for the deployment and build. The caller checks
-  // ownership and the entire stored lease under the Container gate.
   const lease = approval?.issuedLease;
   const localApproval = lease && lease.deploymentId === env.CF_VERSION_METADATA?.id
     && lease.sha === env.CONTAINER_RELEASE ? approval : undefined;

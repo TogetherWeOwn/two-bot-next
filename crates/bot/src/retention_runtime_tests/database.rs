@@ -181,8 +181,6 @@ async fn game_aggregate_expiry_counts_in_dry_run_and_deletes_in_execute() {
         .bind(AGGREGATE_GUILD).execute(pool).await.unwrap();
     sqlx::query("UPDATE game_activity_guild_aggregates SET updated_at = now() - make_interval(days => 100) WHERE guild_id = $1 AND game = 'Apex'")
         .bind(AGGREGATE_GUILD).execute(pool).await.unwrap();
-    // Dry run previews the same stale row execute will delete, and deletes
-    // nothing: both rows survive.
     let (result, logs) = tick(pool, mode_from_setting(None).unwrap().unwrap()).await;
     result.unwrap();
     let preview = expiry_line(&logs);
@@ -200,7 +198,6 @@ async fn game_aggregate_expiry_counts_in_dry_run_and_deletes_in_execute() {
     .await
     .unwrap();
     assert_eq!(kept, 2, "dry run deletes nothing");
-    // Execute deletes the stale row and keeps the fresh one.
     let (result, logs) = tick(pool, RetentionMode::Execute).await;
     result.unwrap();
     let swept = expiry_line(&logs);
@@ -322,7 +319,6 @@ async fn game_aggregate_expiry_denied_delete_identifies_guild_horizon_mode_and_c
     .await
     .unwrap();
     assert_eq!(kept, 1, "a denied delete removes nothing");
-    // Once the refusal is gone the same stale row sweeps on the next tick.
     sqlx::raw_sql("DROP TRIGGER aggregate_expiry_refuse ON game_activity_guild_aggregates; DROP FUNCTION aggregate_expiry_refuse();").execute(pool).await.unwrap();
     let (result, logs) = tick(pool, RetentionMode::Execute).await;
     result.unwrap();
@@ -422,7 +418,6 @@ async fn runtime_surfaces_deferred_overdue_and_completes_after_replay_fence_sett
             "unresolved fence must preserve pending work and no receipt"
         );
     }
-    // Resolve the synthetic replay fence, never bypass the erasure guard.
     sqlx::query("UPDATE internal_idempotency SET state = 'completed', response_code = 'no_effect', http_status = 502 WHERE guild_id = $1").bind(GUILD).execute(pool).await.unwrap();
     let (result, logs) = tick_with_cutover(pool, RetentionMode::Execute, cutover).await;
     result.unwrap();
@@ -486,10 +481,6 @@ async fn runtime_surfaces_failed_guild_purge_and_retries_the_queued_work() {
 
 #[tokio::test]
 async fn runtime_schema_gap_defers_deletions_and_guild_purges_and_retries_after_repair() {
-    // S1 schema guard stays fail-closed per request (no receipt while gapped)
-    // but no longer aborts the run: time-window deletes commit, the gapped
-    // request defers as a partial Ok with a distinct schema-gap counter, and
-    // every queued guild stays queued until the plan is repaired.
     let _serial = RUNTIME_LOCK.lock().await;
     let Some(db) = database().await else { return };
     let pool = db.pool();
@@ -580,8 +571,6 @@ async fn voice_heat_expiry_counts_in_dry_run_and_deletes_in_execute() {
     .execute(pool)
     .await
     .unwrap();
-    // Dry run previews the same stale row execute will delete, and deletes
-    // nothing: both rows survive.
     let (result, logs) = tick(pool, mode_from_setting(None).unwrap().unwrap()).await;
     result.unwrap();
     let preview = heat_event_line(&logs, "voice_heat_expiry");
@@ -591,14 +580,12 @@ async fn voice_heat_expiry_counts_in_dry_run_and_deletes_in_execute() {
         preview.contains("mode=DryRun") || preview.contains("mode=\"DryRun\""),
         "dry run must tag its preview: {preview}"
     );
-    // The game-aggregate sweep still emits its own event on the same tick.
     let _ = expiry_line(&logs);
     let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM voice_heat_hours")
         .fetch_one(pool)
         .await
         .unwrap();
     assert_eq!(kept, 2, "dry run deletes nothing");
-    // Execute deletes the stale row and keeps the fresh one.
     let (result, logs) = tick(pool, RetentionMode::Execute).await;
     result.unwrap();
     let swept = heat_event_line(&logs, "voice_heat_expiry");
@@ -624,8 +611,6 @@ async fn voice_heat_expiry_parks_without_table_access() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
     let role = format!("{}_heat", db.name());
-    // Emulate the current boundary in this disposable database: ordinary
-    // retention tables are accessible but the owner-only heat table is not.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE {role};
          GRANT USAGE ON SCHEMA public TO {role};
@@ -678,7 +663,6 @@ async fn voice_heat_expiry_failure_keeps_report_and_retries() {
         matches!(result, Err(ErrorClass::Database)),
         "a blocked voice-heat delete fails the tick as database, retryable"
     );
-    // The committed core report still emits exactly once, with distinct text.
     let report = report_line(&logs);
     assert!(report.starts_with("WARN "));
     field_str(report, "game_aggregate_expiry_failed", "false");
@@ -753,8 +737,6 @@ async fn game_aggregate_expiry_failure_still_expires_voice_heat_and_returns_err(
     .await
     .unwrap();
     assert_eq!(kept, 1, "the denied aggregate row remains for retry");
-    // If both independent deletes fail, the committed counters still belong
-    // to exactly one retention_run report; each sweep keeps its diagnostic.
     sqlx::query(
         "INSERT INTO voice_heat_hours (hour_start_utc, samples, occupancy_sum, last_observed_at)
          VALUES (now() - make_interval(days => 40), 12, 30, now() - make_interval(days => 40))",

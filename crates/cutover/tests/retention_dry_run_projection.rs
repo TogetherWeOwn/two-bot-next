@@ -51,8 +51,6 @@ async fn database() -> Option<TestDatabase> {
 async fn dry_run_guild_projection_agrees_with_execute_when_stages_overlap() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
-    // presence_probe: one expired (time-window stage) and one fresh
-    // (guild stage) for the queued guild.
     sqlx::query(
         "INSERT INTO presence_probe (guild_id, observed_at, approximate_presence_count, bot_floor)
          VALUES
@@ -63,9 +61,6 @@ async fn dry_run_guild_projection_agrees_with_execute_when_stages_overlap() {
     .execute(pool)
     .await
     .unwrap();
-    // events: expired voice rows for the deletion user and another member
-    // (voice stage), a fresh voice row for the deletion user (user stage),
-    // and a fresh non-voice row for the other member (guild stage).
     for (member, event_type, age_days, key) in [
         (MEMBER, "voice_session_started", 31, "proj-voice-old-user"),
         (
@@ -90,8 +85,6 @@ async fn dry_run_guild_projection_agrees_with_execute_when_stages_overlap() {
         .await
         .unwrap();
     }
-    // operational_audit_log: expired (audit stage), fresh for the deletion
-    // user (user stage), fresh for the other member (guild stage).
     for (member, entry, age_days) in [
         (OTHER_MEMBER, "proj-audit-old", 46),
         (MEMBER, "proj-audit-fresh-user", 1),
@@ -110,9 +103,6 @@ async fn dry_run_guild_projection_agrees_with_execute_when_stages_overlap() {
         .await
         .unwrap();
     }
-    // Member footprint for the deletion user, another member, and the
-    // guarded member. Only the deletion user's rows go in the user stage;
-    // the other two members' rows go in the guild stage.
     for member in [MEMBER, OTHER_MEMBER, GUARDED_MEMBER] {
         sqlx::query("INSERT INTO members (guild_id, member_id) VALUES ($1, $2)")
             .bind(GONE_GUILD)
@@ -130,12 +120,6 @@ async fn dry_run_guild_projection_agrees_with_execute_when_stages_overlap() {
         .await
         .unwrap();
     }
-    // Cascade children of parents the user stage deletes: the deletion
-    // user's voice room carries another member's block and grants (FK
-    // ON DELETE CASCADE), and their ticket carries a transcript whose
-    // copied opener is the other member. None of those child rows match
-    // the deletion user directly, but all are gone before the guild
-    // stage, so none may be projected as guild rows.
     sqlx::query(
         "INSERT INTO voice_rooms
            (guild_id, channel_id, creator_channel_id, owner_id, original_creator_id, name_seed, created_at)
@@ -185,9 +169,6 @@ async fn dry_run_guild_projection_agrees_with_execute_when_stages_overlap() {
     .execute(pool)
     .await
     .unwrap();
-    // In-flight fence: the guarded member's request defers, and the same
-    // fence defers the queued guild purge too, so their rows (and the fence
-    // itself) survive both stages with the guild kept queued.
     sqlx::query(
         "INSERT INTO internal_idempotency
            (caller_hash, key_hash, action, payload_hash, state, guild_id, actor_id, target_id)
@@ -208,13 +189,6 @@ async fn dry_run_guild_projection_agrees_with_execute_when_stages_overlap() {
 
     let dry = run_retention(pool, RetentionMode::DryRun).await.unwrap();
     let live = run_retention(pool, RetentionMode::Execute).await.unwrap();
-    // Execute ground truth: 1 expired presence row, 2 expired voice rows,
-    // 1 expired audit row. The guarded member's in-flight fence defers the
-    // queued guild purge, so the guild stage deletes nothing (0 rows) and
-    // reports one deferral; the deletion user's rows already went in
-    // earlier stages, including the room and ticket whose CASCADE children
-    // (another member's block/grants/transcript) therefore never reach the
-    // guild stage either.
     assert_eq!(
         (
             live.presence_raw_deleted,

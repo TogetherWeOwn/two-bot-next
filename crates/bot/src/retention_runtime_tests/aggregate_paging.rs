@@ -134,7 +134,6 @@ async fn aggregate_expiry_failing_early_guild_cannot_starve_later_guilds() {
         failing.bytes().all(|b| b.is_ascii_digit()),
         "fixture guild id is interpolated into DDL below"
     );
-    // SAFETY: only the digit-guarded fixture guild id interpolates.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION aggregate_paging_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN RAISE EXCEPTION 'synthetic aggregate delete refusal'; END $$; \
@@ -149,8 +148,6 @@ async fn aggregate_expiry_failing_early_guild_cannot_starve_later_guilds() {
     let execute = Passes::new(pool, RetentionMode::Execute);
     let mut later_cleared = false;
     for _ in 0..10 {
-        // A pass may surface the failure or report deferred work; what it
-        // may not do is leave later guilds unvisited forever.
         let _ = execute.pass().await;
         if stale_rows_in(pool, &later).await == 0 {
             later_cleared = true;

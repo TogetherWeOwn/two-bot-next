@@ -192,7 +192,6 @@ fn invalid_inputs_are_refused() {
         }),
         Err(PermissionPlanError::DuplicateSourceTarget)
     );
-    // Same id with different kinds is fine: the target is (id, kind).
     let mixed = [
         role(300, PERM_VIEW_CHANNEL, 0),
         member(300, PERM_CONNECT, 0),
@@ -203,8 +202,6 @@ fn invalid_inputs_are_refused() {
     })
     .is_ok());
 }
-
-// ---- Property tests: the security contract ----
 
 /// Grants the builder may add, per target: owner bits on the owner's member
 /// target only, required-role bits on the required role target only.
@@ -246,9 +243,6 @@ proptest! {
         everyone_seed in proptest::option::of((any::<u64>(), any::<u64>())),
         required_seed in proptest::option::of((any::<u64>(), any::<u64>())),
     ) {
-        // Unique ids keep (id, kind) duplicate-free by construction; the
-        // optional seeds collide with the owner/@everyone/required-role
-        // targets on purpose to exercise the merge path (deny still wins).
         let mut source: Vec<ChannelOverride> = raw
             .into_iter()
             .enumerate()
@@ -292,17 +286,12 @@ proptest! {
         prop_assert_eq!(&first, &second, "the builder is deterministic");
         let list = overrides(first);
 
-        // (c) No duplicate targets.
         let mut seen = std::collections::HashSet::new();
         for o in &list {
             prop_assert!(seen.insert((o.id, o.kind)), "duplicate target {o:?}");
             prop_assert!(o.id != 0, "zero id in output");
-            // No create-time overwrite can confer Manage Roles, even from a source.
             prop_assert_eq!(o.allow & PERM_MANAGE_ROLES, 0, "Manage Roles on {:?}", o);
-            // (b) Deny wins over allow on every output target.
             prop_assert_eq!(o.allow & o.deny, 0, "allow/deny overlap on {:?}", o);
-            // (a) No granted bit the source did not allow, except the
-            // documented grants on their own targets.
             let novel = o.allow & !source_allow_of(o.id, o.kind);
             let allowed_novel =
                 granted_bits(o.id, o.kind, OWNER, owner_extra, required);
@@ -314,7 +303,6 @@ proptest! {
             );
         }
 
-        // Owner entry always exists with the exact grant minus source denies.
         let owner_out = list
             .iter()
             .find(|o| o.id == OWNER && o.kind == OverrideKind::Member)
@@ -326,8 +314,6 @@ proptest! {
         let (src_allow, src_deny) =
             owner_source.map_or((0, 0), |o| (o.allow, o.deny));
         prop_assert_eq!(owner_out.allow, (src_allow | grant) & !src_deny & !PERM_MANAGE_ROLES);
-        // Newly added owner bits still never escalate; inherited Manage Roles
-        // is forbidden too, as checked for every output target above.
         let added = owner_out.allow & !src_allow;
         prop_assert_eq!(added & (PERM_MANAGE_ROLES | PERM_ADMINISTRATOR), 0);
 

@@ -45,10 +45,6 @@ async fn rest() -> MockRest {
     .await
 }
 
-// The socket stays bound for the whole call. No released-port race and no
-// credentials, real database, process environment, or external service involved.
-// Any SQL access opens a connection and is caught even if the handler hides the
-// error. A second fixture uses an already-closed pool to prove independence.
 async fn tripwire_pool() -> (sqlx::PgPool, tokio::net::TcpListener) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -216,7 +212,7 @@ async fn preview_works_with_an_already_closed_pool_and_unknown_bot_identity() {
 
 #[tokio::test]
 async fn preview_hostile_unicode_labels_are_safe_and_maximum_inputs_are_bounded() {
-    let title = "😀".repeat(50); // 100 UTF-16 units: the accepted title boundary.
+    let title = "😀".repeat(50);
     let roles = (0..20)
         .map(|n| format!("{n:032}:{}:99", "😀".repeat(40)))
         .collect::<Vec<_>>()
@@ -247,8 +243,6 @@ async fn preview_hostile_unicode_labels_are_safe_and_maximum_inputs_are_bounded(
 
 #[tokio::test]
 async fn preview_refuses_invalid_title_time_and_roles_without_store_dependency() {
-    // Each invalid input has an otherwise-valid command. Removing any shared
-    // validator must admit that case, rather than being masked by another error.
     let over_title = "😀".repeat(51);
     let over_label = "😀".repeat(41);
     let over_roles = (0..21)

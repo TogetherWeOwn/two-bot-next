@@ -69,7 +69,6 @@ async fn fk_children_of_plan_tables_are_covered_or_cascade() {
         uncovered.is_empty(),
         "FK children of plan tables must be in the plan or cascade: {uncovered:?}"
     );
-    // The two wedges from the review must be covered.
     for table in ["self_role_exchanges", "moderation_channel_executions"] {
         assert!(
             plan_tables.contains(table),
@@ -85,14 +84,12 @@ async fn fk_children_of_plan_tables_are_covered_or_cascade() {
 async fn guild_purge_deletes_fk_children_but_keeps_operator_fence() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
-    // One member row so the purge has something to delete.
     sqlx::query("INSERT INTO members (guild_id, member_id) VALUES ($1, $2)")
         .bind(GONE_GUILD)
         .bind(MEMBER)
         .execute(pool)
         .await
         .unwrap();
-    // Self-role audit + exchange child for the same guild.
     sqlx::query(
         "INSERT INTO self_role_audit
            (event_id, guild_id, panel_id, member_id, source_id, source, operation, outcome,
@@ -111,7 +108,6 @@ async fn guild_purge_deletes_fk_children_but_keeps_operator_fence() {
     .execute(pool)
     .await
     .unwrap();
-    // Ordinary idempotency parent + execution child (both must go).
     sqlx::query(
         "INSERT INTO moderation_idempotency
            (guild_id, idempotency_key, action, request_hash, state, claimed_at, result_json)
@@ -129,7 +125,6 @@ async fn guild_purge_deletes_fk_children_but_keeps_operator_fence() {
     .execute(pool)
     .await
     .unwrap();
-    // Operator-released fence parent + child (both must survive).
     sqlx::query(
         "INSERT INTO moderation_idempotency
            (guild_id, idempotency_key, action, request_hash, state, outcome, claimed_at, result_json)
@@ -222,7 +217,6 @@ async fn refused_deletion_is_deferred_and_overdue() {
         .execute(pool)
         .await
         .unwrap();
-    // In-flight fence so the guard refuses.
     sqlx::query(
         "INSERT INTO internal_idempotency
            (caller_hash, key_hash, action, payload_hash, state, guild_id, actor_id, target_id)
@@ -236,7 +230,6 @@ async fn refused_deletion_is_deferred_and_overdue() {
     let request_id = request_user_deletion(pool, OTHER_GUILD, MEMBER)
         .await
         .unwrap();
-    // Backdate the request past the 72h SLA.
     sqlx::query(
         "UPDATE retention_deletion_requests SET requested_at = now() - make_interval(hours => 73) WHERE request_id = $1",
     )
@@ -299,11 +292,6 @@ async fn failing_guild_purge_is_counted_and_stays_queued() {
         .execute(pool)
         .await
         .unwrap();
-    // Wedge: a NO ACTION foreign key onto the departed guild's member row so
-    // the purge's member delete fails with 23503. The wedge table is outside
-    // the erasure plan, so the purge never deletes the blocking row itself.
-    // The column is not named `member_id`: an uncovered identity column is a
-    // schema gap, which would defer the purge before the FK can fail.
     sqlx::query(
         "CREATE TABLE retention_purge_wedge (
            id SERIAL PRIMARY KEY,
@@ -379,7 +367,6 @@ async fn failing_guild_purge_is_counted_and_stays_queued() {
 async fn schema_gap_defers_request_without_rolling_back_time_window() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
-    // One 31-day presence row: the time-window work that must commit.
     sqlx::query(
         "INSERT INTO presence_probe (guild_id, observed_at, approximate_presence_count, bot_floor)
          VALUES ($1, to_char(now() - interval '31 days', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), 10, NULL)",
@@ -397,8 +384,6 @@ async fn schema_gap_defers_request_without_rolling_back_time_window() {
     let request_id = request_user_deletion(pool, OTHER_GUILD, MEMBER)
         .await
         .unwrap();
-    // A queued departed guild: its purge must defer while the gap exists,
-    // or the queue row would dequeue work the incomplete plan never deleted.
     sqlx::query("INSERT INTO members (guild_id, member_id) VALUES ($1, $2)")
         .bind(GONE_GUILD)
         .bind(MEMBER)
@@ -406,8 +391,6 @@ async fn schema_gap_defers_request_without_rolling_back_time_window() {
         .await
         .unwrap();
     assert!(handle_guild_delete(pool, GONE_GUILD, None).await.unwrap());
-    // Uncovered identity column outside the erasure plan: `owner_id` trips
-    // the naming tripwire, so `schema_gaps` is nonempty for this run only.
     sqlx::query(
         "CREATE TABLE retention_schema_gap_probe (guild_id TEXT NOT NULL, owner_id TEXT NOT NULL)",
     )
@@ -497,7 +480,6 @@ async fn schema_gap_defers_request_without_rolling_back_time_window() {
         "the queued guild's rows must survive while gapped"
     );
 
-    // Removing the gap unblocks the same request and guild on the next run.
     sqlx::query("DROP TABLE retention_schema_gap_probe")
         .execute(pool)
         .await

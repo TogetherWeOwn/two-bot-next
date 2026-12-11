@@ -168,8 +168,6 @@ pub(crate) async fn tick(
     match (schedule_error, reminder_error) {
         (None, None) => Ok(()),
         (Some(error), None) | (None, Some(error)) => Err(error),
-        // Deterministic precedence: the schedule phase ran first. Both store
-        // failures map to the existing Database class today.
         (Some(schedule), Some(_)) => Err(schedule),
     }
 }
@@ -265,8 +263,6 @@ async fn remind_event_attendees(
         } else {
             ("failed", Some("invalid_or_oversized_reminder"))
         };
-        // Only the result is appended; the attempt fact remains immutable.
-        // No attendee ids, names or rendered content enter diagnostics/audits.
         let input = ScheduledAuditInput {
             guild_id: guild.to_owned(),
             actor_id: None,
@@ -298,11 +294,6 @@ fn event_reminder_content(
     {
         return None;
     }
-    // Do not split into a burst or truncate halfway through an attendee list:
-    // an oversized but otherwise valid reminder falls back to one bounded,
-    // mention-free notice instead of silence. Size the full rendering with the
-    // untruncated name: a huge name forces the fallback path even when a
-    // truncated name plus the roster would fit.
     if event.attendees.len() <= MAX_RSVPS_PER_EVENT as usize {
         let neutral = neutralize_scheduled_body(&event.name);
         let attendees = event
@@ -334,9 +325,6 @@ fn event_reminder_fallback(
 ) -> Option<String> {
     use two_bot_core::message_safety::{text_len, truncate, CONTENT_LIMIT};
 
-    // Break literal "<@" after mention neutralization so a hostile name cannot
-    // smuggle a mention-shaped ping into the mention-free fallback. The framing
-    // itself carries no mentions and no attendee ids.
     let name = neutralize_scheduled_body(&event.name).replace("<@", "<\u{200b}@");
     let count = event.attendee_count;
     let attendees = if count == 1 {
@@ -351,8 +339,6 @@ fn event_reminder_fallback(
     );
     let budget = CONTENT_LIMIT.saturating_sub(text_len(head) + text_len(&tail));
     if budget == 0 {
-        // Only pathological framing (an unbounded stored start time) lands
-        // here; fail closed rather than emit an unbounded notice.
         return None;
     }
     let content = format!("{head}{}{tail}", truncate(&name, budget));
@@ -371,8 +357,6 @@ struct Occurrence<'a> {
 impl Occurrence<'_> {
     async fn run(&self, audit_failed: &mut bool) -> Result<Step, ErrorClass> {
         if self.row.delivery_uncertain {
-            // A reclaimed nonce is not permission to POST beyond Discord's
-            // short deduplication window. No history/absence heuristic is used.
             self.warn_uncertain();
             self.audit(
                 &OccurrenceOutcome::DeliveryUncertain,
@@ -406,8 +390,6 @@ impl Occurrence<'_> {
                 return Err(database(error));
             }
         }
-        // Defuse legacy bodies, preserve benign text and the closed mention
-        // policy, and truncate surrogate-safely after neutralization.
         let content = two_bot_core::message_safety::truncate(
             &neutralize_scheduled_body(&self.row.body),
             two_bot_core::message_safety::CONTENT_LIMIT,
@@ -461,12 +443,6 @@ impl Occurrence<'_> {
                 Ok(Step::Next)
             }
             Ok(None) => {
-                // The definition changed or was cancelled while Discord was
-                // posting: remove the orphan rather than let it survive. A
-                // refused or timed-out delete is surfaced in the audit reason
-                // (and a structured warning) instead of reported as a clean
-                // cleanup; the orphan is left alone, never retried here or
-                // re-posted.
                 let cleanup_reason = match &message_id {
                     Some(message_id) => match self.delete(message_id).await {
                         Ok(()) => None,
@@ -493,10 +469,6 @@ impl Occurrence<'_> {
                     Some(message_id) => self.delete(message_id).await.is_ok(),
                     None => false,
                 };
-                // Only confirmed cleanup disarms the occurrence. Otherwise
-                // preserve both identity and the pre-wire fence, including if
-                // this retry write fails. Always attempt the audit even when
-                // storage fails or a changed generation rejects the write.
                 if !cleaned {
                     self.warn_uncertain();
                 }
@@ -568,10 +540,6 @@ impl Occurrence<'_> {
             if retained {
                 self.audit(&outcome, Some(reason), audit_failed).await;
             } else {
-                // The claim went stale (the definition was replaced or
-                // cancelled while the retryable post was in flight): the
-                // re-queue lands nowhere, so audit the stale completion with
-                // the failure reason instead of vanishing silently.
                 self.audit(
                     &OccurrenceOutcome::StaleCompletion,
                     Some(reason),
@@ -581,9 +549,6 @@ impl Occurrence<'_> {
             }
             return Ok(Step::Next);
         }
-        // A permanent refusal runs the occurrence without a message so a
-        // dead row cannot wedge the queue: one-shots disable, recurring
-        // rows advance.
         let completed = match complete_run(
             self.pool,
             &self.row.guild_id,
@@ -614,10 +579,6 @@ impl Occurrence<'_> {
             )
             .await;
         } else {
-            // The claim went stale (the definition was replaced or cancelled
-            // while Discord refused the post): the completion lands nowhere,
-            // so audit the stale completion with the refusal reason instead
-            // of vanishing silently.
             self.audit(
                 &OccurrenceOutcome::StaleCompletion,
                 Some(reason),
@@ -677,8 +638,6 @@ fn failure_status(error: &DiscordError) -> Option<u16> {
     match error {
         DiscordError::Rejected(_) => Some(400),
         DiscordError::RateLimited => Some(429),
-        // A local guard refusal never reached the wire and clears with time
-        // (breaker closes, global pause ends), so it re-queues like a timeout.
         DiscordError::Timeout | DiscordError::Unavailable(_) | DiscordError::Guard(_) => None,
     }
 }
@@ -740,8 +699,6 @@ mod event_reminder_review_regressions {
         .execute(db.pool())
         .await
         .expect("seed due event");
-        // Bypass RSVP admission to exercise overflow, as legacy/direct rows can.
-        // Only the first 1,500 rows qualify; declined/foreign rows must not count.
         sqlx::query(
             "INSERT INTO event_rsvps (guild_id, event_id, user_id, status, responded_at)
              SELECT $1, $2, (1546451670500600000::bigint + n)::text,
@@ -844,7 +801,6 @@ mod event_reminder_review_regressions {
             attendees: vec!["1546451670500642666".to_owned()],
             attendee_count: 1,
         };
-        // Inspect the renderer itself: the executor cannot mask a regression.
         let content = event_reminder_content(GUILD, &event).expect("huge name falls back");
         assert!(content.contains("1 attendee"));
         assert!(content.contains(&format!("https://discord.com/events/{GUILD}/{EVENT}")));

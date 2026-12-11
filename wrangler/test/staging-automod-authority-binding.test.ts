@@ -29,7 +29,6 @@ const failed = { verdict: "failed", start: false, recover: false };
 
 async function fixture(t: TestContext) {
   t.mock.timers.enable({ apis: ["Date"], now: now() });
-  // Keep the deadlines pending so only the caller can cancel a read.
   t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
   const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected network request"); });
   const readControlBearer = t.mock.fn(() => controlBearer);
@@ -78,7 +77,6 @@ test("caller cancellation while approvals are pending blocks the bound Worker tr
 test("caller cancellation racing a valid approval blocks the bound Worker transport", async t => {
   const { caller, reads, run, assertTransport } = await fixture(t);
 
-  // Fulfillment queues first, before the caller aborts in the same turn.
   reads.start.resolve(approvals.start);
   caller.abort();
   reads.recover.resolve(approvals.recover);

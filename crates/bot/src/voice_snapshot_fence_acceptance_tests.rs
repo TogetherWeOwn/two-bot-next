@@ -79,8 +79,6 @@ fn parts() -> (LiveGuild, Store, Http, Trace) {
 
 async fn loaded(live: LiveGuild, store: Store, http: Http) -> Worker {
     let worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // Some scenarios assert immediate lifecycle steps; see the private
-    // runtime fixture of the same name.
     worker.live.set_empty_grace(Duration::ZERO);
     worker
 }
@@ -295,16 +293,12 @@ async fn approved_room() -> (Worker, Trace) {
     (worker, trace)
 }
 
-// --- controls: valid flows keep working ---------------------------------
-
 #[tokio::test]
 async fn fence_control_private_then_public_round_trip() {
     let (live, store, http, trace) = parts();
     let mut worker = loaded(live, store, http).await;
     worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
     drain(&mut worker).await;
-    // Bot-member grant first, then @everyone — the order that can never
-    // strand the bot between the two writes.
     let writes = written(&worker);
     assert_eq!(writes[0].1.id.get(), BOT);
     assert_eq!(writes[1].1.id.get(), GUILD);
@@ -335,7 +329,6 @@ async fn fence_control_vote_deny_between_click_and_dispatch_blocks_the_grant() {
     let (mut worker, _trace) = private_room().await;
     let request = pending_request(&mut worker).await;
     press_approve(&mut worker, request);
-    // A passed vote denies the member Connect before the queue runs.
     gateway_replace_entry(
         &worker.live.clone(),
         member_overwrite(OUTSIDER, Permissions::empty(), Permissions::CONNECT),
@@ -347,8 +340,6 @@ async fn fence_control_vote_deny_between_click_and_dispatch_blocks_the_grant() {
     assert!(denied.deny.contains(Permissions::CONNECT));
     assert!(!denied.allow.contains(Permissions::CONNECT));
 }
-
-// --- the fence: newer gateway state wins ---------------------------------
 
 #[tokio::test]
 async fn fence_private_everyone_step_never_loses_bits_landed_during_the_bot_write() {
@@ -369,8 +360,6 @@ async fn fence_private_everyone_step_never_loses_bits_landed_during_the_bot_writ
     let mut worker = loaded(live, store, http).await;
     worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
     drain(&mut worker).await;
-    // The @everyone value was planned before the admin's edit landed:
-    // sending it (or projecting it) would erase the newer bits.
     let everyone = everyone_entry(&worker);
     assert!(everyone.allow.contains(Permissions::VIEW_CHANNEL));
     assert!(everyone.deny.contains(Permissions::SPEAK));
@@ -386,9 +375,6 @@ async fn fence_private_everyone_step_never_loses_bits_landed_during_the_bot_writ
 async fn fence_private_with_unknown_overwrite_evidence_writes_nothing() {
     let (live, store, http, trace) = parts();
     let mut worker = loaded(live, store, http).await;
-    // The gateway has not supplied this channel's overwrites: planning a
-    // whole-entry replacement from an assumed-empty entry could erase
-    // bits Discord actually holds.
     gateway_set_overwrites(&worker.live.clone(), None);
     worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
     drain(&mut worker).await;
@@ -422,8 +408,6 @@ async fn fence_revoke_delete_never_forgets_a_newer_member_entry() {
     drain(&mut worker).await;
     assert_eq!(stored_grants(&worker), [OUTSIDER]);
     clear_observations(&worker, &trace);
-    // The grant is Connect-only, so the revoke takes the DELETE path; an
-    // admin re-creates the member's entry while it is in flight.
     armed.store(true, Ordering::SeqCst);
     worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public);
     drain(&mut worker).await;

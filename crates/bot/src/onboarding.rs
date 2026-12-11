@@ -434,8 +434,6 @@ impl OnboardingRuntime {
             .and_then(|member| member.user.as_ref())
             .is_some_and(|user| !user.bot)
             && (if owns_welcome_preview(&interaction) {
-                // Refusals belong here too: defer before private authorization
-                // guidance, but never read settings for a non-admin.
                 !matches!(
                     route_interaction(&router, &interaction, None),
                     RoutedInteraction::Slash {
@@ -519,7 +517,6 @@ impl OnboardingRuntime {
                 )
                 .await;
         }
-        // A no-effect game preview never claims uncertain applied changes.
         if matches!(
             interaction.data.as_ref(),
             Some(InteractionData::MessageComponent(data))
@@ -555,8 +552,6 @@ impl OnboardingRuntime {
             return self.reply(interaction, "This menu is a preview, not a delivery. No selection was applied. Use the newcomer menu for real selections.").await;
         }
         let occurred_at = two_bot_core::funnel::format_iso_millis(now_ms);
-        // Configuration/settings failures are inside the post-defer boundary.
-        // A successful error edit is terminal, with no role or success writes.
         let config = match self.config().await {
             Ok(config) => config,
             Err(error) => {
@@ -597,8 +592,6 @@ impl OnboardingRuntime {
                 trigger,
                 roles: _,
             } => {
-                // Captured eligibility is a ceiling. welcome re-reads the member
-                // and may only narrow it; an ineligible capture performs no read.
                 if guild_id != config.guild_id
                     || !welcome_trigger(trigger)
                     || decide_prompt(bot, pending, false) != PromptDecision::Prompt
@@ -618,12 +611,6 @@ impl OnboardingRuntime {
                 if guild_id != config.guild_id || bot {
                     return Ok(());
                 }
-                // Release the prompt guard first, whatever the goodbye-post
-                // settings: a rejoin is welcomed again in every mode, since
-                // welcomes post in all of them. The DELETE is idempotent, so
-                // a failed clear retries before anything is public and a
-                // failed post below retries with nothing to undo. The next
-                // welcome re-runs the full suppression gate.
                 if let Some(member_id) = member_id {
                     clear_onboarding_prompt(
                         &self.pool,
@@ -730,9 +717,6 @@ impl OnboardingRuntime {
         else {
             return Ok(());
         };
-        // Fresh membership before the prompt lock. Proven absence, a pending
-        // member, or a bot skips with no marker. Unreadable evidence fails
-        // before begin_prompt so the durable job stays retryable.
         let FreshRecipient::Eligible { roles } =
             self.current_recipient(config.guild_id, member_id).await?
         else {
@@ -845,20 +829,13 @@ impl OnboardingRuntime {
         if user.bot {
             return Ok(());
         }
-        // Preview is a separate no-effect route on the same handler: it
-        // re-reads current roles/catalog, never writes, and never shares the
-        // apply error boundary (no retract, no "may already have changed").
         if custom_id == GAME_PREVIEW_SELECT_ID {
             let keys: Vec<_> = values.iter().map(String::as_str).collect();
             return self
                 .preview_game_selection(config, interaction, &keys, user.id.get())
                 .await;
         }
-        // The caller has confirmed ingress defer and committed the delivery
-        // receipt. Never issue a second initial callback from a feature worker.
         let keys: Vec<_> = values.iter().map(String::as_str).collect();
-        // Keep the error boundary outside the processing timeout: cancellation
-        // drops uncommitted success rows before we try to finish the defer.
         let result = tokio::time::timeout(
             Duration::from_secs(20),
             self.process_selection(config, interaction, handler, &keys, user.id.get(), at),
@@ -871,10 +848,6 @@ impl OnboardingRuntime {
                 ?handler,
                 "onboarding picker failed; attempting deferred error reply"
             );
-            // The success rows commit before the reply, so a reply that never
-            // reached the member (or a timeout past the commit) must not leave
-            // them counted for a selection the member is told failed. Keys
-            // are per submission, so this is a no-op when nothing committed.
             if let Err(retract) = retract_picker_rows(
                 &self.pool,
                 &config.guild_id.to_string(),
@@ -895,8 +868,6 @@ impl OnboardingRuntime {
             } else {
                 "I couldn't finish routing your session selection. Please open the menu and try again."
             };
-            // A delivered failure reply is terminal, not a reason to replay a
-            // member's command. Only failure to finish the defer stays retryable.
             return self.reply(interaction, content).await;
         }
         if is_start_control(interaction) && matches!(result, Ok(true)) {
@@ -959,10 +930,6 @@ impl OnboardingRuntime {
                 )
                 .await;
         };
-        // Mirror the component gates: the games menu lives where the game
-        // picker is live (legacy/anchor), the session menu where the session
-        // picker is live (session mode). The router cannot see the kind
-        // option, so this check runs here, after the defer.
         let live = match kind {
             PickerKind::Games => game_picker_allowed(config.gates.mode),
             PickerKind::Session => config.gates.mode == OnboardingMode::Session,
@@ -981,11 +948,6 @@ impl OnboardingRuntime {
                 )
                 .await;
         }
-        // Games defaults reflect the member's current roles, so every open
-        // re-reads them — a stale snapshot from an earlier open must not
-        // leak into a later one. A failed lookup guides privately instead
-        // of failing the job: the defer is already confirmed, so the member
-        // is owed exactly one finished edit, not a retried job.
         let member_roles: Vec<String> = match (from_start, kind) {
             (true, _) => match self.start_member_roles(user.id.get()).await {
                 Ok(roles) => roles,
@@ -1085,10 +1047,6 @@ impl OnboardingRuntime {
                 )
                 .await
                 .map_err(|_| RuntimeError::Store)?;
-                // Commit before replying: the reply describes committed state,
-                // so a commit failure yields the failure path, never a false
-                // routed claim. A reply that then fails is retracted in
-                // `interaction`.
                 transaction
                     .commit()
                     .await
@@ -1097,8 +1055,6 @@ impl OnboardingRuntime {
             self.reply(interaction, &outcome.reply).await?;
             return Ok(outcome.record_routed);
         }
-        // Serialize whole-answer role writes across processes, not just individual
-        // REST calls: the current role set is fetched only after taking the lock.
         let mut lock = self.pool.begin().await.map_err(|_| RuntimeError::Store)?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("{guild}:{member}:game_picker"))
@@ -1199,8 +1155,6 @@ impl OnboardingRuntime {
             .iter()
             .map(|destination| destination.key.clone())
             .collect();
-        // The frozen domain assumes the hub is public. Do not link it if a live
-        // overwrite has made it unavailable; keep successful role selection honest.
         plan.destinations.retain(|destination| {
             destination
                 .channel_id
@@ -1213,16 +1167,10 @@ impl OnboardingRuntime {
             .iter()
             .filter(|destination| destination.degraded)
             .count();
-        // One reply builder for every outcome: with no reachable room it says
-        // the roles were saved and names each pick that has no channel, as the
-        // legacy picker does (docs/onboarding-port.md, runtime contract 5).
         let reply = game_picker_reply(&plan, config.guild_id);
         record_game_selection_in_transaction(&mut lock, &guild, &member, &selected, &plan, at)
             .await
             .map_err(|_| RuntimeError::Store)?;
-        // Commit before replying: the reply describes committed state, so a
-        // commit failure yields the failure path, never a false saved claim.
-        // A reply that then fails is retracted in `interaction`.
         lock.commit().await.map_err(|_| RuntimeError::Store)?;
         self.reply(interaction, &reply).await?;
         Ok(true)
@@ -1245,11 +1193,9 @@ impl OnboardingRuntime {
         keys: &[&str],
         member_id: u64,
     ) -> Result<(), RuntimeError> {
-        // Forged UI bypass: the menu caps at the full catalog, Discord at 25.
         if keys.len() > GAME_PICKS.len() {
             return self.reply(interaction, PREVIEW_TOO_MANY_REPLY).await;
         }
-        // Deduplicate: normal policy counts each grant once, never twice.
         let mut seen = HashSet::new();
         let mut proposed: Vec<&str> = Vec::with_capacity(keys.len());
         for key in keys {
@@ -1257,15 +1203,12 @@ impl OnboardingRuntime {
                 proposed.push(*key);
             }
         }
-        // Only stable current game keys. Empty is a deliberate clear preview;
-        // unknown, platform, raw-role or forged input is guidance, never a diff.
         if proposed
             .iter()
             .any(|key| !GAME_PICKS.iter().any(|pick| pick.key == *key))
         {
             return self.reply(interaction, PREVIEW_UNKNOWN_REPLY).await;
         }
-        // Fresh member roles; unreadable evidence is unavailable, never empty.
         let held: Vec<String> =
             match MemberAccess::load(&self.executor, config.guild_id, member_id).await {
                 Ok(Some(access)) => access.role_ids,
@@ -1274,7 +1217,6 @@ impl OnboardingRuntime {
                 }
             };
         let held_refs: Vec<&str> = held.iter().map(String::as_str).collect();
-        // Fresh catalog for existence and manageability.
         let roles_value = match self
             .executor
             .get_json_checked(&format!("/guilds/{}/roles", config.guild_id))
@@ -1299,7 +1241,6 @@ impl OnboardingRuntime {
             };
             catalog.insert(id, (managed, position));
         }
-        // Proposed roles must still exist.
         let proposed_roles: Vec<&str> = proposed
             .iter()
             .filter_map(|key| {
@@ -1315,7 +1256,6 @@ impl OnboardingRuntime {
         {
             return self.reply(interaction, PREVIEW_CATALOG_CHANGED_REPLY).await;
         }
-        // Pure policy for removals; additions by set difference.
         let Some(outcome) = adjudicate_game_select(
             config.gates.mode,
             &proposed,
@@ -1348,7 +1288,6 @@ impl OnboardingRuntime {
             .copied()
             .filter(|role| selected_set.contains(role))
             .collect();
-        // Stable catalog order for every list.
         let order = |role: &str| {
             GAME_PICKS
                 .iter()
@@ -1358,8 +1297,6 @@ impl OnboardingRuntime {
         additions.sort_by_key(|role| order(role));
         removals.sort_by_key(|role| order(role));
         unchanged.sort_by_key(|role| order(role));
-        // Manageability: adding and removing both need Manage Roles (or
-        // Administrator) plus an unmanaged target below the bot.
         let bot = match MemberAccess::load(&self.executor, config.guild_id, self.bot_id).await {
             Ok(Some(access)) => access,
             Ok(None) | Err(_) => {
@@ -1642,14 +1579,12 @@ mod tests {
     /// reports refusal (the caller logs the key, never the value).
     #[test]
     fn legacy_stored_dry_run_keeps_deployment_value() {
-        // No stored row: deployment untouched, nothing to report.
         let mut vars = HashMap::from([("TWO_ONBOARDING_DRY_RUN".to_owned(), "0".to_owned())]);
         assert!(!apply_stored_dry_run(&mut vars, None));
         assert_eq!(
             vars.get("TWO_ONBOARDING_DRY_RUN").map(String::as_str),
             Some("0")
         );
-        // Exact "0"/"1" still override, either direction.
         let mut vars = HashMap::from([("TWO_ONBOARDING_DRY_RUN".to_owned(), "0".to_owned())]);
         assert!(!apply_stored_dry_run(&mut vars, Some("1")));
         assert_eq!(
@@ -1662,9 +1597,6 @@ mod tests {
             vars.get("TWO_ONBOARDING_DRY_RUN").map(String::as_str),
             Some("0")
         );
-        // Legacy renderings the old writer accepted and ran live ("true",
-        // "false", "on", ...) keep deployment and report refusal, so the
-        // worker keeps running instead of poisoning its job row into `failed`.
         for raw in ["true", "false", "yes", "on", "TRUE", "", "01", " 1", "2"] {
             let mut vars = HashMap::from([("TWO_ONBOARDING_DRY_RUN".to_owned(), "0".to_owned())]);
             assert!(

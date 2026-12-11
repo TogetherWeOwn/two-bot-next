@@ -16,17 +16,11 @@ use super::*;
 
 mod recipient_recovery_acceptance;
 
-// CI already creates this bootstrap in the runtime lane. Other lanes/local
-// callers can supply their guarded two_bot_test_* bootstrap explicitly. There
-// is no connection retry with another URL or credential after setup failure.
 const CI_BOOTSTRAP: &str = "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci";
 const RECIPIENT_PATH: &str = "/api/v10/guilds/2222/members/77";
 const PROMPT_PATH: &str = "/api/v10/channels/12/messages";
 const SLOW_RESPONSE: Duration = Duration::from_secs(60);
 
-// The existing CI onboarding step runs in parallel. Full-migration disposable
-// databases are larger than its older schema fixtures: serialize this suite's
-// owned databases, rather than filling the service's bounded tmpfs.
 static DATABASE_FENCE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Case {

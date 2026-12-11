@@ -26,7 +26,6 @@ use two_bot_core::voice_config::{
     VoiceConfiguration,
 };
 
-// Synthetic IDs only. Same complete version-1 example as the codec tests.
 fn fixture() -> (VoiceConfiguration, GuildInventory) {
     let config = serde_json::from_value(json!({
         "version": 1,
@@ -106,7 +105,6 @@ fn import_value(
 fn unknown_fields_are_rejected_at_template_settings_and_creator_boundaries() {
     let (config, inventory) = fixture();
     let original = serde_json::to_value(&config).unwrap();
-    // (name, JSON pointer to the map, unknown key)
     let rows: Vec<(&str, &str, &str)> = vec![
         ("creator-channel map", "/creators/0", "unrecognized"),
         ("first template map", "/templates/0", "unrecognized"),
@@ -139,6 +137,5 @@ fn unknown_fields_are_rejected_at_template_settings_and_creator_boundaries() {
             "{name}: error echoes uploaded text"
         );
     }
-    // Nothing partially applied: a valid import still succeeds afterwards.
     assert_eq!(import_value(&original, &inventory).unwrap(), config);
 }

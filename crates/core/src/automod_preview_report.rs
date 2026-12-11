@@ -1,5 +1,5 @@
 //! Verdict reply templates plus content-free audit/metric builders for
-//! `/automod-preview` (docs/automod-preview-spec.md §§3.2, 6; slice 3b).
+//! `/automod-preview`.
 //!
 //! Pure core: no I/O, no clock, no config read. Every builder takes enums
 //! (and a pre-rendered UTC timestamp) so the reply and audit row cannot

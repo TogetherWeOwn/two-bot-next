@@ -134,8 +134,6 @@ async fn pending_receipt_preflight_classifies_without_persisting_the_inverse() {
                 assert_recovery(run_recovery(&live_url, &copy_url, &wrong), "investigate");
                 assert_eq!(history_state(live.pool()).await, before);
             }
-            // A different day can diverge even when the inverse removes
-            // exactly the counts in the receipt.
             sqlx::query(
                 "INSERT INTO backfill_metadata_daily_counts VALUES ($1, '20', $2, 1, now())",
             )
@@ -148,7 +146,6 @@ async fn pending_receipt_preflight_classifies_without_persisting_the_inverse() {
             assert_recovery(run_recovery(&live_url, &copy_url, &receipt), "investigate");
             assert_eq!(history_state(live.pool()).await, diverged);
 
-            // A baseline cursor and daily image alone cannot rule out remnants.
             sqlx::raw_sql(
                 "DELETE FROM backfill_cursors; DELETE FROM backfill_metadata_daily_counts",
             )
@@ -407,7 +404,6 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
         .execute(pool)
         .await
         .unwrap();
-    // A gateway delivery for the same message wins first.
     sqlx::query("INSERT INTO event_store (event_type, guild_id, channel_id, message_id, user_id, event_time, dedup_key)
                  VALUES ('MESSAGE_CREATE', $3, '20', $1, '41', $2, 'activity:message:' || $3 || ':20:' || $1)")
         .bind(page[6].id.to_string()).bind(fresh).bind(&guild).execute(pool).await.unwrap();
@@ -448,7 +444,6 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
         message(old, 4, Some(40)),
         message(now - Duration::days(366), 1, Some(40)),
     ];
-    // Force an overflow in the derived write and verify that the cursor rolls back.
     sqlx::query(
         "UPDATE backfill_metadata_daily_counts SET message_count = 9223372036854775807 WHERE day = $1",
     )

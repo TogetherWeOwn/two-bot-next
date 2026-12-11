@@ -19,7 +19,6 @@ impl From<&[u8]> for Bytes {
 
 impl Bytes {
     fn with_unreadable_picture(mut self) -> Self {
-        // The synthetic fixtures have STREAMINFO first, then more metadata.
         let mut picture = [0; 132];
         picture[..4].copy_from_slice(&[6, 0, 0, 128]);
         self.data.splice(42..42, picture);
@@ -28,8 +27,6 @@ impl Bytes {
     }
 
     fn with_comments(mut self, blocks: &[Vec<u8>]) -> Self {
-        // STREAMINFO ends at 42. The streaminfo-depth and short tone fixtures
-        // then have a single 40-byte Vorbis comment block before the audio.
         assert_eq!(&self.data[42..46], &[0x84, 0, 0, 40]);
         let mut metadata = Vec::new();
         for (index, block) in blocks.iter().enumerate() {
@@ -156,7 +153,7 @@ fn applies_validated_volume_and_replay_gain() {
 
 fn comments(tags: &[&[u8]]) -> Vec<u8> {
     let mut block = Vec::new();
-    block.extend(0_u32.to_le_bytes()); // Empty vendor string.
+    block.extend(0_u32.to_le_bytes());
     block.extend((tags.len() as u32).to_le_bytes());
     for tag in tags {
         block.extend((tag.len() as u32).to_le_bytes());

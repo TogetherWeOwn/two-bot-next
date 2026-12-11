@@ -504,10 +504,6 @@ mod tests {
 
     #[test]
     fn opted_out_members_leave_no_session_and_no_voice_behind() {
-        // Member 7 opts out after playing Apex for 30 minutes fully in voice;
-        // member 8 keeps a 10-minute session with no voice. The persisted
-        // aggregates must be member 8's alone: one session, 10 minutes play,
-        // zero in-voice.
         let deltas = vec![
             playing_delta("user-7", T0, "Apex"),
             playing_delta("user-8", T0, "Apex"),
@@ -545,9 +541,6 @@ mod tests {
         use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
         let options: PgConnectOptions = url.parse()?;
-        // No DATABASE_URL or inherited credentials: tests accept only the
-        // approved agent container or the ephemeral Postgres service in
-        // GitHub Actions (see the `agent-testdb` service).
         let host = options.get_host();
         assert!(
             host == "agent-testdb"
@@ -560,8 +553,6 @@ mod tests {
             "agent_test",
             "test-container-only user"
         );
-        // No shared fixed-name fixtures: each invocation owns its schema,
-        // including concurrent invocations of the same test in other processes.
         static NEXT_SCHEMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -577,7 +568,6 @@ mod tests {
             .max_connections(1)
             .connect_with(options.clone())
             .await?;
-        // SAFETY: only the guarded identifier interpolates; values bind.
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
@@ -586,7 +576,6 @@ mod tests {
             .max_connections(3)
             .connect_with(options.options([("search_path", schema.as_str())]))
             .await?;
-        // The aggregates table plus the opt-out control plane it gates on.
         sqlx::raw_sql(include_str!(
             "../../cutover/migrations/0433_privacy_opt_out.sql"
         ))
@@ -612,7 +601,6 @@ mod tests {
 
     async fn drop_schema(pool: &Pool<Postgres>, schema: &str) {
         assert!(is_test_schema_name(schema));
-        // SAFETY: guarded by `is_test_schema_name` (see `test_pool`).
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(pool)
             .await
@@ -645,14 +633,12 @@ mod tests {
             eprintln!("skipping game_activity_store test: TWO_TEST_DATABASE_URL not set");
             return;
         };
-        // Empty input writes nothing.
         assert_eq!(
             upsert_guild_aggregates(&pool, &[])
                 .await
                 .expect("empty write"),
             0
         );
-        // First flush: one titled row plus one untitled row.
         assert_eq!(
             upsert_guild_aggregates(
                 &pool,
@@ -665,7 +651,6 @@ mod tests {
             .expect("first flush"),
             2
         );
-        // Second flush adds onto the same keys; another guild stays isolated.
         assert_eq!(
             upsert_guild_aggregates(
                 &pool,
@@ -682,15 +667,12 @@ mod tests {
             .await
             .expect("read back");
         assert_eq!(rows.len(), 2);
-        // Ordered by game key, untitled (`''`) first.
         assert_eq!(rows[0].game, None, "untitled reads back as None");
         assert_eq!((rows[0].total_play_ms, rows[0].session_count), (MIN_MS, 1));
         assert_eq!(rows[1].game.as_deref(), Some("Apex"));
         assert_eq!(rows[1].total_play_ms, 40 * MIN_MS, "flushes accumulate");
         assert_eq!(rows[1].in_voice_ms, MIN_MS);
         assert_eq!(rows[1].session_count, 3);
-        // Guild isolation: the other guild's row is neither here nor hidden
-        // from its own read, and an unknown guild reads empty.
         assert_eq!(
             read_guild_aggregates(&pool, "guild-b")
                 .await
@@ -702,7 +684,6 @@ mod tests {
             .await
             .expect("absent guild")
             .is_empty());
-        // No member key anywhere in the persisted form.
         let stored: Vec<(String, String)> = sqlx::query_as(
             "SELECT guild_id, game FROM game_activity_guild_aggregates WHERE guild_id = 'guild-a'",
         )
@@ -727,9 +708,6 @@ mod tests {
         );
         assert_eq!(aggregate_retention_days_from_setting(Some("30")), 30);
         assert_eq!(aggregate_retention_days_from_setting(Some(" 45 ")), 45);
-        // Malformed, non-positive, or unrepresentably large input falls back
-        // to the safe default; nothing parses into a wider-than-default
-        // horizon here, and sane explicit values stay exact.
         for fallback in [
             None,
             Some(""),
@@ -761,10 +739,6 @@ mod tests {
             eprintln!("skipping game_activity_store test: TWO_TEST_DATABASE_URL not set");
             return;
         };
-        // Guild-a holds one stale game and one fresh game; guild-b holds one
-        // stale game; guild-c holds one fresh game only. Backdating
-        // `updated_at` stands in for a quiet guild: the flush path always
-        // refreshes it on write.
         upsert_guild_aggregates(
             &pool,
             &[
@@ -788,18 +762,12 @@ mod tests {
             .await
             .expect("backdate stale row");
         }
-        // The sweep listing names only guilds with stale rows with each
-        // guild's stale count: the fresh-only guild never spends the
-        // bounded tick. The counts are the dry-run preview of the same
-        // rows the delete takes, without writing.
         assert_eq!(
             list_aggregate_guilds(&pool, 90)
                 .await
                 .expect("guild listing"),
             vec![("guild-a".to_owned(), 1), ("guild-b".to_owned(), 1),],
         );
-        // Out-of-range horizons refuse instead of wiping the guild or
-        // pushing interval arithmetic out of range.
         for bad in [0, -7, MAX_AGGREGATE_RETENTION_DAYS + 1, i32::MAX] {
             assert!(
                 expire_stale_guild_aggregates(&pool, "guild-a", bad)
@@ -812,8 +780,6 @@ mod tests {
                 "{bad}-day listing must fail closed"
             );
         }
-        // Expiring guild-a deletes only its stale row: the fresh row stays,
-        // and guild-b's equally stale row is untouched (per-guild isolation).
         assert_eq!(
             expire_stale_guild_aggregates(&pool, "guild-a", 90)
                 .await
@@ -834,8 +800,6 @@ mod tests {
             1,
             "other guilds keep their rows until their own expiry"
         );
-        // Guild-b's own expiry then clears it, and re-expiring an empty or
-        // fresh guild deletes nothing.
         assert_eq!(
             expire_stale_guild_aggregates(&pool, "guild-b", 90)
                 .await
@@ -852,8 +816,6 @@ mod tests {
                 .expect("re-expire fresh guild"),
             0
         );
-        // The fresh-only guild was never listed, never counted stale, and
-        // keeps its row.
         assert_eq!(
             read_guild_aggregates(&pool, "guild-c")
                 .await
@@ -873,7 +835,6 @@ mod tests {
             eprintln!("skipping game_activity_store test: TWO_TEST_DATABASE_URL not set");
             return;
         };
-        // A missing settings row means enabled; no suppressions yet.
         assert!(!game_analytics_disabled(&pool, "guild-a")
             .await
             .expect("default enabled"));
@@ -904,7 +865,6 @@ mod tests {
         assert!(game_analytics_disabled(&pool, "guild-a")
             .await
             .expect("disabled reads back"));
-        // Other guilds are unaffected by either gate.
         assert!(!game_analytics_disabled(&pool, "guild-b")
             .await
             .expect("other guild enabled"));

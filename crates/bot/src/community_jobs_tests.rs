@@ -130,7 +130,6 @@ fn boot_gates() -> ScorecardGates {
 
 #[test]
 fn scorecard_enable_applies_live_per_tick() {
-    // Stored `0` disables over a boot `1`.
     let mut live = LiveFixture::new();
     live.publish(vec![live_row(
         LIVE_GUILD,
@@ -139,8 +138,6 @@ fn scorecard_enable_applies_live_per_tick() {
     )]);
     let gates = live_scorecard_gates_with(&boot_gates(), LIVE_GUILD, Some(&live.live));
     assert!(!gates.enabled);
-    // Stored `1` enables over a boot `0` (the resolve direction; the tick
-    // only consults it when the job registered at boot).
     let boot_off = ScorecardGates {
         enabled: false,
         recommendations_enabled: false,
@@ -154,7 +151,6 @@ fn scorecard_enable_applies_live_per_tick() {
     )]);
     let gates = live_scorecard_gates_with(&boot_off, LIVE_GUILD, Some(&live.live));
     assert!(gates.enabled);
-    // Delete hands the key back to boot; another guild's row never leaks.
     live.publish(vec![]);
     let gates = live_scorecard_gates_with(&boot_off, LIVE_GUILD, Some(&live.live));
     assert!(!gates.enabled);
@@ -166,10 +162,8 @@ fn scorecard_enable_applies_live_per_tick() {
     )]);
     let gates = live_scorecard_gates_with(&boot_gates(), LIVE_GUILD, Some(&live.live));
     assert!(gates.enabled);
-    // Parked poller layers nothing.
     let gates = live_scorecard_gates_with(&boot_gates(), LIVE_GUILD, None);
     assert_eq!(gates, boot_gates());
-    // Foreign live rows never reach the scorecard vars.
     let mut live = LiveFixture::new();
     live.publish(vec![live_row(
         LIVE_GUILD,
@@ -196,8 +190,6 @@ fn reserve(state: &mut AttemptState, now: i64) -> bool {
     }
 }
 
-// Legacy retry cases use a fake clock and synthetic coverage/scoring failures,
-// without timers, credentials, a database or a network.
 fn transient_then_success(fail_coverage: bool) {
     let monday = at("2026-09-07T06:15:00.000Z");
     let mut state = AttemptState::default();
@@ -298,8 +290,6 @@ fn scorecard_retry_never_catches_up_outside_monday_window() {
 async fn scorecard_eligible_ticks_do_not_overlap_even_across_weeks() {
     let state = fresh_state(enabled_gates(), 14);
     let _in_flight = state.scorecard_lane.lock().await;
-    // A lazy pool deliberately has no listener. The busy lane must return
-    // before any database access, just as the supervisor skips busy deadlines.
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://agent_test@agent-testdb:5432/agent_test")
         .unwrap();
@@ -389,9 +379,9 @@ async fn truncated_presence_scan_persists_and_waits_24_hours_across_restart() {
         responses.push(ScriptedResponse::json(200, json!(members)));
     }
     responses.extend([
-        counts(), // Hourly tick, no scan.
-        counts(), // One millisecond before 24 h, no scan.
-        counts(), // Exactly 24 h: a new complete scan.
+        counts(),
+        counts(),
+        counts(),
         ScriptedResponse::json(200, json!([member(1, true)])),
     ]);
     let mock = MockRest::start(responses, ScriptedResponse::status(500)).await;
@@ -406,7 +396,6 @@ async fn truncated_presence_scan_persists_and_waits_24_hours_across_restart() {
         12,
         "one counts read + eleven roster requests"
     );
-    // Recreate the executor and job state. The persisted marker gates the scan.
     let restarted = executor(&mock);
     let restarted_state = fresh_state(enabled_gates(), 14);
     presence_tick(pool, &restarted, guild, &restarted_state, now + 3_600_000)
@@ -473,9 +462,6 @@ async fn overlapping_probe_trigger_skips_and_inflight_cycle_records() {
     let guild = "3333";
     let counts = || ScriptedResponse::json(200, json!({"approximate_presence_count": 42}));
     let members = vec![member(5000, false), member(5001, true), member(5002, true)];
-    // The roster page is gated: the first cycle parks inside the scan holding
-    // the lease while the concurrent trigger fires. The default keeps serving
-    // counts so the post-skip tick proves the normal cycle is unaffected.
     let (mock, gate) = MockRest::start_gated(
         vec![counts(), ScriptedResponse::json(200, json!(members))],
         counts(),
@@ -498,8 +484,6 @@ async fn overlapping_probe_trigger_skips_and_inflight_cycle_records() {
         !first.is_finished(),
         "the roster scan is still withheld: the lease is held"
     );
-    // Concurrent trigger while the first cycle holds the lease: skips before
-    // any REST call and writes no row.
     presence_tick(&pool, &rest, guild, &state, t0)
         .await
         .unwrap();
@@ -524,7 +508,6 @@ async fn overlapping_probe_trigger_skips_and_inflight_cycle_records() {
         state.probe_lease.lock().await.is_none(),
         "the lease clears when the cycle finishes"
     );
-    // Normal cycle unaffected: an hour later the tick runs and records.
     presence_tick(&pool, &rest, guild, &state, t0 + 3_600_000)
         .await
         .unwrap();
@@ -570,7 +553,6 @@ async fn stale_probe_lease_is_taken_over() {
     let rest = executor(&mock);
     let state = fresh_state(enabled_gates(), 14);
     let t0 = parse_iso_millis("2026-09-28T01:00:00.000Z").unwrap();
-    // A holder from before the lease window is dead: this trigger runs.
     *state.probe_lease.lock().await = Some(t0 - PRESENCE_PROBE_LEASE_MS as i64 - 1);
     presence_tick(&pool, &rest, guild, &state, t0)
         .await
@@ -588,7 +570,6 @@ async fn stale_probe_lease_is_taken_over() {
         state.probe_lease.lock().await.is_none(),
         "the lease clears after the takeover cycle"
     );
-    // A fresh holder blocks the next trigger: skip, no REST, no row.
     *state.probe_lease.lock().await = Some(t0);
     presence_tick(&pool, &rest, guild, &state, t0)
         .await
@@ -644,8 +625,6 @@ async fn member_join_fact_round_trip_dedupes() {
     let config = ClassifierConfig::from_map(&HashMap::new());
     let verdict = classify(&config, &actor);
     assert_eq!(verdict.classification, "eligible_human");
-    // The gateway event id is `guild:member:joined_at`, mirroring the
-    // `MemberAdd` path in `two-bot-discord`'s pipeline.
     let occurred_at = "2026-09-20T12:00:00.000Z";
     let write = member_join_fact(
         guild,

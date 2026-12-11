@@ -72,8 +72,6 @@ pub(super) fn source_is_release(cutover: &Migrator, store: &Migrator) -> bool {
         .all(|(chain, source)| source.iter().all(|m| m.version <= release_limit(chain)))
 }
 
-// Scope historical operations to their release inventory. An applied later
-// version remains visible in the ledger and reconcile rejects it.
 pub(super) fn release_migrator(chain: Chain) -> Result<Migrator, RunError> {
     scoped_migrator(chain, release_limit(chain))
 }
@@ -183,7 +181,6 @@ async fn attendance_fence(conn: &mut PgConnection) -> Result<Vec<u8>, RunError> 
 }
 
 async fn retained_attendance_schema(conn: &mut PgConnection) -> Result<bool, RunError> {
-    // Match the post-0475 catalog contract in attendance_0475_readback.sql.
     sqlx::query_scalar(
         "SELECT EXISTS (
             SELECT FROM pg_class c
@@ -228,8 +225,6 @@ async fn pre_schema(conn: &mut PgConnection, original: bool) -> Result<bool, Run
 }
 
 async fn expanded_schema(conn: &mut PgConnection) -> Result<bool, RunError> {
-    // SHA-256 of the deparsed 0481 predicates in UTF-8. The constraints may
-    // be validated later, so check the predicates and enforcement separately.
     let expanded: bool = sqlx::query_scalar(
         "SELECT COALESCE((SELECT contract_version FROM public.web_contract_meta WHERE singleton) = '1.1', false)
            AND to_regclass('web_v1.voice_heat') IS NOT NULL
@@ -646,7 +641,6 @@ pub async fn apply_release_schema(
         .acquire()
         .await
         .map_err(|_| failure("release connection unavailable"))?;
-    // SQLx uses a session lock. Close on all return paths, including cancellation.
     conn.close_on_drop();
     let mut tx = conn
         .begin()

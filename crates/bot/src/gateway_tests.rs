@@ -76,7 +76,6 @@ struct TestDb {
     admin: PgPool,
     schema: String,
     store: GatewaySessionStore,
-    // Declared last: released only after `close` has dropped the schema.
     _fence: CheckpointKeyFence,
 }
 
@@ -114,8 +113,6 @@ impl TestDb {
             two_bot_core::funnel::now_millis_for_test(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );
-        // Identifiers contain only this fixed prefix and generated numeric IDs.
-        // Source: https://docs.rs/sqlx/0.9.0/sqlx/struct.AssertSqlSafe.html
         assert!(schema
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_'));
@@ -257,7 +254,6 @@ async fn gateway_transaction_rolls_back_effects_and_sequence_and_rejects_replay(
         42
     );
     assert_eq!(db.count().await, 1);
-    // Same-session sequence regression is ignored; a fresh session may reset.
     assert_eq!(
         db.store
             .commit_dispatch(
@@ -382,8 +378,6 @@ impl MockGateway {
                                     None => Message::text("{\"op\":9,\"d\":false}".to_owned()),
                                 };
                                 ws.send(rejection).await.expect("invalid session");
-                                // Wait for Twilight's normal-close response before
-                                // accepting its IDENTIFY reconnect.
                                 while let Some(Ok(message)) = ws.next().await {
                                     if message.is_close() {
                                         break;
@@ -392,8 +386,6 @@ impl MockGateway {
                                 break;
                             }
                             if resume {
-                                // Same dispatch replayed after restart: its original
-                                // generated timestamp is unavailable to the new process.
                                 ws.send(Message::text(leave(2).to_string()))
                                     .await
                                     .expect("replayed leave");
@@ -452,7 +444,6 @@ async fn wait_sequence(store: &GatewaySessionStore, sequence: u64) {
     .expect("checkpoint deadline");
 }
 
-// A visible checkpoint precedes the runner's in-memory readiness update.
 async fn wait_connected(state: &RwLock<GatewayState>) {
     tokio::time::timeout(Duration::from_secs(20), async {
         while *state.read().await != GatewayState::Connected {
@@ -523,7 +514,6 @@ async fn ready_loopback_endpoint_keeps_reconnect_resume_local() {
                             ))
                             .await
                             .expect("ready");
-                            // Hold opcode 7 until the test has checked the endpoint.
                             reconnect_rx
                                 .take()
                                 .expect("single reconnect gate")
@@ -569,8 +559,6 @@ async fn ready_loopback_endpoint_keeps_reconnect_resume_local() {
                 item = shard.next() => {
                     let Some(Ok(twilight_gateway::Message::Text(text))) = item else { continue };
                     if text.contains("\"READY\"") {
-                        // Checked before opcode 7 is released, so a regression
-                        // fails here and never dials a remote host.
                         if shard.resume_url() != Some(url.as_str()) {
                             return Err("READY redirected the resume endpoint outside loopback");
                         }
@@ -722,7 +710,6 @@ async fn pending_readyz_request_observes_drain_after_database_acquisition() {
         gateway.clone(),
         Some(db.pool.clone()),
     ));
-    // Hold every connection so the real ping waits in pool acquisition.
     let mut held = Vec::new();
     for _ in 0..db.pool.options().get_max_connections() {
         held.push(db.pool.acquire().await.unwrap());

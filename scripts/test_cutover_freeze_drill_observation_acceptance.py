@@ -1,10 +1,3 @@
-"""Protected acceptance: acknowledged writes are not freeze/cleanup observations.
-
-Offline only. Exercise run_drill and the real HTTP adapter against the existing
-loopback helper, seeded from its mutable mock fixture. No implementation source
-or diff is used to derive expectations. The combined fix must retain this file.
-"""
-
 import copy
 import json
 import unittest
@@ -29,12 +22,6 @@ SEED = {"id": GUILD, "type": 0, "allow": "6144", "deny": "1024"}
 DECOY_ID = "9000000000000000002"
 
 class ObservedDiscord:
-    """Mutable HTTP fixture: successful writes can deliberately have no effect.
-
-    Only the exact notice's GET answers Discord's Unknown Message (10008) when
-    absent. Generic 404s, permission errors and malformed replies are not absence.
-    Requests and returned channel snapshots make observation ordering inspectable.
-    """
 
     def __init__(self):
         self.state = copy.deepcopy(drill.mock_transport().state)
@@ -104,7 +91,6 @@ class ObservedDiscord:
                 inert = self.restore_inert == "slowmode"
             if not inert:
                 channel["rate_limit_per_user"] = seconds
-            # An ACK payload claims success even for an inert write.
             return 200, {**copy.deepcopy(channel), "rate_limit_per_user": seconds}
         if (method, path) == ("PUT", OVERWRITE_PATH):
             inert = (self.restore_inert == "overwrite" if self.restoring

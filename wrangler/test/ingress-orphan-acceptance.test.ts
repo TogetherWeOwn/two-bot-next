@@ -1,25 +1,3 @@
-/**
- * Acceptance: an ingress forward that outlives the request deadline is an
- * orphan, and orphans must be aborted without freeing their in-flight slot.
- *
- * Both mirrored Worker ingress routes (internal actions and EventSub) race
- * the fenced forward against REQUEST_TIMEOUT_MS and answer a fixed 504 when
- * the deadline passes. The behavior pinned here:
- *
- * - at the deadline the forwarded request's abort signal fires, so a real
- *   downstream fetch is cancelled instead of running untracked;
- * - the per-isolate inFlight slot stays held until the orphaned forward
- *   actually settles, so a burst of stalled upstreams cannot hide behind
- *   deadline refusals and exceed MAX_IN_FLIGHT live forwards;
- * - a late settle (resolve or reject, including the rejection a real fetch
- *   produces when its signal aborts) releases the slot exactly once, keeps
- *   the caller's 504, and never surfaces as an unhandled rejection.
- *
- * The handlers are called directly with synthetic signed fixtures and a
- * stubbed forward; no Container, Discord, Twitch, database or secret is
- * contacted.
- * Run: node --import ./test/cloudflare-loader.mjs --test test/ingress-orphan-acceptance.test.ts
- */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -39,8 +17,6 @@ import {
 
 const BODY = '{"synthetic":true}';
 
-// Valid-shaped (never verified here) signing fixtures, mirrored from the
-// neighboring suites. Fixed alphabets only: no key material.
 function actionsRequest(): Request {
   return new Request(`https://worker.invalid${ACTIONS_PATH}`, {
     method: "POST",
@@ -100,7 +76,6 @@ const ROUTES: Route[] = [
 ];
 
 let clientCounter = 0;
-/** A fresh bucket key per request: the per-client buckets are module state. */
 function clientKey(route: Route): string {
   return `${route.name}-orphan-acceptance-${++clientCounter}`;
 }
@@ -126,7 +101,6 @@ interface Captured {
   reject: (error: unknown) => void;
 }
 
-/** A forward that never settles on its own and ignores its abort signal. */
 function stalledForward(captured: Captured[]): Forward {
   return (sanitized) => {
     let resolve!: Captured["resolve"];
@@ -170,8 +144,6 @@ for (const route of ROUTES) {
     const first = await route.handle(route.makeRequest(), clientKey(route), async () => ok());
     assert.equal(first.status, 200);
     assert.deepEqual(await first.json(), { ok: true });
-    // Long past the deadline nothing about the completed request changes,
-    // and the slot was returned exactly once.
     t.mock.timers.tick(route.timeoutMs * 2);
     await flush();
     const second = await route.handle(route.makeRequest(), clientKey(route), async () => ok());
@@ -265,9 +237,6 @@ for (const route of ROUTES) {
       assert.equal(entry.signal.aborted, true, "every timed-out forward is aborted");
     }
 
-    // The forwards are still pending (the stub ignores the abort), so every
-    // slot is still held: a fresh request is refused at the cap, upstream
-    // untouched, even though all eight callers were already answered.
     let ninthForwarded = false;
     const ninth = await route.handle(route.makeRequest(), clientKey(route), async () => {
       ninthForwarded = true;
@@ -298,15 +267,11 @@ for (const route of ROUTES) {
     assert.ok(entry);
     assert.equal(entry.signal.aborted, true);
 
-    // The orphan answers late; the caller keeps its 504 and the slot is
-    // returned now, at settle time.
     entry.resolve(ok());
     await flush();
     const after = await route.handle(route.makeRequest(), clientKey(route), async () => ok());
     assert.equal(after.status, 200, "the late settle released the held slot");
 
-    // Exactly once: if the deadline and the late settle both released, the
-    // isolate would now admit one forward too many.
     const heldCaptures: Captured[] = [];
     const heldForward = stalledForward(heldCaptures);
     const held = Array.from({ length: route.maxInFlight }, () =>
@@ -330,7 +295,6 @@ for (const route of ROUTES) {
       process.removeListener("unhandledRejection", onUnhandled);
     });
 
-    // The shape a real fetch has: the abort rejects the forward.
     let abortSeen = false;
     const forward: Forward = (sanitized) =>
       new Promise<Response>((_resolve, reject) => {
@@ -374,7 +338,6 @@ for (const route of ROUTES) {
     assert.ok(entry);
     assert.equal(entry.signal.aborted, true);
 
-    // The orphan ignores the abort and fails on its own, late.
     entry.reject(new Error("synthetic late failure"));
     await flush();
     assert.deepEqual(unhandled, [], "a late orphan rejection is never unhandled");

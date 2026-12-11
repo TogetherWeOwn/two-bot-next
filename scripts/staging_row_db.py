@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Delete expired disposable row databases from the protected workflow."""
 
 import os
 import re

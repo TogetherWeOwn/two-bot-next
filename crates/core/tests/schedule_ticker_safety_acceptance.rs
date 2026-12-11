@@ -73,21 +73,17 @@ fn hostile_bodies() -> Vec<String> {
         "@everyone".to_owned(),
         "@here".to_owned(),
         "@everyone @here".to_owned(),
-        // Zero-width-split obfuscations, one per invisible separator the
-        // shared safety module names, split after `@` and inside the word.
         "@e\u{200b}veryone".to_owned(),
         "@ev\u{200c}eryone".to_owned(),
         "@he\u{200d}re".to_owned(),
         "@\u{2060}here".to_owned(),
         "@\u{feff}everyone".to_owned(),
         "@e\u{200b}v\u{200b}e\u{200b}r\u{200b}y\u{200b}o\u{200b}n\u{200b}e".to_owned(),
-        // Bare and disguised invite links.
         "discord.gg/free-nitro".to_owned(),
         "discord.gg".to_owned(),
         "www.discord.gg/free-nitro".to_owned(),
         "https://discord.gg/free-nitro".to_owned(),
         "DISCORD.GG/FREE-NITRO".to_owned(),
-        // Combined ambush: ping plus invite in one body.
         "@here claim at discord.gg/free-nitro".to_owned(),
     ];
     payloads
@@ -100,7 +96,7 @@ fn hostile_bodies() -> Vec<String> {
 fn hostile_bodies_are_refused_or_stored_inert() {
     for body in hostile_bodies() {
         let Some(stored) = validated(&body) else {
-            continue; // Refused at the validate boundary: acceptable.
+            continue;
         };
         assert_inert(&stored, &body);
         assert!(
@@ -119,8 +115,6 @@ fn benign_bodies_validate_byte_identical() {
         "Line one\nLine two with **bold** and a `code` span",
         "Ping @username in chat if you are running late",
         "Discuss it on discord later, not in game",
-        // Legitimate Unicode the neutralizer must not touch: Persian
-        // ZWNJ, a ZWJ emoji sequence, and an already-defused mention.
         "می\u{200c}روم at 19:00, see you \u{1f469}\u{200d}\u{1f4bb}",
         "Reminder quoted from chat: @\u{200b}everyone (already defused)",
         "\u{1f389} Week 12 winners — café meetup, naïve plan, 3.5 pages",
@@ -136,7 +130,6 @@ fn benign_bodies_validate_byte_identical() {
 
 #[test]
 fn timing_and_length_validation_survive_the_safety_screen() {
-    // The safety screen is additive: pre-existing refusals still refuse.
     assert!(validate_schedule(&ScheduleInput {
         body: "@everyone",
         in_minutes: None,
@@ -149,8 +142,6 @@ fn timing_and_length_validation_survive_the_safety_screen() {
         every_minutes: None,
     })
     .is_err());
-    // And a recurring schedule validates with its interval intact when
-    // the body is benign.
     let recurring = validate_schedule(&ScheduleInput {
         body: "Weekly raid at 19:00",
         in_minutes: None,

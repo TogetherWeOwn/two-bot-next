@@ -75,9 +75,6 @@ async fn database() -> Option<(TestDatabase, CutoverDb)> {
         Some((head, _)) => format!("{head}/{}", test_db.name()),
         None => base_url,
     };
-    // A wider pool than the sequential suites: herd taps must be able to hold
-    // separate connections at the same time, or the pool itself serializes
-    // them and the race under test never happens.
     let db = two_bot_cutover::connect_with_tls(&fixture_url, 16, true, TlsPolicy::LocalOnly)
         .await
         .expect("connect to owned disposable database");

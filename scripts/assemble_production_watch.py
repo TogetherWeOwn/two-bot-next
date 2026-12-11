@@ -35,7 +35,6 @@ def assemble(signal, rows_path, window_path):
     if len(raw) > MAX_BYTES:
         raise ValueError
     header, *lines = raw.decode("utf-8").removesuffix("\n").split("\n")
-    # A new projection requires an explicit card row for each check, including unavailable checks.
     if header != HEADER or len(lines) != len(WATCH_OBSERVATIONS[signal]):
         raise ValueError
 

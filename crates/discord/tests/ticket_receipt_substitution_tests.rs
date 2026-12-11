@@ -54,8 +54,6 @@ fn valid_four_row_receipt_is_accepted() {
 
 #[test]
 fn duplicate_overwrite_in_place_is_refused() {
-    // Replace the @everyone view-deny row with a second staff row: four rows,
-    // no deny, one duplicate (role, 300) principal.
     let mut rows = valid_overwrites();
     rows[0] = rows[3].clone();
     assert!(request().verify_receipt(&receipt(rows)).is_err());
@@ -63,8 +61,6 @@ fn duplicate_overwrite_in_place_is_refused() {
 
 #[test]
 fn flipped_overwrite_kind_in_place_is_refused() {
-    // Same opener id, wrong principal kind: a role grant is not the opener
-    // member, even when the permission bits match.
     let mut rows = valid_overwrites();
     rows[2]["type"] = json!(0);
     assert!(request().verify_receipt(&receipt(rows)).is_err());

@@ -25,15 +25,12 @@ async fn assert_forbidden_request_recorded(method: &str, path: &str, body: &[u8]
         stream.write_all(request.as_bytes()).await.expect("headers");
         stream.write_all(body).await.expect("body");
         let mut response = Vec::new();
-        // A panicking handler closes or resets the connection without a response.
         let _ = stream.read_to_end(&mut response).await;
         assert!(response.is_empty(), "a forbidden request never responds");
     })
     .await
     .expect("panic guard closes the connection promptly");
 
-    // Reading after the panic also proves the journal mutex was not poisoned
-    // by holding it across the responder callback.
     let recorded = mock.requests();
     mock.shutdown().await;
     assert_eq!(recorded.len(), 1, "panic-guarded request remains visible");

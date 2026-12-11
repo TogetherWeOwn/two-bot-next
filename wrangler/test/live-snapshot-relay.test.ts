@@ -26,7 +26,7 @@ test("snapshot verifies untouched signed bytes and returns bounded direct v1 JSO
   assert.equal(reply.status, 200);
   assert.equal(reply.headers.get("cache-control"), "no-store");
   assert.equal(reply.headers.get("set-cookie"), null);
-  assert.deepEqual(await reply.json(), snapshot);
+  assert.equal(await reply.text(), JSON.stringify(snapshot), "validated fields are re-encoded; raw peer bytes never cross");
 });
 
 test("snapshot keeps absent scope, other actions, guilds, credentials and owners closed", async () => {

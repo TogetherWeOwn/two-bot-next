@@ -172,8 +172,6 @@ async fn claim_mismatch_writes_claim_denied_row() {
     );
     svc.execute(&first).await.expect("eligible kick executes");
 
-    // Same idempotency key, different content: a caller bug, answered as a
-    // mismatch and audited as denied without touching Discord again.
     let mut second = execution(
         ModerationAction::Kick,
         PERM_KICK_MEMBERS,
@@ -242,8 +240,6 @@ async fn discord_rejection_writes_failed_row_and_releases_for_retry() {
         serde_json::from_str(&row.metadata_json).expect("audit metadata is JSON");
     assert!(metadata.is_object(), "metadata stays an object");
 
-    // A proven no-effect failure releases the key: a real retry executes and
-    // its plain success row survives next to the suffixed failed row.
     discord.clear_failure("kick");
     let retry = svc.execute(&exec).await.expect("released key retries");
     assert_eq!(retry.outcome, MemberOutcome::Kicked);
@@ -283,8 +279,6 @@ async fn discord_timeout_writes_in_progress_row_and_holds_claim() {
     assert_eq!(row.idempotency_key, "req-ktimeout");
     assert!(!row.reason.is_empty(), "failure carries a reason");
 
-    // Uncertain means fenced: even after Discord recovers, the same key
-    // answers InFlight and writes nothing more.
     discord.clear_failure("kick");
     let err = svc
         .execute(&exec)
@@ -294,8 +288,6 @@ async fn discord_timeout_writes_in_progress_row_and_holds_claim() {
     assert_eq!(discord.call_count("kick"), 1);
     assert_eq!(store.audits().len(), 1);
 }
-
-// --- controls: GREEN before and after --------------------------------------
 
 #[tokio::test]
 async fn same_key_retry_replays_without_new_row() {

@@ -209,8 +209,6 @@ fn rollback_import_refuses_over_cap_file_before_parsing_it() {
 
 #[test]
 fn rollback_import_refuses_an_overlong_single_line() {
-    // 2 MiB on one line, 2 MiB total: under the file cap, so only a per-line
-    // bound can refuse it.
     let line = format!(
         "{{\"table\":\"events\",\"row\":{{\"pad\":\"{}\"}}}}",
         "x".repeat(2 * 1024 * 1024)

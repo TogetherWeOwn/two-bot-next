@@ -105,7 +105,6 @@ async fn sweep_limit_one_claims_earliest_due_before_older_future_staged_expiries
     let db = fixture(&bootstrap).await;
     let store = PgMemberModerationStore::new(db.pool().clone(), GUILD);
     const FUTURE: &str = "2023-11-15T00:13:20.000Z";
-    // Both generation and request-id order oppose due-time priority.
     for (i, (request, execute_at)) in [
         ("mixed-a-future", FUTURE),
         ("mixed-b-later-due", "2023-11-14T23:00:00.000Z"),
@@ -189,8 +188,6 @@ async fn sweep_completes_across_passes_without_changing_tokens_generations_quara
     for i in 0..STAGED {
         seed_accepted(&store, &format!("bound-full-{i:02}"), &member_user(i)).await;
     }
-    // An imported schedule with no trustworthy intent: the sweep must leave it
-    // quarantined, exactly as the import path left it.
     sqlx::query(
         "INSERT INTO moderation_scheduled_unbans
          (request_id, guild_id, user_id, execute_at, reason, state, created_at, claimed_at, claim_token)

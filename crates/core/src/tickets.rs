@@ -155,8 +155,6 @@ pub fn decide_open(
     let cooldown_ms = i64::try_from(cooldown_seconds.saturating_mul(1000)).unwrap_or(i64::MAX);
     match last_created_at {
         Some(last) if now.saturating_sub(last) < cooldown_ms => OpenDecision::Cooldown {
-            // Widen only the projection: saturating the sum could display an
-            // already-eligible time while the unchanged predicate still refuses.
             next_try_at_ms: i128::from(last) + i128::from(cooldown_ms),
         },
         _ => OpenDecision::Reserve,
@@ -696,7 +694,6 @@ mod tests {
         let mut t = ticket();
         t.activate("channel").unwrap();
         t.begin_close(10).unwrap();
-        // Wrong close token stays fenced, mirroring reopen/recover fencing.
         assert_eq!(
             t.abandon_unsaved_close(11, 20),
             Err(TicketError::StaleClose)
@@ -704,12 +701,10 @@ mod tests {
         t.abandon_unsaved_close(10, 20).unwrap();
         assert_eq!(t.status, TicketStatus::Closed);
         assert_eq!(t.closed_at, Some(20));
-        // Terminal: the opener may open a fresh ticket afterwards.
         assert_eq!(
             decide_open(None, Some(0), 300_000, COOLDOWN_SECONDS),
             OpenDecision::Reserve
         );
-        // A captured close can no longer be abandoned.
         let mut saved = ticket();
         saved.activate("channel").unwrap();
         saved.begin_close(10).unwrap();

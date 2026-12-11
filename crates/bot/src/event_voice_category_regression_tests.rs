@@ -52,7 +52,6 @@ fn snapshot(permissions: Option<Permissions>) -> CategorySnapshot {
 
 #[tokio::test]
 async fn manage_channels_without_view_channel_is_denied() {
-    // Removing VIEW_CHANNEL from required_category_grant must not make this Ready.
     let reader = Reader::new([Ok(snapshot(Some(
         Permissions::MANAGE_CHANNELS | Permissions::CONNECT,
     )))]);
@@ -86,7 +85,6 @@ impl EventStatusPatcher for Patcher {
 
 #[tokio::test]
 async fn completed_patch_preserves_guild_and_event_ids_on_retry() {
-    // Swapping same-typed guild/event arguments must fail on the first call and retry.
     let patcher = Patcher(Mutex::new(Vec::new()));
     let mut patch = PendingCompletedPatch::for_event(GUILD, EVENT);
     let now = Instant::now();
@@ -106,7 +104,6 @@ async fn completed_patch_preserves_guild_and_event_ids_on_retry() {
 
 #[test]
 fn reconfigure_discards_a_move_to_a_different_third_category() {
-    // The moved parent and new configuration differ, exposing a stale cached move.
     let mut gate = EventVoiceCategoryGate::new(Some(CATEGORY));
     gate.note_mod_move(MOVED_CATEGORY, false);
     assert_eq!(gate.effective_category(), Some(MOVED_CATEGORY));

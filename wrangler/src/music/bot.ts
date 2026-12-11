@@ -13,25 +13,18 @@ import { hasListenBrainzToken } from "./scrobbler.ts";
 
 const SESSION = "session";
 const NOTHING_PLAYING = "Nothing is playing.";
-// The highest epoch ever launched or stopped here; older launches are refused.
 const FENCE = "fence";
-// Leave time for stop and release within the staging request's 180 s limit.
 const QUALIFICATION_START_MS = 45_000;
 const RECEIPT_MS = 125_000;
-/** The qualification soak in seconds, 1 to 900; 0 plays the fixture once. */
 const soakSeconds = (env: MusicEnv) => {
   const seconds = Number(env.MUSIC_SOAK_SECONDS);
   return Number.isInteger(seconds) && seconds > 0 && seconds <= 900 ? seconds : 0;
 };
-// music-worker session.rs MAX_RESUME_BYTES: a save must fit back into its replacement.
 const RESUME_BYTES = 256 * 1024;
-// A retried cold start needs this long before the enqueue deadline: a realistic start, plus the
-// voice-state read and control request that still follow it. The retry is aborted that much early.
 const START_RETRY_RESERVE_MS = 3_000;
 const START_RETRY_MIN_MS = 10_000;
 
 type Session = { guild: string; channel: string; identity: number; epoch: number; qualification?: true | "saturation" };
-/** The server's card settings, as music-worker reads them from its env and heartbeat headers. */
 type CardLook = { accent: "cover" | "off"; art: "small" | "large" };
 const DEFAULT_LOOK: CardLook = { accent: "cover", art: "small" };
 const cardLook = (guild: { settings(): Promise<MusicSettings> }): Promise<CardLook | undefined> => guild.settings()
@@ -43,7 +36,6 @@ type RemoveMine = Extract<PlayerCommand, { action: "remove_mine" }>;
 type Join = { action: "join" };
 type ContainerCommand = Enqueue | Join | Exclude<PlayerCommand, RemoveMine> | (RemoveMine & { requester: string });
 
-/** Private container traffic, bound to its DO by the platform and to its launch by key and epoch. */
 async function containerRequest(request: Request, env: MusicEnv, ctx: { containerId: string }): Promise<Response> {
   const raw = request.headers.get("x-music-epoch") ?? "";
   const key = request.headers.get("x-music-session") ?? "";
@@ -61,26 +53,17 @@ async function containerRequest(request: Request, env: MusicEnv, ctx: { containe
     headers: typeof beat === "object" ? { "x-music-card-accent": beat.accent, "x-music-card-art": beat.art } : {} });
 }
 
-/**
- * One per guild and identity. Runs that identity's music-worker container for
- * exactly one lease epoch. Without heartbeats the SDK's inactivity timeout
- * stops the container, and the lease ends once its exit is observed.
- */
 export class MusicBot extends Container<MusicEnv> {
   override defaultPort = 8080;
-  // The owner's idle timeout X (plan §4.1). Heartbeats renew it.
   override sleepAfter = "5m";
-  // Voice UDP needs internet; the worker's HTTP client enforces its own allowlist.
   override enableInternet = true;
   override interceptHttps = true;
-  // In-memory ordering between a launch in flight and a stop of its epoch.
   private launching: Promise<unknown> | undefined;
   private admitting = false;
   private commandLaunch: { epoch: number; ready: Promise<void> } | undefined;
   private stopped = 0;
 
   static {
-    // Calls to two-bot arrive with its Rust receiver (Phase 9a.2), epoch-checked here.
     this.outboundByHost = { [MUSIC_HOST]: containerRequest };
   }
 
@@ -104,13 +87,10 @@ export class MusicBot extends Container<MusicEnv> {
     return new Response(null, { status: 404 });
   }
 
-  // Helpers are static #private: off the RPC surface, and usable on instances
-  // the tests build without the SDK constructor.
   static #session(bot: MusicBot) {
     return bot.ctx.storage.get<Stored & { cardMarker?: string }>(SESSION);
   }
 
-  /** Starts the container for a newly granted lease, passing only that identity's token. */
   async launch(session: Session, deadline?: number): Promise<void> {
     if (this.admitting) throw Error("launch already in progress");
     this.admitting = true;
@@ -118,7 +98,6 @@ export class MusicBot extends Container<MusicEnv> {
     finally { this.admitting = false; }
   }
 
-  /** `deadline` (epoch ms) lets a member's command retry one failed cold start while it can still be answered. */
   static async #launch(bot: MusicBot, session: Session, deadline?: number): Promise<void> {
     const token = bot.env[`MUSIC_BOT_TOKEN_${session.identity}`];
     if (!token || !SNOWFLAKE.test(session.guild) || !SNOWFLAKE.test(session.channel)) throw RangeError("invalid session");
@@ -131,20 +110,16 @@ export class MusicBot extends Container<MusicEnv> {
       nntune.NNTUNE_PLAYBACK_SESSION_ID = await nntunePlaybackSession(nntune.NNTUNE_API_KEY, app, session.guild);
     }
     if ((await bot.ctx.storage.get<number>(FENCE) ?? 0) >= session.epoch || bot.stopped >= session.epoch) throw RangeError("stale epoch");
-    // A runtime that restarts a retired instance by itself must not hold up its replacement.
     if (!bot.launching && bot.ctx.container?.running && !await MusicBot.#session(bot)) await bot.destroy();
     if (bot.launching || bot.ctx.container?.running) throw Error("previous container still running");
     const key = [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
     const launch = { ...session, key, ...(card ? { cardMarker: card.MUSIC_CARD_MARKER } : {}) };
-    // A late exit event from the previous process ignores a "starting" session.
     await bot.ctx.storage.put({ [FENCE]: session.epoch, [SESSION]: { ...launch, phase: "starting" } });
     if (bot.stopped >= session.epoch) {
       await MusicBot.#retire(bot, session);
       throw Error("stopped during launch");
     }
     const start = (cancellationOptions?: object) => bot.startAndWaitForPorts({
-      // Serial qualification joins repeatedly destroy and reallocate the same container.
-      // Give the SDK time to recover transient allocation failures within this epoch.
       ...(cancellationOptions ? { cancellationOptions } : session.qualification ? { cancellationOptions: {
         instanceGetTimeoutMS: 40_000,
         // SDK 0.3.7 subtracts allocation polls from the port-readiness poll budget.
@@ -163,17 +138,14 @@ export class MusicBot extends Container<MusicEnv> {
         ...(session.qualification ? { MUSIC_QUALIFICATION: session.qualification === true ? "1" : session.qualification } : {}),
       } },
     });
-    // One run covers both attempts, so a stop of this epoch waits for the retry and then wins.
     const run = (async () => {
       try {
         await start();
       } catch (error) {
         const left = () => deadline === undefined || !Number.isSafeInteger(deadline) || session.qualification ? 0 : deadline - Date.now();
-        // Retry once with a clean container, only while this epoch, the stop marker and the deadline allow it.
         if (left() < START_RETRY_MIN_MS || bot.stopped >= session.epoch
           || (await bot.ctx.storage.get<number>(FENCE) ?? 0) !== session.epoch) throw error;
         await bot.destroy().catch(() => {});
-        // The destroy takes time too: recheck everything before a credentialed process is started again.
         if (bot.ctx.container?.running || bot.stopped >= session.epoch || left() < START_RETRY_MIN_MS) throw error;
         await start({ abort: AbortSignal.timeout(left() - START_RETRY_RESERVE_MS) });
       }
@@ -187,7 +159,6 @@ export class MusicBot extends Container<MusicEnv> {
     } finally {
       bot.launching = undefined;
     }
-    // A stop of this epoch during startup wins: the process never serves it.
     if (bot.stopped >= session.epoch) {
       await MusicBot.#retire(bot, session);
       throw Error("stopped during launch");
@@ -195,7 +166,6 @@ export class MusicBot extends Container<MusicEnv> {
     await bot.ctx.storage.put(SESSION, { ...launch, phase: "running" });
   }
 
-  /** Queue one recording for a live guild lease, sharing a cold start for that epoch. */
   async enqueue(room: Session, member: string, recording: string, duration: number, expires: number, playNext = false,
     requested_at_ms?: number, live?: LiveHint): Promise<number | "already_queued"> {
     const { guild, channel, epoch, identity } = room;
@@ -213,7 +183,6 @@ export class MusicBot extends Container<MusicEnv> {
     return [204, 403, 408, 409].includes(response.status) ? response.status : 503;
   }
 
-  /** Connect this lease's player to voice with nothing queued. */
   async join(room: Session, member: string, expires: number): Promise<number> {
     if (!await MusicBot.#awake(this, room, expires)) return 409;
     const response = await MusicBot.#playerCommand(this, room, member, { action: "join" }, expires);
@@ -221,16 +190,13 @@ export class MusicBot extends Container<MusicEnv> {
     return response.status;
   }
 
-  /** Hands a replaced player's saved session to this lease's container, starting it if needed. */
   async restore(room: Session, state: string, expires: number): Promise<number> {
     if (!await MusicBot.#awake(this, room, expires)) return 409;
-    // Forwarded as text, exactly as the old player wrote it.
     const response = await MusicBot.#sendCommand(this, room, state, expires);
     void response.body?.cancel().catch(() => {});
     return response.status;
   }
 
-  /** Starts the lease's container once, shared by concurrent callers. False when the epoch is over. */
   static async #awake(bot: MusicBot, room: Session, expires: number): Promise<boolean> {
     const { epoch } = room;
     const current = await MusicBot.#session(bot);
@@ -246,10 +212,6 @@ export class MusicBot extends Container<MusicEnv> {
     return true;
   }
 
-  /**
-   * The player's save for a replacement: its queue, `null` for nothing to bring back,
-   * "ended" for a session that is over, or "replaced" once it has left voice for good.
-   */
   async checkpoint(epoch: number, key: string, request: Request): Promise<Response> {
     const reply = (status: number) => new Response(null, { status });
     const session = await MusicBot.#session(this);
@@ -264,7 +226,6 @@ export class MusicBot extends Container<MusicEnv> {
     } catch { return reply(400); }
     const guild = this.env.GUILD_MUSIC.getByName(session.guild);
     if (save === "ended") await guild.endResume(session.identity, epoch);
-    // Retiring here, not on the exit, also covers a platform that restarts the instance by itself.
     else if (save === "replaced") {
       await guild.interruptResume(session.identity, epoch);
       this.ctx.waitUntil(MusicBot.#retire(this, session));
@@ -275,7 +236,6 @@ export class MusicBot extends Container<MusicEnv> {
     return reply(204);
   }
 
-  /** Control a running lease without starting a stopped container. */
   async command(room: Session, member: string, command: PlayerCommand, expires: number): Promise<Response> {
     const { action, ...fields } = command;
     const simple = action === "status" || action === "reverse_queue" || action === "clear_queue";
@@ -284,10 +244,6 @@ export class MusicBot extends Container<MusicEnv> {
     return MusicBot.#playerCommand(this, room, member, valid, expires);
   }
 
-  /**
-   * The Seek Controls panel is its own message and outlives card revisions, so its buttons cannot name one. They read the
-   * clock and send the seek control a card press would (music-worker session.rs card_command: 10 s back, 30 s forward, past the end skips).
-   */
   static async #seek(bot: MusicBot, { guild, channel, epoch, identity }: Session, forward: boolean, expires: number): Promise<PressResult> {
     const room = { guild, channel, epoch, identity };
     try {
@@ -304,7 +260,6 @@ export class MusicBot extends Container<MusicEnv> {
     }
   }
 
-  /** Read the clock of the same running lease after a lyrics view was admitted. */
   async lyricPosition(room: Session, expires: number): Promise<Response> {
     if (!lyricsEnabled(this.env) || expires > Date.now() + 3_000) return new Response(null, { status: 404 });
     return MusicBot.#sendCommand(this, room, { action: "status" }, expires);
@@ -335,7 +290,6 @@ export class MusicBot extends Container<MusicEnv> {
     return MusicBot.#sendCommand(bot, room, body, expires);
   }
 
-  /** A string is a saved session for the player's restore route; anything else is a control command. */
   static async #sendCommand(bot: MusicBot, room: Session, command: ContainerCommand | string, expires: number): Promise<Response> {
     const session = await MusicBot.#session(bot);
     const remaining = expires - Date.now();
@@ -352,11 +306,6 @@ export class MusicBot extends Container<MusicEnv> {
     });
   }
 
-  /**
-   * Destroys the process; only a confirmed exit ends the lease. A survivor is
-   * marked retiring: its heartbeats stop it again and never renew, so the
-   * lease expires and is reaped.
-   */
   static async #retire(bot: MusicBot, session: Session) {
     await bot.destroy().catch(() => {});
     if (!bot.ctx.container?.running) return MusicBot.#end(bot, session);
@@ -369,20 +318,15 @@ export class MusicBot extends Container<MusicEnv> {
     await bot.env.GUILD_MUSIC.getByName(session.guild).release(session.identity, session.epoch);
   }
 
-  /** Renews the guild lease and the inactivity timer, or stops a container whose lease is gone. */
   async heartbeat(epoch: number, key: string, card = false): Promise<boolean | CardLook> {
     const session = await MusicBot.#session(this);
-    // A beat from an earlier process, or a forged key, never touches the current one.
     if (session?.epoch !== epoch || session.key !== key) return false;
-    // Only a launch that finished starting renews; one still starting waits for that.
     if (session.phase === "starting") return false;
     const guild = this.env.GUILD_MUSIC.getByName(session.guild);
     if (session.phase === "running" && await guild.renew(session.identity, epoch)) {
-      // A replacement may have launched during the await; its timer is its own.
       if ((await MusicBot.#session(this))?.key === key) this.renewActivityTimeout();
       return card && session.cardMarker ? await cardLook(guild) ?? true : true;
     }
-    // Only if this launch is still the current one after the await.
     if ((await MusicBot.#session(this))?.key === key) await this.destroy();
     return false;
   }
@@ -440,11 +384,9 @@ export class MusicBot extends Container<MusicEnv> {
     }
   }
 
-  /** Hands a voice-checked press to this epoch's running process. */
   async press(epoch: number, press: Press, expires: number, history?: HistorySong[]): Promise<PressResult> {
     const session = await MusicBot.#session(this);
     const container = this.ctx.container;
-    // A lease that lapsed during the hand-off may not have been reaped yet.
     const button = control(press.customId);
     const deadline = Math.min(expires, Date.now() + 10_000);
     const remaining = deadline - Date.now();
@@ -471,7 +413,6 @@ export class MusicBot extends Container<MusicEnv> {
     }
   }
 
-  /** The container supplies a selected candidate bound to its launch. */
   async confirmAutoplay(epoch: number, key: string, request: Request): Promise<Response> {
     const refused = () => new Response(null, { status: 409 });
     const session = await MusicBot.#session(this);
@@ -519,7 +460,7 @@ export class MusicBot extends Container<MusicEnv> {
       if (signal.aborted || !voice || voice === "rate_limited") return refused();
       if (voice === "ineligible") return await decline();
       const result = await readback(input, "confirm", confirmation, signal, confirmation.attempt_id);
-      if (result.status === 409) return await decline(); // two-bot reports a stale favorite version
+      if (result.status === 409) return await decline();
       if (!result.ok || signal.aborted) return refused();
       const { attempt_id, show_name } = await result.json<{ attempt_id: unknown; show_name: unknown }>();
       if (attempt_id !== confirmation.attempt_id || typeof show_name !== "boolean") return refused();
@@ -528,7 +469,7 @@ export class MusicBot extends Container<MusicEnv> {
         .find((name) => typeof name === "string" && name.trim() && name.length <= 128) : undefined;
       this.ctx.waitUntil(settle());
       return privateJson({ attempt_id, show_name, display_name });
-    } catch { /* a failed voice check or ambiguous confirmation refuses the pick */ }
+    } catch { }
     return refused();
   }
 
@@ -548,7 +489,6 @@ export class MusicBot extends Container<MusicEnv> {
     const remaining = (expires ?? 0) - Date.now();
     if (remaining <= 0 || live?.epoch !== epoch || live.key !== session.key || live.phase !== "running"
       || bot.stopped >= epoch || !container?.running) return refused();
-    // Keep the guild turn through the actor's queue commit, or through its deadline on an uncertain reply.
     const response = await container.getTcpPort(bot.defaultPort).fetch("http://music/control", {
       method: "POST", signal: AbortSignal.timeout(remaining),
       headers: { "x-music-session": session.key, "x-music-command-expires": String(expires) },
@@ -560,7 +500,6 @@ export class MusicBot extends Container<MusicEnv> {
     return new Response(null, { status: 204 });
   }
 
-  /** Asks this epoch's player to read the server's settings now instead of at its next heartbeat and room check. */
   async refreshSettings(epoch: number): Promise<void> {
     const session = await MusicBot.#session(this);
     const container = this.ctx.container;
@@ -584,11 +523,6 @@ export class MusicBot extends Container<MusicEnv> {
     return response.status === 204 && Date.now() < expires;
   }
 
-  /**
-   * The staging qualification's playback receipt from this epoch's running process,
-   * or null when that process is gone or answers for another epoch. It waits for the
-   * whole join, playback and leave.
-   */
   async receipt(epoch: number): Promise<{ status: number; body: string } | null> {
     const session = await MusicBot.#session(this);
     const container = this.ctx.container;
@@ -600,7 +534,6 @@ export class MusicBot extends Container<MusicEnv> {
       const response = await container.getTcpPort(this.defaultPort).fetch("http://music/receipt", { signal: AbortSignal.timeout(RECEIPT_MS + soakSeconds(this.env) * 1000) });
       const body = response.headers.get("x-music-epoch") === String(epoch)
         ? await boundedBody(response, 2048) : (await response.body?.cancel(), undefined);
-      // Fatal and BOM-preserving: malformed or prefixed text reaches the gate as sent, never repaired.
       return body ? { status: response.status, body: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body) } : null;
     } catch {
       return null;
@@ -609,7 +542,6 @@ export class MusicBot extends Container<MusicEnv> {
     }
   }
 
-  /** Stops this identity's container and reports whether its exit is confirmed. */
   async stopAndConfirm(epoch: number): Promise<boolean> {
     this.stopped = Math.max(this.stopped, epoch);
     const session = await MusicBot.#session(this);
@@ -622,15 +554,11 @@ export class MusicBot extends Container<MusicEnv> {
     return true;
   }
 
-  /**
-   * Crash, inactivity stop or destroy of the running process: end its lease once.
-   * This SDK hook is also an RPC method, so only an exit the runtime confirms ends the lease.
-   */
+  /** This SDK hook is also an RPC method, so only an exit the runtime confirms ends the lease. */
   override async onStop(exit?: { exitCode: number }) {
     if (this.ctx.container?.running) return;
     const session = await MusicBot.#session(this);
     if (session?.phase !== "running") return;
-    // A crash or kill the Worker did not ask for leaves a queue worth bringing back; a clean exit does not.
     if (exit?.exitCode && this.stopped < session.epoch) {
       await this.env.GUILD_MUSIC.getByName(session.guild).interruptResume(session.identity, session.epoch).catch(() => {});
     }

@@ -1,13 +1,3 @@
-"""Protected offline duplicate-key refusal for the slow-burn tracker intake.
-
-Failing-first acceptance for `slow_burn_tracker._intake_json`: bare
-`json.loads` parses duplicate object keys last-wins, so a corrupted driver
-verdict can flip the firing decision and corrupted issue rows can misroute
-the file/refresh/close actuation. Refused input exits 1 with the existing
-fixed vocabulary and never reconciles. Offline only: gh and node are
-mocked, no network, no credentials.
-"""
-
 import contextlib
 import importlib
 import io

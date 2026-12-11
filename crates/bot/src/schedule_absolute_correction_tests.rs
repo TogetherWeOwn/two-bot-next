@@ -28,8 +28,6 @@ fn cases() -> Vec<(Vec<CommandDataOption>, bool)> {
         .format(&Rfc3339)
         .expect("explicit-offset fixture");
     let mut cases = Vec::new();
-    // Identical duplicates still refuse; mixed types/values must not silently
-    // choose the first or last value. Both orders carry a usable future value.
     for (first, second) in [
         (
             CommandOptionValue::String(at.clone()),
@@ -56,8 +54,6 @@ fn cases() -> Vec<(Vec<CommandDataOption>, bool)> {
             true,
         ));
     }
-    // Keep the parseable oversized value in the future: rejecting it merely
-    // because its date has passed would not exercise the runtime length cap.
     let second_format = time::format_description::parse_borrowed::<2>(
         "[year]-[month]-[day]T[hour]:[minute]:[second]",
     )

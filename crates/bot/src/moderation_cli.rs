@@ -9,7 +9,6 @@
 //! exit 2 means the state could not be read. State comes from the database,
 //! never Discord; nothing here writes, migrates, or starts the gateway.
 
-// Operator CLI intentionally emits reports and help to stdout.
 #![allow(clippy::print_stdout)]
 
 use std::collections::HashMap;
@@ -116,7 +115,6 @@ pub async fn dispatch(args: &[String]) -> i32 {
         effective_args.push(OVERRIDE_FLAG.to_owned());
     }
     let overridden = disable_preflight::override_active(&vars, &effective_args);
-    // Read-only by construction: skip migrations (no DDL), two connections max.
     let pool = match two_bot_cutover::connect(&url, 2, true).await {
         Ok(db) => db.pool().clone(),
         Err(_) => {
@@ -171,8 +169,6 @@ mod tests {
             database_url(&vars(&[("DATABASE_URL", "postgres://db/b")])),
             Ok("postgres://db/b".to_owned())
         );
-        // A present-but-empty primary is a configuration error, never
-        // permission to fall back to the alias.
         assert!(database_url(&vars(&[("TWO_DATABASE_URL", "")])).is_err());
         assert!(database_url(&vars(&[
             ("TWO_DATABASE_URL", ""),

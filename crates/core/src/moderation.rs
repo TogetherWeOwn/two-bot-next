@@ -407,11 +407,11 @@ pub fn require_moderation_reason(value: &str) -> Result<String, ReasonError> {
     Ok(reason.to_owned())
 }
 
-/// Cap refusal for bounded numeric inputs (parity §1 +
-/// `docs/property-tests.md`): tempban 60–365d, timeout 60–28d, schedule
-/// 1–525600 / 60–525600 minutes, sticky debounce 1–300 seconds. The builders
-/// advertise the same bounds as the runtime validators. Error text names
-/// the field and both bounds and never echoes the caller-supplied value.
+/// Cap refusal for bounded numeric inputs (parity §1): tempban 60–365d,
+/// timeout 60–28d, schedule 1–525600 / 60–525600 minutes, sticky debounce
+/// 1–300 seconds. The builders advertise the same bounds as the runtime
+/// validators. Error text names the field and both bounds and never echoes
+/// the caller-supplied value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("\"{field}\" must be an integer between {min} and {max}")]
 pub struct ModerationCapError {
@@ -535,11 +535,6 @@ impl ModerationGates {
         if enabled && !is_snowflake(&owen_user_id) {
             return Err(ModerationGateError::InvalidOwenUserId);
         }
-        // Fail-closed list parsing: every comma-separated segment must be a
-        // snowflake verbatim. No trimming, no empty-segment filtering — an
-        // empty segment (`,,`, leading/trailing comma) or any whitespace
-        // padding is refused. A missing key (or an explicitly empty value)
-        // means no protected roles.
         let mut protected_role_ids = HashSet::new();
         if let Some(raw) = vars
             .get("TWO_MODERATION_PROTECTED_ROLE_IDS")
@@ -619,14 +614,12 @@ mod tests {
 
     #[test]
     fn policy_refusals_match_legacy() {
-        // Missing permission.
         let mut req = request(ModerationAction::Ban);
         req.actor.permissions = 0;
         assert_eq!(
             assert_moderation_allowed(&req, &policy()),
             Err(PolicyError::ActorMissingPermission(ModerationAction::Ban))
         );
-        // Member verbs require a target; channel verbs do not.
         let mut req = request(ModerationAction::Ban);
         req.target = None;
         assert_eq!(
@@ -636,14 +629,12 @@ mod tests {
         let mut req = request(ModerationAction::Purge);
         req.target = None;
         assert!(assert_moderation_allowed(&req, &policy()).is_ok());
-        // Self-moderation.
         let mut req = request(ModerationAction::Kick);
         req.target.as_mut().expect("target").user_id = req.actor.user_id.clone();
         assert_eq!(
             assert_moderation_allowed(&req, &policy()),
             Err(PolicyError::TargetSelf)
         );
-        // Protected targets.
         let mut req = request(ModerationAction::Warn);
         req.target.as_mut().expect("target").is_guild_owner = true;
         assert_eq!(
@@ -668,7 +659,6 @@ mod tests {
             assert_moderation_allowed(&req, &policy()),
             Err(PolicyError::TargetStaffRole)
         );
-        // Hierarchy: equal-or-above refused on both sides.
         let mut req = request(ModerationAction::Ban);
         req.bot_highest_role_position = 10;
         assert_eq!(
@@ -685,7 +675,6 @@ mod tests {
 
     #[test]
     fn target_protection_works_without_permission_context() {
-        // TOG-3092: automod deletion checks protection only.
         let mut protected = target();
         protected.role_ids = vec!["444444444444444444".to_owned()];
         assert_eq!(

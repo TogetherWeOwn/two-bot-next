@@ -6,15 +6,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// Protected acceptance: the three operational safety CLIs in scripts/ must run
-// their existing gate under every invocation form an operator or workflow can
-// plausibly use — absolute path, cwd-relative path, a symlink to the file, a
-// path containing spaces (whose URL form percent-escapes them), and a symlink
-// inside a spaced directory. None may silently exit 0 without executing.
-// Every case runs a real `node` subprocess against the real script files; no
-// token used here is real and no case reaches the network (refusals fire
-// before any fetch).
-
 const WRANGLER_DIR = fileURLToPath(new URL("..", import.meta.url));
 const SCRIPTS_DIR = join(WRANGLER_DIR, "scripts");
 
@@ -25,8 +16,6 @@ const ENTRYPOINTS = [
 ] as const;
 type Entrypoint = (typeof ENTRYPOINTS)[number];
 
-// Run-owned scratch layout: plain file symlinks, a symlinked directory whose
-// own name contains spaces, and real file symlinks inside a spaced directory.
 const ROOT = mkdtempSync(join(tmpdir(), "safety-cli-invocation-"));
 const LINKS_DIR = join(ROOT, "links");
 const SPACED_LINK_DIR = join(ROOT, "dir with spaces");
@@ -52,7 +41,6 @@ const FORMS: InvocationForm[] = [
   { name: "symlink in spaced dir", scriptPath: (file) => join(SPACED_REAL_DIR, file) },
 ];
 
-// Readiness fixtures: the bot's real /readyz component shapes.
 const readyBody = {
   components: [
     ["process", "ready"],
@@ -87,7 +75,6 @@ writeFileSync(PARKED_FILE, JSON.stringify(parkedBody));
 writeFileSync(DATABASE_DOWN_FILE, JSON.stringify(databaseDownBody));
 writeFileSync(MALFORMED_FILE, JSON.stringify({ error: "ownership_refused" }));
 
-// Importer harness: importing a CLI module must stay side-effect-free.
 const IMPORTER = join(ROOT, "importer.mjs");
 writeFileSync(IMPORTER, 'await import(process.argv[2]);\nconsole.log("import-ok");\n');
 
@@ -100,9 +87,6 @@ const CONFIG_KEYS = [
   "OWNERSHIP_RELEASE_FENCE",
 ] as const;
 
-// A syntactically valid stand-in, built at runtime so no credential-shaped
-// literal lands in the repo. It only ever reaches offline validation paths
-// (preflight / refusals) and must never be printed.
 const DUMMY_TOKEN = "x".repeat(32);
 const STAGING_URL = "https://two-bot-next-staging.testaccount.workers.dev";
 const PRODUCTION_URL = "https://two-bot-next.testaccount.workers.dev";
@@ -299,7 +283,6 @@ for (const file of ENTRYPOINTS) {
         if (scenario.expectStdout !== undefined) assert.equal(result.stdout, scenario.expectStdout);
         if (scenario.expectStdoutMatch !== undefined) assert.match(result.stdout, scenario.expectStdoutMatch);
         if (scenario.expectStderr !== undefined) assert.equal(result.stderr, scenario.expectStderr);
-        // No invocation form may leak the configured token, real or dummy.
         assert.ok(!result.stdout.includes(DUMMY_TOKEN), "stdout must not contain the token");
         assert.ok(!result.stderr.includes(DUMMY_TOKEN), "stderr must not contain the token");
       });
@@ -307,9 +290,6 @@ for (const file of ENTRYPOINTS) {
   }
 }
 
-// Importing any of the four modules — directly, through a symlink, or through
-// a spaced path — must stay side-effect-free even with no configuration: the
-// gate runs only on direct execution, never on import.
 const IMPORT_FORMS: InvocationForm[] = [
   { name: "absolute path", scriptPath: (file) => join(SCRIPTS_DIR, file) },
   { name: "symlink", scriptPath: (file) => join(LINKS_DIR, file) },

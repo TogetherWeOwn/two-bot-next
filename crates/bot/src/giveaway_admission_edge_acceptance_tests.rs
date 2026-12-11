@@ -21,8 +21,6 @@ static MEMBER_SALT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// exists for. Test-only, never a real credential.
 fn next_member_salt() -> u64 {
     use std::sync::atomic::Ordering;
-    // +1 keeps the salt nonzero; % 4095 keeps it inside the low bits no
-    // matter how many tests share this process.
     MEMBER_SALT_SEQ.fetch_add(1, Ordering::Relaxed) % 4095 + 1
 }
 
@@ -103,7 +101,6 @@ fn entry(id: u64, token: &str, opaque: &str, member: u64) -> Interaction {
             values: Vec::new(),
         },
     )));
-    // Store lookup, not a client-supplied message, must resolve the giveaway.
     interaction.message = None;
     interaction
 }
@@ -267,8 +264,6 @@ async fn refuses_closed_state(status: &str, seconds_left: i64) {
         before,
         "refusal makes no message edit"
     );
-    // Same row, same user: a valid open window must admit. This prevents an
-    // always-refuse implementation from satisfying the negative oracle.
     sqlx::query("UPDATE giveaways SET status = 'open', ends_at = now() + interval '2 hours' WHERE guild_id = $1 AND id = $2")
         .bind(GUILD_S).bind(&opaque).execute(&db.pool).await.expect("reopen control");
     runtime

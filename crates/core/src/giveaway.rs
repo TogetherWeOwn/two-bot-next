@@ -690,9 +690,9 @@ mod tests {
         assert_ne!(VECTOR_SEED_0, VECTOR_SEED_1);
         assert!(draw_seed(&VECTOR_NONCE.to_ascii_uppercase(), 0).is_ok());
         for bad in [
-            "9f2c4a7e1b5d8f03a6c9e2b4d7f1a83",   // 31 chars
-            "9f2c4a7e1b5d8f03a6c9e2b4d7f1a83c0", // 33 chars
-            "zf2c4a7e1b5d8f03a6c9e2b4d7f1a83c",  // not hex
+            "9f2c4a7e1b5d8f03a6c9e2b4d7f1a83",
+            "9f2c4a7e1b5d8f03a6c9e2b4d7f1a83c0",
+            "zf2c4a7e1b5d8f03a6c9e2b4d7f1a83c",
             "",
         ] {
             assert_eq!(
@@ -762,21 +762,16 @@ mod tests {
         let ids: Vec<String> = (1..=4).map(|n| format!("10000000000000000{n}")).collect();
         let (a, b, c, d) = (&ids[0], &ids[1], &ids[2], &ids[3]);
         let latest = vec![a.clone(), b.clone()];
-        // Replacing A with fresh C keeps B and seats C in A's slot.
         assert_eq!(
             single_reroll_winners(&latest, a, std::slice::from_ref(c)),
             vec![c.clone(), b.clone()]
         );
-        // A kept winner stays targetable on the next round.
         let next = single_reroll_winners(&latest, a, std::slice::from_ref(c));
         assert_eq!(
             single_reroll_winners(&next, b, std::slice::from_ref(d)),
             vec![c.clone(), d.clone()]
         );
-        // Nobody drawn: the replaced winner is removed, the rest survive.
         assert_eq!(single_reroll_winners(&latest, a, &[]), vec![b.clone()]);
-        // Full-house fallback re-picked an existing winner: no double seat,
-        // whichever side of the target the duplicate sits on.
         assert_eq!(
             single_reroll_winners(&latest, a, std::slice::from_ref(b)),
             vec![b.clone()]

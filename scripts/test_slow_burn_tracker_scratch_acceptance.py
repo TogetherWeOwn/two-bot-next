@@ -1,10 +1,3 @@
-"""Protected offline acceptance: scratch I/O failures are unknown, not actions.
-
-Inject failures at stdlib filesystem boundaries, not tracker helpers. No real
-scrape, node or GitHub command can run. Existing evidence has its own writable
-directory, so a ring scratch failure must still produce a fresh safe receipt.
-"""
-
 import builtins
 import contextlib
 import importlib
@@ -85,7 +78,6 @@ class TrackerScratchAcceptanceTests(unittest.TestCase):
 
     @contextlib.contextmanager
     def fail_scratch(self, phase, error):
-        """One filesystem fault; unrelated receipt/state paths stay writable."""
         injected = []
         directories = []
         real_mkdtemp = tempfile.mkdtemp

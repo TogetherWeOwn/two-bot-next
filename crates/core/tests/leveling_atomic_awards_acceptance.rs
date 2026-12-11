@@ -62,8 +62,6 @@ fn fixture_season() -> String {
 }
 
 fn channel(index: i64) -> String {
-    // A distinct channel per award keeps same-channel burst halving out of
-    // these atomicity paths; burst policy has dedicated tests.
     format!("200000000000000{index:03}")
 }
 
@@ -156,8 +154,6 @@ async fn seed_imported(pool: &sqlx::PgPool, guild: &str, member: &str, xp: i64) 
 /// Install a trigger that rejects every seasonal write for `GUILD` only, so
 /// another guild stays a live control while the fault is active.
 async fn install_seasonal_failure(pool: &sqlx::PgPool) -> StoreResult<()> {
-    // Audit for AssertSqlSafe: the only interpolated value is this file's
-    // `GUILD` string literal; a plpgsql body cannot take a bind parameter.
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE OR REPLACE FUNCTION reject_seasonal_write_for_atomicity_test()
          RETURNS trigger AS $$
@@ -229,8 +225,6 @@ async fn wait_for_lock_waiters(pool: &sqlx::PgPool, expected: i64) -> StoreResul
 async fn valid_awards_commit_lifetime_cooldown_audit_and_seasonal_together() -> StoreResult<()> {
     let fixture = database().await;
     let pool = fixture.pool().clone();
-    // Imported lifetime XP is preserved and is not backfilled into the
-    // seasonal projection: seasonal mirrors new awards only.
     seed_imported(&pool, GUILD, MEMBER, 99).await?;
 
     let message =
@@ -271,8 +265,6 @@ async fn valid_awards_commit_lifetime_cooldown_audit_and_seasonal_together() -> 
         "seasonal mirrors the 15 + 10 new awards, never the imported 99"
     );
 
-    // Guild isolation: the same member in another guild starts empty, and
-    // awarding there leaves this guild's snapshot untouched.
     assert_eq!(store::profile(&pool, OTHER_GUILD, MEMBER).await?.xp, 0);
     let other = store::award_message(&pool, OTHER_GUILD, MEMBER, &at(0), None, None, false).await?;
     assert_eq!(other.awarded, 15);
@@ -302,16 +294,12 @@ async fn seasonal_write_failure_rolls_back_message_award_and_retry_awards_once()
         before,
         "a seasonal failure must leave lifetime, cooldown, audit and seasonal rows unchanged"
     );
-    // Control while the fault is active: another guild still awards fully.
     let control =
         store::award_message(&pool, OTHER_GUILD, MEMBER, &at(0), None, None, false).await?;
     assert_eq!(control.awarded, 15);
     assert_eq!(seasonal_xp(&pool, OTHER_GUILD, MEMBER).await?, Some(15));
     remove_seasonal_failure(&pool).await?;
 
-    // Retry at the same event instant: exactly one complete award. If the
-    // faulted attempt had committed a cooldown, this would wrongly read 0;
-    // if it had committed lifetime XP, the totals below would double-count.
     let retry =
         store::award_message(&pool, GUILD, MEMBER, &at(0), Some(&channel(0)), None, false).await?;
     assert_eq!(retry.awarded, 15);
@@ -347,8 +335,6 @@ async fn concurrent_message_awards_at_distinct_instants_never_exceed_last_ladder
 ) -> StoreResult<()> {
     let fixture = database().await;
     let pool = fixture.pool().clone();
-    // Seed nine same-day awards through the real store: ladder rungs
-    // 15 x5 then 5 x4 = 95. One 5-XP rung remains for the day.
     for index in 0..9_i64 {
         let award = store::award_message(
             &pool,
@@ -368,10 +354,6 @@ async fn concurrent_message_awards_at_distinct_instants_never_exceed_last_ladder
     }
     assert_eq!(store::profile(&pool, GUILD, MEMBER).await?.message_xp, 95);
 
-    // Hold the lifetime row so both racers pass eligibility, queue on a
-    // lock, and only then race to commit. Their event instants are distinct
-    // and 61 s apart (and 61 s after the last seed), so each can satisfy
-    // the cooldown on its own merits; only the last rung separates them.
     let mut lock_tx = pool.begin().await?;
     let held: i32 = sqlx::query_scalar(
         "SELECT 1 FROM member_levels WHERE guild_id = $1 AND member_id = $2 FOR UPDATE",

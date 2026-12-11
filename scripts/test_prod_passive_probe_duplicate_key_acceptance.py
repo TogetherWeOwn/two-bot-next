@@ -1,19 +1,3 @@
-"""Protected acceptance: prod passive probe must refuse duplicate JSON keys.
-
-Offline only (stdlib, fake fetches, no network). No implementation source
-or diff is used to derive expectations. The combined fix must retain this
-file byte-identically; the builder must make these tests pass without
-editing it.
-
-Contract (baseline 8978f1249): bare json.loads last-wins before verdict
-grading. Fixed code uses object_pairs_hook=_reject_duplicate_keys
-(precedent: rollback_readiness_probe, qa_cutover_probes) and refuses with
-fixed vocabulary containing "duplicate", echoing no raw key, value, body
-or header. Refused /health fails only health; refused /readyz fails
-readyz and build with no identity retained. Valid bodies stay
-byte-identical.
-"""
-
 import importlib
 import io
 import json
@@ -102,10 +86,6 @@ class ProdDuplicateKeyAcceptanceTests(unittest.TestCase):
             self.assertNotIn(HEADER_SENTINEL, text)
             self.assertNotIn("SENTINEL_DUP", text)
 
-    # -- controls ------------------------------------------------------------
-
-    # -- /health duplicates ---------------------------------------------------
-
     def assert_health_refused(self, health_raw: bytes):
         headers = {"X-Dup-Sentinel": HEADER_SENTINEL}
         code, results, _, out, receipt_text, receipt = self.drive(
@@ -116,8 +96,6 @@ class ProdDuplicateKeyAcceptanceTests(unittest.TestCase):
         self.assert_no_raw_echo(out, receipt_text, results["FAIL health"])
         self.assertEqual(receipt["result"], "fail")
         self.assertEqual(receipt["build_revision"], SHA)
-
-    # -- /readyz duplicates ---------------------------------------------------
 
     def assert_readyz_refused(self, readyz_raw: bytes, status=200):
         headers = {"X-Dup-Sentinel": HEADER_SENTINEL}

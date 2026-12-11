@@ -44,24 +44,18 @@ fn ny_clock(utc_secs: i64) -> (i64, i64) {
 /// True when `utc_secs` reads Sunday 20:00 on a New York wall clock.
 fn is_sunday_8pm_ny(utc_secs: i64) -> bool {
     let (days, of_day) = ny_clock(utc_secs);
-    // 1970-01-01 was a Thursday; +4 makes Sunday = 0.
     (days + 4).rem_euclid(7) == 0 && of_day == 20 * 3600
 }
-
-// --- occurrences -------------------------------------------------------------
 
 #[test]
 fn the_week_dst_ends_is_169_hours() {
     let before = occurrences_from(secs("2026-10-20T00:00:00Z"), 1, SUNDAY_SQUAD)[0];
     let after = occurrences_from(secs("2026-10-27T00:00:00Z"), 1, SUNDAY_SQUAD)[0];
-    assert_eq!(before, 1_792_972_800); // 25 Oct, 20:00 EDT
-    assert_eq!(after, 1_793_581_200); // 1 Nov, 20:00 EST
+    assert_eq!(before, 1_792_972_800);
+    assert_eq!(after, 1_793_581_200);
     assert_eq!(after - before, 608_400);
-    // A fixed week lands on 19:00 local: the bug the spec warns about.
     assert!(!is_sunday_8pm_ny(before + WEEK));
 }
-
-// --- live series start -------------------------------------------------------
 
 proptest! {
     /// Discord refuses a start in the past; whatever `now` is, the live start
@@ -79,8 +73,6 @@ proptest! {
     }
 
 }
-
-// --- payloads ----------------------------------------------------------------
 
 #[test]
 fn six_individual_cards_are_real_occurrences_without_a_rule() {
@@ -103,5 +95,3 @@ fn six_individual_cards_are_real_occurrences_without_a_rule() {
         );
     }
 }
-
-// --- purity ------------------------------------------------------------------

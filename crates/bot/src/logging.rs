@@ -120,14 +120,12 @@ pub fn shard_closed(message: &twilight_gateway::Message) {
 /// `log_format_invalid`).
 fn emit_boot_warnings(rust_log_invalid: bool, log_level_invalid: bool) {
     if rust_log_invalid {
-        // Never echo configuration values: even a malformed setting can be a secret.
         tracing::warn!(
             msg = "rust_log_invalid",
             "ignoring invalid RUST_LOG; using LOG_LEVEL fallback"
         );
     }
     if log_level_invalid {
-        // Never echo configuration values: even a malformed setting can be a secret.
         tracing::warn!(
             msg = "log_level_invalid",
             "ignoring invalid LOG_LEVEL; using INFO fallback"
@@ -191,9 +189,6 @@ fn filter(rust_log: Option<&str>, log_level: Option<&str>) -> EnvFilter {
         .unwrap_or(LevelFilter::INFO);
     // Scope verbosity to our crates (`EnvFilter` matches target prefixes, so
     // one directive covers two_bot, two_bot_core, two_bot_discord and the rest).
-    // Anything else logs at ERROR only: dependency chatter (tower-http request
-    // lines, sqlx, twilight) stays out unless RUST_LOG opts in. RUST_LOG still
-    // overrides everything.
     EnvFilter::new(format!("error,two_bot={level}"))
 }
 
@@ -205,9 +200,6 @@ fn subscriber<W>(
 where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
-    // Correlation spans remain available even with WARN/ERROR/OFF directives;
-    // only events obey verbosity. Never enable an event through this predicate.
-    // https://docs.rs/tracing-subscriber/0.3.23/tracing_subscriber/filter/trait.FilterExt.html#method.or
     let filter = filter.or(CorrelationSpans);
     let layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
@@ -302,9 +294,6 @@ impl<S: Subscriber> Filter<S> for CorrelationSpans {
                 || metadata.fields().field("interaction_id").is_some()
                 || metadata.fields().field("ref").is_some()
                 || metadata.fields().field("request_id").is_some()
-                // server.rs's redacted request span: tower-http parents its
-                // request/failure events on it, so it must exist even when
-                // DEBUG spans are filtered out or those events lose the run.
                 || metadata.fields().field("http.request.method").is_some())
     }
 
@@ -318,10 +307,6 @@ impl<S: Subscriber> Filter<S> for CorrelationSpans {
 
 struct JsonEvent;
 
-// JsonFields supplies tracing's typed value/escaping semantics. A custom event
-// formatter is needed because the stock JSON envelope uses timestamp/message,
-// not the legacy ts/msg keys. Span storage stays tracing-subscriber's JsonFields.
-// https://docs.rs/tracing-subscriber/0.3.23/tracing_subscriber/fmt/trait.FormatEvent.html#examples
 impl<S> FormatEvent<S, JsonFields> for JsonEvent
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
@@ -379,11 +364,6 @@ where
         for (key, value) in correlation {
             fields.entry(key).or_insert(value);
         }
-        // Correlation IDs must stay decimal strings (docs/logging.md):
-        // snowflakes exceed 2^53, so JSON numbers would silently round for
-        // JS/jq consumers. Normalize numbers from either the event or its
-        // spans; every current call site already emits strings, so this is
-        // a fail-closed guard, not a live code path.
         for key in ["interaction_id", "guild_id", "run_id"] {
             if fields.get(key).is_some_and(Value::is_number) {
                 if let Some(value) = fields.remove(key) {
@@ -391,9 +371,6 @@ where
                 }
             }
         }
-        // `ref` (docs/logging.md): the member-facing reference for the
-        // interaction this line belongs to, derived 1:1 from its id so a
-        // member's "Ref: …" finds every line without a lookup table.
         if !fields.contains_key("ref") {
             if let Some(reference) = fields
                 .get("interaction_id")
@@ -410,8 +387,6 @@ where
             fields.remove("spans");
         }
 
-        // Old named events (settings_reloaded, etc.) remain stable. Free-form
-        // dependency/diagnostic messages get a stable fallback, not dynamic msg.
         let msg = fields
             .get("msg")
             .and_then(Value::as_str)
@@ -426,7 +401,6 @@ where
             .to_owned();
         let mut ts = String::new();
         SystemTime.format_time(&mut Writer::new(&mut ts))?;
-        // Reserved envelope keys cannot be overwritten by application fields.
         fields.insert("ts".into(), ts.into());
         fields.insert(
             "level".into(),
@@ -538,12 +512,33 @@ mod tests {
         assert!(is_request_id(&minted), "missing header must mint an id");
     }
 
+    #[test]
+    fn numeric_correlation_ids_are_logged_as_exact_decimal_strings() {
+        let capture = Capture::default();
+        tracing::subscriber::with_default(capture_subscriber(capture.clone()), || {
+            let span = tracing::info_span!("run", run_id = 18_446_744_073_709_551_615u64);
+            let _entered = span.enter();
+            tracing::warn!(
+                interaction_id = 1_234_567_890_123_456_789u64,
+                guild_id = 9_007_199_254_740_993u64,
+                msg = "fixture_event"
+            );
+        });
+        let line = capture
+            .lines()
+            .into_iter()
+            .find(|line| line["msg"] == "fixture_event")
+            .expect("event captured");
+        assert_eq!(line["interaction_id"], "1234567890123456789");
+        assert_eq!(line["guild_id"], "9007199254740993");
+        assert_eq!(line["run_id"], "18446744073709551615");
+    }
+
     #[tokio::test]
     async fn unsupported_dsn_parameters_cannot_reach_json_logs() {
         use tracing::instrument::WithSubscriber;
 
         let capture = Capture::default();
-        // Rejected before parsing/connecting: only synthetic data, no DB access.
         for key in ["sslpassword", "api%5Fkey"] {
             let result = two_bot_cutover::connect(
                 &format!("postgres://agent_test@agent-testdb/db?{key}=synthetic-log-secret"),

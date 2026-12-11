@@ -1,5 +1,3 @@
-"""Offline help-embed-smoke fixtures; stdlib only, no network access."""
-
 import copy
 import io
 import json
@@ -62,7 +60,6 @@ def payloads(**overrides):
             **overrides}
 
 class FakeDiscord:
-    """Stateful in-memory Discord: posts land in a store, reads serve it."""
 
     def __init__(self, app=TEST_BOT, bot=True, bot_guilds=(STAGING_GUILD,),
                  channel_guild=STAGING_GUILD,
@@ -109,8 +106,6 @@ class FakeDiscord:
                    (after, before, query.get("around", [None])[0])) > 1:
                 return 400, b"{}"
             limit = int(query.get("limit", ["50"])[0])
-            # The anchor read asks for 1; reconciliation pages at the
-            # reconciliation page size.
             if limit != 1 and self.reconcile_status != 200:
                 return self.reconcile_status, b"{}"
             listed = [m for m in self.messages.values()
@@ -125,7 +120,6 @@ class FakeDiscord:
                        "embeds": copy.deepcopy(payload["embeds"])}
             self.messages[message["id"]] = message
             if self.post_timeout and not self._timed_out:
-                # Discord committed the message but the response was lost.
                 self._timed_out = True
                 for _ in range(self.fill_after_timeout):
                     self.next_id += 1
@@ -188,8 +182,6 @@ class HelpEmbedSmokeTests(unittest.TestCase):
     def test_cleanup_failure_fails_the_row_with_the_no_retry_exit_code(self):
         fake = FakeDiscord(delete_status=500)
         code, out = self.run_main(fake)
-        # Exit 3 is the workflow's do-not-retry signal: a later clean
-        # attempt must never read green over messages left behind here.
         self.assertEqual(3, code)
         self.assertIn("cleanup delete failed", out)
         self.assertEqual(1, len(fake.messages))
@@ -197,10 +189,6 @@ class HelpEmbedSmokeTests(unittest.TestCase):
         self.assertEqual([True], [row.get("cleanup_failed") for row in evidence["rows"]])
 
     def test_timed_out_post_is_reconciled_and_removed(self):
-        # Discord committed the first post but its response timed out, so
-        # the row never learned the message id. Reconciliation against the
-        # pre-post anchor must find and delete it; the row still fails
-        # (exit 1, retryable) but nothing is left behind.
         fake = FakeDiscord(post_timeout=True)
         code, out = self.run_main(fake)
         self.assertEqual(1, code)
@@ -208,10 +196,6 @@ class HelpEmbedSmokeTests(unittest.TestCase):
         self.assertEqual({}, fake.messages, "the timed-out post is removed")
 
     def test_reconciliation_keeps_test_bot_messages_at_or_below_the_anchor(self):
-        # A test-bot message that predates this attempt (id at or below
-        # the pre-post anchor) is not this attempt's to remove, even
-        # though backwards paging reads past the anchor to prove the
-        # newer range was fully inspected.
         fake = FakeDiscord(post_timeout=True, fill_after_timeout=10)
         old = {"id": str(fake.next_id - 1), "channel_id": CHANNEL,
                "author": {"id": TEST_BOT}, "embeds": []}

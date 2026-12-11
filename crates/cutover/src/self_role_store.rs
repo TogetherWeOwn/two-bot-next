@@ -44,7 +44,6 @@ pub struct AuditEffects {
 }
 
 impl AuditEffects {
-    // The recovery SELECT constructs exactly eight fields in this order.
     fn decoded(fields: &[String]) -> Result<Self, serde_json::Error> {
         Ok(Self {
             added_role_ids: serde_json::from_str(&fields[0])?,
@@ -967,7 +966,6 @@ impl SelfRoleStore {
                 let next = generation
                     .checked_add(1)
                     .ok_or(StoreError::GenerationExhausted)?;
-                // Invalid snapshots fail closed rather than recovering an empty target.
                 let desired_role_ids = serde_json::from_str(&desired)?;
                 let pre_mutation_role_ids = serde_json::from_str(&before)?;
                 let (token,): (String,) = sqlx::query_as(
@@ -2076,7 +2074,6 @@ impl SelfRoleStore {
 }
 
 fn ids_json(ids: &Vec<String>) -> String {
-    // Serialization of a Vec<String> cannot fail.
     serde_json::to_string(ids).expect("role-id array serializes")
 }
 
@@ -2132,7 +2129,6 @@ async fn enforce_acknowledgement_caps(
     .bind(&claim.event_id)
     .fetch_one(&mut *conn)
     .await?;
-    // Counts cannot be negative; an unrepresentable count fails closed.
     SelfRoleStore::check_acknowledgement_caps(
         u32::try_from(guild_unresolved).unwrap_or(u32::MAX),
         u32::try_from(member_unresolved).unwrap_or(u32::MAX),
@@ -2206,8 +2202,6 @@ async fn ensure_exchange_baseline(
     Ok(())
 }
 
-// A baseline exists only after upgrade/capture. Before that, the aggregate itself
-// remains the legacy provenance and will be captured before any tracked ticket.
 async fn pin_legacy_exchange(
     conn: &mut PgConnection,
     claim: &EventClaim,
@@ -2243,7 +2237,6 @@ async fn lock_exchange_receipts(
     Ok(())
 }
 
-// Caller owns panel -> audit -> receipt locks and checked the post-wait clock.
 async fn retire_exchange_evidence(
     conn: &mut PgConnection,
     claim: &EventClaim,
@@ -2282,10 +2275,6 @@ async fn retire_exchange_evidence(
         &legacy_removed,
         &receipts,
     );
-    // Retiring an ambiguous ticket settles it as expired-unknown; definite
-    // rows keep settled_* NULL and already-settled rows keep their decision.
-    // Evidence semantics above are unchanged: settlement never clears
-    // uncertainty, it only records that the ticket stopped being probed.
     // Missing columns abort a PostgreSQL transaction. Isolate the new-column
     // write in a savepoint so the legacy fallback can use the enclosing one.
     let mut settlement = conn.begin().await?;
@@ -2355,9 +2344,6 @@ fn retired_receipt_evidence(
             .iter()
             .any(|receipt| receipt.0 == *role && !receipt.1)
     });
-    // Clear only newly completed ticket contributions, then union every pending
-    // ticket and the immutable legacy floor. Already-retired ambiguity remains
-    // snapshot evidence: do not clear it here or resurrect it after observation.
     for (ids, adding) in [
         (&mut effects.unresolved_added_role_ids, true),
         (&mut effects.unresolved_removed_role_ids, false),
@@ -2389,8 +2375,6 @@ fn retired_receipt_evidence(
         exchange_pending: legacy_pending || unattributed,
     };
     for (role, adding, compensating, disposition, status, retired) in receipts {
-        // Retirement preserves historical attempts/204 compensation but only a
-        // newly incorporated response contributes new effect uncertainty.
         merge_receipt_evidence(
             &mut evidence,
             role,
@@ -2449,7 +2433,6 @@ async fn incorporate_exchange_evidence(
          unresolved_added_role_ids=$5,unresolved_removed_role_ids=$6,
          exchange_pending=exchange_pending OR $7 WHERE event_id=$8",
     );
-    // Observed fields are snapshot evidence, never reconstructed from a receipt.
     for field in evidence.effects.encoded().into_iter().skip(2) {
         query = query.bind(field);
     }
@@ -2489,8 +2472,6 @@ fn merge_receipt_evidence(
         || (disposition == "response"
             && status.is_some_and(|status| status == 204 || (400..=499).contains(&status)));
     if !definite && include_uncertainty {
-        // A received ambiguous status is not an unknown in-flight send. Retain
-        // effect uncertainty without reopening a sender-resolved pending flag.
         if disposition != "response" {
             evidence.exchange_pending = true;
         }
@@ -2501,8 +2482,6 @@ fn merge_receipt_evidence(
         };
         retain_role(unresolved, role);
     }
-    // Even a definite receipt cannot erase aggregate unknown evidence: it may
-    // overlap a different same-role attempt or legacy work without a ticket.
 }
 
 fn retain_role(ids: &mut Vec<String>, role: &str) {
@@ -2906,8 +2885,6 @@ mod receipt_tests {
                         ),
                         evidence,
                     );
-                    // Observation can resolve effect ambiguity only after sender
-                    // completion. Replaying retirement must not reopen it.
                     let observed = retired_receipt_evidence(
                         AuditEffects::default(),
                         false,
@@ -2935,7 +2912,7 @@ mod receipt_tests {
             ..AuditEffects::default()
         };
         let evidence = retired_receipt_evidence(effects, false, &[], &[], &[ambiguous, no_send]);
-        assert!(evidence.exchange_pending); // unrelated unattributed work
+        assert!(evidence.exchange_pending);
         assert_eq!(evidence.effects.unresolved_added_role_ids, ["101", "999"]);
     }
 }

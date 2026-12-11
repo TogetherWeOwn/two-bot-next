@@ -42,8 +42,8 @@ AutoMod (`TWO_AUTOMOD=1`) admitting the configured staging guild, the moderation
 router gate (`TWO_MODERATION=1`),
 and a spare slot after the complete registry is assembled. The standalone CLI
 and env-only boot sync cannot see that activation; leave the gateway as the
-registry owner on staging. Follow the [preview spec](automod-preview-spec.md)
-for GET-only acceptance evidence and the removal rule.
+registry owner on staging. The removal rule is in the
+[automod operator guide](automod-operator-guide.md).
 
 ### Game prices
 
@@ -273,4 +273,4 @@ python3 scripts/cargo_cache.py run -- test -p two-bot --bin two-bot commands_cli
 
 If pool admission is unavailable, stop local compilation and use hosted CI;
 never bypass it with direct Cargo or an alternate target directory. See
-[the build-cache runbook](build-cache.md).
+[the Cargo pool](operations/00_development.md#verification-github-actions-first).

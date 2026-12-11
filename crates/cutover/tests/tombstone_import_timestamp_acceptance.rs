@@ -113,8 +113,6 @@ async fn database() -> Result<Option<TestDatabase>, Box<dyn std::error::Error + 
         }
         Err(error) => return Err(error.into()),
     };
-    // Use the shared guarded lifecycle, with only the actual table migration
-    // needed here. No bespoke URL guard, admin connection, or production seam.
     let db =
         TestDatabase::create(&url, &sqlx::migrate::Migrator::with_migrations(Vec::new())).await?;
     let setup = sqlx::raw_sql(include_str!(
@@ -137,7 +135,6 @@ async fn constructed_import_rows_reject_before_any_mutation() -> TestResult {
     let result = async {
         // A sequence is intentionally nontransactional. This witness catches
         // "insert first, validate later, then roll back" as well as commits.
-        // It lives only inside the owned disposable fixture.
         sqlx::raw_sql(
             "CREATE SEQUENCE tombstone_write_witness; \
              CREATE FUNCTION witness_tombstone_write() RETURNS trigger LANGUAGE plpgsql AS $$ \
@@ -192,7 +189,6 @@ async fn constructed_import_rows_reject_before_any_mutation() -> TestResult {
     let closed = db.close().await;
     closed?;
     let observations = result?;
-    // All assertions follow explicit teardown, including the expected RED.
     for (label, value, error, count, touched) in observations {
         assert!(error.is_some(), "apply_import accepted constructed {label} tombstone; count={count}, write_witness={touched}");
         assert_redacted(error.as_deref().unwrap(), value.as_ref());

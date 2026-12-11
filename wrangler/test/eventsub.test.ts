@@ -1,11 +1,3 @@
-/**
- * TOG-23364: staging-only, default-dark Worker ingress for Twitch EventSub
- * deliveries (`POST /hooks/twitch`). The installed Container SDK runs
- * unmodified; runtime storage and TCP are in-memory and every value is
- * synthetic. No Twitch, Discord, database, deployed Worker or secret is
- * contacted.
- * Run: node --import ./test/cloudflare-loader.mjs --test test/eventsub.test.ts
- */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -39,7 +31,6 @@ const OWNER = {
   deploymentId: ID, epoch: 1, phase: "active", actor: "fixture-operator",
   timestamp: "2026-10-03T00:00:00.000Z", oldEpoch: 0, oldDeploymentId: null,
 };
-// Synthetic delivery headers: fixed alphabet, no key material.
 const MESSAGE_ID = "synthetic-delivery-0001";
 const MESSAGE_TIMESTAMP = "2026-10-13T00:00:00.000Z";
 const MESSAGE_SIGNATURE = `sha256=${"b".repeat(64)}`;
@@ -55,13 +46,10 @@ const DARK_ENV = {
   REDIRECT_FALLBACK_CODE: "",
   REDIRECT_MAPPINGS_JSON: "[]",
 };
-/** What staging runs after the Operator's last step: flag, reconcile inputs and credentials. */
 const ENABLED_ENV = {
   ...DARK_ENV,
   EVENTSUB_INGRESS: "1",
   TWO_EVENTSUB: "1",
-  // Built from parts: a single assigned literal on a secret key trips gitleaks
-  // generic-api-key. The joined runtime values are unchanged.
   TWO_TWITCH_WEBHOOK_SECRET: ["synthetic", "operator", "secret", "01"].join("-"),
   TWO_TWITCH_CALLBACK_URL: "https://hooks.example.com/twitch",
   TWO_TWITCH_BROADCASTERS: "111222333444555666",
@@ -78,7 +66,6 @@ const DELIVERY_HEADERS: Record<string, string> = {
 };
 
 let clientCounter = 0;
-/** A fresh edge IP per request: per-IP buckets are module-level state. */
 function post(body: BodyInit | null = BODY, headers: Record<string, string> = DELIVERY_HEADERS, path = EVENTSUB_PATH, method = "POST") {
   const init: RequestInit & { duplex?: "half" } = {
     method,
@@ -123,9 +110,6 @@ async function harness(t: TestContext, env: Record<string, unknown>, options: { 
       listening.add(Number(config.env?.LISTEN_ADDR?.split(":").at(-1) ?? 8080));
       const bind = config.env?.TWO_INTERNAL_BIND;
       if (bind) listening.add(Number(bind.split(":").at(-1)));
-      // TOG-23387: the real container binds the EventSub receiver at startup
-      // while TWO_EVENTSUB is "1" with the signing secret present; model it
-      // so `requiredPorts` checks pass.
       const eventsubBind = config.env?.TWO_EVENTSUB_BIND;
       if (eventsubBind) listening.add(Number(eventsubBind.split(":").at(-1)));
       this.running = true;
@@ -189,7 +173,6 @@ async function harness(t: TestContext, env: Record<string, unknown>, options: { 
   workerEnv["TWO_BOT"] = { getByName: () => bot };
   const call = (request: Request) =>
     worker.fetch(request, workerEnv as unknown as Env, {} as ExecutionContext);
-  /** Probes (not public ingress) start the container, as in production. */
   const warm = async () => {
     const response = await bot.fetch(new Request("https://worker.invalid/health", { headers: { [DEPLOYMENT_HEADER]: ID } }));
     assert.equal(response.status, 200);
@@ -199,12 +182,6 @@ async function harness(t: TestContext, env: Record<string, unknown>, options: { 
     bot, runtime, starts, seen, logs, values, call, warm,
     setReceiver: (fn: typeof receiver) => { receiver = fn; },
     receiverCalls: () => seen.filter((r) => r.port === EVENTSUB_RECEIVER_PORT && r.pathname === EVENTSUB_PATH),
-    /**
-     * TOG-23387: the container binds EVENTSUB_RECEIVER_PORT at startup while
-     * TWO_EVENTSUB is "1" with the signing secret present (see `start`
-     * above). This only swaps the scripted receiver logic; the port is
-     * already listening after `warm`.
-     */
     serveEventsubReceiver: () => { listening.add(EVENTSUB_RECEIVER_PORT); },
   };
 }
@@ -212,8 +189,6 @@ async function harness(t: TestContext, env: Record<string, unknown>, options: { 
 async function bodyOf(response: Response): Promise<string> {
   return response.text();
 }
-
-// ---------------------------------------------------------------- dark by default
 
 test("dark states are indistinguishable from today's behavior and never touch the container", async (t) => {
   const baseline = await harness(t, DARK_ENV);
@@ -246,7 +221,6 @@ test("production-shaped env (no ingress var) stays dark even with the operator s
   const response = await h.call(post());
   assert.notEqual(response.status, 200);
   assert.deepEqual(h.seen, []);
-  // The DO route is dark too, whatever reaches it.
   const direct = await h.bot.fetch(new Request(`https://worker.invalid${EVENTSUB_PATH}`, {
     method: "POST", body: BODY, headers: { ...DELIVERY_HEADERS, [DEPLOYMENT_HEADER]: ID },
   }));
@@ -262,8 +236,6 @@ test("enabled flag without the signing secret stays dark: nothing forwarded, no 
   assert.equal(forwarded["TWO_EVENTSUB"], undefined, "flag not forwarded without the secret");
   assert.equal(forwarded["TWO_EVENTSUB_BIND"], undefined, "bind not forwarded without the secret");
   assert.equal(h.bot.requiredPorts, undefined, "no receiver port while dark");
-  // The public route still gates on the flag alone, but the dark container
-  // has no receiver: the forward fails closed to the 503 envelope.
   const response = await h.call(post());
   assert.equal(response.status, 503);
 });
@@ -302,7 +274,6 @@ test("enabled env forwards flag, bind, marker, reconcile inputs and credentials 
     "Helix client secret forwarded on its own explicit line",
   );
   assert.deepEqual(h.bot.requiredPorts, [8080, EVENTSUB_RECEIVER_PORT]);
-  // Combined with the internal-actions receiver: both sidecars are checked.
   const both = await harness(t, { ...ENABLED_ENV, TWO_INTERNAL_ACTIONS: "1" });
   await both.warm();
   assert.deepEqual(both.bot.requiredPorts, [8080, RECEIVER_PORT, EVENTSUB_RECEIVER_PORT]);
@@ -313,7 +284,6 @@ test("a silent eventsub receiver fails startup instead of reporting ready", asyn
   t.mock.method(h.runtime, "start", (config: { env?: Record<string, string> }) => {
     h.starts.push(structuredClone(config));
     h.runtime.running = true;
-    // Only the health port ever listens; the sidecar cannot reach the receiver.
   });
   const tcp = t.mock.method(h.runtime, "getTcpPort", (port: number) => ({
     fetch: async () => {
@@ -339,8 +309,6 @@ test("health and eventsub ports listening together pass startup while enabled", 
   assert.equal(env[CONTAINER_MARKER], CONTAINER_MARKER_VALUE);
   assert.deepEqual(h.bot.requiredPorts, [8080, EVENTSUB_RECEIVER_PORT]);
 });
-
-// ---------------------------------------------------------------- enabled: refusals before the container
 
 test("enabled route refuses non-POST, query and look-alike paths without touching the container", async (t) => {
   const h = await harness(t, ENABLED_ENV);
@@ -392,7 +360,6 @@ test("wrong content type and missing or malformed Twitch headers are refused bef
     try {
       response = await h.call(post(BODY, headers));
     } catch {
-      // The runtime itself rejects some header values before the Worker runs.
       continue;
     }
     assert.equal(response.status, status, name);
@@ -493,8 +460,6 @@ test("per-IP bucket returns 429 before the container; the in-flight cap bounds c
   assert.equal(after.status, 200, "capacity returns once requests settle");
 });
 
-// ---------------------------------------------------------------- enabled: forwarding
-
 test("forwards exactly the allowlisted headers and unchanged bytes to the fixed receiver port", async (t) => {
   const h = await harness(t, ENABLED_ENV);
   await h.warm();
@@ -527,13 +492,9 @@ test("forwards exactly the allowlisted headers and unchanged bytes to the fixed 
   for (const dropped of ["authorization", "cookie", "twitch-eventsub-message-retry", "twitch-eventsub-subscription-type", "x-forwarded-for", "x-custom", "cf-connecting-ip"]) {
     assert.ok(!(dropped in call.headers), `${dropped} must not forward`);
   }
-  // No inbound id here, so the edge minted one: a valid join key, not a leak.
   assert.ok(isRequestId(call.headers["x-request-id"] ?? ""));
-  // The fence id is stamped server-side, never taken from the caller.
   assert.notEqual(call.headers[DEPLOYMENT_HEADER.toLowerCase()], "caller-chosen-deployment");
 });
-
-// ---------------------------------------------------------------- enabled: relaying the receiver
 
 test("a challenge answer relays as text/plain byte for byte; receiver 4xx verdicts relay with status", async (t) => {
   const h = await harness(t, ENABLED_ENV);
@@ -552,8 +513,6 @@ test("a challenge answer relays as text/plain byte for byte; receiver 4xx verdic
   assert.equal(challenge.headers.get("cache-control"), "no-store");
   assert.equal(drained, true, "the native relay must read through EOF");
 
-  // The receiver maps bad signatures and stale timestamps to the same
-  // unauthorized refusal; deterministic wrong-subscription deliveries ack.
   h.setReceiver((request) => Response.json({
     ok: false, request_id: request.headers["x-request-id"],
     error: { code: "unauthorized", message: "request refused", retryable: false },
@@ -567,8 +526,7 @@ test("refused receiver shapes become the fixed 503 envelope without leaking wire
   const h = await harness(t, ENABLED_ENV);
   await h.warm();
   h.serveEventsubReceiver();
-  // Refused shapes bypass the SDK proxy pipe. The pinned SDK (0.3.7,
-  // unmodified) forwards container bodies through
+  // The pinned SDK (0.3.7, unmodified) forwards container bodies through
   // `res.body?.pipeTo(writable).finally(...)` with no rejection handler, so an
   // early consumer cancel aborts that internal pipe and rejects with
   // `undefined` — the same wart the internal-actions and /ops/metrics paths
@@ -598,11 +556,9 @@ test("refused receiver shapes become the fixed 503 envelope without leaking wire
 test("relay unit: oversize, wrong-media and bodyless answers never leave; envelopes keep status", async () => {
   const text = (body: string, status: number, contentType: string) =>
     new Response(body, { status, headers: { "content-type": contentType } });
-  // Oversize challenge: cancelled, fixed 503.
   const big = await relayEventsubResponse(text(`ok${"x".repeat(4097)}`, 200, "text/plain"));
   assert.equal(big.status, 503);
   assert.deepEqual((await big.json() as { error: { code: string } }).error.code, "unavailable");
-  // Wrong media and non-200 text: fixed 503 without reading.
   for (const upstream of [text("<html>nope</html>", 500, "text/html"), text("nope", 500, "text/plain"), text("{}", 200, "application/jsonp")]) {
     const refused = await relayEventsubResponse(upstream);
     assert.equal(refused.status, 503);
@@ -611,7 +567,6 @@ test("relay unit: oversize, wrong-media and bodyless answers never leave; envelo
   const bodyless = await relayEventsubResponse(new Response(null, { status: 204 }));
   assert.equal(bodyless.status, 503);
   await bodyless.arrayBuffer();
-  // Complete receiver envelopes retain status; only numeric retry-after survives.
   const sent = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
   const denied = await relayEventsubResponse(Response.json({
     ok: false, request_id: sent,
@@ -662,11 +617,6 @@ test("logs carry only scalar event/status/error_class/request_id/release/log_url
   }
 });
 
-// Paperclip Review (PR #1116): pin the EventSub edge wiring with an exact SHA.
-// The shape test above accepts `sha|unknown`, so replacing
-// `env.CONTAINER_RELEASE` with `undefined` at this edge call site stays green.
-// This test drives a real 40-hex SHA through `worker.fetch` and asserts the
-// span line carries it verbatim.
 test("edge stamps the deploy CONTAINER_RELEASE on eventsub span lines", async (t) => {
   const sha = "9f3a1c7e2b4d6a8c0e1f3a5b7c9d2e4f6a8b0c1d";
   const h = await harness(t, { ...ENABLED_ENV, CONTAINER_RELEASE: sha });
@@ -683,9 +633,6 @@ test("edge stamps the deploy CONTAINER_RELEASE on eventsub span lines", async (t
   }
 });
 
-// Paperclip Review round 4 (PR #1116): pin the merged-in #1181 refusal sites
-// with an exact SHA. The abort/throw/relay branches arrived from main without
-// the trailing `release` argument and logged `unknown` despite a valid SHA.
 test("abort/throw/relay refusals stamp the SHA (no unknown leak)", async (t) => {
   const sha = "9f3a1c7e2b4d6a8c0e1f3a5b7c9d2e4f6a8b0c1d";
   const lines: string[] = [];
@@ -695,7 +642,6 @@ test("abort/throw/relay refusals stamp the SHA (no unknown leak)", async (t) => 
   resetEventsubIngressLimits();
   t.after(() => resetEventsubIngressLimits());
 
-  // 1. Synchronous forward throw -> 503 unavailable.
   const syncThrow = await handleEventsubIngress(
     post(),
     "span-release-sync-throw",
@@ -705,7 +651,6 @@ test("abort/throw/relay refusals stamp the SHA (no unknown leak)", async (t) => 
   assert.equal(syncThrow.status, 503);
   await syncThrow.arrayBuffer();
 
-  // 2. Abort-driven forward rejection -> 504 upstream_timeout.
   const timeoutMock = t.mock.method(AbortSignal, "timeout", () => AbortSignal.abort());
   try {
     const aborted = await handleEventsubIngress(
@@ -720,7 +665,6 @@ test("abort/throw/relay refusals stamp the SHA (no unknown leak)", async (t) => 
     timeoutMock.mock.restore();
   }
 
-  // 3. Relay with an already-aborted signal -> 503 unavailable.
   const relayed = await relayEventsubResponse(
     Response.json({ ok: true, request_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV" }),
     "01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -771,7 +715,6 @@ test("x-request-id is honored across refusal, envelope and receiver forward", as
   const h = await harness(t, ENABLED_ENV);
   await h.warm();
   h.serveEventsubReceiver();
-  // Hand-built 26-char Crockford id (no I/L/O/U, no lowercase).
   const sent = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
   const refused = await h.call(post(BODY, { ...DELIVERY_HEADERS, "content-type": "text/plain", "x-request-id": sent }));
   assert.equal(refused.status, 415);
@@ -784,7 +727,6 @@ test("x-request-id is honored across refusal, envelope and receiver forward", as
   assert.equal(calls[0]?.headers["x-request-id"], sent);
   const ingress = h.logs.filter((line) => line.includes("eventsub_ingress"));
   assert.ok(ingress.every((line) => line.includes(sent)), "refusal log must join by the sent id");
-  // An attacker-shaped value is never honored, forwarded or logged.
   const attacker = "Bearer synthetic-eventsub-secret";
   const refusedAttacker = await h.call(post(BODY, { ...DELIVERY_HEADERS, "content-type": "text/plain", "x-request-id": attacker }));
   assert.equal(refusedAttacker.status, 415);
@@ -793,8 +735,6 @@ test("x-request-id is honored across refusal, envelope and receiver forward", as
   assert.notEqual(minted, attacker);
   for (const line of h.logs) assert.ok(!line.includes("synthetic-eventsub-secret"), line);
 });
-
-// ---------------------------------------------------------------- no-restart rotation refresh
 
 const REFRESH_HEADER_NAMES = [
   REFRESH_SECRET_HEADER,
@@ -819,7 +759,6 @@ test("caller-supplied refresh headers are refused without touching the container
 });
 
 test("reload key travels on its own explicit line only with the receiver forward", async (t) => {
-  // Built from parts: a single assigned literal on a secret key trips the scanner.
   const key = ["synthetic", "reload", "key", "00000000000001"].join("-");
   const armed = await harness(t, { ...ENABLED_ENV, TWO_EVENTSUB_RELOAD_KEY: key });
   await armed.warm();
@@ -827,7 +766,6 @@ test("reload key travels on its own explicit line only with the receiver forward
   const disarmed = await harness(t, ENABLED_ENV);
   await disarmed.warm();
   assert.equal(disarmed.starts[0]?.env?.["TWO_EVENTSUB_RELOAD_KEY"], undefined);
-  // Dark receiver forwards nothing, even with the key set.
   const dark = await harness(t, {
     ...DARK_ENV, EVENTSUB_INGRESS: "1", TWO_EVENTSUB: "1", TWO_EVENTSUB_RELOAD_KEY: key,
   });
@@ -849,14 +787,12 @@ test("armed DO attaches a server-side refresh no caller value can influence", as
   assert.match(headers[REFRESH_TIMESTAMP_HEADER] ?? "", /^\d{1,10}$/);
   assert.match(headers[REFRESH_NONCE_HEADER] ?? "", /^[0-9a-f]{32}$/);
   assert.match(headers[REFRESH_SIGNATURE_HEADER] ?? "", /^sha256=[0-9a-f]{64}$/);
-  // A second delivery signs differently: the nonce is single-use.
   const second = await h.call(post());
   assert.equal(second.status, 200);
   await second.arrayBuffer();
   assert.equal(h.receiverCalls().length, 2);
   assert.notEqual(h.receiverCalls()[1]?.headers[REFRESH_NONCE_HEADER], headers[REFRESH_NONCE_HEADER]);
   assert.notEqual(h.receiverCalls()[1]?.headers[REFRESH_SIGNATURE_HEADER], headers[REFRESH_SIGNATURE_HEADER]);
-  // Nothing secret-bearing reaches the Worker logs.
   for (const line of h.logs) {
     assert.ok(!line.includes(ENABLED_ENV.TWO_TWITCH_WEBHOOK_SECRET), line);
     assert.ok(!line.includes(key), line);
@@ -901,8 +837,6 @@ test("refresh signing fails closed on missing secrets", async () => {
 });
 
 test("refresh signature matches the container's known-answer vector", async () => {
-  // Both languages load the same public synthetic vector. Its expected
-  // signature is fixed test data, never computed by the implementation.
   const { readFileSync } = await import("node:fs");
   const vector = JSON.parse(readFileSync(new URL(
     "../../crates/core/tests/fixtures/eventsub_refresh.json", import.meta.url,

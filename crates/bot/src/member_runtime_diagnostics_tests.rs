@@ -47,8 +47,6 @@ impl AuthorityRest {
                     .expect("fixture response");
             }
         });
-        // Synthetic 401s must latch only this fixture's guard, never the
-        // process guard shared by unrelated REST and readiness tests.
         let guard = Arc::new(RateLimitGuard::new(GuardConfig::default()).expect("fixture guard"));
         Self {
             executor: ActionExecutor::with_proxy_and_guard(
@@ -103,7 +101,6 @@ fn diagnostic_execution() -> MemberExecution {
 
 #[tokio::test]
 async fn current_authority_maps_absent_actor_and_bot_membership_to_fixed_causes() {
-    // The invoker left between the interaction and the authority refresh.
     let rest = AuthorityRest::start(vec![
         ("/api/v10/guilds/2222", 200, diagnostic_guild().to_string()),
         ("/api/v10/guilds/2222/members/88", 404, "{}".to_string()),
@@ -115,7 +112,6 @@ async fn current_authority_maps_absent_actor_and_bot_membership_to_fixed_causes(
         }
         _ => panic!("absent actor must refuse as malformed_roles"),
     }
-    // The bot was removed from the guild while /users/@me still answers.
     let rest = AuthorityRest::start(vec![
         ("/api/v10/guilds/2222", 200, diagnostic_guild().to_string()),
         (

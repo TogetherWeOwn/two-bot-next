@@ -101,8 +101,6 @@ async fn seed_protected(pool: &PgPool) {
 }
 
 async fn protected_rows(pool: &PgPool) -> Vec<(String, String)> {
-    // Expiry may append its own run telemetry; it may not mutate these seeded
-    // aggregates, unrelated events, control records, queues or deletion receipts.
     let retained = [
         "member_levels",
         "member_ranks",
@@ -345,8 +343,6 @@ async fn raw_failure_rolls_back_without_false_success_and_retry_is_idempotent() 
         insert_capture(&pool, Dispatch::VoiceStateUpdate, GUILD_B, "retry-voice",
             received - Duration::days(31), received).await;
         seed_protected(&pool).await;
-        // An additive test-only FK supplies a real database failure. No trigger
-        // is disabled, no privileges change, and no production guard is bypassed.
         sqlx::raw_sql(
             "CREATE TABLE raw_expiry_wedge (id BIGINT PRIMARY KEY REFERENCES event_store(id));
              INSERT INTO raw_expiry_wedge SELECT id FROM event_store WHERE dedup_key = 'retry-voice';",

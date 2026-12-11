@@ -1,29 +1,3 @@
-// Acceptance: voice authority warming-up reply for cold guild-role facts.
-//
-// When required guild-role facts have not loaded, a protected voice
-// interaction must reply that the bot is warming up and ask for a retry,
-// fail closed, and produce no command side effects. It must not report a
-// permanent permission denial for that transient condition. Once facts are
-// available, authorized interactions keep existing behavior and genuinely
-// denied interactions keep permanent denials. Channel-scoped
-// `member.permissions` must never authorize guild-wide actions, missing-
-// member/malformed handling stays separate from a known cold state, and
-// existing owner/timeout protections stay unchanged.
-//
-// Inventory of guild-authority seams covered or guarded:
-// - dispatch gate: `handle_voice_interaction_full` builds `access_member`
-//   from `guild_permissions` and runs `command_gate` before dispatch;
-// - `/create`, `/textchannels`, `/position`, `/group`,
-//   `/inheritpermissions`, `/defaultlimit`, `/alwaysprivate` check
-//   `may_create` (Manage Channels);
-// - `/access` and `/logging` check `member.is_admin` (same Manage Channels
-//   helper);
-// - `/export`, `/import` (upload + Confirm/Cancel) check
-//   `may_manage_server` (Manage Guild).
-// Representative protected commands below plus the cold-to-ready transition
-// exercise the shared `guild_permissions: None` collapse point. Synthetic
-// fixtures only; no Discord, database, or REST calls.
-
 use super::*;
 
 fn is_warming_up(text: &str) -> bool {
@@ -209,7 +183,6 @@ async fn missing_guild_stays_unowned_and_separate_from_cold() {
 async fn ready_owner_and_timeout_protections_unchanged() {
     use twilight_model::util::Timestamp;
 
-    // Warm guild owner still resolves to all permissions.
     let trace = Trace::default();
     let runtime = test_runtime(trace);
     assert!(runtime.publish_snapshot(GUILD, command_snapshot()));
@@ -229,8 +202,6 @@ async fn ready_owner_and_timeout_protections_unchanged() {
         "warm owner /create must succeed, got: {text:?}"
     );
 
-    // Warm timed-out member keeps only readable bits, so the permanent
-    // Manage Channels denial remains (not warming up).
     let trace2 = Trace::default();
     let runtime2 = test_runtime(trace2.clone());
     assert!(runtime2.publish_snapshot(GUILD, command_snapshot()));

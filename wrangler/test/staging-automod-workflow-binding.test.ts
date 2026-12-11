@@ -12,7 +12,6 @@ const approvals = {
   start: { action: "start", target, issuedLease },
   recover: { action: "recover", target, issuedLease },
 } as const;
-// Match the Worker's minimum configured bearer length with synthetic bytes.
 const controlBearer = "a".repeat(32);
 const env = {
   TWO_DEPLOY_ENV: "staging", STAGING_RUNTIME_POLICY: "bounded",

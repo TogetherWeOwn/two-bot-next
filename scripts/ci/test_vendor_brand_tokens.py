@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline tests for scripts/vendor_brand_tokens.py (no network, no real writes)."""
 
 import contextlib
 import importlib.util
@@ -49,7 +48,6 @@ class VendorBrandTokensTest(unittest.TestCase):
             patcher = mock.patch.object(vbt, name, path)
             patcher.start()
             self.addCleanup(patcher.stop)
-        # Any network use must be explicit; fail loudly otherwise.
         patcher = mock.patch.object(
             vbt.urllib.request, "urlopen", side_effect=AssertionError("network used")
         )

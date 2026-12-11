@@ -41,7 +41,6 @@ const PRE_ENABLE_KEY: &str = "echo-pre-enable";
 const MEMBER: u64 = 300000000000000001;
 const CHANNEL: u64 = 400000000000000001;
 const ROOM: &str = "Fixture room";
-// Canonical Web signer body, without an idempotency key or guild selector.
 const READ_BODY: &[u8] = br#"{"action":"event.attendance.read","event_key":"echo-fixture"}"#;
 const PRE_ENABLE_BODY: &[u8] =
     br#"{"action":"event.attendance.read","event_key":"echo-pre-enable"}"#;
@@ -147,14 +146,12 @@ async fn mapped_observation_through_recovery_to_signed_echo_read() {
     let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
         .await
         .unwrap();
-    // Await teardown even when an assertion in the fixture fails.
     let result = tokio::spawn(exercise_echo(db.pool().clone())).await;
     db.close().await.unwrap();
     result.unwrap();
 }
 
 async fn stored_attendance<'e>(executor: impl PgExecutor<'e>, guild: &str) -> Value {
-    // Each limit is one row above the fixture's expected cardinality.
     sqlx::query_scalar(
         "SELECT jsonb_build_object(
             'keys', ARRAY(SELECT to_jsonb(k) FROM internal_event_keys k
@@ -175,7 +172,6 @@ async fn stored_attendance<'e>(executor: impl PgExecutor<'e>, guild: &str) -> Va
 
 async fn exercise_echo(pool: PgPool) {
     let pool = &pool;
-    // The read adapter binds this guild internally. The pool contains only fixture data.
     let guild = TWO_STAGING_GUILD_ID;
     let guild_id = guild.parse().unwrap();
     let member = MEMBER.to_string();
@@ -184,7 +180,6 @@ async fn exercise_echo(pool: PgPool) {
     set_analytics_settings(&privacy, guild, true, true, true)
         .await
         .unwrap();
-    // Anchor fresh gateway and signed inputs to the same clock used by storage.
     let now: OffsetDateTime = sqlx::query_scalar("SELECT date_trunc('second', clock_timestamp())")
         .fetch_one(pool)
         .await
@@ -227,7 +222,6 @@ async fn exercise_echo(pool: PgPool) {
         "opted-out join"
     );
     assert!(opt_back_in(&privacy, guild, &member).await.unwrap());
-    // Capture a fresh join. Opting in must never fill in the refused observation.
     let observation = VoiceObservation {
         observed_at: joined_at + Duration::seconds(1),
         ..observation
@@ -248,7 +242,6 @@ async fn exercise_echo(pool: PgPool) {
     let read_echo = async |request: AttendanceReadRequest| {
         read(request, pool, |scope| {
             assert_eq!(scope, guild_id);
-            // This fixture holds a stable read epoch for the duration of each lookup.
             Some(|| true)
         })
         .await
@@ -294,7 +287,6 @@ async fn exercise_echo(pool: PgPool) {
         "grace still open"
     );
 
-    // Supply an earlier confirmed end so the database sees elapsed grace without a sleep.
     let ends_at = joined_at - Duration::minutes(15) + Duration::seconds(10);
     event.ends_at = Some(iso(ends_at));
     upsert_event(pool, guild, &iso(now), &event).await.unwrap();
@@ -307,8 +299,6 @@ async fn exercise_echo(pool: PgPool) {
     };
     let final_nonce = random_nonce();
     let successful = signed.issue(READ_BODY, now_secs, &final_nonce);
-    // Keep capture off after seeding. Only the signed reader runs between
-    // these snapshots. Its nonce burn is outside attendance storage.
     let before_read = stored_attendance(pool, guild).await;
     for (table, rows) in [("keys", 2), ("instances", 2), ("windows", 1), ("spans", 1)] {
         assert_eq!(
@@ -317,7 +307,6 @@ async fn exercise_echo(pool: PgPool) {
             "{table}"
         );
     }
-    // Web Echo can freeze this v1 result. A real but short visit has zero whole minutes.
     let finalized = pull_signed(&enabled, &successful).await.unwrap();
     assert_eq!(
         stored_attendance(pool, guild).await,
@@ -342,7 +331,6 @@ async fn exercise_echo(pool: PgPool) {
             "final": true,
         })
     );
-    // A timestamp outside the response projection still changes stored state.
     let mut control = pool.begin().await.unwrap();
     let changed = sqlx::query(
         "UPDATE event_voice_sessions SET changed_at = changed_at + INTERVAL '1 second'
@@ -373,7 +361,6 @@ async fn exercise_echo(pool: PgPool) {
         "the same signed request cannot reach the finalized reader again"
     );
 
-    // A request signed while enabled can arrive for the first time after rollback.
     let delayed_nonce = random_nonce();
     let delayed = signed.issue(READ_BODY, now_secs, &delayed_nonce);
     let disabled = InternalFlags::from_map(&Default::default());
@@ -511,7 +498,6 @@ async fn exercise_echo_retention(pool: PgPool) {
         };
         store.put_event_key(guild, key, event_id).await.unwrap();
         upsert_event(&pool, guild, &iso(end), &event).await.unwrap();
-        // Seed historical evidence directly. The live writer admits fresh observations only.
         sqlx::query(
             "WITH captured AS (
                 INSERT INTO event_attendance_windows
@@ -633,9 +619,6 @@ async fn exercise_pre_enable_window(
         "capture is off for the earlier join"
     );
 
-    // Confirm an earlier actual end to model elapsed grace without sleeping.
-    // The original join still sits inside that window's grace and is fresh
-    // enough to reach the writer's elapsed-window check after enablement.
     event.status = EventStatus::Completed;
     event.ends_at = Some(iso(joined_at - Duration::minutes(15) + Duration::seconds(2)));
     upsert_event(pool, guild, &iso(now), &event).await.unwrap();
@@ -671,8 +654,6 @@ enum PullRefusal {
     Read(ReadRefusal),
 }
 
-// Web owns whether to pull and freeze. The fixture records those effects in
-// memory. The real Web parser and public projection are covered in two-web-next.
 #[derive(Default)]
 struct WebPeer {
     pulls: usize,
@@ -706,8 +687,6 @@ async fn staged_echo_permission_evidence(
         ("expires at the boundary", (10, approved_revision)),
         ("changes while still fresh", (9, approved_revision + 1)),
     ] {
-        // Model the staged permission readback independently of signing time,
-        // rollout identity, lease and the enabled reader flag.
         let nonce = random_nonce();
         let signed_request = signed.issue(READ_BODY, signed.now, &nonce);
         let request = signed.authorize(enabled, &signed_request).await.unwrap();
@@ -715,8 +694,6 @@ async fn staged_echo_permission_evidence(
         let pull = read(request, pool, |guild| {
             assert_eq!(guild.to_string(), TWO_STAGING_GUILD_ID);
             Some(|| {
-                // Let lookup start under the approved ticket. Present the
-                // changed evidence when the same ticket is checked again.
                 let (now, revision) = if checks.fetch_add(1, Ordering::Relaxed) == 0 {
                     (9, approved_revision)
                 } else {
@@ -741,8 +718,6 @@ async fn staged_echo_permission_evidence(
     }
     assert_eq!(web.pulls, 2);
 
-    // A fresh signed request under refreshed approval can still read the same
-    // fixture after the refusals.
     let request = signed
         .request(enabled, READ_BODY, signed.now, &random_nonce())
         .await
@@ -793,7 +768,6 @@ async fn staged_echo_enablement_and_rollback(
     assert_eq!(web_first.frozen.as_slice(), std::slice::from_ref(finalized));
 
     let mut bot_first = WebPeer::default();
-    // A disabled peer issues no request, even with Bot able to serve this record.
     bot_first.poll(false, steady(enabled)).await.unwrap();
     assert_eq!(bot_first.pulls, 0);
     assert!(bot_first.frozen.is_empty());
@@ -812,7 +786,6 @@ async fn staged_echo_enablement_and_rollback(
             .await,
         Err(PullRefusal::Read(ReadRefusal::Unavailable))
     );
-    // A different verb is how the contract can introduce a breaking request.
     let unsupported = br#"{"action":"event.attendance.read.v2","event_key":"echo-fixture"}"#;
     assert_eq!(
         bot_first
@@ -824,8 +797,6 @@ async fn staged_echo_enablement_and_rollback(
     bot_first.poll(true, steady(enabled)).await.unwrap();
     assert_eq!(bot_first.frozen.as_slice(), std::slice::from_ref(finalized));
 
-    // Roll back Web first and then Bot. Also exercise Bot rollback while Web
-    // still pulls. Neither rollback purges the existing records.
     let pulls = bot_first.pulls;
     bot_first.poll(false, steady(enabled)).await.unwrap();
     bot_first.poll(false, steady(&disabled)).await.unwrap();

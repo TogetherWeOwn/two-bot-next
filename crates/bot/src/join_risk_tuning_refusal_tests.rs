@@ -87,8 +87,6 @@ fn unusable_window_refuses_and_names_the_window_key() {
 
 #[test]
 fn one_unusable_key_refuses_the_whole_read_even_when_the_rest_are_valid() {
-    // No partial application: a single bad key must not produce settings
-    // that mix operator values with silently substituted defaults.
     assert_eq!(
         refused_key(&[
             (WINDOW_KEY, "30.5"),
@@ -170,10 +168,6 @@ struct TestSchema {
 
 impl TestSchema {
     async fn new() -> Self {
-        // Same PID + counter + nanos scheme as join_risk_runtime_tests:
-        // nanos can repeat across parallel tests sharing one test binary,
-        // so the counter keeps same-tick names distinct and nanos keeps a
-        // leaked schema plus PID reuse from ever repeating a name.
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -244,9 +238,6 @@ async fn join_risk_runtime_refused_tuning_scores_nothing_and_posts_nothing() {
     let source = StoreSettings::new(db.pool.clone(), GUILD, deployment);
     let (runtime, worker) = join_risk_runtime::start(GUILD, source, store, executor);
 
-    // One-hour-old account: under the shipped defaults this join flags on
-    // first sight, so any row or post proves scoring ran on defaults the
-    // operator never asked for.
     let young: u64 = date_to_snowflake((NOW - 3_600_000) as u64)
         .parse()
         .expect("snowflakes are numeric");

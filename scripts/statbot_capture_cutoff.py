@@ -9,9 +9,7 @@ from datetime import datetime, timedelta, timezone
 DISCORD_EPOCH = datetime(2015, 1, 1, tzinfo=timezone.utc)
 TIMESTAMP_SHIFT = 22
 MAX_SNOWFLAKE = (1 << 64) - 1
-# The protected runner accepts canonical 16- to 20-digit snowflakes.
 MIN_PROTECTED_SNOWFLAKE = 10**15
-# Accept finer timestamp formats only when their sub-millisecond digits are zero.
 UTC_INSTANT = (
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3}0{0,6})?(?:Z|\+00:00)"
 )

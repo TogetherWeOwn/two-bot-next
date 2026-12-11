@@ -69,21 +69,10 @@ impl InviteSnapshotStore for PgInviteSnapshots {
                     error = %error,
                     "invite snapshot load degraded to empty after retries"
                 );
-                // Fail closed as no snapshot: an empty baseline credits
-                // nothing (growth needs a witnessed `before`), exactly like
-                // the stale-baseline re-seed path — the outage
-                // under-attributes joins instead of over-crediting them, and
-                // the next healthy sync re-seeds the baseline. A rotation
-                // against an empty read returns `None` having stored nothing.
                 Vec::new()
             }
         }
         .into_iter()
-        // `max_uses`/`temporary` are in-memory baseline pins for this slice:
-        // the `invite_snapshots` table carries no such columns yet, so a
-        // Postgres round-trip defaults them (a follow-up migration persists
-        // them if rewards/fraud ever reads the cap). Attribution diffs only
-        // `uses`, so the default loses nothing it diffs on.
         .map(|(code, uses, inviter_id, channel_id)| InviteState {
             code,
             uses: u64::try_from(uses).unwrap_or(0),
@@ -107,13 +96,9 @@ impl InviteSnapshotStore for PgInviteSnapshots {
         let stamp = snapshot_stamp();
         crate::retry::block_on_retry(&self.handle, || async {
             let mut tx = self.pool.begin().await?;
-            // Serialize with concurrent opt-outs so the suppressed set below
-            // is fresh. Lock order matches the opt-out's sorted order.
             sqlx::query("LOCK TABLE invite_snapshots, privacy_opt_outs IN ROW EXCLUSIVE MODE")
                 .execute(&mut *tx)
                 .await?;
-            // Suppressed inviters keep the aggregate `uses` count but lose
-            // the per-user attribution; the set is fetched once for the batch.
             let suppressed: std::collections::HashSet<String> = sqlx::query_scalar(
                 "SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1",
             )
@@ -127,10 +112,6 @@ impl InviteSnapshotStore for PgInviteSnapshots {
                     .inviter_id
                     .map(|id| id.to_string())
                     .filter(|id| !suppressed.contains(id.as_str()));
-                // Discord-fed `uses` is `u64`; the column is INTEGER. Saturate
-                // out-of-range counters instead of panicking: the snapshot
-                // write proceeds with the clamped value. The warn names only
-                // the guild and code identifiers, never the raw counter.
                 let saturated = two_bot_core::saturate_invite_uses(s.uses);
                 if saturated != s.uses {
                     tracing::warn!(
@@ -139,7 +120,6 @@ impl InviteSnapshotStore for PgInviteSnapshots {
                         "invite uses saturated at i32::MAX",
                     );
                 }
-                // `saturated <= i32::MAX`, so the cast cannot truncate.
                 let uses = saturated as i32;
                 sqlx::query(
                     "INSERT INTO invite_snapshots (guild_id, code, uses, inviter_id, channel_id, updated_at)

@@ -146,7 +146,6 @@ impl ActionEffect for MockEffect {
                 self.release.acquire().await.unwrap().forget();
             }
             if let Some(pool) = &self.break_finish {
-                // Dispose only a migrated TestDatabase relation, not a live DB.
                 sqlx::query("ALTER TABLE internal_action_log RENAME TO receiver_hidden_audit")
                     .execute(pool)
                     .await
@@ -288,9 +287,6 @@ fn state_full_with_channel(
     moderation: Arc<MockModeration>,
     channel: Arc<MockChannel>,
 ) -> Arc<ReceiverState> {
-    // The announcement double also stands in as the membership double:
-    // membership tests share the mock and assert its calls, while moderation
-    // tests never reach the member effect.
     Arc::new(ReceiverState::new(
         config(),
         pool,
@@ -656,7 +652,6 @@ async fn method_path_media_headers_and_body_are_bounded_before_authentication() 
         if status == StatusCode::METHOD_NOT_ALLOWED {
             assert_eq!(response.headers()[header::ALLOW], "POST");
         }
-        // HEAD semantics intentionally suppress the envelope body.
         if method != Method::HEAD {
             let raw = to_bytes(response.into_body(), 8192).await.unwrap();
             assert!(!String::from_utf8_lossy(&raw).contains("secret-sentinel"));
@@ -806,7 +801,6 @@ async fn success_replays_across_key_rotation_and_restart_but_changed_bytes_confl
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["idempotent-replay"], "true");
     assert_eq!(first["result"], replay["result"]);
-    // Same JSON intent with changed exact signed representation is a mismatch.
     let changed = format!("{} ", payload());
     let (status, _, refusal) = answer(restarted, signed(&changed, "new", "intent-fixture")).await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -956,7 +950,6 @@ fn terminal_persist_failures(start: usize) -> Vec<String> {
 #[tokio::test]
 async fn member_preclaim_malformed_emits_no_terminal_diagnostic() {
     let Some(db) = database().await else { return };
-    // Union of main (#941) and PR locks: same global capture, same order.
     let _capture = PERSIST_DIAGNOSTIC_LOCK.lock().await;
     let _tracing = TRACING_DIAGNOSTIC_LOCK.lock().await;
     let _flag = ADD_MEMBER_FLAG_LOCK.lock().await;
@@ -964,11 +957,6 @@ async fn member_preclaim_malformed_emits_no_terminal_diagnostic() {
     let start = crate::tracing_capture::global().text().len();
     let effect = Arc::new(MockEffect::new(MockOutcome::Success));
     let app = router(state(db.pool().clone(), effect.clone()));
-    // Pre-claim `Malformed` refusals take no claim and perform no store
-    // write, so they must emit no terminal-persist diagnostic. The post-claim
-    // `Malformed` revalidations are defensive (same deterministic inputs as
-    // the pre-claim checks, proven at the helper level above); these cases
-    // pin the no-false-positive side over HTTP.
     for (raw, intent) in [
         (
             r#"{"action":"role.assign","discord_id":"bad","role_key":"member"}"#,
@@ -1001,9 +989,6 @@ async fn authenticated_unsupported_actions_and_bad_channel_keys_stay_redacted() 
     let Some(db) = database().await else { return };
     let effect = Arc::new(MockEffect::new(MockOutcome::Success));
     let app = router(state(db.pool().clone(), effect.clone()));
-    // `role.assign` is now a supported membership action (see the membership
-    // test below); unknown verbs and unmapped channel keys still refuse before
-    // any effect with no secret echo.
     for (raw, intent) in [
         (
             r#"{"action":"settings.get","key":"secret-sentinel"}"#,
@@ -1026,8 +1011,6 @@ async fn authenticated_unsupported_actions_and_bad_channel_keys_stay_redacted() 
 async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     let Some(db) = database().await else { return };
     let _flag = ADD_MEMBER_FLAG_LOCK.lock().await;
-    // The add-member fence starts dark: without the flag the same signed bytes
-    // refuse before any Discord call.
     set_add_member_flag(false);
     let effect = Arc::new(MockEffect::new(MockOutcome::Success));
     let app = router(state(db.pool().clone(), effect.clone()));
@@ -1037,8 +1020,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     assert_eq!(effect.calls(), 0);
 
     set_add_member_flag(true);
-    // Happy paths: allowlisted role key and OAuth-backed join through the
-    // signed path. Distinct intents so the second claim does not mismatch.
     let role_ok =
         r#"{"action":"role.assign","discord_id":"111111111111111111","role_key":"member"}"#;
     let (status, _, role_first) =
@@ -1047,7 +1028,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     assert_eq!(role_first["result"], json!({"outcome": "assigned"}));
     assert!(role_first["request_id"].as_str().is_some());
     assert_eq!(effect.calls(), 1);
-    // Same intent, fresh nonce: idempotent replay without a second effect.
     let (status, headers, role_replay) =
         answer(app.clone(), signed(role_ok, "new", "intent-role-ok")).await;
     assert_eq!(status, StatusCode::OK);
@@ -1056,9 +1036,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     assert_eq!(effect.calls(), 1);
 
     let add_ok = r#"{"action":"guild.add_member","discord_id":"111111111111111111","access_token":"fixture-oauth"}"#;
-    // Non-vacuous control: the raw signed bytes DO carry the token pre-persist,
-    // so the stored-state scan below would catch a leak instead of passing
-    // on empty input.
     assert!(
         add_ok.contains("fixture-oauth"),
         "control: raw guild.add_member bytes must carry the token"
@@ -1073,7 +1050,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     assert_eq!(headers["idempotent-replay"], "true");
     assert_eq!(add_replay["result"], json!({"outcome": "added"}));
     assert_eq!(effect.calls(), 2);
-    // Wire responses never echo the transient token, including the replay.
     assert!(
         !add_first.to_string().contains("fixture-oauth"),
         "first guild.add_member response must not echo the token"
@@ -1082,9 +1058,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
         !add_replay.to_string().contains("fixture-oauth"),
         "replayed guild.add_member response must not echo the token"
     );
-    // Stored-state evidence: the OAuth token is absent from every persisted
-    // record for the happy path — the idempotency claim plus its
-    // `store.finish` receipt (same row, now completed) and the audit rows.
     let claim_rows: Vec<String> = sqlx::query_scalar(
         "SELECT row_to_json(i)::text FROM internal_idempotency i \
          WHERE action = 'guild.add_member'",
@@ -1099,8 +1072,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
             "OAuth token persisted in idempotency claim/receipt"
         );
     }
-    // The receipt is durable: completed success with the stored-member
-    // `affected = 1`, no resource, and still no token bytes.
     let state: String = sqlx::query_scalar(
         "SELECT state FROM internal_idempotency WHERE action = 'guild.add_member'",
     )
@@ -1144,8 +1115,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
             "OAuth token persisted in audit row"
         );
     }
-    // Sweep every persisted internal-action record so a cross-row leak
-    // cannot hide outside the happy-path intent.
     let persisted: Vec<String> = sqlx::query_scalar(
         "SELECT row_to_json(i)::text FROM internal_idempotency i \
          UNION ALL SELECT row_to_json(a)::text FROM internal_action_log a",
@@ -1160,9 +1129,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
         );
     }
 
-    // Refusal-before-effect: malformed shapes and unknown keys refuse cleanly
-    // with no secret echo and no Discord call. Each uses a fresh intent so a
-    // refusal never collides with the happy-path claims above.
     for (raw, intent, code) in [
         (
             r#"{"action":"role.assign","discord_id":"111111111111111111","role_key":"secret-sentinel"}"#,
@@ -1195,11 +1161,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     }
     assert_eq!(effect.calls(), 2, "refusals must not reach Discord");
 
-    // Receipts are durable: both happy-path intents completed with the
-    // stored-member `None` + `affected` contract. The stored rows carry the
-    // executed outcome (`affected` 1 renders as the verb's applied outcome)
-    // with the request linkage, so a receipt completing with the wrong
-    // outcome or linkage fails here, not just on the envelope.
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM internal_idempotency")
         .fetch_one(db.pool())
         .await
@@ -1211,10 +1172,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
             .await
             .unwrap();
     assert_eq!(completed, 2, "both membership intents complete");
-    // Stored receipt shape per verb, ordered by action so the linkage pins
-    // without echoing request bytes: `guild.add_member` sorts before
-    // `role.assign`. Only scalar linkage columns are selected; no hashes,
-    // tokens or raw bytes enter the assertion output.
     let rows: Vec<StoredReceiptRow> = sqlx::query_as(
         "SELECT action, state, response_code, http_status, resource_id, affected, \
          guild_id, actor_id, target_id, resolved_role_id \
@@ -1225,8 +1182,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     .unwrap();
     assert_eq!(rows.len(), 2, "two stored membership receipts");
     let guild = staging_guild();
-    // `guild.add_member`: applied `added` is `affected` 1 with member linkage
-    // and no resolved role.
     assert_eq!(rows[0].0, "guild.add_member", "add receipt action");
     assert_eq!(rows[0].1, "completed", "add receipt state");
     assert_eq!(rows[0].2.as_deref(), Some("success"), "add receipt code");
@@ -1245,8 +1200,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
         "add receipt target linkage"
     );
     assert_eq!(rows[0].9, None, "add receipt has no resolved role");
-    // `role.assign`: applied `assigned` is `affected` 1 with the allowlisted
-    // role pinned at claim time.
     assert_eq!(rows[1].0, "role.assign", "assign receipt action");
     assert_eq!(rows[1].1, "completed", "assign receipt state");
     assert_eq!(rows[1].2.as_deref(), Some("success"), "assign receipt code");
@@ -1273,14 +1226,8 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
         Some("222222222222222222"),
         "assign receipt resolved-role linkage"
     );
-    // The replayed envelopes above (`assigned` / `added` with
-    // `idempotent-replay`) return these stored rows: the stored `affected` 1
-    // is what renders each applied outcome, and the effect count proves no
-    // second dispatch ran.
     assert_eq!(role_replay["result"], json!({"outcome": "assigned"}));
     assert_eq!(add_replay["result"], json!({"outcome": "added"}));
-    // Terminal audit rows mirror the same outcome linkage with executor
-    // evidence, proving `store.finish` carried it to the ledger as well.
     let logs: Vec<TerminalAuditRow> = sqlx::query_as(
         "SELECT action, phase, response_code, evidence_code, http_status, \
          guild_id, target_id, resolved_role_id \
@@ -1343,6 +1290,30 @@ async fn health_router_has_no_action_route() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[test]
+fn whitespace_only_auth_headers_read_as_missing() {
+    let headers = |key_id: &str| {
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in [
+            ("content-type", "application/json"),
+            ("x-two-key-id", key_id),
+            ("x-two-timestamp", "1720000000000"),
+            ("x-two-nonce", "fixture-nonce"),
+            ("x-two-signature", "v1=fixture"),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        headers
+    };
+    assert!(signed_json_headers(&headers("fixture-key")).is_some());
+    for blank in [" ", "\t", "  \t "] {
+        assert!(
+            signed_json_headers(&headers(blank)).is_none(),
+            "{blank:?} must read as a missing credential header"
+        );
+    }
 }
 
 #[test]
@@ -1579,10 +1550,6 @@ fn read_app(pool: sqlx::PgPool, api: &MockEventApi) -> Router {
     )))
 }
 
-// ---------------------------------------------------------------------------
-// Keyless `voice.snapshot` (gateway-cache projection)
-// ---------------------------------------------------------------------------
-
 fn voice_snapshot_payload() -> String {
     serde_json::json!({"action": "voice.snapshot"}).to_string()
 }
@@ -1738,9 +1705,6 @@ fn voice_app_not_ready(pool: sqlx::PgPool, cache: Arc<two_bot_discord::SharedCac
 
 #[tokio::test]
 async fn voice_snapshot_warm_cache_while_reconnecting_is_discord_unavailable() {
-    // Warm cache, gateway mid-reconnect (`Armed`, never `Connected`): the
-    // occupants are stale pre-gap state, so the read refuses instead of
-    // stamping them with a fresh `observed_at`.
     let Some(db) = database().await else { return };
     let _flag = INTERNAL_FLAG_LOCK.lock().await;
     set_voice_snapshot_flag(true);
@@ -1758,10 +1722,6 @@ async fn voice_snapshot_warm_cache_while_reconnecting_is_discord_unavailable() {
 
 #[tokio::test]
 async fn voice_snapshot_serves_pipeline_fed_shared_cache() {
-    // End to end across the contract's integration risk: the same cache
-    // handle feeds the gateway pipeline and the signed receiver read. The
-    // event travels through `OrderedLevelingPipeline::handle` — the
-    // production `with_shared_cache` wiring — never a direct cache write.
     use two_bot_discord::{NoInvites, OrderedLevelingPipeline, PipelineSnapshots};
 
     let Some(db) = database().await else { return };
@@ -1789,8 +1749,6 @@ async fn voice_snapshot_serves_pipeline_fed_shared_cache() {
     assert_eq!(status, StatusCode::OK);
     let result = &body["result"];
     assert_eq!(result["v"], 1);
-    // Same projection as the directly-seeded cache: lobby plus alpha humans,
-    // the bot, the AFK occupant and the stage speaker out of the total.
     assert_eq!(result["total_in_voice"], 2);
     let rooms = result["rooms"].as_array().expect("rooms array");
     let ids: Vec<&str> = rooms
@@ -1852,7 +1810,6 @@ async fn voice_snapshot_refuses_guild_omitted_by_ready_until_full_reseed() {
     let GuildCreate::Available(guild) = create.as_mut() else {
         unreachable!()
     };
-    // Keep a text channel so this is a complete guild with no voice rooms.
     guild.channels.retain(|channel| channel.id.get() == 37);
     guild.afk_channel_id = None;
     guild.voice_states.clear();
@@ -1868,10 +1825,6 @@ async fn voice_snapshot_refuses_guild_omitted_by_ready_until_full_reseed() {
 
 #[tokio::test]
 async fn voice_snapshot_key_store_error_propagates_unavailable() {
-    // Fail-closed key map, store half: when the store is gone the window
-    // query propagates instead of yielding an empty map the handler could
-    // mistake for "no room linked". The handler maps this to `internal`,
-    // never key-omitted rooms.
     let Some(db) = database().await else { return };
     let pool = db.pool().clone();
     db.close().await.unwrap();
@@ -1938,7 +1891,6 @@ async fn event_read_mapped_key_returns_the_seven_fields_keyless() {
     set_event_read_flag(true);
     map_launch(db.pool()).await;
     let api = MockEventApi::start().await;
-    // No Idempotency-Key header: reads are keyless by construction.
     let (status, headers, body) = answer(
         read_app(db.pool().clone(), &api),
         signed_read(&read_payload("launch"), "old"),
@@ -2185,11 +2137,9 @@ async fn moderation_success_replays_without_second_effect_but_changed_bytes_conf
             "{verb}"
         );
         assert_eq!(first["request_id"].as_str().unwrap().len(), 26, "{verb}");
-        // Same intent, fresh nonce: the stored receipt replays, no second effect.
         let (_, headers, replay) = answer(app.clone(), signed(&raw, "new", &intent)).await;
         assert_eq!(headers["idempotent-replay"], "true", "{verb}");
         assert_eq!(first["result"], replay["result"], "{verb}");
-        // Same intent with changed exact signed bytes is a caller bug.
         let changed = format!("{raw} ");
         let (status, _, refusal) = answer(app.clone(), signed(&changed, "new", &intent)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{verb}");
@@ -2280,9 +2230,7 @@ fn moderation_permission_union_is_owner_admin_or_role_bits() {
             (admin_role.clone(), ADMINISTRATOR_BIT),
         ]),
     };
-    // The guild owner passes everything, whatever they hold.
     assert_eq!(moderation_permissions(&[], &facts, &owner), Some(u64::MAX));
-    // ADMINISTRATOR passes everything for non-owners.
     assert_eq!(
         moderation_permissions(
             &[guild.clone(), admin_role.clone()],
@@ -2291,7 +2239,6 @@ fn moderation_permission_union_is_owner_admin_or_role_bits() {
         ),
         Some(u64::MAX)
     );
-    // Ordinary members get the union of the held role bits plus @everyone.
     assert_eq!(
         moderation_permissions(
             &[guild.clone(), mod_role.clone()],
@@ -2300,8 +2247,6 @@ fn moderation_permission_union_is_owner_admin_or_role_bits() {
         ),
         Some(PERM_KICK_MEMBERS | PERM_MODERATE_MEMBERS)
     );
-    // An unknown held role fails closed: the snapshot is incomplete, never
-    // unprotected.
     assert_eq!(
         moderation_permissions(
             &[guild.clone(), "299999999999999999".to_owned()],
@@ -2310,7 +2255,6 @@ fn moderation_permission_union_is_owner_admin_or_role_bits() {
         ),
         None
     );
-    // @everyone membership is additive and idempotent.
     assert_eq!(
         moderation_with_everyone(vec![mod_role.clone()], &guild),
         vec![mod_role.clone(), guild.clone()]
@@ -2319,7 +2263,6 @@ fn moderation_permission_union_is_owner_admin_or_role_bits() {
         moderation_with_everyone(vec![mod_role.clone(), guild.clone()], &guild),
         vec![mod_role.clone(), guild.clone()]
     );
-    // Hierarchy resolves against the snapshot; unknown roles fail closed.
     assert_eq!(
         moderation_top_position(&[guild.clone(), mod_role.clone()], &facts),
         Some(5)
@@ -2355,8 +2298,6 @@ impl MockMembers {
         let seen = requests.clone();
         let guild_id = staging_guild().to_owned();
         let task = tokio::spawn(async move {
-            // `fallback` needs a 'static handler: take ownership with `move`
-            // and clone the shared log and guild id per request.
             let app = Router::new().fallback(move |request: Request| {
                 let guild_id = guild_id.clone();
                 let seen = seen.clone();
@@ -2494,8 +2435,6 @@ fn moderation_resolve_app(pool: sqlx::PgPool, mock: &MockMembers) -> Router {
     )
     .unwrap();
     let moderation: Arc<dyn ModerationEffect> = Arc::new(ModerationExecutor::new(inner, discord));
-    // The membership double shares the announcement mock: deny-path tests refuse
-    // before any member effect runs, matching `state_full`.
     let effect = Arc::new(MockEffect::new(MockOutcome::Success));
     router(Arc::new(ReceiverState::new(
         config(),
@@ -2514,7 +2453,6 @@ async fn moderation_resolve_refuses_actor_without_verb_permission() {
     let Some(db) = database().await else { return };
     let _flag = MODERATION_FLAG_LOCK.lock().await;
     set_moderation_flags(true);
-    // The fixture actor holds Kick + Moderate Members, never Ban Members.
     let mock = MockMembers::start(200, true).await;
     let app = moderation_resolve_app(db.pool().clone(), &mock);
     let (status, _, body) = answer(
@@ -2598,8 +2536,6 @@ async fn moderation_snapshot_unavailable_stays_fenced_without_effect() {
     assert_eq!(refusal["error"]["code"], "needs_reconciliation");
     assert_eq!(refusal["error"]["retryable"], false);
     let calls = mock.paths().len();
-    // Same intent, fresh nonce: the claim is retained for reconciliation, so
-    // the snapshot is not re-read and no effect runs.
     let (status, _, replay) = answer(
         app,
         signed_with_nonce(&raw, "new", &nonce(), "intent-resolve-unavailable"),
@@ -2639,8 +2575,6 @@ async fn attendance_read_is_not_dispatched_even_with_the_flag_set() {
                 Some(value) => std::env::set_var(flag, value),
                 None => std::env::remove_var(flag),
             }
-            // The enabled case reuses the nonce refused for the unknown key.
-            // Authentication failure must leave it available to the installed key.
             let request = if value == Some("1") {
                 signed_read_with_nonce(raw, "old", &nonce)
             } else {
@@ -2766,7 +2700,6 @@ async fn event_cancel_cancels_retains_mapping_and_replays() {
         );
         assert_eq!(seen[0]["body"], json!({"status": 4}));
     }
-    // Cancel retains the mapping so a later edit cannot silently recreate.
     let store = InternalActionStore::new(db.pool().clone());
     assert_eq!(
         store
@@ -2790,7 +2723,6 @@ async fn event_cancel_cancels_retains_mapping_and_replays() {
     assert_eq!(headers["idempotent-replay"], "true");
     assert_eq!(first["result"], replay["result"]);
     assert_eq!(api.count(), 1, "the replay must not reach Discord again");
-    // The flag stays on through the replay: replays pass `authorize` too.
     set_event_cancel_flag(false);
     db.close().await.unwrap();
 }
@@ -2829,34 +2761,27 @@ async fn event_mutation_malformed_bodies_refused_before_any_discord_call() {
     let base = upsert_payload("launch");
     let mut base_value: Value = serde_json::from_str(&base).unwrap();
     let mut cases = vec![
-        // Missing and misshapen event keys.
         serde_json::json!({"action": "event.upsert"}),
         serde_json::json!({"action": "event.cancel", "event_key": "has space"}),
     ];
     for raw in [
-        // Ends before it starts.
         upsert_payload("launch").replace("2026-09-01T22:00:00Z", "2026-09-01T18:00:00Z"),
-        // Both placements at once.
         upsert_payload("launch").replace("\"location\"", "\"channel_key\":\"ann\",\"location\""),
-        // Unknown channel key.
         upsert_payload("launch").replace("\"location\":\"The Hall\"", "\"channel_key\":\"nope\""),
     ] {
         cases.push(serde_json::from_str(&raw).unwrap());
     }
-    // Location is 1-100 characters on Discord; one more is refused locally.
     cases.push(
         serde_json::from_str(
             &upsert_payload("launch").replace("\"The Hall\"", &format!("\"{}\"", "x".repeat(101))),
         )
         .unwrap(),
     );
-    // Empty description is a missing field, not an omitted one.
     base_value["description"] = json!("");
     cases.push(base_value);
     for (index, case) in cases.into_iter().enumerate() {
         let raw = case.to_string();
         let expected = if index == 4 {
-            // Unknown channel keys are a policy refusal, not a shape refusal.
             StatusCode::FORBIDDEN
         } else {
             StatusCode::BAD_REQUEST
@@ -2874,7 +2799,6 @@ async fn event_mutation_malformed_bodies_refused_before_any_discord_call() {
         };
         assert_eq!(body["error"]["code"], code, "{raw}");
     }
-    // Mutations require an Idempotency-Key header; a keyless signed request is malformed.
     let (status, _, body) =
         answer(app.clone(), signed_read(&upsert_payload("launch"), "old")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -2905,8 +2829,6 @@ async fn unwired_membership_verb_stays_refused_with_moderation_flags_on() {
     ));
     let _flag = MODERATION_FLAG_LOCK.lock().await;
     set_moderation_flags(true);
-    // The moderation union wired ban, tempban, kick, warn and timeout: only a
-    // verb from another family (membership) still refuses here.
     for raw in [
         r#"{"action":"role.assign","discord_id":"111111111111111111","role_key":"fixture"}"#
             .to_owned(),
@@ -2938,7 +2860,6 @@ async fn event_upsert_discord_500_needs_reconciliation_without_receipt() {
     set_event_cancel_flag(false);
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(first["error"]["code"], "needs_reconciliation");
-    // No mapping and no receipt: the fence is retained, nothing is replayable.
     let store = InternalActionStore::new(db.pool().clone());
     assert_eq!(
         store
@@ -3051,7 +2972,6 @@ async fn event_create_admission_refusal_releases_claim_for_same_key_retry() {
     let (status, _, refused) = answer(app.clone(), signed(&raw, "old", "intent-lane")).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(refused["error"]["code"], "discord_unavailable");
-    // The lane refusal proved nothing was sent, so the same key may retry.
     let (status, headers, created) = answer(app, signed(&raw, "old", "intent-lane")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!headers.contains_key("idempotent-replay"));
@@ -3147,7 +3067,6 @@ async fn event_create_mirror_failure_leaves_the_key_unmapped_and_unknown() {
     let (status, _, first) = answer(app.clone(), signed(&raw, "old", "intent-mirror")).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(first["error"]["code"], "needs_reconciliation");
-    // The retry finds the unknown intent, so the one-reply mutator is never called again.
     let (status, _, second) = answer(app, signed(&raw, "old", "intent-mirror")).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(second["error"]["code"], "needs_reconciliation");

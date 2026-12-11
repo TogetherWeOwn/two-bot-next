@@ -1,8 +1,7 @@
 //! Moderation hierarchy refusal-order acceptance (TOG-12626).
 //!
 //! Parity: the moderation policy gate (`assert_moderation_allowed`, legacy
-//! `assertModerationAllowed`; see `docs/parity.md` and
-//! `docs/moderation-hierarchy-order.md`).
+//! `assertModerationAllowed`; see `docs/parity.md`).
 //!
 //! The gate refuses in a fixed order: actor permission first, then — for
 //! member-targeted verbs only — target presence, self-moderation, target
@@ -156,14 +155,10 @@ fn staff_role_protection_precedes_both_hierarchies() {
 
 #[test]
 fn channel_verbs_skip_hierarchy_entirely() {
-    // Purge with no target passes even though every hierarchy position would
-    // refuse a member verb.
     assert!(
         assert_moderation_allowed(&channel_request(ModerationAction::Purge, None), &policy())
             .is_ok(),
     );
-    // A present target — even a protected, higher-ranked one — is ignored
-    // entirely by channel verbs.
     let mut target = unprotected_target(999);
     target.is_guild_owner = true;
     assert!(assert_moderation_allowed(
@@ -171,7 +166,6 @@ fn channel_verbs_skip_hierarchy_entirely() {
         &policy(),
     )
     .is_ok(),);
-    // Slowmode behaves the same way.
     assert!(assert_moderation_allowed(
         &channel_request(ModerationAction::Slowmode, None),
         &policy()

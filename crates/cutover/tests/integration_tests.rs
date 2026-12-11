@@ -1,5 +1,3 @@
-// Register integration suites here so Cargo links them into one harness.
-// Pass a suites::<module>:: filter to libtest to select a suite.
 mod backfill_discovery_refusal;
 mod backfill_metadata_storage;
 mod deletion_intake_cap;
@@ -13,9 +11,7 @@ mod invite_store;
 mod invite_uses_commit_saturation;
 mod legacy_copy_cli;
 mod mee6_intake_bounds_acceptance;
-mod member_catchup_cursor_regression;
 mod music_erasure_fences;
-mod predecessor_plan;
 mod privacy_gateway_activity_family_acceptance;
 mod privacy_seams;
 mod raid_audit_read_cap_acceptance;

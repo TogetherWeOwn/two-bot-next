@@ -156,7 +156,6 @@ async fn a_stopped_session_keeps_its_unplayed_songs_else_the_played_ones() {
     session.stop();
     assert_eq!(session.card_view().restore, unplayed, "all played");
 
-    // A join with nothing queued still starts the voice connection.
     let shared = Arc::new(shared(Session::new(), String::new()));
     let router = app(shared.clone());
     let join = post(&router, KEY, r#"{"action":"join"}"#).await.unwrap();
@@ -723,15 +722,12 @@ async fn similar_uses_the_first_tier_with_an_eligible_recording_and_tolerates_ab
         "genres": ["jazz"], "tags": ["live"], "label_recordings": [seed, label],
     });
     let cases = [
-        // The artist tier wins while it has an eligible recording.
         (all, Some(&artist)),
-        // Only the seed shares the artist, so the release group serves.
         (
             json!({ "artist_mbid": artist_mbid, "recordings": [seed], "release_group_mbid": group_mbid,
             "release_group_recordings": [seed, group], "label_recordings": [seed, label] }),
             Some(&group),
         ),
-        // No artist or group: genres and tags serve.
         (
             json!({ "artist_mbid": null, "genres": ["jazz"], "label_recordings": [seed, label] }),
             Some(&label),
@@ -740,12 +736,10 @@ async fn similar_uses_the_first_tier_with_an_eligible_recording_and_tolerates_ab
             json!({ "artist_mbid": null, "tags": ["live"], "label_recordings": [seed, label] }),
             Some(&label),
         ),
-        // A Worker that predates the optional fields still serves the artist tier.
         (
             json!({ "artist_mbid": artist_mbid, "recordings": [seed, artist] }),
             Some(&artist),
         ),
-        // A catalogue that supplies nothing yields no pick.
         (
             json!({ "artist_mbid": null, "release_group_mbid": null, "genres": [], "tags": [] }),
             None,
@@ -1396,7 +1390,6 @@ async fn card_seek_buttons_move_inside_the_track_and_skip_past_its_end() {
         20
     );
     assert_eq!(shared.lock().unwrap().card_view().seeks, 2);
-    // 20 s + 30 s passes the 45 s end, so the song is skipped.
     let before = shared.lock().unwrap().play;
     assert_eq!(press("seek_forward").await.unwrap().status(), 204);
     assert_eq!(shared.lock().unwrap().play, before + 1);
@@ -1467,11 +1460,9 @@ async fn card_history_view_pages_its_songs_and_closes_with_the_queue_view() {
             view.notes.len(),
         )
     };
-    // History is a button of the queue view, and needs its songs.
     assert_eq!(press("history", Some(&songs)).await.unwrap().status(), 412);
     press("queue", None).await.unwrap();
     assert_eq!(press("history", None).await.unwrap().status(), 412);
-    // PageUp on the queue's first page asks for the songs, then opens the same view.
     assert_eq!(press("queue_prev", None).await.unwrap().status(), 409);
     assert_eq!(view().1, None);
     assert_eq!(
@@ -1487,10 +1478,8 @@ async fn card_history_view_pages_its_songs_and_closes_with_the_queue_view() {
     assert_eq!(view(), (Some((1, 2)), Some(8), 6, 6));
     press("queue_next", None).await.unwrap();
     assert_eq!(view(), (Some((2, 2)), Some(8), 2, 2));
-    // Clearing the history empties the open view.
     assert_eq!(press("clear_history", None).await.unwrap().status(), 204);
     assert_eq!(view(), (Some((1, 1)), Some(0), 0, 0));
-    // Pressing it again goes back to the queue's first page, dropping the songs.
     assert_eq!(press("history", None).await.unwrap().status(), 204);
     assert_eq!(view().1, None);
     press("history", Some(&songs)).await.unwrap();
@@ -1539,7 +1528,6 @@ fn a_replacement_player_carries_the_queue_order_position_and_pause() {
 
     let mut new = Session::new();
     restore(&mut new, &saved);
-    // A retried restore adds nothing.
     restore(&mut new, &saved);
     assert_eq!(order(&new), order(&old));
     assert_eq!(new.queue.position(), Some(Duration::from_secs(42)));
@@ -1549,7 +1537,6 @@ fn a_replacement_player_carries_the_queue_order_position_and_pause() {
         new.queue.upcoming_requesters().collect::<Vec<_>>(),
         old.queue.upcoming_requesters().collect::<Vec<_>>()
     );
-    // The interrupted song is already in the server's history.
     let (sender, mut reports) = mpsc::channel(1);
     let mut reporter = PlaybackReports::new(sender, true);
     reporter.observe(0, &new, &Frame::Audio(vec![1]));

@@ -12,12 +12,6 @@ type Host = Pick<Providers, "authority" | "readWorker" | "prepareLease"> & Reado
   invokePrivate: Providers["invoke"];
 }>;
 
-/** Compose the dormant entry in the protected host. The approved plan pins
- * the serving selection and the staging inventory producer's workflow SHA
- * and run ID. The host authenticates that producer's artifact before returning
- * its v1 readback, and supplies the existing authority and local Worker bindings.
- * invokePrivate must resolve the exact private instance from the transport pin.
- */
 export async function runStagingAutomodProtectedHost(options: Options = {}, host?: Host) {
   if (options.enabled !== true) return { verdict: "disabled" } as const;
   const { inventorySource } = options;

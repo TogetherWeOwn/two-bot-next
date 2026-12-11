@@ -161,7 +161,6 @@ async fn rejected_prefix_inputs_never_access_database_or_discord() {
     use AutomationMessageAcceptance::*;
     let _series_guard = PREFIX_REFUSED_SERIES_GUARD.lock().await;
     let pool = PgPoolOptions::new().connect_lazy_with(test_options());
-    // A missed early gate fails immediately instead of trying a live connection.
     pool.close().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let runtime = runtime(pool.clone(), &mock, true);
@@ -323,7 +322,6 @@ async fn prefix_attempt_survives_concurrency_restart_and_unknown_outcomes() {
             .unwrap(),
         TextCommandOutcome::AlreadyAttempted
     );
-    // Crash/cancellation after committing the attempt, before recording a result.
     expire_actor_window().await;
     assert!(
         store::claim_text_attempt(&pool, "2222", "3333", "faq", 61, &two_bot_core::now_iso())
@@ -352,8 +350,6 @@ async fn prefix_uncertain_delivery_remains_unresolved_and_never_reposts() {
     for (id, response) in [
         (67, ScriptedResponse::status(500)),
         (68, ScriptedResponse::rate_limited(0.01, "0.01")),
-        // The server receives the POST, but its response arrives after the
-        // shared executor's five-second deadline. Acceptance is unknown.
         (
             69,
             ScriptedResponse::json(200, json!({"id": "9000"}))
@@ -424,8 +420,6 @@ async fn prefix_storage_failure_never_permits_an_untracked_or_repeated_post() {
         .handle_message(&message(66, "!faq"), Unmatched, true, Some("Test guild"))
         .await
         .is_err());
-    // Discord accepted, but result persistence failed. The committed attempt
-    // still prevents another send, even with an entirely new runtime instance.
     let restarted = self::runtime(pool.clone(), &mock, true);
     assert_eq!(
         restarted
@@ -460,7 +454,6 @@ async fn permissions_and_disabled_management_refuse_before_database_access() {
             .as_str()
             .unwrap()
             .contains(expected));
-        // Another feature's builtin is never answered here.
         assert!(!runtime
             .handle_interaction(&slash(11, "rank", 32, &[]), None)
             .await
@@ -497,7 +490,6 @@ async fn collision_and_audit_failure_do_not_mutate_and_publish_failure_is_honest
         .requests()
         .iter()
         .any(|request| request.method == "PUT"));
-    // Reuse the same audit ID to force a transactional audit failure after write.
     assert!(runtime
         .handle_interaction(
             &slash(
@@ -518,9 +510,9 @@ async fn collision_and_audit_failure_do_not_mutate_and_publish_failure_is_honest
 
     let mock = MockRest::start(
         vec![
-            ScriptedResponse::status(204),                      // defer
-            ScriptedResponse::status(403),                      // registry publish (no retry)
-            ScriptedResponse::json(200, json!({"id": "9000"})), // honest partial-result edit
+            ScriptedResponse::status(204),
+            ScriptedResponse::status(403),
+            ScriptedResponse::json(200, json!({"id": "9000"})),
         ],
         ScriptedResponse::status(500),
     )
@@ -544,16 +536,6 @@ async fn collision_and_audit_failure_do_not_mutate_and_publish_failure_is_honest
     mock.shutdown().await;
     pool.close().await;
 }
-
-// ---- display pins ----
-
-// Acceptance: a refused slash defer leaves a failed `command.run` row.
-//
-// `docs/custom-commands.md` handoff item 5 requires rendering inside the
-// delivery/audit outcome path so a REST failure leaves a failed
-// `command.run` fact. A defer refused before any Discord-side mutation
-// (scripted 4xx) is such a failure; an ambiguous defer failure (uncertain
-// wire outcome) must stay unaudited so a later retry cannot double-record.
 
 type RunAuditRow = (
     String,
@@ -587,8 +569,6 @@ async fn command_run_row_count(pool: &sqlx::PgPool) -> i64 {
 async fn refused_slash_defer_leaves_failed_command_run_row() {
     let pool = test_pool().await;
     seed_text_command(&pool, "audit marker xyzzy {user}").await;
-    // The first (and only) REST call is the interaction defer; Discord
-    // refuses it with a definitive 4xx before any reply or edit can exist.
     let mock = MockRest::start(
         vec![ScriptedResponse::status(403)],
         ScriptedResponse::status(500),
@@ -617,7 +597,6 @@ async fn refused_slash_defer_leaves_failed_command_run_row() {
         )
     );
     assert_eq!(command_run_row_count(&pool).await, 1);
-    // No template or rendered message content may reach any audit column.
     let joined = [
         "custom:run:140",
         row.0.as_str(),
@@ -646,8 +625,6 @@ async fn ambiguous_slash_defer_leaves_no_command_run_row() {
     seed_text_command(&pool, "audit marker xyzzy {user}").await;
     for (id, response) in [
         (141, ScriptedResponse::status(500)),
-        // The defer may have landed, but its response arrives after the
-        // shared executor's five-second deadline. Acceptance is unknown.
         (
             142,
             ScriptedResponse::status(204).delayed(std::time::Duration::from_secs(6)),
@@ -672,8 +649,6 @@ async fn ambiguous_slash_defer_leaves_no_command_run_row() {
     }
     assert_eq!(command_run_row_count(&pool).await, 0);
 
-    // Because the ambiguous attempt stayed unaudited, a later retry of the
-    // same interaction records exactly one row: its own success.
     let mock = MockRest::start(
         vec![
             ScriptedResponse::status(204),
@@ -699,9 +674,6 @@ async fn ambiguous_slash_defer_leaves_no_command_run_row() {
 #[tokio::test]
 #[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn prefix_empty_args_only_template_refuses_as_render_failed() {
-    // ARG-20 (prefix): an `{args}`-only template with no remainder (or only
-    // whitespace) renders no message text, so the claimed attempt resolves
-    // as `render_failed` with no POST — never `delivery_failed`.
     use AutomationMessageAcceptance::Unmatched;
     let pool = test_pool().await;
     seed_text_command(&pool, "{args}").await;
@@ -740,15 +712,12 @@ async fn prefix_empty_args_only_template_refuses_as_render_failed() {
 #[tokio::test]
 #[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn slash_args_validation_refuses_before_defer_with_no_audit() {
-    // ARG-03/05/19: malformed or over-long `arguments` on a known enabled
-    // row refuses with one direct ephemeral correction — no defer, no audit —
-    // while unknown rows stay silent even with malformed arguments.
     let pool = test_pool().await;
     seed_text_command(&pool, "Says {args}").await;
     let mock = MockRest::start(
         vec![
             ScriptedResponse::status(204), // malformed correction
-            ScriptedResponse::status(204), // overflow correction
+            ScriptedResponse::status(204),
         ],
         ScriptedResponse::status(500),
     )
@@ -784,8 +753,6 @@ async fn slash_args_validation_refuses_before_defer_with_no_audit() {
         assert_eq!(body["data"]["flags"], 64, "ephemeral correction");
         assert_eq!(body["data"]["allowed_mentions"]["parse"], json!([]));
     }
-    // Unknown rows never read arguments: malformed input on a miss stays
-    // silent with no correction and no audit row.
     assert!(!runtime
         .handle_interaction(
             &slash(153, "nope", 0, &[("arguments", "a"), ("arguments", "b")]),

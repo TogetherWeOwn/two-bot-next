@@ -1,5 +1,3 @@
-"""Offline staging voice-smoke fixtures; stdlib only, no network access."""
-
 import http.server
 import io
 import json
@@ -22,7 +20,6 @@ STAGING_APP = "1469137636663758888"
 OTHER_APP = "1111111111111111111"
 TOKEN = "RAW_SECRET_SENTINEL_never_disclose_bot_token"
 WORKER_URL = "https://two-bot-next-staging.5150.workers.dev"
-# Both bodies fit BODY_CAP, so the decoder, not the size cap, must refuse them.
 DEEP_ARRAY = b"[" * 32768 + b"]" * 32768
 DEEP_OBJECT = b'{"":' * 13000 + b"{}" + b"}" * 13000
 HEALTH_OK = json.dumps({"status": "ok"}).encode()
@@ -41,7 +38,6 @@ FULL_NAMES = ["rank", *smoke.VOICE_COMMANDS, *smoke.EXTENDED_COMMANDS]
 
 class VoiceSmokeTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the smoke only gets fake fetches here.
         guard = mock.patch.object(smoke.urllib.request.OpenerDirector, "open",
                                   side_effect=AssertionError("network access in a unit test"))
         guard.start()
@@ -198,7 +194,6 @@ class WorkerReadyzDuplicateTests(unittest.TestCase):
                                    ("gateway", "ready")])
 
 class _Loopback:
-    """Isolated 127.0.0.1 server that records every request it receives."""
 
     def __init__(self, handler_for):
         self.hits = []
@@ -227,7 +222,6 @@ class _Loopback:
         self.server.server_close()
 
 class RedirectTransportTests(unittest.TestCase):
-    """Real opener and handlers against loopback: no redirect is ever followed."""
 
     def setUp(self):
         env = mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"})

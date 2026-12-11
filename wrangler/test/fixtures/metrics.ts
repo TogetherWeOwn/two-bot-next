@@ -3,15 +3,11 @@ import { readFileSync } from "node:fs";
 const rust = readFileSync(new URL("../../../crates/core/src/metrics.rs", import.meta.url), "utf8");
 
 export function rustLabels(name: string | readonly string[]): string[] {
-  // Fixed wire dimensions can be specified literally, independent of a Rust constant name.
   if (typeof name !== "string") return [...name];
-  // Accept both `&[&str] = &[...]` and `[&str; N] = [...]` const shapes.
   const list = new RegExp(`pub const ${name}:[^=]*=\\s*(?:&)?\\[([\\s\\S]*?)\\];`).exec(rust);
   if (!list) throw new Error(`missing Rust metric dimension ${name}`);
   const quoted = [...list[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
   if (quoted.length > 0) return quoted;
-  // Enum-variant dimensions (e.g. JOB_ERROR_CLASSES) carry no quoted
-  // strings; derive snake_case labels from the variant names instead.
   const variants = [...list[1]!.matchAll(/JobErrorClass::([A-Za-z]+)/g)].map((m) => m[1]!);
   if (variants.length > 0) {
     return variants.map((v) => v.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase());
@@ -72,9 +68,6 @@ export const RUST_ALERT_AXES: Record<string, Record<string, string | readonly st
   two_bot_rest_guard_global_pauses_total: {},
   two_bot_gateway_latency_seconds: {},
   two_bot_gateway_reconnects_total: {},
-  // Handler buckets render from the private BUCKETS_MICROS (no pub label
-  // const like VOICE_JOIN_TO_MOVE_BUCKET_LE), so the wire `le` spellings are
-  // literal here, pinned against the validator and the rule below.
   two_bot_handler_duration_seconds_bucket: { le: ["0.001", "0.005", "0.01", "0.05", "0.1", "0.5", "1", "5", "+Inf"] },
   two_bot_job_runs_total: { job: "JOBS", outcome: "JOB_OUTCOMES" },
   two_bot_feed_fetch_errors_total: { error_class: "FEED_FETCH_ERROR_CLASSES" },
@@ -86,7 +79,6 @@ export const RUST_ALERT_AXES: Record<string, Record<string, string | readonly st
   two_bot_voice_global_backoff_capped_total: {},
 };
 
-/** Complete consumed-input fixture generated from the Rust label contract, not the validator. */
 export function metricsLines(rankFailures = 0): string[] {
   const lines: string[] = [];
   for (const [name, axes] of Object.entries(RUST_ALERT_AXES)) {

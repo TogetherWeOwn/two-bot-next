@@ -564,9 +564,6 @@ async fn event_store_s8_interaction_create_observes_ids_and_command_enums_only()
         COMMAND,
         CHANNEL,
     );
-    // Observe-only proof at the fixture level: the live dispatch still carries
-    // everything the ACK path needs (token + type + command ref), so the
-    // dispatcher keeps working unmodified while the store keeps ids + enums.
     assert_eq!(
         fixture["token"],
         json!(TOKEN_SENTINEL),
@@ -608,8 +605,6 @@ async fn event_store_s8_interaction_create_observes_ids_and_command_enums_only()
         "guild, channel, interaction, application and command ids plus the type enum survive the observe"
     );
 
-    // A message-component interaction observes the same way with its own type
-    // enum and no command body.
     let component = InteractionEvent {
         event_type: "INTERACTION_CREATE",
         interaction_id: "209876543210987654",
@@ -715,7 +710,6 @@ async fn event_store_s8_duplicate_delivery_inserts_once() {
         .await
         .expect("first delivery inserts");
     assert_eq!(first, 1, "first delivery inserts");
-    // Gateway resume redelivery of the same dispatch: same dedup_key.
     let retry = insert_stage_event(&db.pool, &stage)
         .await
         .expect("duplicate delivery is resume-safe");
@@ -779,16 +773,8 @@ async fn event_store_s8_duplicate_delivery_inserts_once() {
 #[tokio::test]
 async fn event_store_s8_privacy_tripwire_rejects_topic_token_and_change_details() {
     let db = TestDb::new().await;
-    // Tripwire part 1: the table holds exactly the reviewed columns, so no
-    // free-text or secret column exists to hold the payload; a later migration
-    // adding raw_payload, stage_topic or any other column fails here. Free-form
-    // json/jsonb types are refused too, so a payload column cannot hide behind
-    // a reviewed-looking name.
     assert_stage_schema(&table_columns(&db.pool).await);
     assert_no_free_form_types(&db.pool).await;
-    // Tripwire part 2: fixtures carrying topic + token + options + username +
-    // change-detail + reason free text persist their ids, timestamps and enums
-    // only; the sentinels appear in no stored row.
     let stage_fixture = stage_payload(STAGE_INSTANCE, CHANNEL, PRIVACY_PUBLIC, false);
     assert_eq!(
         stage_fixture["topic"],

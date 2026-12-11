@@ -209,9 +209,6 @@ async fn every_duplicate_shape_shares_one_fixed_error() {
 
 #[tokio::test]
 async fn refused_body_stores_no_token() {
-    // A refused refresh leaves the cache empty: the next gated call fails
-    // instead of resting on poisoned bytes. Two scripted answers because the
-    // gated call retries the refresh once through the same transport.
     let body = format!(
         r#"{{"access_token":"{SENTINEL}","access_token":"{FIXTURE_TOKEN}","expires_in":3600}}"#
     )
@@ -246,8 +243,6 @@ async fn valid_token_response_parses_byte_identically() {
     assert_eq!(token.expose().as_str(), FIXTURE_TOKEN);
     assert_eq!(transport.call_count(), 1);
 
-    // A syntactically invalid body keeps its existing non-duplicate error:
-    // refusal never swallows a syntax error.
     let (mut client, _) = client_for(vec![ScriptTransport::ok_raw(b"not json".to_vec())]);
     match client.refresh_token().await {
         Ok(()) => panic!("invalid JSON must fail the refresh"),

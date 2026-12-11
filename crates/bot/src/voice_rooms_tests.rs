@@ -185,9 +185,6 @@ fn snapshot(extra: &[u64], members: Vec<VoiceMember>) -> GuildSnapshot {
         channel(CATEGORY, 4, None),
     ];
     channels.extend(extra.iter().map(|id| channel(*id, 2, Some(CATEGORY))));
-    // Ordinary members by default: every voice member carries an (empty) guild
-    // role list so target-authority resolution yields Some(false). Tests for
-    // privilege/unavailable override this map.
     let member_roles = members
         .iter()
         .map(|member| (member.member_id, Vec::new()))
@@ -699,7 +696,6 @@ impl RoomPersistence for Store {
         Ok(())
     }
     async fn orphaned_create_channels(&self, _: u64) -> Result<Vec<(String, u64)>, StoreError> {
-        // Unsettled, bound, and without a tracked room: the SQL predicate.
         let settled = self.settled.lock().unwrap();
         let rooms = self.rooms.lock().unwrap();
         Ok(self
@@ -718,7 +714,6 @@ impl RoomPersistence for Store {
         reservation_id: &str,
         room: &VoiceRoom,
     ) -> Result<(), StoreError> {
-        // Model a transaction: even an UPDATE-only refusal publishes no room.
         if let Some(error) = self.settle_errors.lock().unwrap().pop_front() {
             self.trace
                 .lock()
@@ -795,8 +790,6 @@ impl RoomPersistence for Store {
         if let Some(error) = self.save_config_error {
             return Err(error);
         }
-        // Compare-and-swap like `PgVoiceConfigStore::apply`: a concurrent
-        // change between the Confirm re-read and the write is `Conflict`.
         if *self.config.lock().unwrap() != *expected {
             return Err(StoreError::Conflict);
         }
@@ -841,7 +834,6 @@ impl RoomPersistence for Store {
         if let Some(error) = self.kick_audit_errors.lock().unwrap().pop_front() {
             return Err(error);
         }
-        // Same idempotency as the table's (guild, vote, event) key.
         let mut stored = self.kick_audit.lock().unwrap();
         for row in rows {
             if !stored
@@ -1077,8 +1069,6 @@ impl Http {
 
 impl RoomWrites for Http {
     fn republish_rest_age(&self) {
-        // Mirror the production slot: the age of the held `/limit` write,
-        // or 0 when none is live.
         self.republish_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let age_secs = self
@@ -1286,8 +1276,6 @@ impl RoomWrites for Http {
             .lock()
             .unwrap()
             .push(format!("limit:{channel}:{user_limit}"));
-        // Mark the write live before any gate: the watchdog sibling reads
-        // this slot while the PATCH is held mid-flight.
         *self.limit_in_flight.lock().unwrap() = Some(tokio::time::Instant::now());
         if let Some(gate) = &self.limit_gate {
             gate.sent.notify_one();
@@ -1336,7 +1324,6 @@ impl RoomWrites for Http {
             *id += 1;
             next
         };
-        // Text channel: kind 0, parented to the room's category.
         Ok(channel(id, 0, Some(plan.category_id)))
     }
     async fn grant_companion_view(
@@ -1689,8 +1676,6 @@ async fn joining_a_channel_that_is_not_a_creator_never_creates_a_room() {
     let (live, store, http, trace) = fixture();
     live.publish(snapshot(&[LOBBY], vec![]));
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // The gateway still hands out a ticket for any voice channel; the worker
-    // is what refuses it.
     let ticket = worker
         .live
         .voice_update(MEMBER, Some(LOBBY), Some(false))
@@ -1702,7 +1687,6 @@ async fn joining_a_channel_that_is_not_a_creator_never_creates_a_room() {
     assert!(worker.tracked().is_empty());
     assert!(worker.failures().is_empty());
     assert!(trace.lock().unwrap().is_empty());
-    // The configured creator still works for the same member afterwards.
     worker.live.voice_update(MEMBER, None, Some(false));
     join(&mut worker, MEMBER);
     dispatch(&mut worker, 1).await;
@@ -1732,7 +1716,6 @@ async fn a_guild_without_creator_channels_never_creates_a_room() {
 /// (the trace then contains `create` for the refused plan).
 #[tokio::test]
 async fn refused_creation_plan_records_a_failure_before_any_channel_is_created() {
-    // Bot lacks Manage Channels on the creator channel.
     let (live, store, http, trace) = fixture();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     worker
@@ -1764,8 +1747,6 @@ async fn refused_creation_plan_records_a_failure_before_any_channel_is_created()
     assert!(!worker.dispatch_one(1).await);
     assert!(trace.lock().unwrap().is_empty());
 
-    // A private-by-default creator without Manage Roles: `plan_room` refuses
-    // instead of silently making a public room.
     let (live, store, http, trace) = fixture();
     store.creators.lock().unwrap()[0].private_default = true;
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
@@ -1794,11 +1775,6 @@ async fn refused_creation_plan_records_a_failure_before_any_channel_is_created()
     assert!(trace.lock().unwrap().is_empty());
     assert!(worker.http.created_attributes.lock().unwrap().is_empty());
 
-    // A creator-channel overwrite denying the bot Connect refuses the room at
-    // the creator-channel guard, before any `create` call: `prepare` checks
-    // the bot's channel permissions first, so the plan (and its grant) never
-    // runs for this fixture. The guild grant holds Connect, but the
-    // creator-channel overwrite removes it at the guard.
     let (live, store, http, trace) = fixture();
     live.upsert_channel(channel_with_overwrites(
         CREATOR,
@@ -1845,14 +1821,12 @@ async fn failed_rollback_keeps_the_room_tracked_until_a_later_sweep_removes_it()
         *trace.lock().unwrap(),
         ["create", "persist:500", "delete:500"]
     );
-    // Retained with its creation provenance and flagged for compensation.
     let kept = worker.tracked().get(&500).expect("room stays tracked");
     assert_eq!(kept.owner_id, MEMBER);
     assert_eq!(kept.original_creator_id, MEMBER);
     assert_eq!(kept.creator_channel_id, CREATOR);
     assert!(worker.compensation.contains(&500));
     assert!(worker.deletes.contains(&500));
-    // The refused delete is not retried against unchanged permissions.
     for time in [3000, 6000, 10000] {
         worker.reconcile();
         assert!(!worker.dispatch_one(time).await);
@@ -1862,7 +1836,6 @@ async fn failed_rollback_keeps_the_room_tracked_until_a_later_sweep_removes_it()
         ["create", "persist:500", "delete:500"]
     );
     assert!(worker.tracked().contains_key(&500));
-    // A permission refresh lets the next sweep retry the delete and forget it.
     worker.live.publish(snapshot(&[500], vec![]));
     worker.reconcile();
     dispatch(&mut worker, 10000).await;
@@ -1902,8 +1875,6 @@ async fn a_restarted_worker_rediscovers_a_channel_whose_rollback_failed() {
     dispatch(&mut worker, 1).await;
     assert!(worker.tracked().contains_key(&500), "same-worker retention");
 
-    // Restart: a fresh worker, store connection and live snapshot built only
-    // from what the first worker's store persisted. Nothing in memory crosses.
     let (live, fresh_store, http, _) = fixture();
     live.publish(snapshot(&[500], vec![]));
     *fresh_store.rooms.lock().unwrap() = worker.store.rooms.lock().unwrap().clone();
@@ -2007,9 +1978,6 @@ async fn reconnect_only_prunes_tracked_empty_channels_and_counts_unknown_members
 
 #[tokio::test]
 async fn untracked_live_channels_enqueue_zero_deletes() {
-    // Interim-bot leftovers are live but never tracked: even an empty
-    // stranger must not enqueue a delete. The tracked room stays occupied
-    // so the pass enqueues nothing at all.
     let (live, store, http, trace) = fixture();
     store.rooms.lock().unwrap().insert(500, room(500));
     live.publish(snapshot(
@@ -2022,8 +1990,6 @@ async fn untracked_live_channels_enqueue_zero_deletes() {
     ));
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     worker.reconcile();
-    // Nothing to dispatch: the occupied room needs no action and the
-    // stranger must not create any. An empty queue proves zero enqueues.
     for time in 0..2 {
         assert!(!worker.dispatch_one(time).await);
     }
@@ -2043,8 +2009,6 @@ async fn untracked_live_channels_enqueue_zero_deletes() {
 async fn owner_leave_hands_room_to_earliest_joiner_and_persists() {
     let (live, store, http, trace) = fixture();
     store.rooms.lock().unwrap().insert(500, room(500));
-    // Owner 300 alone first; 302 arrives, then 301. Caretaker is 302 by
-    // earliest join time even though 301 sorts first by id.
     live.publish(snapshot(
         &[500],
         vec![VoiceMember {
@@ -2066,7 +2030,6 @@ async fn owner_leave_hands_room_to_earliest_joiner_and_persists() {
         .lock()
         .unwrap()
         .contains(&"update_ownership:500:302".to_owned()));
-    // Idempotent: the next tick sees the owner present and enqueues nothing.
     let queued = worker.queue.pending_counts(GUILD);
     worker.reconcile();
     assert_eq!(worker.queue.pending_counts(GUILD), queued);
@@ -2092,11 +2055,8 @@ async fn succession_skips_present_owners_and_pending_moves() {
         ],
     ));
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // Owner present: no handoff.
     worker.reconcile();
     assert_eq!(worker.tracked().get(&500).expect("room").owner_id, MEMBER);
-    // Owner leaves while their move is still in flight: succession waits
-    // for the inbound owner instead of handing the room off.
     worker.moves.insert(
         500,
         JoinTicket {
@@ -2144,7 +2104,6 @@ fn owned_room() -> (LiveGuild, Store, Http, Trace) {
 async fn reclaim_hands_room_back_to_returned_creator_and_persists() {
     let (live, store, http, trace) = owned_room();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // Owner leaves first, so 301 is the caretaker; the creator returns.
     worker
         .live
         .voice_update_at(MEMBER, None, Some(false), 1_000);
@@ -2158,9 +2117,6 @@ async fn reclaim_hands_room_back_to_returned_creator_and_persists() {
     let tracked = worker.tracked().get(&500).expect("tracked room");
     assert_eq!(tracked.owner_id, MEMBER);
     assert_eq!(tracked.original_creator_id, MEMBER);
-    // The succession handoff is still queued, so the reclaim coalesces into
-    // it: one grant rewrite converges on the latest owner, never the stale
-    // caretaker.
     dispatch(&mut worker, 0).await;
     assert!(!worker.dispatch_one(1).await);
     assert_eq!(
@@ -2178,8 +2134,6 @@ async fn reclaim_hands_room_back_to_returned_creator_and_persists() {
 async fn reclaim_claims_room_whose_owner_is_gone() {
     let (live, store, http, _) = owned_room();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // Owner leaves; the claim runs before any succession pass while the
-    // owner-absent snapshot is current.
     worker
         .live
         .voice_update_at(MEMBER, None, Some(false), 1_000);
@@ -2243,8 +2197,6 @@ async fn held_owner_grant_with_slow_store_still_commits_after_finalizing() {
     let (live, store, mut http, trace) = owned_room();
     let gate = Arc::new(OverwriteGate::default());
     http.overwrites_gate = Some(gate.clone());
-    // A real Postgres write pends on its first poll: the expired reply
-    // budget must not cancel the in-flight commit once nobody listens.
     store.update_ownership_yields.store(1, Ordering::Relaxed);
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     let (reply, inbox) = oneshot::channel();
@@ -2264,8 +2216,6 @@ async fn held_owner_grant_with_slow_store_still_commits_after_finalizing() {
     let observe = async {
         gate.sent.notified().await;
         let response = tokio::time::timeout(Duration::from_millis(2_000), inbox).await;
-        // Release even on failure so the queued action can finish, rather
-        // than hiding a dropped in-flight dispatch behind test shutdown.
         gate.release.notify_one();
         let text = response
             .expect("reply before the held grant finishes")
@@ -2363,9 +2313,6 @@ async fn transfer_rewrites_only_this_rooms_owner_grants_before_persistence() {
 async fn denied_incoming_grant_after_successful_revoke_remains_owed_without_access() {
     let (live, store, http, _) = owned_room();
     let mut room_channel = channel(500, 2, Some(CATEGORY));
-    // The incoming owner joined through an approved join request, so they
-    // already hold a Connect-only overwrite (Connect is an owner bit).
-    // Partial bits must not count as a completed grant.
     let connect_only_joiner = PermissionOverwrite {
         id: Id::new(301),
         kind: PermissionOverwriteType::Member,
@@ -2406,7 +2353,6 @@ async fn denied_incoming_grant_after_successful_revoke_remains_owed_without_acce
         .iter()
         .any(|overwrite| overwrite.id.get() == MEMBER
             && overwrite.allow.contains(owner_mask & !overwrite.deny)));
-    // The incoming owner still holds only Connect: partial bits are not a grant.
     assert!(!overwrites.iter().any(|overwrite| overwrite.id.get() == 301
         && overwrite.allow.contains(owner_mask & !overwrite.deny)));
     assert!(overwrites.iter().any(
@@ -2420,8 +2366,6 @@ async fn revoked_fallback_keeps_handoff_pending_until_access_returns() {
     let mut room_channel = channel(500, 2, Some(CATEGORY));
     room_channel.permission_overwrites = Some(vec![owner_overwrite(MEMBER)]);
     live.upsert_channel(room_channel);
-    // The combined revoke+grant PATCH is refused; the revoke-only fallback
-    // clears the former owner and defers the new-owner grant.
     http.overwrite_errors
         .lock()
         .unwrap()
@@ -2450,9 +2394,6 @@ async fn revoked_fallback_keeps_handoff_pending_until_access_returns() {
     }
     assert!(worker.store.owner_pending.lock().unwrap().contains(&500));
     assert_eq!(worker.store.rooms.lock().unwrap()[&500].owner_id, MEMBER);
-    // Lose Manage Roles before the retry: the handoff must stay pending even
-    // though no stranded grant remains, or the new owner would never be
-    // granted after access returns.
     let full_access = live.inner.read().unwrap().bot.clone().unwrap();
     let mut reduced = full_access.clone();
     for role in &mut reduced.roles {
@@ -2473,7 +2414,6 @@ async fn revoked_fallback_keeps_handoff_pending_until_access_returns() {
             .any(|call| call == "update_ownership:500:301"),
         "no commit while the grant is still owed"
     );
-    // Restore access: the retry converges on the new owner.
     live.refresh_bot(full_access);
     dispatch(&mut worker, 200_000).await;
     assert!(!worker.store.owner_pending.lock().unwrap().contains(&500));
@@ -2488,11 +2428,6 @@ async fn revoked_fallback_keeps_handoff_pending_until_access_returns() {
 
 #[tokio::test]
 async fn category_synced_transfer_commits_without_minting_overwrites_while_access_is_absent() {
-    // Rooms created without Manage Roles are category-synced and carry no
-    // bot-issued owner overwrite ("Do not invent one"). A transfer there
-    // while the bot still lacks Manage Roles must commit the owner change
-    // with no Discord write — the opposite of a revoked-but-ungranted room,
-    // which stays pending until the owed grant lands.
     let (live, store, http, trace) = owned_room();
     let mut room_channel = channel(500, 2, Some(CATEGORY));
     room_channel.permission_overwrites = Some(vec![]);
@@ -2571,8 +2506,6 @@ async fn late_owner_overwrite_response_never_replaces_newer_gateway_evidence() {
         };
         let (result, ()) = tokio::join!(worker.rewrite_owner_grant(500, &[MEMBER], 301), mutation);
         assert_eq!(result, Err(RoomHttpError::Cancelled), "{event}");
-        // The writer handle is shared with the watchdog sibling, so replace
-        // the gate through the sole owner instead of a direct field write.
         Arc::get_mut(&mut worker.http)
             .expect("sole writer handle")
             .overwrites_gate = None;
@@ -2690,8 +2623,6 @@ async fn failed_owner_commit_reload_and_later_transfer_revoke_every_issued_recip
         .any(|o| o.id.get() == 301 && o.allow.contains(Permissions::MANAGE_CHANNELS)));
     drop(worker);
 
-    // The ledger owner is still present, so succession does nothing. Recovery
-    // must nevertheless undo the uncommitted recipient grant after reload.
     let mut restarted = GuildRoomWorker::load(live.clone(), store.clone(), Http::new(trace))
         .await
         .unwrap();
@@ -2800,7 +2731,6 @@ async fn transfer_refuses_non_owner() {
 async fn admin_transfer_from_outside_voice_names_occupied_room() {
     let (live, store, http, _) = owned_room();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // Admin 999 is nowhere in voice but may act on any room.
     let text = worker.apply_ownership(999, true, OwnershipCommand::Transfer { target_id: 301 });
     assert!(
         text.contains("Transferred") && text.contains("<@301>"),
@@ -2870,10 +2800,6 @@ async fn two_empty_rooms(
         .unwrap()
         .insert(500, failures);
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // These scenarios predate the ordinary empty-room grace and assert the
-    // delete is queued at once: shorten the grace to zero via the
-    // fixture-only seam so reconcile behaves as on main. Production keeps
-    // the 60 s default.
     worker.live.set_empty_grace(Duration::ZERO);
     worker.queue_delete(first, false);
     worker.reconcile();
@@ -2982,7 +2908,6 @@ async fn transient_delete_dead_letter_retains_provenance_without_requeue_storms(
         QUEUE_MAX_ATTEMPTS as usize
     );
     assert!(!trace.lock().unwrap().contains(&"forget:500".to_owned()));
-    // A new eligible room still progresses after the earlier failure is terminal.
     worker.store.rooms.lock().unwrap().insert(502, room(502));
     worker.rooms.insert(502, room(502));
     worker.live.upsert_channel(channel(502, 2, Some(CATEGORY)));
@@ -3039,8 +2964,6 @@ async fn transient_delete_retry_rechecks_occupancy_permissions_and_readiness() {
             "readiness" => worker.live.disconnect(),
             _ => unreachable!(),
         }
-        // No reconcile is needed to invalidate the previously queued write.
-        // Dispatch and its last-moment guard must recheck current live facts.
         worker.dispatch_one(3_000).await;
         assert_eq!(
             *trace.lock().unwrap(),
@@ -3068,9 +2991,6 @@ async fn create_429_waits_exactly_and_does_not_consume_the_failure_budget() {
     join(&mut worker, MEMBER);
     dispatch(&mut worker, 100).await;
     assert!(!worker.dispatch_one(1599).await);
-    // Past the 429 deadline with slack: the wait starts at the real
-    // response time (`elapsed_ms`), so the exact boundary races loaded
-    // runners. Core queue tests pin the exact deadline arithmetic.
     dispatch(&mut worker, 2600).await;
     dispatch(&mut worker, 2601).await;
     assert_eq!(
@@ -3112,7 +3032,6 @@ async fn admission_claims_before_discord_and_binds_the_created_room() {
     let claims = worker.store.claims.lock().unwrap().clone();
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].0, MEMBER);
-    // The claim is stamped with the wall clock, not the actor's monotonic one.
     let wall = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3164,8 +3083,6 @@ async fn admission_refusal_records_the_stable_code_and_never_calls_discord() {
             .unwrap()
             .push_back(Ok(CreateClaim::Refused(reason)));
         let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-        // The legacy limits, so every refusal text (incl. the 30 s cooldown)
-        // stays pinned; the temp-voice default has no cooldown.
         worker.set_admission_config(CreateAdmissionConfig::default());
         join(&mut worker, MEMBER);
         dispatch(&mut worker, 0).await;
@@ -3183,7 +3100,6 @@ async fn admission_refusal_records_the_stable_code_and_never_calls_discord() {
         );
         let line = failure_line(&failure.unwrap());
         assert!(line.contains(&format!("({code})")) && line.contains(text), "{line}");
-        // The refused create is gone: nothing retries it.
         assert!(!worker.dispatch_one(60_000).await);
         assert_eq!(worker.store.claims.lock().unwrap().len(), 1);
     }
@@ -3253,11 +3169,6 @@ async fn delayed_compensation_keeps_capacity_until_the_delete_succeeds() {
     );
     dispatch(&mut worker, 1).await;
     assert!(worker.store.settled.lock().unwrap().is_empty());
-    // The 429 retry is scheduled from the 429 response time (dispatch start
-    // plus wall-clock dispatch cost), so the lower bound pins
-    // not_before >= now + retry_after while the retry itself is awaited with
-    // wall-clock margin: asserting the exact 600_001 instant flakes whenever
-    // dispatch costs >= 1 ms under load.
     assert!(!worker.dispatch_one(300_001).await);
     dispatch(&mut worker, 610_000).await;
     assert_eq!(
@@ -3295,8 +3206,6 @@ async fn restart_after_a_refused_rollback_rediscovers_the_bound_channel_and_hold
         ["create", "persist:500", "delete:500"]
     );
 
-    // A fresh worker over the same durable state knows the channel and still
-    // holds its cap slot: nothing was settled and no room row exists.
     let mut store = std::mem::replace(&mut worker.store, Store::new(trace.clone()));
     drop(worker);
     store.persist_error = None;
@@ -3316,7 +3225,6 @@ async fn restart_after_a_refused_rollback_rediscovers_the_bound_channel_and_hold
     assert!(worker.tracked().is_empty());
     assert!(worker.store.settled.lock().unwrap().is_empty());
 
-    // The first authoritative reconcile deletes it; only then is the slot freed.
     worker.reconcile();
     dispatch(&mut worker, 2).await;
     assert_eq!(
@@ -3357,7 +3265,6 @@ async fn compensation_settlement_errors_are_reported_and_credentials_halt() {
         assert_eq!(worker.halted(), error == StoreError::CredentialRefused);
         let before = trace.lock().unwrap().clone();
         if worker.halted() {
-            // A halted worker refuses new joins and writes nothing further.
             let ticket = worker
                 .live
                 .voice_update(MEMBER + 1, Some(CREATOR), Some(false))
@@ -3420,8 +3327,6 @@ async fn a_429_requeue_with_a_stale_join_releases_its_confirmed_absent_claim() {
     join(&mut worker, MEMBER);
     dispatch(&mut worker, 100).await;
     worker.live.voice_update(MEMBER, None, Some(false));
-    // Past the 429 deadline with slack (`elapsed_ms` starts the wait at
-    // the real response time, so the exact boundary races loaded runners).
     dispatch(&mut worker, 2600).await;
     assert_eq!(*trace.lock().unwrap(), ["create"]);
     assert_eq!(
@@ -3544,8 +3449,6 @@ async fn lacking_manage_roles_creates_without_overrides_so_the_room_syncs_to_its
         ["create", "persist:500", "move:300:500"]
     );
     assert!(worker.failures().is_empty());
-    // The bot cannot set overrides without Manage Roles: none are sent, even
-    // if the source grants it to someone else. Discord syncs to the category.
     let created = worker.http.created_attributes.lock().unwrap();
     assert_eq!(created.len(), 1);
     assert_eq!(created[0].parent_id, Some(CATEGORY));
@@ -3678,7 +3581,6 @@ async fn create_request_strips_inherited_manage_roles_from_every_overwrite() {
                 assert_eq!(entry(600).allow, Permissions::SPEAK);
                 assert_eq!(entry(600).deny, Permissions::STREAM);
                 assert_eq!(entry(601).allow, Permissions::SPEAK);
-                // Manage Roles denies restrict rather than confer it, and stay intact.
                 assert_eq!(entry(601).deny, Permissions::MANAGE_ROLES);
                 let everyone = entry(GUILD);
                 assert_eq!(everyone.deny.contains(Permissions::CONNECT), private);
@@ -3801,7 +3703,6 @@ async fn creator_join_moves_without_waiting_for_the_actor_tick() {
         true,
     );
     assert!(runtime.publish_snapshot(GUILD, snapshot(&[], vec![])));
-    // Let the initial interval tick and bootstrap finish before the join.
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
@@ -3809,12 +3710,10 @@ async fn creator_join_moves_without_waiting_for_the_actor_tick() {
     for member in [MEMBER, MEMBER + 1] {
         assert!(runtime.voice_frame(GUILD, member, Some(CREATOR), Some(false), "room".to_owned()));
     }
-    // Yield, never sleep/advance: Tokio cannot auto-advance the paused clock.
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
     assert_eq!(received.elapsed(), Duration::ZERO);
-    // The presence hook records each join ahead of room handling.
     assert_eq!(
         *trace.lock().unwrap(),
         [
@@ -3830,8 +3729,6 @@ async fn creator_join_moves_without_waiting_for_the_actor_tick() {
     );
     runtime.remove_guild(GUILD);
 }
-
-// --- S4 `/create` + `/setup` handler tests ----------------------------------
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use twilight_model::{
@@ -4029,8 +3926,6 @@ where
     S: RoomPersistence + Send + 'static,
     H: RoomWrites + Send + 'static,
 {
-    // Most command fixtures start after GuildCreate; publish trusted role facts
-    // separately from the interaction payload. Cold-cache tests call the handler directly.
     if runtime.live_actor(GUILD).is_none() {
         assert!(runtime.publish_snapshot(GUILD, command_snapshot()));
     }
@@ -4159,8 +4054,6 @@ async fn handle_transfer_replay_by_former_owner_with_channel_manage_channels_is_
         Some(Permissions::MANAGE_CHANNELS),
         MEMBER,
     );
-    // Discord's source-channel owner overwrite supplies Manage Channels,
-    // but this member has no guild-level role with that permission.
     replay.member.as_mut().unwrap().roles.clear();
     let (_, reply) = handle_capture(&runtime, &replay).await;
     assert!(response_text(&reply.unwrap()).contains("Only the room owner"));
@@ -4186,9 +4079,6 @@ async fn channel_manage_channels_never_bypasses_voice_restrictions_or_configurat
         "defaultlimit",
         "alwaysprivate",
     ] {
-        // `/textchannels` strictly decodes its options before the
-        // permission check, so it needs its required `channel` option to
-        // reach the authority refusal under test.
         let options = if name == "textchannels" {
             vec![channel_option("channel", CREATOR)]
         } else {
@@ -4560,15 +4450,6 @@ async fn handle_reclaim_by_non_creator_refuses_while_owner_present() {
         .any(|entry| entry.starts_with("update_ownership")));
 }
 
-// Exact-text pins for reclaim/transfer outcome copy. Each `ownership_refusal`
-// arm plus the reclaim/transfer confirmation lines is asserted with exact
-// equality through the real reply path. Reachable cases go through
-// `handle_capture` (the full interaction reply); succession cases use
-// `worker.apply_ownership` (the exact string the handler replies with);
-// defensive arms that consistent live state cannot produce are pinned via the
-// refusal helper directly and noted as such. A one-word swap in any pinned
-// literal must fail its test; scratch-mutant runs are recorded on the card.
-
 #[tokio::test]
 async fn ownership_copy_reclaim_creator_return_exact() {
     let (live, store, http, _) = owned_room();
@@ -4780,12 +4661,10 @@ fn parse_access_subcommands() {
         access_action(sub_option("role", vec![role_option("role", 9)])),
         AccessAction::RequiredRole(Some(9))
     );
-    // No role clears the requirement.
     assert_eq!(
         access_action(sub_option("role", vec![])),
         AccessAction::RequiredRole(None)
     );
-    // Command names are lowercased; roles keep order and drop duplicates.
     assert_eq!(
         access_action(sub_option(
             "restrict",
@@ -4899,7 +4778,6 @@ async fn access_command_changes_are_saved_and_shown() {
     ))
     .await;
     assert!(text.contains("- /kick: <@&7>"), "{text}");
-    // No roles at all fails closed: admins only.
     let text = run(sub_option(
         "restrict",
         vec![command_option("command", "template")],
@@ -4941,9 +4819,6 @@ async fn access_command_refuses_bad_input_without_changing_anything() {
 
 #[tokio::test]
 async fn access_save_never_reverts_an_import_confirmed_after_its_read() {
-    // `/access creation off` reads `{}`, an import then confirms a `/kick`
-    // restriction, and only then does `/access` save: the save must refuse,
-    // not write back the stale `{}` and silently unrestrict `/kick`.
     let store = Store::new(Trace::default());
     let mut imported = AccessControls::default();
     imported.command_roles.insert("kick".to_owned(), vec![201]);
@@ -4959,9 +4834,6 @@ async fn access_save_never_reverts_an_import_confirmed_after_its_read() {
     assert_eq!(*store.access.lock().unwrap(), imported);
 }
 
-// These tests share the process-global log capture. Serialize every admin
-// store-failure emitter, including the two reply-only tests, so each capture
-// window contains only its own operation's warning. Hold the guard across await.
 static ADMIN_STORE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
@@ -5083,7 +4955,6 @@ async fn logging_command_changes_are_saved_and_shown() {
         }
     );
 
-    // Clearing the channel and mention keeps the level.
     run(sub_option("channel", vec![])).await;
     run(sub_option("mention", vec![])).await;
     let text = run(sub_option("level", vec![command_option("level", "off")])).await;
@@ -5130,7 +5001,7 @@ async fn logging_mention_refuses_unsafe_roles_without_saving() {
                 target = 10;
                 snapshot.bot.roles[2].mentionable = true;
             }
-            "tie" => snapshot.bot.roles[1].position = 2, // Lower ID wins the tie.
+            "tie" => snapshot.bot.roles[1].position = 2,
             "unmentionable" => snapshot.bot.roles[1].mentionable = false,
             "unknown" => target = 99,
             "missing-held" => {
@@ -5150,10 +5021,6 @@ async fn logging_mention_refuses_unsafe_roles_without_saving() {
         let response = response.expect("refusal");
         let text = response_text(&response);
         if case == "missing-held" {
-            // The actor's own role is missing from cache, so guild-role
-            // facts are incomplete: a cold authority state. The reply is
-            // the retryable warming-up text, not a permanent denial, and
-            // nothing is saved.
             let lower = text.to_ascii_lowercase();
             assert!(
                 lower.contains("warm") && (lower.contains("try again") || lower.contains("retry")),
@@ -5181,7 +5048,7 @@ async fn logging_role_hierarchy_uses_the_highest_role_and_owner_exception() {
         let runtime = logging_runtime(shared.clone(), None, None);
         let mut snapshot = logging_snapshot();
         snapshot.bot.roles[1].position = 2;
-        snapshot.bot.roles[1].id = Id::new(11); // Higher ID is lower at equal position.
+        snapshot.bot.roles[1].id = Id::new(11);
         if owner {
             snapshot.bot.roles[1].position = 3;
         }
@@ -5266,10 +5133,6 @@ async fn logging_channel_refuses_non_text_unknown_and_hidden_targets() {
         .await;
         let text = response_text(&response.unwrap());
         if case == "missing-held" {
-            // The actor's own role is missing from cache, so guild-role
-            // facts are incomplete: a cold authority state. The reply is
-            // the retryable warming-up text, not a permanent denial, and
-            // nothing is saved.
             let lower = text.to_ascii_lowercase();
             assert!(
                 lower.contains("warm") && (lower.contains("try again") || lower.contains("retry")),
@@ -5295,8 +5158,6 @@ async fn logging_targets_fail_closed_without_target_evidence_but_clearing_still_
     };
     let shared = Arc::new(Mutex::new(initial));
     let runtime = logging_runtime(shared.clone(), None, None);
-    // The actor stays admin through the live cache, but neither target has
-    // cache evidence, so validation refuses while clearing still saves.
     let mut snapshot = logging_snapshot();
     snapshot.channels.clear();
     snapshot.bot.roles.retain(|role| role.id.get() != 9);
@@ -5326,7 +5187,6 @@ async fn logging_rejects_foreign_channel_and_disconnected_or_unidentified_actor(
     );
     let mut foreign = channel(5, 0, None);
     foreign.guild_id = Some(Id::new(101));
-    // Inject inconsistent cache evidence, not an interaction's resolved map.
     live.inner.write().unwrap().channels.insert(5, foreign);
     assert!(live
         .validate_logging(&interaction, &LoggingAction::Channel(Some(5)))
@@ -5381,8 +5241,6 @@ async fn access_changed_refreshes_a_loaded_worker() {
 
 #[tokio::test]
 async fn display_seed_batch_applies_every_entry() {
-    // Startup seeding travels as one batch so a guild with more cached
-    // members than inbox slots still seeds every name (owners included).
     let (live, store, http, _) = fixture();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     apply_command(
@@ -5545,8 +5403,6 @@ fn parse_textchannels_strict_shape_names_the_offending_field() {
 }
 
 fn request(enabled: Option<bool>, name: Option<&str>, role: Option<u64>) -> TextChannelsRequest {
-    // Build old-field requests through the existing parser so additive reset
-    // controls need not change the preserved decision-test fixtures' shape.
     let mut options = vec![typed_option(
         "channel",
         CommandOptionValue::Channel(Id::new(CREATOR)),
@@ -5610,7 +5466,6 @@ fn decide_text_channels_stores_trimmed_name_and_viewer_role() {
     ));
     assert_eq!(creator.text_channel_name.as_deref(), Some("lounge"));
     assert_eq!(creator.text_viewer_role_id, Some(42));
-    // @everyone is a valid viewer role (companion visible to all).
     let everyone = plan_creator(decide_text_channels(
         Some(CreatorChannel::new(GUILD, CREATOR)),
         &request(None, None, Some(GUILD)),
@@ -5636,7 +5491,6 @@ fn decide_text_channels_refuses_bad_input() {
     ] {
         assert!(matches!(bad, TextChannelsPlan::Refuse { .. }), "{bad:?}");
     }
-    // A name at the ceiling is accepted.
     assert!(matches!(
         decide_text_channels(
             base(),
@@ -5701,8 +5555,6 @@ async fn handle_textchannels_refuses_a_channel_that_is_not_a_creator() {
         .iter()
         .any(|entry| entry.starts_with("add_creator")));
 }
-
-// --- V8 per-creator settings commands ------------------------------------------
 
 fn v8_interaction(name: &str, options: Vec<CommandDataOption>) -> Interaction {
     voice_interaction(
@@ -5838,7 +5690,6 @@ fn decide_position_refuses_empty_and_bad_numbers() {
             "first number {bad} must refuse"
         );
     }
-    // The export codec bound itself still stores.
     let capped = match decide_position(
         base(),
         &PositionRequest {
@@ -5880,7 +5731,6 @@ fn decide_group_refuses_without_a_toggle() {
 #[test]
 fn decide_inherit_permissions_refuses_bad_input() {
     let base = || Some(CreatorChannel::new(GUILD, CREATOR));
-    // No creator row, no source, unknown source.
     assert!(matches!(
         decide_inherit_permissions(
             None,
@@ -5900,7 +5750,6 @@ fn decide_inherit_permissions_refuses_bad_input() {
             source: Some("everywhere".to_owned()),
             source_channel: None,
         },
-        // Channel source without a channel, or with a zero channel.
         InheritPermissionsRequest {
             source: Some("channel".to_owned()),
             source_channel: None,
@@ -5909,7 +5758,6 @@ fn decide_inherit_permissions_refuses_bad_input() {
             source: Some("channel".to_owned()),
             source_channel: Some(0),
         },
-        // A source channel without the channel source.
         InheritPermissionsRequest {
             source: Some("creator".to_owned()),
             source_channel: Some(400),
@@ -5931,9 +5779,7 @@ fn decide_inherit_permissions_refuses_bad_input() {
 
 #[test]
 fn inherit_source_refusal_needs_guild_kind_and_view() {
-    // Unknown id (not in this guild) refuses.
     assert!(inherit_source_refusal(None, Some(permissions())).is_some());
-    // Copyable kinds (voice 2, stage 13, text 0, category 4) with View pass.
     for kind in [0u8, 2u8, 4u8, 13u8] {
         let source = channel(400, kind, None);
         assert!(
@@ -5941,7 +5787,6 @@ fn inherit_source_refusal_needs_guild_kind_and_view() {
             "kind {kind} must pass"
         );
     }
-    // Anything else (DM 1, announcement 5, thread 10) refuses.
     for kind in [1u8, 3u8, 5u8, 10u8, 15u8] {
         let source = channel(400, kind, None);
         assert!(
@@ -5949,7 +5794,6 @@ fn inherit_source_refusal_needs_guild_kind_and_view() {
             "kind {kind} must refuse"
         );
     }
-    // Incomplete snapshots fail closed; a viewer without View refuses.
     let voice = channel(400, 2, None);
     assert!(inherit_source_refusal(Some(&voice), None).is_some());
     assert!(inherit_source_refusal(Some(&voice), Some(Permissions::empty())).is_some());
@@ -5974,7 +5818,6 @@ fn decide_default_limit_sets_and_clears() {
         DefaultLimitPlan::Refuse { message } => panic!("unexpected refusal: {message}"),
     };
     assert_eq!(unlimited.default_limit, Some(0));
-    // An omitted limit clears back to inherit.
     let inherit = match decide_default_limit(
         Some(CreatorChannel::new(GUILD, CREATOR)),
         &DefaultLimitRequest { limit: None },
@@ -6221,8 +6064,6 @@ fn failing_creators_runtime(trace: Trace) -> VoiceRuntime<Store, Http> {
 
 #[tokio::test]
 async fn handle_setup_gives_members_a_generic_status_only() {
-    // A member (or one whose permissions are missing) gets running/paused and
-    // nothing else: no creator ids, no store error class, no Discord detail.
     for permissions in [
         Some(Permissions::empty()),
         Some(Permissions::VIEW_CHANNEL | Permissions::MANAGE_GUILD),
@@ -6255,8 +6096,6 @@ async fn handle_setup_gives_members_a_generic_status_only() {
     }
 }
 
-// --- `/setup` + `/access show` paging (builder) --------------------------------
-
 fn paging_page_option(value: CommandOptionValue) -> CommandDataOption {
     CommandDataOption {
         name: "page".to_owned(),
@@ -6286,8 +6125,6 @@ fn setup_page_decoding_is_strict_about_shape() {
         paging_setup_page(vec![paging_page_option(CommandOptionValue::Integer(50))]),
         PageArg::Page(50)
     );
-    // Huge but well-typed integers stay pages and refuse past-end at dispatch
-    // with the real total.
     assert!(matches!(
         paging_setup_page(vec![paging_page_option(CommandOptionValue::Integer(
             i64::MAX
@@ -6317,7 +6154,6 @@ fn setup_page_decoding_is_strict_about_shape() {
     ] {
         assert_eq!(paging_setup_page(options), PageArg::Invalid);
     }
-    // Unrelated options stay ignored, as before paging existed.
     assert_eq!(
         paging_setup_page(vec![command_option("other", "x")]),
         PageArg::Missing
@@ -6611,7 +6447,6 @@ async fn gateway_sink_routes_setup_without_blocking_and_ignores_other_commands()
         )))),
         &cache,
     );
-    // Work has not run synchronously on the gateway loop.
     assert!(trace.lock().unwrap().is_empty());
     tokio::time::timeout(Duration::from_secs(2), async {
         while replies.completed.lock().unwrap().is_empty() {
@@ -6676,8 +6511,6 @@ async fn disabled_gateway_responder_does_not_acknowledge() {
     assert!(trace.lock().unwrap().is_empty());
 }
 
-// --- V9c companion lifecycle --------------------------------------------------
-
 fn text_creator() -> CreatorChannel {
     let mut creator = CreatorChannel::new(GUILD, CREATOR);
     creator.text_channels = true;
@@ -6700,21 +6533,14 @@ async fn join_with_companion(
     now: &mut u64,
 ) -> u64 {
     join(worker, member);
-    // Room create.
     dispatch(worker, *now).await;
     *now += 1;
-    // Creator move.
     dispatch(worker, *now).await;
     *now += 1;
-    // Companion create.
     dispatch(worker, *now).await;
     *now += 1;
-    // Simulate Discord's voice-state echo: the member is now in the room.
     worker.live.voice_update(member, Some(500), Some(false));
     worker.reconcile();
-    // The companion plan was built before the move, so the creation
-    // overwrites carry no occupant: the echo's reconcile queues the first
-    // occupant's View grant. Drain it so callers start from an idle queue.
     dispatch(worker, *now).await;
     *now += 1;
     500
@@ -6774,13 +6600,10 @@ async fn join_grants_view_and_leave_revokes_without_deny() {
     let mut now = 0;
     join_with_companion(&mut worker, MEMBER, &mut now).await;
     let text_id = worker.companions[&500].text_channel_id;
-    // Second occupant joins the room: reconcile enqueues exactly one grant.
     worker.live.voice_update(MEMBER + 1, Some(500), Some(false));
     worker.reconcile();
     dispatch(&mut worker, now).await;
     now += 1;
-    // Occupant leaves: reconcile enqueues exactly one revoke (delete of the
-    // overwrite, never a deny).
     worker.live.voice_update(MEMBER + 1, None, Some(false));
     worker.reconcile();
     dispatch(&mut worker, now).await;
@@ -6802,8 +6625,6 @@ async fn companion_deleted_with_its_room_and_delete_is_idempotent() {
     let mut now = 0;
     join_with_companion(&mut worker, MEMBER, &mut now).await;
     let text_id = worker.companions[&500].text_channel_id;
-    // Everyone leaves: after the grace, reconcile queues the room delete and
-    // its companion cleanup.
     worker.live.voice_update(MEMBER, None, Some(false));
     tokio::time::advance(EMPTY_ROOM_GRACE).await;
     worker.reconcile();
@@ -6824,7 +6645,6 @@ async fn companion_deleted_with_its_room_and_delete_is_idempotent() {
     );
     assert!(worker.companions.is_empty());
     assert!(worker.rooms.is_empty());
-    // Re-dispatching the room delete (or a duplicate) is a no-op.
     worker.reconcile();
     assert!(!worker.dispatch_one(now + 1).await);
     let after = trace.lock().unwrap().clone();
@@ -6846,8 +6666,6 @@ async fn companion_create_is_idempotent_when_record_already_exists() {
     join(&mut worker, MEMBER);
     dispatch(&mut worker, now).await;
     now += 1;
-    // A racing dispatch persisted the companion first: the queued create is
-    // success without another POST.
     worker.companions.insert(
         500,
         TextCompanion {
@@ -6862,8 +6680,8 @@ async fn companion_create_is_idempotent_when_record_already_exists() {
             created_at: NOW.to_owned(),
         },
     );
-    dispatch(&mut worker, now).await; // Creator move has priority.
-    dispatch(&mut worker, now + 1).await; // Exercise the companion action.
+    dispatch(&mut worker, now).await;
+    dispatch(&mut worker, now + 1).await;
     let calls = trace.lock().unwrap().clone();
     assert!(
         !calls
@@ -6885,8 +6703,6 @@ async fn unknown_companion_outcome_adopts_visible_channel_without_repost() {
     join(&mut worker, MEMBER);
     dispatch(&mut worker, now).await;
     now += 1;
-    // The POST outcome is unknown, but the live snapshot already shows the
-    // channel the POST created (name + category match): adopt it.
     worker.live.upsert_channel(channel(600, 0, Some(CATEGORY)));
     {
         let mut live = worker.live.inner.write().unwrap();
@@ -6894,8 +6710,8 @@ async fn unknown_companion_outcome_adopts_visible_channel_without_repost() {
             created.name = Some("voice-chat".to_owned());
         }
     }
-    dispatch(&mut worker, now).await; // Creator move has priority.
-    dispatch(&mut worker, now + 1).await; // Exercise the companion action.
+    dispatch(&mut worker, now).await;
+    dispatch(&mut worker, now + 1).await;
     let calls = trace.lock().unwrap().clone();
     assert_eq!(
         calls
@@ -6913,8 +6729,6 @@ async fn unknown_companion_outcome_adopts_visible_channel_without_repost() {
     );
     assert_eq!(worker.companions[&500].text_channel_id, 600);
 }
-
-// --- V9d admin roles and the settings snapshot ------------------------------
 
 const ADMIN_ROLE: u64 = 777;
 const ADMINISTRATOR_ROLE: u64 = 778;
@@ -6953,9 +6767,6 @@ fn admin_role_ids_keep_manage_channels_roles_only() {
     let live = LiveGuild::new(GUILD);
     live.publish(snapshot_with_roles(admin_roles()));
     let state = live.inner.read().unwrap();
-    // Manage Channels role qualifies. @everyone (this snapshot gives it
-    // Manage Channels), the Administrator role (bypasses overwrites) and a
-    // role without the bit do not.
     assert_eq!(state.admin_role_ids(GUILD), vec![ADMIN_ROLE]);
 }
 
@@ -6992,8 +6803,6 @@ async fn later_promoted_admin_role_is_resolved_live_without_touching_open_rooms(
         let state = worker.live.inner.read().unwrap();
         assert!(state.admin_role_ids(GUILD).is_empty());
     }
-    // A role is promoted to Manage Channels after the companion exists: the
-    // next published snapshot carries it and the occupant is still inside.
     let mut promoted = snapshot(
         &[500, worker.companions[&500].text_channel_id],
         vec![VoiceMember {
@@ -7026,7 +6835,6 @@ async fn protected_ids_hold_viewer_admin_roles_and_the_bot() {
     let state = worker.live.inner.read().unwrap();
     let protected = worker.protected_ids(&state, &snapshot_companion(Some(42)));
     assert_eq!(protected, vec![42, ADMIN_ROLE, 999]);
-    // No viewer role: admin roles and the bot stay protected.
     let protected = worker.protected_ids(&state, &snapshot_companion(None));
     assert_eq!(protected, vec![ADMIN_ROLE, 999]);
 }
@@ -7038,7 +6846,6 @@ async fn creator_edit_applies_to_new_rooms_only() {
     let mut now = 0;
     join_with_companion(&mut worker, MEMBER, &mut now).await;
     let before = worker.companions[&500].settings.clone();
-    // `/textchannels` swaps in an edited creator row.
     let mut edited = text_creator();
     edited.text_channel_name = Some("lounge".to_owned());
     edited.text_viewer_role_id = Some(42);
@@ -7068,14 +6875,12 @@ async fn companion_row_write_failure_is_retried_without_a_second_post() {
         .push_back(StoreError::Unavailable);
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     join(&mut worker, MEMBER);
-    // Room create and move precede the companion POST whose row write fails.
     dispatch(&mut worker, 0).await;
     dispatch(&mut worker, 1).await;
     dispatch(&mut worker, 2).await;
     assert!(worker.unpersisted_companions.contains(&500));
     assert!(worker.companions.contains_key(&500));
     assert!(worker.store.companions.lock().unwrap().is_empty());
-    // After the backoff the same action writes only the row.
     dispatch(&mut worker, 60_000).await;
     let calls = trace.lock().unwrap().clone();
     assert_eq!(
@@ -7108,11 +6913,8 @@ async fn unknown_companion_outcome_never_adopts_another_rooms_companion() {
     let (live, store, http, trace) = companion_fixture();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     let mut now = 0;
-    // Room A (500) and its companion (501), tracked.
     join_with_companion(&mut worker, MEMBER, &mut now).await;
     assert_eq!(worker.companions[&500].text_channel_id, 501);
-    // The fake names every channel "room"; give A's companion the constant
-    // default name every room's plan carries.
     worker
         .live
         .inner
@@ -7128,8 +6930,6 @@ async fn unknown_companion_outcome_never_adopts_another_rooms_companion() {
         .lock()
         .unwrap()
         .push_back(RoomHttpError::UnknownOutcome);
-    // Room B (502) in the same category: its companion POST outcome is
-    // unknown, and the only name-matching channel is A's.
     join(&mut worker, MEMBER + 1);
     while worker.dispatch_one(now).await {
         now += 1;
@@ -7180,11 +6980,8 @@ async fn adopt_skips_tracked_and_older_channels_and_takes_the_oldest_remaining()
             viewer_role_id: None,
         },
     };
-    // 450 predates the room, 700 is another room's companion, 900 has the
-    // wrong name: 800 is the only candidate.
     worker.companion_channels.insert(600, 700);
     assert_eq!(worker.adopt_companion(&plan), Some(800));
-    // A companion row loaded from the store counts as tracked too.
     worker.companions.insert(
         601,
         TextCompanion {
@@ -7291,8 +7088,6 @@ async fn health_worker(
 
 #[tokio::test]
 async fn missing_permission_create_names_manage_channels_and_the_category_override() {
-    // A bot-member deny survives copying the category and the bot's grant;
-    // diagnose those final rows, not the healthy unsynced creator.
     let (mut worker, trace) = health_worker(
         permissions(),
         vec![bot_overwrite(
@@ -7318,8 +7113,6 @@ async fn missing_permission_create_names_manage_channels_and_the_category_overri
 
 #[tokio::test]
 async fn missing_permission_create_names_move_members_and_the_creator_override() {
-    // The cached creator permissions already lack Move Members, so no Discord
-    // write is attempted and the refusal names the override.
     let (mut worker, trace) = health_worker(
         permissions(),
         vec![],
@@ -7472,8 +7265,6 @@ async fn name_filter_blocks_invite_links_in_the_display_name() {
 
 #[tokio::test]
 async fn name_filter_refuses_a_blocked_bare_template_and_never_creates() {
-    // The fixture term is part of the template's own text: even the bare
-    // template is blocked.
     let (mut worker, trace) = filtering_worker(&["room"]).await;
     assert!(!join_as(&mut worker, MEMBER, "Ava"));
     assert!(!worker.dispatch_one(0).await);
@@ -7494,7 +7285,6 @@ async fn name_filter_refuses_a_blocked_bare_template_and_never_creates() {
         failure_line(failure),
         "create <#200>: name_blocked, no room created (the room name template is blocked by the automod name filter: bad words); fix the template or the automod policy"
     );
-    // The reason carries the stable audit string and never the member's name.
     assert!(!failure_line(failure).contains("Ava"));
     assert_eq!(NAME_BLOCKED_AUDIT_REASON, "name_blocked");
 }
@@ -7568,8 +7358,6 @@ fn health_check_dedups_a_shared_category_override() {
     });
     assert_eq!(live.permission_findings(&[CREATOR, 201]).len(), 1);
 }
-
-// --- V11c `/export` + `/import` handler tests ---------------------------------
 
 use twilight_model::{
     application::interaction::{
@@ -7863,7 +7651,6 @@ fn parse_export_and_import_attachment_option() {
             file_id: Some(Id::new(ATTACHMENT_ID)),
         })
     );
-    // A missing or wrong-typed option is answered, never silently ignored.
     let missing = with_user(
         voice_interaction(Some(command_data("import", Vec::new())), manager(), true),
         UPLOADER,
@@ -7884,7 +7671,6 @@ fn parse_export_and_import_attachment_option() {
         parse_voice_command(&wrong),
         Some(VoiceCommand::Import { file_id: None })
     );
-    // Other components stay untouched by the import router.
     let kick = component_interaction("two:voice:kick-yes:99", manager(), UPLOADER);
     assert_eq!(voice_import_action(&kick), None);
     let slash = import_interaction(10, manager(), UPLOADER);
@@ -7950,7 +7736,6 @@ async fn export_attaches_versioned_file_ephemerally() {
 async fn export_refuses_a_configuration_import_would_reject_for_size() {
     let trace = Trace::default();
     let mut config = full_config();
-    // Valid under every field bound, yet far above the import cap once exported.
     config.lists = (0..config_codec::MAX_LISTS)
         .map(|list| config_codec::RandomList {
             name: format!("list-{list:03}"),
@@ -8023,7 +7808,6 @@ async fn import_refuses_oversize_before_download() {
     let (owned, response) = handle_import_capture(&runtime, &interaction, Some(&inventory)).await;
     assert!(owned);
     assert!(response_text(&response.expect("refusal")).contains("too large"));
-    // The size check runs before any download.
     assert!(trace.lock().unwrap().is_empty());
 }
 
@@ -8097,7 +7881,6 @@ async fn setup_then_import_confirm_round_trip_through_interactions() {
     let bytes = serde_json::to_vec(&full_config()).unwrap();
     let (runtime, shared) = import_harness(trace.clone(), empty_config(), vec![Ok(bytes.clone())]);
     let inventory = config_inventory();
-    // Baseline: /setup answers the admin panel before the import.
     let setup = with_user(
         voice_interaction(Some(command_data("setup", Vec::new())), manager(), true),
         UPLOADER,
@@ -8106,7 +7889,6 @@ async fn setup_then_import_confirm_round_trip_through_interactions() {
     assert!(owned, "voice owns the /setup callback");
     assert!(!response_text(&panel.expect("setup panel")).is_empty());
 
-    // Upload: /import previews the diff with confirm/cancel buttons.
     let upload = import_interaction(bytes.len() as u64, manager(), UPLOADER);
     let (owned, preview) = handle_import_capture(&runtime, &upload, Some(&inventory)).await;
     assert!(owned, "voice owns the /import callback");
@@ -8114,7 +7896,6 @@ async fn setup_then_import_confirm_round_trip_through_interactions() {
     assert!(!applied(&trace), "preview writes nothing");
     let (confirm_id, _) = preview_buttons(&preview);
 
-    // Confirm: the component press applies the upload exactly once.
     let confirm = component_interaction(&confirm_id, manager(), UPLOADER);
     let (owned, response) = handle_import_capture(&runtime, &confirm, Some(&inventory)).await;
     assert!(owned, "voice owns the confirm callback");
@@ -8122,7 +7903,6 @@ async fn setup_then_import_confirm_round_trip_through_interactions() {
     assert_eq!(*shared.lock().unwrap(), full_config());
     assert_eq!(applied_count(&trace), 1, "one apply per confirm");
 
-    // Replay: pressing Confirm again expires instead of applying twice.
     let (owned, response) = handle_import_capture(&runtime, &confirm, Some(&inventory)).await;
     assert!(owned, "voice owns the replayed confirm callback");
     let replayed = response_text(&response.expect("expired replay"));
@@ -8130,7 +7910,6 @@ async fn setup_then_import_confirm_round_trip_through_interactions() {
     assert_eq!(applied_count(&trace), 1, "no second apply");
     assert_eq!(*shared.lock().unwrap(), full_config());
 
-    // The panel still answers with content after the import lands.
     let (owned, panel) = handle_import_capture(&runtime, &setup, Some(&inventory)).await;
     assert!(owned, "voice still owns /setup after the import");
     assert!(!response_text(&panel.expect("post-import panel")).is_empty());
@@ -8195,7 +7974,6 @@ async fn import_skips_unknown_channels_and_confirms_remainder() {
     let (owned, response) = handle_import_capture(&runtime, &confirm, Some(&inventory)).await;
     assert!(owned);
     assert!(response_text(&response.expect("applied")).starts_with("Import applied:"));
-    // The known change applied; the unknown channel never entered storage.
     let stored = shared.lock().unwrap().clone();
     assert_eq!(stored.aliases[0].alias, "Chess Club");
     assert!(stored
@@ -8223,7 +8001,6 @@ async fn import_cancel_writes_nothing_and_consumes_the_preview() {
     assert_eq!(*shared.lock().unwrap(), empty_config());
     assert!(!applied(&trace));
 
-    // The consumed preview cannot be confirmed afterwards.
     let confirm = component_interaction(&confirm_id, manager(), UPLOADER);
     let (_, response) = handle_import_capture(&runtime, &confirm, Some(&inventory)).await;
     assert!(response_text(&response.expect("expired")).contains("expired"));
@@ -8241,7 +8018,6 @@ async fn import_stale_confirm_repreviews_instead_of_applying() {
     let (_, preview) = handle_import_capture(&runtime, &upload, Some(&inventory)).await;
     let (stale_confirm_id, _) = preview_buttons(&preview.expect("preview"));
 
-    // A concurrent change lands before Confirm.
     let mut concurrent = full_config();
     concurrent.aliases.push(config_codec::GameAlias {
         game: "go".to_owned(),
@@ -8258,11 +8034,9 @@ async fn import_stale_confirm_repreviews_instead_of_applying() {
         "{}",
         response_text(&response)
     );
-    // The candidate was not applied over the concurrent change.
     assert_eq!(*shared.lock().unwrap(), concurrent);
     assert!(!applied(&trace));
 
-    // The fresh preview confirms cleanly.
     let (fresh_confirm_id, _) = preview_buttons(&response);
     assert_ne!(fresh_confirm_id, stale_confirm_id);
     let confirm = component_interaction(&fresh_confirm_id, manager(), UPLOADER);
@@ -8300,7 +8074,6 @@ async fn import_confirm_requires_manage_server() {
     let (_, preview) = handle_import_capture(&runtime, &upload, Some(&inventory)).await;
     let (confirm_id, _) = preview_buttons(&preview.expect("preview"));
 
-    // Same uploader, but the Manage Server grant is gone at confirm time.
     let confirm = component_interaction(&confirm_id, None, UPLOADER);
     let (owned, response) = handle_import_capture(&runtime, &confirm, Some(&inventory)).await;
     assert!(owned);
@@ -8327,7 +8100,6 @@ fn positional_array_form(config: &VoiceConfiguration) -> Vec<u8> {
 #[test]
 fn plan_import_preview_uses_the_strict_decoder() {
     let positional = positional_array_form(&full_config());
-    // Precondition: plain serde accepts this form, which is the gap.
     assert_eq!(
         serde_json::from_slice::<VoiceConfiguration>(&positional).unwrap(),
         full_config()
@@ -8388,7 +8160,6 @@ async fn import_without_manage_channels_cannot_add_creators() {
     let response = response.expect("refusal");
     assert!(response_text(&response).contains("Manage Channels"));
     assert!(response_text(&response).contains("Nothing was changed"));
-    // No Confirm button, nothing stored, nothing remembered to confirm.
     assert!(response
         .data
         .as_ref()
@@ -8426,7 +8197,6 @@ async fn import_confirm_rechecks_manage_channels_for_added_creators() {
     let (_, preview) = handle_import_capture(&runtime, &upload, Some(&inventory)).await;
     let (confirm_id, _) = preview_buttons(&preview.expect("preview"));
 
-    // Manage Channels is gone at confirm time: the creator rows are refused.
     let confirm = component_interaction(&confirm_id, server_only(), UPLOADER);
     let (owned, response) = handle_import_capture(&runtime, &confirm, Some(&inventory)).await;
     assert!(owned);
@@ -8460,8 +8230,6 @@ async fn import_confirm_expired_writes_nothing() {
     assert_eq!(*shared.lock().unwrap(), empty_config());
     assert!(!applied(&trace));
 }
-
-// --- V10 error notices ----------------------------------------------------
 
 const SYSTEM_CHANNEL: u64 = 700;
 const OWNER: u64 = 998;
@@ -8712,7 +8480,6 @@ fn kick_room_runtime(
         Duration::from_millis(10),
         enabled,
     );
-    // A disabled runtime spawns no actor, so nothing is published.
     assert_eq!(
         runtime.publish_snapshot(GUILD, snapshot(&[KICK_ROOM, OTHER_ROOM], members)),
         enabled
@@ -8720,9 +8487,6 @@ fn kick_room_runtime(
     runtime
 }
 
-// The gateway bypasses `handle_voice_interaction` for `/kick`, so this sink is
-// the only production route to the malformed-reason correction. Reverting its
-// `KickReasonInvalid` claim hands the member the router's moderation refusal.
 #[tokio::test]
 async fn kick_vote_sink_answers_a_malformed_reason_with_one_private_correction() {
     let malformed = [
@@ -8833,8 +8597,6 @@ async fn kick_gate_styles_refusals_without_changing_ballot_buttons() {
     }
 }
 
-// Every decline sends no callback at all: the router answers instead, so a
-// callback here would be a second answer to the same interaction.
 #[tokio::test]
 async fn kick_vote_declines_without_a_callback_unless_the_invoker_shares_the_room() {
     let occupied = vec![
@@ -8842,7 +8604,6 @@ async fn kick_vote_declines_without_a_callback_unless_the_invoker_shares_the_roo
         voice_member_in(KICK_TARGET, KICK_ROOM),
     ];
     let cases = [
-        // (case, enabled, occupants)
         ("no tracked room at all", true, Vec::new()),
         (
             "target outside any room",
@@ -8875,8 +8636,6 @@ async fn kick_vote_declines_without_a_callback_unless_the_invoker_shares_the_roo
         )
         .await;
         assert!(!answered, "{case}: the router must answer");
-        // Reconcile may still prune an empty tracked room, so look only for
-        // interaction callbacks rather than an empty trace.
         let calls = trace.lock().unwrap().clone();
         assert!(
             !calls
@@ -8940,7 +8699,6 @@ async fn vote_kick_open_vote_close_round_trip_through_interactions() {
         ],
     );
 
-    // Open: /kick from an occupant renders the public ballot.
     let open = kick_sink_interaction(KICK_TARGET, KICK_VOTER);
     let vote_id = open.id.get();
     let (owned, ballot) = handle_capture(&runtime, &open).await;
@@ -8962,7 +8720,6 @@ async fn vote_kick_open_vote_close_round_trip_through_interactions() {
         ]
     );
 
-    // First Yes: still active, buttons live.
     let first = component_interaction(&vote_button_id(vote_id, VoteBallot::Yes), None, KICK_VOTER);
     let (owned, response) = handle_capture(&runtime, &first).await;
     assert!(owned, "voice owns the ballot callback");
@@ -8979,7 +8736,6 @@ async fn vote_kick_open_vote_close_round_trip_through_interactions() {
         "active ballot keeps both live buttons"
     );
 
-    // Second Yes: strict majority closes the vote Passed, buttons disabled.
     let second = component_interaction(&vote_button_id(vote_id, VoteBallot::Yes), None, VOTER_B);
     let (owned, response) = handle_capture(&runtime, &second).await;
     assert!(owned, "voice owns the closing ballot callback");
@@ -8996,7 +8752,6 @@ async fn vote_kick_open_vote_close_round_trip_through_interactions() {
         "closed ballot keeps both buttons, disabled"
     );
 
-    // Replay: a further ballot stays terminal instead of reopening.
     let replay = component_interaction(&vote_button_id(vote_id, VoteBallot::Yes), None, VOTER_C);
     let (owned, response) = handle_capture(&runtime, &replay).await;
     assert!(owned, "voice owns the replay ballot callback");
@@ -9013,15 +8768,6 @@ async fn vote_kick_open_vote_close_round_trip_through_interactions() {
         "replay keeps the closed Passed shell"
     );
 }
-
-// ---- lifecycle-outcome signals (offline cutover verification) ----
-//
-// The worker emits fixed-cardinality outcome signals for every terminal
-// create/move/delete, reconcile plan size, queue dead-letter and
-// creator-orphan. These tests pin the emission wiring end to end through
-// the fake store/HTTP fixtures: pure mapper coverage plus worker-driven
-// metric deltas. Global counters are monotonic, so the worker tests assert
-// `after >= before + expected`: safe under parallel test threads.
 
 /// Read one counter series from the process-global metrics exposition.
 fn global_series(prefix: &str) -> u64 {
@@ -9043,7 +8789,6 @@ fn global_series(prefix: &str) -> u64 {
 async fn terminal_queue_failure_dead_letters_exactly_once_per_family() {
     let (live, store, http, _) = fixture();
     let worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // Non-terminal attempt: requeues with backoff, emits no dead letter.
     worker.queue.enqueue(
         GUILD,
         RoomAction::RenameRoom {
@@ -9059,11 +8804,8 @@ async fn terminal_queue_failure_dead_letters_exactly_once_per_family() {
         before,
         "non-terminal failure must not dead-letter"
     );
-    // Terminal attempt (attempts saturating at QUEUE_MAX_ATTEMPTS): one
-    // dead letter under the action family, surfaced in failed().
     let mut terminal = worker.queue.pop_due(GUILD, 60_000).expect("retry due");
     terminal.attempts = QUEUE_MAX_ATTEMPTS - 1;
-    // Re-mark in-flight: pop_due registered this dispatch id.
     let before = global_series("two_bot_voice_dead_letters_total{action=\"rename\"}");
     assert!(worker.mark_failed_observed(terminal, "still down".to_owned(), 61_000));
     assert_eq!(
@@ -9217,7 +8959,6 @@ async fn a_room_tier_change_renames_the_room_once() {
     TEST_WALL_MS.set(created + minute);
     worker.refresh_template_names(0);
     dispatch(&mut worker, 0).await;
-    // Minutes pass inside the tier: no new name.
     TEST_WALL_MS.set(created + 10 * minute);
     worker.refresh_template_names(1);
     assert!(!worker.dispatch_one(1).await);
@@ -9233,9 +8974,6 @@ async fn a_room_tier_change_renames_the_room_once() {
 
 #[tokio::test]
 async fn voice_name_reload_refreshes_the_cached_creation_switch() {
-    // An out-of-process writer (the operator CLI applying a file with
-    // `creation_enabled: false`) cannot push `AccessChanged`, so the
-    // periodic snapshot reload must converge the worker's cached gates.
     let (live, mut store, http, _) = fixture();
     store.snapshot_uses_creator_rows = false;
     *store.config.lock().unwrap() = empty_config();
@@ -9265,13 +9003,11 @@ async fn template_names_rerender_only_when_their_facts_change() {
     worker.name_directory.insert(MEMBER, "Alex".to_owned());
     worker.refresh_template_names(0);
     dispatch(&mut worker, 0).await;
-    // Nothing changed: no new proposal, nothing to dispatch.
     worker.refresh_template_names(1);
     assert!(!worker.dispatch_one(1).await);
     worker.live.voice_update(MEMBER + 1, Some(500), Some(false));
     worker.refresh_template_names(2);
     assert_eq!(worker.desired_names[&500], "Alex · 2");
-    // The rename lane paces the second rename within Discord's budget.
     dispatch(&mut worker, 600_000).await;
     assert_eq!(
         *trace.lock().unwrap(),
@@ -9286,7 +9022,6 @@ async fn a_name_override_or_a_blank_template_is_never_replaced() {
     live.upsert_channel(channel(500, 2, Some(CATEGORY)));
     live.voice_update(MEMBER, Some(500), Some(false));
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // The fixture creator has a blank template: the room keeps its name.
     worker.refresh_template_names(0);
     assert!(!worker.dispatch_one(0).await);
     let mut creator = worker.creators[&CREATOR].clone();
@@ -9305,11 +9040,9 @@ async fn a_restarted_worker_waits_for_the_owner_name_instead_of_renaming_to_memb
     store.rooms.lock().unwrap().insert(500, room(500));
     live.upsert_channel(channel(500, 2, Some(CATEGORY)));
     live.voice_update(MEMBER, Some(500), Some(false));
-    // A fresh worker has no display names yet.
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     worker.refresh_template_names(0);
     assert!(!worker.dispatch_one(0).await);
-    // The GuildCreate seeding (or the owner's next voice event) supplies it.
     apply_command(
         &mut worker,
         ActorCommand::Display {
@@ -9333,9 +9066,6 @@ async fn a_confirmed_import_hands_its_settings_to_the_worker() {
     let upload = import_interaction(bytes.len() as u64, manager(), UPLOADER);
     let (_, preview) = handle_import_capture(&runtime, &upload, Some(&inventory)).await;
     let (confirm_id, _) = preview_buttons(&preview.expect("preview"));
-    // The worker has loaded and done its first settings read before the
-    // write, so only the handoff can deliver the imported settings now (the
-    // periodic reload is minutes away).
     let (before, _) = runtime.naming_probe(GUILD).await.expect("probe");
     assert_eq!(before, NameSettings::from_config(&empty_config()));
     let confirm = component_interaction(&confirm_id, manager(), UPLOADER);
@@ -9347,9 +9077,6 @@ async fn a_confirmed_import_hands_its_settings_to_the_worker() {
 
 #[test]
 fn imported_settings_map_to_the_runtime_gates() {
-    // The values a confirmed import hands the worker: creation switch,
-    // guild-wide command role and per-command restrictions, in the shape
-    // `may_create_room` / `may_use_command` read.
     let mut config = empty_config();
     config.settings.creation_enabled = false;
     config.settings.command_role_id = Some(MENTION_ROLE.to_string());
@@ -9365,8 +9092,6 @@ fn imported_settings_map_to_the_runtime_gates() {
             command_roles: BTreeMap::from([("kick".to_owned(), vec![MENTION_ROLE])]),
         })
     );
-    // A value the planner would never let through maps to nothing, so the
-    // worker keeps its previous controls instead of a half-built set.
     config.settings.command_role_id = Some("not-a-role".to_owned());
     assert_eq!(import_access_controls(&config), None);
 }
@@ -9385,7 +9110,6 @@ async fn a_game_or_stream_change_rerenders_the_room_name() {
     worker.name_settings.no_game_label = "Hangout".to_owned();
     worker.refresh_template_names(0);
     dispatch(&mut worker, 0).await;
-    // The owner starts a game: the presence frame reports the room.
     let room = worker.live.set_presence(
         MEMBER,
         MemberPresence {
@@ -9399,9 +9123,6 @@ async fn a_game_or_stream_change_rerenders_the_room_name() {
     let capture = tracing_capture::Capture::default();
     tracing::subscriber::with_default(capture.clone(), || worker.refresh_template_names(1));
     let decision_log = capture.text();
-    // The decision line carries counts and booleans only: the detected
-    // game title and the rendered name are member-derived text and must
-    // never reach the logs.
     assert!(!decision_log.contains("Apex"), "{decision_log}");
     assert!(decision_log.contains("playing_members=1"), "{decision_log}");
     assert!(
@@ -9413,12 +9134,10 @@ async fn a_game_or_stream_change_rerenders_the_room_name() {
         "{decision_log}"
     );
     assert_eq!(worker.desired_names[&500], "Apex Legends");
-    // Going live through Discord adds the live marker on the next render.
     assert_eq!(worker.live.set_self_stream(MEMBER, true), Some(500));
     worker.room_facts_changed(500, 2);
     worker.refresh_template_names(2);
     assert_eq!(worker.desired_names[&500], "Apex Legends 🔴");
-    // The rename lane coalesces both changes into one paced rename.
     dispatch(&mut worker, 600_000).await;
     assert_eq!(
         *trace.lock().unwrap(),
@@ -9476,8 +9195,6 @@ fn renames_sent(trace: &Trace) -> Vec<String> {
         .collect()
 }
 
-// Start owned HTTP futures before advancing their deadlines, then let both
-// the request and its outcome relay finish without introducing actor delays.
 async fn finish_detached_after(delay: Duration) {
     for _ in 0..4 {
         tokio::task::yield_now().await;
@@ -9494,7 +9211,6 @@ async fn voice_name_obsolete_detached_retry_cannot_replace_a_newer_queued_name()
     slow_rename_room(&live, &store);
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     worker.desired_names.insert(700, "A".to_owned());
-    // Deliver a detached timeout through the real completion path.
     worker
         .rename_outcomes
         .0
@@ -9508,7 +9224,6 @@ async fn voice_name_obsolete_detached_retry_cannot_replace_a_newer_queued_name()
     assert_eq!(worker.rename_retries[&700].1, RENAME_DEFERRED_RETRY_MS);
 
     worker.propose_name(700, "B", 1);
-    // B has left the coalescer but waits in the deferred queue behind backoff.
     for (channel_id, name) in worker.renames.take_due(1) {
         worker
             .queue
@@ -9537,10 +9252,8 @@ async fn a_slow_rename_releases_the_actor_and_still_lands() {
     worker.propose_name(700, "slow", 0);
     let started = tokio::time::Instant::now();
     dispatch(&mut worker, 0).await;
-    // Cosmetic HTTP never consumes any of the creator join's latency budget.
     assert_eq!(started.elapsed(), Duration::ZERO);
     assert!(trace.lock().unwrap().is_empty());
-    // A creator joins and moves before the cosmetic request completes.
     join(&mut worker, MEMBER + 1);
     dispatch(&mut worker, 1).await;
     dispatch(&mut worker, 1).await;
@@ -9581,12 +9294,10 @@ async fn the_creator_status_template_sets_and_updates_the_voice_status() {
     worker.refresh_template_names(0);
     dispatch(&mut worker, 0).await;
     dispatch(&mut worker, 1).await;
-    // Same facts: nothing new to write.
     worker.refresh_template_names(2);
     assert!(!worker.dispatch_one(2).await);
     worker.live.voice_update(MEMBER + 1, Some(500), Some(false));
     worker.refresh_template_names(3);
-    // The status write for this room waits for its interval.
     assert!(!worker.dispatch_one(3).await);
     dispatch(&mut worker, 1 + name_panel::STATUS_MIN_INTERVAL_MS).await;
     let trace = trace.lock().unwrap().clone();
@@ -9710,7 +9421,6 @@ async fn a_synthetic_human_bot_keeps_its_room_while_other_bots_leave_rooms_empty
 
 #[tokio::test]
 async fn time_tokens_follow_the_guild_time_zone() {
-    // 2026-10-11 02:30 UTC is 22:30 the previous evening in New York (EDT).
     let wall =
         two_bot_core::funnel::parse_iso_millis("2026-10-11T02:30:00.000000+00:00").unwrap() as u64;
     let (live, store, http, _) = fixture();
@@ -9725,7 +9435,6 @@ async fn time_tokens_follow_the_guild_time_zone() {
     worker.name_settings.time_zone = "America/New_York".to_owned();
     worker.refresh_template_names(0);
     assert_eq!(worker.desired_names[&500], "22 night");
-    // UTC (the default) renders the UTC hour.
     worker.name_settings.time_zone = "UTC".to_owned();
     worker.refresh_template_names(1);
     assert_eq!(worker.desired_names[&500], "2 late night");
@@ -9753,7 +9462,6 @@ fn import_preview_and_confirm_refuse_a_new_unsupported_time_zone() {
         }
         other => panic!("expected a refusal, got {other:?}"),
     }
-    // The zone already stored is kept as is, so a guild can re-import its export.
     let mut current = empty_config();
     current.settings.time_zone = "Mars/Olympus".to_owned();
     assert!(!matches!(
@@ -9769,8 +9477,6 @@ async fn a_member_hopping_from_their_own_room_to_the_creator_claims_without_it()
     store.rooms.lock().unwrap().insert(501, room(501));
     live.upsert_channel(channel(500, 2, Some(CATEGORY)));
     live.upsert_channel(channel(501, 2, Some(CATEGORY)));
-    // Room 501 (also the member's) still has someone in it; 500 is the room
-    // they are leaving.
     live.voice_update(OTHER_MEMBER, Some(501), Some(false));
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     assert_eq!(worker.rooms[&500].owner_id, MEMBER);
@@ -9780,22 +9486,10 @@ async fn a_member_hopping_from_their_own_room_to_the_creator_claims_without_it()
     assert_eq!(*worker.store.claim_leaving.lock().unwrap(), vec![vec![500]]);
 }
 
-// ---- stall-observability regressions (TOG prod stall follow-up) ----
-//
-// Received-vs-handled accounting: every delivered creator-channel join bumps
-// `two_bot_voice_joins_received_total`, accepted or refused. Refusals carry a
-// stable reason label. Global counters are monotonic, so these tests assert
-// `after == before + expected` on the exact series.
-
 #[tokio::test]
 async fn stale_creator_view_revalidates_from_the_store_before_refusing() {
-    // The runtime creator view went stale while the voice_creators row
-    // existed, so joins refused as unknown_creator until restart. A stale
-    // view must re-read the store row for the joined channel instead of
-    // refusing it.
     let (live, store, http, _) = fixture();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // Stale view only: the store row stays, the worker map loses it.
     worker.creators.clear();
     let ticket = worker
         .live
@@ -9824,8 +9518,6 @@ async fn stale_creator_view_revalidates_from_the_store_before_refusing() {
 
 #[tokio::test]
 async fn revalidate_ignores_channels_with_no_creator_row() {
-    // A join to a channel the store never heard of still refuses: the
-    // revalidation only admits channels that are voice_creators rows.
     let (live, store, http, _) = fixture();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     const STRANGER: u64 = 999;
@@ -9835,8 +9527,6 @@ async fn revalidate_ignores_channels_with_no_creator_row() {
 
 #[tokio::test]
 async fn actor_join_revalidates_a_stale_creator_view() {
-    // The inbox read-through is the production path: a Join sent through the
-    // actor loop must merge a store row the in-memory view lost.
     let (live, store, http, _) = fixture();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     worker.creators.clear();
@@ -9865,7 +9555,6 @@ async fn actor_join_revalidates_a_stale_creator_view() {
         received: tokio::time::Instant::now(),
     })
     .unwrap();
-    // The Status round-trip proves the Join was handled: the inbox is FIFO.
     let (reply, reply_rx) = oneshot::channel();
     tx.send(ActorCommand::Status(reply)).unwrap();
     reply_rx.await.unwrap();
@@ -9879,8 +9568,6 @@ async fn actor_join_revalidates_a_stale_creator_view() {
 
 #[tokio::test]
 async fn reload_creators_keeps_the_view_on_a_failed_read() {
-    // A transient store error is not a deletion: the old map stays so joins
-    // keep flowing until the next refresh.
     let (live, store, http, _) = fixture();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     worker.creators.clear();
@@ -9897,26 +9584,17 @@ async fn reload_creators_keeps_the_view_on_a_failed_read() {
 
 #[tokio::test]
 async fn reload_creators_converges_after_a_gateway_reconnect() {
-    // A gateway reconnect (GuildCreate/Resumed) bumps the live generation but
-    // sends no channel event, so no RefreshCreators flag is set and the
-    // five-minute interval has not elapsed. A generation change must trigger
-    // a debounced merge so rows written while down converge within about
-    // 10 s instead of waiting up to 5 minutes.
     let (live, store, http, _) = fixture();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     worker.reload_creators(0).await;
     assert!(worker.creators.contains_key(&CREATOR));
-    // A creator row written outside the worker while the gateway was down.
     worker
         .store
         .creators
         .lock()
         .unwrap()
         .push(CreatorChannel::new(GUILD, 201));
-    // The reconnect republishes the snapshot (new generation, new channel).
     assert!(worker.live.publish(snapshot(&[201], vec![])));
-    // Debounced (10 s since the last read) but no flag and no interval: the
-    // reconnect alone must converge the new row.
     worker.reload_creators(10_000).await;
     assert!(
         worker.creators.contains_key(&201),
@@ -9954,8 +9632,6 @@ async fn halt_reprobe_clears_the_credential_latch_without_a_restart() {
         )
         .await;
     });
-    // Pump the actor once so its probe baseline starts at t=0 (a Status
-    // round-trip also proves the halted actor is still alive to answer).
     let (status_reply, status_rx) = oneshot::channel();
     tx.send(ActorCommand::Status(status_reply)).unwrap();
     assert!(status_rx.await.unwrap().halted);
@@ -9965,9 +9641,6 @@ async fn halt_reprobe_clears_the_credential_latch_without_a_restart() {
         global_series("two_bot_voice_halt_recoveries_total"),
         recoveries_before + 1
     );
-    // Worker-direct proof the latch cleared: the halted gauge is
-    // process-global and other actor tests publish it concurrently, so an
-    // exact gauge read would flake under parallel runs.
     let (status_reply, status_rx) = oneshot::channel();
     tx.send(ActorCommand::Status(status_reply)).unwrap();
     assert!(!status_rx.await.unwrap().halted);
@@ -9977,10 +9650,6 @@ async fn halt_reprobe_clears_the_credential_latch_without_a_restart() {
 
 #[tokio::test(start_paused = true)]
 async fn halt_reprobe_keeps_a_discord_401_latch_set() {
-    // A move refused with 401 halts with a Discord cause. The store stays
-    // healthy, but the re-probe must not report recovery: the writer's auth
-    // latch never clears in-process, so this halt needs a token fix and a
-    // restart.
     let (live, store, http, _) = fixture();
     http.move_errors
         .lock()
@@ -9992,9 +9661,6 @@ async fn halt_reprobe_keeps_a_discord_401_latch_set() {
     dispatch(&mut worker, 1).await;
     assert!(worker.halted());
     assert!(worker.halted_by_discord());
-    // Worker-direct evidence only below: the halted gauge and the recovery
-    // counter are process-global, and the sibling store-halt test publishes
-    // both while running in parallel in this binary.
     let (tx, rx) = mpsc::unbounded_channel();
     let limits = ActorLimits {
         halt_reprobe_interval: Duration::from_secs(5),
@@ -10012,16 +9678,11 @@ async fn halt_reprobe_keeps_a_discord_401_latch_set() {
         )
         .await;
     });
-    // Pump the actor once so its probe baseline starts at t=0 (a Status
-    // round-trip also proves the halted actor is still alive to answer).
     let (status_reply, status_rx) = oneshot::channel();
     tx.send(ActorCommand::Status(status_reply)).unwrap();
     assert!(status_rx.await.unwrap().halted);
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::task::yield_now().await;
-    // No recovery: a full re-probe interval passes and the latch stays set.
-    // (A store re-probe would have cleared a store halt and answered
-    // unhalted here, as the sibling test proves.)
     let (status_reply, status_rx) = oneshot::channel();
     tx.send(ActorCommand::Status(status_reply)).unwrap();
     assert!(status_rx.await.unwrap().halted);
@@ -10031,15 +9692,10 @@ async fn halt_reprobe_keeps_a_discord_401_latch_set() {
 
 #[tokio::test]
 async fn halted_compensation_settle_requeues_the_delete_after_recovery() {
-    // CredentialRefused mid-compensation parks the worker with the hold
-    // unsettled. Recovery must retry the delete (re-queued by reconcile),
-    // not count the hold against admission caps until a restart.
     let (live, mut store, http, _) = fixture();
     store.persist_error = Some(StoreError::Unavailable);
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     join(&mut worker, MEMBER);
-    // Create lands on Discord but the persist fails: the hold is kept and a
-    // compensation delete is queued immediately (no move is queued).
     dispatch(&mut worker, 0).await;
     assert_eq!(
         worker
@@ -10049,8 +9705,6 @@ async fn halted_compensation_settle_requeues_the_delete_after_recovery() {
         Some("r1")
     );
     assert!(worker.deletes.contains(&500));
-    // The Discord delete lands but the settle is refused: halted with the
-    // hold retained and the delete marker dropped for re-queue.
     worker
         .store
         .settle_errors
@@ -10069,8 +9723,6 @@ async fn halted_compensation_settle_requeues_the_delete_after_recovery() {
         Some("r1")
     );
     assert!(!worker.deletes.contains(&500));
-    // Recovery clears the latch; reconcile re-queues the delete; the next
-    // dispatch settles the held reservation.
     worker.clear_halt();
     worker.reconcile();
     let (urgent, deferred) = worker.queue.pending_counts(GUILD);
@@ -10086,9 +9738,6 @@ async fn halted_compensation_settle_requeues_the_delete_after_recovery() {
 
 #[tokio::test]
 async fn halted_owner_prepare_refusal_requeues_the_handoff_after_recovery() {
-    // Succession queues the handoff, then grant preparation refuses: the
-    // worker halts with the ownership marker left. Recovery must re-queue
-    // the handoff instead of stranding the repair until a restart.
     let (live, store, http, trace) = owned_room();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     worker
@@ -10137,16 +9786,12 @@ async fn global_429_requeues_and_resumes_without_losing_the_move() {
     join(&mut worker, MEMBER);
     dispatch(&mut worker, 0).await;
     dispatch(&mut worker, 0).await;
-    // Still queued (not dead-lettered) while the backoff holds.
     let (urgent, deferred) = worker.queue.pending_counts(GUILD);
     assert_eq!((urgent, deferred), (1, 0));
     assert!(worker.queue.oldest_pending_age(GUILD).is_some());
     assert!(!worker.dispatch_one(500).await);
     tokio::time::advance(Duration::from_secs(2)).await;
     dispatch(&mut worker, 2_000).await;
-    // The move landed (the first `move` trace entry is the 429 attempt, the
-    // second the success). The success queues a deferred post-move respace;
-    // draining it leaves the queue empty.
     assert_eq!(
         *trace.lock().unwrap(),
         ["create", "persist:500", "move:300:500", "move:300:500"]
@@ -10165,7 +9810,6 @@ fn voice_claims_custom_id_matches_sink_shapes() {
     let room = 777_000_111_222_333_444u64;
     let request = 888_000_111_222_333_444u64;
     let bare = join_custom_id(JoinDecision::Approve, room, request);
-    // Production runtime shape: codec core plus the 32-hex worker epoch.
     let runtime = format!("{bare}:0123456789abcdef0123456789abcdef");
     assert!(voice_claims_custom_id(&bare), "bare join button");
     assert!(

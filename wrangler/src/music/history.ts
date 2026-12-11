@@ -5,7 +5,6 @@ import type { Press } from "./interactions.ts";
 const RECORDING = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const SOURCES = new Set(["queue", "similar", "radio"]);
 const MAX_SONGS = 200;
-/** A played song as the card's History view takes it. */
 export type HistorySong = { recording_mbid: string; requester_user_id: string | null; source: string };
 
 function callback(env: MusicEnv, guild_id: string, route: "history" | "channel-members", body: object, signal: AbortSignal) {
@@ -15,7 +14,7 @@ function callback(env: MusicEnv, guild_id: string, route: "history" | "channel-m
 
 export async function canManageQueue(env: MusicEnv, press: Press, signal: AbortSignal) {
   const { guild, channel, roles, permissions, user } = press;
-  const manageServer = (1n << 5n) | (1n << 3n); // Manage Server or Administrator
+  const manageServer = (1n << 5n) | (1n << 3n);
   if ((BigInt(permissions) & manageServer) !== 0n || (env.MUSIC_DJ_ROLE_ID && roles.includes(env.MUSIC_DJ_ROLE_ID))) return true;
   const response = await callback(env, guild, "channel-members", { channel_id: channel }, signal);
   if (!response?.ok) return (await response?.body?.cancel(), false);
@@ -26,7 +25,6 @@ export async function canManageQueue(env: MusicEnv, press: Press, signal: AbortS
 export const historyRequest = (env: MusicEnv, guild: string, operation: object, signal: AbortSignal) =>
   callback(env, guild, "history", { operation }, signal);
 
-/** The guild's recent plays, newest first, cut to what the container needs. Undefined when unreadable. */
 export async function historySongs(env: MusicEnv, guild: string, signal: AbortSignal): Promise<HistorySong[] | undefined> {
   const response = await historyRequest(env, guild, { action: "recent" }, signal);
   if (!response?.ok) return;

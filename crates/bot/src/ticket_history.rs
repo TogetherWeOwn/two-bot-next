@@ -20,9 +20,6 @@ const TRUNCATION_MARKER: &str = "\n[transcript truncated]";
 
 #[derive(Default)]
 pub(super) struct HistoryCapture {
-    // Chunks are message lines, including their separator before a newer line.
-    // Only the newest retained chunk can be a partial line. Box<str> releases
-    // removed tails rather than retaining their former String allocations.
     lines: VecDeque<Line>,
     units: usize,
     previous: Option<(u64, i64)>,
@@ -38,8 +35,6 @@ struct Line {
 impl HistoryCapture {
     pub(super) fn push(&mut self, id: u64, message: &Value) -> Result<(), ()> {
         let timestamp = message.get("timestamp").and_then(Value::as_str).ok_or(())?;
-        // RFC3339 parsing rejects impossible dates and malformed UTF-8-safe
-        // offsets without the permissive legacy parser's unchecked arithmetic.
         let created_at = OffsetDateTime::parse(timestamp.trim(), &Rfc3339)
             .map_err(|_| ())?
             .unix_timestamp_nanos()
@@ -64,7 +59,6 @@ impl HistoryCapture {
             .get("attachments")
             .and_then(Value::as_array)
             .ok_or(())?;
-        // Validate ALL URLs even if a previous component fills the line budget.
         for attachment in attachments {
             attachment.get("url").and_then(Value::as_str).ok_or(())?;
         }
@@ -80,10 +74,6 @@ impl HistoryCapture {
         }
         line.push(":");
 
-        // Match domain format!("[ISO] author: content urls").trim() without
-        // first allocating a potentially enormous formatted line. Its opening
-        // '[' prevents leading trim; trim trailing whitespace on the final
-        // non-whitespace component, preserving all earlier spacing verbatim.
         let last_url = attachments.iter().rposition(|attachment| {
             !attachment["url"]
                 .as_str()
@@ -112,9 +102,6 @@ impl HistoryCapture {
         }
 
         if line.overflow {
-            // The prefix ends inside this older line (or at its separator).
-            // Spare capacity left by a two-unit scalar must NOT be filled with
-            // newer text: that would skip the scalar and no longer be a prefix.
             self.lines.clear();
             self.units = 0;
             self.truncated = true;
@@ -137,8 +124,6 @@ impl HistoryCapture {
             self.units -= tail.units;
             self.truncated = true;
             if self.units < budget {
-                // Copy only the scalar-safe retained prefix. Dropping the old
-                // Box releases the removed bytes, not just its logical length.
                 let (bytes, units) = prefix(&tail.text, budget - self.units);
                 if units != 0 {
                     self.lines.push_back(Line {
@@ -263,8 +248,6 @@ mod tests {
         let bytes: usize = capture.lines.iter().map(|line| line.text.len()).sum();
         assert_eq!(capture.units, units);
         assert!(units <= MAX_TRANSCRIPT_UTF16_UNITS);
-        // UTF-8 requires at most three bytes per UTF-16 unit; boxed strings
-        // have no hidden retained capacity. Deque metadata is also cap-bounded.
         assert!(bytes <= 3 * MAX_TRANSCRIPT_UTF16_UNITS);
         assert!(capture.lines.capacity() <= 2 * MAX_TRANSCRIPT_UTF16_UNITS);
         let allocation = bytes + capture.lines.capacity() * std::mem::size_of::<Line>();
@@ -360,9 +343,6 @@ mod tests {
 
     #[test]
     fn marker_text_in_complete_history_does_not_report_truncation() {
-        // A complete capture whose newest message ends with the literal
-        // marker text must report truncated=false: the flag, not a suffix
-        // match on user-controlled content, is the source of truth.
         let mut capture = HistoryCapture::default();
         capture
             .push(1, &message("ok\n[transcript truncated]"))

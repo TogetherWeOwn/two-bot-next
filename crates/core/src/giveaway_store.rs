@@ -827,8 +827,6 @@ pub async fn admit_entry(
     if exists {
         return Ok(EntryAdmission::AlreadyEntered);
     }
-    // A second, durable budget fences independent runtimes and restarts. Take
-    // it after the giveaway lock consistently; no path takes these in reverse.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("giveaway-entry:{guild_id}:{user_id}"))
         .execute(&mut *tx)

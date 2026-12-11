@@ -152,7 +152,6 @@ fn legacy_automod_core_decisions() {
             } => {
                 assert!(!messages.is_empty(), "{}: empty sequence", case.id);
                 let mut policy = config.policy.clone();
-                // Direct legacy policies must reach the matcher unchanged.
                 if let Some(words) = raw_bad_words {
                     policy.bad_words.clone_from(words);
                 }
@@ -291,8 +290,6 @@ fn every_legacy_assertion_is_mapped_once_or_more() {
     let mut ids = HashSet::new();
     for case in &corpus.cases {
         assert!(ids.insert(&case.id), "duplicate case {}", case.id);
-        // Extra edge cases may have no legacy assertion, but all references
-        // must name an assertion in the pinned source inventory.
         for assertion in &case.assertions {
             assert!(
                 expected.contains(assertion),

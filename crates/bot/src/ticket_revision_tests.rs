@@ -49,8 +49,6 @@ async fn admission_and_cumulative_work_deadlines_release_the_guild_lane() {
     let runtime = runtime(&mock);
     let (started, receiver) = tokio::sync::oneshot::channel();
     let slow = Arc::clone(&runtime);
-    // Exercise the same cumulative deadline used by execute: individually
-    // successful slow pages must not keep this lane for the token's lifetime.
     let work = tokio::spawn(async move {
         bounded(BUTTON_TIMEOUT, async {
             let _guard = slow.lane.lock().await;
@@ -73,8 +71,6 @@ async fn admission_and_cumulative_work_deadlines_release_the_guild_lane() {
     );
     tokio::time::advance(LANE_WAIT_TIMEOUT).await;
     settle().await;
-    // Lane admission has its own variant so the no-recovery reply never fires
-    // for cumulative-deadline timeouts after work was stored.
     assert!(matches!(waiting.await.unwrap(), Err(Failure::LaneBusy)));
     assert!(mock.requests().is_empty(), "failed admission cannot mutate");
     tokio::time::advance(BUTTON_TIMEOUT - LANE_WAIT_TIMEOUT).await;
@@ -176,7 +172,6 @@ async fn unreadable_history_never_reposts_panels_or_controls() {
             ScriptedResponse::json(200, json!([{"id":"100","permissions":(Permissions::VIEW_CHANNEL|Permissions::SEND_MESSAGES).bits().to_string()}])),
         ]);
     }
-    // A silent successful [] would be returned if the client queried history.
     let mock = MockRest::start(script, ScriptedResponse::json(200, json!([]))).await;
     let runtime = runtime(&mock);
     assert!(runtime.ensure_panel().await.is_err());

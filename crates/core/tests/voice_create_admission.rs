@@ -43,7 +43,6 @@ fn reservation(user_id: u64, age_secs: i64) -> AcceptedReservation {
 
 #[test]
 fn refusal_order_is_user_cap_guild_cap_cooldown_user_burst_guild_burst() {
-    // Every gate tripped at once: the user cap wins.
     let history = vec![reservation(USER, 10); CREATE_BURST_PER_USER as usize];
     let history = fill_guild(history);
     assert_eq!(
@@ -52,28 +51,24 @@ fn refusal_order_is_user_cap_guild_cap_cooldown_user_burst_guild_burst() {
             reason: RefusalReason::UserCap
         })
     );
-    // Guild cap beats the later gates.
     assert_eq!(
         decide_admission(&config(), &request(0, 4, Some(NOW - 1), &history), NOW),
         Ok(AdmissionDecision::Deny {
             reason: RefusalReason::GuildCap
         })
     );
-    // Cooldown beats both burst gates.
     assert_eq!(
         decide_admission(&config(), &request(0, 0, Some(NOW - 1), &history), NOW),
         Ok(AdmissionDecision::Deny {
             reason: RefusalReason::Cooldown
         })
     );
-    // User burst beats guild burst.
     assert_eq!(
         decide_admission(&config(), &request(0, 0, None, &history), NOW),
         Ok(AdmissionDecision::Deny {
             reason: RefusalReason::UserBurst
         })
     );
-    // Only the guild burst tripped.
     let guild_only = fill_guild(vec![reservation(USER, 10)]);
     assert_eq!(
         decide_admission(&config(), &request(0, 0, None, &guild_only), NOW),
@@ -94,12 +89,10 @@ fn fill_guild(mut history: Vec<AcceptedReservation>) -> Vec<AcceptedReservation>
 
 #[test]
 fn caps_count_reservations_not_just_live_rooms() {
-    // At the caps minus one the attempt is still allowed ...
     assert_eq!(
         decide_admission(&config(), &request(1, 3, None, &[]), NOW),
         Ok(AdmissionDecision::Allow)
     );
-    // ... and equality refuses, since the cap is a live-plus-reserved count.
     assert_eq!(
         decide_admission(&config(), &request(2, 0, None, &[]), NOW),
         Ok(AdmissionDecision::Deny {
@@ -116,7 +109,6 @@ fn caps_count_reservations_not_just_live_rooms() {
 
 #[test]
 fn cooldown_boundary_is_exact_and_zero_disables() {
-    // Waiting exactly the cooldown passes; one second less refuses.
     assert_eq!(
         decide_admission(&config(), &request(0, 0, Some(NOW - 30), &[]), NOW),
         Ok(AdmissionDecision::Allow)
@@ -127,12 +119,10 @@ fn cooldown_boundary_is_exact_and_zero_disables() {
             reason: RefusalReason::Cooldown
         })
     );
-    // A member with no previous create is never throttled.
     assert_eq!(
         decide_admission(&config(), &request(0, 0, None, &[]), NOW),
         Ok(AdmissionDecision::Allow)
     );
-    // Cooldown 0 disables the check even for a create one second ago.
     let no_cooldown = CreateAdmissionConfig::new(2, 4, 0).expect("cooldown 0 is valid");
     assert_eq!(
         decide_admission(&no_cooldown, &request(0, 0, Some(NOW - 1), &[]), NOW),
@@ -149,5 +139,3 @@ fn zero_user_id_is_refused() {
         Err(AdmissionError::InvalidUserId)
     );
 }
-
-// ---- display pins ----

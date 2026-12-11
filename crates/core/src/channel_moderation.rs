@@ -286,7 +286,6 @@ pub fn plan_unlock(
     if allow & SEND_MESSAGES_BIT != 0 || deny & SEND_MESSAGES_BIT == 0 {
         return Err(UnlockError::Drift);
     }
-    // Lockdown bits still in the locked state (allow clear, deny set).
     let restore = deny & !allow & LOCKDOWN_BITS;
     let allow = (allow & !restore) | (prior_allow & restore);
     let deny = (deny & !restore) | (prior_deny & restore);
@@ -405,7 +404,6 @@ mod tests {
             .write;
         let locked_allow = locked.allow.parse::<u64>().unwrap();
         let locked_deny = locked.deny.parse::<u64>().unwrap();
-        // Threads reopened on purpose while sending stays locked.
         let edited = overwrite(
             &(locked_allow | SEND_MESSAGES_IN_THREADS_BIT).to_string(),
             &(locked_deny & !SEND_MESSAGES_IN_THREADS_BIT).to_string(),
@@ -417,7 +415,6 @@ mod tests {
                 deny: "0".to_owned(),
             })
         );
-        // Reactions explicitly cleared to neutral: kept, not re-denied.
         let neutral = overwrite("0", &(locked_deny & !ADD_REACTIONS_BIT).to_string());
         assert_eq!(
             plan_unlock(Some(&rec), Some(&neutral)),

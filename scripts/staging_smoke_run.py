@@ -1,42 +1,5 @@
 #!/usr/bin/env python3
-"""Read-mostly staging smoke run that writes one staging E2E run record (stdlib only).
-
-One run, one record (docs/staging-e2e-run-record.md). The run composes the
-existing read-only probes into a single fenced pass over the deployed staging
-build and the TWO Staging guild:
-
-  health      GET /health   exact liveness shape
-  readyz      GET /readyz   200 only when every component is ready
-  build       readyz build identity matches the tested revision
-  identity    GET /users/@me   the token belongs to the staging application
-  registry    guild command list + per-command resource read for every
-              present builtin: the core surfaces (/rank, /leaderboard, /help)
-              always, then each present gated builtin from the compiled
-              publish set
-
-It is read-mostly by construction: only GET requests, no request bodies, and
-nothing is created or changed in the guild. It does NOT invoke a slash
-command. Discord creates interactions only for real users and the Worker has
-no HTTP interaction ingress, so a bot token cannot prove a reply. The offline
-reply contract lives in crates/discord/src/staging_slash_smoke.rs; real
-invocation stays a human-tester step (docs/staging-slash-smoke.md).
-
-Fences, all before the first request:
-  * the live guild id, any other guild id and a missing guild id refuse
-    (exit 2); there is no override;
-  * only an https://two-bot-next-staging.<sub>.workers.dev origin is fetched;
-  * the staging bot token comes only from $DISCORD_STAGING_BOT_TOKEN and is
-    never printed, logged or written to the record. A 401 refuses with a fixed
-    message; no substitute credential is ever tried.
-
-Exit status: 0 PASS, 1 NEEDS WORK, 2 refused by a fence (nothing was sent).
-
-Usage:
-  STAGING_WORKER_URL=https://two-bot-next-staging.<sub>.workers.dev \\
-  DISCORD_STAGING_BOT_TOKEN=... DISCORD_STAGING_GUILD_ID=... \\
-      python3 scripts/staging_smoke_run.py --tester "QA" [--expected-sha SHA] \\
-          [--deploy-run-id ID] [--record FILE]
-"""
+"""Read-mostly staging smoke run that writes one staging E2E run record (stdlib only)."""
 
 import argparse
 from dataclasses import dataclass, field
@@ -54,15 +17,11 @@ import staging_health_contract_probe as health_probe  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLISH_SET = ROOT / "crates/core/tests/fixtures/staging_published_commands.json"
-# The "always" rows of docs/staging-e2e-command-matrix.md: published with no
-# staging env gate, so a missing one is a failure, not an unset flag. The unit
-# tests cross-check this tuple against the matrix doc.
 CORE_SURFACES = ("rank", "leaderboard", "help", "privacy", "reopen", "welcome-preview", "game-mix")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 BUILD_ID_RE = re.compile(r"([0-9]+)-[0-9]+")
 RUN_ID_RE = re.compile(r"[0-9]+")
 
-# Opaque failure-signature IDs (docs/staging-slash-smoke.md "Failure signatures").
 SIGNATURE_HEALTH = "SMOKE-HEALTH-FAIL"
 SIGNATURE_READYZ = "SMOKE-READYZ-NOT-READY"
 SIGNATURE_CHECKPOINT_READ = "SMOKE-READYZ-CHECKPOINT-READ-FAILED"
@@ -79,7 +38,7 @@ class Refused(Exception):
 @dataclass
 class Row:
     name: str
-    result: str  # pass | fail | skipped
+    result: str
     expected: str
     actual: str
     started: str
@@ -113,9 +72,6 @@ def utc(timestamp=None):
 
 
 def fences(args, token):
-    """Every refusal, evaluated before the first request. Returns the origin."""
-    # The guild fence runs first: the live guild must refuse even when other
-    # configuration is also missing, and without any request.
     try:
         discord_read.guild_fence(args.guild_id)
         discord_read.require_token(token)
@@ -133,7 +89,6 @@ def fences(args, token):
 
 
 def timed_fetch(inner, run):
-    """Wrap a health-probe fetch so each GET's wall time is kept by path."""
 
     def fetch(url):
         started = time.monotonic()
@@ -150,7 +105,6 @@ def timed_fetch(inner, run):
 
 
 def health_rows(args, origin, run, fetch_fn):
-    """health / readyz / build rows from the existing contract probe."""
     probe_args = argparse.Namespace(staging_url=origin, expected_sha=args.expected_sha)
     started = utc()
     _, results, report = health_probe.run(probe_args, timed_fetch(fetch_fn, run))
@@ -181,7 +135,6 @@ def read_publish_set():
 
 
 def discord_rows(guild, run, fetch_fn):
-    """identity, then the core surfaces' list+resource reads, then the rest."""
     builtins = read_publish_set()
     clock = {"started": utc(), "t0": time.monotonic()}
 
@@ -250,15 +203,12 @@ def discord_rows(guild, run, fetch_fn):
 
 
 def build_record(args, run, started, ended):
-    """Assemble the run record, or None when no tested revision is knowable."""
     revision = args.expected_sha or (
         run.build_revision if SHA_RE.fullmatch(run.build_revision or "") else None)
     if revision is None:
         return None
     deploy_run = args.deploy_run_id
     if not deploy_run and revision == run.build_revision:
-        # The build id names the run that deployed the serving build, so it
-        # only answers for the recorded revision when that is the serving one.
         match = BUILD_ID_RE.fullmatch(run.build_id or "")
         deploy_run = match.group(1) if match else None
     if deploy_run is None:

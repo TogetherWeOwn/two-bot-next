@@ -75,7 +75,6 @@ fn raise(room: &PrivateRoom, member: MemberId) -> PrivateRoom {
 
 #[test]
 fn noncreator_reclaim_is_refused_and_join_channel_stays_put() {
-    // Bob is an occupant but not the original creator; Ana still owns the room.
     let members = [human(ANA_ID, 10), human(ALICE_ID, 20), human(BOB_ID, 30)];
     for claimant in [ALICE_ID, BOB_ID] {
         assert_eq!(
@@ -90,11 +89,8 @@ fn noncreator_reclaim_is_refused_and_join_channel_stays_put() {
         );
     }
 
-    // End-to-end: a refused reclaim applies no ownership change, so set_owner
-    // is never reached and the Join channel keeps the owner's name.
     let room = private_room();
     let snapshot = room.clone();
-    // No decision to apply; the room must be untouched.
     assert_eq!(room, snapshot);
     assert_eq!(room.owner_id, ANA);
     assert_eq!(room.join_channel, created("⇩ Join Ana"));
@@ -103,7 +99,6 @@ fn noncreator_reclaim_is_refused_and_join_channel_stays_put() {
 
 #[test]
 fn privacy_grants_and_block_list_survive_handoff_end_to_end() {
-    // Seed lists: Bob approved (Connect grant), Carol blocked, Alice pending.
     let requested = raise(&private_room(), BOB);
     let approved = requested
         .decide(ANA, requested.pending[&BOB].id, JoinDecision::Approve)
@@ -120,15 +115,12 @@ fn privacy_grants_and_block_list_survive_handoff_end_to_end() {
     assert_eq!(seeded.blocked, BTreeSet::from([CAROL]));
     assert!(seeded.pending.contains_key(&ALICE));
 
-    // V2: Ana leaves; earliest joiner Alice (2) becomes caretaker.
     let members = [human(ALICE_ID, 20), human(BOB_ID, 30)];
     let next =
         changed_next(decide_ownership(CREATED, &members, OwnershipRequest::Reconcile).unwrap());
     assert_eq!(next.owner_id, ALICE_ID);
     assert_eq!(next.original_creator_id, ANA_ID);
 
-    // V3: apply the decided owner. Privacy, grant and block list survive;
-    // only the stale pending request is withdrawn and the channel renamed.
     let pending_request = seeded.pending[&ALICE];
     let plan = seeded.set_owner(ALICE, "Alice").unwrap();
     assert_eq!(

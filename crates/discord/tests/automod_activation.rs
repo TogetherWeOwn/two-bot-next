@@ -44,8 +44,6 @@ const BOT_ROLE: &str = "777777777777777777";
 const OWNER: &str = "111111111111111111";
 const AT: &str = "2026-10-02T00:00:00.000Z";
 
-// ---------------------------------------------------------------- ledger fake
-
 #[derive(Default)]
 struct Row {
     token: u64,
@@ -299,8 +297,6 @@ impl AutomodClaimLedger for MemLedger {
     }
 }
 
-// ----------------------------------------------------------------- facts fake
-
 #[derive(Default)]
 struct FactsInner {
     target: Mutex<Option<TargetFacts>>,
@@ -360,8 +356,6 @@ fn target_facts(is_guild_owner: bool, target_position: i64) -> TargetFacts {
         bot_permissions: PERM_MODERATE_MEMBERS | (1 << 13),
     }
 }
-
-// -------------------------------------------------------------------- helpers
 
 fn runtime(enforce: bool) -> AutomodRuntime {
     let mut vars = HashMap::from([
@@ -466,8 +460,6 @@ impl LevelingHook for Awards {
 
 fn assert_send<T: Send>(_: &T) {}
 
-// ---------------------------------------------------------------------- tests
-
 /// Serializes every test that drives `AutomodActivation::process`.
 ///
 /// The `two_bot_automod_decisions_total{outcome}` series live on the
@@ -478,8 +470,6 @@ static AUTOMOD_DECISION_SERIES_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mute
 
 #[tokio::test]
 async fn dry_run_match_captures_only_and_sends_nothing() {
-    // Serialize with the other `process` callers while exact decision-counter
-    // deltas are asserted (see `AUTOMOD_DECISION_SERIES_GUARD`).
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let (ledger, facts) = (MemLedger::default(), StaticFacts::allowed());
@@ -509,8 +499,6 @@ async fn dry_run_match_captures_only_and_sends_nothing() {
 
 #[tokio::test]
 async fn protected_target_is_counted_but_untouched() {
-    // Serialize with the other `process` callers while exact decision-counter
-    // deltas are asserted (see `AUTOMOD_DECISION_SERIES_GUARD`).
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let (ledger, facts) = (MemLedger::default(), StaticFacts::default());
@@ -531,16 +519,12 @@ async fn protected_target_is_counted_but_untouched() {
 
 #[tokio::test]
 async fn ladder_deletes_then_warns_then_times_out() {
-    // Serialize with the other `process` callers while exact decision-counter
-    // deltas are asserted (see `AUTOMOD_DECISION_SERIES_GUARD`).
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let mock = MockRest::start(
         vec![
             ScriptedResponse::status(204),
             ScriptedResponse::status(204),
             ScriptedResponse::status(204),
-            // The timeout PATCH gets the member receipt Discord echoes back;
-            // the admission contract treats an id-less body as unreadable.
             ScriptedResponse::json(200, json!({"user": {"id": AUTHOR}})),
         ],
         ScriptedResponse::status(500),
@@ -584,8 +568,6 @@ async fn ladder_deletes_then_warns_then_times_out() {
 
 #[tokio::test]
 async fn duplicate_delivery_is_processed_once() {
-    // Serialize with the other `process` callers while exact decision-counter
-    // deltas are asserted (see `AUTOMOD_DECISION_SERIES_GUARD`).
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let mock = MockRest::start(
         vec![ScriptedResponse::status(204)],
@@ -608,7 +590,6 @@ async fn duplicate_delivery_is_processed_once() {
         NoClassification,
     );
 
-    // A clean create awards once; its redelivery is cache-only.
     let clean = create_event("3001", "clean");
     for _ in 0..2 {
         let delivery = event_to_automod(&clean, 1_790_726_400_000).unwrap();
@@ -621,7 +602,6 @@ async fn duplicate_delivery_is_processed_once() {
         "one fact + one XP award"
     );
 
-    // A matched create deletes once; its redelivery sends nothing.
     let first = activation.process(create("3002", "blocked"), AT).await;
     let again = activation.process(create("3002", "blocked"), AT).await;
     assert_eq!(first.outcome, completed(true, CompletionKind::Deleted));
@@ -646,8 +626,6 @@ async fn duplicate_delivery_is_processed_once() {
 
 #[tokio::test]
 async fn crash_before_checkpoint_restores_the_funnel_once_without_resending() {
-    // Serialize with the other `process` callers while exact decision-counter
-    // deltas are asserted (see `AUTOMOD_DECISION_SERIES_GUARD`).
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let mock = MockRest::start(
         vec![ScriptedResponse::status(204)],
@@ -659,8 +637,6 @@ async fn crash_before_checkpoint_restores_the_funnel_once_without_resending() {
     let blocked = create_event("5002", "blocked");
     let deliver = |event: &Event| event_to_automod(event, 1_790_726_400_000).unwrap();
 
-    // First run settles both claims, then dies before its checkpoint commits:
-    // none of its funnel writes survive.
     let first = AutomodActivation::new(
         runtime(true),
         ledger.clone(),
@@ -711,7 +687,6 @@ async fn crash_before_checkpoint_restores_the_funnel_once_without_resending() {
         vec![("DELETE".to_owned(), delete_path("5002"))],
         "the crashed run's delete is never resent"
     );
-    // An update never awards, whatever the claim says.
     assert_eq!(
         result.uncommitted_disposition(MessageDeliveryKind::Update),
         FunnelDisposition::None
@@ -721,15 +696,12 @@ async fn crash_before_checkpoint_restores_the_funnel_once_without_resending() {
 
 #[tokio::test]
 async fn mode_change_after_crash_funnels_the_message_once() {
-    // Serialize with the other `process` callers while exact decision-counter
-    // deltas are asserted (see `AUTOMOD_DECISION_SERIES_GUARD`).
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let ledger = MemLedger::default();
     let clean = create_event("5101", "clean");
     let delivery = || event_to_automod(&clean, 1_790_726_400_000).unwrap();
 
-    // Dry-run settles the claim and crashes before the checkpoint commits.
     let preview = AutomodActivation::new(
         runtime(false),
         ledger.clone(),
@@ -738,7 +710,6 @@ async fn mode_change_after_crash_funnels_the_message_once() {
     );
     preview.process(delivery(), AT).await;
 
-    // The enforce restart owns a different claim for the same message.
     let enforce = AutomodActivation::new(
         runtime(true),
         ledger.clone(),
@@ -770,8 +741,6 @@ async fn mode_change_after_crash_funnels_the_message_once() {
 
 #[tokio::test]
 async fn uncertain_delete_retains_claim_and_sends_no_timeout() {
-    // Serialize with the other `process` callers while exact decision-counter
-    // deltas are asserted (see `AUTOMOD_DECISION_SERIES_GUARD`).
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let mock = MockRest::start(
         vec![ScriptedResponse::status(500)],
@@ -809,8 +778,6 @@ async fn uncertain_delete_retains_claim_and_sends_no_timeout() {
 
 #[tokio::test]
 async fn rejected_delete_settles_without_followup() {
-    // Serialize with the other `process` callers while exact decision-counter
-    // deltas are asserted (see `AUTOMOD_DECISION_SERIES_GUARD`).
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let mock = MockRest::start(
         vec![ScriptedResponse::status(403)],
@@ -841,8 +808,6 @@ async fn rejected_delete_settles_without_followup() {
 
 #[tokio::test]
 async fn refused_fence_sends_nothing() {
-    // Serialize with the other `process` callers while exact decision-counter
-    // deltas are asserted (see `AUTOMOD_DECISION_SERIES_GUARD`).
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(204)).await;
     let ledger = MemLedger::default();
@@ -867,8 +832,6 @@ async fn refused_fence_sends_nothing() {
 
 #[tokio::test]
 async fn unavailable_target_releases_then_preserved_retry_enforces() {
-    // Serialize with the other `process` callers while exact decision-counter
-    // deltas are asserted (see `AUTOMOD_DECISION_SERIES_GUARD`).
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let mock = MockRest::start(
         vec![ScriptedResponse::status(204)],
@@ -894,7 +857,6 @@ async fn unavailable_target_releases_then_preserved_retry_enforces() {
     assert_eq!(ledger.violations(), 0, "unavailable facts count nothing");
     assert!(calls(&mock).is_empty());
 
-    // The released claim replays its preserved decision once facts resolve.
     facts.set(Some(target_facts(false, 1)));
     let retry = activation.process(create("5001", "blocked"), AT).await;
     assert_eq!(retry.outcome, completed(true, CompletionKind::Deleted));
@@ -908,8 +870,6 @@ async fn unavailable_target_releases_then_preserved_retry_enforces() {
 
 #[tokio::test]
 async fn outside_scope_bypasses_without_claim() {
-    // Serialize with the other `process` callers while exact decision-counter
-    // deltas are asserted (see `AUTOMOD_DECISION_SERIES_GUARD`).
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let ledger = MemLedger::default();
@@ -953,8 +913,6 @@ fn member_json(user: &str, role: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn partial_edit_fetches_reinspects_and_never_awards() {
-    // Serialize with the other `process` callers while exact decision-counter
-    // deltas are asserted (see `AUTOMOD_DECISION_SERIES_GUARD`).
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let mut edited = message_json("7001", "now blocked");
     edited["edited_timestamp"] = json!("2026-10-02T00:01:00.000000+00:00");
@@ -1013,8 +971,6 @@ async fn partial_edit_fetches_reinspects_and_never_awards() {
 
 #[tokio::test]
 async fn failed_edit_fetch_is_unavailable_without_claim() {
-    // Serialize with the other `process` callers while exact decision-counter
-    // deltas are asserted (see `AUTOMOD_DECISION_SERIES_GUARD`).
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let mock = MockRest::start(
         vec![ScriptedResponse::status(404)],
@@ -1066,8 +1022,6 @@ async fn failed_edit_fetch_is_unavailable_without_claim() {
 /// no body change.
 #[tokio::test]
 async fn preview_handle_reads_live_runtime_without_mutation() {
-    // Loopback origin satisfies send admission at build time; the preview
-    // handle never touches the executor, so no request is ever sent.
     let activation = AutomodActivation::new(
         runtime(false),
         MemLedger::default(),
@@ -1097,8 +1051,6 @@ async fn preview_handle_reads_live_runtime_without_mutation() {
     );
     assert_eq!(first.filter, Some(AutomodFilter::BadWords));
     assert!(first.dry_run);
-    // A second lock acquisition sees the same state: the handle never holds
-    // the mutex across an await, and the probe records nothing.
     let (config, second) = activation.preview(|runtime| {
         assert!(runtime.admits(Some(STAGING_GUILD_ID)));
         (runtime.effective_config(), runtime.preview(&message, 0))

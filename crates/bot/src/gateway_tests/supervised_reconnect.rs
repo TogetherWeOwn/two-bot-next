@@ -84,8 +84,6 @@ impl Script {
             let attempted = Arc::clone(&attempted);
             let state = Arc::clone(&state);
             Box::new(async move {
-                // The runner never holds the state lock across `connect`, so a
-                // plain read here observes exactly what readyz served.
                 let observed = *state.read().await;
                 records.lock().expect("attempt log").push(AttemptRecord {
                     attempt,
@@ -109,10 +107,6 @@ impl Script {
 
 #[tokio::test]
 async fn backoff_state_reports_starting_never_ready_nor_parked() {
-    // During backoff the supervisor holds Armed: readyz must serve 503 with
-    // gateway=starting — the strict gate treats Starting as not
-    // ready, and it must never read as Connected (ready) or Unconfigured
-    // (parked/down).
     assert_eq!(GatewayState::Armed.status(), ComponentStatus::Starting);
     let gateway = Arc::new(RwLock::new(GatewayState::Armed));
     let shared = crate::server::SharedState::new(Arc::clone(&gateway), None);
@@ -135,9 +129,6 @@ async fn backoff_state_reports_starting_never_ready_nor_parked() {
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_during_backoff_sleep_ends_episode_without_waiting_out_the_delay() {
-    // SIGTERM during a backoff must end the episode immediately, not after
-    // the full sleep: the sleep is raced against shutdown (biased), the same
-    // "SIGTERM never waits" shape as publish_gateway_failure in main.rs.
     let policy = ReconnectPolicy {
         base_delay: Duration::from_secs(30),
         max_delay: Duration::from_secs(30),
@@ -229,9 +220,6 @@ fn draining_connector(
 
 #[tokio::test]
 async fn draining_during_connect_is_never_overwritten_by_connected() {
-    // Draining begins while the connect runs; the Connected publish must not
-    // resurrect readyz to ready, and the episode ends without claiming a
-    // reconnect the drain has already superseded.
     let state = Arc::new(RwLock::new(GatewayState::Connected));
     let attempts = Arc::new(std::sync::Mutex::new(0_u32));
     let exit = run_supervised(

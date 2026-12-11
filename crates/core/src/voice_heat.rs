@@ -135,7 +135,6 @@ mod tests {
         assert_eq!(acc.len(), 2, "in-flight rows stay buffered");
         acc.acknowledge(&drained);
         assert_eq!(acc.len(), 1, "the live hour keeps accumulating");
-        // A later tick completes the next hour too.
         let drained = acc.completed(hour(12));
         assert_eq!(drained.len(), 1);
         assert_eq!((drained[0].samples, drained[0].occupancy_sum), (1, 3));
@@ -149,7 +148,6 @@ mod tests {
         acc.record(hour(9) + time::Duration::minutes(5), 4);
         let pending = acc.completed(hour(10));
         assert_eq!(pending.len(), 1);
-        // A failed connection/flush never acknowledges the snapshot.
         let retry = acc.completed(hour(10));
         assert_eq!(retry, pending, "failed flush retries the same counts");
         assert_eq!((retry[0].samples, retry[0].occupancy_sum), (1, 4));

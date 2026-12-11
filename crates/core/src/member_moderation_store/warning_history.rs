@@ -73,7 +73,6 @@ impl PgMemberModerationStore {
             .begin_with("BEGIN READ ONLY")
             .await
             .map_err(db_error)?;
-        // The server also bounds work if the client stops waiting.
         sqlx::query("SET LOCAL statement_timeout = '2s'")
             .execute(&mut *tx)
             .await

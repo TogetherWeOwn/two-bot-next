@@ -1,5 +1,3 @@
-"""Offline deploy-ID fixtures; stdlib only, no GitHub API (gh is stubbed)."""
-
 import io
 import json
 import subprocess
@@ -17,6 +15,7 @@ from build_identity import (
     count_deployments_for_date,
     deploy_id_sort_key,
     format_deploy_id,
+    is_build_id_shape,
     is_deploy_id_shape,
     parse_deploy_id,
 )
@@ -27,8 +26,6 @@ DATE = "2026.10.21"
 
 
 def row(created_at, environment="staging", description=f"{DATE}.1+{SHA7}"):
-    # A recorded deploy carries its ID as the description; pass description=None
-    # for an automatic `environment:` row, which carries none and never counts.
     return {"created_at": created_at, "environment": environment,
             "description": description}
 
@@ -42,17 +39,17 @@ class FormatTests(unittest.TestCase):
 
     def test_rejects_non_canonical_parts(self):
         for date_text, n, sha7 in (
-            ("2026.1.1", 1, SHA7),      # unpadded date
-            ("2026.13.01", 1, SHA7),    # month 13
-            ("2026.02.30", 1, SHA7),    # February 30
-            ("2026.10.21", 0, SHA7),    # N starts at 1
+            ("2026.1.1", 1, SHA7),
+            ("2026.13.01", 1, SHA7),
+            ("2026.02.30", 1, SHA7),
+            ("2026.10.21", 0, SHA7),
             ("2026.10.21", -1, SHA7),
-            ("2026.10.21", "1", SHA7),  # bool is not int either
+            ("2026.10.21", "1", SHA7),
             ("2026.10.21", True, SHA7),
-            ("2026.10.21", 1_000_000, SHA7),  # N over the length bound
-            (DATE, 1, SHA7.upper()),    # uppercase short SHA
+            ("2026.10.21", 1_000_000, SHA7),
+            (DATE, 1, SHA7.upper()),
             (DATE, 1, SHA7[:6]),
-            (DATE, 1, "g" * 7),         # non-hex short SHA
+            (DATE, 1, "g" * 7),
             (None, 1, SHA7),
             (DATE, 1, None),
         ):
@@ -62,18 +59,18 @@ class FormatTests(unittest.TestCase):
 
     def test_rejects_non_canonical_ids(self):
         for value in (
-            f"{DATE}.01+{SHA7}",        # leading zero on N
-            f"{DATE}.0+{SHA7}",         # N zero
-            f"2026.1.1.1+{SHA7}",       # unpadded date
-            f"2026.13.01.1+{SHA7}",     # bad month
-            f"2026.02.30.1+{SHA7}",     # bad day
-            f"{DATE}.1+{SHA7.upper()}",  # uppercase short SHA
-            f"{DATE}.1+{SHA7[:6]}x",     # non-hex short SHA
-            f"{DATE}.1+{SHA7} ",         # trailing space
+            f"{DATE}.01+{SHA7}",
+            f"{DATE}.0+{SHA7}",
+            f"2026.1.1.1+{SHA7}",
+            f"2026.13.01.1+{SHA7}",
+            f"2026.02.30.1+{SHA7}",
+            f"{DATE}.1+{SHA7.upper()}",
+            f"{DATE}.1+{SHA7[:6]}x",
+            f"{DATE}.1+{SHA7} ",
             f" {DATE}.1+{SHA7}",
-            f"{DATE}+{SHA7}",            # missing N
-            f"{DATE}.1",                 # missing short SHA
-            "unknown",                  # the unstamped marker is not an ID
+            f"{DATE}+{SHA7}",
+            f"{DATE}.1",
+            "unknown",
             "",
             None,
             42,
@@ -82,6 +79,12 @@ class FormatTests(unittest.TestCase):
                 self.assertFalse(is_deploy_id_shape(value))
                 with self.assertRaises(ValueError):
                     parse_deploy_id(value)
+
+    def test_build_ids_are_bounded_before_reaching_output(self):
+        self.assertTrue(is_build_id_shape("1" * 20 + "-" + "1" * 20))
+        for value in ("1" * 21 + "-1", "1-" + "1" * 21, "1" * 70, "1-1-1", "1-", "-1", "a-1", None):
+            with self.subTest(value=value):
+                self.assertFalse(is_build_id_shape(value))
 
     def test_leap_day_counts_only_on_leap_years(self):
         self.assertTrue(is_deploy_id_shape(f"2024.02.29.1+{SHA7}"))
@@ -117,9 +120,7 @@ class CountTests(unittest.TestCase):
             row("2026-10-21T23:59:59Z"),
             row("2026-10-20T23:59:59Z"),
             row("2026-10-22T00:00:00Z"),
-            # 2026-10-21 01:00 +02:00 is still 2026-10-20 in UTC.
             row("2026-10-21T01:00:00+02:00"),
-            # 2026-10-20 23:00 -02:00 is already 2026-10-21 in UTC.
             row("2026-10-20T23:00:00-02:00"),
         ]
         self.assertEqual(count_deployments_for_date(deployments, "2026.10.21"), 3)
@@ -132,7 +133,7 @@ class CountTests(unittest.TestCase):
             [{"created_at": None}],
             [{"created_at": ""}],
             [{"created_at": "not-a-timestamp"}],
-            [{"created_at": "2026-10-21T00:00:00"}],  # no time zone
+            [{"created_at": "2026-10-21T00:00:00"}],
             ["2026-10-21T00:00:00Z"],
         ):
             with self.subTest(deployments=deployments):
@@ -140,9 +141,6 @@ class CountTests(unittest.TestCase):
                     count_deployments_for_date(deployments, "2026.10.21")
 
     def test_ignores_same_day_rows_without_a_recorded_deploy_id(self):
-        # Actions auto-creates Deployment rows for `environment:` jobs (each
-        # deploy job's own run included); those carry no deploy ID and must
-        # never count toward N, or the first deploy of the day mints N=2.
         deployments = [
             row("2026-10-21T08:00:00Z"),
             row("2026-10-21T09:00:00Z", description=None),
@@ -216,7 +214,6 @@ class RequestTests(unittest.TestCase):
 
 class GhTests(unittest.TestCase):
     def run_cli(self, argv, outputs=(), failures=()):
-        """Run main() with a stubbed `gh api` returning one JSON value per call."""
         calls = []
 
         def fake_run(cmd, **kwargs):
@@ -258,7 +255,6 @@ class GhTests(unittest.TestCase):
                 ["next", "--environment", "staging", "--sha", SHA, "--date", DATE],
                 outputs=(page,),
             )
-        # A short first page ends the listing: one API call, N = 2.
         self.assertEqual(code, 0)
         self.assertEqual(out, f"DEPLOY_ID={DATE}.2+{SHA7}\n")
         self.assertEqual(len(calls), 1)
@@ -272,17 +268,11 @@ class GhTests(unittest.TestCase):
                 ["next", "--environment", "staging", "--sha", SHA, "--date", DATE],
                 outputs=(full, older),
             )
-        # Total history never matters: two pages, N counts today only.
         self.assertEqual(code, 0)
         self.assertEqual(out, f"DEPLOY_ID={DATE}.101+{SHA7}\n")
         self.assertEqual(len(calls), 2)
 
     def test_next_stops_mid_page_at_an_older_row_without_fetching_more(self):
-        # The early stop ends the listing at the first older row even when
-        # more rows follow on the same page: one API call, N counts only the
-        # pre-stop rows. Without the stop this fixture fetches page 2 and
-        # mints N from the whole page, so the test pins the stop itself, not
-        # the short-page rule.
         page = ([row("2026-10-21T08:00:00Z"), row("2026-10-20T08:00:00Z")]
                 + [row("2026-10-21T09:00:00Z")] * 98)
         older = [row("2026-10-20T08:00:00Z")]

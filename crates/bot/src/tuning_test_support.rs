@@ -99,8 +99,6 @@ pub async fn containment_identity() -> (
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // This module is also built by the library tests, where the binary's
-    // Discord double is not available. Reuse the loopback-only trap above.
     let (executor, listener) = no_discord();
     let listener = tokio::net::TcpListener::from_std(listener).expect("identity listener");
     let server = tokio::spawn(async move {

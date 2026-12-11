@@ -1,19 +1,3 @@
-"""Acceptance fixtures: incident delivery must survive history rollover.
-
-A long outage outlives any fixed history window. These offline fixtures
-drive the public seams (`synthetic_alert.decide_event`,
-`synthetic_alert_history.previous_probe_outcomes` / `transition`) against a
-mock paginated GitHub API shaped like the real one: the runs list is
-newest-first, pages are selected with `page`/`per_page`, and `per_page` is
-capped at 100 exactly as GitHub caps it. Stdlib only, no network access.
-
-Chronological sample shorthand below: each prior scheduled run is a
-``(probe_conclusion, alert_post_conclusion)`` pair, oldest first. The
-opening alert of an incident is decided on the second consecutive failure,
-so a delivered opening alert reads ``("failure", "success")`` at the second
-failure and ``("failure", "skipped")`` (post step never ran) after that.
-"""
-
 import importlib
 import re
 import sys
@@ -30,20 +14,13 @@ ENV_NAME = "staging"
 BASE_ID = 10_000
 
 def delivered_outage(failures):
-    """Chronological samples for one outage whose opening alert delivered."""
     samples = [("failure", "skipped"), ("failure", "success")]
     samples += [("failure", "skipped")] * (failures - 2)
     return samples
 
 class FakeGitHub:
-    """Paginated stand-in for the two GitHub reads history reconstruction uses."""
-
     def __init__(self, samples, extra_runs=(), fail_page=None, fail_first=False,
                  legacy_runs=0):
-        # samples: chronological (probe, alert_step) pairs, oldest first.
-        # extra_runs: chronological dicts merged in by position via run_number
-        # offsets is overkill; extras are appended as the newest runs instead
-        # (dispatch/cancelled noise is position-independent for these tests).
         self.samples = {}
         self.runs = []
         for index, (probe, delivery) in enumerate(samples):
@@ -62,7 +39,6 @@ class FakeGitHub:
                           "run_number": len(self.runs) + 1, "event": "schedule"})
         self.fail_page = fail_page
         self.fail_first = fail_first
-        # The oldest legacy_runs samples carry the pre-issue Discord step name.
         self.legacy_ids = set(range(BASE_ID, BASE_ID + legacy_runs))
         self.runs_calls = 0
         self.jobs_calls = 0
@@ -119,26 +95,12 @@ class RolloverAcceptanceTests(unittest.TestCase):
         with mock.patch.object(history, "_get", side_effect=fake):
             return alert.decide_event(fake.env(current), ENV_NAME)
 
-    # -- the reproduced defect: one delivered outage, window rolls over --
-
     def test_fourteen_failures_no_duplicate_alert_and_recovery_on_green(self):
         fake = FakeGitHub([("success", "skipped")] + delivered_outage(14))
         self.assertIsNone(self.decide(fake, "failure"),
                           "15th failure of an already-alerted outage must not re-alert")
         self.assertEqual(self.decide(fake, "success"), "recovery",
                          "first healthy sample owes the recovery, not an alert")
-
-    # -- delivery evidence at both ends of the retained window --
-
-    # -- delivery failure / retry across the window --
-
-    # -- skipped / cancelled / no-op steps cannot move state --
-
-    # -- incomplete / unknown history: fail open, never invent state --
-
-    # -- reconstruction is bounded, not an unbounded scan --
-
-    # -- a recovered incident stays recovered across the window --
 
 if __name__ == "__main__":
     unittest.main()

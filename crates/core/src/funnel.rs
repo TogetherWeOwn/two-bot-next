@@ -166,7 +166,6 @@ pub fn idempotency_key(e: &FunnelEvent) -> String {
             token
         )
     } else {
-        // Once-per-member: member_id is always Some on this path.
         format!(
             "{}:{}:{}",
             e.guild_id,
@@ -195,12 +194,6 @@ pub fn is_measurable_gate_clearing(source: &str, metadata: Option<&serde_json::V
     }
     true
 }
-
-// --- ISO-8601 UTC time helpers --------------------------------------------
-//
-// Legacy compares and stores ISO strings (`new Date().toISOString()`:
-// millis precision, `Z` suffix). The core keeps that representation so row
-// bytes match; parsing exists only for duration math.
 
 /// Current time as `YYYY-MM-DDTHH:MM:SS.sssZ` (millis, like `toISOString()`).
 #[must_use]
@@ -238,11 +231,9 @@ pub fn parse_iso_millis(s: &str) -> Option<i64> {
     let t = s.trim();
     let (date, rest) = t.split_once('T').or_else(|| t.split_once('t'))?;
     let (y, mo, d) = parse_date(date)?;
-    // Split off the zone: trailing Z/z, or ±hh:mm / ±hhmm / ±hh.
     let (time_part, offset_secs) = if let Some(core) = rest.strip_suffix(['Z', 'z']) {
         (core, 0_i64)
     } else {
-        // Find the last + or - that starts the zone (after the time).
         let mut idx = None;
         for (i, c) in rest.char_indices().skip(8) {
             if c == '+' || c == '-' {
@@ -305,9 +296,6 @@ fn parse_zone(s: &str) -> Option<i64> {
         Some(r) => (1_i64, r),
         None => (-1, s.strip_prefix('-')?),
     };
-    // Digits and one `:` only. The byte slices below would land inside a
-    // multi-byte character (`+1é1`) and panic, aborting the whole sweep;
-    // legacy `Date.parse` is NaN, so the row is simply unparseable.
     if !rest.bytes().all(|b| b.is_ascii_digit() || b == b':') {
         return None;
     }
@@ -328,9 +316,6 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    // The year is an unbounded `i64` from the row: bound it before the era
-    // arithmetic below can overflow (a panic in debug, a wrapped instant in
-    // release). 300k years comfortably contains the day bound further down.
     if y.unsigned_abs() > 300_000 {
         return None;
     }
@@ -341,7 +326,6 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    // Sanity: bound to ±200k years so formatting stays sane.
     if days.abs() > 73_000_000 {
         return None;
     }
@@ -404,8 +388,6 @@ mod tests {
 
     #[test]
     fn multibyte_zone_is_unparseable_not_a_panic() {
-        // `+1é1` is a four-byte zone whose second byte sits inside `é`: the
-        // old `rest[..2]` slice panicked and aborted the whole sweep.
         for bad in [
             "2026-09-20T12:00:00+1é1",
             "2026-09-20T12:00:00+0é0",
@@ -418,7 +400,6 @@ mod tests {
         ] {
             assert_eq!(parse_iso_millis(bad), None, "{bad}");
         }
-        // The well-formed zone shapes still parse to the same instant.
         let utc = parse_iso_millis("2026-09-20T12:00:00Z");
         assert!(utc.is_some());
         for zone in ["+00", "+0000", "+00:00", "-00:00"] {
@@ -437,8 +418,6 @@ mod tests {
 
     #[test]
     fn non_ascii_anywhere_in_a_timestamp_never_panics() {
-        // Every parse helper sees a multi-byte character at each position:
-        // the answer is `None` (legacy `Date.parse` NaN), never a panic.
         let base = "2026-09-20T12:00:00.123+01:00";
         for (i, _) in base.char_indices() {
             for glyph in ["é", "日", "🙂"] {
@@ -456,8 +435,6 @@ mod tests {
 
     #[test]
     fn absurd_years_are_unparseable_not_an_overflow() {
-        // The year is an unbounded integer; the era arithmetic used to
-        // overflow (debug panic, release wrap to a bogus instant).
         for bad in [
             "9223372036854775807-01-01T00:00:00Z",
             "9223372036854775806-06-15T00:00:00Z",

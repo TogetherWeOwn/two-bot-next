@@ -56,8 +56,6 @@ fn invocation(options: Vec<CommandDataOption>) -> Interaction {
         panic!("application-command fixture");
     };
     data.options = options;
-    // The top-level user deliberately differs from the authenticated guild
-    // member. Valid commands must keep using the latter, without admin rights.
     interaction
         .user
         .as_mut()
@@ -165,8 +163,6 @@ fn malformed() -> Vec<(String, Vec<CommandDataOption>)> {
                 vec![action(name, vec![extra, request_id(REQUEST)])],
             ));
         }
-        // Existing service constraints are byte-based, not a new receipt-id
-        // format: nonblank, at most 128 bytes, no control characters.
         for value in [
             String::new(),
             " \t ".to_owned(),
@@ -291,10 +287,6 @@ async fn events(pool: &PgPool, guild: u64, member: u64) -> i64 {
 
 #[tokio::test]
 async fn malformed_actions_share_one_private_correction_even_with_unavailable_storage() {
-    // A CLOSED lazy pool cannot contact any database, including on a bad test
-    // fixture. A mistakenly dispatched service call gets the failure reply,
-    // not the usage correction. The real DB observer below also proves zero
-    // acquisitions, so catching a store error and disguising it cannot pass.
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://agent_test:@agent-testdb:5432/two_bot_test_ci")
         .expect("lazy test-only pool");
@@ -381,7 +373,6 @@ async fn valid_deletion_intake_status_receipt_and_pair_isolation_are_unchanged()
         };
         assert!(result.is_err(), "other server cannot read the request");
     }
-    // Fixture-only settled ledger, not retention execution or an erasure.
     sqlx::query("UPDATE retention_deletion_requests SET status = 'completed', completed_at = clock_timestamp(), receipt_id = 'scope-test-receipt' WHERE request_id = $1")
         .bind(&id).execute(db.pool()).await.expect("fixture completion");
     let retry = harness.reply(&delete).await;

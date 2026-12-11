@@ -138,9 +138,6 @@ async fn delete_tick_writes_tombstone_and_redelete_refreshes_it() {
         Some(T1),
         "delete tick writes the tombstone at its observed stamp"
     );
-    // The ungated mutation path re-adds the row; deleting it again refreshes
-    // the tombstone to the latest observed delete instead of keeping the
-    // stale stamp (which would purge a still-relevant tombstone early).
     upsert_event(db.pool(), GUILD, T1, &event("event-1", "Sunday Squad"))
         .await
         .expect("mutation re-adds the row");
@@ -158,9 +155,6 @@ async fn delete_tick_writes_tombstone_and_redelete_refreshes_it() {
 
 #[tokio::test]
 async fn equal_stamp_stale_replay_resurrects_nothing() {
-    // The core F3 pin, observable through the mirror alone: all three ticks
-    // share one millisecond, so the epoch gate commits every one of them and
-    // only the NOT EXISTS guard can stop the resurrection.
     let Some(db) = connect("equal-stamp-replay").await else {
         return;
     };
@@ -194,9 +188,6 @@ async fn equal_stamp_stale_replay_resurrects_nothing() {
 
 #[tokio::test]
 async fn stale_tick_writes_nothing_including_no_tombstones() {
-    // The epoch gate still rolls the whole transaction back: a stale fetch
-    // that observes "no events" must leave the mirror row in place and write
-    // no tombstone for the row it would have deleted.
     let Some(db) = connect("stale-no-tombstone").await else {
         return;
     };
@@ -221,9 +212,6 @@ async fn stale_tick_writes_nothing_including_no_tombstones() {
 
 #[tokio::test]
 async fn genuinely_new_events_still_insert() {
-    // Control: the guard blocks only tombstoned ids. New ids keep inserting
-    // through the snapshot path, and the guard is guild-scoped — the same id
-    // in another guild is a different event.
     let Some(db) = connect("new-inserts").await else {
         return;
     };
@@ -263,10 +251,6 @@ async fn genuinely_new_events_still_insert() {
 
 #[tokio::test]
 async fn upsert_event_stays_ungated_after_delete() {
-    // Control: the mutation path bypasses the snapshot guard. A delete
-    // tombstones the id for stale snapshots, but an internal action
-    // completing afterwards still lands its row — including at the equal
-    // stamp, where no conflicting mirror row exists to guard against.
     let Some(db) = connect("upsert-ungated").await else {
         return;
     };

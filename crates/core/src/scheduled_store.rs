@@ -333,7 +333,6 @@ pub async fn put_scheduled(
             return Ok(false);
         }
     } else {
-        // Disabled and completed definitions still consume storage capacity.
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM scheduled_messages WHERE guild_id = $1")
                 .bind(&row.guild_id)

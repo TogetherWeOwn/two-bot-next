@@ -54,7 +54,6 @@ fn control_characters_and_line_breaks_are_refused_in_both_halves() {
             "{bad:?}"
         );
     }
-    // Emoji joiners and variation selectors are ordinary text.
     aliases
         .add("Family", "👨\u{200d}👩\u{200d}👧 night")
         .unwrap();
@@ -72,7 +71,6 @@ fn keys_are_unique_regardless_of_case() {
             })
         );
     }
-    // Canonically equivalent spellings collide too.
     let mut accented = table(&[("Pok\u{e9}mon", "Pokemon")]);
     assert_eq!(
         accented.add("POKE\u{301}MON", "Other"),
@@ -110,7 +108,6 @@ fn chain_rule_refuses_a_target_that_is_another_aliased_key() {
             key: "PUBG".to_owned()
         })
     );
-    // Editing into a chain is refused the same way.
     aliases.add("Fortnite", "Battle Royale").unwrap();
     assert_eq!(
         aliases.edit("Fortnite", "PUBG"),
@@ -124,28 +121,22 @@ fn chain_rule_refuses_a_target_that_is_another_aliased_key() {
 
 #[test]
 fn chain_rule_allows_case_corrections_and_shared_canonical_names() {
-    // A key may alias to itself in another case.
     let mut aliases = table(&[("APEX LEGENDS", "Apex Legends")]);
-    // Other spellings may point at the exact same canonical name...
     aliases.add("r5apex", "Apex Legends").unwrap();
-    // ...and a new key may name an existing target with the same alias.
     let mut shared = table(&[("r5apex", "Apex Legends")]);
     shared.add("apex legends", "Apex Legends").unwrap();
-    // A different spelling of the canonical name would add a second hop.
     assert_eq!(
         aliases.add("Apex Beta", "apex legends"),
         Err(AliasError::TargetIsKey {
             key: "APEX LEGENDS".to_owned()
         })
     );
-    // Retargeting the case correction while others share its name is refused.
     assert_eq!(
         aliases.edit("APEX LEGENDS", "Apex"),
         Err(AliasError::KeyIsTarget {
             key: "r5apex".to_owned()
         })
     );
-    // An exact no-op alias is harmless.
     aliases.add("Doom", "Doom").unwrap();
     for t in [&aliases, &shared] {
         assert_single_hop(t);
@@ -167,15 +158,11 @@ fn resolve_game_matches_keys_exactly_ignoring_case() {
     );
     assert_eq!(resolve_game("Apex Legends", &aliases), "Apex");
     assert_eq!(resolve_game("APEX LEGENDS", &aliases), "Apex");
-    // Surrounding whitespace is trimmed before matching.
     assert_eq!(resolve_game("  Apex Legends\t", &aliases), "Apex");
-    // Canonically equivalent (NFC) spellings match.
     assert_eq!(resolve_game("POKE\u{301}MON VIOLET", &aliases), "Pokémon");
-    // Not a substring, prefix or fuzzy match.
     for raw in ["Apex", "Apex Legends Beta", "Apex  Legends", "Legends"] {
         assert_eq!(resolve_game(raw, &aliases), raw);
     }
-    // Compatibility forms are not folded (no NFKC): full-width stays distinct.
     let fullwidth = "Ａｐｅｘ Ｌｅｇｅｎｄｓ";
     assert_eq!(resolve_game(fullwidth, &aliases), fullwidth);
 }
@@ -209,7 +196,6 @@ fn validate_nick_trims_and_bounds_length() {
     for blank in ["", "   ", "\u{3000}", "\t"] {
         assert_eq!(validate_nick(blank), Err(NickError::Empty), "{blank:?}");
     }
-    // Interior text is not normalised.
     assert_eq!(validate_nick("A  B").unwrap().as_ref(), "A  B");
 }
 
@@ -235,7 +221,6 @@ fn validate_nick_refuses_control_characters_and_line_breaks() {
             "{bad:?}"
         );
     }
-    // Trailing newlines are just trimmed whitespace.
     assert_eq!(validate_nick("Rick\n").unwrap().as_str(), "Rick");
     assert!(validate_nick("👩\u{200d}🚀 pilot").is_ok());
 }
@@ -253,7 +238,6 @@ fn validate_nick_refuses_mass_mentions_and_mention_syntax() {
         "<@&456>",
         "x<@1>y",
         "<@<@99>",
-        // Mass mentions are refused anywhere in the name, even mid-word.
         "mail@here.example",
     ] {
         assert_eq!(validate_nick(bad), Err(NickError::Mention), "{bad:?}");
@@ -356,7 +340,6 @@ fn assert_table_invariants(aliases: &AliasTable) {
         "duplicate folded keys: {aliases:?}"
     );
     assert_single_hop(aliases);
-    // No chain of any length: resolving twice equals resolving once.
     for raw in POOL
         .iter()
         .copied()

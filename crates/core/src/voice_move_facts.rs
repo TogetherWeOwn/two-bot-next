@@ -71,7 +71,6 @@ pub fn effective_perms(
     }
     // Three passes in Discord's fixed order, independent of array order:
     // @everyone, the combined role overwrites, then the member overwrite.
-    // A member overwrite for someone else is irrelevant, never an error.
     for overwrite in overwrites {
         if overwrite.id == guild_id && overwrite.kind == OverrideKind::Role {
             base = (base & !overwrite.deny) | overwrite.allow;

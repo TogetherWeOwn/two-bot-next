@@ -1,5 +1,3 @@
-"""Synthetic operator inputs for the offline Statbot cutoff CLI."""
-
 import json
 from pathlib import Path
 import subprocess

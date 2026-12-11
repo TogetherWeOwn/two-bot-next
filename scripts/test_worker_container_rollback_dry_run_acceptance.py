@@ -1,55 +1,4 @@
 #!/usr/bin/env python3
-"""Protected offline acceptance: preview the restore plan with --dry-run.
-
-Contract under test (scripts/worker_container_rollback.py `rollback`):
-1. `rollback ... --dry-run` exits 0 on a valid receipt and prints the
-   ordered restore plan to stdout: five lines in order, each starting
-   with `dry-run plan:` and naming one step in fixed vocabulary:
-   `fence`, `worker`, `image`, `takeover`, `gate`. The worker line
-   carries the restore version UUID, the image line the restore image
-   digest URL, the takeover line the restore version, and the gate line
-   the restore version and SHA. When the worker already serves the
-   restore version the worker line says `already serves` (or
-   `image leg only`) instead of a POST, still in order with the same
-   resolved version.
-2. Dry-run performs zero POSTs and zero subprocess mutations: no
-   `client.post` call, no control `fence`/`takeover`/`deployment-takeover`
-   action, and no `subprocess.run` invoking those actions. Control
-   `status` reads are allowed but not required; GETs are allowed.
-3. Plan/live pre-POST resolution parity: the version, SHA and image the
-   plan prints are exactly the provenance receipt members live mode
-   validates before any POST for the same inputs (manual or snapshot).
-4. Each invalid receipt member refuses identically in both modes: same
-   exit 1, same fixed-vocabulary code (and member detail where the live
-   path emits one), zero POSTs in both.
-5. RED is behavioral: every dry-run assertion below fails on an exit
-   code, plan-text, call-count or refusal-code comparison against live
-   code paths, never on an import error or missing fixture. Control
-   tests at the bottom exercise only live paths and stay GREEN on the
-   current head, so a red run with green controls is a missing flag,
-   not broken harness. A missing `--dry-run` flag surfaces as argparse
-   SystemExit(2); the helpers convert it to an assertion failure naming
-   the flag so the suite reports FAIL, not ERROR.
-6. Finite-use staging prerequisites (on-demand staging, no always-on
-   target): the restore target's immutable Worker-version
-   `resources.bindings` must hold exactly one `plain_text` row each for
-   `STAGING_RUNTIME_POLICY=bounded`, `TWO_DEPLOY_ENV=staging` and
-   `CONTAINER_RELEASE=<receipt SHA>`. Dry-run reads that version (a GET)
-   and refuses an absent, duplicate, secret-typed or wrong binding, or a
-   pre-stamp target, with the same code, exit and zero POSTs as live mode.
-   Neither mode builds the finite-use adapter or runs any
-   `staging-use-pipeline.mjs` action on a refusal, and dry-run never does.
-
-Offline only: in-memory FakeClient, temp snapshot files, recording
-control stubs and subprocess mocks. No network, no credentials, no
-databases. Secret-shaped canaries below are assembled at runtime and
-must never appear in plan output.
-
-Protected file: the Builder builds on this commit and must never edit
-this file; test corrections go back to its author.
-
-Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_worker_container_rollback_dry_run_acceptance.py' -v
-"""
 
 import io
 import json
@@ -62,8 +11,6 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-# E402-safe by convention: every scripts/ test adds its own directory first,
-# then imports the sibling module under test (no linter runs on scripts/).
 import staging_rollout as base
 import worker_container_rollback as rollback
 
@@ -81,7 +28,6 @@ URL = "https://two-bot-next-staging.acct.workers.dev"
 PLAN_PREFIX = "dry-run plan:"
 PLAN_STEPS = ("fence", "worker", "image", "takeover", "gate")
 
-# Canary credential values: valid shapes (>=32 chars) that must never echo.
 OWNERSHIP_CANARY = "dryrun" + "-" + "ownership" + "-" + "canary" + "-" + "1234567890ab"
 CF_CANARY = "dryrun" + "-" + "cf" + "-" + "canary" + "-" + "1234567890abcdef"
 
@@ -109,7 +55,6 @@ def rollout_row(rollout_id, image, created="2026-10-15T00:00:00Z", status="compl
 
 
 def policy_bindings(policy="bounded", env="staging", release=SHA):
-    """The finite-use binding set; None drops that row (an absent binding)."""
     rows = []
     for name, value in (("STAGING_RUNTIME_POLICY", policy), ("TWO_DEPLOY_ENV", env),
                         ("CONTAINER_RELEASE", release)):
@@ -132,8 +77,6 @@ def version_route(version=GOOD_VERSION, message=SHA, bindings=None):
 
 
 class FakeClient(rollback.RollbackClient):
-    """In-memory Cloudflare: routes are (method, path) -> handler."""
-
     def __init__(self, routes):
         super().__init__(ACCOUNT, CF_CANARY)
         self.routes = routes
@@ -174,8 +117,6 @@ def control_stub(epoch=9):
 
 
 def base_env(**extra):
-    # A complete finite-use window, so a live refusal below is never a
-    # missing-window artifact.
     env = {"CLOUDFLARE_ACCOUNT_ID": ACCOUNT, "CLOUDFLARE_API_TOKEN": CF_CANARY,
            "OWNERSHIP_CONTROL_TOKEN": OWNERSHIP_CANARY, "GITHUB_RUN_ID": "700",
            "GITHUB_RUN_ATTEMPT": "1", "STAGING_USE_EXPIRES_AT": "1700001000000"}
@@ -239,9 +180,6 @@ def posts_of(client):
 
 
 def finite_use_recorder(record):
-    """Acceptance-only stand-in for main's finite-use adapter factory: it
-    records construction and every action and never runs node. The
-    production adapter is not edited; only this test replaces it."""
     def factory(env, url, token, version, sha, receipt, root=None):
         record.append(("adapter", version, sha))
         return lambda action: record.append(("use", action))
@@ -249,8 +187,6 @@ def finite_use_recorder(record):
 
 
 class DryRunCase(unittest.TestCase):
-    """Helpers that turn a missing --dry-run flag into FAIL, not ERROR."""
-
     def run_live(self, argv, client, env=None):
         stdout = io.StringIO()
         self.live_finite_use = []
@@ -260,7 +196,6 @@ class DryRunCase(unittest.TestCase):
         return code, stdout.getvalue()
 
     def run_dry(self, argv, client, env=None):
-        """Run argv with --dry-run; fail behaviorally if the flag is missing."""
         stdout, stderr = io.StringIO(), io.StringIO()
         self.dry_finite_use = []
         try:
@@ -291,7 +226,6 @@ class DryRunCase(unittest.TestCase):
                      if call[0] in ("fence", "takeover", "deployment-takeover")]
         self.assertEqual(mutations, [],
                          f"dry-run must not mutate ownership: {mutations}; out={out[:400]}")
-        # A preview never asserts, consumes or rebinds the finite-use window.
         self.assertEqual(getattr(self, "dry_finite_use", []), [],
                          f"dry-run must not touch the finite-use window; out={out[:400]}")
 
@@ -313,8 +247,6 @@ class DryRunCase(unittest.TestCase):
         with mock.patch.object(rollback, "control_client",
                                lambda *a, **k: live_control):
             live_code, live_out = self.run_live(list(argv), live_client)
-        # Every receipt/policy refusal precedes ownership control and the
-        # finite-use adapter in live mode too: no fence, no window use.
         self.assertEqual(live_calls, [],
                          f"live refusal reached ownership control: {live_out[:400]}")
         self.assertEqual(self.live_finite_use, [],
@@ -372,9 +304,6 @@ class DryRunPlanTests(DryRunCase):
         self.assert_policy_read(client)
 
     def test_dry_run_skips_worker_step_when_already_serving(self):
-        # Live run logs "worker already serves the restore version; image leg
-        # only" and skips the deployments POST; the plan must say the same in
-        # order instead of naming a worker POST.
         with tempfile.TemporaryDirectory() as tmp:
             evidence = Path(tmp) / "evidence.json"
             client = FakeClient(live_routes(history=(GOOD_VERSION, BAD_VERSION)))
@@ -395,10 +324,6 @@ class DryRunPlanTests(DryRunCase):
         self.assert_no_mutations(calls, out)
 
     def test_dry_run_performs_zero_subprocess_mutations(self):
-        # No control_client stub here: the real client runs against a
-        # recording subprocess, so a fence/takeover subprocess invocation
-        # would be observed. Status reads answer success. Any finite-use
-        # pipeline invocation (whatever the action) is recorded separately.
         def fake_run(command, **kwargs):
             action = command[2] if len(command) > 2 else ""
             fake_run.calls.append(action)
@@ -445,9 +370,6 @@ class DryRunPlanTests(DryRunCase):
 
 class PlanLiveParityTests(DryRunCase):
     def test_manual_plan_ids_match_live_receipt_members(self):
-        # The plan's printed members are exactly the receipt live mode
-        # validates: rebuilding the receipt from the plan and binding it to
-        # the same live state must pass.
         with tempfile.TemporaryDirectory() as tmp:
             evidence = Path(tmp) / "evidence.json"
             routes = live_routes()
@@ -489,8 +411,6 @@ class PlanLiveParityTests(DryRunCase):
 
 
 class InvalidParityTests(DryRunCase):
-    """Each invalid receipt member refuses identically in both modes."""
-
     def test_manual_invalid_members_refuse_identically_in_both_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
             evidence = str(Path(tmp) / "evidence.json")
@@ -615,8 +535,6 @@ class InvalidParityTests(DryRunCase):
                 ("has-no-previous", argv_for(snap_no_prev),
                  snapshot_reread_routes,
                  "snapshot_has_no_previous", None),
-                # Staging has no pre-stamp/legacy restore: an unstamped
-                # target cannot prove its finite-use release binding.
                 ("pre-stamp-staging", argv_for(snap_pre_stamp),
                  conflicting_routes,
                  "staging_restore_identity_invalid", None),
@@ -642,7 +560,6 @@ def policy_row(name, value, kind="plain_text"):
     return {"name": name, "type": kind, "text": value}
 
 
-# Each world is an always-on, foreign or unprovable target; none may restore.
 POLICY_REFUSALS = [
     ("no-resources", NO_RESOURCES),
     ("empty-bindings", []),
@@ -666,8 +583,6 @@ POLICY_REFUSALS = [
 
 
 class StagingPolicyParityTests(DryRunCase):
-    """Finite-use binding refusals: identical in both modes, before any mutation."""
-
     def assert_policy_refusal(self, argv, routes):
         (live_code, live_out, live_client,
          dry_code, dry_out, dry_client, calls) = self.run_both(argv, routes)
@@ -713,8 +628,6 @@ class StagingPolicyParityTests(DryRunCase):
 
 
 class ControlTests(unittest.TestCase):
-    """Live-only controls: GREEN on the current head proves the harness."""
-
     def test_control_live_receipt_binds_to_live_state(self):
         receipt = rollback.ProvenanceReceipt(WORKER, APPLICATION, GOOD_VERSION,
                                              SHA, good_image())
@@ -738,8 +651,6 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(posts_of(client), [])
 
     def test_control_live_policy_bindings_hold(self):
-        # GREEN control: the fixture's binding set is exactly what the live
-        # validator accepts, and dropping the policy row is what it refuses.
         client = FakeClient(live_routes())
         rollback.validate_staging_restore_policy(client, WORKER, GOOD_VERSION, SHA)
         self.assertEqual(client.calls, [("GET", VERSION_PATH)])

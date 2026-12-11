@@ -2,7 +2,7 @@
 //!
 //! The staging smoke paths (automated suite + manual top-5 pass) both wait on
 //! staging health, so this pins what they will assert once staging is up —
-//! offline, from `docs/interaction-replies.md` and the router's documented
+//! offline, from the router's documented
 //! refusal copy. No guild, network, or database: synthetic twilight
 //! interactions through the real router and reply builders.
 //!
@@ -171,7 +171,6 @@ fn top_five_route_to_their_handlers_with_no_router_owned_reply() {
             SlashOutcome::Handled { handler },
             "/{name} routes to its handler",
         );
-        // Success text belongs to the feature slice; the router owes no reply.
         assert_eq!(
             response_for_slash(&outcome),
             None,
@@ -183,8 +182,6 @@ fn top_five_route_to_their_handlers_with_no_router_owned_reply() {
 #[test]
 fn open_commands_serve_members_without_special_bits() {
     let router = InteractionRouter::new(all_on());
-    // Open core commands and `rsvp` require no permission bits: a bare
-    // member (or an interaction with no resolved permissions) still routes.
     for (name, handler) in [
         ("rank", HandlerId::Rank),
         ("leaderboard", HandlerId::Leaderboard),
@@ -209,7 +206,6 @@ fn open_commands_serve_members_without_special_bits() {
 #[test]
 fn missing_permissions_refuse_with_documented_copy() {
     let router = InteractionRouter::new(all_on());
-    // `lfg` needs Manage Events; without it the exact documented refusal.
     let lfg = slash("lfg", Some(0));
     assert_eq!(
         route_interaction(&router, &lfg, None),
@@ -220,7 +216,6 @@ fn missing_permissions_refuse_with_documented_copy() {
             },
         }
     );
-    // ... while exactly Manage Events passes.
     let lfg_ok = slash("lfg", Some(PERM_MANAGE_EVENTS));
     assert_eq!(
         route_interaction(&router, &lfg_ok, None),
@@ -231,7 +226,6 @@ fn missing_permissions_refuse_with_documented_copy() {
             },
         }
     );
-    // `ban` needs Ban Members; without it the exact documented refusal.
     let ban = slash("ban", Some(0));
     assert_eq!(
         route_interaction(&router, &ban, None),
@@ -252,7 +246,6 @@ fn missing_permissions_refuse_with_documented_copy() {
             },
         }
     );
-    // `rsvp` is open: zero bits still route.
     let rsvp = slash("rsvp", Some(0));
     assert_eq!(
         route_interaction(&router, &rsvp, None),
@@ -269,7 +262,6 @@ fn missing_permissions_refuse_with_documented_copy() {
 fn unknown_names_get_the_unknown_command_reply() {
     let router = InteractionRouter::new(all_on());
     for name in ["definitely-not-a-command", "helpdesk", "ping"] {
-        // Unknown names, including the unpublished legacy `ping`, answer alike.
         let outcome = slash_outcome(&router, name);
         assert_eq!(outcome, SlashOutcome::Unknown, "{name} is unknown");
         let response = response_for_slash(&outcome).expect("unknown answers");
@@ -282,8 +274,6 @@ fn unknown_names_get_the_unknown_command_reply() {
 #[test]
 fn guild_fence_holds_for_all_five_and_help() {
     let router = InteractionRouter::new(all_on());
-    // Foreign and missing guilds are fenced everywhere except moderation,
-    // which answers with its documented guild-restriction refusal.
     for name in ["rank", "leaderboard", "help", "privacy", "rsvp", "lfg"] {
         for guild in [Some(FOREIGN_GUILD_ID), None] {
             let interaction = slash_in(name, Some(u64::MAX), guild);
@@ -315,8 +305,6 @@ fn guild_fence_holds_for_all_five_and_help() {
             "This command is restricted to the configured guild."
         );
     }
-    // The gateway event still carries routable data for a fenced command:
-    // fencing is a router decision, not a decoding failure.
     let event = twilight_model::gateway::event::Event::InteractionCreate(Box::new(
         InteractionCreate(slash("rank", Some(0))),
     ));

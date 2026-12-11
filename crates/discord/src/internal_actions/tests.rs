@@ -222,7 +222,6 @@ impl MockDiscord {
 
     fn executor(&self, keys: HashMap<String, String>) -> AnnouncementExecutor {
         let _ = two_bot_testsupport::rustls_provider().install_default();
-        // This is a generated, non-credential local fixture. Never read env tokens.
         let client = TwilightClient::builder()
             .token(format!("local-fixture-{}", std::process::id()))
             .build();
@@ -299,7 +298,6 @@ async fn run_until_timeout(
             () = ready.notified() => {}
         }
         mark_progress();
-        // Cross the deadline only after request/client-header acquisition.
         let tick = Duration::from_millis(1);
         advance(executor.timeout - tick).await;
         assert!(futures_util::poll!(&mut pending).is_pending());
@@ -369,12 +367,6 @@ async fn twilight_posts_exact_mapped_route_and_mention_safe_payload() {
         requests[0].path,
         format!("/api/v10/channels/{CHANNEL}/messages")
     );
-    // Kit embed treatment (Discord spec §2–§3): the validated text renders
-    // as one branded embed — ember default, Announcements surface footer —
-    // with no plain content, mentions still suppressed and mass mentions
-    // neutralized inside the embed. The first line carries `<@` markup,
-    // which Discord does not render in titles, so the whole text is the
-    // description alone with no title.
     assert!(requests[0].body.get("content").is_none());
     let embed = &requests[0].body["embeds"][0];
     assert!(embed.get("title").is_none());
@@ -416,8 +408,6 @@ async fn refuses_bad_inputs_missing_mapping_and_every_other_core_verb_without_ht
             "settings.set"
         ]
     );
-    // The two event verbs have a wired mutation path behind the receiver's
-    // claim, but never through the announcement adapter.
     for action in ["event.upsert", "event.cancel"] {
         assert!(supports_event_mutation(action));
         assert!(!AnnouncementExecutor::supports(action));
@@ -429,9 +419,6 @@ async fn refuses_bad_inputs_missing_mapping_and_every_other_core_verb_without_ht
             action,
             "announcement.post" | "event.upsert" | "event.cancel" | "settings.get" | "settings.set"
         ) {
-            // Only the announcement verb runs through this transport; the
-            // event and settings verbs are wired at the receiver and execute
-            // elsewhere, so routing them here must refuse.
             assert_eq!(
                 AnnouncementExecutor::supports(action),
                 action == "announcement.post"
@@ -497,8 +484,6 @@ async fn refuses_bad_inputs_missing_mapping_and_every_other_core_verb_without_ht
 #[tokio::test(start_paused = true)]
 async fn definite_discord_rejections_and_rate_limit_are_one_attempt() {
     for status in [400, 401, 403, 404, 405, 413, 415, 422, 429] {
-        // Error content is deliberately malformed and sensitive; status alone
-        // proves rejection, without decoding/echoing the provider body.
         let mock = MockDiscord::start(Reply::new(status, "provider-secret-not-json")).await;
         let executor = mock.executor(keys());
         let outcome = if status == 429 {
@@ -634,7 +619,6 @@ async fn non_loopback_origin_never_sends_without_admission() {
         ExecutionOutcome::NoEffect(Refusal::LocalConfiguration)
     );
 
-    // With a lane bound, the same origin must ask it first and honour a refusal.
     let lane = BlockedLane::for_token("unused-fixture");
     executor.admission = Some(lane.clone());
     assert_eq!(
@@ -779,9 +763,6 @@ fn posted_in(channel: &str) -> Reply {
     )
 }
 
-// Cooldown sends run on a frozen clock: the fixture's clock hold inhibits idle
-// auto-advance while loopback I/O is pending, so `run_once` observes zero
-// elapsed time and every expiry is driven by `advance`, never by sleeping.
 #[tokio::test(start_paused = true)]
 async fn channel_cooldown_refuses_that_channel_without_http_while_others_proceed() {
     let mock = MockDiscord::start_sequence(vec![

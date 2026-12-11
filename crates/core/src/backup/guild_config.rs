@@ -15,10 +15,6 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-// ---------------------------------------------------------------------------
-// Accepted clean-slate spec (legacy `src/redesign/clean-slate.ts`, TOG-1317).
-// ---------------------------------------------------------------------------
-
 /// Owner-accepted server description (TOG-1317).
 pub const SERVER_DESCRIPTION: &str = "An 18+ gaming clan since 1998. No application, no interview, no member number — join the Discord, play a session, and find out what it is like when people notice you came back.";
 
@@ -35,7 +31,6 @@ pub fn owner_role() -> Value {
 
 /// Moderator role shape in the accepted spec.
 pub fn moderator_role() -> Value {
-    // Kick | Ban | ManageMessages | ReadMessageHistory | ManageRoles | ModerateMembers
     let permissions =
         (1u64 << 1) | (1u64 << 2) | (1u64 << 13) | (1u64 << 16) | (1u64 << 28) | (1u64 << 40);
     serde_json::json!({
@@ -90,7 +85,6 @@ fn channel_topic(name: &str) -> Option<&'static str> {
     }
 }
 
-// Permission bits (legacy `clean-slate.ts`).
 const VIEW_CHANNEL: u64 = 1 << 10;
 const SEND_MESSAGES: u64 = 1 << 11;
 const CONNECT: u64 = 1 << 20;
@@ -121,10 +115,6 @@ pub fn desired_everyone_overwrite(guild_id: &str, name: &str) -> Value {
         "deny": deny.to_string(),
     })
 }
-
-// ---------------------------------------------------------------------------
-// Identity guards (legacy `src/staging/spec.ts`).
-// ---------------------------------------------------------------------------
 
 /// The live TWO server. Named here only so we can refuse to touch it.
 pub const LIVE_GUILD_ID: &str = "326474832151838730";
@@ -166,13 +156,11 @@ pub fn application_id_from_token(token: &str) -> Option<String> {
 }
 
 fn base64_decode_standard(seg: &str) -> Result<Vec<u8>, ()> {
-    // Minimal standard-base64 decoder (no new dependency for one call site).
     // Padding (`=`) is only valid as the last one or two chars of the input.
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if seg.is_empty() {
         return Err(());
     }
-    // Tolerate missing padding, like Node's Buffer.from(seg, 'base64').
     let owned;
     let seg = if seg.len().is_multiple_of(4) {
         seg
@@ -257,10 +245,6 @@ pub fn staging_guild_id(env: &dyn Fn(&str) -> Option<String>) -> Result<String, 
         )),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Snapshot model.
-// ---------------------------------------------------------------------------
 
 /// Tamper-evident seal written at capture: sha256 of [`canonical_snapshot`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -809,7 +793,6 @@ pub fn unix_now_iso() -> String {
 }
 
 pub(crate) fn iso_of_epoch(epoch_secs: u64) -> String {
-    // Civil-date conversion (Howard Hinnant's algorithm), proleptic Gregorian.
     let days = (epoch_secs / 86_400) as i64 + 719_468;
     let era = days.div_euclid(146_097);
     let doe = days.rem_euclid(146_097);
@@ -867,7 +850,6 @@ mod tests {
         let snap = snapshot_fixture();
         let sealed = seal_snapshot(snap.clone());
         assert_eq!(verify_snapshot_integrity(&sealed), Ok(SealState::Sealed));
-        // Resealing drops the old seal first: seal(seal(s)) === seal(s).
         let resealed = seal_snapshot(sealed.clone());
         assert_eq!(sealed["integrity"], resealed["integrity"]);
     }

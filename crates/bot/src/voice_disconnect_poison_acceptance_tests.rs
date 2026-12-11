@@ -37,8 +37,6 @@ async fn disconnect(poison_actors: bool, poison_view: bool) {
     }
 
     let sink: Arc<dyn VoiceEventSink> = runtime.clone();
-    // A poisoned registry counts on the process-global series: hold the
-    // shared lock so this cleanup cannot land in a delta window.
     let outcome = {
         let _serial = DROP_POISON_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         catch_unwind(AssertUnwindSafe(|| sink.disconnect_from_drop()))
@@ -48,8 +46,6 @@ async fn disconnect(poison_actors: bool, poison_view: bool) {
         let live = actor.live.read_state();
         (live.ready, live.generation, live.not_ready_since)
     };
-    // Do not call remove_guild: its independent poisoned-registry acquisition
-    // is not this cleanup path. Close real actor senders without another panic.
     runtime
         .actors
         .lock()

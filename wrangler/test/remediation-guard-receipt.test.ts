@@ -1,11 +1,3 @@
-/**
- * Staging-only persisted remediation guard receipts (TOG-30294 slice).
- *
- * Failing-first coverage: the receipt must reflect the actual stored guard
- * (read-back, not in-memory), never claim success on storage failure, carry
- * exact evaluation correlation, stay public-safe, and stay dark in production.
- * One receipt at most per keepalive tick, staging only.
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -98,8 +90,6 @@ test("firing inside the global cooldown without a message is held", () => {
 });
 
 test("a retained-only deaf alert after the cooldown is an evidence hold, not a cooldown hold", () => {
-  // The evaluator froze the live scope because the scrape carried no age
-  // sample; the window had long expired, so `held-cooldown` would misreport why.
   const afterTakeover: RemediationState = {
     lastRecommendedAtSeconds: NOW,
     scopes: {
@@ -110,9 +100,7 @@ test("a retained-only deaf alert after the cooldown is an evidence hold, not a c
   };
   const later = NOW + 2 * REMEDIATION_COOLDOWN_SECONDS;
   assert.equal(remediationReceiptDecision([], DEAF, afterTakeover, later, DEAF).decision, "held-evidence");
-  // Inside the window the freeze is still the reason nothing moved.
   assert.equal(remediationReceiptDecision([], DEAF, afterTakeover, NOW + 60, DEAF).decision, "held-evidence");
-  // An observed sibling inside the window is still a cooldown hold.
   assert.equal(
     remediationReceiptDecision([], [...STALE, ...DEAF], afterTakeover, NOW + 60, DEAF).decision,
     "held-cooldown",
@@ -133,9 +121,6 @@ test("quiet tick on a non-idle guard is the sustained-clear hold-down", () => {
 });
 
 test("a hold-down on the deaf scope alone is a clear-hold, not an idle reset", () => {
-  // Every scope must be checked: a guard where only the newest scope holds a
-  // hold-down would otherwise be reported `idle`, claiming a reset that did
-  // not happen.
   const liveHold: RemediationState = {
     lastRecommendedAtSeconds: NOW,
     scopes: {
@@ -145,7 +130,6 @@ test("a hold-down on the deaf scope alone is a clear-hold, not an idle reset", (
     },
   };
   assert.equal(remediationReceiptDecision([], [], liveHold, NOW + 120).decision, "clear-hold");
-  // Fully reset still reports idle.
   const allIdle = structuredClone(liveHold) as RemediationState & { scopes: Record<string, unknown> };
   (allIdle.scopes as Record<string, unknown>)["voice-live"] = { phase: "idle", consecutiveFailures: 0, suppressed: false, clearSinceSeconds: 0 };
   assert.equal(remediationReceiptDecision([], [], allIdle, NOW + 120).decision, "idle");

@@ -76,7 +76,6 @@ impl UpstreamError {
         let failure = if status == StatusCode::TOO_MANY_REQUESTS {
             Failure::Limited
         } else {
-            // Search returns a successful empty list for an unmatched title.
             Failure::Unavailable
         };
         let retry_at = match status {
@@ -84,7 +83,6 @@ impl UpstreamError {
                 .get(RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
                 .map(|value| value.trim_matches([' ', '\t']))
-                // The Game Data API documents Retry-After in integer seconds.
                 .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
                 .and_then(|value| value.parse::<u64>().ok())
                 .and_then(|seconds| received_at.checked_add(Duration::from_secs(seconds))),
@@ -180,7 +178,6 @@ impl PriceLookup {
             return CORRECTION.into();
         }
         let key = normalize_game_name(title);
-        // Discord IDs are long decimal runs. Reject pasted mentions and IDs as well as control characters.
         if key.is_empty()
             || key
                 .chars()
@@ -222,7 +219,6 @@ impl PriceLookup {
             Ok(reply) => Ok(reply),
             Err(error) => {
                 if let Some(retry_at) = error.retry_at {
-                    // Still holding the in-flight lock, so the next miss sees the extended deadline.
                     let mut cache = self.cache.lock().await;
                     cache.next_miss = cache.next_miss.max(Some(retry_at));
                 }

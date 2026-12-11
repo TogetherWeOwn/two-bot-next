@@ -16,7 +16,6 @@ const INJECTION: &str = "@everyone @here <@&123> <@456>";
 
 fn assert_safe(body: &Value) {
     // Twilight omits empty roles/users and false replied_user when serializing.
-    // Require the explicit parse policy and assert every effective field instead.
     assert_eq!(body["allowed_mentions"]["parse"], json!([]));
     let mentions: AllowedMentions =
         serde_json::from_value(body["allowed_mentions"].clone()).unwrap();
@@ -28,8 +27,6 @@ fn assert_safe(body: &Value) {
     }
 }
 
-// Exhaustive over the executor action enum: adding a new channel action forces
-// its message-sending classification (and corresponding wire test) to be updated.
 fn sends_message(call: &ChannelCall) -> bool {
     match call {
         ChannelCall::PostMessage { .. } => true,
@@ -45,8 +42,6 @@ fn sends_message(call: &ChannelCall) -> bool {
 async fn every_message_sending_action_carries_explicit_mention_policy() {
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "99"}))).await;
     let exec = ActionExecutor::with_proxy("fixture-token".to_owned(), Some(mock.origin())).unwrap();
-    // Direct creation, numeric nonce, audit string nonce, and every sending
-    // ChannelCall variant, interaction UpdateMessage, and original-response edit.
     exec.post_message("4444", INJECTION, None).await.unwrap();
     exec.post_message("4444", INJECTION, Some(42))
         .await
@@ -142,7 +137,6 @@ async fn unsendable_creates_are_rejected_after_rendering_without_http() {
             ));
         }
     }
-    // Validate the effective payload, not the visible suffix truncated away.
     let response: InteractionResponse = serde_json::from_value(json!({
         "type": 4, "data": {"content": "\u{200b}".repeat(1999) + "😀", "embeds": [{"type": "rich", "description": "\u{feff}"}]},
     })).unwrap();

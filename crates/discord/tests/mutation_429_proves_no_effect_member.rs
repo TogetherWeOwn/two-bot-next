@@ -30,10 +30,8 @@ const ACTOR: &str = "111111111111111111";
 const TARGET_A: &str = "333333333333333333";
 const STAFF_ROLE: &str = "444444444444444444";
 const OWEN_ID: &str = "123456789012345678";
-// Fixed clock: 2023-11-14T22:13:20.000Z, so expiries assert exactly.
 const NOW_MS: i64 = 1_700_000_000_000;
 
-// Signing and verification share an ephemeral key, never a stored credential.
 static SECRET: LazyLock<String> = LazyLock::new(|| {
     let mut bytes = [0u8; 32];
     two_bot_testsupport::rustls_provider()
@@ -167,13 +165,9 @@ async fn mutation_429_releases_member_claim_for_same_key_retry() {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::RateLimited);
-    // The released 429 attempt leaves one bound failed/discord row under the
-    // suffixed id, so it can never mask the retry's success row.
     let audits = store.audits();
     assert_eq!(audits.len(), 1);
     assert_failed_discord_audit(&audits[0], "req-429", "key-429-valid");
-    // A rate-limited mutation proves no effect: the same key must be a real
-    // second attempt, not a replay and not a fenced `InProgress`.
     let retry = exec
         .execute(
             &req,
@@ -189,8 +183,6 @@ async fn mutation_429_releases_member_claim_for_same_key_retry() {
     assert_eq!(retry.outcome, "banned");
     assert!(!retry.replayed);
     assert_eq!(mock.requests().len(), 2);
-    // The failed row survives untouched and the accepted retry adds its plain
-    // success row with a fresh ban generation (the 429 attempt was rejected).
     let audits = store.audits();
     assert_eq!(audits.len(), 2);
     assert_failed_discord_audit(&audits[0], "req-429", "key-429-valid");
@@ -224,13 +216,9 @@ async fn mutation_5xx_stays_fenced() {
         ErrorCode::DiscordUnavailable
     );
     assert_eq!(mock.requests().len(), 1);
-    // The uncertain 503 leaves one bound in_progress/discord row under the
-    // suffixed id.
     let audits = store.audits();
     assert_eq!(audits.len(), 1);
     assert_in_progress_discord_audit(&audits[0], "req-5xx", "key-5xx-valid");
-    // Uncertain effect: same-key retry refuses, never a second PUT, and no
-    // completion was recorded.
     assert_eq!(
         exec.execute(
             &req,
@@ -247,8 +235,6 @@ async fn mutation_5xx_stays_fenced() {
         ErrorCode::InProgress
     );
     assert_eq!(mock.requests().len(), 1);
-    // The retry's in-flight claim audits under the same suffixed id and is
-    // deduplicated, so the original discord observation survives untouched.
     let audits = store.audits();
     assert_eq!(audits.len(), 1);
     assert_in_progress_discord_audit(&audits[0], "req-5xx", "key-5xx-valid");

@@ -6,8 +6,6 @@
 use super::*;
 
 const READINESS_BUDGET: Duration = Duration::from_secs(5);
-// One combined schedule budget, not one per wait: release every held IO
-// before the unchanged five-second client and SQL statement deadlines.
 const HELD_IO_BUDGET: Duration = Duration::from_secs(3);
 
 async fn wait_blocked(case: &Case, blocker: i32, query_prefix: &str) {
@@ -41,8 +39,6 @@ async fn wait_ready(case: &Case, runner: &Runner) {
                 !runner.task.is_finished(),
                 "healthy IO must not stop the shard"
             );
-            // Exercise the real /readyz computation, including its database
-            // ping; isolate token state from unrelated process-global tests.
             let (code, report) = crate::server::readiness(&shared, &jobs, false).await;
             if code == axum::http::StatusCode::OK {
                 assert!(report.health.components.iter().any(|(name, status)| {
@@ -67,8 +63,6 @@ async fn recovery_finishes_after_ready(resume: bool) {
         let runner = spawn(&case, &mock, &ws.mock.url).await;
         connected.await.expect("connected local gateway");
 
-        // Independent connections avoid pool saturation as an accidental gate.
-        // SHARE blocks recovery's UPDATE, but not a job-free READY checkpoint.
         let mut recovery_lock = locks.begin().await.unwrap();
         let recovery_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *recovery_lock)
@@ -111,9 +105,6 @@ async fn recovery_finishes_after_ready(resume: bool) {
             })
             .await;
 
-            // Both helpers entered while Armed. The database, not a timer,
-            // proves recovery started before the writer can promote READY.
-            // Match the boot recovery UPDATE, not the later claim UPDATE.
             wait_blocked(
                 &case,
                 recovery_pid,
@@ -133,12 +124,10 @@ async fn recovery_finishes_after_ready(resume: bool) {
             );
             assert!(mock.requests().is_empty());
 
-            // Recovery captured Armed, but finishes after committed READY.
             recovery_lock.commit().await.unwrap();
         })
         .await
         .expect("establish and release the schedule before the unchanged IO deadlines");
-        // Wait for actual recovered work to finish, not a transient ready poll.
         completed(&case, 2, 2).await;
         case.assert_unsent(&mock).await;
         assert!(mock

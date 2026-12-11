@@ -9,7 +9,6 @@ on:
         default: false
 permissions: {}
 
-# Only an eligible direct dispatch can hold the shared staging window.
 concurrency:
   group: >-
     ${{ inputs.rehearse && github.repository_id == '1396224242' && github.ref == 'refs/heads/main' &&

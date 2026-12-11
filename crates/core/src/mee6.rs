@@ -42,11 +42,7 @@ pub fn translate_mee6_template(raw: &str) -> String {
         if bytes[i] == b'{' {
             if let Some(end) = raw[i + 1..].find('}') {
                 let key = &raw[i + 1..i + 1 + end];
-                // A nested brace means this is not a placeholder span.
                 if !key.contains('{') && !key.contains('}') {
-                    // Only bare-word keys are looked up; anything else —
-                    // dotted, dashed, or simply unmapped — drops so MEE6
-                    // syntax never leaks into a member-facing reply.
                     let valid = !key.is_empty()
                         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
                     if valid {
@@ -61,8 +57,6 @@ pub fn translate_mee6_template(raw: &str) -> String {
                 }
             }
         }
-        // Copy one full UTF-8 scalar so accented, CJK and emoji literals
-        // survive byte-for-byte; a byte-as-char copy would mojibake them.
         let ch = raw[i..]
             .chars()
             .next()
@@ -103,18 +97,12 @@ const MAX_MEE6_DESCRIPTION_CHARS: usize = 1_000;
 #[must_use]
 pub fn parse_mee6_entry(value: &serde_json::Value) -> Option<Mee6CommandInput> {
     let entry = value.as_object()?;
-    // Strict shape: only the known spellings plus `description` may appear.
-    // Any extra key — including lookalike casings, padded keys, payloads,
-    // huge arrays, nested values, or thousands of keys — fails closed.
     for key in entry.keys() {
         match key.as_str() {
             "command" | "name" | "response" | "message" | "content" | "description" => {}
             _ => return None,
         }
     }
-    // Ambiguous duplicate spellings fail closed even when values agree; a
-    // present-but-null spelling counts as present so it cannot fall through
-    // to its alias.
     if entry.contains_key("command") && entry.contains_key("name") {
         return None;
     }
@@ -128,9 +116,6 @@ pub fn parse_mee6_entry(value: &serde_json::Value) -> Option<Mee6CommandInput> {
         .get("command")
         .or_else(|| entry.get("name"))?
         .as_str()?;
-    // Empty or whitespace-only required text is a half record, not an entry.
-    // Surrounding whitespace on otherwise non-empty text is preserved
-    // verbatim; only the emptiness check trims.
     if command_raw.is_empty() || command_raw.trim().is_empty() {
         return None;
     }
@@ -156,8 +141,6 @@ pub fn parse_mee6_entry(value: &serde_json::Value) -> Option<Mee6CommandInput> {
             }
             text.clone()
         }
-        // A missing, null, or non-string description defaults to empty;
-        // translation substitutes the standard default downstream.
         Some(_) => String::new(),
     };
     Some(Mee6CommandInput {
@@ -197,7 +180,6 @@ pub fn translate_export(parsed: &[Mee6CommandInput]) -> TranslatedExport {
 
     for item in parsed {
         let base = clean_mee6_name(&item.command);
-        // A name that cleans to nothing cannot be invoked.
         if base.is_empty() {
             continue;
         }
@@ -254,9 +236,6 @@ mod tests {
 
     #[test]
     fn whitespace_only_response_spellings_rejected() {
-        // Pins mee6.rs:145: a whitespace-only response is a half record,
-        // not an entry, for every response spelling. Without the trim
-        // check a blank template would import as a valid command.
         for key in ["response", "message", "content"] {
             let mut row = serde_json::Map::new();
             row.insert("command".to_owned(), serde_json::json!("faq"));

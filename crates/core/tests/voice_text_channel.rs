@@ -70,7 +70,6 @@ fn join_grants_and_leave_revokes() {
 
 #[test]
 fn protected_ids_are_never_revoked() {
-    // Viewer role member 42 and admin 9 both left; neither is revoked.
     let diff = occupancy_diff(&[21, 42, 9], &[21], &[42, 9]);
     assert_eq!(diff.grants, Vec::<u64>::new());
     assert_eq!(diff.revokes, Vec::<u64>::new());
@@ -88,9 +87,6 @@ fn diff_is_idempotent_and_deduplicated() {
 
 #[test]
 fn admin_view_roles_keep_manage_channels_without_admin_or_everyone() {
-    // Manage Channels role qualifies; Administrator bypasses overwrites and
-    // @everyone is covered by the @everyone entry, so neither gets an entry.
-    // Zero IDs are dropped; output is sorted and deduplicated.
     assert_eq!(
         admin_view_roles(
             7,
@@ -137,7 +133,6 @@ proptest! {
         let diff = occupancy_diff(&before, &after, &protected);
         let protected_set = live(&protected);
         prop_assert!(diff.revokes.iter().all(|id| !protected_set.contains(id)));
-        // Grants and revokes stay disjoint, sorted and deduplicated.
         prop_assert!(diff.grants.windows(2).all(|w| w[0] < w[1]));
         prop_assert!(diff.revokes.windows(2).all(|w| w[0] < w[1]));
         let grants: BTreeSet<u64> = diff.grants.iter().copied().collect();
@@ -145,7 +140,6 @@ proptest! {
         prop_assert!(grants.is_disjoint(&revokes));
         prop_assert!(grants.is_subset(&live(&after)));
         prop_assert!(revokes.is_subset(&live(&before)));
-        // Applying still reaches `after` plus any protected members who left.
         let mut expected = live(&after);
         expected.extend(live(&before).intersection(&protected_set).copied());
         prop_assert_eq!(apply(&before, &diff.grants, &diff.revokes), expected);

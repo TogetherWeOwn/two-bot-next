@@ -276,8 +276,7 @@ Event tools store host-written templates and reminder timing as server settings.
 Hosts can delete individual templates. Scheduling keeps a request digest and any
 confirmed Discord event ID to prevent duplicate events. The next scheduling
 attempt drops records older than 366 days. Guild purge removes the settings and
-scheduling records. See
-[event host tools](event-reminders.md#event-host-tools).
+scheduling records.
 
 The retention module (`two-bot-cutover::retention`, migration `0438`)
 applies rolling retention windows. The legacy settings use 30 days for raw
@@ -454,7 +453,7 @@ The manifest explicitly retains these control-plane records:
 | `guild_settings_audit.actor`, `old_value`, `new_value` | Immutable configuration history; the database refuses DELETE, UPDATE and TRUNCATE, even a zero-row DELETE. No trigger disabling or audit bypass is permitted. IDs in prior/current policy remain here. |
 | `audit_kill_switch.engaged_by` | Global incident-control attribution, with no guild scope. Member erasure never disengages or rewrites the halt. |
 | `member_erasure_audit.actor` | Minimal operator accountability, retained independently of member activity. It is not the erased subject field. |
-| `admin_api_tokens.holder_id`, `issued_by` | Named human/AI credential principal (which may identify a member) and issuing-operator attribution. Guild-local activity erasure must not rewrite holders or silently change cross-guild grants. Separate authorized credential revocation/retention disposition is required; see the [registry contract](admin-registry.md). |
+| `admin_api_tokens.holder_id`, `issued_by` | Named human/AI credential principal (which may identify a member) and issuing-operator attribution. Guild-local activity erasure must not rewrite holders or silently change cross-guild grants. Separate authorized credential revocation/retention disposition is required. |
 | `privacy_opt_outs` (guild, member, time) | Guild-scoped opt-out suppression tombstone. Deleting it would silently resume per-user persistence the member refused. Retained until the member opts back in; member erasure never removes suppression. |
 | `privacy_opt_out_audit` (scope, actor, time) | One receipt row per opt-out/purge, same accountability class as `member_erasure_audit`. The subject appears only in the scope columns, never in the actor label. |
 | `steam_member_erasure_fences` (guild, digest, cutoff) | The bot retains a guild-scoped digest and cutoff to prevent an erased Steam link and its games from returning from an old web snapshot. The digest remains identifiable given the member ID. A newly linked, opted-in account can return after the cutoff. |

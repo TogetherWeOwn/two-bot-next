@@ -1,9 +1,3 @@
-"""Lint the shipped deploy/*.service units and exercise the drill's age refusal.
-
-Offline: reads unit files, runs the drill's own ExecStart script under bash
-against temporary archives and a stub binary. No host, timer, systemd or
-database is touched.
-"""
 import json
 import os
 import re
@@ -77,7 +71,6 @@ def values_for(lines, key):
 
 
 def timeout_start_s(lines):
-    """Last TimeoutStartSec as seconds; None when unset, 0 for infinity."""
     values = values_for(lines, "TimeoutStartSec")
     if not values:
         return None
@@ -91,7 +84,6 @@ def timeout_start_s(lines):
 
 
 def unquoted(word):
-    """Strip one layer of matching systemd quotes; bare words pass through."""
     bare = word.strip()
     if len(bare) >= 2 and bare[0] == bare[-1] and bare[0] in ("'", '"'):
         return bare[1:-1].strip()
@@ -148,15 +140,9 @@ def _trailing_backslashes(line):
 
 
 def continuation_findings(text, unit_name):
-    """Refuse line continuations the lint could join differently than systemd.
-
-    Joining is lexical: a trailing backslash merges the next physical line
-    into the current directive before sections or keys are read. systemd
-    continues only on an unescaped trailing backslash and skips comment lines
+    """systemd continues only on an unescaped trailing backslash and skips comment lines
     inside continuations, so a disguised line can hide a whole directive the
-    lint never sees although systemd applies it. Only the shipped shape - a
-    chain starting at ExecStart=, plain script lines, single trailing
-    backslashes - is accepted; everything else fails closed.
+    lint never sees although systemd applies it.
     """
     findings = []
     in_chain = False
@@ -203,7 +189,6 @@ def continuation_findings(text, unit_name):
 
 
 def lint(deploy_dir):
-    """One finding per problem, each naming the unit file."""
     findings = []
     sections_by_unit = {}
     units = sorted(Path(deploy_dir).glob("*.service"))
@@ -211,8 +196,7 @@ def lint(deploy_dir):
         findings.append(f"{HANDLER}: failure handler is missing")
     for unit in units:
         # Read bytes so universal-newline translation cannot mask a character.
-        # systemd and Python disagree on NUL, BOM and Unicode line boundaries;
-        # reject nonprinting text before any continuation or directive parsing.
+        # systemd and Python disagree on NUL, BOM and Unicode line boundaries.
         try:
             raw = unit.read_bytes().decode("utf-8")
         except UnicodeDecodeError:
@@ -284,7 +268,6 @@ def lint(deploy_dir):
 
 
 def systemd_word(exec_line):
-    """The single -c script systemd would hand to bash for the drill ExecStart."""
     prefix = "ExecStart=/usr/bin/bash -o pipefail -c '"
     if not (exec_line.startswith(prefix) and exec_line.endswith("'")):
         raise ValueError("drill must run one single-quoted bash -o pipefail script")
@@ -476,10 +459,6 @@ class UnitLintTests(unittest.TestCase):
                                 (unit, line, lint(tmp)))
 
     def test_continuation_cannot_hide_a_directive(self):
-        # systemd continues only on an unescaped (odd) trailing backslash, so
-        # a line ending in "\\" leaves the next line a fresh directive that
-        # systemd applies - while a backslash-newline replace joins it into
-        # the previous value where values_for() never sees it.
         backup_anchor = "SyslogIdentifier=two-bot-next-backup\n"
         drill_anchor = "Environment=TWO_RESTORE_DRILL_MAX_ARCHIVE_AGE_S=172800\n"
         for unit, anchor_line, hidden in [
@@ -552,8 +531,6 @@ class UnitLintTests(unittest.TestCase):
                 self.assertTrue(any("UTF-8" in f for f in findings), findings)
 
     def test_escaped_backslash_inside_drill_continuation_is_refused(self):
-        # Pin the in-chain parity diagnostic, not just any lint failure: the
-        # broken script can also trip the independent age-order check.
         anchor = '  exec /opt/two-bot-next/two-bot restore-drill "$latest" --confirm-scratch\'\n'
         for count in [2, 4]:
             for hidden in ["SuccessExitStatus=1", "TimeoutSec=infinity"]:
@@ -570,8 +547,6 @@ class UnitLintTests(unittest.TestCase):
                         for f in findings), findings)
 
     def test_continuation_cannot_reset_the_failure_hook_behind_a_comment(self):
-        # systemd skips comment lines before joining continuations, so this
-        # resets OnFailure= while the naive join still sees the shipped target.
         tmp = self.copy_deploy()
         path = tmp / "two-bot-next-backup.service"
         text = path.read_text()
@@ -583,9 +558,6 @@ class UnitLintTests(unittest.TestCase):
             any(f.startswith("two-bot-next-backup.service:") for f in lint(tmp)), lint(tmp))
 
     def test_ambiguous_continuation_endings_are_refused(self):
-        # A backslash before trailing whitespace, an escaped (even) trailing
-        # backslash, and a continued comment are all refused: the lint must
-        # never guess how systemd joins the line.
         for extra in ["OnFailure=\\  \n", "# auditors were here\\\n",
                       "SyslogIdentifier=x\\\\\n", "OnFailure=\\"]:
             with self.subTest(extra=extra):
@@ -736,7 +708,6 @@ class DrillAgeTests(unittest.TestCase):
             self.assertNotIn(archive.name, text)
 
     def test_script_survives_systemd_parsing_rules(self):
-        # systemd_word raises on a lone %, a stray escape, a quote or "${".
         for bad in ["ExecStart=/usr/bin/bash -o pipefail -c 'date +%s'",
                     "ExecStart=/usr/bin/bash -o pipefail -c 'echo \\x'",
                     "ExecStart=/usr/bin/bash -o pipefail -c 'echo ${HOME}'"]:

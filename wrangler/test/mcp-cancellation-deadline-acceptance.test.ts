@@ -1,31 +1,10 @@
 /**
- * Protected failing-first acceptance: MCP refusal settlement owns its deadline;
- * stream cleanup does not. Synthetic Worker boundary only, no live services.
- *
- * Contract for the combined implementation:
- * - Intake retains its 64 KiB byte cap and whole-body 6000 ms budget. Pre-abort,
- *   cap+1, read error, expiration and client abort use the fixed parse refusal,
- *   never a container fetch, even if cancel never settles or rejects later.
- * - Container headers/body retain their separate 6000 ms outbound budget and
- *   64 KiB cap. Rejected status, streamed overflow, read error and
- *   abort/expiration keep the fixed tool failure. Intake time is NOT deducted
- *   from the outbound budget; neither budget is renewed by cleanup or chunks.
- * - Cancel is best-effort: attempt it, consume rejection, release reader locks
- *   where legal and remove timers/listeners without awaiting uncooperative
- *   cleanup again in finally. Never echo body/error/cancel/bearer sentinels.
- * - Preserve authentication-before-body, notifications, valid exact-cap input,
- *   healthy output and bearer non-forwarding. No tool/readiness surface changes.
- *
- * The regression caught here is awaiting reader/body.cancel() after a refusal
- * is decided. Real ReadableStreams have controlled underlying cancel promises;
- * only the external container boundary is stubbed. Errored native streams do
- * not call their underlying cancel hook: reader.cancel() rejects with the read
- * error instead, which must also be consumed without changing the refusal.
- * Fake clocks plus settlement snapshots (never an unbounded await) keep RED
- * runs bounded. Late-rejection fixtures are rejected only AFTER the settlement
- * assertion, including on RED via test teardown; node:test detects unhandled
- * rejections, and the explicit listener also records any observed event.
- * Run from wrangler: node --import ./test/cloudflare-loader.mjs --test test/mcp-cancellation-deadline-acceptance.test.ts
+ * Errored native streams do not call their underlying cancel hook:
+ * reader.cancel() rejects with the read error instead, which must also be
+ * consumed without changing the refusal. Late-rejection fixtures are rejected
+ * only AFTER the settlement assertion, including on RED via test teardown;
+ * node:test detects unhandled rejections, and the explicit listener also
+ * records any observed event.
  */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -86,7 +65,6 @@ function harness(respond: (req: Request) => Response | Promise<Response> = () =>
   return { requests, names, fetch: (req: Request) => worker.fetch(req, env, ctx) };
 }
 
-/** Each test drives a real stream, including an explicitly uncooperative cancel. */
 function controlledBody(t: TestContext, mode: "never" | "reject-late") {
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   let rejectCancel!: (error: Error) => void;
@@ -97,9 +75,6 @@ function controlledBody(t: TestContext, mode: "never" | "reject-late") {
     pull() { state.pulls++; },
     cancel() { state.cancels++; return cancellation; },
   }, { highWaterMark: 0 });
-  // Deliberately do not attach a catch here: production must consume rejection.
-  // If cancel was never invoked, rejecting this unused promise would be a test
-  // artifact, not a production rejection, so only reject an attempted cancel.
   if (mode === "reject-late") t.after(async () => {
     if (state.cancels > 0) rejectCancel(new Error(SENTINEL));
     await flush();
@@ -122,16 +97,12 @@ function track<T>(promise: Promise<T>) {
   return state;
 }
 
-/** Drain stream/promise reactions only after the real auth boundary is observed. */
 async function flush() {
   for (let i = 0; i < 4; i++) await setImmediate();
 }
 
 /**
  * WebCrypto completion is not bounded by a fixed number of event-loop turns.
- * Observe intake/dispatch (or a terminal response) before driving fake time.
- * The real-time bound fails a stuck fixture; it never advances either 6000 ms
- * application budget or waits for cancellation/refusal settlement after a tick.
  */
 async function waitForBoundary(label: string, ready: () => boolean) {
   const deadline = performance.now() + 5_000;
@@ -141,16 +112,13 @@ async function waitForBoundary(label: string, ready: () => boolean) {
   }
 }
 
-/** Track live timers, not clear-call counts (a fired timer is no longer live). */
 function clock(t: TestContext) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const active = new Set<ReturnType<typeof setTimeout>>();
   const originalSet = globalThis.setTimeout;
   const originalClear = globalThis.clearTimeout;
   // Native AbortSignal.timeout uses an internal clock, not global setTimeout.
-  // Model that platform signal with the same fake clock, separately from the
-  // application-owned timers whose cleanup we assert. Native signal timers
-  // cannot be explicitly cleared by their consumer.
+  // Native signal timers cannot be explicitly cleared by their consumer.
   t.mock.method(AbortSignal, "timeout", (ms: number) => {
     const controller = new AbortController();
     originalSet(() => controller.abort(new DOMException("Timed out", "TimeoutError")), ms);
@@ -208,7 +176,6 @@ for (const mode of ["never", "reject-late"] as const) {
       await waitForBoundary("authenticated intake", () =>
         body.state.pulls > 0 || body.state.cancels > 0 || state.settled);
       if (scenario === "overflow") {
-        // A complete, valid JSON call at cap+1 must be refused before parsing.
         const value = JSON.stringify({ jsonrpc: "2.0", id: 17, method: "tools/call",
           params: { name: "get_status", arguments: {}, pad: "" } });
         const bytes = encode(value.replace('"pad":""', `"pad":"${"x".repeat(CAP + 1 - value.length)}"`));
@@ -222,7 +189,6 @@ for (const mode of ["never", "reject-late"] as const) {
         await flush();
         body.error();
       } else if (scenario === "expiration" || scenario === "client-abort") {
-        // Valid JSON is not EOF: cancellation must not turn this into a forward.
         body.enqueue(encode(call));
         await flush();
         await c.tick(INTAKE_MS - 1);
@@ -230,7 +196,6 @@ for (const mode of ["never", "reject-late"] as const) {
         if (scenario === "client-abort") client.abort(new Error(SENTINEL));
       }
       await flush();
-      // This is an upper bound, not permission to start another cleanup budget.
       await c.tick(scenario === "expiration" || scenario === "client-abort" ? 1 : INTAKE_MS);
       assert.deepEqual(h.names, [], "intake refusal must not resolve a container");
       assert.equal(h.requests.length, 0, "intake refusal must not fetch the container");

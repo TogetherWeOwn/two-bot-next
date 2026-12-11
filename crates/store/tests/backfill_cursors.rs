@@ -90,8 +90,6 @@ impl Fixture {
             "test containers only"
         );
         assert_eq!(options.get_username(), "agent_test", "test identity only");
-        // Threat-model F6: tests opt into `LocalOnly` explicitly rather than
-        // inheriting the process `TWO_DATABASE_TLS` value.
         let admin = two_bot_store::connect_pool_with_tls(
             &url,
             two_bot_core::database_tls::TlsPolicy::LocalOnly,
@@ -138,7 +136,6 @@ impl Fixture {
 
     async fn finish(self) {
         self.pool.close().await;
-        // Only schemas created by this fixture; never shared tables or roles.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             self.schema
@@ -153,7 +150,6 @@ impl Fixture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn backfill_cursors_persist_per_family_insert_and_update() {
-    // AC4 (1): every backfill family holds its own insertable/updatable cursor.
     let f = Fixture::new().await;
     for family in BACKFILL_FAMILIES {
         assert_eq!(
@@ -182,7 +178,6 @@ async fn backfill_cursors_persist_per_family_insert_and_update() {
         .unwrap();
         assert!(stamped, "{family} must stamp updated_at on every write");
     }
-    // Families stay independent: rewriting one never moves another.
     put(&f.pool, "audit", "999999999999999999").await;
     assert_eq!(
         get(&f.pool, "members").await,
@@ -194,8 +189,6 @@ async fn backfill_cursors_persist_per_family_insert_and_update() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn backfill_cursor_survives_crash_restart_and_never_resets_to_zero() {
-    // AC4 (2): kill-and-resume fixture. The worker restarts from the persisted
-    // cursor, never by replaying a window from zero.
     let mut f = Fixture::new().await;
     put(&f.pool, "members", "333333333333333333").await;
     put(&f.pool, "history", "444444444444444444").await;
@@ -210,8 +203,6 @@ async fn backfill_cursor_survives_crash_restart_and_never_resets_to_zero() {
         Some("444444444444444444".to_owned()),
         "restart must resume history from its persisted cursor"
     );
-    // An untouched family is cursorless (resume-from-start), never a
-    // synthesized zero cursor row.
     assert_eq!(get(&f.pool, "reactions").await, None);
     let zero_rows: i64 =
         sqlx::query_scalar("SELECT count(*) FROM backfill_cursors WHERE cursor IN ('', '0')")
@@ -225,7 +216,6 @@ async fn backfill_cursor_survives_crash_restart_and_never_resets_to_zero() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn concurrent_families_never_clobber_each_other() {
-    // AC4 (3): all nine families advance at once; each keeps its own cursor.
     let f = Fixture::new().await;
     let mut handles = Vec::new();
     for (index, family) in BACKFILL_FAMILIES.iter().enumerate() {
@@ -254,8 +244,6 @@ async fn concurrent_families_never_clobber_each_other() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn backfill_cursor_rows_hold_ids_cursors_timestamps_only() {
-    // AC4 (4) + privacy fence: cursor rows carry ids/cursors/timestamps only.
-    // No message bodies, no custom-status text, no payload columns.
     let f = Fixture::new().await;
     put(&f.pool, "pins", "666666666666666666").await;
     let columns: Vec<(String, String)> = sqlx::query_as(
@@ -278,7 +266,6 @@ async fn backfill_cursor_rows_hold_ids_cursors_timestamps_only() {
         ],
         "cursor rows must hold exactly family/cursor/updated_at"
     );
-    // The stored cursor round-trips byte-for-byte: an opaque id, never a body.
     assert_eq!(
         get(&f.pool, "pins").await,
         Some("666666666666666666".to_owned())

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Decide synthetic alert transitions from this workflow's recent probe runs."""
 
 import http.client
 import os
@@ -24,23 +23,7 @@ ALERT_STEPS = {
     "staging": "File or close the incident issue on transition",
     "prod": "File or close the incident issue on transition",
 }
-# The post step's name before alerts moved from Discord to incident issues.
-# Older runs in the reconstruction window still carry it; it is the same
-# delivery signal, so both names read as the post step (at most one per job).
 LEGACY_ALERT_STEP = "Alert the ops channel on incident transition"
-# Decide step (writes event to GITHUB_OUTPUT, never posts). The post step
-# above is the only delivery signal: success means delivered, failure means
-# undelivered, skipped/None means no-op and must not move incident state.
-# The decide step's own conclusion is the known-history record: a healthy
-# run whose history read failed fails its decide step (see
-# synthetic_alert.main), so decide=success with a skipped post is an
-# explicit decided-none record — a known-closed checkpoint on a healthy
-# probe, a known-open one on a failed probe (see _run_outcome) — while
-# decide!=success leaves that sample ambiguous and state must not move.
-# Both records also require a normally finished job (its conclusion matches
-# the probe outcome): a cancelled or timed-out job concludes neither way,
-# and its post step is skipped by the !cancelled() gate even when an event
-# was due, so it can fake neither record.
 DECIDE_STEPS = {
     "staging": "Decide the synthetic alert event",
     "prod": "Decide the synthetic alert event",
@@ -49,15 +32,6 @@ JOB_NAMES = {
     "staging": "staging user-flow synthetic",
     "prod": "prod passive user-flow synthetic",
 }
-# Bounded reconstruction: page the workflow-runs list and read jobs
-# newest-first until the collected suffix determines the incident state on
-# its own (a checkpoint: replaying it from any prior state converges), the
-# history is exhausted, or the scan bound below is hit. Hitting the bound
-# means the incident state is unknown, which is a HistoryError so the
-# caller keeps the documented fail-open policy instead of acting on a
-# partial guess. 200 prior runs at the five-minute schedule is roughly
-# sixteen hours of history.
-#
 # The page size is sized to the response cap in _get, not to GitHub's
 # per_page maximum of 100: a workflow-run object embeds head_commit plus
 # two full repository objects and measures 15-40 KB, so a 100-run page is
@@ -68,7 +42,6 @@ MAX_HISTORY_RUNS = 200
 MAX_RESPONSE_BYTES = 1 << 20
 
 
-# CPython's old default recursion limit, which bounded the C JSON decoder.
 MAX_JSON_DEPTH = 1000
 
 
@@ -77,14 +50,11 @@ def _loads_bounded(raw, **kwargs):
 
 
 class HistoryError(Exception):
-    """A safe-to-report failure reading probe history."""
-
     code = "history_unknown"
     next_action = "inspect_workflow_history"
 
 
 def _refuse_history():
-    # Never include a remote field, parser detail or URL in this diagnostic.
     raise HistoryError("synthetic workflow history is malformed or ambiguous; "
                        "incident state is unknown")
 
@@ -101,9 +71,6 @@ def _collection(body, key, limit=None, complete=False):
     if (limit is not None and len(rows) > limit
             or any(not isinstance(row, dict) for row in rows)):
         _refuse_history()
-    # Older fixture/record shapes omit counts. If supplied, a count is a
-    # claim we must validate, never a permissive pagination hint. Jobs are
-    # deliberately one bounded page: an incomplete page cannot prove uniqueness.
     if "total_count" in body:
         count = body["total_count"]
         if (type(count) is not int or not 0 <= count <= (1 << 63) - 1
@@ -117,8 +84,6 @@ CONCLUSIONS = (None, "success", "failure", "neutral", "cancelled", "skipped",
 
 
 def _completed_record(record):
-    # Missing optional fields keep pre-decide history readable, but cannot
-    # manufacture a decided-none checkpoint. Present fields must be supported.
     if ("status" in record and record["status"] != "completed"
             or record.get("conclusion") not in CONCLUSIONS):
         _refuse_history()
@@ -154,34 +119,19 @@ def _reject_duplicate_keys(pairs):
 
 
 def _advance(state, outcome, delivery):
-    """One chronological sample applied to (failures, incident, delivered)."""
     failures, incident, alert_delivered = state
     if outcome == "failure":
         failures += 1
-        # Delivery evidence counts even below the two-failure threshold, so
-        # a delivered opening alert that is the oldest retained sample (the
-        # failures before it rolled out of the window) is not discarded; it
-        # takes effect once the retained streak reaches incident size.
         if delivery == "success":
             alert_delivered = True
         elif delivery == "failure":
             alert_delivered = False
         elif delivery == "open" and failures >= 2:
-            # Decided-none record on a failed probe (see _run_outcome): at
-            # incident size it can only mean the opening alert had already
-            # delivered, because an undelivered incident re-alerts instead.
-            # Two "open" samples in a row therefore replay to open-and-
-            # delivered from every prior state, which is what lets
-            # _checkpoint stop a mid-outage scan after a few jobs reads
-            # instead of re-reading the whole outage on every decision.
             alert_delivered = True
         if failures >= 2:
             incident = True
     else:
         if delivery == "closed":
-            # Explicit known-closed checkpoint (healthy probe, decide step
-            # succeeded with known history, no event due): the incident
-            # state after this sample is closed whatever came before it.
             return 0, False, False
         failures = 0
         if incident:
@@ -191,8 +141,6 @@ def _advance(state, outcome, delivery):
             elif not alert_delivered and delivery == "success":
                 alert_delivered = True
         else:
-            # A healthy sample ends any sub-threshold streak, so delivery
-            # evidence carried from it must not leak into the next incident.
             alert_delivered = False
     return failures, incident, alert_delivered
 
@@ -205,13 +153,6 @@ def _replay(chronological, initial=(0, False, False)):
 
 
 def _checkpoint(outcomes):
-    """Whether newest-first `outcomes` fix the incident state by themselves.
-
-    True once replaying the suffix from every prior state (failure count
-    capped at the decision-relevant 0/1/2+, incident and delivered either
-    way) converges to one state: older history can then no longer change
-    the decision, so reconstruction may stop before it.
-    """
     chronological = list(reversed(outcomes))
     finals = {
         (min(failures, 2), incident, delivered)
@@ -226,21 +167,10 @@ def _checkpoint(outcomes):
 
 
 def incident_state(previous):
-    """Rebuild whether the recent incident was alerted and then recovered.
-
-    Only a post-step conclusion of "success" counts as delivered; "failure"
-    means undelivered. Any other conclusion ("skipped", None, cancelled)
-    is a no-op and leaves incident state unchanged, so a history-read
-    no-op can never close an open incident or fake a delivery. The two
-    synthetic exceptions come only from _run_outcome's decided-none
-    records: "closed", a known-closed checkpoint that resets the state,
-    and "open", a failed probe that decided no event with known history.
-    """
     return _replay(reversed(previous))
 
 
 def transition(current, previous, force_fail=False):
-    """Return incident transitions, retrying alerts that did not deliver."""
     if current not in ("success", "failure"):
         return None
     failures, incident, alert_delivered = incident_state(previous)
@@ -283,8 +213,6 @@ def _get(path, token):
         raise HistoryError("could not read recent synthetic workflow history ("
                            + error.__class__.__name__ + ")") from None
     if len(body) > MAX_RESPONSE_BYTES:
-        # Never parse a silently truncated body: oversize is unknown
-        # history, so the caller's fail-open policy applies.
         raise HistoryError("could not read recent synthetic workflow history "
                            "(response exceeds the size cap)")
     try:
@@ -327,60 +255,22 @@ def _run_outcome(repo, run, environment, token):
     outcome = probe.get("conclusion") if probe else None
     if outcome in ("success", "failure"):
         delivery = alert.get("conclusion") if alert else None
-        # A decided-none record — the decide step succeeded (which it only
-        # does when that run's history was known) and no event was due, so
-        # the post step skipped — only counts from a job that finished
-        # normally: its conclusion equals the probe outcome (the probe step
-        # has no continue-on-error, so a failed probe fails its job). A
-        # cancelled or timed-out job concludes neither way and its post
-        # step is skipped by the !cancelled() gate even when an event was
-        # decided, so it records nothing; a raw sample with no such record
-        # stays ambiguous below, as does a missing job conclusion.
         decided_none = (delivery == "skipped" and decide is not None
                         and decide.get("conclusion") == "success"
                         and job.get("conclusion") == outcome)
         if decided_none and outcome == "success":
-            # Known-closed checkpoint, not a mere skipped post: with an
-            # open incident a healthy run would have decided recovery or
-            # the late alert, so the post step would have run.
             delivery = "closed"
         elif decided_none:
-            # Known-open record: with unknown history a failed probe would
-            # have fail-open alerted and with an undelivered incident it
-            # would have re-alerted, so deciding none means either a first
-            # failure or an already-delivered incident; replaying two in a
-            # row rules the first failure out (see _advance).
             delivery = "open"
         if alert is legacy and outcome == "failure" and delivery in ("success", "open"):
-            # A Discord alert reached no agent, so an outage it delivered
-            # stays undelivered: the next failed probe re-alerts into an
-            # incident issue instead of waiting for recovery.
             delivery = "failure"
         elif alert is legacy and delivery == "success":
-            # A healthy probe whose Discord post (recovery or late alert)
-            # succeeded: the outage is over and no issue exists, so this is
-            # a closed checkpoint, not a delivered late alert.
             delivery = "closed"
         return outcome, delivery
     return None
 
 
 def previous_probe_outcomes(env, environment):
-    """Newest-first prior scheduled probe samples, rebuilt page by page.
-
-    Pages are read lazily and jobs newest-first; the scan stops early once
-    the collected suffix is a confirmed checkpoint (its incident state no
-    longer depends on older history, confirmed by one further sample). A
-    known-closed healthy sample is such a checkpoint on its own, and two
-    known-open samples are one together, so both the healthy steady state
-    and a long delivered outage stop after a couple of jobs reads instead
-    of scanning back to the incident boundary on every decision. If
-    MAX_HISTORY_RUNS prior runs are
-    scanned with no checkpoint and more history may exist, the state is
-    unknown: raise HistoryError rather than return a partial suffix that
-    would silently invent one — unless every collected sample is healthy
-    with no post step run, which settles closed as documented at the raise.
-    """
     token = env.get("GITHUB_TOKEN")
     repository = env.get("GITHUB_REPOSITORY")
     run_id = env.get("GITHUB_RUN_ID") or env.get("RUN_ID")
@@ -394,8 +284,6 @@ def previous_probe_outcomes(env, environment):
     scanned = 0
     confirmed = False
     page = 1
-    # Filtered rows must not turn a bounded reconstruction into unbounded
-    # pagination. Allow one extra page for the current run being excluded.
     max_pages = (MAX_HISTORY_RUNS + RUNS_PAGE_SIZE - 1) // RUNS_PAGE_SIZE + 1
     while scanned < MAX_HISTORY_RUNS and page <= max_pages:
         query = urllib.parse.urlencode(
@@ -403,8 +291,6 @@ def previous_probe_outcomes(env, environment):
              "per_page": RUNS_PAGE_SIZE, "page": page})
         runs = _get(f"/repos/{repo}/actions/workflows/{WORKFLOW}/runs?{query}", token)
         page_runs = _collection(runs, "workflow_runs", RUNS_PAGE_SIZE)
-        # Admit the entire page, including filtered rows, before sorting or
-        # reading a job. A plausible checkpoint must not hide malformed peers.
         for run in page_runs:
             _run_record(run)
             if (run["id"] in seen or run["run_number"] in seen_numbers
@@ -451,17 +337,6 @@ def previous_probe_outcomes(env, environment):
     if scanned >= MAX_HISTORY_RUNS and outcomes and all(
             outcome == "success" and delivery in ("skipped", "closed")
             for outcome, delivery in outcomes):
-        # Bound reached over an all-healthy suffix in which no post step
-        # ever ran (conclusion exactly skipped, or the closed checkpoint):
-        # settle closed (the same replay-from-closed the exhausted-history
-        # path above uses) instead of reporting unknown forever. Without
-        # this, MAX_HISTORY_RUNS healthy samples recorded while history was
-        # unreadable would latch every later decision into HistoryError.
-        # The accepted cost: an incident whose evidence rolled past the
-        # bound behind MAX_HISTORY_RUNS consecutive healthy samples loses
-        # its recovery post. A post step that ran (success/failure) is
-        # incident evidence and still reports unknown below, as does a
-        # cancelled or missing post step, which may have had an event due.
         return outcomes
     raise HistoryError(
         "synthetic workflow history is incomplete beyond the reconstruction "

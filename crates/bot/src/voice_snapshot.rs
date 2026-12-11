@@ -98,8 +98,6 @@ struct OccupiedRoom {
 #[derive(Debug, Default)]
 pub(crate) struct VoiceOccupancyClock {
     rooms: Mutex<HashMap<(Snowflake, Snowflake), OccupiedRoom>>,
-    // Reservation, completion and observations share this lock. Readiness
-    // and cache reseeds invalidate room intervals, not move holds.
     pub(crate) move_holds: Mutex<VoiceMoveHolds>,
 }
 
@@ -168,8 +166,6 @@ impl two_bot_discord::VoiceTransitionObserver for VoiceOccupancyClock {
                 transition.current_channel_id,
                 transition.generation,
             );
-            // A reseed can place the member in the target without settling.
-            // A later witnessed departure from it can settle the hold.
             if transition.previous_channel_confirmed {
                 holds.observe(
                     transition.member_id,
@@ -322,7 +318,6 @@ pub(crate) mod heat {
     }
 
     fn observation(cache: &SharedCache, gw: &Gateway, id: Snowflake) -> Option<i64> {
-        // Keep the connected fence held through the complete cache read.
         let state = gw.try_read().ok()?;
         if *state != GatewayState::Connected {
             return None;
@@ -409,15 +404,11 @@ fn collect_rooms(cache: &DefaultInMemoryCache, guild_id: Snowflake) -> Option<Ve
         }
         rooms.push(RoomDraft {
             channel_id: channel_id.get(),
-            // Channel objects cache atomically; a missing name is cosmetic,
-            // never membership data, so it defaults instead of refusing.
             name: channel.name.clone().unwrap_or_default(),
             position: channel.position,
             user_limit: channel.user_limit.unwrap_or(0),
             member_ids: Vec::new(),
             afk: Some(*channel_id) == afk_channel,
-            // Stamped by the occupancy clock and the event-key map on the
-            // read path; collection alone proves neither.
             occupied_since: None,
             event_key: None,
         });
@@ -438,12 +429,7 @@ fn collect_rooms(cache: &DefaultInMemoryCache, guild_id: Snowflake) -> Option<Ve
         let room = rooms
             .iter_mut()
             .find(|room| room.channel_id == state.channel_id().get());
-        // States pointing outside the guild's voice channels (stage
-        // speakers) are out of scope for the v1 shape, not a gap: the total
-        // stays the verifiable sum of the listed rooms.
         let Some(room) = room else { continue };
-        // Unknown member identity counts as human: never delete on
-        // incomplete bot data.
         let is_bot = cache.user(*user_id).is_some_and(|user| user.bot);
         if !is_bot {
             room.member_ids.push(user_id.get());
@@ -462,8 +448,6 @@ pub(crate) fn project(
     for room in &mut rooms {
         room.member_ids.sort_unstable();
     }
-    // Missing positions sort last; the channel id breaks any remaining tie
-    // so the wire order is fully deterministic.
     rooms.sort_by(|a, b| {
         (a.position.unwrap_or(i32::MAX), &a.name, a.channel_id).cmp(&(
             b.position.unwrap_or(i32::MAX),
@@ -481,15 +465,11 @@ pub(crate) fn project(
                 "position": room.position,
                 "user_limit": room.user_limit,
                 "member_ids": room.member_ids.iter().map(Snowflake::to_string).collect::<Vec<_>>(),
-                // Always present: a proven join instant, else explicit null.
-                // Unknown occupancy is data, not an absent field.
                 "occupied_since": room.occupied_since.clone(),
             });
             if room.afk {
                 wire["afk"] = Value::Bool(true);
             }
-            // Present only on the room bound to a currently-windowed event's
-            // voice channel; unlinked rooms omit the key entirely.
             if let Some(key) = room.event_key.as_deref() {
                 wire["event_key"] = Value::String(key.to_owned());
             }
@@ -541,7 +521,6 @@ mod tests {
         cache.update(&pipeline_guild(&[]));
         assert_eq!(probe(Armed, 1).await, Ok(()));
         assert_eq!(probe(Connected, 2).await, Ok(()));
-        // Neither gap created a zero; the true zero now reaches the closed pool.
         assert_eq!(probe(Draining, 3).await, Err(ErrorClass::Database));
     }
 
@@ -552,7 +531,6 @@ mod tests {
         let clock = VoiceOccupancyClock::default();
         let listing = || read_voice_snapshot(&cache, &clock, 100, &HashMap::new());
         let scalar = || read_voice_total(&cache, 100);
-        // Ignore Twilight's contents so these assertions isolate admission.
         let admitted = || cache.with_guild_snapshot(100, |_| ());
         let assert_incomplete = || {
             assert_eq!(listing(), Err(SnapshotRefusal::CacheIncomplete));
@@ -667,9 +645,6 @@ mod tests {
                 read_voice_snapshot(&cache, &clock, 100, &HashMap::new()).expect("complete guild")
             };
             for member in [99, 7] {
-                // An unrelated guild departure cannot erase this interval.
-                // For an occupant, Twilight retains the voice state until the
-                // actual leave frame; that leave must still preserve overlap.
                 let removed = Event::MemberRemove(
                     serde_json::from_value(json!({
                         "guild_id": "100", "user": {"id": member.to_string(),
@@ -791,8 +766,6 @@ mod tests {
         std::thread::scope(|scope| {
             let delivery =
                 scope.spawn(|| pipeline.handle_at(&pipeline_voice(7, Some(200)), PAUSED_ARRIVAL));
-            // Facts capture runs after the cache write but before the clock
-            // callback. The held seat still counts alongside the visible join.
             await_publication
                 .recv_timeout(PIPELINE_TEST_TIMEOUT)
                 .expect("voice start reached funnel");
@@ -802,23 +775,23 @@ mod tests {
             delivery.join().expect("deliver older observation");
         });
         assert_admission(&[7], &[7], &[]);
-        handle(pipeline_voice(7, Some(200))); // Same cached channel is not evidence.
+        handle(pipeline_voice(7, Some(200)));
         handle(twilight_model::gateway::event::Event::Resumed);
         assert_admission(&[7], &[7], &[]);
-        handle(pipeline_voice(8, Some(200))); // Another member's fresh arrival.
+        handle(pipeline_voice(8, Some(200)));
         assert_admission(&[7, 8], &[7], &[]);
         handle(pipeline_ready());
         assert_eq!(
             observe_rooms(&cache, 100),
             Err(SnapshotRefusal::CacheIncomplete)
         );
-        handle(pipeline_voice(7, None)); // An ineligible pre-READY view is not proof.
-        handle(pipeline_guild(&[7, 8])); // A reseed that agrees with the target.
+        handle(pipeline_voice(7, None));
+        handle(pipeline_guild(&[7, 8]));
         assert_admission(&[7, 8], &[7], &[]);
         handle(pipeline_guild(&[8]));
-        handle(pipeline_voice(7, None)); // A retained state is not a rostered departure.
+        handle(pipeline_voice(7, None));
         assert_admission(&[8], &[7], &[]);
-        handle(pipeline_voice(7, Some(200))); // A newer matching arrival settles.
+        handle(pipeline_voice(7, Some(200)));
         assert_admission(&[7, 8], &[], &[7]);
 
         {
@@ -829,9 +802,9 @@ mod tests {
         }
         handle(pipeline_guild(&[7, 8, 9, 10]));
         assert_admission(&[7, 8, 9, 10], &[9, 10], &[7]);
-        handle(pipeline_voice(9, None)); // A witnessed departure cannot settle Pending.
+        handle(pipeline_voice(9, None));
         assert_admission(&[7, 8, 10], &[9, 10], &[]);
-        handle(pipeline_voice(10, None)); // A witnessed departure after completion can.
+        handle(pipeline_voice(10, None));
         assert_admission(&[7, 8], &[9], &[10]);
     }
 }

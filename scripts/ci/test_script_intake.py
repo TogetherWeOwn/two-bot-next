@@ -1,5 +1,3 @@
-"""Offline fixtures for shared JSON, stream and HTTP intake."""
-
 from email.message import Message
 from io import BytesIO
 from pathlib import Path

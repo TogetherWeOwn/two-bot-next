@@ -68,9 +68,6 @@ async fn database() -> Option<(TestDatabase, CutoverDb)> {
     let test_db = TestDatabase::create(&base_url, &sqlx::migrate!("./migrations"))
         .await
         .expect("disposable migrated database");
-    // The fixture owns its database; open the public CutoverDb handle against
-    // that same database (already migrated, so skip migrations). Derive the URL
-    // from the bootstrap binding so CI and controller hosts both resolve.
     let fixture_url = match base_url.rsplit_once('/') {
         Some((head, _)) => format!("{head}/{}", test_db.name()),
         None => base_url,
@@ -161,8 +158,6 @@ async fn suppressed_member_event_write_is_dropped_only_for_the_matching_guild() 
     assert_eq!(event_count(&db, GUILD_A, MEMBER_B).await, 1);
     assert_eq!(event_count(&db, GUILD_B, MEMBER_A).await, 1);
     assert_eq!(event_count(&db, GUILD_B, MEMBER_B).await, 1);
-    // The members projection is per-user persistence too: a dropped write must
-    // not create it for the suppressed pair.
     assert_eq!(member_row_count(&db, GUILD_A, MEMBER_A).await, 0);
     assert_eq!(member_row_count(&db, GUILD_A, MEMBER_B).await, 1);
     assert_eq!(member_row_count(&db, GUILD_B, MEMBER_A).await, 1);
@@ -202,8 +197,6 @@ async fn opt_out_purges_preexisting_member_rows_and_leaves_others() {
     }
     assert_eq!(guild_event_count(&db, GUILD_A).await, 2);
 
-    // Service simulation: install suppression, purge events + members
-    // projection, write the audit receipt (see audit tests for atomicity).
     opt_out(&db, GUILD_A, MEMBER_A).await;
     let purged: u64 = sqlx::query("DELETE FROM events WHERE guild_id = $1 AND member_id = $2")
         .bind(GUILD_A)
@@ -264,8 +257,6 @@ async fn disabled_analytics_category_drops_ingestion_while_enabled_category_pers
     .await
     .unwrap();
 
-    // Category representatives: presence_update, first_message (activity),
-    // voice_session_start (voice analytics).
     for (event_type, at) in [
         ("presence_update", "2026-10-12T00:00:00Z"),
         ("first_message", "2026-10-12T00:01:00Z"),
@@ -328,9 +319,6 @@ async fn audit_failure_rolls_back_purge_and_suppression() {
     .unwrap();
     assert_eq!(event_count(&db, GUILD_A, MEMBER_A).await, 1);
 
-    // Late receipt failure probe: any audit insert raises, so the enclosing
-    // opt-out transaction must roll back (mirrors the member-erasure receipt
-    // trigger pattern).
     sqlx::raw_sql(
         "CREATE FUNCTION reject_privacy_opt_out_receipt() RETURNS trigger AS $$ BEGIN
         RAISE EXCEPTION 'fixture receipt unavailable'; END $$ LANGUAGE plpgsql;

@@ -93,7 +93,6 @@ async fn ingress_counts_an_injected_media_datagram_only() {
         let (_, worker) = peer.recv_from(&mut buf).await.unwrap();
         let reply = encode_response(29, worker);
         let media = &[0x80, 0x78, 0, 1, 0, 0, 0, 0];
-        // One 24-byte report block, following the 8-byte RTCP header, with a 20-byte AEAD trailer.
         let report = |header: [u8; 4]| {
             let mut datagram = [0; 52];
             datagram[..4].copy_from_slice(&header);
@@ -110,18 +109,16 @@ async fn ingress_counts_an_injected_media_datagram_only() {
             &29_u32.to_be_bytes(),
             &one_block,
             &empty,
-            &[&[0x81, 201, 0, 13][..], &[0; 72]].concat(), // two report blocks: 56 + 20 = 76 bytes
-            &report([0x81, 205, 0, 3])[..36],              // a NACK
-            &report([0x81, 201, 0, 5]),                    // a shorter first packet in a compound
+            &[&[0x81, 201, 0, 13][..], &[0; 72]].concat(),
+            &report([0x81, 205, 0, 3])[..36],
+            &report([0x81, 201, 0, 5]),
             &one_block[..51],
-            &report([0x81, 201, 0, 8]), // declared length overruns the datagram
-            &report([0xa1, 201, 0, 7]), // padding set
-            &report([0x41, 201, 0, 7]), // wrong version
-            &report([0x81, 208, 0, 7]), // wrong type
+            &report([0x81, 201, 0, 8]),
+            &report([0xa1, 201, 0, 7]),
+            &report([0x41, 201, 0, 7]),
+            &report([0x81, 208, 0, 7]),
             media,
-            // Longer than any control datagram, even with a reply as its prefix: media.
             &[0x80; 1600],
-            // An RTCP-looking header on a datagram longer than the buffer: media.
             &[&[0x81, 201, 0, 7][..], &[0; 1596]].concat(),
             &[&reply[..], &[0; 1600]].concat(),
         ] {
@@ -129,7 +126,6 @@ async fn ingress_counts_an_injected_media_datagram_only() {
         }
     };
     let worker = async {
-        // One media datagram arrives before the reply; the count saturates.
         let mut media = u64::MAX;
         let (udp, _) = udp::VoiceUdp::discover(address, 29, &mut media)
             .await
@@ -151,7 +147,6 @@ fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
     let mut dave = e2ee::Dave::default();
     assert!(!dave.ready());
     assert!(matches!(dave.active_session(), Err(Failure::Dave)));
-    // An external sender before op 4 is kept for the session; other MLS input needs one.
     assert!(matches!(dave.binary(25, &[2]), Ok(None)));
     assert!(matches!(dave.binary(27, &[0]), Ok(None)));
     assert!(matches!(dave.binary(29, &[0, 1]), Err(Failure::Dave)));
@@ -174,8 +169,6 @@ fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
     let downgrade = json!({"protocol_version": 0, "transition_id": 3});
     assert!(matches!(dave.control(21, &downgrade), Err(Failure::Dave)));
     assert!(matches!(dave.control(22, &Value::Null), Err(Failure::Dave)));
-    // A sole-member reset: epoch 1 restarts the group, transition 0 executes at once.
-    // Every epoch announcement must be DAVE v1 with an epoch.
     assert!(matches!(
         dave.control(24, &json!({"epoch": 2})),
         Err(Failure::Dave)
@@ -186,14 +179,12 @@ fn dave_holds_audio_before_a_session_and_rejects_bad_transitions() {
     assert!(matches!(dave.control(24, &missing), Err(Failure::Protocol)));
     let reset = json!({"protocol_version": 1, "epoch": 1});
     assert!(matches!(dave.control(24, &reset), Err(Failure::Protocol)));
-    // The recognized-user set is bounded.
     let crowd: Vec<_> = (1..=1024).map(|id: u64| id.to_string()).collect();
     assert!(dave.control(11, &json!({"user_ids": crowd})).is_ok());
     let more = json!({"user_ids": ["1", "1025"]});
     assert!(matches!(dave.control(11, &more), Err(Failure::Protocol)));
     let reset = json!({"protocol_version": 1, "transition_id": 0});
     assert!(matches!(dave.control(21, &reset), Ok(None)));
-    // Without a local session a transition is never acknowledged.
     let rekey = json!({"protocol_version": 1, "transition_id": 7});
     assert!(matches!(dave.control(21, &rekey), Err(Failure::Dave)));
 }
@@ -205,7 +196,6 @@ fn voice_urls_stay_on_discord_media() {
     // Discord's documented form carries its own port.
     let url = endpoint::voice_url("sweetwater-12345.discord.media:2048").unwrap();
     assert_eq!(url, "wss://sweetwater-12345.discord.media:2048/?v=8");
-    // Unit-test builds also reach the scripted local voice server.
     let local = endpoint::voice_url("127.0.0.1:9").unwrap();
     assert_eq!(local, "ws://127.0.0.1:9/?v=8");
     for host in [
@@ -301,9 +291,7 @@ async fn voice_session_keys_plays_resumes_and_drains() {
             Expect(1),
             Send(4, key()),
             Expect(26),
-            // Keyed for transport, but no audio before DAVE is ready.
             Quiet(100),
-            // The external sender (seq 1), then a welcome with transition 0 (seq 2): DAVE is ready.
             Binary(vec![0, 1, 25, 4]),
             Binary(vec![0, 2, 30, 0, 0, 1]),
             Expect(5),
@@ -315,7 +303,6 @@ async fn voice_session_keys_plays_resumes_and_drains() {
             Expect(7),
             Send(9, Value::Null),
             Expect(15),
-            // No audio until the resume heartbeat is acknowledged.
             Quiet(100),
             Frames(6),
         ]
@@ -337,9 +324,6 @@ async fn voice_session_keys_plays_resumes_and_drains() {
 #[tokio::test]
 async fn listener_stop_and_a_resumable_close_ready_together_send_only_a_leave() {
     use voice_server::{keyed, Step::*};
-    // The server stops the listener and closes its socket with a resumable code in one go.
-    // The listener reads either first, at random: repeat so both orders run. Either way it must
-    // leave once and never rejoin or resume.
     for _ in 0..8 {
         let script = |ready| keyed(ready, [Stop, Close(4015), Until]);
         let run = voice_server::listen_until_stop_step(script).await;
@@ -363,16 +347,13 @@ async fn listener_stops_crediting_an_ssrc_another_user_announces() {
             [
                 speaking(5),
                 gap(),
-                // An unrelated SSRC changes nothing.
                 other(77),
                 MediaFrom(5),
                 gap(),
-                // Another user taking the player's SSRC ends attribution; the join stays heard.
                 other(5),
                 gap(),
                 MediaFrom(5),
                 gap(),
-                // The player announcing it again restores attribution without a second credit.
                 speaking(5),
                 gap(),
                 MediaFrom(5),
@@ -399,7 +380,6 @@ async fn listener_never_credits_an_announced_ssrc_of_zero() {
             [
                 speaking(0),
                 gap(),
-                // Media too short to name an SSRC reads as SSRC 0 too.
                 Media,
                 MediaFrom(0),
                 gap(),
@@ -423,7 +403,6 @@ async fn listener_never_credits_an_announced_ssrc_of_zero() {
 async fn listener_gives_media_read_before_the_players_announcement_no_credit() {
     use voice_server::{keyed, speaking, Step::*};
     let gap = || Quiet(100);
-    // UDP first: the datagram is read before op 5 names its SSRC, so it is not counted or heard.
     let early = |ready| {
         keyed(
             ready,
@@ -446,7 +425,6 @@ async fn listener_gives_media_read_before_the_players_announcement_no_credit() {
         (1, &[5][..])
     );
     run.server.await.unwrap();
-    // With no announcement at all, nothing is heard.
     let never = |ready| {
         keyed(
             ready,
@@ -531,7 +509,6 @@ async fn gateway_reports_an_unconfirmed_leave_after_a_finished_play() {
 async fn voice_stall_deadline_cuts_awaited_discovery_and_reconnect() {
     use std::time::{Duration, Instant};
     use voice_server::{keyed, Step::*};
-    // The stall deadline is one second here. Each step below would finish after two and a half.
     let slow_discovery = |ready| {
         vec![
             Accept,
@@ -563,16 +540,13 @@ async fn voice_stall_deadline_cuts_awaited_discovery_and_reconnect() {
 #[tokio::test]
 async fn gateway_ends_the_session_when_the_bot_is_moved() {
     use voice_server::Step::*;
-    // Two seconds of audio; the gateway moves the bot 300 ms after it joins.
     let script = |ready| voice_server::keyed(ready, [Frames(1), Until]);
     let run = gateway_server::session(script, After::Move, 100).await;
     assert_eq!(format!("{:?}", run.played), "Err(Gateway)");
-    // RTP is counted until the worker closes the socket: playback stopped at the move.
     let frames = run.seen.unwrap().frames;
     assert!((1..40).contains(&frames), "{frames}");
     assert!(run.stats.unobserved);
     assert_eq!(run.joins, [Some(7), None]);
-    // Losing the main gateway also stops playback; the leave goes out after the resume.
     let run = gateway_server::session(script, After::Drop, 100).await;
     assert_eq!(format!("{:?}", run.played), "Err(Gateway)");
     let frames = run.seen.unwrap().frames;
@@ -591,7 +565,6 @@ async fn listener_rejects_an_unbounded_duration_or_a_zero_player() {
             _ => Some("token".into()),
         }
     };
-    // The staging job's two hours is the longest listen; zero and anything beyond are config errors.
     for (seconds, player) in [
         ("0", "6"),
         ("7201", "6"),
@@ -615,7 +588,6 @@ async fn listener_that_ends_unobserved_reports_why_instead_of_ok() {
         "MUSIC_LISTEN_SECONDS" => Some("1".into()),
         _ => Some("6".into()),
     };
-    // The leave was never confirmed: Ok(0) with null counters would hide the cause.
     let lost = playback::listen_with(env, async |_, _, _, _, _, stats| {
         stats.unobserved = true;
         Ok(0)
@@ -635,10 +607,8 @@ fn synthetic_flac_yields_bounded_opus_frames() {
 
 #[tokio::test]
 async fn fixture_reports_a_missing_setting_as_a_zero_measurement() {
-    // Nothing connected, so the zero counters are a measurement.
     let missing = playback::play_fixture(|_| None).await;
     assert!(matches!(missing, (Err(Failure::Config), Some(_))));
-    // The gateway refused the target after setup: no measurement.
     let invalid = playback::play_fixture(|_| Some("0".into())).await;
     assert!(matches!(invalid, (Err(Failure::Config), None)));
 }

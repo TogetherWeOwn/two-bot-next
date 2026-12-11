@@ -24,7 +24,6 @@ pub enum Action {
 pub struct Timers {
     occupancy: Occupancy,
     idle_timeout: u64,
-    // When playback last stopped. `None` while a track plays.
     idle_since: Option<u64>,
     last_sent: u64,
     ended: bool,

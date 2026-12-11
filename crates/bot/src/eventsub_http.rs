@@ -92,9 +92,6 @@ struct ReceiverState {
 
 impl Drop for ReceiverState {
     fn drop(&mut self) {
-        // If the enclosing service future is cancelled at its own deadline,
-        // dropping JoinSet would abort uncertain sends. Keep children detached
-        // instead; their started ledger claims remain the durable fence.
         self.children.get_mut().detach_all();
     }
 }
@@ -106,8 +103,6 @@ impl ReceiverState {
 
     fn with_delivery(config: &EventsubReceiverConfig, delivery: Option<DeliveryDeps>) -> Self {
         Self {
-            // Keep one atomic secret snapshot in the state; handlers never
-            // re-read the environment or observe partially replaced material.
             secret: Arc::new(RwLock::new(config.secret().clone())),
             reload: config.reload_key().cloned().map(RefreshVerifier::new),
             capacity: Arc::new(Semaphore::new(MAX_REQUESTS)),
@@ -208,7 +203,6 @@ impl BoundEventsubReceiver {
     /// receiver; first termination stops admission everywhere. Shutdown
     /// joins admitted children against [`Self::shutdown_budget`].
     pub async fn serve(self, shutdown: tokio::sync::watch::Receiver<bool>) -> std::io::Result<()> {
-        // `serve` consumes the bound receiver, so this is the only install.
         let _ = self.state.shutdown.set(shutdown.clone());
         let server = axum::serve(self.listener, router(Arc::clone(&self.state)))
             .with_graceful_shutdown(crate::server::shutdown_requested(shutdown.clone()))
@@ -259,7 +253,6 @@ impl BoundEventsubReceiver {
     async fn join_children(state: &ReceiverState, deadline: tokio::time::Instant) -> bool {
         let mut children = state.children.lock().await;
         match tokio::time::timeout_at(deadline, async {
-            // Each child reports its own failure (`ChildFailureReport`).
             while children.join_next().await.is_some() {}
         })
         .await
@@ -267,8 +260,6 @@ impl BoundEventsubReceiver {
             Ok(()) => true,
             Err(_) => {
                 let pending = children.len();
-                // Started sends have unknown external effects. Detach rather
-                // than abort them; their durable started claims remain fenced.
                 children.detach_all();
                 tracing::warn!(
                     event = "eventsub_receiver",
@@ -283,8 +274,6 @@ impl BoundEventsubReceiver {
 }
 
 fn router(state: Arc<ReceiverState>) -> Router {
-    // `any` lets the boundary give non-POSTs the same scalar envelope. No JSON
-    // extractor or generic TraceLayer: neither request paths nor headers may log.
     Router::new()
         .route(EVENTSUB_PATH, any(handle))
         .fallback(not_found)
@@ -390,8 +379,6 @@ fn ack(id: &str) -> Response {
 }
 
 async fn not_found(State(state): State<Arc<ReceiverState>>, request: Request) -> Response {
-    // Honor the Worker's `x-request-id` when it has a generated shape, so one
-    // id joins the Worker, Durable Object and container logs.
     let id = crate::logging::incoming_request_id(request.headers());
     let span = crate::logging::request_span(&id);
     async move {
@@ -435,8 +422,6 @@ async fn receive_with_timeout(
 ) -> Response {
     match tokio::time::timeout(REQUEST_TIMEOUT, receive).await {
         Ok(response) => response,
-        // The stalled future is opaque on timeout: the message type may never
-        // have been established, so `unknown` is the honest scalar.
         Err(_) => refuse(
             state,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -487,11 +472,8 @@ async fn handle_notification(
                 bounded_message_type("notification"),
             );
         }
-        // Reap finished joins; each child reports its own failure.
         while children.try_join_next().is_some() {}
         let child_span = tracing::Span::current();
-        // Armed before the block so a child dropped before its first poll
-        // still reports its cancellation.
         let failure = ChildFailureReport { armed: true };
         children.spawn(
             async move {
@@ -604,8 +586,6 @@ async fn receive(
             .insert(header::ALLOW, HeaderValue::from_static("POST"));
         return response;
     }
-    // Content type, case-insensitive, exactly the two spellings the Worker
-    // allowlists. Anything else (including an encoding) is 415.
     let media = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -634,7 +614,6 @@ async fn receive(
     }) {
         Ok(headers) => headers,
         Err(_) => {
-            // Headers missing or malformed: the message type is untrusted.
             return refuse(
                 state,
                 StatusCode::UNAUTHORIZED,
@@ -647,10 +626,6 @@ async fn receive(
     };
     let message_type = headers.message_type().to_owned();
 
-    // No-restart rotation, when armed: the fenced DO attached the Worker's
-    // current secret with its own HMAC. Swap before verifying this delivery;
-    // any refresh failure refuses retryably without touching the stale
-    // snapshot or the Twitch verification below.
     if let Some(reload) = state.reload.as_ref() {
         let refreshed = refresh_before_verify(
             reload,
@@ -717,10 +692,6 @@ async fn receive(
         .expect("EventSub secret lock poisoned")
         .clone();
     if let Err(error) = verify_delivery(&secret, &headers, &raw, now_ms_i64()) {
-        // Timestamp failures happen only after a valid HMAC. Only a signature
-        // mismatch is evidence of a tampered delivery. `BodyTooLarge` cannot
-        // arrive here (`to_bytes` caps first), but map it explicitly rather
-        // than collapsing every variant into one arm.
         record_verification_failure(two_bot_core::metrics::global(), &error);
         if error == EventSubError::BodyTooLarge {
             return refuse(
@@ -806,9 +777,6 @@ async fn receive(
         Err(e @ EventSubError::InvalidChallenge) => {
             let variant = eventsub_error_label(&e);
             two_bot_core::metrics::global().eventsub_classified(variant);
-            // Same `malformed` error class as a bad notification body, but
-            // `message_type = "webhook_callback_verification"` separates
-            // failed challenges in logs alone.
             sampled_classify_warn(
                 StatusCode::BAD_REQUEST,
                 "malformed",
@@ -820,8 +788,6 @@ async fn receive(
         Err(e) => {
             let variant = eventsub_error_label(&e);
             two_bot_core::metrics::global().eventsub_classified(variant);
-            // A future classify error may be transient. Keep it retryable
-            // rather than acknowledging it as a permanent delivery outcome.
             sampled_classify_warn(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
@@ -934,9 +900,6 @@ mod tests {
     }
 
     fn capture_eventsub_logs() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
-        // Share the global capture subscriber first so callsite interest stays
-        // stable when peer tests hit the same log site on other threads;
-        // the local JSON writer still captures only this test's events.
         let _global = crate::tracing_capture::global();
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let output = Arc::clone(&bytes);
@@ -1124,8 +1087,6 @@ mod tests {
     #[tokio::test]
     async fn deterministic_classification_errors_are_acknowledged() {
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // Valid signature over a notification body whose subscription is not
-        // stream.online v1: deterministic, must be 2xx, never a retry.
         let body = r#"{"subscription":{"id":"synthetic-sub-0009","status":"enabled","type":"stream.offline","version":"1","condition":{"broadcaster_user_id":"123456"},"transport":{"method":"webhook","callback":"https://example.com/hooks/twitch"},"created_at":"2026-10-13T00:00:00Z"},"event":{"broadcaster_user_id":"123456"}}"#;
         let timestamp = fresh_timestamp();
         let signature = sign("synthetic-delivery-0009", &timestamp, body.as_bytes());
@@ -1143,8 +1104,6 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
-
-    // --- Injected go-live delivery (durable ledger glue) ---
 
     use std::collections::{HashMap, VecDeque};
     use two_bot_core::stream_live_store::{
@@ -1325,8 +1284,6 @@ mod tests {
         assert!(sender.calls().is_empty());
     }
 
-    // --- Shutdown-path regressions (review pins; builder-owned) ---
-
     /// Send gate for shutdown-path regressions: every send blocks on
     /// `release` before answering, so a test can hold a real delivery child
     /// mid-send, drop or drain its owner, then release and assert settlement.
@@ -1391,10 +1348,6 @@ mod tests {
 
     #[tokio::test]
     async fn draining_receiver_refuses_notification_without_starting_delivery() {
-        // The shutdown admission guard: after `close_admission`, an
-        // already-accepted request (e.g. a slow body that finished verifying
-        // after the latch) must refuse with retryable 503 `busy` instead of
-        // spawning a delivery child during the drain.
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
         let ledger = Arc::new(FakeLedger::default());
         let sender = FakeSender::scripted(vec![Ok("msg-guard-1".to_owned())]);
@@ -1429,9 +1382,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn deadline_exhaustion_detaches_child_so_it_still_settles_once() {
-        // The `join_children` deadline branch must detach, not abort: after
-        // `serve` reports exhaustion, releasing the send still settles the
-        // same child once and answers its request with one terminal metric.
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
         let attempted_before = post_count("attempted");
         let succeeded_before = post_count("succeeded");
@@ -1502,8 +1452,6 @@ mod tests {
     #[tokio::test]
     async fn query_string_is_refused_before_verification() {
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // Signed exactly like the happy path: the query gate runs first, so a
-        // valid signature must still answer 400, never reach the receiver.
         let body = challenge_body();
         let timestamp = fresh_timestamp();
         let signature = sign("synthetic-delivery-0011", &timestamp, body.as_bytes());
@@ -1564,8 +1512,6 @@ mod tests {
             assert_eq!(value["error"]["code"], "unsupported_media_type");
             assert_eq!(value["error"]["retryable"], false);
         }
-        // The allowlisted utf-8 spelling passes the gate: same signed bytes
-        // answer the challenge instead of refusing.
         let allowed = app()
             .oneshot(request_with_content_type(
                 EVENTSUB_PATH,
@@ -1587,7 +1533,6 @@ mod tests {
     #[tokio::test]
     async fn oversize_body_is_refused() {
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // Headers pass `from_lookup`; the 64 KiB cap triggers before verify.
         let timestamp = fresh_timestamp();
         let big = vec![b'a'; MAX_BODY_BYTES + 1];
         let signature = sign("synthetic-delivery-0013", &timestamp, &big);
@@ -1618,12 +1563,8 @@ mod tests {
     #[tokio::test]
     async fn malformed_challenge_is_refused() {
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // Empty and non-graphic challenges are `InvalidChallenge`: 400, never
-        // an ack. Each body is signed exactly as sent.
         let (logs, _subscriber) = capture_eventsub_logs();
         for challenge in ["", "has space"] {
-            // Pin each malformed payload's log fields at the start of a
-            // sampling window; the receiver-test lock excludes peer requests.
             REFUSAL_WARN_SAMPLE.store(0, Ordering::Relaxed);
             let body = format!(
                 r#"{{"challenge":{challenge:?},"subscription":{{"id":"synthetic-sub-0014","status":"webhook_callback_verification_pending","type":"stream.online","version":"1","condition":{{"broadcaster_user_id":"123456"}},"transport":{{"method":"webhook","callback":"https://example.com/hooks/twitch"}},"created_at":"2026-10-13T00:00:00Z"}}}}"#
@@ -1670,8 +1611,6 @@ mod tests {
     #[tokio::test]
     async fn busy_returns_503_with_retryable() {
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // Hold every permit: the semaphore gate runs before path, method,
-        // content-type and verification, so even a bare request gets 503.
         let state = Arc::new(ReceiverState::new(&config()));
         let _permits = (0..MAX_REQUESTS)
             .map(|_| state.capacity.clone().try_acquire_owned().expect("permit"))
@@ -1692,8 +1631,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn slow_body_times_out_with_408_and_retryable() {
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // A body that never ends must hit the 5 s read budget instead of
-        // holding one of the 32 permits: 408 `request_timeout`, retriable.
         let timestamp = fresh_timestamp();
         let pending = Body::from_stream(futures_util::stream::pending::<
             Result<axum::body::Bytes, std::io::Error>,
@@ -1739,14 +1676,6 @@ mod tests {
         assert_eq!(value["error"]["code"], "request_timeout");
         assert_eq!(value["error"]["retryable"], true);
     }
-
-    // Webhook-secret reload coverage: the no-restart rotation contract.
-    //
-    // Tests rotate one bound ReceiverState through its test-visible reload
-    // seam, then verify deliveries through the same router. Production binds
-    // the initial secret at startup; runtime configuration wiring remains a
-    // separate follow-up. Secrets are runtime-generated per test, so no key
-    // material appears in source or overlaps the module's signing fixture.
 
     /// Runtime-generated reload secret: never a literal, so the hardcoded-key
     /// rule stays silent. The embedded counter makes every call distinct,
@@ -1878,7 +1807,6 @@ mod tests {
         let old_secret = fresh_reload_secret();
         let new_secret = fresh_reload_secret();
         let secrets = [&old_secret, &new_secret];
-        // `Debug` on either side of the rotation redacts both secrets.
         for config in [
             reload_config_for(&old_secret),
             reload_config_for(&new_secret),
@@ -1905,14 +1833,6 @@ mod tests {
                 assert!(rendered.contains("[REDACTED]"));
             }
         }
-        // Exercise the reload on one bound state, and read its subsequent
-        // refusal and acknowledgement events from the process-wide capture
-        // (see `RECEIVER_LOG_SERIAL`). Calling `global()` here ensures the
-        // process-wide dispatch is installed before the start offset; that
-        // one-time install (`Dispatch::new`) rebuilds every callsite's
-        // cached interest against the live dispatches, so a sibling that
-        // registered these callsites before the install cannot starve this
-        // test of events.
         let capture = crate::tracing_capture::global();
         let start = capture.text().len();
         let state = Arc::new(ReceiverState::new(&reload_config_for(&old_secret)));
@@ -1922,8 +1842,6 @@ mod tests {
         let timestamp = fresh_timestamp();
         let old_id = "synthetic-reload-0006";
         let old_signature = sign_with(&old_secret, old_id, &timestamp, body.as_bytes());
-        // The receiver-test lock isolates this sampling window for the
-        // refusal redaction assertions below; sampling still runs normally.
         REFUSAL_WARN_SAMPLE.store(0, Ordering::Relaxed);
         let refused =
             reload_response(bound.clone(), old_id, &timestamp, &old_signature, body).await;
@@ -1958,18 +1876,6 @@ mod tests {
             );
         }
     }
-
-    // --- Armed no-restart rotation: the HTTP-boundary contract ---
-    //
-    // Builder-owned integration coverage for the armed refresh gate in
-    // `receive()`: the DO-attached refresh headers swap the snapshot before
-    // Twitch verification, and any refresh failure refuses retryably without
-    // verifying against the stale secret. Disabling the gate must turn these
-    // red: the rotated-secret challenge would 401 against the stale snapshot,
-    // and the missing-refresh delivery (valid under the current secret) would
-    // answer 200. All key material is runtime-generated per test, as above;
-    // request ids use the generated Crockford shape so the receiver honors
-    // the id the refresh was signed against.
 
     /// Armed config: startup secret plus the Operator reload key.
     fn armed_config_for(secret: &str, reload_key: &str) -> EventsubReceiverConfig {
@@ -2075,10 +1981,6 @@ mod tests {
         )));
         let bound = router(Arc::clone(&state));
 
-        // The DO attached the current secret under this delivery's request
-        // id; the receiver swaps before verifying, so a challenge signed
-        // with the ROTATED secret answers 200 on the first armed request.
-        // With the gate disabled this would 401 against the stale snapshot.
         let request_id = fresh_armed_request_id();
         let refresh_ts = refresh_timestamp_now();
         let nonce = fresh_refresh_nonce();
@@ -2118,9 +2020,6 @@ mod tests {
         let bound = router(Arc::clone(&state));
         let body = challenge_body();
 
-        // Missing refresh headers, but a Twitch signature valid under the
-        // current secret: armed, the gate refuses before verification. With
-        // the gate disabled this would answer the challenge.
         let request_id = fresh_armed_request_id();
         let timestamp = fresh_timestamp();
         let message_id = "synthetic-armed-0002";
@@ -2143,8 +2042,6 @@ mod tests {
         assert_eq!(value["error"]["code"], "unavailable");
         assert_eq!(value["error"]["retryable"], true);
 
-        // Forged refresh (signed under the wrong key) with an otherwise
-        // valid delivery: the same retryable refusal, never 200 or 401.
         let forged_id = fresh_armed_request_id();
         let forged_ts = refresh_timestamp_now();
         let wrong_key = fresh_reload_secret();

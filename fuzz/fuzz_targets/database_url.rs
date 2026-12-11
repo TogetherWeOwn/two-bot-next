@@ -53,17 +53,10 @@ fuzz_target!(|data: &[u8]| {
     if data.len() > MAX_INPUT_BYTES {
         return;
     }
-    // Database URLs arrive as UTF-8 configuration strings. Invalid UTF-8 is
-    // discarded, matching the other `&str` harnesses.
     let Ok(raw) = std::str::from_utf8(data) else {
         return;
     };
 
-    // Input-independent base cases: the happy path still validates, the
-    // allowlist miss still refuses with the fixed string, and garbage still
-    // refuses with the fixed invalid-URL string. Any seam behavior change
-    // must update this target on its own card; silent drift fails the
-    // fuzzer instead.
     assert_eq!(
         validate("postgres://agent-testdb/db?sslmode=require"),
         Ok(())
@@ -76,8 +69,6 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(validate(""), Err(INVALID_URL));
     assert!(connect_options("postgres://agent-testdb/db?sslmode=require").is_ok());
 
-    // Seam 1: fixed vocabulary. Exact equality proves no input bytes escape
-    // into the error; a future interpolated message fails here first.
     let validated = validate(raw);
     match validated {
         Ok(()) => {}
@@ -111,8 +102,6 @@ fuzz_target!(|data: &[u8]| {
         },
     }
 
-    // Determinism: repeated parses agree, so no hidden state or
-    // input-dependent branching escapes the fixed contract.
     assert_eq!(validate(raw).map_err(|message| message), validated);
     assert_eq!(
         connect_options(raw).is_ok(),

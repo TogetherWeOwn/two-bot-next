@@ -1,6 +1,5 @@
 //! Dry-run-first operator registry workflow, shared with opt-in boot publication.
 
-// Operator CLI intentionally emits diff/publish reports and help to stdout.
 #![allow(clippy::print_stdout)]
 
 mod onboarding_entry;
@@ -106,7 +105,6 @@ fn parse(args: &[String], vars: &HashMap<String, String>) -> Result<Options, Str
         i += 1;
     }
     let guild = snowflake(guild.as_deref(), "GUILD_ID/--guild-id")?;
-    // This fence precedes token validation, executor construction and any I/O.
     guard_guild(guild, allow_live)?;
     Ok(Options {
         guild,
@@ -151,14 +149,10 @@ async fn executor(token: &str, vars: &HashMap<String, String>) -> Result<ActionE
     if token.is_empty() {
         return Err("DISCORD_TOKEN is required".into());
     }
-    // Proxy is the existing executor seam; no credentials are accepted as flags.
     let proxy = vars.get("DISCORD_API_BASE").cloned();
     if proxy.as_deref().is_some_and(is_loopback_http) {
         return ActionExecutor::with_proxy(token.to_owned(), proxy);
     }
-    // Primary TWO_DATABASE_URL first; DATABASE_URL (the Container runtime's own
-    // name for the same authority) as fallback; a set-but-empty primary is a
-    // configuration error, never permission to try another credential.
     let url = match vars.get("TWO_DATABASE_URL") {
         Some(url) if !url.trim().is_empty() => url.clone(),
         Some(_) => {
@@ -170,9 +164,6 @@ async fn executor(token: &str, vars: &HashMap<String, String>) -> Result<ActionE
             .cloned()
             .ok_or_else(|| "set TWO_DATABASE_URL before live command checks".to_owned())?,
     };
-    // Threat-model F6: the shared website-jobs fence (validate + TLS
-    // enforce/apply + timeouts). Refusals read as the same redacted error.
-    // Lazy: no socket opens here; later wires fail closed.
     let tls = crate::website_jobs::admission_tls_policy_from_env()
         .map_err(|_| "cannot configure send-admission Postgres".to_owned())?;
     let pool = crate::website_jobs::admission_pool_with_tls(&url, tls)
@@ -324,9 +315,6 @@ fn boot_sync_error(source: &DiscordError) -> String {
 /// Optional early sync outside canonical staging. Live opt-in is separate
 /// from boot opt-in and checked before DB or REST I/O.
 pub async fn publish_on_boot(token: &str, guild: u64) -> Result<(), String> {
-    // Only the gateway knows the attached AutoMod scope and the saved commands.
-    // An env-only replacement would delete them on restart, even before a
-    // subsequent gateway publication could preserve or deliberately withdraw them.
     if two_bot_core::automod_runtime::STAGING_GUILD_ID.parse::<u64>() == Ok(guild) {
         return Ok(());
     }
@@ -413,13 +401,23 @@ mod tests {
 
     #[tokio::test]
     async fn live_target_without_database_fails_closed_before_io() {
-        // No DISCORD_API_BASE and no DB vars: must refuse with the admission
-        // requirement, never "shared durable Discord send admission required".
         let error = executor("synthetic-token", &vars()).await.unwrap_err();
         assert!(
             error.contains("TWO_DATABASE_URL"),
             "fail-closed admission requirement, got: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn empty_primary_database_url_never_falls_back_to_the_alias() {
+        let mut vars = vars();
+        vars.insert("TWO_DATABASE_URL".into(), " ".into());
+        vars.insert(
+            "DATABASE_URL".into(),
+            "postgres://fixture-user@ep-fixture-host.us-east-2.aws.neon.tech/fixture-db?sslmode=verify-full".into(),
+        );
+        let error = executor("synthetic-token", &vars).await.unwrap_err();
+        assert!(error.contains("set but empty"), "{error}");
     }
 
     /// Threat-model F6: the shared admission fence (same helper as the website
@@ -466,7 +464,6 @@ mod tests {
             assert_eq!(pool.size(), 0);
             pool.close().await;
         }
-        // Executor wiring: refused before any socket, same redacted error.
         for url in [
             "postgres://fixture-user:fixture-db-password@ep-fixture-host.us-east-2.aws.neon.tech/fixture-db?sslmode=disable",
             "postgres://fixture:fixture-password@127.0.0.1:1/fixture?api_key=fixture-admission-query-secret",

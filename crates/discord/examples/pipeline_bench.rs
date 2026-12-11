@@ -1,7 +1,6 @@
 //! Bounded synthetic pipeline + dispatch-store measurement; disposable DB only.
-//! See docs/b1-baseline.md for boundaries and reproduction, not a full-bot soak.
+//! Not a full-bot soak.
 
-// Local benchmark CLI intentionally reports its JSON result to stdout.
 #![allow(clippy::print_stdout)]
 
 #[allow(dead_code)]
@@ -190,8 +189,6 @@ struct PreparedDispatch {
 
 impl PreparedDispatch {
     async fn persist(self, store: &GatewaySessionStore) -> Result<f64> {
-        // Use the gateway worker's persistence entry point. The synthetic events
-        // supply funnel effects only, with no jobs or additional captures.
         let (action, _) = store
             .commit_dispatch_with_captures(&self.checkpoint, self.batch, None, None, &[])
             .await?;
@@ -224,7 +221,6 @@ fn prepare_dispatch(
         updated_at_ms: at_ms,
     };
     let batch = pipeline.handlers().store().take_batch();
-    // Exclude the durability oracle's bookkeeping from handler latency.
     let oracle_started = Instant::now();
     expected.extend(batch.events.iter().map(two_bot_core::idempotency_key));
     let oracle_elapsed = oracle_started.elapsed();
@@ -247,9 +243,6 @@ fn attribute_exchanges(
     window: BTreeMap<&'static str, u64>,
     exchanges: u64,
 ) -> Result<()> {
-    // When dispatches overlap, apportion the shared exchanges by event count.
-    // Give each represented kind one exchange, then allocate the remainder in
-    // key order so integer rounding preserves the observed total.
     let mut remaining_exchanges = exchanges
         .checked_sub(window.len() as u64)
         .context("missing SQL exchanges for dispatches awaiting durable acknowledgement")?;
@@ -369,8 +362,6 @@ async fn measure(
         "channel cache did not populate"
     );
 
-    // Flush seed/setup transaction statistics on every pool connection before
-    // the observer snapshot. Keep the leases together so no backend is missed.
     let mut connections = Vec::new();
     for _ in 0..db.pool().options().get_max_connections() {
         let mut connection = db.pool().acquire().await?;
@@ -391,8 +382,6 @@ async fn measure(
     let mut messages = 0;
     let mut voices = 0;
     let mut voice_connected = vec![false; config.members as usize];
-    // The configuration bounds the total number of submissions. Pacing keeps
-    // admitting work while earlier dispatches wait for their durable ack.
     let (submit, incoming) = mpsc::unbounded_channel();
     let rate = config.messages_per_sec + config.voice_per_sec;
     let replay = async {
@@ -420,7 +409,6 @@ async fn measure(
                     voice(100 + member_index as u64, connected.then_some(10_001)),
                 )
             };
-            // Event construction/parsing and rate pacing are outside handler latency.
             let event = dispatch(sequence, kind, data)?;
             submit
                 .send((
@@ -460,9 +448,6 @@ async fn measure(
     sqlx::raw_sql("SELECT 'pipeline-accounting-stop'")
         .execute(db.pool())
         .await?;
-    // Closing all writer backends drains work and publishes transaction stats.
-    // Observe from another database, so no verification query contaminates this
-    // window. Open the verification pool only after the server snapshot.
     db.pool().close().await;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -495,8 +480,6 @@ async fn measure(
         rows >= (config.members * 2) as i64 && members == config.members as i64,
         "durable effects missing"
     );
-    // Verification is outside the measured query window. Refuse a report
-    // that silently measured journal failures or incomplete/duplicate evidence.
     let (journal_rows, journaled_events): (i64, i64) = sqlx::query_as(
         "SELECT count(*), count(DISTINCT e.id)
          FROM rollback_journal j JOIN events e ON j.row_identity = e.id::text
@@ -517,8 +500,6 @@ async fn measure(
         "checkpoint did not reach final dispatch"
     );
     let peak = peak_rss_mib()?;
-    // Preserve the historical workload/row-verification RSS boundary. Completion
-    // log buffering/JSON decoding is new oracle work, not workload memory.
     let server = ServerDelta {
         commits: statistics
             .commits
@@ -570,9 +551,6 @@ async fn main() -> Result<()> {
         .try_init()?;
     let raw = std::env::var("TWO_TEST_DATABASE_URL")
         .context("explicit TWO_TEST_DATABASE_URL required; no fallback")?;
-    // The current store relies on its caller for dispatch order. A FIFO
-    // single-connection pool preserves that order while allowing overlapping
-    // submissions to a future writer that coalesces before acquiring a lease.
     let db = TestDatabase::create_with_max_connections(
         &raw,
         &sqlx::migrate!("../cutover/migrations"),
@@ -585,9 +563,6 @@ async fn main() -> Result<()> {
             .execute(observer.pool())
             .await
             .context("observer requires pg_stat_statements on the disposable server")?;
-        // Production applies both chains. Without the store chain every
-        // journal write takes the savepoint failure path, not the measured
-        // success path. Keep setup inside the timeout and teardown on errors.
         two_bot_store::migrate(db.pool())
             .await
             .context("store migrations required for benchmark journal coverage")?;

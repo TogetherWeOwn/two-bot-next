@@ -65,14 +65,6 @@ use two_bot_cutover::self_role_store::{
     AuditEffects, ExchangeIntent, ExchangeReceipt, SelfRoleAudit, SelfRoleStore,
 };
 
-// ---------------------------------------------------------------------------
-// Pure cap helper: baseline adapter (offline, no database)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Migration file contract (offline: filesystem only, no database)
-// ---------------------------------------------------------------------------
-
 const ACK_MIGRATION_FILE: &str = "0449_self_role_ticket_acknowledgement.sql";
 
 const ACK_COLUMNS: [&str; 5] = [
@@ -95,10 +87,6 @@ fn ack_migration_path() -> String {
         env!("CARGO_MANIFEST_DIR")
     )
 }
-
-// ---------------------------------------------------------------------------
-// Disposable-database fixture (agent-testdb only, isolated schema per test)
-// ---------------------------------------------------------------------------
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -147,7 +135,6 @@ where
     let now_nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
-    // Fixed prefix plus numeric PID/counter/timestamp; no caller-supplied identifiers.
     let schema = schema_name(now_nanos);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
@@ -190,8 +177,6 @@ async fn apply_ack_migration(pool: &PgPool) -> TestResult {
         "acknowledgement migration must exist at {path}"
     );
     let content = std::fs::read_to_string(&path)?;
-    // Audited: the file is the reviewed acknowledgement migration; applying
-    // it inside a disposable test schema is this test's purpose.
     sqlx::raw_sql(sqlx::AssertSqlSafe(content))
         .execute(pool)
         .await?;
@@ -241,10 +226,6 @@ fn intent_for(role_id: &str) -> ExchangeIntent {
         compensating: false,
     }
 }
-
-// ---------------------------------------------------------------------------
-// Database tests: migration round-trip, defaults, caps, outcome representation
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[ignore = "requires agent-testdb; run explicitly with --ignored"]
@@ -301,7 +282,6 @@ async fn ack_ambiguous_outcomes_round_trip_and_differ_from_definite() -> TestRes
             "outcome column must exist before representing outcomes"
         );
         let store = SelfRoleStore::new(pool.clone());
-        // Each ambiguous class persists per send.
         for (n, outcome) in AMBIGUOUS_OUTCOMES.iter().enumerate() {
             let event = format!("ambiguous-event-{n}");
             let audit = audit_row(&event, "guild-1", "member-1");
@@ -325,7 +305,6 @@ async fn ack_ambiguous_outcomes_round_trip_and_differ_from_definite() -> TestRes
                     .await?;
             assert_eq!(stored.as_deref(), Some(*outcome));
         }
-        // A definite completion is never one of the ambiguous three.
         let audit = audit_row("definite-event", "guild-1", "member-1");
         let claim = store
             .claim_audit(&audit)
@@ -412,8 +391,6 @@ async fn ack_invalid_outcome_settled_and_attempt_values_are_rejected() -> TestRe
 #[tokio::test]
 #[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn ack_existing_pending_to_terminal_transitions_still_work() -> TestResult {
-    // Control: the acknowledgement columns must not change the existing
-    // pending-to-terminal behavior. Passes before and after the migration.
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
         let audit = audit_row("control-event", "guild-1", "member-1");

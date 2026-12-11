@@ -150,7 +150,6 @@ async fn protected_history(args: &Args, mode: &str) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     if mode == "dry-run" || page.is_empty() {
-        // An empty page under the stored cursor means the channel start was reached.
         let exhausted = page.is_empty() && cursor == Some(before);
         return write_history_summary(format_args!(
             "{mode}: {} source rows, no history writes. Stored cursor: {}.",
@@ -483,8 +482,6 @@ mod tests {
                 Err("History ceiling is in the future.".into())
             );
         }
-        // The dry-run entry point refuses before opening Postgres: no database
-        // URL is configured for this call, so reaching `open_db` would exit.
         assert_eq!(
             protected_history(&argv("dry-run", future, None), "dry-run").await,
             Err("History ceiling is in the future.".into())
@@ -546,7 +543,6 @@ mod tests {
             .unwrap();
         assert_eq!(gate(Checkpoint::Start).await, refused);
         assert_eq!(gate(Checkpoint::Stored(cutoff)).await, refused);
-        // A valid pinned preview reaches the bounded read below the checkpoint.
         assert_eq!(
             gate(Checkpoint::Stored(stored)).await,
             Ok((Some(stored), stored))

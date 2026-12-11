@@ -102,8 +102,6 @@ async fn saturated_dispatch_yields(per_member: bool, remaining: bool) {
     } else {
         runtime.dispatch(&event);
     }
-    // Exercise the real ingress owner as well: the one defer must be its
-    // ephemeral type-5 response, not the dispatcher's overload callback.
     assert!(
         onboarding
             .acknowledge(&interaction, tokio::time::Instant::now())
@@ -142,8 +140,6 @@ async fn saturated_dispatch_yields(per_member: bool, remaining: bool) {
     mock.shutdown().await;
 }
 
-// Moving the Reopen yield below admit_interaction creates a second callback
-// at either boundary. Both public dispatch entrypoints must keep one owner.
 #[tokio::test]
 async fn reopen_dispatch_yields_before_three_per_member_slots() {
     saturated_dispatch_yields(true, false).await;
@@ -175,8 +171,6 @@ async fn capture_registered_identity(id: u64, incoming_name: &str, expected: boo
     mock.shutdown().await;
 }
 
-// Raw-name capture either loses a legitimate registered invocation or steals
-// another command's acknowledgement. Unknown IDs in a hydrated scope fail shut.
 #[tokio::test]
 async fn reopen_registered_id_with_stale_help_name_is_captured_and_acked() {
     capture_registered_identity(REOPEN_ID, "help", true).await;

@@ -8,9 +8,7 @@
 //! one malformed poll row still rejects the whole mirror snapshot.
 //!
 //! Offline only: a small loopback double stands in for Discord, so no token,
-//! network, or database is touched. This file uses only long-built APIs and
-//! stays green; the still-missing funnel surface lives in
-//! `funnel_native_invites.rs`, which stays red until the build lands.
+//! network, or database is touched.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;

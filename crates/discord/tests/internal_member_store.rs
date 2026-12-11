@@ -180,7 +180,7 @@ async fn replay_returns_recorded_member_outcome_without_another_rest_call() {
         mock.shutdown().await;
     }
     let persisted: Vec<String> = sqlx::query_scalar("SELECT row_to_json(i)::text FROM internal_idempotency i UNION ALL SELECT row_to_json(a)::text FROM internal_action_log a").fetch_all(&db.pool).await.unwrap();
-    assert_eq!(persisted.len(), 12); // four intents, two audit rows each
+    assert_eq!(persisted.len(), 12);
     assert!(persisted.iter().all(|row| !row.contains(TOKEN)));
     db.cleanup().await;
 }
@@ -474,8 +474,6 @@ async fn repeated_json_key_refuses_before_claim_or_rest() {
     )
     .await;
     let exec = executor(&mock);
-    // serde_json alone keeps the last `discord_id`; the store must not act on
-    // a body whose readers can disagree about the target.
     let repeated = format!(
         r#"{{"action":"role.assign","discord_id":"{USER}","discord_id":"{BOT}","role_key":"member"}}"#
     );
@@ -491,7 +489,6 @@ async fn repeated_json_key_refuses_before_claim_or_rest() {
         .await
         .unwrap();
     assert_eq!(rows, 0);
-    // No claim was taken, so the same key still runs a well-formed body fresh.
     let payload = json!({"action":"role.assign","discord_id":USER,"role_key":"member"}).to_string();
     let first = exec
         .execute_stored_member(&store, "website", "dup-key-1", payload.as_bytes(), &config)

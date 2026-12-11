@@ -42,8 +42,6 @@ fn context(action: ModerationAction, count: Option<u64>) -> ModerationExecution 
 
 #[tokio::test]
 async fn original_response_edit_suppresses_mentions_bounds_content_and_validates_ids() {
-    // The `@original` PATCH requires a validated message id receipt under
-    // main's durable send admission; a bare 200 is `Unavailable`, not success.
     let receipt = || ScriptedResponse::json(200, serde_json::json!({"id": "555555555555555555"}));
     let mock = MockRest::start(vec![receipt(), receipt()], ScriptedResponse::status(500)).await;
     let executor = executor_for(&mock);
@@ -60,9 +58,6 @@ async fn original_response_edit_suppresses_mentions_bounds_content_and_validates
     );
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert_eq!(body["allowed_mentions"]["parse"], serde_json::json!([]));
-    // The executor rewrites mentions explicitly rather than relying on
-    // Twilight's omitted-empty serialization: empty allowlists are present
-    // but ping nobody, and parse=[] disables all pings.
     assert_eq!(body["allowed_mentions"]["users"], serde_json::json!([]));
     assert_eq!(body["allowed_mentions"]["roles"], serde_json::json!([]));
     assert!(matches!(
@@ -90,8 +85,6 @@ async fn original_response_edit_suppresses_mentions_bounds_content_and_validates
     mock.shutdown().await;
 }
 
-// Finding 1: a normal 600 s timeout must reach Discord with a timestamp the
-// pinned Twilight parser accepts (the `Z` form never survived `Timestamp`).
 #[tokio::test]
 async fn timeout_outcome_sends_a_valid_timestamp() {
     let mock = MockRest::start(
@@ -143,8 +136,6 @@ async fn local_timeout_validation_is_safe_pre_mutation() {
     mock.shutdown().await;
 }
 
-// Finding 2: unsupported paths are refused without I/O — never silently
-// rewritten to another resource.
 #[tokio::test]
 async fn unsupported_get_path_is_refused_without_io() {
     let mock = MockRest::start(vec![], ScriptedResponse::status(200)).await;
@@ -168,8 +159,6 @@ async fn unsupported_get_path_is_refused_without_io() {
     mock.shutdown().await;
 }
 
-// Finding 3: HTTP 200 with invalid JSON is unreadable — refuse with the one
-// read on the wire, never PUT a fabricated zero-mask overwrite.
 #[tokio::test]
 async fn unreadable_channel_does_not_mutate_permissions() {
     let mock = MockRest::start(
@@ -197,10 +186,6 @@ async fn unreadable_channel_does_not_mutate_permissions() {
     mock.shutdown().await;
 }
 
-// Finding 3 follow-up: every overwrite row must carry a readable
-// identity before it can count as "not @everyone". A malformed row is
-// unreadable state — refuse with the one read on the wire, never PUT a
-// fabricated zero-mask overwrite.
 #[tokio::test]
 async fn malformed_overwrite_rows_refuse_without_mutation() {
     let cases: Vec<(&str, serde_json::Value)> = vec![
@@ -221,8 +206,6 @@ async fn malformed_overwrite_rows_refuse_without_mutation() {
             "missing id",
             serde_json::json!([{"type": 0, "allow": "0", "deny": "0"}]),
         ),
-        // Finding 3 identity validation: string shape is not identity —
-        // empty, nonnumeric, zero, and overflowing ids are unreadable.
         (
             "empty id",
             serde_json::json!([{"id": "", "type": 0, "allow": "0", "deny": "0"}]),
@@ -268,10 +251,6 @@ async fn malformed_overwrite_rows_refuse_without_mutation() {
     }
 }
 
-// Finding 3 identity validation: the read compares normalized snowflakes,
-// not raw strings, so a noncanonical caller guild id ("02222") still finds
-// the existing @everyone row ("2222") and preserves its masks instead of
-// writing a fabricated zero-mask overwrite.
 #[tokio::test]
 async fn noncanonical_guild_id_preserves_existing_masks() {
     let channel_body = serde_json::json!({
@@ -322,8 +301,6 @@ async fn noncanonical_guild_id_preserves_existing_masks() {
     mock.shutdown().await;
 }
 
-// Finding 3 (control): a proven-absent @everyone entry still writes the
-// lockdown masks — only *unreadable* state refuses.
 #[tokio::test]
 async fn proven_absent_overwrite_still_locks_down() {
     let channel_body = serde_json::json!({
@@ -350,8 +327,6 @@ async fn proven_absent_overwrite_still_locks_down() {
     mock.shutdown().await;
 }
 
-// Finding 5: the stored audit nonce (`oa_...`, 25 chars, never numeric)
-// posts with enforcement.
 #[tokio::test]
 async fn audit_string_nonce_posts_with_enforcement() {
     let nonce = two_bot_core::audit::delivery_nonce("regression-entry");
@@ -423,7 +398,6 @@ async fn purge_rejects_unreadable_history_without_deleting_valid_subset() {
     }
 }
 
-// Deletion-planning fixtures use explicitly human authors to avoid identity reads.
 fn history<S: AsRef<str>>(ids: &[S]) -> ScriptedResponse {
     let rows = ids
         .iter()
@@ -545,8 +519,6 @@ async fn purge_reports_the_deleted_count_when_a_later_delete_is_refused() {
             ScriptedResponse::status(500),
         )
         .await;
-        // The refused delete proves only itself had no effect; message one is
-        // gone, so the purge must not claim that nothing was mutated.
         let report = executor_for(&mock).purge(CHANNEL, 3, REASON).await.unwrap();
         assert_eq!(report.affected, 1);
         assert_eq!(report.stop_reason, Some(expected_reason));
@@ -572,8 +544,6 @@ async fn purge_keeps_an_uncertain_failure_after_progress_uncertain() {
     mock.shutdown().await;
 }
 
-// Finding 8: the legacy ceiling is UTF-16 units — 1001 astral chars are
-// 2002 units and must be rejected with zero wire calls.
 #[tokio::test]
 async fn message_ceiling_counts_utf16_units() {
     let mock = MockRest::start(

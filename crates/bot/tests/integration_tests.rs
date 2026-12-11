@@ -1,5 +1,3 @@
-// Register integration suites here so Cargo links them into one harness.
-// Pass a suites::<module>:: filter to libtest to select a suite.
 mod allow_owed_boot_flag;
 mod backup_credentials_preflight;
 mod backup_response_redaction;

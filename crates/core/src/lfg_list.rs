@@ -53,8 +53,6 @@ impl ListCursor {
             OPEN_CURSOR
         }];
         payload.extend(self.created_at.unix_timestamp_nanos().to_be_bytes());
-        // Two bytes per UTF-16 unit guarantees even a maximum multibyte ID
-        // fits: 1 + 16 + 256 + 32 bytes => at most 407 URL-safe characters.
         for unit in self.id.encode_utf16() {
             payload.extend(unit.to_be_bytes());
         }
@@ -140,9 +138,6 @@ fn inert_title(text: &str) -> String {
 }
 
 fn quoted_id(id: &str) -> String {
-    // A delimiter longer than any run in the ID cannot be closed by that ID.
-    // Space padding preserves IDs that begin/end in backticks. Control chars
-    // use their explicit Unicode spelling so a stored ID cannot add fake rows.
     let longest = id.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
     let delimiter = "`".repeat(longest + 1);
     let visible: String = id
@@ -222,10 +217,7 @@ pub fn render_page_for(
             inert_title(&post.title),
             post.message_id,
         );
-        // Account for the same mention normalization as the REST boundary,
-        // including unusual persisted IDs, before reserving the whole row.
         let row = message_safety::neutralize_mentions(&row);
-        // Reserve this row's actual continuation, not a rough byte estimate.
         let end = if rendered + 1 < posts.len() {
             footer(post, guild, channel, command, upcoming)
         } else {
@@ -298,18 +290,13 @@ mod tests {
     #[test]
     fn signed_but_malformed_payloads_are_refused() {
         assert!(ListCursor::decode(&signed(payload(1, &[0, b'a'])), GUILD, CHANNEL).is_some());
-        // Unknown version.
         assert!(ListCursor::decode(&signed(payload(3, &[0, b'a'])), GUILD, CHANNEL).is_none());
-        // A dangling half UTF-16 unit.
         assert!(
             ListCursor::decode(&signed(payload(1, &[0, b'a', 0, b'b', 0])), GUILD, CHANNEL)
                 .is_none()
         );
-        // A lone surrogate.
         assert!(ListCursor::decode(&signed(payload(1, &[0xd8, 0])), GUILD, CHANNEL).is_none());
-        // Empty ID.
         assert!(ListCursor::decode(&signed(payload(1, &[])), GUILD, CHANNEL).is_none());
-        // Timestamp outside the supported range.
         let mut far = payload(1, &[0, b'a']);
         far[1..17].copy_from_slice(&i128::MAX.to_be_bytes());
         assert!(ListCursor::decode(&signed(far), GUILD, CHANNEL).is_none());

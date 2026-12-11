@@ -150,8 +150,6 @@ async fn delivered_worker_results_are_not_replaced_with_timeout_copy() {
 }
 
 async fn yield_tasks() {
-    // No clock advance: lets every admitted task reach its worker wait before
-    // advancing the shared deadline, even on a single-threaded executor.
     for _ in 0..128 {
         tokio::task::yield_now().await;
     }
@@ -196,8 +194,6 @@ async fn worker_timeouts_return_responder_permits_and_ignore_late_success() {
             assert_honest_worker_failure(response);
         }
     }
-    // Delivering an old result must not complete the already answered command
-    // again. All of its receiver futures should have been cancelled on expiry.
     for _ in 0..capacity {
         match rx.try_recv().expect("old worker command") {
             ActorCommand::Ownership { reply, .. } => {

@@ -84,8 +84,6 @@ async fn preview_discord(state: Arc<Mutex<PreviewState>>) -> MockRest {
             ("PATCH", path) if path.starts_with("/webhooks/111/") && path.ends_with("/messages/@original") => {
                 ScriptedResponse::json(200, json!({"id":"98"}))
             }
-            // Keep the real apply control observable; preview assertions below
-            // reject these requests even when a production path catches errors.
             ("PUT" | "DELETE", path) if path.starts_with("/guilds/22/members/44/roles/") => {
                 let role = path.rsplit('/').next().unwrap();
                 if request.method == "PUT" {state.held.insert(role.into());} else {state.held.remove(role);}
@@ -101,7 +99,6 @@ fn invocation(data: Value, kind: u8, serial: u64) -> Interaction {
         "application_id":"111","attachment_size_limit":10485760,"authorizing_integration_owners":{"0":"22"},
         "id":serial.to_string(),"token":format!("preview-fixture-{serial}"),
         "type":kind,"version":1,"guild_id":"22",
-        // Deliberately stale: the fresh REST response, not this payload, wins.
         "member":{"permissions":"0","roles":[],"deaf":false,"mute":false,"flags":0,
             "user":{"id":"44","username":"@everyone <@&770>","discriminator":"0","bot":false}},
         "data":data
@@ -248,7 +245,6 @@ fn preview_label(body: &Value) {
 }
 
 fn section<'a>(text: &'a str, heading: &str) -> &'a str {
-    // Only the three outcome names are pinned, not formatting or prose.
     let lower = text.to_ascii_lowercase();
     let start = lower
         .find(heading)
@@ -301,9 +297,6 @@ fn diff(body: &Value, additions: &[&str], removals: &[&str], unchanged: &[&str])
     }
 }
 
-// Statement-level triggers observe even zero-row DML and rolled-back attempts.
-// Sequence advancement is not transactional; a swallowed store error cannot
-// turn a mutating preview into a false no-write pass. Only disposable DBs.
 async fn install_write_spy(pool: &PgPool) {
     sqlx::raw_sql("CREATE SEQUENCE preview_write_attempts;
         CREATE FUNCTION preview_observe_write() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -544,7 +537,6 @@ async fn run_case(case: Case) {
     let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
         .await
         .expect("guarded disposable database");
-    // Keep the combined case future off the small default test-thread stack.
     let result = AssertUnwindSafe(Box::pin(exercise(case, db.pool())))
         .catch_unwind()
         .await;
@@ -764,8 +756,6 @@ async fn exercise(case: Case, pool: &PgPool) {
                 preview_select(&id, 3, &["survival", "horror", "horror"], 405),
             )
             .await;
-            // Normal pure policy deduplicates. Preview may instead reject a
-            // malformed duplicate explicitly, but cannot count/grant it twice.
             bounded_private_reply(&body);
             if content(&body).to_lowercase().contains("additions") {
                 diff(&body, &["Horror"], &["Shooters"], &["Survival"]);
@@ -931,8 +921,6 @@ async fn exercise(case: Case, pool: &PgPool) {
                 UNRELATED.into(),
             ]
             .into();
-            // A separate ordinary operation must re-read current roles. Never
-            // turn the old preview delta into permission or a write plan.
             let start = mock.requests().len();
             runtime
                 .handle(

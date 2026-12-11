@@ -41,8 +41,6 @@ fn poisoned_slot_drop_releases_instead_of_panicking() {
     let other = slots.acquire(OTHER).expect("unrelated slot");
     poison(&slots.0);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(slot)));
-    // `other` must never drop while the lock is poisoned: on unfixed code a
-    // second panic during this assertion's unwinding would abort the runner.
     std::mem::forget(other);
     assert!(
         outcome.is_ok(),

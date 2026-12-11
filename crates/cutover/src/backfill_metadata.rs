@@ -11,7 +11,6 @@ use crate::retention::{ANALYTICS_RAW_RETENTION_DAYS, RETENTION_CADENCE_SECONDS};
 
 pub const PAGE_SIZE: u16 = 100;
 pub const MAX_AGE_DAYS: i32 = 365;
-// Send history the next sweep can expire directly to anonymous counts.
 pub(crate) const RAW_HISTORY_SECONDS: i64 =
     ANALYTICS_RAW_RETENTION_DAYS as i64 * 86_400 - RETENTION_CADENCE_SECONDS as i64;
 
@@ -139,7 +138,6 @@ impl HistoryChannel {
     }
 }
 
-// Use the same lock order as other capture writers and opt-out purges.
 pub(crate) async fn lock_history_writes(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     settings_guild: Option<&str>,

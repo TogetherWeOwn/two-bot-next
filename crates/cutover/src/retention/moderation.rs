@@ -24,8 +24,6 @@ pub struct ModerationSweep {
     pub unparsable: u64,
 }
 
-// These are historical records. An unresolved sanction, incident, or
-// scheduled unban still owns an active enforcement/recovery fence.
 const EXPIRIES: &[SafetyExpiry] = &[
     SafetyExpiry {
         table: "join_risk_flags", time: "joined_at::timestamptz",
@@ -113,8 +111,6 @@ pub async fn sweep(
         sqlx::query("SET LOCAL lock_timeout = '2s'")
             .execute(&mut *tx)
             .await?;
-        // Cross-table fences are inspected after simultaneous writers finish.
-        // Match the sorted lock order of member erasure and guild purge.
         let mut locks: Vec<_> = EXPIRIES.iter().map(|expiry| expiry.table).collect();
         locks.push("moderation_idempotency");
         locks.sort_unstable();

@@ -1,14 +1,3 @@
-/**
- * Acceptance tests: fast-burn page carries build SHA and log link.
- *
- * Offline pin of docs/error-budget-alerts.md fast burn (12x over the 15 min
- * long window confirmed by the 2 min short window) with synthetic REST
- * window data. The rule, its window history, and its runbook section do not
- * exist yet, so these tests are red until the fast-burn page lands. The
- * builder must not edit this file: add the `error_budget_fast_burn` rule
- * (page, not ticket), the minimal Worker window history, the runbook anchor,
- * and the evidence-catalog entry, and keep these fixtures green unmodified.
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -31,7 +20,6 @@ function body(extra: string[]): string {
   return ["# HELP x y", "# TYPE x gauge", ...extra, ""].join("\n");
 }
 
-/** Cumulative REST counters: total eligible plus 5xx errors. */
 function restLines(total: number, errors5xx: number): string[] {
   return [
     `two_bot_rest_requests_total{route="other",result="2xx"} ${total - errors5xx}`,
@@ -71,17 +59,12 @@ test("error-budget fast-burn packet carries a stable evidence filename", () => {
 });
 
 test("forced fast burn pages with synthetic window data", () => {
-  // 10,000 eligible events/hour: ~2,500 per 15 min, ~333 per 2 min. A forced
-  // 12x burn holds 30 errors per 15 min and 4 per 2 min across the windows.
-  // Feed 60 s scrapes for 20 min; the last 15 min carry the burn.
   let state = EMPTY_STATE;
   let total = 100_000;
   let errors = 1_000;
   let t = NOW - 20 * 60;
   state = evaluateMetrics(parseExposition(body(restLines(total, errors))), state, t).state;
   for (let minute = 1; minute <= 20; minute += 1) {
-    // ~167 eligible events/min (~10k/hour); the last 15 min add 2 errors/min
-    // (30 per 15 min = 12x) while the first 5 min stay near 1x.
     const burning = minute > 5;
     total += 167;
     errors += burning ? 2 : 0;
@@ -100,7 +83,6 @@ test("forced fast burn pages with synthetic window data", () => {
 });
 
 test("healthy burn stays silent", () => {
-  // A fifth of budget (~0.2x): 1,000 eligible events with a single error.
   let state = EMPTY_STATE;
   let total = 50_000;
   let errors = 500;

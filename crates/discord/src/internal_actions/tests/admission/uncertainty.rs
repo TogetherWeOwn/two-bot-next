@@ -15,7 +15,6 @@ async fn assert_unknown_fences_restart(db: &TestDatabase, mock: &MockDiscord) {
     let gate = Arc::new(PgSendAdmission::new(second.clone(), &token()).unwrap());
     let restarted =
         ActionExecutor::with_admission(token(), Some(mock.origin.clone()), gate.clone()).unwrap();
-    // A new sticky nonce/claim and a fresh transport cannot authorize replay.
     assert!(matches!(
         restarted
             .post_message(CHANNEL, "replacement", Some(2))
@@ -189,7 +188,6 @@ async fn admission_caller_authorization_cannot_bypass_another_tokens_held_lane()
         "caller-supplied authorization is forbidden"
     );
     assert_eq!(mock.count(), 0);
-    // Rejection preceded admission as well as I/O; B remains occupied.
     gate_a.admit().await.unwrap().complete(None).await.unwrap();
     assert!(matches!(gate_b.admit().await, Err(AdmissionError::Blocked)));
     let action =
@@ -203,6 +201,6 @@ async fn admission_caller_authorization_cannot_bypass_another_tokens_held_lane()
         Some(format!("Bot {token_a}").as_str())
     );
     assert_eq!(mock.count(), 1);
-    drop(held_b); // no release on drop, even for an intentionally held fixture.
+    drop(held_b);
     db.close().await.unwrap();
 }

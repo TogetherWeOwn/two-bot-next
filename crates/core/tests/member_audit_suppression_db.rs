@@ -30,8 +30,6 @@ async fn postgres_completion_loss_suppresses_redundant_in_progress_audit() {
     let accepted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM moderation_audit WHERE request_id = 'suppression-probe' AND outcome = 'kicked'")
         .fetch_one(&pool).await.expect("accepted kick audited before failing completion");
     assert_eq!(accepted, 1);
-    // Accepted-effect precedence: the suppressed `in_progress` write must not
-    // leave a redundant row. Reverting the NOT EXISTS guard turns this red.
     let redundant: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM moderation_audit WHERE request_id = 'suppression-probe:in_progress'",
     )
@@ -43,8 +41,6 @@ async fn postgres_completion_loss_suppresses_redundant_in_progress_audit() {
     cleanup(admin, pool, schema).await;
 }
 
-// No DATABASE_URL or inherited credentials: tests accept only the approved
-// agent container or the ephemeral Postgres service in GitHub Actions.
 async fn database_schema() -> (PgPool, PgPool, String) {
     let host = match std::env::var("MEMBER_TESTDB").as_deref() {
         Ok("agent-testdb") => "agent-testdb",
@@ -67,7 +63,6 @@ async fn database_schema() -> (PgPool, PgPool, String) {
         "member_audit_suppression_test_{:032x}",
         rand::random::<u128>()
     );
-    // Identifier is a fixed prefix + generated hexadecimal, never user input.
     QueryBuilder::<Postgres>::new("CREATE SCHEMA ")
         .push(&schema)
         .build()
@@ -114,7 +109,6 @@ async fn database() -> (PgPool, PgPool, String) {
 
 async fn cleanup(admin: PgPool, pool: PgPool, schema: String) {
     pool.close().await;
-    // Only this test's generated scratch schema is removed.
     QueryBuilder::<Postgres>::new("DROP SCHEMA ")
         .push(&schema)
         .push(" CASCADE")

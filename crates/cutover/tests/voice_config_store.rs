@@ -156,7 +156,6 @@ async fn voice_config_store_snapshot_apply_and_rollback() -> TestResult {
         .acquire_timeout(Duration::from_secs(5))
         .connect_with(options)
         .await?;
-    // Only locally generated ASCII letters/digits/underscores become identifiers.
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let schema = format!("voice_config_test_{}_{}", std::process::id(), nonce);
     QueryBuilder::<Postgres>::new("CREATE SCHEMA ")
@@ -206,7 +205,6 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
     let rooms = PgRoomStore::new(pool.clone());
     let (config, inventory) = fixture();
 
-    // A guild that was never configured exports its defaults and no rows.
     let fresh = store.snapshot(GUILD).await?;
     assert!(fresh.creators.is_empty() && fresh.templates.is_empty());
     assert!(fresh.aliases.is_empty() && fresh.lists.is_empty() && fresh.logging.is_none());
@@ -214,7 +212,6 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
     assert_eq!(fresh.guild_id, GUILD_ID);
     assert_eq!(config_rows(pool, GUILD_ID).await?, 0);
 
-    // Live rooms and companions exist before any apply and must never change.
     let room = VoiceRoom {
         guild_id: GUILD,
         channel_id: 500,
@@ -238,15 +235,10 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
     assert!(rooms.add_room(&room).await?);
     assert!(rooms.add_companion(&companion).await?);
 
-    // apply -> snapshot is the identity on a fully populated guild.
-    // Compare-and-swap: `expected` is the snapshot the write was planned
-    // from, compared inside the locked transaction.
     store.apply(GUILD, &config, &fresh).await?;
     let stored = store.snapshot(GUILD).await?;
     assert_eq!(stored, config);
 
-    // snapshot -> export -> import -> apply -> snapshot is the identity, and
-    // the exported document is byte-identical on the second pass.
     let exported = export_configuration(&stored, &inventory)?;
     let imported = import_configuration(&exported, &inventory)?;
     assert_eq!(imported, stored);
@@ -255,10 +247,6 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
     assert_eq!(again, stored);
     assert_eq!(export_configuration(&again, &inventory)?, exported);
 
-    // The imported gates are the ones the runtime enforces: the gates read
-    // `PgRoomStore::access_controls`, the store adapter behind
-    // `RoomPersistence::access_controls`. The fixture imports creation on
-    // and a guild-wide command role of 201 alongside its restrictions.
     let gated = rooms.access_controls(GUILD).await?;
     assert!(gated.room_creation_enabled);
     assert_eq!(gated.required_role, Some(201));
@@ -294,8 +282,6 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
         role_required
     );
 
-    // An import that turns creation off and names a different command role
-    // lands in the same store: creation stops and the new role gates.
     let mut shut = config.clone();
     shut.guild_id = "47".to_owned();
     shut.settings.creation_enabled = false;
@@ -315,8 +301,6 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
         AccessDecision::Allow
     );
 
-    // `/access` writes the same store: its creation switch, guild-wide role
-    // and restriction all export, and an import round trip keeps them.
     let mut controls = gated.clone();
     controls.required_role = Some(2010);
     controls.room_creation_enabled = false;
@@ -346,21 +330,14 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
         .command_roles
         .insert("unlimit".to_owned(), vec![201, 2010]);
     assert_eq!(rooms.access_controls(GUILD).await?, sorted);
-    // An `/access` save from a read taken before that import refuses
-    // instead of reverting it: same advisory lock, compare-and-swap.
     assert!(matches!(
         rooms.save_access_controls(GUILD, &controls, &gated).await,
         Err(sqlx::Error::RowNotFound)
     ));
     assert_eq!(rooms.access_controls(GUILD).await?, sorted);
-    // Restore the fixture's restrictions (and the default switches).
     rooms.save_access_controls(GUILD, &sorted, &gated).await?;
     assert_eq!(store.snapshot(GUILD).await?, stored);
 
-    // 0469 backfill: a legacy-only restriction moves into the gate's store,
-    // an enforced one keeps its roles, a name the gate refuses is dropped
-    // (else the whole guild's row would fail to decode), and the legacy
-    // tables keep every row for the previous binary (expand/contract).
     sqlx::query(
         "INSERT INTO voice_command_roles (guild_id, command) VALUES
            ('44','kick'), ('44','limit'), ('44','retired'), ('45','transfer'),
@@ -409,11 +386,6 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
         10
     );
 
-    // 0470 backfill: an imported-only switch and role move into the gates'
-    // store; where both stores disagree the enforced value wins (creation
-    // off beats on, an enforced role beats the imported one), so nothing
-    // enforced today gets looser. The `voice_guild_settings` mirror is
-    // synced to the merged values for the previous binary's `/export`.
     sqlx::query(
         "INSERT INTO voice_guild_settings
            (guild_id, creation_enabled, unique_names, no_game_label,
@@ -473,14 +445,12 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
         "the backfill invents no settings row"
     );
 
-    // Another guild is independent of this one.
     let mut neighbour = config.clone();
     neighbour.guild_id = "42".to_owned();
     let neighbour_expected = store.snapshot(42).await?;
     store.apply(42, &neighbour, &neighbour_expected).await?;
     assert_eq!(store.snapshot(42).await?, neighbour);
 
-    // apply replaces changed rows and removes sections the document lacks.
     let smaller = alternate(&config);
     let smaller_expected = store.snapshot(GUILD).await?;
     store.apply(GUILD, &smaller, &smaller_expected).await?;
@@ -503,7 +473,6 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
         0,
         "removed logging section leaves no row"
     );
-    // Configuration never touches live rooms or companions.
     assert_eq!(rooms.room_for(GUILD, 500).await?, Some(room.clone()));
     assert_eq!(
         rooms.companion_for(GUILD, 500).await?,
@@ -511,18 +480,10 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
     );
     assert_eq!(rooms.rooms_in_guild(GUILD).await?, vec![room.clone()]);
 
-    // A failing row rolls back every section. Each rejected document differs
-    // from the stored one in every section; the failure lands in a different
-    // section each time (creators, templates, aliases, lists, logging,
-    // settings). The templates/aliases/lists rows fail after the creators
-    // section is already written, so they prove a late-section failure still
-    // rolls back the whole apply.
     let restore_expected = store.snapshot(GUILD).await?;
     store.apply(GUILD, &config, &restore_expected).await?;
     let before = store.snapshot(GUILD).await?;
     assert_eq!(before, config);
-    // The fixture restricts a command, and that restriction lives only in the
-    // gate's store: apply writes nothing to the retired legacy tables (#1934).
     assert!(
         !config.settings.command_roles.is_empty(),
         "fixture restricts a command"
@@ -530,12 +491,10 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
     assert_eq!(legacy_rows(pool, GUILD_ID).await?, Vec::new());
     let rows_before = config_rows(pool, GUILD_ID).await?;
     let mut bad_creator = alternate(&config);
-    bad_creator.creators[0].first_number = 0; // CHECK first_room_number >= 1
+    bad_creator.creators[0].first_number = 0;
     let mut bad_limit = alternate(&config);
-    bad_limit.creators[0].default_limit = 100; // CHECK default_limit 0..=99
+    bad_limit.creators[0].default_limit = 100;
 
-    // Duplicate (guild_id, channel_id): the second INSERT violates the primary
-    // key after the creators section and the first template row are written.
     let mut bad_template = alternate(&config);
     bad_template.templates = vec![
         ChannelTemplates {
@@ -549,10 +508,8 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
             status_template: None,
         },
     ];
-    // CHECK char_length(btrim(alias)) >= 1 on voice_game_aliases.
     let mut bad_alias = alternate(&config);
     bad_alias.aliases[0].alias = "   ".to_owned();
-    // CHECK char_length(btrim(choice)) >= 1 on voice_random_list_choices.
     let mut bad_list = alternate(&config);
     bad_list.lists[0].choices.push("  ".to_owned());
     let mut bad_logging = alternate(&config);
@@ -563,10 +520,7 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
         .expect("logging")
         .mention_member_ids = vec!["0301".to_owned()];
     let mut bad_settings = alternate(&config);
-    bad_settings.settings.time_zone = "  ".to_owned(); // CHECK non-blank
-                                                       // The store refuses what the gate cannot read, even from a caller that
-                                                       // skipped the planner: an unknown command, or one command twice (the
-                                                       // JSON map would keep only the later entry).
+    bad_settings.settings.time_zone = "  ".to_owned();
     let mut bad_command = alternate(&config);
     bad_command.settings.command_roles = vec![CommandRoles {
         command: "retired".to_owned(),
@@ -613,9 +567,6 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
     }
     assert_eq!(rooms.room_for(GUILD, 500).await?, Some(room));
 
-    // The codec cannot say "inherit the live creator's limit" (stored NULL,
-    // snapshot 0): applying a snapshot back keeps the NULL, and the V9b
-    // per-creator columns the configuration does not carry survive.
     let mut creator = CreatorChannel::new(77, 7);
     creator.default_limit = None;
     creator.text_channels = true;
@@ -626,9 +577,6 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
     assert_eq!(snapshot.creators.len(), 1);
     assert_eq!(snapshot.creators[0].default_limit, 0);
     store.apply(77, &snapshot, &snapshot).await?;
-    // A stale expected snapshot is a compare-and-swap conflict and leaves
-    // the stored configuration intact: move current forward, then retry the
-    // old write with the old expected.
     let mut concurrent = snapshot.clone();
     concurrent.settings.time_zone = "America/New_York".to_owned();
     store.apply(77, &concurrent, &snapshot).await?;
@@ -652,7 +600,6 @@ async fn voice_config_per_creator_limit_inherit_edges() -> TestResult {
         .acquire_timeout(Duration::from_secs(5))
         .connect_with(options)
         .await?;
-    // Only locally generated ASCII letters/digits/underscores become identifiers.
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let schema = format!("voice_config_inherit_{}_{}", std::process::id(), nonce);
     QueryBuilder::<Postgres>::new("CREATE SCHEMA ")
@@ -702,7 +649,6 @@ async fn verify_inherit_edges(pool: &PgPool, schema: &str) -> TestResult {
     let store = PgVoiceConfigStore::new(pool.clone());
     let rooms = PgRoomStore::new(pool.clone());
 
-    // Three live creators: inherit (NULL), explicit unlimited (0), cap (4).
     let mut inherit = CreatorChannel::new(78, 7);
     inherit.name_template = "Inherit @@owner@@ ##".to_owned();
     inherit.text_channels = true;
@@ -726,7 +672,6 @@ async fn verify_inherit_edges(pool: &PgPool, schema: &str) -> TestResult {
     assert_eq!(raw_default_limit(pool, "78", "8").await?, Some(Some(0)));
     assert_eq!(raw_default_limit(pool, "78", "9").await?, Some(Some(4)));
 
-    // The snapshot cannot tell inherit from unlimited: both report 0.
     let snapshot = store.snapshot(78).await?;
     assert_eq!(snapshot.creators.len(), 3);
     assert_eq!(snapshot.creators[0].channel_id, "7");
@@ -736,16 +681,12 @@ async fn verify_inherit_edges(pool: &PgPool, schema: &str) -> TestResult {
     assert_eq!(snapshot.creators[1].default_limit, 0);
     assert_eq!(snapshot.creators[2].default_limit, 4);
 
-    // A plain round trip keeps the NULL: inherit never becomes unlimited.
     store.apply(78, &snapshot, &snapshot).await?;
     assert_eq!(raw_default_limit(pool, "78", "7").await?, Some(None));
     assert_eq!(raw_default_limit(pool, "78", "8").await?, Some(Some(0)));
     assert_eq!(raw_default_limit(pool, "78", "9").await?, Some(Some(4)));
     assert_eq!(rooms.creator_for(78, 7).await?, Some(inherit.clone()));
 
-    // Editing a creator's other settings through the configuration never flips
-    // inherit to unlimited, and the V9b columns the configuration does not
-    // carry survive the upsert.
     let mut edited = snapshot.clone();
     let first = &mut edited.creators[0];
     first.name_template = "Renamed @@owner@@ ##".to_owned();
@@ -769,26 +710,20 @@ async fn verify_inherit_edges(pool: &PgPool, schema: &str) -> TestResult {
     assert_eq!(live.text_viewer_role_id, Some(9));
     assert!(!live.text_channels);
 
-    // An explicit limit over an inherit row clears the inherit ...
     let mut recapped = stored.clone();
     recapped.creators[0].default_limit = 4;
     store.apply(78, &recapped, &stored).await?;
     assert_eq!(raw_default_limit(pool, "78", "7").await?, Some(Some(4)));
-    // ... and an explicit 0 over a cap stores unlimited, never NULL.
     let mut cleared = store.snapshot(78).await?;
     let cleared_expected = cleared.clone();
     cleared.creators[0].default_limit = 0;
     store.apply(78, &cleared, &cleared_expected).await?;
     assert_eq!(raw_default_limit(pool, "78", "7").await?, Some(Some(0)));
-    // The second snapshot/apply cycle is stable once the row is explicit.
     let stable = store.snapshot(78).await?;
     store.apply(78, &stable, &stable).await?;
     assert_eq!(raw_default_limit(pool, "78", "7").await?, Some(Some(0)));
     assert_eq!(store.snapshot(78).await?, stable);
 
-    // Fresh rows inserted through the configuration are explicit: a 0 limit on
-    // a guild that never had the creator stores 0, not NULL, and the 99
-    // boundary round-trips alongside per-creator privacy/position/numbering.
     let mut fresh = store.snapshot(79).await?;
     let fresh_expected = fresh.clone();
     assert!(fresh.creators.is_empty());
@@ -821,8 +756,6 @@ async fn verify_inherit_edges(pool: &PgPool, schema: &str) -> TestResult {
     assert_eq!(raw_default_limit(pool, "79", "82").await?, Some(Some(99)));
     assert_eq!(store.snapshot(79).await?, fresh);
 
-    // snapshot -> export -> import -> apply is the identity for the fresh guild
-    // too, pinning per-creator separation through the wire format.
     let inventory = GuildInventory {
         guild_id: "79".to_owned(),
         channels: [("81", ChannelKind::Voice), ("82", ChannelKind::Voice)]

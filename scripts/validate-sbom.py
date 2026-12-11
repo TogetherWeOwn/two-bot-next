@@ -16,9 +16,6 @@ BAD_CONST = "SBOM JSON carries a non-finite number"
 TOO_DEEP = "SBOM components exceed the nesting bound"
 LOCK_TOO_DEEP = "SBOM lockfile exceeds the nesting bound"
 MISSING_FILE = "SBOM input file is missing or unreadable"
-# Real intake is ~17 KiB BOM / ~66 KiB lockfile / <100 B provenance; the
-# 8 MiB JSON / 1 MiB text fixtures must refuse, and the <64 KiB nesting
-# probe must reach the depth bound instead of the byte cap.
 JSON_CAP = 1 << 20
 TEXT_CAP = 1 << 20
 MAX_DEPTH = 100

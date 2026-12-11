@@ -1,5 +1,5 @@
 // Node 24; input directory contains service.ts and discord.ts from d5d11793.
-// Run under en-US locale; stdout is leveling_legacy.json. See docs/leveling-port.md.
+// Run under en-US locale; stdout is leveling_legacy.json.
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';

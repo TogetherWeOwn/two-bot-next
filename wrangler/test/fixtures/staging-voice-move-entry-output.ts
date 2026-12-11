@@ -8,8 +8,6 @@ import { mockVoiceMoveWindow } from "./staging-voice-move.ts";
 const scenario = process.argv[2];
 const run = process.argv[3];
 const restart = scenario === "restart-failed" || scenario === "restart-ready";
-// The earlier row is still admissible on failure. On success it has aged
-// out, so only the newly observed readiness can admit the control.
 const { args, calls, signed } = mockVoiceMoveWindow(scenario === "restart-ready" ? 61_000 : 1000,
   restart ? { runId: run, deploymentId: `synthetic-deployment-${run}` } : undefined);
 const { caller, evidence, fixture, lease, now, ready } = args;
@@ -22,8 +20,6 @@ const runIdentity = { GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: String(runAttemp
 let outputs = { expires_at: String(expiresAt), deployment_id: deploymentId, sha };
 
 if (restart) {
-  // Keep the earlier same-window ready receipt. The real begin command appends
-  // the restart outcome to that file, as on a runner with prior evidence.
   const failed = scenario === "restart-failed";
   const syntheticToken = "synthetic".repeat(4);
   const transport = `
@@ -159,6 +155,4 @@ assert.deepEqual(reads, reachesCleanup ? ["session", "channels"] : []);
 assert.equal(signed.length, reachesCleanup ? 3 : 0);
 assert.deepEqual(calls, reachesCleanup ? ["assert", "assert", "assert", "status", "release", "status"] : []);
 
-// Export only the entry's return value to the parent. Any other writes to
-// stdout, stderr or the GitHub files belong to the code under test.
 process.stdout.write(`${verdict}\n`);

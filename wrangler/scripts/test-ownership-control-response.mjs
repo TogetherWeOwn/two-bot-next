@@ -22,7 +22,6 @@ for (const patch of [
   });
 }
 
-// Omit oldEpoch so its independent checks cannot mask an invalid epoch.
 for (const epoch of [0, -1, 80.5, Number.MAX_SAFE_INTEGER + 1]) {
   test(`rejects supplied epoch ${epoch} on an abbreviated owner`, () => {
     assert.equal(parseOwnershipResponse(state({ owner: { ...owner, epoch } })), null);
@@ -46,7 +45,6 @@ test('abbreviated records and supplied valid audit fields survive without synthe
   assert.deepEqual(parseOwnershipResponse(state()), state());
   const audit = { ...owner, oldEpoch: 1, oldDeploymentId: null, actor: 'github-actions:1:abc', timestamp: '2026-10-19T00:00:00.000Z' };
   assert.deepEqual(parseOwnershipResponse(state({ owner: audit })), state({ owner: audit }));
-  // A pending takeover is fenced while still naming its intended deployment.
   assert.deepEqual(parseOwnershipResponse(state({ owner: { ...audit, phase: 'fenced' } })),
     state({ owner: { ...audit, phase: 'fenced' } }));
 });
@@ -61,8 +59,6 @@ for (const script of ['ownership-control.mjs', 'production-ownership-control.mjs
     OWNERSHIP_ACTOR: 'github-actions:1:abc',
   };
   const invoke = (body, args = ['status']) => {
-    // The preload is a fixed string: the probe body travels via environment,
-    // never interpolated into constructed code.
     const preload = 'globalThis.fetch = async () => new Response(process.env.OWNERSHIP_PROBE_BODY, {status: 200});';
     // execFile timeout kills a hung child; the node:test timeout alone only
     // marks the test failed while open pipes keep the runner alive.
@@ -86,10 +82,6 @@ for (const script of ['ownership-control.mjs', 'production-ownership-control.mjs
   });
 
   test(`${script}: malformed JSON never prints parser details`, { timeout: 30_000 }, async () => {
-    // Production `status` retries an unparseable answer through its ~330 s
-    // propagation budget by design, which would stall CI here. Probe the same
-    // real-CLI print path via `takeover` instead: its 5xx-only retry refuses a
-    // failed GET at once, so the fixed-vocabulary refusal is asserted fast.
     const args = script === 'production-ownership-control.mjs' ? ['takeover'] : ['status'];
     await assert.rejects(invoke(`{"debug":"${LEAK}"`, args), (error) => {
       assert.equal(error.code, 1);

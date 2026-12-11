@@ -16,7 +16,6 @@ const pair = (verdict: number | string, other: number | string = 0) => [verdictL
 const ev = (lines: string[], state: MetricsAlertState = EMPTY_STATE) =>
   evaluateMetrics(parseExposition(lines.join("\n")), state, NOW);
 
-/** Drive baseline + three rises so the rule is firing; returns that state. */
 function firingState(): MetricsAlertState {
   let state = ev(pair(20)).state;
   for (const count of [21, 22, 23]) state = ev(pair(count), state).state;
@@ -25,9 +24,6 @@ function firingState(): MetricsAlertState {
 }
 
 test("failed scrapes reset the verdict baseline and streak but preserve a firing ticket", () => {
-  // Production path: a rejected or timed-out scrape stores
-  // interruptPrefixVerdictRefusals(previous). Baseline, two rises, a failed
-  // scrape, then one rise must not fire: the rises were not consecutive.
   let partial = ev(pair(20)).state;
   partial = ev(pair(21), partial).state;
   partial = ev(pair(22), partial).state;
@@ -44,7 +40,6 @@ test("failed scrapes reset the verdict baseline and streak but preserve a firing
   assert.deepEqual(fresh.firing, [], "pre-gap rises do not carry across the gap");
   assert.deepEqual(ev(pair(26), fresh).firing, [RULE_ID]);
 
-  // A firing ticket survives the failed scrape: the gap is not recovery.
   const before = firingState();
   const held = interruptPrefixVerdictRefusals(before);
   assert.deepEqual(held.firing, [RULE_ID], "a failed scrape is not recovery evidence");

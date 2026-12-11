@@ -302,8 +302,6 @@ pub enum CheckinError {
     MissingManageEvents,
     #[error("event occurrence must not be empty.")]
     EmptyOccurrence,
-    // Literal bound (matches the `ReasonError::TooLong` precedent): the
-    // boundary test below pins it against `OCCURRENCE_ID_MAX_CHARS`.
     #[error("\"event occurrence\" is longer than 128 characters")]
     OccurrenceTooLong,
     /// Free text with no live-event anchor: no Discord or guild authority can
@@ -650,8 +648,6 @@ mod tests {
             validate_event_id(&"9".repeat(21)),
             Err(RsvpError::InvalidEventId)
         );
-        // 17-digit lower bound passes; the 20-digit shape passes only when it
-        // fits a nonzero u64 (all-zero and overflowing shapes refuse).
         assert!(validate_event_id(&"1".repeat(17)).is_ok());
         assert_eq!(
             validate_event_id(&"9".repeat(20)),
@@ -680,7 +676,6 @@ mod tests {
             normalize_event_link(&format!("<{link}>"), GUILD),
             Some(EVENT.to_owned())
         );
-        // Non-links fall through to the numeric / ID:label parsers.
         assert_eq!(normalize_event_link(EVENT, GUILD), None);
         assert_eq!(
             normalize_event_link(&format!("{EVENT}:weekly"), GUILD),
@@ -734,13 +729,11 @@ mod tests {
     #[test]
     fn checkin_gate_requires_manage_events() {
         assert!(require_manage_events(PERM_MANAGE_EVENTS).is_ok());
-        // Combined with unrelated bits the gate still passes.
         assert!(require_manage_events(PERM_MANAGE_EVENTS | 0x20).is_ok());
         assert_eq!(
             require_manage_events(0),
             Err(CheckinError::MissingManageEvents)
         );
-        // Moderation bits alone do not open check-in.
         assert_eq!(
             require_manage_events(4),
             Err(CheckinError::MissingManageEvents)
@@ -749,7 +742,6 @@ mod tests {
 
     #[test]
     fn attendance_occurrence_binds_every_format_to_a_live_event_anchor() {
-        // Bare snowflake: the event itself is the occurrence.
         assert_eq!(
             parse_attendance_occurrence(EVENT),
             Ok(AttendanceOccurrence {
@@ -757,7 +749,6 @@ mod tests {
                 canonical_id: EVENT.to_owned(),
             })
         );
-        // Anchored free text keeps the full label as the recorded id.
         assert_eq!(
             parse_attendance_occurrence(&format!("{EVENT}:2026-09-30")),
             Ok(AttendanceOccurrence {
@@ -765,7 +756,6 @@ mod tests {
                 canonical_id: format!("{EVENT}:2026-09-30"),
             })
         );
-        // Anchor and label trim so one occurrence has one stable id.
         assert_eq!(
             parse_attendance_occurrence(&format!("  {EVENT} : 2026-09-30  ")),
             Ok(AttendanceOccurrence {
@@ -773,7 +763,6 @@ mod tests {
                 canonical_id: format!("{EVENT}:2026-09-30"),
             })
         );
-        // Labels may contain further colons; the first one separates.
         assert_eq!(
             parse_attendance_occurrence(&format!("{EVENT}:week:3")),
             Ok(AttendanceOccurrence {
@@ -781,8 +770,6 @@ mod tests {
                 canonical_id: format!("{EVENT}:week:3"),
             })
         );
-        // Bare slugs name no anchorable event, so no live authority could vouch
-        // for them: refused without removing the free-text format.
         let overlong_snowflake = "9".repeat(21);
         for bare in [
             "weekly-standup-2026-10-03",
@@ -798,7 +785,6 @@ mod tests {
                 "{bare} names no anchor"
             );
         }
-        // Empty anchor or empty label refuses.
         for malformed in [
             ":label".to_owned(),
             format!("{EVENT}:"),
@@ -812,7 +798,6 @@ mod tests {
                 "{malformed} is not anchored"
             );
         }
-        // The refusal names the accepted shape without echoing the input.
         let err = parse_attendance_occurrence("weekly-standup-2026-10-03")
             .expect_err("bare slug refuses");
         let text = err.to_string();
@@ -821,8 +806,6 @@ mod tests {
             "refusal echoes nothing: {text}"
         );
         assert!(text.contains(":label"), "refusal guides hosts: {text}");
-        // Canonical ids never exceed the validated input length, so the
-        // advertised bound still governs the recorded reply.
         let canonical = parse_attendance_occurrence(&format!("  {EVENT} : x  "))
             .expect("parses")
             .canonical_id;
@@ -834,7 +817,6 @@ mod tests {
         let human = checkin_classification(false);
         assert_eq!(human.classification, "eligible_human");
         assert_eq!(human.matched_rule, "no_exclusion_matched");
-        // Bots are recorded, never refused, with the bot classification.
         let bot = checkin_classification(true);
         assert_eq!(bot.classification, "bot");
         assert_eq!(bot.matched_rule, "discord_bot");

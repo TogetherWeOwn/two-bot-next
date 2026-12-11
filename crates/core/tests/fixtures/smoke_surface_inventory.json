@@ -33,7 +33,7 @@
         }
       ],
       "smoke": "covered",
-      "expected_response": "docs/smoke-expected-responses.md Expected-response table, `/rank` happy-path shape; docs/smoke-run-record.md row 1",
+      "expected_response": "`/rank` happy-path shape (smoke row 1)",
       "deferral_reason": null
     },
     {
@@ -59,7 +59,7 @@
         }
       ],
       "smoke": "covered",
-      "expected_response": "docs/smoke-expected-responses.md Expected-response table, `/leaderboard` happy-path shape; docs/smoke-run-record.md row 2",
+      "expected_response": "`/leaderboard` happy-path shape (smoke row 2)",
       "deferral_reason": null
     },
     {
@@ -1126,7 +1126,7 @@
         }
       ],
       "smoke": "covered",
-      "expected_response": "docs/smoke-expected-responses.md Expected-response table, `/rsvp` happy-path echo; docs/smoke-run-record.md row 3",
+      "expected_response": "`/rsvp` happy-path echo (smoke row 3)",
       "deferral_reason": null
     },
     {
@@ -1202,7 +1202,7 @@
         }
       ],
       "smoke": "covered",
-      "expected_response": "docs/smoke-expected-responses.md Expected-response table, `/lfg` creation + signup/leave shapes; docs/smoke-run-record.md row 4",
+      "expected_response": "`/lfg` creation + signup/leave shapes (smoke row 4)",
       "deferral_reason": null
     },
     {
@@ -1433,7 +1433,7 @@
         }
       ],
       "smoke": "covered",
-      "expected_response": "docs/smoke-expected-responses.md Expected-response table, `/ban` routing + refusal copy; docs/smoke-run-record.md row 5",
+      "expected_response": "`/ban` routing + refusal copy (smoke row 5)",
       "deferral_reason": null
     },
     {

@@ -82,8 +82,6 @@ fn legacy_copy(source: &str, target: &str, tls: Option<&str>) -> Command {
         .env_clear()
         .arg(format!("--source-url={source}"))
         .arg(format!("--target-url={target}"))
-        // Reach connection construction: `--apply` plus the live-target
-        // opt-in, so only the TLS policy can refuse these fixture URLs.
         .args(["--apply", "--allow-live-target"]);
     if let Some(tls) = tls {
         command.env("TWO_DATABASE_TLS", tls);
@@ -171,6 +169,41 @@ fn required_policy_refuses_loopback_plaintext_before_any_socket(binary: &str) {
 #[test]
 fn legacy_copy_required_policy_refuses_loopback_plaintext_before_any_socket() {
     required_policy_refuses_loopback_plaintext_before_any_socket("legacy_copy");
+}
+
+#[test]
+fn legacy_verify_refuses_inherited_pg_settings_before_any_socket() {
+    let spy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = spy.local_addr().unwrap().port();
+    let source = spy_url(port, "fixture-source", "disable");
+    let target = spy_url(port, "fixture-target", "disable");
+    for key in ["PGHOST", "PGPASSWORD", "PGSSLMODE"] {
+        let label = format!("verify inherited {key}");
+        let mut command = legacy_verify(&source, &target, Some("local-only"));
+        command.env(key, "fixture-inherited");
+        let output = run_bounded(&mut command, &label);
+        assert_tls_refusal(
+            &output,
+            "inherited PG connection settings are forbidden",
+            &label,
+        );
+        assert_no_dial(&spy, &label);
+    }
+}
+
+#[test]
+fn legacy_verify_refuses_a_bad_target_before_dialing_the_source() {
+    let spy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = spy.local_addr().unwrap().port();
+    let source = spy_url(port, "fixture-source", "disable");
+    let target = "postgres://fixture-user:fixture-secret@ep-fixture-host.us-east-2.aws.neon.tech/fixture-db?sslmode=require";
+    let label = "verify remote target before source dial";
+    let output = run_bounded(
+        &mut legacy_verify(&source, target, Some("local-only")),
+        label,
+    );
+    assert_tls_refusal(&output, REMOTE_REFUSED, label);
+    assert_no_dial(&spy, label);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,8 +296,6 @@ fn applies_url_sslmode_to_the_socket(binary: &str) {
             "legacy_copy" => legacy_copy(&source, &target, Some("local-only")),
             _ => legacy_verify(&source, &target, Some("local-only")),
         };
-        // The spy is not a Postgres server, so the run must fail — but only
-        // after speaking (or not speaking) TLS negotiation first.
         let output = run_bounded(&mut command, &label);
         let seen = spy.finish();
         assert!(
@@ -292,14 +323,6 @@ fn applies_url_sslmode_to_the_socket(binary: &str) {
 fn legacy_copy_applies_url_sslmode_to_the_socket() {
     applies_url_sslmode_to_the_socket("legacy_copy");
 }
-
-// ---------------------------------------------------------------------------
-// Disposable-Postgres acceptance (ignored): the same endpoints that verify
-// green under an explicit `local-only` opt-in must refuse under the default
-// policy, and a remote URL must refuse in each position. Scratch-database
-// handling mirrors `legacy_verify_db.rs` exactly: only the fixed test
-// endpoint behind `TWO_TEST_DATABASE_URL`, never an application URL.
-// ---------------------------------------------------------------------------
 
 fn test_database_url_allowed(url: &str, github_actions: bool) -> bool {
     url == "postgres://agent_test@agent-testdb:5432/agent_test"
@@ -365,15 +388,12 @@ async fn legacy_verify_policy_gates_the_real_test_endpoints() {
     let source_db = format!("tlsfence_{}_{}_source", std::process::id(), nonce);
     let target_db = format!("tlsfence_{}_{}_target", std::process::id(), nonce);
     for database in [&source_db, &target_db] {
-        // Names contain only our constant prefix and process/time IDs.
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
             .execute(&mut admin)
             .await
             .unwrap();
     }
 
-    // Scenario runs in a spawned task so cleanup below still happens when an
-    // assertion panics (same pattern as `legacy_verify_db.rs`).
     let scenario = tokio::spawn({
         let options = options.clone();
         let host = host.to_owned();
@@ -402,15 +422,12 @@ async fn legacy_verify_policy_gates_the_real_test_endpoints() {
             let local_target = format!("postgres://agent_test@{host}:5432/{target_db}");
             let remote = "postgres://fixture-user:fixture-secret@ep-fixture-host.us-east-2.aws.neon.tech/fixture-db?sslmode=require";
 
-            // Default policy (`required`): the real local endpoints refuse.
             let output = run_bounded(
                 &mut legacy_verify(&local_source, &local_target, None),
                 "verify default policy on test endpoints",
             );
             assert_tls_refusal(&output, LOCAL_REFUSED, "verify default policy");
 
-            // Remote refuses under `local-only` in each position separately,
-            // with the other side a real, reachable test database.
             let output = run_bounded(
                 &mut legacy_verify(remote, &local_target, Some("local-only")),
                 "verify remote source position",
@@ -422,8 +439,6 @@ async fn legacy_verify_policy_gates_the_real_test_endpoints() {
             );
             assert_tls_refusal(&output, REMOTE_REFUSED, "verify remote target");
 
-            // Green path: explicit `local-only` opt-in verifies the equal
-            // fixtures successfully.
             let output = run_bounded(
                 &mut legacy_verify(&local_source, &local_target, Some("local-only")),
                 "verify local-only green path",
@@ -440,7 +455,6 @@ async fn legacy_verify_policy_gates_the_real_test_endpoints() {
     })
     .await;
 
-    // Exact two databases just created by this test, never shared app data.
     for database in [&source_db, &target_db] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE {database} WITH (FORCE)"

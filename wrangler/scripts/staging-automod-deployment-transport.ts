@@ -7,7 +7,6 @@ type Transport = Parameters<typeof runStagingAutomodPrivateJob>[3];
 type Worker = Pick<Parameters<typeof runStagingAutomodBoundJob>[3], "env" | "controlBearer">;
 type Call = Parameters<Transport>[0];
 
-// Projection of the authenticated staging-ownership-status inventory v1.
 type ServingInventory = Readonly<{
   schema_version: 1;
   observed_at: string;
@@ -42,7 +41,6 @@ function fresh(observed: number): boolean {
 function servingBinding(inventory: ServingInventory | undefined, lease: Call["issuedLease"]): Binding {
   const { schema_version, observed_at, worker, container, ownership } = inventory ?? {};
   const observed = typeof observed_at === "string" && UTC_OBSERVATION.test(observed_at) ? Date.parse(observed_at) : NaN;
-  // The lease's deploymentId is CF_VERSION_METADATA.id, not the provider's deployment record ID.
   if (schema_version !== 1 || !fresh(observed)
     || new Date(observed).toISOString().slice(0, 19) !== observed_at?.slice(0, 19)
     || worker?.version_id !== lease.deploymentId || worker.source_sha !== lease.sha
@@ -60,14 +58,6 @@ function servingBinding(inventory: ServingInventory | undefined, lease: Call["is
   return { issuedLease: lease, observed, pin };
 }
 
-/** Create one dormant transport per authenticated protected job after the job
- * scope checks. The reader authenticates the staging inventory artifact and
- * binds its workflow SHA and run ID as required by the protected readback.
- * The observation must be recent and its UTC clock must agree with this job.
- * Resolve the private caller only after Worker admission, on the exact pin.
- * Recovery uses the original route after startup reaches it, including after
- * a lost startup response. Worker ownership and cleanup checks still apply.
- */
 export function bindStagingAutomodDeploymentTransport(worker: Worker,
   readInventory: (signal: AbortSignal) => Promise<ServingInventory | undefined>,
   invoke: (pin: ServingPin, call: Call, signal: AbortSignal) => Promise<void>,

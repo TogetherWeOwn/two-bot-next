@@ -169,7 +169,6 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
         if !admitted {
             return activation(kind.funnel(false), ActivationOutcome::Bypassed);
         }
-        // Unknown never becomes acceptance: a create keeps raw capture only.
         let unavailable = activation(kind.funnel(true), ActivationOutcome::Unavailable);
         let Some(delivery) = self.enrich(delivery).await else {
             return unavailable;
@@ -194,8 +193,6 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                     ActivationOutcome::Duplicate(Some(stored)),
                 );
             }
-            // The store never preserves a dry-run decision; replay without
-            // re-inspecting so swept repeat history cannot change the verdict.
             LedgerClaim::Preserved(claim, matched) => (claim, matched),
             LedgerClaim::Acquired(claim) => {
                 let inspection = self.runtime().inspect(&delivery);
@@ -313,7 +310,6 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             .await
         {
             Ok(()) => {}
-            // No sanction without the exact deletion it accompanies.
             Err(error) if error.is_safe_pre_mutation() => {
                 let receipt = receipt(true, false, CompletionKind::SanctionRefused);
                 return self.settle(claim, plan.funnel, receipt).await;
@@ -325,7 +321,6 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
         } else {
             match plan.effects.get(1) {
                 None => CompletionKind::Deleted,
-                // The counted ledger row is the warning; Discord gets no call.
                 Some(AutomodEffect::WarnMember) => CompletionKind::Warned,
                 Some(AutomodEffect::TimeoutMember { seconds }) => {
                     let until = timeout_until_iso(*seconds);
@@ -423,7 +418,6 @@ pub struct RestAutomodFacts {
     owen_user_id: String,
     protected_role_ids: HashSet<String>,
     bot_user_id: OnceLock<String>,
-    // Shared across steps and guilds: constant memory even during an outage.
     last_read_warning: Mutex<Option<tokio::time::Instant>>,
 }
 
@@ -489,7 +483,6 @@ impl RestAutomodFacts {
                 "bot_member",
             )
             .await?;
-        // Target membership is the final read before the mutation fence.
         let member = self
             .get(
                 &format!("/guilds/{guild_id}/members/{}", subject.author_id),
@@ -523,7 +516,6 @@ impl RestAutomodFacts {
                 bot_permissions |= permissions;
             }
         }
-        // An unknown role is an incomplete snapshot, never an unprotected one.
         if !known.contains(guild_id)
             || target_roles
                 .iter()

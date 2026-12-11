@@ -1,5 +1,3 @@
-"""Offline automation-read-smoke fixtures; stdlib only, no network access."""
-
 import http.server
 import io
 import json
@@ -21,7 +19,6 @@ OTHER_GUILD = "9999999999999999999"
 STAGING_APP = "1469137636663758888"
 OTHER_APP = "1111111111111111111"
 TOKEN = "RAW_SECRET_SENTINEL_never_disclose_bot_token"
-# Both bodies fit BODY_CAP, so the decoder, not the size cap, must refuse them.
 DEEP_ARRAY = b"[" * 32768 + b"]" * 32768
 DEEP_OBJECT = b'{"":' * 13000 + b"{}" + b"}" * 13000
 
@@ -39,7 +36,6 @@ COMMANDS = [
 
 class AutomationReadSmokeTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the smoke only gets fake fetches here.
         guard = mock.patch.object(smoke.urllib.request.OpenerDirector, "open",
                                   side_effect=AssertionError("network access in a unit test"))
         guard.start()
@@ -122,7 +118,6 @@ class AutomationReadSmokeTests(unittest.TestCase):
                                  ["FAIL interactions: interactions endpoint answered 200 with invalid JSON"])
 
 class BodyCapRefusalTests(unittest.TestCase):
-    """Oversized bodies are refused before JSON parsing (M4.42)."""
 
     def setUp(self):
         guard = mock.patch.object(smoke.urllib.request.OpenerDirector, "open",
@@ -173,7 +168,6 @@ class BodyCapRefusalTests(unittest.TestCase):
         base = json.dumps({"id": STAGING_APP, "note": sentinel}).encode()
         body = base + b" " * (smoke.BODY_CAP + 1 - len(base))
         self.assertEqual(len(body), smoke.BODY_CAP + 1)
-        # Still valid JSON (trailing whitespace): the old parser would accept.
         self.assertEqual(json.loads(body)["note"], sentinel)
         routes[f"{smoke.API}/users/@me"] = (200, body)
         code, out = self.run_main(routes)
@@ -183,7 +177,6 @@ class BodyCapRefusalTests(unittest.TestCase):
         self.assertNotIn("SENTINEL_BODY", out)
 
 class _Loopback:
-    """Isolated 127.0.0.1 server that records every request it receives."""
 
     def __init__(self, handler_for):
         self.hits = []
@@ -212,7 +205,6 @@ class _Loopback:
         self.server.server_close()
 
 class RedirectTransportTests(unittest.TestCase):
-    """Real opener and handlers against loopback: no redirect is ever followed."""
 
     def setUp(self):
         env = mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"})

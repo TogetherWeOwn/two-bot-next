@@ -276,8 +276,6 @@ pub async fn increase_lfg_seats(
         .bind(i32::from(seats))
         .execute(&mut *tx)
         .await?;
-    // An audit collision is not evidence for this mutation. Roll back instead
-    // of committing a capacity change without its own truthful result.
     if !crate::rsvp_store::insert_audit_row(&mut *tx, audit).await? {
         return Err(sqlx::Error::Protocol(
             "LFG seat audit identity conflict".into(),
@@ -366,7 +364,6 @@ pub async fn get_lfg(
             created_at,
             closed_at,
         )| {
-            // Legacy treats any non-'open' status as closed (`!== 'open'`).
             let status = LfgStatus::from_stored(&status).unwrap_or(LfgStatus::Closed);
             Ok(LfgPost {
                 id,
@@ -529,7 +526,6 @@ pub async fn signup_lfg(
         tx.commit().await?;
         return Ok(SignupOutcome::Missing);
     };
-    // Legacy `!== 'open'`: unknown stored statuses read as closed.
     let status = LfgStatus::from_stored(&status).unwrap_or(LfgStatus::Closed);
     let role: Option<(i32,)> =
         sqlx::query_as("SELECT slots FROM lfg_roles WHERE lfg_id = $1 AND role_key = $2")
@@ -726,8 +722,6 @@ mod tests {
         let pool = sqlx::PgPool::connect(test_database_url())
             .await
             .expect("agent-testdb reachable");
-        // Exercise the real migration files (0001 + 0002 + 0170), so a broken
-        // DDL edit fails here, not at deploy.
         sqlx::migrate!("../cutover/migrations")
             .run(&pool)
             .await
@@ -778,7 +772,6 @@ mod tests {
         let roles = test_roles(id);
         put_lfg(&pool, &post, &roles, true).await.expect("insert");
 
-        // Stamp the post-accept path: message id saves without touching roles.
         post.message_id = Some("333333333333333333".to_owned());
         put_lfg(&pool, &post, &[], false).await.expect("re-save");
         assert_eq!(
@@ -840,7 +833,6 @@ mod tests {
             .await
             .expect("signups")
             .is_empty());
-        // The freed tank slot accepts the waiter now.
         assert_eq!(
             join("tank", "u2").await.expect("signup"),
             SignupOutcome::Joined
@@ -991,7 +983,6 @@ mod tests {
             .expect("get")
             .expect("exists");
         assert_eq!(stored, post);
-        // Wrong guild sees nothing and deletes nothing.
         assert_eq!(
             get_lfg(&pool, "999999999999999999", id).await.expect("get"),
             None

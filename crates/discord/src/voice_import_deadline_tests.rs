@@ -152,14 +152,12 @@ async fn headers_then_stalled_body_hits_the_ten_second_deadline() {
             write(&mut stream, CHUNKED_200).await;
             write(&mut stream, &chunk(b"{\"partial\":")).await;
             body_open.notify_one();
-            // Hold the body open forever; the test aborts this task.
             std::future::pending::<()>().await;
         })
     };
     let api = api_for(addr);
     let task = tokio::spawn(async move { api.download_attachment(CDN_URL, 1024).await });
 
-    // Headers and a first chunk have arrived; both peers are parked.
     body_open.notified().await;
     advance_paused(Duration::from_secs(11)).await;
 
@@ -249,7 +247,6 @@ async fn transport_failure_mid_body_is_unknown_outcome() {
         let heads = heads.clone();
         tokio::spawn(async move {
             let mut stream = accept(&listener, &heads).await;
-            // Promise 100 bytes, deliver 5, then drop the socket.
             write(
                 &mut stream,
                 b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nshort",

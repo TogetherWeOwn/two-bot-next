@@ -213,8 +213,6 @@ fn row(guild: Snowflake, kind: Kind, d: Metadata, delivery: &str, at_ms: i64) ->
     let (channel, message, thread, user) = match kind {
         MessageCreate => (d.channel_id?, d.id, None, Some(d.author.as_ref()?.id)),
         MessageUpdate | MessageDelete => (d.channel_id?, Some(d.id?), None, d.author.map(|a| a.id)),
-        // Omit target message, its author and the emoji. Only the reacting
-        // member is needed to enforce analytics opt-out and erasure.
         MessageReactionAdd | MessageReactionRemove => (d.channel_id?, None, None, Some(d.user_id?)),
         ThreadCreate | ThreadUpdate | ThreadListSync => (d.id?, None, d.id, Some(d.owner_id?)),
         ThreadDelete => (d.id?, None, d.id, None),
@@ -253,8 +251,6 @@ async fn write_batches(
     writer: CaptureWriter,
 ) {
     let mut rows = Vec::with_capacity(BATCH);
-    // Prove the write path with an empty committed batch, so a quiet guild is
-    // active at startup. A failed probe loses nothing: retry until traffic.
     while writer.0.pending() && receiver.is_empty() && !receiver.is_closed() {
         let probe = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &[])).await;
         if matches!(probe, Ok(Ok(()))) {
@@ -283,7 +279,6 @@ async fn receive_batch(receiver: &mut mpsc::Receiver<Row>, rows: &mut Vec<Row>) 
         return false;
     }
 
-    // Start the deadline with the first rows. Later arrivals cannot extend it.
     let deadline = tokio::time::sleep(BATCH_LINGER);
     tokio::pin!(deadline);
     while rows.len() < BATCH {
@@ -294,7 +289,6 @@ async fn receive_batch(receiver: &mut mpsc::Receiver<Row>, rows: &mut Vec<Row>) 
             received = receiver.recv_many(rows, remaining) => received,
         };
         if received == 0 {
-            // The producer dropped its sender and the queue is drained.
             break;
         }
     }
@@ -446,7 +440,6 @@ mod tests {
                 _ => {}
             }
             let (capture, worker) = start();
-            // A quiet writer activates from its empty startup commit alone.
             let health = capture.health();
             tokio::time::timeout(Duration::from_secs(10), async {
                 while !health.healthy() {

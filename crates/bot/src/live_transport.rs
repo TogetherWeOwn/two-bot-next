@@ -70,8 +70,6 @@ impl LiveTransport {
         let Ok(response) = self.client.request(request).await else {
             return Delivery::Retry;
         };
-        // The ingress contract is status-only. In particular, 409 means the
-        // hub needs recovery and repeating the same delta cannot supply it.
         match response.status() {
             StatusCode::NO_CONTENT => Delivery::Accepted,
             StatusCode::TOO_MANY_REQUESTS => Delivery::Retry,
@@ -101,8 +99,6 @@ impl LiveTransport {
 }
 
 fn build_client(connector: HttpsConnector<HttpConnector>) -> HttpClient {
-    // Hyper does not follow redirects. Disable its pooled-connection retry so
-    // that every wire attempt is owned and freshly signed by the worker.
     Client::builder(TokioExecutor::new())
         .retry_canceled_requests(false)
         .build(connector)

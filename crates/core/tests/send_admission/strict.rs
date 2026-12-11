@@ -51,7 +51,6 @@ async fn exact_settlement_preserves_holds_and_rejects_stale() {
         .await
         .unwrap();
     let stale = success.admit_strict().await.unwrap();
-    // Model an explicitly authorized reconciliation before a replacement claim.
     sqlx::query("UPDATE public.discord_send_admission SET in_flight = FALSE, pending_settlement_generation = NULL WHERE pending_settlement_generation IS NOT NULL").execute(db.pool()).await.unwrap();
     let replacement = success.admit_strict().await.unwrap();
     assert_eq!(stale.complete(None).await, Err(AdmissionError::StaleClaim));

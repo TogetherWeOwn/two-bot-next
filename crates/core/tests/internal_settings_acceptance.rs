@@ -1,12 +1,11 @@
 //! Settings command parser acceptance (TOG-12699).
 //!
 //! Pure, offline: pins the public `two_bot_core::internal_settings` API only —
-//! no store, no environment, no network. Spec:
-//! `docs/internal-action-settings.md` (`SettingsCommand::parse` validated
-//! settings.get/set shapes; values redacted from Debug; CAS `expected_version`;
-//! wired to the `require_settings_key` / `is_storable_key` guards). Execution,
-//! CAS conflict semantics and storage live in the cutover executor and the
-//! ignored `settings_db` suite; see `docs/internal-settings-acceptance.md`.
+//! no store, no environment, no network. Covered: `SettingsCommand::parse`
+//! validated settings.get/set shapes; values redacted from Debug; CAS
+//! `expected_version`; wired to the `require_settings_key` / `is_storable_key`
+//! guards. Execution, CAS conflict semantics and storage live in the cutover
+//! executor and the ignored `settings_db` suite.
 //!
 //! Every `TWO_*` literal below is already classified in
 //! `wrangler/src/container-env.ts`; the drift test fails on new names.
@@ -29,10 +28,6 @@ fn parse(action: &str, payload: Value) -> Result<SettingsCommand, ActionError> {
     SettingsCommand::parse(action, &body(payload))
 }
 
-// ---------------------------------------------------------------------------
-// (1) Valid shapes parse: get with a storable key, set with value + actor
-// ---------------------------------------------------------------------------
-
 #[test]
 fn get_accepts_a_storable_key_and_parses_as_a_read() {
     let command = parse("settings.get", json!({"key": KEY})).unwrap();
@@ -53,7 +48,6 @@ fn set_accepts_a_value_a_snowflake_actor_and_an_optional_cas_token() {
     assert_eq!(actor, ADMIN);
     assert_eq!(version, Some(42));
 
-    // Omitting the token keeps the legacy unconditional-save behavior.
     let command = parse(
         "settings.set",
         json!({"key": KEY, "value": "8", "updated_by": ADMIN}),
@@ -61,7 +55,6 @@ fn set_accepts_a_value_a_snowflake_actor_and_an_optional_cas_token() {
     .unwrap();
     assert_eq!(command.write().expect("set is a write").2, None);
 
-    // Negative tokens are opaque CAS tokens, not magnitudes.
     let command = parse(
         "settings.set",
         json!({"key": KEY, "value": 8, "updated_by": ADMIN, "expected_version": -1}),
@@ -69,10 +62,6 @@ fn set_accepts_a_value_a_snowflake_actor_and_an_optional_cas_token() {
     .unwrap();
     assert_eq!(command.write().expect("set is a write").2, Some(-1));
 }
-
-// ---------------------------------------------------------------------------
-// (2) Malformed shapes refuse with the documented error codes
-// ---------------------------------------------------------------------------
 
 #[test]
 fn unknown_action_refuses_with_action_not_allowed() {
@@ -85,18 +74,14 @@ fn unknown_action_refuses_with_action_not_allowed() {
 
 #[test]
 fn unknown_malformed_and_env_only_keys_refuse_with_documented_codes() {
-    // Valid shape but no catalog entry: almost always a typo.
     let error = parse("settings.get", json!({"key": "UNKNOWN_KEY"})).unwrap_err();
     assert_eq!(error.code, ErrorCode::ActionNotAllowed);
     assert_eq!(error.log_reason, "settings_key_unknown");
 
-    // Bad shape never reaches the catalog.
     let error = parse("settings.get", json!({"key": "lowercase"})).unwrap_err();
     assert_eq!(error.code, ErrorCode::Malformed);
     assert_eq!(error.log_reason, "settings_key_malformed");
 
-    // Declared environment-only keys stay unreachable from both actions,
-    // without echoing the submitted value.
     for key in ["DISCORD_TOKEN", "TWO_INTERNAL_KEYS"] {
         for action in ["settings.get", "settings.set"] {
             let error = parse(
@@ -182,17 +167,12 @@ fn nul_values_and_non_integer_versions_refuse_without_echoing_input() {
         assert_eq!(error.code, ErrorCode::Malformed);
         assert_eq!(error.log_reason, "bad_expected_version");
     }
-    // A literal backslash-u escape is not a decoded NUL.
     assert!(parse(
         "settings.set",
         json!({"key": KEY, "value": r"literal \u0000 is not a decoded NUL", "updated_by": ADMIN}),
     )
     .is_ok());
 }
-
-// ---------------------------------------------------------------------------
-// (3) Null value parses as delete (write present, value None), not a read
-// ---------------------------------------------------------------------------
 
 #[test]
 fn null_value_parses_as_delete_distinct_from_a_read() {
@@ -209,10 +189,6 @@ fn null_value_parses_as_delete_distinct_from_a_read() {
     let read = parse("settings.get", json!({"key": KEY})).unwrap();
     assert!(read.write().is_none(), "a read carries no write at all");
 }
-
-// ---------------------------------------------------------------------------
-// (4) Debug output redacts values
-// ---------------------------------------------------------------------------
 
 #[test]
 fn debug_output_redacts_values_but_keeps_the_key() {
@@ -246,10 +222,6 @@ fn debug_output_redacts_values_but_keeps_the_key() {
         "log outcome should still name the key"
     );
 }
-
-// ---------------------------------------------------------------------------
-// (5) SettingsOutcome carries result/outcome/observed_version for logs
-// ---------------------------------------------------------------------------
 
 #[test]
 fn outcomes_carry_legacy_results_and_log_safe_summaries() {

@@ -20,12 +20,11 @@ const MARKER = ID.split(":")[1]!;
 const LYRICS_ID = ID.replace(":pause", ":lyrics");
 const SYNCED_ID = ID.replace(":pause", ":synced_lyrics");
 const REQUEST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-const TOKEN = "aW50ZXJhY3Rpb246Zml4dHVyZQ.fixture-token"; // a fixture, not a credential
-const LIVE = Date.now() + 60 * 60_000; // a lease or signature still well within its window
+const TOKEN = "aW50ZXJhY3Rpb246Zml4dHVyZQ.fixture-token";
+const LIVE = Date.now() + 60 * 60_000;
 const PRESS: Press = { id: PRESS_ID, until: LIVE, identity: 1, guild: GUILD, channel: CHANNEL, message: MESSAGE, user: USER, roles: [ROLE], permissions: "8", customId: ID };
 const hex = (bytes: ArrayBuffer) => Buffer.from(bytes).toString("hex");
 const status = (code: number) => () => new Response(null, { status: code });
-/** The text displays of a lyrics panel, in order. */
 const texts = (components: { components: { type: number; content?: string }[] }[]) => components[0]!.components.filter((part) => part.type === 10).map((part) => part.content);
 
 test("custom_id decoding matches music-core's Control::parse fixture", () => {
@@ -49,7 +48,6 @@ test("every control on the real Rust card decodes, and Player options values rea
     const data = { component_type: 3, custom_id: menu.custom_id, values: [value] };
     const reply = await send(click({ data }));
     const action = actions[value as keyof typeof actions];
-    // Card actions reach the container; Lyrics is flag-gated here; Seek Controls opens its panel; the rest answer with a pointer.
     assert.deepEqual(reply.json.type, action ? 6 : 4, value);
     if (action) assert.equal(control(presses.pop()!.customId)?.action, action);
     else if (value === "add_song") assert.match(reply.json.data.content, /`\/music add song`/);
@@ -58,13 +56,13 @@ test("every control on the real Rust card decodes, and Player options values rea
   const off = { component_type: 3, custom_id: menu.custom_id, values: ["loop_off"] };
   assert.deepEqual(await send(click({ data: off })), { status: 200, json: { type: 6 } });
   assert.equal(control(presses.pop()!.customId)?.action, "loop_off");
-  for (const [value, pointer] of [["seek_back", /isn't available/], ["seek_forward", /isn't available/], ["favorite", /`\/music add song`/]] as const) { // entries of the previous release's menu
+  for (const [value, pointer] of [["seek_back", /isn't available/], ["seek_forward", /isn't available/], ["favorite", /`\/music add song`/]] as const) {
     const old = await send(click({ data: { component_type: 3, custom_id: menu.custom_id, values: [value] } }));
     assert.match(old.json.data.content, pointer);
   }
   for (const values of [[], ["nonsense"], ["stop", "loop_off"]]) {
     const refused = await send(click({ data: { component_type: 3, custom_id: menu.custom_id, values } }));
-    assert.equal(refused.json.type, 4); // not a card press: answered as an ended player
+    assert.equal(refused.json.type, 4);
   }
   assert.equal(presses.length, 0);
   for (const [action, pointer] of [["browse", /\/music /], ["playlists", /`\/music playlist list`/]] as const) {
@@ -132,7 +130,6 @@ test("Seek Controls opens a private container with the two seek buttons, in the 
   const [{ components: [row] }] = (await open()).data.components;
   assert.deepEqual(row.components, [{ ...seek("seek_back"), emoji: { id: icons.SeekBack10, name: "SeekBack10" } },
     { ...seek("seek_forward"), emoji: { id: icons.SeekForward30, name: "SeekForward30" } }]);
-  // A press on either button is an ordinary card press, answered without a visible reply.
   assert.deepEqual(await send(click({ application_id, message: { id: OTHER }, data: { component_type: 2, custom_id: ID.replace(":pause", ":seek_forward") } })), { status: 200, json: { type: 6 } });
   assert.equal(presses.pop()!.customId, ID.replace(":pause", ":seek_forward"));
 });
@@ -230,16 +227,15 @@ test("signed Lyrics records the fallback delivery when the guild RPC fails", asy
 test("only a signed, fresh, prompt request to a pooled identity's endpoint is answered", async (t) => {
   const { send, presses, env } = await endpoint(t);
   assert.deepEqual(await send(PING), { status: 200, json: { type: 1 } });
-  assert.equal((await send({ ...PING, application_id: OTHER })).status, 401); // another app's key in this route's config
+  assert.equal((await send({ ...PING, application_id: OTHER })).status, 401);
   assert.equal((await send(PING, { tamper: true })).status, 401);
-  assert.equal((await send(PING, { time: Date.now() - 6 * 60_000 })).status, 401); // a replayed body
-  assert.equal((await send(PING, { path: "/interactions/2" })).status, 401); // identity 2 has no key
-  assert.equal((await send(PING, { path: "/interactions/3" })).status, 404); // outside the pool
+  assert.equal((await send(PING, { time: Date.now() - 6 * 60_000 })).status, 401);
+  assert.equal((await send(PING, { path: "/interactions/2" })).status, 401);
+  assert.equal((await send(PING, { path: "/interactions/3" })).status, 404);
   assert.equal((await send(PING, { path: "/internal/search" })).status, 404);
   assert.equal((await send("x".repeat(64 * 1024 + 1))).status, 413);
   assert.equal((await send("{not json")).status, 400);
   assert.equal((await send(click({ token: "a/b" }))).status, 400);
-  // Unsigned, a body is never read; signed, one still streaming near the 3 s ACK deadline is refused.
   const stalled = (headers: Record<string, string>) => interaction(new Request("https://music.example/interactions/1", { method: "POST", duplex: "half",
     headers, body: new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode("{")) }) } as RequestInit), env, { waitUntil: () => {} });
   assert.equal((await stalled({})).status, 401);
@@ -263,7 +259,6 @@ test("Discord relay retries only a 404", async (t) => {
     assert.equal(await deliverFollowup(APP, TOKEN, ENDED, [1, 1]), delivered);
     assert.equal(calls.mock.callCount(), total);
   }
-  // An older music worker still sends a refusal as empty content plus a Components V2 card.
   const card = [{ type: 17, components: [{ type: 10, content: "**Old card**" }] }];
   answers.push(204);
   assert.equal(await deliverFollowup(APP, TOKEN, "", [], false, card), "success");
@@ -276,7 +271,6 @@ test("Discord relay retries only a 404", async (t) => {
   assert.deepEqual([method, url], ["PATCH", `https://discord.com/api/v10/webhooks/${APP}/${TOKEN}/messages/@original`]);
   assert.doesNotMatch(String(body), /lrclib/i);
   assert.deepEqual(JSON.parse(String(body)), { embeds: [{ description: "Fixture line" }], allowed_mentions: { parse: [] } });
-  // Components and no text make the deferred reply a Components V2 message.
   answers.push(204);
   assert.equal(await new DiscordFollowups({} as ExecutionContext, {}).editLyrics(APP, TOKEN, "", false, card), true);
   assert.deepEqual(JSON.parse(String(calls.mock.calls.at(-1)!.arguments[1]!.body)), { flags: 32_768, components: card, allowed_mentions: { parse: [] } });
@@ -302,13 +296,13 @@ test("signed card presses ACK first and hand results to RPC without a Worker fet
   let resolve: (value: string | null) => void = () => {};
   const { send, presses, deliveries, pending, fetch } = await endpoint(t, () => new Promise((done) => { resolve = done; }));
   assert.deepEqual(await send(click(), { settle: false }), { status: 200, json: { type: 6 } });
-  assert.deepEqual(presses, [{ ...PRESS, until: presses[0]!.until }]); // the ACK went out while the press is still unanswered
-  assert.ok(Math.abs(presses[0]!.until - (Date.now() + 5 * 60_000)) < 2_000); // the signature's own acceptance deadline
+  assert.deepEqual(presses, [{ ...PRESS, until: presses[0]!.until }]);
+  assert.ok(Math.abs(presses[0]!.until - (Date.now() + 5 * 60_000)) < 2_000);
   resolve(null);
   await Promise.all(pending);
   assert.deepEqual(deliveries, []);
   assert.equal(fetch.mock.callCount(), 0);
-  assert.equal((await send(click({ id: "700000000000000009", channel: undefined, channel_id: CHANNEL }), { settle: false })).json.type, 6); // the legacy channel field
+  assert.equal((await send(click({ id: "700000000000000009", channel: undefined, channel_id: CHANNEL }), { settle: false })).json.type, 6);
   const refused = await endpoint(t, async () => notListening(CHANNEL));
   assert.deepEqual(await refused.send(click()), { status: 200, json: { type: 6 } });
   assert.deepEqual(refused.deliveries, [[APP, TOKEN, `TWO Music is being used in <#${CHANNEL}>, please join to use commands.`]]);
@@ -533,11 +527,11 @@ test("a panel borrows its header, cover and colour from the card, and the Lyrics
   const look = cardLook(fixture("card_playing"));
   assert.deepEqual(look, { accent: 855053, cover: "https://img.nntune.example/v1/art/9f3c?w=600&sig=a%2Bb",
     header: "### Night \\<\\@123\\> Drive \\@everyone \\<t\\:1\\:R\\>\n1\\. The Example & Friend\n-# 4:05" });
-  assert.equal(cardLook(fixture("card_paused_placeholder")).header?.split("\n")[2], "-# 4:05"); // a paused card's "2:34 / 4:05" keeps the length
+  assert.equal(cardLook(fixture("card_paused_placeholder")).header?.split("\n")[2], "-# 4:05");
   for (const card of [fixture("card_stopped_idle"), fixture("card_ended"), null, { components: "x" }]) assert.equal(cardLook(card).header, undefined);
   const parts = ["-# Lyrics:", "Opening line"];
   const [shown] = lyricsPanel({} as MusicEnv, 1, ID, look, parts, true) as { components: { type: number; components?: unknown[] }[] }[];
-  assert.deepEqual(shown!.components.map((part) => part.type), [9, 14, 10, 10, 1]); // section, separator, label, text, seek buttons
+  assert.deepEqual(shown!.components.map((part) => part.type), [9, 14, 10, 10, 1]);
   assert.deepEqual(lyricsPanel({} as MusicEnv, 1, ID, {}, parts, false), [{ type: 17, components: [{ type: 10, content: "-# Lyrics:" }, { type: 10, content: "Opening line" }] }]);
 
   const track = "01234567-abcd-0000-0000-000000000001";
@@ -557,7 +551,7 @@ test("a panel borrows its header, cover and colour from the card, and the Lyrics
     assert.equal(await music.lyricView({ ...PRESS, id: String(BigInt(PRESS_ID) + next++), customId: LYRICS_ID, look }, TOKEN), "success");
     await Promise.all(pending.splice(0));
     const [[, , description, components]] = edits as [[string, string, string, [{ components: { content?: string }[] }]]];
-    assert.equal(description, ""); // a container edit carries no embed text
+    assert.equal(description, "");
     return components[0]!.components;
   };
   const long = await open();
@@ -736,7 +730,7 @@ test("PageUp on the queue's first page fetches the songs and presses again; with
     TWO_BOT: { fetch: async () => (reads++, Response.json([{ recording_mbid, requester_user_id: null, source: "radio" }])) } as Fetcher });
   assert.equal(await on.press(press(1)), null);
   assert.deepEqual([sent, reads], [[undefined, 1], 1]);
-  needs = false; // a later page pages up without reading the history
+  needs = false;
   assert.equal(await on.press(press(2)), null);
   assert.deepEqual([sent, reads], [[undefined, 1, undefined], 1]);
   needs = true;
@@ -747,25 +741,25 @@ test("PageUp on the queue's first page fetches the songs and presses again; with
 });
 
 test("GuildMusic forwards a press only from the live session's channel and a listener in it", async (t) => {
-  let next = 1n; // each press is a new interaction
+  let next = 1n;
   const fresh = (change: Partial<Press> = {}) => ({ ...PRESS, id: String(BigInt(PRESS_ID) + next++), ...change });
   const voice = { status: 200, channel: CHANNEL, member: USER, during: () => {} };
   const { music, forwarded, lookups } = guild(t, () => (voice.during(), voice.status === 200)
     ? Response.json({ user_id: voice.member, channel_id: voice.channel }) : status(voice.status)());
-  assert.equal(await music.press(fresh()), ENDED); // no session yet
+  assert.equal(await music.press(fresh()), ENDED);
   assert.deepEqual(await music.lease(GUILD, CHANNEL), { identity: 1, epoch: 1 });
-  assert.equal(await music.press(fresh()), STALE); // the card has not been posted
+  assert.equal(await music.press(fresh()), STALE);
   assert.equal(await music.cardBegin(1, 1, MARKER), true);
   await music.cardSettled(1, 1, MARKER, MESSAGE);
   assert.equal(await music.press(fresh({ message: OTHER })), STALE);
-  assert.equal(await music.press(fresh({ channel: OTHER })), ENDED); // a card from another channel
+  assert.equal(await music.press(fresh({ channel: OTHER })), ENDED);
   assert.equal(await music.press(fresh({ identity: 2 })), ENDED);
   assert.equal(lookups.length, 0);
   const first = fresh();
   assert.equal(await music.press(first), null);
   assert.deepEqual(forwarded, [[1, first]]);
-  assert.equal(await music.press(first), null); // a replay of the same signed press does nothing
-  assert.equal(await music.press(fresh({ until: Date.now() })), null); // past its signature window
+  assert.equal(await music.press(first), null);
+  assert.equal(await music.press(fresh({ until: Date.now() })), null);
   assert.deepEqual([forwarded.length, lookups.length], [1, 1]);
   assert.deepEqual(lookups[0], [`https://discord.com/api/v10/guilds/${GUILD}/voice-states/${USER}`, "Bot token-1"]);
   for (const [code, channel, refusal] of [[200, OTHER, notListening(CHANNEL)], [404, CHANNEL, notListening(CHANNEL)], [500, CHANNEL, UNAVAILABLE]] as const) {
@@ -776,7 +770,6 @@ test("GuildMusic forwards a press only from the live session's channel and a lis
   assert.equal(await music.press(fresh()), notListening(CHANNEL));
   voice.member = USER;
   await assert.rejects(music.press(fresh({ guild: "100000000000000002" })), /invalid guild/);
-  // The lease lapses while Discord answers the voice lookup: the old process is never reached.
   const time = { now: Date.now() };
   t.mock.method(Date, "now", () => time.now);
   Object.assign(voice, { status: 200, during: () => { time.now += LEASE_MS; } });
@@ -793,14 +786,14 @@ test("a Seek Controls press follows the live card by marker, from the panel's ow
   const seek = (change: Partial<Press> = {}) => ({ ...PRESS, id: String(BigInt(PRESS_ID) + next++), message: OTHER, customId: ID.replace(":pause", ":seek_back"), ...change });
   const { music, forwarded } = guild(t, () => Response.json({ user_id: USER, channel_id: CHANNEL }));
   await music.lease(GUILD, CHANNEL);
-  assert.equal(await music.press(seek()), STALE); // the card has not been posted
+  assert.equal(await music.press(seek()), STALE);
   await music.cardBegin(1, 1, MARKER);
   await music.cardSettled(1, 1, MARKER, MESSAGE);
   const first = seek();
   assert.equal(await music.press(first), null);
   assert.deepEqual(forwarded, [[1, first]]);
-  assert.equal(await music.press(seek({ customId: ID.replace(MARKER, "0".repeat(20)).replace(":pause", ":seek_forward") })), STALE); // another card's panel
-  assert.equal(await music.press(seek({ customId: ID })), STALE); // any other button still needs the card's own message
+  assert.equal(await music.press(seek({ customId: ID.replace(MARKER, "0".repeat(20)).replace(":pause", ":seek_forward") })), STALE);
+  assert.equal(await music.press(seek({ customId: ID })), STALE);
   assert.equal(forwarded.length, 1);
 });
 
@@ -821,18 +814,16 @@ test("MusicBot hands a press to its own epoch's running process and bounds the r
   assert.deepEqual([request!.url, request!.headers.get("x-music-session")], ["http://music/control", "ab".repeat(16)]);
   assert.deepEqual(await request!.json(), { action: "card", revision: "41", button: "pause" });
   assert.equal(await applied.instance.press(2, PRESS, LIVE), ENDED);
-  // Starting, exited, or a stop of this epoch under way: nothing is sent.
   for (const ended of [bot(status(204), "starting"), bot(status(204), "running", false), bot(status(204), "running", true, 3)]) {
     assert.equal(await ended.instance.press(3, PRESS, LIVE), ENDED);
     assert.equal(ended.sent.length, 0);
   }
-  assert.equal(await bot(status(204)).instance.press(3, PRESS, Date.now()), ENDED); // the lease lapsed during the hand-off
+  assert.equal(await bot(status(204)).instance.press(3, PRESS, Date.now()), ENDED);
   assert.equal(await bot(status(412)).instance.press(3, PRESS, LIVE), "This card is out of date. Use the newest one.");
   const previous = { ...PRESS, customId: ID.replace("pause", "previous") };
   assert.equal(await bot(status(409)).instance.press(3, previous, LIVE), "The previous track is unavailable.");
   assert.equal(await applied.instance.press(3, { ...PRESS, customId: ID.replace(MARKER, "0".repeat(20)) }, LIVE),
     "This card is out of date. Use the newest one.");
-  // The container's own error text never reaches the clicker.
   for (const answer of [() => Response.json({ refusal: "[Log in](https://evil.example)" }), () => Response.json({ refusal: "constructor" }),
     () => Response.json({ refusal: "dj", pad: "x".repeat(256) }), () => new Response("not json"), status(500), () => { throw Error("container gone"); },
   ]) assert.equal(await bot(answer).instance.press(3, PRESS, LIVE), UNAVAILABLE);
@@ -854,5 +845,5 @@ test("Seek Controls read the clock, then seek 10 s back or 30 s forward and skip
   assert.equal((await press("seek_forward", at(65_000))).result, null);
   assert.equal((await press("seek_forward", { current: null, position_ms: null })).result, "Nothing is playing.");
   assert.equal((await press("seek_forward", at(65_000), 500)).result, UNAVAILABLE);
-  assert.equal((await press("seek_forward", { current: track, position_ms: 1 })).result, UNAVAILABLE); // no length to bound the jump
+  assert.equal((await press("seek_forward", { current: track, position_ms: 1 })).result, UNAVAILABLE);
 });

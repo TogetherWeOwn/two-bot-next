@@ -38,7 +38,6 @@ def is_sha(value):
 
 
 def summarize(packet, *, service, sha, start, end):
-    """Count observed signals only within the independently verified serving window."""
     if (not isinstance(packet, dict) or type(packet.get("schema_version")) is not int
             or packet["schema_version"] != SCHEMA_VERSION):
         return {"verdict": "invalid_packet"}
@@ -79,7 +78,7 @@ def summarize(packet, *, service, sha, start, end):
         if event.get("build_sha") != sha:
             return {"verdict": "unbound_build"}
         if name == POLICY_REFUSAL:
-            stamp = event["ts"]  # All timestamps have been validated in the same UTC format.
+            stamp = event["ts"]
             refused_at = stamp if refused_at is None else min(refused_at, stamp)
             continue
         if name == "gateway_connecting":
@@ -117,7 +116,7 @@ def main(argv=None, *, stdin=None, stdout=None):
             packet = decode_json(raw.decode("utf-8"))
             result = summarize(packet, service=args.service, sha=args.sha, start=start, end=end)
     except (OSError, RecursionError, Refused, ValueError):
-        pass  # fixed verdict only, including on malformed input
+        pass
     print(json.dumps(result), file=stdout)
     return 0 if result["verdict"] in ("observed", "not_observed") else 1
 

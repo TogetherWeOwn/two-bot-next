@@ -249,7 +249,6 @@ async fn onboarding_runtime_unknown_only_picker_preserves_roles_and_controls_sti
         let mock = discord(Arc::clone(&state)).await;
         let live = runtime(&db.pool, &mock, &vars("legacy", false));
 
-        // Unknown-only: zero role calls, roles untouched, no funnel facts.
         live.handle(component(&["retired-game-key"]), NOW)
             .await
             .unwrap();
@@ -279,7 +278,6 @@ async fn onboarding_runtime_unknown_only_picker_preserves_roles_and_controls_sti
             "reply must invite a retry from a fresh menu, got {reply:?}"
         );
 
-        // Mixed control: the valid pick still applies, unrelated role kept.
         live.handle(component(&["retired-game-key", GAME_PICKS[0].key]), NOW + 1)
             .await
             .unwrap();
@@ -293,7 +291,6 @@ async fn onboarding_runtime_unknown_only_picker_preserves_roles_and_controls_sti
         let calls_after_mixed = role_calls(&mock).len();
         assert!(calls_after_mixed > 0, "the mixed control writes roles");
 
-        // Unknown-only again, now holding a freshly granted role.
         live.handle(component(&["retired-game-key"]), NOW + 2)
             .await
             .unwrap();
@@ -309,7 +306,6 @@ async fn onboarding_runtime_unknown_only_picker_preserves_roles_and_controls_sti
         assert_eq!(db.count(EVENT_GAME_ROLES_SELECTED).await, 1);
         assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 1);
 
-        // Explicit-empty control: the clear branch is unchanged.
         live.handle(component(&[]), NOW + 3).await.unwrap();
         assert_eq!(
             roles(&state),
@@ -324,7 +320,6 @@ async fn onboarding_runtime_unknown_only_picker_preserves_roles_and_controls_sti
         assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 1);
         assert_eq!(last_reply(&mock), PICKER_CLEARED_REPLY);
 
-        // Known-only control: the proven grant+route path still applies.
         live.handle(component(&[GAME_PICKS[0].key]), NOW + 4)
             .await
             .unwrap();
@@ -335,7 +330,6 @@ async fn onboarding_runtime_unknown_only_picker_preserves_roles_and_controls_sti
         assert_eq!(db.count(EVENT_GAME_ROLES_SELECTED).await, 2);
         assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 2);
 
-        // Dry-run control: unchanged, even for unknown-only input.
         let calls_before_dry = role_calls(&mock).len();
         runtime(&db.pool, &mock, &vars("legacy", true))
             .handle(component(&["retired-game-key"]), NOW + 5)

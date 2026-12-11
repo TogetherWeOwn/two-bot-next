@@ -260,24 +260,14 @@ impl GameActivityCollector {
         if overflow > 0 {
             inner.dropped_deltas += overflow as u64;
         }
-        // Synthetic old-game close-out collected here and flushed into the
-        // delta buffer after the carry borrow ends, so no buffer borrow lives
-        // across a carry or counter mutation.
         let mut pending: Vec<PresenceDelta> = Vec::new();
         match inner.carry.entry((guild, user_key.clone())) {
             Entry::Occupied(mut stated) if observed_at_ms >= stated.get().last_ms => {
                 match asserted {
                     Some((game, is_streaming)) => {
                         let prev = stated.get().clone();
-                        // The same game continuing (even across a stop) keeps
-                        // the earlier reopen point, so the pre-stop span still
-                        // bridges at flush time. A changed game restarts it.
                         if prev.game == game && prev.is_streaming == is_streaming {
                             let from_ms = prev.from_ms.min(observed_at_ms);
-                            // A re-assert after a stop resumes play there: the
-                            // earlier stop no longer bounds the run, but the
-                            // idle gap must stay uncredited when a later game
-                            // change closes this run.
                             let resumed_at = if prev.stopped_at.is_some() {
                                 Some(observed_at_ms)
                             } else {
@@ -295,22 +285,6 @@ impl GameActivityCollector {
                                 resumed_at,
                             });
                         } else {
-                            // A game change closes the previous game: the old
-                            // run-up is materialized into the delta buffer now
-                            // (reopen point, bridge ticks, closing point); the
-                            // flush would otherwise never replay it after the
-                            // carry below switches to the new game. TTL-stale
-                            // carries are dropped instead of credited. When the
-                            // old game already stopped (`stopped_at`), the run
-                            // ended at the stop: bridging to the change clock
-                            // would credit the idle gap as phantom play, so
-                            // only the reopen point is emitted and the flush's
-                            // own stop-bridge replays the run-up to the stop.
-                            // The stop delta is already in this window's buffer
-                            // when the stop and the change share a window; when
-                            // the old game was carried over from an earlier
-                            // flush, the reopen point still precedes the stop
-                            // so the run-up from the last flush is not lost.
                             let stopped_bounds_run = matches!(
                                 prev.stopped_at,
                                 Some(stopped_at)
@@ -328,10 +302,6 @@ impl GameActivityCollector {
                                     prev.from_ms,
                                 ));
                                 if !stopped_bounds_run {
-                                    // A resume inside the bridged range restarts
-                                    // the bridge there: the pre-stop leg still
-                                    // bridges via the reopen point above, while
-                                    // the idle gap stays uncredited.
                                     let bridge_from_ms = prev.resumed_at.unwrap_or(prev.from_ms);
                                     fill_ticks(
                                         &mut pending,
@@ -362,11 +332,6 @@ impl GameActivityCollector {
                         }
                     }
                     None => {
-                        // A stop closes the interval at flush time; the carry
-                        // stays so the run-up to the stop still bridges there
-                        // (the flush drops it once closed). The stop clock is
-                        // stamped so a later different game in the same window
-                        // ends the old run here, not at the change clock.
                         let prev = stated.get().clone();
                         stated.insert(PlayCarry {
                             last_ms: observed_at_ms,
@@ -396,11 +361,6 @@ impl GameActivityCollector {
             let overflow = {
                 let buffer = inner.deltas.entry(guild).or_default();
                 buffer.extend(pending);
-                // Game-change close-out must sort before the change delta:
-                // stable sort keeps buffer order for equal timestamps, so
-                // [delta, syns] would interleave the new game between the
-                // old game's closing points and split it into floors.
-                // Rotate to [syns, delta] so sessionize closes old first.
                 let len = buffer.len();
                 if len > pending_len {
                     buffer[len - pending_len - 1..].rotate_left(1);
@@ -604,12 +564,6 @@ impl GameActivityCollector {
         let (deltas, spans) = self.drain_guild_at(guild, now_ms);
         let carry = self.guild_carry(guild);
         let (input, set, drop) = plan_flush(&deltas, &carry, gap_timeout_ms, now_ms);
-        // Busy-guild case: a carried member with no fresh delta in this
-        // window will contribute no session, but their clipped span portion
-        // was still drained. Remember them now (`drop` moves into the apply
-        // below); their spans are retained after sessionization so the future
-        // bridged session overlaps them. Overlap is per-member, so retained
-        // spans never counted against another member's session.
         let fresh: std::collections::BTreeSet<&str> =
             deltas.iter().map(|delta| delta.user_key.as_str()).collect();
         let dropped: std::collections::BTreeSet<&str> = drop.iter().map(String::as_str).collect();
@@ -994,10 +948,6 @@ fn plan_flush(
             {
                 drop.push((*user_key).to_owned());
             } else {
-                // Reopen the carried interval ahead of the fresh deltas. A
-                // carried game met by a different game was already over:
-                // skip the reopened point instead of flooring a phantom
-                // minute for it. A stop still bridges the run-up to it.
                 let bridge = match ordered.first() {
                     Some(first) if stated.from_ms > first.observed_at_ms => false,
                     first => match first.and_then(|delta| game_activity::session_game(delta)) {
@@ -1039,11 +989,6 @@ fn plan_flush(
                     input.push(delta.clone());
                 }
                 None => {
-                    // A stop closes the member's interval, but the run-up to
-                    // it still counts: presence only re-asserts on change.
-                    // The trailing leg needs a playing observation at the
-                    // stop clock (mirroring the still-playing tail below),
-                    // or the session ends at the last bridge tick instead.
                     if let Some((started_ms, open_game, open_streaming)) = open.take() {
                         fill_ticks(
                             &mut input,
@@ -1101,8 +1046,6 @@ fn plan_flush(
                 ));
             }
             Some((started_ms, open_game, open_streaming)) => {
-                // The flush clock runs behind the last observation (skew):
-                // carry from the observation, extending nothing.
                 set.push((
                     (*user_key).to_owned(),
                     PlayCarry {
@@ -1205,13 +1148,6 @@ pub async fn persist_guild(
     now_ms: i64,
 ) -> Result<PersistOutcome, GameActivityStoreError> {
     let guild_text = guild.to_string();
-    // Serialize the gate reads with the upsert below (`record_event`
-    // precedent): the transaction holds ROW EXCLUSIVE on the suppression
-    // table from before the first gate read until the upsert commits, so an
-    // opt-out's SHARE ROW EXCLUSIVE either lands fully before the gate read
-    // or waits for the commit. Take the raid projection lock first, in
-    // erasure's alphabetical order, to serialize with roster refreshes too.
-    // Gate failures leave the buffers untouched.
     let mut tx = pool.begin().await?;
     sqlx::query("LOCK TABLE member_exclusions IN SHARE MODE")
         .execute(&mut *tx)
@@ -1248,8 +1184,6 @@ pub async fn persist_guild(
     let (deltas, spans) = game_activity_store::filter_opted_out(&deltas, &spans, &opted_out);
     let carry = collector.guild_carry(guild);
     let (input, set, drop) = plan_flush(&deltas, &carry, gap_timeout_ms, now_ms);
-    // Same silent-member set as [`GameActivityCollector::flush`]: carried
-    // members with no fresh delta whose spans survive a non-empty flush.
     let fresh: std::collections::BTreeSet<&str> =
         deltas.iter().map(|delta| delta.user_key.as_str()).collect();
     let dropped: std::collections::BTreeSet<&str> = drop.iter().map(String::as_str).collect();
@@ -1259,9 +1193,6 @@ pub async fn persist_guild(
         .cloned()
         .collect();
     collector.apply_carry_plan(guild, set, drop);
-    // A disabled voice family drops its spans after the drain: the opens
-    // already restarted at the flush clock, so disabled-period voice is
-    // forgotten and `in_voice_ms` stays 0 while play still persists.
     let spans = if voice_off { Vec::new() } else { spans };
     let sessions = game_activity::sessionize(&input, &spans, gap_timeout_ms);
     let rows = game_activity::aggregate_guild(&guild_text, &sessions);
@@ -1274,14 +1205,7 @@ pub async fn persist_guild(
             spans = spans.len(),
             "game_activity_flush_empty"
         );
-        // No writes to commit: queue rollback on drop so a cleanup error
-        // cannot bypass retention of the already-drained voice spans.
-        // Fully qualified: `drop` here names the carry-drop list from
-        // `plan_flush`, shadowing `std::mem::drop`.
         std::mem::drop(tx);
-        // Same span retention as [`GameActivityCollector::flush`]: with play
-        // still carried, drained spans wait for the bridged session instead
-        // of dropping covered voice time. Voice-off drops them above.
         if !voice_off && !spans.is_empty() && !collector.guild_carry(guild).is_empty() {
             collector.requeue(guild, Vec::new(), spans);
         }
@@ -1324,10 +1248,6 @@ pub async fn persist_guild(
     .await;
     match persisted {
         Ok(written) => {
-            // Busy-guild case (see `flush`): retain silent carried members'
-            // spans even though other members persisted rows. Retention runs
-            // only on success so a failed upsert or commit requeues the full
-            // drained buffers below without double-queueing the silent subset.
             if !voice_off && !spans.is_empty() && !collector.guild_carry(guild).is_empty() {
                 let (silent_spans, _): (Vec<VoiceSpan>, Vec<VoiceSpan>) = spans
                     .into_iter()
@@ -1376,10 +1296,6 @@ pub async fn flush_due_guilds(
         if !flush_due(last, now_ms) {
             continue;
         }
-        // The buffers drain whether or not the write lands: a disabled guild
-        // drops stale state, and a failed upsert requeues inside the call.
-        // Only a gate failure (fail-closed, buffers intact) skips the stamp
-        // so the next tick retries instead of dropping an hour.
         if persist_guild(pool, collector, guild, gap_timeout_ms, now_ms)
             .await
             .is_ok()
@@ -1470,7 +1386,6 @@ pub async fn flush_loop(
     loop {
         tokio::select! {
             biased;
-            // A dropped sender also ends the loop: nothing can latch anymore.
             _ = shutdown.wait_for(|latched| *latched) => break,
             _ = tick.tick() => {}
         }
@@ -1484,10 +1399,7 @@ pub async fn flush_loop(
         .await;
     }
     let now = now_ms();
-    // Silent players hold only a carry; refresh it so the final pass
-    // persists their run since the last flush instead of exiting with it.
     collector.reassert_carries_at(now);
-    // A failure is logged inside; the count matters only to direct callers.
     let _ = flush_remaining_guilds(&pool, &collector, now, GAME_ACTIVITY_GAP_TIMEOUT_MS).await;
 }
 
@@ -1623,8 +1535,6 @@ mod tests {
     #[test]
     fn other_members_voice_and_non_playing_close_only_self() {
         let collector = GameActivityCollector::new();
-        // Member 42 plays at T0 and T0+10m; member 43 plays at T0+2m then
-        // goes idle at T0+3m; member 44's voice span overlaps everything.
         let mut delta_a = presence_delta(&update(json!([playing_activity("Apex")])), T0);
         delta_a.user_key = "42".to_owned();
         let mut delta_a2 =
@@ -1715,13 +1625,11 @@ mod tests {
             7,
             presence_delta(&update(json!([playing_activity("Apex")])), T0),
         );
-        // Disjoint self-stream span contributes nothing.
         collector.observe_join(7, 42, T0 + 60 * MIN);
         collector.observe_self_stream(7, 42, true, T0 + 60 * MIN);
         collector.observe_leave(7, 42, T0 + 70 * MIN);
         let rows = collector.flush(7, 15 * MIN, T0);
         assert_eq!(rows[0].in_voice_ms, 0);
-        // Overlapping self-stream span counts like any span.
         collector.observe_presence(
             7,
             presence_delta(&update(json!([playing_activity("Apex")])), T0),
@@ -1782,8 +1690,6 @@ mod tests {
         assert_eq!(collector.guild_carry(7)["42"].from_ms, T0 + 30 * MIN);
         collector.requeue(7, input, spans);
 
-        // No stop arrived, and the failed attempt wrote nothing: retry owes
-        // all 90 minutes, not just the first 30 or the final 60.
         let rows = collector.flush(7, 60 * MIN, T0 + 90 * MIN);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].game.as_deref(), Some("Apex"));
@@ -1800,9 +1706,6 @@ mod tests {
     #[test]
     fn open_voice_span_clipped_at_flush_counts_time() {
         let collector = GameActivityCollector::new();
-        // Member 42 plays Apex at T0 and T0+55m while staying in voice the
-        // whole hour: the flush clips the open span at the flush clock
-        // instead of persisting zero in-voice time.
         collector.observe_presence(
             7,
             presence_delta(&update(json!([playing_activity("Apex")])), T0),
@@ -1831,8 +1734,6 @@ mod tests {
             (0, 0, 1),
             "open span retained across the flush"
         );
-        // A later window with no fresh presence persists nothing: the carry
-        // waits for the eventual stop instead of flooring a phantom minute.
         let rows = collector.flush(7, 15 * MIN, T0 + 120 * MIN);
         assert!(
             rows.is_empty(),
@@ -1843,9 +1744,6 @@ mod tests {
     #[test]
     fn sparse_start_stop_sessionizes_whole_across_flushes() {
         let collector = GameActivityCollector::new();
-        // Two hours of play with only a start and a stop frame: change-driven
-        // presence sends nothing in between, so the first flush must close
-        // the open interval at its clock and the second must run to the stop.
         collector.observe_presence(
             7,
             presence_delta(&update(json!([playing_activity("Apex")])), T0),
@@ -1925,9 +1823,6 @@ mod tests {
 
     #[test]
     fn shutdown_reassert_persists_a_silent_carry_since_the_last_flush() {
-        // Apex from 0 with no further presence: the 10-minute flush persists
-        // the first leg and carries the game. At shutdown (30) the carry is
-        // the only record of the next 20 minutes.
         let collector = GameActivityCollector::new();
         collector.observe_presence(
             7,
@@ -1951,14 +1846,11 @@ mod tests {
     #[test]
     fn shutdown_reassert_skips_stopped_and_stale_carries() {
         let collector = GameActivityCollector::new();
-        // Guild 7: played then stopped in the same window; its stop is
-        // buffered, so no refresh may extend the run past it.
         collector.observe_presence(
             7,
             presence_delta(&update(json!([playing_activity("Apex")])), T0),
         );
         collector.observe_presence(7, presence_delta(&update(json!([])), T0 + 10 * MIN));
-        // Guild 8: a carry older than the TTL, which the flush drops.
         collector.observe_presence(
             8,
             presence_delta(&update(json!([playing_activity("Zelda")])), T0),
@@ -1980,9 +1872,6 @@ mod tests {
 
     #[test]
     fn stop_then_different_game_in_one_window_credits_no_phantom_play() {
-        // Apex 0-10, idle, Zelda 50-60, then one flush: the stop bounds the
-        // old run, so the game-change close-out must end at the stop clock
-        // instead of bridging straight across the idle gap.
         let collector = GameActivityCollector::new();
         collector.observe_presence(
             7,
@@ -2016,11 +1905,6 @@ mod tests {
 
     #[test]
     fn stop_then_different_game_across_flush_keeps_old_run_up() {
-        // Apex 0-40 with a flush at +30, idle, Zelda 80-90, then a flush at
-        // +90: the old game was carried over from the earlier flush, so no
-        // start delta precedes the stop in this window's buffer. The
-        // game-change close-out must still emit the reopen point so the
-        // flush's stop-bridge credits Apex 30-40 instead of dropping it.
         let collector = GameActivityCollector::new();
         collector.observe_presence(
             7,
@@ -2058,10 +1942,6 @@ mod tests {
 
     #[test]
     fn switch_back_to_first_game_in_one_window_keeps_both_sessions() {
-        // Apex 0-120, Zelda 120-180, Apex 180-240, stop at 240, one flush:
-        // the carry from the last switch postdates the window's first delta,
-        // so plan_flush must not prepend a duplicate reopen point that cuts
-        // Zelda's session and floors phantom singletons for both games.
         let collector = GameActivityCollector::new();
         collector.observe_presence(
             7,
@@ -2103,8 +1983,6 @@ mod tests {
     #[test]
     fn carries_voice_spans_for_silent_player_when_other_game_flushes() {
         let collector = GameActivityCollector::new();
-        // Member 42 plays Apex from T0, in voice throughout. The first flush
-        // honestly splits there: 10 minutes of play with 10 of voice.
         collector.observe_presence(
             7,
             presence_delta(&update(json!([playing_activity("Apex")])), T0),
@@ -2118,9 +1996,6 @@ mod tests {
         assert_eq!(apex.total_play_ms, 10 * MIN);
         assert_eq!(apex.in_voice_ms, 10 * MIN);
 
-        // Member 99 plays Zelda 15-20m while 42 stays silent (no presence
-        // updates, still carried). The flush persists Zelda, and 42's
-        // clipped span portion waits instead of dropping.
         let mut other_start =
             presence_delta(&update(json!([playing_activity("Zelda")])), T0 + 15 * MIN);
         other_start.user_key = "99".to_owned();
@@ -2140,8 +2015,6 @@ mod tests {
             "the silent carried member's clipped voice span stays buffered"
         );
 
-        // Member 42 stops at +30m. The bridged 10-30m session overlaps the
-        // retained 10-20m span plus the 20-30m one: the full 20 voice minutes.
         collector.observe_presence(7, presence_delta(&update(json!([])), T0 + 30 * MIN));
         collector.observe_leave(7, 42, T0 + 30 * MIN);
         let rows = collector.flush(7, 15 * MIN, T0 + 30 * MIN);
@@ -2156,9 +2029,6 @@ mod tests {
     #[test]
     fn stale_out_of_order_game_change_skips_the_bridge() {
         let collector = GameActivityCollector::new();
-        // Apex at T0+10m opens the carry; a stale Zelda frame stamped T0+5m
-        // still buffers (sessionize sorts) but never clobbers the newer
-        // carry, and the flush refuses to bridge Apex into the older game.
         collector.observe_presence(
             7,
             presence_delta(&update(json!([playing_activity("Apex")])), T0 + 10 * MIN),
@@ -2196,16 +2066,12 @@ mod tests {
         );
         let rows = collector.flush(7, 15 * MIN, T0);
         assert_eq!(rows.len(), 1, "singleton floor opens the carry");
-        // A day later with nothing in between, the idle flush ages the carry
-        // out instead of persisting anything for it.
         let later = T0 + 25 * 60 * MIN;
         let rows = collector.flush(7, 15 * MIN, later);
         assert!(
             rows.is_empty(),
             "idle window persists nothing, got {rows:?}"
         );
-        // The next sighting starts a new interval rather than retroactively
-        // crediting the whole silent day.
         collector.observe_presence(
             7,
             presence_delta(&update(json!([playing_activity("Apex")])), later + 5 * MIN),
@@ -2337,7 +2203,6 @@ mod tests {
         .expect("create migrated agent-testdb fixture");
         let pool = fixture.pool();
         let collector = GameActivityCollector::new();
-        // Guild 7 plays Apex for 30 minutes with a 1-minute voice overlap.
         collector.observe_presence(
             7,
             presence_delta(&update(json!([playing_activity("Apex")])), T0),
@@ -2364,17 +2229,12 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].total_play_ms, 30 * MIN);
         assert_eq!(rows[0].in_voice_ms, MIN);
-        // A second persist drains nothing and writes nothing: at most once.
-        // The still-playing carry lives in the map, not the buffers, so an
-        // idle tick stays empty until fresh presence arrives.
         assert_eq!(
             persist_guild(pool, &collector, 7, 60 * MIN, T0 + 30 * MIN)
                 .await
                 .expect("second persist"),
             PersistOutcome::Empty
         );
-        // Guild 9's only member opted out: filtered before sessionization,
-        // so nothing persists and the outcome is empty, not skipped.
         collector.observe_presence(
             9,
             presence_delta(&update(json!([playing_activity("Apex")])), T0),
@@ -2395,7 +2255,6 @@ mod tests {
                 .expect("opted-out read")
                 .is_empty()
         );
-        // Guild 11 disabled the presence family: buffers drain and drop.
         collector.observe_presence(
             11,
             presence_delta(&update(json!([playing_activity("Apex")])), T0),
@@ -2419,8 +2278,6 @@ mod tests {
                 .expect("disabled read")
                 .is_empty()
         );
-        // Guild 13 disabled only the voice family: play persists while
-        // voice-derived in-voice time stays 0 (independent toggles).
         collector.observe_presence(
             13,
             presence_delta(&update(json!([playing_activity("Apex")])), T0),
@@ -2484,8 +2341,6 @@ mod tests {
             8,
             presence_delta(&update(json!([playing_activity("Apex")])), start),
         );
-        // Latched before the loop starts: the first poll must not wait an
-        // interval, and the not-yet-due partial interval must still persist.
         let (_drained, latched) = tokio::sync::watch::channel(true);
         tokio::time::timeout(
             Duration::from_secs(30),

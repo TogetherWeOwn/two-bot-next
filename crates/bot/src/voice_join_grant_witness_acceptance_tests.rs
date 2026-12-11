@@ -172,8 +172,6 @@ fn member_overwrite(worker: &Worker, member: u64) -> PermissionOverwrite {
 async fn join_grant_witness_unknown_then_denied_retains_the_witness() {
     let (mut worker, _trace) = private_room().await;
     let request = requested(&mut worker).await;
-    // The first PUT may have landed; the retry is refused. The refusal says
-    // nothing about the first attempt, so the witness must survive.
     script_overwrites(
         &worker,
         &[RoomHttpError::UnknownOutcome, RoomHttpError::AccessDenied],
@@ -187,9 +185,6 @@ async fn join_grant_witness_unknown_then_denied_retains_the_witness() {
 #[tokio::test]
 async fn join_grant_witness_unknown_then_denied_survives_restart_and_public_revokes_only_connect() {
     let (mut worker, _trace) = private_room().await;
-    // The member already holds unrelated bits on the room, and another
-    // member carries a vote-kick Connect deny. Neither is the bot's grant
-    // bit; revocation must preserve both exactly.
     let mut overwrites = worker.live_overwrites(ROOM).unwrap();
     overwrites.push(PermissionOverwrite {
         allow: Permissions::SPEAK,
@@ -214,8 +209,6 @@ async fn join_grant_witness_unknown_then_denied_survives_restart_and_public_revo
     press_approve(&mut worker, request);
     drain(&mut worker).await;
     assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    // Restart hydration locates the retained witness, and `/public` can
-    // therefore still take back exactly the bot-owned Connect bit.
     let mut after = restarted(&worker).await;
     assert!(granted(&after, OUTSIDER));
     let reply = after.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public);
@@ -239,16 +232,12 @@ async fn join_grant_witness_control_uncertain_revocation_retains_until_an_author
     press_approve(&mut worker, request);
     drain(&mut worker).await;
     assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    // `/public` lands its own write first; every revoke attempt after that
-    // reports an unknown outcome, so the obligation cannot retire yet.
     let reply = worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public);
     assert!(reply.contains("public again"), "{reply}");
     assert!(worker.dispatch_one(1_000_000).await);
     script_overwrites(&worker, &[RoomHttpError::UnknownOutcome; 40]);
     drain(&mut worker).await;
     assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    // A restart re-queues the revocation; with authoritative answers it
-    // retires the witness and the Connect allow is gone.
     let mut after = restarted(&worker).await;
     drain(&mut after).await;
     assert!(stored_grants(&after).is_empty());
@@ -267,9 +256,6 @@ async fn join_grant_witness_control_uncertain_revocation_retains_until_an_author
 async fn join_grant_witness_control_fresh_first_refusal_unwinds_completely() {
     let (mut worker, _trace) = private_room().await;
     let request = requested(&mut worker).await;
-    // Control: no earlier ambiguous attempt exists, so a definitive
-    // first-attempt refusal proves the grant never landed and the fresh
-    // intent unwinds: no witness, no granted claim, member may ask again.
     script_overwrites(&worker, &[RoomHttpError::AccessDenied]);
     press_approve(&mut worker, request);
     drain(&mut worker).await;
@@ -290,8 +276,6 @@ async fn join_grant_witness_control_fresh_first_refusal_unwinds_completely() {
 async fn join_grant_witness_control_landed_grant_with_failed_move_stays_recorded() {
     let (mut worker, _trace) = private_room().await;
     let request = requested(&mut worker).await;
-    // Control: the grant PUT lands and only the move fails, so both the
-    // stored witness and the granted claim remain for `/public`.
     worker
         .http
         .move_errors

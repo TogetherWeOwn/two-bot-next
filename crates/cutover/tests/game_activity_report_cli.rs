@@ -30,7 +30,6 @@ const MIN_MS: i64 = 60_000;
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-// Parallel tests share one pid and can read the same clock tick.
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
 struct TestDb {
@@ -49,7 +48,6 @@ impl TestDb {
             NEXT_DB.fetch_add(1, Ordering::Relaxed)
         );
         let url = format!("postgres://agent_test:@agent-testdb:5432/{name}");
-        // Never read an application URL or substitute its credentials.
         let options = guarded_target(&url, false)?
             .ssl_mode(PgSslMode::Disable)
             .options([("timezone", "UTC"), ("statement_timeout", "10000")]);
@@ -61,7 +59,6 @@ impl TestDb {
         sqlx::query(database_sql("CREATE DATABASE", &name))
             .execute(&admin)
             .await?;
-        // Anything failing after CREATE DATABASE must not leak the database.
         match Self::provision(&admin, options, &name, url).await {
             Ok(db) => Ok(db),
             Err(error) => {
@@ -83,7 +80,6 @@ impl TestDb {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        // Only the aggregates table the report reads: no migration ledger.
         sqlx::raw_sql(include_str!(
             "../migrations/0441_game_activity_guild_aggregates.sql"
         ))
@@ -205,15 +201,12 @@ async fn report_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
         "another guild's rows rendered:\n{out}"
     );
 
-    // Empty guild: header shape plus hint, exit 0.
     let empty_out = successful_stdout(&db.run(EMPTY_GUILD));
     let empty: serde_json::Value = serde_json::from_str(&empty_out)?;
     assert_eq!(empty["guild_id"], EMPTY_GUILD);
     assert!(empty["rows"].as_array().unwrap().is_empty());
     assert_eq!(empty["hint"], "no game activity recorded for this guild");
 
-    // Read-only: no migration ledger, no changed row (counts, totals and
-    // updated_at all ride in the witness).
     let migrated: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = '_sqlx_migrations')",
     )

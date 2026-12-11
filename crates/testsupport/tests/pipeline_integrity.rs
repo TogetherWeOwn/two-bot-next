@@ -9,8 +9,6 @@ async fn observer_setup_failure_awaits_first_fixture_cleanup() {
         .await
         .unwrap();
     let held = db.pool().acquire().await.unwrap();
-    // A checked-out connection blocks verified close. A Drop-only cleanup
-    // returns early here and can be lost when the main runtime shuts down.
     let mut cleanup = tokio::spawn(add_observer("invalid fixture URL", db));
     let premature = tokio::time::timeout(Duration::from_millis(20), &mut cleanup).await;
     drop(held);

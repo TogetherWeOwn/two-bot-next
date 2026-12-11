@@ -1,24 +1,9 @@
 #!/usr/bin/env node
-// Production-only ownership control client (M1.5, docs/cutover-production-takeover-design.md P2-P3).
-// Secrets are read from env, never argv or stdout. Staging keeps its own
-// client (ownership-control.mjs) and behavior; this file never talks to staging.
-//
-// P2 is `status` (authenticated GET read, no start). P3 is `takeover` with the
-// P2 epoch (optimistic epoch check, single POST, bounded 5xx-only retry that
-// re-reads first). `fence` parks all versions for the rollback path
-// (docs/cutover-rollback-runbook.md section 4). A routine deploy never unparks
-// the singleton: a fenced/pristine record needs OWNERSHIP_RELEASE_FENCE=true,
-// which the production workflow sets only when its `takeover` dispatch input
-// is true (B4 cutover execution). Production activation (GO) stays separate.
 import { isDirectInvocation } from "./is-direct-invocation.mjs";
 import { parseOwnershipResponse } from "./ownership-control-response.mjs";
 
 class ControlError extends Error {}
 
-// A request that never produced a Worker verdict: timeout, transport, or an
-// unparseable answer. Fixed vocabulary only, with attempts and elapsed time;
-// provider and JSON text are untrusted and never printed. Status retries
-// these inside its propagation budget; takeover keeps its 5xx-only policy.
 class TransientFailure extends ControlError {}
 
 class HttpFailure extends ControlError {
@@ -31,8 +16,6 @@ class HttpFailure extends ControlError {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Closed vocabulary of Worker refusal codes (wrangler/src/ownership.ts and
-// src/index.ts control/probe gates); anything else prints as unrecognized.
 export const REFUSAL_REASONS = new Set([
   "deployment_id_missing", "storage_unavailable", "storage_invalid", "not_owner", "epoch_conflict",
   "epoch_exhausted", "shutdown_unconfirmed", "deployment_mismatch", "stale_keepalive", "operation_failed", "deadline_expired",
@@ -44,9 +27,6 @@ const MAX_REFUSAL_BODY_BYTES = 1024;
 const RELEASE_ACTOR = /^production-schema-release:[1-9][0-9]{0,19}:[0-9a-f]{40}$/;
 const RECOVERY_ACTOR = /^github-actions:[1-9][0-9]{0,19}:[0-9a-f]{40}$/;
 
-// The staging origin shape this client always refuses. Production origins are
-// pinned by equality with PRODUCTION_WORKER_URL (see control()), not by a
-// hostname pattern, so a future custom domain keeps working.
 const STAGING_HOST_PATTERN = /^two-bot-next-staging\.[a-z0-9-]+\.workers\.dev$/;
 
 async function refusalReason(response) {
@@ -73,12 +53,11 @@ async function refusalReason(response) {
 }
 
 // Wrangler's default deferred code update can keep old code answering 5xx for
-// up to 300 s; retry 5xx only. 401/400/405/409 are never retried blindly.
+// up to 300 s; retry 5xx only.
 function retryableTakeoverFailure(error) {
   return error instanceof HttpFailure && error.status >= 500 && error.status <= 599;
 }
 
-// A non-HTTP refusal after an earlier 5xx (for example a fence left by a failed takeover POST) keeps that 5xx reason.
 function withEarlierRefusal(error, earlier, summary) {
   if (!earlier || error instanceof HttpFailure) return error;
   const detail = `earlier takeover refusal HTTP ${earlier.status} reason=${earlier.reason} ${summary}`;
@@ -157,15 +136,12 @@ export async function control({ action, url, productionUrl = process.env.PRODUCT
   const elapsedSeconds = () => Math.round((now() - started) / 1000);
   let attempts = 0;
   const read = async (init) => {
-    // Never follow redirects carrying the control secret to another origin.
     let response;
     try {
       response = await send(endpoint, { ...init, headers, redirect: "error", signal: AbortSignal.timeout(15000) });
     } catch (error) {
-      // Timeout vs transport is the only provider detail admitted, as one
-      // fixed word: the thrown text itself is untrusted and never printed.
       // AbortSignal.timeout rejects with TimeoutError; a manual abort
-      // would reject with AbortError. Both mean the request never ran.
+      // would reject with AbortError.
       const kind = error?.name === "TimeoutError" || error?.name === "AbortError" ? "timeout" : "failed";
       throw new TransientFailure(`Ownership control request ${kind} attempts=${attempts} elapsed=${elapsedSeconds()}s; stop, do not change credentials`);
     }
@@ -188,11 +164,6 @@ export async function control({ action, url, productionUrl = process.env.PRODUCT
     }
     const state = parseOwnershipResponse(raw);
     if (!state) {
-      // A pinned read waits through propagation: a malformed 200 may be a
-      // transitional answer from a mid-deploy version, so it shares the
-      // mismatch retry budget. An unpinned read has no version to wait for
-      // and refuses at once with the fixed text. Takeover never retries
-      // either: its policy stays 5xx-only.
       if (expectedDeploymentId !== undefined) {
         throw new TransientFailure(`Ownership control invalid response attempts=${attempts} elapsed=${elapsedSeconds()}s; stop, do not change credentials`);
       }
@@ -200,8 +171,6 @@ export async function control({ action, url, productionUrl = process.env.PRODUCT
     }
     return state;
   };
-  // P2: read control state without starting the container. A deployment
-  // mismatch or a running container is NO-GO for the step that produced it.
   const readState = async () => {
     const current = await read({ method: "GET" });
     if (expectedDeploymentId !== undefined && current.deploymentId !== expectedDeploymentId) {
@@ -232,8 +201,6 @@ export async function control({ action, url, productionUrl = process.env.PRODUCT
         (legacyRelease && (current.owner.phase !== "active" || !current.running))) {
       throw new ControlError("Protected production fence refused; ownership changed");
     }
-    // The protected caller brackets this one epoch-fenced legacy POST with
-    // provider reads. The legacy Worker does not accept a deployment pin in the POST.
     const change = legacyRelease ? { action: "fence", actor, expectedEpoch }
       : { action: "fence-exact", actor, expectedEpoch, expectedDeploymentId };
     const result = await read({ method: "POST",
@@ -258,8 +225,6 @@ export async function control({ action, url, productionUrl = process.env.PRODUCT
         current.owner.epoch !== expectedEpoch || (legacyRelease && !RELEASE_ACTOR.test(current.owner.actor))) {
       throw new ControlError("Protected fenced takeover refused; ownership changed");
     }
-    // Never retry at a newly observed epoch. The caller reconciles a lost
-    // acknowledgement against the same protected recovery evidence.
     const change = legacyRelease ? { action: "takeover", actor, expectedEpoch }
       : { action: "takeover-exact", actor, expectedEpoch, expectedDeploymentId };
     const result = await read({ method: "POST", body: JSON.stringify(change) });
@@ -280,30 +245,20 @@ export async function control({ action, url, productionUrl = process.env.PRODUCT
         (action !== "fence" || current.owner.actor !== actor)) {
       throw new ControlError("Protected schema recovery owns the fence; use the verified release operation");
     }
-    // A routine deploy never unparks the singleton: a fenced or pristine
-    // record needs the explicit release handoff (the production workflow's
-    // `takeover` dispatch input), never a default.
     if (current.owner?.phase !== "active" && !releaseFence) {
       throw new ControlError("Singleton is intentionally fenced or uninitialized; explicit production release required");
     }
-    // A 5xx after a committed takeover leaves the owner active at the posted epoch; confirm it without posting again.
     if (postedEpoch !== undefined && current.owner?.phase === "active" && current.owner.epoch === postedEpoch &&
         current.owner.deploymentId === current.deploymentId) {
       if (current.running) throw new ControlError("Ownership transition not confirmed; preserve maintenance");
       return current;
     }
-    // Our epoch committed but this read is answered by a different deployment than
-    // the one that owns it. Refuse to hand a stale version a further commit;
-    // the forward handover (owner still on the old version while the new one
-    // answers) re-posts at the fresh epoch below.
     if (postedEpoch !== undefined && current.owner?.phase === "active" && current.owner.epoch === postedEpoch &&
         current.owner.deploymentId !== current.deploymentId) {
       if (expectedDeploymentId === undefined || current.deploymentId !== expectedDeploymentId) {
         throw new ControlError("Ownership transition not confirmed; posted epoch is owned by another deployment; refusing to post, preserve maintenance");
       }
     }
-    // P3 posts exactly the P2 epoch on the first attempt; retries re-read
-    // first, so a stale/replayed epoch returns 409 instead of committing.
     const epoch = first ? expectedEpoch : (current.owner?.epoch ?? 0);
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw new ControlError("Explicit expected epoch is required");
     postedEpoch = epoch + 1;
@@ -318,7 +273,6 @@ export async function control({ action, url, productionUrl = process.env.PRODUCT
     }
     return result;
   };
-  // The protected status workflow binds the returned version after a single GET.
   if (action === "observe") return read({ method: "GET" });
   if (action === "unreserved") {
     const current = await readState();
@@ -332,14 +286,6 @@ export async function control({ action, url, productionUrl = process.env.PRODUCT
     // previous code until Cloudflare's deferred update reaches it (up to
     // about 300 s), and the edge can still route to the old version: the read
     // answers 503 deployment_mismatch, or a 200 naming the old deployment.
-    // Both are propagation, not a NO-GO, so the P2 read waits for the new
-    // version before refusing. A transient request failure (timeout,
-    // transport, unparseable answer) waits the same budget: this read is
-    // side-effect-free, so a single blip must not fail the deploy. The
-    // budget is attempts AND wall time: the rollback path reads status
-    // through a subprocess capped at 420 s, so the loop must end inside
-    // this smaller window instead of accumulating 15 s reads plus 10 s
-    // waits past it. Every other refusal stops at once.
     for (let attempt = 1; ; attempt++) {
       attempts = attempt;
       try {
@@ -383,8 +329,6 @@ if (isDirectInvocation(process.argv[1], import.meta.url)) {
     });
     console.log(JSON.stringify(result));
   } catch (error) {
-    // Only our own fixed-text validation errors are printable. Provider/JSON
-    // errors are untrusted, even when their message starts with "Expected".
     console.error(error instanceof ControlError
       ? error.message : "Ownership control failed; stop and report without substituting credentials");
     process.exitCode = 1;

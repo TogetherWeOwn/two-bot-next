@@ -1,10 +1,3 @@
-/** Watch-signal query contract: the ticker-staleness PromQL in
- * `docs/watch-signal-queries.md` must exclude never-succeeded series, matching
- * the Worker `ticker_stale` rule (`s.value > 0` in `wrangler/src/alert-rules.ts`).
- * Without the `> 0` filter a boot/parked ticker (timestamp zero) reads as
- * billions of seconds stale while the rule correctly stays silent.
- * Reads the doc as text; never scrapes anything.
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

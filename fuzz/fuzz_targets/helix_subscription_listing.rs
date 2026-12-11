@@ -101,12 +101,6 @@ fn assert_bounded_envelope_error(
         debug.contains(expected),
         "debug rendering must carry the static literal"
     );
-    // The error carries no page bytes: the only variable content it could
-    // echo is excluded by construction, pinned here against long page-unique
-    // substrings (short pages may coincide with the literal by chance).
-    // Skip probes that coincide with either static rendering: Debug wraps the
-    // literal in quotes, so a JSON string page starting with `"subscription`
-    // would otherwise read as echoed bytes for correct behavior.
     if page.len() > 64 {
         let probe = &page[..32];
         if let Ok(probe) = std::str::from_utf8(probe) {
@@ -144,7 +138,6 @@ fn valid_entry(id: &str, broadcaster: &str) -> Value {
 /// envelope-validation change must update this target on its own card; silent
 /// drift fails the fuzzer instead. Runs once per campaign.
 fn check_fixed_matrix() {
-    // Valid terminal pages.
     for document in [
         serde_json::json!({"data": []}),
         serde_json::json!({"data": [], "pagination": {}}),
@@ -163,7 +156,6 @@ fn check_fixed_matrix() {
         assert!(first.len() <= document["data"].as_array().map_or(0, Vec::len));
     }
 
-    // Valid cursor page.
     let next = serde_json::json!({
         "data": [valid_entry("s1", "111")],
         "pagination": {"cursor": "cursor-1"},
@@ -173,8 +165,6 @@ fn check_fixed_matrix() {
         Some("cursor-1".to_owned())
     );
 
-    // Malformed envelopes: every non-array `data` shape and every unusable
-    // cursor shape the acceptance contract names.
     for (document, expected) in [
         (serde_json::json!({}), NO_DATA_ARRAY),
         (serde_json::json!(null), NO_DATA_ARRAY),
@@ -233,9 +223,6 @@ fn check_fixed_matrix() {
         }
     }
 
-    // Multi-page accumulation: valid pages chain through cursors, a malformed
-    // later page rejects the whole listing (never partial success), and a
-    // repeated cursor is refused.
     let first = serde_json::json!({
         "data": [valid_entry("first", "111")],
         "pagination": {"cursor": "cursor-1"},
@@ -269,29 +256,19 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    // Split into pages on NUL; cap the page count to bound iterations.
     let mut pages: Vec<&[u8]> = data.split(|byte| *byte == PAGE_SEPARATOR).collect();
     if pages.len() > MAX_FUZZ_PAGES {
         pages.truncate(MAX_FUZZ_PAGES);
     }
 
-    // One pass mirroring `list_subscriptions`: each page decodes as JSON,
-    // validates through the production envelope gate (checked against the
-    // oracle), accumulates through the production per-entry parser, and
-    // chains through cursors. Any malformed page rejects the whole listing,
-    // never truncating to partial success.
     let mut seen_cursors: HashSet<String> = HashSet::new();
     let mut accumulated: usize = 0;
 
     for page in pages {
-        // Non-JSON bytes are a malformed page in production terms
-        // (`BadResponse("subscription listing is not JSON")`): no panic, no
-        // hang, and the listing fails rather than returning partial pages.
         let Ok(document) = serde_json::from_slice::<Value>(page) else {
             break;
         };
 
-        // The validator and the oracle must agree exactly.
         let expected = expected_envelope(&document);
         let actual = validate_subscription_listing_page(&document);
         let cursor = match (&expected, &actual) {
@@ -309,8 +286,6 @@ fuzz_target!(|data: &[u8]| {
                     "page {document}"
                 );
                 assert_bounded_envelope_error(error, expected_message, page);
-                // A malformed page rejects the whole listing: stop
-                // accumulating, mirroring the list path's early return.
                 break;
             }
             (expected, actual) => {
@@ -318,10 +293,6 @@ fuzz_target!(|data: &[u8]| {
             }
         };
 
-        // Envelope-valid pages accumulate through the real per-entry parser,
-        // bounded so adversarial `data` arrays cannot OOM or hang the
-        // iteration. Oversized arrays still validated the envelope above;
-        // only the per-entry walk is skipped.
         let data_len = document
             .get("data")
             .and_then(Value::as_array)
@@ -344,7 +315,6 @@ fuzz_target!(|data: &[u8]| {
             None => break,
             Some(next) => {
                 if !seen_cursors.insert(next) {
-                    // Repeated cursor: production refuses rather than looping.
                     break;
                 }
             }

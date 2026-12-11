@@ -184,8 +184,6 @@ fn tempban_with_the_bit_routes_to_member_moderation() {
 
 #[tokio::test]
 async fn tempban_duration_outside_the_bounds_refuses_with_denial_only() {
-    // 59 and 365 days + 1 are the adjacent refusals; zero, negative and
-    // missing durations are malformed the same way.
     let outside = [
         Some(MIN_DURATION_SECONDS - 1),
         Some(MAX_TEMPBAN_SECONDS + 1),
@@ -216,14 +214,10 @@ async fn tempban_duration_outside_the_bounds_refuses_with_denial_only() {
         assert_eq!(err.to_string(), DURATION_COPY, "{bad:?}");
         assert_validation_denial(&discord, &store, &exec);
 
-        // The refusal happened before any idempotency claim, so the same key
-        // succeeds once the caller presents a valid duration.
         exec.duration_seconds = Some(HOUR_SECONDS);
         let result = svc.execute(&exec).await.expect("retry after fix");
         assert_eq!(result.outcome, MemberOutcome::TemporarilyBanned, "{bad:?}");
         assert!(!result.replayed, "{bad:?}");
-        // The denial row is kept; the accepted retry adds its own plain
-        // success row instead of masking it.
         let audits = store.audits();
         assert_eq!(audits.len(), 2, "{bad:?}");
         assert_eq!(audits[0].request_id, format!("{}:denied", REQUEST_ID));
@@ -262,8 +256,6 @@ async fn tempban_reason_propagates_trimmed_to_discord_audit_and_unban() {
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0].reason, "spam in #general");
 
-    // The staged expiry carries the same trimmed reason into the audit log
-    // entry the sweep will leave on Discord.
     let sweep = MemberModerationService::new(discord.clone(), store.clone(), policy(), || {
         NOW_MS + HOUR_SECONDS * 1000
     });
@@ -294,13 +286,11 @@ async fn tempban_unban_is_due_at_exactly_now_plus_duration() {
         .expect("eligible tempban executes");
     assert_eq!(store.unban_state(REQUEST_ID).as_deref(), Some("pending"));
 
-    // One millisecond short of the expiry: nothing is due, nothing is sent.
     clock.store(NOW_MS + HOUR_SECONDS * 1000 - 1, Ordering::SeqCst);
     assert_eq!(svc.run_due_unbans(GUILD_ID).await.expect("early sweep"), 0);
     assert_eq!(discord.call_count("unban"), 0);
     assert_eq!(store.unban_state(REQUEST_ID).as_deref(), Some("pending"));
 
-    // At the exact expiry the job fires once.
     clock.store(NOW_MS + HOUR_SECONDS * 1000, Ordering::SeqCst);
     assert_eq!(svc.run_due_unbans(GUILD_ID).await.expect("due sweep"), 1);
     assert_eq!(discord.call_count("unban"), 1);
@@ -325,8 +315,6 @@ async fn tempban_same_key_retry_replays_without_second_effect() {
     assert_eq!(first.outcome, MemberOutcome::TemporarilyBanned);
     assert!(!first.replayed);
 
-    // Same request retried under the same key: the stored outcome replays,
-    // Discord sees no second PUT and the ledger keeps its single row.
     let second = svc.execute(&exec).await.expect("retry replays");
     assert_eq!(second.outcome, MemberOutcome::TemporarilyBanned);
     assert!(second.replayed);
@@ -335,7 +323,6 @@ async fn tempban_same_key_retry_replays_without_second_effect() {
     assert_eq!(discord.calls().len(), 1);
     assert_eq!(store.audits().len(), 1);
 
-    // Still exactly one unban job: it fires once, at the original expiry.
     assert_eq!(store.unban_state(REQUEST_ID).as_deref(), Some("pending"));
     clock.store(NOW_MS + HOUR_SECONDS * 1000, Ordering::SeqCst);
     assert_eq!(svc.run_due_unbans(GUILD_ID).await.expect("sweep"), 1);

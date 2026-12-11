@@ -220,10 +220,6 @@ async fn recorded_checkins_write_one_audit_row_each_and_duplicates_none() {
     let Some(fixture) = pool().await else {
         return;
     };
-    // Per effective write: 204 ack, live-event GET, live-member GET
-    // (on-behalf also reads the acting host first), RA-03 fence re-reads,
-    // ID-bearing 200 deferred edit. The duplicate writes nothing, so it
-    // carries no fence re-reads.
     let occ = anchored("2026-09-30");
     let mock = MockRest::start(
         vec![
@@ -249,7 +245,6 @@ async fn recorded_checkins_write_one_audit_row_each_and_duplicates_none() {
     )
     .await;
 
-    // Recorded self check-in: 1 attendance + 1 audit row.
     run(
         fixture.pool(),
         &mock,
@@ -274,8 +269,6 @@ async fn recorded_checkins_write_one_audit_row_each_and_duplicates_none() {
         )]
     );
 
-    // Duplicate: dedupe text, still 1 attendance, no new audit row — even
-    // though this attempt's interaction id would mint a fresh audit id.
     run(
         fixture.pool(),
         &mock,
@@ -289,9 +282,6 @@ async fn recorded_checkins_write_one_audit_row_each_and_duplicates_none() {
     );
     assert_eq!(counts(fixture.pool()).await, (0, 1, 1));
 
-    // Recorded on-behalf check-in: the acting host is the audit actor and
-    // the checked-in member is named in the target key. (Reply copy is
-    // pinned by the RSVP harness and out of scope here.)
     run(
         fixture.pool(),
         &mock,

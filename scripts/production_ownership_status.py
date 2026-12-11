@@ -1,5 +1,3 @@
-"""Admission and bracketed GET-only evidence for production-ownership-status.yml."""
-
 import hashlib
 import json
 import os

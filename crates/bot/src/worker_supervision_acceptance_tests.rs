@@ -332,8 +332,3 @@ async fn raid_legacy_item_panic_does_not_kill_worker() {
     }
     assert_quiet(&mut rx);
 }
-
-// Structural pins below: the production constructors and the generation wait
-// have no offline behavioral seam (environment, pools, gateway state), so the
-// scans assert their shape on comment- and string-stripped source. Each scan
-// fails on the baseline for the reason it names.

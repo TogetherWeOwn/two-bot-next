@@ -142,8 +142,6 @@ fn provenance_request(manifest_path: &Path) -> (Request, String, String) {
 
 #[test]
 fn provenance_refuses_oversized_manifest_before_parsing() {
-    // Oversized but otherwise valid: correct hashes, so only the missing size
-    // enforcement can be blamed pre-fix.
     let (request, hash, store_hash) = provenance_request(Path::new("placeholder"));
     let path = write_scratch(
         "oversized",
@@ -191,8 +189,6 @@ fn provenance_accepts_small_valid_manifest() {
 
 #[test]
 fn provenance_still_refuses_wrong_run_manifest() {
-    // The manifest embeds hashes for another source SHA: provenance must
-    // refuse exactly as today.
     let other = "b".repeat(40);
     let cutover = Chain::Cutover.migrator().expect("cutover chain builds");
     let pending = reconcile(&[], &cutover).expect("empty ledger reconciles");

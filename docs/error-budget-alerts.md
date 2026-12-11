@@ -10,8 +10,8 @@ The absence claim covers this REST/gateway watch SLO only: the creator-join
 burn alerts (`voice_join_fast_burn`, `voice_join_slow_burn`) are separate
 installed rules over a different budget. An installed rule is not proof that
 a page was delivered; silence is not health. Log volume and cardinality are
-covered by a separate guard. The Rust burn constants and math live in
-`crates/bot/src/burn_rate.rs`; this document must stay aligned with them.
+covered by a separate guard. The burn constants and math live in
+`wrangler/src/alert-rules.ts`; this document must stay aligned with them.
 
 ## SLO and budget
 
@@ -202,5 +202,5 @@ fast/slow burn math is added or changed by this rule.
 ## Maintenance
 
 Thresholds, windows, the budget ratio and the worked example move with
-`crates/bot/src/burn_rate.rs`.
+`wrangler/src/alert-rules.ts`.
 Change a number here: update the constants in the same PR.

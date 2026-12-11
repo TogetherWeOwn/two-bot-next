@@ -180,7 +180,6 @@ async fn bounded(mut response: Response, max: usize) -> Result<Vec<u8>, Error> {
 
 fn endpoint(raw: &str, path: &str) -> Result<Url, Error> {
     let url = Url::parse(raw).map_err(|_| Error::Contract)?;
-    // Pin NNTune's registrable domain instead of guessing it from the last labels.
     let host = url.domain().ok_or(Error::Contract)?;
     let allowed_host = host == "nntune.com" || host.ends_with(".nntune.com");
     let allowed_url = allowed_host && url.as_str() == format!("https://{host}{path}");
@@ -308,7 +307,6 @@ impl Playback {
         }
         self.fence(previous.as_ref().map(Play::receipt));
         let result = self.call("/v1/plays", payload).await;
-        // Neither a busy nor a refused start created a play to end.
         if matches!(result, Err(Error::Busy | Error::Refused(_))) && previous.is_none() {
             self.uncertain = None;
         }
@@ -468,7 +466,6 @@ impl Playback {
         let play = self.play.as_ref().ok_or(Error::Closed)?;
         let expires = Duration::from_secs(play.expires_at.min(play.lease_expires_at));
         let since_epoch = UNIX_EPOCH.elapsed().unwrap_or_default();
-        // Keep the entire range on this play, including its validated stream URL and grant.
         let mut range = Range {
             client: self.client.clone(),
             url: play.stream_url.clone(),

@@ -17,8 +17,6 @@ use two_bot_cutover::settings::SettingsStore;
 const KEY: &str = "TWO_RAID_JOIN_THRESHOLD";
 const CAS_MIN: i64 = -9_007_199_254_740_991;
 
-// Process-wide counter so concurrent tests in one harness never share a
-// schema even when SystemTime nanos repeat within the same process.
 static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn assert_cas_token(token: i64) {
@@ -71,9 +69,6 @@ impl TestDb {
     }
 
     async fn new_legacy() -> Result<Self, Box<dyn std::error::Error>> {
-        // Never use DATABASE_URL or app config. Both local tests and the CI
-        // job container reach the disposable service directly by this name,
-        // avoiding the loopback TCP proxy in the concurrent snapshot regression.
         let options = PgConnectOptions::new()
             .host("agent-testdb")
             .port(5432)
@@ -87,7 +82,6 @@ impl TestDb {
             .connect_with(options.clone())
             .await?;
         let schema = schema_name_at(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos());
-        // Identifier is a constant prefix plus numeric process/time/sequence IDs only.
         QueryBuilder::<Postgres>::new("CREATE SCHEMA ")
             .push(&schema)
             .build()
@@ -129,8 +123,6 @@ impl TestDb {
     }
 
     async fn wait_for_writers(&self, count: i64) -> TestResult {
-        // Rendezvous on actual database lock waits, not an assumed sleep long
-        // enough for writers to reach their old-value reads.
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let waiting: i64 = sqlx::query_scalar(
@@ -152,7 +144,6 @@ impl TestDb {
 
     async fn finish(self) -> TestResult {
         self.pool.close().await;
-        // Only this test's generated schema; never truncate shared audit data.
         QueryBuilder::<Postgres>::new("DROP SCHEMA ")
             .push(&self.schema)
             .push(" CASCADE")
@@ -186,7 +177,6 @@ async fn internal_settings_get_set_delete_preserve_wire_actor_audit_and_poll_ver
     let db = TestDb::new().await?;
     let store = SettingsStore::new(&db.pool);
     let read = command("settings.get", json!({"key": KEY}));
-    // A configured fallback is intentionally not returned by settings.get.
     std::env::set_var(KEY, "environment-fallback-must-not-be-returned");
     let initial = execute_settings(&store, GUILD, &read).await;
     std::env::remove_var(KEY);
@@ -275,7 +265,6 @@ async fn internal_settings_stale_save_and_delete_leave_no_side_effects() -> Test
         );
         assert_eq!(db.audit().await?.len(), 2);
     }
-    // A stale non-zero version cannot recreate a deleted row.
     execute_settings(
         &store,
         GUILD,
@@ -317,7 +306,6 @@ async fn json_nul_refusals_preserve_value_version_revision_and_audit() -> TestRe
         assert_eq!(error.status(), 400);
         assert!(!error.code.retryable());
         assert!(!format!("{error:?}").contains("private-"));
-        // Alternate SettingsStore writers have the same pre-SQL guard.
         let error = store.set(GUILD, KEY, Some(value), ADMIN).await.unwrap_err();
         assert!(matches!(
             error,
@@ -391,8 +379,6 @@ async fn internal_settings_refusals_and_database_failure_do_not_leak_or_mutate()
     assert_eq!(store.poll_marks().await?, marks);
     assert!(db.audit().await?.is_empty());
 
-    // Force a DB error whose detail contains the submitted row. The action
-    // boundary must sanitize it, and the audit failure must roll back the save.
     sqlx::query("ALTER TABLE guild_settings_audit ADD CONSTRAINT reject_test_actor CHECK (actor <> '222222222222222222')")
         .execute(&db.pool).await?;
     let error = execute_settings(&store, GUILD, &save(json!("private-value"), None))
@@ -508,8 +494,6 @@ async fn snapshots_pair_rows_and_revision_during_concurrent_writes() -> TestResu
     let pool = db.pool.clone();
     let writer = tokio::spawn(async move {
         for n in 1..=100 {
-            // One statement advances the revision once; value and revision
-            // must therefore keep this relation in every reader snapshot.
             sqlx::query("UPDATE guild_settings SET value = $1 WHERE key = $2")
                 .bind(json!(n))
                 .bind(KEY)
@@ -527,8 +511,6 @@ async fn snapshots_pair_rows_and_revision_during_concurrent_writes() -> TestResu
             Some(snapshot.revision - baseline)
         );
     }
-    // Join the writer directly: completion is the progress bound, so runner
-    // load can only slow the test, never fail it with `Elapsed`.
     writer.await??;
     let final_snapshot = store.load_snapshot().await?;
     assert_eq!(final_snapshot.revision, baseline + 100);

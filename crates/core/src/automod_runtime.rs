@@ -20,8 +20,6 @@ use crate::moderation::{
     moderation_target_protection, ModerationPolicy, ModerationTarget, TargetProtection,
 };
 
-// One source for the guild pins: the backup identity guards already hold the
-// reviewed literals (scripts/ci/snowflakes-allowlist.json).
 pub use crate::backup::guild_config::{LIVE_GUILD_ID, TWO_STAGING_GUILD_ID as STAGING_GUILD_ID};
 
 /// Approval is supplied by the activation fence, never inferred from ENFORCE.
@@ -85,8 +83,6 @@ impl DeliveryKey {
         {
             return None;
         }
-        // Member roles are current resolver facts, not part of the message's
-        // revision identity. Role changes must not bypass a preserved claim.
         let mut mentions = message.mentioned_user_ids.clone();
         let mut attachments = message.attachment_names.clone();
         mentions.sort();
@@ -357,17 +353,10 @@ impl AutomodRuntime {
         }
         let mut message = snapshot.clone();
         if delivery.kind == MessageDeliveryKind::Update {
-            // Inspect the revision's interval, not a later retry receipt.
-            // The durable preserved decision remains authoritative on retry;
-            // a stable clock alone cannot preserve swept mutable history.
-            // Unstamped updates inspect at receipt time without advancing it.
             message.observed_timestamp_ms = delivery
                 .edited_timestamp_ms
                 .unwrap_or(delivery.observed_timestamp_ms);
         }
-        // Only creates advance expiry. A revision may predate retained rows;
-        // an unstamped metadata update has no message clock at all. Neither
-        // may prune the same author's (or another author's) delayed history.
         let observation = match delivery.kind {
             MessageDeliveryKind::Create => {
                 self.repeats.expire(

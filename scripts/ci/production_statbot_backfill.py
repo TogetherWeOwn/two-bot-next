@@ -1,5 +1,3 @@
-"""Verify the bounds and database identities for a protected history page."""
-
 import datetime as dt
 import os
 import re
@@ -65,7 +63,6 @@ def invocation(env):
     return command, int(seconds)
 
 
-# The stored history cursor is a message ID and a fixed state word, never member data.
 CURSOR = r"(?:start \(unset\)|[1-9][0-9]{0,19} \((?:in progress|done)\))"
 RECEIPT = re.compile(
     rf"(?:dry-run|apply): [0-9]{{1,3}} source rows, no history writes\. Stored cursor: {CURSOR}\.|"

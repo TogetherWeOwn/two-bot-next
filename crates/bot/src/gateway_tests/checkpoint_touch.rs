@@ -1,8 +1,8 @@
-//! Heartbeat refresh of a quiet guild's checkpoint (`docs/gateway-recovery.md`
-//! item 2). Production deploys on 2026-12-01 both IDENTIFYed fresh: no dispatch
-//! had committed for 15 minutes (presence updates skip the commit), so the boot
-//! policy discarded a session that heartbeats had kept alive. A heartbeat ACK on
-//! a connection Discord accepted now refreshes the durable checkpoint age.
+//! Heartbeat refresh of a quiet guild's checkpoint. Production deploys on
+//! 2026-12-01 both IDENTIFYed fresh: no dispatch had committed for 15 minutes
+//! (presence updates skip the commit), so the boot policy discarded a session
+//! that heartbeats had kept alive. A heartbeat ACK on a connection Discord
+//! accepted now refreshes the durable checkpoint age.
 use super::*;
 use two_bot_core::gateway_session::CHECKPOINT_TOUCH_AFTER_MS;
 
@@ -118,8 +118,6 @@ async fn touch_moves_only_the_same_session_forward() {
         assert_eq!((row.sequence, row.updated_at_ms), (42, stamped), "{label}");
     }
 
-    // Reception may lead the durable row (presence updates skip the commit):
-    // the row still refreshes and keeps its own committed sequence.
     let leading = variant(QUIET_SESSION, 43, now);
     assert!(db.store.touch(&leading, later()).await.expect("touch"));
     let row = db.store.load().await.unwrap().unwrap();
@@ -128,7 +126,6 @@ async fn touch_moves_only_the_same_session_forward() {
     assert_eq!(row.resume_url, RESUME_URL);
     assert_eq!(row.updated_at_ms, now);
 
-    // A cleared checkpoint stays cleared: the refresh never recreates it.
     db.store.clear().await.expect("clear");
     let moved = db.store.touch(&leading, later()).await;
     assert!(!moved.expect("after clear"));
@@ -203,8 +200,6 @@ async fn measure_heartbeat_replay(output: &std::path::Path) {
                     .options([("log_min_duration_statement", log_duration)]),
             )
     };
-    // Log the measured writer and refresh connections even when the disposable
-    // server defaults to unlogged sessions. Keep reader polls out of the count.
     let writer = connect_pool("0").await.expect("logged checkpoint writer");
     let refresh = connect_pool("0").await.expect("logged checkpoint refresh");
     let reader = connect_pool("-1")
@@ -280,7 +275,6 @@ async fn replay_heartbeat_advances(
         .expect("auth");
     assert_eq!(resume["op"], 6, "a fresh checkpoint must RESUME");
 
-    // The pre-auth ACK precedes any presence update: nothing trails yet.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(reader.load().await.unwrap().unwrap().sequence, 42);
 
@@ -294,7 +288,6 @@ async fn replay_heartbeat_advances(
         None
     };
 
-    // Both presence updates reach reception, but they alone move nothing.
     go.send(()).expect("mock waiting");
     stays_at(reader, 42, "presence updates skip the commit").await;
 
@@ -318,9 +311,6 @@ async fn replay_heartbeat_advances(
         advanced.updated_at_ms >= acked_from,
         "the advance stamps the ACK"
     );
-    // Send the next ACK after the first advance has committed. The initial
-    // stamp was old enough to need a touch, but the advance refreshed it.
-    // Let the wall clock move so a redundant touch would change the stamp.
     tokio::time::sleep(Duration::from_millis(20)).await;
     next_ack.send(()).expect("mock waiting for the next ACK");
     stays_at(reader, 44, "a second ACK within the interval must wait").await;
@@ -352,7 +342,6 @@ async fn a_heartbeat_ack_never_advances_across_a_sequence_gap() {
     let db = TestDb::new().await;
     let (go, wait) = tokio::sync::oneshot::channel();
     let (ack_go, ack_wait) = tokio::sync::oneshot::channel();
-    // 43 never arrives.
     let (url, mut auth, mock) = quiet_gateway(wait, vec![presence(44)], Some(ack_wait), None).await;
     db.store
         .commit_dispatch(
@@ -439,8 +428,6 @@ async fn checkpoint_after_shutdown(frames: Vec<Value>) -> GatewaySession {
     assert_eq!(resume["op"], 6, "a fresh checkpoint must RESUME");
     let before = presence_updates_received();
     go.send(()).expect("mock waiting");
-    // Stop only after reception saw every frame; the poll below then gives
-    // the writer time to apply them before shutdown.
     tokio::time::timeout(Duration::from_secs(20), async {
         while presence_updates_received() < before + expected {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -481,7 +468,6 @@ async fn a_cooperative_shutdown_commits_the_skipped_presence_cursor() {
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn a_cooperative_shutdown_never_commits_across_a_sequence_gap() {
-    // 43 never arrives.
     let row = checkpoint_after_shutdown(vec![presence(44)]).await;
     assert_eq!(
         row.sequence, 42,

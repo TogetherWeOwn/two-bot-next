@@ -71,8 +71,6 @@ const CHANNEL: u64 = 200_000_000_000_000_001;
 
 fn armed_buffer() -> DeferredCommunityFacts {
     let buffer = DeferredCommunityFacts::new();
-    // Lazy handle only: parsing the URL is the whole cost. No connection is
-    // opened because these tests never drain.
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://agent_test@agent-testdb/agent_test")
         .expect("lazy pool handle parses");
@@ -127,13 +125,10 @@ async fn pipeline_message_create_records_scalar_count_not_bytes() {
         &message_event(4_000_000_000_000_000_001, "10:00:00", MULTIBYTE_CONTENT),
         "2026-09-01T10:00:01.000Z",
     );
-    // Scalar values, not grapheme clusters: "e" + combining acute (U+0301)
-    // twice is 4 scalars (6 bytes, 2 grapheme clusters).
     pipeline.handle_at(
         &message_event(4_000_000_000_000_000_002, "10:01:00", "e\u{0301}e\u{0301}"),
         "2026-09-01T10:01:01.000Z",
     );
-    // Empty content (nothing delivered): fact still captured, no key.
     pipeline.handle_at(
         &message_event(4_000_000_000_000_000_003, "10:02:00", ""),
         "2026-09-01T10:02:01.000Z",

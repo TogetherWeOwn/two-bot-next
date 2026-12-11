@@ -120,7 +120,6 @@ async fn recovery_withholds_state_until_a_fresh_reservation_covers_the_gap() {
     let published = recovery.baseline().unwrap().seq;
     let generation = recovery.begin();
 
-    // Lose the result after Postgres committed the next delta reservation.
     let (committed, observed_commit) = tokio::sync::oneshot::channel();
     tokio::select! {
         biased;
@@ -152,8 +151,6 @@ async fn recovery_withholds_state_until_a_fresh_reservation_covers_the_gap() {
     let marker: serde_json::Value = serde_json::from_slice(&marker).unwrap();
     let baseline = recovery.baseline().unwrap();
     let snapshot: serde_json::Value = serde_json::from_slice(&baseline.snapshot).unwrap();
-    // The installed hub withdraws on a forward gap and rejects a snapshot
-    // below the marker. This pair supplies a covering snapshot.
     assert_eq!(baseline.seq, durable + 2);
     assert_eq!(marker["seq"], baseline.seq);
     assert_eq!(snapshot["seq"], marker["seq"]);

@@ -1,5 +1,3 @@
-"""Cutover acceptance probe regressions: fixture doubles only, no network or databases."""
-
 import http.server
 import io
 import json
@@ -135,13 +133,6 @@ class DuplicateComponentTest(unittest.TestCase):
                               ("gateway", "down")], 503)
 
 class DuplicateJsonKeysTest(unittest.TestCase):
-    """Wire-object duplicate JSON keys refuse before any grading.
-
-    Plain json.loads keeps the last duplicate, so a repeated top-level
-    ``components`` can mask gateway=down as ready. Every object at any
-    depth is strict: identical repeats and both conflicting orders fail
-    closed with fixed vocabulary, never echoing keys or values.
-    """
 
     READY_PAIR = '[["process", "ready"], ["gateway", "ready"]]'
     DOWN_PAIR = '[["process", "ready"], ["gateway", "down"]]'
@@ -174,12 +165,6 @@ class UnknownComponentTest(unittest.TestCase):
 
 
 def readyz_with_jobs(jobs, status=200):
-    """Build a /readyz double from {name: (parked, age_seconds_or_None)}.
-
-    age None omits last_success (a job with no success recorded yet). A
-    3-tuple (parked, age, extra_dict) merges extra status fields such as
-    consecutive_failures, last_error_class or last_start into the entry.
-    """
     now_ms = int(time.time() * 1000)
     payload = {
         "components": [["process", "ready"], ["gateway", "ready"]],
@@ -204,7 +189,7 @@ class CadenceTest(unittest.TestCase):
     def test_one_stale_job_fails_and_names_it(self):
         body = readyz_with_jobs({
             "counter": (False, 10),
-            "rank": (False, 1400),  # fail line is 1320 s (2x600 + 120)
+            "rank": (False, 1400),
         })
         code, out = run(double({"/health": HEALTH, "/readyz": body}),
                         "--base-url", "http://h/")
@@ -226,8 +211,6 @@ class CadenceTest(unittest.TestCase):
         self.assertIn("consecutive failures", out)
 
     def test_degraded_503_with_failing_jobs_stays_green(self):
-        # Truthful 503 (database down) without --expect-ready grades
-        # truthfulness, not scheduler progress: failing jobs stay green.
         now_ms = int(time.time() * 1000)
         body = (503, json.dumps({
             "components": [["process", "ready"], ["gateway", "ready"],
@@ -245,12 +228,6 @@ class CadenceTest(unittest.TestCase):
         self.assertIn("freshness not graded", out)
 
 class NonfiniteJobFieldTest(unittest.TestCase):
-    """Nonfinite numeric job fields fail as structured jobs-map FAILs.
-
-    Raw NaN/Infinity tokens and overflowing exponents (which decode to
-    Infinity) must never traceback nor count as verified fresh; they fail
-    the jobs-map check with bounded diagnostics naming the job and field.
-    """
 
     def raw_body(self, counter_entry_raw):
         return (200, (
@@ -277,18 +254,12 @@ class NonfiniteJobFieldTest(unittest.TestCase):
             "last_success")
 
 class HugeMagnitudeTest(unittest.TestCase):
-    """Absurd finite magnitudes are display-capped, never expanded digit
-    for digit: an in-cap body must stay within the 16 KiB machine bound."""
 
     HUGE = 10 ** 4200
 
 
 class FixedCadenceJobGradingTest(unittest.TestCase):
-    """self_role_recovery (30 s cadence, 25 s timeout) and automod_expiry
-    (60 s cadence, 5 s timeout) have fixed cadences, so they are graded with
-    the same cadence+timeout / 2x cadence+timeout bands as their siblings."""
 
-    # name: (warn line, max line), pinned from the Rust constants.
     BANDS = {
         "self_role_recovery": (55, 85),
         "automod_expiry": (65, 125),
@@ -311,7 +282,6 @@ def counting_double():
 
 
 class BodyCapRefusalTests(unittest.TestCase):
-    """Oversized bodies are refused before JSON parsing (M4.42)."""
 
     def padded(self, value, size):
         raw = json.dumps(value).encode()

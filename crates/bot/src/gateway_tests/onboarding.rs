@@ -209,8 +209,6 @@ async fn discord(paused: Arc<AtomicBool>, pause_at: PauseAt) -> MockRest {
                 ScriptedResponse::json(200, roles)
             }
             ("GET", "/guilds/2222/members/999") => {
-                // Each HTTP 200 document is individually valid, but the member
-                // acquired a new role after the first role-catalog snapshot.
                 let roles = if matches!(pause_at, PauseAt::InconsistentMemberRoles) {
                     json!(["5555"])
                 } else {
@@ -219,8 +217,6 @@ async fn discord(paused: Arc<AtomicBool>, pause_at: PauseAt) -> MockRest {
                 ScriptedResponse::json(200, json!({"user":{"id":"999"},"roles":roles}))
             }
             ("GET", "/guilds/2222/members/77") => {
-                // Unchanged-recipient control: current and captured roles agree.
-                // recipient_acceptance owns the changed-state cases.
                 ScriptedResponse::json(200, json!({"user":{"id":"77","bot":false},"roles":[GAME_PICKS[0].role_id],"pending":false}))
             }
             ("GET", "/channels/10" | "/channels/11" | "/channels/12" | "/channels/13") => {
@@ -281,8 +277,6 @@ async fn discord(paused: Arc<AtomicBool>, pause_at: PauseAt) -> MockRest {
             && request.method == "GET"
             && matches!(path, "/guilds/2222" | "/guilds/2222/roles")
         {
-            // Game selection has already acquired its member transaction. Each
-            // read fits its evidence budget, but together hold SQL for >5s.
             response.delayed(Duration::from_millis(3250))
         } else if pause && paused.load(Ordering::SeqCst) {
             response.delayed(Duration::from_secs(30))
@@ -331,7 +325,6 @@ async fn spawn_onboarding_with_store(
     let saved = load_boot_session(store).await.unwrap();
     let shard = transport::test_shard(saved.as_ref(), url, None)
         .expect("onboarding fixture uses a loopback gateway");
-    // Both the runtime and cache are newly constructed, not reused at restart.
     let pipeline = Arc::new(build_pipeline(store.milestones().await.unwrap(), None));
     let state = Arc::new(RwLock::new(GatewayState::Armed));
     let task = tokio::spawn(run_shard(
@@ -359,7 +352,6 @@ async fn spawn_onboarding_with_store(
 }
 
 fn joined_at_wire(millis: i64) -> String {
-    // Gateway timestamps use Discord's format, not the legacy event formatter.
     Timestamp::from_micros(millis * 1000)
         .expect("fixture joined_at")
         .iso_8601()
@@ -463,7 +455,6 @@ async fn wait_receipt(db: &TestDb, seq: i64, state: &str) -> (String, i32, Optio
 }
 
 async fn repoint_resume(db: &TestDb, mock: &MockGateway) {
-    // Only replace the old ephemeral mock port, preserving the sequence fence.
     sqlx::query("UPDATE gateway_sessions SET resume_url = $1 WHERE guild_id = $2 AND shard_id = 0")
         .bind(&mock.url)
         .bind(GUILD)
@@ -486,8 +477,6 @@ async fn cleanup(db: TestDb, mock: Option<MockRest>, result: std::thread::Result
     if let Some(mock) = mock {
         mock.shutdown().await;
     }
-    // All runners/WS fixtures have dropped before closing the pool, including
-    // on assertion failure; never strand their schema or an advisory lock.
     tokio::time::timeout(DEADLINE, db.close())
         .await
         .expect("isolated schema cleanup deadline");
@@ -856,7 +845,6 @@ async fn terminal_permission_noop(goodbye: bool, configured_empty: bool) {
         runner.stop().await;
         drop(first);
 
-        // A later usable destination does not resurrect already completed work.
         denied.store(false, Ordering::SeqCst);
         if configured_empty {
             two_bot_cutover::settings::SettingsStore::new(&db.pool)
@@ -925,7 +913,6 @@ async fn onboarding_gateway_interrupted_callback_is_token_free_and_requires_rese
             defer["data"]["flags"], 64,
             "the live in-memory callback was attempted"
         );
-        // Ingress ACK can arrive before the ordered owner claims the receipt.
         let saved = wait_receipt(&db, 2, "running").await;
         assert_eq!((saved.0.as_str(), saved.1), ("running", 1));
         let payload = saved.2.as_deref().unwrap();

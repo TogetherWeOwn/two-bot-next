@@ -276,7 +276,6 @@ async fn confirm_executes_once_then_the_second_press_expires() {
     assert_eq!(reply.outcome, "locked_down");
     assert!(db.lockdown_present().await, "confirm seeds the lockdown");
 
-    // One preview row plus one execution row carrying the correlation.
     let rows = db.audit_rows().await;
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].0, "200");
@@ -293,7 +292,6 @@ async fn confirm_executes_once_then_the_second_press_expires() {
         "the confirmed preview's interaction id correlates the execution row"
     );
 
-    // The entry is consumed: a double press expires with no third row.
     let replay = handled(
         runtime
             .execute(
@@ -389,8 +387,6 @@ async fn confirm_refused_when_actor_loses_manage_channels_consumes_without_reads
     let runtime = runtime(&db, &mock);
     let digest = preview_armed(&runtime, 230).await;
 
-    // The gate closed after the preview: refused before any read, no row, but
-    // the entry is already consumed.
     let reply = handled(
         runtime
             .execute(
@@ -410,7 +406,6 @@ async fn confirm_refused_when_actor_loses_manage_channels_consumes_without_reads
         "the refused confirm reads nothing"
     );
 
-    // The entry stays consumed even for a re-empowered press.
     let retry = handled(
         runtime
             .execute(
@@ -447,7 +442,6 @@ async fn foreign_forged_cancel_and_restart_presses_expire_without_rows() {
     let digest = preview_armed(&runtime, 240).await;
     let router = router();
 
-    // A foreign actor naming the owner's entry expires without touching it.
     let foreign = handled(
         runtime
             .execute(
@@ -465,7 +459,6 @@ async fn foreign_forged_cancel_and_restart_presses_expire_without_rows() {
     );
     assert_eq!(foreign.outcome, PREVIEW_EXPIRED);
 
-    // A forged digest by the owner expires the same way.
     let forged = handled(
         runtime
             .execute(
@@ -483,7 +476,6 @@ async fn foreign_forged_cancel_and_restart_presses_expire_without_rows() {
     );
     assert_eq!(forged.outcome, PREVIEW_EXPIRED);
 
-    // Cancel consumes the entry with no audit row.
     let cancel = handled(
         runtime
             .execute(
@@ -507,7 +499,6 @@ async fn foreign_forged_cancel_and_restart_presses_expire_without_rows() {
     );
     assert_eq!(db.audit_count().await, 1, "cancel writes no row");
 
-    // Cancel-then-confirm finds no entry.
     let after_cancel = handled(
         runtime
             .execute(
@@ -525,8 +516,6 @@ async fn foreign_forged_cancel_and_restart_presses_expire_without_rows() {
     );
     assert_eq!(after_cancel.outcome, PREVIEW_EXPIRED);
 
-    // A restart drops the in-memory pending set: the same buttons expire.
-    // `crate::` bypasses the `runtime` local above, which shadows the helper.
     let runtime2 = crate::runtime(&db, &mock);
     let after_restart = handled(
         runtime2
@@ -557,7 +546,6 @@ async fn prepare_lane_drift_refuses_before_seed_or_put_with_correlation() {
         vec![
             ScriptedResponse::json(200, armed_channel_doc()),
             ScriptedResponse::json(200, roles_doc()),
-            // The confirm recheck still matches, but the lane's own GET drifts.
             ScriptedResponse::json(200, armed_channel_doc()),
             ScriptedResponse::json(200, roles_doc()),
             ScriptedResponse::json(200, stale_channel_doc()),
@@ -672,7 +660,6 @@ async fn lane_held_confirm_is_uncertain_consumed_and_put_free() {
         ScriptedResponse::status(500),
     )
     .await;
-    // Another in-flight channel action holds this channel's lane.
     let at = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .expect("UTC formats");
@@ -716,7 +703,6 @@ async fn lane_held_confirm_is_uncertain_consumed_and_put_free() {
     assert_eq!(rows[1].1, "in_progress");
     all_get(&mock);
 
-    // The entry is consumed: releasing the lane does not revive the press.
     db.store.release(&ticket).await.unwrap();
     let retry = handled(
         runtime
@@ -760,8 +746,6 @@ async fn respond_foreign_press_stays_ephemeral_and_preserves_live_buttons() {
     let router = router();
     let digest = preview_armed(&runtime, 290).await;
 
-    // A foreign press answers with a fresh ephemeral notice and leaves the
-    // live entry — and its buttons — alone.
     assert!(runtime
         .respond(
             &router,
@@ -787,7 +771,6 @@ async fn respond_foreign_press_stays_ephemeral_and_preserves_live_buttons() {
         "a foreign-press edit must not clear live buttons: {edit}"
     );
 
-    // The owner's entry survived: the real Confirm still executes.
     let reply = handled(
         runtime
             .execute(
@@ -817,7 +800,6 @@ async fn respond_fenced_press_stays_silent_and_consumes_nothing() {
         vec![
             ScriptedResponse::json(200, armed_channel_doc()),
             ScriptedResponse::json(200, roles_doc()),
-            // The owner Confirm after the fenced presses still executes.
             ScriptedResponse::json(200, armed_channel_doc()),
             ScriptedResponse::json(200, roles_doc()),
             ScriptedResponse::json(200, armed_channel_doc()),
@@ -830,7 +812,6 @@ async fn respond_fenced_press_stays_silent_and_consumes_nothing() {
     let router = router();
     let digest = preview_armed(&runtime, 320).await;
 
-    // Moderation off: the router says `Ignore` — no defer, no reply.
     assert!(
         !runtime
             .respond(
@@ -846,7 +827,6 @@ async fn respond_fenced_press_stays_silent_and_consumes_nothing() {
             .unwrap(),
         "a moderation-off press stays silent"
     );
-    // Foreign guild: the fence says `Ignore` the same way.
     assert!(
         !runtime
             .respond(
@@ -873,8 +853,6 @@ async fn respond_fenced_press_stays_silent_and_consumes_nothing() {
             .collect::<Vec<_>>()
     );
 
-    // A direct `execute` on a fenced press gets the expired notice, not the
-    // reconciliation fallback — and consumes nothing.
     let fenced = handled(
         runtime
             .execute(
@@ -893,7 +871,6 @@ async fn respond_fenced_press_stays_silent_and_consumes_nothing() {
     assert_eq!(fenced.outcome, PREVIEW_EXPIRED);
     assert_eq!(db.audit_count().await, 1, "fenced presses write no row");
 
-    // The owner's entry survived every fenced press: Confirm executes.
     let reply = handled(
         runtime
             .execute(

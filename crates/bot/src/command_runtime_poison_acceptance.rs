@@ -55,7 +55,6 @@ fn offline_runtime() -> Arc<CommandRuntime> {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
         .expect("lazy pool never connects");
-    // Validated, never called: these tests drop guards without touching REST.
     let executor = ActionExecutor::with_proxy(
         "drop-poison-test-token".to_owned(),
         Some("http://127.0.0.1:1/".to_owned()),

@@ -85,8 +85,6 @@ impl AuditMirror for ActionExecutor {
             .unwrap_or("")
             .to_owned();
         let everyone = match doc.get("permission_overwrites") {
-            // No array at all: the document carries no overwrite evidence —
-            // the core gate treats `everyone: None` as public.
             None => None,
             Some(value) => {
                 let rows = value.as_array().ok_or_else(|| {

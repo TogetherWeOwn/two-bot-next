@@ -76,7 +76,6 @@ async fn guard_discord(state: Arc<Mutex<GuardState>>) -> MockRest {
             {
                 ScriptedResponse::json(200, json!({"id":"98"}))
             }
-            // Observable so the no-write assertions below can reject them.
             ("PUT" | "DELETE", path) if path.starts_with("/guilds/22/members/44/roles/") => {
                 let role = path.rsplit('/').next().unwrap();
                 if request.method == "PUT" {
@@ -191,13 +190,9 @@ async fn exercise(case: GuardCase, pool: &PgPool) {
     let runtime = runtime(pool, &mock, &vars("legacy", false));
     match case {
         GuardCase::Removal => {
-            // A HELD role turned managed: deselecting it is a removal the bot
-            // cannot perform, so the preview must refuse, not list it under
-            // Removals. An additions-only guard loop renders the diff here.
             state.lock().unwrap().managed_role = Some(role_id_of("shooters"));
             let content = submit_preview(&runtime, &mock, &state, &["survival"]).await;
             assert_disallowed(&content);
-            // A HELD role moved above the bot: an empty proposal removes it.
             {
                 let mut state = state.lock().unwrap();
                 state.managed_role = None;
@@ -205,7 +200,6 @@ async fn exercise(case: GuardCase, pool: &PgPool) {
             }
             let content = submit_preview(&runtime, &mock, &state, &[]).await;
             assert_disallowed(&content);
-            // Control: the same removal previews fine once manageable again.
             state.lock().unwrap().positions.clear();
             let content = submit_preview(&runtime, &mock, &state, &["survival"]).await;
             assert_diff(&content);
@@ -215,8 +209,6 @@ async fn exercise(case: GuardCase, pool: &PgPool) {
             );
         }
         GuardCase::Equality => {
-            // Addition exactly at the bot's highest position: `>=` refuses,
-            // a `>` mutant would preview Horror as an applyable addition.
             state
                 .lock()
                 .unwrap()
@@ -224,8 +216,6 @@ async fn exercise(case: GuardCase, pool: &PgPool) {
                 .insert(role_id_of("horror"), BOT_HIGHEST_POSITION);
             let content = submit_preview(&runtime, &mock, &state, &["horror", "survival"]).await;
             assert_disallowed(&content);
-            // Removal exactly at the bot's highest position: same boundary on
-            // the removals half of the loop.
             {
                 let mut state = state.lock().unwrap();
                 state.positions.clear();
@@ -235,7 +225,6 @@ async fn exercise(case: GuardCase, pool: &PgPool) {
             }
             let content = submit_preview(&runtime, &mock, &state, &["survival"]).await;
             assert_disallowed(&content);
-            // Control just below the boundary: position 99 is manageable.
             {
                 let mut state = state.lock().unwrap();
                 state.positions.clear();

@@ -7,7 +7,6 @@ use serde_json::json;
 use two_bot_core::leveling::{plan_reward_roles, LevelRoleReward, RewardRolePlan};
 use two_bot_discord::{executor::StagingRevokeFence, ActionExecutor, DiscordError};
 
-// Public pinned identities, used only to prove refusal and on the mock wire.
 const GUILD: u64 = 1545644954272137297;
 const PRODUCTION: u64 = 326474832151838730;
 const USER: u64 = 3333;
@@ -154,7 +153,6 @@ async fn forbidden_or_unreadable_role_readbacks_and_mutation_errors_are_observab
     let mock = MockRest::start(vec![], ScriptedResponse::status(403)).await;
     let mut plan = revoke_plan();
     plan.revoke.clear();
-    // A refused write after preflight is reported, not an opaque error.
     let (applied, failed, skipped) = executor(&mock)
         .execute_reward_roles(GUILD, USER, &plan, None)
         .await

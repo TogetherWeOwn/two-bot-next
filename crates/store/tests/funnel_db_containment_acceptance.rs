@@ -92,12 +92,6 @@ fn message_event(member: u64, rung: EventType, at: &str) -> FunnelEvent {
     }
 }
 
-// --- read degradation: fail closed after retry, with an error metric ---
-
-// --- write containment: panic only after retries are exhausted ---
-
-// --- disposable test database: hostile uses saturation + healthy controls ---
-
 /// Migrated scratch schema on the disposable test database. Mirrors the
 /// store privacy-lock fixtures: `TWO_TEST_DATABASE_URL` only, agent-testdb
 /// (or a CI service container) only, loud skip when unconfigured.

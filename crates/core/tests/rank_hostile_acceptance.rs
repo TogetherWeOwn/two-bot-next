@@ -139,14 +139,8 @@ fn assert_inert(out: &str, tail: &str) {
     assert_no_unescaped_markdown(rendered);
 }
 
-// --- Pins that pass today: normal names, ephemeral, byte-identical --------
-
 #[test]
 fn normal_unicode_and_punctuation_names_pass_through_unchanged() {
-    // None of these carry a mass mention, pill, markdown-active character,
-    // newline or overlong run, so the slot must be the name verbatim —
-    // including multilingual joiners and a non-mention `@`, which the shared
-    // safety contract explicitly preserves.
     for name in [
         "space cadet",
         "mary-jane",
@@ -164,8 +158,6 @@ fn normal_unicode_and_punctuation_names_pass_through_unchanged() {
         );
     }
 }
-
-// --- RED today: hostile names must render inert ---------------------------
 
 #[test]
 fn mass_mentions_are_neutralized_exactly() {

@@ -1,9 +1,3 @@
-// Successful-response contract for both ownership control clients: a 200 body
-// is validated before it is trusted and projected to the supported fields
-// before it is returned or printed. Fields the Worker never sends must not
-// pass framing, and arbitrary extra fields must never reach logs or receipts.
-// The documented legacy owner shape (no epoch) stays valid; a supplied epoch
-// or phase must use the current vocabulary (wrangler/src/ownership.ts).
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import test from 'node:test';
@@ -19,9 +13,6 @@ const TOKEN = 'x'.repeat(32);
 const ACTOR = 'github-actions:1:abc';
 const LEAK = `synthetic-sentinel-${'q'.repeat(32)}`;
 
-// The full owner record the Worker persists and the staging status wrapper
-// validates (wrangler/src/ownership.ts OwnerRecord). Every field here is a
-// supported result field and must survive the projection verbatim.
 function fullOwner(epoch) {
   return {
     deploymentId: 'new-deployment',
@@ -75,8 +66,6 @@ async function failure(promise) {
   assert.fail('expected the control call to reject');
 }
 
-// Every entry is a 200 status body the clients must refuse with the fixed
-// invalid-response text, without echoing any response content.
 const INVALID_STATUS_BODIES = [
   ['owner is false', stateWith({ owner: false })],
   ['owner is a string', stateWith({ owner: 'new-deployment' })],
@@ -189,7 +178,6 @@ for (const client of CLIENTS) {
     }
   });
 
-  // Valid controls: these pass today and must keep passing after validation.
   test(`${client.name}: status accepts a full owner record and a null owner`, async () => {
     const full = client.make([ok(80)]);
     assert.deepEqual(await full.invoke({ action: 'status' }),
@@ -222,9 +210,6 @@ for (const client of CLIENTS) {
 }
 
 test('staging client: legacy owner without an epoch still takes over at epoch zero', async () => {
-  // Documented compatibility: an owner record with no epoch is not read as a
-  // committed takeover; the client posts expectedEpoch 0. Validation must not
-  // turn the missing epoch into a refusal.
   const legacy = { status: 200, body: { deploymentId: 'new-deployment', owner: { deploymentId: 'new-deployment', phase: 'active' }, running: false } };
   const f = fixture(stagingControl, { url: STAGING }, [legacy, ok(1)]);
   const result = await f.invoke({ action: 'deployment-takeover' });

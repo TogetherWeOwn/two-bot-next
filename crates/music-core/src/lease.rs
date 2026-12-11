@@ -9,7 +9,6 @@ pub struct Session {
 /// One slot per guild and identity. Retain the last session's epoch when vacant.
 pub struct Lease {
     session: Session,
-    // Vacant, stopping, or held until this millisecond.
     expiry: Option<Option<u64>>,
 }
 

@@ -36,14 +36,6 @@ async fn audit_global_admission_precedes_the_late_authorization() {
     let guard = Arc::new(RateLimitGuard::new(Default::default()).unwrap());
     let exec = executor(&mock, &guard);
     let nonce = delivery_nonce(&mock.origin());
-    // Anchor before observing the pause: the guard sets its deadline at
-    // observation time plus 0.4 s and the 250 ms pad, and admission only
-    // returns at or after that deadline, so authorization (which runs after
-    // admission) lands at least 650 ms after this anchor. Anchoring after
-    // `observe_global` instead subtracted any scheduling gap between the two
-    // lines from the measured wait, so a gap over 50 ms made the 600 ms floor
-    // unsatisfiable even though admission honored the full pause. Delays
-    // after this anchor can only push observation and authorization later.
     let started = Instant::now();
     guard.observe_global(Some(0.4));
     let result = exec
@@ -142,19 +134,11 @@ async fn callback_401_is_not_bot_token_failure_and_ack_is_essential() {
     mock.shutdown().await;
 }
 
-// Global-pause cap acceptance: a global pause learned from a 429 with no
-// usable timing stays fail-closed but is bounded at `min(window, 60 s)`
-// instead of a full budget window, and an HTTP-date `Retry-After` is parsed
-// as usable timing before that fallback applies. Well-formed global 429s
-// keep their exact waits (timing + the 250 ms pad), however long they are.
-
 /// The bound for a global pause with no usable timing.
 const CAP: Duration = Duration::from_secs(60);
 
 #[tokio::test(start_paused = true)]
 async fn missing_global_timing_fails_closed_but_is_capped_at_sixty_seconds() {
-    // The default window is 600 s; every unusable timing shape must land
-    // on the 60 s cap, not on the window, and never on zero (fail-closed).
     for timing in [
         None,
         Some(-1.0),

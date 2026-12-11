@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline fixtures for scripts/staging_voice_synthetic.py (no network, no token)."""
 
 import contextlib
 import io
@@ -76,17 +75,15 @@ class EvaluateTest(unittest.TestCase):
 
     def test_room_after_another_channel_fails_position(self):
         channels = [dict(c) for c in obs()["channels"]]
-        channels[1]["position"] = 70  # sorts after OTHER (64)
+        channels[1]["position"] = 70
         self.assertEqual(verdicts(obs(channels=channels))["position"], "FAIL")
 
     def test_equal_positions_tie_break_by_id(self):
         channels = [dict(c) for c in obs()["channels"]]
-        channels[1]["position"] = 16  # ties with the creator; the smaller id sorts first, above it
+        channels[1]["position"] = 16
         self.assertEqual(verdicts(obs(channels=channels))["position"], "FAIL")
 
     def test_existing_creator_rooms_move_the_slot_to_the_end_of_the_block(self):
-        # A human's room (owner grant) already follows the creator: the planner
-        # groups the new room after it, so creator+1 would be a false failure.
         human = {"id": "5003", "parent_id": CAT, "type": 2, "position": 17,
                  "permission_overwrites": [{"id": "111", "type": 1, "allow": OWNER_ALLOW}]}
         before = [obs()["channels"][0], human, obs()["channels"][2]]
@@ -97,9 +94,6 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(verdicts(obs(channels_before=before, channels=wrong))["position"], "FAIL")
 
     def test_a_predecessor_swept_mid_run_does_not_fail_position(self):
-        # The empty-room sweep deleted the snapshotted predecessor between the
-        # before/after channel reads: the room directly below the creator is
-        # correctly placed, and the detail names the swept predecessor.
         human = {"id": "5003", "parent_id": CAT, "type": 2, "position": 17,
                  "permission_overwrites": [{"id": "111", "type": 1, "allow": OWNER_ALLOW}]}
         before = [obs()["channels"][0], human, obs()["channels"][2]]
@@ -110,8 +104,6 @@ class EvaluateTest(unittest.TestCase):
         self.assertIn("swept since the snapshot: ['5003']", position["detail"])
 
     def test_only_surviving_predecessors_anchor_the_slot(self):
-        # Of two snapshotted predecessors one is swept mid-run: the room must
-        # follow the survivor, not the ghost and not the creator.
         swept = {"id": "5003", "parent_id": CAT, "type": 2, "position": 17,
                  "permission_overwrites": [{"id": "111", "type": 1, "allow": OWNER_ALLOW}]}
         stayed = {"id": "5005", "parent_id": CAT, "type": 2, "position": 18,
@@ -125,8 +117,6 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(verdicts(obs(channels_before=before, channels=bad))["position"], "FAIL")
 
     def test_a_swept_predecessor_does_not_excuse_a_misplaced_room(self):
-        # The predecessor is gone but the room landed after an unrelated
-        # channel instead of below the creator: still a misplacement.
         human = {"id": "5003", "parent_id": CAT, "type": 2, "position": 17,
                  "permission_overwrites": [{"id": "111", "type": 1, "allow": OWNER_ALLOW}]}
         before = [obs()["channels"][0], human, obs()["channels"][2]]
@@ -272,9 +262,6 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(verdicts(obs(panel_name=None))["name_panel"], "FAIL")
 
     def test_failed_create_names_the_refusal_reason(self):
-        # RED first: a create stall must name its refusal reason and the
-        # creator-map state, not just room=None. The next restart-cured stall
-        # diagnoses itself from the create line.
         failing = obs(room_id=None, room_created=None, moved_to=None,
                       received_delta=2.0, refused_delta={"unknown_creator": 2.0})
         detail = next(c["detail"] for c in synth.evaluate(failing)
@@ -418,10 +405,6 @@ class PrivacyFactsTest(unittest.TestCase):
         self.assertFalse(facts["privacy_public_baseline"])
 
     def test_everyone_allow_connect_keeps_public_baseline(self):
-        # Private is an @everyone Connect *deny* (everyone_connect_overwrite
-        # in private_runtime.rs); a public room inherits its source's
-        # overwrites, which commonly allow Connect explicitly. An allow
-        # alone must not read as private.
         facts = self.facts(overwrites=[
             {"id": self.GUILD, "type": 0, "allow": str(self.CONNECT), "deny": "0"}])
         self.assertTrue(facts["privacy_public_baseline"])
@@ -447,8 +430,6 @@ class PrivacyFactsTest(unittest.TestCase):
         self.assertFalse(facts["privacy_product_bot_manage_roles"])
 
     def test_product_role_without_view_channel_fails(self):
-        # can_edit_overwrites needs VIEW_CHANNEL|MANAGE_ROLES: Manage Roles
-        # alone must not read as the /private precondition.
         facts = self.facts(role_perms=self.MANAGE_ROLES)
         self.assertFalse(facts["privacy_product_bot_manage_roles"])
 
@@ -547,7 +528,6 @@ class TimingInputTest(unittest.TestCase):
     BAD = ("nan", "NaN", "inf", "-inf", "0", "-1", "0.0", "601", "1e999", "abc", "")
 
     def parse_times(self, argv, grace_env=None):
-        """Parse the four timing flags with the env-sourced grace default."""
         env = {} if grace_env is None else {
             "TWO_STAGING_EMPTY_GRACE_SECONDS": grace_env}
         with mock.patch.dict(os.environ, env, clear=False):
@@ -562,7 +542,6 @@ class TimingInputTest(unittest.TestCase):
         return 0, stderr.getvalue(), args
 
     def refused(self, argv, grace_env=None):
-        """A bad timing value refuses with exit 2 and the fixed message."""
         code, stderr, _ = self.parse_times(argv, grace_env)
         self.assertEqual(code, 2)
         self.assertIn(synth.TIMING_REFUSAL, stderr)
@@ -652,7 +631,7 @@ class TimingInputTest(unittest.TestCase):
         self.assertEqual(parsed["guild"], synth.STAGING_GUILD_ID)
         floats = [value for check in parsed["checks"] for value in check.values()
                   if isinstance(value, float)]
-        self.assertTrue(floats or True)  # shape guard: no crash when none
+        self.assertTrue(floats or True)
         self.assertTrue(all(math.isfinite(value) for value in floats))
 
 
@@ -731,9 +710,6 @@ class WebSocketFrameTest(unittest.TestCase):
         ours, theirs = socket.socketpair()
         ws = synth.WebSocket.__new__(synth.WebSocket)
         ws.sock, ws.lock = ours, threading.Lock()
-        # Half the gateway message cap: fragmentation and ping coverage
-        # stay, while the cap boundary itself is pinned by the
-        # gateway-intake acceptance file.
         message = json.dumps({"op": 0, "t": "GUILD_CREATE",
                               "d": {"x": "y" * (synth.MAX_BODY_BYTES // 2)}}).encode()
         theirs.sendall(self.frame(0x9, b"hi") + self.frame(0x1, message[:100], fin=False)
@@ -741,7 +717,7 @@ class WebSocketFrameTest(unittest.TestCase):
         got = ws.recv()
         self.assertEqual(got["t"], "GUILD_CREATE")
         pong = theirs.recv(2)
-        self.assertEqual(pong[0], 0x8A)  # masked pong answered before the text frame completed
+        self.assertEqual(pong[0], 0x8A)
         theirs.sendall(self.frame(0x8, b""))
         self.assertIsNone(ws.recv())
         ours.close()
@@ -793,8 +769,6 @@ class WebSocketFrameTest(unittest.TestCase):
         for size in (126, 1000):
             with self.subTest(size=size):
                 ours, theirs = socket.socketpair()
-                # Fail fast if the bound is ever removed: without the
-                # refusal the reader would block past the pong instead.
                 ours.settimeout(5)
                 try:
                     ws = synth.WebSocket.__new__(synth.WebSocket)
@@ -823,8 +797,6 @@ class WebSocketFrameTest(unittest.TestCase):
     def test_continuation_over_cap_refuses_before_payload_read(self):
         cap = synth.MAX_BODY_BYTES
         first = b"j" * (cap - 100)
-        # Over-cap continuation header declaring 200 bytes, payload never sent:
-        # the pre-read check must refuse without requesting those bytes.
         data = (self.frame(0x1, first, fin=False)
                 + bytes([0x80, 126]) + struct.pack(">H", 200))
         ws = synth.WebSocket.__new__(synth.WebSocket)
@@ -851,8 +823,6 @@ class WebSocketFrameTest(unittest.TestCase):
 
 
 class _HandshakeScript:
-    """Scripted socket for the websocket handshake: bytes, then EOF."""
-
     def __init__(self, data):
         self._buf = bytearray(data)
         self.sent = []
@@ -870,8 +840,6 @@ class _HandshakeScript:
 
 
 class _RecordingSocket:
-    """Scripted socket logging every requested read size; EOF when exhausted."""
-
     def __init__(self, data):
         self._buf = bytearray(data)
         self.requested = []
@@ -946,15 +914,11 @@ class WebSocketHandshakeTest(unittest.TestCase):
 
 
 class _ScriptSock:
-    """Socket stand-in: pump only sets timeouts on it."""
-
     def settimeout(self, timeout):
         pass
 
 
 class _ScriptGateway:
-    """Scripted ``WebSocket`` stand-in returning parsed messages."""
-
     def __init__(self, script):
         self._script = list(script)
         self.sent = []
@@ -1017,8 +981,6 @@ class GatewayDispatchShapeTest(unittest.TestCase):
         create = {"op": 0, "s": 3, "t": "GUILD_CREATE", "d": {"id": "111"}}
         delete = {"op": 0, "s": 4, "t": "CHANNEL_DELETE", "d": {"id": "5001"}}
         session = self.pump_session([create, delete])
-        # The run_live consumers index e["d"]["id"] directly; the pump
-        # validation above is what keeps that indexing safe.
         event = session.pump(
             lambda e: e["t"] == "GUILD_CREATE" and e["d"]["id"] == "111",
             time.monotonic() + 5)
@@ -1082,7 +1044,6 @@ class BodyCapTest(unittest.TestCase):
         base = json.dumps({"id": ROOM, "note": sentinel}).encode()
         body = base + b" " * (synth.MAX_BODY_BYTES + 1 - len(base))
         self.assertEqual(len(body), synth.MAX_BODY_BYTES + 1)
-        # Still valid JSON (trailing whitespace): the old parser would accept.
         self.assertEqual(json.loads(body)["note"], sentinel)
         seen = []
         with mock.patch.object(synth, "_open_no_redirect",
@@ -1249,8 +1210,6 @@ class HelloIntervalTest(unittest.TestCase):
 
 
 class OwnedRoomRegressionTest(unittest.TestCase):
-    """Additional regressions; the paired protected acceptance stays immutable."""
-
     def run_case(self, batches, *, creator_name=owned.ORIGINAL_NAME,
                  patch_plan=None):
         rooms = {owned.OWN: owned.room_state(owned.OWN),
@@ -1299,7 +1258,6 @@ class OwnedRoomRegressionTest(unittest.TestCase):
         (code, _, _, evidence), fake = self.run_case(batches)
         self.assertEqual(code, 0)
         self.assertEqual(evidence["room_id"], owned.OWN)
-        # The JSON evidence exposes the correlated subject in the detail.
         self.assertIn(owned.REJOIN, owned.detail(evidence, "rejoin"))
         self.assertEqual(owned.verdicts(evidence)["rejoin"], "PASS")
         self.assertEqual(owned.verdicts(evidence)["delete"], "PASS")

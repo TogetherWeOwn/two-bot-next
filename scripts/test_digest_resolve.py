@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline resolver fixtures; never access a live endpoint or real gh."""
 
 import contextlib
 import io

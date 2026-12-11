@@ -122,19 +122,11 @@ test("audit window refuses fences with an extra fifth key", async () => {
   await assert.rejects(harness([[key(1), extra]]).ops.readAudit("fixture"), invalid);
 });
 
-// Writer-valid fixtures must avoid PUT-refused keys (TWO_MODERATION is refused
-// at PUT time); TWO_DEPLOY_ENV keeps the same 14-character envelope.
 const AFTER_DROP_FLAGS = [
   "TWO_AUTOMATIONS", "TWO_AUTOMOD", "TWO_DEPLOY_ENV", "TWO_TEXT_COMMANDS",
   "TWO_ANNOUNCEMENTS", "TWO_VOICE", "TWO_ANTI_NUKE", "TWO_TEMP_VOICE",
 ];
 
-/**
- * Newest-first after-drop boundary: the older row stays small while the newest
- * row is tuned so the envelope *after dropping the oldest row* lands exactly
- * on the requested byte size. The complete two-row envelope always overflows,
- * forcing the drop path; backslash-to-ASCII swaps give one-byte steps.
- */
 function afterDropFixture(afterDropBytes: number): [string, unknown][] {
   const overrides: Record<string, string> = Object.fromEntries(
     AFTER_DROP_FLAGS.map((flag) => [flag, "\\".repeat(4096)]),
@@ -189,11 +181,6 @@ test("storage_invalid refusal escalates for both reads and mutations", async () 
     assert.equal(body.next_action, "escalate_storage");
   }
 });
-
-// ------------------------------------------------- failing-mutation refusals
-// The DO route is the authority for stored state: a PUT/POST whose storage
-// fails must answer reconcile_then_retry through the real container fetch,
-// never the audit read's retry_read. Offline doubles only, no live services.
 
 const MUTATION_DO_ID = "synthetic-ops-mutation-do";
 const MUTATION_TOKEN = "synthetic-ops-mutation-token-0123456789";

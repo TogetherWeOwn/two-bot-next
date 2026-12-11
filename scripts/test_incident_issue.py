@@ -1,8 +1,3 @@
-"""Offline fixtures for the `incident` issue sink; stdlib only, no network.
-
-Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_incident_issue.py' -v
-"""
-
 import importlib
 import re
 import sys
@@ -17,7 +12,6 @@ ENV = {"GITHUB_TOKEN": "offline-token-not-a-secret", "GITHUB_REPOSITORY": "owner
 KEY = "synthetic-user-flow:staging"
 
 class FakeGitHub:
-    """Stands in for sink._request; records (method, path, body)."""
 
     def __init__(self, open_issues=(), created=None):
         self.open_issues = list(open_issues)

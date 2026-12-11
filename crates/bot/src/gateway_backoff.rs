@@ -100,12 +100,9 @@ pub fn reconnect_delay(policy: &ReconnectPolicy, attempt: u32) -> Option<Duratio
     if attempt >= policy.max_attempts {
         return None;
     }
-    // The shift is at most 31, so the multiply factor never overflows u32.
     let grown = policy.base_delay.saturating_mul(1_u32 << attempt.min(31));
     let capped = grown.min(policy.max_delay);
     let half = capped / 2;
-    // `span` is at least 1, so the remainder below never divides by zero; it
-    // is capped at `u64::MAX` so the cast is exact even for absurd policies.
     let span = half.as_nanos().saturating_add(1).min(u128::from(u64::MAX)) as u64;
     Some(half + Duration::from_nanos(jitter_stream(policy.seed, attempt) % span))
 }

@@ -68,8 +68,6 @@ async fn guild_purge_removes_omitted_instance_fences_and_references_together() {
         ).bind(event).bind(channel).execute(db.pool()).await.unwrap();
         sqlx::query("INSERT INTO internal_event_keys (guild_id, event_key, event_id) VALUES ($1, 'fixture', $2)")
             .bind(guild).bind(event).execute(db.pool()).await.unwrap();
-        // A delayed span has no mirror parent, but still has durable guild
-        // scope for member erasure and guild deletion through its instance.
         sqlx::query("INSERT INTO event_voice_presence (event_id, instance, user_id, joined_at) VALUES ($1, '2026-11-03T09:00:00Z', $2, NOW())")
             .bind(event).bind(MEMBER).execute(db.pool()).await.unwrap();
         sqlx::query("INSERT INTO event_attendance_windows (guild_id, event_key, event_id, instance_starts_at, starts_at, ends_at) VALUES ($1, 'fixture', $2, '2026-11-03T09:00:00Z', NOW(), NOW() + interval '1 hour')")
@@ -192,7 +190,6 @@ async fn guild_purge_with_unresolved_guard_keeps_rows_queued() {
     .execute(pool)
     .await
     .unwrap();
-    // In-flight idempotency intent for the departed guild.
     sqlx::query(
         "INSERT INTO internal_idempotency
            (caller_hash, key_hash, action, payload_hash, state, guild_id, actor_id, target_id)
@@ -207,7 +204,6 @@ async fn guild_purge_with_unresolved_guard_keeps_rows_queued() {
         handle_guild_delete(pool, GONE_GUILD, None).await.unwrap(),
         "a real removal enqueues a purge"
     );
-    // Backdate the queue row so the deferred-age signal has a known floor.
     sqlx::query(
         "UPDATE retention_guild_purge_queue SET enqueued_at = clock_timestamp() - interval '2 hours' WHERE guild_id = $1",
     )
@@ -216,8 +212,6 @@ async fn guild_purge_with_unresolved_guard_keeps_rows_queued() {
     .await
     .unwrap();
 
-    // The dry run must preview exactly what the live run will do: no rows,
-    // no failure, one guard deferral with the queue age attached.
     let dry: RetentionReport = run_retention(pool, RetentionMode::DryRun).await.unwrap();
     assert_eq!(
         dry.guild_rows_purged, 0,
@@ -291,7 +285,6 @@ async fn guild_purge_with_unresolved_guard_keeps_rows_queued() {
         "the guarded guild must stay queued"
     );
 
-    // Settle the fence; the next run must purge the guild.
     sqlx::query(
         "UPDATE internal_idempotency SET state = 'completed', response_code = 'success',
          http_status = 200, resource_id = actor_id, affected = 1 WHERE guild_id = $1 AND actor_id = $2",
@@ -405,8 +398,6 @@ async fn assert_unrelated_pending_still_defers(pool: &PgPool, guard_count_sql: &
 async fn unrelated_pending_does_not_hide_internal_guard() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
-    // Nullable target/resource stay NULL: the per-member predicate for the
-    // pending member is NULL here, so a NOT (...) exclusion would hide it.
     sqlx::query(
         "INSERT INTO internal_idempotency
            (caller_hash, key_hash, action, payload_hash, state, guild_id, actor_id)

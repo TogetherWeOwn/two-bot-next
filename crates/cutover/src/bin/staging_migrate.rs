@@ -40,7 +40,6 @@
 //! accepted for Neon and test hosts.
 //! Exit: 0 ok, 2 refused before any DDL, 1 failed (evidence on stdout).
 
-// Operator CLI reports intentionally use stdout; runtime/library modules do not.
 #![allow(clippy::print_stdout)]
 
 use two_bot_cutover::staging_migrate::{
@@ -102,8 +101,6 @@ fn real_main() -> i32 {
         None => return refused("--target staging|production is required"),
     };
     let get = |k: &str| values.get(k).cloned().unwrap_or_default();
-    // Each target uses only its own host/database flags: a staging run never
-    // reads a production pin and a production run never reads a staging pin.
     let (expected_host, expected_database, expected_branch_id) = match target {
         Target::Staging => {
             if values.contains_key("--production-host")
@@ -136,9 +133,6 @@ fn real_main() -> i32 {
             )
         }
     };
-    // Each target and mode reads only its own binding: a plan run can never
-    // borrow the migrator credential, a staging run can never borrow the
-    // production credential, and an absent binding refuses before connecting.
     let binding = match (target, apply) {
         (Target::Staging, true) => URL_ENV,
         (Target::Staging, false) => PLAN_URL_ENV,

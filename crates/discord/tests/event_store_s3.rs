@@ -250,7 +250,6 @@ async fn event_store_s3_duplicate_delivery_inserts_once() {
     .await
     .expect("first delivery inserts");
     assert_eq!(first, 1, "first delivery inserts");
-    // Same-key retry of the same dispatch: same dedup_key.
     let retry = insert_presence_event(
         &db.pool,
         GUILD,
@@ -280,17 +279,8 @@ async fn event_store_s3_duplicate_delivery_inserts_once() {
 #[tokio::test]
 async fn event_store_s3_privacy_tripwire_rejects_custom_status_text() {
     let db = TestDb::new().await;
-    // Tripwire part 1: the schema holds the S3 ids/enums plus only reviewed
-    // sibling columns, with no unreviewed json/jsonb home for a free-text
-    // payload (the reviewed S2 `roles` array is the sole jsonb exception). A
-    // scratch migration adding `raw_payload JSONB` or `custom_status TEXT`
-    // fails here even though the lean writer below would leave those columns
-    // NULL.
     assert_presence_schema(&table_columns(&db.pool).await);
     assert_no_json_columns(&db.pool).await;
-    // Tripwire part 2: a fixture carrying custom-status text plus activity
-    // details/URLs persists its ids and enums only; the sentinels appear in
-    // no stored row.
     let event_time = "2026-10-12T14:00:00.000Z";
     let fixture = presence_fixture(event_time, STATUS_ONLINE, custom_status_activity());
     assert_eq!(

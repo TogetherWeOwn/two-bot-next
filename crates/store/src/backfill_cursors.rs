@@ -75,7 +75,6 @@ impl std::fmt::Display for BackfillCursorError {
 impl std::fmt::Debug for BackfillCursorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            // Never the payload: derived `Debug` would print the whole sqlx chain.
             Self::Db(_) => write!(f, "Db"),
             Self::Invalid(reason) => write!(f, "Invalid({reason:?})"),
         }
@@ -84,7 +83,6 @@ impl std::fmt::Debug for BackfillCursorError {
 
 impl std::error::Error for BackfillCursorError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        // Never the payload: the sqlx chain carries URLs and statements.
         None
     }
 }
@@ -133,4 +131,19 @@ pub async fn get_backfill_cursor(
         .fetch_optional(pool)
         .await?;
     Ok(cursor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_error_display_and_debug_hide_sqlx_text() {
+        let err: BackfillCursorError =
+            sqlx::Error::InvalidArgument("fixture member display name".into()).into();
+        for shown in [err.to_string(), format!("{err:?}")] {
+            assert!(!shown.contains("fixture"), "{shown}");
+        }
+        assert!(std::error::Error::source(&err).is_none());
+    }
 }

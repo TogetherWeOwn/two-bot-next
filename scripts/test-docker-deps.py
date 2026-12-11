@@ -22,14 +22,12 @@ class Refusal(Exception):
 
 
 def require(condition, message):
-    """Raise :class:`Refusal` when condition is false, else return None."""
     if not condition:
         raise Refusal(message)
     return None
 
 
 def _command_words(command):
-    """Keep COPY and RUN quoting failures on the same typed refusal path."""
     try:
         return shlex.split(command)
     except ValueError as error:
@@ -38,7 +36,6 @@ def _command_words(command):
 
 
 def _relative_path(path):
-    """Only replay literal relative operands, never host paths or traversal."""
     parsed = Path(path)
     require(path and not parsed.is_absolute() and ".." not in parsed.parts,
             "unsupported dependency-layer path: expected a nonempty relative path")
@@ -57,13 +54,6 @@ def _copy_parts(instruction):
 
 
 def _run_commands(command):
-    """Parse the supported shell subset, keeping operators distinct from words.
-
-    Non-POSIX lexing retains quotes/escapes on each token; only the raw `>`
-    and `&&` tokens are operators. Decode operands separately, after checking
-    their lexical role. In particular, `'>'` and `\\>` are not redirections.
-    Unsupported shell syntax refuses instead of being executed on the host.
-    """
     lexer = shlex.shlex(command, posix=False, punctuation_chars="&>|;()<")
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -117,7 +107,6 @@ def _run_commands(command):
 
 
 def replay_layer(instructions, root, stage):
-    """Validate the entire replay before writing any dependency-layer files."""
     operations = []
     for kind, instruction in instructions:
         if kind == "copy":
@@ -125,8 +114,6 @@ def replay_layer(instructions, root, stage):
             operations.append(("copy", [sources, destination]))
         elif kind == "run":
             operations.extend(_run_commands(instruction[4:]))
-    # A caller may supply an existing layer. Refuse its symlink escapes too;
-    # replay itself creates only directories and ordinary file contents.
     for kind, operands in operations:
         paths = (operands[1],) if kind in ("copy", "echo") else operands
         if kind == "copy":
@@ -159,8 +146,6 @@ def main():
     parser.add_argument("--cargo", action="store_true")
     args = parser.parse_args()
 
-    # Both images must retain the complete dependency layer. Print no PASS
-    # until every layer and wiring pin holds, including the voice-probe copy.
     reports = []
     for dockerfile in ("Dockerfile", "crates/voice-probe/Dockerfile"):
         layer = (ROOT / dockerfile).read_text().split("COPY . .", 1)[0]
@@ -199,7 +184,6 @@ def main():
                 + (", cargo fetch --locked passed" if args.cargo
                    else " (Cargo not run)"))
 
-    # The root image's default build must not pull the experimental probe in.
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     members = workspace["members"]
     require("crates/voice-probe" in members,

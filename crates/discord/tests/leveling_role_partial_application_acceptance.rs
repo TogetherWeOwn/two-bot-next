@@ -44,7 +44,6 @@ use serde_json::json;
 use two_bot_core::leveling::{grant_audit_reason, revoke_audit_reason, RewardRolePlan};
 use two_bot_discord::{executor::StagingRevokeFence, ActionExecutor, DiscordError};
 
-// Public pinned identities, used only on the mock wire.
 const GUILD: u64 = 1545644954272137297;
 const PRODUCTION: u64 = 326474832151838730;
 const USER: u64 = 3333;
@@ -112,8 +111,6 @@ fn fence() -> StagingRevokeFence {
 
 #[tokio::test]
 async fn preflight_refusal_stays_an_error_without_a_report() {
-    // Pre-mutation refusals never start applying, so there is no partial
-    // outcome to report: they stay `Err`, exactly as today.
     let plan = revoke_plan(&["6001", "6002"], 5);
     let roles = vec![
         json!({"id":GUILD.to_string(),"permissions":"0","position":0,"managed":false}),

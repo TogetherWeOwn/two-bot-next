@@ -9,14 +9,6 @@ import {
 import { ALERT_INPUT_LABELS, ALERT_OPTIONAL_INPUT_LABELS, parseAlertScrape } from "../src/metrics-scrape.ts";
 import { metricsBody, metricsLines, rustLabels } from "./fixtures/metrics.ts";
 
-// Acceptance contract: a verdict outage refusing every prefix command must
-// ticket instead of staying invisible. The producer already emits
-// two_bot_gateway_prefix_trigger_refused_total{reason="verdict"|"other"};
-// these tests pin the missing alert consumer. Only reason="verdict" counts:
-// "other" is normal refusal volume. Written against existing evaluator
-// exports only, so the file typechecks before the rule exists and fails by
-// assertion until it is built.
-
 const RULE_ID = "prefix_trigger_verdict_refusals";
 const FAMILY = "two_bot_gateway_prefix_trigger_refused_total";
 const NOW = 1_000_000;
@@ -27,7 +19,6 @@ const pair = (verdict: number | string, other: number | string = 0) => [verdictL
 const ev = (lines: string[], state: MetricsAlertState = EMPTY_STATE) =>
   evaluateMetrics(parseExposition(lines.join("\n")), state, NOW);
 
-/** Drive baseline + three rises so the rule is firing; returns that state. */
 function firingState(): MetricsAlertState {
   let state = ev(pair(20)).state;
   for (const count of [21, 22, 23]) state = ev(pair(count), state).state;
@@ -45,8 +36,6 @@ test("catalog: rule id matches the Rust evidence list, preserves append position
   const rustIds = /pub const ALERT_RULE_IDS: \[&str; \d+\] = \[([\s\S]*?)\];/.exec(evidence);
   assert.ok(rustIds, "ALERT_RULE_IDS not found in crates/core/src/evidence.rs");
   assert.deepEqual(RULES.map((r) => r.id), [...rustIds[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!));
-  // The 28-rule historical prefix is pinned by event-store-lag-alert.test.ts.
-  // Keep both append positions stable while allowing future rules after them.
   assert.equal(RULES[27]?.id, "event_store_consumer_lag");
   assert.equal(RULES[28]?.id, RULE_ID, "prefix refusals append after the existing 28 rules without displacing them");
   assert.equal(RULES.filter((r) => r.id === RULE_ID).length, 1, "prefix refusals are catalogued exactly once");
@@ -89,7 +78,6 @@ test("scrape validation: family is optional-when-present with the fixed Rust rea
 test("first valid sample is baseline only, even with a large nonzero counter", () => {
   assert.deepEqual(ev(pair(0)).firing, []);
   assert.deepEqual(ev(pair(10_000)).firing, []);
-  // The verdict row alone is a valid sample for this rule; "other" is ignored.
   assert.deepEqual(ev([verdictLine(10_000)]).firing, []);
 });
 
@@ -105,11 +93,9 @@ test("three consecutive rising verdict samples ticket exactly once; one or two s
   assert.equal(fire.length, 1, "one ticket transition, not one per rise");
   assert.match(fire[0]!, new RegExp(`ALERT ${RULE_ID} \\(ticket\\):`));
   assert.ok(fire[0]!.includes(runbookUrl(ruleFor(RULE_ID)!)), "ticket carries the runbook deep link");
-  // Continued rises hold the ticket without re-notifying.
   const rising = ev(pair(104), state);
   assert.deepEqual(rising.firing, [RULE_ID]);
   assert.deepEqual(transitionMessages(state.firing, rising.firing), []);
-  // A single flat valid sample then resolves exactly once.
   const flat = ev(pair(104), rising.state);
   assert.deepEqual(flat.firing, []);
   const resolved = transitionMessages(rising.firing, flat.firing);
@@ -157,7 +143,6 @@ test("a counter reset re-baselines, resolves a firing ticket, and needs three fr
     assert.deepEqual(state.firing, [], `post-reset rise ${n} stays quiet`);
   }
   assert.deepEqual(ev(pair(3), state).firing, [RULE_ID]);
-  // A reset mid-streak also discards the partial streak without firing.
   let partial = ev(pair(50)).state;
   partial = ev(pair(51), partial).state;
   partial = ev(pair(52), partial).state;
@@ -172,7 +157,6 @@ test("only reason=verdict counts: reason=other rises never ticket or advance the
     state = ev(pair(0, n), state).state;
     assert.deepEqual(state.firing, [], `other=${n} with a flat verdict series stays quiet`);
   }
-  // Verdict rises interleaved with "other" noise still need three verdict rises.
   state = ev(pair(0, 100)).state;
   state = ev(pair(1, 200), state).state;
   state = ev(pair(2, 300), state).state;
@@ -213,8 +197,6 @@ const invalidSamples: Record<string, string[]> = {
 };
 for (const [name, lines] of Object.entries(invalidSamples)) {
   test(`invalid sample (${name}) breaks growth but never falsely resolves`, () => {
-    // Mid-streak: the gap discards the partial streak; the return sample is a
-    // new baseline and three fresh rises are required.
     let partial = ev(pair(20)).state;
     for (const n of [21, 22]) partial = ev(pair(n), partial).state;
     partial = ev(lines, partial).state;
@@ -227,9 +209,6 @@ for (const [name, lines] of Object.entries(invalidSamples)) {
     }
     assert.deepEqual(ev(pair(33), fresh).firing, [RULE_ID]);
 
-    // While firing: the gap holds the ticket with no RESOLVED message. The
-    // return sample re-baselines (not a quiet window), ongoing growth holds,
-    // and only a later flat valid sample resolves.
     const before = firingState();
     const unknown = ev(lines, before);
     assert.deepEqual(unknown.firing, [RULE_ID], "missing evidence must not clear the ticket");
@@ -248,15 +227,12 @@ for (const [name, lines] of Object.entries(invalidSamples)) {
 }
 
 test("state survives DO reconstruction and reads legacy storage without the new fields", () => {
-  // A mid-streak state round-tripped through JSON keeps counting.
   let state = ev(pair(200)).state;
   state = ev(pair(201), JSON.parse(JSON.stringify(state))).state;
   state = ev(pair(202), JSON.parse(JSON.stringify(state))).state;
   assert.deepEqual(state.firing, []);
   assert.deepEqual(ev(pair(203), JSON.parse(JSON.stringify(state))).firing, [RULE_ID]);
 
-  // Storage written before this rule existed has none of its fields: the
-  // first sample is a baseline, never a fabricated multi-window rise.
   const legacy = {
     firing: [] as string[], rest429: 0, restTotal: 0, poolStreak: 0, dbErrors: 0,
     sendBlocked: 0, sendBlockedStreak: 0, voiceOps: 0, voiceFailures: 0,

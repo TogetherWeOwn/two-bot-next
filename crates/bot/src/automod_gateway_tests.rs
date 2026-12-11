@@ -12,9 +12,6 @@ use two_bot_core::automod_runtime::{
 use two_bot_core::AutomodFilter;
 use two_bot_discord::automod_activation::FetchedMessage;
 
-// Protected fail-open acceptance lives in its own file: unparseable
-// delivery timestamps must refuse instead of anchoring at epoch 0. The
-// implementation change must not edit the protected file.
 #[path = "fail_open_automod_acceptance_tests.rs"]
 mod fail_open_automod_acceptance;
 
@@ -64,10 +61,8 @@ fn owen_and_protection_never_depend_on_the_enforce_flag() {
     assert_eq!(enforce.owen_user_id, OWEN);
     assert_eq!(preview.protected_role_ids, enforce.protected_role_ids);
     assert!(preview.protected_role_ids.contains(ROLE));
-    // Live approval is never inferred from any gate here.
     assert!(!preview.scope.live_approved && !enforce.scope.live_approved);
     assert!(preview.scope.permits(STAGING_GUILD_ID));
-    // Any other configured guild falls outside the staging fence.
     let other = resolve(&vars(&base), 42).unwrap().unwrap();
     assert!(!other.scope.permits(STAGING_GUILD_ID));
 }
@@ -321,8 +316,6 @@ async fn running_activation_applies_live_policy_without_restart() {
         "unchanged snapshot is a no-op"
     );
 
-    // The foreign delivery has a valid, different policy; the admitted guild
-    // rejects its next revision and must keep its own last good policy.
     let foreign = "987654321098765432";
     let row = |guild: &str, key: &str, value| two_bot_core::settings::SettingRow {
         guild_id: guild.into(),
@@ -493,8 +486,6 @@ fn escaped_event_name_still_selects_message_update() {
 
 #[test]
 fn other_events_are_not_selected_even_when_they_mention_the_name() {
-    // Converse case: a create whose content mentions MESSAGE_UPDATE is not
-    // an edit, so its bytes keep the pre-existing parse path.
     let create = json!({
         "op": 0, "s": 7, "t": "MESSAGE_CREATE",
         "d": {"id": "9", "content": "MESSAGE_UPDATE"}
@@ -521,7 +512,6 @@ fn frames_without_a_decoded_event_name_are_not_selected() {
 #[test]
 fn partial_edit_refuses_duplicate_keys_under_an_escaped_event_name() {
     let escape = escape_introducer();
-    // Duplicate `id` under an escaped `t`: refused, never last-wins.
     let refused = format!(
         "{{\"op\":0,\"s\":7,\"t\":\"MESSAGE_{escape}u0055PDATE\",\"d\":{{\"id\":\"9\",\"id\":\"10\",\"channel_id\":\"8\",\"guild_id\":\"7\",\"edited_timestamp\":\"2026-10-02T00:00:01.000000+00:00\",\"content\":\"edited\"}}}}"
     );
@@ -533,7 +523,6 @@ fn partial_edit_refuses_duplicate_keys_under_an_escaped_event_name() {
         partial_edit(&refused, 0).is_none(),
         "escaped MESSAGE_UPDATE with duplicate keys must be refused"
     );
-    // Unique keys under an escaped `t`: still an edit.
     let unique = format!(
         "{{\"op\":0,\"s\":7,\"t\":\"MESSAGE_{escape}u0055PDATE\",\"d\":{{\"id\":\"9\",\"channel_id\":\"8\",\"guild_id\":\"7\",\"edited_timestamp\":\"2026-10-02T00:00:01.000000+00:00\",\"content\":\"edited\"}}}}"
     );

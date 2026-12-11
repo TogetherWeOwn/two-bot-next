@@ -1,31 +1,3 @@
-/**
- * Acceptance tests: the ops dashboard must ignore obsolete poll results.
- *
- * Contract pinned here, driven only through the page's public surface
- * (Connect/Disconnect clicks and the polling interval):
- *
- * - A poll that started under a previous connection (Disconnect, or
- *   Disconnect + reconnect) must never write the DOM when it completes,
- *   however it completes: success, HTTP refusal, fetch rejection, JSON
- *   rejection, or a `json()` body that only arrives late.
- * - Within one connection, an older poll must never overwrite a newer
- *   completed result, in either readiness direction and for error
- *   completions too.
- * - Connect/reconnect keeps exactly one live polling interval; Disconnect
- *   clears the interval and the credential inputs and leaves the
- *   disconnected status authoritative.
- * - Rendering, escaping, GET-only access to `/ops/summary`, and the
- *   in-order happy path are unchanged (passing controls).
- *
- * Obsolete completions are checked by snapshot-equality on the rendered
- * status + summary. Explicit cancellation checks also require superseded
- * work to abort and disconnected/pending states to remain visibly nonfresh.
- * The fake fetch honours `AbortSignal` so an aborting implementation sees
- * the same rejection a browser would deliver.
- *
- * Run: node --import ./test/cloudflare-loader.mjs --test test/ops-dashboard-stale-poll.test.ts
- */
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
@@ -188,9 +160,6 @@ function makePage(script: string) {
   vm.createContext(sandbox);
   vm.runInContext(script, sandbox);
 
-  // Invoke without awaiting the returned value: a handler/tick may return
-  // the poll promise itself, which stays pending until the test settles
-  // the fake fetch. The catch guard keeps a returned rejection observed.
   const invoke = (fn: () => unknown) => {
     const out: unknown = fn();
     if (out instanceof Promise) out.catch(() => {});
@@ -289,7 +258,6 @@ const notReadyBody = (marker: string) => ({
 
 type Page = ReturnType<typeof makePage>;
 
-/** Connect, land one READY render, then disconnect with a poll pending. */
 async function pageDisconnectedWithPendingPoll(script: string): Promise<Page> {
   const page = makePage(script);
   await page.clickConnect();

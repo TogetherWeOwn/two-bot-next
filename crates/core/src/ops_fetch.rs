@@ -235,8 +235,6 @@ mod tests {
                         .get(AUTHORIZATION)
                         .and_then(|v| v.to_str().ok().map(str::to_owned)),
                 );
-                // The request must arrive exactly as configured: this
-                // path, no query, nothing appended.
                 assert_eq!(request.uri().path(), "/ops/config");
                 assert_eq!(request.uri().query(), None);
                 axum::Json(json!({
@@ -270,7 +268,6 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_maps_failure_shapes_to_dead_end_errors() {
-        // Non-2xx carries the status for the log.
         let failing = MockOps::serve(|_seen| {
             axum::Router::new().route(
                 "/ops/config",
@@ -282,7 +279,6 @@ mod tests {
             fetch_ops_record(&failing.url, None, Duration::from_secs(5)).await,
             Err(OpsFetchError::Status(500))
         );
-        // Malformed and off-shape bodies are Parse failures.
         for body in ["not-json{{{", r#"{"epoch": 1}"#] {
             let body = body.to_owned();
             let value = body.clone();
@@ -302,7 +298,6 @@ mod tests {
                 "{body:?}"
             );
         }
-        // Oversized bodies hit the cap instead of paging the poller.
         let huge = MockOps::serve(|_seen| {
             axum::Router::new().route(
                 "/ops/config",
@@ -362,7 +357,6 @@ mod tests {
             Err(OpsFetchError::Transport)
         );
         assert!(mock.auths().is_empty());
-        // Tokenless HTTP behavior remains unchanged.
         assert_eq!(
             fetch_ops_record(&url, None, Duration::from_secs(5))
                 .await
@@ -376,8 +370,6 @@ mod tests {
     #[tokio::test]
     async fn fetch_unsendable_bearer_fails_closed() {
         let mock = MockOps::serve(record_handler).await;
-        // A control character cannot form a header value: the fetch fails
-        // rather than downgrading to unauthenticated.
         assert_eq!(
             fetch_ops_record(&mock.url, Some("bad\ntoken"), Duration::from_secs(5)).await,
             Err(OpsFetchError::Transport)

@@ -9,10 +9,6 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use twilight_model::guild::Permissions;
 
-// The fixture is the staging pair so boot activation permits every capability
-// and the portal-parity checks below exercise env-driven intents. The token's
-// first segment is the base64 of the staging application id, never a secret;
-// the intent-refusal regression overrides it with an unparseable token.
 const TOKEN: &str = "MTQ2OTEzNzYzNjY2Mzc1ODg4OA.preflight-fixture-not-a-credential";
 const GUILD: u64 = 1545644954272137297;
 const BOT: u64 = 1469137636663758888;
@@ -133,12 +129,9 @@ async fn cli(mock: &MockRest, args: &[&str], vars: &[(&str, &str)]) -> std::proc
         .env("TWO_ONBOARDING_MODE", "session")
         .env("DISCORD_STAFF_ALERT_CHANNEL_ID", CHANNEL.to_string())
         .env("DISCORD_PREFLIGHT_API_BASE", mock.origin())
-        // A usable service URL must never be opened by this REST-only command.
         .env("DATABASE_URL", "postgresql://must-not-be-used.invalid/bot")
         .kill_on_drop(true);
     for (key, value) in vars {
-        // Test-only sentinel: prove absent-primary alias selection without
-        // weakening the helper's default of a present primary.
         if *key == "__REMOVE_DISCORD_TOKEN__" {
             command.env_remove("DISCORD_TOKEN");
         } else {
@@ -177,10 +170,6 @@ fn ticket_triple(staff: &str) -> Vec<(&str, &str)> {
 #[tokio::test]
 async fn refused_activation_requests_no_privileged_message_content_intent() {
     let mock = mock(script(permissions(), 1 << 14, 1, false, channel())).await;
-    // An identity the fence cannot recognize must never request the
-    // privileged intent: with automod enabled but no portal grant, a
-    // fence-less runtime would request MESSAGE_CONTENT and the ungranted
-    // intent check fails the binary; the refusal keeps requested=false.
     let output = cli(
         &mock,
         &["--json"],
@@ -216,9 +205,6 @@ async fn refused_activation_requests_no_privileged_message_content_intent() {
 /// report must never echo the fake token.
 #[tokio::test]
 async fn ticket_staff_role_and_category_fail_closed() {
-    // PASS path: staff role below the bot + GuildCategory destination.
-    // (Named pass_mock so later mock(...) calls in this fn still resolve
-    // to the helper instead of the local binding.)
     let pass_mock = mock(script_channels(
         permissions(),
         (1 << 15) | (1 << 18),
@@ -236,17 +222,11 @@ async fn ticket_staff_role_and_category_fail_closed() {
     );
     pass_mock.shutdown().await;
 
-    // Staff-role failures: missing (deleted), managed, @everyone, and above
-    // the bot. Equal position still passes here: Twilight orders equal
-    // positions by ascending snowflake, and 5555 sorts below the bot's 4444
-    // (covered by the PASS path at position 1 and the existing equal-position
-    // level-reward case). Each case needs a role snapshot carrying the
-    // referenced role except the missing one.
     for (staff, position, managed) in [
-        ("7777", 1, false),  // missing from the role snapshot
-        ("5555", 1, true),   // managed (integration/bot role)
-        ("2222", 0, false),  // @everyone must never be staff
-        ("5555", 11, false), // above the bot
+        ("7777", 1, false),
+        ("5555", 1, true),
+        ("2222", 0, false),
+        ("5555", 11, false),
     ] {
         let mock = mock(script_channels(
             permissions(),
@@ -274,9 +254,6 @@ async fn ticket_staff_role_and_category_fail_closed() {
         mock.shutdown().await;
     }
 
-    // Category mismatch: the category slot served a text channel.
-    // (Distinct binding names: each `let mock = mock(...)` initializer
-    // must resolve to the helper, not an earlier MockRest binding.)
     let mismatch_mock = mock(script_channels(
         permissions(),
         (1 << 15) | (1 << 18),
@@ -300,7 +277,6 @@ async fn ticket_staff_role_and_category_fail_closed() {
         .any(|check| check["check"] == format!("channel {CATEGORY}") && check["status"] == "FAIL"));
     mismatch_mock.shutdown().await;
 
-    // Partial triple: only one of the three ticket keys set.
     let partial_mock = mock(script(
         permissions(),
         (1 << 15) | (1 << 18),

@@ -186,7 +186,6 @@ pub(crate) fn branded_help_detail_response(detail: String) -> InteractionRespons
 
     let mut description = neutralize_mentions(&detail);
     if text_len(&description) > EMBED_DESCRIPTION_LIMIT {
-        // Keep the notice from the core Help renderer intact when present.
         const CORE_NOTICE: &str = "\n…(detail truncated; /help lists every confirmed command.)\n";
         const DISPLAY_NOTICE: &str = "…(detail truncated for display.)";
         let (body, notice) = description
@@ -428,10 +427,6 @@ impl InteractionRuntime {
         ) {
             return self.handle_giveaway(interaction, routed).await;
         }
-        // A refusal for a non-RSVP command (LFG permission or feature gates)
-        // must still be answered. The RSVP path ignores those names, so it
-        // would drop the denial silently; RSVP refusals stay on the RSVP
-        // path, which answers the identical refusal.
         let refusal_for_other = match &routed {
             RoutedInteraction::Slash {
                 name,
@@ -538,8 +533,6 @@ impl InteractionRuntime {
         interaction: Interaction,
         announcements_live: bool,
     ) -> Result<crate::rsvp::PreparedRsvp, crate::DiscordError> {
-        // Same application-identity refusal as `handle`/`handle_routed`, before
-        // any callback or store work: the callback route carries no app check.
         let application_id = self
             .application_id
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -776,8 +769,6 @@ impl InteractionRuntime {
         )
         .await
         .unwrap_or(Err(UNAVAILABLE));
-        // A read failure or timeout answers UNAVAILABLE: a member-visible
-        // failure. An invalid cursor is a refusal and stays unmarked.
         if result.as_ref().err() == Some(&UNAVAILABLE) {
             two_bot_core::interaction_scope::record_failure("lfg_list_unavailable");
         }
@@ -888,8 +879,6 @@ impl InteractionRuntime {
                         .ok_or_else(|| LfgError::Invalid(format!("Missing {name} option.")))
                 };
                 if data.name == "lfg" {
-                    // Combinators, not `?`: this arm evaluates to a request
-                    // result, while the function returns a dispatch result.
                     decode_lfg_preview(&data.options).and_then(|preview| {
                         option("title").and_then(|title| {
                             let starts_at = option("starts-at")?;
@@ -967,7 +956,6 @@ impl InteractionRuntime {
             Err(error) => Err(error),
         };
         if let Err(LfgError::CoolingDown) = &request {
-            // Refuse before defer, identity reads, SQL, or any channel effect.
             self.executor
                 .answer_interaction_with_blocked_retry(
                     interaction.id.get(),
@@ -1005,8 +993,6 @@ impl InteractionRuntime {
         let seat_edit_request = matches!(&request, Ok(LfgRequest::EditSeats { .. }));
         let result = match request {
             Ok(request) => {
-                // Only create/nonce recovery needs the bot identity. Signup
-                // admission must not pay for an identity REST lookup first.
                 let bot_user_id = if matches!(&request, LfgRequest::Create { .. }) {
                     self.bot_user_id().await
                 } else {
@@ -1031,7 +1017,6 @@ impl InteractionRuntime {
         let reply = match result {
             Ok(reply) => reply,
             Err(LfgError::Invalid(reply)) => reply,
-            // Queue saturation is a bot-side failure; a member cooldown is not.
             Err(busy @ LfgError::Busy) => {
                 two_bot_core::interaction_scope::record_failure("lfg_busy");
                 busy.to_string()
@@ -1044,11 +1029,6 @@ impl InteractionRuntime {
                 two_bot_core::interaction_scope::record_failure("lfg_uncertain");
                 "LFG post acceptance is uncertain; saved state retained for nonce recovery.".into()
             }
-            // A seat increase rolls back its own transaction on storage
-            // failure, but a later lock-release failure can surface after the
-            // increase committed. Refuse without success language and without
-            // claiming either outcome; the generic copy mentions saved state
-            // and would mislead when nothing was saved.
             Err(LfgError::Database(_)) if seat_edit_request => {
                 two_bot_core::interaction_scope::record_failure("lfg_failure");
                 tracing::warn!(

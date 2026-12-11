@@ -31,7 +31,6 @@ MAX_ANNOTATIONS = 10
 
 
 def read_lcov(path):
-    """Map of (file, line) -> hit count for executable lines."""
     try:
         text = Path(path).read_text()
     except OSError as exc:
@@ -158,7 +157,6 @@ def _parse_new_file_header(raw):
 
 
 def added_lines(base_ref, head_ref):
-    """Added (file, new-line) pairs from a zero-context diff of Rust files."""
     try:
         proc = subprocess.run(
             ["git", "-C", str(ROOT), "diff", "-U0", "--no-color", "--no-renames",
@@ -177,9 +175,6 @@ def added_lines(base_ref, head_ref):
     header_seen = False
     for raw in proc.stdout.splitlines():
         if raw.startswith("diff --git "):
-            # Every file boundary resets the selected file: lines from a
-            # file whose header is missing or malformed must never be
-            # attributed to the preceding file.
             path, in_hunk, header_seen = None, False, False
             continue
         if not in_hunk and raw.startswith("+++"):
@@ -212,7 +207,6 @@ def added_lines(base_ref, head_ref):
 
 
 def normalize(path):
-    """Match lcov source paths (absolute or workspace-relative) to diff paths."""
     text = str(path)
     try:
         return str(Path(text).relative_to(ROOT))
@@ -221,12 +215,6 @@ def normalize(path):
 
 
 def is_measurable_source(path):
-    """Workspace-relative Rust sources the lib+bins+tests report must instrument.
-
-    Test-only files (``*_test.rs``, ``*_tests.rs``, ``test_*.rs``,
-    ``tests.rs``, or anything under a ``tests`` directory) are excluded:
-    changing only tests must not fail the gate.
-    """
     if not path.endswith(".rs"):
         return False
     parts = path.split("/")
@@ -246,20 +234,6 @@ def is_measurable_source(path):
 
 
 def _contains_fn_body(source):
-    """Whether any ``fn`` item has a ``{`` body before its closing ``;``.
-
-    Linear scan (no regular expressions): ``;`` inside ``()``/``[]`` pairs
-    (for example ``[u8; 32]``) never terminates the signature, so only a
-    ``{`` or ``;`` at nesting depth zero decides. Double-quoted strings,
-    character literals, and ``//``/``/* */`` comments are skipped *after* an
-    ``fn`` token so a brace
-    inside them cannot fake a body. No text before an ``fn`` token is ever
-    used to skip it (a glob like ``src/*`` in a comment or string is an
-    unbalanced ``/*`` that would hide every later function), so an ``fn``
-    token inside a comment still scans forward. That is the fail-closed
-    choice: it can only report a body (uncovered), never silence a
-    measurable file.
-    """
     total = len(source)
     pos = 0
     while True:
@@ -291,8 +265,6 @@ def _contains_fn_body(source):
                 cursor += 1
                 continue
             if ch == "'":
-                # Skip Rust char literals, but leave lifetimes (for example
-                # `'a`) to the normal signature scan.
                 char_end = cursor + 1
                 if char_end < total and source[char_end] == "\\":
                     char_end += 2
@@ -331,17 +303,14 @@ def _contains_fn_body(source):
 
 
 def has_instrumentable_function(path):
-    """Whether a source file contains a function body the coverage report can map."""
     try:
         source = (ROOT / path).read_text()
     except OSError:
-        # An unreadable changed source is not evidence that the gate may skip it.
         return True
     return _contains_fn_body(source)
 
 
 def evaluate(hits, added):
-    """(covered, coverable, uncovered-added-lines) over changed executable lines."""
     by_file = {}
     for (path, line), count in hits.items():
         by_file.setdefault(normalize(path), {})[line] = count
@@ -350,9 +319,6 @@ def evaluate(hits, added):
         norm = normalize(path)
         file_cov = by_file.get(norm)
         if file_cov is None:
-            # No lcov record for this file at all. A changed source file the
-            # report must instrument counts as uncovered, so bin code or a new
-            # file can never pass as "nothing to measure".
             if is_measurable_source(norm) and has_instrumentable_function(norm):
                 uncovered.append((path, line))
             continue

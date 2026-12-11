@@ -14,7 +14,6 @@ use two_bot_core::command_restoration::{
 
 #[test]
 fn missing_permission_access_fails_closed_with_a_named_gap() {
-    // Bot-token attempt: immediate fail-closed, even fully provisioned.
     let bot_token = PermissionRestoreAccess {
         attempted_with_bot_token: true,
         ..PermissionRestoreAccess::provisioned()
@@ -24,7 +23,6 @@ fn missing_permission_access_fails_closed_with_a_named_gap() {
         Err(AccessGap::BotTokenInsufficient)
     );
 
-    // Every missing element names its own gap.
     let gaps = [
         (
             PermissionRestoreAccess {

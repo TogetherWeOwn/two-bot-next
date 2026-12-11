@@ -114,8 +114,6 @@ fn spawn_actor(
 ) -> tokio::task::JoinHandle<GuildRoomWorker<Store, Http>> {
     tokio::spawn(async move {
         let mut worker = worker;
-        // These tests drive a raw channel (no permits acquired), so the
-        // loop's releases saturate against this throwaway ledger.
         let backpressure = ActorInboxBackpressure::default();
         run_actor_with_limits(
             &mut worker,
@@ -129,18 +127,8 @@ fn spawn_actor(
     })
 }
 
-// --- failing-first: bounded dispatch progress -------------------------------
-
-// --- failing-first: bounded maintenance progress ----------------------------
-
-// --- failing-first: bound source of truth and diagnosis ---------------------
-
-// --- controls: order, fencing and lifecycle are preserved -------------------
-
 #[tokio::test]
 async fn control_stale_ticket_fenced_under_churn() {
-    // A ticket for a member who already left is refused against current live
-    // state even with churn ahead of it: no room is created.
     let (live, store, http, trace) = fixture();
     let worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     let ticket = creator_ticket(&worker, MEMBER);
@@ -171,8 +159,6 @@ async fn control_stale_ticket_fenced_under_churn() {
 
 #[tokio::test]
 async fn control_in_flight_dispatch_not_dropped_for_fairness() {
-    // A dispatch hung mid-write still runs to completion when churn arrives
-    // while it is held: fairness never cancels an in-flight Discord mutation.
     let (live, store, mut http, trace) = owned_room();
     let gate = Arc::new(LimitGate::default());
     http.limit_gate = Some(Arc::clone(&gate));
@@ -194,7 +180,6 @@ async fn control_in_flight_dispatch_not_dropped_for_fairness() {
     tokio::time::timeout(Duration::from_secs(5), gate.sent.notified())
         .await
         .expect("the limit write must go live");
-    // Churn lands while the write is held.
     send_churn(&tx, CHURN_BASE, 200);
     gate.release.notify_one();
     let mut done = false;

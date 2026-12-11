@@ -125,8 +125,6 @@ pub fn automation_commands() -> Vec<CommandDefinition> {
                 CommandOptionType::Integer,
             )
             .min_value(1)]),
-        // Private saved inspection or unsaved preview; runtime requires exactly
-        // one name/draft. Automation- and ManageGuild-gated like other admin commands.
         CommandDefinition::new(
             "command-inspect",
             "Inspect saved state and text-trigger eligibility, or preview an unsaved draft",
@@ -192,12 +190,6 @@ pub fn automation_commands() -> Vec<CommandDefinition> {
             .required()
             .max_length(MAX_COMMAND_NAME_CHARS as u32),
         ]),
-        // Next-only saved-response lifecycle (parity rows 40-41): pause and
-        // resume one definition without deleting it. Published immediately
-        // after `command-clone`; automation-gated and `ManageGuild`-gated
-        // like the other admin commands. Reserved builtin names, never
-        // dynamic fallthrough: a stored row under either name can neither
-        // execute nor be re-enabled, and `/command` cannot write them.
         CommandDefinition::new(
             "command-disable",
             "Pause a saved custom command without deleting it",
@@ -219,11 +211,6 @@ pub fn automation_commands() -> Vec<CommandDefinition> {
             )
             .required()
             .max_length(MAX_COMMAND_NAME_CHARS as u32)]),
-        // Next-only in-place correction (parity row 49): PATCH-like, so an
-        // omitted `template`, `description` or `text-trigger` keeps its saved
-        // value. `clear-trigger:true` is the only way to remove a trigger.
-        // `/command` stays full replacement. Published after `command-enable`;
-        // a reserved builtin name, so a stored row can never execute under it.
         CommandDefinition::new(
             "command-edit",
             "Correct one saved custom command, keeping omitted fields",
@@ -514,8 +501,6 @@ pub fn announcement_commands() -> Vec<CommandDefinition> {
                     },
                 ]),
         ]),
-        // Namespaced: legacy `attendance` (RSVP totals) collides with the
-        // scorecard `attendance` (#12) on `guild.commands.set`.
         CommandDefinition::new(
             "rsvp-attendance",
             "Show RSVP totals and your saved response for an event",

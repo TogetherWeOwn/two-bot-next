@@ -297,8 +297,6 @@ async fn reconfiguring_to_the_same_value_does_not_respam() {
     let mut gate = EventVoiceCategoryGate::new(None);
     let now = Instant::now();
     gate.preflight(&reader, &alerts, EVENT_GUILD, now).await;
-    // Production re-reads env every tick: an unchanged value must keep the
-    // latch, or the "one alert" guarantee degrades into per-tick spam.
     gate.reconfigure(None);
     gate.preflight(&reader, &alerts, EVENT_GUILD, now).await;
     assert_eq!(alerts.alerts().len(), 1);
@@ -454,9 +452,6 @@ async fn event_patch_403_queues_a_retry_without_failing() {
     let mut pending = PendingCompletedPatch::for_event(EVENT_GUILD, EVENT_ID);
     assert_eq!(pending.event(), EVENT_ID);
     assert!(!pending.is_pending());
-    // Returning QueuedForRetry (instead of propagating the 403) is what
-    // keeps the caller's already-completed local handoff standing: the
-    // after-party is never blocked on the event PATCH.
     assert_eq!(
         pending.ensure_published(&patcher, Instant::now()).await,
         PatchOutcome::QueuedForRetry

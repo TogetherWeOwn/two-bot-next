@@ -172,8 +172,6 @@ impl ActionExecutor {
         serde_json::from_slice(&response.body).map_err(|_| SelfRoleRestError::Snapshot)
     }
 
-    // Share acquisition across decoder types, but retain the reservation in the
-    // caller until decoding finishes and the response has been dropped.
     #[inline(never)]
     async fn self_role_read_response(
         &self,
@@ -421,7 +419,6 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
-    // These probes run synchronously on each test's current-thread runtime.
     thread_local! {
         static DECODING_EXECUTOR: RefCell<Option<ActionExecutor>> = const { RefCell::new(None) };
         static DECODE_CALLS: Cell<usize> = const { Cell::new(0) };

@@ -279,7 +279,6 @@ mod tests {
             assert!(diff_commands(&duplicate, &[]).is_err());
             assert!(diff_commands(&[], &duplicate).is_err());
         }
-        // Sharing a name across command types is valid, not a duplicate.
         let mut user_command = first.clone();
         user_command.kind = 2.into();
         user_command.description.clear();

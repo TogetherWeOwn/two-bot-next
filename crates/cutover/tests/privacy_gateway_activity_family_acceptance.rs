@@ -198,7 +198,6 @@ async fn voice_only_activity_advances_nothing_when_voice_disabled() {
     let Some((test_db, db)) = database().await else {
         return;
     };
-    // presence on, activity on, voice OFF.
     set_analytics_settings(&db, GUILD, true, true, false)
         .await
         .unwrap();
@@ -290,7 +289,6 @@ async fn later_disabled_voice_batches_cannot_advance_existing_timestamp() {
         "second voice join after disabling voice must not advance last_active_at"
     );
 
-    // The still-enabled activity family keeps working afterwards.
     handlers.on_message(message(MEMBER, T4, false));
     dispatcher.commit(&handlers).await;
     assert_eq!(

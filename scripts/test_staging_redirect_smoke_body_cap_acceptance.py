@@ -1,10 +1,3 @@
-"""Protected offline acceptance: refuse oversized redirect-smoke replies.
-
-Missing size checks must fail these tests even when status/headers would pass.
-An off-by-one refusal (>= instead of >) must fail the exact-cap controls.
-Only the transport is replaced; verdicts, CLI output and receipts are real.
-"""
-
 import argparse
 import contextlib
 import importlib
@@ -72,8 +65,6 @@ class RedirectSmokeBodyCapAcceptance(unittest.TestCase):
 
     def assert_cap_failure(self, result):
         self.assertFalse(result.ok, "an over-cap reply must not produce a passing verdict")
-        # The contract requires a fixed cap diagnostic, not a particular English
-        # sentence. Body/header variants below must produce the identical reason.
         self.assertRegex(result.reason.lower(), r"\bcap\b")
         self.assertLessEqual(len(result.reason), 160)
         self.assertNotIn("shape", result.reason.lower())

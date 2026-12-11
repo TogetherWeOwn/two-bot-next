@@ -82,8 +82,6 @@ impl Report {
         report.added_count = Some(diff.added.len());
         report.removed_count = Some(diff.removed.len());
         report.changed_count = Some(diff.changed.len());
-        // Inspect ALL removals even when reporting is truncated. The key uses
-        // the raw type/name exactly as registry_snapshot does, never its label.
         let mut removed: Vec<_> = current
             .iter()
             .filter(|command| diff.removed.contains_key(&command_identity(command)))
@@ -124,8 +122,6 @@ impl Report {
 }
 
 fn known_builtin_commands() -> Vec<Command> {
-    // Same authoritative catalogs as the router, without environment gates.
-    // Convert through the publisher rather than assuming future command types.
     let definitions: Vec<_> = two_bot_core::commands::core_commands()
         .into_iter()
         .chain(two_bot_core::feature_commands::feature_commands())

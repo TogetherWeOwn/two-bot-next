@@ -361,7 +361,7 @@ class MusicDeployTest(unittest.TestCase):
             live = ["live", "--sha", SHA, "--run", "music production run 7"]
             self.assertEqual(music.main(live + ["--pool", "3"]), 0)
             self.assertEqual(music.main(live[:3] + ["--run", "music production run 6"]), 1)
-            self.assertEqual(music.main(live + ["--pool", "committed"]), 1)  # production commits 1
+            self.assertEqual(music.main(live + ["--pool", "committed"]), 1)
         finally:
             music.served = served
 
@@ -378,13 +378,12 @@ class MusicDeployTest(unittest.TestCase):
             bound = [{"name": "MUSIC_BOT", "type": "durable_object_namespace"}] * bot + list(bindings)
             return contextlib.nullcontext(io.BytesIO(json.dumps({"success": success, "result": {"bindings": bound}}).encode()))
         env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40}
-        # (committed, served settings, --production-holds, exit code): production holds S1 only, so S2 and S3 are free.
         for committed, served_settings, holds, code in [
             (1, settings(pool("1")), "1", 0), (1, settings(pool("0")), "1", 0), (1, settings(), "1", 0),
-            (1, settings(bot=False), "1", 1),  # no MUSIC_BOT binding: not the production Worker's answer
+            (1, settings(bot=False), "1", 1),
             (1, settings(pool("2")), "1", 1), (1, settings(pool("3")), "1", 1), (1, settings(pool("1"), success=False), "1", 1),
-            (2, settings(pool("1")), "1", 1),  # main already commits more than production holds
-            (1, settings(pool("1")), "0", 1),  # the default still refuses any production Worker
+            (2, settings(pool("1")), "1", 1),
+            (1, settings(pool("1")), "0", 1),
         ]:
             with self.subTest(committed=committed, holds=holds, code=code), mock.patch.dict("os.environ", env), \
                     mock.patch.object(music, "committed_pool", return_value=committed), \
@@ -407,7 +406,6 @@ class MusicDeployTest(unittest.TestCase):
                     return contextlib.nullcontext()
                 raise urllib.error.HTTPError(request.full_url, status, "x", {}, io.BytesIO(body.encode()))
             return urlopen
-        # Production reads use the read-only probe token, never the staging deploy token (#3051).
         env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40,
                "CLOUDFLARE_API_TOKEN": "t" * 40}
         cases = [(404, '{"errors":[{"code":10007}]}', True), (200, "{}", False),
@@ -424,12 +422,11 @@ class MusicDeployTest(unittest.TestCase):
             raise urllib.error.HTTPError(request.full_url, 404, "x", {}, io.BytesIO(b'{"errors":[{"code":10007}]}'))
         with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", other_account), \
                 self.assertRaises(music.Refused):
-            music.production_absent()  # no two-bot-next-production here: the wrong account
+            music.production_absent()
         for token in ("", "p" * 40 + "\n", "Bearer " + "p" * 40):
             with mock.patch.dict("os.environ", {**env, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": token}), \
                     self.assertRaises(music.Refused):
                 music.production_absent()
-        # The staging deploy token alone must not authorize a production read.
         only_staging = {k: v for k, v in env.items() if k != "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN"}
         with mock.patch.dict("os.environ", only_staging, clear=True), self.assertRaises(music.Refused):
             music.production_absent()
@@ -519,11 +516,9 @@ class MusicDeployTest(unittest.TestCase):
 
     def test_a_release_run_proves_its_own_staging_upload_and_later_ones(self):
         release = run(display_title=f"music release {SHA}", status="in_progress", conclusion=None)
-        # The run promoting its own staging upload is still in progress.
         music.require_run(release, "staging", "42", SHA, REPO, current=True)
         with self.assertRaises(music.Refused):
             music.require_run(release, "staging", "42", SHA, REPO)
-        # Another run's separate staging upload is never "current".
         with self.assertRaises(music.Refused):
             music.require_run(run(), "staging", "42", SHA, REPO, current=True)
         finished = run(display_title=f"music release {SHA}")
@@ -552,7 +547,6 @@ class MusicDeployTest(unittest.TestCase):
             relative = path.relative_to(root).as_posix()
             return any(relative == item or (item.endswith("/") and relative.startswith(item)) for item in music.RELEASE_INPUTS)
 
-        # Every relative import of the Worker, transitively.
         pending = [*(root / "wrangler/src/music").glob("*.ts"), root / "wrangler/src/music/index.ts"]
         seen = set()
         while pending:
@@ -563,7 +557,6 @@ class MusicDeployTest(unittest.TestCase):
             self.assertTrue(covered(source), f"{source} is imported by the Music Worker but is not a release input")
             for target in re.findall(r'from "(\.[^"]+)"', source.read_text()):
                 pending.append((source.parent / target).resolve())
-        # Every path dependency of the container's binary, transitively.
         pending, crates = [root / "crates/music-worker"], set()
         while pending:
             crate = pending.pop()

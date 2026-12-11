@@ -5,7 +5,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 const READY: &[u8] = b"Z\0\0\0\x05I";
-// Simple-query response: one text int4 column, the row `1`, and SELECT completion.
 const SELECT_ONE: &[u8] =
     b"T\0\0\0\x21\0\x01?column?\0\0\0\0\0\0\0\0\0\0\x17\0\x04\xff\xff\xff\xff\0\0\
                            D\0\0\0\x0b\0\x01\0\0\0\x011C\0\0\0\x0dSELECT 1\0";
@@ -76,7 +75,6 @@ async fn readiness_recovers_from_a_stale_socket_and_reports_database_failure() {
             let mut socket = accept(&listener).await;
             select_one(&mut socket).await;
             sync(&mut socket).await;
-            // Drop this socket after the next live query, before any response.
             expect_frame(&mut socket, b'Q', b"SELECT 1\0").await;
         }
         let (mut unavailable, _) = listener.accept().await.unwrap();
@@ -98,7 +96,6 @@ async fn cancelled_idle_probe_releases_the_pool_slot() {
         wait_for_idle(&pool).await;
         {
             let mut probe = std::pin::pin!(ping(&pool));
-            // Cancel after the server sees the query without answering it.
             tokio::select! {
                 received = query_received => received.unwrap(),
                 result = &mut probe => panic!("unanswered probe completed: {result}"),
@@ -115,7 +112,7 @@ async fn cancelled_idle_probe_releases_the_pool_slot() {
         sync(&mut stalled).await;
         expect_frame(&mut stalled, b'Q', b"SELECT 1\0").await;
         query_sent.send(()).unwrap();
-        expect_frame(&mut stalled, b'X', b"").await; // close without a return ping
+        expect_frame(&mut stalled, b'X', b"").await;
 
         let mut replacement = accept(&listener).await;
         select_one(&mut replacement).await;

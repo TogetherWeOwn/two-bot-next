@@ -267,7 +267,6 @@ async fn enter(pool: &Pool<Postgres>, mock: &MockRest, id: u64, user: &str, give
 }
 
 async fn force_due(pool: &Pool<Postgres>, giveaway: &str, minutes_ago: i64) {
-    // Distinct bound offsets order rows for the due scan.
     sqlx::query(
         "UPDATE giveaways SET ends_at = now() - ($3::bigint * interval '1 minute') \
          WHERE guild_id = $1 AND id = $2",
@@ -425,8 +424,6 @@ async fn single_reroll_on_two_winners_keeps_the_full_set() {
         Some(format!("single:{target}")),
         "the round records its kind"
     );
-    // The replacement pool holds only the non-winner, so the outcome is
-    // deterministic: the kept seat survives and the target seat turns over.
     assert_eq!(
         second[1].winners.len(),
         2,
@@ -526,7 +523,6 @@ async fn reroll_reopens_pending_announcement_and_recovers_the_stored_round() {
     );
     let refused_body = refused_post.body.clone();
 
-    // A fresh runtime represents restart: only durable rows carry recovery.
     let before_recovery = requests.len();
     fail_posts.store(false, Ordering::SeqCst);
     let summary = runtime(fixture.pool(), &mock)

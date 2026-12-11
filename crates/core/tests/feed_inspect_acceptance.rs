@@ -177,8 +177,6 @@ fn inspect_redacts_userinfo_credential_query_and_fragment_with_notice() {
             "secret value must not survive rendering: {text}"
         );
     }
-    // The channel destination (`<#id>`) legitimately contains '#', so the
-    // fragment ban applies to the source projection only.
     let source_line = text.lines().find(|line| line.starts_with("Source:"));
     assert!(
         source_line.is_some(),
@@ -272,8 +270,6 @@ async fn inspect_store_guild_isolation_and_no_mutation_on_read() {
         !listed.iter().any(|row| row.id == "store-foreign-1"),
         "foreign relays never leak into the owning guild read"
     );
-    // Pure rendering over the stored row: the detail must carry attempt
-    // vocabulary once implemented, without touching the store.
     let text = listed[0].inspect_text();
     assert!(
         text.to_ascii_lowercase().contains("attempt"),
@@ -307,8 +303,6 @@ fn inspect_invalid_and_disabled_shapes_are_distinct_at_plan_time() {
         plan_command(&disabled, FeedCommand::List),
         Err(FeedError::Disabled)
     ));
-    // Absent, invalid and store-failure replies must stay distinct once the
-    // inspect route exists; the registry assertion fails until it does.
     let definitions = announcement_commands();
     assert!(
         definitions

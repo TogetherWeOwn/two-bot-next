@@ -320,8 +320,6 @@ async fn role_wrong_typed_role_refuses_without_clearing_or_saving() {
         let what = format!("role wrong-typed as {label}");
         let interaction =
             access_interaction(sub_option("role", vec![value_option("role", value)]), true);
-        // The seeded gate (Some(9)) must survive: baseline clears it to
-        // None with a `Saved` confirmation.
         let needles: Vec<&str> = needle.into_iter().collect();
         assert_strictly_refused(&what, &interaction, &needles).await;
     }
@@ -329,9 +327,6 @@ async fn role_wrong_typed_role_refuses_without_clearing_or_saving() {
 
 #[tokio::test]
 async fn admission_and_guild_controls_behave() {
-    // Non-admins are denied before validation, for valid and malformed
-    // shapes alike, with zero effects. Without a required-role gate the
-    // admin check denies; with one, the missing role denies first.
     for sub in [
         sub_option("role", vec![role_option("role", 11)]),
         sub_option("role", vec![string_option("role", "seize-gate")]),
@@ -358,8 +353,6 @@ async fn admission_and_guild_controls_behave() {
         }
     }
 
-    // An interaction without a guild is not ours: unowned, unanswered,
-    // nothing touched.
     let seeded = seeded_controls();
     let shared = std::sync::Arc::new(std::sync::Mutex::new(seeded.clone()));
     let trace = Trace::default();
@@ -378,8 +371,6 @@ async fn admission_and_guild_controls_behave() {
     assert_eq!(*shared.lock().unwrap(), seeded);
     assert!(trace.lock().unwrap().is_empty());
 
-    // A foreign guild with no loaded state is still warming up: the
-    // retryable reply touches nothing, including the home guild store.
     let seeded = seeded_controls();
     let (fixture, mut rx) = healthy_fixture(seeded.clone());
     let mut foreign = access_interaction(sub_option("role", vec![role_option("role", 11)]), true);

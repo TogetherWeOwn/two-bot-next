@@ -634,10 +634,6 @@ impl GatewaySessionStore {
         {
             crate::privacy::lock_analytics_settings(&mut tx, &self.guild_id).await?;
         }
-        // Serialize with concurrent opt-outs (which take SHARE ROW EXCLUSIVE
-        // over these tables) so the suppressed set prefetched below is fresh:
-        // whoever locks first wins. Lock order matches `opt_out_member`'s
-        // sorted order, and ROW EXCLUSIVE never blocks other writers.
         let writes_event_store = capture.is_some() || !lifecycle.is_empty();
         let music_purge = if let Some(departure) = music_departure {
             if departure.guild.to_string() != self.guild_id {
@@ -645,8 +641,6 @@ impl GatewaySessionStore {
                     "gateway music departure belongs to another guild".into(),
                 ));
             }
-            // Member erasure locks event and membership tables before music
-            // tables, and music tables before privacy_opt_outs.
             let prefix = if writes_event_store {
                 "LOCK TABLE event_store, events, invite_snapshots IN ROW EXCLUSIVE MODE"
             } else {
@@ -665,14 +659,10 @@ impl GatewaySessionStore {
             "LOCK TABLE events, invite_snapshots, members, privacy_opt_outs IN ROW EXCLUSIVE MODE"
         };
         sqlx::query(lock).execute(&mut *tx).await?;
-        // Serialize even the first checkpoint (there may be no row to lock).
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("gateway:{}:{}", self.guild_id, self.shard_id))
             .execute(&mut *tx)
             .await?;
-        // Read the checkpoint and privacy state after both locks are held.
-        // Match dispatch_action: only this session's same or older sequence
-        // is a replay. Replays skip the privacy lookup and all durable writes.
         #[derive(sqlx::FromRow)]
         struct DispatchState {
             duplicate: bool,
@@ -746,8 +736,6 @@ impl GatewaySessionStore {
         } else {
             None
         };
-        // Without a settings row, every family is enabled. Suppressed members
-        // skip every per-user write below; disabled families skip their events.
         let suppressed: HashSet<String> = state.suppressed_members.into_iter().collect();
         let (presence_on, activity_on, voice_on) = match (
             state.presence_enabled,
@@ -832,16 +820,10 @@ impl GatewaySessionStore {
             match snapshot {
                 SnapshotWrite::StoreAll(_, states) => {
                     for state in states {
-                        // Suppressed inviters keep the aggregate `uses` count
-                        // but lose the per-user attribution.
                         let inviter = state
                             .inviter_id
                             .map(|id| id.to_string())
                             .filter(|id| !suppressed.contains(id.as_str()));
-                        // Discord counters are `u64`; the column is INTEGER.
-                        // Saturate instead of failing the whole dispatch: the
-                        // buffer already clamped at ingest, so this warn fires
-                        // only for batches that bypassed it.
                         let saturated = two_bot_core::invites::saturate_invite_uses(state.uses);
                         if saturated != state.uses {
                             tracing::warn!(
@@ -850,7 +832,6 @@ impl GatewaySessionStore {
                                 "invite uses saturated at i32::MAX",
                             );
                         }
-                        // `saturated <= i32::MAX`, so the cast cannot truncate.
                         let uses = saturated as i32;
                         sqlx::query(
                             "INSERT INTO invite_snapshots (guild_id, code, uses, inviter_id, channel_id, updated_at)
@@ -882,9 +863,6 @@ impl GatewaySessionStore {
                 ));
             }
             let mut metadata = event.metadata.as_ref().map(serde_json::Value::to_string);
-            // A suppressed inviter's attribution never re-enters through a
-            // join they did not perform: the prefetched suppressed set already
-            // covers this, so no extra query is needed.
             if event.event_type == EventType::MemberJoin {
                 if let Some(inviter) = metadata
                     .as_deref()
@@ -918,18 +896,8 @@ impl GatewaySessionStore {
             ).bind(&write.event_type).bind(&write.member_id).bind(&write.guild_id)
                 .bind(&write.occurred_at).bind(&write.source).bind(&write.metadata)
                 .bind(idempotency_key(&event)).fetch_optional(&mut *tx).await?;
-            // Conflict losers inserted no row, so they journal nothing.
             if let Some((event_row_id,)) = inserted {
                 project_event(&mut tx, &write).await?;
-                // Rollback-journal writer: each committed batch row leaves one
-                // `events` insert entry naming the inserted row, journaled
-                // inside the primary dispatch transaction under a savepoint so
-                // the row and its evidence commit atomically — no crash window
-                // between a primary commit and a second journal transaction
-                // can leave a committed row unjournaled. Evidence-only and
-                // best-effort: only journal statement errors are isolated by
-                // rolling back the savepoint; they never fail or alter the
-                // primary write.
                 let entry = two_bot_store::journal::JournalEntry {
                     table_name: "events".to_owned(),
                     row_identity: event_row_id.to_string(),
@@ -971,11 +939,6 @@ impl GatewaySessionStore {
             if suppressed.contains(touch.member_id.to_string().as_str()) {
                 continue;
             }
-            // The timestamp carries its originating family through the
-            // buffer, so a disabled family's touch advances nothing: the
-            // gate runs in this same transaction, before the monotonic
-            // upsert, and a newer disabled stamp can never replace the
-            // allowed family's timestamp.
             let touch_off = match touch.family {
                 AnalyticsCategory::Presence => !presence_on,
                 AnalyticsCategory::Activity => !activity_on,
@@ -998,8 +961,6 @@ impl GatewaySessionStore {
             }
             let mut live_codes = Vec::with_capacity(snapshot.states.len());
             for state in snapshot.states {
-                // Same saturation as the `SnapshotWrite` flush above: a
-                // poison counter must degrade, never roll back the dispatch.
                 let saturated = two_bot_core::invites::saturate_invite_uses(state.uses);
                 if saturated != state.uses {
                     tracing::warn!(
@@ -1008,10 +969,7 @@ impl GatewaySessionStore {
                         "invite uses saturated at i32::MAX",
                     );
                 }
-                // `saturated <= i32::MAX`, so the cast cannot truncate.
                 let uses = saturated as i32;
-                // Suppressed inviters keep the aggregate `uses` count but
-                // lose the per-user attribution.
                 let inviter = state
                     .inviter_id
                     .map(|id| id.to_string())

@@ -40,8 +40,6 @@ async fn postgres_unknown_unban_outcome_never_receives_a_retry_position() {
 const NOW: &str = "2023-11-14T22:13:20.000Z";
 const DUE: &str = "2023-11-14T23:13:20.000Z";
 
-// No DATABASE_URL or inherited credentials: tests accept only the approved
-// agent container or the ephemeral Postgres service in GitHub Actions.
 async fn database_schema() -> (PgPool, PgPool, String) {
     let host = match std::env::var("MEMBER_TESTDB").as_deref() {
         Ok("agent-testdb") => "agent-testdb",
@@ -61,7 +59,6 @@ async fn database_schema() -> (PgPool, PgPool, String) {
         .await
         .expect("approved test DB must connect; no credential fallback");
     let schema = format!("member_moderation_test_{:032x}", rand::random::<u128>());
-    // Identifier is a fixed prefix + generated hexadecimal, never user input.
     QueryBuilder::<Postgres>::new("CREATE SCHEMA ")
         .push(&schema)
         .build()
@@ -108,7 +105,6 @@ async fn database() -> (PgPool, PgPool, String) {
 
 async fn cleanup(admin: PgPool, pool: PgPool, schema: String) {
     pool.close().await;
-    // Only this test's generated scratch schema is removed.
     QueryBuilder::<Postgres>::new("DROP SCHEMA ")
         .push(&schema)
         .push(" CASCADE")
@@ -161,8 +157,6 @@ async fn unban_state(pool: &PgPool, request: &str) -> String {
         .expect("schedule state")
 }
 
-// Explicit identities of imported fixture operations. Real outcome evidence
-// must retain the identity from staging, not look up the current retry here.
 async fn fixture_attempt(
     pool: &PgPool,
     request: &str,
@@ -487,8 +481,6 @@ async fn postgres_member_ledger() {
             .replayed
     );
 
-    // Accepted crash-left staged expiry is recovered. Parallel sweeps own it
-    // once; old tokens cannot complete/requeue a new claim or steal a newer ban.
     let g2 = PgMemberModerationStore::new(pool.clone(), "g2");
     g2.stage_unban("g2", "u2", NOW, "expiry", "crash", NOW)
         .await
@@ -558,7 +550,6 @@ async fn postgres_member_ledger() {
     g2.stage_unban("g2", "u2", DUE, "extension", "new", NOW)
         .await
         .expect("new stage after reconciliation");
-    // Even before acceptance, the newer prepared intent fences the old claim.
     assert!(!g2
         .owns_unban_claim(&next.request_id, &next.claim_token)
         .await
@@ -637,7 +628,6 @@ async fn postgres_member_ledger() {
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].request_id, "new-staged");
 
-    // Ledger failures after Discord never release the destructive claim.
     sqlx::query("DROP TABLE moderation_audit")
         .execute(&pool)
         .await
@@ -668,7 +658,7 @@ async fn postgres_member_ledger() {
         svc.execute(&completion_loss).await,
         Err(two_bot_core::member_moderation::MemberError::InFlight)
     ));
-    assert_eq!(discord.call_count("kick"), 3); // ordinary kick + each failure case once
+    assert_eq!(discord.call_count("kick"), 3);
 
     cleanup(admin, pool, schema).await;
 }
@@ -690,7 +680,6 @@ async fn postgres_guild_bound_sweep_and_write_fences() {
         .iter()
         .find(|job| job.request_id == "foreign-running")
         .expect("foreign running job");
-    // Another accepted crash-left row must not be activated by g1's sweep.
     accepted_unban(&g2, "g2", "crash-member", "foreign-staged", NOW, NOW).await;
 
     let ready = Arc::new(tokio::sync::Notify::new());
@@ -743,7 +732,6 @@ async fn postgres_guild_bound_sweep_and_write_fences() {
         .await
         .expect("own sweep leaves the foreign running claim unchanged"));
 
-    // Guild-taking entry points reject before any insert, update or delete.
     g2.claim("g2", "foreign-key", "moderation.ban", "hash", NOW)
         .await
         .expect("foreign key");
@@ -813,7 +801,6 @@ async fn postgres_guild_bound_sweep_and_write_fences() {
         metadata_json: "{}".into(),
     };
     assert!(g1.record_audit(&audit).await.is_err());
-    // serialize_member has a generic output; the write inside still fences.
     assert!(g1
         .serialize_member("g2", "user", || g1.stage_ban(
             "g2",
@@ -938,8 +925,6 @@ async fn postgres_generation_wins_over_timestamp_and_confirmation_order() {
         HashSet::from(["a-new-tie".to_owned(), "a-new-backward".to_owned()])
     );
 
-    // New staging now refuses unresolved old PUTs. An inconsistent imported
-    // ledger must also fence the newer expiry until the exact old PUT resolves.
     store
         .stage_unban(
             "guild",
@@ -1014,8 +999,6 @@ async fn postgres_permanent_ban_supersession_and_failed_confirmation_fence() {
         .activate_staged_unban("guild", "running-user", "running-expiry", NOW)
         .await
         .expect("other pending expiry");
-    // Claim only the running user's job, without leaving an accidental claim
-    // for the pending user's independently tested fence.
     sqlx::query("UPDATE moderation_scheduled_unbans SET execute_at = $1::text::timestamptz WHERE request_id = 'pending-expiry'")
         .bind(DUE).execute(&pool).await.expect("pending later");
     let running = store
@@ -1043,13 +1026,10 @@ async fn postgres_permanent_ban_supersession_and_failed_confirmation_fence() {
         .expect_err("confirmation rollback");
     assert_eq!(error.message, "postgres moderation ledger: 23514");
     assert_eq!(ban_state(&pool, "permanent-pending").await, "prepared");
-    // Running claims now refuse staging altogether, before any intent/PUT.
     assert!(store
         .stage_ban("guild", "running-user", "permanent-running", NOW)
         .await
         .is_err());
-    // Inject a pre-existing prepared intent to check late confirmation cannot
-    // erase a dispatched claim, even on an inconsistent imported ledger.
     sqlx::query("INSERT INTO moderation_member_bans (request_id, guild_id, user_id, state, created_at) VALUES ('permanent-running', 'guild', 'running-user', 'prepared', $1::text::timestamptz)")
         .bind(NOW).execute(&pool).await.expect("scratch late intent");
     store
@@ -1257,8 +1237,6 @@ async fn postgres_stage_atomicity_and_rejected_retry_generation() {
         1
     );
 
-    // A safely rejected newer intent removes its fence, not the older valid
-    // expiry; the rejected staged job itself can never become pending.
     accepted_unban(&store, "guild", "safe-reject", "safe-old", NOW, NOW).await;
     store
         .stage_unban("guild", "safe-reject", NOW, "new", "safe-new", NOW)
@@ -1301,8 +1279,6 @@ async fn postgres_old_prepared_put_fences_new_staging_and_newer_accepted_expiry(
     let temporary = store
         .stage_unban("guild", "user", DUE, "expiry", "new-temp", DUE)
         .await;
-    // Model a pre-repair/imported ledger with an older uncertain operation
-    // and a newer accepted tempban. Generation alone is not remote ordering.
     sqlx::raw_sql("DELETE FROM moderation_scheduled_unbans WHERE request_id = 'new-temp'; DELETE FROM moderation_member_bans WHERE request_id IN ('new-put', 'new-temp');")
         .execute(&pool).await.expect("remove probe intents only");
     sqlx::query("INSERT INTO moderation_member_bans (request_id, guild_id, user_id, state, created_at) VALUES ('historical-new-temp', 'guild', 'user', 'accepted', $1::text::timestamptz)")
@@ -1715,8 +1691,6 @@ async fn postgres_accepted_bans_audit_before_confirmation_and_activation() {
         (ModerationAction::TempBan, "activation-loss"),
     ] {
         let mut request = execution(action, id);
-        // The first case retains a prepared PUT fence. Exercise activation
-        // failure independently on a different member, not through that fence.
         if id == "activation-loss" {
             request.target.as_mut().expect("target").user_id = "444444444444444444".into();
         }
@@ -1832,8 +1806,6 @@ async fn postgres_void_requeues_current_expiry_and_fence_refusal_releases_only_n
         let old = format!("old-{i}");
         accepted_unban(&store, guild, user, &old, NOW, NOW).await;
         discord.fail_with("unban", DiscordError::Timeout);
-        // The timeout fences its row and the sweep continues past it; the
-        // void/retry assertions below are unchanged.
         assert_eq!(svc.run_due_unbans(guild).await.expect("timeout fenced"), 0);
         let token: String = sqlx::query_scalar(
             "SELECT claim_token FROM moderation_scheduled_unbans WHERE request_id = $1",

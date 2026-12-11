@@ -1,26 +1,4 @@
 #!/usr/bin/env python3
-"""Cargo target runner that runs one partition of a coverage sweep.
-
-The coverage-shard legs step installs this as Cargo's target runner. Cargo runs
-it once per test binary as ``coverage_partition.py <binary> <libtest args>``.
-When ``TWO_COV_PARTITION`` is empty or unset, the runner executes the binary
-unchanged. When it is ``k/n``, the runner:
-
-1. lists the binary with the original args, so libtest applies the
-   original ``--ignored`` flag and substring ``--skip`` filters itself;
-2. keeps every n-th name of the sorted listing, starting at k;
-3. adds those names as ``--exact`` filters and lists again, failing closed
-   unless libtest selects exactly those names;
-4. records the binary's listing digest in ``TWO_COV_INVENTORY``, runs it with
-   ``--logfile`` and fails unless libtest's result log names exactly those
-   tests as passed or ignored. Otherwise the libtest exit status reaches Cargo.
-
-Partitions 0..n-1 are disjoint and cover the whole sweep when every shard lists
-the same tests; the merge checks every k has a shard and that a sweep's shards
-recorded one inventory. ``TWO_COV_INNER_RUNNER`` keeps an existing runner.
-The ignored sweep sets ``TWO_COV_SKIP_MEMBER_MODERATION_DB=1`` to leave that
-test binary to its dedicated coverage leg.
-"""
 
 import hashlib
 import os
@@ -37,8 +15,6 @@ INNER_RUNNER_ENV = "TWO_COV_INNER_RUNNER"
 # Linux caps argv+envp near 2 MiB; stay well below it.
 ARG_BUDGET = 1_000_000
 LIST_TIMEOUT_SECONDS = 300
-# A larger listing fails (SIGXFSZ) and a larger result log is rejected, instead
-# of filling memory.
 OUTPUT_CAP_BYTES = 64 * 1024 * 1024
 
 
@@ -53,7 +29,6 @@ def parse_partition(value):
 
 
 def parse_list(output):
-    """Entries of libtest's --list output; its closing summary must match them."""
     lines = [line for line in output.splitlines() if line]
     summary = re.fullmatch(r"(\d+) tests?, (\d+) benchmarks?", lines.pop() if lines else "")
     entries = [re.fullmatch(r"(.+): (test|benchmark)", line) for line in lines]
@@ -108,7 +83,6 @@ def runnable(final, chosen, args):
 
 
 def plan(command, index, count):
-    """Return the exact-filter command for this partition, or None if empty."""
     names = listing(command)
     chosen = select(names, index, count)
     if not chosen:
@@ -158,9 +132,6 @@ def main(argv=None):
         return 0
     with tempfile.TemporaryDirectory(prefix="coverage-partition-") as scratch:
         results = os.path.join(scratch, "results.log")
-        # The result log is the run's receipt: a binary that exits 0 before
-        # finishing its selection fails here.
-        # No file-size limit here: the tests themselves may write large files.
         code = subprocess.run(final + ["--logfile", results]).returncode
         if code:
             return code if code > 0 else 1

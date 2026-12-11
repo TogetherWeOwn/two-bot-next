@@ -1,8 +1,3 @@
-/**
- * REDIRECT_DB store path (TOG-12194): fake DbClient only, no database or
- * endpoint is contacted. The Worker-level case binds an unparseable
- * connection string, so node-postgres fails before opening any socket.
- */
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import worker, { type Env } from "../src/index.ts";
@@ -51,7 +46,6 @@ function fakeDb(opts: {
       async query(text, params) {
         fake.queries.push({ text, params });
         await opts.query?.();
-        // Like the real `WHERE slug = $1`: only the requested slug's row.
         const slug = params[0];
         return { rows: (opts.rows ?? []).filter((r) => r.slug === slug) };
       },
@@ -68,7 +62,6 @@ function fakeDb(opts: {
 const store = (fake: Fake, timeoutMs?: number) =>
   new RedirectStore({ connectionString: SECRET_URL }, fake.connect, [], timeoutMs);
 
-/** handleRedirect with the store as its source, as index.ts wires it. */
 async function redirectThrough(s: RedirectStore, path = "/reddit") {
   const errors: string[] = [];
   const res = await handleRedirect("GET", path, "caller-1", {
@@ -178,7 +171,6 @@ describe("store failures fall back without leaking the connection string", () =>
         `invite_redirect_lookup_failed ${JSON.stringify({ slug: "reddit", errorClass })}`,
       ]);
       assertNoSecrets(errors.join("\n") + JSON.stringify(res));
-      // A client that connected is ended; a failed connect has none to end.
       assert.equal(fake.ends, name === "query failure" ? 1 : 0);
     });
   }
@@ -235,7 +227,6 @@ describe("bounded short miss cache (TOG-11153 parity §12 row 1)", () => {
     const client: DbClient = {
       async query(text, params) {
         fake.queries.push({ text, params });
-        // Like the real `WHERE slug = $1`: only the requested slug's row.
         return { rows: rows.filter((r) => r.slug === params[0]) };
       },
       async end() { fake.ends++; },
@@ -251,7 +242,6 @@ describe("bounded short miss cache (TOG-11153 parity §12 row 1)", () => {
     rows = [{ ...ROW, slug: "other-link" }];
     now += 1_999;
     assert.equal(await s.lookup("reddit"), null, "a different slug still queries");
-    // Replace the row set with the new slug's row and expire the negative entry.
     rows = [{ ...ROW, slug: "new-link", invite_code: "freshCode" }];
     now += 1;
     const found = await s.lookup("new-link");
@@ -279,7 +269,6 @@ describe("bounded short miss cache (TOG-11153 parity §12 row 1)", () => {
     assert.equal((await s.lookup("reddit"))?.inviteCode, "aB3xY9");
     assert.equal(fake.queries.length, 2, "the hit must expire at 30s");
 
-    // The clamp: an oversized negative TTL still expires within 2s.
     const missy = new RedirectStore(
       { connectionString: SECRET_URL },
       fake.connect,

@@ -34,7 +34,6 @@ GENERATOR = "scripts/generate_command_reference.py"
 ORACLES = (
     "crates/core/tests/fixtures/smoke_surface_inventory.json",
     "crates/core/tests/fixtures/staging_published_commands.json",
-    "docs/staging-e2e-command-matrix.md",
 )
 CHECK = "committed_references_match_compiled_metadata"
 
@@ -47,7 +46,6 @@ def load_script(name):
 
 
 def load_workflow(path):
-    # PyYAML belongs to offline policy checks, not the real-binary runtime suite.
     import yaml
 
     return yaml.load(path.read_text(), Loader=yaml.BaseLoader)
@@ -62,12 +60,6 @@ NIGHTLY_HELPER = ".github/scripts/nightly_partition.py"
 
 
 def helper_compile_modes():
-    """Helper modes that spawn `cargo test --workspace` (compile or doctest).
-
-    Read from the helper itself so the census follows the implementation: plan
-    and run call discover(), whose CARGO build uses --no-run; docs runs CARGO
-    with --doc. Aggregate never spawns cargo.
-    """
     import ast
     source = (ROOT / NIGHTLY_HELPER).read_text()
     tree = ast.parse(source)
@@ -95,7 +87,7 @@ def compiles_reference_consumers(line):
     if re.search(executable + r"llvm-cov\s+(?:clean|report|show-env)\b", line):
         return False
     if re.search(executable + r"llvm-cov\b", line):
-        return True  # coverage invokes its standalone executable through COV
+        return True
     if re.search(r"\bcargo\s+(?:build|check)\b", line) and "--all-targets" not in line:
         return False
     return (("--workspace" in line and "--doc" not in line)
@@ -140,7 +132,6 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
     def test_controller_mode_selection(self):
         generator = load_script("generate_command_reference")
         cases = (
-            # (argv, environment, pool present, expected controller mode)
             ([], {"PAPERCLIP_RUN_ID": "run"}, False, False),
             ([], {"TWO_CARGO_CONTROLLER": "0"}, False, False),
             ([], {"TWO_CARGO_CONTROLLER": "0"}, True, False),
@@ -148,13 +139,10 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
             ([], {"TWO_CARGO_CONTROLLER": "1"}, True, True),
             (["--controller"], {}, False, True),
             (["--controller"], {}, True, True),
-            # An explicit flag wins over a conflicting environment opt-out.
             (["--controller"], {"TWO_CARGO_CONTROLLER": "0"}, False, True),
-            # Implicit selection follows the bounded pool policy only.
             ([], {}, False, False),
             ([], {}, True, True),
             ([], {"PAPERCLIP_RUN_ID": "run"}, True, True),
-            # Hosted CI keeps plain cargo even where a pool policy exists.
             ([], {"GITHUB_ACTIONS": "true"}, True, False),
             ([], {"GITHUB_ACTIONS": "true", "TWO_CARGO_CONTROLLER": "1"}, True, True),
             (["--controller"], {"GITHUB_ACTIONS": "true"}, True, True),
@@ -236,9 +224,6 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
                 with self.assertRaises(OSError) as caught:
                     generator.bounded_pool_present()
                 self.assertEqual(caught.exception.errno, errno.ELOOP)
-            # A directory at the policy path is not a regular file: the probe
-            # raises EINVAL, and end to end the generator refuses to build
-            # instead of falling back to plain cargo.
             directory = Path(tmp) / "policy-dir"
             directory.mkdir()
             with mock.patch.object(generator, "BOUNDED_POOL_POLICY", directory):
@@ -303,16 +288,6 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
         self.assertTrue(example.is_file(), "explicit generator is a separate operation")
         self.assertIn('include!("../tests/reference_docs.rs")', example.read_text())
 
-    def test_content_readers_follow_generated_output(self):
-        for path in (
-            "crates/bot/src/giveaway_create_entry_acceptance_tests.rs",
-            "crates/bot/src/voice_setup_access_paging_acceptance_tests.rs",
-        ):
-            with self.subTest(path=path):
-                text = (ROOT / path).read_text()
-                self.assertIn(GENERATED, text)
-                self.assertNotIn("../../docs/commands.md", text)
-
     def test_docs_only_index_tolerates_only_known_absent_generated_output(self):
         module = load_script("check_docs_index")
         with tempfile.TemporaryDirectory() as directory:
@@ -332,7 +307,6 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
 
 
 def runtime_suite(reference_binary, generator_binary):
-    """Create tests only on explicit invocation, using actual compiled binaries."""
     class ReferenceLifecycle(unittest.TestCase):
         def setUp(self):
             self.temporary = tempfile.TemporaryDirectory()

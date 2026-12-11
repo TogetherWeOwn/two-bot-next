@@ -434,8 +434,6 @@ pub fn parse_reply_each(body: &[u8]) -> Result<Vec<Result<Suggestion, TemplateIs
         return Err(ReplyError::Oversize { len: body.len() });
     }
     let envelope: Value = serde_json::from_slice(body).map_err(|_| ReplyError::NotJson)?;
-    // Second pass over bytes that already parsed: syntax and nesting depth
-    // are proven, so the only refusal left is a repeated key.
     crate::duplicate_keys::reject_duplicate_keys(body).map_err(|_| ReplyError::DuplicateKeys)?;
     let Some(object) = envelope.as_object() else {
         return Err(ReplyError::WrongShape { at: "body" });
@@ -462,8 +460,6 @@ pub fn parse_reply_each(body: &[u8]) -> Result<Vec<Result<Suggestion, TemplateIs
         })?;
     let fenced = strip_code_fence(content);
     let content: Value = serde_json::from_str(fenced).map_err(|_| ReplyError::ContentNotJson)?;
-    // Same uniqueness pass over the suggestion document: both documents and
-    // both entry points share the one fixed refusal.
     crate::duplicate_keys::reject_duplicate_keys(fenced.as_bytes())
         .map_err(|_| ReplyError::DuplicateKeys)?;
     let suggestions = content
@@ -586,8 +582,6 @@ fn check_segments(template: &Template) -> Result<(), TemplateIssue> {
                     check_segments(in_use)?;
                 }
             }
-            // A conditional's body holds its parsed branches; its condition is
-            // V6 syntax and is checked by the scenario validation, not here.
             Segment::Extension(
                 Extension::Conditional { body, .. } | Extension::Styled { body, .. },
             ) => check_segments(body)?,

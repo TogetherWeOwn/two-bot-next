@@ -33,8 +33,6 @@ struct ReceiptStore {
     control: Arc<CommitControl>,
 }
 
-// Forward the real stateful fixture, including the recipient journal and its
-// revision checks. Only update_ownership's external completion is controlled.
 macro_rules! forward_store {
     ($(fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> $out:ty;)*) => {
         $(async fn $name(&self $(, $arg: $ty)*) -> $out {
@@ -106,8 +104,6 @@ struct ReceiptReplies {
 
 impl ReceiptReplies {
     fn record(&self, response: InteractionResponse) {
-        // Snapshot at the user-visible completion boundary, not after waiting
-        // for a later timer tick that could conceal an optimistic reply.
         let durable_owner = self.store.inner.rooms.lock().unwrap()[&500].owner_id;
         self.completed.lock().unwrap().push(Receipt {
             response,
@@ -299,7 +295,7 @@ async fn transfer_store_error_is_finalizing_not_success() {
 #[tokio::test(start_paused = true)]
 async fn admin_transfer_outside_voice_identifies_the_selected_room() {
     let (runtime, replies) = receipt_fixture(CommitMode::Accept, false).await;
-    let mut interaction = ownership_interaction(false, 998); // authoritative guild owner
+    let mut interaction = ownership_interaction(false, 998);
     interaction.member.as_mut().unwrap().roles.clear();
     receipt_reply(&runtime, &replies, &interaction).await;
     let receipts = replies.completed.lock().unwrap();
@@ -315,8 +311,6 @@ async fn admin_transfer_outside_voice_identifies_the_selected_room() {
 
 #[tokio::test]
 async fn admin_in_another_tracked_room_keeps_own_room_precedence() {
-    // Chosen permitted resolution: preserve this behavior and narrow the V2
-    // documentation. A target-room override must not silently change policy.
     let (live, store, http, _) = owned_room();
     store.rooms.lock().unwrap().insert(600, room(600));
     live.upsert_channel(channel(600, 2, Some(CATEGORY)));
@@ -332,10 +326,10 @@ async fn admin_in_another_tracked_room_keeps_own_room_precedence() {
 #[tokio::test(start_paused = true)]
 async fn ownership_refusals_still_have_no_durable_or_grant_side_effects() {
     for (reclaim, actor, target, bot, channel_permission) in [
-        (true, 301, 0, false, false), // non-creator cannot reclaim from present owner
-        (false, 301, MEMBER, false, true), // channel grants do not make an admin
-        (false, MEMBER, 302, false, false), // absent recipient
-        (false, MEMBER, 301, true, false), // bot recipient
+        (true, 301, 0, false, false),
+        (false, 301, MEMBER, false, true),
+        (false, MEMBER, 302, false, false),
+        (false, MEMBER, 301, true, false),
     ] {
         let (runtime, replies) = receipt_fixture(CommitMode::Accept, false).await;
         if bot {

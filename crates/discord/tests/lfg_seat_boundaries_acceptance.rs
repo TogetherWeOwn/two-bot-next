@@ -196,8 +196,6 @@ fn committed_capacity(before: &Value, after: &Value, seats: u8, audit_count: usi
     );
 }
 
-// Catches committing capacity before its required audit, swallowing INSERT errors,
-// refreshing on failed storage, and exposing the SQL error to the command caller.
 #[tokio::test]
 async fn audit_insert_failure_rolls_back_capacity_and_never_refreshes_the_message() {
     let (_serial, db) = database().await;
@@ -215,7 +213,6 @@ async fn audit_insert_failure_rolls_back_capacity_and_never_refreshes_the_messag
         .expect("seed prior committed audit history"),
         store::LfgSeatEditOutcome::Updated
     );
-    // Preserve committed history while still rejecting subsequent audit INSERTs.
     sqlx::query("ALTER TABLE announcements_audit_log ADD CONSTRAINT seat_boundary_audit_fault CHECK (target_key IS DISTINCT FROM 'seat-boundary-fixture') NOT VALID")
         .execute(db.pool()).await.expect("disposable audit INSERT fault");
     let before = snapshot(db.pool()).await;
@@ -268,8 +265,6 @@ async fn audit_insert_failure_rolls_back_capacity_and_never_refreshes_the_messag
     assert_eq!(refreshes[0].path, MESSAGE_PATH);
 }
 
-// Catches ON CONFLICT DO NOTHING allowing a new increase to reuse an older
-// increase's identity and commit without a new truthful audit row.
 #[tokio::test]
 async fn duplicate_audit_identity_refuses_a_distinct_capacity_increase_atomically() {
     let (_serial, db) = database().await;
@@ -327,8 +322,6 @@ async fn duplicate_audit_identity_refuses_a_distinct_capacity_increase_atomicall
     assert_eq!(saved["audits"][0], before["audits"][0]);
 }
 
-// Catches accepting mixed modes, silently ignoring valid seat options, or breaking
-// metadata-only edits while trying to reject the combined operation.
 #[tokio::test]
 async fn valid_seat_plus_metadata_modes_refuse_but_metadata_only_controls_still_save() {
     let (_serial, db) = database().await;

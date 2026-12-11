@@ -42,7 +42,6 @@ struct TestDb {
     url: String,
 }
 
-// Parallel tests share one pid and can read the same clock tick.
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
 
 impl TestDb {
@@ -58,7 +57,6 @@ impl TestDb {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
         let url = format!("postgres://agent_test:@agent-testdb:5432/{name}");
-        // Never read an application URL or substitute its credentials.
         let options = guarded_target(&url, false)?
             .ssl_mode(PgSslMode::Disable)
             .options([("timezone", "UTC"), ("statement_timeout", "10000")]);
@@ -70,7 +68,6 @@ impl TestDb {
         sqlx::query(database_sql("CREATE DATABASE", &name))
             .execute(&admin)
             .await?;
-        // Anything failing after CREATE DATABASE must not leak the database.
         match Self::provision(&admin, options, &name, url).await {
             Ok(db) => Ok(db),
             Err(error) => {
@@ -92,9 +89,6 @@ impl TestDb {
             .max_connections(2)
             .connect_with(options)
             .await?;
-        // Only the funnel projection the reports read: no migration ledger.
-        // A suppressed migration must neither create other feature tables nor
-        // an audit row.
         sqlx::raw_sql(include_str!("../migrations/0001_funnel.sql"))
             .execute(&pool)
             .await?;
@@ -121,8 +115,6 @@ impl TestDb {
     }
 
     async fn seed(&self, sql: String) -> TestResult {
-        // Owned SQL (same AssertSqlSafe<String> pattern as the snapshot
-        // below): raw_sql takes no borrowed &str, only 'static or asserted.
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&self.pool)
             .await?;
@@ -130,9 +122,6 @@ impl TestDb {
     }
 
     async fn snapshot(&self) -> Result<serde_json::Value, sqlx::Error> {
-        // Tables only: sequences (relkind 'S') have no composite row type,
-        // so to_jsonb(t) on them fails with 42809. The snapshot asserts the
-        // reports wrote no rows; sequences carry none.
         let names: Vec<String> = sqlx::query_scalar(
             "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') ORDER BY c.relname",
@@ -141,7 +130,6 @@ impl TestDb {
         .await?;
         let mut data = serde_json::Map::new();
         for name in names {
-            // Identifiers originate in this owned database's catalog, quoted safely.
             let quoted = name.replace('"', "\"\"");
             let rows: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM public.\"{quoted}\" t"
@@ -381,7 +369,6 @@ async fn voice_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
         assert!(reasons.contains(&want), "missing {want}: {reasons:?}");
     }
     assert_eq!(reasons.len(), 3);
-    // The restart-gap duration recomputes from the start row (2h = 7200s).
     let m2 = report["resolved"]
         .as_array()
         .unwrap()
@@ -389,23 +376,17 @@ async fn voice_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
         .find(|r| r["memberId"] == "m2")
         .unwrap();
     assert_eq!(m2["durationSeconds"].as_i64(), Some(7200));
-    // Every resolved session carries a finite non-negative duration.
     for r in report["resolved"].as_array().unwrap() {
         let d = r["durationSeconds"].as_i64().unwrap();
         assert!(d >= 0, "negative duration: {r}");
     }
     assert_eq!(report["discordRequests"].as_u64(), Some(0));
-    // One INSERT stamps one `recorded_at` for every row: a single write
-    // instant cannot bound a gap, so no window, and both unknown-start ends
-    // stay visible as unattributed rather than vanishing.
     assert_eq!(report["blindWindows"]["heartbeats"].as_u64(), Some(1));
     assert_eq!(report["blindWindows"]["windows"], serde_json::json!([]));
     assert_eq!(
         report["blindWindows"]["unattributedUnknownStarts"].as_u64(),
         Some(2)
     );
-    // m1 (1800s) and m5 (300s) are the measured known starts; m7 is a known
-    // start with no duration; m2 and m6 are unknown starts, excluded.
     assert_eq!(report["durations"]["measured"].as_u64(), Some(2));
     assert_eq!(report["durations"]["averageSeconds"].as_f64(), Some(1050.0));
     assert_eq!(
@@ -413,7 +394,6 @@ async fn voice_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
         Some(2)
     );
 
-    // Read-only: the report never migrates (no ledger) and never changes a row.
     let migrated: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = '_sqlx_migrations')",
     )
@@ -466,7 +446,6 @@ async fn blind_window_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
         written_event(kind, member, at, at, source, meta)
     };
     let rows = [
-        // The write series: plain proof-of-life rows on the hour.
         live(
             "member_join",
             "hb1",
@@ -516,9 +495,6 @@ async fn blind_window_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
             "gateway",
             "{}",
         ),
-        // A backfilled row: the event happened at 12:30, inside window one,
-        // but it was written at 16:30. The series is when WE wrote, so it is
-        // no proof of life at 12:30 and window one stays whole.
         written_event(
             "member_join",
             "bf1",
@@ -527,7 +503,6 @@ async fn blind_window_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
             "backfill:log:x",
             "{}",
         ),
-        // Before every window: unknown start, unattributed.
         live(
             "voice_session_end",
             "m-e",
@@ -535,7 +510,6 @@ async fn blind_window_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
             "channel:ch-a",
             unknown,
         ),
-        // Known-start sessions (never counted as unknown, both measured).
         live(
             "voice_session_start",
             "m-f",
@@ -564,7 +538,6 @@ async fn blind_window_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
             "channel:ch-a",
             r#"{"startKnown":true,"startedAt":"2026-09-20T15:01:00.000Z","durationSeconds":600}"#,
         ),
-        // Window one: the bot came back and met members already in voice.
         live(
             "voice_session_end",
             "m-a",
@@ -579,7 +552,6 @@ async fn blind_window_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
             "channel:ch-b",
             unknown,
         ),
-        // Window two: the flag decides, so a number on the row changes nothing.
         live(
             "voice_session_end",
             "m-c",
@@ -594,8 +566,6 @@ async fn blind_window_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     ))
     .await?;
 
-    // The fixture's premise: the probe table is healthy straight through both
-    // silences, so a probe-sourced heartbeat would have hidden the gaps.
     let probe_in_gap_one: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM presence_probe WHERE observed_at > '2026-09-20T10:00:00.000Z' AND observed_at < '2026-09-20T15:00:00.000Z'",
     )
@@ -618,8 +588,6 @@ async fn blind_window_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     assert_eq!(blind["heartbeatSource"], "events.recorded_at");
     assert_eq!(blind["heartbeats"].as_i64(), Some(distinct_writes));
     assert_eq!(blind["maxGapMs"].as_i64(), Some(2 * 3_600_000));
-    // Window one is the whole 5h silence: the 12:30-occurred backfill row was
-    // recorded at 16:30, so an `occurred_at` series would have split it.
     assert_eq!(
         blind["windows"],
         serde_json::json!([
@@ -638,9 +606,6 @@ async fn blind_window_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
         ])
     );
     assert_eq!(blind["unattributedUnknownStarts"].as_u64(), Some(1));
-    // Known-start sessions are not counted: m-d and m-f appear nowhere above.
-    // Durations: only the two measured known starts enter the mean; the four
-    // unknown starts (one carrying 99999s) are excluded and counted.
     assert_eq!(report["durations"]["measured"].as_u64(), Some(2));
     assert_eq!(report["durations"]["averageSeconds"].as_f64(), Some(1200.0));
     assert_eq!(
@@ -649,8 +614,6 @@ async fn blind_window_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     );
     assert_eq!(report["discordRequests"].as_u64(), Some(0));
 
-    // A wider threshold swallows both silences; the unknown starts stay
-    // counted, now all unattributed.
     let wide = successful_stdout(&db.run(
         &[
             "voice-reconcile",
@@ -671,9 +634,6 @@ async fn blind_window_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
         wide["blindWindows"]["unattributedUnknownStarts"].as_u64(),
         Some(4)
     );
-    // A 4h30m threshold keeps only the 5h silence. The 20:40 end now belongs
-    // to it too (the latest window starting at or before an end claims it);
-    // the 09:30 end predates it and stays unattributed.
     let narrow = successful_stdout(&db.run(
         &[
             "voice-reconcile",
@@ -694,8 +654,6 @@ async fn blind_window_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
         Some(1)
     );
 
-    // Read-only: no ledger table appears and every table is byte-identical,
-    // the probe table included.
     let migrated: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = '_sqlx_migrations')",
     )
@@ -776,8 +734,6 @@ async fn snapshot_consistency_scenario(db: std::sync::Arc<TestDb>) -> TestResult
     let reader = tokio::task::spawn_blocking(move || {
         reader_db.run(&["voice-reconcile", "--guild", GUILD], &[])
     });
-    // Always release the barrier and join the CLI before propagating a failed
-    // rendezvous or writer. That keeps the owned fixture safe to tear down.
     let committed: Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> = async {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -796,8 +752,6 @@ async fn snapshot_consistency_scenario(db: std::sync::Arc<TestDb>) -> TestResult
             }
         })
         .await??;
-        // One commit while the report's first two feeds are already read.
-        // The new end supplies both the 15:00 write and its unknown-start count.
         let new_rows = [
             written_event(
                 "voice_session_start",
@@ -840,7 +794,6 @@ async fn snapshot_consistency_scenario(db: std::sync::Arc<TestDb>) -> TestResult
     assert_eq!(during, baseline, "report mixed pre/post-commit feeds");
     assert_eq!(db.snapshot().await?, after_write, "report wrote rows");
 
-    // The next sweep sees the whole commit, never just its heartbeat.
     let after: serde_json::Value = serde_json::from_str(&successful_stdout(
         &db.run(&["voice-reconcile", "--guild", GUILD], &[]),
     ))?;
@@ -936,7 +889,6 @@ async fn seed_gap(db: &std::sync::Arc<TestDb>) -> TestResult {
 async fn gap_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     seed_gap(&db).await?;
     let seeded = db.snapshot().await?;
-    // The mock roster holds only ...001 (m-present).
     let (base, _) = mock_roster(|_| format!("[{}]", member("100000000000000001")));
 
     let out = successful_stdout(&db.run(
@@ -966,9 +918,7 @@ async fn gap_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     assert_eq!(kinds.len(), 4, "one gap per kind: {kinds:?}");
     assert_eq!(report["present"].as_u64(), Some(1));
     assert_eq!(report["resolved"].as_u64(), Some(1));
-    // 4 gaps, fills 1+1+1+2 = 5 (legacy pins this count).
     assert_eq!(report["fillsProposed"].as_u64(), Some(5));
-    // Every proposed fill is bounded THAT-not-WHEN.
     for g in report["gaps"].as_array().unwrap() {
         for f in g["fills"].as_array().unwrap() {
             assert_eq!(f["bound"], "earliest-possible");
@@ -1069,8 +1019,6 @@ async fn ghost_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     assert_eq!(report["tool"], "voice-ghosts");
     assert_eq!(report["guild"], GUILD);
     assert_eq!(report["tracked_rooms"], 2);
-    // Live voice is 101, 201 and the stage channel 202: text and category
-    // never count.
     assert_eq!(report["live_voice_channels"], 3);
     assert_eq!(report["tracked_present"], serde_json::json!(["101"]));
     assert_eq!(report["tracked_gone"], serde_json::json!(["102"]));
@@ -1082,7 +1030,6 @@ async fn ghost_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     assert_eq!(report["discordRequests"], 1);
     assert_eq!(count.load(Ordering::SeqCst), 1, "exactly one channel GET");
 
-    // Read-only: the report never migrates (no ledger) and never changes a row.
     let migrated: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = '_sqlx_migrations')",
     )
@@ -1095,9 +1042,6 @@ async fn ghost_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
 
 async fn ceiling_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     seed_gap(&db).await?;
-    // Every roster page is full and advancing (1000 fresh members per
-    // page), so the 20-page cap trips: the sweep refuses the partial roster
-    // loudly instead of counting it.
     const BASE: u64 = 200_000_000_000_000_000;
     let (base, count) = mock_roster(|after| {
         let page = if after == 0 { 0 } else { (after - BASE) / 1000 };

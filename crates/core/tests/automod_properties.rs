@@ -62,7 +62,6 @@ proptest! {
         let mut content = String::from("hey ");
         content.push(letters[0]);
         for (i, letter) in letters.iter().skip(1).enumerate() {
-            // Distribute up to 16 generated gaps between the 7 slots.
             if i < gaps.len() {
                 content.push(gaps[i]);
                 if gaps.len() > 8 && i + 8 < gaps.len() {
@@ -95,7 +94,6 @@ proptest! {
         ).prop_map(|chars| chars.into_iter().collect::<String>()),
     ) {
         let policy = policy_with(&["spamword"]);
-        // `badwordx`, `xbadword`, and embedded forms must not match.
         for content in [
             format!("hi spamword{suffix} bye"),
             format!("hi {prefix}spamword bye"),
@@ -103,7 +101,6 @@ proptest! {
         ] {
             prop_assert_eq!(check(content, &policy), None);
         }
-        // The bare word in the same framing still matches (guard).
         prop_assert_eq!(
             check("hi spamword bye".to_owned(), &policy),
             Some(AutomodFilter::BadWords)
@@ -117,11 +114,9 @@ proptest! {
         tail in proptest::collection::vec(proptest::char::range('a', 'z'), 0..24)
             .prop_map(|chars| chars.into_iter().collect::<String>()),
     ) {
-        // Words that normalize to empty (whitespace/zero-width only) never match.
         let policy = policy_with(&[word.as_str()]);
         let content = format!("hello world {tail}");
         prop_assert_ne!(check(content, &policy), Some(AutomodFilter::BadWords));
-        // Empty content never matches either.
         let clean = policy_with(&["spamword"]);
         prop_assert_eq!(check("   ".to_owned(), &clean), None);
         prop_assert_eq!(check(String::new(), &clean), None);

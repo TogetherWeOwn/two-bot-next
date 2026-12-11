@@ -24,9 +24,6 @@ async fn service_join_expired_budget_aborts_the_nested_worker_through_its_superv
         }
     }
 
-    // The service watch stays unlatched so the supervisor parks in its latch
-    // wait; only the expired service budget aborts it. Without the AbortOnDrop
-    // guard that abort would detach the worker instead of stopping it.
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let stopped = Arc::new(AtomicBool::new(false));
     let mark_stop = Arc::clone(&stopped);
@@ -44,9 +41,6 @@ async fn service_join_expired_budget_aborts_the_nested_worker_through_its_superv
     )
     .await
     .expect("expired service budget must not grant fresh worker budgets");
-    // The worker abort lands asynchronously after its supervisor is dropped,
-    // so poll the witness: without the guard the detached worker pends
-    // forever and this times out red.
     tokio::time::timeout(Duration::from_secs(5), async {
         while !stopped.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;

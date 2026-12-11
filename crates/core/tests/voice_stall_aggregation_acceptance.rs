@@ -42,8 +42,6 @@
 
 use two_bot_core::metrics::Metrics;
 
-// Opaque actor keys, shaped like the snowflake ids that must never appear
-// in the exposition.
 const ACTOR_A: u64 = 940_271_830_465_192_837;
 const ACTOR_B: u64 = 812_556_409_173_828_461;
 const GEN1: u64 = 1;
@@ -79,7 +77,6 @@ fn oldest_age(metrics: &Metrics) -> u64 {
 
 #[test]
 fn voice_stall_agg_halt_is_any_actor_independent_of_publication_order() {
-    // Stalled A first, then healthy B: B's zero must not hide A's halt.
     let stalled_first = Metrics::default();
     stalled_first.set_voice_actor_halted(ACTOR_A, GEN1, true);
     stalled_first.set_voice_actor_halted(ACTOR_B, GEN1, false);
@@ -89,13 +86,11 @@ fn voice_stall_agg_halt_is_any_actor_independent_of_publication_order() {
         "healthy actor B overwrote halted actor A"
     );
 
-    // Reverse order: same result.
     let healthy_first = Metrics::default();
     healthy_first.set_voice_actor_halted(ACTOR_B, GEN1, false);
     healthy_first.set_voice_actor_halted(ACTOR_A, GEN1, true);
     assert_eq!(halted(&healthy_first), 1);
 
-    // Healthy actors only: no halt.
     let healthy = Metrics::default();
     healthy.set_voice_actor_halted(ACTOR_A, GEN1, false);
     healthy.set_voice_actor_halted(ACTOR_B, GEN1, false);
@@ -105,8 +100,6 @@ fn voice_stall_agg_halt_is_any_actor_independent_of_publication_order() {
 #[test]
 fn voice_stall_agg_old_generation_cannot_touch_a_replacement_actor() {
     let metrics = Metrics::default();
-    // Generation 1 of actor A stalls hard, then A is replaced: generation 2
-    // starts healthy and its first report retires the old contribution.
     metrics.set_voice_actor_halted(ACTOR_A, GEN1, true);
     metrics.set_voice_actor_queue(ACTOR_A, GEN1, 3, 4, 90);
     metrics.set_voice_actor_queue(ACTOR_A, GEN2, 0, 0, 0);
@@ -115,16 +108,12 @@ fn voice_stall_agg_old_generation_cannot_touch_a_replacement_actor() {
     assert_eq!(pending(&metrics, "urgent"), 0);
     assert_eq!(oldest_age(&metrics), 0);
 
-    // Late reports from the replaced generation (e.g. its watchdog sibling
-    // outliving it by a tick) must not resurrect the old stall.
     metrics.set_voice_actor_halted(ACTOR_A, GEN1, true);
     metrics.set_voice_actor_queue(ACTOR_A, GEN1, 9, 9, 99);
     assert_eq!(halted(&metrics), 0, "stale generation resurrected a halt");
     assert_eq!(pending(&metrics, "urgent"), 0);
     assert_eq!(oldest_age(&metrics), 0);
 
-    // The replacement reports real work; a late shutdown of the old
-    // generation must not erase it.
     metrics.set_voice_actor_queue(ACTOR_A, GEN2, 1, 0, 5);
     metrics.remove_voice_actor(ACTOR_A, GEN1);
     assert_eq!(
@@ -134,7 +123,6 @@ fn voice_stall_agg_old_generation_cannot_touch_a_replacement_actor() {
     );
     assert_eq!(oldest_age(&metrics), 5);
 
-    // Shutdown of the current generation does retire it.
     metrics.remove_voice_actor(ACTOR_A, GEN2);
     assert_eq!(pending(&metrics, "urgent"), 0);
     assert_eq!(oldest_age(&metrics), 0);

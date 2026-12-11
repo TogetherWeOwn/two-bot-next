@@ -1,5 +1,3 @@
-// Local workerd fixture: real SQLite DO storage and concurrency gates, synthetic
-// container starts only. No Discord, Docker or database network connections.
 import { DurableObject } from "cloudflare:workers";
 import { OwnershipFence, OWNER_KEY, AUDIT_PREFIX, OwnershipRefused } from "../src/ownership.ts";
 
@@ -24,7 +22,6 @@ export class OwnershipFixture extends DurableObject {
             const record = await fence.change(input.id, {
               action: input.action ?? "takeover", actor: "fixture-operator", expectedEpoch: input.epoch,
             }, async () => {
-              // A failure here must leave a persisted revocation, not an owner.
               if (input.stopError) throw new Error("synthetic stop failure");
               await this.ctx.storage.put("running", null);
             }, { force: input.force ?? false });

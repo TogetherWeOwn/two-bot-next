@@ -1,13 +1,3 @@
-"""Offline fail-closed fixtures for the Docker dependency-layer validator.
-
-``scripts/check-docker-manifests.py`` reconstructs the Dockerfile dependency
-layer without a daemon; these fixtures prove it fails closed on
-dependency-layer drift (missing/extra inputs, unsupported commands, an
-incomplete layer, a refused locked fetch) and passes on the pinned tree.
-Hermetic: no Docker, no network, no cargo — the locked fetch is stubbed and
-the drift cases run against synthetic Dockerfile text and throwaway roots.
-"""
-
 import importlib.util
 import os
 from pathlib import Path
@@ -24,9 +14,6 @@ manifests = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(manifests)
 
 ROOT = Path(__file__).resolve().parents[1]
-CHECK_YML = ROOT / ".github/workflows/ci.yml"
-
-# Minimal synthetic tree: two package targets plus the root manifest.
 SYNTHETIC_MANIFEST = """\
 [package]
 name = "fixture"
@@ -53,7 +40,6 @@ COPY . .
 """
 
 def make_synthetic_root(parent):
-    """A throwaway repo root with manifests but no toolchain needed."""
     root = Path(parent) / "root"
     (root / "crates" / "a").mkdir(parents=True)
     (root / "Cargo.toml").write_text(SYNTHETIC_MANIFEST)
@@ -62,7 +48,6 @@ def make_synthetic_root(parent):
     return root
 
 def stub_fetch(dest):
-    """Stand-in for the locked fetch: proves the layer path, runs nothing."""
     assert (dest / "Cargo.toml").is_file()
 
 
@@ -93,7 +78,6 @@ class DriftTests(unittest.TestCase):
             self.check(mutated)
 
 class ReplayTests(unittest.TestCase):
-    """Synthetic roots: the replay itself fails closed without the pin."""
 
     def test_replay_builds_complete_layer(self):
         with tempfile.TemporaryDirectory(prefix="manifest-fixture-") as tmp:
@@ -104,7 +88,6 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(manifests.validate_layer(dest), 2)
 
 
-# Keep the protected replay acceptance battery on the existing CI entrypoint.
 from test_docker_replay_intake_acceptance import DockerReplayConfinementAcceptanceTests
 
 if __name__ == "__main__":

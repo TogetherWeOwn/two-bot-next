@@ -31,8 +31,6 @@ impl Fixture {
             "test containers only"
         );
         assert_eq!(options.get_username(), "agent_test", "test identity only");
-        // Threat-model F6: tests opt into `LocalOnly` explicitly rather than
-        // inheriting the process `TWO_DATABASE_TLS` value.
         let admin = two_bot_store::connect_pool_with_tls(
             &url,
             two_bot_core::database_tls::TlsPolicy::LocalOnly,
@@ -65,7 +63,6 @@ impl Fixture {
 
     async fn finish(self) {
         self.pool.close().await;
-        // Only schemas created by this fixture; never shared tables or roles.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA IF EXISTS {}_web_v1 CASCADE; DROP SCHEMA {} CASCADE",
             self.schema, self.schema
@@ -208,7 +205,6 @@ async fn insert_first_projection_rungs_and_rollback() {
     .await
     .unwrap();
     assert!(left);
-    // Projection failure cannot leave an orphan event behind.
     sqlx::raw_sql("ALTER TABLE members ADD CONSTRAINT test_reject CHECK (member_id <> '999')")
         .execute(&f.pool)
         .await
@@ -282,7 +278,6 @@ async fn bot_departures_are_logged_but_excluded_from_human_web_projections() {
     let f = Fixture::new().await;
     migrate(&f.pool).await.unwrap();
     two_bot_store::apply_web_contract(&f.pool).await.unwrap();
-    // Simulate a pre-existing row that lacked classification before restart.
     let mut old = event(EventType::MemberJoin, "2026-09-29T12:00:00.000Z");
     old.member_id = Some(900);
     PgFunnelStore::new(f.pool.clone()).record(old);
@@ -349,7 +344,6 @@ async fn bot_departures_are_logged_but_excluded_from_human_web_projections() {
     .await
     .unwrap();
     assert_eq!(sources, 0);
-    // A later member-less observation must not demote the persisted bot.
     pipeline
         .handlers()
         .on_leave(123, 456, Some("2026-09-30T12:00:00.000Z".to_owned()), None);
@@ -397,7 +391,7 @@ async fn mock_gateway_join_records_funnel_and_persisted_attribution() {
     })).unwrap();
     let event = Event::MemberAdd(Box::new(member));
     pipeline.handle(&event);
-    pipeline.handle(&event); // No second REST fixture: failure retains baseline.
+    pipeline.handle(&event);
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT event_type, source FROM events ORDER BY id")
             .fetch_all(&f.pool)
@@ -432,7 +426,6 @@ async fn suppressed_pair_drops_funnel_writes_while_others_persist() {
     .unwrap();
     let store = PgFunnelStore::new(f.pool.clone());
     let at = "2026-10-13T00:00:00.000Z";
-    // Suppressed member: record, touch and mark all drop with no members row.
     assert!(
         !store
             .try_record(&event(EventType::FirstMessage, at))
@@ -450,18 +443,15 @@ async fn suppressed_pair_drops_funnel_writes_while_others_persist() {
     .await
     .unwrap();
     assert_eq!(suppressed, 0, "bumps create no row for the pair");
-    // Other member: the disabled activity family drops the message ...
     let mut other = event(EventType::FirstMessage, "2026-10-13T00:01:00.000Z");
     other.member_id = Some(789);
     assert!(
         !store.try_record(&other).await.unwrap().inserted,
         "disabled activity drops funnel writes"
     );
-    // ... while a non-family write still persists.
     let mut join = event(EventType::MemberJoin, "2026-10-13T00:02:00.000Z");
     join.member_id = Some(789);
     assert!(store.try_record(&join).await.unwrap().inserted);
-    // Snapshots keep the aggregate uses with a blanked inviter.
     let snapshots = PgInviteSnapshots::new(f.pool.clone());
     snapshots.store_all(
         123,

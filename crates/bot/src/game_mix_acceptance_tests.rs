@@ -259,8 +259,6 @@ fn assert_no_member_leak(content: &str, block_text: &str) {
 #[tokio::test]
 async fn multi_game_order_isolation_and_untitled_match_cli() {
     let db = database().await;
-    // The CLI fixture shape: a 40-minute tie broken by in-voice overlap, plus
-    // the untitled row. Seeds for the other guild must never appear.
     seed(db.pool(), GUILD_S, "Apex", 40 * MIN_MS, MIN_MS, 3).await;
     seed(db.pool(), GUILD_S, "", MIN_MS, 0, 1).await;
     seed(db.pool(), GUILD_S, "Zelda", 40 * MIN_MS, 2 * MIN_MS, 2).await;
@@ -311,8 +309,6 @@ async fn multi_game_order_isolation_and_untitled_match_cli() {
 #[tokio::test]
 async fn hostile_game_names_render_inert_without_losing_numbers() {
     let db = database().await;
-    // Distinct totals keep render order deterministic, so numbers can be
-    // checked positionally against the CLI oracle while names are sanitized.
     let hostile = [
         "@everyone",
         "@here",
@@ -362,7 +358,6 @@ async fn hostile_game_names_render_inert_without_losing_numbers() {
         );
     }
     assert_row_keys(&rows);
-    // The ping risk is gone but the names are still recognizable, not dropped.
     assert!(
         !contains_mass_mention(&content),
         "no raw mass mention may reach the wire: {content}"
@@ -436,7 +431,6 @@ async fn store_outage_renders_retry_guidance_without_fabrication() {
         .fetch_one(db.pool())
         .await
         .expect("read-only audit count");
-    // Surgical outage: only the aggregate table the report reads goes away.
     sqlx::query("DROP TABLE game_activity_guild_aggregates")
         .execute(db.pool())
         .await
@@ -537,8 +531,6 @@ async fn foreign_guild_interaction_is_fenced_with_zero_reads() {
     seed(db.pool(), GUILD_S, "HomeGame", 5 * MIN_MS, MIN_MS, 1).await;
     seed(db.pool(), FOREIGN_GUILD_S, "AwayGame", 9 * MIN_MS, 0, 1).await;
     let before = state(db.pool()).await;
-    // Positive control: the same staff member in the configured guild sees
-    // the home rows. This is what fails RED before the command exists.
     let home = dispatch(db.pool().clone(), staff(Permissions::MANAGE_GUILD)).await;
     let mut foreign = staff(Permissions::MANAGE_GUILD);
     set_guild(&mut foreign, Some(Id::new(FOREIGN_GUILD)));

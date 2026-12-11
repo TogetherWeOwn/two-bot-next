@@ -62,8 +62,6 @@ async fn ballot_delivery_under_cap_reaches_worker_without_a_reply_or_callback_to
     assert_eq!(actor.inbox_depth(), 1);
     assert_eq!(actor.inbox_overflow_dropped(), 0);
     let command = rx.recv().await.expect("accepted binding");
-    // Exhaustive fields: this state message retains only the public reference,
-    // not an interaction, callback token or reply sender.
     let ActorCommand::KickMessage { vote_id, message } = command else {
         panic!("accepted binding must reach the actor as KickMessage")
     };
@@ -86,8 +84,6 @@ async fn ballot_delivery_under_cap_reaches_worker_without_a_reply_or_callback_to
 
 #[tokio::test]
 async fn ballot_delivery_under_cap_survives_initialization_backoff_and_failure_purge() {
-    // Mutation: classifying this fire-and-forget reference as reply-bearing
-    // drops it during initialization, leaving no message to settle later.
     let (runtime, actor, mut rx) = held_ballot_actor();
     assert!(runtime.kick_message(GUILD, VOTE, MESSAGE));
     let command = rx.recv().await.expect("accepted binding");

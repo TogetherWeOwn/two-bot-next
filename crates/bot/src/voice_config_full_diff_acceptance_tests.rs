@@ -123,7 +123,6 @@ fn assert_safe_versioned_filename(filename: &str, guild: u64) {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
         "filename is safe chars only: {filename:?}"
     );
-    // Never derived from upload text.
     assert!(!filename.contains("game-"), "{filename:?}");
     assert!(!filename.contains('@'), "{filename:?}");
 }
@@ -153,14 +152,12 @@ async fn preview_attaches_complete_review_for_many_changes() {
     let preview = preview.expect("preview");
     let text = response_text(&preview);
 
-    // Compact summary stays: 20 lines plus a trailer.
     assert!(text.starts_with("Import preview: 25 changes"), "{text:?}");
     assert!(text.contains("+5 more"), "{text:?}");
     assert_ephemeral(&preview);
     assert_mentions_disabled(&preview);
     let (confirm_id, _) = preview_buttons(&preview);
 
-    // The attachment carries every changed path completely.
     let attachment = attachment_of(&preview);
     assert_safe_versioned_filename(&attachment.filename, GUILD);
     assert!(!attachment.file.is_empty());
@@ -182,7 +179,6 @@ async fn preview_attaches_complete_review_for_many_changes() {
     }
     assert!(!body.contains("+5 more"), "artifact is complete: {body:?}");
 
-    // No writes before Confirm.
     assert_eq!(*shared.lock().unwrap(), empty_config());
     assert!(!applied(&trace));
     assert_eq!(confirm_hash(&confirm_id).len(), DIFF_HASH_CHARS);
@@ -198,7 +194,6 @@ async fn stale_confirm_supplies_fresh_review_evidence() {
     let (_, preview) = handle_import_capture(&runtime, &upload, Some(&inventory)).await;
     let (stale_id, _) = preview_buttons(&preview.expect("preview"));
 
-    // A concurrent change lands before Confirm.
     let mut concurrent = full_config();
     concurrent.aliases.push(config_codec::GameAlias {
         game: "go".to_owned(),
@@ -215,7 +210,6 @@ async fn stale_confirm_supplies_fresh_review_evidence() {
     assert!(!applied(&trace));
     assert_eq!(*shared.lock().unwrap(), concurrent);
 
-    // Fresh preview carries fresh matching evidence.
     let (fresh_id, _) = preview_buttons(&fresh);
     assert_ne!(fresh_id, stale_id);
     let fresh_hash = confirm_hash(&fresh_id);
@@ -225,7 +219,6 @@ async fn stale_confirm_supplies_fresh_review_evidence() {
     assert_ephemeral(&fresh);
     assert_mentions_disabled(&fresh);
 
-    // The fresh preview confirms cleanly.
     let confirm = component_interaction(&fresh_id, manager(), UPLOADER);
     let (_, response) = handle_import_capture(&runtime, &confirm, Some(&inventory)).await;
     assert!(response_text(&response.expect("applied")).starts_with("Import applied:"));
@@ -247,7 +240,6 @@ async fn summary_artifact_and_candidate_share_one_snapshot() {
     let (confirm_id, _) = preview_buttons(&preview);
     let hash = confirm_hash(&confirm_id);
 
-    // The pending candidate hashes to the button hash against current state.
     let pending = runtime.pending_imports.lock().unwrap();
     let entry = pending
         .get(&(GUILD, UPLOADER, hash.clone()))
@@ -256,7 +248,6 @@ async fn summary_artifact_and_candidate_share_one_snapshot() {
     assert_eq!(diff_content_hash(&current, &entry.candidate), hash);
     drop(pending);
 
-    // The artifact agrees: same count, same hash, all paths.
     let attachment = attachment_of(&preview);
     let body = String::from_utf8(attachment.file).expect("artifact is UTF-8");
     assert!(body.contains(&hash), "{body:?}");
@@ -306,7 +297,6 @@ async fn cancel_after_preview_clears_pending_without_write() {
     assert_eq!(*shared.lock().unwrap(), empty_config());
     assert!(!applied(&trace));
 
-    // The consumed preview cannot be confirmed afterwards.
     let confirm = component_interaction(&confirm_id, manager(), UPLOADER);
     let (_, response) = handle_import_capture(&runtime, &confirm, Some(&inventory)).await;
     assert!(response_text(&response.expect("expired")).contains("expired"));
@@ -337,9 +327,6 @@ async fn replayed_confirm_applies_once_with_review() {
     assert_eq!(*shared.lock().unwrap(), incoming);
 }
 
-// --- Unchanged controls ---------------------------------------------------
-// These pass on the baseline and must stay green after the Builder lands.
-
 #[tokio::test]
 async fn absent_uploader_refuses_import() {
     let trace = Trace::default();
@@ -350,9 +337,6 @@ async fn absent_uploader_refuses_import() {
     let (_, preview) = handle_import_capture(&runtime, &upload, Some(&inventory)).await;
     let (confirm_id, _) = preview_buttons(&preview.expect("preview"));
 
-    // A Confirm click with no invoker identity is not the uploader. The
-    // uploader check runs before the permission gate on clicks, so this
-    // reaches the real binding refusal instead of a Manage Server reply.
     let mut anonymous = component_interaction(&confirm_id, manager(), UPLOADER);
     anonymous.member = None;
     anonymous.user = None;
@@ -368,7 +352,6 @@ async fn absent_uploader_refuses_import() {
     assert_eq!(*shared.lock().unwrap(), empty_config());
     assert!(!applied(&trace));
 
-    // The refusal changed nothing: the real uploader can still confirm.
     assert!(!runtime.pending_imports.lock().unwrap().is_empty());
     let confirm = component_interaction(&confirm_id, manager(), UPLOADER);
     let (_, response) = handle_import_capture(&runtime, &confirm, Some(&inventory)).await;
@@ -409,8 +392,6 @@ async fn absent_or_foreign_interaction_guild_cannot_consume_preview() {
         let mut confirm = component_interaction(&confirm_id, manager(), UPLOADER);
         confirm.guild_id = guild;
         let (_, response) = handle_import_capture(&runtime, &confirm, Some(&inventory)).await;
-        // The dispatcher may ignore a guildless/unowned interaction. If it
-        // responds, it must not expose the bound review or actionable buttons.
         if let Some(response) = response {
             assert_no_buttons(&response);
             assert!(attachments_of(&response).is_none());
@@ -492,9 +473,6 @@ async fn preview_writes_nothing_before_confirm() {
 
 #[tokio::test]
 async fn apply_uses_compare_and_swap() {
-    // The store write lands only when storage still equals the snapshot
-    // the preview was rendered from; otherwise Conflict. Pinning the
-    // double's CAS plus the stale-button re-preview (attachment-agnostic).
     let trace = Trace::default();
     let store = Store::new(trace.clone());
     *store.config.lock().unwrap() = empty_config();
@@ -509,7 +487,6 @@ async fn apply_uses_compare_and_swap() {
         Err(StoreError::Conflict)
     );
 
-    // Through dispatch: a stale button re-previews instead of overwriting.
     let trace = Trace::default();
     let bytes = serde_json::to_vec(&full_config()).unwrap();
     let (runtime, shared) = import_harness(trace.clone(), empty_config(), vec![Ok(bytes.clone())]);
@@ -528,13 +505,6 @@ async fn apply_uses_compare_and_swap() {
     assert!(!applied(&trace));
 }
 
-// --- myroom config-import refusal -------------------------------------------
-// Config and the runtime both use `voice_access_controls.command_roles`, whose
-// vocabulary excludes `myroom`. The codec must refuse it in parse/import,
-// preview and forged Confirm, with no saved success and no writes.
-// Established valid commands (e.g. `kick`) are the controls that still
-// preview and confirm.
-
 fn myroom_restricted_config() -> VoiceConfiguration {
     let mut incoming = empty_config();
     incoming.settings.command_roles = vec![config_codec::CommandRoles {
@@ -546,8 +516,6 @@ fn myroom_restricted_config() -> VoiceConfiguration {
 
 #[tokio::test]
 async fn myroom_command_roles_forged_confirm_revalidates_before_any_write() {
-    // A pending candidate from an older image or forged cache entry must not
-    // bypass the codec refusal just because its hash and uploader are valid.
     for role_ids in [vec![], vec![GUILD.to_string()]] {
         let trace = Trace::default();
         let (runtime, shared) = import_harness(trace.clone(), empty_config(), vec![]);

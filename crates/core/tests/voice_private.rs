@@ -40,10 +40,6 @@ fn created(id: ChannelId, name: &str) -> Option<JoinChannel> {
     })
 }
 
-// ---- naming ----
-
-// ---- make_private ----
-
 #[test]
 fn make_private_denies_connect_and_plans_the_join_channel() {
     let room = public_room();
@@ -71,8 +67,6 @@ fn make_private_again_is_a_noop_before_and_after_creation() {
     let live = private_room();
     assert!(live.make_private().unwrap().is_noop(&live));
 }
-
-// ---- Join channel creation ----
 
 #[test]
 fn created_join_channel_is_recorded_once() {
@@ -133,7 +127,6 @@ fn going_public_during_creation_deletes_the_channel_on_arrival() {
 fn a_name_gone_stale_during_creation_is_renamed() {
     let requested = public_room().make_private().unwrap().room;
     let moved = requested.set_owner(ALICE, "Alice").unwrap();
-    // Nothing to rename yet: the channel does not exist.
     assert!(moved.effects.is_empty());
     let arrived = moved.room.join_channel_created(JOIN, "⇩ Join Ana").unwrap();
     assert_eq!(
@@ -178,8 +171,6 @@ fn join_channel_ids_are_validated() {
     );
 }
 
-// ---- make_public ----
-
 #[test]
 fn make_public_restores_access_and_clears_private_state() {
     let room = private_room();
@@ -217,12 +208,9 @@ fn make_public_restores_access_and_clears_private_state() {
     assert_eq!(plan.room.join_channel, None);
     assert!(plan.room.granted.is_empty());
     assert!(plan.room.pending.is_empty());
-    // The block list belongs to the room and survives going public.
     assert_eq!(plan.room.blocked, BTreeSet::from([CAROL]));
     assert!(plan.room.make_public().unwrap().is_noop(&plan.room));
 }
-
-// ---- Join-channel entry ----
 
 #[test]
 fn entry_table() {
@@ -265,8 +253,6 @@ fn entry_into_a_stale_channel_is_ignored() {
     }
 }
 
-// ---- decisions ----
-
 #[test]
 fn approve_grants_connect_and_moves_the_member() {
     let (room, request) = raise(&private_room(), ALICE);
@@ -288,7 +274,6 @@ fn approve_grants_connect_and_moves_the_member() {
     );
     assert!(plan.room.pending.is_empty());
     assert_eq!(plan.room.granted, BTreeSet::from([ALICE]));
-    // A replayed button finds nothing pending.
     assert_eq!(
         plan.room.decide(OWNER, request.id, JoinDecision::Approve),
         Err(PrivacyError::RequestNotPending)
@@ -350,15 +335,12 @@ fn a_request_raised_before_an_ownership_change_is_refused() {
         moved.decide(BOB, request.id, JoinDecision::Approve),
         Err(PrivacyError::RequestNotPending)
     );
-    // Ownership coming back does not revive it either.
     let back = moved.set_owner(OWNER, "Ana").unwrap().room;
     assert_eq!(
         back.decide(OWNER, request.id, JoinDecision::Approve),
         Err(PrivacyError::RequestNotPending)
     );
 }
-
-// ---- ownership changes and deletion ----
 
 #[test]
 fn approved_members_keep_access_across_ownership_changes() {
@@ -403,8 +385,6 @@ fn deleting_the_room_plans_deleting_the_join_channel() {
     let requested = public_room().make_private().unwrap().room;
     assert_eq!(requested.delete_room().unwrap(), vec![]);
 }
-
-// ---- invalid state ----
 
 #[test]
 fn invalid_states_are_refused_by_every_transition() {
@@ -451,8 +431,6 @@ fn invalid_states_are_refused_by_every_transition() {
         assert_eq!(room.delete_room(), Err(error));
     }
 }
-
-// ---- properties ----
 
 #[derive(Debug, Clone)]
 enum Op {
@@ -585,7 +563,6 @@ fn step(
             room.set_owner(MemberId(*owner), ["Ana", "Bo", "Cy"][usize::from(*display)])
         }
     };
-    // Refusals plan nothing and leave the caller's state as it was.
     result.ok().map(|plan| (plan.room, plan.effects))
 }
 
@@ -648,8 +625,6 @@ proptest! {
         }
     }
 }
-
-// ---- durable record ----
 
 #[test]
 fn a_corrupt_record_is_refused_not_repaired() {

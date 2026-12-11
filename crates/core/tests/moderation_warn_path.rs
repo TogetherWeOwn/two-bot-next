@@ -18,7 +18,7 @@
 //!
 //! Warn still passes the bot-hierarchy step: the policy is verb-agnostic, so a
 //! warn against a target at or above Owen's role refuses even though a warning
-//! never calls Discord (see `docs/moderation-hierarchy-order.md`).
+//! never calls Discord.
 //!
 //! Synthetic fixtures only: literal permission bits, synthetic snowflake ids,
 //! in-memory Discord double and store. No Discord, no network, no database,
@@ -142,8 +142,6 @@ fn assert_bound_denial_audit(
 
 #[test]
 fn warn_with_the_bit_routes_to_member_moderation() {
-    // The bit alone and every-bit administrators both route; the handler is
-    // the member-moderation one, not a channel or custom surface.
     for permissions in [PERM_MODERATE_MEMBERS, u64::MAX] {
         let outcome = router().route_slash(&SlashContext {
             name: "warn",
@@ -163,8 +161,6 @@ fn warn_with_the_bit_routes_to_member_moderation() {
 
 #[test]
 fn warn_guild_fence_and_disabled_gate_refuse_before_the_permission() {
-    // Matrix row 7 lists `GuildRestricted` and `ModerationDisabled`: both
-    // refuse a fully-permissioned invoker, so neither depends on the bit.
     let foreign = router().route_slash(&SlashContext {
         name: "warn",
         guild_id: Some(9999),
@@ -233,7 +229,6 @@ async fn warn_executor_refuses_missing_permission_with_legacy_copy() {
 
 #[tokio::test]
 async fn warn_requires_bot_hierarchy_clearance_even_without_a_discord_call() {
-    // The position is required: unknown bot hierarchy cannot form a request.
     let discord = MockMemberDiscord::new();
     let store = MemMemberStore::new();
     let svc = service_with(discord.clone(), store.clone());
@@ -273,14 +268,11 @@ async fn warn_success_records_one_warning_and_one_audit_with_no_discord_call() {
     assert_eq!(result.outcome, MemberOutcome::Warned);
     assert!(!result.replayed);
 
-    // Zero Discord calls of any kind.
     assert!(discord.calls().is_empty());
     for method in ["ban", "unban", "kick", "timeout"] {
         assert_eq!(discord.call_count(method), 0, "{method}");
     }
 
-    // Exactly one warning row: (warning_id, guild, user, actor, reason,
-    // request_id). The reason is trimmed.
     let warnings = store.warnings();
     assert_eq!(warnings.len(), 1);
     assert_eq!(
@@ -295,7 +287,6 @@ async fn warn_success_records_one_warning_and_one_audit_with_no_discord_call() {
         )
     );
 
-    // Exactly one audit row, shaped like the kick one.
     let audits = store.audits();
     assert_eq!(audits.len(), 1);
     let row = &audits[0];
@@ -337,8 +328,6 @@ async fn warn_blank_reason_is_refused_and_audits_denial_only() {
         );
         assert_eq!(err.to_string(), EMPTY_REASON_COPY);
     }
-    // Each refusal is audited as its own bound `denied` row; nothing else
-    // is recorded and Discord is never called.
     assert!(discord.calls().is_empty(), "warn never calls Discord");
     assert!(store.warnings().is_empty(), "no warning row recorded");
     let audits = store.audits();
@@ -359,8 +348,6 @@ async fn warn_same_key_retry_replays_without_second_warning_or_audit() {
     assert_eq!(first.outcome, MemberOutcome::Warned);
     assert!(!first.replayed);
 
-    // Same request retried under the same key: the stored outcome replays and
-    // the ledger keeps its single warning row and single audit row.
     let second = svc.execute(&exec).await.expect("retry replays");
     assert_eq!(second.outcome, MemberOutcome::Warned);
     assert!(second.replayed);
@@ -372,9 +359,6 @@ async fn warn_same_key_retry_replays_without_second_warning_or_audit() {
 
 #[tokio::test]
 async fn warn_same_key_with_different_reason_is_a_key_mismatch_not_a_second_warning() {
-    // The request hash binds the (trimmed) reason: reusing a key for a
-    // different reason is a caller bug, named as such, and records only
-    // the denial.
     let discord = MockMemberDiscord::new();
     let store = MemMemberStore::new();
     let svc = service_with(discord.clone(), store.clone());
@@ -395,8 +379,6 @@ async fn warn_same_key_with_different_reason_is_a_key_mismatch_not_a_second_warn
     );
 
     assert_eq!(store.warnings().len(), 1);
-    // The accepted warn keeps its plain row; the mismatch adds a bound
-    // `denied` row instead of a second warning.
     let audits = store.audits();
     assert_eq!(audits.len(), 2);
     assert_eq!(audits[0].request_id, "req-warn");

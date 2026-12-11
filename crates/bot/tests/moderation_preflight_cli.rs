@@ -115,7 +115,6 @@ async fn env_override_exits_zero_but_json_still_reports_owed_releases() {
         serde_json::json!(["req-cli-owed"])
     );
 
-    // The recovery verification command must omit both overrides, not trust exit 0.
     let output = cli(
         &["moderation", "preflight", "--json"],
         &[("TWO_DATABASE_URL", &url)],
@@ -186,7 +185,6 @@ async fn stranded_running_unban_is_tagged_in_text_and_json_without_changing_exit
     assert_eq!(json.status.code(), Some(1));
     let report: serde_json::Value = serde_json::from_slice(&json.stdout).expect("stdout is JSON");
     assert_eq!(report["schema_version"], 1);
-    // Existing key keeps every owed unban; the new key is the running subset.
     assert_eq!(
         report["pending_unbans"],
         serde_json::json!(["req-cli-stranded", "req-cli-waiting"])
@@ -207,7 +205,6 @@ async fn stranded_running_unban_is_tagged_in_text_and_json_without_changing_exit
 
 #[tokio::test]
 async fn unreadable_state_is_unknown_not_refused() {
-    // No database is contacted: an invalid URL cannot be confused with owed.
     let output = cli(
         &["moderation", "preflight"],
         &[("TWO_DATABASE_URL", "not-a-postgres-url")],
@@ -228,8 +225,6 @@ async fn boot_refuses_with_disabled_moderation_while_unban_owed() {
     let Some(db) = migrated().await else { return };
     seed_owed(db.pool()).await;
     let url = db_url(&db);
-    // Full boot: moderation/automation gates default off, database present.
-    // The disable guard must stop the container before the gateway starts.
     let output = cli(
         &[],
         &[
@@ -242,8 +237,6 @@ async fn boot_refuses_with_disabled_moderation_while_unban_owed() {
     )
     .await;
     assert_eq!(output.status.code(), Some(1));
-    // The runtime subscriber writes tracing records to stdout, so both
-    // streams count as the boot log here.
     let logs = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),

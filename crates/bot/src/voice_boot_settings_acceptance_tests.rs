@@ -109,8 +109,6 @@ fn boot_with_token(token: &str, pairs: &[(&str, &str)]) -> (Result<(), RoomHttpE
         std::env::set_var(key, value);
     }
     let start = capture.text().len();
-    // Building even a lazy pool requires a Tokio context; the seam
-    // itself is synchronous and never awaits.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

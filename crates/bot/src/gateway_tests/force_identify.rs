@@ -1,4 +1,4 @@
-//! One-shot force-fresh IDENTIFY directive (`docs/gateway-recovery.md`).
+//! One-shot force-fresh IDENTIFY directive.
 use super::*;
 use two_bot_core::gateway_session::BootDirective;
 use two_bot_cutover::gateway_session::ArmOutcome;
@@ -15,7 +15,6 @@ async fn consumed(db: &TestDb) -> Option<bool> {
 async fn armed_boot_identifies_over_a_fresh_checkpoint_then_ready_resumes() {
     let db = TestDb::new().await;
     let mut first = MockGateway::new(false, false).await;
-    // Fresh enough that an unarmed boot would RESUME it.
     db.store
         .commit_dispatch(
             &checkpoint("legacy-session", 42, &first.url),
@@ -46,7 +45,6 @@ async fn armed_boot_identifies_over_a_fresh_checkpoint_then_ready_resumes() {
     let _ = runner.await;
     first.task.abort();
 
-    // Next boot after READY persisted: no directive, so the new session RESUMEs.
     let mut second = MockGateway::new(false, true).await;
     sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
         .bind(&second.url)
@@ -109,7 +107,6 @@ async fn arming_keeps_a_pending_directive_and_rearms_after_consumption() {
         (rearmed.reason.as_str(), rearmed.consumed_at_ms),
         ("again", None)
     );
-    // Arming and consuming never touch the checkpoint row.
     assert!(store.load().await.unwrap() == saved);
     db.close().await;
 }

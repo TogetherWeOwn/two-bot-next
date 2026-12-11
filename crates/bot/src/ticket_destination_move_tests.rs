@@ -1,7 +1,7 @@
 //! Live destination moves apply to newly reserved tickets. A ticket whose
 //! channel was created under previous destinations stays uncertain while the
 //! live category or staff role differs: no state advance, no delete, no
-//! controls. See docs/tickets.md.
+//! controls.
 #![cfg(test)]
 
 use super::*;
@@ -64,7 +64,6 @@ async fn stored_rows_move_both_live_ticket_destinations_without_restart() {
     assert_eq!(moved.panel_channel_id, "700");
     assert_eq!(moved.cooldown_seconds, COOLDOWN_SECONDS);
 
-    // A malformed stored staff row keeps the last good destinations.
     writer.publish(&SettingsSnapshot {
         revision: 2,
         rows: vec![
@@ -198,10 +197,6 @@ async fn check_uncertain(
     .await;
     let executor =
         ActionExecutor::with_proxy("ticket-test-token".into(), Some(mock.origin())).unwrap();
-    // Post-move steady state: the live destinations differ from the channel's
-    // creation destinations. (The global settings poller is absent in tests,
-    // so the runtime is constructed at the moved snapshot directly; the
-    // refresh test above proves stored rows land there live.)
     let config = TicketConfig {
         guild_id: "100".into(),
         category_id: category.into(),
@@ -240,9 +235,6 @@ async fn check_uncertain(
     let ticket = tickets.store.get(id).await.unwrap().unwrap();
     let result = tickets.recover_ticket(&ticket).await;
     let after = tickets.store.get(id).await.unwrap().unwrap();
-    // The mock serves a complete 200 channel document, so any error is the
-    // proof refusal itself (receipt errors convert to Failure::Rest via `?`).
-    // Pin refusal + retention + no mutation, not the incidental variant.
     if result.is_ok() {
         failures.push(format!(
             "{id}: moved destinations must stay uncertain without success"

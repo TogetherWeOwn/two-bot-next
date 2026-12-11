@@ -164,14 +164,12 @@ async fn claim_due_holds_the_lease_until_reclaim() -> Result<(), sqlx::Error> {
         .await?
         .expect("due giveaway leases");
     assert_eq!(claimed.claim_token.as_deref(), Some("lease-1"));
-    // A live lease is not reclaimable.
     assert_eq!(
         store::claim_due_giveaway(&pool, GUILD, at(3_601), at(100), "lease-2")
             .await?
             .map(|row| row.id),
         None
     );
-    // A crashed worker's lease expires; the next tick re-claims the row.
     sqlx::query("UPDATE giveaways SET claimed_at = $3 WHERE guild_id = $1 AND id = $2")
         .bind(GUILD)
         .bind("gw01h455k")
@@ -248,7 +246,6 @@ async fn complete_draw_rolls_back_when_the_guard_fails() -> Result<(), sqlx::Err
     store::claim_due_giveaway(&pool, GUILD, at(3_600), at(0), "lease-1")
         .await?
         .expect("due giveaway leases");
-    // A superseded worker's token completes nothing and persists no draw row.
     assert_eq!(
         store::complete_draw(
             &pool,
@@ -267,7 +264,6 @@ async fn complete_draw_rolls_back_when_the_guard_fails() -> Result<(), sqlx::Err
         .expect("giveaway reads back");
     assert_eq!(open.status, "open");
     assert_eq!(open.claim_token.as_deref(), Some("lease-1"));
-    // A moderator cancel between claim and completion refuses the same way.
     assert!(
         store::set_giveaway_status(&pool, GUILD, "gw01h455k", "cancelled", at(3_606), "open")
             .await?
@@ -285,7 +281,6 @@ async fn complete_draw_rolls_back_when_the_guard_fails() -> Result<(), sqlx::Err
     assert!(store::get_draws(&pool, GUILD, "gw01h455k")
         .await?
         .is_empty());
-    // Reopened, the holder's completion stores the row and draws the giveaway.
     assert!(
         store::set_giveaway_status(&pool, GUILD, "gw01h455k", "open", at(3_608), "cancelled")
             .await?
@@ -347,8 +342,6 @@ async fn child_rows_stay_bound_to_their_giveaway() -> Result<(), sqlx::Error> {
         return Ok(());
     };
     let pool = fixture.pool().clone();
-    // Entries and draws for a missing giveaway fail with a foreign-key
-    // violation instead of leaving orphan rows behind.
     let missing_entry =
         store::upsert_entry(&pool, GUILD, "gw-missing", "100000000000000001", at(1))
             .await
@@ -358,9 +351,6 @@ async fn child_rows_stay_bound_to_their_giveaway() -> Result<(), sqlx::Error> {
         .await
         .expect_err("draw without a giveaway must fail");
     assert_sqlstate(&missing_draw, "23503");
-    // Deleting a giveaway with live children is refused: the foreign key
-    // fails closed instead of orphaning rows, and `delete_giveaway` (which
-    // removes children first) still succeeds.
     store::create_giveaway(&pool, &new_giveaway("gw01h455k", at(900))).await?;
     assert!(store::upsert_entry(&pool, GUILD, "gw01h455k", "100000000000000001", at(1)).await?);
     store::insert_draw(&pool, &new_draw("gw01h455k", 0, None, SEED_0)).await?;

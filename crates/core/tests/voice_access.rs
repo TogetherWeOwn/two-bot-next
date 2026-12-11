@@ -31,13 +31,9 @@ fn open() -> AccessControls {
     controls(true, None, &[])
 }
 
-// ---- table tests: every decision branch ----
-
 #[test]
 fn admin_is_always_allowed() {
     let gated = controls(true, Some(7), &[("limit", &[7]), ("kick", &[8])]);
-    // Missing the required role, missing every command role, even facing an
-    // empty (deny-all) list: admins still pass.
     let empty_list = controls(true, Some(7), &[("limit", &[])]);
     for (gates, roles, command) in [
         (&gated, vec![], "limit"),
@@ -57,8 +53,6 @@ fn admin_is_always_allowed() {
 #[test]
 fn guild_role_gate_comes_before_command_restrictions() {
     let gates = controls(true, Some(7), &[("limit", &[7])]);
-    // Lacks the guild-wide role on an unrestricted command: RequiredRole, not
-    // CommandRestricted. The guild-wide gate is evaluated first.
     assert_eq!(
         may_use_command(&gates, &member(false, &[8]), "unrestricted-command-name"),
         AccessDecision::Deny(AccessDenyReason::RequiredRole)
@@ -67,7 +61,6 @@ fn guild_role_gate_comes_before_command_restrictions() {
         may_use_command(&gates, &member(false, &[]), "limit"),
         AccessDecision::Deny(AccessDenyReason::RequiredRole)
     );
-    // Guild gate satisfied, command unrestricted: allowed.
     assert_eq!(
         may_use_command(&gates, &member(false, &[7]), "transfer"),
         AccessDecision::Allow
@@ -89,7 +82,6 @@ fn per_command_restriction_needs_one_matching_role() {
         may_use_command(&gates, &member(false, &[]), "kick"),
         AccessDecision::Deny(AccessDenyReason::CommandRestricted)
     );
-    // A restriction on one command leaves the others alone.
     assert_eq!(
         may_use_command(&gates, &member(false, &[]), "limit"),
         AccessDecision::Allow
@@ -98,8 +90,6 @@ fn per_command_restriction_needs_one_matching_role() {
 
 #[test]
 fn present_but_empty_role_list_denies_every_non_admin() {
-    // An empty list is fail-closed: it restricts the command to nobody.
-    // Remove the entry to lift the restriction.
     let gates = controls(true, None, &[("limit", &[])]);
     assert_eq!(
         may_use_command(&gates, &member(false, &[7]), "limit"),
@@ -117,8 +107,6 @@ fn present_but_empty_role_list_denies_every_non_admin() {
 
 #[test]
 fn unknown_invoked_commands_match_no_restriction_entry() {
-    // Restriction keys are validated to known commands, so a routed unknown
-    // name can never accidentally match one; only the guild-wide gate applies.
     let gates = controls(true, None, &[("limit", &[7])]);
     assert_eq!(
         may_use_command(&gates, &member(false, &[]), "bogus"),
@@ -142,8 +130,6 @@ fn validation_refuses_unknown_commands_and_zero_roles() {
         Err(AccessError::UnknownCommand("Limit".to_owned()))
     );
     assert!(validate_access_controls(&open()).is_ok());
-    // Empty lists pass validation (fail-closed decision, not a typo), but
-    // zero role IDs never do.
     assert!(validate_access_controls(&controls(true, None, &[("limit", &[])])).is_ok());
     assert_eq!(
         validate_access_controls(&controls(true, Some(0), &[])),
@@ -154,5 +140,3 @@ fn validation_refuses_unknown_commands_and_zero_roles() {
         Err(AccessError::InvalidRoleId)
     );
 }
-
-// ---- property tests ----

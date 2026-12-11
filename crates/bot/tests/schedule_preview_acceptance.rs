@@ -74,8 +74,6 @@ fn proposal(
 }
 
 async fn pool() -> sqlx::PgPool {
-    // No URL, credential, DNS lookup or connect attempt. Any accidental direct
-    // SQL bypass of the store spies fails immediately against this closed pool.
     let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
     pool.close().await;
     pool

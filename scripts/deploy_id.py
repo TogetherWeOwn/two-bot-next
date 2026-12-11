@@ -1,20 +1,5 @@
 #!/usr/bin/env python3
-"""Deploy IDs (`YYYY.MM.DD.N+sha7`) for staging/production deploys.
-
-`next` derives N deterministically: one plus the count of that environment's
-recorded deploy IDs created on today's UTC date (only Deployment rows whose
-description is a deploy ID count; Actions' automatic `environment:` rows
-carry none). The deploy lanes serialize
-deploys (the deploy-staging workflow concurrency, the deploy-production lane),
-so the count cannot race; the listing stops at the first row older than the
-date (the API returns newest first), and a same-day flood past the page cap
-refuses instead of minting a duplicate N.
-
-`record` stores the deploy as a GitHub Deployment carrying the ID — never a
-tag or Release — and posts its success/failure status. Both subcommands speak
-only through `gh api` (GH_TOKEN in the workflow); API errors and unexpected
-shapes fail closed with fixed vocabulary, never echoed bodies.
-"""
+"""Deploy IDs (`YYYY.MM.DD.N+sha7`) for staging/production deploys."""
 
 import argparse
 from datetime import datetime, timezone
@@ -35,10 +20,8 @@ from build_identity import (
 
 ENVIRONMENTS = ("staging", "production")
 DEPLOYMENTS_PER_PAGE = 100
-# Six pages (600 rows) bound one day's count: each deploy takes minutes, so
-# a fuller day is a miscount, not a deploy rate, and refuses instead of
-# minting a duplicate N. Total history is unbounded: the listing stops at
-# the first row older than the date (the API returns newest first).
+# The listing stops at the first row older than the date (the API returns
+# newest first).
 DEPLOYMENTS_MAX_PAGES = 6
 
 
@@ -47,8 +30,6 @@ class DeployIdError(Exception):
 
 
 def _gh_api(args, body=None, attempts=4):
-    """One `gh api` call, retried while GitHub answers 5xx or times out; the
-    parsed JSON, or a fixed-vocabulary refusal."""
     for attempt in range(1, attempts + 1):
         try:
             result = subprocess.run(
@@ -74,14 +55,6 @@ def _gh_api(args, body=None, attempts=4):
 
 
 def list_deployments(repo, environment, date_text):
-    """Deployment rows for an environment down to a UTC `YYYY.MM.DD` date.
-
-    The API returns newest first, so the listing stops at the first row
-    older than the date: total history never matters, only the day. Rows
-    newer than the date (clock skew) are kept but never counted. Past the
-    page cap without reaching an older row, the day itself is too full to
-    count and refuses instead of minting a duplicate N.
-    """
     try:
         want = datetime.strptime(date_text, "%Y.%m.%d").date()
     except ValueError:
@@ -110,7 +83,6 @@ def list_deployments(repo, environment, date_text):
 
 
 def next_deploy_id(deployments, date_text, sha):
-    """The next ID for a date and full SHA from already-fetched rows."""
     if not is_build_revision_shape(sha):
         raise DeployIdError("needs a 40-hex SHA")
     try:
@@ -121,13 +93,6 @@ def next_deploy_id(deployments, date_text, sha):
 
 
 def deployment_request(environment, sha, deploy_id, rollback=False, gateway_startup=None):
-    """The create-deployment body: ref + environment, carrying the deploy ID.
-
-    The description carries the ID for humans, the payload for machines; a
-    rollback record additionally names itself so the event ID (fresh) is never
-    mistaken for the restored build's stamped ID. `production_environment`
-    marks production serving state on GitHub's dashboard only.
-    """
     if environment not in ENVIRONMENTS:
         raise DeployIdError("environment must be staging or production")
     if not is_build_revision_shape(sha):
@@ -158,7 +123,6 @@ def deployment_request(environment, sha, deploy_id, rollback=False, gateway_star
 
 
 def deployment_status_request(state, deploy_id, log_url=None, environment_url=None):
-    """The deployment-status body for a recorded deploy ID."""
     if state not in ("success", "failure"):
         raise DeployIdError("status must be success or failure")
     if not is_deploy_id_shape(deploy_id):
@@ -173,7 +137,6 @@ def deployment_status_request(state, deploy_id, log_url=None, environment_url=No
 
 def record_deployment(repo, environment, sha, deploy_id, state,
                       rollback=False, log_url=None, environment_url=None, gateway_startup=None):
-    """Create the Deployment and post its status; returns the deployment id."""
     created = _gh_api(
         ["--method", "POST", f"repos/{repo}/deployments", "--input", "-"],
         json.dumps(deployment_request(environment, sha, deploy_id, rollback, gateway_startup)),
@@ -210,8 +173,6 @@ def cmd_next(args):
     else:
         deployments = list_deployments(_repo(), args.environment, date_text)
     deploy_id = next_deploy_id(deployments, date_text, args.sha)
-    # The single stdout line is a GITHUB_ENV assignment; the workflow appends
-    # it, humans read it directly.
     print(f"DEPLOY_ID={deploy_id}")
     return 0
 

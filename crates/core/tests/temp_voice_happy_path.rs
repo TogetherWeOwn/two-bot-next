@@ -61,8 +61,6 @@ fn admission_request(owned_by_user: u32, rooms_in_guild: u32) -> AdmissionReques
     }
 }
 
-// --- create happy path ------------------------------------------------------
-
 #[test]
 fn creator_join_yields_exactly_one_room_spec_for_the_joiner() {
     let decision = decide_room_join(join_req(3));
@@ -73,18 +71,14 @@ fn creator_join_yields_exactly_one_room_spec_for_the_joiner() {
     assert_eq!(spec.creator_channel_id, CREATOR);
     assert_eq!(spec.owner_id, OWNER);
     assert_eq!(spec.seed, 42);
-    // Completing the spec tracks the joiner as owner and original creator.
     let room = VoiceRoom::from_spec(spec, 500);
     assert_eq!(room.channel_id, 500);
     assert_eq!(room.owner_id, room.original_creator_id);
 }
 
-// --- caps: refuse at the boundary, never before --------------------------------
-
 #[test]
 fn caps_allow_below_and_refuse_at_the_limit() {
     let config = CreateAdmissionConfig::default();
-    // User cap (default 1): zero rooms allows, one room refuses.
     assert_eq!(
         decide_admission(&config, &admission_request(0, 0), 1_700_000_000),
         Ok(AdmissionDecision::Allow)
@@ -95,7 +89,6 @@ fn caps_allow_below_and_refuse_at_the_limit() {
             reason: RefusalReason::UserCap
         })
     );
-    // Guild cap (default 40): 39 allows, 40 refuses.
     let config = CreateAdmissionConfig::new(10, 40, 0).expect("valid config");
     assert_eq!(
         decide_admission(&config, &admission_request(0, 39), 1_700_000_000),
@@ -109,11 +102,8 @@ fn caps_allow_below_and_refuse_at_the_limit() {
     );
 }
 
-// --- idle-sweep delete happy path ----------------------------------------------
-
 #[test]
 fn sweep_threshold_is_strictly_zero_remaining_humans() {
-    // Untracked channels are never touched.
     assert_eq!(
         decide_room_leave(RoomLeaveReport {
             room: None,
@@ -121,7 +111,6 @@ fn sweep_threshold_is_strictly_zero_remaining_humans() {
         }),
         RoomLeaveDecision::Ignore
     );
-    // One human left: the room stays.
     assert_eq!(
         decide_room_leave(RoomLeaveReport {
             room: Some(tracked(500)),
@@ -129,7 +118,6 @@ fn sweep_threshold_is_strictly_zero_remaining_humans() {
         }),
         RoomLeaveDecision::Ignore
     );
-    // Last human out: the sweep deletes within seconds.
     assert_eq!(
         decide_room_leave(RoomLeaveReport {
             room: Some(tracked(500)),
@@ -168,7 +156,6 @@ fn sweep_deletes_only_empty_manageable_tracked_rooms() {
                 human_occupants: 2,
                 manageable: true,
             },
-            // Never tracked: must never appear in the plan.
             SeenChannel {
                 channel_id: 999,
                 human_occupants: 0,

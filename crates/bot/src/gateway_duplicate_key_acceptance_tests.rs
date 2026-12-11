@@ -93,8 +93,6 @@ fn assert_not_duplicate_refusal<E: std::fmt::Display>(error: &E, label: &str) {
 
 #[test]
 fn session_flag_duplicate_is_refused_in_both_orders() {
-    // Today each order resumes differently: the refusal removes an
-    // order-dependent resume-vs-Clear decision.
     let true_first = r#"{"op":9,"d":true,"d":false}"#;
     let false_first = r#"{"op":9,"d":false,"d":true}"#;
     let a = assert_refused(
@@ -119,8 +117,6 @@ fn valid_session_flag_parses_byte_identically() {
         Ok(false)
     );
 
-    // Pre-existing error paths keep non-duplicate errors: refusal never
-    // swallows a missing flag, a mistyped flag, or malformed JSON.
     for (frame, label) in [
         (r#"{"op":9}"#.to_owned(), "missing d"),
         (r#"{"op":9,"d":"yes"}"#.to_owned(), "non-bool d"),

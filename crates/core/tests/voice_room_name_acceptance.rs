@@ -191,8 +191,6 @@ fn assert_template_oracle(raw: &str, result: &Result<String, NameRefusal>) {
     match result {
         Ok(name) => assert_decided_name(name),
         Err(refusal) => {
-            // Restores never compare for uniqueness; every filter refusal maps
-            // to `TemplateBlocked` so the reply never leaks the filter kind.
             assert_eq!(refusal, &NameRefusal::TemplateBlocked, "{raw:?}");
             assert_refusal_text(refusal);
         }
@@ -201,9 +199,6 @@ fn assert_template_oracle(raw: &str, result: &Result<String, NameRefusal>) {
 
 #[test]
 fn member_controlled_token_expansion_is_filtered_after_render() {
-    // A blocked word inside the owner's name is pulled into the render by
-    // `@@owner@@` and refused after expansion, even though the typed text is
-    // clean template syntax.
     let mut bad_owner = Fixture::with_context(hostile_context("blorp den", "General"));
     bad_owner.policy = words(&["blorp"]);
     assert!(matches!(
@@ -214,15 +209,12 @@ fn member_controlled_token_expansion_is_filtered_after_render() {
         bad_owner.template("@@owner@@'s hub"),
         Err(NameRefusal::TemplateBlocked)
     );
-    // Same for the game title through `@@game_name@@`.
     let mut bad_game = Fixture::with_context(hostile_context("Ava", "blorp arena"));
     bad_game.policy = words(&["blorp"]);
     assert!(matches!(
         bad_game.custom("@@game_name@@ arena"),
         Err(NameRefusal::Blocked { .. })
     ));
-    // An invite link inside the owner's name is refused after expansion under
-    // the default policy.
     let linked = Fixture::with_context(hostile_context("discord.gg/abc", "General"));
     assert!(matches!(
         linked.custom("@@owner@@"),
@@ -234,8 +226,6 @@ fn member_controlled_token_expansion_is_filtered_after_render() {
         linked.template("@@owner@@'s hub"),
         Err(NameRefusal::TemplateBlocked)
     );
-    // Controls, `@` and backticks inside the owner's name never leak into a
-    // decided name: they are sanitized, and the oracle holds either way.
     let dirty = Fixture::with_context(hostile_context("A\u{0}va@`", "General"));
     match dirty.custom("@@owner@@") {
         Ok((_, channel_name)) => assert_decided_name(&channel_name),
@@ -245,8 +235,6 @@ fn member_controlled_token_expansion_is_filtered_after_render() {
         Ok(name) => assert_decided_name(&name),
         Err(refusal) => assert_eq!(refusal, NameRefusal::TemplateBlocked),
     }
-    // An overlong owner name cannot blow the decided bound: the stored text is
-    // the short typed template, and the render truncates to the channel bound.
     let huge = Fixture::with_context(hostile_context(
         &"o".repeat(MAX_CUSTOM_NAME_CHARS + 50),
         "General",
@@ -263,11 +251,8 @@ fn member_controlled_token_expansion_is_filtered_after_render() {
 #[test]
 fn restore_path_holds_under_hostile_facts() {
     let hostile = Fixture::with_context(hostile_context("blorp den", "General"));
-    // Blank templates restore the fallback name.
     assert_eq!(hostile.template(""), Ok("Ava's room".to_owned()));
     assert_eq!(hostile.template("   "), Ok("Ava's room".to_owned()));
-    // A restore never compares for uniqueness, even on a clash with the
-    // setting on.
     let mut unique = Fixture::with_context(hostile_context("Ava", "General"));
     unique.unique = true;
     unique.others = vec!["Ava's hub".to_owned()];
@@ -275,8 +260,6 @@ fn restore_path_holds_under_hostile_facts() {
         unique.template("@@owner@@'s hub"),
         Ok("Ava's hub".to_owned())
     );
-    // A template blocked by the filter maps to `TemplateBlocked`, never the
-    // filter kind, so the reply cannot fingerprint the policy.
     let mut blocked = Fixture::with_context(hostile_context("Ava", "General"));
     blocked.policy = words(&["blorp"]);
     assert_eq!(
@@ -297,10 +280,6 @@ fn restore_path_holds_under_hostile_facts() {
 
 #[test]
 fn hostile_unicode_keeps_the_oracle_without_panicking() {
-    // The fuzzer discards invalid UTF-8 at the `&str` boundary; the nearest
-    // `cargo test` pin is the hostile-but-valid fringe: replacement chars,
-    // zero-width and bidi controls, NFKC folds, emoji and C0/DEL. None may
-    // panic, and every outcome keeps the oracle.
     let hostile_texts = [
         "�",
         "a�b",

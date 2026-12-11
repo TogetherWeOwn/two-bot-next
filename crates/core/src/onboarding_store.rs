@@ -103,9 +103,6 @@ impl PromptGuard {
         occurred_at: &str,
         anchor: bool,
     ) -> Result<bool, OnboardingStoreError> {
-        // Re-gate under the guard's table lock: an opt-out that committed
-        // while the welcome was in flight drops the row instead of landing
-        // after the purge.
         if crate::privacy::suppressed_in(&mut self.transaction, &self.guild_id, &self.member_id)
             .await?
         {
@@ -144,15 +141,11 @@ pub async fn begin_prompt(
     member_id: &str,
 ) -> Result<Option<PromptGuard>, OnboardingStoreError> {
     let mut transaction = pool.begin().await?;
-    // Stable across processes, independent of Rust's randomized hash seed.
-    // Hash collisions only serialize unrelated members; they never skip one.
     let key = format!("{guild_id}:{member_id}:onboarding_prompted");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(key)
         .execute(&mut *transaction)
         .await?;
-    // Serialize with concurrent opt-outs (SHARE ROW EXCLUSIVE over these
-    // tables): whoever locks first wins. Lock order matches `opt_out_member`.
     sqlx::query("LOCK TABLE events, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut *transaction)
         .await?;
@@ -287,9 +280,6 @@ pub async fn record_game_selection_in_transaction(
     selection: &GameSelection,
     occurred_at: &str,
 ) -> Result<(), OnboardingStoreError> {
-    // Suppressed pairs persist nothing, even inside the caller's role-write
-    // transaction (see [`record_game_selected`]). The shared table lock
-    // serializes with concurrent opt-outs inside the caller's transaction.
     sqlx::query("LOCK TABLE events, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut **transaction)
         .await?;

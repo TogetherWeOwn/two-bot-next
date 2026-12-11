@@ -53,7 +53,6 @@ fn fuzz_malicious_sources_refuse() {
             assert_eq!(url.scheme(), "https");
         }
     }
-    // At-limit still accepts; one byte over refuses.
     let base = "https://example.org/";
     let at_limit = format!("{base}{}", "a".repeat(MAX_FEED_SOURCE_BYTES - base.len()));
     assert!(validate_source(&at_limit).is_ok());
@@ -87,8 +86,6 @@ fn fuzz_redirect_targets_hold_same_host() {
             "accepted redirect {location:?}"
         );
     }
-    // A NUL in a relative path stays same-host, so it is not a refusal case:
-    // if accepted, the target keeps the base host and validates as a source.
     if let Ok(nul) = redirect_target(&current, "/\u{0}/evil", 0) {
         assert_eq!(current.host(), nul.host());
         assert!(validate_source(nul.as_str()).is_ok());
@@ -144,16 +141,13 @@ fn fuzz_limited_body_fails_bounded() {
     let mut body = LimitedBody::new(None).expect("unbounded start");
     body.push(&vec![b'a'; MAX_FEED_BYTES]).expect("exact cap");
     assert_eq!(body.push(b"b"), Err(FetchError::TooLarge));
-    // Split multi-byte sequence across pushes reassembles.
     let mut body = LimitedBody::default();
     body.push(&[0xe2]).unwrap();
     body.push(&[0x82, 0xac]).unwrap();
     assert_eq!(body.finish().unwrap(), "€");
-    // Invalid UTF-8 surfaces as encoding failure, not panic or OOM.
     let mut body = LimitedBody::default();
     body.push(&[0xff, 0xfe]).unwrap();
     assert_eq!(body.finish(), Err(FetchError::InvalidEncoding));
-    // Empty chunks never grow the body.
     let mut body = LimitedBody::new(None).unwrap();
     body.push(&[]).unwrap();
     assert_eq!(body.finish().unwrap(), "");

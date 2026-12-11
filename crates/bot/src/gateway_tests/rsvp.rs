@@ -155,7 +155,6 @@ pub(super) async fn connect_with_shutdown_and_heartbeat(
     ))
     .await
     .unwrap();
-    // Accept IDENTIFY, answering any jittered initial heartbeat.
     loop {
         let message = ws.next().await.unwrap().unwrap();
         if !message.is_text() {
@@ -186,9 +185,6 @@ pub(super) async fn connect_with_shutdown_and_heartbeat(
 pub(super) async fn lane_holding_rest(seen: Arc<AtomicBool>, hold: Duration) -> MockRest {
     let held = Arc::new(AtomicBool::new(false));
     MockRest::with_responder(move |request| {
-        // RA-01 live-membership gate precedes the live-event read: echo the
-        // requested user so the gate sees a current member and reaches the
-        // scheduled-events hold below.
         if request.method == "GET" && request.path.contains("/members/") {
             let user = request.path.rsplit('/').next().unwrap_or("77");
             let user = user.split('?').next().unwrap_or("77");
@@ -206,10 +202,6 @@ pub(super) async fn lane_holding_rest(seen: Arc<AtomicBool>, hold: Duration) -> 
             return ScriptedResponse::json(200, json!({"id":EVENT,"guild_id":GUILD,"status":1}));
         }
         if request.method == "GET" {
-            // RA-01 live-membership gate echoes the looked-up user id back
-            // inside `user.id`: answer member reads with that shape so fenced
-            // commands pass. Every other GET (boot application id, guild
-            // reads) keeps the legacy bare-id body its consumer parses.
             if request.path.contains("/members/") {
                 let user = request.path.rsplit('/').next().unwrap_or_default();
                 return ScriptedResponse::json(200, json!({"user": {"id": user}, "roles": []}));
@@ -222,7 +214,6 @@ pub(super) async fn lane_holding_rest(seen: Arc<AtomicBool>, hold: Duration) -> 
         if request.path.ends_with("/callback") {
             return ScriptedResponse::status(204);
         }
-        // Deferred original edits require ID-bearing 200 receipts.
         ScriptedResponse::json(200, json!({"id":"99"}))
     })
     .await
@@ -280,12 +271,6 @@ async fn queued_commands(
     } else {
         None
     };
-    // Route-aware responder: the first live-event read is held (or instant
-    // for the slow-database case) while later reads pass through, and
-    // membership reads echo the RA-01 `user.id` evidence. A strict FIFO
-    // script cannot survive the concurrent defer/execute interleave, so the
-    // exact per-RSVP call sequence is pinned in the discord runtime tests
-    // instead; here only arrival order and timing are asserted.
     let rest = lane_holding_rest(
         Arc::new(AtomicBool::new(false)),
         if slow_database {
@@ -300,15 +285,11 @@ async fn queued_commands(
     ws.send(Message::text(interaction(2, "going").to_string()))
         .await
         .unwrap();
-    wait_requests(&rest, 5).await; // First defer, membership, and live-event read are underway.
+    wait_requests(&rest, 5).await;
     let delivered = tokio::time::Instant::now();
     ws.send(Message::text(interaction(3, "interested").to_string()))
         .await
         .unwrap();
-    // Overflow is fatal under the shared dispatcher. Error/shutdown cases stay
-    // below capacity so their original cause, not overflow, controls the drain.
-    // The graceful case sends only the two commands: both dispatches are already
-    // funneled before shutdown, so the drain must commit both deterministically.
     let last = if overflow {
         68
     } else if graceful_shutdown {
@@ -323,12 +304,6 @@ async fn queued_commands(
     }
     wait_requests(&rest, 6).await;
     let requests = rest.requests();
-    // Six arrivals regardless of interleave: boot application id, registry
-    // PUT, first defer, pre-write membership/event reads, and the second
-    // command's defer. The defer travels the unpaced interaction lane while
-    // the second paced read waits out the 110 ms lane gap, so the defer is
-    // usually recorded before the held event read: filter by token suffix
-    // instead of pinning the arrival index.
     let defer: Vec<_> = requests
         .iter()
         .filter(|request| {
@@ -354,11 +329,6 @@ async fn queued_commands(
     if graceful_shutdown {
         shutdown.send_replace(true);
     }
-    // Pin the counter wiring, not just the error text: a forced checkpoint
-    // failure must bump the `commit` series. Both fixtures fail the durable
-    // store write through the `apply_dispatch` Err arm, and the worker stops
-    // at the first failure, so this run contributes exactly one increment.
-    // The series is global and monotonic, hence the lower-bound assertion.
     let commit_series = "two_bot_gateway_checkpoint_failures_total{stage=\"commit\"} ";
     let commit_before = global_series(commit_series);
     match checkpoint_failure {
@@ -384,14 +354,10 @@ async fn queued_commands(
         None => {}
     }
     if slow_database {
-        // Exceed the shared dispatch I/O deadline while an accepted SQL write
-        // is pending. The runner may fail, but must drain both accepted replies.
         tokio::time::sleep(Duration::from_millis(30100)).await;
         lock.take().unwrap().rollback().await.unwrap();
     }
     let runner = if let Some(failure) = checkpoint_failure {
-        // The runner must finish both accepted commands, then return the original
-        // checkpoint error. It may not checkpoint later funnel packets.
         let error = tokio::time::timeout(Duration::from_secs(15), runner)
             .await
             .unwrap()
@@ -418,9 +384,6 @@ async fn queued_commands(
             .unwrap()
             .unwrap()
             .unwrap();
-        // The in-flight command commits and already-funneled accepted commands
-        // drain through cooperative shutdown; only a fatal worker error stops
-        // the writer from admitting buffered funnel work.
         assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 3);
         assert_eq!(db.count().await, 0);
         None
@@ -439,10 +402,6 @@ async fn queued_commands(
         if slow_database {
             assert_eq!(db.count().await, 0);
         } else {
-            // Fatal backlog drain commits queued funnel work before returning:
-            // leaves received before overflow are processed, so the events
-            // table holds their collapsed same-member rows instead of zero.
-            // The I/O-deadline sibling above still expects zero (no drain).
             assert!(db.count().await > 0);
         }
         None
@@ -454,7 +413,7 @@ async fn queued_commands(
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    assert_eq!(status, "interested"); // Effects remained in gateway dispatch order.
+    assert_eq!(status, "interested");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM announcements_audit_log")
             .fetch_one(&db.pool)
@@ -463,10 +422,6 @@ async fn queued_commands(
         2
     );
     let requests = rest.requests();
-    // Fourteen: boot application id + registry PUT, then per RSVP one defer,
-    // pre-write membership/event reads, fence membership/event re-reads and
-    // the completion edit. Completes serialize in dispatch order, so filter
-    // the edits by token instead of pinning positions.
     assert_eq!(requests.len(), 14);
     for (token, content) in [
         ("mock-rsvp-2", "RSVP saved: going."),
@@ -483,7 +438,6 @@ async fn queued_commands(
         assert_saved_reply(&edits[0].body, content);
     }
     if let Some(runner) = runner {
-        // Replayed committed dispatches must not send duplicate callbacks or effects.
         ws.send(Message::text(interaction(3, "going").to_string()))
             .await
             .unwrap();
@@ -520,10 +474,6 @@ async fn acknowledged_queue_drains_before_graceful_shutdown_returns() {
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_and_feed_are_deferred_at_receipt_while_rsvp_is_pending() {
     let db = TestDb::new().await;
-    // Route-aware responder: the first live-event read is held 3.2 s while
-    // later reads pass through, membership reads echo the RA-01 `user.id`
-    // evidence, and callbacks/edits get wire-correct receipts regardless of
-    // the sticky/feed defer interleave.
     let rest = lane_holding_rest(
         Arc::new(AtomicBool::new(false)),
         Duration::from_millis(3200),
@@ -545,13 +495,9 @@ async fn sticky_and_feed_are_deferred_at_receipt_while_rsvp_is_pending() {
             packet
         })
         .collect();
-    // These validation replies need no store mutation, but still use the same
-    // defer/edit envelope as real sticky/feed effects. No channel is supplied.
     for command in &commands {
         ws.send(Message::text(command.to_string())).await.unwrap();
     }
-    // Nine: boot application id + registry PUT, defer + pre-write
-    // membership/event reads, then both validation defers with edits.
     wait_requests(&rest, 9).await;
     let requests = rest.requests();
     for sequence in [3, 4] {
@@ -577,10 +523,7 @@ async fn sticky_and_feed_are_deferred_at_receipt_while_rsvp_is_pending() {
     assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 1);
     ws.send(Message::text(leave(5).to_string())).await.unwrap();
     wait_sequence(&db.store, 5).await;
-    // Twelve: boot application id + registry PUT, defer, pre-write
-    // membership/event reads, both validation defers with edits, then the
-    // fence re-reads and completion edit. No second dispatch at consumption.
-    assert_eq!(rest.requests().len(), 12); // No second dispatch at queue consumption.
+    assert_eq!(rest.requests().len(), 12);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM announcements_audit_log")
             .fetch_one(&db.pool)

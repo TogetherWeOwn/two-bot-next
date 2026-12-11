@@ -16,11 +16,6 @@ use two_bot_discord::voice_rooms::{RoomChannelAttributes, RoomHttpError};
 #[path = "retention.rs"]
 mod retention;
 
-// Canonical synthetic guild for the cold-resume voice fixture. Guild `100`
-// is rejected by retention identity validation (`cutover/src/lib.rs`
-// `is_snowflake` requires 17-20 digits), so the available-create cancel
-// would fail before SQL and break reconciliation. All fixture member and
-// channel identities remain synthetic.
 const VOICE_GUILD: &str = "444444444444444444";
 const VOICE_GUILD_ID: u64 = 444444444444444444;
 
@@ -160,8 +155,6 @@ async fn cold_voice_gateway(
                     Some(2 | 6) => {
                         sender.send(packet).await.unwrap();
                         if connection == 0 {
-                            // Replay the saved dispatch plus one missed dispatch before
-                            // RESUMED. Fresh IDENTIFY is allowed only after these commit.
                             for packet in [
                                 leave(2),
                                 leave(3),
@@ -171,7 +164,6 @@ async fn cold_voice_gateway(
                             }
                             if !rooms_enabled {
                                 let mut live_leave = leave(5);
-                                // A distinct member keeps same-millisecond leave keys distinct.
                                 live_leave["d"]["user"]["id"] = json!("78");
                                 ws.send(Message::text(live_leave.to_string()))
                                     .await
@@ -182,8 +174,6 @@ async fn cold_voice_gateway(
                             let mut packet = ready(&gateway_url, "voice-session");
                             packet["d"]["guilds"] = json!([{"id":VOICE_GUILD,"unavailable":true}]);
                             ws.send(Message::text(packet.to_string())).await.unwrap();
-                            // Rewrite guild/everyone-role references only; all fixture member and
-                            // channel identities remain synthetic. Retention requires a snowflake.
                             let fixture = include_str!("../../tests/fixtures/voice_guild.json")
                                 .replace("\"100\"", &format!("\"{VOICE_GUILD}\""));
                             let mut guild: Value = serde_json::from_str(&fixture).unwrap();
@@ -196,8 +186,6 @@ async fn cold_voice_gateway(
                             guild["channels"].as_array_mut().unwrap().push(json!({
                                 "id":"700","guild_id":VOICE_GUILD,"type":2,"name":"tracked room","parent_id":"400","permission_overwrites":[]
                             }));
-                            // A complete snapshot can repair a gap, even if its own
-                            // packet is the one that revealed the break.
                             ws.send(Message::text(
                                 json!({"op":0,"s":fresh_sequence,"t":"GUILD_CREATE","d":guild})
                                     .to_string(),
@@ -260,8 +248,6 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
     let deletions = writes.0.clone();
     let store = rooms.clone();
     let voice = Arc::new(RecordingVoice {
-        // Real-time reconcile proof: shorten the grace the paused-time guard
-        // tests pin at 60 s.
         runtime: VoiceRuntime::new(
             move || (store.clone(), writes.clone()),
             Duration::from_millis(10),
@@ -306,8 +292,6 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
     assert_eq!(resume["op"], 6);
     assert_eq!(resume["d"]["seq"], 2);
     if !rooms_enabled {
-        // Keep processing the old session after RESUMED instead of forcing a
-        // fresh IDENTIFY for heat. A cold partial cache is still a gap.
         wait_sequence(&db.store, 5).await;
         wait_connected(&state).await;
         let saved = db.store.load().await.unwrap().unwrap();
@@ -387,8 +371,6 @@ async fn voice_startup_uses_dml_role_without_migration_ledger_access() {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE {role} NOLOGIN; GRANT USAGE ON SCHEMA {schema} TO {role}; GRANT SELECT, INSERT, UPDATE, DELETE ON {schema}.voice_creators, {schema}.voice_rooms TO {role}", schema = db.schema
     ))).execute(&db.admin).await.unwrap();
-    // This is the authorized test-container identity throughout. Startup role
-    // options exercise restricted DML privileges, not a second credential.
     let mut url = database_guard::test_options().to_url_lossy();
     url.query_pairs_mut().append_pair(
         "options",

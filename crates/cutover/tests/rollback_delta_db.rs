@@ -12,8 +12,6 @@
 
 #[test]
 fn cli_refuses_missing_and_future_since_without_a_database() {
-    // Usage errors parse before any connection attempt, so no database is
-    // needed and none is touched.
     for args in [
         Vec::<String>::new(),
         vec!["--since".to_owned(), "2999-01-01T00:00:00Z".to_owned()],

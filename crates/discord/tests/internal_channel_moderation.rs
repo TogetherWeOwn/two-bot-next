@@ -21,7 +21,6 @@ use two_bot_discord::internal_channel_moderation::{
 use two_bot_discord::ActionExecutor;
 
 const ACTOR: &str = "333333333333333333";
-// Signing and verification share an ephemeral key, never a stored credential.
 static SECRET: LazyLock<String> = LazyLock::new(|| {
     let mut bytes = [0u8; 32];
     two_bot_testsupport::rustls_provider()
@@ -136,8 +135,6 @@ async fn post_mutation_audit_failure_rolls_back_completion_and_retains_recovery(
     .await
     .unwrap();
     let original = db.store().get_lockdown(CHANNEL).await.unwrap().unwrap();
-    // Test-owned schema only: force the *terminal audit* to fail after Discord
-    // accepted restoration. All three ledger changes must roll back together.
     sqlx::query(
         "ALTER TABLE moderation_audit ADD CONSTRAINT reject_unlock CHECK (outcome <> 'unlocked')",
     )
@@ -417,8 +414,6 @@ async fn ambiguous_permission_responses_retain_request_channel_and_recovery_fenc
         ("moderation.unlock", Some("3072")),
         ("moderation.unlock", None),
     ] {
-        // Mutation 429 proves no effect and releases the attempt instead;
-        // see mutation_429_proves_no_effect_channel.rs.
         for status in [202, 302, 408, 409, 425, 503] {
             let db = TestDb::new().await;
             let original = if action == "moderation.unlock" {
@@ -521,8 +516,6 @@ async fn recovery_read_failures_release_both_fences_and_preserve_original_seed()
         } else {
             None
         };
-        // Only this test's unique schema is altered. The lookup fails while
-        // claim/audit/abort remain writable; restoring the column ends the fault.
         sqlx::query("ALTER TABLE moderation_lockdowns RENAME COLUMN prior_allow TO hidden_mask")
             .execute(&db.pool)
             .await
@@ -571,7 +564,6 @@ async fn recovery_read_failures_release_both_fences_and_preserve_original_seed()
                 .unwrap()
                 .replayed
         );
-        // The distinct key must acquire the channel too, not just replay a result.
         exec.execute(
             &request("moderation.slowmode", json!({"seconds":0})),
             &actor(),
@@ -677,7 +669,6 @@ async fn rejected_channel_reservations_release_request_claim_and_allow_same_key_
 #[ignore = "requires agent-testdb or CI service container"]
 async fn unknown_channel_reservation_completion_retains_request_claim() {
     let db = TestDb::new().await;
-    // Inject a server-reported unknown completion in only this test's schema.
     sqlx::query(
         "CREATE FUNCTION unknown_reservation() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN RAISE EXCEPTION 'reservation completion unknown' USING ERRCODE = '40003'; \
@@ -928,8 +919,6 @@ async fn purge_history_failures_are_retryable_without_any_deletion() {
 #[ignore = "requires agent-testdb or CI service container"]
 async fn uncertain_purge_deletions_keep_same_key_and_distinct_key_fenced() {
     for count in [1, 2] {
-        // Mutation 429 proves no effect and releases the attempt instead;
-        // see mutation_429_proves_no_effect_channel.rs.
         for status in [202, 302, 408, 503] {
             let db = TestDb::new().await;
             let messages: Vec<Value> = [fresh_message_id(1), fresh_message_id(2)]
@@ -1149,9 +1138,6 @@ const CHANNEL: &str = "222222222222222222";
 const TIME: &str = "2026-09-30T00:00:00.000Z";
 
 fn allowed_test_url(url: &str, ci: bool) -> bool {
-    // Also accept the workspace bootstrap URL used by the check.yml coverage
-    // sweep; callers still connect to `agent_test` with an isolated schema,
-    // so data never lands in the bootstrap database.
     url == "postgres://agent_test@agent-testdb:5432/agent_test"
         || url == "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci"
         || (ci && url == "postgres://agent_test@127.0.0.1:5432/agent_test")
@@ -1204,7 +1190,6 @@ impl TestDb {
         let ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
         assert!(allowed_test_url(&url, ci), "non-test database refused");
         assert!(std::env::var_os("PGOPTIONS").is_none(), "PGOPTIONS refused");
-        // Never read .pgpass or inherit credentials, host, role, or TLS keys.
         let host = if url.contains("@127.0.0.1:") {
             "127.0.0.1"
         } else {
@@ -1413,7 +1398,6 @@ async fn lockdown_and_unlock_restore_full_masks_and_replay_independently() {
     let db = TestDb::new().await;
     let allow = ((1u64 << 48) | 2048 | 1024).to_string();
     let deny = "8192";
-    // Lockdown denies sending, thread and reaction bits, not just SEND_MESSAGES.
     let locked_deny = (8192 | two_bot_core::LOCKDOWN_BITS).to_string();
     let mock = MockRest::start(
         vec![
@@ -1558,8 +1542,6 @@ async fn concurrent_lock_and_unlock_are_ordered_across_independent_pools() {
             .execute(&lock, &actor(), "ordered-lock", "ordered-lock-key", TIME)
             .await
     });
-    // Bounded local mock gate, not CI polling: start unlock only after the PUT
-    // is observed and held in the double, proving the overlap deterministically.
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if mock.requests().iter().any(|r| r.method == "PUT") {
@@ -1826,8 +1808,6 @@ async fn purge_corrupt_stop_reason_replay_fails_closed_without_discord_requests(
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let req = request("moderation.purge", json!({"count":3}));
     let key = "purge-corrupt-stop-reason";
-    // Hand-built legacy request shape, including the normalized reason. The
-    // claim must match exactly or the test would only exercise hash mismatch.
     let hash = two_bot_core::body_hash(
         json!({
             "action":"moderation.purge", "guildId":GUILD,

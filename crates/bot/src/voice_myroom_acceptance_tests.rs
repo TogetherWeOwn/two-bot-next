@@ -43,7 +43,6 @@ async fn refusal(reason: RefusalReason, known_rooms: bool) -> GuildRoomWorker<St
         store.rooms.lock().unwrap().extend([
             (500, owned(500, MEMBER, OTHER)),
             (501, owned(501, MEMBER, MEMBER)),
-            // Original creation is not current ownership.
             (502, owned(502, OTHER, MEMBER)),
         ]);
         live.publish(snapshot(
@@ -123,7 +122,6 @@ async fn read_fixture() -> ReadFixture {
         .extend([500, 501, 502, 598, 701].into_iter().map(|id| {
             let mut room = channel(id, 2, Some(CATEGORY));
             if id == 501 {
-                // An observed Connect deny must not leak into the listing.
                 room.permission_overwrites = Some(vec![PermissionOverwrite {
                     id: Id::new(GUILD),
                     kind: PermissionOverwriteType::Role,
@@ -133,15 +131,12 @@ async fn read_fixture() -> ReadFixture {
             }
             room
         }));
-    // Neither caller has to be in voice to discover what they own.
     live.publish(guild);
     live.set_lobby_member_access(399, LobbyMemberAccess::default());
     let worker = GuildRoomWorker::load(live.clone(), store.clone(), Http::new(trace.clone()))
         .await
         .unwrap();
 
-    // Persistence now contradicts the loaded live worker. A database census
-    // would omit a live room or invent room 599.
     store.rooms.lock().unwrap().remove(&500);
     store
         .rooms
@@ -285,8 +280,6 @@ async fn assert_read_only(fixture: ReadFixture) {
 
 #[tokio::test]
 async fn myroom_lists_all_owned_live_channels_outside_voice() {
-    // Break caught: current-channel-only lookup, persistence census, a leaked
-    // privacy label, or using original creation rather than current ownership.
     let fixture = read_fixture().await;
     let rooms = fixture.runtime.run_myrooms(GUILD, MEMBER).await;
     let response = read(&fixture.runtime, MEMBER).await;
@@ -398,7 +391,6 @@ async fn myroom_lobby_requires_live_creator_and_both_permissions() {
             from_member_update: true,
             ..Default::default()
         },
-        // A later partial interaction cannot clear the pending flag.
         LobbyMemberAccess::default(),
     ] {
         live.set_lobby_member_access(MEMBER, access);

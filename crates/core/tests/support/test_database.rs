@@ -12,7 +12,6 @@ pub fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     {
         return Err("explicit agent_test empty password required");
     }
-    // Validate effective parsed options, not URL substrings.
     let options = PgConnectOptions::from_str(url).map_err(|_| "invalid test URL")?;
     if options.get_host() != "agent-testdb"
         || options.get_port() != 5432

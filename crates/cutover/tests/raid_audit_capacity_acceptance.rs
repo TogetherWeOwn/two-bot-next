@@ -82,7 +82,6 @@ impl Fixture {
     }
 
     fn finish(self) {
-        // Only remove this test's unique fixture, and retain it on any panic.
         fs::remove_dir_all(self.root).unwrap();
     }
 }
@@ -120,7 +119,6 @@ fn insufficient_pending_capacity_refuses_before_token_access_without_writing() {
         "preflight",
         &[completed("100000000000037099", RemovalOutcome::Kicked)],
     );
-    // Four pending records need 1280 bytes, but the valid audit has only 1000.
     let audit = FileAudit::open(&fixture.audit, GUILD).unwrap();
     assert!(audit.ensure_capacity(3).is_ok());
     drop(audit);
@@ -156,7 +154,6 @@ fn resumed_capacity_counts_only_pending_targets_before_missing_token_refusal() {
             completed(MEMBERS[3], RemovalOutcome::AlreadyGone),
         ],
     );
-    // Six ids would need 1920 bytes; only the two pending ids need 640.
     let audit = FileAudit::open(&fixture.audit, GUILD).unwrap();
     assert!(audit.ensure_capacity(2).is_ok());
     assert!(audit.ensure_capacity(6).is_err());

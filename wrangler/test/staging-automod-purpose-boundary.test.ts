@@ -21,7 +21,6 @@ const token = "synthetic-purpose-test-control-token";
 const purposeConflict = (error: unknown) =>
   error instanceof OwnershipRefused && error.reason === "staging_use_conflict";
 
-// Run the real DO and Container SDK with in-memory durable state and schedules.
 async function fixture(t: TestContext, persistedLease?: StagingUse) {
   t.mock.timers.enable({ apis: ["Date"], now: now() });
   const unexpected = t.mock.method(globalThis, "fetch", () => assert.fail("unexpected network request"));
@@ -132,7 +131,6 @@ test("ordinary and signed-voice leases cannot start AutoMod or lose their cleanu
       assert.equal(schedules[0]?.time, lease.expiresAt / 1000);
 
       await assert.rejects(h.startAutoMod(use), purposeConflict);
-      // Even an AutoMod-marked request with the same tuple needs stored AutoMod authority.
       await assert.rejects(h.startAutoMod({ ...autoModLease, acquiredAt: use.acquiredAt }), purposeConflict);
       h.assertNoEffects();
       assert.deepEqual(h.values, before);
@@ -149,13 +147,11 @@ test("ordinary and signed-voice leases cannot start AutoMod or lose their cleanu
 
 test("AutoMod lease refuses other startup lanes and retains exact cleanup ownership", async (t) => {
   const h = await fixture(t, autoModLease);
-  // AutoMod acquisition persists this deadline before marking the lease active.
   await h.bot.schedule(new Date(autoModLease.expiresAt), "stagingExpiry", null);
   const expiry = await h.bot.listSchedules("stagingExpiry");
   assert.equal(expiry.length, 1);
   assert.equal(expiry[0]?.time, autoModLease.expiresAt / 1000);
   const reserved = structuredClone(h.values);
-  // Prove the purpose alone bars both lanes before the journal can supply its own hold.
   await assert.rejects(h.bot.startAndWaitForPorts(8080), purposeConflict);
   const voice = await h.control("acquire", true);
   assert.equal(voice.status, 503);
@@ -163,7 +159,6 @@ test("AutoMod lease refuses other startup lanes and retains exact cleanup owners
   assert.deepEqual(h.values, reserved);
   assert.deepEqual(await h.bot.listSchedules("stagingExpiry"), expiry);
 
-  // A pending intent with an empty baseline is sufficient for recovery without a registry mutation.
   const pending = { ...intent, lease: autoModLease, baseline: createHash("sha256").update("[]").digest("hex") };
   await h.journal.persistIntent(pending, async () => ({ ...admission, lease: autoModLease }));
   const before = structuredClone(h.values);

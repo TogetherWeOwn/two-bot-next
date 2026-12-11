@@ -4,7 +4,6 @@
 //! `analytics/raidWatch.ts` and `moderation/{containment,containmentStore}.ts`.
 //! Raid state is deliberately volatile; join-risk counts and persistence claims
 //! must come from a serialized durable store. Neither path mutates members.
-//! See `docs/raid-port.md` for clocks, gates and the unimplemented runtime seams.
 
 use std::collections::HashMap;
 
@@ -100,8 +99,6 @@ impl RaidAlert {
         } else {
             format!("in {}s", self.span_seconds)
         };
-        // Legacy prints the default threshold, not the live threshold, and
-        // "more joins" is the current window count rather than a delta.
         let head = if self.repeat {
             format!(
                 "**Join burst still going** - {} more joins {when}.",
@@ -132,7 +129,6 @@ impl RaidAlert {
                 format!("IDs: {ids}{more}"),
                 String::new(),
                 "This is an alert only - the bot has kicked, banned and messaged nobody.".into(),
-                // The legacy Node roster script is not part of the Rust port.
                 "Next: 1. Review join-attribution evidence to see which invite sent them.".into(),
                 "2. If it is a raid, Server Settings -> Safety Setup -> pause invites.".into(),
             ]
@@ -187,8 +183,6 @@ impl RaidWatch {
         tuning: RaidTuning,
     ) -> Option<RaidAlert> {
         let list = self.recent.entry(guild_id.to_owned()).or_default();
-        // This check intentionally precedes pruning: a retained member cannot
-        // advance the window by rejoining with a later timestamp.
         if list.iter().any(|row| row.member_id == member_id) {
             return None;
         }
@@ -200,7 +194,6 @@ impl RaidWatch {
         let newest = list.last().expect("the new join exists").at_ms;
         let cutoff = newest as f64 - tuning.window_seconds * 1000.0;
         list.retain(|row| row.at_ms as f64 > cutoff);
-        // Tiny fractional windows may round the cutoff up to newest.
         if list.is_empty() || (list.len() as f64) < tuning.threshold {
             return None;
         }

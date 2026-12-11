@@ -112,9 +112,6 @@ impl Fixture {
         let acquisitions = Arc::new(AtomicUsize::new(0));
         let reused = Arc::clone(&acquisitions);
         let connected = Arc::clone(&acquisitions);
-        // Both new and reused connections are observable. No source/store seam
-        // is replaced: every real SQLx store access must acquire a connection.
-        // No minimum means no background replenishment can increment the spy.
         let observed = PgPoolOptions::new()
             .min_connections(0)
             .max_connections(1)
@@ -163,8 +160,6 @@ impl Fixture {
     }
 
     async fn seed(&self) {
-        // Only this owned disposable fixture is reset; never a bootstrap or
-        // application database. Two distinguishable rows expose winner-picking.
         sqlx::raw_sql("DELETE FROM giveaway_draws; DELETE FROM giveaway_entries; DELETE FROM giveaways; DELETE FROM automation_audit_log;")
             .execute(self.db.pool()).await.expect("reset owned fixture");
         for id in [TARGET, OTHER_TARGET] {
@@ -187,8 +182,6 @@ impl Fixture {
     }
 }
 
-// Allows either an immediate private callback or private defer + one edit.
-// Does not pin decoder layout, exact copy, or a particular refusal enum.
 fn reply_contract(requests: &[RestRequest]) -> Result<String, String> {
     let mut callbacks = 0;
     let mut private = false;

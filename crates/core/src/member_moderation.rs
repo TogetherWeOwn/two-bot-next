@@ -52,8 +52,6 @@ use crate::moderation::{
     ModerationPolicy, ModerationRequest, ModerationTarget, PolicyError, ReasonError,
 };
 
-// --- bounds -----------------------------------------------------------------
-
 /// Minimum tempban/timeout duration in seconds (legacy: option `min_value`
 /// 60 on both `duration_seconds` inputs, parity §1 #4/#6).
 pub const MIN_DURATION_SECONDS: i64 = 60;
@@ -70,8 +68,6 @@ pub const UNBAN_SWEEP_INTERVAL_SECONDS: u64 = 30;
 /// How many due unban jobs one sweep claims at most (legacy
 /// `claimDueUnbans(limit = 25)`).
 pub const UNBAN_SWEEP_CLAIM_LIMIT: i64 = 25;
-
-// --- outcomes ---------------------------------------------------------------
 
 /// Terminal outcome of one member moderation verb (legacy `outcome`
 /// strings: `banned`, `temporarily_banned`, `kicked`, `timed_out`,
@@ -122,8 +118,6 @@ pub struct MemberResult {
     pub outcome: MemberOutcome,
     pub replayed: bool,
 }
-
-// --- Discord contract -------------------------------------------------------
 
 /// One Discord mutation the executor must carry out (legacy
 /// `ModerationDiscordClient` member methods). The REST executor (TOG-10076)
@@ -261,8 +255,6 @@ pub trait MemberDiscord: Send + Sync {
         reason: &str,
     ) -> impl Future<Output = Result<(), DiscordError>> + Send;
 }
-
-// --- store contract ---------------------------------------------------------
 
 /// Opaque store failure (the sqlx implementation maps `sqlx::Error` here so
 /// core unit tests never need a Postgres driver).
@@ -737,8 +729,6 @@ pub trait MemberModerationStore: Send + Sync {
     ) -> impl Future<Output = Result<Vec<UncertainRow>, StoreError>> + Send;
 }
 
-// --- execution input + validation -------------------------------------------
-
 /// One member-moderation execution (legacy `ModerationExecution` restricted
 /// to member verbs, plus the guild fence the adapter fills — same posture
 /// as slice 3, which omits `guildId` from `ModerationRequest`).
@@ -836,8 +826,6 @@ pub fn validate_member_request(
             ),
         });
     }
-    // Policy sees no duration (it never constrains durations); the bounds
-    // check below owns them, mirroring legacy's two-step order.
     assert_moderation_allowed(
         &ModerationRequest {
             action,
@@ -931,8 +919,6 @@ pub fn request_hash(
     hasher.update(canonical.to_string().as_bytes());
     hex::encode(hasher.finalize())
 }
-
-// --- service ----------------------------------------------------------------
 
 fn now_millis() -> i64 {
     std::time::SystemTime::now()
@@ -1059,9 +1045,6 @@ where
                 return Err(MemberError::AuthorityUnavailable);
             }
             Err(MemberError::TargetNotMember) => {
-                // A completed removal is the expected end state of a kick, so
-                // its redelivery must replay, not refuse. Only a stored,
-                // hash-matching `done` row does; anything else still refuses.
                 if let Some(replayed) = self.completed_replay(exec).await? {
                     return Ok(replayed);
                 }
@@ -1132,7 +1115,6 @@ where
     async fn audit_refused(&self, exec: &MemberExecution, stage: &str) -> Result<(), MemberError> {
         self.store
             .record_audit(&AuditRow {
-                // A refusal must not mask a later accepted audit on retry.
                 request_id: format!("{}:denied", exec.request_id),
                 guild_id: exec.guild_id.clone(),
                 actor_id: exec.actor.user_id.clone(),
@@ -1151,8 +1133,6 @@ where
         Ok(())
     }
 
-    // Failure audits are best effort: losing this write must never change the
-    // original error, release an uncertain claim or repeat an accepted effect.
     async fn audit_failed(&self, exec: &MemberExecution, outcome: &'static str, stage: &str) {
         if self
             .store
@@ -1221,18 +1201,12 @@ where
         let now = format_iso_millis((self.now)());
         let mut completed = 0usize;
         let mut failed = 0usize;
-        // Jobs attempted on this tick. A requeued refusal stays due, so
-        // without this set a lone failing job would be re-claimed until the
-        // claim limit burned out; the retry belongs to the next tick.
         let mut attempted = std::collections::HashSet::new();
         for _ in 0..UNBAN_SWEEP_CLAIM_LIMIT {
             let Some(job) = self.store.claim_due_unbans(guild_id, &now, 1).await?.pop() else {
                 break;
             };
             if !attempted.insert(job.request_id.clone()) {
-                // Lapped an already-attempted job: the retry sorts behind
-                // never-attempted work, so everything else due was already
-                // tried. Hand the claim back and end the tick.
                 self.store
                     .requeue_unban(&job.request_id, &job.claim_token)
                     .await?;
@@ -1250,8 +1224,6 @@ where
         }
         Ok((completed, failed))
     }
-
-    // -- internals ----------------------------------------------------------
 
     fn validate(&self, exec: &MemberExecution) -> Result<ValidatedMemberRequest, MemberError> {
         validate_member_request(
@@ -1311,19 +1283,11 @@ where
                     // happened, so only this attempt's key is given back.
                     MemberError::Discord(DiscordError::RateLimited) => Some("discord_rate_limited"),
                     MemberError::Discord(d) if d.proves_no_effect() => Some("discord_rejected"),
-                    // Storage rolled back before any durable write for this
-                    // request (or wrote nothing): equally safe to retry.
                     MemberError::Store(s) if s.is_safe_pre_mutation() => Some("store_rolled_back"),
                     _ => None,
                 };
                 let mut audit_outcome = "in_progress";
                 if let Some(cause) = release_cause {
-                    // A real second attempt, not a cached error. A failed
-                    // release is never retried and never replaces `err`: the
-                    // claim row stays `in_flight`, so a retry answers
-                    // `InFlight`, never a duplicate mutation. It is logged
-                    // with fixed fields only (no key, id or raw store error)
-                    // so an operator can see the stuck key.
                     if self
                         .store
                         .release(&exec.guild_id, &exec.idempotency_key)
@@ -1349,9 +1313,6 @@ where
             }
         };
 
-        // Ban acceptance is audited at the PUT boundary, before confirmation
-        // or expiry activation can fail. Other effects have no intervening
-        // ownership writes, so audit their acceptance here before completion.
         if !matches!(
             validated.action,
             ModerationAction::Ban | ModerationAction::TempBan
@@ -1407,8 +1368,6 @@ where
                 let seconds = validated.duration_seconds.unwrap_or(60);
                 let execute_at =
                     format_iso_millis((self.now)().saturating_add(seconds as i64 * 1000));
-                // Prepared is not evidence of acceptance. Persist acceptance
-                // separately before activation; only confirmed rows recover.
                 let attempt = self
                     .store
                     .stage_unban(
@@ -1498,9 +1457,6 @@ where
             }
             return Err(MemberError::Discord(err));
         }
-        // Observe the accepted PUT independently of every later ledger write.
-        // A failed confirmation/activation must retain the uncertain claim,
-        // not skip this audit or repeat the destructive effect.
         let outcome = if validated.action == ModerationAction::TempBan {
             MemberOutcome::TemporarilyBanned
         } else {
@@ -1574,11 +1530,8 @@ where
                     .owns_unban_claim(&job.request_id, &job.claim_token)
                     .await?
                 {
-                    // Superseded by a newer tempban while claimed.
                     return Ok::<bool, MemberError>(false);
                 }
-                // No MAC marker without S5: the plain staged reason is the
-                // audit-log reason (falls back to the pre-MAC behaviour).
                 if let Err(err) = self
                     .discord
                     .unban(&job.guild_id, &job.user_id, &job.reason)
@@ -1591,10 +1544,6 @@ where
                     }
                     return Err(MemberError::Discord(err));
                 }
-                // The DELETE landed: persist the observed-success audit
-                // independently of the completion write. If completion fails
-                // afterward the claim stays `running` (uncertain, correct),
-                // but the audit of the successful unban already exists.
                 self.audit_unban_job(job, bot_id).await;
                 self.store
                     .complete_unban(&job.request_id, &job.claim_token)
@@ -1678,8 +1627,6 @@ where
     }
 }
 
-// --- in-memory doubles ------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IdempotencyRow {
     action: String,
@@ -1760,8 +1707,6 @@ struct MemInner {
 }
 
 impl MemInner {
-    // Local generations do not order unfinished remote PUTs or DELETEs.
-    // Both directions of uncertainty fence new mutations for this member.
     fn refuse_uncertain_effects(&self, guild: &str, user: &str) -> Result<(), StoreError> {
         if self.unbans.values().any(|row| {
             row.guild_id == guild && row.user_id == user && row.state == UnbanState::Running
@@ -1785,9 +1730,6 @@ impl MemInner {
         if self.bans.get(request).is_some_and(|row| {
             row.state != BanState::Rejected || row.guild_id != guild || row.user_id != user
         }) {
-            // The competing non-rejected intent survives; nothing was
-            // written for this request, so a retry under a fresh key is
-            // safe — but never under this same conflicting key.
             return Err(StoreError::rolled_back("ban request id is already in use"));
         }
         let generation = self
@@ -1828,7 +1770,6 @@ impl MemInner {
                 .is_some_and(|row| row.state == BanState::Accepted)
     }
 
-    // Historical PUT acceptance does not resolve another in-flight DELETE.
     fn accepted_unfenced_unban(&self, request: &str) -> bool {
         self.accepted_current_ban(request)
             && self.unbans.get(request).is_some_and(|row| {
@@ -2018,8 +1959,6 @@ impl MemberModerationStore for MemMemberStore {
 
     async fn record_audit(&self, row: &AuditRow) -> Result<(), StoreError> {
         let mut inner = self.lock();
-        // A known accepted effect is stronger evidence than a later stuck
-        // completion/claim. Keep its byte-identical row, not a redundant one.
         let accepted_id = (row.outcome == "in_progress")
             .then(|| row.request_id.strip_suffix(":in_progress"))
             .flatten();
@@ -2101,9 +2040,6 @@ impl MemberModerationStore for MemMemberStore {
             .collect();
         for id in old_ids {
             if let Some(row) = inner.unbans.get_mut(&id) {
-                // Never-dispatched schedules supersede here; a `running` row
-                // holds a dispatched DELETE that may still land, so only
-                // authoritative `resolve_uncertain_unban` may close it.
                 if matches!(row.state, UnbanState::Staged | UnbanState::Pending) {
                     row.state = UnbanState::Superseded;
                     row.completed_at = Some(completed_at.to_owned());
@@ -2269,8 +2205,6 @@ impl MemberModerationStore for MemMemberStore {
         now: &str,
         limit: i64,
     ) -> Result<Vec<UnbanJob>, StoreError> {
-        // Only durable acceptance is recoverable. Prepared/live/uncertain
-        // rows never acquire an expiry by guessing whether Discord accepted.
         let mut staged: Vec<_> = {
             let inner = self.lock();
             inner
@@ -2291,10 +2225,6 @@ impl MemberModerationStore for MemMemberStore {
                 })
                 .collect()
         };
-        // The double activates every staged row newest-first: it models the
-        // claim contract (bounded claims completing across calls), not the
-        // Postgres page schedule (bounded oldest-first activation). Tests for
-        // the single-pass bound run against Postgres, not this double.
         staged.sort_by(|a, b| b.cmp(a));
         for (_, id, guild_id, user_id) in staged {
             self.serialize_member(&guild_id, &user_id, || async {
@@ -2340,8 +2270,6 @@ impl MemberModerationStore for MemMemberStore {
         });
         let mut jobs = Vec::new();
         for (_, id, row) in due.into_iter().take(limit.clamp(0, 25) as usize) {
-            // Selection is advisory. Staging and dispatch ownership transition
-            // share the same queue; recheck after waiting, before marking running.
             let job = self
                 .serialize_member(&row.guild_id, &row.user_id, || async {
                     let mut inner = self.lock();
@@ -2461,8 +2389,6 @@ impl MemberModerationStore for MemMemberStore {
         resolution: UnbanResolution,
     ) -> Result<(), StoreError> {
         let mut inner = self.lock();
-        // A void dispatch is not a void expiry obligation. Prepared newer
-        // intents only fence it; they are not evidence that it was replaced.
         let expiry_required = inner.bans.get(request_id).is_some_and(|intent| {
             intent.state == BanState::Accepted
                 && !inner.bans.values().any(|newer| {
@@ -2742,8 +2668,6 @@ mod tests {
         assert_eq!(metadata["request_id"], exec.request_id);
     }
 
-    // Imported ownership may contain an older uncertain PUT plus a later
-    // accepted one, a state ordinary staging deliberately cannot create.
     async fn historical_fixture(
         temporary: bool,
     ) -> (MemMemberStore, BanAttempt, HistoricalBanAcceptance) {
@@ -2870,7 +2794,6 @@ mod tests {
             .is_err());
         assert_eq!(store.lock().bans["older"].state, BanState::Prepared);
         assert!(store.audits().is_empty());
-        // A collision is not successful evidence recording, either.
         let collision = evidence
             .audit_row(GUILD, TARGET_ID, "older", older)
             .unwrap();
@@ -2916,7 +2839,6 @@ mod tests {
             assert_eq!(store.lock().unbans["older"], before);
             assert_eq!(store.lock().unbans["later"], later_before);
         }
-        // This member's uncertain DELETE must not block unrelated expiries.
         for (guild, user, request) in [
             (GUILD, "other-user", "other-user-expiry"),
             ("other-guild", TARGET_ID, "other-guild-expiry"),
@@ -3017,7 +2939,6 @@ mod tests {
                 exec.idempotency_key = format!("key-{action}-refusal");
                 exec
             };
-            // Missing permission.
             let mut exec = base();
             exec.actor.permissions = 0;
             assert!(
@@ -3027,7 +2948,6 @@ mod tests {
                 ),
                 "{action:?} permission"
             );
-            // Missing target.
             let mut exec = base();
             exec.target = None;
             let err = refuse(&exec);
@@ -3036,7 +2956,6 @@ mod tests {
                 MemberError::Policy(PolicyError::MissingTarget),
                 "{action:?}"
             );
-            // Self-moderation.
             let mut exec = base();
             exec.target.as_mut().expect("target").user_id = ACTOR_ID.to_owned();
             let err = refuse(&exec);
@@ -3045,7 +2964,6 @@ mod tests {
                 MemberError::Policy(PolicyError::TargetSelf),
                 "{action:?}"
             );
-            // Guild owner.
             let mut exec = base();
             exec.target.as_mut().expect("target").is_guild_owner = true;
             let err = refuse(&exec);
@@ -3054,7 +2972,6 @@ mod tests {
                 MemberError::Policy(PolicyError::TargetGuildOwner),
                 "{action:?}"
             );
-            // Owen (by id and by bot id).
             for id in [OWEN_ID, BOT_ID] {
                 let mut exec = base();
                 exec.target.as_mut().expect("target").user_id = id.to_owned();
@@ -3065,7 +2982,6 @@ mod tests {
                     "{action:?} {id}"
                 );
             }
-            // Bots.
             let mut exec = base();
             exec.target.as_mut().expect("target").is_bot = true;
             let err = refuse(&exec);
@@ -3074,7 +2990,6 @@ mod tests {
                 MemberError::Policy(PolicyError::TargetBot),
                 "{action:?}"
             );
-            // Protected staff role.
             let mut exec = base();
             exec.target.as_mut().expect("target").role_ids = vec![STAFF_ROLE.to_owned()];
             let err = refuse(&exec);
@@ -3083,7 +2998,6 @@ mod tests {
                 MemberError::Policy(PolicyError::TargetStaffRole),
                 "{action:?}"
             );
-            // Bot hierarchy (equal included).
             let mut exec = base();
             exec.bot_highest_role_position = 10;
             let err = refuse(&exec);
@@ -3092,7 +3006,6 @@ mod tests {
                 MemberError::Policy(PolicyError::BotHierarchy),
                 "{action:?}"
             );
-            // Actor hierarchy (equal included).
             let mut exec = base();
             exec.target.as_mut().expect("target").highest_role_position = 50;
             let err = refuse(&exec);
@@ -3132,7 +3045,6 @@ mod tests {
 
     #[test]
     fn reason_and_duration_bounds_match_legacy() {
-        // Empty / overlong reasons.
         for reason in ["   ", &"x".repeat(513)] {
             let err = validate_member_request(
                 ModerationAction::Ban,
@@ -3146,7 +3058,6 @@ mod tests {
             .expect_err("must fail");
             assert!(matches!(err, MemberError::Reason(_)), "{reason:?}");
         }
-        // Reason is trimmed.
         let req = validate_member_request(
             ModerationAction::Ban,
             &policy(),
@@ -3158,7 +3069,6 @@ mod tests {
         )
         .expect("trims");
         assert_eq!(req.reason, "spam");
-        // Duration required for tempban/timeout, bounded per verb.
         for (action, max) in [
             (ModerationAction::TempBan, MAX_TEMPBAN_SECONDS),
             (ModerationAction::Timeout, MAX_TIMEOUT_SECONDS),
@@ -3281,18 +3191,15 @@ mod tests {
             .expect("warn");
         assert_eq!(res.outcome, MemberOutcome::Warned);
 
-        // Warn never touches Discord; the other three each made one call.
         assert_eq!(discord.call_count("ban"), 1);
         assert_eq!(discord.call_count("kick"), 1);
         assert_eq!(discord.call_count("timeout"), 1);
         assert_eq!(discord.call_count("unban"), 0);
-        // Timeout `until` is now + 3600 s in legacy ISO millis shape.
         let DiscordCall::Timeout { until_iso, .. } = &discord.calls()[2] else {
             panic!("third call is the timeout");
         };
         assert_eq!(until_iso, "2023-11-14T23:13:20.000Z");
 
-        // One warning row (request-id idempotent) + four audit rows.
         assert_eq!(store.warnings().len(), 1);
         assert_eq!(store.warnings()[0].2, TARGET_ID);
         let audits = store.audits();
@@ -3327,7 +3234,6 @@ mod tests {
             }
         );
         assert_eq!(svc.discord.call_count("kick"), 1);
-        // Replay writes no second audit row.
         assert_eq!(svc.store.audits().len(), 1);
     }
 
@@ -3353,7 +3259,6 @@ mod tests {
         let store = MemMemberStore::new();
         let svc = service(discord, store);
 
-        // Simulate a crashed first attempt: claim won, never completed.
         let exec = execution(ModerationAction::Ban);
         let hash = request_hash(
             exec.action,
@@ -3396,14 +3301,11 @@ mod tests {
             err,
             MemberError::Discord(DiscordError::Rejected(_))
         ));
-        // The rejected attempt is audited as a bound `failed` row under a
-        // suffixed request id, so it can never mask the accepted retry's row.
         let exec = execution(ModerationAction::Kick);
         let audits = svc.store.audits();
         assert_eq!(audits.len(), 1);
         assert_bound_failure_audit(&audits[0], &exec, "failed", "discord");
 
-        // Retry is a real second attempt, not a cached error.
         svc.discord.clear_failure("kick");
         let res = svc
             .execute(&execution(ModerationAction::Kick))
@@ -3411,8 +3313,6 @@ mod tests {
             .expect("retry");
         assert!(!res.replayed);
         assert_eq!(svc.discord.call_count("kick"), 2);
-        // The failed row survives the retry untouched and the accepted retry
-        // adds its own plain-request-id success row.
         let audits = svc.store.audits();
         assert_eq!(audits.len(), 2);
         assert_bound_failure_audit(&audits[0], &exec, "failed", "discord");
@@ -3430,7 +3330,6 @@ mod tests {
     /// uncertain claim, not a retryable failure: it audits as `in_progress`.
     #[tokio::test]
     async fn rejected_discord_call_with_failed_release_audits_in_progress() {
-        // It logs a kick release failure, so it must not overlap a capture window.
         let _guard = RELEASE_TEST_LOCK.lock().await;
         let discord = MockMemberDiscord::new();
         let store = FaultyStore::wrap(MemMemberStore::new());
@@ -3450,7 +3349,6 @@ mod tests {
         assert_eq!(audits.len(), 1);
         assert_bound_failure_audit(&audits[0], &exec, "in_progress", "discord");
 
-        // The claim stayed in flight: no second Discord call, no new row.
         discord.clear_failure("kick");
         assert_eq!(svc.execute(&exec).await, Err(MemberError::InFlight));
         assert_eq!(discord.call_count("kick"), 1);
@@ -3500,8 +3398,6 @@ mod tests {
             .expect_err("must fail");
         assert_eq!(err, MemberError::Discord(DiscordError::Timeout));
 
-        // The claim is NOT released: a retry gets in_progress, never a
-        // second ban — Discord may have applied the first.
         svc.discord.clear_failure("ban");
         let err = svc
             .execute(&execution(ModerationAction::Ban))
@@ -3515,7 +3411,6 @@ mod tests {
     async fn tempban_stages_bans_activates_then_sweep_unbans_at_due_time() {
         let discord = MockMemberDiscord::new();
         let store = MemMemberStore::new();
-        // Clock pinned at 2023-11-14T22:13:20Z; the tempban runs 3600 s.
         let svc = service(discord, store);
 
         let res = svc
@@ -3529,14 +3424,9 @@ mod tests {
         );
         assert_eq!(svc.discord.call_count("ban"), 1);
 
-        // Not due yet: the sweep claims nothing.
         assert_eq!(svc.run_due_unbans(GUILD).await.expect("sweep"), 0);
         assert_eq!(svc.discord.call_count("unban"), 0);
 
-        // An hour later the sweep unbans exactly once with the staged
-        // expiry reason, and records the unban audit row. The service clock
-        // is pinned, so drive due-selection at the exact expiry: execute_at
-        // is now+3600s, hence a sweep at now+3600s is due.
         let jobs = svc
             .store
             .claim_due_unbans(GUILD, "2023-11-14T23:13:20.000Z", UNBAN_SWEEP_CLAIM_LIMIT)
@@ -3547,7 +3437,6 @@ mod tests {
             svc.store.unban_state("req-tempban"),
             Some("running".to_owned())
         );
-        // Overlapping sweep cannot claim the same job.
         let again = svc
             .store
             .claim_due_unbans(GUILD, "2023-11-14T23:13:20.000Z", UNBAN_SWEEP_CLAIM_LIMIT)
@@ -3647,8 +3536,6 @@ mod tests {
             "unban",
             DiscordError::Rejected("already unbanned".to_owned()),
         );
-        // The refusal is recorded and the sweep completes: one job attempted,
-        // none landed.
         assert_eq!(svc.run_due_unbans(GUILD).await.expect("continues"), 0);
         let failure = svc
             .store
@@ -3658,7 +3545,6 @@ mod tests {
             .expect("refused job is recorded")
             .clone();
         assert_eq!(failure.outcome, "unban_failed");
-        // Requeued as pending: the next sweep retries the exact job.
         assert_eq!(
             svc.store.unban_state("req-tempban-3"),
             Some("pending".to_owned())
@@ -3687,7 +3573,6 @@ mod tests {
             err,
             MemberError::Discord(DiscordError::Rejected(_))
         ));
-        // Provably no ban: staged row cancelled, key released for retry.
         assert_eq!(
             svc.store.unban_state("req-tempban"),
             Some("cancelled".to_owned())
@@ -3706,7 +3591,6 @@ mod tests {
             svc.store.unban_state("req-tempban"),
             Some("pending".to_owned())
         );
-        // The failed row is kept; the accepted retry adds a plain success row.
         let audits = svc.store.audits();
         assert_eq!(audits.len(), 2);
         assert_bound_failure_audit(&audits[0], &exec, "failed", "discord");
@@ -3738,18 +3622,6 @@ mod tests {
         );
     }
 
-    // F1: an uncertain dispatched unban fences fresh bans for the same
-    // member until authoritative resolution lands. A `void` resolution (the
-    // DELETE provably never landed) lifts the fence; the late effect can no
-    // longer remove the new ban.
-    //
-    // The fence lives in the ledger row (`running`), not in the claim
-    // handle: claiming the job without completing it leaves the member
-    // fenced exactly as a timed-out dispatch would. No sweep task is
-    // spawned — a sweep dispatches inside the member queue, so a concurrent
-    // fresh ban would queue behind it rather than reach the fence; queue
-    // serialization itself is covered by
-    // `permanent_ban_waits_for_the_same_members_live_unban`.
     #[tokio::test]
     async fn uncertain_unban_fences_fresh_bans_until_resolved() {
         for action in [ModerationAction::Ban, ModerationAction::TempBan] {
@@ -3759,18 +3631,12 @@ mod tests {
             svc.execute(&execution_with_id(ModerationAction::TempBan, "old"))
                 .await
                 .expect("old tempban");
-            // Baseline: the staged tempban itself dispatched exactly one ban.
             let bans_before = discord.call_count("ban");
-            // The fixed clock pins `now` at stage time, so the 3600 s expiry
-            // is in the future. Backdate it so the claim finds the job due
-            // (same pattern as `sweep_requeues_safely_failed_unbans`).
             {
                 let mut inner = store.inner.lock().expect("lock");
                 let row = inner.unbans.get_mut("old").expect("staged");
                 row.execute_at = NOW.to_owned();
             }
-            // Dispatch the DELETE and leave it uncertain: the job is now
-            // `running` in the ledger with its claim token in hand.
             let job = store
                 .claim_due_unbans(GUILD, NOW, 25)
                 .await
@@ -3778,8 +3644,6 @@ mod tests {
                 .pop()
                 .expect("due job");
             assert_eq!(job.request_id, "old");
-            // Fresh ban while the DELETE is uncertain: must refuse, and must
-            // not reach Discord at all.
             let fresh = execution_with_id(action, "new-ban");
             let err = svc.execute(&fresh).await.expect_err("fenced");
             assert!(
@@ -3787,8 +3651,6 @@ mod tests {
                 "uncertain unban must fence fresh bans, got {err:?}"
             );
             assert_eq!(discord.call_count("ban"), bans_before);
-            // Only the OLD dispatch is uncertain. The NEW request wrote no
-            // intent and sent no PUT, so it must release its own key safely.
             assert!(matches!(
                 err,
                 MemberError::Store(ref error) if error.is_safe_pre_mutation()
@@ -3803,8 +3665,6 @@ mod tests {
                 .owns_unban_claim(&job.request_id, &job.claim_token)
                 .await
                 .unwrap());
-            // Authoritative evidence closes only the old operation. The same
-            // unchanged command/key can now proceed, then replay normally.
             store
                 .resolve_uncertain_unban(
                     &job.request_id,
@@ -3815,16 +3675,11 @@ mod tests {
                 .expect("authoritative completion");
             assert!(!svc.execute(&fresh).await.expect("same-key retry").replayed);
             assert!(svc.execute(&fresh).await.expect("replay").replayed);
-            // One old ban, one fresh ban, and no duplicated Discord mutation.
             assert_eq!(discord.call_count("ban"), bans_before + 1);
             assert_eq!(discord.call_count("unban"), 0);
         }
     }
 
-    // F1 (confirm narrowing, store level): a newer prepared intent confirmed
-    // while the older schedule is `running` must NOT supersede it — the
-    // dispatched DELETE may still land. The token and the fence survive the
-    // confirmation; only `resolve_uncertain_unban` may close the row.
     #[tokio::test]
     async fn confirm_ban_never_supersedes_a_running_schedule() {
         let store = MemMemberStore::new();
@@ -3848,9 +3703,6 @@ mod tests {
             .expect("claim")
             .pop()
             .expect("job");
-        // A newer prepared intent that predates the dispatch window: insert
-        // it directly, the way a staging path that ran before the claim
-        // would have left it (staging itself now refuses `running` rows).
         let old_generation = {
             let mut inner = store.inner.lock().expect("lock");
             let old_generation = inner.bans.get("old").expect("old intent").generation;
@@ -3878,8 +3730,6 @@ mod tests {
             )
             .await
             .expect("newer acceptance");
-        // The newer ban is accepted, but the uncertain row is neither closed
-        // nor token-stripped: the fence holds for the late DELETE.
         assert_eq!(store.unban_state("old").as_deref(), Some("running"));
         assert_eq!(
             store
@@ -3893,15 +3743,10 @@ mod tests {
                 .as_deref(),
             Some(job.claim_token.as_str())
         );
-        // The newer accepted intent correctly fences the old claim (the old
-        // generation is no longer current, so neither `complete_unban` nor
-        // a fresh `owns` succeeds) — but the row is still `running` with
-        // its token, not superseded: only authoritative evidence closes it.
         assert!(!store
             .owns_unban_claim(&job.request_id, &job.claim_token)
             .await
             .expect("ownership"));
-        // Only authoritative evidence closes it.
         store
             .resolve_uncertain_unban(&job.request_id, &job.claim_token, UnbanResolution::Void)
             .await
@@ -3909,11 +3754,6 @@ mod tests {
         assert_eq!(store.unban_state("old").as_deref(), Some("superseded"));
     }
 
-    // F1 (task cancellation): the sweep claims the job, dispatches the
-    // DELETE, and hangs inside it; the consumer task is aborted exactly like
-    // a cancelled worker. The ledger row stays `running` with its token, the
-    // fence holds a fresh permanent ban, and no late `confirm_ban` may close
-    // the uncertain row — only `resolve_uncertain_unban` may.
     #[tokio::test]
     async fn cancelled_unban_dispatch_keeps_the_fence_and_its_token() {
         struct HangingDiscord {
@@ -3960,8 +3800,6 @@ mod tests {
             let row = inner.unbans.get_mut("old").expect("staged");
             row.execute_at = NOW.to_owned();
         }
-        // The sweep task owns its service so the future is `'static`; it
-        // claims the due job and hangs inside the dispatched DELETE.
         let sweep_store = store.clone();
         let sweep_entered = entered.clone();
         let sweep_release = release.clone();
@@ -3986,8 +3824,6 @@ mod tests {
             "sweep task must die by cancellation, not by result"
         );
         release.notify_one();
-        // The dispatched-but-hung DELETE leaves the row `running` with its
-        // claim token: the uncertainty survives the cancellation.
         assert_eq!(store.unban_state("old").as_deref(), Some("running"));
         let token = store
             .inner
@@ -3999,7 +3835,6 @@ mod tests {
             .claim_token
             .clone()
             .expect("claim token retained");
-        // A fresh permanent ban refuses; no PUT reaches Discord.
         let bans = MockMemberDiscord::new();
         let fresh_svc = service(bans.clone(), store.clone());
         assert!(
@@ -4010,8 +3845,6 @@ mod tests {
             "cancelled dispatch must fence the fresh ban"
         );
         assert_eq!(bans.call_count("ban"), 0);
-        // A late confirmation for the same expiry cannot close the uncertain
-        // row either: the token and the fence survive it.
         assert!(store
             .confirm_ban_attempt(
                 GUILD,
@@ -4023,8 +3856,6 @@ mod tests {
             .await
             .is_err());
         assert_eq!(store.unban_state("old").as_deref(), Some("running"));
-        // Only authoritative evidence closes the row; a void resolution lifts
-        // the fence and the fresh ban proceeds exactly once.
         store
             .resolve_uncertain_unban("old", &token, UnbanResolution::Void)
             .await
@@ -4264,8 +4095,6 @@ mod tests {
             created_at: &str,
         ) -> Result<BanAttempt, StoreError> {
             if Self::fail_once(&self.fail_stage_once) {
-                // A rolled-back staging transaction: nothing persisted, so a
-                // retry is provably safe.
                 return Err(StoreError::rolled_back("injected stage rollback"));
             }
             self.inner
@@ -4427,9 +4256,6 @@ mod tests {
         assert_eq!(store.inner.warnings().len(), 1, "no ambiguous write retry");
     }
 
-    // F3: a completion failure after Discord acceptance must still leave the
-    // audit row behind. The claim stays uncertain (retry is `InFlight`, never
-    // a second Discord call), but the audit of the successful kick exists.
     #[tokio::test]
     async fn accepted_kick_is_audited_when_completion_fails() {
         let discord = MockMemberDiscord::new();
@@ -4444,13 +4270,9 @@ mod tests {
             .await
             .expect_err("completion fails");
         assert!(matches!(err, MemberError::Store(_)));
-        // The kick landed exactly once, and its audit row exists despite the
-        // completion failure.
         assert_eq!(discord.call_count("kick"), 1);
         assert_eq!(store.inner.audits().len(), 1);
         assert_eq!(store.inner.audits()[0].outcome, "kicked");
-        // Retry stays uncertain — never a duplicate mutation, never a second
-        // audit row.
         assert_eq!(
             svc.execute(&execution(ModerationAction::Kick)).await,
             Err(MemberError::InFlight)
@@ -4459,9 +4281,6 @@ mod tests {
         assert_eq!(store.inner.audits().len(), 1);
     }
 
-    // A claim-store failure surfaces the original error and still leaves its
-    // bound `in_progress` audit row: the failure audit must not depend on the
-    // claim it reports on.
     #[tokio::test]
     async fn claim_store_error_returns_original_error_and_audits_in_progress() {
         let discord = MockMemberDiscord::new();
@@ -4484,11 +4303,6 @@ mod tests {
         assert_bound_failure_audit(&audits[0], &exec, "in_progress", "claim");
     }
 
-    // F3 (scheduled effect): a completion failure after the dispatched
-    // DELETE landed must still leave the unban audit row behind. The claim
-    // stays `running` (uncertain, correct — the next sweep reconciles it via
-    // ownership, never by repeating the DELETE), but the audit of the
-    // successful unban already exists.
     #[tokio::test]
     async fn accepted_scheduled_unban_is_audited_when_completion_fails() {
         use std::sync::atomic::{AtomicI64, Ordering};
@@ -4507,7 +4321,6 @@ mod tests {
             let row = inner.unbans.get_mut("req-tempban-9").expect("staged");
             row.execute_at = NOW.to_owned();
         }
-        // Only the scheduled completion fails; the dispatched DELETE lands.
         store.arm_complete_unban();
         let err = svc
             .run_due_unbans(GUILD)
@@ -4518,8 +4331,6 @@ mod tests {
             "completion loss must surface, got {err:?}"
         );
         assert_eq!(discord.call_count("unban"), 1);
-        // The DELETE landed exactly once and its audit row exists; the claim
-        // stays `running` so nothing replays or repeats it.
         assert_eq!(
             store.inner.unban_state("req-tempban-9").as_deref(),
             Some("running")
@@ -4529,8 +4340,6 @@ mod tests {
         assert_eq!(audits[1].request_id, "req-tempban-9:unban");
         assert_eq!(audits[1].action, "moderation.unban_scheduled");
         assert_eq!(audits[1].outcome, "unbanned");
-        // A second sweep does not repeat the DELETE: the uncertain row still
-        // needs authoritative resolution, but the audit is never duplicated.
         let token = store
             .inner
             .inner
@@ -4551,8 +4360,6 @@ mod tests {
         assert_eq!(store.inner.audits().len(), 2);
     }
 
-    // F3 (audit path unchanged): audit loss alone never fails an accepted
-    // action, and the completion still lands so the retry replays.
     #[tokio::test]
     async fn audit_loss_alone_still_completes_and_replays() {
         let discord = MockMemberDiscord::new();
@@ -4576,9 +4383,6 @@ mod tests {
         assert_eq!(discord.call_count("kick"), 1);
     }
 
-    // F4: a rolled-back pre-dispatch staging failure releases the key, so the
-    // same request retries as a real second attempt — no intent, no schedule,
-    // no Discord call left behind.
     #[tokio::test]
     async fn rolled_back_stage_failure_allows_retry() {
         for action in [ModerationAction::Ban, ModerationAction::TempBan] {
@@ -4596,7 +4400,6 @@ mod tests {
                 .expect_err("stage fails");
             assert!(matches!(err, MemberError::Store(_)));
             assert_eq!(discord.call_count("ban"), 0);
-            // Same request retries cleanly: no intent, no schedule, no fence.
             let res = svc.execute(&execution(action)).await.expect("retry");
             assert!(!res.replayed);
             assert_eq!(discord.call_count("ban"), 1);

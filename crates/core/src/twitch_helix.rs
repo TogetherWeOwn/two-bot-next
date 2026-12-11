@@ -546,8 +546,6 @@ impl<T: HelixTransport> HelixClient<T> {
         }
         let document: serde_json::Value = serde_json::from_slice(&response.body)
             .map_err(|_| HelixError::BadResponse("token response is not JSON"))?;
-        // Bytes already parsed above: a repeated key is the only refusal left,
-        // and it fires before anything is stored.
         crate::duplicate_keys::reject_duplicate_keys(&response.body)
             .map_err(|_| HelixError::BadResponse("body contains a duplicate JSON object key"))?;
         let now = (self.clock)();
@@ -646,14 +644,9 @@ impl<T: HelixTransport> HelixClient<T> {
                 .await?;
             let document: serde_json::Value = serde_json::from_slice(&response.body)
                 .map_err(|_| HelixError::BadResponse("subscription listing is not JSON"))?;
-            // Bytes already parsed above: a repeated key on any page fails the
-            // whole listing, so reconcile never plans from a prefix.
             crate::duplicate_keys::reject_duplicate_keys(&response.body).map_err(|_| {
                 HelixError::BadResponse("body contains a duplicate JSON object key")
             })?;
-            // Fail closed on malformed envelopes via the shared pure
-            // validator (also driven by the fuzz target); see
-            // [`validate_subscription_listing_page`].
             let next_cursor = validate_subscription_listing_page(&document)?;
             subscriptions.extend(parse_subscriptions(&document));
 
@@ -703,7 +696,6 @@ impl<T: HelixTransport> HelixClient<T> {
                         Err(HelixError::HelixRejected { status, .. })
                             if status == StatusCode::NOT_FOUND =>
                         {
-                            // Already gone: the reconciled end state holds.
                             outcomes.push(ActionOutcome::Deleted { id: id.clone() })
                         }
                         Err(err) => return Err(err),
@@ -874,8 +866,6 @@ mod tests {
         let existing: Vec<_> = pages.iter().flat_map(parse_subscriptions).collect();
         let plan = plan_boot_actions(&["222".to_owned()], &callback(), &existing)
             .expect("plan must build from accumulated pages");
-        // Both stale subscriptions are on our callback and must be deleted.
-        // The foreign subscription is not ours, so create the requested one.
         assert_eq!(
             plan,
             vec![

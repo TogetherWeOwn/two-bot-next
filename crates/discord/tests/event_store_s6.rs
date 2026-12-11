@@ -102,9 +102,6 @@ struct ThreadMemberEvent {
 
 impl ThreadMemberEvent {
     fn dedup_key(&self) -> String {
-        // Member deltas key guild-first like every other S6 row
-        // (`<TYPE>:<guild>:<thread>:<time>:<user>`), matching the 0429 header
-        // and the backup seed; keys in one shape deduplicate against each other.
         format!(
             "{}:{GUILD}:{}:{}:{}",
             self.event_type, self.thread_id, self.event_time, self.user_id
@@ -598,8 +595,6 @@ async fn event_store_s6_list_sync_fans_out_one_row_per_thread() {
 
     let threads = [("77771", false), ("77772", true), ("77773", false)];
     let prefix = sync_dedup_prefix();
-    // The fixture models the real sync shape: the dispatch carries full thread
-    // objects (with hostile name/topic extras) plus per-thread member stubs.
     let fixture = json!({
         "guild_id": GUILD,
         "channel_ids": [PARENT],
@@ -654,7 +649,6 @@ async fn event_store_s6_list_sync_fans_out_one_row_per_thread() {
         "each synced row keeps its own archived enum"
     );
 
-    // Gateway resume redelivery of the same sync dispatch: same per-thread keys.
     for (id, archived) in threads {
         let retry = insert_sync_row(&db.pool, id, PARENT, archived, false, Some(true))
             .await
@@ -770,7 +764,6 @@ async fn event_store_s6_duplicate_delivery_inserts_once() {
         .await
         .expect("first delivery inserts");
     assert_eq!(first, 1, "first delivery inserts");
-    // Gateway resume redelivery of the same dispatch: same dedup_key.
     let retry = insert_thread_event(&db.pool, &event, Some(false), Some(false), Some(true))
         .await
         .expect("duplicate delivery is resume-safe");
@@ -792,13 +785,8 @@ async fn event_store_s6_duplicate_delivery_inserts_once() {
 #[tokio::test]
 async fn event_store_s6_privacy_tripwire_rejects_thread_names_and_bodies() {
     let db = TestDb::new().await;
-    // Tripwire part 1: the table holds only reviewed slice columns, so no
-    // free-text column exists to hold the payload.
     assert_thread_schema(&table_columns(&db.pool).await);
     assert_no_json_columns(&db.pool).await;
-    // Tripwire part 2: fixtures carrying name + topic + username free text
-    // persist their ids, timestamps and enums only; the sentinels appear in no
-    // stored row.
     let event = ThreadEvent {
         event_type: "THREAD_CREATE",
         thread_id: THREAD,

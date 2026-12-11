@@ -1,9 +1,8 @@
 //! Hermetic V3 join-request lifecycle acceptance.
 //!
 //! Pins the raise → pending → decide → withdraw flow against the public
-//! `voice_private::PrivateRoom` API only (spec: `docs/voice-rooms.md` §V3 and
-//! `docs/voice-private-core.md`). No database, Redis, Discord, or staging
-//! identity is used.
+//! `voice_private::PrivateRoom` API only (spec: `docs/voice-rooms.md` §V3).
+//! No database, Redis, Discord, or staging identity is used.
 
 use std::collections::BTreeSet;
 
@@ -37,8 +36,6 @@ fn raise(room: &PrivateRoom, member: MemberId) -> (PrivateRoom, JoinRequest) {
     }
 }
 
-// ---- (1) raise -> pending; duplicate raise while pending dedupes ----
-
 #[test]
 fn raise_creates_a_pending_request_and_duplicate_entry_dedupes() {
     let room = private_room();
@@ -55,7 +52,6 @@ fn raise_creates_a_pending_request_and_duplicate_entry_dedupes() {
     );
     assert_eq!(entry.plan.room.pending.len(), 1);
 
-    // Re-entering while pending deduplicates: same request, no new effects.
     let again = entry
         .plan
         .room
@@ -65,14 +61,6 @@ fn raise_creates_a_pending_request_and_duplicate_entry_dedupes() {
     assert!(again.plan.is_noop(&entry.plan.room));
     assert_eq!(again.plan.room.pending.len(), 1);
 }
-
-// ---- (2) owner answer clears pending with the correct effects ----
-
-// ---- (3) non-owner answer is refused ----
-
-// ---- (4) answering a non-pending request is refused ----
-
-// ---- (5) owner transfer or room delete withdraws all pending ----
 
 #[test]
 fn owner_transfer_withdraws_all_pending_requests() {
@@ -91,17 +79,13 @@ fn owner_transfer_withdraws_all_pending_requests() {
         ]
     );
     assert!(plan.room.pending.is_empty());
-    // Stale buttons bound to the old requests match nothing now.
     assert_eq!(
         plan.room.decide(CAROL, first.id, JoinDecision::Approve),
         Err(PrivacyError::RequestNotPending)
     );
-    // The new owner decides fresh requests.
     let (room, fresh) = raise(&plan.room, ALICE);
     assert_eq!(fresh.owner_id, CAROL);
     let decided = room.decide(CAROL, fresh.id, JoinDecision::Approve).unwrap();
     assert!(decided.room.pending.is_empty());
     assert_eq!(decided.room.granted, BTreeSet::from([ALICE]));
 }
-
-// ---- (6) join-channel entry while pending routes through decide() ----

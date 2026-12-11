@@ -195,10 +195,6 @@ pub fn parse_import_document(
                     };
                     return Err(ImportParseError::UnsupportedVersion(rendered));
                 }
-                // Only an absent, `null` or empty-array `schedules` is a
-                // commands-only bundle. Any other value, a malformed
-                // non-array included, fails before planning so a bundle that
-                // claims schedules never applies its commands alone.
                 let has_schedules = map.get("schedules").is_some_and(|schedules| {
                     !schedules.is_null()
                         && !schedules.as_array().is_some_and(|list| list.is_empty())
@@ -298,11 +294,6 @@ pub fn diff_import(
 ) -> Result<ImportDiff, CommandError> {
     let mut valid = Vec::with_capacity(parsed.entries.len());
     let mut rejected: Vec<ImportRejection> = Vec::new();
-    // A pre-existing saved row keeps the same exemption PUT and toggle use:
-    // the additive voice surface must not strand a custom `myroom` that
-    // predates it. Reimporting its edited export converges instead of
-    // reporting `ReservedName`; a fresh, colliding name is still refused.
-    // Remove it once, not per entry: a maximal import is 100 rows.
     let kept = |name: &str| {
         KEPT_ON_MAINTENANCE.contains(&name) && existing.iter().any(|row| row.name == name)
     };
@@ -325,18 +316,12 @@ pub fn diff_import(
             }),
         }
     }
-    // Capacity counts publication slots, not the wider write-reservation set
-    // in `builtins`: `templateassistant` and dark names block writes but
-    // occupy no slot, so holding their slots would reject imports that still
-    // fit under the 100-command ceiling.
     let max = max_custom_commands(publishable_builtin_names().len());
     let mut union: HashSet<&str> = existing.iter().map(|row| row.name.as_str()).collect();
     let stored = union.len();
     for (_, entry) in &valid {
         union.insert(entry.name.as_str());
     }
-    // No-growth path, like a same-name `/command` update: rows saved under an
-    // older, larger budget stay re-importable as long as the import adds none.
     if union.len() > max && union.len() > stored {
         return Err(CommandError::OverCapacity(max));
     }
@@ -450,9 +435,6 @@ mod tests {
 
     #[test]
     fn an_edited_music_row_needs_overwrite_and_a_fresh_one_stays_reserved() {
-        // `music` is kept on maintenance, so a saved row converges, but an
-        // edit still replaces it (overwrite required). A guild with no such
-        // row refuses the name as reserved whatever the overwrite mode.
         let rows = vec![stored("music", "m", None)];
         let mut body = serde_json::to_value(export_document(&rows)).expect("serializes");
         body["commands"][0]["template"] = json!("edited");
@@ -500,7 +482,6 @@ mod tests {
         assert!(diff.to_update.is_empty());
         assert!(diff.rejected.is_empty());
         assert_eq!(diff.unchanged, ["faq", "rules", "welcome"]);
-        // Fixed point: re-exporting the parsed definitions changes nothing.
         let reparsed = parse(&serde_json::to_value(export_document(&rows)).expect("serializes"));
         assert_eq!(parsed.entries, reparsed.entries);
     }
@@ -533,9 +514,6 @@ mod tests {
             "overwrite off refuses the live row"
         );
         assert_eq!(diff.unchanged, ["same"]);
-        // Validation refusals (`rank` builtin, `BAD NAME` shape) come first;
-        // then planning refusals in document order: `faq` needs overwrite,
-        // and `new` wants a trigger another row owns.
         assert_eq!(
             diff.rejected
                 .iter()
@@ -584,8 +562,6 @@ mod tests {
             ),
             Err(ImportParseError::SchedulesNotSupported)
         );
-        // A malformed `schedules` is refused, not ignored: only absent, null
-        // or an empty array leaves a commands-only bundle.
         for schedules in [
             json!("x"),
             json!(5),

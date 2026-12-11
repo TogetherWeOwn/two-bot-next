@@ -82,9 +82,6 @@ async fn database() -> Option<(TestDatabase, PgPool)> {
     let fixture = TestDatabase::create(&base_url, &sqlx::migrate!("../cutover/migrations"))
         .await
         .expect("disposable migrated database");
-    // A dedicated pool with a statement timeout far above the interleaving
-    // windows: the fixture pool's 5-second cap would cancel the parked
-    // flush statements the race test deliberately blocks.
     let options: PgConnectOptions = base_url.parse().expect("test database URL parses");
     let host = options.get_host();
     assert!(
@@ -211,16 +208,10 @@ async fn suppression_installed_mid_flush_contributes_zero() {
         return;
     };
     let collector = Arc::new(GameActivityCollector::new());
-    // Member A: 30 minutes of Apex with 1 minute in voice. Control member B:
-    // 30 minutes of Zelda. After a correct mid-flush suppression of A, only
-    // B's Zelda row may exist.
     seed_play(&collector, MEMBER_A, "Apex", T0, 30);
     seed_voice(&collector, MEMBER_A, T0, 1);
     seed_play(&collector, MEMBER_B, "Zelda", T0, 30);
 
-    // Park the flush at its gate read: an ACCESS EXCLUSIVE lock on the
-    // suppression table blocks both a plain gate SELECT and a lock-first
-    // gate transaction, whichever the implementation uses.
     let mut gate_lock = pool.begin().await.expect("begin gate lock transaction");
     sqlx::query("LOCK TABLE privacy_opt_outs IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *gate_lock)
@@ -240,14 +231,6 @@ async fn suppression_installed_mid_flush_contributes_zero() {
     });
     wait_for_blocked_relation(&pool, &["privacy_opt_outs"]).await;
 
-    // Park the flush again after the gate read returns: the toggle table
-    // lock stops an autocommit flush at its post-gate toggle read (before
-    // any re-check-before-upsert the builder may add), and the aggregate
-    // table lock stops every flush shape at its upsert. The toggle lock is
-    // attempted with a timeout because a lock-first implementation may
-    // legitimately hold a share lock on that table inside its gate
-    // transaction; failure to take it is fine, the aggregate lock still
-    // parks the flush.
     let mut toggle_tx = pool.begin().await.expect("begin toggle lock transaction");
     sqlx::query("SET LOCAL lock_timeout = '2000ms'")
         .execute(&mut *toggle_tx)
@@ -277,10 +260,6 @@ async fn suppression_installed_mid_flush_contributes_zero() {
         .expect("lock aggregate table");
     let aggregate_lock = Some(aggregate_tx);
 
-    // Let the gate read return (empty: no suppression exists yet), then wait
-    // until the flush is parked at a post-gate step. Program order inside
-    // the flush makes "parked on the toggle or aggregate table" proof the
-    // gate read already happened.
     gate_lock
         .rollback()
         .await
@@ -295,8 +274,6 @@ async fn suppression_installed_mid_flush_contributes_zero() {
         "flush must still be in flight while parked mid-flush"
     );
 
-    // Install suppression for A through the production opt-out service,
-    // between the gate read and the upsert.
     let opt_pool = pool.clone();
     let mut opt_out = tokio::spawn(async move {
         let db = CutoverDb::from_pool(opt_pool);
@@ -313,9 +290,6 @@ async fn suppression_installed_mid_flush_contributes_zero() {
 
     match opt_out_completed_mid_flush {
         Ok(joined) => {
-            // The suppression committed while the flush was parked between
-            // its gate read and its upsert. The flush must now observe it:
-            // A's Apex contributes zero, B's Zelda persists untouched.
             joined
                 .expect("opt-out task panicked")
                 .expect("opt-out installed suppression mid-flush");
@@ -350,11 +324,6 @@ async fn suppression_installed_mid_flush_contributes_zero() {
             );
         }
         Err(_) => {
-            // The opt-out could not complete while the flush was in flight:
-            // the implementation serialized the suppression change strictly
-            // after the flush (lock semantics). Release the flush, let both
-            // finish in that order, then pin that the suppression is
-            // installed and the member's next flush adds zero.
             assert!(
                 !persist.is_finished(),
                 "a blocked opt-out only proves serialization if the flush is still in flight"
@@ -378,9 +347,6 @@ async fn suppression_installed_mid_flush_contributes_zero() {
                     .expect("read suppression state"),
                 "suppression is installed after the serialized opt-out"
             );
-            // The control member counted in the flushed batch, and A's row
-            // (whatever the pre-suppression flush legitimately stored) does
-            // not grow from post-suppression play.
             assert_eq!(
                 stored_game(&pool, "Zelda").await,
                 Some((30 * MIN, 0, 1)),

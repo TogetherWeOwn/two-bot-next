@@ -67,13 +67,11 @@ pub mod error_chain;
 #[cfg(feature = "db")]
 pub mod event_reminder_store;
 pub mod event_social;
-pub mod events;
 pub mod eventsub_delivery_config;
 pub mod eventsub_receiver_config;
 pub mod eventsub_refresh;
 pub mod evidence;
 pub mod expected_joins;
-pub mod fb_page_events;
 pub mod feature_commands;
 pub mod feeds;
 pub mod feeds_connector;
@@ -94,7 +92,6 @@ pub mod guild_event_tools;
 pub mod handlers;
 pub mod health;
 pub mod help;
-pub mod hotzone;
 pub mod inactivity;
 #[cfg(feature = "db")]
 pub mod inactivity_store;
@@ -132,7 +129,6 @@ pub mod moderation_recent;
 #[cfg(feature = "db")]
 pub mod moderation_recent_store;
 pub mod music_voice;
-pub mod notification_budget;
 pub mod onboarding;
 pub mod onboarding_destination;
 #[cfg(feature = "db")]
@@ -148,11 +144,9 @@ pub mod raid_removal;
 pub mod realtime_signing;
 pub mod realtime_wire;
 pub mod reference;
-pub mod referral_rewards;
 pub mod rejection_telemetry;
 pub mod router;
 pub mod rsvp;
-pub mod rsvp_conversion;
 #[cfg(feature = "db")]
 pub mod rsvp_store;
 pub mod scheduled;
@@ -185,7 +179,6 @@ pub mod voice_assistant_build;
 pub mod voice_assistant_cap;
 pub mod voice_assistant_request;
 pub mod voice_assistant_validate;
-pub mod voice_channelinfo;
 pub mod voice_conditions;
 pub mod voice_config;
 pub mod voice_config_diff;
@@ -208,7 +201,6 @@ pub mod voice_placement;
 pub mod voice_presence;
 pub mod voice_private;
 pub mod voice_reconcile;
-pub mod voice_rename_coalescer;
 pub mod voice_room_controls;
 pub mod voice_room_name;
 pub mod voice_rooms;
@@ -297,7 +289,6 @@ pub use custom_commands::{
     MAX_COMMAND_NAME_CHARS, MAX_DESCRIPTION_CHARS, MAX_RENDERED_CHARS, MAX_TEMPLATE_CHARS,
     MAX_TEXT_TRIGGER_CHARS, TEMPLATE_PLACEHOLDERS,
 };
-pub use events::{CoreEvent, VoiceSessionDelta};
 pub use evidence::{
     build_soak_ledger, evidence_packet_filename, family_of, parse_expected_actions,
     parse_sanitized_rows, Disposition, EventFamily, EvidenceLedger, ExpectedAction, ExpectedInput,
@@ -458,10 +449,6 @@ pub use rsvp::{
     ATTENDANCE_EVENT_TYPE, AUDIT_RETENTION_DAYS, CHECKIN_AUDIT_ACTION,
     CHECKIN_AUDIT_OUTCOME_RECORDED, MAX_CHECKINS_PER_OCCURRENCE, MAX_RSVPS_PER_EVENT,
     MAX_RSVP_WRITES_PER_USER_PER_MINUTE, RSVP_AUDIT_ACTION, RSVP_RETENTION_DAYS,
-};
-pub use rsvp_conversion::{
-    assign_variant, compute_conversion, reminders_due, render_report_text, AnnouncementVariant,
-    ConversionReport, ReminderKind,
 };
 #[cfg(feature = "db")]
 pub use rsvp_store::{

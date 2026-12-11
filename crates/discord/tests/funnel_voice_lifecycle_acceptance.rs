@@ -290,7 +290,6 @@ fn unavailable_return_roster_does_not_resurrect_start_or_award_across_gap() {
         2,
         "roster does not manufacture measured starts"
     );
-    // Same-channel/mute frame after the roster is not evidence of a new join.
     p.handle_at(&voice(G, A, Some(ROOM)), &at(30));
     p.handle_at(&voice(G, A, None), &at(60));
     p.handle_at(&remove(G, B), &at(60));
@@ -465,7 +464,6 @@ fn move_after_channel_deletion_only_credits_the_new_observed_interval() {
     p.handle_at(&voice(G, A, Some(ROOM)), &at(0));
     p.handle_at(&channel_delete(G, ROOM), &at(10));
     p.handle_at(&voice(G, A, Some(OTHER_ROOM)), &at(40));
-    // The old-channel end may be omitted or honestly unknown, never measured.
     assert_no_measured_gap(&p, &recording, G, A);
     p.handle_at(&voice(G, A, None), &at(60));
     assert_eq!(

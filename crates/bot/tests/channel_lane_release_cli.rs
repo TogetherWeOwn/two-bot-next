@@ -104,7 +104,6 @@ async fn cli_releases_a_503_wedge_then_unlock_restores_the_surviving_seed() {
     let mock = MockRest::start(vec![
         ScriptedResponse::json(200, json!({"permission_overwrites": [{"id": GUILD, "type": 0, "allow": "3072", "deny": "8192"}]})),
         ScriptedResponse::status(503),
-        // The uncertain PUT applied; unlock must verify its live masks first.
         ScriptedResponse::json(200, json!({"permission_overwrites": [{"id": GUILD, "type": 0, "allow": "1024", "deny": locked_deny}]})),
         ScriptedResponse::status(204),
     ], ScriptedResponse::status(500)).await;

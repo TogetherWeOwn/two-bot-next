@@ -46,7 +46,6 @@ async fn observe_claims(pool: &PgPool) -> Result<(bool, bool, bool), sqlx::Error
     let mut holder = pool.begin().await?;
     preview_audit::lock_preview_attempt(&mut holder, INTERACTION_ID).await?;
 
-    // Both transactions stay open, so the contender uses a separate connection.
     let mut contender = pool.begin().await?;
     let same = try_claim(&mut contender, INTERACTION_ID).await?;
     let other = try_claim(&mut contender, OTHER_INTERACTION_ID).await?;
@@ -65,7 +64,6 @@ async fn preview_claim_excludes_contender_and_rollback_releases_it(
     let observations = observe_claims(db.pool()).await;
     db.close().await?;
 
-    // Assert after teardown so a broken lock cannot strand the fixture.
     let (same, other, released) = observations?;
     assert!(!same, "claim lock excludes the same interaction");
     assert!(other, "unrelated interaction remains independent");
@@ -125,7 +123,6 @@ async fn verify_live_claim_expiry(pool: PgPool) -> Result<(), sqlx::Error> {
 }
 
 async fn verify_committed_replay(pool: PgPool) -> Result<(), sqlx::Error> {
-    // This persistent table lives only in the guarded disposable database.
     sqlx::raw_sql(MIGRATION).execute(&pool).await?;
     let mut writer = pool.acquire().await?;
     let mut reader = pool.acquire().await?;

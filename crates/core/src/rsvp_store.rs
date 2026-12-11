@@ -109,19 +109,6 @@ async fn upsert_rsvp_row(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     record: &RsvpRecord,
 ) -> Result<Option<(String, sqlx::types::time::OffsetDateTime)>, RsvpStoreError> {
-    // Coarser lock first, always in this order on every RSVP write path:
-    // event, then user budget, then identity. The event lock serializes the
-    // admission count below across distinct members. The user-budget lock
-    // serializes the per-user rate check plus its audit-consuming write
-    // across distinct events: the ledger below counts by (guild, user), so
-    // same-user writers on different events must meet here or a single
-    // remaining budget slot admits both. The identity lock then serializes
-    // the read-modify-write on this member's row. Independent users take
-    // distinct budget keys and never contend; per-event capacity still
-    // serializes on the event key. The budget key carries a literal tag so
-    // it can never alias the untagged 2- and 3-element keys (whose first
-    // element is always a numeric guild snowflake); a hash collision only
-    // causes extra contention, never an incorrect transition.
     sqlx::query(
         "SELECT pg_advisory_xact_lock(hashtextextended(
             jsonb_build_array($1::text, $2::text)::text, 0))",
@@ -159,11 +146,6 @@ async fn upsert_rsvp_row(
     .bind(&record.user_id)
     .fetch_optional(&mut **tx)
     .await?;
-    // Per-user rate first (caller behavior), then the event admission cap.
-    // The window buckets on the write's own timestamp, not the database
-    // clock, so the bound is deterministic for a given audit trail. The range
-    // form keeps the `idx_announcements_audit_guild_time` prefix usable
-    // instead of scanning on a `date_trunc` expression.
     let recent: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM announcements_audit_log
          WHERE guild_id = $1 AND actor_id = $2 AND action = $3
@@ -454,9 +436,6 @@ async fn record_checkin_inner(
     .fetch_optional(&mut *tx)
     .await?;
     let fact_inserted = inserted.is_some();
-    // Only a landed fact earns its audit row, in the same transaction: a
-    // duplicate, suppression or lost race writes no audit row, and a failed
-    // audit insert rolls the fact back with it.
     let audit_inserted = match (fact_inserted, audit) {
         (true, Some(audit)) => insert_audit_row(&mut *tx, audit)
             .await
@@ -501,11 +480,6 @@ pub async fn compensate_rsvp_write(
     previous: Option<(RsvpStatus, &str)>,
 ) -> Result<(), RsvpStoreError> {
     let mut tx = pool.begin().await?;
-    // Serialize with same-identity writers and compensations. Writers take
-    // event -> budget -> identity; taking only the identity key here cannot
-    // deadlock (this path never waits for event/budget while holding it)
-    // and still blocks a same-identity rewrite from landing mid-cleanup.
-    // Tuple encoding matches the writer identity key exactly.
     sqlx::query(
         "SELECT pg_advisory_xact_lock(hashtextextended(
             jsonb_build_array($1::text, $2::text, $3::text)::text, 0))",
@@ -515,10 +489,6 @@ pub async fn compensate_rsvp_write(
     .bind(user_id)
     .execute(&mut *tx)
     .await?;
-    // This attempt's own audit row is the write-identity witness: its
-    // outcome/created_at names what the attempt wrote, and its insertion
-    // commit order decides which attempt is newer — timestamps never order
-    // attempts because mint order can differ from commit order.
     let owned: Option<(String, sqlx::types::time::OffsetDateTime)> =
         sqlx::query_as("SELECT outcome, created_at FROM announcements_audit_log WHERE id = $1")
             .bind(audit_id)
@@ -535,18 +505,11 @@ pub async fn compensate_rsvp_write(
     .await?;
     let owned_response = match (&owned, &current) {
         (Some((outcome, created)), Some((status, responded))) => {
-            // Values must still be this attempt's write, and no later
-            // same-identity attempt may exist — otherwise the row belongs
-            // to the newer attempt and survives this compensation.
             status == outcome
                 && responded == created
                 && !has_newer_rsvp_audit(&mut tx, guild_id, user_id, event_id, audit_id).await?
         }
-        // No audit row to witness ownership: keep the legacy
-        // responded_at-guarded cleanup so the exact-timestamp case still
-        // removes its row (the guard below no-ops on mismatch).
         (None, Some(_)) => true,
-        // No response row: nothing to clean, only the audit delete below.
         (_, None) => false,
     };
     if owned_response {
@@ -616,7 +579,6 @@ async fn has_newer_rsvp_audit(
     event_id: &str,
     audit_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    // SAFETY: only the fixed predicate fragment interpolates; values bind.
     let newer_after_owned =
         xid_committed_after("newer.xmin::text::bigint", "owned.xmin::text::bigint");
     let sql = format!(
@@ -762,8 +724,6 @@ mod tests {
             "agent_test",
             "test-container-only user"
         );
-        // No shared fixed-name fixtures: each invocation owns its schema,
-        // including concurrent invocations of the same test in other processes.
         static NEXT_SCHEMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -779,7 +739,6 @@ mod tests {
             .max_connections(1)
             .connect_with(options.clone())
             .await?;
-        // SAFETY: only the guarded identifier interpolates; values bind.
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
@@ -788,13 +747,9 @@ mod tests {
             .max_connections(3)
             .connect_with(options.options([("search_path", schema.as_str())]))
             .await?;
-        // Execute the entire migration, including multi-statement DDL.
         sqlx::raw_sql(include_str!("../../cutover/migrations/0160_rsvp.sql"))
             .execute(&pool)
             .await?;
-        // `record_checkin` gates on the opt-out suppression table (same
-        // shape as 0433, suppression only): the privacy migration itself is
-        // not applied here so this fixture stays on the RSVP slice.
         sqlx::raw_sql(
             "CREATE TABLE IF NOT EXISTS privacy_opt_outs (
                guild_id TEXT NOT NULL, member_id TEXT NOT NULL,
@@ -818,7 +773,6 @@ mod tests {
 
     async fn drop_schema(pool: &Pool<Postgres>, schema: &str) {
         assert!(is_test_schema_name(schema));
-        // SAFETY: guarded by `is_test_schema_name` (see `test_pool`).
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(pool)
             .await
@@ -1013,7 +967,6 @@ mod tests {
                 "2026-09-02T10:00:00.000Z",
             )
         };
-        // Recorded: one fact, one audit row.
         assert_eq!(
             record_checkin_with_audit(
                 &pool,
@@ -1024,8 +977,6 @@ mod tests {
             .expect("recorded"),
             (true, true)
         );
-        // Duplicate: neither a new fact nor a new audit row, even with a
-        // fresh audit id.
         assert_eq!(
             record_checkin_with_audit(
                 &pool,
@@ -1036,8 +987,6 @@ mod tests {
             .expect("duplicate"),
             (false, false)
         );
-        // Retried audit id: the new member's fact still records while the
-        // audit dedupes — the caller must handle that `false` explicitly.
         assert_eq!(
             record_checkin_with_audit(
                 &pool,
@@ -1056,8 +1005,6 @@ mod tests {
         .await
         .expect("counts");
         assert_eq!(counts, (2, 1));
-        // A failed audit insert rolls the fact back: dropping the audit
-        // table stands in for an unavailable audit write.
         sqlx::query("DROP TABLE announcements_audit_log")
             .execute(&pool)
             .await
@@ -1091,9 +1038,6 @@ mod tests {
             eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
             return;
         };
-        // The database clock defines "recent": formatting it through the
-        // store's own canonicalizer keeps the test rot-proof as wall time
-        // passes the fixed 2020 history below.
         let now: sqlx::types::time::OffsetDateTime = sqlx::query_scalar("SELECT now()")
             .fetch_one(&pool)
             .await
@@ -1104,7 +1048,6 @@ mod tests {
         write_audit(&pool, &RsvpAudit::for_rsvp("audit-old", &old))
             .await
             .expect("old audit");
-        // This slice's check-in audit rows purge with RSVP history.
         write_audit(
             &pool,
             &RsvpAudit::for_checkin(
@@ -1123,8 +1066,6 @@ mod tests {
         write_audit(&pool, &RsvpAudit::for_rsvp("audit-new", &fresh))
             .await
             .expect("recent audit");
-        // Another slice's audit evidence shares the log table: the purge
-        // must leave it alone even when it predates the cutoff.
         write_audit(
             &pool,
             &RsvpAudit {
@@ -1200,7 +1141,6 @@ mod tests {
         write_audit(&pool, &RsvpAudit::for_rsvp("audit-first", &first))
             .await
             .expect("audit");
-        // A newer rewrite lands before compensation runs.
         let second = rsvp(RsvpStatus::Interested, "u1", "2026-09-10T10:01:00.000Z");
         put_rsvp(&pool, &second).await.expect("second");
         compensate_rsvp_write(
@@ -1224,7 +1164,6 @@ mod tests {
             .await
             .expect("count");
         assert_eq!(audits, 0);
-        // The exact-timestamp case removes the row itself.
         compensate_rsvp_write(
             &pool,
             "1545644954272137297",
@@ -1289,13 +1228,11 @@ mod tests {
             eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
             return;
         };
-        // Later timestamp commits first ...
         let first = rsvp(RsvpStatus::Interested, "u1", "2026-09-10T10:00:00.500Z");
         put_rsvp(&pool, &first).await.expect("first");
         write_audit(&pool, &RsvpAudit::for_rsvp("audit-inversion-first", &first))
             .await
             .expect("audit");
-        // ... then the earlier timestamp commits second and owns the row.
         let second = rsvp(RsvpStatus::Going, "u1", "2026-09-10T10:00:00.000Z");
         let transition = put_rsvp(&pool, &second).await.expect("second");
         write_audit(

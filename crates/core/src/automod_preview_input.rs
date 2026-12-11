@@ -1,5 +1,5 @@
 //! Strict slash-option decode plus synthetic message build for
-//! `/automod-preview` (docs/automod-preview-spec.md §§3.1, 5; slice 3c).
+//! `/automod-preview`.
 //!
 //! Pure core: no I/O, no clock, no config read. The Discord handler maps
 //! twilight option values into [`PreviewOptionValue`] and calls

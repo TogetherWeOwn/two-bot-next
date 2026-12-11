@@ -22,8 +22,6 @@ async fn requested_spread(seed: u64, attempt: u32) -> Duration {
         poll!(wait.as_mut()).is_pending(),
         "spread completed before 500 ms"
     );
-    // Tokio rounds timers to millisecond ticks. Observe completion in 1 ms
-    // steps and allow at most 3 ms beyond the requested delay, not seconds.
     for _ in 0..504 {
         advance(Duration::from_millis(1)).await;
         if let Poll::Ready(requested) = poll!(wait.as_mut()) {

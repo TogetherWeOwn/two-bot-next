@@ -44,15 +44,6 @@
 use super::*;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
-// ---------------------------------------------------------------------------
-// Contract vocabulary. The paired build implements exactly these tokens; a
-// needed addition is an acceptance-author correction, not a silent drift.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Fixtures (disposable agent-testdb schemas + shared MockRest double).
-// ---------------------------------------------------------------------------
-
 static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
 struct TestDb {
@@ -120,32 +111,6 @@ impl TestDb {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Retire.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Abandon.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Successful claim and close. Reply text belongs to the sibling
-// member-truthfulness slice and is never pinned here.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Purge.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Warns keep `error_class` and gain `action`, `ticket_id`, `status`.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Unchanged-behavior pins. These pass before and after the build: the
-// observability slice must not move cooldown or reservation semantics.
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 #[ignore = "requires agent-testdb or CI service container"]
 async fn cooldown_decisions_are_unchanged() {
@@ -153,7 +118,6 @@ async fn cooldown_decisions_are_unchanged() {
     let store = TicketStore::new(db.pool.clone(), "100".into()).unwrap();
     let now = now_millis_for_test();
 
-    // An active reservation refuses a second open as existing, not cooldown.
     assert!(matches!(
         store
             .reserve("lc-cd-1", "lc-op-cd", now, COOLDOWN_SECONDS)
@@ -169,7 +133,6 @@ async fn cooldown_decisions_are_unchanged() {
         OpenResult::Refused(OpenDecision::Existing { .. })
     ));
 
-    // With no active row, a recent close still cools down, then frees.
     sqlx::query("UPDATE tickets SET status='closed' WHERE id='lc-cd-1'")
         .execute(&db.pool)
         .await
@@ -195,7 +158,3 @@ async fn cooldown_decisions_are_unchanged() {
     ));
     db.close().await;
 }
-
-// ---------------------------------------------------------------------------
-// Offline pins: docs table and vocabulary hygiene. No DB, no Discord.
-// ---------------------------------------------------------------------------

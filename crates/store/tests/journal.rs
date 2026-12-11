@@ -34,8 +34,6 @@ impl Fixture {
             "test containers only"
         );
         assert_eq!(options.get_username(), "agent_test", "test identity only");
-        // Threat-model F6: tests opt into `LocalOnly` explicitly rather than
-        // inheriting the process `TWO_DATABASE_TLS` value.
         let admin = two_bot_store::connect_pool_with_tls(
             &url,
             two_bot_core::database_tls::TlsPolicy::LocalOnly,
@@ -69,7 +67,6 @@ impl Fixture {
 
     async fn finish(self) {
         self.pool.close().await;
-        // Only schemas created by this fixture; never shared tables or roles.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             self.schema
@@ -119,8 +116,6 @@ fn delete(table: &str, row: &str) -> JournalEntry {
 #[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn journal_captures_insert_update_delete_and_returns_a_restorable_point() {
     let f = Fixture::new().await;
-    // No writer has journaled yet: no cursor and a zero restorable point —
-    // not proof of zero writes, so the procedure reconciles from baseline.
     assert_eq!(watermark_for(&f.pool, "members").await.unwrap(), None);
     assert_eq!(restorable_point(&f.pool).await.unwrap(), 0);
 
@@ -130,16 +125,12 @@ async fn journal_captures_insert_update_delete_and_returns_a_restorable_point() 
     let third = record(&f.pool, &delete("members", &row)).await.unwrap();
     assert!(first < second && second < third);
 
-    // The table cursor tracks the newest committed row; the global point is
-    // the newest journal id across all tables.
     assert_eq!(
         watermark_for(&f.pool, "members").await.unwrap(),
         Some(third)
     );
     assert_eq!(restorable_point(&f.pool).await.unwrap(), third);
 
-    // Replay reads every row after the baseline, in journal order, with the
-    // pre-images updates and deletes restore from.
     let replay = entries_since(&f.pool, "members", 0).await.unwrap();
     assert_eq!(replay.len(), 3);
     let ops: Vec<JournalOp> = replay.iter().map(|entry| entry.op).collect();
@@ -151,7 +142,6 @@ async fn journal_captures_insert_update_delete_and_returns_a_restorable_point() 
     assert!(replay[1].pre_image.is_some() && replay[2].pre_image.is_some());
     assert!(replay.windows(2).all(|pair| pair[0].id < pair[1].id));
 
-    // A later baseline excludes already-reconciled rows.
     let tail = entries_since(&f.pool, "members", second).await.unwrap();
     assert_eq!(tail.len(), 1);
     assert_eq!(tail[0].op, JournalOp::Delete);
@@ -166,8 +156,6 @@ async fn watermark_stays_monotonic_under_concurrent_stale_advances() {
     let committed = record(&f.pool, &insert("sticky_messages", &row))
         .await
         .unwrap();
-    // Concurrent writers race stale cursors against the committed id; every
-    // stale advance must be a no-op, never a rewind.
     let mut handles = Vec::new();
     for stale in 0..committed {
         let pool = f.pool.clone();
@@ -225,7 +213,6 @@ async fn validation_refuses_uncovered_and_imageless_writes_before_any_sql() {
         ..delete("members", "42:1")
     };
     assert!(record(&f.pool, &no_image).await.is_err());
-    // Rejected entries never opened a transaction: the journal is untouched.
     assert_eq!(f.journal_count().await, 0);
     assert_eq!(watermark_for(&f.pool, "members").await.unwrap(), None);
     f.finish().await;

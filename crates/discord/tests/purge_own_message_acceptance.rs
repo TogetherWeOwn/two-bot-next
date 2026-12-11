@@ -17,8 +17,6 @@ fn executor_for(mock: &MockRest) -> ActionExecutor {
 }
 
 async fn history_double(rows: Value, identity_status: u16) -> MockRest {
-    // Route-aware replies keep an omitted identity read from consuming the
-    // identity fixture as a bogus deletion response and obscuring the defect.
     MockRest::with_responder(move |request| {
         let path = request.path.split('?').next().expect("request path");
         if request.method == "GET" && path.ends_with("/channels/4444/messages") {

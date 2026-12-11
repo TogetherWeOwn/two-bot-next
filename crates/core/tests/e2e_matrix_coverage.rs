@@ -1,10 +1,9 @@
 //! Coverage pin for the staging E2E command-scope matrix.
 //!
-//! The matrix (`crates/core/src/e2e_matrix.rs`, rendered for humans in
-//! `docs/staging-e2e-command-matrix.md`) is the scope contract for the future
-//! live suite. These tests fail when a command ships without a matrix row:
-//! the matrix must equal the all-gates-on `publish_set`, each row's gate and
-//! permission bits must match the registry, and the doc must name every row.
+//! The matrix (`crates/core/src/e2e_matrix.rs`) is the scope contract for the
+//! future live suite. These tests fail when a command ships without a matrix
+//! row: the matrix must equal the all-gates-on `publish_set`, and each row's
+//! gate and permission bits must match the registry.
 //! No guild, no network, no database.
 
 use two_bot_core::e2e_matrix::e2e_command_matrix;

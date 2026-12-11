@@ -241,7 +241,6 @@ struct Session {
     /// What the ended card can restore, taken as the session stops.
     restore: Vec<Arc<Track>>,
     start_to_audio: Option<StartToAudio>,
-    // Zero means no play is waiting for its first successful send.
     pending_start_play: Arc<AtomicU64>,
 }
 
@@ -288,7 +287,6 @@ impl Session {
             position: self.queue.position().unwrap_or_default(),
             play: self.play,
             seeks: self.seeks,
-            // Only a member's own pause counts down; 24/7 and an empty room follow other rules.
             leaves_at: (self.paused && !self.room_hold && !self.stay_247).then(|| {
                 let idle_at = self.activity.duration_since(self.opened) + IDLE;
                 let started = self.started_at.duration_since(UNIX_EPOCH);
@@ -422,7 +420,6 @@ impl Session {
     }
 
     fn restore(&mut self, resume: Resume) -> Result<(), StatusCode> {
-        // The Worker retries a restore whose reply it lost.
         if self.restored {
             return Ok(());
         }
@@ -444,7 +441,6 @@ impl Session {
         if idle {
             self.paused = resume.paused;
             self.accept_current();
-            // Not a member's request: no start-to-audio sample and no second history row.
             self.start_to_audio = None;
             self.pending_start_play.store(0, Ordering::Relaxed);
             self.resumed_play = Some(self.play);
@@ -575,7 +571,6 @@ impl Session {
                 let requester = requester
                     .parse::<NonZeroU64>()
                     .map_err(|_| StatusCode::BAD_REQUEST)?;
-                // A signed command can reach the guild after it has replaced the player.
                 let invoked_at = Duration::from_millis(invoked_at_ms);
                 if self
                     .started_at
@@ -680,7 +675,6 @@ impl Session {
                 self.history = self.history.take().map(|_| Vec::new());
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
-            // The History button swaps between the queue and the songs played before.
             Action::History if playing && self.queue_page.is_some() => {
                 self.history = match (self.history.take(), history) {
                     (None, Some(songs)) if songs.len() <= MAX_HISTORY => Some(songs),
@@ -751,8 +745,6 @@ impl Session {
     }
 
     fn discard_frames(&mut self) {
-        // Closing the reader ends the play lease. Frame waits for cleanup
-        // before it can open another stream at the queue position.
         if let Some(job) = &mut self.job {
             job.frames = None;
         }
@@ -1143,7 +1135,6 @@ impl Shared {
             let Some(wake) = room.next_wake() else { return };
             tokio::select! {
                 () = tokio::time::sleep_until(start + Duration::from_millis(wake)) => action = room.tick(now()),
-                // Only the settings are read here; presence still follows the reconcile schedule.
                 () = self.room_now.notified() => {
                     if let Some(status) = check_room().await {
                         if self.apply_room_settings(&mut room, &status).is_err() {
@@ -1390,7 +1381,6 @@ async fn control(
         StatusCode::NO_CONTENT.into_response()
     };
     let after = session.autoplay_revision();
-    // A join changes no queue, yet radio must pick for the empty one.
     if after.is_some() && (after != before || joining) {
         shared.autoplay_ready.notify_one();
     }
@@ -1595,14 +1585,11 @@ pub async fn serve(
                 &mut stats,
                 false,
             ));
-            // A transport failure can end playback before the next frame callback.
             if let Some(reports) = &mut reports {
                 reports.finish(stats.sent_frames);
             }
             result
         });
-        // A replaced player, or one cut off from the Worker, leaves its queue for the next one.
-        // A session that ends by its own rules (stop, idle, empty room, disconnect) discards it.
         let interrupted = tokio::select! {
             result = &mut voice => {
                 tracing::info!(result = ?result.unwrap_or(Err(Failure::Gateway)), "music transport ended");
@@ -1634,8 +1621,6 @@ pub async fn serve(
                 let _ = task.await;
             }
         }
-        // Sent after leaving voice and flushing reports: the Worker then ends this lease,
-        // kills this process and starts the next player.
         saves
             .finish(&shared, if interrupted { "replaced" } else { "ended" })
             .await;

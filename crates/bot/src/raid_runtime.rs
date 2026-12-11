@@ -1,4 +1,4 @@
-//! Join-burst watch runtime (TOG-10430; decisions in `docs/raid-port.md`).
+//! Join-burst watch runtime (TOG-10430).
 //!
 //! The gateway pipeline hands every non-bot join to [`RaidRuntime`] after the
 //! funnel has recorded it, so an alert problem can never cost the join row it
@@ -230,7 +230,6 @@ impl StoreSettings {
         }
         let mut vars = self.deployment.clone();
         if let Some(cache) = &self.cache {
-            // A stored row wins; deletion hands the key back to deployment.
             vars.extend(
                 cache
                     .env_snapshot(Some(self.guild_id.as_str()))
@@ -314,7 +313,6 @@ impl RaidDelivery {
     }
 
     async fn announce(&self, alert: &RaidAlert, channel: Option<&str>) {
-        // Always log first. If the post fails the evidence still exists.
         error!(
             error_class = "raid_alert",
             guild_id = %alert.guild_id,
@@ -332,8 +330,6 @@ impl RaidDelivery {
             return;
         };
         let message = alert.staff_message();
-        // The shared executor always sends empty allowed mentions; refuse a
-        // proposal that asks for anything else rather than widen that boundary.
         if message.mentions != MentionPolicy::None {
             error!(
                 error_class = "raid_alert_refused",
@@ -514,10 +510,6 @@ pub(crate) fn join_on_shutdown(
     on_shutdown: impl FnOnce() + Send + 'static,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        // An aborted supervisor must not leave a detached worker behind.
-        // This binding keeps the abort handle (it must not be named like a
-        // discarded handle: the supervision acceptance suite scans these
-        // sources for one).
         let _abort_guard = AbortOnDrop(worker.abort_handle());
         let _ = shutdown.wait_for(|latched| *latched).await;
         on_shutdown();
@@ -563,11 +555,8 @@ impl<S: CheckedSettingsSource> RaidWorker<S> {
                 }
                 msg = self.joins.recv() => {
                     let Some(join) = msg else {
-                        // Unlatched sender-drop: every buffered item already
-                        // yielded above, so the legacy full drain exits here.
                         return;
                     };
-                    // An internal failure must never end the watch: log it and carry on.
                     if AssertUnwindSafe(self.handle(join))
                         .catch_unwind()
                         .await
@@ -585,7 +574,6 @@ impl<S: CheckedSettingsSource> RaidWorker<S> {
     }
 
     async fn handle(&mut self, join: JoinObservation) {
-        // The shard serves one configured guild; other guilds are not watched.
         if join.guild_id != self.guild_id {
             return;
         }

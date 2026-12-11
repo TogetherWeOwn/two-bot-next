@@ -1,7 +1,5 @@
 name: base-attestation
 
-# Metadata only. A status name alone is not a required-workflow binding.
-# Do not activate or bind this workflow until the independent gates are met.
 on:
   pull_request_target:
     types: [opened, edited, synchronize, reopened, ready_for_review]

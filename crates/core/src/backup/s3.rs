@@ -105,7 +105,6 @@ fn parse_endpoint(endpoint: &str) -> Result<ParsedEndpoint, S3ConfigError> {
     if endpoint.contains('\\') {
         return Err(S3ConfigError(ERR_AUTHORITY.to_owned()));
     }
-    // `https:///prefix` parses but has no authority at all: no destination.
     if authority_of(endpoint).is_empty() {
         return Err(S3ConfigError(ERR_HOST.to_owned()));
     }
@@ -119,25 +118,18 @@ fn parse_endpoint(endpoint: &str) -> Result<ParsedEndpoint, S3ConfigError> {
         }
         Err(_) => return Err(S3ConfigError(ERR_AUTHORITY.to_owned())),
     };
-    // A parse that succeeds without a host (e.g. `https:///prefix`) has no
-    // destination; signing it would put the bucket where the host belongs.
     let host = url
         .host()
         .ok_or_else(|| S3ConfigError(ERR_HOST.to_owned()))?;
     if url.host_str().unwrap_or("").is_empty() {
         return Err(S3ConfigError(ERR_HOST.to_owned()));
     }
-    // Userinfo in the authority would be signed as part of the host by a
-    // naive splitter (`http://localhost:9000@remote.invalid` reads as
-    // `localhost`), shipping the dump and its credential to the wrong host.
     if !url.username().is_empty() || url.password().is_some() {
         return Err(S3ConfigError(ERR_USERINFO.to_owned()));
     }
     if authority_of(endpoint).contains('@') {
         return Err(S3ConfigError(ERR_USERINFO.to_owned()));
     }
-    // Signing assumes an empty query; query/fragment text signed as pathname
-    // 403s at best and misroutes at worst.
     if url.query().is_some() {
         return Err(S3ConfigError(ERR_QUERY.to_owned()));
     }
@@ -166,7 +158,6 @@ fn parse_endpoint(endpoint: &str) -> Result<ParsedEndpoint, S3ConfigError> {
         Some(port) => format!("{host_part}:{port}"),
         None => host_part.clone(),
     };
-    // Strip one trailing-dot FQDN marker (`localhost.`) for the allowlist.
     let loopback_host = host_part
         .trim_start_matches('[')
         .trim_end_matches(']')
@@ -238,17 +229,7 @@ pub fn load_s3_target(env: &dyn Fn(&str) -> Option<String>) -> Result<S3Target, 
     }
 
     let endpoint = get_env(env, "TWO_BACKUP_S3_ENDPOINT").unwrap_or_default();
-    // Structural validation before signing: absent host, userinfo, query,
-    // fragment, invalid port and malformed brackets are refused here, so no
-    // invalid endpoint reaches the signing/transport seam.
     let parsed = parse_endpoint(&endpoint)?;
-    // http:// to anything but a local test server would ship the funnel log,
-    // and the credential signing it, in clear text across the internet.
-    // The host is compared exactly: a prefix match would accept
-    // `http://localhost.evil.com` (PR #11 review). Same rule as legacy
-    // `s3Config.ts` (`/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/`), plus
-    // `::1`, which `http::check_url` and the guild-config seams also treat
-    // as loopback.
     if parsed.scheme == "http" && !is_loopback_endpoint(&endpoint) {
         return Err(S3ConfigError(ERR_HTTP.to_owned()));
     }
@@ -432,10 +413,6 @@ pub fn sign_put(
     amz_date: &str,
     date_stamp: &str,
 ) -> SignedRequest {
-    // Structural gate at the signing seam: `load_s3_target` already refused
-    // invalid endpoints, but tests construct `S3Target` directly, so an
-    // invalid endpoint here is a programming error that must fail loudly
-    // rather than sign query/fragment/userinfo text as pathname.
     let parsed = parse_endpoint(target.endpoint.expose().trim_end_matches('/'))
         .expect("S3 endpoint was validated at configuration load");
     let host = parsed.host_header;
@@ -479,7 +456,7 @@ pub fn sign_put(
     let canonical_request = [
         "PUT",
         path.as_str(),
-        "", // no query string on a plain PUT
+        "",
         canonical_headers.as_str(),
         signed_header_list.as_str(),
         payload_hash.as_str(),
@@ -596,6 +573,21 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "S3 endpoint was validated at configuration load")]
+    fn sign_put_refuses_an_endpoint_that_skipped_validation() {
+        let mut unvalidated = target();
+        unvalidated.endpoint =
+            Secret::new("https://acct.r2.cloudflarestorage.com/?X-Amz-Credential=x#f".to_owned());
+        sign_put(
+            &unvalidated,
+            "two-bot/f.gz",
+            b"data",
+            "20260903T041700Z",
+            "20260903",
+        );
+    }
+
+    #[test]
     fn signing_key_matches_the_aws_worked_example() {
         // Key, date, region, service and expected hex are the ones in the
         // spec. If this line ever needs changing to make the suite pass, the
@@ -647,8 +639,6 @@ mod tests {
             .clone();
         assert!(auth.contains("Credential=AKIDEXAMPLE/20260903/auto/s3/aws4_request"));
         assert!(auth.contains("SignedHeaders=content-length;host;x-amz-content-sha256;x-amz-date"));
-        // Independent Python hashlib/hmac reconstruction of AWS's canonical
-        // request rules with this public fixture, path, body, date and region.
         assert!(auth.ends_with(
             "Signature=f9da93cb5b1845ff516a66c7ad796c368d68e9a4f33fead4163d2501988f40db"
         ));
@@ -656,8 +646,6 @@ mod tests {
 
     #[test]
     fn loopback_allowlist_compares_the_host_exactly() {
-        // A prefix match would accept `localhost.evil.com` and ship the dump
-        // plus its signing credential in clear text to an attacker.
         for ok in [
             "http://localhost:9000",
             "http://localhost/minio",
@@ -679,10 +667,6 @@ mod tests {
 
     #[test]
     fn sign_put_encodes_an_endpoint_prefix_once() {
-        // Regression: `parse_endpoint` kept `url.path()` (already
-        // percent-encoded) and `sign_put` encoded it again, so a space in
-        // the prefix signed `/my%2520prefix/...` while restore expected
-        // `/my%20prefix/...` — a write to the wrong place.
         for (endpoint, encoded_prefix) in [
             ("https://proxy.example.com/my prefix", "/my%20prefix"),
             ("https://proxy.example.com/café", "/caf%C3%A9"),
@@ -708,9 +692,6 @@ mod tests {
 
     #[test]
     fn config_refuses_structurally_invalid_endpoints_before_signing() {
-        // Structural refusal: absent host, userinfo, query, fragment, invalid
-        // port and malformed brackets must never reach the signing seam.
-        // Diagnostics name the variable, never the input (sentinel absence).
         let invalid = [
             "https://",
             "https:///s3-prefix",
@@ -764,7 +745,6 @@ mod tests {
             }
         }
 
-        // Valid origins, explicit ports and path prefixes still load.
         for endpoint in [
             "https://acct.r2.cloudflarestorage.com",
             "https://acct.r2.cloudflarestorage.com:8443",

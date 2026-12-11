@@ -144,7 +144,6 @@ def production_watch_window(value):
 
 
 def production_watch_observation(kind, report, window):
-    """Read the fixed fields projected from authorized execution-card rows."""
     rows = report.get("rows")
     checks = WATCH_OBSERVATIONS[kind]
     if (report.keys() != {"schema", "signal", "window", "rows"} or report["signal"] != kind
@@ -196,7 +195,7 @@ def gateway_observation(report):
 
 def gateway_summary_window(report):
     if report.keys() == {"verdict", "build_sha", "signals"}:
-        return None  # Legacy successful summaries carry no capture bounds.
+        return None
     fields = {"schema", "verdict", "build_sha", "window", "signals"}
     schema = report.get("schema")
     if schema == DENIAL_SUMMARY_SCHEMA:

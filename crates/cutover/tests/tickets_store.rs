@@ -44,7 +44,7 @@ impl TestDb {
             NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
         );
         sqlx::QueryBuilder::new("CREATE SCHEMA ")
-            .push(&schema) // Trusted identifier: only a fixed prefix and numeric pid/counter.
+            .push(&schema)
             .build()
             .execute(&admin)
             .await
@@ -79,7 +79,6 @@ impl TestDb {
 
     async fn close(self) {
         self.pool.close().await;
-        // This schema was created above with a process-local name in testdb.
         sqlx::QueryBuilder::new("DROP SCHEMA ")
             .push(&self.schema)
             .push(" CASCADE")
@@ -175,7 +174,6 @@ async fn restart_recovers_open_tickets_and_fences_stale_close_snapshot() {
             .unwrap(),
     );
     store.activate(&ticket.id, "channel").await.unwrap();
-    // A new handle has no in-memory tickets; it reattaches from persisted rows.
     let restarted = db.store("guild");
     let loaded = restarted.recoverable().await.unwrap();
     assert_eq!(loaded.len(), 1);
@@ -318,13 +316,10 @@ async fn unsaved_close_with_confirmed_absent_channel_completes_and_unblocks_open
         .await
         .unwrap();
     store.activate("ticket", "channel").await.unwrap();
-    // begin_close then a crash before capture: channel confirmed deleted
-    // (Discord code 10003), no transcript row exists.
     store.begin_close("ticket", 10).await.unwrap();
     let done = store.abandon_unsaved_close("ticket", 10, 20).await.unwrap();
     assert_eq!(done.status, TicketStatus::Closed);
     assert_eq!(done.closed_at, Some(20));
-    // The ticket leaves the active set: the opener is no longer blocked.
     assert!(store.recoverable().await.unwrap().is_empty());
     assert!(matches!(
         store
@@ -333,12 +328,10 @@ async fn unsaved_close_with_confirmed_absent_channel_completes_and_unblocks_open
             .unwrap(),
         OpenResult::Created(_)
     ));
-    // Fencing: a racing capture after the absent-channel completion fails.
     assert!(store
         .save_transcript("ticket", 10, 30, format_transcript(vec![]))
         .await
         .is_err());
-    // And a captured close can never take the absent-channel path.
     store
         .reserve("saved", "other", 0, COOLDOWN_SECONDS)
         .await
@@ -369,10 +362,7 @@ async fn purge_reconciles_captured_close_before_deleting_body() {
         .unwrap();
     store.activate("legacy", "channel").await.unwrap();
     store.begin_close("legacy", 10).await.unwrap();
-    // Legacy crash: transcript committed, state never advanced.
     sqlx::query("INSERT INTO ticket_transcripts (ticket_id, guild_id, channel_id, opener_id, content, message_count, created_at, purge_after) VALUES ('legacy', 'guild', 'channel', 'member', 'durable', 1, '1970-01-01T00:00:00.020Z', '1970-04-01T00:00:00.020Z')").execute(&db.pool).await.unwrap();
-    // Purge at the inclusive expiry reconciles the row atomically, so the
-    // captured close is never reopenable afterwards.
     sqlx::query("UPDATE ticket_transcripts SET purge_after = '1970-01-01T00:00:00.020Z' WHERE ticket_id = 'legacy'")
         .execute(&db.pool)
         .await
@@ -389,7 +379,6 @@ async fn purge_reconciles_captured_close_before_deleting_body() {
             channel_id: "channel".into()
         }
     );
-    // A reconciled close still recovers idempotently to the same state.
     let recovered = store.recover_saved_close("legacy", 10).await.unwrap();
     assert_eq!(recovered.status, TicketStatus::CleanupPending);
     assert_eq!(recovered.closed_at, Some(20));
@@ -405,7 +394,6 @@ async fn cooldown_orders_legacy_offsets_by_instant_not_text() {
         .reserve("offset", "member", 0, COOLDOWN_SECONDS)
         .await
         .unwrap();
-    // Legacy offset-bearing row: 12:00+02:00 is 10:00Z, older than 11:59Z.
     sqlx::query(
         "UPDATE tickets SET status = 'closed', created_at = '2026-09-30T12:00:00.000+02:00' WHERE id = 'offset'",
     )
@@ -416,8 +404,6 @@ async fn cooldown_orders_legacy_offsets_by_instant_not_text() {
         .execute(&db.pool)
         .await
         .unwrap();
-    // At 12:00Z the newest ticket is 60s old: the cooldown must refuse.
-    // 2026-09-30T12:00:00.000Z; the offset row is 10:00Z, the UTC row 11:59Z.
     assert!(matches!(
         store
             .reserve("next", "member", 1_790_769_600_000, COOLDOWN_SECONDS)
@@ -439,7 +425,6 @@ async fn full_legacy_upgrade_clamps_populated_expiry_without_extending_shorter_d
             .execute(&mut *tx)
             .await
             .unwrap();
-        // Replace only this test's fresh schema with the frozen legacy path.
         sqlx::raw_sql("DROP TABLE ticket_transcripts; DROP TABLE tickets;")
             .execute(&mut *tx)
             .await
@@ -460,17 +445,14 @@ async fn full_legacy_upgrade_clamps_populated_expiry_without_extending_shorter_d
         .execute(&mut *tx)
         .await
         .unwrap();
-        // A shorter deadline is intentional and must never be extended.
         sqlx::query("UPDATE ticket_transcripts SET purge_after = '2026-12-07T08:00:00.000Z' WHERE ticket_id = 'shorter'")
             .execute(&mut *tx).await.unwrap();
-        // Compare instants, not TEXT: this deadline is nine hours too late.
         sqlx::query("UPDATE ticket_transcripts SET purge_after = '2026-12-08T00:00:00.000+03:00' WHERE ticket_id = 'offset'")
             .execute(&mut *tx).await.unwrap();
         sqlx::raw_sql(include_str!("../migrations/0210_tickets.sql"))
             .execute(&mut *tx)
             .await
             .unwrap();
-        // Legacy's New York formatting yielded an earlier deadline; keep it.
         let legacy_expiry = if timezone == "America/New_York" {
             "2026-12-07T08:00:00.000Z"
         } else {

@@ -254,7 +254,6 @@ fn respond(state: &StdMutex<RankDiscord>, request: &RestRequest) -> ScriptedResp
                 return ScriptedResponse::json(200, state.roles_doc.clone());
             }
             if route == guild_members.as_str() {
-                // Frozen capture: a roster replay is never revalidation.
                 state.roster_calls += 1;
                 return ScriptedResponse::json(200, state.initial_roster.clone());
             }

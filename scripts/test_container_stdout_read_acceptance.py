@@ -1,27 +1,3 @@
-"""Acceptance matrix for the container-stdout evidence contract (offline only).
-
-These tests pin three properties of scripts/container_stdout_read.py through
-its CLI surface (`main` with an injected transport; no socket is ever opened):
-
-* identity-sensitive redaction cannot be bypassed by encoding a value as a
-  JSON integer instead of a string, while bounded numeric counters keep
-  their values;
-* every event instant is validated against the requested query window
-  (both boundaries inclusive, millisecond precision) before a packet is
-  printed;
-* the requested result-count limit is enforced as a validity check, never
-  by silently truncating or relabeling an over-limit response.
-
-Malformed timestamps, out-of-window events and over-limit responses must
-fail the whole read with the existing fixed vocabulary and print no partial
-JSON. Valid responses keep the current oldest-first ordering, empty-result
-meaning and conservative `possibly_truncated` signal (true at exactly the
-requested limit).
-
-This file is the contract: satisfy it by changing the reader, its docs and
-its CI wiring, not by editing these tests.
-"""
-
 import copy
 from datetime import datetime, timedelta, timezone
 import fnmatch
@@ -51,7 +27,7 @@ WINDOW_END = datetime(2026, 10, 11, 12, 20, 0, tzinfo=timezone.utc)
 WINDOW_START = WINDOW_END - timedelta(minutes=5)
 MID = datetime(2026, 10, 11, 12, 18, 0, tzinfo=timezone.utc)
 
-SNOWFLAKE_INT = 987654321098765432  # 18 digits: Discord-snowflake shaped
+SNOWFLAKE_INT = 987654321098765432
 SNOWFLAKE_TEXT = str(SNOWFLAKE_INT)
 CANONICAL_RUN_ID = "1791721100000000000-1"
 # Assembled at run time so no scanner mistakes the sentinel for a real id.
@@ -79,7 +55,6 @@ def answer_with(events):
 
 class AcceptanceBase(unittest.TestCase):
     def setUp(self):
-        # The matrix is fully offline: any real connection attempt is a bug.
         refused = AssertionError("network access is disabled in this suite")
         for patcher in (mock.patch.object(socket.socket, "connect", side_effect=refused),
                         mock.patch.object(socket, "create_connection", side_effect=refused)):
@@ -128,7 +103,6 @@ class WindowAcceptance(AcceptanceBase):
             make_event(MID, marker),
             make_event(WINDOW_START - timedelta(seconds=1), "stale"),
         ]
-        # No partial success: even the in-window event's text stays unpublished.
         self.assert_failed_closed(events, hidden=(marker, "stale"))
 
 class LimitAcceptance(AcceptanceBase):

@@ -54,8 +54,6 @@ impl FakePg {
                         return;
                     };
                     connects.fetch_add(1, Ordering::Relaxed);
-                    // Never answer: a fenced path must never get this far,
-                    // and an unfenced one fails fast on shutdown.
                     drop(socket);
                 }
             }

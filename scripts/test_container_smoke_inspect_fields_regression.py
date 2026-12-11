@@ -1,32 +1,4 @@
 #!/usr/bin/env python3
-"""Regression tests: malformed inspect fields FAIL cleanly; guards stay pinned.
-
-Owned by the smoke-honesty change; supplements the protected
-``test_container_smoke_fail_paths_acceptance.py`` file without editing it.
-
-Contract under test (``scripts/container-smoke.py``):
-
-* A ``State`` object missing ``Running``/``OOMKilled``, or an image
-  inspect entry missing ``Id``/``Size``, becomes a ``RuntimeError``
-  naming the check via ``smoke()``. Never a raw ``KeyError``
-  traceback, never echoed Docker bodies.
-* Image metadata types are validated, not just presence: a missing
-  or non-object ``Config``, a present-but-non-object
-  ``Healthcheck``, and a non-string ``Id`` each become a
-  ``RuntimeError`` naming the field. Never ``KeyError``/
-  ``AttributeError``/``TypeError`` tracebacks.
-* Every new inspect guard is pinned by a fixture that turns red when
-  the guard is reverted: a non-object entry (``[123]``), non-list
-  inspect output, non-list/non-object image output, a ``State``
-  without ``Pid``, a ``Health`` without ``Status``, and a shutdown
-  ``State`` that keeps ``OOMKilled`` but omits ``Running``.
-
-Docker and HTTP are fully mocked through the ``DockerFixture`` in
-``scripts/test_container_smoke.py``: no daemon, no containers, no
-network, no real sleep.
-
-Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_container_smoke_inspect_fields_regression.py' -v
-"""
 
 import contextlib
 import importlib.util
@@ -90,13 +62,6 @@ def image_entry_with_id(image_id):
                                    "Healthcheck": {"Test": ["CMD", smoke.BINARY, "--healthcheck"]}}}])
 
 class InspectFixture(DockerFixture):
-    """DockerFixture with scripted raw inspect stdout.
-
-    ``image_inspect`` replaces ``docker image inspect`` stdout;
-    ``inspect_script`` is a list of stdout strings served in order to
-    successive ``docker inspect`` calls (the last entry repeats).
-    ``None`` keeps the default healthy output for that probe.
-    """
 
     def __init__(self, image_inspect=None, inspect_script=None):
         super().__init__()
@@ -117,7 +82,6 @@ class InspectFixture(DockerFixture):
 
 class InspectFieldsRegressionTests(unittest.TestCase):
     def setUp(self):
-        # Any real subprocess is a test failure: docker is always stubbed.
         guard = patch.object(
             smoke.subprocess, "run",
             side_effect=AssertionError("real subprocess in an offline test"))
@@ -137,7 +101,6 @@ class InspectFieldsRegressionTests(unittest.TestCase):
         return (200, {"status": "ok"})
 
     def run_smoke(self, fixture, http=None):
-        """Run the smoke and capture (exception, stdout, stderr)."""
         error = None
         http = http or self.healthy_http
         with patch.object(smoke, "docker", fixture), patch.object(
@@ -166,16 +129,10 @@ class InspectFieldsRegressionTests(unittest.TestCase):
             self.assertIn(token, str(error),
                           f"failure does not name {token!r} in case {label}")
 
-    # --- missing State fields -------------------------------------------
-
-    # --- missing image fields --------------------------------------------
-
     def test_image_entry_missing_size_fails_cleanly(self):
         fixture = InspectFixture(image_inspect=image_entry_without("Size"))
         error, out, err = self.run_smoke(fixture)
         self.assert_clean_fail(error, out, err, ["Size"], "no-size")
-
-    # --- guard pins: shapes the guards already handle ---------------------
 
 if __name__ == "__main__":
     unittest.main()

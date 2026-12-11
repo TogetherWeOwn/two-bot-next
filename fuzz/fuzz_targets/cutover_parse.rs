@@ -62,10 +62,6 @@ fn message(
 }
 
 fuzz_target!(|data: &[u8]| {
-    // Input-independent base cases: known-good Logger/Wick/member/leave rows
-    // still parse, placeholders and id-less rows still refuse. Any parser
-    // behavior change must update this target on its own card; silent drift
-    // fails the fuzzer instead.
     let empty = MessageView {
         id: MESSAGE_ID.to_owned(),
         timestamp: TIMESTAMP.to_owned(),
@@ -123,8 +119,6 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(record.kind, MemberLogKind::Join);
     assert_eq!(record.occurred_at, TIMESTAMP);
 
-    // A whitespace-only title is a titled embed the parsers do not recognise:
-    // the channel hint mints nothing from it.
     let blank = message(
         Some("   "),
         Some("<@11111111111111111> hi"),
@@ -157,8 +151,6 @@ fuzz_target!(|data: &[u8]| {
         "placeholder names are truncated rows, not churn"
     );
 
-    // Discord message fields arrive as UTF-8 text. Invalid UTF-8 is discarded,
-    // matching the other `&str` harnesses.
     let Ok(raw) = std::str::from_utf8(data) else {
         return;
     };
@@ -186,9 +178,6 @@ fuzz_target!(|data: &[u8]| {
     );
     let channel_name = field(CHANNEL_IDX);
 
-    // The channel-name mapping drives one member-log call; a cycled explicit
-    // hint drives a second, so the no-context, join-context and leave-context
-    // paths all stay reachable even when the fuzzed name maps to nothing.
     let derived_hint = member_log_kind_for_channel(channel_name);
     let cycled_hint = match data.len() % 3 {
         0 => None,
@@ -196,8 +185,6 @@ fuzz_target!(|data: &[u8]| {
         _ => Some(MemberLogKind::Leave),
     };
 
-    // No database, Discord client, network or secret is touched below; only
-    // these pure string parsers run.
     let voice = parse_voice_message(&msg);
     if let Some(record) = &voice {
         assert!(

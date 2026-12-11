@@ -14,7 +14,6 @@ fn parse_role_spec_refuses_exact_reserved_key() {
         parse_role_spec("__leave__:Leave:1"),
         Err(RoleSpecError::ReservedKey("__leave__".to_owned()))
     );
-    // Reserved key refuses wherever it appears in the spec.
     assert_eq!(
         parse_role_spec("tank:Tank:1,__leave__:Leave:1"),
         Err(RoleSpecError::ReservedKey("__leave__".to_owned()))
@@ -25,8 +24,6 @@ fn parse_role_spec_refuses_exact_reserved_key() {
 fn reserved_refusal_message_names_the_reservation() {
     let err = parse_role_spec("__leave__:Leave:1").expect_err("must refuse");
     let message = err.to_string();
-    // The key renders inert (inspect-escaped): the sentinel's underscores
-    // carry backslashes, so pin the escaped bytes, not the raw sentinel.
     assert!(
         message.contains("\\_\\_leave\\_\\_"),
         "message must name the key: {message}"

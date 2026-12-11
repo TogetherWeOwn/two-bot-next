@@ -1,12 +1,3 @@
-// Test-only SQLx boundary for sweep_budget_acceptance.rs. This is compiled
-// beside the production sweep body plus the Builder's budgeted pass, not a
-// second sweep implementation. Unsupported queries panic instead of silently
-// manufacturing a successful row.
-//
-// Builder contract (see sweep_budget_acceptance.rs): the budgeted pass keeps
-// every SQL statement below byte-identical (matched after case/whitespace
-// normalisation) and adds no new external-crate imports. If either must
-// change, renegotiate on the card — never edit this file to loosen it.
 extern crate self as sqlx;
 
 use std::any::Any;
@@ -15,7 +6,6 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 
-// Shadow only Vec in the subject module. All operations forward to std Vec.
 #[derive(Debug)]
 pub struct SubjectVec<T>(Vec<T>);
 impl<T> SubjectVec<T> {
@@ -200,8 +190,6 @@ impl<DB, O: 'static> Query<DB, O> {
         self
     }
     fn read_plan(&self) -> ReadPlan {
-        // The paged select keeps its exact shape: unknown predicates, wrong
-        // placeholders, OFFSET and partial/reversed ordering all fail closed.
         assert!(
             self.sql.contains(PRIVACY_EXCLUSION),
             "suppression exclusion left the sweep select: {}",
@@ -365,8 +353,6 @@ mod privacy {
     }
 }
 
-// Every fake future is ready. A Pending future is an unsupported fixture, not
-// permission to open an executor, socket or timer.
 fn run<F: std::future::Future>(future: F) -> F::Output {
     struct Ready;
     impl std::task::Wake for Ready {
@@ -382,7 +368,7 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 const NOW: &str = "2026-09-07T00:00:00.000Z";
 const DAYS: u64 = 14;
 fn seeded(count: usize) -> Pool<Postgres> {
-    let seen = Date(1_782_864_000_000); // 2026-07-01 UTC, independently fixed.
+    let seen = Date(1_782_864_000_000);
     let members = (0..count)
         .map(|i| Member {
             guild: format!("fixture-guild-{}", i % 2),

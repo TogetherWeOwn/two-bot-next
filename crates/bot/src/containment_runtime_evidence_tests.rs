@@ -303,10 +303,6 @@ async fn containment_runtime_evidence_duplicate_conflicting_role_refuses() {
     .await;
 }
 
-// ---------------------------------------------------------------------------
-// Controls: complete evidence keeps today's outcomes.
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_runtime_evidence_complete_safe_only_snapshot_is_contained() {

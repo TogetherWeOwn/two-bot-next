@@ -1,6 +1,5 @@
 //! Pure lockdown-preview planner: snapshot validation, the single-role
-//! projection and the stale-check digest for `/lockdown-preview`
-//! (`docs/lockdown-preview-spec.md` sections 4-5, option B).
+//! projection and the stale-check digest for `/lockdown-preview`.
 //!
 //! This module is framework-free and performs no I/O. The Discord reads that
 //! build a [`PreviewSnapshot`], the ephemeral render, and the confirm path
@@ -238,7 +237,6 @@ pub fn plan_preview(snapshot: &PreviewSnapshot) -> Result<PreviewPlan, PreviewEr
         deny: prior_deny.to_string(),
     });
     let lockdown = plan_lockdown(current.as_ref())?;
-    // plan_lockdown only emits masks it formatted from parsed u64s.
     let planned_allow = lockdown.write.allow.parse::<u64>().map_err(|_| MaskError)?;
     let planned_deny = lockdown.write.deny.parse::<u64>().map_err(|_| MaskError)?;
     let armed = (planned_allow, planned_deny) != (prior_allow, prior_deny);

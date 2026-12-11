@@ -58,10 +58,6 @@ const STORE_FAILURE_REPLY: &str = "Schedule command failed; try again.";
 /// `command_runtime.rs` keeps registration-line edits.
 const NO_CHANNEL_REPLY: &str = "This command only works in a channel.";
 
-// Schedule tests live in `command_runtime_tests.rs` alongside the feed
-// slice's: they reuse its MockRest double, interaction builders and
-// agent-testdb fixture, which cannot be imported from a submodule here.
-
 /// `/schedule`: validate → upsert → audit → ephemeral confirmation.
 /// Validation failures still audit (`rejected`): the id is minted before
 /// validation, exactly like legacy, so the trail names the attempted row.
@@ -102,11 +98,6 @@ pub(crate) async fn schedule_create(
         }
     };
 
-    // The relative validator owns the unchanged body/mention and interval
-    // checks. An already validated absolute one-shot supplies its minimum
-    // delay only to select that branch; its due instant never uses the delay.
-    // Pure: a preview resolves the same result without minting an attempt id
-    // or auditing, while create keeps its id-first rejection trail below.
     let validated_result = validate_schedule(&ScheduleInput {
         body: body.as_deref().unwrap_or_default(),
         in_minutes: absolute_due.map(|_| IN_MINUTES_MIN).or(in_minutes),
@@ -159,9 +150,6 @@ pub(crate) async fn schedule_create(
         }
     };
 
-    // The id is fresh, so this read is almost always empty — but like legacy
-    // it decides the create/update audit action, the confirm verb, and the
-    // creator passthrough on a replace.
     let existing = match get_scheduled(pool, guild_id, &id).await {
         Ok(existing) => existing,
         Err(err) => {
@@ -185,8 +173,6 @@ pub(crate) async fn schedule_create(
     let is_absolute = absolute_due.is_some();
     let next_run_at =
         format_iso_ms(absolute_due.unwrap_or_else(|| next_run_at_ms(now, validated.delay_minutes)));
-    // Whole minutes by construction (`every-minutes * 60`), so this inverts
-    // exactly; the confirm helper renders the recurring shape from it.
     let every_m = validated.interval_seconds.map(|s| s / 60);
     let write = ScheduledWrite {
         id: id.clone(),
@@ -233,7 +219,6 @@ pub(crate) async fn schedule_create(
             .await;
         }
         Ok(false) => {
-            // The id belongs to another guild (legacy guild-scoped no-match).
             audit(
                 pool,
                 guild_id,
@@ -253,10 +238,6 @@ pub(crate) async fn schedule_create(
             .await;
         }
         Err(QuotaWriteError::Capacity(quota)) => {
-            // Quota refusal audits exactly like a validation rejection: one
-            // `scheduled.create`/`rejected` row with reason `quota`, naming
-            // the fresh attempt id. Every refusal audits its own row
-            // (1 refusal = 1 audit); nothing here dedupes or suppresses.
             audit(
                 pool,
                 guild_id,
@@ -329,8 +310,6 @@ pub(crate) async fn schedule_remove(
         .await;
         return;
     }
-    // Actor and timestamp sit above resolution so the resolve-failure
-    // refusal audits with the same actor and clock as every other refusal.
     let actor = actor_id(interaction);
     let now_iso = format_iso_ms(now_millis());
     let resolved = match resolve_scheduled_id_store(pool, guild_id, &prefix).await {
@@ -357,13 +336,6 @@ pub(crate) async fn schedule_remove(
         finish(executor, interaction, no_unique_match_text(&prefix)).await;
         return;
     };
-    // The receipt names the destination channel so staff can inspect it for
-    // a delivery that was already admitted; capture it from the resolved row
-    // before the delete, the way create reads its attempted row first. The
-    // channel is receipt guidance only, so a failed read is logged and the
-    // delete proceeds with generic destination guidance instead of gaining
-    // a new refusal or audit outcome. A row that vanishes here simply falls
-    // through to the delete's own `absent` outcome below.
     let channel_id = match get_scheduled(pool, guild_id, &id).await {
         Ok(row) => row.map(|row| row.channel_id),
         Err(err) => {
@@ -392,7 +364,6 @@ pub(crate) async fn schedule_remove(
             .await;
         }
         Ok(false) => {
-            // Resolved but already gone (raced delete): legacy's `absent`.
             audit(
                 pool,
                 guild_id,
@@ -432,9 +403,8 @@ pub(crate) async fn schedule_remove(
 /// silent. Rows are ordered by (`next_run_at`, `id`). Over-cap guilds page
 /// past the first window: `page` past the first window's packed pages reads
 /// one bounded hidden window (`LIMIT/OFFSET`, still 25 rows) so ids through
-/// the first 50 rows stay discoverable without reopening an unbounded read
-/// (see `docs/schedule-queue-order.md`). A failed
-/// hidden-window or overflow-count read fails closed with
+/// the first 50 rows stay discoverable without reopening an unbounded read. A
+/// failed hidden-window or overflow-count read fails closed with
 /// `STORE_FAILURE_REPLY` instead of reporting a possibly-false out-of-range
 /// page. A failed first, hidden-window, or overflow-count read audits one
 /// `scheduled.list` / `rejected` row like the other store-failure refusals;
@@ -479,11 +449,6 @@ pub(crate) async fn schedule_list(
                     )
                 })
                 .collect();
-            // The first read is capped at SCHEDULE_LIST_CAP earliest rows.
-            // A full read may hide more: count once and name the cut rows
-            // so no id is silently dropped; a failed count still marks the
-            // cut without a number. Under-cap guilds skip the second query
-            // and render exactly as before.
             if rows.len() as i64 == SCHEDULE_LIST_CAP {
                 let mut count_failure_class: Option<&str> = None;
                 let total_opt = match count_scheduled(pool, guild_id).await {
@@ -500,12 +465,6 @@ pub(crate) async fn schedule_list(
                 {
                     lines.push(overflow);
                 }
-                // Known overflow: pages past the first window's packed pages
-                // read one bounded hidden window, so rows through the first
-                // 50 stay reachable. Page 1 never pays for the extra query.
-                // The first window's last page names the next page, and the
-                // hidden window carries continuing global page numbers, so
-                // no footer reads as the end of the list.
                 if matches!(total_opt, Some(total) if total > SCHEDULE_LIST_CAP) {
                     let total = total_opt.expect("guarded by the known-overflow match above");
                     let first_pages = schedule_list_first_pages(&lines, true);
@@ -574,17 +533,11 @@ pub(crate) async fn schedule_list(
                                 return;
                             }
                             Err(err) => {
-                                // Fail closed: the hidden rows may exist, so a
-                                // failed window read must not report them as
-                                // out of range. Mirrors the list-read failure
-                                // path below, including its audit row.
                                 two_bot_core::interaction_scope::record_failure("schedule_store");
                                 tracing::warn!(
                                     reason = db_class(&err),
                                     "schedule list hidden window failed"
                                 );
-                                // A failed list names no schedule id, so the
-                                // audit carries an empty target.
                                 let actor = actor_id(interaction);
                                 let now_iso = format_iso_ms(now_millis());
                                 audit(
@@ -612,17 +565,8 @@ pub(crate) async fn schedule_list(
                     return;
                 }
                 if total_opt.is_none() {
-                    // The overflow count failed, so the true page total is
-                    // unknown: a page past the packed first window may or may
-                    // not exist. Fail closed instead of reporting a
-                    // possibly-false out-of-range. Mirrors the list-read
-                    // failure path below, including its audit row; the count
-                    // failure already warned above, so the audit reuses its
-                    // captured error-class token as reason.
                     let first_total = schedule_list_pages(&lines).len() as i64;
                     if page > first_total {
-                        // A failed list names no schedule id, so the audit
-                        // carries an empty target.
                         let actor = actor_id(interaction);
                         let now_iso = format_iso_ms(now_millis());
                         audit(
@@ -647,8 +591,6 @@ pub(crate) async fn schedule_list(
         Err(err) => {
             two_bot_core::interaction_scope::record_failure("schedule_store");
             tracing::warn!(reason = db_class(&err), "schedule list failed");
-            // A failed list names no schedule id, so the audit carries an
-            // empty target; the success path still audits nothing.
             let actor = actor_id(interaction);
             let now_iso = format_iso_ms(now_millis());
             audit(

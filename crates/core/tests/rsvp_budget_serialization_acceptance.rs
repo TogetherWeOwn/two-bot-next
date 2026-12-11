@@ -194,7 +194,6 @@ async fn mixed_matrix_completes_and_refusals_precede_capacity() {
     let Some(db) = fixture().await else {
         return;
     };
-    // Four users by two events, all budgets fresh: every order must complete.
     let at = "2026-09-10T10:00:30.000Z".to_owned();
     let mut tasks = Vec::new();
     for (n, user) in ["matrix-u-1", "matrix-u-2", "matrix-u-3", "matrix-u-4"]
@@ -220,8 +219,6 @@ async fn mixed_matrix_completes_and_refusals_precede_capacity() {
         assert!(outcome.is_ok(), "fresh-budget matrix write is admitted");
     }
 
-    // A fully-spent user is refused before any row write, and the refusal
-    // consumes no event capacity: a different user lands on that event.
     for i in 0..MAX_RSVP_WRITES_PER_USER_PER_MINUTE {
         let at = format!("2026-09-10T11:00:{i:02}.000Z");
         let seed = record(EVENT_FRESH, "spent-user", RsvpStatus::Going, &at);

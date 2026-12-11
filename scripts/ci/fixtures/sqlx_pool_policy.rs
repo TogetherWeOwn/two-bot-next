@@ -1,5 +1,3 @@
-//! Compile-only input for the check lane. The functions are never executed.
-
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use sqlx::{ConnectOptions, Connection, PgPool as Alias, Pool, Postgres};
 use two_bot_core::database_tls::TlsPolicy;

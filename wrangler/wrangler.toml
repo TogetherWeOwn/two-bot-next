@@ -1,18 +1,7 @@
 # two-bot-next deploy skeleton (S1): one always-on Container behind a
 # Worker + Durable Object wrapper (ADR 0001: `lite` target, DO-alarm keepalive).
-#
 # Secrets (DISCORD_TOKEN, DATABASE_URL) are set as Worker secrets and passed
-# into the container as env vars — never baked into the image. Stamp each
-# secret-change version with the serving SHA so it keeps its rollback receipt
-# (docs/production-deploy.md); a plain `wrangler secret put` publishes an
-# unstamped version that manual rollback refuses. Precheck first: `versions
-# secret put` builds on the newest-created version, not the serving one —
-# confirm the last `wrangler versions list` block (oldest first) equals
-# `wrangler deployments status` serving, else redeploy the intended SHA
-# through the workflow first:
-#   wrangler versions secret put --env <env> DISCORD_TOKEN --message <sha>
-#   wrangler versions secret put --env <env> DATABASE_URL --message <sha>
-#   wrangler versions deploy --env <env>
+# into the container as env vars — never baked into the image.
 
 name = "two-bot-next"
 main = "src/index.ts"
@@ -23,27 +12,14 @@ compatibility_date = "2026-09-29"
 # through `env`, as they were before nodejs_compat. Inherited by every [env.*].
 compatibility_flags = ["nodejs_compat", "nodejs_compat_do_not_populate_process_env"]
 
-# workers.dev break-glass (TOG-22861): bare deploys never serve the public
-# suffix. [env.staging] and [env.production] both re-enable it as the
-# Access-independent break-glass origin for the read-only ops dashboard until
-# a custom domain and Access app exist; flipping either to false moves that
-# env to the custom domain in a separate change.
 workers_dev = false
 
-# Identity is supplied by Cloudflare, not a hand-edited env flag. Ownership
-# must be explicitly transferred after each new version is deployed.
 [version_metadata]
 binding = "CF_VERSION_METADATA"
 
-# Default-environment bindings. Named environments do NOT inherit these —
-# every [env.*] below repeats the full Container/DO wiring explicitly.
-# Verified against wrangler 4.152.0 (`deploy --dry-run --env <name>` warns on
-# any omission); enforced in CI by scripts/check-env-bindings.py, which also
-# requires both [env.staging] and [env.production] to be declared.
 [[containers]]
 class_name = "TwoBotContainer"
 image = "../Dockerfile"
-# ADR 0001: target `lite`; escalate to `basic` only if measured RSS > ~200 MiB.
 instance_type = "lite"
 max_instances = 1
 
@@ -62,17 +38,13 @@ type = "durable-object"
 storage = "sqlite"
 
 [vars]
-# B3 (TOG-9696): go.two.gg redirect source. The optional Hyperdrive binding
+# The optional Hyperdrive binding
 # `REDIRECT_DB` (TOG-12194) is created by the Operator, not declared here yet;
 # without it REDIRECT_MAPPINGS_JSON carries a snapshot of the invite_campaigns
 # rows (same shape, see redirect-store.ts) and clicks are dropped.
-# REDIRECT_FALLBACK_CODE is the invite code for `/` and DB outages.
 REDIRECT_FALLBACK_CODE = ""
 REDIRECT_MAPPINGS_JSON = "[]"
-# Worker-only paging switch: a channel ID alone never sends.
-# Vars are non-inheritable, so every environment explicitly defaults to off.
 OPS_ALERT_FORWARDING = "off"
-# Container HTTP port (must match the Rust LISTEN_ADDR port).
 BOT_PORT = "8080"
 # Keepalive tick: the DO schedule() below re-arms itself this often; each
 # tick renews the activity timeout so the gateway WebSocket (outbound-only,
@@ -82,24 +54,8 @@ KEEPALIVE_SECONDS = "60"
 # Named environments repeat the full Container/DO/vars wiring: Wrangler
 # bindings are non-inheritable, so an [env.*] with only `vars` deploys a
 # Worker whose env.TWO_BOT is undefined (staging HTTP 1101, TOG-9907).
-# Staging is the labeled-PR preview (deploy-preview.yml). Every merge to main
-# deploys production (deploy-production.yml, docs/production-deploy.md).
-# Secrets per environment (never here). Stage each secret on a new version
-# stamped with the serving SHA, then deploy that version, so every serving
-# version keeps its provenance receipt (docs/production-deploy.md). Precheck
-# first: `versions secret put` builds on the newest-created version, not the
-# serving one — confirm the last `wrangler versions list --env <env>` block
-# (oldest first) equals `wrangler deployments status --env <env>` serving,
-# else redeploy the intended
-# SHA through the workflow first:
-#   wrangler versions secret put --env staging DISCORD_TOKEN --message <sha>      # staging bot token
-#   wrangler versions secret put --env staging GUILD_ID --message <sha>           # TWO Staging guild
-#   wrangler versions secret put --env production DISCORD_TOKEN --message <sha>   # B4 only
-#   wrangler versions deploy --env <staging|production>
-# A plain `wrangler secret put` publishes an unstamped version that can never
-# form a receipt, so manual rollback to it refuses.
+# Staging is the labeled-PR preview (deploy-preview.yml).
 [env.staging]
-# Staging break-glass origin for the read-only ops dashboard (TOG-22861).
 workers_dev = true
 
 [env.staging.version_metadata]
@@ -108,7 +64,6 @@ binding = "CF_VERSION_METADATA"
 [[env.staging.containers]]
 class_name = "TwoBotContainer"
 image = "../Dockerfile"
-# ADR 0001: target `lite`; escalate to `basic` only if measured RSS > ~200 MiB.
 instance_type = "lite"
 max_instances = 1
 
@@ -130,82 +85,34 @@ service = "two-music-staging"
 entrypoint = "MusicControl"
 
 [env.staging.vars]
-# Staging music also requires the matching MUSIC_CONTROL_HMAC Worker secret.
 TWO_MUSIC_ENABLED = "1"
-# B3 (TOG-9696) redirect snapshot: same empty placeholder as top level until
-# S1 lands the shared DB (vars are not inherited, so this must be repeated).
 REDIRECT_FALLBACK_CODE = ""
 REDIRECT_MAPPINGS_JSON = "[]"
-# Worker-only paging switch: a channel ID alone never sends.
-# Vars are non-inheritable, so every environment explicitly defaults to off.
 OPS_ALERT_FORWARDING = "off"
-# Container HTTP port (must match the Rust LISTEN_ADDR port).
 BOT_PORT = "8080"
-# Keepalive renews activity only inside the original finite-use window.
-# First activation is roll-forward only; see docs/staging-rollout-gate.md.
 STAGING_RUNTIME_POLICY = "bounded"
 KEEPALIVE_SECONDS = "60"
 TWO_GUILD_NAME = "TWO Staging"
-# Deployment-environment marker for the staging rollback-drill fence
-# (docs/staging-rollout-gate.md): forwarded into the container via
-# FORWARDED_FLAGS so the Rust readiness fence can refuse the gateway
-# failure injection outside staging. Exactly "staging", staging vars only:
-# never top-level and never production (check-env-bindings.py). The
-# injection switch itself is never a committed var anywhere; only the
-# generated per-deploy staging config from a manual dispatch carries it.
 TWO_DEPLOY_ENV = "staging"
-# The dedicated staging credential can rehearse the scoped Web Jobs receiver.
-# Without TWO_INTERNAL_WEB_JOBS_SECRET the general staging gates apply.
 INTERNAL_ACTIONS_WEB_JOBS_KEY_ID = "web-jobs-staging-v1"
-# General action ingress is staging-only and also requires TWO_INTERNAL_ACTIONS=1.
-# See docs/internal-actions-receiver.md for both activation paths.
 INTERNAL_ACTIONS_INGRESS = "1"
-# TOG-23364: staging-only, default-dark Worker ingress for POST /hooks/twitch
-# (Twitch EventSub deliveries; the container receiver lands in the follow-up
-# slice). The route stays dark until the Operator also sets the Worker secret
-# TWO_EVENTSUB=1, last. Never top-level (top-level vars are required in every
-# environment) and never in the production vars table:
-# scripts/check-env-bindings.py fails either.
 EVENTSUB_INGRESS = "1"
-# Staging-only automation gates: publish + serve automation and announcement
-# command surfaces in the staging guild only. Never top-level and never
-# production. Forwarded into the container via FORWARDED_FLAGS
-# (wrangler/src/container-env.ts); the feed poller idles with no feeds
-# configured. Rollback is unset + re-publish (PUT is a full replacement).
 TWO_AUTOMATIONS = "1"
 TWO_ANNOUNCEMENTS = "1"
-# The canonical staging guild waits for the gateway's complete registry, even
-# with this early-sync opt-in set (docs/command-publish.md). Keep these bindings
-# staging-only; the live-guild fence still refuses early sync for a live GUILD_ID.
 TWO_COMMANDS_PUBLISH_ON_BOOT = "1"
 DISCORD_APPLICATION_ID = "1469137636663758888"
-# Staging-only temporary voice gate (docs/voice-cutover-rehearsal.md): attaches
-# the voice sink to the gateway so the staging guild exercises room lifecycle
-# events. It reads the voice tables (migrations 0224-0229, 0412-0414, 0416-0418), so
-# the staging ledger must already carry them (post-apply plan shows no pending). Reconcile only touches rows the
-# bot tracks; the guild's permanent voice channels stay untouched. Forwarded
-# into the container via FORWARDED_FLAGS (wrangler/src/container-env.ts).
-# Never top-level and never production: scripts/check-env-bindings.py fails
-# either. Rollback: delete the line, redeploy.
 TWO_VOICE = "1"
-# Staging-only Presence Intent adds games and streams to room names.
-# Rollback: unset, redeploy (docs/voice-presence.md).
 TWO_VOICE_PRESENCE = "1"
-# Qualify the Voice Seeding gate with live expiry in the staging guild.
 TWO_VOICE_LOBBY_BEACON_P0 = "1"
 TWO_RETENTION_MODE = "execute"
 WEB_ANALYTICS_SITE_TAG = "5f6529ac500a49afa79e310b425b104b"
 
 [env.production]
-# Production keeps workers.dev enabled (TOG-22861): it has no custom domain
-# or route yet, so workers.dev is the only origin. Flip to false in a
-# separate change once a custom domain and Access app exist.
 workers_dev = true
 
 [env.production.version_metadata]
 binding = "CF_VERSION_METADATA"
 
-# Keep error invocations and drop query strings before telemetry is stored.
 [env.staging.observability]
 enabled = true
 head_sampling_rate = 1
@@ -214,7 +121,6 @@ redact_query_string = true
 [[env.production.containers]]
 class_name = "TwoBotContainer"
 image = "../Dockerfile"
-# ADR 0001: target `lite`; escalate to `basic` only if measured RSS > ~200 MiB.
 instance_type = "lite"
 max_instances = 1
 
@@ -236,33 +142,19 @@ service = "two-music-production"
 entrypoint = "MusicControl"
 
 [env.production.vars]
-# B3 (TOG-9696) redirect snapshot placeholder (see staging block above).
 REDIRECT_FALLBACK_CODE = ""
 REDIRECT_MAPPINGS_JSON = "[]"
-# Worker-only paging switch: a channel ID alone never sends.
-# Vars are non-inheritable, so every environment explicitly defaults to off.
 OPS_ALERT_FORWARDING = "off"
 BOT_PORT = "8080"
 KEEPALIVE_SECONDS = "60"
 TWO_GUILD_NAME = "TogetherWeOwn"
-# Last published TWO rank bindings. The collector verifies these IDs against
-# the live guild roles before publishing a home rank snapshot.
 TWO_HOME_RANK_ROLE_IDS = "prospect=1144789677057003636,member=1078755185423286372,soldier=1078755880343965777,veteran=1078755949814231160,legend=1078756016071659605"
 WEB_ANALYTICS_SITE_TAG = "81a6546a4c9b4e72a47c342efde0279b"
-# Execute ships through the protected retention-only release after the
-# restore rehearsal (docs/production-deploy.md "Voice Seeding activation").
-# Spark capture is enabled separately after a verified production Execute pass.
 TWO_RETENTION_MODE = "execute"
-# Privacy Policy v12 reached 100% of production traffic in the two-web-next
-# 3ea09cf0e gradual rollout (first passing 100% live smoke). Never set it
-# earlier than full publication (docs/runbook.md).
 V12_EFFECTIVE_AT = "2026-12-02T10:21:42Z"
-# Scoped event sync stays dark until TWO_INTERNAL_WEB_JOBS_SECRET is provisioned.
 INTERNAL_ACTIONS_WEB_JOBS_KEY_ID = "web-jobs-production-v1"
-# Production Music also requires the matching MUSIC_CONTROL_HMAC Worker secret.
 TWO_MUSIC_ENABLED = "1"
 
-# Nothing deploys the env-less Worker. Keep each named environment explicit.
 [env.production.observability]
 enabled = true
 head_sampling_rate = 1
@@ -273,8 +165,6 @@ enabled = true
 head_sampling_rate = 1
 invocation_logs = true
 
-# Privacy policy V12 covers traces. Sample 10% to keep trace volume and cost
-# low; logs above stay unsampled, so errors are never dropped.
 [env.production.observability.traces]
 enabled = true
 head_sampling_rate = 0.1
@@ -289,7 +179,6 @@ enabled = true
 head_sampling_rate = 1
 
 
-# Keep staging samples out of the production command dataset.
 [[env.staging.analytics_engine_datasets]]
 binding = "COMMAND_ANALYTICS"
 dataset = "two_bot_command_staging"

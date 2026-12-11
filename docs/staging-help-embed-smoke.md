@@ -86,7 +86,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/ci -p 'test_ve
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_staging_help_embed_smoke.py'
 ```
 
-On the controller, use the [bounded Cargo wrapper](build-cache.md) for both
+On the controller, use the [bounded Cargo wrapper](operations/00_development.md#verification-github-actions-first) for both
 compiling commands. Update the tag in module documentation and this guide,
 and update smoke fixture colours only when their kit tokens move. Record
 the test results in the PR. Never hand-edit `brand_tokens.rs`.

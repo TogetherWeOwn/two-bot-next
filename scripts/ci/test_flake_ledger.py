@@ -1,18 +1,3 @@
-"""Offline regressions for the deterministic JUnit-to-flake-ledger parser.
-
-Hermetic fixtures only: no cargo, no nextest, no network, no clock. Each
-case writes a small JUnit document to a temp dir and asserts the exact
-ledger rows, so a schema or rule change fails here before it can turn an
-advisory CI ledger into silent greens.
-
-Fixtures mirror what cargo-nextest 0.9.99 actually emits with
-`--profile ci` (retries = 1): ONE <testcase> per test, with failed attempts
-as child elements. A fail-then-pass test carries a flakyFailure child; a
-test that fails every retry carries its terminal failure plus a
-rerunFailure child. Repeated <testcase> elements (which nextest never
-emits) are covered only by the merged-input test below.
-"""
-
 import json
 import subprocess
 import sys
@@ -60,9 +45,6 @@ STUCK_FAIL_SUITE = """<?xml version="1.0" encoding="UTF-8"?>
 </testsuite>
 """
 
-# Non-nextest fallback: merged JUnit may repeat a <testcase> for one test.
-# Grouping still counts each element as an attempt; disagreeing outcomes
-# mean the retry changed the result, so the test is flaky.
 MERGED_SUITE = """<?xml version="1.0" encoding="UTF-8"?>
 <testsuites>
   <testsuite name="unit" tests="2" failures="1" errors="0" skipped="0">
@@ -130,7 +112,6 @@ class FlakeLedgerTests(unittest.TestCase):
         )
         self.assertEqual(by_name["skipped_case"]["status"], "skipped")
         self.assertFalse(by_name["skipped_case"]["flaky"])
-        # Deterministic order: sorted by (suite, classname, name).
         self.assertEqual([row["name"] for row in rows], ["flaky_retry", "skipped_case"])
 
     def test_fail_on_every_retry_stays_failed_not_flaky(self):
@@ -140,8 +121,6 @@ class FlakeLedgerTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "fail")
         self.assertFalse(rows[0]["flaky"])
         self.assertEqual(rows[0]["attempts"], 2)
-        # Retry time lives on the rerunFailure child; dropping it would
-        # undercount the test's cost (0.110 final + 0.100 retry).
         self.assertEqual(rows[0]["time_ms"], 210)
 
 if __name__ == "__main__":

@@ -209,9 +209,6 @@ impl RateLimitGuard {
         if state.global_until.is_some_and(|until| until <= now) {
             state.global_until = None;
         }
-        // Expired bucket deadlines leave with the window: routes that still
-        // map to them simply miss on the next admission, so neither table
-        // grows past the live bucket set.
         state.buckets.0.retain(|_, until| *until > now);
         let orphaned: Vec<String> = state
             .routes
@@ -262,13 +259,6 @@ impl RateLimitGuard {
         essential: bool,
         pace: bool,
     ) -> Result<(), GuardError> {
-        // Take the pacing turn once for this admission, and only on a pass
-        // where every other gate is clear: pacing before a long pause would
-        // stale-date the spacing and release every waiter together when the
-        // pause ends, and refusals must not consume spacing at all. After
-        // the turn, loop back through the gates — a restriction may have
-        // arrived during the shared pacing wait — but
-        // never pace twice for one admission.
         let mut paced = false;
         enum Step {
             WaitPending,
@@ -304,15 +294,10 @@ impl RateLimitGuard {
                 }
             };
             match step {
-                // A short header estimate cannot release admission while the
-                // body may still supply a longer authoritative deadline.
-                // Finish/Drop or a fatal/breaker transition wakes us; timed
-                // callers can cancel.
                 Step::WaitPending => {
                     changed.await;
                 }
                 Step::Sleep { until } => match until {
-                    // Another in-flight response may extend the shared pause.
                     Some(until) => tokio::select! {
                         _ = tokio::time::sleep_until(until) => {},
                         _ = &mut changed => {},
@@ -394,8 +379,6 @@ impl RateLimitGuard {
         let first = segments.next().unwrap_or("");
         let second = segments.next().unwrap_or("");
         match first {
-            // `webhooks/{id}/{token}` names the webhook; deeper segments are
-            // message ids under it.
             "webhooks" => {
                 let third = segments.next().unwrap_or("");
                 if third.is_empty() {
@@ -473,10 +456,6 @@ impl RateLimitGuard {
             .and_then(|v| v.parse::<f64>().ok())
             .filter(|secs| secs.is_finite() && *secs >= 0.0)
             .and_then(|secs| Duration::try_from_secs_f64(secs).ok());
-        // Absolute-epoch outcome, resolved only when no `Reset-After` wins.
-        // `Some(Ok(wait))` is a future epoch clamped to `[0, window]` below;
-        // `Some(Err(skew))` is a past epoch whose clock difference is never
-        // waited out (the exhausted-bucket floor applies instead).
         let epoch_outcome: Option<Result<Duration, Duration>> = (|| {
             let epoch = value("x-ratelimit-reset")?
                 .parse::<f64>()
@@ -500,9 +479,6 @@ impl RateLimitGuard {
                     None => (None, None),
                 }
             };
-        // The floor is per-bucket state on the observed route only: it
-        // installs a deadline through the same bucket/route tables admission
-        // already scopes, never a guard-wide pause.
         if remaining == Some(0) && reset_wait.is_none() {
             if let Some(skew) = skew {
                 tracing::warn!(
@@ -533,17 +509,11 @@ impl RateLimitGuard {
                 let until = observed_at
                     .checked_add(wait)
                     .unwrap_or(observed_at + self.config.window);
-                // Never shorten a restriction from the same bucket; a changed
-                // bucket id replaces the route mapping instead of extending
-                // the old bucket's deadline.
                 let entry = state.buckets.0.entry(bucket.clone()).or_insert(until);
                 *entry = (*entry).max(until);
                 state.routes.0.insert(route.to_owned(), bucket);
             }
             (Some(_), _) => {
-                // A live deadline expires on its own at reset + pad; a reply
-                // with remaining budget cannot be told from a same-window
-                // straggler, so it never retires one.
                 state.routes.0.insert(route.to_owned(), bucket);
             }
             (None, _) => {}
@@ -558,9 +528,6 @@ impl RateLimitGuard {
     }
 
     fn observe_bare_retry_after(&self, route: &str, timing: Option<f64>, observed_at: Instant) {
-        // Live path (admission + body settle): fail loud on a poisoned
-        // guard. `Drop` must never call this; it calls
-        // `observe_bare_retry_after_from_drop` instead.
         let mut state = self.state.lock().expect("Discord guard state");
         self.observe_bare_retry_after_locked(&mut state, route, timing, observed_at);
     }
@@ -598,8 +565,6 @@ impl RateLimitGuard {
         let until = observed_at
             .checked_add(wait)
             .unwrap_or(observed_at + self.config.window);
-        // Preserve a learned bucket mapping: replacing it with the raw route
-        // would discard an existing longer deadline on the named bucket.
         let bucket = state
             .routes
             .0
@@ -687,8 +652,6 @@ impl RateLimitGuard {
         let mut state = self.state.lock().expect("Discord guard state");
         self.observe_status_locked(&mut state, status, bot_authenticated, Instant::now());
         drop(state);
-        // Recheck fatal/breaker admission immediately, not at the end of an
-        // unrelated global cooldown or unresolved response body.
         self.changed.notify_waiters();
     }
 
@@ -773,9 +736,6 @@ impl RateLimitGuard {
     }
 
     fn finish_global(&self, id: u64, timing: Option<f64>, observed_at: Instant) {
-        // Live path (admission + body settle): fail loud on a poisoned
-        // guard. `Drop` must never call this; it calls
-        // `finish_global_from_drop` instead.
         let until = self.global_until(timing, observed_at);
         let mut state = self.state.lock().expect("Discord guard state");
         Self::finish_global_locked(&mut state, id, until);
@@ -800,8 +760,6 @@ impl RateLimitGuard {
         state
             .pending_global
             .retain(|(pending_id, _)| *pending_id != id);
-        // Only replace this response's provisional timing. Never shorten a
-        // restriction learned from another response, even while bodies overlap.
         state.global_until = Some(state.global_until.map_or(until, |old| old.max(until)));
     }
 
@@ -916,7 +874,6 @@ fn parse_http_date(raw: &str) -> Option<SystemTime> {
         return None;
     }
     if second == 60 {
-        // Leap second: no wall-clock instant names :60, so settle on :59.
         second = 59;
     }
     if !(0..=59).contains(&second) {
@@ -1005,8 +962,6 @@ impl<'a> ResponseAccounting<'a> {
         let global_header = status == 429
             && (header("x-ratelimit-global").is_some_and(|v| v.eq_ignore_ascii_case("true"))
                 || header("x-ratelimit-scope").is_some_and(|v| v.eq_ignore_ascii_case("global")));
-        // `Retry-After` may carry delta-seconds or an IMF-fixdate HTTP-date;
-        // the date is parsed to delta-seconds before the capped fallback.
         let retry_after_header = header("retry-after").and_then(parse_retry_after_header);
         // Bucket reset hint: the only timing when a 429 carries no
         // `retry-after` (official rate-limits page, verified 2026-10-12).
@@ -1018,9 +973,6 @@ impl<'a> ResponseAccounting<'a> {
         let shared_scope = status == 429
             && header("x-ratelimit-scope").is_some_and(|v| v.eq_ignore_ascii_case("shared"));
         let observed_at = Instant::now();
-        // Status and the pending restriction are one transition: a notified
-        // waiter must never see the invalid response without its global pause.
-        // With no usable header timing, Drop commits the capped fallback.
         let mut state = guard.state.lock().expect("Discord guard state");
         let tallied = matches!(status, 401 | 403 | 429) && !shared_scope;
         if tallied {
@@ -1062,9 +1014,6 @@ impl<'a> ResponseAccounting<'a> {
     /// rather than a new local delay starting after body completion.
     pub(crate) fn finish(&mut self, response: &crate::executor::RawResponse) -> bool {
         let body: Option<serde_json::Value> = serde_json::from_slice(&response.body).ok();
-        // Header-absent shared scope, learned from the body: withdraw the
-        // tally the headers committed (the header path already exempted the
-        // common case in `new`).
         if response.status == 429
             && body
                 .as_ref()
@@ -1079,9 +1028,6 @@ impl<'a> ResponseAccounting<'a> {
                 || value.get("scope").and_then(|v| v.as_str()) == Some("global")
         });
         let global = response.status == 429 && (self.global_header.is_some() || global_body);
-        // Only genuinely bare responses teach the fallback. An explicit body
-        // timing or scope signal (even global:false) keeps its existing local
-        // retry policy instead of acquiring a second header-derived wait.
         if let Some(route) = self.bare_route.take() {
             let has_body_signal = body.as_ref().is_some_and(|value| {
                 ["retry_after", "global", "scope"]
@@ -1257,13 +1203,9 @@ mod tests {
 
     #[test]
     fn http_date_edge_cases_fall_back_without_panicking() {
-        // Structural rejects: no usable timing, so the caller falls back to
-        // the capped pause. None of these may panic, however large the year.
         for raw in [
-            // Impossible calendar dates (rollover into March is rejected).
             "Sat, 31 Feb 2030 00:00:00 GMT",
             "Wed, 29 Feb 2023 00:00:00 GMT",
-            // Wrong zone suffix and non-date shapes.
             "Sun, 01 Jan 2030 00:00:00 UTC",
             "not-a-number-or-date",
             "",
@@ -1275,7 +1217,6 @@ mod tests {
             "Sun, 01 Jan 2030 0:00:00 GMT",
             "Sun, 01 Jan 2030 00:0:00 GMT",
             "Sun, 01 Jan 2030 00:00:0 GMT",
-            // Oversized and extreme years must not reach the day-count math.
             "Sun, 01 Mar 99999999999999999 00:00:00 GMT",
             "Sun, 01 Jan -9223372036854775808 00:00:00 GMT",
         ] {
@@ -1283,15 +1224,11 @@ mod tests {
                 parse_http_date(raw).is_none(),
                 "malformed HTTP-date must carry no timing: {raw:?}"
             );
-            // `parse_retry_after_header` runs on every response: it must also
-            // report no usable timing rather than panic or mint a pause.
             assert!(
                 parse_retry_after_header(raw).is_none(),
                 "malformed Retry-After must fall back: {raw:?}"
             );
         }
-        // A past date parses structurally but carries no future wait, so the
-        // header layer still reports no usable timing (capped fallback).
         let past = "Thu, 01 Jan 1970 00:00:00 GMT";
         assert_eq!(
             parse_http_date(past),
@@ -1302,7 +1239,6 @@ mod tests {
             parse_retry_after_header(past).is_none(),
             "a past date must fall back to the capped pause"
         );
-        // Leap second :60 settles on :59 instead of rejecting the date.
         let leap = parse_http_date("Sun, 01 Jan 2030 00:00:60 GMT");
         let settled = parse_http_date("Sun, 01 Jan 2030 00:00:59 GMT");
         assert!(leap.is_some(), "leap second :60 must settle, not reject");
@@ -1338,9 +1274,6 @@ mod tests {
             guard.check_route_now("GET /guilds/1/roles", false).is_err(),
             "remaining budget must not clear the learned deadline"
         );
-        // A second route learns the same bucket, then outlives it: the next
-        // admission prunes the expired bucket and its orphaned mapping, so a
-        // later response relearns the route instead of riding stale state.
         guard.observe_bucket("GET /guilds/2/roles", &bucketed("0"));
         tokio::time::advance(Duration::from_secs(300)).await;
         guard
@@ -1376,7 +1309,6 @@ mod tests {
             }
             headers
         };
-        // One channel exhausts the shared hash: only that channel is gated.
         guard.observe_bucket(
             "GET channels/111/messages",
             &headers("bucket-shared", "0", Some("5")),
@@ -1393,8 +1325,6 @@ mod tests {
                 .is_ok(),
             "one exhausted channel must not stall another sharing the hash"
         );
-        // The other channel's remaining budget must not delete the live
-        // deadline: the next channel-111 read would 429 and spend budget.
         guard.observe_bucket(
             "GET channels/222/messages",
             &headers("bucket-shared", "4", Some("5")),
@@ -1405,9 +1335,6 @@ mod tests {
                 .is_err(),
             "a sibling channel's remaining budget cleared a live deadline"
         );
-        // A late, out-of-order same-window straggler must not clear it: the
-        // earlier-generated reply carries the larger Reset-After and arrives
-        // later, so its computed deadline sits above the stored one.
         tokio::time::advance(Duration::from_millis(30)).await;
         guard.observe_bucket(
             "GET channels/111/messages",
@@ -1419,7 +1346,6 @@ mod tests {
                 .is_err(),
             "a same-window straggler with a larger reset cleared a live deadline"
         );
-        // An equal Reset-After straggler must not clear it either.
         guard.observe_bucket(
             "GET channels/111/messages",
             &headers("bucket-shared", "1", Some("4.97")),
@@ -1430,8 +1356,6 @@ mod tests {
                 .is_err(),
             "a same-window straggler with an equal reset cleared a live deadline"
         );
-        // A response with remaining budget but no reset timing carries
-        // nothing to order against: the live deadline stands.
         guard.observe_bucket(
             "GET channels/111/messages",
             &headers("bucket-shared", "2", None),
@@ -1442,8 +1366,6 @@ mod tests {
                 .is_err(),
             "an untimed reply cleared a live deadline"
         );
-        // Webhook tokens scope separately under one hash, and unrecognized
-        // shapes fall back to the full path.
         guard.observe_bucket(
             "POST webhooks/1/token-a",
             &headers("bucket-webhook", "0", Some("5")),

@@ -47,11 +47,9 @@ fn staging(enabled: bool, dry_run: &str, mode: &str) -> HashMap<String, String> 
 #[test]
 fn join_risk_fences_need_exact_flag_on_the_staging_guild() {
     let staging_id: u64 = STAGING_GUILD_ID.parse().unwrap();
-    // Enabled: exact "1" on staging.
     let fences = AntiNukeFences::from_vars(&staging(true, "1", "legacy"), staging_id);
     assert!(fences.enabled);
 
-    // Anything but exact "1" stays off, even on staging.
     for bad in ["", "0", "true", " 1", "1 "] {
         let mut map = staging(false, "1", "legacy");
         map.insert("TWO_ANTI_NUKE".to_owned(), bad.to_owned());
@@ -60,7 +58,6 @@ fn join_risk_fences_need_exact_flag_on_the_staging_guild() {
             "{bad:?}"
         );
     }
-    // Exact "1" anywhere else stays off: the staging-only fence holds.
     assert!(!AntiNukeFences::from_vars(&staging(true, "1", "legacy"), 22).enabled);
     assert!(!AntiNukeFences::from_vars(&staging(true, "1", "legacy"), 0).enabled);
 }
@@ -68,24 +65,20 @@ fn join_risk_fences_need_exact_flag_on_the_staging_guild() {
 #[test]
 fn join_risk_armed_needs_explicit_dry_run_zero_outside_session_mode() {
     let staging_id: u64 = STAGING_GUILD_ID.parse().unwrap();
-    // Armed: dry-run explicitly "0", legacy mode.
     assert!(AntiNukeFences::from_vars(&staging(true, "0", "legacy"), staging_id).armed);
     assert!(AntiNukeFences::from_vars(&staging(true, "0", "anchor"), staging_id).armed);
 
-    // Dry-run default and session mode refuse arming; proposals still flow.
     assert!(!AntiNukeFences::from_vars(&staging(true, "1", "legacy"), staging_id).armed);
     assert!(!AntiNukeFences::from_vars(&staging(true, "0", "session"), staging_id).armed);
     let mut unset = HashMap::new();
     unset.insert("TWO_ANTI_NUKE".to_owned(), "1".to_owned());
     assert!(!AntiNukeFences::from_vars(&unset, staging_id).armed);
 
-    // Disabled means disarmed too.
     assert!(!AntiNukeFences::from_vars(&staging(false, "0", "legacy"), staging_id).armed);
 }
 
 #[test]
 fn join_risk_settings_defaults_and_bad_values() {
-    // Absent keys keep the shipped defaults.
     let defaults =
         JoinRiskSettings::try_from_vars(&vars(&[])).expect("absent keys are not a refusal");
     assert_eq!(
@@ -107,8 +100,6 @@ fn join_risk_settings_defaults_and_bad_values() {
     assert_eq!(set.bulk_join_window_until_ms, Some(1_790_780_400_000));
     assert_eq!(set.staff_channel.as_deref(), Some("123456789012345678"));
 
-    // Present-but-unusable values refuse with the refusing key named, never
-    // silent defaults. The refusal Display names the key without echoing it.
     let refused = |pairs: &[(&str, &str)]| -> JoinRiskTuningRefusal {
         let err = JoinRiskSettings::try_from_vars(&vars(pairs))
             .expect_err("present-but-unusable tuning must refuse, not default");
@@ -144,7 +135,6 @@ fn join_risk_settings_defaults_and_bad_values() {
             "channel {bad:?} refuses, never reads as log-only"
         );
     }
-    // Both tuning numbers unusable: the window (evaluated first) is named.
     assert_eq!(
         refused(&[
             ("TWO_JOIN_RISK_WINDOW_SECONDS", "0"),
@@ -158,7 +148,6 @@ fn join_risk_settings_defaults_and_bad_values() {
 #[test]
 fn join_risk_staff_message_only_for_persisted_flags_with_empty_mentions() {
     let policy = JoinRiskPolicy::new("22".to_owned(), 60.0, 5.0, None).unwrap();
-    // One-hour-old account: flagged on the first join.
     let young = date_to_snowflake((NOW - 3_600_000) as u64);
     let input = JoinRiskInput {
         guild_id: "22".to_owned(),
@@ -177,7 +166,6 @@ fn join_risk_staff_message_only_for_persisted_flags_with_empty_mentions() {
     assert_eq!(message.mentions, MentionPolicy::None);
     assert!(message.content.contains("Join risk flag"));
 
-    // Duplicates and unflagged evidence never alert, even when persisted.
     assert_eq!(evidence.staff_message(false), None);
     let old = JoinRiskInput {
         member_id: "1001".to_owned(),
@@ -343,11 +331,6 @@ struct TestSchema {
 
 impl TestSchema {
     async fn new() -> Self {
-        // PID + counter + nanos: wall-clock nanos can repeat across parallel
-        // tests on a coarse clock (run 39175965289 attempt 1: duplicate
-        // schema `tog10430_risk_*` -> 23505). The counter keeps same-tick
-        // names distinct, the PID separates test binaries, and nanos keeps a
-        // leaked schema plus PID reuse from ever repeating a name.
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -405,9 +388,6 @@ async fn join_risk_worker_posts_persisted_flags_once_and_ignores_the_rest() {
     let store = JoinRiskStore::from_pool(db.pool.clone());
     let mock = discord(Fixture::Open).await;
 
-    // One-hour-old account, threshold 5: the first join flags and posts once
-    // with empty mentions; the identical replay is a duplicate and stays
-    // silent, so a failed send could never become a second alert.
     let flagged = join(young_id(3_600_000), NOW);
     run(
         Scripted(settings(5.0, Some(CHANNEL))),
@@ -420,8 +400,6 @@ async fn join_risk_worker_posts_persisted_flags_once_and_ignores_the_rest() {
     assert_eq!(bodies.len(), 1, "exactly one staff post for claim + replay");
     assert!(bodies[0].contains("Join risk flag"), "{bodies:?}");
 
-    // Five old-account joins reach the burst bonus (score 2) but never the
-    // flag line: burst alone does not page staff.
     run(
         Scripted(settings(5.0, Some(CHANNEL))),
         store,

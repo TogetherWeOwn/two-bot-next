@@ -27,7 +27,6 @@ pub(crate) fn web_signature(
     nonce: &str,
     body: &[u8],
 ) -> String {
-    // Match the Web verifier's canonical string independently of sign_ingest.
     let digest = hex::encode(Sha256::digest(body));
     let mut mac = Hmac::<Sha256>::new_from_slice(key.expose().as_bytes()).unwrap();
     mac.update(format!("POST\n{WEB_PATH}\n{timestamp}\n{nonce}\n{digest}").as_bytes());

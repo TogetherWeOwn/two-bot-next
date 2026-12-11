@@ -55,8 +55,6 @@ pub mod lockdown_preview {
     };
 }
 
-// --- offline sqlx boundary -------------------------------------------------
-
 /// Test-local stand-in for `sqlx::Error`. Only the closed-pool failure used by
 /// the nested sibling unit test and generic mismatch failures are modelled.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,8 +113,6 @@ pub mod postgres {
         }
     }
 }
-
-// --- offline store boundary -----------------------------------------------
 
 /// Test-local substitute for the real idempotency-claim outcome. The real
 /// ticket fields are private, so the subject can only pass tickets opaquely;
@@ -441,8 +437,6 @@ impl ChannelModerationStore {
     }
 }
 
-// --- offline transport boundary --------------------------------------------
-
 /// Shape-only mirror of the executor's crate-private purge sample. Read paths
 /// must compile with the included source but must never run in this harness.
 pub(crate) struct PurgeSample {
@@ -601,12 +595,8 @@ impl ActionExecutor {
     }
 }
 
-// --- production orchestration under test ------------------------------------
-
 #[path = "../src/channel_moderation.rs"]
 pub mod subject;
-
-// --- fixtures ---------------------------------------------------------------
 
 use serde_json::{json, Value};
 use twilight_model::application::interaction::Interaction;
@@ -687,8 +677,6 @@ fn harness() -> (
     let runtime = subject::ChannelModerationRuntime::new(store.clone(), executor.clone());
     (store, executor, runtime)
 }
-
-// --- terminal outcomes --------------------------------------------------------
 
 #[tokio::test]
 async fn missing_channel_refusal_pins_exact_validation_metadata() {

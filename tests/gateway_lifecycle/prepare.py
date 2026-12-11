@@ -17,7 +17,6 @@ TARGET = ROOT / "crates/bot/tests/gateway_lifecycle_generated.rs"
 
 
 def block(source, start):
-    """Return a balanced Rust block, ignoring comments and string literals."""
     opening = source.index("{", start)
     depth = 0
     index = opening
@@ -69,8 +68,6 @@ def prepare():
     gateway = (ROOT / "crates/bot/src/gateway.rs").read_text()
     onboarding = (ROOT / "crates/bot/src/onboarding.rs").read_text()
 
-    # Include the scheduling region and any new drain helpers in that region.
-    # Clock and persistence are the only substituted boundaries.
     schedule = activity[activity.index("pub async fn flush_due_guilds("):]
     schedule = schedule[:schedule.index("#[cfg(test)]")]
     clock = block(schedule, schedule.index("fn now_ms("))
@@ -78,8 +75,6 @@ def prepare():
     poll = re.search(r"const FLUSH_POLL_INTERVAL:.*?;", activity, re.S).group()
     signature = schedule[schedule.index("pub async fn flush_loop("):]
     signature = signature[:signature.index("{")]
-    # Baseline has no shutdown input: run that actual loop, not a test-written
-    # approximation. The behavioral tests still compile and show the lost tail.
     arguments = "pool, collector" if "shutdown" not in signature else "pool, collector, shutdown"
     wrapper = f"""
     async fn launch(pool: sqlx::PgPool, collector: Arc<GameActivityCollector>,
@@ -91,7 +86,6 @@ def prepare():
 
     cache = gateway[gateway.index("struct LiveInteraction {"):]
     cache = cache[:cache.index("async fn generation_changed(")]
-    # Capacity constants may live beside the other gateway limits.
     constants = "\n".join(re.findall(
         r"(?:pub(?:\(crate\))?\s+)?const LIVE_INTERACTION\w*\s*:[^;]+;", gateway
     ))
@@ -125,8 +119,6 @@ def prepare():
     try:
         subprocess.run(["rustfmt", "--edition", "2021", str(TARGET)], check=True)
     except BaseException:
-        # A half-prepared target would block every retry and leak into the
-        # ordinary workspace integration run.
         TARGET.unlink()
         raise
     print(f"Prepared {TARGET.relative_to(ROOT)} from current production source", flush=True)

@@ -177,8 +177,6 @@ fn assert_no_storage_details(reply: &str) {
 #[ignore = "requires agent-testdb or CI service container"]
 async fn interrupted_close_keeps_recovery_guidance_and_stored_state() {
     let db = TestDb::new().await;
-    // Channel fetch and the write-lock succeed; the history capture then
-    // fails, interrupting the close after the operation was reserved.
     let mock = MockRest::start(
         vec![
             ScriptedResponse::json(200, channel()),

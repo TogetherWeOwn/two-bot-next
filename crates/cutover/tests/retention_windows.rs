@@ -339,8 +339,6 @@ async fn user_deletion_request_completes_within_72h_and_yields_receipt() {
             .await
             .unwrap();
     }
-    // Full-footprint fixture: the receipt must cover more than the members
-    // row (member_levels counts and member events for the requesting user).
     for (guild, member, xp) in [
         (GUILD_A, MEMBER, 150),
         (GUILD_A, OTHER_MEMBER, 250),
@@ -480,7 +478,6 @@ async fn user_deletion_with_unresolved_guard_stays_pending_without_receipt() {
         .await
         .unwrap();
     }
-    // In-flight replay fence for the requesting user only.
     sqlx::query(
         "INSERT INTO internal_idempotency
            (caller_hash, key_hash, action, payload_hash, state, guild_id, actor_id, target_id)
@@ -491,7 +488,6 @@ async fn user_deletion_with_unresolved_guard_stays_pending_without_receipt() {
     .execute(pool)
     .await
     .unwrap();
-    // Active anti-nuke containment for the same user.
     sqlx::query(
         "INSERT INTO containment_events
            (audit_entry_id, guild_id, executor_id, action, target_id, weight, occurred_at, state, reason, created_at)
@@ -551,8 +547,6 @@ async fn user_deletion_with_unresolved_guard_stays_pending_without_receipt() {
     .unwrap();
     assert_eq!(receipted, 0, "no receipt may be issued while guarded");
 
-    // The scheduled drain must also skip the guarded request, not roll back
-    // the run: no deletion completes, user rows survive.
     let report: RetentionReport = run_retention(pool, RetentionMode::Execute).await.unwrap();
     assert_eq!(
         report.deletions_completed, 0,
@@ -568,7 +562,6 @@ async fn user_deletion_with_unresolved_guard_stays_pending_without_receipt() {
         "the guarded user's rows must survive the scheduled run"
     );
 
-    // Settle both fences; fulfilment must then succeed with a receipt.
     sqlx::query(
         "UPDATE internal_idempotency SET state = 'completed', response_code = 'success',
          http_status = 200, resource_id = actor_id, affected = 1 WHERE guild_id = $1 AND actor_id = $2",
@@ -629,9 +622,6 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
         .execute(pool)
         .await
         .unwrap();
-    // Clear the fixture's auto-seeded ledger so the pending drain is exactly
-    // the one request below; otherwise the drain would complete four requests
-    // before the purge runs.
     sqlx::query("DELETE FROM retention_deletion_requests")
         .execute(pool)
         .await
@@ -650,7 +640,6 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
         .await
         .unwrap();
     }
-    // Snapshot the surviving guild's per-table counts before the purge.
     let plan = two_bot_cutover::member_erasure::plan();
     let mut other_before: Vec<(String, i64)> = Vec::new();
     for entry in &plan.tables {
@@ -680,8 +669,6 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
             .await
             .unwrap()
         } else if entry.table == "starboard_starrers" {
-            // BIGINT snowflake column against a decimal TEXT bind: cast the
-            // bind, never the indexed column (same as the erasure predicate).
             sqlx::query_scalar(sqlx::AssertSqlSafe(
                 "SELECT count(*) FROM starboard_starrers WHERE guild_id = $1::bigint".to_owned(),
             ))
@@ -690,9 +677,6 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
             .await
             .unwrap()
         } else if entry.table == "event_voice_presence" {
-            // Direct by seeded event id, not through the mirror join: an
-            // orphaned span (its event deleted from the mirror) must still
-            // be counted, or the purge looks complete while rows leak.
             sqlx::query_scalar(
                 "SELECT count(*) FROM event_voice_presence WHERE event_id IN ($1, $2)",
             )
@@ -743,7 +727,6 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
         receipted, 1,
         "the pending request for the departed guild must have a receipt"
     );
-    // Every plan table except the ledger must hold zero rows for the gone guild.
     for entry in &plan.tables {
         if entry.table == "retention_deletion_requests" {
             continue;
@@ -774,8 +757,6 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
             .await
             .unwrap()
         } else if entry.table == "starboard_starrers" {
-            // BIGINT snowflake column against a decimal TEXT bind: cast the
-            // bind, never the indexed column (same as the erasure predicate).
             sqlx::query_scalar(sqlx::AssertSqlSafe(
                 "SELECT count(*) FROM starboard_starrers WHERE guild_id = $1::bigint".to_owned(),
             ))
@@ -784,9 +765,6 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
             .await
             .unwrap()
         } else if entry.table == "event_voice_presence" {
-            // Direct by seeded event id, not through the mirror join: an
-            // orphaned span (its event deleted from the mirror) must still
-            // be counted, or the purge looks complete while rows leak.
             sqlx::query_scalar(
                 "SELECT count(*) FROM event_voice_presence WHERE event_id IN ($1, $2)",
             )
@@ -849,7 +827,6 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
         1,
         "the surviving guild's probe rows must stay"
     );
-    // The surviving guild's plan-table rows must be byte-identical in count.
     for (table, before) in &other_before {
         if table == "retention_deletion_requests" {
             continue;
@@ -879,8 +856,6 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
             .await
             .unwrap()
         } else if table == "starboard_starrers" {
-            // BIGINT snowflake column against a decimal TEXT bind: cast the
-            // bind, never the indexed column (same as the erasure predicate).
             sqlx::query_scalar(sqlx::AssertSqlSafe(
                 "SELECT count(*) FROM starboard_starrers WHERE guild_id = $1::bigint".to_owned(),
             ))
@@ -889,9 +864,6 @@ async fn guild_purge_covers_every_plan_table_and_preserves_receipts() {
             .await
             .unwrap()
         } else if table == "event_voice_presence" {
-            // Direct by seeded event id, not through the mirror join: an
-            // orphaned span (its event deleted from the mirror) must still
-            // be counted, or the purge looks complete while rows leak.
             sqlx::query_scalar(
                 "SELECT count(*) FROM event_voice_presence WHERE event_id IN ($1, $2)",
             )

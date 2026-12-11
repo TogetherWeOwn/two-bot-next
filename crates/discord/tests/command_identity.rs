@@ -111,7 +111,6 @@ fn command_type_application_and_registration_guild_are_fenced() {
         identities.slash_name(&serde_json::from_value(payload).unwrap()),
         None
     );
-    // A known command ID cannot acquire fallback in an unsynced guild.
     payload = serde_json::to_value(interaction(9001, "ping", Some(2222))).unwrap();
     payload["guild_id"] = json!("4444");
     payload["data"]["guild_id"] = json!("4444");

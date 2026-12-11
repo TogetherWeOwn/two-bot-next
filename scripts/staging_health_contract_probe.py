@@ -1,44 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only staging health-contract probe for the bot container (stdlib only).
-
-Two GETs against the staging Worker origin, each traced to the Rust contract
-(`crates/bot/src/server.rs`, `crates/core/src/health.rs`):
-
-  health     GET /health answers 200 {"status":"ok"}. Process liveness only:
-             always 200 while the process answers, never a readiness claim.
-  readyz     GET /readyz answers 200 or 503 with the readiness breakdown:
-             components (process/gateway/database/token_invalid, each
-             ready/starting/down), informational jobs, an optional
-             gateway_failure {phase, class} in the fixed vocabulary, and the
-             compiled build_revision/build_id.
-
-The probe asserts the shape, the status-code mapping (200 if and only if
-every component is ready), and the build-identity fields. A gateway_failure
-class of checkpoint_load_failed reports only the failed checkpoint read;
-its root cause needs separate reviewed schema/ACL/connectivity evidence
-(docs/voice-cutover-rollback-triggers.md T1). A shape-correct 503 is still a
-FAIL: observed unready components are never E2E approval. A starting or
-down gateway does not establish a lifecycle cause.
-
-This staging probe never writes or follows redirects. The opt-in sends the
-ownership bearer only on the readiness GET and requires an AutoMod receipt.
-
-Body-cap refusal contract: the transport reads at most BODY_CAP+1 bytes on
-both the normal and HTTPError paths so a hidden suffix is detected. Any body
-longer than BODY_CAP (64 KiB) is refused before JSON parsing with the fixed
-message "<name> probe answered over the body cap"; exact-cap valid input
-passes, and the extra byte never reaches a successful JSON path. Refusals
-never echo the body, headers, URL or parse exceptions.
-
-Origin fence (fail-closed, before any request): only an
-https://two-bot-next-staging.<sub>.workers.dev origin (no port, userinfo,
-path, query or fragment) is fetched; anything else -- including the
-production Worker -- refuses with exit 2 and no request is sent.
-
-Usage:
-  STAGING_WORKER_URL=https://two-bot-next-staging.<sub>.workers.dev \\
-      python3 scripts/staging_health_contract_probe.py [--evidence FILE] [--expected-sha SHA]
-"""
+"""Read-only staging health-contract probe for the bot container (stdlib only)."""
 
 import argparse
 from dataclasses import dataclass
@@ -68,10 +29,6 @@ USER_AGENT = "two-bot-next-staging-health-contract-probe/1.0 (read-only E2E)"
 PREVIEW_HEADER = "x-two-staging-preview"
 
 REQUIRED_COMPONENTS = ("process", "gateway", "database", "token_invalid")
-# Per-surface allowlist: exactly the four components the container serves
-# (crates/bot/src/server.rs readiness_report + with_token_state). No
-# optionals on this surface; anything else is refused with fixed vocabulary
-# naming no component data.
 ALLOWED_COMPONENTS = frozenset({"process", "gateway", "database", "token_invalid"})
 STATUSES = ("ready", "starting", "down")
 FAILURE_PHASE = "durable_gateway"
@@ -89,12 +46,10 @@ FAILURE_CLASSES = frozenset({
     "gateway_runtime_failed",
     "gateway_task_panicked",
 })
-# This class records the failed read step, not its schema/ACL/connectivity cause.
 CHECKPOINT_READ_CLASS = "checkpoint_load_failed"
 
 
 class ProbeError(Exception):
-    """A check's fixed-vocabulary failure, with bounded response metadata."""
 
     def __init__(self, reason, failure_class="contract_failure", http_status=None):
         super().__init__(reason)
@@ -103,7 +58,6 @@ class ProbeError(Exception):
 
 
 class TransportError(OSError):
-    """A transport failure retaining only the HTTP status, if observed."""
 
     def __init__(self, http_status):
         super().__init__("probe transport failure")
@@ -133,7 +87,6 @@ class Result:
 
 
 def staging_origin(url):
-    """Allowlist the staging Worker origin; refuse everything else unread."""
     if not url:
         raise ProbeError("no staging Worker URL given (--staging-url or STAGING_WORKER_URL)")
     try:
@@ -152,7 +105,6 @@ def staging_origin(url):
 
 
 def fetch(url, *, headers=None):
-    """One GET without redirects; returns (status, headers, body bytes)."""
     opener = no_redirect_opener()
     request = urllib.request.Request(url, method="GET",
                                      headers={"User-Agent": USER_AGENT,
@@ -171,7 +123,6 @@ def fetch(url, *, headers=None):
 
 
 def header(headers, name):
-    """Case-insensitive single header lookup; headers stay server-side."""
     if headers is None:
         return None
     get = getattr(headers, "get", None)
@@ -188,7 +139,6 @@ def header(headers, name):
 
 
 def get_json(fetch_fn, url, name):
-    """One GET returning (status, headers, parsed JSON or None)."""
     try:
         status, headers, body = fetch_fn(url)
     except (OSError, http.client.HTTPException) as error:
@@ -221,7 +171,6 @@ def check_health(origin, fetch_fn):
 
 
 def parse_readyz(status, value):
-    """Validate the readiness breakdown; return (state dict, report)."""
     if not isinstance(value, dict) or value.get("error") is not None:
         raise ProbeError(f"readyz {status} without the bot's component breakdown "
                          "(ownership refusal or broken deploy)")
@@ -232,8 +181,6 @@ def parse_readyz(status, value):
                        and row[1] in STATUSES for row in components)):
         raise ProbeError(f"readyz {status} without the bot's component breakdown "
                          "(ownership refusal or broken deploy)")
-    # Reject duplicates before any readiness math: last-wins would let a
-    # later ready mask an earlier down.
     names = [row[0] for row in components]
     if len(set(names)) != len(names):
         raise ProbeError(f"readyz {status} repeats a component name")
@@ -257,7 +204,6 @@ def parse_readyz(status, value):
 
 
 def canonical_build_identity(report):
-    """Return a canonical stamped identity or the exact unstamped pair."""
     if not isinstance(report, dict):
         return None
     revision, build_id = report.get("build_revision"), report.get("build_id")
@@ -371,7 +317,6 @@ def run(args, fetch_fn=fetch):
 
 
 def evidence_shape(results, report, expected_sha):
-    """Retain fixed component/enumeration fields, never raw response diagnostics."""
     try:
         state, validated = parse_readyz(0, report)
     except ProbeError:
@@ -417,7 +362,6 @@ def main(argv=None, fetch_fn=fetch):
     failed = sum(not result.ok for result in results)
     print(f"staging health-contract probe: {len(results) - failed}/{len(results)} checks passed")
     if origin is None:
-        # Origin/input fence refusal: no request was sent, nothing to attest.
         return 2
     receipt = {"origin": origin,
                "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

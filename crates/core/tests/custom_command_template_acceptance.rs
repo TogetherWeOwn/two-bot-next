@@ -96,8 +96,6 @@ fn hostile_expansion_refuses_as_bounded_render_too_long() {
 
 #[test]
 fn render_is_single_pass_and_preserves_unicode() {
-    // Context text renders verbatim, never re-scanned: a context value that
-    // looks like a placeholder stays literal in the output.
     let ctx = TemplateContext {
         user: "{username}".to_owned(),
         username: "not substituted twice".to_owned(),

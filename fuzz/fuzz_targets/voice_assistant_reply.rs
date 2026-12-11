@@ -72,7 +72,6 @@ fn assert_bounded(error: &ReplyError) {
         !display.contains(MARKER) && !debug.contains(MARKER),
         "error carries no reply text: {debug:?}"
     );
-    // Exhaustive: a new variant must extend this oracle on its own card.
     match *error {
         ReplyError::Oversize { .. }
         | ReplyError::NotJson
@@ -114,7 +113,6 @@ fn assert_accepted(parsed: &[two_bot_core::voice_assistant_request::Suggestion])
 /// parses. Runs once per campaign; the oversize allocation stays here so
 /// per-iteration inputs stay small and fast.
 fn check_fixed_matrix() {
-    // Happy path: one minimal suggestion parses through both entry points.
     let valid = suggestions(serde_json::json!([
         {"template": "##", "explanation": "ok"},
     ]));
@@ -125,7 +123,6 @@ fn check_fixed_matrix() {
     assert_eq!(each.len(), 1);
     assert!(each[0].is_ok());
 
-    // Oversize refuses before parsing.
     let big = vec![b'x'; MAX_REPLY_BYTES + 1];
     assert_eq!(
         parse_reply(&big),
@@ -140,22 +137,18 @@ fn check_fixed_matrix() {
         })
     );
 
-    // Non-JSON refuses.
     let not_json = format!("not json {MARKER}").into_bytes();
     assert_eq!(parse_reply(&not_json), Err(ReplyError::NotJson));
     assert_eq!(parse_reply_each(&not_json), Err(ReplyError::NotJson));
 
-    // Invalid UTF-8 refuses as non-JSON, not a panic.
     let invalid_utf8 = vec![0xff, 0xfe, b'{'];
     assert_eq!(parse_reply(&invalid_utf8), Err(ReplyError::NotJson));
 
-    // Error object refuses without echoing its message.
     let endpoint = serde_json::json!({"error": {"message": MARKER}})
         .to_string()
         .into_bytes();
     assert_eq!(parse_reply(&endpoint), Err(ReplyError::EndpointError));
 
-    // Wrong shapes refuse at their documented position.
     for (body, at) in [
         (serde_json::json!([MARKER]).to_string().into_bytes(), "body"),
         (
@@ -200,14 +193,11 @@ fn check_fixed_matrix() {
         );
     }
 
-    // Content that is not JSON refuses.
     assert_eq!(
         parse_reply(&envelope(MARKER)),
         Err(ReplyError::ContentNotJson)
     );
 
-    // Repeated keys refuse at either document with the one fixed error,
-    // through both entry points.
     let dup_envelope = br#"{"choices": [], "choices": []}"#.to_vec();
     assert_eq!(parse_reply(&dup_envelope), Err(ReplyError::DuplicateKeys));
     assert_eq!(
@@ -222,13 +212,11 @@ fn check_fixed_matrix() {
     );
     assert_bounded(&ReplyError::DuplicateKeys);
 
-    // Empty suggestion list refuses.
     assert_eq!(
         parse_reply(&suggestions(serde_json::json!([]))),
         Err(ReplyError::NoSuggestions)
     );
 
-    // Over-long suggestion list refuses with its count.
     let over: Vec<serde_json::Value> =
         vec![serde_json::json!({"template": "##", "explanation": "e"}); MAX_SUGGESTIONS + 1];
     assert_eq!(
@@ -238,7 +226,6 @@ fn check_fixed_matrix() {
         })
     );
 
-    // Over-long explanation refuses with its index.
     let long_explanation = "e".repeat(MAX_EXPLANATION_CHARS + 1);
     assert_eq!(
         parse_reply(&suggestions(serde_json::json!([
@@ -248,8 +235,6 @@ fn check_fixed_matrix() {
         Err(ReplyError::ExplanationTooLong { index: 1 })
     );
 
-    // Bad templates fail the whole reply through `parse_reply` but come back
-    // per-position through `parse_reply_each`.
     let bad = suggestions(serde_json::json!([
         {"template": format!("@@{MARKER}@@"), "explanation": ""},
     ]));
@@ -265,7 +250,6 @@ fn check_fixed_matrix() {
         [Err(TemplateIssue::UnknownToken)]
     );
 
-    // Every refusal above is bounded and echo-free.
     for body in [
         big,
         not_json,
@@ -282,9 +266,6 @@ fuzz_target!(|data: &[u8]| {
     static MATRIX: Once = Once::new();
     MATRIX.call_once(check_fixed_matrix);
 
-    // Arbitrary bytes through both entry points: no panic, OOM or hang.
-    // The 64 KiB envelope cap plus the 400/600-char per-suggestion caps keep
-    // each call bounded; libFuzzer's timeout/RSS catch a hang or blowup.
     let first = parse_reply(data);
     assert_eq!(first, parse_reply(data), "parse_reply is deterministic");
     let first_each = parse_reply_each(data);
@@ -296,7 +277,6 @@ fuzz_target!(|data: &[u8]| {
 
     match &first_each {
         Err(envelope_error) => {
-            // Envelope failures agree exactly across both entry points.
             assert_bounded(envelope_error);
             assert_eq!(first, Err(*envelope_error));
         }
@@ -307,21 +287,16 @@ fuzz_target!(|data: &[u8]| {
             );
             for item in items {
                 if let Err(issue) = item {
-                    // Template failures are the only per-position errors;
-                    // the issue itself is a small enum, never reply text.
                     let _ = format!("{issue}");
                 }
             }
             match &first {
                 Ok(parsed) => {
-                    // All positions valid: the vec lengths agree and every
-                    // suggestion respects every bound.
                     assert_eq!(parsed.len(), items.len());
                     assert!(items.iter().all(Result::is_ok));
                     assert_accepted(parsed);
                 }
                 Err(ReplyError::InvalidTemplate { index, issue }) => {
-                    // First bad position surfaces with its index and issue.
                     assert!(*index < items.len());
                     assert_eq!(items[*index], Err(*issue));
                     assert!(items[..*index].iter().all(Result::is_ok));
@@ -331,8 +306,6 @@ fuzz_target!(|data: &[u8]| {
                     });
                 }
                 Err(other) => {
-                    // Shape failures (missing fields, over-long explanation)
-                    // fail the whole reply through both entry points.
                     assert_bounded(other);
                     panic!("parse_reply_each succeeded but parse_reply failed: {other:?}");
                 }

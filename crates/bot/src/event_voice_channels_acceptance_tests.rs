@@ -107,8 +107,6 @@ async fn ev_optional_text(pool: &PgPool, sql: String) -> Option<String> {
 }
 
 async fn ev_columns(pool: &PgPool, table: &str) -> HashMap<String, (String, String)> {
-    // `table` is always one of this file's own constants, so inline
-    // interpolation is safe and sidesteps text-vs-name bind typing.
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT column_name, data_type, is_nullable FROM information_schema.columns \
          WHERE table_schema = 'public' AND table_name = '{table}' ORDER BY 1"
@@ -461,8 +459,6 @@ async fn ev_reconcile_channels(pool: &PgPool, schema: &EvSchema, discord: &FakeC
                 discord.retry_get(channel);
             }
             ChannelOutcome::Exists { occupied } => {
-                // Card-1 reconcile never deletes: occupied rooms are kept, and
-                // this procedure contains no DELETE for empty rooms either.
                 let _ = occupied;
             }
         }

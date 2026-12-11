@@ -1,4 +1,4 @@
-//! Runnable B2 soak reconciler (`docs/evidence-route.md` step 3).
+//! Runnable B2 soak evidence reconciler.
 //!
 //! Reads (1) QA JSON `[{alias, family, event_type?, at, disposition?,
 //! reason?}]` (event kind required unless declared) and (2) sanitized rows
@@ -13,13 +13,12 @@
 //!
 //! Build with `cargo build -p two-bot-core --example evidence_reconcile
 //! --locked` (on the persistent controller route the build through
-//! `scripts/cargo_cache.py` per `docs/build-cache.md`, which does not take
-//! `run`), then call the built binary as:
+//! `scripts/cargo_cache.py`, which does not take `run`), then call the built
+//! binary as:
 //! `./target/debug/examples/evidence_reconcile --expected qa_expected.json
 //! --rows staging_rows.json --revision <deploy-sha> --window
 //! 2026-10-09T20-11-06Z [--out-dir .]`
 
-// Local reconcile CLI intentionally reports its result to stdout/stderr.
 #![allow(clippy::print_stdout)]
 #![allow(clippy::print_stderr)]
 

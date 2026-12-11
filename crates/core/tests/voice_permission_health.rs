@@ -83,8 +83,6 @@ fn write_findings_use_actual_requirements_and_surface_not_unrelated_health_gaps(
             channel_id: None
         }]
     );
-    // A channel grant rescues a missing guild bit; unrelated category state
-    // is not an input to the actual write gate or its findings.
     assert!(evaluate_write_permissions(
         required & !PERM_CONNECT,
         required,
@@ -102,8 +100,6 @@ fn write_findings_use_actual_requirements_and_surface_not_unrelated_health_gaps(
     )
     .is_empty());
 }
-
-// --- Resolution order table (criterion 2): base, @everyone, roles, member ---
 
 #[test]
 fn resolution_table_covers_discord_order_and_administrator() {
@@ -250,8 +246,6 @@ fn resolution_table_covers_discord_order_and_administrator() {
     }
 }
 
-// --- evaluate_permissions (criterion 1) ---
-
 #[test]
 fn category_override_cause_names_the_category() {
     let findings = evaluate(
@@ -308,8 +302,6 @@ fn findings_carry_only_enums_and_ids() {
     }
 }
 
-// --- notice_target fallback order (criterion 3) ---
-
 fn candidates() -> NoticeCandidates {
     NoticeCandidates {
         system_channel_id: Some(100),
@@ -340,5 +332,3 @@ fn notice_falls_back_to_setup_user_then_owner_then_creator() {
         Some(NoticeTarget::CreatorChannel { channel_id: 300 })
     );
 }
-
-// --- NoticeThrottle (criterion 4): N sends with backoff, then stop ---

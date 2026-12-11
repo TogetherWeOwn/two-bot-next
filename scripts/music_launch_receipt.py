@@ -53,7 +53,6 @@ def load_versions(job_log, sha):
 
 
 def project_settings(readback, expected):
-    """Keep the deployed settings needed for the receipt and refuse drift."""
     if not isinstance(readback, dict):
         raise InvalidEvidence("public Worker observability readback is missing or malformed")
     projected = {}

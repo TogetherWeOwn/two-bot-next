@@ -153,8 +153,6 @@ pub fn track(
     let result = if output.is_closed() { Ok(()) } else { result };
     let mut play = playback.blocking_lock();
     let ended = runtime.block_on(play.stop()).map_err(|_| Failure::Audio);
-    // A refused key fails whichever request meets it first; report it once
-    // so the session ends with the notice instead of a track failure.
     match (result.and(ended), client.refused()) {
         (Err(_), Some(status)) => {
             tracing::warn!(event = "music_nntune_refused", status = status.as_u16());
@@ -238,7 +236,6 @@ async fn account_refusal_ends_the_track_once_with_one_bounded_log() {
         }
     }
 
-    // (play start, heartbeat, refusal); a start of 0 fails in transport.
     for (start, heartbeat, refusal) in [
         (Some(401), None, Some(401)),
         (Some(403), None, Some(403)),

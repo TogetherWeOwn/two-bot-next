@@ -17,10 +17,9 @@
 //! the name and intended gate stay pinned by the `voice` section of
 //! `staging_published_commands.json`), DB-backed
 //! custom commands and `!` prefix triggers (dynamic), component/modal
-//! surfaces, and the dropped `/rota-acknowledge` row. The human-readable
-//! rendering lives in `docs/staging-e2e-command-matrix.md`; the
-//! `e2e_matrix_coverage` integration test pins this table against the
-//! registry and the doc, so shipping a command without a matrix row fails CI.
+//! surfaces, and the dropped `/rota-acknowledge` row. The `e2e_matrix_coverage`
+//! integration test pins this table against the registry, so shipping a
+//! command without a matrix row fails CI.
 //!
 //! No guild, no staging secrets, no new credentials: everything here is
 //! compile-time data plus pure registry reads.
@@ -77,9 +76,9 @@ pub struct E2eMatrixRow {
     pub permission_name: &'static str,
     /// Owning [`crate::router::HandlerId`] variant, as written in code.
     pub handler: &'static str,
-    /// Observable success shape the live suite asserts (reply lifecycle from
-    /// `docs/interaction-replies.md`: ACK within the 3 s budget as type 4 or
-    /// type 5 + PATCH original, mentions suppressed, ≤2000 scalars).
+    /// Observable success shape the live suite asserts (reply lifecycle: ACK
+    /// within the 3 s budget as type 4 or type 5 + PATCH original, mentions
+    /// suppressed, ≤2000 scalars).
     pub success_shape: &'static str,
     /// Denial paths the live suite may probe, as router outcomes. Every row
     /// additionally shares: foreign/missing guild → moderation answers
@@ -90,9 +89,6 @@ pub struct E2eMatrixRow {
     pub denials: &'static [&'static str],
 }
 
-// Eight fields because one row is one contract line; splitting the struct
-// would split the coverage test's field-by-field pins. Same precedent as the
-// other multi-field row builders in this repo.
 #[allow(clippy::too_many_arguments)]
 const fn row(
     command: &'static str,
@@ -115,13 +111,6 @@ const fn row(
         denials,
     }
 }
-
-// Denial-path vocab (router outcomes + policy/validation):
-// - `Gate:<REFUSAL>` — feature gate off while the command is still routed.
-// - `Perm:<REFUSAL>` — invoking-member bits fail the permission row.
-// - `Policy:MemberModeration` — target presence, self-target, owner/Owen/bot/
-//   staff protection, bot hierarchy, actor hierarchy, in that order.
-// - `Valid:<FIELD>:<BOUNDS>` — option validation before any side effect.
 
 /// The 46-row contract in publish order (core, scorecard, automation,
 /// announcement, moderation). The coverage test asserts this is exactly the

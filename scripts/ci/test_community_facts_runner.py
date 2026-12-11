@@ -1,11 +1,3 @@
-"""Offline snapshot/prerequisite regressions for the protected facts runner.
-
-Run the real runner and canonical command-reference script in a tiny Git fixture.
-Only the Cargo boundary and its compiled generator artifact are doubles: no real
-Cargo command or cache admission is allowed. Existing scripts/ci discovery runs
-this suite without workflow changes.
-"""
-
 import json
 import os
 from pathlib import Path
@@ -111,9 +103,7 @@ class CommunityFactsRunnerPrerequisites(unittest.TestCase):
         self.env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
                         PAPERCLIP_RUN_SCRATCH_DIR=str(self.scratch),
                         FACTS_RUNNER_EVENTS=str(self.events))
-        # Keep inherited-root cases inside this fixture, never the caller's checkout.
         self.env.pop("REFERENCE_DOCS_ROOT", None)
-        # Require explicit --controller; accidental direct Cargo is a refusing stub.
         self.env.pop("PAPERCLIP_RUN_ID", None)
         self.env["PATH"] = str(self.checkout / "bin") + os.pathsep + os.environ["PATH"]
 

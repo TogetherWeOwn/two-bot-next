@@ -194,7 +194,6 @@ async fn event_store_s1_duplicate_delivery_inserts_once() {
         .await
         .expect("first delivery inserts");
     assert_eq!(first, 1, "first delivery inserts");
-    // Gateway resume redelivery of the same dispatch: same dedup_key.
     let retry = insert_message_metadata(&db.pool, &fixture, "2026-10-12T12:00:00.000Z")
         .await
         .expect("duplicate delivery is resume-safe");
@@ -213,8 +212,6 @@ async fn event_store_s1_duplicate_delivery_inserts_once() {
 #[tokio::test]
 async fn event_store_s1_privacy_tripwire_rejects_body_text() {
     let db = TestDb::new().await;
-    // Tripwire part 1: the table holds the S1 columns and only reviewed
-    // allowlist columns, so no free-text or raw-payload column exists to hold the sentinels.
     let columns = table_columns(&db.pool).await;
     assert!(
         !columns.is_empty(),
@@ -222,8 +219,6 @@ async fn event_store_s1_privacy_tripwire_rejects_body_text() {
     );
     assert_minimal_schema(&columns);
     assert_no_json_columns(&db.pool).await;
-    // Tripwire part 2: a fixture carrying body + custom-status text persists
-    // its ids only; the sentinels appear in no stored row.
     let fixture = message_create_fixture("trip-1", "2026-10-12T12:00:00.000Z");
     assert!(
         fixture["content"] == json!(BODY_SENTINEL),

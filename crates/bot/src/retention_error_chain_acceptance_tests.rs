@@ -38,8 +38,6 @@ const HOSTILE: [&str; 4] = [SECRET_URL, BEARER, EMAIL, MEMBER_ID];
 
 #[test]
 fn chains_are_sanitized_no_secret_token_pii_or_member_id() {
-    // Red-team sample: every hostile shape through every gateway class. The
-    // scaffold renders the raw chain, so each of these leaks today.
     for class in FailureClass::ALL {
         for hostile in HOSTILE {
             let line = render_retention_failure(class, RetentionStep::DeletionIntake, hostile);

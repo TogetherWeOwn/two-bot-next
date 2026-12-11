@@ -398,7 +398,6 @@ pub fn jitter_sub_cap_wait(wait: Duration, seed: u64) -> Duration {
         .saturating_add(GLOBAL_BACKOFF_SPREAD)
         .min(GLOBAL_BACKOFF_MAX);
     let window_nanos = ceiling.saturating_sub(wait).as_nanos();
-    // `span` is at least 1, so the remainder below never divides by zero.
     let span = window_nanos.saturating_add(1).min(u128::from(u64::MAX)) as u64;
     wait.saturating_add(Duration::from_nanos(jitter_draw(seed) % span))
 }
@@ -432,10 +431,6 @@ impl InFlightRest {
 /// process-global gauge, which is last-writer-wins and flakes when another
 /// test's begin/drop lands between the publish and the read.
 fn oldest_age_secs(slots: &Arc<Mutex<InFlightRest>>) -> u64 {
-    // Silent recovery: the `InFlightGuard` drop body owns the poison
-    // counter emission, and this only observes a poisoned lock through
-    // that drop path (`begin` locks before publishing, so it never
-    // reaches here on a poisoned lock).
     slots
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -478,10 +473,6 @@ pub struct RoomHttp {
     transport: HyperClient<HttpsConnector<HttpConnector>, Full<Bytes>>,
     authorization: HeaderValue,
     origin: String,
-    // Scheme/authority used for attachment downloads after the user URL has
-    // been validated against the CDN allowlist. Production is the Discord
-    // CDN itself, so the rewrite is the identity; tests point it at a
-    // loopback server, mirroring the `origin` seam for API requests.
     cdn_origin: String,
     global_not_before: Arc<Mutex<Option<Instant>>>,
     unauthorized: Arc<AtomicBool>,
@@ -535,7 +526,6 @@ impl RoomHttp {
         }
         .enable_http1()
         .build();
-        // Source: https://docs.rs/hyper-util/0.1.20/hyper_util/client/legacy/struct.Builder.html#method.retry_canceled_requests
         let transport = HyperClient::builder(TokioExecutor::new())
             .retry_canceled_requests(false)
             .build(connector);
@@ -567,7 +557,6 @@ impl RoomHttp {
     ) -> Result<Bytes, RoomHttpError> {
         // Interaction callbacks/webhooks use their own token, not the bot
         // credential or its global rate limit. Never log their request paths.
-        // A stale join must not sleep out a backoff it will never use.
         if !still_valid() {
             return Err(RoomHttpError::Cancelled);
         }
@@ -583,10 +572,6 @@ impl RoomHttp {
                 Some(until) if until > Instant::now() => {
                     let wait = until.saturating_duration_since(Instant::now());
                     if wait > GLOBAL_BACKOFF_MAX {
-                        // Never park the guild actor on a far-future global
-                        // limit: hand the remaining wait to the action queue,
-                        // which backs off tick-driven (gauges stay live)
-                        // instead of sleeping silently in the worker loop.
                         two_bot_core::metrics::global().voice_global_backoff_capped();
                         tracing::warn!(
                             wait_secs = wait.as_secs(),
@@ -600,8 +585,6 @@ impl RoomHttp {
                     if wait > Duration::from_secs(1) {
                         tracing::info!(wait_secs = wait.as_secs(), "voice global backoff wait");
                     }
-                    // Spread the shared-deadline wake: every guild actor
-                    // sleeping until `until` wakes on the same instant today.
                     let seed = two_bot_core::action_outcomes::jitter_seed();
                     tokio::time::sleep(jitter_sub_cap_wait(wait, seed)).await;
                     if !still_valid() {
@@ -611,11 +594,6 @@ impl RoomHttp {
                 _ => break,
             }
         }
-        // Attachment-bearing Twilight requests carry a multipart form, not a
-        // JSON body: send the built form with its declared boundary, the
-        // same conversion the upstream client performs. JSON-only requests
-        // keep the previous content type and body. Request-supplied headers
-        // still apply last, after this default.
         let (content_type, body) = match request.form() {
             Some(form) => {
                 let content_type = HeaderValue::from_bytes(&form.content_type())
@@ -642,14 +620,7 @@ impl RoomHttp {
         let wire = wire
             .body(Full::new(body))
             .map_err(|_| RoomHttpError::InvalidRequest)?;
-        // One adapter-visible REST attempt per wire send, shared with the
-        // executor's accounting: template only, never IDs, tokens or bodies.
-        // `Attempt` finishes at headers so 429s stay visible even when the
-        // body is broken; transport failures and outer timeouts fall back to
-        // `transport` via `Drop`.
         let mut attempt = crate::executor_metrics::Attempt::new(&request);
-        // Tracked for the in-flight-age gauge; the guard removes the slot on
-        // drop so timeouts cannot leak it.
         let _in_flight = InFlightRest::begin(&self.in_flight);
         let response = tokio::time::timeout(Duration::from_secs(10), async {
             let response = self
@@ -976,7 +947,6 @@ impl RoomHttp {
         Ok(())
     }
 
-    // Source: https://docs.rs/twilight-http/0.17.1/twilight_http/request/guild/member/struct.UpdateGuildMember.html
     pub async fn move_member(
         &self,
         guild_id: Snowflake,
@@ -1020,7 +990,6 @@ impl RoomHttp {
         match self.send(request, still_valid).await {
             Ok(_) => Ok(()),
             Err(error) => match error {
-                // A duplicate disconnect is success: the member already left.
                 RoomHttpError::NotFound => Ok(()),
                 other => Err(other),
             },
@@ -1077,7 +1046,6 @@ impl RoomHttp {
         match self.send(request, may_delete).await {
             Ok(_) => Ok(()),
             Err(error) => match error {
-                // A duplicate delete is success; 403 is NOT proof of deletion.
                 RoomHttpError::NotFound => Ok(()),
                 other => Err(other),
             },
@@ -1127,7 +1095,6 @@ impl RoomHttp {
         if text_channel_id == 0 {
             return Err(RoomHttpError::InvalidRequest);
         }
-        // The edit endpoint takes the outbound model, not the channel model.
         let wire = HttpPermissionOverwrite {
             allow: Some(overwrite.allow),
             deny: Some(overwrite.deny),
@@ -1422,11 +1389,6 @@ impl RoomHttp {
             .name(name)
             .try_into_request()
             .map_err(classify_http_error)?;
-        // Bounded even for a stalled transport: rename budgets are charged on
-        // attempt, including an unknown outcome. The queue keeps its latest name.
-        // The bound covers durable send admission plus the Discord round trip,
-        // which together exceed one second in production. The guild actor
-        // waits at most one second of it; the rest runs on its own task.
         tokio::time::timeout(RENAME_REQUEST_TIMEOUT, self.send(request, || true))
             .await
             .map_err(|_| RoomHttpError::RenameDeferred)??;
@@ -1516,7 +1478,6 @@ fn classify_response(status: u16, body: &[u8]) -> RoomHttpError {
                 .max(1),
             global: body.global,
         },
-        // A failed response can hide a successful non-idempotent create.
         500..=599 => RoomHttpError::UnknownOutcome,
         _ => RoomHttpError::Rejected {
             status,
@@ -1687,14 +1648,11 @@ mod tests {
         const REQUIRED: Permissions = Permissions::VIEW_CHANNEL
             .union(Permissions::MANAGE_ROLES)
             .union(Permissions::MOVE_MEMBERS);
-        // All three bits present allows; extra bits do not deny.
         assert!(can_enforce_kick(Some(REQUIRED)));
         assert!(can_enforce_kick(Some(REQUIRED.union(Permissions::CONNECT))));
         assert!(can_enforce_kick(Some(Permissions::all())));
-        // Fail closed on missing snapshots or empty permissions.
         assert!(!can_enforce_kick(None));
         assert!(!can_enforce_kick(Some(Permissions::empty())));
-        // Each missing bit denies.
         assert!(!can_enforce_kick(Some(
             Permissions::MANAGE_ROLES.union(Permissions::MOVE_MEMBERS)
         )));
@@ -1704,7 +1662,6 @@ mod tests {
         assert!(!can_enforce_kick(Some(
             Permissions::VIEW_CHANNEL.union(Permissions::MANAGE_ROLES)
         )));
-        // Single bits alone deny.
         assert!(!can_enforce_kick(Some(Permissions::VIEW_CHANNEL)));
         assert!(!can_enforce_kick(Some(Permissions::MANAGE_ROLES)));
         assert!(!can_enforce_kick(Some(Permissions::MOVE_MEMBERS)));
@@ -1738,10 +1695,6 @@ mod tests {
 
     #[tokio::test]
     async fn far_future_global_backoff_returns_bounded_ratelimited() {
-        // Stall regression (TOG prod stall follow-up): a far-future global
-        // `retry-after` must never park the guild actor in a silent sleep.
-        // The call returns `RateLimited { global: true }` immediately so the
-        // action queue backs off tick-driven, and the cap is counted.
         let http = RoomHttp::new("test-token".to_owned()).unwrap();
         *http.global_not_before.lock().expect("global backoff lock") =
             Some(Instant::now() + Duration::from_secs(3600));
@@ -1774,7 +1727,6 @@ mod tests {
             global_series("two_bot_voice_global_backoff_capped_total"),
             capped_before + 1
         );
-        // A stale join still cancels before touching the backoff at all.
         let request = Client::new("Bot test-token".to_owned())
             .create_message(Id::<twilight_model::id::marker::ChannelMarker>::new(1))
             .content("ping")

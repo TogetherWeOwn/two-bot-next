@@ -24,8 +24,6 @@ async fn cutoff_case(
     expected: (u64, i64, i32, i32),
 ) {
     let (expected_count, expected_xp, expected_weeks, expected_loss) = expected;
-    // Literal calendar clocks straddle 35d / 42d, not the .000900 seed's
-    // microsecond instant. Rust's millisecond floor is the existing contract.
     assert_eq!(parse_iso_millis(UPDATED), Some(1_786_752_000_000));
     assert_eq!(
         parse_iso_millis(tick).unwrap() - 1_786_752_000_000,
@@ -100,7 +98,6 @@ async fn cutoff_case(
     .fetch_all(db.pool())
     .await
     .unwrap();
-    // Close before behavioral assertions, including the intended mutant failure.
     db.close().await.unwrap();
     assert_eq!(
         stored_fraction, "000900",

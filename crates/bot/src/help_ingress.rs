@@ -87,8 +87,6 @@ impl CommandRuntime {
     /// Run before ordered reception. Only token-authenticated REST may fill a missing pin.
     pub(crate) async fn bootstrap_application_id(&self) -> Result<u64, RegistrySyncError> {
         let id = match self.gateway_commands.get() {
-            // Custom commands already verified the application through this
-            // executor. Compare that REST result with the deployment pin below.
             Some(commands) => commands.application_id(),
             None => self
                 .executor
@@ -133,7 +131,6 @@ impl CommandRuntime {
         if !discovery {
             return false;
         }
-        // Both discovery routes are always exposed, but only in the configured guild.
         let guild = self.interactions.router.gates().configured_guild;
         if !interaction
             .guild_id
@@ -189,8 +186,6 @@ impl CommandRuntime {
                         (response, Some(kind))
                     }
                     Err(recovery) => {
-                        // Overload and an unbuildable menu are failures the
-                        // member sees; stale or invalid cursors are not.
                         if let HelpRecovery::Busy { .. } | HelpRecovery::CannotBuild = recovery {
                             two_bot_core::interaction_scope::record_failure("help_unavailable");
                         }

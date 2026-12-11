@@ -3,8 +3,6 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-// CR-C14N-1 Appendix A only. No production consumers, token handling or I/O
-// beyond reading the pinned synthetic fixture bytes as test expectations.
 const DM = "two.bot.staging-reads.manifest.v1\n";
 const DR = "two.bot.staging-reads.request.v1\n";
 const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
@@ -17,8 +15,6 @@ const challenge = "d".repeat(64);
 const operations = ["identity", "guild_context", "bot_membership", "event_list"];
 
 function encodeFixtureManifest() {
-  // Build the single Appendix A manifest from synthetic requirements and the
-  // fixed plan, not from parsed expected bytes or a caller's route inventory.
   return JSON.stringify({
     v: "1", candidate_sha: candidate,
     slots: Array.from({ length: 40 }, (_, k) => ({
@@ -78,8 +74,6 @@ function encodeRequest(q: Record<string, unknown>): string {
 }
 
 function decodeRequest(bytes: string) {
-  // Consume only the next schema key and a restricted scalar. Duplicates
-  // (even escaped spellings) cannot enter the map through this grammar.
   const scalar = /"([A-Za-z0-9_./:@-]+)"|null/y;
   const q: Record<string, unknown> = {};
   let cursor = 0;
@@ -101,7 +95,6 @@ function decodeRequest(bytes: string) {
 function syntheticRequest(verb: string) {
   const incarnation = [1, 2, 3, 4294967295].map((limb) => limb.toString(16).padStart(8, "0")).join("");
   return {
-    // Deliberately not in wire order; encodeRequest owns the order.
     verb, v: "1", environment: "staging", repository_id: "1396224242", repository_owner_id: "319943574",
     workflow_ref: "TogetherWeOwn/two-bot-next/.github/workflows/deploy-production.yml@refs/heads/main",
     tooling_sha: "a".repeat(40), event_name: "workflow_dispatch", caller_run_id: "100", caller_run_attempt: "1",
@@ -142,7 +135,6 @@ test("counted-read Appendix A: independently encode M and all five Q vectors", (
       `urn:two:bot:staging-read:v1:${"d".repeat(64)}:${digest}`, verb);
   }
   const target = `/internal/staging-reads/v1/status?q=${Buffer.from(encodeRequest(syntheticRequest("status"))).toString("base64url")}`;
-  // Length and plain SHA-256 pinned from the exact Appendix A status target.
   assert.equal(target.length, 1534);
   assert.equal(sha256(target), "bd2e931331d0992e58633caba701cb6bd34ee68fd1095a258e599886a427c688");
 });
@@ -172,7 +164,6 @@ test("counted-read Q: refuse invalid field values on encode and decode", () => {
     ["status", "query", null],
     ["close", "index", "0"],
   ] as const) {
-    // Use canonical field order with just the selected value replaced.
     const q = decodeRequest(encodeRequest(syntheticRequest(verb)));
     q[key] = value;
     assert.throws(() => encodeRequest(q), /invalid Q/, `${verb}.${key}`);

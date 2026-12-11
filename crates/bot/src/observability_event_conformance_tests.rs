@@ -12,15 +12,6 @@
 
 use std::collections::BTreeSet;
 
-// Gateway lifecycle events, partitioned by the file the catalog attributes
-// them to. The message string (last argument to the `tracing` macro) is the
-// event name; fields such as `sequence` or `guild_id` are context, not names.
-
-// Adjacent emissions: real log lines in the scanned files that belong to a
-// neighboring surface (startup/boot wiring, voice command UX), not to the
-// gateway session catalog. Listed explicitly so a brand-new message still
-// fails closed instead of blending in; each group names its owning area.
-
 /// Macro names that emit a structured-log event. The message is the last
 /// string literal inside the invocation; every current callsite keeps the
 /// message last, so a callsite that puts a field after the message fails the
@@ -64,10 +55,6 @@ fn closing_paren(source: &[u8], open: usize) -> Option<usize> {
                     }
                 }
             }
-            // Only `'\..'` (escape) or `'x'` (one byte, then the closing
-            // quote) opens a character literal; any other `'` is a lifetime
-            // and falls through as an ordinary byte. A multi-byte character
-            // literal holds no paren byte, so it is safe to count through.
             b'\''
                 if i + 1 < source.len()
                     && (source[i + 1] == b'\\'
@@ -143,7 +130,6 @@ fn traced_messages(source: &str) -> Vec<&str> {
     while let Some(rel) = source[search_from..].find("!(") {
         let bang = search_from + rel;
         let found = macro_name_before(source, bang);
-        // The byte after `!` is `(`, so the invocation opens at `bang + 1`.
         if found.is_some() {
             let open = bang + 1;
             if let Some(close) = closing_paren(source.as_bytes(), open) {
@@ -223,10 +209,6 @@ fn eventsub_receiver_emissions_match_the_catalog() {
         "eventsub receiver emitted an uncataloged message or dropped a cataloged one: \
          record it in docs/observability-event-catalog.md and EVENTSUB_RS_EVENTS together"
     );
-    // Every receiver log callsite must carry the bounded field, and it must
-    // be the only `event` value in the file. Count the field literals
-    // against the receiver callsites (test-only emissions carry no field)
-    // so a callsite that drops the field fails.
     let receiver_callsites = traced
         .iter()
         .copied()

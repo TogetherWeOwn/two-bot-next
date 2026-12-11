@@ -128,7 +128,6 @@ mod tests {
 
     #[test]
     fn the_cut_counts_utf16_units_and_never_splits_a_pair() {
-        // Each note is one char and two UTF-16 units.
         let name = choice_name(&"\u{1F3B5}".repeat(60), "A", None, false);
         assert!(units(&name) <= 90);
         assert!(name.chars().count() < 60);

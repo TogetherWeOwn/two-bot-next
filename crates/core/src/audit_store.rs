@@ -6,7 +6,7 @@
 //! lease before the row lock is granted, which lets an expired lease validate
 //! pre-lock and mutate post-expiry behind an unchanged locker.
 //! Prepared/accepted deliveries can only be reconciled, never blindly resent.
-//! See `docs/audit-store.md` for the downstream protocol and failure policies.
+//! The downstream protocol lives in `audit_service`.
 
 use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction};
 use time::OffsetDateTime;
@@ -129,8 +129,6 @@ pub(crate) enum ReconcileBound {
     LostClaim,
 }
 
-// A durable first-bound classification, preserved by ambiguous read failures.
-// Two bound hits terminate; neither is counted as a Discord POST attempt.
 const RECONCILE_SCAN_BOUND: &str = "discord_reconcile_scan_bound";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,8 +338,6 @@ impl AuditStore {
             tx.commit().await?;
             return Ok(PrepareSend::Halted);
         }
-        // Time-dependent ownership is evaluated only after the row lock below
-        // is held; see `lock_row`.
         lock_row(&mut tx, &claim.row.event.entry_id).await?;
         let updated = sqlx::query(
             "UPDATE operational_audit_log SET delivery_search_before = $4,
@@ -535,9 +531,6 @@ impl AuditStore {
         failure: DeliveryFailure,
     ) -> Result<bool, AuditStoreError> {
         let definite = failure == DeliveryFailure::DefinitelyRejected;
-        // A read rejection during reconciliation says nothing about whether
-        // the ORIGINAL POST was accepted. Only its sending owner can prove
-        // non-acceptance and clear that attempt's boundary.
         if definite && claim.intent() != DeliveryIntent::Send {
             return Ok(false);
         }
@@ -604,8 +597,6 @@ impl AuditStore {
         let saved: Option<String> = current.try_get("delivery_reconcile_before")?;
         let boundary: String = current.try_get("delivery_search_before")?;
         let progressed = if let Some(floor) = inspected_before {
-            // Reuse the history contract: canonical nonzero u64, not lexical
-            // ordering (e.g. 100 -> 99), overflow or a zero sentinel.
             crate::audit_mirror::validate_history_page(&[], Some(floor), 1)
                 .map_err(|_| AuditStoreError::Invalid("reconcile cursor"))?;
             if !crate::audit_mirror::snowflake_at_or_after(floor, &boundary)
@@ -762,13 +753,7 @@ async fn lock_row(tx: &mut Transaction<'_, Postgres>, entry_id: &str) -> Result<
     )
 }
 
-// Serialize halt changes with claim/send preparation even when the switch row
-// is absent. Locks end before any network send; this is not a Discord lock.
-// Source: https://www.postgresql.org/docs/current/explicit-locking.html
 async fn lock_halt(tx: &mut Transaction<'_, Postgres>, write: bool) -> Result<(), sqlx::Error> {
-    // Shared readers allow independent workers to race the row-level UPDATE.
-    // A database-wide key also works when pools use different search paths
-    // that resolve to the same tables. Hash collision only adds contention.
     let query = if write {
         "SELECT pg_advisory_xact_lock(hashtextextended('two-bot-next:audit-delivery-halt', 0))"
     } else {

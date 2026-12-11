@@ -1,20 +1,12 @@
-"""Shared JSON and HTTP intake for repository scripts.
-
-Callers own their schemas, endpoint allowlists, timeouts and safe diagnostics.
-"""
-
 import json
 import math
 import re
 import urllib.request
 
-# Consume even an unterminated string as one token so malformed input stays
-# linear and brackets inside strings never count against the nesting limit.
 _JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{}]', re.DOTALL)
 
 
 def json_depth_exceeds(text, limit):
-    """Return whether JSON text opens more than limit nested containers."""
     depth = 0
     for match in _JSON_TOKEN.finditer(text):
         token = match.group()
@@ -28,7 +20,6 @@ def json_depth_exceeds(text, limit):
 
 
 def unique_object(pairs, *, error=ValueError, message="duplicate JSON object key"):
-    """Reject repeated decoded names with a fixed message or local diagnostic."""
     result = {}
     for key, value in pairs:
         if key in result:
@@ -49,7 +40,6 @@ def _finite_float(text):
 
 
 def decode_legacy_json(raw, *, max_depth=None, **options):
-    """Preserve a migrated reader's existing decoder options and errors."""
     if max_depth is not None:
         # Match json.loads' byte encoding detection, including UTF-16/32 BOMs.
         if isinstance(raw, (bytes, bytearray)):
@@ -60,7 +50,6 @@ def decode_legacy_json(raw, *, max_depth=None, **options):
 
 
 def decode_json(raw, *, max_depth=64):
-    """Decode with a nesting bound and reject duplicate keys and non-finite numbers."""
     if max_depth is None:
         raise ValueError("missing JSON nesting limit")
     return decode_legacy_json(raw, max_depth=max_depth, object_pairs_hook=unique_object,
@@ -68,7 +57,6 @@ def decode_json(raw, *, max_depth=64):
 
 
 def read_with_overflow(stream, byte_limit):
-    """Read byte_limit + 1 bytes at most from a buffered stream or HTTP body."""
     if byte_limit < 0:
         raise ValueError("negative input byte limit")
     return stream.read(byte_limit + 1)
@@ -84,8 +72,6 @@ class _EarlyRefusal(_NoRedirect):
         self._error = error
 
     def http_error_302(self, request, response, code, message, headers):
-        # Some callers treat a redirect as refusal without inspecting Location
-        # or reading the body, even when the response has no target.
         response.close()
         raise self._error()
 
@@ -93,11 +79,6 @@ class _EarlyRefusal(_NoRedirect):
 
 
 def no_redirect_opener(*, https_handler=None, use_proxy=True, redirect_error=None):
-    """Refuse redirects with HTTPError or a caller-supplied exception factory.
-
-    Validate the destination, including its scheme, before opening it.
-    urllib's environment proxy configuration applies unless use_proxy=False.
-    """
     handlers = [] if https_handler is None else [https_handler]
     if not use_proxy:
         handlers.append(urllib.request.ProxyHandler({}))

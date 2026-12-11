@@ -1,4 +1,3 @@
-/** Offline runbook conformance: real ingress outputs and DO startup env, no network. */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -136,7 +135,6 @@ async function observe(t: TestContext): Promise<Evidence> {
   await turn();
   assert.equal(calls, 1);
   assert.deepEqual(signal.mock.calls.map((call) => call.arguments), [[REQUEST_TIMEOUT_MS]]);
-  // At 20 seconds since intake began, forwarding still has its own remaining budget.
   t.mock.timers.tick(REQUEST_TIMEOUT_MS - (BODY_TIMEOUT_MS - 1));
   await turn();
   assert.equal(settled, false, "not a whole-request twenty-second deadline");
@@ -181,7 +179,6 @@ function conforms(markdown: string, evidence: Evidence): void {
   assert.match(forwarded.find((row) => row[0] === IDEMPOTENCY_HEADER[0])?.[1] ?? "", new RegExp(`at most ${IDEMPOTENCY_HEADER[1]} bytes`));
   assert.match(forwarded.find((row) => row[0] === "content-type")?.[1] ?? "", new RegExp(`at most ${CONTENT_TYPE_MAX_BYTES} bytes`));
   const requestId = forwarded.find((row) => row[0] === REQUEST_ID_HEADER)!;
-  // Digit boundary: doc mutant "126-character" must not satisfy a 26 pin.
   assert.match(requestId[1]!, new RegExp(`validated or minted.*(?<!\\d)${REQUEST_ID_LEN}-character Crockford.*not identity`, "i"));
   assert.doesNotMatch(markdown, /Only .*X-TWO-Key-Id.*reach the container/);
   const fields = table(markdown, "Log field");
@@ -192,10 +189,7 @@ function conforms(markdown: string, evidence: Evidence): void {
   const releaseRange = RELEASE_TOKEN.source.match(/\{(\d+),(\d+)\}/);
   assert.ok(releaseRange, "release token carries explicit bounds");
   const [releaseLow, releaseHigh] = [Number(releaseRange[1]), Number(releaseRange[2])];
-  // Digit boundaries: doc mutants "7–400" and "17–40" must not satisfy a 7–40 pin.
   assert.match(releaseCell, new RegExp(`(?<!\\d)${releaseLow}[–-]${releaseHigh}(?!\\d).*lowercase hex`, "i"));
-  // Lowercase-only class, pinned from source and behavior: an uppercase-accepting
-  // RELEASE_TOKEN mutant must fail even though the doc wording still says lowercase.
   assert.ok(RELEASE_TOKEN.source.includes("[0-9a-f]"), "release token is lowercase hex");
   assert.ok(!RELEASE_TOKEN.source.includes("A-F"), "release token must not accept uppercase");
   assert.equal(RELEASE_TOKEN.test("a".repeat(releaseLow)), true);

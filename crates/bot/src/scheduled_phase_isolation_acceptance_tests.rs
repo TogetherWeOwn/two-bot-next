@@ -148,12 +148,6 @@ async fn run(pool: &PgPool, rest: &ActionExecutor, now: u64) -> Result<(), Error
         .expect("bounded tick must terminate")
 }
 
-// Diagnostics attribution: the global capture is shared by every parallel
-// test in this binary, so a byte window alone cannot tell this tick's phase
-// diagnostics from a sibling's fixture SQL or phase lines. Each exercised
-// tick runs inside a span carrying a unique `capture_case`; the capture tags
-// lines emitted while that span is entered, and only tagged lines are
-// scanned. Sibling diagnostics can neither contaminate nor satisfy the scan.
 fn next_capture_case(label: &str) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!(
@@ -334,7 +328,6 @@ async fn refuse_audit(pool: &PgPool, reminders: bool) {
         .expect("refuse only one phase's result audit");
 }
 
-// Each case names a different early return, not a mocked phase implementation.
 async fn completed_schedule_failure(mode: Fault) {
     let Some(db) = fixture().await else { return };
     schedule(db.pool(), "first", NOW - 1_000).await;
@@ -368,8 +361,6 @@ async fn completed_schedule_failure(mode: Fault) {
     let before = facts(db.pool(), EVENT).await;
     let requests = mock.requests();
     let log = attributed(capture, start, &case);
-    // Restore the schedule store, then use an independent pool and executor:
-    // no cached error, executor guard or lease can stand in for the fence.
     sqlx::raw_sql("DROP TRIGGER fail_phase_schedule ON scheduled_messages")
         .execute(db.pool())
         .await
@@ -438,8 +429,6 @@ async fn claim_error_still_attempts_due_reminder_and_reports_database() {
     completed_schedule_failure(Fault::Claim).await;
 }
 
-// An audit failure is already deferred on the baseline. Keep that control, and
-// reject an implementation that rolls back the earlier completed schedule.
 #[tokio::test]
 async fn scheduled_audit_failure_keeps_completion_and_attempts_reminder() {
     let Some(db) = fixture().await else { return };
@@ -472,8 +461,6 @@ fn assert_committed(row: &ScheduledMessageRow) {
     assert_eq!(row.claim_token, None);
 }
 
-// A recorded optional delivery refusal is not a phase-store failure or proof
-// of delivery. Preserve that best-effort contract and the immutable fence.
 #[tokio::test]
 async fn recorded_reminder_transport_failures_never_recycle_the_fence() {
     for (response, outcome) in [
@@ -596,8 +583,6 @@ async fn settle() {
     }
 }
 
-// Cancellation is not a completed phase error: shutdown owns and joins the
-// entire tick, including when a Discord receipt is blocked. No detached tail.
 #[tokio::test]
 async fn supervisor_shutdown_during_schedule_prevents_any_late_reminder_tail() {
     let Some(db) = fixture().await else { return };

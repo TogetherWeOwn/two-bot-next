@@ -1,5 +1,3 @@
-"""Offline role-gate contract tests; no database, no Actions dispatch, no secrets."""
-
 import json
 import os
 import tempfile
@@ -102,8 +100,6 @@ class DriftMessageTests(unittest.TestCase):
 
 
 class VerifyBindingTests(unittest.TestCase):
-    """The binding is compared with independently pinned vars, never itself."""
-
     def test_matching_staging_binding_passes(self):
         self.assertEqual(
             verify_binding("staging", STAGING_URL, STAGING_HOST, STAGING_DB, ""),
@@ -223,6 +219,29 @@ class MainTests(unittest.TestCase):
             self.assertIn("waived", body)
             self.assertEqual(body["mode"], "rollback")
 
+
+    def test_binding_value_never_reaches_output_errors_or_manifest(self):
+        import contextlib
+        import io
+        from roles_gate import DATABASE_URL_ENV
+
+        secret = "S3cr3tBindingPw"
+        url = f"postgresql://two_bot_migrator_ro:{secret}@{STAGING_HOST}/{STAGING_DB}"
+        for findings in ([], ["missing grant SELECT on public.t"]):
+            with self.subTest(findings=findings), tempfile.TemporaryDirectory() as tmp:
+                manifest = os.path.join(tmp, "manifest.json")
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    main(gate_args() + ["--manifest-out", manifest],
+                         env={DATABASE_URL_ENV: url}, run=lambda *args: findings)
+                with open(manifest, encoding="utf-8") as handle:
+                    written = handle.read()
+                for text in (out.getvalue(), err.getvalue(), written):
+                    self.assertNotIn(secret, text)
+        with self.assertRaises(Refused) as raised:
+            run_gate("two-bot", "staging", url.replace(STAGING_HOST, "other-host"),
+                     STAGING_HOST, STAGING_DB, "")
+        self.assertNotIn(secret, str(raised.exception))
 
 if __name__ == "__main__":
     unittest.main()

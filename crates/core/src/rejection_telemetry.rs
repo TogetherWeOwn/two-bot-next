@@ -17,7 +17,7 @@
 //!   per class. Each bucket emits at most `samples_per_window` samples plus
 //!   one summary when the window closes, so a window emits at most
 //!   [`RejectionTelemetry::max_records_per_window`] records however large the
-//!   flood. See `docs/rejection-telemetry.md` for the bound across windows.
+//!   flood.
 
 use std::collections::BTreeMap;
 use std::fmt;

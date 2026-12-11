@@ -72,7 +72,6 @@ fn effective_config_clone_flips_preview_with_live_refresh() {
         runtime.effective_config().policy.bad_words,
         vec!["alpha".to_owned()]
     );
-    // The clone is a value, not a view: mutating it cannot move the runtime.
     let mut detached = runtime.effective_config();
     detached.policy.bad_words.clear();
     assert_eq!(
@@ -136,7 +135,6 @@ fn preview_storm_through_runtime_builds_no_streak() {
         };
         let verdict = runtime.preview(&preview, 0);
         assert_eq!(verdict.result, PreviewResult::NoMatch, "storm preview {i}");
-        // Deterministic under a frozen tracker: re-reads agree exactly.
         assert_eq!(runtime.preview(&preview, 0), verdict);
     }
     for i in 0..2 {

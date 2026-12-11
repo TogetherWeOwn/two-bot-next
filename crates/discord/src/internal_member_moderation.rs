@@ -61,8 +61,6 @@ impl InternalMemberRequest {
         };
         let actor_id = require_snowflake(body, "actor_id")?.to_owned();
         let target_id = require_snowflake(body, "discord_id")?.to_owned();
-        // Tighten the legacy shape check to canonical, nonzero u64 identities:
-        // ledger keys and REST identities must never refer to different members.
         for id in [&actor_id, &target_id] {
             if !canonical_id(id) {
                 return Err(error(ErrorCode::Malformed, "invalid Discord id"));
@@ -344,11 +342,6 @@ impl MemberDiscord for SigningDiscord<'_> {
         until_iso: &str,
         reason: &str,
     ) -> Result<(), MemberDiscordError> {
-        // The shared service emits `format_iso_millis` (`...20.000Z`), but
-        // pinned Twilight 0.17.1 `Timestamp::parse` rejects the `Z` form
-        // (see `timeout_until_iso` docs): normalize to `...+00:00` before the
-        // wire so website timeouts survive `timeout_member` like the legacy
-        // `execute_outcome` path does.
         let normalized = normalize_timeout_until(until_iso);
         self.inner
             .timeout_member(guild_id, user_id, Some(&normalized), &self.signed(reason))

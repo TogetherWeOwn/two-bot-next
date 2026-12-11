@@ -60,11 +60,8 @@ pub const KNOWN_TOKENS: [&str; 24] = [
     "game_tier",
 ];
 
-// Isolation parses of possibly unclosed constructs, and conditional blocks
-// inspected, per lint. Each is bounded by MAX_TEMPLATE_BYTES of input.
 const MAX_CONSTRUCT_CHECKS: usize = 64;
 const MAX_CONDITIONALS: usize = 32;
-// Private-use markers for probing a condition's truth through the policy.
 const PROBE_YES: &str = "\u{E000}";
 const PROBE_NO: &str = "\u{E001}";
 
@@ -114,17 +111,13 @@ impl Scenario {
     #[must_use]
     pub fn context(self) -> RoomContext {
         match self {
-            // Monday 2026-01-05 09:00 UTC.
             Scenario::SoloNoGame => room(1, "Avery", &[None], 1_767_603_600),
-            // Saturday 2026-03-07 21:00 UTC.
             Scenario::ThreeInGame => room(2, "Blake", &[Some("Apex"); 3], 1_772_917_200),
-            // Wednesday 2026-05-13 18:00 UTC.
             Scenario::OwnerStreaming => RoomContext {
                 live_count: 1,
                 stream_title: "Ranked grind".to_string(),
                 ..room(3, "Casey", &[Some("Chess"), None], 1_778_695_200)
             },
-            // Sunday 2026-07-12 15:00 UTC.
             Scenario::GameWithParty => RoomContext {
                 parties: vec![PartyInfo {
                     size: 3,
@@ -134,7 +127,6 @@ impl Scenario {
                 }],
                 ..room(4, "Devon", &[Some("Apex"); 4], 1_783_868_400)
             },
-            // Friday 2026-09-18 23:00 UTC.
             Scenario::NearlyFull => RoomContext {
                 user_limit: 5,
                 ..room(
@@ -144,7 +136,6 @@ impl Scenario {
                     1_789_772_400,
                 )
             },
-            // Tuesday 2026-11-10 02:00 UTC; ownership passed on from the creator.
             Scenario::Locked => RoomContext {
                 user_limit: 2,
                 original_creator_name: "Avery".to_string(),
@@ -160,7 +151,6 @@ impl fmt::Display for Scenario {
     }
 }
 
-// The owner is the first member; the game title comes from the real resolver.
 fn room(number: u32, owner: &str, activities: &[Option<&str>], timestamp: i64) -> RoomContext {
     let activities: Vec<Option<String>> = activities
         .iter()
@@ -428,9 +418,6 @@ pub fn lint<E: ExtensionPolicy>(source: &str, extensions: &E) -> LintReport {
     }
 }
 
-// Depth overflow leaves the whole template literal. It needs more nested
-// bodies than the limit, and only `""` styling cannot nest, so a literal parse
-// with that many other openers is treated as too deep (a documented heuristic).
 fn is_too_deep(source: &str, template: &Template) -> bool {
     let literal = matches!(template.0.as_slice(), [Segment::Text(text)] if text == source);
     literal && count_nesting_openers(source) >= MAX_TEMPLATE_DEPTH
@@ -450,9 +437,6 @@ fn count_nesting_openers(source: &str) -> usize {
     count
 }
 
-// Where segments came from. `src` is the exact string the parser read for
-// them (local offsets index into it); `None` when that is unknown. Anchored
-// scopes report every finding at `base`, the enclosing conditional.
 #[derive(Clone, Copy)]
 struct Scope<'s> {
     src: Option<&'s str>,
@@ -479,7 +463,6 @@ impl<'s> Scope<'s> {
         }
     }
 
-    // A separately parsed slice starting at `local` in this scope.
     fn child<'c>(self, src: Option<&'c str>, local: usize) -> Scope<'c> {
         Scope {
             src,
@@ -502,7 +485,6 @@ struct Linter<'a, E: ExtensionPolicy> {
 
 impl<E: ExtensionPolicy> Linter<'_, E> {
     fn push(&mut self, kind: FindingKind, byte: Option<usize>) {
-        // Positions come from parser spans; clamp anyway so lint never panics.
         let byte = byte.map(|byte| {
             let mut byte = byte.min(self.source.len());
             while !self.source.is_char_boundary(byte) {
@@ -529,7 +511,6 @@ impl<E: ExtensionPolicy> Linter<'_, E> {
         }
     }
 
-    // Visit `segments` starting at `start` within `scope`; returns the end.
     fn walk(&mut self, segments: &[Segment], scope: Scope<'_>, start: usize) -> usize {
         let mut at = start;
         for segment in segments {
@@ -573,7 +554,6 @@ impl<E: ExtensionPolicy> Linter<'_, E> {
                     modes,
                     body,
                 }) => {
-                    // The parser reads the body as its own slice.
                     let body_start = 2 + modes.len() + 1;
                     let body_src = source.get(body_start..source.len().saturating_sub(2));
                     self.walk(&body.0, scope.child(body_src, at + body_start), 0);
@@ -585,9 +565,6 @@ impl<E: ExtensionPolicy> Linter<'_, E> {
         at
     }
 
-    // Literal text holds every construct the parser could not close. A
-    // construct parses the same at any depth, so re-parsing its suffix alone
-    // tells a root failure from a valid block swallowed by an outer failure.
     fn scan_text(&mut self, text: &str, scope: Scope<'_>, local: usize) {
         let mut i = 0;
         while let Some((offset, construct)) = next_opener(&text[i..]) {
@@ -624,8 +601,6 @@ impl<E: ExtensionPolicy> Linter<'_, E> {
         let (condition, branches) = split_conditional(inner);
         let parsed: Vec<Template> = branches.iter().map(|(_, branch)| parse(branch)).collect();
         if merge_branches(&parsed) != *body {
-            // The separators found here differ from the parser's (possible
-            // around `""` styling): anchor nested findings at the block.
             let anchored = Scope {
                 src: None,
                 base: scope.position(at),
@@ -651,8 +626,6 @@ impl<E: ExtensionPolicy> Linter<'_, E> {
         }
     }
 
-    // Ask the policy for the condition's truth with marker branches. Output
-    // with only the no marker is false; anything else is true or unknown.
     fn never_matches(&self, condition: &str) -> bool {
         let probe = ["{{", condition, "??", PROBE_YES, "//", PROBE_NO, "}}"].concat();
         let template = parse(&probe);
@@ -671,8 +644,6 @@ impl<E: ExtensionPolicy> Linter<'_, E> {
     }
 }
 
-// The first opener in `text` and the construct it starts. All openers are
-// two equal ASCII bytes, so every match is on a character boundary.
 fn next_opener(text: &str) -> Option<(usize, Construct)> {
     text.as_bytes()
         .windows(2)
@@ -698,7 +669,6 @@ fn token_closes(suffix: &str) -> bool {
     name > 0 && suffix[2 + name..].starts_with("@@")
 }
 
-// Source length of one parsed segment starting at `start` in `src`.
 fn segment_end(segment: &Segment, src: Option<&str>, start: usize) -> usize {
     match segment {
         Segment::Text(text) => start + text.len(),
@@ -724,7 +694,6 @@ fn segment_end(segment: &Segment, src: Option<&str>, start: usize) -> usize {
             }
             end + 2
         }
-        // `[[list:` + raw name + `]]`; the stored name is trimmed.
         Segment::Choice(Choice::NamedList(_)) => {
             start
                 + src
@@ -745,9 +714,6 @@ fn template_end(template: &Template, src: Option<&str>, start: usize) -> usize {
         .fold(start, |at, segment| segment_end(segment, src, at))
 }
 
-// Split a conditional's inner text at its first top-level `??`, then the
-// first top-level `//` after it. Returns the condition and each branch with
-// its offset in `inner`.
 fn split_conditional(inner: &str) -> (Option<&str>, Vec<(usize, &str)>) {
     let Some(question) = top_level_find(inner, "??") else {
         return (None, vec![(0, inner)]);
@@ -764,8 +730,6 @@ fn split_conditional(inner: &str) -> (Option<&str>, Vec<(usize, &str)>) {
     (Some(&inner[..question]), branches)
 }
 
-// A separator never starts or ends a non-text segment, so it lies wholly
-// inside one top-level literal.
 fn top_level_find(input: &str, separator: &str) -> Option<usize> {
     let mut at = 0;
     for segment in &parse(input).0 {
@@ -779,7 +743,6 @@ fn top_level_find(input: &str, separator: &str) -> Option<usize> {
     None
 }
 
-// Concatenate branch ASTs the way the parser builds a conditional's body.
 fn merge_branches(branches: &[Template]) -> Template {
     let mut body: Vec<Segment> = Vec::new();
     for segment in branches.iter().flat_map(|branch| &branch.0) {

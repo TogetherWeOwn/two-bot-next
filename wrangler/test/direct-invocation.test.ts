@@ -28,8 +28,7 @@ test("direct invocation compares canonical paths and decodes file URLs", (t) => 
 });
 
 // Real files (not only aliases) make import.meta.url contain escaped spaces,
-// percent and hash characters. Copy the local dependency closure so each CLI
-// exercises its own guard and import path without a network or configuration.
+// percent and hash characters.
 const REFUSALS = {
   "check-readyz.mjs": "Readiness gate failed: expected the bot's component breakdown, never an ownership refusal\n",
   "ownership-control.mjs": "Ownership control failed; stop and report without substituting credentials\n",

@@ -1,6 +1,3 @@
-// Test-only SQLx boundary for inactivity_sweep_acceptance.rs. This is compiled
-// beside the unchanged production sweep body, not a second sweep implementation.
-// Unsupported queries panic instead of silently manufacturing a successful row.
 extern crate self as sqlx;
 
 use std::any::Any;
@@ -12,9 +9,6 @@ use std::sync::{Arc, Mutex};
 
 static COMPARISONS: AtomicUsize = AtomicUsize::new(0);
 
-// Shadow only Vec in the store module. All operations forward to std Vec;
-// contains performs the same left-to-right equality search, counting its work.
-// The production domain's outcome remains an ordinary Vec.
 #[derive(Debug)]
 pub struct CountingVec<T>(Vec<T>);
 impl<T> CountingVec<T> {
@@ -225,9 +219,6 @@ impl<DB, O: 'static> Query<DB, O> {
         self
     }
     fn read_plan(&self) -> ReadPlan {
-        // Accept the legacy query and the specified keyset extension, not a
-        // substring approximation of arbitrary SQL. Unknown predicates, wrong
-        // placeholders, OFFSET and partial/reversed ordering all fail closed.
         let exclude_suppressed = self.sql.contains(PRIVACY_EXCLUSION);
         let ordered = self.sql.contains(KEY_ORDER);
         let keyset = self.sql.contains(KEYSET);
@@ -295,8 +286,6 @@ impl<DB, O: 'static> Query<DB, O> {
             );
         }
         if state.rejoin_page_on_second_read && state.stats.reads == 2 {
-            // MemberJoin may clear the projection while retaining old activity.
-            // Make the entire page just written eligible again before SELECT.
             let mut rejoined = 0;
             for member in &mut state.members {
                 if member.flagged.take().is_some() {
@@ -424,8 +413,6 @@ mod privacy {
     }
 }
 
-// Every fake future is ready. A Pending future is an unsupported fixture, not
-// permission to open an executor, socket or timer.
 fn run<F: std::future::Future>(future: F) -> F::Output {
     struct Ready;
     impl std::task::Wake for Ready {
@@ -441,7 +428,7 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 const NOW: &str = "2026-09-07T00:00:00.000Z";
 const READ_CEILING: usize = 4096;
 fn seeded(count: usize) -> Pool<Postgres> {
-    let seen = Date(1_782_864_000_000); // 2026-07-01 UTC, independently fixed.
+    let seen = Date(1_782_864_000_000);
     let members = (0..count)
         .map(|i| Member {
             guild: format!("fixture-guild-{}", i % 2),
@@ -504,7 +491,6 @@ fn invalid_now_is_an_error_before_any_query_or_write() {
 #[test]
 fn valid_iso_preserves_cutoff_stamp_and_idempotent_outcome() {
     let pool = seeded(2);
-    // Same member id in two guilds must remain two distinct committed pairs.
     let first = run(subject::run_sweep(&pool, NOW, 14)).expect("valid sweep");
     assert_eq!(first.flagged.len(), 2);
     assert_eq!(first.flagged[0].guild_id, "fixture-guild-0");
@@ -525,9 +511,6 @@ fn valid_iso_preserves_cutoff_stamp_and_idempotent_outcome() {
     assert_eq!(pool.state.lock().expect("state").events.len(), 2);
 }
 
-// Sorting the fixture's storage makes the old unordered LIMIT query select a
-// deterministic full prefix. Ordered queries must still sort by BOTH text keys;
-// the separate boundary controls use deliberately scrambled storage.
 fn paging_fixture() -> Pool<Postgres> {
     let pool = seeded(READ_CEILING + 17);
     {
@@ -612,8 +595,6 @@ fn assert_complete_page_outcomes(
 
 #[test]
 fn rejoined_full_processed_page_cannot_starve_the_writable_tail() {
-    // Break caught: LIMIT without a stable cursor selects this same page after
-    // MemberJoin clears flags, and seen/new_pairs silently terminates the sweep.
     let pool = paging_fixture();
     pool.state.lock().expect("state").rejoin_page_on_second_read = true;
     let outcome = run(subject::run_sweep(&pool, NOW, 14)).expect("sweep across rejoining page");
@@ -635,7 +616,6 @@ fn rejoined_full_processed_page_cannot_starve_the_writable_tail() {
 
 #[test]
 fn opt_out_after_select_still_prevents_event_and_projection_writes() {
-    // Initial exclusion must not replace the per-write privacy revalidation.
     let pool = seeded(3);
     pool.state
         .lock()
@@ -666,8 +646,6 @@ fn opt_out_after_select_still_prevents_event_and_projection_writes() {
     )));
 }
 
-// Characterize the recording boundary itself, so adding a cursor to production
-// cannot make tests green merely because the double guessed the intended page.
 type BoundaryRow = (String, String, Option<Date>, Option<Date>, bool);
 
 #[test]
@@ -692,8 +670,6 @@ fn sql_boundary_uses_bound_composite_text_cursor_and_requested_order() {
             ("fixture-guild-0", "fixture-member-1"),
         ]
     );
-    // Cross the guild boundary with a smaller member key. Member-only seek,
-    // insertion ordering and inclusive >= each produce a different answer.
     let next = run(query_as::<BoundaryRow>(&sql)
         .bind("2026-08-24T00:00:00.000Z")
         .bind(2)

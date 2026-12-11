@@ -70,7 +70,6 @@ async fn database() -> Option<TestDatabase> {
         .await
         .expect("create migrated agent-testdb fixture");
     apply_web_contract(db.pool()).await.unwrap();
-    // Ground every raid window so both ticks reach the roster read.
     for (anomaly, id) in two_bot_core::RAID_ANOMALIES.iter().zip(RAID_JOINERS) {
         let (start, _) = two_bot_core::window_bounds(anomaly.start, anomaly.end).unwrap();
         sqlx::query("INSERT INTO members (guild_id, member_id, joined_at, is_bot) VALUES ($1,$2,$3::timestamptz,FALSE)")

@@ -108,7 +108,6 @@ pub async fn connect_pool(url: &str) -> Result<Pool<Postgres>, ConnectError> {
 /// Read the one TLS policy setting; an unset value is `Required`.
 fn tls_policy_from_env() -> Result<TlsPolicy, ConnectError> {
     let value = std::env::var_os(database_tls::POLICY_SETTING);
-    // A non-UTF-8 value parses as "" and is refused like any unknown value.
     TlsPolicy::from_setting(value.as_ref().map(|v| v.to_str().unwrap_or("")))
         .map_err(|_| ConnectError::TlsSetting)
 }
@@ -188,12 +187,7 @@ fn runtime_connect_options(url: &str, tls: TlsPolicy) -> Result<PgConnectOptions
         "unsupported database URL parameter" => ConnectError::UnsupportedParameter,
         _ => ConnectError::InvalidUrl,
     })?;
-    // Threat-model F6: refuse plaintext/unverified modes and the wrong host
-    // class before SQLx parses the URL (see `docs/database-tls.md`).
     database_tls::enforce(url, tls).map_err(ConnectError::Tls)?;
-    // Passfile diagnostics stay suppressed during the synchronous parse, but a
-    // well-formed entry still supplies the password (see `database_url`).
-    // Validation already passed, so a residual parse failure is an invalid URL.
     let parsed =
         two_bot_core::database_url::connect_options(url).map_err(|_| ConnectError::InvalidUrl)?;
     Ok(database_tls::apply(parsed, tls)

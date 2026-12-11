@@ -46,17 +46,14 @@ fn reaction_panel_raw(count: usize) -> String {
 
 #[test]
 fn reaction_panels_refuse_more_than_twenty_options() {
-    // Discord caps a message at 20 reactions: exactly 20 parses.
     let panels = parse_self_role_panels(&reaction_panel_raw(20)).expect("20 parses");
     assert_eq!(panels[0].options.len(), 20);
-    // The 21st pick is refused at catalogue load with the documented reason.
     let err = parse_self_role_panels(&reaction_panel_raw(21)).expect_err("21 refused");
     assert!(err.message().contains("20-reaction limit"), "{err}");
 }
 
 #[test]
 fn button_custom_ids_refuse_over_one_hundred_utf16_units() {
-    // "two:self-role:" (14) + 60-char panel id + ":" + 25-char key = 100.
     let id = "p".repeat(60);
     let key = "k".repeat(25);
     let raw = serde_json::json!([{
@@ -71,7 +68,6 @@ fn button_custom_ids_refuse_over_one_hundred_utf16_units() {
     }])
     .to_string();
     assert!(parse_self_role_panels(&raw).is_ok());
-    // One more key character (101 units) is refused with the documented reason.
     let raw = serde_json::json!([{
         "id": id,
         "channelId": GUILD,
@@ -105,8 +101,6 @@ fn button_labels_refuse_over_eighty_chars() {
         }])
         .to_string()
     };
-    // ASCII and astral boundaries: "🎲" is two UTF-16 units, like legacy
-    // JavaScript `string.length`.
     for label in ["a".repeat(80), "🎲".repeat(40)] {
         assert_eq!(label.encode_utf16().count(), 80);
         assert!(parse_self_role_panels(&raw_with(&label)).is_ok());
@@ -118,19 +112,14 @@ fn button_labels_refuse_over_eighty_chars() {
 #[test]
 fn session_picks_withhold_invisible_fallback_destinations() {
     let catalog = build_session_picks("777777777777777777", "888888888888888888");
-    // The lobby is closed to this member: the pick stays known but has no
-    // route, and only the visible room links.
     let visible = |id: &str| id == "777777777777777777";
     let plan = plan_session(&["find-players", "join-voice"], &visible, &catalog);
     assert_eq!(plan.picks, ["find-players", "join-voice"]);
     assert_eq!(plan.channel_ids, ["777777777777777777"]);
     assert_eq!(plan.unavailable, ["join-voice"]);
-    // Nothing routable and nothing known: no links at all.
     let plan = plan_session(&["bogus-key"], &visible, &catalog);
     assert!(plan.channel_ids.is_empty());
     assert_eq!(plan.unknown_keys, ["bogus-key"]);
-    // Destination-level fallback: an invisible primary falls back to the hub
-    // (flagged degraded); a fully invisible pick has no route at all.
     let pick = GamePick {
         key: "synthetic",
         label: "Synthetic",

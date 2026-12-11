@@ -168,8 +168,6 @@ fn valid_endpoint(endpoint: &str) -> bool {
     if !url.username().is_empty() || url.password().is_some() {
         return false;
     }
-    // Neither query nor fragment is a credential channel. Refuse both
-    // wholesale instead of guessing provider aliases/decoding rules.
     url.query().is_none() && url.fragment().is_none()
 }
 
@@ -326,8 +324,6 @@ mod tests {
             ("TWO_ASSISTANT_API_KEY", "  fixture-bound-credential  "),
         ]))
         .expect("bound credential enables");
-        // Synthetic authorization-boundary witness: the gate retained the
-        // binding, rather than merely checking for the key and discarding it.
         assert_eq!(config.api_key().expose(), "fixture-bound-credential");
         assert_eq!(format!("{}", config.api_key()), "[REDACTED]");
         assert_eq!(format!("{:?}", config.api_key()), "[REDACTED]");

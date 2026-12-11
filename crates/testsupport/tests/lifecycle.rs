@@ -7,8 +7,6 @@ async fn assert_statement_timeout(pool: &sqlx::PgPool) {
         .await
         .unwrap();
     assert_eq!(timeout, "5s");
-    // The other transaction holds this row, so execution (not pool acquisition)
-    // must fail with the server's query-cancelled code within the shared bound.
     let error = tokio::time::timeout(
         Duration::from_secs(8),
         sqlx::query("UPDATE fixture_rows SET value = 'blocked' WHERE id = 1").execute(pool),
@@ -109,7 +107,6 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
         assert_statement_timeout(&peer),
     );
     lock.rollback().await.unwrap();
-    // Leave the independent pool open: the fixture owns its teardown too.
     let a_name = a.name().to_owned();
     a.close().await.unwrap();
     assert!(peer.is_closed());
@@ -121,8 +118,6 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
             .unwrap();
     assert!(!exists);
 
-    // Underscores and the PID separator are literal, not LIKE wildcards. Check
-    // deliberately overlapping synthetic PIDs before counting real databases.
     let matches: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM (VALUES ('two_bot_test_12_ab_0'),
          ('two_bot_test_123_ab_0'), ('twoXbotXtestX12_ab_0')) AS names(name)
@@ -133,7 +128,6 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
     .await
     .unwrap();
     assert_eq!(matches, ["two_bot_test_12_ab_0"]);
-    // Count only this integration-test process, not concurrent suites.
     let prefix = format!("two_bot_test_{:x}_", std::process::id());
     let before = process_database_count(b.pool(), &prefix).await;
     let broken = sqlx::migrate!("./tests/broken_migrations");
@@ -141,9 +135,6 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
     let after = process_database_count(b.pool(), &prefix).await;
     assert_eq!(before, after, "migration failure leaked a database");
 
-    // Reproduce the eight-way lifecycle contention from the core store suite,
-    // while leaving peer pools open. Teardown must remain verified, not skipped
-    // or retried after the existing five-second SQL deadline.
     let mut creating = tokio::task::JoinSet::new();
     for _ in 0..8 {
         let url = url.clone();
@@ -177,9 +168,6 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
     }
     assert_eq!(process_database_count(b.pool(), &prefix).await, before);
 
-    // Explicit close is blocked on a checked-out connection. Abort its caller
-    // after teardown starts, then release the connection; owned cleanup must
-    // continue independently while this runtime remains alive.
     let b_name = b.name().to_owned();
     let pool = b.pool().clone();
     let held = pool.acquire().await.unwrap();
@@ -195,10 +183,7 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
     assert!(close.await.unwrap_err().is_cancelled());
     drop(held);
 
-    // A fresh fixture sees both old databases disappear. Its migration also
-    // proves that teardown did not modify/drop the shared bootstrap database.
     let witness = TestDatabase::create(&url, &migrations).await.unwrap();
-    // Allow the 10s admin acquisition plus the bounded 30s checkpoint teardown.
     tokio::time::timeout(Duration::from_secs(40), async {
         loop {
             let exists: bool =
@@ -217,15 +202,6 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
     .expect("cancelled caller must not leak its database");
     witness.close().await.unwrap();
 
-    // Pin the setup CREATE delegate to the production 1s/2s backoff through
-    // the public path: a session parked on template1 fails every CREATE
-    // deterministically with 55006, and each attempt waits ~5s inside
-    // Postgres, so the retried create takes ~18s versus ~5s single-attempt.
-    // Fixtures clone this migrator's template (built by the phases above),
-    // so park a session there too: the clone fails the same way and falls
-    // back to the plain CREATE from template1 that this phase pins.
-    // This stays a phase of the single lifecycle test so no concurrent
-    // fixture CREATE can observe the parked session.
     let (head, _) = url
         .rsplit_once('/')
         .expect("bootstrap URL names a database");
@@ -261,16 +237,12 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
         Some("55006"),
         "expected deterministic 55006 while template1 is parked, got: {error:#}"
     );
-    // The clone fails first (about 18 s with retries), so only a bound past
-    // that proves the fallback CREATE also ran its retry backoff.
     assert!(
         elapsed >= Duration::from_secs(30),
         "CREATE returned in {elapsed:?} without running the 1s/2s production retry backoff"
     );
     parked.close().await;
     parked_template.close().await;
-    // Releasing template1 restores setup: the failure above was the parked
-    // session, not the fixture path.
     TestDatabase::create(&url, &migrations)
         .await
         .expect("CREATE recovers after template1 is released")

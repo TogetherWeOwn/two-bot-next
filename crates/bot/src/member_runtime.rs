@@ -109,8 +109,6 @@ impl AuthorityCause {
 
     fn from_read(error: &two_bot_discord::DiscordError) -> Self {
         use two_bot_discord::DiscordError;
-        // These are executor-owned constants, not provider response text:
-        // throw_for_status and get_json_strict deliberately discard the body.
         match error {
             DiscordError::Rejected(detail) if detail == "Discord refused the request with 403" => {
                 Self::Discord403
@@ -182,7 +180,6 @@ impl ActorCooldowns {
     fn admit(&mut self, actor: &str, interaction: u64, now: Instant) -> bool {
         self.actors.retain(|_, (_, until)| *until > now);
         if let Some((previous, _)) = self.actors.get(actor) {
-            // Discord redelivery must still reach the durable replay check.
             return *previous == interaction;
         }
         if self.actors.len() >= ACTOR_COOLDOWN_CAPACITY {
@@ -304,7 +301,6 @@ impl MemberRuntime {
         match self.store.saved_expiries(&self.guild_id, page).await {
             Ok(rows) => tempban_inventory::render(page, &rows),
             Err(_) => {
-                // Fixed vocabulary only: store errors can carry database detail.
                 tracing::warn!("tempban inventory read unavailable");
                 tempban_inventory::UNAVAILABLE.to_owned()
             }
@@ -329,8 +325,6 @@ impl MemberRuntime {
                     .current_bot_user_id()
                     .await
                     .map(|id| id.to_string())
-                    // Any identity lookup failure leaves hierarchy without a
-                    // known bot; preserve this stage-specific cause even on 5xx.
                     .map_err(|_| AuthorityCause::UnknownBot)
             })
             .await
@@ -389,9 +383,6 @@ impl MemberRuntime {
             MemberOutcome::Unbanned => "Unbanned",
         };
         let target = sanitize_target_display(target_display);
-        // An unban lifts a ban rather than imposing a severity, so it
-        // carries no severity label: `Unbanned dave.` reads as the lift
-        // itself, not as a missing value.
         match severity_label(result.outcome) {
             Some(severity) if result.replayed => {
                 format!("{base} {target}. Severity: {severity}. Already applied.")
@@ -718,8 +709,6 @@ fn strict_decode_options(
             "is missing",
         ));
     }
-    // Same reason rule the domain enforces downstream, so a strict refusal
-    // and a domain refusal never disagree about what is valid.
     let reason = match require_moderation_reason(&reason) {
         Ok(reason) => reason,
         Err(error) => {
@@ -733,7 +722,6 @@ fn strict_decode_options(
         }
     };
     if let Some(value) = duration_seconds {
-        // Same per-verb bounds the domain enforces downstream.
         let (min, max) = if matches!(action, ModerationAction::TempBan) {
             (MIN_DURATION_SECONDS, MAX_TEMPBAN_SECONDS)
         } else {
@@ -840,8 +828,6 @@ fn parse_member(
     }
     Ok((
         roles,
-        // Discord omits this optional field for ordinary users. A present
-        // malformed value is not a valid negative bot assertion.
         match user.get("bot") {
             None => false,
             Some(value) => value.as_bool().ok_or(AuthorityCause::MalformedRoles)?,
@@ -970,9 +956,6 @@ async fn execute(
     if actor_id.is_empty() {
         return Err(failure_reply());
     }
-    // Strict decode precedes every cooldown, read, claim and mutation: a
-    // malformed invocation refuses with a correction and zero stored
-    // effects, and never consumes the actor cooldown.
     let strict = match strict_command_options(action, interaction) {
         Ok(strict) => strict,
         Err(refusal) => {
@@ -1048,9 +1031,6 @@ async fn execute(
             two_bot_core::metrics::global()
                 .moderation_enforcement(action.command_name(), err.enforcement_outcome());
             if matches!(&err, MemberError::AuthorityUnavailable) {
-                // A successful resolver with mismatched subject identities is
-                // also rejected by core; it is malformed evidence, not a new
-                // outcome or a reason to expose provider detail.
                 member.warn_authority_unavailable(
                     refusal_cause.unwrap_or(AuthorityCause::MalformedRoles),
                     action,
@@ -1159,7 +1139,6 @@ pub(crate) fn sweep_job(member: Arc<MemberRuntime>, rest: ActionExecutor) -> Job
 }
 
 async fn tick(member: &MemberRuntime, rest: &ActionExecutor) -> Result<(), ErrorClass> {
-    // Scheduled unbans are attributed to the bot, so no identity means no sweep.
     let bot_id = member.bot_id(rest).await.map_err(|_| ErrorClass::Rest)?;
     let service = MemberModerationService::new(
         rest.clone(),
@@ -1172,11 +1151,6 @@ async fn tick(member: &MemberRuntime, rest: &ActionExecutor) -> Result<(), Error
             if completed > 0 || failed > 0 {
                 tracing::info!(completed, failed, guild = %member.guild_id, "member unban sweep completed jobs");
             }
-            // A failed job is a failed sweep: Ok here would reset the
-            // `member_unban_sweep` consecutive-failure streak (and its
-            // failure-only alert) while expired tempbans never lift.
-            // Per-job requeue and fencing already happened inside the
-            // summary; this only reports the tick outcome.
             if failed > 0 {
                 Err(ErrorClass::Rest)
             } else {
@@ -1237,8 +1211,6 @@ mod tests {
         assert_eq!(actor.role_ids, vec!["101", "2222"]);
         assert_eq!(with_everyone(vec!["2222".into()], "2222"), vec!["2222"]);
         facts.permissions.insert("101".into(), 8);
-        // Administrator expands permissions only: hierarchy keeps the real top
-        // role, so this actor stays below a target at position 60.
         let admin = actor_authority("88", vec!["101".into()], &facts).expect("admin");
         assert_eq!(
             (admin.permissions, admin.highest_role_position),
@@ -1249,7 +1221,6 @@ mod tests {
             everyone_only.permissions, 4,
             "no admin bit without the role"
         );
-        // Only the guild owner is exempt from role hierarchy.
         let owner = actor_authority("99", vec![], &facts).expect("owner");
         assert_eq!(
             (owner.permissions, owner.highest_role_position),
@@ -1282,7 +1253,6 @@ mod tests {
             ModerationAction::Timeout,
             ModerationAction::Warn,
         ] {
-            // A present member always passes through with its own roles and flag.
             assert_eq!(
                 target_membership(action, present.clone()).ok(),
                 present,
@@ -1328,9 +1298,6 @@ mod tests {
 
     #[test]
     fn ban_success_confirmation_copy_is_pinned() {
-        // Reply layer only: `handle_command` renders through
-        // `outcome_text_with_target`, so this pins the exact `/ban` success
-        // copy with its sanitized target slot.
         assert_eq!(
             MemberRuntime::outcome_text_with_target(
                 &MemberResult {
@@ -1375,12 +1342,6 @@ mod tests {
     }
 
     fn assert_strict_unit_refusal(reply: &str, verb: &str, offending: &str) {
-        // Pin the quoted option name, not the bare token: the always-present
-        // Try usage lists every valid option name but never quotes one, so a
-        // quoted `contains` stays red if the refusal stops naming the
-        // offending option. One quoted check covers every refusal shape:
-        // `option "x" ...` plus the domain-copy value refusals (`"x" must
-        // be ...`, `"x" is longer ...`).
         let quoted = format!("\"{offending}\"");
         assert!(
             reply.contains(&quoted),
@@ -1446,8 +1407,6 @@ mod tests {
                 "{verb}"
             );
         }
-        // Option order is irrelevant and padding trims exactly as the domain
-        // would, so the validated request stays byte-identical downstream.
         let strict = strict_decode_options(
             ModerationAction::Ban,
             &[
@@ -1472,7 +1431,6 @@ mod tests {
             ModerationAction::Warn,
         ] {
             let verb = action.command_name();
-            // `target` accepts only User; every other wire type refuses.
             for value in [
                 vec![CommandOptionValue::String("3333".to_owned())],
                 vec![CommandOptionValue::Integer(3333)],
@@ -1496,7 +1454,6 @@ mod tests {
                 assert_eq!(refusal.problem, "wrong_type", "{verb}");
                 assert_strict_unit_refusal(&refusal.reply, verb, "target");
             }
-            // `reason` accepts only String; every other wire type refuses.
             for value in [
                 vec![CommandOptionValue::User(Id::new(3333))],
                 vec![CommandOptionValue::Integer(123)],
@@ -1523,8 +1480,6 @@ mod tests {
             if !matches!(verb, "tempban" | "timeout") {
                 continue;
             }
-            // `duration_seconds` accepts only Integer; every other wire type
-            // refuses.
             for value in [
                 vec![CommandOptionValue::User(Id::new(3333))],
                 vec![CommandOptionValue::String("60".to_owned())],
@@ -1556,7 +1511,6 @@ mod tests {
         ] {
             let verb = action.command_name();
             let wants_duration = matches!(verb, "tempban" | "timeout");
-            // Duplicates refuse instead of last-wins.
             for (offending, extra) in [
                 (
                     "target",
@@ -1585,7 +1539,6 @@ mod tests {
                 assert_eq!(refusal.problem, "duplicate", "{verb}");
                 assert_strict_unit_refusal(&refusal.reply, verb, "duration_seconds");
             }
-            // Missing required options refuse.
             for offending in ["target", "reason"] {
                 let options: Vec<CommandDataOption> = strict_valid_options(verb)
                     .into_iter()
@@ -1606,14 +1559,12 @@ mod tests {
                 assert_eq!(refusal.problem, "missing", "{verb}");
                 assert_strict_unit_refusal(&refusal.reply, verb, "duration_seconds");
             }
-            // Unknown options refuse instead of being ignored.
             let mut options = strict_valid_options(verb);
             options.push(strict_option("count", CommandOptionValue::Integer(5)));
             let refusal =
                 strict_decode_options(action, &options).expect_err("unknown option refuses");
             assert_eq!(refusal.problem, "unknown", "{verb}");
             assert_strict_unit_refusal(&refusal.reply, verb, "count");
-            // `duration_seconds` on ban/kick/warn is unexpected.
             if !wants_duration {
                 let mut options = strict_valid_options(verb);
                 options.push(strict_option(
@@ -1626,7 +1577,6 @@ mod tests {
                 assert_strict_unit_refusal(&refusal.reply, verb, "duration_seconds");
             }
         }
-        // No options at all names the first required slot.
         let refusal =
             strict_decode_options(ModerationAction::Ban, &[]).expect_err("empty options refuse");
         assert_eq!(refusal.problem, "missing");
@@ -1643,8 +1593,6 @@ mod tests {
             ModerationAction::Warn,
         ] {
             let verb = action.command_name();
-            // Empty, whitespace and overlong reasons refuse; the 512-unit
-            // boundary matches the domain rule exactly, astral chars included.
             for reason in [
                 String::new(),
                 "   ".to_owned(),

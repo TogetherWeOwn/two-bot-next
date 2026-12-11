@@ -43,10 +43,6 @@ function readback(value: unknown, workflowSha: string, runId: number): value is 
     && typeof ownership.epoch === "number" && Number.isSafeInteger(ownership.epoch) && ownership.epoch > 0;
 }
 
-/** Supply a bounded runner for scripts/staging_automod_inventory_reader.py.
- * Resolve stdout only on successful exit and cancel the verifier on abort.
- * The calling transport checks freshness and binds the observation to its lease.
- */
 export function bindStagingAutomodInventoryReader(runVerifier: RunVerifier) {
   return async ({ workflowSha, runId }: InventorySource, signal: AbortSignal): Promise<InventoryReadback | undefined> => {
     if (signal.aborted || !matches(workflowSha, SHA) || !Number.isSafeInteger(runId) || runId <= 0) return;

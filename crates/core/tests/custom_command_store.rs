@@ -223,7 +223,6 @@ async fn store_round_trip_and_transaction_guards() -> Result<(), sqlx::Error> {
         None
     )));
 
-    // A rolled-back outcome leaves neither its command nor its audit fact.
     sqlx::query("SAVEPOINT atomic_outcome")
         .execute(&mut *tx)
         .await?;
@@ -288,7 +287,6 @@ async fn registry_resync_marker_is_one_row_per_guild_until_cleared() -> Result<(
     }
 
     store::mark_registry_resync_pending(&mut *tx, "test-guild-one", AT).await?;
-    // A repeated failure keeps the first marker, never a second row.
     store::mark_registry_resync_pending(&mut *tx, "test-guild-one", LATER).await?;
     let one = pending!("test-guild-one");
     assert_eq!(one, 1, "exactly one pending row per guild");
@@ -303,14 +301,12 @@ async fn registry_resync_marker_is_one_row_per_guild_until_cleared() -> Result<(
         "first failure time is retained: {first_at}"
     );
 
-    // Another guild's marker is independent work.
     store::mark_registry_resync_pending(&mut *tx, "test-guild-two", LATER).await?;
     store::clear_registry_resync_pending(&mut *tx, "test-guild-one").await?;
     let cleared = pending!("test-guild-one");
     let kept = pending!("test-guild-two");
     assert_eq!((cleared, kept), (0, 1));
 
-    // Clearing an absent marker is a no-op, not an error.
     store::clear_registry_resync_pending(&mut *tx, "test-guild-one").await?;
     tx.rollback().await?;
     pool.close().await;

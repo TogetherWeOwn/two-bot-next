@@ -49,7 +49,6 @@ pub(crate) fn sanitize_message(body: &mut Value) {
                         &mut remaining,
                     );
                 }
-                // Field names and values must be nonempty after budget allocation.
                 fields.retain(|field| nonempty(field, "name") && nonempty(field, "value"));
             }
             for (key, child) in [("author", "name"), ("footer", "text")] {
@@ -65,10 +64,6 @@ pub(crate) fn sanitize_message(body: &mut Value) {
         }
         embeds.retain(has_embed_payload);
     }
-    // Poll question/answer text is message text too: an obfuscated `@everyone`
-    // here must not ride a poll past the content guard. Length is left to
-    // Discord's own poll ceilings (an overlong question/answer surfaces as a
-    // wire rejection, never a mutation), so only mentions are neutralized.
     if let Some(poll) = body.get_mut("poll") {
         if let Some(question) = poll.get_mut("question") {
             sanitize_poll_media_text(question);
@@ -126,8 +121,6 @@ fn has_text(value: &Value, key: &str) -> bool {
         .is_some_and(text::has_message_text)
 }
 
-// Placeholder labels are structurally valid; sendability belongs to the whole
-// embed, not each label/value. Wholly invisible embeds still supply no payload.
 fn has_embed_payload(embed: &Value) -> bool {
     has_text(embed, "title")
         || has_text(embed, "description")

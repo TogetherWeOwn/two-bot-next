@@ -124,7 +124,6 @@ impl Options {
 /// Read the one TLS policy setting; an unset value is `Required`.
 fn tls_policy_from_env() -> Result<database_tls::TlsPolicy, &'static str> {
     let value = std::env::var_os(database_tls::POLICY_SETTING);
-    // A non-UTF-8 value parses as "" and is refused like any unknown value.
     database_tls::TlsPolicy::from_setting(value.as_ref().map(|v| v.to_str().unwrap_or("")))
 }
 
@@ -142,10 +141,6 @@ fn explicit_connection(url: &str) -> Result<PgConnectOptions, &'static str> {
     if user.is_empty() || endpoint.split('/').next().is_none_or(str::is_empty) {
         return Err("explicit host and user required");
     }
-    // Fail-closed query fence before any driver parsing, with the passfile
-    // diagnostic target suppressed during the synchronous parse. The shared
-    // parser validates the allowlist and strips `channel_binding`; the
-    // explicit database/socket/options checks below still apply.
     let options = database_url::connect_options(url).map_err(|_| "invalid Postgres URL")?;
     if options.get_database().is_none_or(str::is_empty)
         || options.get_socket().is_some()
@@ -302,8 +297,6 @@ mod tests {
         let remote =
             "postgres://fixture-user:fixture-secret@ep-fixture-host.us-east-2.aws.neon.tech";
         {
-            // Unset means `required`: weak and missing modes refuse, and the
-            // disposable local endpoints refuse with the local-host string.
             let (_lock, _env) = SavedTlsEnv::set(None);
             for (source, target, expected) in [
                 (
@@ -332,8 +325,6 @@ mod tests {
             }
         }
         {
-            // Explicit `local-only`: the disposable endpoints pass the fence,
-            // while a remote host refuses.
             let (_lock, _env) = SavedTlsEnv::set(Some("local-only"));
             let options = parse_urls(
                 "postgres://agent_test:@agent-testdb:5432/two_bot_test_tls_source",
@@ -357,7 +348,6 @@ mod tests {
             );
         }
         {
-            // An unknown policy value refuses without echoing the value.
             let (_lock, _env) = SavedTlsEnv::set(Some("fixture-invalid-setting"));
             let options = parse_urls(
                 &format!("{remote}/fixture-source?sslmode=disable"),
@@ -441,8 +431,6 @@ mod tests {
     fn hostile_query_keys_rejected_before_driver_parse() {
         let capture = Capture::default();
         tracing::subscriber::with_default(capture.clone(), || {
-            // Uppercase and percent-encoded hostile keys: `query_pairs`
-            // decodes `%5F` to `_`, so the decoded key is still unknown.
             for query in [
                 "API_KEY=fixture-query-secret",
                 "Api_Key=fixture-query-secret",

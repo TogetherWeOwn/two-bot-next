@@ -71,8 +71,6 @@ macro_rules! overlay_case {
             };
             assert_eq!(classifier_config_from_live(&deployment, "a", &live), boot);
 
-            // One changed key at a time: deleting any production overlay arm
-            // independently must fail its own collected test.
             for (revision, own_row, expected_ids) in [
                 (
                     1,
@@ -187,9 +185,6 @@ overlay_case!(
     false
 );
 
-// LIVE is a process-wide OnceLock and refresh reads process environment.
-// Re-exec only this test to isolate both, without mutating a parallel suite's
-// environment. Inherited LLVM_PROFILE_FILE is intentionally preserved.
 fn isolated(name: &str) -> bool {
     isolated_with_env(name, &[])
 }
@@ -314,11 +309,7 @@ async fn message_free_refresh(stream: Stream) {
             value,
             "poll published this phase"
         );
-        // Alternate guilds on the SAME pipeline; a correct refresh must not
-        // retain the last guild's override. No MessageCreate is sent anywhere.
         for (guild, ordinary_control) in [(GUILD, false), (FOREIGN, false), (GUILD, true)] {
-            // Use a second unique member on the last visit (facts dedupe joins
-            // and rules per member). It is an ordinary, non-excluded control.
             let actors = if ordinary_control {
                 vec![(900000000000004000_u64 + phase as u64).to_string()]
             } else {
@@ -326,8 +317,6 @@ async fn message_free_refresh(stream: Stream) {
             };
             for actor in actors {
                 if matches!(stream, Stream::Rules) {
-                    // Seed pre-update membership, not another funnel dispatch:
-                    // the only fact-producing event is pending true -> false.
                     pipeline.cache().update(&Stream::Join.event(guild, &actor));
                 }
                 let event = stream.event(guild, &actor);
@@ -393,9 +382,6 @@ async fn voice_refreshes_exclusions_without_messages() {
     }
 }
 
-// Break caught: delete only MemberRemove from the production refresh match.
-// Every voice session opens BEFORE the poll; no other gateway event can refresh
-// the shared classifier between publication and MemberRemove's end fact.
 #[tokio::test]
 async fn member_remove_closes_voice_with_fresh_exclusions() {
     if isolated("member_remove_closes_voice_with_fresh_exclusions") {
@@ -419,8 +405,6 @@ async fn member_remove_closes_voice_with_fresh_exclusions() {
     let mut expected = Vec::new();
     let mut inserted = 0;
 
-    // Literal start/end verdicts deliberately differ for every transition
-    // under test. Neighbor rows never supply the event guild's exclusions.
     let cases = [
         (
             "stored-only",
@@ -533,8 +517,6 @@ async fn member_remove_closes_voice_with_fresh_exclusions() {
             "eligible_human",
         ),
     ];
-    // Each guild/member pair is new: retained gateway voice-cache entries from
-    // an earlier departure must not turn a later open into a same-channel noop.
     let mut members = HashSet::new();
     for (index, (label, guild, actor, before, after, neighbor, start_class, end_class)) in
         cases.into_iter().enumerate()
@@ -637,8 +619,6 @@ async fn member_remove_closes_voice_with_fresh_exclusions() {
             }));
         }
     }
-    // Include starts and ends: departure notifications alone cannot satisfy this
-    // oracle, nor can an end without its correct session key and known duration.
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT jsonb_build_object(
             'guild_id', guild_id, 'actor_id', actor_id, 'event_type', event_type,

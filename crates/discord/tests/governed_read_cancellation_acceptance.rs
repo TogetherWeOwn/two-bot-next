@@ -28,8 +28,6 @@ const TOKEN: &str = "cancelled-read-fixture";
 const ATTEMPT: Duration = Duration::from_secs(2);
 const OBSERVE: Duration = Duration::from_secs(4);
 
-// The header-consumption handshake reads the process guard. Keep independent
-// fixture exchanges from satisfying one another's status observation.
 fn serial() -> &'static Mutex<()> {
     static SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
     SERIAL.get_or_init(|| Mutex::new(()))
@@ -129,8 +127,6 @@ impl SendAdmission for ObservedAdmission {
         Box::pin(async move {
             let _active = Active::new(&self.probe.active_admits, &self.probe.admit_exited);
             let permit = self.inner.admit().await?;
-            // The database has committed, but the awaiting caller has not yet
-            // received its capability. This models cancellation of a DB reply.
             self.probe.acquired.add_permits(1);
             if let Some(gate) = &self.probe.admit_gate {
                 let _barrier = gate.acquire().await.expect("admission barrier open");
@@ -406,7 +402,6 @@ async fn cancelled_on_wire_read_settles_and_a_second_executor_bootstraps_before_
     peer.headers.add_permits(1);
     let settled = signal(&probe.settled).await;
     let after_reply = state(&db).await;
-    // Do not invoke the 65 s bootstrap retry loop if settlement failed.
     let boot = if settled {
         let next =
             ActionExecutor::with_admission(TOKEN.into(), Some(peer.origin.clone()), admission)
@@ -551,7 +546,6 @@ async fn cancelled_body_stall_remains_bounded_and_releases_the_read_lane() {
     );
     headers_consumed(before).await;
     cancel(read, &published).await;
-    // No body is released. Its timeout must still settle a nonmutating read.
     let settled = signal(&probe.settled).await;
     let after = state(&db).await;
     let requests = peer.requests.lock().await.len();

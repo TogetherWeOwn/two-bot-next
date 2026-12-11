@@ -37,7 +37,6 @@ fn validate(body: &Value, revision: u64) {
                 assert!(node["url"].as_str().unwrap().starts_with("https://"))
             }
             2 => {
-                // An icon-only button is fine; without its icon the label keeps it usable.
                 assert!(node.get("emoji").is_some() || !text("label").is_empty());
                 assert!(node["label"]
                     .as_str()
@@ -174,7 +173,6 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
     );
     assert!(!disabled(&last, "queue_prev") && disabled(&last, "queue_next"));
     assert_eq!(button_for(&last, "queue_first")["style"], 1);
-    // The queue button is lit while the view is open.
     assert_eq!(button_for(&last, "queue")["style"], 3);
     card.song = 1;
     let full = rows(2..=6);
@@ -211,11 +209,9 @@ fn history_view_lists_played_songs_without_the_playing_one() {
     );
     assert_eq!(button_for(&body, "history")["style"], 3);
     assert_eq!(button_for(&body, "queue")["style"], 3);
-    // One page of history: Previous is off, Next stays on, the jump button is lit and off.
     let off = |action: &str| button_for(&body, action)["disabled"] == true;
     assert!(off("queue_prev") && !off("queue_next") && off("queue_last"));
     assert_eq!(button_for(&body, "queue_last")["style"], 1);
-    // Clear History is offered while the history has songs and left out of an empty history view.
     let manage = |body: &Value| -> Vec<String> {
         let menu = button_for(body, "manage");
         let options = menu["options"].as_array().unwrap();
@@ -234,7 +230,6 @@ fn history_view_lists_played_songs_without_the_playing_one() {
     let empty = render(&card).body;
     validate(&empty, REVISION);
     assert_eq!(manage(&empty), MANAGE[..2]);
-    // Euphony's empty history: a heading above Manage queue, and a line under the separator.
     snapshot("card_history_empty", &empty);
     let text = text_of(&empty);
     assert!(
@@ -258,7 +253,6 @@ fn history_view_lists_played_songs_without_the_playing_one() {
 
 #[test]
 fn queue_pages_are_groups_of_six_positions_from_the_first_song() {
-    // (playing song, waiting songs, page) -> (pages, listed waiting songs)
     for ((song, waiting, page), expected) in [
         ((2, 48, 1), (9, 0..4)),
         ((2, 48, 2), (9, 4..10)),
@@ -347,7 +341,6 @@ fn the_player_card_follows_its_layout() {
         "-# Want TWO Music to stay connected? Turn on 24/7 mode.",
     ];
     assert_eq!(text, expected.join("\n"));
-    // Previous waits until the session accepts it; the paused toggle is Play, lit.
     assert_eq!(control(&body, 0, 1)["disabled"], true);
     assert_eq!(
         (

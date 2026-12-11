@@ -159,8 +159,6 @@ pub fn message_fact(input: MessageFactInput<'_>) -> FactWrite {
         content_length,
         classification,
     } = input;
-    // A measured length is recorded; absent or zero records no key at all,
-    // so an unknown length never masquerades as a measured zero.
     let length_part = match content_length {
         Some(n) if n > 0 => format!(",\"contentLength\":{n}"),
         _ => String::new(),
@@ -748,7 +746,6 @@ mod tests {
             }
         };
 
-        // Await explicit teardown before reporting failures from either session.
         let valid = build_warning_index_with_peer_migrator(&builder, &peer).await;
         let builder_name = builder.name().to_owned();
         let builder_closed = builder.close().await;
@@ -800,7 +797,6 @@ mod tests {
             return;
         };
         let pool = db.pool().clone();
-        // A process started mid-week cannot cover the whole closed week.
         for stream in COMMUNITY_FACT_TYPES {
             mark_stream_coverage(
                 &pool,
@@ -826,9 +822,6 @@ mod tests {
         let (json, reused, alerted) = run_closed_week(&pool, load)
             .await
             .expect("fail-closed run builds");
-        // Fresh run, never a reuse; the incomplete-ingestion alert still
-        // emits (legacy `selected.code !== 'HOLD'` gate), so operators hear
-        // about the gap instead of silence.
         assert!(!reused);
         assert!(alerted);
         let scorecard: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
@@ -841,9 +834,6 @@ mod tests {
 
     #[test]
     fn message_fact_carries_ids_and_verdict_without_content() {
-        // Idempotency shape plus content minimization: the row keys on the
-        // Discord message id, carries the classifier verdict, and stores no
-        // message text.
         let input = actor("human-1");
         let write = message_fact(MessageFactInput {
             guild_id: GUILD,
@@ -902,7 +892,6 @@ mod tests {
         .expect("first start inserts");
         assert!(first, "first join inserts");
         assert_eq!(key, format!("{GUILD}:human-1:{at}:voice"));
-        // Duplicate join redelivery: the same session key dedupes to false.
         let (dup_key, retry) = record_voice_started_fact(
             &pool,
             GUILD,
@@ -916,7 +905,6 @@ mod tests {
         .expect("duplicate start");
         assert_eq!(dup_key, key, "duplicate delivery reuses the session key");
         assert!(!retry, "duplicate join returns false");
-        // Honest duration math: 330 whole seconds for the 5.5-minute session.
         let inserted = record_voice_ended_fact(
             &pool,
             GUILD,

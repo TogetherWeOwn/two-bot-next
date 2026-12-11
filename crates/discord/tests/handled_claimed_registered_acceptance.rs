@@ -125,10 +125,6 @@ impl ProductionRegistrations for InteractionRouter {
         router.register(Box::new(Stub(HandlerId::Lfg)));
         router.register(Box::new(Stub(HandlerId::LfgClose)));
         router.register(Box::new(Stub(HandlerId::LfgEdit)));
-        // Next-only `/lfg-list`: name-based so the baseline still compiles
-        // before the production `HandlerId::LfgList` arm lands. Resolve the
-        // handler from the routing table when the builder lands it instead of
-        // naming the enum.
         if let SlashOutcome::Handled { handler } =
             InteractionRouter::new(gates).route_slash(&SlashContext {
                 name: "lfg-list",
@@ -143,9 +139,6 @@ impl ProductionRegistrations for InteractionRouter {
     }
 
     fn intentional_registration_exceptions(member_present: bool) -> Vec<HandlerId> {
-        // Member verbs and the private read register only with a consumer; without
-        // it the gap is intentional and the owner map drops them to the
-        // unavailable reply in the same shape.
         if member_present {
             Vec::new()
         } else {
@@ -304,8 +297,6 @@ fn routed_cases() -> Vec<(String, Option<bool>)> {
 fn every_routeable_handler_is_registered_or_intentionally_excepted() {
     let pure = InteractionRouter::new(all_gates_on());
     for member_present in [true, false] {
-        // Unqualified: the test-local trait now, the builder's inherent seam
-        // later.
         let router = InteractionRouter::production_router(all_gates_on(), member_present);
         let exceptions: HashSet<HandlerId> =
             InteractionRouter::intentional_registration_exceptions(member_present)

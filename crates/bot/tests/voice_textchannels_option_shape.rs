@@ -86,8 +86,6 @@ impl Store {
     }
 }
 
-// The worker bootstrap uses real empty successful reads. Unrelated writes fail
-// closed and remain observable, rather than being silently swallowed by a fake.
 macro_rules! store_refuses {
     ($name:ident ($($arg:ident: $ty:ty),* $(,)?) -> $out:ty) => {
         async fn $name(&self, $($arg: $ty),*) -> Result<$out, StoreError> {
@@ -439,8 +437,6 @@ impl Fixture {
                 member_roles: HashMap::new(),
             }
         ));
-        // Let the immediately-ready first maintenance tick complete as well as
-        // hydration. A status message alone can run before that initial tick.
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if state

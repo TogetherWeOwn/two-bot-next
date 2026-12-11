@@ -162,10 +162,6 @@ fn voice_apply_requires_expect_hash_before_discord_or_database() {
         fixture.to_str().unwrap(),
         "--apply",
     ];
-    // No credentials at all: the refusal must fire before REST/DB construction.
-    // The banned list names dynamic overreach diagnostics only: the static
-    // USAGE trailer itself names DISCORD_TOKEN/TWO_DATABASE_URL, so those
-    // literals cannot discriminate.
     let (output, _) = run_isolated(bin, &args, &[]);
     assert_usage_refusal(
         bin,
@@ -182,8 +178,6 @@ fn voice_apply_requires_expect_hash_before_discord_or_database() {
             "snapshot failed",
         ],
     );
-    // Even with (sentinel) credentials present, the same usage refusal fires
-    // first and the diagnostics never echo them.
     let (output, _) = run_isolated(
         bin,
         &args,
@@ -212,8 +206,6 @@ fn both_clis_refuse_live_before_file_or_database_access_and_help_is_offline() {
         scratch_root("voice-ghost-live").join("missing-input-that-must-never-be-read.json");
     let missing = missing.to_str().unwrap().to_owned();
 
-    // Live guild refuses before any file or database access: the input path
-    // does not exist, so a later read would fail differently.
     let voice_live = ["--guild", LIVE_GUILD_ID, "--file", &missing];
     let (output, _) = run_isolated(voice, &voice_live, &[]);
     assert_usage_refusal(
@@ -239,7 +231,6 @@ fn both_clis_refuse_live_before_file_or_database_access_and_help_is_offline() {
         ],
     );
 
-    // Non-canonical live spellings refuse as non-snowflakes before the fence.
     let padded = format!("0{LIVE_GUILD_ID}");
     let voice_padded = ["--guild", &padded, "--file", &missing];
     let (output, _) = run_isolated(voice, &voice_padded, &[]);
@@ -260,7 +251,6 @@ fn both_clis_refuse_live_before_file_or_database_access_and_help_is_offline() {
         &["Refusing live guild", "cannot open snapshot", "database"],
     );
 
-    // Harmless controls work with no credentials.
     for bin in [voice, ghost] {
         let (output, _) = run_isolated(bin, &["--help"], &[]);
         assert!(
@@ -277,8 +267,6 @@ fn both_clis_refuse_live_before_file_or_database_access_and_help_is_offline() {
         assert_no_sentinel(bin, &["--help"], &output);
     }
 
-    // Ghost `--seed` prints the dry-run demo report with no guild, file, DB
-    // or token.
     let (output, _) = run_isolated(ghost, &["--seed"], &[]);
     assert!(
         output.status.success(),

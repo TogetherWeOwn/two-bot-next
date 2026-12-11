@@ -263,7 +263,6 @@ mod tests {
             dark[0],
             overwrite(2, PermissionOverwriteType::Role, view, none),
         ];
-        // Three categories and three children: resolve each object's own overwrites.
         for (name, category, child, visible) in [
             ("dark", &dark[..], &dark[..], 0),
             ("lit", &lit[..], &lit[..], 6),

@@ -102,8 +102,6 @@ SELECT jsonb_build_object(
     'schemas', ARRAY(SELECT jsonb_build_object(
         'name', nspname, 'owner', pg_get_userbyid(nspowner), 'acl', nspacl)
         FROM schemas ORDER BY nspname),
-    -- Keep wrong-kind objects separate from objects absent in the same
-    -- snapshot as the migration ledgers.
     'missing_expected', ARRAY(SELECT schema_name || '.' || name
         FROM missing_expected ORDER BY schema_name, name),
     'absent_expected', ARRAY(SELECT schema_name || '.' || name

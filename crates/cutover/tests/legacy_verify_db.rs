@@ -17,7 +17,6 @@ use two_bot_cutover::{
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-// Parallel tests share one pid and can read the same clock tick.
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
 fn test_database_url_allowed(url: &str, github_actions: bool) -> bool {
@@ -35,8 +34,6 @@ struct ScratchDatabases {
 
 impl ScratchDatabases {
     async fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        // Same exact-URL guard as channel_moderation_store. The URL is used
-        // only to select the fixed test host, NEVER parsed as connection options.
         let url = std::env::var("TWO_TEST_DATABASE_URL")?;
         let ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
         assert!(
@@ -61,7 +58,6 @@ impl ScratchDatabases {
             .password("")
             .database("agent_test")
             .ssl_mode(PgSslMode::Disable);
-        // No fallback on authentication/ownership failure.
         let mut admin = PgConnection::connect_with(&options).await?;
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let prefix = format!(
@@ -73,7 +69,6 @@ impl ScratchDatabases {
         let source = format!("{prefix}_source");
         let target = format!("{prefix}_target");
         for database in [&source, &target] {
-            // Names contain only our constant prefix and process/time/sequence IDs.
             sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
                 .execute(&mut admin)
                 .await?;
@@ -88,7 +83,6 @@ impl ScratchDatabases {
     }
 
     async fn finish(mut self) -> TestResult {
-        // Exact two databases just created by this test, never shared app data.
         for database in [&self.source, &self.target] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DROP DATABASE {database} WITH (FORCE)"
@@ -324,7 +318,6 @@ async fn scenarios(
     assert_eq!(replaced.tables[0].missing_in_target.count, 1);
     assert_eq!(replaced.tables[0].extra_in_target.count, 1);
 
-    // Enforce the exact verifier setup on BOTH endpoints, not just inspect SQL.
     for connection in [&mut source, &mut target] {
         let mut tx = read_only_transaction(connection).await?;
         let readonly: String = sqlx::query_scalar("SHOW transaction_read_only")
@@ -342,7 +335,6 @@ async fn scenarios(
         tx.rollback().await?;
     }
 
-    // Normalized duplicate keys must refuse, never accidentally balance counts.
     sqlx::query("INSERT INTO legacy_members SELECT '01',enabled,joined_at,metadata,display_name FROM legacy_members WHERE id = '1'").execute(&mut source).await?;
     assert!(report(&mut source, &mut target)
         .await
@@ -362,7 +354,6 @@ async fn scenarios(
 
     json_marker_scenarios(&mut source, &mut target, &host, &source_name, &target_name).await?;
 
-    // Cross the 1024-row cursor boundary with fixtures in different insert order.
     sqlx::query("INSERT INTO legacy_members SELECT n::text,'true','2026-09-30T00:00:00Z','{}',n::text FROM generate_series(10,1110) n ORDER BY n DESC").execute(&mut source).await?;
     sqlx::query("INSERT INTO next_members SELECT n,true,'2026-09-30T00:00:00Z','{}',n::text FROM generate_series(10,1110) n").execute(&mut target).await?;
     let paged = report(&mut source, &mut target).await?;
@@ -387,8 +378,6 @@ async fn scenarios(
 #[ignore = "requires agent-testdb or the CI service behind TWO_TEST_DATABASE_URL guard"]
 async fn parity_mismatch_cursor_and_read_only_acceptance() -> TestResult {
     let db = ScratchDatabases::new().await?;
-    // A spawned task captures assertion panics, allowing cleanup before the
-    // test propagates either a panic or a query failure.
     let result = tokio::spawn(scenarios(
         db.options.clone(),
         db.host.clone(),

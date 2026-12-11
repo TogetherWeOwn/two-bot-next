@@ -1,5 +1,3 @@
-"""Offline passive production probe fixtures; stdlib only, no network access."""
-
 import importlib
 import io
 import json
@@ -33,7 +31,6 @@ READY = {
 
 class ProdPassiveProbeTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the probe only gets fake fetches here.
         guard = mock.patch.object(probe.urllib.request.OpenerDirector, "open",
                                   side_effect=AssertionError("network access in a unit test"))
         guard.start()

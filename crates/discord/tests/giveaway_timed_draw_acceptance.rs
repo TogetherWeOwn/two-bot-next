@@ -372,8 +372,6 @@ async fn handled(pool: &Pool<Postgres>, mock: &MockRest, interaction: &Interacti
 }
 
 async fn tick(pool: &Pool<Postgres>, mock: &MockRest, what: &str) {
-    // Unqualified: the baseline adapter now, the builder's inherent seam
-    // later. Behavior is asserted via the database and MockRest below.
     let outcome = runtime(pool, mock).tick_giveaways().await;
     assert!(outcome.is_ok(), "{what}: giveaway tick must succeed");
 }
@@ -623,7 +621,6 @@ async fn create_posts_entry_message_and_audit_row() {
     );
     assert!(!row.claim_open);
     assert!(!row.announced);
-    // The entry message carries the prize and the entry button.
     let requests = mock.requests();
     let created = &requests[before..];
     let post = created
@@ -643,7 +640,6 @@ async fn create_posts_entry_message_and_audit_row() {
         String::from_utf8_lossy(&post.body).contains(&format!("gw:{gid}")),
         "entry message must carry the gw:<id> button"
     );
-    // Audit: one create row, ids only.
     let audits = giveaway_audits(fixture.pool()).await;
     let creates: Vec<_> = audits
         .iter()
@@ -655,7 +651,6 @@ async fn create_posts_entry_message_and_audit_row() {
         !format!("{audits:?}").contains("QRX-9"),
         "audit rows must not echo prize text"
     );
-    // Without Manage Guild the create is refused with no row.
     let denied = slash(
         501,
         ALICE,
@@ -670,7 +665,6 @@ async fn create_posts_entry_message_and_audit_row() {
         .await
         .expect("count giveaways");
     assert_eq!(count, 1);
-    // List answers.
     let list = slash(
         502,
         MOD,
@@ -707,7 +701,6 @@ async fn entry_collapses_repeats_and_counts_entrants() {
             .expect("read weights");
     assert_eq!(weights.len(), 2);
     assert!(weights.iter().all(|weight| *weight == 1));
-    // A forged entry for an unknown giveaway is refused with no row.
     let forged = button(551, ALICE, "gw:nope-unknown-id");
     handled(fixture.pool(), &mock, &forged, "unknown entry").await;
     assert_eq!(entry_count(fixture.pool(), &gid).await, 2);
@@ -797,8 +790,6 @@ async fn deadline_tick_draws_and_announces() {
         .collect();
     assert_eq!(draws_audit.len(), 1);
     assert_eq!(draws_audit[0].1.as_deref(), Some(gid.as_str()));
-    // A second giveaway proves multi-winner shape: distinct winners drawn
-    // from the entrants.
     let gid2 = create_giveaway(fixture.pool(), &mock, 610, "Tick Prize TDA-2", 60, 2).await;
     enter(fixture.pool(), &mock, 611, ALICE, &gid2).await;
     enter(fixture.pool(), &mock, 612, BOB, &gid2).await;
@@ -835,7 +826,6 @@ async fn paused_giveaway_skips_due_scan_and_resume_extends_deadline() {
     );
     handled(fixture.pool(), &mock, &pause, "pause").await;
     assert_eq!(giveaway_row(fixture.pool(), &gid).await.status, "paused");
-    // Paused entries are refused and the due scan skips the row.
     enter(fixture.pool(), &mock, 633, BOB, &gid).await;
     assert_eq!(entry_count(fixture.pool(), &gid).await, 1);
     age_past(fixture.pool(), &gid).await;
@@ -844,8 +834,6 @@ async fn paused_giveaway_skips_due_scan_and_resume_extends_deadline() {
     assert_eq!(mock.requests().len(), quiet);
     assert!(draw_rows(fixture.pool(), &gid).await.is_empty());
     assert_eq!(giveaway_row(fixture.pool(), &gid).await.status, "paused");
-    // Resume extends the deadline by the paused duration: backdate the pause
-    // start by one hour and expect ~3600 s added, never shortened.
     let paused_ends = giveaway_row(fixture.pool(), &gid).await.ends_at_epoch;
     sqlx::query("UPDATE giveaways SET paused_at = now() - interval '1 hour' WHERE guild_id = $1 AND id = $2")
         .bind(GUILD)
@@ -868,7 +856,6 @@ async fn paused_giveaway_skips_due_scan_and_resume_extends_deadline() {
         (3570..=3630).contains(&gained),
         "resume must extend ends_at by ~3600 s, got {gained}"
     );
-    // Extend adds its minutes on top.
     let extend = slash(
         635,
         MOD,
@@ -889,7 +876,6 @@ async fn paused_giveaway_skips_due_scan_and_resume_extends_deadline() {
         (1680..=1920).contains(&added),
         "extend must add ~1800 s, got {added}"
     );
-    // The resumed giveaway draws normally once due again.
     enter(fixture.pool(), &mock, 636, BOB, &gid).await;
     assert_eq!(entry_count(fixture.pool(), &gid).await, 2);
     age_past(fixture.pool(), &gid).await;
@@ -1006,8 +992,6 @@ async fn reroll_appends_new_draw_and_keeps_history() {
         .collect();
     assert_eq!(rerolls.len(), 1);
     assert_eq!(rerolls[0].1.as_deref(), Some(gid.as_str()));
-    // Single-winner reroll is deterministic with two entrants: the other
-    // member replaces the named winner.
     let gid2 = create_giveaway(fixture.pool(), &mock, 660, "Reroll Prize R-2", 60, 1).await;
     enter(fixture.pool(), &mock, 661, ALICE, &gid2).await;
     enter(fixture.pool(), &mock, 662, BOB, &gid2).await;
@@ -1046,8 +1030,6 @@ async fn reroll_appends_new_draw_and_keeps_history() {
     assert_eq!(redrawn[1].winners.len(), 1);
     assert_ne!(redrawn[1].winners[0], replaced);
     assert!(redrawn[1].winners[0] == ALICE || redrawn[1].winners[0] == BOB);
-    // Reroll before any draw, and rerolling a never-entered member, refuse
-    // with no new row.
     let gid3 = create_giveaway(fixture.pool(), &mock, 670, "Reroll Prize R-3", 60, 1).await;
     enter(fixture.pool(), &mock, 671, ALICE, &gid3).await;
     let early = slash(
@@ -1085,8 +1067,6 @@ async fn restart_recovery_never_double_draws() {
     };
     require_giveaway_schema(fixture.pool()).await;
     let mock = start_mock(all_current()).await;
-    // Crash holding a claim with the draw already stored: the next tick
-    // re-claims and skips to announce, drawing nothing new.
     let gid = create_giveaway(fixture.pool(), &mock, 680, "Crash Prize K-1", 60, 1).await;
     enter(fixture.pool(), &mock, 681, ALICE, &gid).await;
     enter(fixture.pool(), &mock, 682, BOB, &gid).await;
@@ -1130,8 +1110,6 @@ async fn restart_recovery_never_double_draws() {
         &stored[0].winners,
         "stale-claim tick",
     );
-    // Crash holding a claim with no draw stored: the next tick draws exactly
-    // once and announces.
     let gid2 = create_giveaway(fixture.pool(), &mock, 690, "Crash Prize K-2", 60, 1).await;
     enter(fixture.pool(), &mock, 691, ALICE, &gid2).await;
     sqlx::query(
@@ -1148,8 +1126,6 @@ async fn restart_recovery_never_double_draws() {
     tick(fixture.pool(), &mock, "draw-after-crash tick").await;
     assert_eq!(draw_rows(fixture.pool(), &gid2).await.len(), 1);
     assert!(giveaway_row(fixture.pool(), &gid2).await.announced);
-    // Crash mid-announce: drawn with announced_at NULL re-announces the same
-    // stored winners, never re-draws.
     let gid3 = create_giveaway(fixture.pool(), &mock, 700, "Crash Prize K-3", 60, 1).await;
     enter(fixture.pool(), &mock, 701, ALICE, &gid3).await;
     let end3 = slash(
@@ -1213,8 +1189,6 @@ async fn concurrent_ticks_yield_one_draw_row() {
     let draws = draw_rows(fixture.pool(), &gid).await;
     assert_eq!(draws.len(), 1, "raced ticks must yield one draw row");
     assert!(giveaway_row(fixture.pool(), &gid).await.announced);
-    // Every winners post delivered under the race carries the same seed and
-    // winners: at-most-once draw, at-least-once announce.
     let posts: Vec<String> = mock
         .requests()
         .iter()
@@ -1227,7 +1201,6 @@ async fn concurrent_ticks_yield_one_draw_row() {
     for body in &posts {
         assert!(body.contains(&format!("<@{champ}>")));
     }
-    // The draw primary key holds under directly raced inserts too.
     async fn insert(
         pool: &Pool<Postgres>,
         giveaway: &str,
@@ -1256,7 +1229,6 @@ async fn concurrent_ticks_yield_one_draw_row() {
     .await
     .expect("count raced rows");
     assert_eq!(dupes, 1);
-    // A settled giveaway stays quiet: no new rows, no new Discord calls.
     sqlx::query(
         "DELETE FROM giveaway_draws WHERE guild_id = $1 AND giveaway_id = $2 AND draw_no = 7",
     )
@@ -1312,8 +1284,6 @@ async fn draw_excludes_departed_and_role_stripped_entrants() {
     assert_eq!(draws[0].eligible_count, 1);
     assert_eq!(draws[0].winners, vec![ALICE.to_owned()]);
     assert_eq!(draws[0].eligible_hash, sha256_hex(ALICE));
-    // Without requirements the departed entrant is still excluded while both
-    // present members stay eligible.
     let gid2 = create_giveaway(fixture.pool(), &mock, 730, "Eligible Prize EL-2", 60, 1).await;
     enter(fixture.pool(), &mock, 731, ALICE, &gid2).await;
     enter(fixture.pool(), &mock, 732, BOB, &gid2).await;
@@ -1355,7 +1325,6 @@ async fn draw_handles_empty_and_short_fields() {
     assert_eq!(draws.len(), 1);
     assert_eq!(draws[0].eligible_count, 0);
     assert!(draws[0].winners.is_empty());
-    // Fewer entrants than winners draws every entrant.
     let gid2 = create_giveaway(fixture.pool(), &mock, 750, "Short Prize SH-1", 60, 3).await;
     enter(fixture.pool(), &mock, 751, ALICE, &gid2).await;
     age_past(fixture.pool(), &gid2).await;

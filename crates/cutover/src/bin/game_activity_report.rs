@@ -18,10 +18,6 @@ use two_bot_cutover::cli::{open_db, require_guild, Args};
 
 const USAGE: &str = "Usage: game-activity-report --guild <ID> [--allow-live-guild]\nOn-demand read-only game-activity aggregate report (never scheduled): per-game totals for one guild as JSON on stdout. TWO_DATABASE_URL required. Without --guild: empty report plus hint, exit 0.\n";
 
-// On-demand operator report: the JSON goes to stdout by contract (written
-// through an explicit handle, not the print macros the workspace denies);
-// diagnostics and usage errors use stderr. A stdout write failure is an
-// error like any other: a truncated or missing report must not exit 0.
 fn emit_to(out: &mut impl std::io::Write, text: &str) -> std::io::Result<()> {
     out.write_all(text.as_bytes())?;
     out.flush()
@@ -57,7 +53,6 @@ async fn execute(args: &Args) -> Result<String, String> {
     {
         return Err("unknown or malformed argument".to_owned());
     }
-    // Unscoped: exit 0 with the empty-state hint; no database is opened.
     if !args.values.contains_key("guild") {
         return Ok(render_game_activity_unscoped());
     }
@@ -87,5 +82,25 @@ mod tests {
             execute(&args(&["--bogus", "x"])).await,
             Err("unknown or malformed argument".to_owned())
         );
+    }
+
+    struct ClosedStdout;
+
+    impl std::io::Write for ClosedStdout {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_stdout_write_is_an_error_not_a_report() {
+        assert!(deliver(Ok("{}".to_owned()), &mut ClosedStdout).is_err());
+        let mut out = Vec::new();
+        assert_eq!(deliver(Ok("{}".to_owned()), &mut out), Ok(()));
+        assert_eq!(out, b"{}");
     }
 }

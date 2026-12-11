@@ -157,12 +157,6 @@ async fn build(
     .await
 }
 
-// --- happy path -------------------------------------------------------------
-
-// --- regeneration -----------------------------------------------------------
-
-// --- immediate failures -----------------------------------------------------
-
 #[tokio::test]
 async fn malformed_reply_fails_without_retry() {
     for reply in [
@@ -191,8 +185,6 @@ async fn blank_request_never_calls_the_endpoint() {
     assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
 }
 
-// --- error hygiene ----------------------------------------------------------
-
 #[tokio::test]
 async fn build_errors_repeat_no_reply_or_template_text() {
     let bad = format!("@@{MARKER}@@'s room");
@@ -210,8 +202,6 @@ async fn build_errors_repeat_no_reply_or_template_text() {
         }
     ));
 
-    // A shape failure still fails the whole reply at once: the marker rides
-    // in a position the static error never repeats.
     let transport = ScriptTransport::new(vec![Ok(suggestions(json!([MARKER])))]);
     let Err(error) = build(&transport, "cozy rooms").await else {
         panic!("expected a bad-reply failure");

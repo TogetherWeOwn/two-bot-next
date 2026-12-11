@@ -113,8 +113,6 @@ async fn refused_slash_reentry_returns_delivery_and_preserves_first_audit_fact()
     assert_eq!(before[0]["reason"], "delivery_failed");
     assert!(!before[0].to_string().contains("private template marker"));
 
-    // A fresh runtime has no process-local deduplication to hide a duplicate
-    // insert. Both calls still attempt their defer; neither retries it itself.
     let second = runtime(db.pool().clone(), &mock)
         .handle_interaction(&interaction, Some("Test guild"))
         .await;

@@ -167,8 +167,6 @@ async fn inspect_pending(
 ) -> Result<RecoveryOutcome, HistoryError> {
     let at = receipt.at;
     if baseline(tx, scope, at).await? == *image {
-        // The preimage excludes raw rows. Check for remnants of the pending
-        // write using the same scoped row fences as the inverse.
         let remnants = undo_rows(tx, scope, image, at).await?;
         return Ok(if remnants.raw == 0 && remnants.days == 0 {
             RecoveryOutcome::UnchangedBaseline

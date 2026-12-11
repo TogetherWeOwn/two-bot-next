@@ -6,7 +6,6 @@ use two_bot_core::command_permissions::command_permission;
 use two_bot_core::message_safety::{text_len, CONTENT_LIMIT};
 use two_bot_core::RouterRefusal;
 
-// A synthetic, roleless identity, never resolved via Discord or the member store.
 const FIXTURE_MEMBER_ID: u64 = 765_432_109_876_543_210;
 const BANNER_PREFIX: &str = "Preview — not a delivery";
 const DELIVERY_CHECK_BUDGET: Duration = Duration::from_secs(15);
@@ -64,8 +63,6 @@ impl OnboardingRuntime {
     }
 
     fn preview_banner(&self) -> String {
-        // Mode is boot-only. Use a fixed label even on configuration failure;
-        // no raw deployment/stored values may reach the guidance response.
         let mode = match self
             .deployment
             .get("TWO_ONBOARDING_MODE")
@@ -95,8 +92,6 @@ impl OnboardingRuntime {
         interaction: &Interaction,
         now_ms: i64,
     ) -> Result<(), RuntimeError> {
-        // Recheck the capture fence at the executor boundary. Refuse before SQL
-        // and never resolve either the fixture's or the invoker's member state.
         if self.resolve_interaction(interaction).is_none() {
             return Ok(());
         }
@@ -155,7 +150,6 @@ impl OnboardingRuntime {
                 .preview_guidance(interaction, &format!("{status}{guidance}"))
                 .await;
         };
-        // Match the live welcome's configured anchor substitution exactly.
         if config.gates.mode == OnboardingMode::Anchor {
             content = replace_anchor_channel(&content, &channel_id);
         }
@@ -169,12 +163,7 @@ impl OnboardingRuntime {
             return self.preview_guidance(interaction, "[welcome exceeds preview limit] Ask a server admin to check the welcome settings, then try again. No delivery was attempted.").await;
         }
         let components = picker_components(picker, &[], &config.session_picks);
-        // Components remain byte-identical to the live renderer. Their original
-        // preview message banner fences submissions before config or mutations.
         if components.is_empty() {
-            // The live channel post omits the components key when the picker
-            // is empty (anchor mode); the preview must serialize identically
-            // rather than sending an explicit empty array.
             return self
                 .executor
                 .edit_interaction_response_with_blocked_retry(

@@ -186,8 +186,6 @@ fn assert_row_shape(row: &serde_json::Value) {
 
 #[tokio::test]
 async fn acceptance_audit_unreachable_database_degrades_not_500() {
-    // A lazy pool can reach the migrated CI database after earlier suites.
-    // Close it before the request, as in ops_http's deterministic failure probe.
     let pool = lazy_pool();
     pool.close().await;
     assert!(matches!(pool.acquire().await, Err(sqlx::Error::PoolClosed)));
@@ -244,11 +242,6 @@ async fn acceptance_audit_redacts_metadata_and_delivery_secrets() {
         return;
     };
     let pool = db.pool().clone();
-    // Hostile stored material: a message-body-shaped value, a token-shaped
-    // value and free text all inside metadata_json, plus the delivery
-    // nonce/claim-token/last-error seeded on every row by seed_row. None
-    // of it may appear — as a key or as a value — while the row itself
-    // still shows up in the excerpt.
     let hostile_metadata = serde_json::json!({
         "content": "synthetic-message-body-must-not-leak",
         "token": "synthetic-token-value-must-not-leak",

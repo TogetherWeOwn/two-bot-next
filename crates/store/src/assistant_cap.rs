@@ -72,9 +72,6 @@ impl PgAssistantCapLedger {
         let start = boundary(current.start_unix_secs(), "month start")?;
         let guild = guild_id.to_string();
         let mut tx = self.pool.begin().await?;
-        // Ensure a row exists so concurrent first-builds serialize on it: a
-        // zero-count insert loses the race harmlessly (`DO NOTHING`) and
-        // every attempt then proceeds through the locked row below.
         sqlx::query(
             "INSERT INTO assistant_monthly_builds (guild_id, month_key, build_count) \
              VALUES ($1, $2, 0) ON CONFLICT (guild_id) DO NOTHING",
@@ -161,8 +158,6 @@ fn decide_build(
     stored_count: i64,
     now_secs: i64,
 ) -> Result<CapDecision, sqlx::Error> {
-    // Counts at or above the cap are equivalent for the decision. Keep BIGINT
-    // over-cap rows denied without narrowing overflow or rewriting their count.
     let used = u32::try_from(stored_count.min(i64::from(MONTHLY_BUILD_LIMIT))).map_err(|_| {
         sqlx::Error::InvalidArgument("persisted build count out of range".to_owned())
     })?;

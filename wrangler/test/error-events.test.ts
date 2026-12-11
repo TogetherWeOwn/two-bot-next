@@ -1,13 +1,3 @@
-/**
- * Release-tagged error events grouped by event-specific fields.
- *
- * Workers Logs is the error tracker (no Sentry, no Gatus): the
- * `container_gateway_failure` and `metrics_alert` events carry `release` (the
- * container git SHA from /readyz `build_revision`) so a new error after a deploy
- * points at that release. Gateway failures group by `class`; metrics alerts
- * group by rule in `content`.
- * Reads fixtures only; never touches a live Worker.
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { normalizeRelease, parseRelease, releaseTag, workerVersionTag } from "../src/error-events.ts";

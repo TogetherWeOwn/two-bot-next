@@ -144,8 +144,6 @@ impl TestDb {
 #[tokio::test]
 #[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn routed_leaderboard_selected_season_flips_at_the_quarter_boundary() {
-    // Fixture clock sanity: the pinned instants really straddle the
-    // Monday-aligned season boundary.
     assert_eq!(season_at(JUST_BEFORE_BOUNDARY), "2026-Q3");
     assert_eq!(season_at(AT_BOUNDARY), "2026-Q4");
     let empty_season = season_at(EMPTY_SEASON_INSTANT);
@@ -210,8 +208,6 @@ async fn routed_leaderboard_selected_season_flips_at_the_quarter_boundary() {
         assert_eq!(body["allowed_mentions"]["parse"], json!([]));
     }
 
-    // The same seam at the boundary instant leaves /rank lifetime-based:
-    // MEMBER holds 100 lifetime XP, rank 2 of 2 behind OTHER (9,000).
     let before = mock.requests().len();
     assert!(runtime
         .handle_interaction_at(&interaction("rank"), HandlerId::Rank, AT_BOUNDARY)

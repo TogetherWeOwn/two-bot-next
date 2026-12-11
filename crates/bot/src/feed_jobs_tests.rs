@@ -114,7 +114,6 @@ impl FeedConnector for FixtureHttp {
     ) -> Result<FeedResponse, FeedConnectError> {
         assert_eq!(request.url().scheme(), "https");
         assert_eq!(request.addresses()[0].ip().to_string(), "93.184.216.34");
-        // No socket, public request or second DNS resolution is performed.
         Ok(FeedResponse {
             status: self.status.try_into().unwrap(),
             headers: vec![("content-type".to_owned(), "application/rss+xml".to_owned())],
@@ -247,7 +246,6 @@ fn live_poll_seconds_prefers_the_stored_value() {
     for ((value, expected), revision) in [
         (json!(600), 600),
         (json!("120"), 120),
-        // Out of range and unparsable values keep the boot interval.
         (json!(59), 300),
         (json!(86401), 300),
         (json!("hourly"), 300),
@@ -272,7 +270,6 @@ fn live_poll_seconds_prefers_the_stored_value() {
         );
     }
 
-    // A deleted row hands the interval back to the boot value.
     writer.publish(&SettingsSnapshot {
         revision: 7,
         rows: vec![],
@@ -292,7 +289,6 @@ fn schedule_gate_observes_a_stored_increase_without_restart() {
     assert!(schedule.begin(0));
     schedule.finish();
 
-    // The stored interval moves 60 s to 3600 s without re-registering.
     assert!(schedule.set_interval_seconds(3600));
     assert_eq!(schedule.interval_seconds(), 3600);
     assert!(
@@ -302,19 +298,15 @@ fn schedule_gate_observes_a_stored_increase_without_restart() {
     assert!(!schedule.set_interval_seconds(59), "out of range refused");
     assert_eq!(schedule.interval_seconds(), 3600);
 
-    // The pending run rescheduled from t=60 s to last-begin + 3600 s: a tick
-    // at the old slot skips, the run lands at the new slot.
     assert!(!schedule.begin(61_000), "old slot no longer due");
     assert!(schedule.begin(3_600_000), "new slot due");
     schedule.finish();
 
-    // A stored decrease pulls the pending run in to last-begin + 60 s.
     assert!(schedule.set_interval_seconds(60));
     assert!(!schedule.begin(3_659_999));
     assert!(schedule.begin(3_660_000));
     schedule.finish();
 
-    // Unchanged interval: the pending slot stays exactly one interval out.
     assert!(!schedule.set_interval_seconds(60));
     assert!(!schedule.begin(3_719_999));
     assert!(schedule.begin(3_720_000));
@@ -338,7 +330,6 @@ async fn supervisor_applies_a_hot_reloaded_feed_interval_without_restart() {
             Box::pin(async { Ok(()) })
         }
     });
-    // Boot cadence 3600 s; the stored interval starts at the boot value.
     let stored = Arc::new(AtomicU64::new(3600));
     let interval = {
         let stored = stored.clone();
@@ -356,16 +347,12 @@ async fn supervisor_applies_a_hot_reloaded_feed_interval_without_restart() {
     }
     assert_eq!(runs.load(Ordering::SeqCst), 1, "immediate first run at t=0");
 
-    // Unchanged stored interval: nothing runs inside the boot cadence.
     tokio::time::advance(Duration::from_secs(300)).await;
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 
-    // The stored interval drops to 60 s at t=300. The next run reschedules to
-    // last-run + 60 s (already past), so one prompt run fires on observation
-    // instead of waiting for the t=3600 boot slot.
     stored.store(60, Ordering::SeqCst);
     tokio::time::advance(Duration::from_secs(30)).await;
     for _ in 0..20 {
@@ -373,15 +360,12 @@ async fn supervisor_applies_a_hot_reloaded_feed_interval_without_restart() {
     }
     assert_eq!(runs.load(Ordering::SeqCst), 2, "decrease applies promptly");
 
-    // The new 60 s cadence continues: one run per interval, no duplicates.
     tokio::time::advance(Duration::from_secs(60)).await;
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
     assert_eq!(runs.load(Ordering::SeqCst), 3);
 
-    // An increase back to 3600 s pushes the pending tick out a full new
-    // interval from the last run.
     stored.store(3600, Ordering::SeqCst);
     tokio::time::advance(Duration::from_secs(600)).await;
     for _ in 0..20 {
@@ -465,7 +449,6 @@ async fn identity_fence_registers_the_poller_only_where_announcements_are_permit
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1, "refused jobs never run");
 
-    // Identity never enables what the environment left off.
     for value in [None, Some("0")] {
         assert!(register_fenced(
             announcements(value),
@@ -479,13 +462,10 @@ async fn identity_fence_registers_the_poller_only_where_announcements_are_permit
 
 #[test]
 fn live_announcements_gate_is_store_first_and_fail_closed() {
-    // No snapshot (poller parked or pre-first-poll) reads boot.
     assert!(live_announcements_with(GUILD, true, None));
     assert!(!live_announcements_with(GUILD, false, None));
     let (mut writer, live) = live_channel();
     assert!(live_announcements_with(GUILD, true, Some(&live)));
-    // Every publish moves the revision: the channel only republishes on
-    // moved marks, so a repeated revision would read back stale.
     let mut revision = 0;
     let mut publish = |rows: Vec<SettingRow>| {
         revision += 1;
@@ -497,7 +477,6 @@ fn live_announcements_gate_is_store_first_and_fail_closed() {
         value,
         version: 1,
     };
-    // Stored rows win in both directions over the boot value.
     for (stored, boot_on, expected) in [
         (json!(false), true, false),
         (json!(true), false, true),
@@ -513,8 +492,6 @@ fn live_announcements_gate_is_store_first_and_fail_closed() {
             "{stored} over boot {boot_on}"
         );
     }
-    // Anything else renders off, even over a boot-on deployment: a bypassed
-    // write guard must park the poller, never wedge it on.
     for stored in [
         json!("on"),
         json!("true"),
@@ -528,8 +505,6 @@ fn live_announcements_gate_is_store_first_and_fail_closed() {
             "{stored} must fail closed"
         );
     }
-    // A raw JSON null renders to `None` and never masks boot: it falls
-    // through like an absent row in both directions.
     for boot_on in [true, false] {
         publish(vec![row(GUILD, serde_json::Value::Null)]);
         assert_eq!(
@@ -538,11 +513,9 @@ fn live_announcements_gate_is_store_first_and_fail_closed() {
             "null falls through to boot {boot_on}"
         );
     }
-    // Another guild's row never leaks across.
     publish(vec![row("other-guild", json!(true))]);
     assert!(live_announcements_with(GUILD, true, Some(&live)));
     assert!(!live_announcements_with(GUILD, false, Some(&live)));
-    // Deleting the row hands the gate back to boot.
     publish(vec![]);
     assert!(live_announcements_with(GUILD, true, Some(&live)));
     assert!(!live_announcements_with(GUILD, false, Some(&live)));
@@ -743,7 +716,6 @@ async fn ambiguous_send_stays_pending_on_history_miss_even_after_item_disappears
     store::add_feed(db.pool(), &feed("ambiguous"))
         .await
         .unwrap();
-    // 200 with no usable ID is an ambiguous receipt, not a confirmed delivery.
     let mock = MockRest::start(
         vec![
             ScriptedResponse::json(200, json!({})),
@@ -1005,8 +977,6 @@ impl FeedFetch for SlowFeeds {
 #[tokio::test]
 async fn repeated_deadline_passes_reach_a_healthy_tail_without_overlapping_relays() {
     let db = fixture().await;
-    // A multiple of four exposes the old residual-slot trap: with 30+30+30+10
-    // seconds per pass, this 15-second tail would ALWAYS get only ten seconds.
     for index in 0..24 {
         store::add_feed(db.pool(), &feed(&format!("relay-{index:02}")))
             .await
@@ -1035,8 +1005,6 @@ async fn repeated_deadline_passes_reach_a_healthy_tail_without_overlapping_relay
                 id = starts.recv() => {
                     let id = id.unwrap();
                     visited.push(id.clone());
-                    // The injected fetch is pending; no DB/REST I/O is in
-                    // flight. Resume before polling the next DB operation.
                     let delay = if id == healthy { fetch.healthy_delay } else { RELAY_TIMEOUT };
                     tokio::time::pause();
                     tokio::time::advance(delay + Duration::from_millis(1)).await;
@@ -1130,7 +1098,6 @@ async fn relay_deadline_preserves_delivered_pending_and_fresh_items_across_resta
     let mock = MockRest::start(
         vec![
             ScriptedResponse::json(200, json!({"id":"9001"})),
-            // Shorter than the executor's wire deadline, longer than the relay's.
             ScriptedResponse::json(200, json!({"id":"9002"})).delayed(Duration::from_secs(4)),
             me(),
             ScriptedResponse::json(200, json!([])),
@@ -1213,15 +1180,6 @@ async fn relay_deadline_preserves_delivered_pending_and_fresh_items_across_resta
     db.close().await.unwrap();
 }
 
-// ── Acceptance: removal serialized with delivery ──────────────────────────
-// Protected acceptance tests. Relay removal and delivery admission/send/
-// settlement must share one bounded guild/feed-scoped database fence across
-// separately constructed pools: removal refuses (retaining relay + ledger)
-// while any pending delivery evidence is unresolved, a stale polled relay
-// cannot POST after confirmed removal, and a held POST is never outlived by
-// a confirmed removal that cascades its recovery evidence away. Settled and
-// no-pending removal, not-found and foreign-guild behaviour stay as today.
-
 /// Attempt removal without pinning its return shape: the contract under
 /// test is the surviving database state and the command reply, so any
 /// outcome type the store returns must leave the rows asserted below.
@@ -1288,8 +1246,6 @@ async fn removal_with_pending_delivery_retains_relay_and_exact_ledger() {
         )]
     );
 
-    // Removal runs on a separately constructed pool: only a database fence
-    // shared across store instances can refuse it, never in-process state.
     let remover = db.independent_pool().await.unwrap();
     attempt_remove(&remover, GUILD, &relay.id).await;
 
@@ -1396,8 +1352,6 @@ async fn stale_polled_relay_cannot_post_after_confirmed_removal() {
 
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id":"9001"}))).await;
     let rest = executor(&mock);
-    // Direct stale-relay poll and a fresh full pass alike: existence is
-    // revalidated at delivery admission, so neither may send or claim.
     let _ = poll_relay(db.pool(), &rest, &stale[0], &FixtureHttp::items(1)).await;
     run_once(db.pool(), &rest, GUILD, &FixtureHttp::items(1))
         .await
@@ -1543,13 +1497,6 @@ async fn wait_for_advisory_waiters(
     }
 }
 
-// Saved-relay recovery regressions, outside the protected duplicate suite.
-//
-// The protected suite pins behavior through valid saved IDs and
-// already-canonical store fixtures. These tests pin the two guards it
-// cannot see: the saved-ID renderer fallback and direct-store source
-// normalization. Removing either guard must fail a test here.
-
 async fn recovery_snapshot(pool: &PgPool) -> serde_json::Value {
     sqlx::query_scalar(
         "SELECT jsonb_build_object(
@@ -1558,9 +1505,6 @@ async fn recovery_snapshot(pool: &PgPool) -> serde_json::Value {
     ).fetch_one(pool).await.expect("snapshot every relay and delivery column")
 }
 
-// A bare YouTube channel ID inserted directly through the store must persist
-// its canonical feed URL, so the canonical URL (and a repeated bare ID) both
-// recover the original relay instead of creating a second one.
 #[tokio::test]
 async fn direct_store_add_normalizes_bare_youtube_id_before_persisting() {
     const BARE: &str = "UCabcdefghijklmnopqrstuv";

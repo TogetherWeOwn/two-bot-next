@@ -25,7 +25,6 @@ fn wire(response: &InteractionResponse) -> Value {
 
 #[test]
 fn following_primary_reaches_every_safe_command_with_the_original_expiry() {
-    // Max-width names make the aggregate exceed one embed after packing.
     let defs: Vec<_> = (0..100)
         .map(|index| {
             CommandDefinition::new(
@@ -168,8 +167,6 @@ fn help_cursor_does_not_authorize_a_different_actor_or_source() {
         assert_eq!(source_cursor(&interaction, 2, 2), None, "{path}");
     }
     let mut payload = click_fixture();
-    // Even matching Discord actor metadata cannot authorize a cursor for
-    // someone else. Both the source and cursor must agree with the click.
     payload["member"]["user"]["id"] = json!("5");
     payload["message"]["interaction_metadata"]["user"]["id"] = json!("5");
     let interaction = serde_json::from_value(payload).expect("click");

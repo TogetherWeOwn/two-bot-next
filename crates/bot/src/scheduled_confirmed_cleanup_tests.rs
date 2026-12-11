@@ -128,7 +128,6 @@ async fn unconfirmed_cleanup_completion_keeps_the_occurrence_fenced() {
     .expect("seed scheduled row");
     assert!(stored);
 
-    // Arm the pre-wire fence exactly like the ticker: claim, then fence.
     let nonce = pin_nonce();
     let claimed = claim_due(
         pool,
@@ -148,8 +147,6 @@ async fn unconfirmed_cleanup_completion_keeps_the_occurrence_fenced() {
         "the fence arms before the accepted POST"
     );
 
-    // The orphan DELETE succeeds on the wire (clean 204) but its admission
-    // completion fails: only the confirmed cleanup call surfaces that.
     let mock = MockRest::start(
         vec![ScriptedResponse::status(204)],
         ScriptedResponse::status(500),

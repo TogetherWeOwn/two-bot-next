@@ -187,11 +187,9 @@ fn assert_post_is_fixed_vocabulary(content: &str) {
 }
 
 fn schema_name_at(pid: u32, timestamp: Duration) -> String {
-    // Distinguish parallel fixtures even when the wall clock repeats.
     static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
     let sequence = NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed);
     let nanos = timestamp.as_nanos();
-    // At most 63 bytes: prefix 13 + PID 8 + separators 2 + nanos 24 + sequence 16.
     format!("contain_soak_{pid:x}_{nanos:x}_{sequence:016x}")
 }
 
@@ -420,9 +418,6 @@ async fn containment_runtime_worker_soak_dry_run_claims_once_across_redelivery_a
         fresh_entry_id(2_000),
     );
 
-    // Two channel deletes (3 + 3) cross heat 5 on the second entry.
-    // The trigger is then redelivered with the same audit ID, and a
-    // third entry lands inside the incident cooldown.
     run_worker(
         &db.pool,
         &mock,
@@ -446,10 +441,6 @@ async fn containment_runtime_worker_soak_dry_run_claims_once_across_redelivery_a
         "dry-run never removes a role"
     );
 
-    // Evidence: three distinct audit IDs (the redelivery claimed
-    // nothing new), first observed, trigger persisted as contain, and
-    // exactly one completed dry-run incident at heat 6 whose trigger
-    // is the contain row.
     let events = event_rows(&db.pool).await;
     assert_eq!(
         events.len(),
@@ -468,8 +459,6 @@ async fn containment_runtime_worker_soak_dry_run_claims_once_across_redelivery_a
     assert_eq!(incidents[0].2, 6, "two channel deletes weigh 3 + 3");
     assert!(incidents[0].4.is_some(), "dry-run incident completed");
 
-    // Restart soak: a fresh worker over the same store replays every
-    // entry. Nothing is re-claimed, re-posted or removed.
     run_worker(
         &db.pool,
         &mock,
@@ -577,9 +566,6 @@ async fn containment_runtime_worker_soak_partial_failure_uncertain_never_retried
         fresh_entry_id(2_000),
     );
 
-    // The second DELETE fails upstream: the first role stays removed,
-    // no third call runs, the outcome is uncertain, and the later
-    // entry is blocked (uncertain never releases).
     run_worker(
         &db.pool,
         &mock,
@@ -618,8 +604,6 @@ async fn containment_runtime_worker_soak_partial_failure_uncertain_never_retried
         "persisted result must be fixed-vocabulary: {incidents:?}"
     );
 
-    // Restart soak: replaying every entry into a fresh worker retries
-    // neither the failed removal nor the alert, and restores nothing.
     run_worker(
         &db.pool,
         &mock,

@@ -44,12 +44,6 @@ def versions(values):
 
 
 def projection_hash(manifest):
-    """Match crates/cutover/src/staging_migrate.rs::manifest_hash byte-for-byte.
-
-    source SHA + LF; each pending i64 decimal + LF; ALL up migrations in source
-    order as version:description:sha384 + LF. Not JSON bytes or a ZIP digest.
-    Target/role/approval references need separate binding checks below.
-    """
     source = manifest.get("source_sha")
     require(isinstance(source, str) and SHA40.fullmatch(source), "source SHA is invalid")
     pending = versions(manifest.get("pending_before"))
@@ -76,12 +70,6 @@ def projection_hash(manifest):
 
 
 def store_projection_hash(manifest):
-    """Match the runner's store projection byte-for-byte.
-
-    Same shape as `projection_hash`, over the store chain's own pending list
-    (`pending_store_before`) and migration table (`source_store_migrations`).
-    The cutover projection above is unchanged, so old manifests keep matching.
-    """
     source = manifest.get("source_sha")
     require(isinstance(source, str) and SHA40.fullmatch(source), "source SHA is invalid")
     pending = versions(manifest.get("pending_store_before"))
@@ -130,9 +118,6 @@ def build_claim(manifest, env):
             and isinstance(manifest.get("ledger_before"), list)
             and manifest["ledger_before"] == manifest.get("ledger_after"),
             "manifest is not an unchanged read-only plan")
-    # The store chain plans alongside with its own ledger and hash: a plan
-    # that applied store migrations, or whose store ledger moved, is not a
-    # read-only plan either.
     require(type(manifest.get("applied_store_count")) is int
             and manifest["applied_store_count"] == 0
             and isinstance(manifest.get("ledger_store_before"), list)
@@ -153,13 +138,6 @@ def build_claim(manifest, env):
     target = manifest.get("target")
     require(isinstance(target, dict) and set(target) == {"host", "database", "branch_id"},
             "plan target is invalid")
-    # Mirror-image denylist, intentionally different from the production
-    # gate: staging refuses prod-like hosts and databases, while production
-    # refuses staging-like hosts (staging label, Neon, test database,
-    # pooler). Each gate refuses the other's label-bearing canonical test
-    # host; label-free targets are distinguished by the explicit marker,
-    # workflow identity and pin match, not this list. Pinned by the
-    # explicit-target acceptance tests; see docs/staging-migrate-claim.md.
     require(isinstance(target.get("host"), str)
             and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", target["host"])
             and isinstance(target.get("database"), str)
@@ -175,7 +153,6 @@ def build_claim(manifest, env):
             "plan target does not match the request")
     for key, env_key in (("recovery_evidence_ref", "RECOVERY_REF"), ("acl_plan_ref", "ACL_REF")):
         value = env.get(env_key, "")
-        # Match the runner's is_ref contract; punctuation is not a URL or credential.
         require(isinstance(value, str) and 0 < len(value.encode("utf-8")) <= 200
                 and not any(c.isspace() for c in value)
                 and "@" not in value and "://" not in value,
@@ -237,7 +214,6 @@ def main():
         require(args.manifest.stat().st_size <= MAX_MANIFEST_BYTES, "manifest is too large")
         manifest = decode_legacy_json(args.manifest.read_text(), object_pairs_hook=unique_object)
         claim = build_claim(manifest, os.environ)
-        # Exclusive create: a refusal never leaves a claim, nor reuses an old one.
         with args.output.open("x") as output:
             output.write(json.dumps(claim, indent=2) + "\n")
     except (OSError, UnicodeError, json.JSONDecodeError, Refused) as error:

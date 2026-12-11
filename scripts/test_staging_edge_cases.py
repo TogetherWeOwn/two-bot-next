@@ -1,5 +1,3 @@
-"""Offline staging-smoke edge-case fixtures; stdlib only, no network access."""
-
 import sys
 import unittest
 from pathlib import Path
@@ -12,7 +10,6 @@ REPO = Path(__file__).resolve().parent.parent
 
 class EdgeCaseTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the classifier never fetches.
         guard = mock.patch("urllib.request.OpenerDirector.open",
                            side_effect=AssertionError("network access in a unit test"))
         guard.start()

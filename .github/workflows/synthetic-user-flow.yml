@@ -1,37 +1,5 @@
 name: synthetic-user-flow
 
-# Five-minute synthetic on the main user flow (docs/synthetic-user-flow.md):
-# the staging health-contract probe plus a passive production probe, each
-# read-only GETs against its own Worker origin. A probe failure opens one
-# GitHub issue labelled `incident` per env (build revision plus the GitHub run
-# link) through scripts/incident_issue.py; Paperclip turns each open incident
-# issue into an agent task. Alerts fire after two consecutive failed probes,
-# once per incident (a repeat comments on the open issue), and the first
-# successful probe after a delivered alert comments and closes the issue. A decide step writes the event to GITHUB_OUTPUT
-# and the post step runs only when an event is due, so a no-op is skipped
-# (never success): only a successful post counts as delivered in history.
-# A healthy run whose history read failed fails its decide step instead, so
-# its skipped post never reads as a known-closed checkpoint later.
-# The post gate carries !cancelled(): without a status function GitHub adds
-# an implicit success() &&, which would skip the post after a failed probe —
-# exactly when an ALERT is due.
-# Production is passive only: the prod job observes and alerts, it never blocks a deploy.
-#
-# When it runs: every 5 minutes on main, plus manual dispatch. The dispatch
-# `force_fail` input proves the failure-to-alert path without touching prod:
-# it points the staging probe at an unallowlisted origin so the fence refuses
-# (exit 2), the upload tolerates the missing receipt, and the incident issue
-# opens with unknown build identity plus the run link. Dispatches are not
-# scheduled history, so the next healthy scheduled run closes that issue.
-#
-# Operator bindings (never in this file): repository vars STAGING_WORKER_URL
-# and PRODUCTION_WORKER_URL carry the two Worker origins. PRODUCTION_WORKER_URL
-# is the single source for deploy and passive synthetic checks; remove any
-# production Environment override. Alerts need no secret: the job-scoped
-# GITHUB_TOKEN carries issues: write.
-# Missing target vars fail that job with an error naming the unset variable,
-# so a run with zero probe samples never reads green; an event that needs a
-# notification fails if the incident issue cannot be written.
 on:
   schedule:
     - cron: '*/5 * * * *'
@@ -44,27 +12,20 @@ on:
 
 permissions: {}
 
-# No workflow-wide queue: a staging job waiting on a deployment must not
-# hold back a later production sample. Each environment serializes itself.
 jobs:
   staging:
     name: staging user-flow synthetic
-    # Read the existing control secret only in the observer step. No deployment
-    # record: this job observes authority, it never grants/starts staging.
     environment:
       name: staging
       deployment: false
-    # Observe without the lifecycle lock: five-minute ticks must not queue
-    # alongside deployments and promotion soaks.
     concurrency:
       group: synthetic-user-flow-staging
       cancel-in-progress: false
     permissions:
-      actions: read # Synthetic runner reads workflow-run evidence for the staging probe.
+      actions: read
       contents: read
-      issues: write # open, comment on and close this env's incident issue
+      issues: write
     if: github.ref == 'refs/heads/main'
-    # Runner routing: see the note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -108,7 +69,6 @@ jobs:
           retention-days: 14
       - name: Decide the synthetic alert event
         id: decide
-        # Idle is neither a failed sample nor recovery; keep incidents open.
         if: always() && (steps.window.outputs.sample != 'false' || inputs.force_fail)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -119,6 +79,8 @@ jobs:
           set -euo pipefail
           python3 scripts/synthetic_alert.py --env staging --evidence "synthetic-staging-$RUN_ID.json" --decide-only
       - name: File or close the incident issue on transition
+        # Without a status function GitHub adds an implicit success() &&, which would
+        # skip the post after a failed probe, exactly when an alert is due.
         if: ${{ !cancelled() && steps.decide.outputs.event != '' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -142,11 +104,10 @@ jobs:
       group: synthetic-user-flow-production
       cancel-in-progress: false
     permissions:
-      actions: read # Synthetic runner reads workflow-run evidence for the passive production probe.
+      actions: read
       contents: read
-      issues: write # open, comment on and close this env's incident issue
+      issues: write
     if: github.ref == 'refs/heads/main'
-    # Runner routing: see the note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -154,7 +115,6 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-          # Keep the passive probe and alert imports scoped to this job.
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /scripts/build_identity.py

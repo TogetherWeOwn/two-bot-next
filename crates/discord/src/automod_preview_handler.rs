@@ -180,7 +180,6 @@ pub async fn handle_automod_preview<L: AutomodClaimLedger, F: AutomodFacts>(
             .unwrap_or_else(PoisonError::into_inner)
             .admit_before(actor_id, guild_id, id, deadline)
     };
-    // Detached interactions can overtake earlier gateway CREATEs.
     let evaluate = || preview_automod_with_history(&message, input.mention_count, &config, None);
     attempt_preview(plan, context, store, admit, evaluate).await
 }
@@ -195,7 +194,6 @@ fn resolve_admitted_policy(
     if !admit() {
         return Ok(None);
     }
-    // Admission can wait for the activation lock and exhaust the budget.
     if now() >= deadline {
         return Err(unavailable(None));
     }

@@ -140,7 +140,6 @@ pub async fn write_counter(
     observed_at: &str,
     human_member_count: i32,
 ) -> Result<(), sqlx::Error> {
-    // The RETURNING dependencies keep the same write order as the rank transaction.
     sqlx::query(
         "WITH snapshot_write AS (
            INSERT INTO counter_snapshots (guild_id, human_member_count, human_member_count_at)
@@ -174,8 +173,6 @@ async fn write_counter_tables(
     observed_at: &str,
     human_member_count: i32,
 ) -> Result<(), sqlx::Error> {
-    // Two static statements, not one formatted loop: the table names stay
-    // reviewable and sqlx-visible, matching the cutover `db.rs` convention.
     sqlx::query(
         "INSERT INTO counter_snapshots (guild_id, human_member_count, human_member_count_at)
          VALUES ($1, $2, $3)
@@ -200,7 +197,6 @@ async fn write_counter_tables(
     .bind(observed_at)
     .execute(&mut **tx)
     .await?;
-    // Pin the contract to the guild whose aggregates this transaction wrote.
     sqlx::query("UPDATE web_contract_meta SET guild_id = $1 WHERE singleton = TRUE")
         .bind(guild_id)
         .execute(&mut **tx)
@@ -374,8 +370,6 @@ pub async fn replace_events(
         return Ok(Some(ScheduledEventsSkip::StaleSnapshot));
     };
     if !suppressed {
-        // Fence claims/binds against omissions as well as incoming observations.
-        // Lock the whole affected set in one order, including legacy adoption.
         let mut event_ids: Vec<String> = sqlx::query_scalar(
             "SELECT event_id FROM event_instance_windows WHERE guild_id = $1 AND is_current",
         )
@@ -399,10 +393,6 @@ pub async fn replace_events(
         .bind(observed_at)
         .fetch_all(&mut *tx)
         .await?;
-        // The DELETE above also clears rows this snapshot re-inserts, so only
-        // ids absent from the incoming snapshot earn a tombstone. The refresh
-        // is unconditional: a non-suppressed tick is newer than the guild
-        // high-water, hence newer than any stored stamp for these ids.
         let live: std::collections::HashSet<&str> =
             events.iter().map(|event| event.id.as_str()).collect();
         for event_id in removed {
@@ -460,11 +450,6 @@ pub async fn replace_events(
             }
         }
     }
-    // Hygiene runs on every claiming tick, suppressed or not: tombstones older
-    // than 24 h before this tick go, then the guild keeps its newest 1,000
-    // tombstones, oldest first. An unparseable stamp skips the purge (never
-    // from our own clock): the cap below still bounds the table, and keeping
-    // a tombstone can only block a stale replay, never a newer tick.
     if let Some(cutoff) = tombstone_purge_cutoff(observed_at) {
         sqlx::query(
             "DELETE FROM scheduled_events_tombstone WHERE guild_id = $1 AND deleted_at < $2",
@@ -487,12 +472,6 @@ pub async fn replace_events(
     .bind(guild_id)
     .execute(&mut *tx)
     .await?;
-    // Event voice presence is guild-scoped through this mirror (neither
-    // event voice table carries a guild column): an event leaving the
-    // snapshot would orphan its spans past member erasure and the guild
-    // purge, so spans with no mirror row left go in the same transaction.
-    // Event ids are Discord-global, so a mirror row in any guild protects
-    // the event.
     sqlx::query(
         "DELETE FROM event_voice_presence p
          WHERE NOT EXISTS (SELECT 1 FROM scheduled_events s WHERE s.event_id = p.event_id)",
@@ -623,8 +602,7 @@ pub async fn apply_web_contract(pool: &Pool<Postgres>) -> Result<(), sqlx::Error
     // Multi-statement DDL with plpgsql bodies: `raw_sql`, not `query` (the
     // extended protocol runs one statement; `;`-splitting would shred the
     // function bodies). https://docs.rs/sqlx/0.9.0/sqlx/fn.raw_sql.html
-    // SQLx 0.9 requires an explicit audit of dynamic SQL. The only dynamic
-    // token is web_schema, strictly validated by web_schema_for above.
+    // SQLx 0.9 requires an explicit audit of dynamic SQL.
     // https://docs.rs/sqlx/0.9.0/sqlx/struct.AssertSqlSafe.html
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
         .execute(&mut *connection)
@@ -640,8 +618,6 @@ fn contract_configuration_error(message: &'static str) -> sqlx::Error {
 }
 
 fn web_schema_for(bot_schema: &str) -> Result<String, sqlx::Error> {
-    // Legacy assertSafeSchema: [a-z_][a-z0-9_]{0,58}. Validate the
-    // derived identifier too, before interpolation (never allow truncation).
     fn safe_schema(name: &str) -> bool {
         let bytes = name.as_bytes();
         !bytes.is_empty()
@@ -666,7 +642,6 @@ fn web_schema_for(bot_schema: &str) -> Result<String, sqlx::Error> {
 }
 
 fn rewrite_contract_schema(source: &str, web_schema: &str) -> String {
-    // Port the legacy whole-word replacement without adding a regex dependency.
     fn word_byte(b: u8) -> bool {
         b.is_ascii_alphanumeric() || b == b'_'
     }

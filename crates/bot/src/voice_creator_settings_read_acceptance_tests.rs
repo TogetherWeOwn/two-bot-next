@@ -155,8 +155,6 @@ async fn assert_read(name: &str, expected: &str, other_expected: &str) {
         let response = fixture
             .dispatch(name, channel_id, Permissions::MANAGE_CHANNELS, vec![])
             .await;
-        // Check the write oracle first: /textchannels already returns a summary
-        // on baseline, but rewriting an unchanged row is not a read.
         assert_eq!(
             fixture.write_count(),
             0,

@@ -105,7 +105,6 @@ async fn export_returns_redacted_document_keyless() {
         .unwrap();
     }
     let app = automations_app(db.pool().clone());
-    // Keyless: no Idempotency-Key header is sent.
     let (status, headers, body) = answer(app, signed_read(&export_payload(), "old")).await;
     set_automations_flags(false, false);
     assert_eq!(status, StatusCode::OK);
@@ -113,7 +112,6 @@ async fn export_returns_redacted_document_keyless() {
     assert_eq!(body["result"]["version"], json!(1));
     let commands = body["result"]["commands"].as_array().unwrap();
     assert_eq!(commands.len(), 2);
-    // Ascending by name, redacted to the four wire fields only.
     assert_eq!(commands[0]["name"], json!("faq"));
     assert_eq!(commands[1]["name"], json!("welcome"));
     for command in commands {
@@ -284,8 +282,6 @@ async fn import_over_capacity_keeps_audit_id_out_of_gateway_namespace() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(command_names(db.pool()).await, ["faq"]);
-    // The document fits the parser budget, but its union with the seeded
-    // command exceeds capacity and reaches the service's rejection audit.
     let commands: Vec<Value> = (0..max_import_entries())
         .map(|i| json!({"name": format!("capacity{i}"), "description": "Capacity fixture", "template": "hello"}))
         .collect();
@@ -342,7 +338,6 @@ async fn import_success_replays_without_second_apply_but_changed_bytes_conflict(
     assert!(audits >= 3, "per-row plus summary audits: {audits}");
     let rows = command_names(db.pool()).await;
     assert_eq!(rows, ["faq", "welcome"]);
-    // Same intent, fresh nonce and rotated key: the stored receipt replays.
     let (_, headers, replay) = answer(app.clone(), signed(&raw, "new", intent)).await;
     assert_eq!(headers["idempotent-replay"], "true");
     assert_eq!(
@@ -359,7 +354,6 @@ async fn import_success_replays_without_second_apply_but_changed_bytes_conflict(
         audits,
         "replay writes no second audit row"
     );
-    // Same intent with changed exact signed bytes is a caller bug.
     let changed = format!("{raw} ");
     let (status, _, refusal) = answer(app, signed(&changed, "new", intent)).await;
     set_automations_flags(false, false);
@@ -373,7 +367,6 @@ async fn import_success_replays_without_second_apply_but_changed_bytes_conflict(
 async fn import_overwrite_needs_the_separate_capability() {
     let Some(db) = database().await else { return };
     let _flag = AUTOMATIONS_FLAG_LOCK.lock().await;
-    // Seed one live row with different content.
     set_automations_flags(true, false);
     let seed = import_own_payload(AUTOMATIONS_ACTOR, false);
     let (status, _, _) = answer(
@@ -392,7 +385,6 @@ async fn import_overwrite_needs_the_separate_capability() {
         "overwrite": true,
     })
     .to_string();
-    // Overwrite requested without the capability: refused before any claim.
     let app = automations_app(db.pool().clone());
     let (status, _, refused) =
         answer(app, signed(&changed, "old", "intent-automations-deny")).await;
@@ -411,7 +403,6 @@ async fn import_overwrite_needs_the_separate_capability() {
         template, "Read the rules",
         "refused overwrite writes nothing"
     );
-    // Same body with the capability applies the update.
     set_automations_flags(true, true);
     let app = automations_app(db.pool().clone());
     let (status, _, applied) =

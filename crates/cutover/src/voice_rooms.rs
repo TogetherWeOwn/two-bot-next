@@ -887,9 +887,6 @@ impl PgRoomStore {
         .bind(now_secs.saturating_sub(CREATE_BURST_WINDOW_SECS))
         .fetch_one(&mut *tx)
         .await?;
-        // Exact aggregate counts under the same advisory lock avoid both an
-        // unbounded history allocation and undercounting a user outside a
-        // newest-first guild prefix.
         let count = |column: &str| -> Result<u32, sqlx::Error> {
             Ok(u32::try_from(counts.try_get::<i64, _>(column)?).unwrap_or(u32::MAX))
         };

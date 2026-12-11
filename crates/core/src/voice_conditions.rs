@@ -383,7 +383,6 @@ pub fn parse_condition(text: &str) -> Condition {
     }
     let op = match operator {
         Operator::Compare(op) => op,
-        // `WEEKDAY:Friday` and `MONTH:12` read as equality.
         Operator::Colon if Calendar::of(left).is_some() => Comparison::Equal,
         Operator::Colon => return Condition::Unknown,
     };
@@ -680,8 +679,6 @@ impl<'f> Conditions<'f> {
             return source.to_string();
         };
         let holds = self.holds(&node.condition, evaluation.context());
-        // Out of range (false, no else branch) reserves all branches and
-        // renders nothing.
         evaluation.evaluate_selected_branch(&node.branches, usize::from(!holds))
     }
 

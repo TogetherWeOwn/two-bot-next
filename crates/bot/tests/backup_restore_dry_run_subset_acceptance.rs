@@ -58,8 +58,6 @@ fn subset_dump_bytes() -> Vec<u8> {
             })
         })
         .collect();
-    // The row omits the declared `guild_id` column; its surviving cell
-    // carries the sentinel so any echo into CLI output is visible.
     let objs = [
         serde_json::json!({
             "kind": "manifest",

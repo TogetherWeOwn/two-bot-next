@@ -19,35 +19,11 @@ first (`GET /applications/@me` shows the `GATEWAY_PRESENCE` or
 makes Discord close the gateway with 4014, so the switch stays off by default
 and a bot without the grant always starts.
 
-## What is read
-
-`crates/core/src/voice_presence.rs` reduces each member's activities to the
-first game (with its party size and text) and the first external stream
-(Twitch, YouTube), bounded to 128 characters per text. Streaming through
-Discord comes from the member's voice state (`self_stream`), which needs no
-privileged intent. Nothing is persisted: facts live in the guild's in-memory
-voice snapshot, only for members with a game or stream, capped at 100,000
-members.
-
-Game titles pass through the guild's `/alias` table, then the majority rule
-(`resolve_majority_game`) with the guild's force-single-game and
-count-members-without-activity settings, so `@@game_name@@` and the `GAME`
-condition agree.
-
-## Re-rendering
-
-A game or stream change for a member who sits in a tracked room clears that
-room's last render signature; the template-name tick re-renders it through the
-rename coalescer, inside Discord's two-renames-per-ten-minutes budget. The
-signature includes the game title, player and live counts, the stream title
-and the owner's playing/live flags, so unrelated presence churn (status text,
-music) never renames a room.
-
 ## Automated voice lobby cards
 
-The managed Worker forwards `TWO_VOICE_LOBBY_BEACON_P0` when configured. Follow
-the [production activation procedure](production-deploy.md)
-before setting it to `1`. Automated cards also require `TWO_VOICE=1`,
+The managed Worker forwards `TWO_VOICE_LOBBY_BEACON_P0` when configured. It
+activates only when set to `1` together with `TWO_RETENTION_MODE=execute`
+(`crates/core/src/voice_seeding.rs`). Automated cards also require `TWO_VOICE=1`,
 the beacon tables and an enabled `lobby_beacon_settings` row for the guild. Use
 a dedicated text channel and a zero-permission opt-in role the bot can mention.
 Restart to load settings. `TWO_VOICE_PRESENCE` supplies game names when Discord

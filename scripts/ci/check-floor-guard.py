@@ -42,14 +42,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CONSTRAINTS = "CONSTRAINTS.md"
 
-# Bounded-subprocess policy (docs/bounded-subprocess-checks.md): every child
-# wait is finite so a stalled child fails closed here instead of hanging
-# until the external CI ceiling. Local Git reads answer in well under a
-# second; 30s bounds the stall without touching valid runs.
 GIT_TIMEOUT_SECONDS = 30
 
-# Reuse the coverage gate's exact Git header decoding, including C quotes
-# and the trailing TAB Git emits for spaced paths.
 _COVERAGE_SPEC = importlib.util.spec_from_file_location(
     "patch_coverage", Path(__file__).with_name("check-patch-coverage.py")
 )
@@ -61,8 +55,6 @@ class NoMergeBase(Exception):
     """Raised when no merge base exists against the base ref."""
 
 
-# A waiver attribute only takes effect at the start of a line, so only that
-# position is flagged. Doc prose and fixture strings never sit there.
 # `expect` silences the same lints as `allow`, and a `cfg_attr` wrapper
 # silences them conditionally, so all three forms are waivers here. A
 # conditional ignore is reported as a waiver (one violation, not two).
@@ -122,12 +114,6 @@ def _numbers(line):
 
 
 def _words(line):
-    """Lowercase words with dates and numbers stripped out.
-
-    Used to tell a reworded Enforced row apart from a tightened number:
-    ``Zero clippy warnings`` -> ``Clippy warnings are advisory`` drops the
-    word ``zero``, while ``Per RFC 7, ... >= 80%`` only adds words.
-    """
     text = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", line)
     text = re.sub(r"\d+(?:\.\d+)?%?", " ", text)
     return set(re.findall(r"[a-z]+", text.lower()))
@@ -138,7 +124,6 @@ def _cells(line):
 
 
 def _table_rows(text):
-    """Return (section, key, line) for each table row; key is the first cell."""
     rows = []
     section = ""
     for line in (text or "").splitlines():
@@ -157,12 +142,6 @@ def _table_rows(text):
 
 
 def _op_numbers(line):
-    """Numbers with a comparison operator: the operative thresholds.
-
-    A parenthetical like ``(was 80%)`` or a bare count like ``100 files``
-    or ``RFC 7`` carries no operator, so it is history or context, not the
-    bar itself.
-    """
     return [float(n) for n in re.findall(r"(?:>=|<=|>|<|=)\s*(\d+(?:\.\d+)?)", line)]
 
 
@@ -171,14 +150,6 @@ def _pct_numbers(line):
 
 
 def _lowered(old, new):
-    # Thresholds are percents (``>= 80%``, ``at least 50%``); a bare
-    # operator count like ``>= 100 files`` is context, not the bar. Compare
-    # percents when the old row has them so a lowered bar cannot hide behind
-    # a large reference number; fall back to operator numbers, then to all
-    # numbers, for rows without one. A parenthetical like ``(was 80%)``
-    # keeps its number, so lowering plus a history note still reads as
-    # lowered, while raising with a note passes. Sorted ascending so a
-    # reordered pair compares like-for-like.
     old_pct = sorted(_pct_numbers(old))
     if old_pct:
         new_pct = sorted(_pct_numbers(new))
@@ -199,12 +170,6 @@ def _lowered(old, new):
 
 
 def _promoted(old, head_rows, base_keys):
-    """A measured row may move to Enforced under a new name if it is no looser.
-
-    The bar lives in the Measured Today cell and the Enforced Rule cell
-    (both the second column), so only those cells are compared: a command
-    or flag in the new Checked-by cell must not read as a lowered bar.
-    """
     if not _numbers(old):
         return False
     return any(
@@ -216,18 +181,15 @@ def _promoted(old, head_rows, base_keys):
 
 
 def _rule_cell(line):
-    """The Rule cell (second column) of a CONSTRAINTS.md table row."""
     cells = _cells(line)
     return cells[1] if len(cells) >= 2 else line
 
 
 def _warn_first_added(old_rule, head_rule):
-    """Whether the head Rule cell gains a WARN-first demotion marker."""
     return bool((_words(head_rule) - _words(old_rule)) & {"warn", "first"})
 
 
 def _scope_cells(line):
-    """The (Checked-by, Runs-at) cells of an Enforced table row."""
     cells = _cells(line)
     if len(cells) < 4:
         return "", ""
@@ -235,19 +197,6 @@ def _scope_cells(line):
 
 
 def _checked_by_narrowed(base_cell, head_cell, *, allow_coverage_lane_move=False):
-    """Whether a Checked-by edit removes a command, subcommand, flag or lane.
-
-    Every token of each base command must appear as a whole token in one
-    head command, so added flags pass while a swapped subcommand (``clippy``
-    to ``check``, ``check all`` to ``check advisories``, ``doc`` to
-    ``check``) fails. Tokens are compared whole: a substring never
-    satisfies. A backticked name followed by ``lane`` is a CI lane, not a
-    command. The approved Patch coverage lane moves are ``check`` to
-    ``rust-tests`` and ``rust-tests`` to ``patch-coverage``; every gate must
-    otherwise keep its named lane. An
-    interpreter swap around a script path (``python3 scripts/...`` to
-    ``uv run scripts/...``) keeps its identity through the script path.
-    """
     commands = re.findall(r"`([^`]+)`", base_cell)
     head_commands = re.findall(r"`([^`]+)`", head_cell)
     base_lanes = {
@@ -296,11 +245,6 @@ _RANK_WORDS = {"every", "rust", "pr", "nightly", "manual"}
 
 
 def _schedule_rank(cell):
-    """Rank the repository's supported CI schedules by breadth.
-
-    Words are compared whole: ``pr`` inside ``protected`` is not a PR
-    schedule.
-    """
     words = _words(cell)
     if {"every", "rust", "pr"} <= words:
         return 3
@@ -314,15 +258,6 @@ def _schedule_rank(cell):
 
 
 def _runs_at_narrowed(base_cell, head_cell):
-    """Whether a Runs-at edit narrows the schedule.
-
-    A lower rank fails, and so does a qualifier at the same rank or on a
-    broader one: ``every PR except docs-only`` keeps the top rank but no
-    longer runs everywhere, and ``every Rust PR`` to ``every PR never``
-    broadens the rank while adding a qualifier, so any extra
-    non-vocabulary word on a non-narrowing edit fails. Plain broadening
-    (``every Rust PR`` to ``every PR``) still passes.
-    """
     base_rank = _schedule_rank(base_cell)
     head_rank = _schedule_rank(head_cell)
     if base_rank is not None:
@@ -341,22 +276,6 @@ def _runs_at_narrowed(base_cell, head_cell):
 
 
 def threshold_violations(base_text, head_text):
-    """Compare CONSTRAINTS.md rows across the diff; a deleted file is scan()'s job.
-
-    An Enforced key must stay in an enforced section: moving it under
-    Measured is a demotion and fails, and removing it fails even when an
-    unrelated Enforced row is added (a rename must keep its key). An
-    Enforced row that keeps its key but drops words from its Rule cell is a
-    rewording and fails, while added words alone pass so tightening stays
-    silent. Numbers are compared on the Rule cell only, so a command or flag
-    edit elsewhere on the row never reads as a lowered threshold. Dropping
-    the ``(WARN first)`` marker graduates a gate to HARD and passes, but
-    adding the marker back demotes the gate and fails; replacing the
-    Checked-by or Runs-at cell wholesale fails as a narrowed scope, as
-    does swapping a subcommand, dropping the ``check`` lane label, or
-    adding a schedule qualifier at the same rank, while adding flags
-    passes.
-    """
     if base_text is None or head_text is None:
         return []
     base_rows = _table_rows(base_text)
@@ -434,7 +353,6 @@ def threshold_violations(base_text, head_text):
 
 
 def _exceptions(text):
-    """Waiver rows from the Exceptions table as (path glob, waiver text, expiry)."""
     rows = []
     for section, _, line in _table_rows(text):
         if section != "exceptions":
@@ -491,10 +409,6 @@ def _is_assertion(path, line):
 
 
 def scan(added, removed, deleted, exceptions=(), today=None):
-    """Check synthetic diff sets. Each of added/removed holds (path, line).
-
-    Returns a list of human-readable violation strings (empty when clean).
-    """
     today = today or date.today()
     errors = []
 
@@ -556,7 +470,6 @@ def _show(root, ref, path):
 
 
 def _parse_old_file_header(raw):
-    """Normalize the A-side prefix, then use the same decoder as the B side."""
     target = raw[len("--- "):]
     if target.startswith('"a/'):
         target = '"b/' + target[3:]
@@ -566,7 +479,6 @@ def _parse_old_file_header(raw):
 
 
 def collect(root, base, head_ref="HEAD"):
-    """Collect (added, removed, deleted) from the base-to-head diff."""
     diff = _git(
         root, "diff", "--unified=0", "--no-color", "--find-renames",
         "--src-prefix=a/", "--dst-prefix=b/", base, head_ref, "--",
@@ -607,12 +519,6 @@ def collect(root, base, head_ref="HEAD"):
         old_path = next(changes)
         if change[:1] in ("R", "C"):
             new_path = next(changes)
-            # Test-to-test moves preserve the test; moving out of test scope
-            # deletes it even when Git reports an intact R100 rename. A rename
-            # inside tests/ to a non-runnable file type (markdown or a
-            # different suffix) also deletes the test. Moving a Rust integration
-            # target into src/ deletes that target even if the destination's
-            # name still looks like a test. Copies never delete the source.
             if (
                 change[0] == "R"
                 and TEST_PATH.search(old_path)
@@ -650,7 +556,6 @@ def collect(root, base, head_ref="HEAD"):
 
 
 def check(root=ROOT, base_ref="origin/main", head_ref="HEAD", today=None):
-    """Run the guard against the selected head. Raises NoMergeBase."""
     root = Path(root)
     base = _merge_base(root, base_ref, head_ref)
     added, removed, deleted = collect(root, base, head_ref)

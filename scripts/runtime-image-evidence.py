@@ -23,7 +23,6 @@ INSTALLED = "install ok installed"
 BINARY = "home/nonroot/two-bot"
 LIBRARY_DIRS = ("usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib64", "lib64", "usr/lib", "lib")
 TOOL_DIRS = ("usr/local/sbin", "usr/local/bin", "usr/sbin", "usr/bin", "sbin", "bin")
-# Presence of any of these would contradict the shell-free runtime claim.
 TOOLS = ("sh", "bash", "dash", "ash", "busybox", "apt", "apt-get", "dpkg", "perl",
          "python3", "openssl", "mount", "nsenter", "su", "sudo", "getcap", "setcap")
 CAPABILITY = "SCHILY.xattr.security.capability"
@@ -37,9 +36,6 @@ LIMITATIONS = [
     "Only the security.capability extended attribute is recorded; other xattrs and runtime privileges are not.",
     "File presence and ELF linkage do not establish application input reachability.",
 ]
-# Fixed vocabulary for unparseable `docker image inspect` output. The raw
-# stdout is never echoed: like every collection_error, it names the failed
-# observation, not the bytes.
 UNPARSEABLE_INSPECTION = "Image inspection output is unparseable"
 
 
@@ -50,7 +46,6 @@ def docker(*args, timeout=30):
 
 
 def observation(*args, timeout):
-    """Run one Docker command; returns (record, raw stdout bytes)."""
     timed_out = False
     try:
         result = docker(*args, timeout=timeout)
@@ -67,7 +62,6 @@ def observation(*args, timeout):
             try:
                 return value.decode("utf-8")
             except UnicodeDecodeError:
-                # A valid UTF-8 U+FFFD is not evidence of decoding loss.
                 lossy_decoding.append(stream)
                 return value.decode("utf-8", errors="replace")
         return value or ""
@@ -82,8 +76,6 @@ def observation(*args, timeout):
 
 
 def export_filesystem(image_id):
-    # Name before creating: a timed-out Docker client must not orphan a
-    # container on the shared daemon. Created, never started; no network.
     name = "two-bot-inspect-" + uuid.uuid4().hex
     archive = b""
     try:
@@ -95,8 +87,6 @@ def export_filesystem(image_id):
     finally:
         cleanup, raw = observation("rm", "--force", name, timeout=30)
     status = "removed" if cleanup["returncode"] == 0 else "failed"
-    # Accept only the daemon's exact absence response for this UUID name, not
-    # arbitrary cleanup errors. Preserve both the creation and removal results.
     if (cleanup["returncode"] == 1 and not raw
             and cleanup["stderr"].strip() == f"Error response from daemon: No such container: {name}"):
         status = "absent"
@@ -114,7 +104,6 @@ def normalize(name):
 
 
 def resolve(members, path, hops=40):
-    """Resolve symlinks inside the exported image (absolute links stay inside)."""
     parts = [part for part in path.split("/") if part not in ("", ".")]
     done = []
     while parts:
@@ -139,7 +128,6 @@ def resolve(members, path, hops=40):
 
 
 def stanza(text, source):
-    """Parse exactly one deb822 control paragraph; continuation lines are kept."""
     fields, current, ended = {}, None, False
     for line in text.split("\n"):
         if not line:
@@ -181,8 +169,6 @@ def installed_packages(members, contents):
             raise ValueError(f"{name}: missing Package, Version or Architecture")
         if name[len(STATUS_DIR):] not in (package, f"{package}:{arch}"):
             raise ValueError(f"{name}: file name differs from Package")
-        # Distroless writes control paragraphs without dpkg's Status field;
-        # Trivy treats those as installed. Any recorded Status must be exact.
         status = fields.get("Status")
         if status is not None and status != INSTALLED:
             raise ValueError(f"{name}: package is not installed ({status})")
@@ -208,7 +194,6 @@ def package_files(contents):
 
 
 def elf_linkage(data):
-    """Interpreter and DT_NEEDED sonames of a little-endian ELF64 executable."""
     if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         raise ValueError("Runtime binary is not a little-endian ELF64 file")
     phoff, = struct.unpack_from("<Q", data, 0x20)
@@ -241,7 +226,6 @@ def elf_linkage(data):
 
 
 def check_runtime_filesystem(members, filesystem):
-    """Enforce the selected zlib-free, dynamically linked runtime composition."""
     binary = filesystem["binary"]
     if not binary["interpreter"] or "libc.so.6" not in binary["needed"]:
         raise ValueError("Runtime must retain dynamically linked, inventoried glibc")
@@ -347,10 +331,6 @@ def collect(image, directory, check_runtime=False):
                 and (cmd is None or all(isinstance(item, str) for item in cmd))):
             raise TypeError("unexpected inspection field type")
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
-        # Malformed inspection fails closed through the collection_error path
-        # (the inspect_filesystem precedent below), never as a traceback. The
-        # architecture and config fields are unknown, so they are omitted
-        # rather than fabricated; no container is created.
         report = {
             "schema_version": 2,
             "complete": False,

@@ -7,7 +7,6 @@ export const MARKER = /^[a-z0-9]{20}$/;
 const COMPONENTS_V2 = 1 << 15;
 const CARD_BYTES = 32 * 1024;
 type CardBody = { components: unknown[] };
-/** `[recording, milliseconds]` songs an ended card can put back. No member IDs. */
 export type Restore = [string, number][];
 export type CardUpdate = { marker: string; create: boolean; opened_ms?: number; body: CardBody; fallback: CardBody | null; restore?: Restore };
 const RESTORABLE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -18,7 +17,6 @@ function restorable(value: unknown): value is Restore {
 }
 export type CardResult = { status: number; after?: string };
 
-/** This identity's application emoji ids by icon name. The Euphony icon set is static, so a name maps to one id. */
 export function emojiInventory(env: MusicEnv, identity: number): Record<string, string> {
   const app = env[`MUSIC_BOT_APP_${identity}`];
   return (app && SNOWFLAKE.test(app) ? (emojis as Record<string, Record<string, string>>)[app] : undefined) ?? {};
@@ -45,10 +43,9 @@ export async function cardUpdate(request: Request): Promise<CardUpdate | undefin
         fallback: update.fallback && { components: update.fallback.components },
         ...(restorable(update.restore) ? { restore: update.restore } : {}) };
     }
-  } catch { /* malformed */ }
+  } catch { }
 }
 
-/** Consult the guild's deletion ledger at delivery time. An unavailable check hides tags. */
 export async function visibleRequesters(env: MusicEnv, guild_id: string, opened_ms: unknown, ids: string[], expires = Date.now() + 3_000) {
   const user_ids = [...new Set(ids)];
   if (!user_ids.length) return new Set<string>();
@@ -56,7 +53,7 @@ export async function visibleRequesters(env: MusicEnv, guild_id: string, opened_
     console.warn("music_requester_visibility_unavailable");
     return new Set<string>();
   };
-  if (user_ids.length > 6 /* a page's six positions */ || user_ids.some((id) => !SNOWFLAKE.test(id))
+  if (user_ids.length > 6 || user_ids.some((id) => !SNOWFLAKE.test(id))
     || !Number.isSafeInteger(opened_ms) || !env.TWO_BOT || !env.MUSIC_CONTROL_HMAC || expires <= Date.now()) return unavailable();
   try {
     const signal = AbortSignal.timeout(expires - Date.now());
@@ -68,7 +65,6 @@ export async function visibleRequesters(env: MusicEnv, guild_id: string, opened_
   } catch { return unavailable(); }
 }
 
-// The renderer escapes metadata and emits attribution only in text displays, at the top level or in a section.
 const TAG = /(・|from )<@([1-9]\d{0,19})>/g;
 
 export async function scrubCard(env: MusicEnv, guild: string, update: CardUpdate): Promise<void> {
@@ -92,7 +88,7 @@ export async function cardMessage(response: Response, channel: string, bot: stri
     if (typeof data?.id === "string" && SNOWFLAKE.test(data.id) && data.channel_id === channel && data.author?.id === bot) {
       return { id: data.id as string, components: data.components as unknown };
     }
-  } catch { /* a successful create with an unreadable receipt is still ambiguous */ }
+  } catch { }
 }
 
 export async function sendCard(

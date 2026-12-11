@@ -1,10 +1,3 @@
-/** Protected offline browser fixture generator, not a production server.
- * Run from wrangler with the Cloudflare loader and a scratch .html output path.
- * Open the resulting file (or its sibling .url data URL) in a real browser.
- * All fetches/time are intercepted BEFORE the unchanged served script runs.
- * The fixture adds hashes for its two test scripts to a meta CSP; the acceptance
- * test independently checks the original response's exact strict CSP hashes.
- */
 import { writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
@@ -92,7 +85,6 @@ const fixture = html.replace(/<head>/i, `<head><meta http-equiv="Content-Securit
   .replace("<script>", `<script>${bootstrap}</script><script>`)
   .replace(/<\/body>/i, `<script>${drive}</script></body>`);
 await writeFile(output, fixture);
-// Compress only the transport envelope, never the served script's bytes.
 const compressed = gzipSync(fixture).toString("base64");
 const loader = `<script>(async()=>{const bytes=Uint8Array.from(atob("${compressed}"),c=>c.charCodeAt(0));const html=await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text();document.open();document.write(html);document.close()})()</script>`;
 await writeFile(output.replace(/\.html$/, ".url"), `data:text/html,${encodeURIComponent(loader)}`);

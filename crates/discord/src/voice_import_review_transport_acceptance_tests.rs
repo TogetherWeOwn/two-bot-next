@@ -155,7 +155,6 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
 }
 
 fn review_bytes() -> Vec<u8> {
-    // Larger than a Discord message, with byte-sensitive astral and escaped data.
     let long = "room-🛰️-𐐷-\"quoted\"-\\path\r\n".repeat(400);
     serde_json::to_vec_pretty(&json!({
         "schema_version": 1,
@@ -310,7 +309,6 @@ async fn assert_failure_is_single_attempt(status: u16, expected: RoomHttpError) 
     ))
     .await;
     assert_eq!(result, Err(expected));
-    // Keep the recorder live briefly after return to catch detached immediate fallbacks.
     tokio::time::sleep(Duration::from_millis(50)).await;
     mock.assert_attempts(2);
     assert!(mock
@@ -323,8 +321,6 @@ async fn assert_failure_is_single_attempt(status: u16, expected: RoomHttpError) 
     let requests = mock.capture.requests.lock().expect("capture");
     assert_route(&requests[0], Method::POST, CALLBACK);
     assert_route(&requests[1], Method::PATCH, ORIGINAL);
-    // Multipart fidelity is independently required by the two success-path tests.
-    // This control isolates retry/followup behavior even on the broken sender.
 }
 
 #[tokio::test]

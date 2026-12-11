@@ -26,7 +26,6 @@ use two_bot_core::member_moderation::MemberModerationStore;
 use two_bot_core::member_moderation_store::PgMemberModerationStore;
 use two_bot_testsupport::TestDatabase;
 
-// TWO_STAGING_GUILD_ID: the reconcile CLIs are staging-guild only.
 const GUILD: &str = "1545644954272137297";
 const NOW: &str = "2023-11-14T22:13:20.000Z";
 const DUE: &str = "2023-11-14T23:13:20.000Z";
@@ -138,7 +137,6 @@ async fn member_list_capped_prints_fixed_truncation_receipt() {
     for i in 0..30 {
         seed_prepared_member(&store, &format!("bound-prepared-{i:02}"), &member_user(i)).await;
     }
-    // One running dispatch sorts first and proves tokens stay out of the report.
     let running = store
         .stage_unban(
             GUILD,

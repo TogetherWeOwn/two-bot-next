@@ -1,8 +1,3 @@
-/** Protected test utility, shared by VM acceptance and the offline browser fixture.
- * Only browser boundaries are replaced: time, interval delivery, and fetch.
- * Intervals are delivered explicitly; advance() runs one-shot deadlines in order.
- * This lets expiry be checked without a new interval hiding the old observation.
- */
 import worker, { type Env } from "../src/index.ts";
 
 export async function servedLifecyclePage() {
@@ -51,7 +46,6 @@ export function installLifecycleHarness(host: Record<string, unknown>, honourAbo
     let resolve!: (value: T) => void;
     let reject!: (reason: unknown) => void;
     const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
-    // An abort before response headers also rejects the unread body promise.
     promise.catch(() => {});
     return { promise, resolve, reject };
   }

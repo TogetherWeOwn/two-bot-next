@@ -1,6 +1,6 @@
 use std::io;
 
-const DUCK_GAIN: f32 = 0.316_227_76; // -10 dB
+const DUCK_GAIN: f32 = 0.316_227_76;
 
 /// Track-local gain and envelope. Controls accept scalar inputs only.
 pub struct Gain {

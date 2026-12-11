@@ -41,15 +41,11 @@ fn standalone_crates_resolve_prefer_post_quantum_on_rustls() {
         "music-nntune",
         "music-worker",
     ] {
-        // `cargo tree -i` accepts an unknown `-p` and falls back to the default
-        // members (the bot's unified graph), so prove the package exists first.
         let root = cargo_tree(&["-p", package, "--depth", "0"]);
         assert!(
             root.starts_with(&format!("{package} v")),
             "{package}: no such workspace package: {root}"
         );
-        // `no-proc-macro` drops the host copy of rustls that sqlx's macros
-        // build, leaving only the copy linked into the crate itself.
         let tree = cargo_tree(&[
             "-p",
             package,

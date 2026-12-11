@@ -12,7 +12,6 @@ const INTERVAL: Duration = Duration::from_secs(900);
 const DAY: Duration = Duration::from_secs(86_400);
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 
-// Kinds outside this fixed vocabulary contribute to `other`.
 const KINDS: &str = "
 AUTO_MODERATION_ACTION_EXECUTION AUTO_MODERATION_RULE_CREATE AUTO_MODERATION_RULE_DELETE AUTO_MODERATION_RULE_UPDATE
 CHANNEL_PINS_UPDATE ENTITLEMENT_CREATE ENTITLEMENT_DELETE ENTITLEMENT_UPDATE GUILD_AUDIT_LOG_ENTRY_CREATE GUILD_BAN_ADD
@@ -139,7 +138,6 @@ async fn storage(pool: &PgPool, guild: u64) -> Result<Storage, sqlx::Error> {
     )
     .fetch_one(&mut *tx)
     .await?;
-    // Read table-wide ANALYZE estimates for the fixed vocabulary from pg_stats.
     let estimates: Vec<(String, f32)> = sqlx::query_as(
         "SELECT kind, frequency FROM pg_stats s,
              unnest(s.most_common_vals::text::text[], s.most_common_freqs) AS m(kind, frequency)
@@ -149,7 +147,6 @@ async fn storage(pool: &PgPool, guild: u64) -> Result<Storage, sqlx::Error> {
     .bind(KINDS.split_ascii_whitespace().collect::<Vec<_>>())
     .fetch_all(&mut *tx)
     .await?;
-    // The history cursor is updated atomically with each committed page.
     let backfill_lag = sqlx::query_scalar(
         "SELECT CASE WHEN count(*) <= 1024 THEN
               extract(epoch FROM statement_timestamp() - least(statement_timestamp(),
@@ -200,7 +197,6 @@ async fn rollup(pool: &PgPool) -> Result<Rollup, sqlx::Error> {
         ),
         None => ("NULL::float8", String::new()),
     };
-    // Return only aggregates for the current database login.
     let totals = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT sum(s.calls)::bigint AS calls,
                 coalesce(sum(s.total_exec_time) / nullif(sum(s.calls), 0) / 1000, 0) AS mean_seconds,

@@ -1,5 +1,3 @@
-"""Offline redirect-smoke fixtures; stdlib only, no network access."""
-
 import contextlib
 import http.client
 import io
@@ -19,8 +17,6 @@ SLUG = "staging-smoke-unknown-slug"
 SENTINEL = "RAW_SECRET_SENTINEL_never_disclose_database_password"
 
 HEALTHZ = (200, {"content-type": "text/plain"}, b"ok\n")
-# The deployed Worker-level guard answers `not found` (no trailing newline);
-# redirect.ts answers `not found\n`. Both are the documented 404-with-no-lookup.
 RESERVED = (404, {"content-type": "text/plain;charset=UTF-8"}, b"not found")
 RESERVED_REDIRECT_LAYER = (404, {"content-type": "text/plain"}, b"not found\n")
 UNKNOWN_404 = (404, {"content-type": "text/plain"}, b"not found\n")
@@ -33,7 +29,6 @@ BAD_CAMPAIGN = (500, {"content-type": "text/plain"}, b"misconfigured campaign\n"
 
 class RedirectSmokeTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the smoke only gets fake fetches here.
         guard = mock.patch.object(smoke.urllib.request.OpenerDirector, "open",
                                   side_effect=AssertionError("network access in a unit test"))
         guard.start()

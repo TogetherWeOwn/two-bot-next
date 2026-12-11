@@ -433,7 +433,6 @@ mod tests {
                     "{raw}"
                 );
             }
-            // Missing and weak modes refuse before SQLx parses the URL.
             assert_eq!(enforce(prefix, REQUIRED), Err(MISSING_SSLMODE), "{prefix}");
             for mode in ["disable", "allow", "prefer"] {
                 let raw = format!("{prefix}?sslmode={mode}");

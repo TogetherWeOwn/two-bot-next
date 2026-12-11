@@ -22,7 +22,6 @@ test("music Durable Objects define only their intended RPC methods", () => {
   }
 });
 
-// Former helpers, called over real workerd RPC. Each must be refused before it runs.
 const HELPERS = {
   CATALOGUE: ["state", "schedule", "refresh", "sql", "syncing"],
   GUILD_MUSIC: ["ended", "reap", "arm", "nextDue", "rows", "bind", "bot", "busy", "held", "reapExpired",
@@ -73,7 +72,6 @@ test("music Durable Object helpers are not callable over RPC", { timeout: 20_000
   const names = Object.values(HELPERS).flat().length;
   assert.equal(Object.keys(outcomes).length, names);
   for (const [helper, outcome] of Object.entries(outcomes)) {
-    // workerd's own lookup refusal, naming the member: thrown before any helper runs.
     const member = helper.split(".")[1];
     assert.equal(outcome, `TypeError: The RPC receiver does not implement the method "${member}".`, helper);
   }
@@ -157,7 +155,6 @@ test("MusicBot's inherited Containers SDK members are not callable over RPC", { 
     pipelined: `TypeError: The RPC receiver does not implement the method "effectiveAllowedHosts".`,
   });
   assert.deepEqual(control, [false, 404, 409, 409]);
-  // The chain really includes the SDK: the probe is not vacuous.
   for (const name of ["destroy", "start", "startAndWaitForPorts", "stop", "schedule", "sql", "containerFetch", "allowHost",
     "setAllowedHosts", "setOutboundHandler", "renewActivityTimeout", "onActivityExpired", "getState"]) {
     assert.ok(members.includes(name), name);

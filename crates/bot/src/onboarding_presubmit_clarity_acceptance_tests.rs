@@ -229,8 +229,6 @@ fn adjudicate_empty_clear_and_dry_run_unchanged() {
     assert!(!dry.record_selected && !dry.record_routed);
 }
 
-// --- dispatched private-picker fixtures -------------------------------------
-
 const CLARITY_BOT_ROLE: &str = "771";
 const CLARITY_UNRELATED: &str = "770";
 

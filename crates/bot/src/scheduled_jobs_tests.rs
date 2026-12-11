@@ -183,7 +183,6 @@ async fn identity_fence_registers_the_ticker_only_where_automations_are_permitte
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1, "refused jobs never run");
 
-    // Identity never enables what the environment left off.
     for value in [None, Some("0")] {
         assert!(register_fenced(gates(value), &fixtures::staging(), action.clone()).is_none());
     }
@@ -246,8 +245,6 @@ async fn due_one_shot_posts_once_with_legacy_mentions_and_leaves_the_due_set() {
 
     let sent = posts(&mock);
     assert_eq!(sent.len(), 1, "only the due row posts");
-    // The shared send path defuses @everyone in the text and sends the
-    // legacy-closed allowed_mentions (nothing parsed, no roles/users/reply ping).
     assert_eq!(sent[0]["content"], "standup @\u{200b}everyone");
     assert_eq!(
         sent[0]["allowed_mentions"],
@@ -263,7 +260,6 @@ async fn due_one_shot_posts_once_with_legacy_mentions_and_leaves_the_due_set() {
     assert_eq!(done.occurrence_nonce, None);
     assert_eq!(audits(pool, "once").await, [audit("ok", None)]);
 
-    // Long after the lease, the disabled one-shot never posts again.
     tick(pool, &rest, GUILD, || T0 + 30_000)
         .await
         .expect("tick");
@@ -357,14 +353,12 @@ async fn ambiguous_503_arms_durable_uncertainty_and_never_reposts() {
         [audit("delivery_uncertain", Some("discord_unavailable"))],
     );
 
-    // Not due until the clamped delay passes.
     tick(pool, &rest, GUILD, || T0 + delay - 1)
         .await
         .expect("tick");
     assert_eq!(posts(&mock).len(), 1);
     assert_eq!(audits(pool, "flaky").await.len(), 1);
 
-    // At the retry horizon the fenced occurrence is held, never re-posted.
     tick(pool, &rest, GUILD, || T0 + delay).await.expect("tick");
     assert_eq!(posts(&mock).len(), 1, "a fenced row never POSTs again");
     let held = row(pool, "flaky").await;
@@ -380,7 +374,6 @@ async fn ambiguous_503_arms_durable_uncertainty_and_never_reposts() {
         ]
     );
 
-    // Past the lease the reclaim still holds without posting.
     let lease = lease_until_ms(T0 + delay);
     tick(pool, &rest, GUILD, || lease).await.expect("tick");
     assert_eq!(posts(&mock).len(), 1);
@@ -533,7 +526,6 @@ async fn restart_during_a_lease_waits_for_expiry_and_reuses_the_nonce() {
     };
     let pool = fixture.pool();
     seed(pool, "leased", T0 - 1_000, None).await;
-    // A previous process claimed the row and died before recording the run.
     let claimed = claim_due(
         pool,
         GUILD,
@@ -652,8 +644,6 @@ fn assert_posted_inert(sent: &Value) {
         !content.to_lowercase().contains("discord.gg"),
         "posted content still contains a linkable invite host: {content:?}"
     );
-    // Mention pills render as text only while parsing stays closed:
-    // nothing in any posted body may actually notify a user or role.
     assert_eq!(
         sent["allowed_mentions"],
         json!({"parse": [], "roles": [], "users": [], "replied_user": false}),

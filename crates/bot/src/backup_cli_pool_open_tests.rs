@@ -55,8 +55,6 @@ async fn restore_pool_open_some_unknown_query_secret_refused_without_network() {
     let error = open_restore_pool(Some(&url)).await.unwrap_err();
     assert_eq!(error, "unsupported database URL parameter");
     assert!(!error.contains("fixture"), "refusal echoed the URL");
-    // The Some path must stay the pre-socket `open_pool` validation:
-    // nothing may reach the listener, not even one connection attempt.
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())
             .await

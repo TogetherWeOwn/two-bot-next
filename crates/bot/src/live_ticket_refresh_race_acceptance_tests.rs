@@ -113,8 +113,6 @@ async fn overlapping_refresh_cannot_pin_old_cooldown_at_the_new_revision() {
             });
         });
         let entered = entered_rx.recv_timeout(Duration::from_secs(5));
-        // Always unblock/join the thread before asserting a failed hook, so a
-        // missing event cannot strand a worker during test unwinding.
         if entered.is_err() {
             let _ = release_tx.send(());
             a.join().expect("A finishes without a hook");
@@ -141,8 +139,6 @@ async fn overlapping_refresh_cannot_pin_old_cooldown_at_the_new_revision() {
         attempted.expect("try-refresh must return without waiting for A")
     });
 
-    // Never repair the baseline's false-success case: B said it published 2,
-    // so A is forbidden to undo it. Only a genuinely busy B may retry.
     if !b_completed {
         runtime.refresh_config_with(Some(&live));
     }

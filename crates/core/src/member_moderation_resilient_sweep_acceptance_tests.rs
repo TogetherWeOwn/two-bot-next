@@ -385,8 +385,6 @@ async fn legacy_summary_fallback_preserves_fatal_error_control() {
     }
 }
 
-// --- Disposable-DB sweep proof (self-skips without MEMBER_TESTDB) -------------
-
 #[cfg(feature = "db")]
 use crate::member_moderation_store::PgMemberModerationStore;
 #[cfg(feature = "db")]
@@ -503,8 +501,6 @@ async fn postgres_sweep_continues_past_rejected_job() {
     assert_eq!(discord.unban_user_ids().len(), 3, "every due job attempted");
     assert_eq!(db_unban_state(&pool, "req-1").await, "done");
     assert_eq!(db_unban_state(&pool, "req-3").await, "done");
-    // The refused job requeues for the next sweep; its bounded-cause audit is
-    // asserted offline above (same record path through the shared trait).
     assert_eq!(db_unban_state(&pool, "req-2").await, "pending");
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)

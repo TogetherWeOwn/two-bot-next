@@ -29,10 +29,9 @@ export async function playbackReport(request: Request): Promise<PlaybackReport |
       return { recording_mbid, play, started_at, history: { played_at_us, source, requester_user_id, requested_at_ms } };
     }
     return { recording_mbid, play, started_at, ...(played_ms === undefined ? {} : { played_ms }) };
-  } catch { /* malformed report */ }
+  } catch { }
 }
 
-/** Build only ListenBrainz's track fields from NNTune's recording response. */
 export async function listenMetadata(env: NntuneEnv, recording: string, deadline?: AbortSignal): Promise<{ track: Track; durationMs: number } | undefined> {
   if (!MBID.test(recording)) return;
   const { base, headers } = nntuneApi(env);
@@ -58,7 +57,6 @@ export async function listenMetadata(env: NntuneEnv, recording: string, deadline
     },
   }, durationMs: typeof duration_ms === "number" ? duration_ms : 0 };
 }
-/** A stable outbox key scoped to one play in a lease; never part of the public payload. */
 export async function playbackUuid(identity: number, epoch: number, play: number): Promise<string> {
   const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${identity}:${epoch}:${play}`)));
   bytes[6] = 0x40 | (bytes[6]! & 0x0f);

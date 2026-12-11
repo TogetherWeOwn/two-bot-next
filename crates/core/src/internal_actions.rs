@@ -102,10 +102,6 @@ pub const AUTH_FAILURE_MESSAGE: &str = "Signature verification failed";
 /// ULID-ish request ids are 26 Crockford characters (legacy `newRequestId`).
 pub const REQUEST_ID_LEN: usize = 26;
 
-// ---------------------------------------------------------------------------
-// Signing (signing.ts)
-// ---------------------------------------------------------------------------
-
 /// `sha256` of the raw body bytes, hex. The canonical string signs this hash
 /// rather than the body, so it stays short and there is no argument about
 /// encoding or key order. Verification runs over the raw bytes received — the
@@ -328,18 +324,10 @@ impl KeyRing {
             nonce,
             raw,
         );
-        // Evaluate the constant-time compare unconditionally: short-circuiting
-        // on unknown ids would skip the compare and break the equal-work
-        // invariant above. `matched` alone never authenticates — an unknown id
-        // still refuses even if its decoy signature is presented.
         let matched = signatures_match(&expected, signature);
         secret.is_some() && matched
     }
 }
-
-// ---------------------------------------------------------------------------
-// Freshness and replay (nonce.ts, server.ts header checks)
-// ---------------------------------------------------------------------------
 
 /// Is this timestamp inside the skew window? `timestamp` is unix *seconds* as
 /// sent; a non-numeric value is not fresh.
@@ -437,9 +425,6 @@ impl NonceCache {
     pub fn offer(&mut self, nonce: &str, now_ms: u64) -> bool {
         self.sweep(now_ms);
         if let Some(&prev) = self.seen.get(nonce) {
-            // Saturating: a backwards clock yields 0, which is inside the TTL
-            // and therefore a denial — matching legacy `t - prev < ttlMs`,
-            // where a negative difference is also a replay refusal.
             if now_ms.saturating_sub(prev) <= self.ttl_ms {
                 return false;
             }
@@ -465,10 +450,6 @@ impl NonceCache {
             .retain(|_, &mut at| now_ms.saturating_sub(at) <= self.ttl_ms);
     }
 }
-
-// ---------------------------------------------------------------------------
-// Rate limits (rateLimit.ts)
-// ---------------------------------------------------------------------------
 
 /// Token-bucket shape: `capacity` is the burst, `refill_per_second` the
 /// sustained rate.
@@ -535,14 +516,11 @@ impl TokenBuckets {
         let wall = u128::from(now_ms);
         let denied_until = |deadline: u128| BucketDecision {
             allowed: false,
-            // Divide before narrowing; deadlines are at most u64::MAX + one burst.
             retry_after_secs: (deadline.saturating_sub(wall).div_ceil(1_000) as u64).max(1),
         };
 
         let members = &mut self.voice_members;
         if let Some(full_at) = members.get_mut(key) {
-            // A charge extends the full-refill deadline by one token's worth
-            // of time. This keeps partial credit exact without touching denied buckets.
             let next_full = (*full_at).max(clock) + Self::VOICE_REFILL_MS;
             if next_full > clock + Self::VOICE_BURST_MS {
                 return denied_until(next_full - Self::VOICE_BURST_MS);
@@ -577,8 +555,6 @@ impl TokenBuckets {
         bucket.tokens = spec
             .capacity
             .min(bucket.tokens + elapsed * spec.refill_per_second);
-        // A backwards wall clock must not let its recovery credit the same
-        // elapsed interval twice. Keep the last observed high-water mark.
         bucket.updated_ms = bucket.updated_ms.max(now_ms);
 
         if bucket.tokens >= 1.0 {
@@ -588,8 +564,6 @@ impl TokenBuckets {
                 retry_after_secs: 0,
             };
         }
-        // Refill cannot resume until a rolled-back clock reaches the high-water
-        // mark. Retry-After must include that recovery as well as the token wait.
         let recovery = bucket.updated_ms.saturating_sub(now_ms) as f64 / 1000.0;
         let wait = (recovery + (1.0 - bucket.tokens) / spec.refill_per_second).ceil() as u64;
         BucketDecision {
@@ -598,10 +572,6 @@ impl TokenBuckets {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Error envelope (errors.ts)
-// ---------------------------------------------------------------------------
 
 /// The website branches on `code` and on `retryable`, never on the English in
 /// the message — so the mapping from code to HTTP status and to retryable
@@ -745,10 +715,6 @@ pub fn auth_failure(log_reason: impl Into<String>) -> ActionError {
     ActionError::new(ErrorCode::Unauthorized, AUTH_FAILURE_MESSAGE, log_reason)
 }
 
-// ---------------------------------------------------------------------------
-// Allowlist (actions.ts: IMPLEMENTED_ACTIONS, NEEDS_* sets, assertAllowed)
-// ---------------------------------------------------------------------------
-
 /// Every verb the endpoint will run, in legacy publish order: the card's 18
 /// plus `event.read`, the narrow mapped-event verifier that landed later
 /// (TOG-5510), plus `voice.snapshot`, the keyless gateway-cache read. Adding
@@ -863,9 +829,6 @@ pub fn assert_allowed(
             "action_disabled",
         ));
     }
-    // Configured on but with no database behind it. Only reachable if the
-    // endpoint starts without a store, which boot does not do; a typed refusal
-    // beats a 500 if that ever changes.
     if needs_idempotency_key(action) && !has_store {
         return Err(ActionError::new(
             ErrorCode::ActionNotAllowed,
@@ -883,10 +846,6 @@ pub fn assert_allowed(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Env-only flags (config.ts: loadInternalActionsConfig)
-// ---------------------------------------------------------------------------
-
 /// Which verbs are live, read straight from the environment — never from the
 /// settings store. These switches decide what the *website* may make the bot
 /// do, so a website that could change them could grant itself the rest of the
@@ -903,7 +862,6 @@ pub struct InternalFlags {
     /// Destructive automations imports need this stronger, separately
     /// configured capability on top of the base automations flag.
     pub allow_automation_overwrite: bool,
-    // Kept out of the live verb registry until the receiver is wired.
     allow_attendance_read: bool,
 }
 
@@ -931,8 +889,6 @@ impl InternalFlags {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        // `guild.add_member` stays dark until the CEO signs off on the
-        // allowlist entry (TOG-44); the flag is the record of that decision.
         if flag("TWO_INTERNAL_ALLOW_ADD_MEMBER") {
             enabled.insert("guild.add_member".to_owned());
         }
@@ -942,8 +898,6 @@ impl InternalFlags {
         if flag("TWO_INTERNAL_ALLOW_EVENT_READ") {
             enabled.insert("event.read".to_owned());
         }
-        // Keyless live-voice read from the gateway cache. Default off like
-        // every other post-launch verb; absent or non-`1` stays refused.
         if flag("TWO_INTERNAL_ALLOW_VOICE_SNAPSHOT") {
             enabled.insert("voice.snapshot".to_owned());
         }
@@ -952,7 +906,6 @@ impl InternalFlags {
         {
             enabled.insert("voice.move_member".to_owned());
         }
-        // Merely shipping the implementation must not widen the allowlist.
         if flag("TWO_INTERNAL_ALLOW_AUTOMATIONS") {
             enabled.insert("automations.import".to_owned());
             enabled.insert("automations.export".to_owned());
@@ -977,10 +930,6 @@ impl InternalFlags {
         self.enabled.contains(action)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Role / channel key maps (actions.ts: buildRoleKeys, buildChannelKeys)
-// ---------------------------------------------------------------------------
 
 /// Bad `TWO_INTERNAL_ROLE_KEYS` / `TWO_INTERNAL_CHANNEL_KEYS` spec. Boot reads
 /// these maps, so a bad entry is a crash at startup, not a quietly-exposed
@@ -1032,13 +981,6 @@ pub fn build_channel_keys(spec: &str) -> Result<HashMap<String, String>, KeyMapE
     build_key_map(spec, "TWO_INTERNAL_CHANNEL_KEYS", "channel")
 }
 
-// ---------------------------------------------------------------------------
-// Settings-key guard (actions.ts: requireSettingsKey, settingsCatalog.ts)
-// ---------------------------------------------------------------------------
-
-// Share the landed settings-store catalogue rather than keeping a second
-// census. This includes the env-only TWO_REDIRECT_TRUSTED_PROXIES row and
-// preserves the same fail-closed policy for unknown keys and future gates.
 pub use super::settings::{
     is_declared_env_only, is_env_only_key, is_storable_key, SettingClass, ENV_ONLY_KEY_PREFIXES,
 };
@@ -1093,10 +1035,6 @@ pub fn require_settings_key<'a>(
     }
     Ok(key)
 }
-
-// ---------------------------------------------------------------------------
-// Field validators (actions.ts require*, moderation bounds, event input)
-// ---------------------------------------------------------------------------
 
 /// A Discord snowflake: 17–20 ASCII digits.
 #[must_use]
@@ -1242,10 +1180,7 @@ fn timestamp_millis(body: &Map<String, Value>, field: &str) -> Result<i64, Actio
         )
     };
     let parsed = time::OffsetDateTime::parse(value, &Rfc3339).map_err(|_| malformed())?;
-    // JS Dates hold whole milliseconds; sub-millisecond digits truncate.
     let millis = parsed.unix_timestamp_nanos().div_euclid(1_000_000);
-    // A four-digit local year can leave 0000-9999 once shifted to UTC
-    // (`9999-12-31T23:30:00-01:00`); refuse it rather than emit `10000-…Z`.
     i64::try_from(millis)
         .ok()
         .filter(|ms| (MIN_ISO_MILLIS..=MAX_ISO_MILLIS).contains(ms))
@@ -1433,7 +1368,6 @@ pub fn validate_event_input(
             Some(s.to_owned())
         }
     };
-    // Exactly one placement: the caller gets a typed error naming the field.
     let has_channel = body.get("channel_key").is_some();
     let has_location = body.get("location").is_some();
     if has_channel == has_location {
@@ -1867,10 +1801,6 @@ pub fn check_setting_value_size(value: &Value) -> Result<(), ActionError> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Private bind guard (bind.ts)
-// ---------------------------------------------------------------------------
-
 /// Bind-guard refusal: a config mistake must be a crash, not a quietly-exposed
 /// remote control. There is deliberately no override flag.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1916,8 +1846,6 @@ pub fn is_private_address(addr: &str) -> bool {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return is_private_ip(ip);
     }
-    // No dotted-quad or IPv6 literal survived the parse, so this is a
-    // hostname (or garbage): never a validated private bind.
     false
 }
 
@@ -1929,9 +1857,7 @@ fn is_private_ip(ip: std::net::IpAddr) -> bool {
         V6(v6) => {
             let s = v6.segments();
             v6.is_loopback()
-                // fc00::/7 unique-local.
                 || (s[0] & 0xfe00) == 0xfc00
-                // fe80::/10 link-local.
                 || (s[0] & 0xffc0) == 0xfe80
                 || v6.to_ipv4_mapped().is_some_and(is_private_ipv4)
         }
@@ -1963,10 +1889,6 @@ pub fn assert_private_bind(host: &str) -> Result<String, BindError> {
     }
     Ok(normal)
 }
-
-// ---------------------------------------------------------------------------
-// Request ids
-// ---------------------------------------------------------------------------
 
 /// Crockford base-32 alphabet (legacy `CROCKFORD`; I/L/O/U excluded).
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -2006,10 +1928,6 @@ pub fn new_request_id(now_ms: u64, rand: &[u8; 16]) -> String {
     }
     out
 }
-
-// ---------------------------------------------------------------------------
-// The pipeline (server.ts: authoriseAndRun, minus Discord + claim)
-// ---------------------------------------------------------------------------
 
 /// The four signed headers, already extracted by the route (header *names* and
 /// content-type stay HTTP-layer concerns).
@@ -2112,8 +2030,6 @@ impl<'a> AuthenticatedRequest<'a> {
         ) {
             return Err(auth_failure("bad_signature"));
         }
-        // Authenticate before touching the guard: a forged request cannot move
-        // the high-water mark and lock legitimate callers out.
         let guarded_ms = clock.evaluate(now_ms).map_err(|rollback| {
             ActionError::new(
                 ErrorCode::StaleRequest,
@@ -2153,8 +2069,6 @@ impl<'a> AuthenticatedRequest<'a> {
     ) -> Result<NonceBurnedRequest<'a>, ActionError> {
         use crate::internal_action_store::InternalStoreError;
 
-        // The store's commit-time clock and retention use this fixed window.
-        // Do not silently widen a caller's narrower window during a DB wait.
         if self.skew_seconds != SKEW_SECONDS {
             return Err(ActionError::new(
                 ErrorCode::Internal,
@@ -2261,12 +2175,6 @@ fn burn_in_memory<'a>(
     nonces: &mut NonceCache,
 ) -> Result<NonceBurnedRequest<'a>, ActionError> {
     let skew_seconds = verified.skew_seconds;
-    // The skew is configurable independently of the cache TTL, so enforce the
-    // coverage relation on the live pair: a nonce must still be live at every
-    // instant its signed timestamp is fresh. A skew-180/TTL-240 wiring would
-    // otherwise silently re-open a replay window after the nonce expires.
-    // This is a 500, not a 401: the caller's request is well-formed, the
-    // server is misconfigured.
     if nonces.ttl_ms()
         < skew_seconds
             .saturating_mul(2)
@@ -2381,8 +2289,6 @@ pub fn parse_body_object(raw: &[u8]) -> Result<Map<String, Value>, ActionError> 
     let parsed: Value = serde_json::from_slice(raw).map_err(|_| {
         ActionError::new(ErrorCode::Malformed, "Body is not valid JSON", "bad_json")
     })?;
-    // Second pass over bytes that already parsed: syntax and nesting depth
-    // are proven, so the only refusal left is a repeated key.
     if serde_json::from_slice::<UniqueKeys>(raw).is_err() {
         return Err(ActionError::new(
             ErrorCode::Malformed,
@@ -2458,10 +2364,6 @@ impl<'de> serde::de::Visitor<'de> for UniqueKeys {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Admin API scope map v0 (slice 0: token registry + container authorize)
-// ---------------------------------------------------------------------------
-
 /// Scope literals held by admin API tokens. Scope changes ship as code in
 /// [`InternalFlags::required_admin_scope`], never as registry data.
 pub const ADMIN_SCOPE_READ: &str = "read";
@@ -2513,18 +2415,14 @@ impl InternalFlags {
     #[must_use]
     pub fn admin_scope_allows(scopes: &[&str], action: &str) -> bool {
         match Self::required_admin_scope(action) {
-            // Reads: any held scope allows.
             Some(ADMIN_SCOPE_READ) => scopes.iter().any(|scope| {
                 *scope == ADMIN_SCOPE_READ
                     || *scope == ADMIN_SCOPE_MODERATE
                     || *scope == ADMIN_SCOPE_ADMIN
             }),
-            // Writes: only an explicit grant of the listed scope.
             Some(required @ (ADMIN_SCOPE_MODERATE | ADMIN_SCOPE_ADMIN)) => {
                 scopes.contains(&required)
             }
-            // Unmapped actions — and any future scope the map has not named
-            // yet — fail closed.
             Some(_) | None => false,
         }
     }
@@ -2594,8 +2492,6 @@ mod tests {
             raw in proptest::collection::vec(any::<u8>(), 0..256),
             secret in proptest::collection::vec(any::<u8>(), 0..64),
         ) {
-            // Only POST /internal/actions is supported. Header validation excludes
-            // newlines; SHA-256 collision resistance is an assumption, not a proof.
             let ts = timestamp.to_string();
             let canonical = canonical_string(&ts, &nonce, &raw);
             let fields = canonical.split('\n').collect::<Vec<_>>();
@@ -2673,11 +2569,8 @@ mod tests {
                     .collect::<Vec<_>>().join(",");
                 parse_keys(&wire).expect_err("ambiguous spec must refuse")
             };
-            // Generated ids are lowercase and every generated secret ends in
-            // two digits, so `ALIAS` and a `--`-suffixed secret are new.
             let fresh = format!("{fresh}--");
             let alias = "ALIAS".to_owned();
-            // Whichever copy parses second is the one refused.
             let duplicate = refused((id.clone(), fresh.clone()));
             prop_assert_eq!(&duplicate, &KeySpecError::DuplicateKeyId(id.clone()));
             let reused = refused((alias.clone(), secret.clone()));
@@ -2701,8 +2594,6 @@ mod tests {
             first in any::<i64>(),
             second in any::<i64>(),
         ) {
-            // Nest `inner` under each segment: an object member, or the second
-            // element of an array inside one.
             let wrap = |inner: String| path.iter().rev().fold(inner, |acc, (name, in_array)| {
                 if *in_array {
                     format!("{{\"{name}\":[null,{acc}]}}")
@@ -2735,8 +2626,6 @@ mod tests {
                 (ModerationAction::Purge, 1, 100),
                 (ModerationAction::Slowmode, 0, 21_600),
             ] {
-                // Every run exercises both exact edges, not only random i64s
-                // (which almost never fall inside the smaller accepted ranges).
                 for n in [min - 1, min, min + 1, max - 1, max, max + 1, value] {
                     let number = json!(n);
                     let result = validate_moderation_numbers(action, Some(&number), Some(&number), Some(&number));
@@ -2774,10 +2663,6 @@ mod tests {
     use crate::settings::{classify_key, SETTING_CLASSES};
     use std::sync::OnceLock;
 
-    // Public cross-implementation fixtures, not runtime caller credentials.
-    // Keep the original bytes and independent expected outputs intact. Loading
-    // test data at runtime follows the moderation MAC fixture convention and
-    // keeps fixed test inputs distinct from hard-coded production crypto keys.
     #[derive(serde::Deserialize)]
     struct WireVector {
         body: String,
@@ -2912,8 +2797,6 @@ mod tests {
     #[test]
     fn keyring_refuses_unknown_id_and_wrong_signature() {
         let keys = ring();
-        // Unknown id and wrong signature are both plain false — the caller
-        // cannot probe which key ids exist.
         assert!(!keys.verify(
             "nope",
             vec1().signature.as_str(),
@@ -2954,7 +2837,6 @@ mod tests {
             &vector.nonce,
             vector.body.as_bytes()
         ));
-        // Even signing with a real registered key cannot authenticate another id.
         assert!(!keys.verify(
             "nope",
             &vector.signature,
@@ -2993,7 +2875,6 @@ mod tests {
         );
         assert_eq!(parse_keys(""), Err(KeySpecError::NoKeys));
         assert_eq!(parse_keys("  "), Err(KeySpecError::NoKeys));
-        // The error names the id, never the secret.
         let err = parse_keys("web:short").expect_err("must fail");
         assert!(!format!("{err}").contains("short") || format!("{err}").contains("web"));
     }
@@ -3006,8 +2887,6 @@ mod tests {
             parse_keys(&format!("web:{s1},web:{s2}")),
             Err(duplicate.clone())
         );
-        // Repeating the identical entry is still refused: a spec that lists
-        // one caller twice was not written the way the operator thinks.
         assert_eq!(
             parse_keys(&format!("web:{s1}, web : {s1} ")),
             Err(duplicate.clone())
@@ -3016,7 +2895,6 @@ mod tests {
             first: "web".to_owned(),
             second: "web2".to_owned(),
         };
-        // Secrets compare after the parser's own trim.
         assert_eq!(
             parse_keys(&format!("web:{s1},web2: {s1} ")),
             Err(reused.clone())
@@ -3025,7 +2903,6 @@ mod tests {
             parse_keys(&format!("other:{s2},web:{s1},web2:{s1}")),
             Err(reused.clone())
         );
-        // Ids and secrets compare exactly: case-distinct ids are separate keys.
         assert_eq!(
             parse_keys(&format!("web:{s1},WEB:{s2}")).map(|keys| keys.len()),
             Ok(2)
@@ -3053,15 +2930,9 @@ mod tests {
     #[test]
     fn nonce_format_is_32_hex() {
         assert!(valid_nonce_format(vec1().nonce.as_str()));
-        // Case-insensitivity, rejection shapes, and the 32-char boundary —
-        // all asserted on runtime-derived values, never on fixed nonce
-        // literals (the scanner flags hard-coded nonces as crypto material).
         let upper = test_nonce().to_uppercase();
         assert_eq!(upper.len(), 32);
         assert!(valid_nonce_format(&upper));
-        // Too short to be a nonce at all: truncate a runtime nonce so no
-        // fixed literal ever sits in the nonce-argument position (the
-        // scanner flags any hard-coded string there as crypto material).
         let short = test_nonce()[..8].to_string();
         assert_eq!(short.len(), 8);
         assert!(!valid_nonce_format(&short));
@@ -3075,32 +2946,20 @@ mod tests {
 
     #[test]
     fn nonce_cache_rejects_replay_until_expiry() {
-        // Bare `"n1"`-style literals stay out of these assertions: the scanner
-        // reads a fixed string passed as a nonce argument as hard-coded crypto
-        // material, so both nonces below are runtime-generated per test.
         let (n1, n2) = (test_nonce(), test_nonce());
         let mut cache = NonceCache::new(NONCE_TTL_SECONDS);
         assert!(cache.offer(&n1, 1_000));
         assert!(!cache.offer(&n1, 2_000));
         assert!(cache.offer(&n2, 2_000));
-        // The boundary is inclusive: exactly one TTL later the nonce is still
-        // live, so the same signed request — still fresh at the skew edge —
-        // is a replay, not a second acceptance.
         assert!(!cache.offer(&n1, 1_000 + 241_000));
-        // Past the TTL it is usable again.
         assert!(cache.offer(&n1, 1_000 + 241_001));
         assert_eq!(cache.len(), 2);
-        // The constructor enforces the skew/TTL coverage relation: a TTL that
-        // cannot outlive the acceptance interval is a replay window, not a
-        // tuning knob.
         let _ = NonceCache::for_skew(241, 120);
     }
 
     #[test]
     #[should_panic(expected = "must cover the ±120s skew window")]
     fn nonce_cache_rejects_ttl_shorter_than_skew_window() {
-        // Legacy's 240 s TTL with the default 120 s skew: the exact wiring
-        // that re-opened a 1-second replay window at the freshness edge.
         let _ = NonceCache::for_skew(240, 120);
     }
 
@@ -3136,7 +2995,6 @@ mod tests {
                 assert!(buckets.take("k", spec, retry_ms).allowed);
             }
 
-            // Round the combined recovery/refill interval, not each separately.
             let mut buckets = TokenBuckets::new();
             for _ in 0..spec.capacity as usize {
                 assert!(buckets.take("k", spec, 10_000).allowed);
@@ -3153,22 +3011,17 @@ mod tests {
     #[test]
     fn allowlist_gates() {
         let flags = InternalFlags::from_map(&HashMap::new());
-        // Phase 1 verbs need no store and no settings.
         assert!(assert_allowed("role.assign", &flags, false, false).is_ok());
-        // Unknown verbs are refused even though they parse.
         let err = assert_allowed("guild.kick_everyone", &flags, true, true).expect_err("unknown");
         assert_eq!(err.code, ErrorCode::ActionNotAllowed);
-        // Gated verbs stay dark by default.
         let err = assert_allowed("guild.add_member", &flags, true, true).expect_err("dark");
         assert_eq!(err.code, ErrorCode::ActionNotAllowed);
-        // Key-requiring verbs refuse without a store instead of 500ing later.
         let mut vars = HashMap::new();
         vars.insert("TWO_INTERNAL_ALLOW_EVENT_CANCEL".to_owned(), "1".to_owned());
         let flags = InternalFlags::from_map(&vars);
         let err = assert_allowed("event.cancel", &flags, false, false).expect_err("no store");
         assert_eq!(err.code, ErrorCode::ActionNotAllowed);
         assert!(assert_allowed("event.cancel", &flags, true, false).is_ok());
-        // Settings verbs refuse without the config store.
         let mut vars = HashMap::new();
         vars.insert("TWO_INTERNAL_ALLOW_SETTINGS".to_owned(), "1".to_owned());
         let flags = InternalFlags::from_map(&vars);
@@ -3187,8 +3040,6 @@ mod tests {
         for action in MODERATION_ACTIONS {
             assert!(both.is_enabled(action), "{action}");
         }
-        // Either gate alone leaves all nine dark: TWO_MODERATION carries no
-        // TWO_INTERNAL_ prefix, so the prefix refusal never covered it.
         for key in ["TWO_INTERNAL_ALLOW_MODERATION", "TWO_MODERATION"] {
             let mut vars = HashMap::new();
             vars.insert(key.to_owned(), "1".to_owned());
@@ -3204,8 +3055,6 @@ mod tests {
             require_settings_key(&get, "settings.get").expect("hot key"),
             "TWO_RAID_JOIN_THRESHOLD"
         );
-        // Every TWO_INTERNAL_* name is refused by the prefix arm — including
-        // TWO_INTERNAL_KEYS, which no census row names.
         for key in [
             "TWO_INTERNAL_KEYS",
             "TWO_INTERNAL_ALLOW_MODERATION",
@@ -3218,11 +3067,9 @@ mod tests {
             let err = require_settings_key(&body, "settings.set").expect_err("env-only");
             assert_eq!(err.code, ErrorCode::ActionNotAllowed, "{key}");
         }
-        // Unclassified keys fail closed with the typo message, not the policy one.
         let body = map(json!({"key": "TWO_TYPO_KEYS"}));
         let err = require_settings_key(&body, "settings.get").expect_err("unknown");
         assert!(err.message.contains("not a setting"), "{err}");
-        // Shape violations are malformed, not policy refusals.
         for key in ["lowercase", "X", &"Y".repeat(129)] {
             let body = map(json!({"key": key}));
             assert_eq!(
@@ -3237,36 +3084,6 @@ mod tests {
 
     #[test]
     fn catalog_counts_match_legacy_census() {
-        // Shared legacy census: hot 42 / cold 27 / env_only 48, plus the
-        // receiver's combined bind, caller mapping and container marker
-        // (all env-only), plus the two template-assistant endpoint keys
-        // (both env-only). Count actual entries, not just representatives
-        // of each class. TOG-19027 moves TWO_FEED_POLL_SECONDS from cold
-        // to hot, shifting one entry between those classes. The staging
-        // voice synthetic adds one env-only key (TWO_TEMP_VOICE_SYNTHETIC_HUMAN_IDS).
-        // TOG-23387 adds five env-only EventSub keys (TWO_EVENTSUB,
-        // TWO_EVENTSUB_BIND, TWO_TWITCH_CLIENT_ID, TWO_TWITCH_CLIENT_SECRET,
-        // TWO_TWITCH_WEBHOOK_SECRET). This change adds two env-only keys
-        // (TWO_TWITCH_BROADCASTERS, TWO_TWITCH_CALLBACK_URL). The delivery
-        // provisioning slice adds three env-only keys (TWO_EVENTSUB_DELIVERY,
-        // TWO_EVENTSUB_ANNOUNCEMENTS_CHANNEL_ID, TWO_EVENTSUB_INVITE_URL).
-        // TOG-29862 moves TWO_TEMP_VOICE_EMPTY_GRACE_SECONDS from cold to hot,
-        // shifting one entry between those classes. The stored invite-code
-        // slice adds one hot key (TWO_GUILD_INVITE_CODE). The ticket/feed/
-        // self-role live-keys slice moves TWO_TICKET_COOLDOWN_SECONDS,
-        // TWO_ANNOUNCEMENTS and TWO_SELF_ROLE_PANELS from cold to hot.
-        // The community slice moves TWO_COMMUNITY_SCORECARD,
-        // TWO_COMMUNITY_RECOMMENDATIONS, TWO_COMMUNITY_CORRECTION_CYCLES,
-        // TWO_PRESENCE_PROBE and TWO_INACTIVITY_DAYS from cold to hot.
-        // Together these shift eight entries between those classes. The
-        // assistant credential binding and required event-voice category
-        // slices add two env-only keys
-        // (TWO_ASSISTANT_API_KEY, TWO_EVENT_VOICE_CATEGORY_ID). The
-        // voice.snapshot read adds one env-only key
-        // (TWO_INTERNAL_ALLOW_VOICE_SNAPSHOT). The reserved member notification
-        // gate adds one env-only key without wiring notification delivery.
-        // The staging self-move gate adds one env-only key. The event
-        // promotion webhook adds its destination and signing key.
         for (class, expected) in [
             (SettingClass::Hot, 52),
             (SettingClass::Cold, 18),
@@ -3334,8 +3151,6 @@ mod tests {
             require_reason(&json!(42)).expect_err("non-string").code,
             ErrorCode::Malformed
         );
-        // Legacy JS `length` counts UTF-16 units: 300 astral characters are
-        // 600 units, past the 512 ceiling, even though they are 300 scalars.
         let astral_256 = "\u{1F600}".repeat(256);
         assert_eq!(astral_256.encode_utf16().count(), 512);
         assert!(require_reason(&json!(astral_256)).is_ok());
@@ -3406,7 +3221,6 @@ mod tests {
                 "{raw}"
             );
         }
-        // The extremes `toISOString()` prints without a sign.
         for (raw, expected) in [
             ("0000-01-01T00:00:00Z", "0000-01-01T00:00:00.000Z"),
             ("9999-12-31T23:59:59.999Z", "9999-12-31T23:59:59.999Z"),
@@ -3419,7 +3233,6 @@ mod tests {
                 "{raw}"
             );
         }
-        // Garbage, and local years that leave 0000-9999 once shifted to UTC.
         for raw in [
             "next tuesday",
             "9999-12-31T23:30:00-01:00",
@@ -3500,8 +3313,6 @@ mod tests {
                 ErrorCode::Malformed
             );
         }
-        // An unmapped key is a typed refusal, never a Discord call: the key map
-        // is the whole address space.
         let refused = unmapped_event_key("ghost:key");
         assert_eq!(refused.code, ErrorCode::ActionNotAllowed);
         assert_eq!(refused.log_reason, "event_key_unknown");
@@ -3591,13 +3402,10 @@ mod tests {
 
     #[test]
     fn bind_guard_rejects_hostnames_and_accepts_literals() {
-        // Hostnames never classify as private — not even ones that merely
-        // start with `fc`/`fd`. They may resolve to a public address.
         assert!(assert_private_bind("fc-public.example.com").is_err());
         assert!(assert_private_bind("fd-public.example.com").is_err());
         assert!(assert_private_bind("example.com").is_err());
         assert!(assert_private_bind("localhost").is_err());
-        // Parsed literals still classify.
         assert_eq!(
             assert_private_bind("127.0.0.1").expect("loopback"),
             "127.0.0.1"
@@ -3627,7 +3435,6 @@ mod tests {
             assert_private_bind("169.254.1.1").expect("link-local v4"),
             "169.254.1.1"
         );
-        // Public literals stay refused, including behind mapped prefixes.
         assert!(assert_private_bind("8.8.8.8").is_err());
         assert!(assert_private_bind("2606:4700:4700::1111").is_err());
         assert!(assert_private_bind("::ffff:8.8.8.8").is_err());
@@ -3635,9 +3442,6 @@ mod tests {
 
     #[test]
     fn debug_output_redacts_secrets_and_tokens() {
-        // Generated synthetic bytes: never production keys, never fixtures.
-        // Exact-shape assertions: any future field addition that leaks key
-        // material fails loudly here instead of in a log.
         let secret: Vec<u8> = (0..32u8).collect();
         let key = SigningKey {
             id: "web".to_owned(),
@@ -3652,7 +3456,6 @@ mod tests {
             format!("{keys:?}"),
             r#"KeyRing { key_ids: ["web"], len: 1 }"#
         );
-        // A live OAuth token in the body must never reach Debug output.
         let marker = "oauth-marker-abcdef0123456789";
         let body = map(json!({
             "action": "guild.add_member",
@@ -3680,10 +3483,10 @@ mod tests {
         for bad in [
             "",
             "short",
-            "01J9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ!", // 26 chars but `!` is outside the alphabet
-            "01j9zq9zq9zq9zq9zq9zq9zq9zq",  // lowercase is never generated
-            "01J9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQI", // `I` is excluded from Crockford
-            "01J9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9", // 27 chars
+            "01J9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ!",
+            "01j9zq9zq9zq9zq9zq9zq9zq9zq",
+            "01J9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQI",
+            "01J9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9ZQ9",
             "Bearer synthetic-token-value",
             "https://example.invalid/with-credentials",
         ] {
@@ -3739,7 +3542,6 @@ mod tests {
             );
             assert!(!flags.is_enabled("event.attendance.read"));
             assert!(!is_implemented("event.attendance.read"));
-            // Model a successful nonce burn; the live receiver still has no dispatch.
             assert!(NonceCache::new(NONCE_TTL_SECONDS).offer(&nonce, now));
             NonceBurnedRequest(verified).authorize_attendance_read(&flags, &mut TokenBuckets::new())
         };
@@ -3869,8 +3671,6 @@ mod tests {
         assert_ne!(changed_nonce, vector.nonce);
         let changed_signature = format!(" {}", vector.signature);
         let changed_body = format!("{}\n", vector.body);
-        // HTTP header names are case-insensitive; signed values are not.
-        // Even JSON-equivalent whitespace must not be reserialized away.
         for (id, timestamp, nonce, signature, raw) in [
             (
                 "WEB",
@@ -3963,11 +3763,6 @@ mod tests {
 
     #[test]
     fn pipeline_clock_rollback_after_nonce_expiry_refuses_capture() {
-        // F8 fail-closed: accept a capture, expire and sweep its nonce, then
-        // roll time back into its signed window. The high-water guard refuses
-        // the rolled-back capture on both sweep paths — explicit sweep and a
-        // sweep via another fresh request's offer — even though the nonce is
-        // forgotten. A retained nonce still refuses rollback as a replay.
         let vector = vec1();
         let seen_ms = 1_720_000_000_000;
         let headers = signed_headers("web", &vector.timestamp, &vector.nonce, &vector.signature);
@@ -4048,9 +3843,6 @@ mod tests {
 
     #[test]
     fn pipeline_clock_within_tolerance_decides_at_high_water() {
-        // A freshness sample within tolerance of the mark evaluates against
-        // the mark: delivery 1 s behind the high-water mark still authorizes
-        // (it is not rollback), while the mark itself does not regress.
         let vector = vec1();
         let seen_ms = 1_720_000_000_000;
         let mut nonces = NonceCache::new(NONCE_TTL_SECONDS);
@@ -4067,8 +3859,6 @@ mod tests {
         )
         .expect("first delivery accepted");
         assert_eq!(clock.high_water_ms(), Some(seen_ms));
-        // A second nonce delivered 1 s behind the mark is still fresh at the
-        // mark and authorizes; the mark does not move backwards.
         let nonce = test_nonce();
         let sig = sign(
             vector.secret.as_bytes(),
@@ -4091,8 +3881,6 @@ mod tests {
 
     #[test]
     fn pipeline_clock_forward_jump_behaves_as_before() {
-        // Forward jumps keep prior behavior: the mark advances, fresh requests
-        // authorize, and stale captures refuse as stale — not as rollback.
         let vector = vec1();
         let seen_ms = 1_720_000_000_000;
         let mut nonces = NonceCache::new(NONCE_TTL_SECONDS);
@@ -4108,9 +3896,6 @@ mod tests {
             &mut clock,
         )
         .expect("first delivery accepted");
-        // The jump must clear the ±120 s skew window: at +60 s the old
-        // capture is still fresh and its still-live nonce (TTL 241 s)
-        // correctly refuses as replay, not stale. +180 s makes it stale.
         let jumped_ms = seen_ms + 180_000;
         let nonce = test_nonce();
         let timestamp = (jumped_ms / 1000).to_string();
@@ -4131,7 +3916,6 @@ mod tests {
         )
         .expect("forward jump authorizes fresh captures");
         assert_eq!(clock.high_water_ms(), Some(jumped_ms));
-        // The old capture is stale at the jumped clock — same as before.
         let err = authorize_for_test(
             &headers,
             vector.body.as_bytes(),
@@ -4295,11 +4079,8 @@ mod tests {
         let mut clock = ClockGuard::new();
         let marker = "synthetic-oauth-body-marker";
         for raw in [
-            // Which verb runs would depend on which parser reads the body.
             r#"{"action":"settings.get","action":"role.assign","discord_id":"123456789012345678","role_key":"member"}"#.to_owned(),
-            // An escaped spelling of the same key is the same key.
             r#"{"action":"role.assign","\u0061ction":"guild.add_member"}"#.to_owned(),
-            // Nested, beside a token that must never be echoed.
             format!(
                 r#"{{"action":"guild.add_member","access_token":"{marker}","meta":[{{"k":1,"k":2}}]}}"#
             ),
@@ -4338,7 +4119,6 @@ mod tests {
             .expect_err("refused body still burned its nonce");
             assert_eq!(err.code, ErrorCode::Replayed);
         }
-        // The frozen legacy vectors repeat no key and still parse unchanged.
         for vector in vectors() {
             assert_eq!(
                 Value::Object(parse_body_object(vector.body.as_bytes()).expect("vector body")),
@@ -4401,8 +4181,6 @@ mod tests {
 
     #[test]
     fn bind_guard_checks_mapped_ipv6_and_private_range_edges() {
-        // Expanded mapped forms exercise the IPv6 parser's mapped-v4 path,
-        // rather than the normalizer's dotted-v4 prefix stripping.
         for host in [
             "0:0:0:0:0:ffff:ac10:1",
             "[0:0:0:0:0:ffff:c0a8:1]",
@@ -4460,7 +4238,6 @@ mod tests {
         .expect("valid request authorizes");
         assert_eq!(decision.action, "role.assign");
         assert_eq!(decision.key_id, "web");
-        // Same nonce again is a replay — burned before the body was read.
         let headers = signed_headers(
             "web",
             vec1().timestamp.as_str(),
@@ -4486,10 +4263,6 @@ mod tests {
 
     #[test]
     fn pipeline_replays_boundary_fresh_request() {
-        // A request signed at the far skew edge (ts = now + 120) is fresh
-        // both at issue time and at its last accepted instant (ts + 120).
-        // The nonce must survive that whole interval: the second delivery —
-        // same headers, same body, refilled buckets — is a replay.
         let keys = ring();
         let flags = InternalFlags::from_map(&HashMap::new());
         let mut nonces = NonceCache::new(NONCE_TTL_SECONDS);
@@ -4513,7 +4286,6 @@ mod tests {
             &mut clock,
         )
         .expect("boundary-fresh request authorizes");
-        // Same request at its last fresh instant, buckets refilled.
         let mut buckets = TokenBuckets::new();
         let mut clock = ClockGuard::new();
         let headers = signed_headers("web", "1000120", &nonce, &sig);
@@ -4532,12 +4304,6 @@ mod tests {
         )
         .expect_err("boundary replay");
         assert_eq!(err.code, ErrorCode::Replayed);
-        // Fractional-millisecond edge: signed at 1000120 (fractional clock
-        // 999999.999), delivered 1 ms after the nominal boundary. The
-        // timestamp is still fresh by whole-second rounding
-        // (|1000240 − 1000120| = 120), and the nonce — burned at ~1.000s —
-        // is 240001 ms old, past a 240 s TTL. With the coverage TTL it is
-        // still live, so this is a replay, not a second acceptance.
         let mut buckets = TokenBuckets::new();
         let mut clock = ClockGuard::new();
         let headers = signed_headers("web", "1000120", &nonce, &sig);
@@ -4565,8 +4331,6 @@ mod tests {
         let mut nonces = NonceCache::new(NONCE_TTL_SECONDS);
         let mut buckets = TokenBuckets::new();
         let mut clock = ClockGuard::new();
-        // Stale timestamp AND bad signature: the signature refusal wins,
-        // because everything after it trusts the key id.
         let headers = signed_headers("web", "1000000000", vec1().nonce.as_str(), "sha256=nope");
         let err = authorize(
             &headers,
@@ -4593,7 +4357,6 @@ mod tests {
         let mut nonces = NonceCache::new(NONCE_TTL_SECONDS);
         let mut buckets = TokenBuckets::new();
         let mut clock = ClockGuard::new();
-        // Stale but correctly signed → stale_request.
         let sig = sign(
             vec1().secret.as_bytes(),
             "1000000000",
@@ -4616,7 +4379,6 @@ mod tests {
         )
         .expect_err("stale");
         assert_eq!(err.code, ErrorCode::StaleRequest);
-        // Unknown action → action_not_allowed (never retryable).
         let raw = br#"{"action":"guild.kick_everyone"}"#;
         let nonce = test_nonce();
         let sig = sign(

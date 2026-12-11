@@ -27,7 +27,6 @@ pub struct InteractionReply {
 impl InteractionReply {
     #[must_use]
     pub fn new(content: impl Into<String>, ephemeral: bool) -> Self {
-        // Discord's content ceiling; never split a Unicode scalar.
         Self {
             content: content.into().chars().take(2000).collect(),
             ephemeral,
@@ -101,9 +100,7 @@ enum ReplyState {
     Deferred { ephemeral: bool },
     Replied,
     Followup { message_id: u64 },
-    // The initial ACK is known, but its original is no longer a safe edit target.
     OriginalDeleted,
-    // A failed ACK may have reached Discord. Do not send a second callback.
     Failed,
 }
 
@@ -176,9 +173,9 @@ impl<'a, T: ReplyTransport> ReplySession<'a, T> {
                 ReplyOperation::Respond(reply)
             }
             ReplyState::Deferred { ephemeral: false } if reply.ephemeral => {
+                *state = ReplyState::OriginalDeleted;
                 // Keep the ACK knowledge even if delete/followup fails. Never
                 // edit or retry deleting an original whose deletion is uncertain.
-                *state = ReplyState::OriginalDeleted;
                 self.transport
                     .execute(ReplyOperation::DeleteOriginal)
                     .await
@@ -284,9 +281,6 @@ where
                 biased;
                 result = &mut future => result,
                 _ = &mut deadline => {
-                    // Keep polling the handler while acquiring/sending the ACK:
-                    // an early handler reply may itself hold the session lock.
-                    // Wait for an in-flight defer before completing its edit.
                     let (_, result) = tokio::try_join!(
                         session.defer(ephemeral),
                         async { Ok::<_, ReplyError<T::Error>>(future.await) },
@@ -309,10 +303,6 @@ fn completed_reply<E: Debug>(
     if let Ok(Ok(reply)) = result {
         return Ok(reply);
     }
-    // Inside a flow the reference is the flow's own `ref` (its interaction
-    // id, see `crate::reference`), the join key on every log line of the
-    // flow. Outside one (tests, unscoped callers) it stays eight random hex
-    // digits. Neither form derives from user data or interaction tokens.
     let reference = match crate::interaction_scope::current_reference() {
         Some(reference) => reference.to_string(),
         None => format!("{:08X}", rand::random::<u32>()),

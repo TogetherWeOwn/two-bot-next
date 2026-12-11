@@ -1,18 +1,3 @@
-/**
- * B3 redirect-mapping table test (TOG-9696 acceptance).
- *
- * Pins the legacy resolution contract from two-bot's test/unit.redirect.test.ts
- * (TOG-116) against the Worker port (`src/redirect.ts`): every mapping in the
- * fixture table must resolve to a byte-identical 302 target, with identical
- * status codes, headers, click records, and privacy behavior. The fixture rows
- * mirror the `invite_campaigns` row shape (migration 0006 — including the
- * hand-edited bad-code row the legacy suite inserts directly); the live table
- * is verified separately on the staging host before DNS (card acceptance).
- *
- * Runs under plain node:test via Node's type stripping — no extra deps:
- *   node --test test/redirect.test.ts
- * (from wrangler/; Node >= 22.6).
- */
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -37,11 +22,6 @@ const GUILD = "111222333444555666";
 const CODE = "aB3xY9";
 const FALLBACK = "fallbackCode";
 
-/**
- * Mapping snapshot: same rows the legacy suite works with — two campaigns
- * sharing one code (per-place breakdown still separates them), a retired row
- * (still redirects), and a hand-edited invalid code (500, never in Location).
- */
 const MAPPINGS: Campaign[] = [
   { slug: "reddit", inviteCode: CODE, label: "r/MMORPG sidebar", disabledAt: null },
   { slug: "twitch", inviteCode: CODE, label: "Twitch panel", disabledAt: null },
@@ -99,7 +79,6 @@ function harness(opts: {
     errors,
     call: async (method, path, caller = "caller-1") => {
       const res = await handleRedirect(method, path, caller, deps);
-      // Mirror the Worker entry: record after the 302, classify failures.
       if (res.click) {
         await deps
           .recordClick(res.click)
@@ -185,7 +164,7 @@ describe("mapping table: every row resolves byte-identically", () => {
 
   test("encoded known slug still resolves only to the fixed invite host", async () => {
     const h = harness();
-    const res = await h.call("GET", "/%72eddit"); // %72 == 'r'
+    const res = await h.call("GET", "/%72eddit");
     assert.equal(res.status, 302);
     assert.equal(res.headers["location"], `https://discord.gg/${CODE}`);
     assert.equal(h.clicks.length, 1);
@@ -208,7 +187,6 @@ describe("privacy: nothing about the visitor survives", () => {
     for (const leak of ["Mozilla", "secret", "203.0.113.44"]) {
       assert.ok(!blob.includes(leak));
     }
-    // Error paths log slug only — caller key never reaches onError/record.
     const h2 = harness({ outage: true, fallback: null });
     await h2.call("GET", "/reddit");
     assert.ok(h2.errors.join(" ").includes("invite_redirect_lookup_failed"));
@@ -323,7 +301,6 @@ describe("reserved internal slugs never become campaigns", () => {
   });
 
   test("near-miss slugs still resolve as campaigns", async () => {
-    // `metricsfoo` is not reserved: GET redirects and records, POST is 405.
     assert.ok(!isReservedInternal("/metricsfoo"));
     const { h } = metricsHarness();
     const lookup = h.deps.lookup;
@@ -599,7 +576,6 @@ describe("configuration and campaign ingress fail closed", () => {
       new RangeError(secret), new SyntaxError(secret),
       secret, { name: secret, message: secret },
       Object.assign(new Error(secret), { name: secret }),
-      // A spoofed name moves the line between two safe buckets, never leaks.
       Object.assign(new Error("masked"), { name: "DbTimeoutError" }),
       null, undefined, 42, true,
     ];
@@ -626,12 +602,9 @@ describe("idle buckets expire but throttles never reset", () => {
       assert.ok(buckets.take(`synthetic-key-${i}`).allowed);
     }
     assert.equal(buckets.size, 200);
-    // Below the 5-second full-refill window: nothing may expire yet.
     now += 4_000;
     assert.ok(buckets.take("synthetic-key-200").allowed);
     assert.equal(buckets.size, 201);
-    // Past the window: four live takes reap 64+64+64+8 = 200 stale entries;
-    // only the five live keys (200–204) remain.
     now += 2_000;
     assert.ok(buckets.take("synthetic-key-201").allowed);
     assert.ok(buckets.take("synthetic-key-202").allowed);
@@ -649,7 +622,6 @@ describe("idle buckets expire but throttles never reset", () => {
     assert.ok(buckets.take("hot").allowed);
     assert.ok(buckets.take("hot").allowed);
     assert.ok(!buckets.take("hot").allowed);
-    // New keys churn around it; the hot bucket must keep its debt.
     for (let i = 0; i < 10; i++) {
       assert.ok(buckets.take(`churn-${i}`).allowed);
       assert.ok(!buckets.take("hot").allowed);
@@ -666,14 +638,11 @@ describe("idle buckets expire but throttles never reset", () => {
       { capacity: 2, refillPerSecond: 1 },
       () => now,
     );
-    // Unknown callers peek allowed without minting an entry.
     assert.ok(buckets.peek("fresh").allowed);
     assert.equal(buckets.size, 0);
-    // Peek on a fresh budget consumes nothing: two takes still succeed.
     assert.ok(buckets.peek("fresh").allowed);
     assert.ok(buckets.take("fresh").allowed);
     assert.ok(buckets.take("fresh").allowed);
-    // Exhausted: peek denies with a retry-after and consumes nothing further.
     const denied = buckets.peek("fresh");
     assert.ok(!denied.allowed);
     assert.ok(denied.retryAfter >= 1);
@@ -694,7 +663,6 @@ describe("idle buckets expire but throttles never reset", () => {
     assert.ok(buckets.take("drained").allowed);
     for (let i = 0; i < 4; i++) buckets.take("drained");
     assert.ok(!buckets.take("drained").allowed);
-    // 500ms would have expired the TTL; clamped to 4s, it must not.
     now += 600;
     assert.ok(!buckets.take("drained").allowed);
     now += 3_500;
@@ -716,7 +684,6 @@ describe("idle buckets expire but throttles never reset", () => {
     assert.ok(!shed.allowed);
     assert.ok(shed.retryAfter >= 1);
     assert.equal(buckets.size, 3);
-    // Tracked keys still spend and throttle exactly as before.
     assert.ok(!buckets.take("a").allowed);
     assert.ok(!buckets.take("b").allowed);
     now += 1_100;
@@ -734,8 +701,6 @@ describe("idle buckets expire but throttles never reset", () => {
       assert.ok(buckets.take(`filler-${i}`).allowed);
     }
     assert.equal(buckets.size, 100);
-    // No tracked key ever returns. Every new caller must still be admitted
-    // once the fillers have sat idle past the full-refill window.
     now += 24 * 60 * 60 * 1000;
     for (let i = 0; i < 50; i++) {
       assert.ok(buckets.take(`newcomer-${i}`).allowed);
@@ -754,7 +719,6 @@ describe("idle buckets expire but throttles never reset", () => {
       assert.ok(buckets.take(`filler-${i}`).allowed);
     }
     now += 2_000;
-    // Reap 2 to make room, write the newcomer, reap 2 more: 10 - 2 + 1 - 2.
     assert.ok(buckets.take("newcomer").allowed);
     assert.equal(buckets.size, 7);
   });
@@ -773,20 +737,16 @@ describe("idle buckets expire but throttles never reset", () => {
     assert.ok(!buckets.take("hot").allowed);
     assert.ok(buckets.take("a").allowed);
     assert.equal(buckets.size, 3);
-    // "old" has sat idle for the 4s full-refill window; "hot" owes tokens.
-    // The newcomer may take only the idle slot.
     now = t0 + 4_000;
     assert.ok(buckets.take("new").allowed);
     assert.equal(buckets.size, 3);
     const hot = buckets.take("hot");
     assert.ok(!hot.allowed);
     assert.equal(hot.retryAfter, 1);
-    // Every remaining entry is live: fail closed.
     const shed = buckets.take("late");
     assert.ok(!shed.allowed);
     assert.ok(shed.retryAfter >= 1);
     assert.equal(buckets.size, 3);
-    // 0.5 + 1 refilled tokens: one take, not the four a reset would grant.
     now = t0 + 5_000;
     assert.ok(buckets.take("hot").allowed);
     assert.ok(!buckets.take("hot").allowed);
@@ -803,13 +763,8 @@ describe("idle buckets expire but throttles never reset", () => {
       assert.ok(buckets.take(`idle-${i}`).allowed);
     }
     now += 61_000;
-    // One call reaps at most 4 of the 100 idle entries, then writes its own.
     assert.ok(buckets.take("fresh").allowed);
     assert.equal(buckets.size, 97);
-    // Repeat live calls a bounded number of times: each reaps at most 4
-    // stale entries (stale front stays front while idle), and every new key
-    // written 60s+ after the burst is itself live — so after 24 more writes
-    // all 100 stale entries are gone with the 25 live keys remaining.
     for (let i = 0; i < 24; i++) {
       now += 1_000;
       assert.ok(buckets.take(`fresh-${i}`).allowed);
@@ -832,7 +787,6 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
     assert.equal(canonicalCallerKey(undefined), "unknown");
     assert.equal(canonicalCallerKey(null), "unknown");
     assert.equal(canonicalCallerKey(42), "unknown");
-    // Long keys merge into a shared 256-char bucket instead of minting more.
     const long = `k-${"x".repeat(300)}`;
     assert.equal(canonicalCallerKey(long), canonicalCallerKey(`${long}-suffix`));
     assert.equal(canonicalCallerKey(long).length, 256);
@@ -847,7 +801,6 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
     );
     assert.ok(buckets.take("10.0.0.1").allowed);
     assert.ok(buckets.take("  10.0.0.1 ").allowed);
-    // Same caller under another spelling: the budget is shared, not doubled.
     assert.ok(!buckets.take("10.0.0.1").allowed);
     assert.equal(buckets.size, 1);
   });
@@ -859,7 +812,6 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
       () => now,
       { maxBuckets: 3, maxConsecutiveDenials: 1000 },
     );
-    // Distinct raw spellings that all mean "no edge signal".
     const spellings = ["unknown", "UNKNOWN", " Unknown ", "", "   "];
     for (let i = 0; i < 20; i++) buckets.take(spellings[i % spellings.length]!);
     assert.equal(buckets.size, 1, "no-signal traffic mints exactly one entry");
@@ -881,7 +833,6 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
     const terminal = buckets.take("hammer");
     assert.ok(!terminal.allowed);
     assert.equal(terminal.retryAfter, 60);
-    // Retries during the hold stay refused and the hold end never moves.
     now += 10_000;
     const retry = buckets.take("hammer");
     assert.ok(!retry.allowed);
@@ -890,10 +841,7 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
     const retry2 = buckets.take("hammer");
     assert.ok(!retry2.allowed);
     assert.equal(retry2.retryAfter, 40);
-    // Other callers are unaffected by one key's hold.
     assert.ok(buckets.take("innocent").allowed);
-    // Past the hold the streak is cleared: normal quota resumes, and a single
-    // fresh denial does not instantly re-hold.
     now += 41_000;
     assert.ok(buckets.take("hammer").allowed);
     const fresh = buckets.take("hammer");
@@ -914,8 +862,6 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
     assert.ok(!terminal.allowed);
     assert.equal(terminal.retryAfter, 5);
     now += 6_000;
-    // Hold elapsed but the bucket is far from idle: quota resumes and the
-    // next over-budget streak must re-earn a hold, not inherit one.
     assert.ok(buckets.take("k").allowed);
     const r1 = buckets.take("k");
     assert.ok(!r1.allowed);
@@ -938,8 +884,6 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
     const terminal = buckets.take("held");
     assert.ok(!terminal.allowed);
     assert.equal(terminal.retryAfter, 120);
-    // Past the idle window with only unrelated traffic: the hold is
-    // enforcement state, not idle, so it is neither reaped nor reset.
     now += 61_000;
     for (let i = 0; i < 10; i++) assert.ok(buckets.take(`other-${i}`).allowed);
     assert.equal(buckets.size, 11);
@@ -955,7 +899,6 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
     });
     assert.equal((await h.call("GET", "/reddit", "203.0.113.44")).status, 302);
     assert.equal((await h.call("GET", "/reddit", "  203.0.113.44 ")).status, 302);
-    // Same caller under another spelling: the budget is shared, not doubled.
     const throttled = await h.call("GET", "/reddit", "203.0.113.44");
     assert.equal(throttled.status, 429);
     assert.equal(h.clicks.length, 2);
@@ -963,7 +906,6 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
 
   test("refill accrues across a hold, capped at capacity (deliberate, TOG-12533)", () => {
     let now = 1_000_000;
-    // Long idle TTL: the post-hold quota below comes from refill, not expiry.
     const limits = { idleTtlMs: 3_600_000, maxConsecutiveDenials: 2 };
     const short = new TokenBuckets(
       { capacity: 60, refillPerSecond: 1 },
@@ -976,8 +918,6 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
     now += 1_000;
     assert.equal(short.take("k").retryAfter, 2, "mid-hold takes spend nothing");
     now += 2_000;
-    // The 3-second hold refilled exactly 3 tokens: obeying the advertised
-    // wait earns what any idle caller would, never more.
     for (let i = 0; i < 3; i++) assert.ok(short.take("k").allowed, `admit ${i}`);
     const after = short.take("k");
     assert.ok(!after.allowed);
@@ -992,7 +932,6 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
     assert.ok(!long.take("k").allowed);
     assert.equal(long.take("k").retryAfter, 30);
     now += 30_000;
-    // A hold longer than the refill window still banks only one bucket.
     for (let i = 0; i < 5; i++) assert.ok(long.take("k").allowed, `admit ${i}`);
     assert.ok(!long.take("k").allowed);
   });
@@ -1009,18 +948,14 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
     h.deps.lookup = (slug) => { lookups += 1; return lookup(slug); };
     assert.equal((await h.call("GET", "/reddit")).status, 302);
     assert.equal((await h.call("GET", "/reddit")).status, 302);
-    // Plain refill denials before the streak earns a hold: a short wait.
     for (let i = 0; i < 2; i++) {
       const refill = await h.call("GET", "/reddit");
       assert.equal(refill.status, 429);
       assert.equal(refill.headers["retry-after"], "1");
     }
-    // The denial that earns the hold advertises it, not a one-second retry.
     const held = await h.call("GET", "/reddit");
     assert.equal(held.status, 429);
     assert.equal(held.headers["retry-after"], "60");
-    // Retries during the hold, on any path or caller alias, see the same hold
-    // end counting down and never reach the store.
     now += 15_000;
     const later = await h.call("GET", "/no-such-campaign", " CALLER-1 ");
     assert.equal(later.status, 429);
@@ -1031,7 +966,6 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
     assert.equal(last.headers["retry-after"], "1", "a partial second rounds up");
     assert.equal(lookups, 2);
     assert.equal(h.clicks.length, 2);
-    // Hold over: the caller is served again.
     now += 500;
     assert.equal((await h.call("GET", "/reddit")).status, 302);
     assert.equal(h.clicks.length, 3);
@@ -1040,9 +974,6 @@ describe("F7 residual: canonical quota, unknown budget, terminal 429s (TOG-12469
 
 describe("handler miss cache default (legacy negative TTL)", () => {
   test("production default expires a miss at 2s so a new campaign appears", async () => {
-    // index.ts builds `new RedirectMissCache()`, so this default is the
-    // deployed handler-layer negative TTL (the store layer clamps separately).
-    // Imported here so the line numbers cited from docs/threat-model.md hold.
     const { RedirectMissCache } = await import("../src/redirect.ts");
     let now = 1_000_000;
     const misses = new RedirectMissCache(undefined, () => now);

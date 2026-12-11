@@ -118,10 +118,6 @@ pub fn verify(
     {
         return Err(Refusal::Access);
     }
-    // Store 0409 persists no guild binding. Matching observations elsewhere
-    // leave its provenance unresolved. The v17 application archive excludes
-    // these rows and native PostgreSQL restore preserves them, so the refusal
-    // relies on the observed table, never the archive inventory.
     if database.history_rows_present != Some(false) {
         return Err(Refusal::History);
     }

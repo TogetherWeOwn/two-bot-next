@@ -76,8 +76,6 @@ async fn reopen_worker_processes_registered_reopen_id_despite_stale_help_name() 
     let result = std::panic::AssertUnwindSafe(async {
         let mock = discord(Arc::new(Mutex::new(DiscordState::default()))).await;
         let runtime = identity_runtime(&db, &mock);
-        // Deliberately bypass capture: ingress ownership and worker routing
-        // are independent guards. The deferred worker must resolve again.
         runtime
             .handle_acknowledged(&invocation(9001, "help"), NOW)
             .await
@@ -145,8 +143,6 @@ async fn reopen_worker_rejects_unknown_id_in_known_scope_despite_reopen_name() {
     worker_rejects(9999).await;
 }
 
-// Hydrating command identity must leave the existing select path untouched:
-// same payload, one private defer, same grant and selection events.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_registered_snapshot_keeps_existing_component_execution_control() {

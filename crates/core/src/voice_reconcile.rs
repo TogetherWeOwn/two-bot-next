@@ -339,11 +339,6 @@ pub fn reconcile_voice_halves(
         for ev in events {
             match *ev {
                 WalkEvent::Start { at_ms, start } => {
-                    // A second start before any end: the tracker REPLACES (one
-                    // channel at a time), so the earlier session's end is gone.
-                    // Its close is bounded above by this start but the instant
-                    // is unknowable — flag it, never stamp this start's time
-                    // as its end.
                     if let Some((prev, prev_ms)) = open {
                         result.unresolvable.push(UnresolvableSession {
                             guild_id: prev.guild_id,
@@ -364,9 +359,6 @@ pub fn reconcile_voice_halves(
                     open = Some((start, at_ms));
                 }
                 WalkEvent::Leave { at_ms, leave } => {
-                    // Pre-TOG-6122 server leave: no end row, but the leave
-                    // proves presence up to its instant, so the open session
-                    // closes here with a duration.
                     if let Some((prev, prev_ms)) = open {
                         if prev_ms <= at_ms {
                             result.resolved.push(ResolvedSession {
@@ -388,9 +380,6 @@ pub fn reconcile_voice_halves(
                     let open_usable = open.filter(|(_, prev_ms)| *prev_ms <= at_ms);
 
                     if end.start_known && clean.is_some() {
-                        // The healthy case: both halves seen, duration
-                        // measured. Not an open half at all — counted so the
-                        // summary proves what was NOT swept.
                         result.complete += 1;
                         if open_usable.is_some() {
                             open = None;
@@ -399,9 +388,6 @@ pub fn reconcile_voice_halves(
                     }
 
                     if end.start_known {
-                        // Known start, unusable duration: first try the row's
-                        // own `startedAt` (the tracker's record travels with
-                        // the end), then the open start row.
                         if let Some(meta_ms) = end.started_at.as_deref().and_then(parse_iso_millis)
                         {
                             let clamped = meta_ms > at_ms;
@@ -427,10 +413,6 @@ pub fn reconcile_voice_halves(
                             continue;
                         }
                         if let Some((prev, prev_ms)) = open_usable {
-                            // The flag claims the start was seen but the row's
-                            // own record of it is unusable; the earlier start
-                            // row on file is what saves it — the same shape
-                            // as a restart loss, so the same resolution name.
                             result.resolved.push(ResolvedSession {
                                 guild_id: prev.guild_id,
                                 member_id: prev.member_id,
@@ -462,9 +444,6 @@ pub fn reconcile_voice_halves(
                         continue;
                     }
 
-                    // Unknown start: the restart-loss case. The database
-                    // still holds the start the tracker forgot, so pair with
-                    // the latest open start at or before the end.
                     if let Some((prev, prev_ms)) = open_usable {
                         result.resolved.push(ResolvedSession {
                             guild_id: prev.guild_id,
@@ -495,9 +474,6 @@ pub fn reconcile_voice_halves(
             }
         }
 
-        // Whatever is still open after the last event is either live right
-        // now or lost without a trace — the report says which it cannot tell
-        // apart.
         if let Some((prev, _)) = open {
             result.unresolvable.push(UnresolvableSession {
                 guild_id: prev.guild_id,
@@ -514,7 +490,6 @@ pub fn reconcile_voice_halves(
         }
     }
 
-    // Stable output: oldest first, member as the tiebreak.
     result.resolved.sort_by(|a, b| {
         a.start_at
             .cmp(&b.start_at)
@@ -576,7 +551,6 @@ mod tests {
         let ends = vec![end(7, "2026-09-20T12:05:30.000Z", false, None, None)];
         let r = reconcile_voice_halves(&starts, &ends, &[]);
         assert_eq!(r.skipped, 1);
-        // The orphan end still reports honestly — it just cannot pair.
         assert_eq!(
             r.unresolvable
                 .iter()

@@ -14,12 +14,11 @@ use two_bot_core::voice_assistant_cap::{
 const GUILD: u64 = 7;
 const OTHER_GUILD: u64 = 9;
 
-// Pinned UTC timestamps (`date -u -d "<utc>" +%s`).
-const DEC_2025_START: i64 = 1_764_547_200; // 2025-12-01 00:00:00 UTC
-const DEC_31_2025_END: i64 = 1_767_225_599; // 2025-12-31 23:59:59 UTC
-const JAN_2026_START: i64 = 1_767_225_600; // 2026-01-01 00:00:00 UTC
-const JAN_15_2026_NOON: i64 = 1_768_478_400; // 2026-01-15 12:00:00 UTC
-const FEB_2026_START: i64 = 1_769_904_000; // 2026-02-01 00:00:00 UTC
+const DEC_2025_START: i64 = 1_764_547_200;
+const DEC_31_2025_END: i64 = 1_767_225_599;
+const JAN_2026_START: i64 = 1_767_225_600;
+const JAN_15_2026_NOON: i64 = 1_768_478_400;
+const FEB_2026_START: i64 = 1_769_904_000;
 
 fn jan(year: i32) -> MonthKey {
     MonthKey { year, month: 1 }
@@ -36,9 +35,7 @@ fn builds_at_and_over_limit_deny_with_reset() {
             resets_at: FEB_2026_START,
         })
     );
-    // A denial counts nothing: the mirror keeps the stored row.
     assert_eq!(ledger.usage(GUILD), Some((jan(2026), 200)));
-    // Over-cap rows (stale or racing writers) deny identically.
     assert_eq!(
         ledger.record(GUILD, JAN_2026_START, 201, JAN_15_2026_NOON),
         Ok(CapDecision::Deny {
@@ -52,7 +49,6 @@ fn builds_at_and_over_limit_deny_with_reset() {
 #[test]
 fn december_cap_resets_on_january_first() {
     let mut ledger = CapLedger::new();
-    // Capped on the last second of December: reset is Jan 1st 00:00 UTC.
     assert_eq!(
         ledger.record(GUILD, DEC_2025_START, 200, DEC_31_2025_END),
         Ok(CapDecision::Deny {
@@ -60,13 +56,11 @@ fn december_cap_resets_on_january_first() {
             resets_at: JAN_2026_START,
         })
     );
-    // The same stored row under a January clock resets to zero: allowed.
     assert_eq!(
         ledger.record(GUILD, DEC_2025_START, 200, JAN_2026_START),
         Ok(CapDecision::Allow { remaining: 199 })
     );
     assert_eq!(ledger.usage(GUILD), Some((jan(2026), 1)));
-    // One build short of the cap on New Year's Eve is still allowed.
     assert_eq!(
         ledger.record(GUILD, DEC_2025_START, 199, DEC_31_2025_END),
         Ok(CapDecision::Allow { remaining: 0 })
@@ -83,7 +77,6 @@ fn guilds_are_isolated() {
             resets_at: FEB_2026_START,
         })
     );
-    // A capped guild changes nothing for its neighbour.
     assert_eq!(
         ledger.record(OTHER_GUILD, JAN_2026_START, 0, JAN_15_2026_NOON),
         Ok(CapDecision::Allow { remaining: 199 })
@@ -100,12 +93,10 @@ fn invalid_inputs_are_refused() {
         ledger.record(0, JAN_2026_START, 0, JAN_15_2026_NOON),
         Err(CapError::InvalidGuildId)
     );
-    // A month start that is not the 1st at 00:00 UTC is a caller bug.
     assert_eq!(
         ledger.record(GUILD, JAN_15_2026_NOON, 0, JAN_15_2026_NOON),
         Err(CapError::InvalidMonthStart)
     );
-    // The clock moving before the stored row refuses rather than re-granting.
     assert_eq!(
         ledger.record(GUILD, FEB_2026_START, 0, JAN_15_2026_NOON),
         Err(CapError::ClockRollback)
@@ -114,8 +105,6 @@ fn invalid_inputs_are_refused() {
         MonthKey::from_unix_secs(i64::MAX),
         Err(CapError::TimestampOutOfRange)
     );
-    // A hand-built key outside 1..=12 is caller misuse, refused instead of
-    // silently wrapping (month 13 would otherwise read as January).
     for month in [0, 13, u32::MAX] {
         assert_eq!(
             MonthKey { year: 2026, month }.start_unix_secs(),
@@ -124,8 +113,6 @@ fn invalid_inputs_are_refused() {
     }
     assert!(CapLedger::new().usage(GUILD).is_none());
 }
-
-// ---- Request shape: the §V12 allowlist ----
 
 fn valid_request<'a>(
     prompt: &'a str,
@@ -196,5 +183,3 @@ fn request_shape_rejects_bad_prompts_labels_and_locales() {
         Err(RequestShapeError::InvalidLocale)
     );
 }
-
-// ---- Property tests ----

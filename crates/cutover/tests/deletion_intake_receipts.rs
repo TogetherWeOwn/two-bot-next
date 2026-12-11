@@ -354,7 +354,6 @@ async fn deletion_subject_binds_to_requester_not_caller_target() {
     let names = option_names(&def);
     let kinds = option_kinds(&def);
     for (name, kind) in names.iter().zip(kinds.iter()) {
-        // CommandOptionType::User is 6; a user picker would be a caller-supplied target.
         assert!(
             !(*kind == 6
                 && ["user", "member", "target", "user_id", "member_id"].contains(&name.as_str())),
@@ -598,13 +597,11 @@ async fn guard_refusal_stays_pending_then_legitimate_resolution_completes_once()
             .is_err(),
         "no false receipt while guarded"
     );
-    // Safe retry while the fence holds: still pending, still no receipt.
     let retry = run_retention(pool, RetentionMode::Execute)
         .await
         .expect("safe retry");
     assert_eq!(retry.deletions_completed, 0);
     assert_eq!(retry.deletions_deferred, 1);
-    // Escalation signal: backdate past the SLA and observe overdue.
     sqlx::query(
         "UPDATE retention_deletion_requests SET requested_at = now() - make_interval(hours => 73) WHERE request_id = $1",
     )
@@ -620,7 +617,6 @@ async fn guard_refusal_stays_pending_then_legitimate_resolution_completes_once()
         "the breach must stay explicit, got {overdue:?}"
     );
     assert_eq!(overdue.deletions_completed, 0);
-    // Legitimate fence settlement only: mark the replay fence settled.
     sqlx::query(
         "UPDATE internal_idempotency SET state = 'completed', response_code = 'success',
          http_status = 200, resource_id = actor_id, affected = 1 WHERE guild_id = $1 AND actor_id = $2",
@@ -630,9 +626,6 @@ async fn guard_refusal_stays_pending_then_legitimate_resolution_completes_once()
     .execute(pool)
     .await
     .expect("settle fence");
-    // Restore a fresh request clock so the legitimate completion still proves
-    // under-72-hour service; the earlier overdue report remains the explicit
-    // breach record for the guarded interval.
     sqlx::query(
         "UPDATE retention_deletion_requests SET requested_at = clock_timestamp() WHERE request_id = $1",
     )
@@ -673,7 +666,6 @@ async fn opt_out_guild_purge_and_fences_do_not_remove_or_counterfeit_request() {
     ] {
         seed_footprint(pool, guild, member, key).await;
     }
-    // Operator-released replay fence for the same guild: must survive.
     sqlx::query(
         "INSERT INTO moderation_idempotency
            (guild_id, idempotency_key, action, request_hash, state, outcome, claimed_at, result_json)
@@ -695,8 +687,6 @@ async fn opt_out_guild_purge_and_fences_do_not_remove_or_counterfeit_request() {
     let ack = request_member_deletion(pool, GUILD_A, MEMBER, "intake-fixture-fence")
         .await
         .expect("request queues");
-    // Narrower opt-out purges event-store rows for the pair but must not touch
-    // the outstanding deletion request or fabricate its receipt.
     let db_url = std::env::var("TWO_TEST_DATABASE_URL").expect("bootstrap required");
     let fixture_url = match db_url.rsplit_once('/') {
         Some((head, _)) => format!("{head}/{}", db.name()),
@@ -730,7 +720,6 @@ async fn opt_out_guild_purge_and_fences_do_not_remove_or_counterfeit_request() {
             .is_err(),
         "opt-out must not counterfeit completion"
     );
-    // Departed-guild purge leaves the ledger: the pending receipt still completes.
     assert!(handle_guild_delete(pool, GUILD_A, None)
         .await
         .expect("purge enqueues"));

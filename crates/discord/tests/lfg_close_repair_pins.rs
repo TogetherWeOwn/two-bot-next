@@ -156,8 +156,6 @@ impl Fixture {
             .expect("retained post")
     }
 
-    // Every tick is a new service on a genuinely independent pool, so no
-    // in-memory state can explain successful recovery.
     async fn tick(&self, at: OffsetDateTime, limit: usize) -> usize {
         let peer = self.db.independent_pool().await.expect("restart pool");
         let service = LfgInteractions::new(peer.clone());
@@ -200,16 +198,12 @@ async fn recovery_bound_message_rearms_repair_after_a_failed_closed_edit() {
     }]);
     let f = Fixture::with_history(403, history).await;
     f.seed(&post(id, None, OLD)).await;
-    // The sweep closes the expired post, binds and fails to edit message 5001.
     let swept = f.tick(clock(), 20).await;
     let closed = f.saved(id).await;
     assert_eq!(swept, 1);
     assert_eq!(closed.status, LfgStatus::Closed);
     assert_eq!(closed.message_id.as_deref(), Some("5001"));
     assert_eq!(edits(&f.rest.requests()).len(), 1, "expiry edit failed");
-    // Model the earlier settlement the reviewer identified: while the post
-    // was unbound, a refresh cleared the intent. Now treat the row as the
-    // reviewer did (settled, then a message gets bound).
     sqlx::query(
         "UPDATE lfg_posts SET message_id = NULL, close_refresh_pending = FALSE,
          close_refresh_attempts = 0, close_refresh_next_at = NULL
@@ -225,7 +219,6 @@ async fn recovery_bound_message_rearms_repair_after_a_failed_closed_edit() {
         .expect("refresh state")
         .expect("post refresh state");
     assert!(!settled.pending, "fixture must start settled");
-    // The late bind re-arms repair in the same statement.
     store::save_lfg_message_id(f.db.pool(), GUILD, id, "5001")
         .await
         .expect("recovered bind");

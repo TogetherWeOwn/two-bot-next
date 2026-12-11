@@ -82,7 +82,6 @@ const ADMISSION_ACQUIRE_TIMEOUT_SECS: u64 = 10;
 /// Read the one TLS policy setting; an unset value is `Required`.
 fn tls_policy_from_env() -> Result<TlsPolicy, RestError> {
     let value = std::env::var_os(database_tls::POLICY_SETTING);
-    // A non-UTF-8 value parses as "" and is refused like any unknown value.
     TlsPolicy::from_setting(value.as_ref().map(|v| v.to_str().unwrap_or("")))
         .map_err(|_| RestError::Wire("admission authority unavailable".to_owned()))
 }
@@ -93,8 +92,6 @@ fn tls_policy_from_env() -> Result<TlsPolicy, RestError> {
 /// strings; nothing echoes the URL, host or credential.
 fn admission_connect_options(url: &str, tls: TlsPolicy) -> Result<PgConnectOptions, &'static str> {
     two_bot_core::database_url::validate(url)?;
-    // Threat-model F6: refuse plaintext/unverified modes and the wrong host
-    // class before SQLx parses the URL (see `docs/database-tls.md`).
     database_tls::enforce(url, tls)?;
     let options = two_bot_core::database_url::connect_options(url)
         .map_err(|_| "admission authority unavailable")?;
@@ -304,10 +301,6 @@ impl RestClient {
             self.pace().await;
             let request = make()?;
             self.inner.requests.fetch_add(1, Ordering::Relaxed);
-            // The 30 s page budget is the transport's absolute deadline —
-            // durable admission, headers and body share it — so a stalled GET
-            // times out where its permit is in scope and releases the lane.
-            // No outer timeout may wrap this call (it would orphan the lane).
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let (res, _) = transport
                 .send_request(&request, Some(deadline))
@@ -344,7 +337,6 @@ impl RestClient {
             self.pace().await;
             let request = make()?;
             self.inner.requests.fetch_add(1, Ordering::Relaxed);
-            // Same absolute-deadline shape as the page scan above.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let (res, _) = transport
                 .send_request(&request, Some(deadline))
@@ -526,8 +518,6 @@ impl RestClient {
                 .reason(reason)
                 .try_into_request()?;
             self.inner.requests.fetch_add(1, Ordering::Relaxed);
-            // Absolute deadline covers admission, headers and body. A DELETE
-            // timeout keeps the permit held (uncertain mutation) by design.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let (res, _) = transport
                 .send_request(&request, Some(deadline))
@@ -638,11 +628,6 @@ impl RestClient {
                 .await
             {
                 Ok(page) => page,
-                // Lost access ends the walk where it stands: no listing when
-                // the first page refuses (legacy walk-end), an incomplete
-                // walk with a refusal reason afterwards. A spent retry
-                // budget is transient sickness, not stable unreadability,
-                // so it propagates as an error.
                 Err(RestError::Refused { .. }) => {
                     refused = true;
                     None
@@ -650,12 +635,6 @@ impl RestClient {
                 Err(error) => return Err(error),
             };
             let Some(listing) = page else {
-                // Nothing was readable at all: stay `None`, exactly like the
-                // legacy single-page consumer. A later refused page ends the
-                // walk incomplete — `has_more` never cleared, so reporting
-                // `Complete` would silently drop the unseen remainder. A
-                // later absent page (404: the channel is gone, not hidden)
-                // keeps the legacy complete-with-seen walk-end.
                 if threads.is_empty() {
                     return Ok(None);
                 }
@@ -681,8 +660,6 @@ impl RestClient {
                 return Ok(Some(ArchivedThreadsOutcome::Complete { threads }));
             }
             let Some(cursor) = oldest_archive_timestamp(&listing) else {
-                // `has_more` with no usable cursor cannot advance: report the
-                // partial walk instead of re-requesting the same page forever.
                 return Ok(Some(ArchivedThreadsOutcome::Incomplete {
                     threads,
                     reason: ArchiveIncompleteReason::NoProgress,
@@ -738,10 +715,6 @@ impl RestClient {
                 Err(RestError::Body(_)) => break ScanCompletion::InvalidResponse,
                 Err(RestError::Twilight(_)) => break ScanCompletion::RequestFailed,
                 Err(RestError::Wire(_)) => break ScanCompletion::RequestFailed,
-                // Member-pagination errors and single-model refusals never come
-                // from `exec_list`; propagate rather than mislabel a scan
-                // completion. A refusal is lost access: failing the scan is
-                // fail-closed, never end-of-history.
                 Err(
                     e @ (RestError::MemberCursorStalled
                     | RestError::MemberCeilingExceeded { .. }
@@ -760,7 +733,6 @@ impl RestClient {
                     .is_some_and(|m| timestamp_ms(&m.timestamp) < bound)
             });
             messages.extend(batch);
-            // A short page proves history ended, even if it also crosses the bound.
             if short {
                 break ScanCompletion::EndOfHistory;
             }
@@ -1326,10 +1298,6 @@ mod tests {
 
     #[tokio::test]
     async fn refused_second_page_ends_walk_incomplete_with_threads_seen() {
-        // First page readable with `has_more`, second page 403: the walk
-        // ends `Incomplete` with `AccessLost` and page one's threads, so
-        // the caller records the truncation instead of reading a partial
-        // walk as complete.
         let all = forum_130();
         let (mock, origin) = ArchiveMock::start_script(vec![
             Scripted::Page(page(all[..100].to_vec(), true)),
@@ -1358,8 +1326,6 @@ mod tests {
 
     #[tokio::test]
     async fn non_refusal_errors_propagate_from_walk() {
-        // Only lost access ends the walk: a corrupt page (like a spent 5xx
-        // budget) is an error, never a silent walk-end.
         let (mock, origin) =
             ArchiveMock::start_script(vec![Scripted::Status(200, "not json".to_owned())]).await;
         let rest = client_for(&origin);
@@ -1395,11 +1361,6 @@ mod tests {
         let handle = {
             let accepted = Arc::clone(&accepted);
             tokio::spawn(async move {
-                // One stalled connection per call site below. Each connection
-                // is stalled on its own task so the accept loop stays
-                // responsive: a sequential sleep past the budget would hold
-                // the loop while the paused clock fires the caller's timeout,
-                // and later call sites would time out before being accepted.
                 for _ in 0..3 {
                     let Ok((mut stream, _)) = listener.accept().await else {
                         return;
@@ -1499,8 +1460,6 @@ mod tests {
             let error = admission_connect_options(url, policy).unwrap_err();
             assert_eq!(error, expected, "{url}");
             assert!(!error.contains("fixture"), "TLS refusal echoed the URL");
-            // Same through the client constructor: refused before the pool
-            // opens, so no socket and no database is needed.
             let error =
                 RestClient::from_url_with_tls("fixture-token".to_owned(), None, url, policy)
                     .await
@@ -1519,7 +1478,6 @@ mod tests {
     #[tokio::test]
     async fn admission_tls_fence_permits_fenced_fixture() {
         use two_bot_core::database_tls::TlsPolicy;
-        // `LocalOnly` loopback keeps the URL mode as written.
         let options = admission_connect_options(
             "postgres://fixture:fixture-password@127.0.0.1:1/fixture?sslmode=disable",
             TlsPolicy::LocalOnly,
@@ -1529,7 +1487,6 @@ mod tests {
             options.get_ssl_mode(),
             sqlx::postgres::PgSslMode::Disable
         ));
-        // `Required` upgrades a remote `require` URL to `verify-full`.
         let options = admission_connect_options(
             "postgres://fixture-user:fixture-db-password@ep-fixture-host.us-east-2.aws.neon.tech/fixture-db?sslmode=require",
             TlsPolicy::Required,
@@ -1539,7 +1496,6 @@ mod tests {
             options.get_ssl_mode(),
             sqlx::postgres::PgSslMode::VerifyFull
         ));
-        // A lazy pool from fenced options opens no socket.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(options);

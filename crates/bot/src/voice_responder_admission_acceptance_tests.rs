@@ -259,10 +259,6 @@ async fn responder_permits_return_after_failed_ack_and_failed_ack_never_mutates(
     let capacity = sink.admission.permits.available_permits();
     assert!((1..=MAX_RESPONDER_IN_FLIGHT).contains(&capacity));
 
-    // Submit successive failures, not a synchronous burst: non-waiting
-    // pre-spawn admission must drop a burst's excess even when every ack
-    // would fail. Each failed execution must return its permit so far more
-    // than one bound's worth of interactions can attempt their defer.
     for index in 0..64 {
         send(&sink, &cache, burst_create(index));
         let expected = index + 1;
@@ -282,7 +278,6 @@ async fn responder_permits_return_after_failed_ack_and_failed_ack_never_mutates(
     );
     assert_eq!(replies.complete_started(), 0);
 
-    // Later interactions run normally once acknowledgements succeed again.
     replies.set_mode(MODE_PASS);
     send(&sink, &cache, burst_setup(0));
     wait_until("later interaction to complete", || {
@@ -297,8 +292,6 @@ async fn responder_kick_unrecognized_and_disabled_never_acknowledge() {
     let (sink, replies, _runtime) = gate_sink(trace.clone(), MODE_PASS);
     let cache = DefaultInMemoryCache::new();
 
-    // `/kick` belongs to the shared router alone; answering it here would
-    // race the router. Unrecognized commands are not voice work at all.
     send(
         &sink,
         &cache,
@@ -320,7 +313,6 @@ async fn responder_kick_unrecognized_and_disabled_never_acknowledge() {
         "responder acknowledged /kick or an unrecognized interaction"
     );
 
-    // A disabled voice runtime acknowledges nothing, recognized or not.
     let factory_trace = trace.clone();
     let disabled = Arc::new(VoiceRuntime::new(
         move || {
@@ -337,8 +329,6 @@ async fn responder_kick_unrecognized_and_disabled_never_acknowledge() {
     settle(&replies).await;
     assert_eq!(replies.counters(), (0, 0, 0, 0));
 
-    // Sanity: the same counters do move for a recognized interaction on the
-    // enabled responder, so the zeroes above are routing, not a dead mock.
     send(&sink, &cache, burst_setup(0));
     wait_until("recognized interaction to complete", || {
         replies.complete_started() == 1

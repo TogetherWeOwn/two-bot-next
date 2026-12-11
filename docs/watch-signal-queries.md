@@ -27,12 +27,11 @@ Rules for every query below:
 - Container stdout/stderr: Rust `tracing` logs in the Cloudflare dashboard
   for the affected container. Worker/DO tail (`logs`) is not Rust stdout.
   Log names: [runbook](runbook.md#logs-and-keepalive).
-- Gateway session contract: [gateway recovery](gateway-recovery.md).
-- REST guard and retry contract: [REST guard](rest-guard.md).
+- Gateway session contract: `crates/core/src/gateway_session.rs`.
+- REST guard and retry contract: `crates/discord/src/ratelimit_guard.rs`.
 - Unban queue contract: `moderation_scheduled_unbans` plus the member
-  queue and 25-claims-per-sweep rule in
-  [member moderation](member-moderation.md); cutover pending-unban notes in
-  [cutover](cutover.md).
+  queue and 25-claims-per-sweep rule (`UNBAN_SWEEP_CLAIM_LIMIT` in
+  `crates/core/src/member_moderation.rs`).
 
 Fetch one scrape like this (operator supplies the Worker URL and the
 already-provisioned scrape token; the token never goes in a PR or log):
@@ -355,7 +354,4 @@ stays silent. Runbook: [runbook](runbook.md#alert-receiver-refusals).
 - No alert rule, webhook, scrape job, or dashboard is added.
 - No database probe is authorized against staging or production.
 - No retry, breaker-reset, takeover, rollback, or credential step is
-  included; those live in the runbook and cutover docs.
-- Dry-run record for the DB-error and send-admission queries (staging
-  read-only, offline rehearsal, threshold comparison):
-  [watch-signal-dry-run.md](watch-signal-dry-run.md).
+  included; those live in the runbook.

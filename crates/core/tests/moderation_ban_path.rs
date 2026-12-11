@@ -165,7 +165,6 @@ async fn ban_executor_refuses_missing_permission_with_legacy_copy() {
 
 #[tokio::test]
 async fn ban_hierarchy_denials_name_the_rank_with_exact_copy() {
-    // Bot side fails: Owen's own role does not clear the target.
     let discord = MockMemberDiscord::new();
     let store = MemMemberStore::new();
     let svc = service_with(discord.clone(), store.clone());
@@ -178,7 +177,6 @@ async fn ban_hierarchy_denials_name_the_rank_with_exact_copy() {
     assert_eq!(err, MemberError::Policy(PolicyError::BotHierarchy));
     assert_eq!(err.to_string(), BOT_HIERARCHY_COPY);
 
-    // Actor side fails: the invoker's role does not clear the target.
     let mut exec = ban_execution();
     exec.target
         .as_mut()
@@ -191,7 +189,6 @@ async fn ban_hierarchy_denials_name_the_rank_with_exact_copy() {
     assert_eq!(err, MemberError::Policy(PolicyError::ActorHierarchy));
     assert_eq!(err.to_string(), ACTOR_HIERARCHY_COPY);
 
-    // Both sides fail at once: the bot refusal wins (policy order).
     let mut exec = ban_execution();
     exec.bot_highest_role_position = 10;
     exec.target
@@ -205,7 +202,6 @@ async fn ban_hierarchy_denials_name_the_rank_with_exact_copy() {
     assert_eq!(err, MemberError::Policy(PolicyError::BotHierarchy));
     assert_eq!(err.to_string(), BOT_HIERARCHY_COPY);
 
-    // Repeated policy refusals never mutate and share one denied audit row.
     assert_eq!(discord.call_count("ban"), 0);
     assert_policy_denial(&store);
 }
@@ -257,8 +253,6 @@ async fn ban_same_key_retry_replays_without_second_discord_call() {
     assert_eq!(first.outcome, MemberOutcome::Banned);
     assert!(!first.replayed);
 
-    // Same request retried under the same key: the stored outcome replays,
-    // Discord sees no second PUT and the ledger keeps its single row.
     let second = svc.execute(&exec).await.expect("retry replays");
     assert_eq!(second.outcome, MemberOutcome::Banned);
     assert!(second.replayed);

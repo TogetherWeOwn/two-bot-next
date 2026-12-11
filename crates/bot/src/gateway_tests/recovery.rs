@@ -68,8 +68,6 @@ async fn failed_saved_endpoint_resumes_and_commits_with_saved_ready_url() {
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn persistence_failure_stops_service_and_restart_recovers_committed_sequence() {
     let db = TestDb::new().await;
-    // Inject a DB write outage in this test's isolated schema only. READY can
-    // commit, but the next dispatch fails when inserting its funnel event.
     sqlx::query(
         "CREATE FUNCTION reject_event() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN RAISE EXCEPTION 'injected test write failure'; END $$",
@@ -120,8 +118,6 @@ async fn persistence_failure_stops_service_and_restart_recovers_committed_sequen
         .execute(&db.pool)
         .await
         .expect("test DB recovered");
-    // Simulate the Container restarting after DB recovery: no old pipeline
-    // state or uncommitted sequence is reused.
     let mut second = MockGateway::new(false, true).await;
     sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
         .bind(&second.url)

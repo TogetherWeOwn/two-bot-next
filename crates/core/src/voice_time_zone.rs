@@ -277,7 +277,6 @@ mod tests {
     #[test]
     fn united_states_daylight_saving_switches_at_2am_local() {
         let ny = "America/New_York";
-        // 2026: starts 8 March 07:00 UTC, ends 1 November 06:00 UTC.
         assert_eq!(offset_minutes(ny, utc(2026, 3, 8, 6, 59)), Some(-300));
         assert_eq!(offset_minutes(ny, utc(2026, 3, 8, 7, 0)), Some(-240));
         assert_eq!(offset_minutes(ny, utc(2026, 11, 1, 5, 59)), Some(-240));

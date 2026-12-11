@@ -15,7 +15,6 @@ type HeatTx<'a> = sqlx::Transaction<'a, Postgres>;
 
 async fn heat_transaction(fixture: &TestDatabase) -> HeatTx<'_> {
     let mut tx = fixture.pool().begin().await.unwrap();
-    // Pin now() across each test, and make non-UTC session time observable.
     sqlx::query("SET LOCAL TIME ZONE 'Asia/Kathmandu'")
         .execute(&mut *tx)
         .await
@@ -62,7 +61,6 @@ async fn voice_heat_keeps_gaps_distinct_from_valid_zero_and_observation_time() {
             .iter()
             .all(|c| c.avg_in_voice.is_none() && c.coverage == 0.0));
     }
-    // Lower/upper time bounds must be UTC despite the session timezone.
     let midnight: time::OffsetDateTime =
         sqlx::query_scalar("SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'")
             .fetch_one(&mut *tx)

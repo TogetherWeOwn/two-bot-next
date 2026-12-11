@@ -36,15 +36,15 @@ fn mention_payload_names_are_refused() {
 #[test]
 fn control_character_names_are_refused() {
     for payload in [
-        "fa\u{0000}q", // NUL
-        "fa\u{0007}q", // BEL
-        "fa\u{001B}q", // ESC
-        "fa\u{007F}q", // DEL
-        "fa\u{0085}q", // NEL
-        "fa\u{200B}q", // zero-width space
-        "fa\u{202E}q", // right-to-left override
-        "fa\u{2066}q", // left-to-right isolate
-        "fa\u{FEFF}q", // BOM mid-name
+        "fa\u{0000}q",
+        "fa\u{0007}q",
+        "fa\u{001B}q",
+        "fa\u{007F}q",
+        "fa\u{0085}q",
+        "fa\u{200B}q",
+        "fa\u{202E}q",
+        "fa\u{2066}q",
+        "fa\u{FEFF}q",
         "faq\n",
         "faq\r",
         "faq\t",
@@ -73,9 +73,6 @@ fn newline_smuggled_mentions_are_refused() {
 
 #[test]
 fn validators_do_not_panic_on_boundary_inputs() {
-    // Inputs whose second byte is not a char boundary, replacement chars,
-    // and other shapes that would panic a naive byte-slicing validator.
-    // Completing these calls at all is half the assertion.
     for text in [
         "\u{00E9}",
         "\u{00E9}faq",

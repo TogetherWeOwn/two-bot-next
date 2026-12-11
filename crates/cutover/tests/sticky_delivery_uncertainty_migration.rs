@@ -55,7 +55,6 @@ async fn scenario(pool: &PgPool) {
     .await
     .expect("arm the fence");
 
-    // The documented rollback: fences are lost, sticky rows survive.
     sqlx::raw_sql("ALTER TABLE sticky_messages DROP COLUMN IF EXISTS delivery_uncertain")
         .execute(pool)
         .await
@@ -77,12 +76,8 @@ async fn scenario(pool: &PgPool) {
             .expect("sticky row survives the rollback");
     assert_eq!(body, "migration probe sticky");
 
-    // Re-applying the checked-in file twice proves idempotency and restores
-    // the certain default on the surviving row.
     let content = std::fs::read_to_string(migration_path()).expect("migration file re-reads");
     for _ in 0..2 {
-        // Audited: the file is the reviewed fence migration; applying it to
-        // the owned disposable database is this test's purpose.
         sqlx::raw_sql(sqlx::AssertSqlSafe(content.clone()))
             .execute(pool)
             .await

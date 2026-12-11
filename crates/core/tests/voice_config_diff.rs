@@ -36,7 +36,6 @@ proptest! {
         prop_assert_eq!(&applied, &expected);
         prop_assert!(export_configuration(&applied, &inventory).is_ok());
 
-        // Entry order within a section is insignificant.
         let mut reversed = incoming.clone();
         reversed.creators.reverse();
         reversed.templates.reverse();
@@ -53,19 +52,16 @@ fn content_hash_changes_when_either_side_changes() {
     let mut incoming = current.clone();
     incoming.aliases.push(alias("new-game", "New Game"));
     let baseline = diff_content_hash(&current, &incoming);
-    // A concurrent change to current storage changes the hash.
     let mut changed_current = current.clone();
     changed_current
         .aliases
         .push(alias("other-game", "Other Game"));
     assert_ne!(diff_content_hash(&changed_current, &incoming), baseline);
-    // A different candidate changes the hash too.
     let mut changed_incoming = incoming.clone();
     changed_incoming
         .aliases
         .push(alias("third-game", "Third Game"));
     assert_ne!(diff_content_hash(&current, &changed_incoming), baseline);
-    // Identical sides hash stably (the confirm step recomputes this).
     assert_eq!(
         diff_content_hash(&current, &current),
         diff_content_hash(&current, &current)
@@ -131,7 +127,6 @@ fn config_strategy() -> impl Strategy<Value = VoiceConfiguration> {
         )
 }
 
-// Small value domains so both sides often share keys and values.
 fn creator_strategy(channel_id: &'static str) -> impl Strategy<Value = CreatorConfiguration> {
     (
         prop::sample::select(vec!["##", "@@owner@@ ##"]),
@@ -276,7 +271,6 @@ fn sort_configuration(config: &mut VoiceConfiguration) {
     config.lists.sort_by_key(|l| l.name.clone());
 }
 
-// The codec's synthetic fixture. No Discord or DB.
 fn fixture() -> (VoiceConfiguration, GuildInventory) {
     let config = serde_json::from_value(json!({
         "version": 1,
@@ -317,7 +311,6 @@ fn fixture() -> (VoiceConfiguration, GuildInventory) {
     (config, inventory())
 }
 
-// The codec fixture's inventory plus spare voice/text/stage channels.
 fn inventory() -> GuildInventory {
     let channels = [
         ("101", ChannelKind::Voice),

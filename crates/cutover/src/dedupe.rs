@@ -67,7 +67,6 @@ pub fn collapse_cross_source_duplicates(
     for key in keys {
         let group = &groups[&key];
         if key.0.is_empty() {
-            // Anonymous events: no "same person" to merge against.
             kept.extend(group.iter().copied());
             continue;
         }
@@ -79,9 +78,6 @@ pub fn collapse_cross_source_duplicates(
                 .then_with(|| a.cmp(&b))
         });
 
-        // Anchored clustering: every candidate is measured against the kept
-        // event, never against the previous duplicate. Chaining would let a
-        // long run of near-misses swallow an event well outside the tolerance.
         let mut anchor_at: Option<i64> = None;
         let mut anchor_sources: Vec<&str> = Vec::new();
         for &i in &ordered {
@@ -189,8 +185,6 @@ mod tests {
 
     #[test]
     fn clusters_are_anchored_not_chained() {
-        // 0, +10min, +20min from three loggers: the third is 20min from the
-        // kept event, so it stands even though it is 10min from the second.
         let events = vec![
             ev("1", "2025-01-01T00:00:00.000Z", "a"),
             ev("1", "2025-01-01T00:10:00.000Z", "b"),

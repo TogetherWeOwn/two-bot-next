@@ -7,7 +7,6 @@ use crate::voice_heat::HourBucket;
 /// Rolling days to retain heat, with a one-week buffer for a 28-day window.
 pub const VOICE_HEAT_RETENTION_DAYS: i32 = 35;
 
-// Keep interval arithmetic bounded even for callers using a non-policy horizon.
 const MAX_VOICE_HEAT_RETENTION_DAYS: i32 = 36_500;
 
 #[derive(Debug, thiserror::Error)]
@@ -55,7 +54,6 @@ pub async fn flush_hour_buckets(
         return Ok(0);
     }
 
-    // Fixed bind shape and one insert round trip, even for a full retry backlog.
     let hours: Vec<_> = buckets.iter().map(|b| b.hour_start).collect();
     let samples: Vec<_> = buckets.iter().map(|b| b.samples).collect();
     let sums: Vec<_> = buckets.iter().map(|b| b.occupancy_sum).collect();

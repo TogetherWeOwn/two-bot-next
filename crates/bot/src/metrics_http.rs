@@ -9,9 +9,6 @@ use axum::{http::header, routing::get, Router};
 use sqlx::PgPool;
 use two_bot_core::metrics;
 
-// Match the Worker's metrics proxy cap. Allowlisted command outcomes can
-// push a populated scrape past 64 KiB. The cardinality and populated-byte
-// budget tests independently guard exposition growth.
 #[cfg(test)]
 pub(crate) const MAX_TEST_SCRAPE_BYTES: usize = 128 * 1024;
 
@@ -37,12 +34,6 @@ fn try_install(slot: &RwLock<Option<PgPool>>, pool: PgPool) -> bool {
     true
 }
 
-fn install_replace(slot: &RwLock<Option<PgPool>>, pool: PgPool) {
-    *slot
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pool);
-}
-
 /// First registration wins. A second call drops its handle without
 /// re-pointing scrapes, counts the rejection in memory, and emits at most
 /// one `tracing::warn` per process. Returns whether the pool was installed.
@@ -61,14 +52,6 @@ fn register_into(slot: &RwLock<Option<PgPool>>, pool: PgPool) -> bool {
 
 pub(crate) fn register_pool(pool: PgPool) -> bool {
     register_into(pool_slot(), pool)
-}
-
-/// Explicit escape hatch for deliberate replacement (tests, future reconnect
-/// flows). The sole production caller (`main.rs`) stays on `register_pool`.
-/// No production caller yet; kept as the documented replacement path.
-#[allow(dead_code)]
-pub(crate) fn replace_pool(pool: PgPool) {
-    install_replace(pool_slot(), pool);
 }
 
 /// In-memory rejection count for introspection, surfaced as the

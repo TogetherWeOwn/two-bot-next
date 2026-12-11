@@ -82,9 +82,6 @@ fn drain_rig(pool: sqlx::PgPool, capacity: usize, released: bool) -> DrainRig {
         Arc::new(MockChannel::default()),
     );
     receiver.capacity = Arc::new(Semaphore::new(capacity));
-    // A gate wait far longer than any probe timeout: an admitted second child
-    // queued behind the gate cannot refuse on its own, so a prompt `busy`
-    // answer can only come from the drain latch.
     receiver.event_gate_wait = Duration::from_secs(30);
     DrainRig {
         state: Arc::new(receiver),
@@ -165,8 +162,6 @@ async fn drain_latch_refuses_fresh_claim_and_releases_for_retry() {
     set_event_cancel_flag(false);
     let mut rig = drain_rig(db.pool().clone(), MAX_REQUESTS, false);
     let (_addr, shutdown_tx, mut serve_task) = bound_serve(rig.state.clone()).await;
-    // The first child parks in its effect holding the event gate; the second
-    // request queues behind it and cannot claim until the first finishes.
     let raw_first = upsert_payload("drain-guard-first");
     let first = tokio::spawn(answer(
         router(rig.state.clone()),
@@ -204,7 +199,6 @@ async fn drain_latch_refuses_fresh_claim_and_releases_for_retry() {
         serve_result.is_ok(),
         "clean drain completes Ok: {serve_result:?}"
     );
-    // Simulated restart: the same key succeeds exactly once on fresh state.
     let rig2 = drain_rig(db.pool().clone(), MAX_REQUESTS, true);
     let (retry_status, _, retry_body) = answer(
         router(rig2.state.clone()),

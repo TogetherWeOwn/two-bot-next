@@ -1,9 +1,8 @@
-//! Runtime wiring for the operational-audit mirror (docs/audit-service.md
-//! "Runtime"). One [`AuditRuntime`] per process owns the single
-//! [`AuditMirrorService`] — store pool, mirror destinations and the persistent
-//! kill switch — and backs both the `audit_retry` supervisor job and
-//! [`AuditRuntime::record`], the entry point for the gateway and moderation
-//! recorders (reached through [`handle`]).
+//! Runtime wiring for the operational-audit mirror. One [`AuditRuntime`] per
+//! process owns the single [`AuditMirrorService`] — store pool, mirror
+//! destinations and the persistent kill switch — and backs both the
+//! `audit_retry` supervisor job and [`AuditRuntime::record`], the entry point
+//! for the gateway and moderation recorders (reached through [`handle`]).
 //!
 //! `audit_retry` runs every 30 s (legacy `audit.retryPending()` sweep): one
 //! `drain_pending` call, which surfaces at most `MAX_PENDING_ROWS` (25) rows.
@@ -78,8 +77,6 @@ static HANDLE: OnceLock<AuditHandle> = OnceLock::new();
 
 /// The process's audit runtime once registration built one; `None` while
 /// audit is unconfigured or the gateway prerequisites are missing.
-// First callers: the gateway recording slice and TOG-10346 (moderation).
-#[allow(dead_code)]
 pub(crate) fn handle() -> Option<AuditHandle> {
     HANDLE.get().cloned()
 }
@@ -440,8 +437,6 @@ impl<M: AuditMirror + Clone> AuditRuntime<M> {
 
     async fn wired(&self) -> Result<Arc<Wired<M>>, ErrorClass> {
         self.refresh_channels_with(crate::settings_jobs::live().as_ref());
-        // Refresh outside the slot lock so a concurrent channel change lands
-        // on the next call instead of racing this one.
         let current = self
             .destinations
             .lock()
@@ -482,8 +477,6 @@ impl<M: AuditMirror + Clone> AuditRuntime<M> {
 
     /// Durably record one event (route + insert) for the next sweep to
     /// deliver. A failed write is `database`; nothing is sent either way.
-    // First callers: the gateway recording slice and TOG-10346 (moderation).
-    #[allow(dead_code)]
     pub(crate) async fn record(&self, event: &AuditEvent) -> Result<RecordOutcome, ErrorClass> {
         self.wired()
             .await?

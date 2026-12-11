@@ -24,25 +24,23 @@ Of note: Most two-bot-next changes come from AI agents running in T3 Code on a s
 ## Terminology
 
 Say member for anyone in the TWO Discord server, server staff for moderators and admins, operator for whoever runs deploys and on-call, and we, us or maintainers for Ricky and the agents building Owen.
-- Domain terms (room, caretaker, cutover, staging soak, promotion): [00_glossary.md](docs/internals/00_glossary.md).
+- Domain terms (room, caretaker, cutover, preview): [00_glossary.md](docs/internals/00_glossary.md).
 
 ## The ways to hurt yourself
 
 1. **Killing by pattern.** Never `pkill -f`, `pgrep | kill`, or `kill` a PID you found by matching a name, path, or worktree string. Your own agent process has this worktree's path in its argv, and this machine runs several other dev servers at once. Kill only a PID you captured at spawn, or the owner of your port from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
 1. **Deploying from the wrong place.** Merging to `main` deploys production: `deploy-production.yml` runs on every push to `main` (and by `workflow_dispatch` on `main` to redeploy), with no staging soak, reviewer or SHA input, and finishes in about 15 minutes. Never deploy, migrate or change secrets from a laptop, and never merge a PR you would not want live in minutes. To undo a change, merge a revert; follow the [production deploy reference](docs/production-deploy.md).
 1. **Leaking a credential.** Credentials live in `two_bot_core::Secret<T>`; printing a raw sqlx error, panic or remote HTTP body can echo one ([SECURITY.md](SECURITY.md)).
-1. **Breaking the shared database.** two-web-next reads the same PlanetScale schema, and a merged migration applies to production automatically before the new code serves. Ship migrations as expand/contract: the release that is live must keep working on the new schema, so a column or table is dropped or renamed only in a later release, after the code stopped using it, and a new column is nullable or has a default. The `migration safety` job in `Check` fails a PR that breaks this.
+1. **Breaking the shared database.** two-web-next reads the same PlanetScale schema, and a merged migration applies to production before the new code serves, so the live release must keep working on it. The `migration safety` job in `Check` fails a migration that is not expand/contract.
 1. **Losing Durable Object state.** Readiness, alerts, the ownership fence and staging lifecycle live in Durable Object SQLite; never drop or rename that storage.
 
 ## Hit every surface
 
 The most common defect in this repo is a change that works on the path you tested and is missing everywhere else. Before calling member-facing work done, walk this list and say which entries applied:
 
-- **Commands.** A command change updates the compiled registry in `crates/core`, the generated reference (`python3 scripts/generate_command_reference.py`) and [docs/commands.md](docs/commands.md).
-- **Settings.** A new setting key lands in the catalog and [docs/configuration.md](docs/configuration.md).
-- **Schema.** A schema change lands in `sql/` and `migrations.lock`, stays compatible with two-web-next's shared contract and with the release that is live (expand/contract), and applies to production from `deploy-production.yml` when it merges. A preview that needs it on the staging database uses `staging-migrate.yml`.
+- **Commands.** The compiled registry in `crates/core` is the source; the command reference is generated from it and never committed. Update [docs/commands.md](docs/commands.md) only for behavior a member needs explained.
+- **Schema.** A preview that needs a migration on the staging database uses `staging-migrate.yml`.
 - **Deploy lanes.** A new binding, secret or variable lands in `wrangler/wrangler.toml`, `deploy-production.yml`, `deploy-preview.yml` and the [runbook](docs/runbook.md).
-
 - **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
 
 ## Dev servers and test data
@@ -57,10 +55,9 @@ See [00_development.md](docs/operations/00_development.md) for setup, the Cargo 
 
 ## Verifying
 
-- Before you push, run `cargo fmt --check`, `cargo clippy -p <crate> --all-targets -- -D warnings`, and `cargo test -p <crate>` for each crate you touched. **Do not run workspace-wide checks** (`cargo clippy --workspace`, `cargo test --workspace`) unless asked—CI owns the full suite.
-- Iterate with `cargo test -p <crate> <name>` for one test and `cargo check -p <crate>` for the type check.
+- **Do not run workspace-wide checks** (`cargo clippy --workspace`, `cargo test --workspace`) unless asked—CI owns the full suite.
 - Proof of a fix is not automatically a permanent test: commit a new test only when it clears the keep bar in [15_testing.md](docs/internals/15_testing.md) (zero new tests is valid, and almost never add a new standalone test file for a single bug fix). Follow [15_testing.md](docs/internals/15_testing.md).
-- Give user-visible member-facing changes one integrated pass in a real client: `test-app` (primary agent only; subagents do not launch dev servers). Inspect the rendered result and walk the flow as a user using the feature—checking layout, visual hierarchy, and ergonomics—and fix anything rough until you are satisfied before handing back. Report the build revision you checked and what you saw; member-facing flows are verified on the TWO Staging guild through a `preview` label before merge, because merging deploys production.
+- Give user-visible member-facing changes one integrated pass in a real client: `test-app` (primary agent only; subagents do not launch dev servers). Inspect the rendered result and walk the flow as a user using the feature—checking layout, visual hierarchy, and ergonomics—and fix anything rough until you are satisfied before handing back. Report the PR head SHA you labeled and what you saw; member-facing flows are verified on the TWO Staging guild through a `preview` label before merge, because merging deploys production.
 
 ## Pull requests
 
@@ -77,7 +74,6 @@ Most code changes do not need an internal documentation change. Agents can read 
 
 - `docs/internals/` is for architectural decisions and their reasons, constraints that span components, and implementation traps that are hard to discover from the source. Before adding a paragraph, ask what a maintainer would get wrong without it. If reading the relevant code answers the question, leave it out.
 - Do not document every feature, enumerate fields, methods, constants, timeouts, or migration numbers, narrate control flow, maintain file catalogs, or append PR summaries. Anything that can drift will drift; types, tests, and code already record the implementation. The glossary defines shared vocabulary; it is not a feature index.
-- A local reason the code can't show goes in a short nearby code comment. Use an internal doc when the reasoning crosses boundaries or needs context the code cannot carry well. Link to the relevant source instead of copying it.
 - When a documented decision or constraint changes, rewrite or remove the affected text. Do not append another account of the new behavior. A new internal page needs a distinct, durable reason to exist.
 - `docs/user/` helps users accomplish tasks in the shipped product's voice, without implementation details or contributor tooling. Focus on what a feature does, how to start, and anything unintuitive—not descriptions of buttons, layouts, or UI tweaks.
 - `docs/operations/` holds maintainer setup, release, and debugging runbooks. Keep end-user server instructions in `docs/user/`.
@@ -91,30 +87,20 @@ Most code changes do not need an internal documentation change. Agents can read 
 
 Read before cost, performance or deploy work. `t3-prodfacts` checks these citations against `main`; update a fact in the same PR as the config it cites.
 
-- One always-on Cloudflare Container (`lite`, ENAM/US) behind a Worker and Durable Object. [`wrangler/wrangler.toml:1`] `one always-on Container behind a` [`wrangler/wrangler.toml:218`] `instance_type = "lite"` [`wrangler/wrangler.toml:219`] `max_instances = 1` [`wrangler/wrangler.toml:222`] `regions = ["ENAM"]`
-- The root Dockerfile builds the release bot for a distroless runtime. [`wrangler/wrangler.toml:216`] `image = "../Dockerfile"` [`Dockerfile:57`] `RUN cargo rustc --release --locked --package two-bot --bin two-bot` [`Dockerfile:87`] `FROM gcr.io/distroless/base-nossl-debian13:nonroot`
-- The container reaches PlanetScale Postgres (AWS us-east-1) directly through sqlx and the `DATABASE_URL` Worker secret. [`wrangler/wrangler.toml:4`] `Secrets (DISCORD_TOKEN, DATABASE_URL) are set as Worker secrets` [`wrangler/wrangler.toml:51`] `AWS us-east-1` [`crates/sqlx/Cargo.toml:19`] `"postgres",`
+- One always-on Cloudflare Container (`lite`, ENAM/US) behind a Worker and Durable Object. [`wrangler/wrangler.toml:1`] `one always-on Container behind a` [`wrangler/wrangler.toml:124`] `instance_type = "lite"` [`wrangler/wrangler.toml:125`] `max_instances = 1` [`wrangler/wrangler.toml:128`] `regions = ["ENAM"]`
+- The root Dockerfile builds the release bot for a distroless runtime. [`wrangler/wrangler.toml:123`] `image = "../Dockerfile"` [`Dockerfile:44`] `RUN cargo rustc --release --locked --package two-bot --bin two-bot` [`Dockerfile:68`] `FROM gcr.io/distroless/base-nossl-debian13:nonroot`
+- The container reaches PlanetScale Postgres (AWS us-east-1) directly through sqlx and the `DATABASE_URL` Worker secret. [`wrangler/wrangler.toml:3`] `Secrets (DISCORD_TOKEN, DATABASE_URL) are set as Worker secrets` [`wrangler/wrangler.toml:27`] `AWS us-east-1` [`crates/sqlx/Cargo.toml:19`] `"postgres",`
 - Staging and production both use PlanetScale Postgres; the bot shares its schema contract with two-web-next. [`README.md:41`] `PlanetScale in production and staging` [`README.md:41`] `the bot and two-web-next`
-- The Worker declares no D1, KV, R2 or Hyperdrive. Durable Object SQLite holds operational state, including readiness, alerts, the ownership fence and staging lifecycle. Preserve it. [`wrangler/src/index.ts:476`] `const READINESS_KEY = "two-bot:readiness";` [`wrangler/src/index.ts:959`] `new OwnershipFence(this.ctx.storage)` [`wrangler/src/index.ts:960`] `new StagingLifecycle(this.ctx.storage)` [`wrangler/wrangler.toml`] !`d1_databases` [`wrangler/wrangler.toml`] !`kv_namespaces` [`wrangler/wrangler.toml`] !`r2_buckets` [`wrangler/wrangler.toml`] !`[[hyperdrive]]` [`wrangler/wrangler.toml:231`] `storage = "sqlite"`
-- `go.two.gg` serves from the `REDIRECT_MAPPINGS_JSON` snapshot while the optional `REDIRECT_DB` Hyperdrive binding is absent. [`wrangler/wrangler.toml:66`] `created by the Operator, not declared here yet` [`wrangler/src/redirect-store.ts:13`] `Unbound, the Worker serves from`
-- Keepalive keeps the container running, and billed, around the clock. [`wrangler/wrangler.toml:79`] `never lets the instance sleep` [`wrangler/wrangler.toml:246`] `KEEPALIVE_SECONDS = "60"`
-- Every merge to `main` deploys production, with no staging soak, reviewer or SHA input; a dispatch from `main` redeploys it, and undoing a change means merging a revert. [`.github/workflows/deploy-production.yml:3`] `Every merge to main deploys production.` [`.github/workflows/deploy-production.yml:5`] `to undo a change, merge a revert` [`.github/workflows/deploy-production.yml:10`] `- main` [`.github/workflows/deploy-production.yml:11`] `workflow_dispatch:`
-- The production workflow plans and applies pending schema migrations before it deploys when the migration paths changed since the live revision (or the live revision cannot be resolved); otherwise it skips both migration jobs and deploys. It then renders the Worker config. [`.github/workflows/deploy-production.yml:63`] `migrate_plan:` [`.github/workflows/deploy-production.yml:115`] `migrate_apply:` [`.github/workflows/deploy-production.yml:273`] `--config wrangler.toml --out "$config"`
-- Staging (TWO Staging) and production (TogetherWeOwn) each define the Container and Durable Object. Staging is the labeled-PR preview: one same-repository PR at a time. [`wrangler/wrangler.toml:148`] `TWO_GUILD_NAME = "TWO Staging"` [`wrangler/wrangler.toml:247`] `TWO_GUILD_NAME = "TogetherWeOwn"` [`wrangler/wrangler.toml:85`] `Staging is the labeled-PR preview (deploy-preview.yml).` [`.github/workflows/deploy-preview.yml:5`] `One preview serves at a time`
+- The Worker declares no D1, KV, R2 or Hyperdrive. Durable Object SQLite holds operational state, including readiness, alerts, the ownership fence and staging lifecycle. Preserve it. [`wrangler/src/index.ts:328`] `const READINESS_KEY = "two-bot:readiness";` [`wrangler/src/index.ts:692`] `new OwnershipFence(this.ctx.storage)` [`wrangler/src/index.ts:693`] `new StagingLifecycle(this.ctx.storage)` [`wrangler/wrangler.toml`] !`d1_databases` [`wrangler/wrangler.toml`] !`kv_namespaces` [`wrangler/wrangler.toml`] !`r2_buckets` [`wrangler/wrangler.toml`] !`[[hyperdrive]]` [`wrangler/wrangler.toml:137`] `storage = "sqlite"`
+- `go.two.gg` serves from the `REDIRECT_MAPPINGS_JSON` snapshot while the optional `REDIRECT_DB` Hyperdrive binding is absent. [`wrangler/wrangler.toml:42`] `created by the Operator, not declared here yet` [`wrangler/src/redirect-store.ts:2`] `Unbound, the Worker serves from`
+- Keepalive keeps the container running, and billed, around the clock. [`wrangler/wrangler.toml:51`] `never lets the instance sleep` [`wrangler/wrangler.toml:149`] `KEEPALIVE_SECONDS = "60"`
+- Every merge to `main` deploys production, with no staging soak, reviewer or SHA input; a dispatch from `main` redeploys it, and undoing a change means merging a revert. [`.github/workflows/deploy-production.yml:3`] `Every merge to main deploys production.` [`.github/workflows/deploy-production.yml:5`] `to undo a change, merge a revert` [`.github/workflows/deploy-production.yml:9`] `- main` [`.github/workflows/deploy-production.yml:10`] `workflow_dispatch:`
+- The production workflow plans and applies pending schema migrations before it deploys when the migration paths changed since the live revision (or the live revision cannot be resolved); otherwise it skips both migration jobs and deploys. It then renders the Worker config. [`.github/workflows/deploy-production.yml:58`] `migrate_plan:` [`.github/workflows/deploy-production.yml:110`] `migrate_apply:` [`.github/workflows/deploy-production.yml:255`] `--config wrangler.toml --out "$config"`
+- Staging (TWO Staging) and production (TogetherWeOwn) each define the Container and Durable Object. Staging is the labeled-PR preview: one same-repository PR at a time. [`wrangler/wrangler.toml:95`] `TWO_GUILD_NAME = "TWO Staging"` [`wrangler/wrangler.toml:150`] `TWO_GUILD_NAME = "TogetherWeOwn"` [`wrangler/wrangler.toml:57`] `Staging is the labeled-PR preview (deploy-preview.yml).` [`.github/workflows/deploy-preview.yml:5`] `One preview serves at a time`
 
 ## Where code lives
 
-- `crates/core/`: framework-free domain logic, the compiled command registry and router, settings and feature stores (`db` feature).
-- `crates/discord/`: Twilight gateway and REST adapters, event normalization, gateway recovery and action execution.
-- `crates/bot/`: the `two-bot` executable: gateway supervision, readiness endpoints, runtime wiring and website jobs.
-- `crates/store/`, `crates/sqlx/`, `crates/cutover/`: Postgres stores, the pinned SQLx wrapper, and cutover and backup helpers.
-- `crates/music-*`: the music worker (`music-worker`, `music-worker-dave`), audio pipeline and music service client.
-- `crates/testsupport/`, `crates/voice-probe/`, `tests/`, `fuzz/`: test support, the voice probe, cross-crate tests and fuzz targets.
-- `wrangler/`: the Cloudflare Worker and Durable Object in front of the Container, with its own npm tests.
-- `sql/`, `migrations.lock`: schema and migrations shared with two-web-next.
-- `scripts/`, `.github/scripts/`, `bin/`, `deploy/`: deploy, admission, smoke, rollback and release tooling the workflows run, with their tests.
-- `docs/`: ADRs (`docs/adr/`), runbooks, feature contracts and the docs map (`docs/README.md`).
-
+The [README](README.md#architecture) has the crate map; [docs/README.md](docs/README.md) indexes every doc.
 
 ### Internal docs by area
 
@@ -131,7 +117,6 @@ Read the matching doc before changing code in that area; code review enforces th
 ## Taste
 
 - One gateway session in one always-on Container; the Worker routes and keeps it alive, it never owns the gateway.
-- Inferred types over annotations. `unwrap()` and `unsafe` are the enemy.
-- Default to no comment. Write one only for a constraint, external quirk, or invariant the code can't show (1–4 lines max; reviewers enforce this).
+- Inferred types over annotations. `unwrap()` is the enemy (`unsafe_code` is already denied workspace-wide).
 - Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
 - If a rule here fights the task in front of you, say so loudly and get a human sign-off before breaking it.

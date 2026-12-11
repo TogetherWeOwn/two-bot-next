@@ -27,7 +27,6 @@ pub struct VoiceMoveHolds {
 #[derive(Debug)]
 struct Hold {
     target: Snowflake,
-    // None stays pending until local completion, even if an observer arrives.
     completion_generation: Option<u64>,
 }
 

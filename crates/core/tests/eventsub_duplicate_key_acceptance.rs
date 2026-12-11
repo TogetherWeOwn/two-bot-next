@@ -191,8 +191,6 @@ fn unique_bodies_classify_byte_identically() {
         })
     );
 
-    // Pre-existing error paths keep their own variants: refusal must never
-    // swallow a syntax error or a subscription mismatch.
     assert_eq!(classify("something_new", b"{}"), Ok(Delivery::Ignored));
     assert_eq!(
         classify("notification", b"not json"),

@@ -102,8 +102,6 @@ async fn failed_database_scan_preserves_pending_intent_for_a_later_restart() {
     f.close("repair-scan-failure").await.expect("close");
     let closed = f.saved("repair-scan-failure").await;
     let before = f.rest.requests().len();
-    // Fault only the test-owned database. The subsequent restart must not turn
-    // an unreadable candidate scan into successful settlement or an empty store.
     sqlx::query("ALTER TABLE lfg_posts RENAME TO repair_scan_fault")
         .execute(f.db.pool())
         .await
@@ -212,7 +210,6 @@ async fn concurrent_signup_refresh_cannot_restore_open_controls_after_close_and_
     let waiting = wait_for_advisory_contender(f.db.pool()).await;
     let during = f.saved("repair-refresh-race").await;
     let premature = edits(&mock.requests()).len();
-    // Always release/join before assertions, including a broken-lock RED path.
     gate.release();
     let signup = first.await.expect("signup task");
     let close = second.await.expect("close task");

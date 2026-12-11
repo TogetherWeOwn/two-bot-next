@@ -280,11 +280,6 @@ fn overwrite(allow: &str, deny: &str) -> ScriptedResponse {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Command surface: the router/slice must accept the two new reads.
-// These run without a database, so RED is visible in a plain `cargo test`.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn accepts_purge_preview_command() {
     let request = interaction(1, "purge-preview", preview_options(10), PERMISSIONS);
@@ -293,10 +288,6 @@ fn accepts_purge_preview_command() {
         "RED: purge-preview is not routed to the channel slice yet"
     );
 }
-
-// ---------------------------------------------------------------------------
-// purge-preview
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn preview_counts_match_deletable_set_with_pin_and_age_exclusions() {
@@ -336,7 +327,6 @@ async fn preview_counts_match_deletable_set_with_pin_and_age_exclusions() {
     )
     .await;
     let runtime = runtime(&db, &mock);
-    // count=100 over 5 listed: the bound is an upper limit, not a requirement.
     let request = interaction(100, "purge-preview", preview_options(100), PERMISSIONS);
     let reply = handled(
         runtime.execute(&router(true), &request).await.unwrap(),
@@ -439,7 +429,6 @@ async fn preview_refuses_non_staff_without_http_or_writes() {
     let db = Database::open().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let runtime = runtime(&db, &mock);
-    // Nobody (0) and ManageChannels-only staff: preview needs ManageMessages.
     for (id, permissions) in [(109, 0), (110, MANAGE_CHANNELS_ONLY)] {
         let request = interaction(id, "purge-preview", preview_options(10), permissions);
         let reply = handled(
@@ -475,7 +464,6 @@ async fn preview_rejects_wrong_guild_without_http_or_writes() {
 #[tokio::test]
 async fn preview_respond_is_ephemeral_without_mentions_or_hostile_echo() {
     let db = Database::open().await;
-    // Hostile content must never echo: counts and bounded metadata only.
     let hostile = "@everyone raid now @here <@&999> \u{202e}evil https://x.test/ping";
     let first = fresh_message_id(31);
     let second = fresh_message_id(32);
@@ -539,16 +527,11 @@ async fn preview_respond_is_ephemeral_without_mentions_or_hostile_echo() {
     db.close().await;
 }
 
-// ---------------------------------------------------------------------------
-// channel-inspect
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn inspect_refuses_non_staff_without_http_or_writes() {
     let db = Database::open().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let runtime = runtime(&db, &mock);
-    // Nobody (0) and ManageMessages-only staff: inspect needs ManageChannels.
     for (id, permissions) in [(208, 0), (209, MANAGE_MESSAGES_ONLY)] {
         let request = interaction(id, "channel-inspect", inspect_options(), permissions);
         let reply = handled(

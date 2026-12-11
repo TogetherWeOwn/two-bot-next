@@ -109,7 +109,7 @@ changes neither the runtime nor Discord and has no role in release certification
 
 `scripts/staging_smoke_run.py` is the live counterpart: one fenced, GET-only
 pass over the deployed staging build and the TWO Staging guild that writes one
-[run record](staging-e2e-run-record.md). It composes
+run record (`docs/staging-e2e-run-record.schema.json`). It composes
 `staging_health_contract_probe.py` and `staging_automation_read_smoke.py`, so
 the pinned guild, application and origin fences have a single authority.
 
@@ -169,8 +169,7 @@ does not invoke or test any command handler.
 `SMOKE-READYZ-CHECKPOINT-READ-FAILED` replaces the older
 `SMOKE-READYZ-DB-BEHIND` signature for new records. It names the failed read
 step, not migration drift: a root-cause claim requires separate reviewed
-schema/ACL/connectivity evidence and an independent receipt, as described in
-[the health-contract probe](staging-health-contract-probe.md#checkpoint-read-assertion-not-a-root-cause-diagnosis).
+schema/ACL/connectivity evidence and an independent receipt.
 Only a status-consistent 503 classified by the health probe as a failed
 checkpoint read gets this signature. A contradictory status/breakdown
 keeps `SMOKE-READYZ-NOT-READY` even when the response carries the class;

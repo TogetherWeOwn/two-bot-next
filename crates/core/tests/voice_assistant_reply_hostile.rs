@@ -12,8 +12,6 @@ use two_bot_core::voice_assistant_request::{
     parse_reply, parse_reply_each, ReplyError, MAX_REPLY_BYTES, MAX_SUGGESTIONS,
 };
 
-// Token-safe and lowercase, so `@@{MARKER}@@` parses as an unknown token whose
-// name the parser keeps verbatim.
 const MARKER: &str = "leak_marker_7f3a";
 
 fn envelope(content: &str) -> Vec<u8> {
@@ -146,8 +144,6 @@ fn hostile_bodies_refuse_as_bounded_errors() {
 
 #[test]
 fn hostile_envelope_nesting_never_panics() {
-    // Deep JSON nesting hits serde's recursion limit as `NotJson`; deep
-    // template nesting stays literal until the strict check refuses it.
     let inner = json!({"suggestions": [{"template": "##", "explanation": ""}]}).to_string();
     let nested = json!({"choices": [{"message": {"content": inner}}]}).to_string();
     let _ = parse_reply(nested.as_bytes());
@@ -165,7 +161,6 @@ fn hostile_envelope_nesting_never_panics() {
         assert_bounded(&error);
     }
 
-    // Huge numbers and long digit runs are just JSON values, never IDs here.
     let big_numbers = json!({
         "choices": [{
             "message": {"content": json!({"suggestions": [

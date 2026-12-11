@@ -1,11 +1,3 @@
-"""Offline tests for the patch-coverage HARD gate.
-
-The gate must fail below the threshold, stay silent at or above
-it, pass when there is nothing coverable to measure, and fail closed
-when it is blind. lcov parsing and the covered/coverable math run against
-fixtures; diff parsing runs against a throwaway git repo.
-"""
-
 import io
 import subprocess
 import tempfile

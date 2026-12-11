@@ -52,7 +52,6 @@ fn occupants(byte: u8) -> Vec<u64> {
         .filter(|(index, _)| byte & (1 << index) != 0)
         .map(|(_, id)| id)
         .collect();
-    // Occasionally duplicate the roster, matching the deduplicated-roster unit test.
     if byte & 0x20 != 0 {
         if let Some(first) = ids.first().copied() {
             ids.push(first);
@@ -79,17 +78,11 @@ fn target_privileged(facts_byte: u8, roster_byte: u8) -> Option<bool> {
 
 fn apply_clock_jump(now: u64, mode: u8) -> u64 {
     match mode % 6 {
-        // Small forward step.
         0 => now.wrapping_add(u64::from(mode) % 32),
-        // Stride past the 2-minute TTL to force expiry.
         1 => now.wrapping_add(u64::from(mode) * 1_000),
-        // Step back so the before-start InvalidTime path stays reachable.
         2 => now.saturating_sub(u64::from(mode) % 32),
-        // Before the 1_000 start baseline.
         3 => 999,
-        // Reset to the baseline.
         4 => 1_000,
-        // Deadline-overflow edge for start's checked_add.
         _ => u64::MAX - u64::from(mode),
     }
 }
@@ -107,8 +100,6 @@ fn observe(
 ) {
     check_progress(update.progress);
     if let Some(kick) = update.kick {
-        // The kick emits once, on the first Active -> Passed transition,
-        // scoped to the vote's own guild, room and target.
         assert_eq!(update.status, VoteKickStatus::Passed);
         assert_eq!(kick.guild_id, update.vote.guild_id);
         assert_eq!(kick.room_id, update.vote.room_id);
@@ -116,8 +107,6 @@ fn observe(
         assert!(emitted.insert(id), "kick emitted twice");
         terminal.insert(id, VoteKickStatus::Passed);
     } else if let Some(previous) = terminal.get(&id) {
-        // Terminal votes stay terminal: replay reads the status, never a
-        // new kick, and a rejoining target cannot revive a cancelled vote.
         assert_eq!(update.status, *previous);
     } else if update.status != VoteKickStatus::Active {
         terminal.insert(id, update.status);
@@ -130,8 +119,6 @@ fn drive(data: &[u8]) {
     let mut started: BTreeSet<u64> = BTreeSet::new();
     let mut emitted: BTreeSet<u64> = BTreeSet::new();
     let mut terminal: BTreeMap<u64, VoteKickStatus> = BTreeMap::new();
-    // IDs the core evicted past the retention horizon and reported via
-    // `drain_evicted`, not yet consumed by a new generation's start.
     let mut evicted: BTreeSet<u64> = BTreeSet::new();
 
     for step in data.chunks_exact(STRIDE) {
@@ -164,8 +151,6 @@ fn drive(data: &[u8]) {
                 evicted.extend(core.drain_evicted());
                 match result {
                     Ok(update) => {
-                        // Starting never casts a ballot or emits a kick; the vote
-                        // opens Active and binds the facts' own scope.
                         assert_eq!(update.status, VoteKickStatus::Active);
                         assert_eq!(update.kick, None);
                         assert_eq!(update.vote.id, id);
@@ -173,22 +158,15 @@ fn drive(data: &[u8]) {
                         assert_eq!(update.vote.room_id, facts.room_id);
                         assert_eq!(update.vote.target_id, reference.target_id);
                         check_progress(update.progress);
-                        // A repeated ID must be a new generation: the core must
-                        // have evicted it past the retention horizon. Without
-                        // this check the reset below would hide a dropped or
-                        // narrowed `ReusedVoteId` guard (or an eviction-horizon
-                        // off-by-one) as a clean restart.
                         assert!(
                             !started.contains(&id) || evicted.remove(&id),
                             "retained ID restarted"
                         );
                         started.insert(id);
-                        // Eviction past the retention horizon lets an ID begin a new generation.
                         terminal.remove(&id);
                         emitted.remove(&id);
                     }
                     Err(VoteKickError::ReusedVoteId) => {
-                        // Replay refused: the ID must come from an earlier start.
                         assert!(started.contains(&id));
                     }
                     Err(_) => {}

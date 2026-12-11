@@ -86,10 +86,6 @@ fn ctx(name: &str, guild_id: Option<u64>, perms: Option<u64>) -> SlashContext<'_
     }
 }
 
-// RED at baseline: `reopen` is not a builtin, so a stored custom row under
-// the name publishes and runs today. Like every builtin, the name must be
-// reserved: withheld from publish and never dispatched to the custom
-// handler, in every gate state.
 #[test]
 fn reopen_name_is_reserved_against_custom_rows() {
     let row = CustomCommand {
@@ -140,9 +136,6 @@ fn reopen_name_is_reserved_against_custom_rows() {
     }
 }
 
-// RED at baseline: no permission row exists, and dispatch expects one for
-// every builtin name. Zero required bits: every member may reopen their
-// own pickers, including one whose resolved permissions are missing.
 #[test]
 fn reopen_permission_row_opens_to_everyone() {
     let row = command_permission("reopen").expect("reopen has a permission row");
@@ -152,8 +145,6 @@ fn reopen_permission_row_opens_to_everyone() {
     assert!(row.allows(Some(u64::MAX)));
 }
 
-// Control: the guild fence binds the new command exactly like the other
-// always-on builtins — foreign and missing guilds stay silent.
 #[test]
 fn reopen_guild_fence_controls() {
     let router = InteractionRouter::new(all_on());

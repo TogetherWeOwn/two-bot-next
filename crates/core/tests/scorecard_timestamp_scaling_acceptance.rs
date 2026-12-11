@@ -94,7 +94,6 @@ fn build(facts: Vec<FactRow>) -> Scorecard {
 }
 
 fn assert_honest_reply(scorecard: &Scorecard) {
-    // Hand-derived: 10 and 30 minute replies, one 48h breach, one 12h wait.
     assert_eq!(
         scorecard.coverage_state, "complete",
         "do not null every valid sample"

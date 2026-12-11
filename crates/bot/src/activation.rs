@@ -103,7 +103,6 @@ impl BootActivation {
     pub(crate) fn constrain_features(&self, mut gates: FeatureGates) -> FeatureGates {
         gates.automations &= self.permitted(LiveCapability::Automations);
         gates.announcements &= self.permitted(LiveCapability::Announcements);
-        // Text commands are only effective while automations are on.
         gates.text_commands &= gates.automations;
         gates
     }
@@ -186,10 +185,7 @@ mod tests {
     #[test]
     fn constrain_features_follows_identity_and_only_narrows() {
         let on = all_on();
-        // Staging pair: every capability is permitted, so nothing narrows.
         assert_eq!(staging().constrain_features(on), on);
-        // Live pair: posting jobs turn off and
-        // the unrelated poll interval is untouched.
         let narrowed = live().constrain_features(on);
         assert!(!narrowed.automations && !narrowed.announcements && !narrowed.text_commands);
         assert_eq!(narrowed.feed_poll_seconds, 120);
@@ -200,10 +196,9 @@ mod tests {
                 "{label} must narrow every posting gate"
             );
         }
-        // Permission never enables a gate the environment left off.
         let off = FeatureGates::from_map(&std::collections::HashMap::new()).unwrap();
         assert_eq!(staging().constrain_features(off), off);
-        // The fixtures are the identities the fence itself recognizes.
+
         use LiveCapability::{LfgPilot, ModPreflight, SelfRoles};
         let live_allowed = [SelfRoles, ModPreflight, LfgPilot];
         for capability in LiveCapability::ALL {
@@ -215,11 +210,6 @@ mod tests {
 
     #[test]
     fn rank_heal_is_staging_only() {
-        // The rank tick calls `rank_heal_permitted` once at boot: staging
-        // heals, and every other identity keeps the non-nested refusal with
-        // no role grants. Pinning the helper (not just the generic fence)
-        // fails if the capability choice widens; the boot call site stays a
-        // one-line delegation to this helper.
         assert!(staging().rank_heal_permitted());
         assert!(!live().rank_heal_permitted());
         for (label, activation) in refused() {
@@ -250,7 +240,6 @@ mod tests {
 
     #[test]
     fn activation_token_identity_not_configured_application() {
-        // Synthetic first segment for public staging application id, not a credential.
         let config = Config {
             guild_id: Some(1545644954272137297),
             discord_token: Some(two_bot_core::Secret::new(

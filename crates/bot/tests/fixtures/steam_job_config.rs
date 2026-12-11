@@ -3,7 +3,6 @@ use two_bot_core::{database_tls::POLICY_SETTING, Config, Secret};
 const GUILD: u64 = 123_456_789_012_345_678;
 
 pub fn config() -> Config {
-    // The pool stays lazy, so neither synthetic binding opens a socket.
     let database_url = if std::env::var(POLICY_SETTING).as_deref() == Ok("local-only") {
         "postgres://fixture:@127.0.0.1/bot?sslmode=disable"
     } else {

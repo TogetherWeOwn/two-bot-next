@@ -1,5 +1,3 @@
-"""Offline fixtures for the container gate; no Docker or Cargo needed."""
-
 import contextlib
 import importlib.util
 import io
@@ -20,7 +18,6 @@ smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 
 def tar_of(path, data, mode=0o644, extra=()):
-    """The archive `docker cp CONTAINER:PATH -` writes for one file."""
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:
         for name, content, member_mode in ((Path(path).name, data, mode), *extra):
@@ -68,7 +65,6 @@ class DockerFixture:
         elif args[0] == "history":
             if self.history_error is not None:
                 raise self.history_error
-            # Two layers summing to image_size (inspect .Size is not used).
             output = self.history_output if self.history_output is not None else f"{self.image_size - 4096}\n4096\n0\n"
         elif args[0] == "create":
             output = "f" * 64 + "\n"
@@ -90,7 +86,6 @@ class DockerFixture:
                 "Health": {"Status": self.health_status},
             }}])
         elif args[0] == "top":
-            # A sibling process first: PID 1 is selected by host PID, not order.
             output = f"{self.top_header}\n4300   0   0   0   0\n4242   " + "   ".join(self.uids) + "\n"
         elif args[0] == "exec":
             code = self.live_health_exit
@@ -125,7 +120,6 @@ def json_reply(handler, status, body):
     handler.wfile.write(body)
 
 class FlakyHealthHandler(BaseHTTPRequestHandler):
-    """Closes the first /health connection unanswered (RemoteDisconnected)."""
 
     unanswered = True
 
@@ -140,7 +134,6 @@ class FlakyHealthHandler(BaseHTTPRequestHandler):
         json_reply(self, 200, b'{"status": "ok"}')
 
 class TruncatedBodyHandler(BaseHTTPRequestHandler):
-    """Promises 16 body bytes, sends 8, then closes (dropped mid-body)."""
 
     truncate = True
 
@@ -159,7 +152,6 @@ class TruncatedBodyHandler(BaseHTTPRequestHandler):
         json_reply(self, 200, b'{"status": "ok"}')
 
 class RedirectReadyzHandler(BaseHTTPRequestHandler):
-    """/readyz 302 -> /other 503 with the expected JSON (the review repro)."""
 
     def log_message(self, *args):
         pass
@@ -177,12 +169,10 @@ class RedirectReadyzHandler(BaseHTTPRequestHandler):
             json_reply(self, 200, b'{"status": "ok"}')
 
 def padded_json(size):
-    """A valid JSON object of exactly `size` bytes (trailing whitespace)."""
     head = b'{"status": "ok"}'
     return head + b" " * (size - len(head))
 
 class SizedBodyHandler(BaseHTTPRequestHandler):
-    """Answers every GET with a valid JSON body of `size` bytes."""
 
     size = 0
     user_agents = []
@@ -195,10 +185,9 @@ class SizedBodyHandler(BaseHTTPRequestHandler):
         try:
             json_reply(self, 200, padded_json(type(self).size))
         except OSError:
-            pass  # the client refused the body and hung up mid-write
+            pass
 
 class EndlessBodyHandler(BaseHTTPRequestHandler):
-    """Streams a close-delimited body with no Content-Length, until hung up on."""
 
     written = 0
     ended = threading.Event()
@@ -213,8 +202,6 @@ class EndlessBodyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         chunk = b" " * 4096
         try:
-            # Far more than any socket buffer: an unbounded client would take
-            # all of it, a bounded one leaves this blocked then broken-piped.
             while type(self).written < 256 * smoke.MIB:
                 self.wfile.write(chunk)
                 self.wfile.flush()
@@ -247,8 +234,7 @@ class HttpHelperTests(unittest.TestCase):
             with self.assertRaises(smoke.BodyTooLarge):
                 smoke.http_response(server_url(server, "/health"))
             self.assertTrue(EndlessBodyHandler.ended.wait(10), "client never hung up")
-            # Loopback socket buffers hold a few MiB at most; reading the
-            # whole 256 MiB stream would have written all of it.
+            # Loopback socket buffers hold a few MiB at most.
             self.assertLess(EndlessBodyHandler.written, 64 * smoke.MIB)
         finally:
             server.shutdown()
@@ -320,14 +306,13 @@ class ContainerSmokeTests(unittest.TestCase):
     def assert_history_rejected(self, history, message):
         self.fixture = DockerFixture()
         self.fixture.history_output = history
-        self.fixture.daemon_size = 1  # A valid, tiny Size cannot rescue history.
+        self.fixture.daemon_size = 1
         self.assert_rejected(message)
         self.assertEqual([args[0] for args, _ in self.fixture.calls], ["image", "history"])
 
     def assert_history_subprocess_failure(self, error):
         self.fixture.history_error = error
         self.fixture.daemon_size = 1
-        # Exercise the real docker wrapper, not just the smoke's Docker mock.
         with patch.object(smoke.subprocess, "run", side_effect=lambda command, **kwargs: self.fixture(*command[1:], **kwargs)), \
                 patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -350,7 +335,6 @@ class ContainerSmokeTests(unittest.TestCase):
         self.assertEqual(top[2:], ("-o", "pid,ruid,euid,suid,fsuid"))
 
 class MalformedInspectRegressionTests(unittest.TestCase):
-    """Review regression: malformed `image inspect` FAILs clean, never tracebacks."""
 
     def run_cli(self, stdout):
         calls = []

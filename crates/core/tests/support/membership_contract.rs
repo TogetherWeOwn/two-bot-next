@@ -162,7 +162,6 @@ pub fn inactivity<S: MembershipStore>(make: &impl Fn() -> S) {
     let l1 = "2026-08-02T00:00:00.000Z";
     let j2 = "2026-08-03T00:00:00.000Z";
     let l2 = "2026-08-04T00:00:00.000Z";
-    // Source: two-bot@bffccf3 test/unit.membership-chronology.test.ts:79.
     let s = make();
     s.record(join(j2, "invite:latest"));
     s.record(flag(l2));
@@ -171,7 +170,6 @@ pub fn inactivity<S: MembershipStore>(make: &impl Fn() -> S) {
     assert_eq!(state(&s), before);
     expect(&s, Some(j2), Some("invite:latest"), None, Some(l2));
 
-    // Source: two-bot@bffccf3 test/unit.membership-chronology.test.ts:89.
     let s = make();
     s.record(join(j1, "invite:first"));
     let milestone = event(
@@ -184,15 +182,12 @@ pub fn inactivity<S: MembershipStore>(make: &impl Fn() -> S) {
     s.record(leave(l1));
     s.record(join(j2, "invite:latest"));
     expect(&s, Some(j2), Some("invite:latest"), None, None);
-    // Durable readbacks normalize to six fractional digits; compare the
-    // normalized instants, not the raw text shapes.
     assert_eq!(
         utc(&row(&s, EventType::FirstMessage).occurred_at),
         utc(&milestone.occurred_at)
     );
     assert!(!s.record(milestone).inserted);
 
-    // Source: two-bot@bffccf3 test/unit.membership-chronology.test.ts:105.
     for order in permutations(&[join(j2, "invite:latest"), leave(l2)]) {
         let s = make();
         s.record(join(j1, "invite:first"));
@@ -202,7 +197,6 @@ pub fn inactivity<S: MembershipStore>(make: &impl Fn() -> S) {
         }
         expect(&s, Some(j2), Some("invite:latest"), Some(l2), None);
     }
-    // Source: two-bot@bffccf3 test/unit.membership-chronology.test.ts:124.
     let s = make();
     let original = join(j1, "invite:first");
     s.record_observed(original.clone(), Some(j1));
@@ -213,7 +207,6 @@ pub fn inactivity<S: MembershipStore>(make: &impl Fn() -> S) {
     assert_eq!(row(&s, EventType::MemberJoin).idempotency_key, key);
     assert_eq!(s.membership_rows(G, M).len(), 2);
 
-    // Source: two-bot@bffccf3 test/unit.membership-precision.test.ts:92.
     for (at, remains) in [
         ("2026-08-01T00:00:00.000002Z", false),
         ("2026-08-01T00:00:00.000004Z", true),
@@ -233,7 +226,6 @@ pub fn inactivity<S: MembershipStore>(make: &impl Fn() -> S) {
 }
 
 pub fn precision<S: MembershipStore>(make: &impl Fn() -> S) {
-    // Source: two-bot@bffccf3 test/unit.membership-precision.test.ts:109 (database session offset represented at store text boundary).
     let s = make();
     for e in [
         join("2026-07-31 20:00:00.000003-04", "invite:latest"),
@@ -249,7 +241,6 @@ pub fn precision<S: MembershipStore>(make: &impl Fn() -> S) {
             None,
         );
     }
-    // Source: two-bot@bffccf3 test/unit.membership-precision.test.ts:122.
     let s = make();
     for (e, at) in [
         (
@@ -277,7 +268,6 @@ pub fn precision<S: MembershipStore>(make: &impl Fn() -> S) {
 }
 
 pub fn replay<S: MembershipStore>(make: &impl Fn() -> S) {
-    // Source: two-bot@bffccf3 test/unit.membership-replay.test.ts:36 (both completion orders).
     for leave_first in [true, false] {
         let s = make();
         s.record(join(FIRST, "invite:first"));
@@ -301,7 +291,6 @@ pub fn replay<S: MembershipStore>(make: &impl Fn() -> S) {
         assert!(!s.record(join(FIRST, "unknown")).inserted);
         expect(&s, Some(REJOIN), Some("invite:latest"), None, None);
     }
-    // Source: two-bot@bffccf3 test/unit.membership-replay.test.ts:66.
     let s = make();
     let clock = MembershipClock::default();
     let wall = two_bot_core::parse_iso_millis(RESUMED).unwrap();
@@ -315,7 +304,6 @@ pub fn replay<S: MembershipStore>(make: &impl Fn() -> S) {
     expect(&s, Some(REJOIN), Some("invite:latest"), None, None);
     assert_eq!(s.membership_rows(G, M).len(), 2);
 
-    // Source: two-bot@bffccf3 test/unit.membership-replay.test.ts:81.
     let s = make();
     let actual = "2026-09-01T00:00:00.000Z";
     let mut original = join(actual, "invite:first");
@@ -355,7 +343,6 @@ pub fn replay<S: MembershipStore>(make: &impl Fn() -> S) {
 }
 
 pub fn concurrent<S: MembershipStore>(make: &impl Fn() -> S) {
-    // Source: two-bot@bffccf3 test/unit.membership-chronology.test.ts:142 and test/unit.membership-precision.test.ts:81.
     for stamps in [
         [
             "2026-08-01T00:00:00.000Z",
@@ -405,7 +392,6 @@ pub fn concurrent<S: MembershipStore>(make: &impl Fn() -> S) {
             assert_eq!(s.membership_rows(G, M).len(), size);
         }
     }
-    // Source: two-bot@bffccf3 test/unit.membership-replay.test.ts:121.
     let s = make();
     let mut original = join(REJOIN, "invite:latest");
     original.metadata = Some(serde_json::json!({"inviterId":"inviter"}));
@@ -436,7 +422,6 @@ pub fn concurrent<S: MembershipStore>(make: &impl Fn() -> S) {
         "2026-09-30T01:00:00.000003Z"
     );
 
-    // Source: two-bot@bffccf3 test/unit.membership-replay.test.ts:160 (delayed old duplicate); :217 (five collisions, store-independent maximum guarantee).
     let s = make();
     s.record_observed(
         join(FIRST, "invite:original"),
@@ -492,7 +477,6 @@ fn delayed_write<R: Send>(write: impl FnOnce() -> R + Send, before_release: impl
 }
 
 pub fn dispatch_and_rest<S: MembershipStore>(make: &impl Fn() -> S) {
-    // Source: two-bot@bffccf3 test/unit.membership-replay.test.ts:282 (delayed leave/add).
     for delayed_leave in [true, false] {
         let s = make();
         let clock = MembershipClock::default();
@@ -517,9 +501,6 @@ pub fn dispatch_and_rest<S: MembershipStore>(make: &impl Fn() -> S) {
     const START: &str = "2026-09-30T10:00:00.000Z";
     const LATER: &str = "2026-09-30T10:01:00.000Z";
     const FINISHED: &str = "2026-09-30T10:02:00.000Z";
-    // Source: two-bot@bffccf3 test/unit.membership-rest-observation.test.ts:9 (request-start evidence despite later headers/body).
-    // The store boundary receives the page's successful attempt start. HTTP
-    // transport is intentionally not emulated by this generic store contract.
     let s = make();
     s.record(leave(LATER));
     let page_start = member_observation(START, FIRST).unwrap();
@@ -532,18 +513,14 @@ pub fn dispatch_and_rest<S: MembershipStore>(make: &impl Fn() -> S) {
         Some(LATER),
         None,
     );
-    // Source: two-bot@bffccf3 test/unit.membership-rest-observation.test.ts:31 (successful retry start replaces failed attempt start).
     let s = make();
     s.record(leave("2026-09-30T10:00:30.000Z"));
     let successful_start = member_observation(LATER, FIRST).unwrap();
     s.record_observed(join(FIRST, "backfill:member_list"), Some(&successful_start));
     expect(&s, Some(FIRST), Some("backfill:member_list"), None, None);
-    // Failed-page/data-only behavior is exercised against the real executor
-    // by crates/discord/tests/membership_observation.rs, not a fake store no-op.
 }
 
 pub fn observation_boundaries<S: MembershipStore>(make: &impl Fn() -> S) {
-    // Source: two-bot@bffccf3 src/store/eventStore.ts:91-176 (explicit hints, metadata-only duplicate maximum).
     const BEFORE: &str = "2026-09-30T00:00:00.000001Z";
     const BETWEEN: &str = "2026-09-30T00:15:00.000001Z";
     for hint in [BEFORE, REJOIN] {
@@ -596,7 +573,6 @@ pub fn observation_boundaries<S: MembershipStore>(make: &impl Fn() -> S) {
 }
 
 pub fn clock() {
-    // Source: two-bot@bffccf3 test/unit.membership-clock.test.ts:5.
     let clock = MembershipClock::default();
     let wall = two_bot_core::parse_iso_millis(RESUMED).unwrap();
     assert_eq!(clock.next_at(wall), "2026-09-30T01:00:00.000000Z");

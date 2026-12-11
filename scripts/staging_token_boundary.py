@@ -1,19 +1,4 @@
 #!/usr/bin/env python3
-"""Prove the staging Cloudflare deploy token cannot reach the production Workers (#3051).
-
-The `staging` environment's token is scoped to the staging Worker scripts, so
-Cloudflare must answer 403 for every production script, for a read and for a
-write. The write probe sends an empty multipart body (no metadata and no module), so
-an unexpectedly authorized token gets a 400 validation error and changes
-nothing. Any answer other than 403 on a production script fails the check, as
-does a staging script the token cannot reach (a revoked token would otherwise
-look "safe").
-
-Run with CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN (the staging token) in
-the environment. With PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN also set, every other
-Worker the account lists is probed too, so a renamed or new Worker cannot hide
-behind a name that never existed. Prints Worker names and HTTP statuses only.
-"""
 
 from __future__ import annotations
 
@@ -102,10 +87,6 @@ def listed_workers(account: str, token: str) -> list[str]:
 
 
 def check(account: str, token: str, status=None, others=()) -> list[str]:
-    """Failures, empty when the token is confined to the staging Workers.
-
-    `others` are the account's remaining listed Workers; each must be refused too.
-    """
     status = status or probe
     failures = []
     for name in STAGING_WORKERS:

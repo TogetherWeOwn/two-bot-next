@@ -134,7 +134,6 @@ impl CooldownGovernor {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        // Each update is a single field write; a poisoned guard is still whole.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

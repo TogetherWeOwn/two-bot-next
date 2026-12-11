@@ -176,9 +176,6 @@ async fn pool() -> Option<Fixture> {
 
 #[test]
 fn fixture_refuses_unsafe_database_urls_without_connecting() {
-    // No connection or DDL happens here: the shared guard refuses before any
-    // pool is opened, covering unsafe authority, database, query/fragment,
-    // and percent-escape smuggling.
     for raw in [
         "not a URL",
         "https://agent_test:@agent-testdb:5432/two_bot_test_guard",
@@ -332,10 +329,7 @@ fn assert_reply_kind(mock: &MockRest, content: &str, deferred: bool, kind: Embed
             "/api/v10/webhooks/1111/mock-rsvp-token/messages/@original"
         );
         assert_eq!(body["content"], "", "deferred reply must use an embed");
-        // This fixture supplies a numeric event ID, not a pasted link; the
-        // latter's appended event identity is covered by the link fixtures.
         assert_eq!(attendance_reply::deferred_text(&body, kind), content);
-        // Executor defaults continue to suppress mentions on deferred edits.
         assert_eq!(body["allowed_mentions"]["parse"], json!([]));
     } else {
         assert_eq!(last.method, "POST");
@@ -354,7 +348,6 @@ fn capture_reply(mock: &MockRest, filename: &str) {
     let requests = mock.requests();
     let reply = requests.last().expect("capture deferred RSVP reply");
     assert_eq!(reply.method, "PATCH");
-    // Copy only the raw JSON body, never the token-bearing request path.
     let file = std::path::PathBuf::from(directory).join(filename);
     std::fs::write(file, &reply.body).expect("write synthetic RSVP reply body");
 }
@@ -420,11 +413,8 @@ async fn missing_cancelled_and_malformed_events_refuse_without_writes() {
         let mock = MockRest::start(
             vec![
                 ScriptedResponse::status(204),
-                // RA-01: the membership gate passes here, then the event lookup
-                // refuses; both precede any mutation or audit write.
                 member(USER),
                 lookup,
-                // Refusal text is still delivered as a deferred edit: ID receipt required.
                 ScriptedResponse::json(200, json!({"id": "99"})),
             ],
             ScriptedResponse::status(500),
@@ -570,9 +560,6 @@ async fn permissions_gates_and_guild_fence_precede_store_access() {
         return;
     };
     let mock = MockRest::start(vec![], ScriptedResponse::status(204)).await;
-    // RA-02 unauthorized self: the invoker selects themself with no Manage
-    // Events. The router refuses before any callback deferral, store work or
-    // network, so self-select opens no unprivileged path.
     run(
         fixture.pool(),
         &mock,
@@ -581,7 +568,6 @@ async fn permissions_gates_and_guild_fence_precede_store_access() {
     .await;
     assert_reply(&mock, "You need the Manage Events permission to use this command. Ask a server admin to grant it.", false);
     assert_eq!(mock.requests().len(), 1);
-    // RA-02 unauthorized on-behalf: same refusal when selecting someone else.
     run(
         fixture.pool(),
         &mock,
@@ -646,15 +632,6 @@ async fn host_checkin_authorized_self_and_on_behalf_retain_host_checkin_proof() 
     let Some(fixture) = pool().await else {
         return;
     };
-    // RA-02 authorized paths: self-select (the invoker USER is also the
-    // target) and on-behalf (OTHER) both pass the Manage Events gate, resolve
-    // through the live guild event, verify live membership, and record with
-    // `host_checkin` proof — self-select neither bypasses authority nor
-    // downgrades the proof. Each check-in is one 204 callback, one live-event
-    // GET, one live-member GET, and one ID-bearing 200 deferred edit, plus
-    // the RA-03 post-write fence (one live-event re-read, one live-member
-    // re-read) on every effective write. The duplicate check-in writes
-    // nothing, so it revalidates nothing.
     let occ = anchored("2026-09-30");
     let mock = MockRest::start(
         vec![
@@ -685,7 +662,6 @@ async fn host_checkin_authorized_self_and_on_behalf_retain_host_checkin_proof() 
         ScriptedResponse::status(204),
     )
     .await;
-    // Padded input canonicalizes to the anchored id in the reply and the fact.
     run(
         fixture.pool(),
         &mock,
@@ -712,7 +688,6 @@ async fn host_checkin_authorized_self_and_on_behalf_retain_host_checkin_proof() 
         &attendance(402, MANAGE_EVENTS, OTHER, &occ),
     )
     .await;
-    // Two recorded check-ins: two facts, two audit rows; the duplicate wrote neither.
     assert_eq!(counts(fixture.pool()).await, (0, 2, 2));
     let rows: Vec<(String, String, String, String, String, String, String)> = sqlx::query_as(
         "SELECT event_type, source_event_id, actor_id, source, classification, metadata, idempotency_key FROM community_facts ORDER BY id")
@@ -729,7 +704,6 @@ async fn host_checkin_authorized_self_and_on_behalf_retain_host_checkin_proof() 
         );
         assert_eq!(row.6, format!("event-attended:{occ}:{member}"));
     }
-    // A labeled repeat occurrence of a live event records as its own fact.
     let next = anchored("next");
     let mut config = ClassifierConfig::default();
     config.test_actor_ids.insert(USER.into());
@@ -752,36 +726,25 @@ async fn host_checkin_authorized_self_and_on_behalf_retain_host_checkin_proof() 
         serde_json::from_str::<Value>(&verdict.3).unwrap(),
         json!({"eventOccurrenceId": next, "proof": "host_checkin"})
     );
-    // Every check-in proved its occurrence against the live guild event and
-    // its target against live membership — pre-write reads and the RA-03
-    // post-write fence alike. The on-behalf check-in additionally proved the
-    // acting host between the event and target reads (RA-01 host gate); self
-    // check-ins skip that lookup. The duplicate wrote nothing, so only the
-    // three effective writes carry fence re-reads.
     let requests = mock.requests();
     assert_eq!(requests.len(), 23);
     let gets: Vec<_> = requests.iter().filter(|r| r.method == "GET").collect();
     assert_eq!(gets.len(), 15);
-    // Self check-in 400: event, target, fence event, fence target.
     assert_eq!(gets[0].path, scheduled_event_path(EVENT));
     assert_eq!(gets[1].path, guild_member_path(USER));
     assert_eq!(gets[2].path, scheduled_event_path(EVENT));
     assert_eq!(gets[3].path, guild_member_path(USER));
-    // Duplicate 401: event, target; no fence on a write that did nothing.
     assert_eq!(gets[4].path, scheduled_event_path(EVENT));
     assert_eq!(gets[5].path, guild_member_path(USER));
-    // On-behalf 402: event, host, target, fence event, fence target.
     assert_eq!(gets[6].path, scheduled_event_path(EVENT));
     assert_eq!(gets[7].path, guild_member_path(USER));
     assert_eq!(gets[8].path, guild_member_path(OTHER));
     assert_eq!(gets[9].path, scheduled_event_path(EVENT));
     assert_eq!(gets[10].path, guild_member_path(OTHER));
-    // Labeled self check-in 403: event, target, fence event, fence target.
     assert_eq!(gets[11].path, scheduled_event_path(EVENT));
     assert_eq!(gets[12].path, guild_member_path(USER));
     assert_eq!(gets[13].path, scheduled_event_path(EVENT));
     assert_eq!(gets[14].path, guild_member_path(USER));
-    // The labeled repeat is a third recorded check-in: three facts, three audit rows.
     assert_eq!(counts(fixture.pool()).await, (0, 3, 3));
     fixture.close().await;
     mock.shutdown().await;
@@ -800,8 +763,6 @@ async fn host_checkin_membership_gates_precede_attendance_writes() {
         return;
     };
     let occ = anchored("2026-09-30");
-    // Departed self host: event binds, then the live target read 404s and the
-    // refusal edit follows. No host lookup runs for a self check-in.
     let mock = MockRest::start(
         vec![
             ScriptedResponse::status(204),
@@ -822,8 +783,6 @@ async fn host_checkin_membership_gates_precede_attendance_writes() {
     assert_eq!(mock.requests().len(), 4);
     assert_eq!(counts(fixture.pool()).await, (0, 0, 0));
     mock.shutdown().await;
-    // Departed target: event binds, actor passes the host gate, target 404s,
-    // then the refusal edit.
     let mock = MockRest::start(
         vec![
             ScriptedResponse::status(204),
@@ -845,7 +804,6 @@ async fn host_checkin_membership_gates_precede_attendance_writes() {
     assert_eq!(mock.requests().len(), 5);
     assert_eq!(counts(fixture.pool()).await, (0, 0, 0));
     mock.shutdown().await;
-    // Failed host lookup: malformed evidence fails closed with zero writes.
     let mock = MockRest::start(
         vec![
             ScriptedResponse::status(204),
@@ -869,7 +827,6 @@ async fn host_checkin_membership_gates_precede_attendance_writes() {
     assert_eq!(mock.requests().len(), 4);
     assert_eq!(counts(fixture.pool()).await, (0, 0, 0));
     mock.shutdown().await;
-    // Failed target lookup: wrong-user echo fails closed with zero writes.
     let mock = MockRest::start(
         vec![
             ScriptedResponse::status(204),
@@ -899,7 +856,6 @@ async fn malformed_inputs_and_failed_ack_do_not_write() {
     let Some(fixture) = pool().await else {
         return;
     };
-    // Three malformed inputs, each a 204 callback plus an ID-bearing 200 error edit.
     let mock = MockRest::start(
         vec![
             ScriptedResponse::status(204),
@@ -920,8 +876,6 @@ async fn malformed_inputs_and_failed_ack_do_not_write() {
     )
     .await;
     assert_reply(&mock, "event occurrence must not be empty.", true);
-    // Forged user id with a well-formed anchored occurrence: the resolved-user
-    // pre-check refuses before any event or member lookup hits the network.
     run(
         fixture.pool(),
         &mock,
@@ -962,28 +916,22 @@ async fn unknown_and_cross_guild_occurrences_refuse_without_writes() {
     let Some(fixture) = pool().await else {
         return;
     };
-    // RA-02 occurrence binding: unknown, foreign, cancelled and unreadable
-    // anchors refuse, as do bare slugs with no anchor to look up. Every case
-    // leaves RSVP, audit and attendance row counts at zero.
     const UNANCHORED: &str =
         "\"event occurrence\" must be a scheduled event id, optionally with a :label suffix";
     let anchored_unknown = format!("{OTHER}:2026-10-03");
     let cases: Vec<(String, Option<String>, Option<ScriptedResponse>, &str)> = vec![
-        // Unknown snowflake event.
         (
             OTHER.to_owned(),
             Some(OTHER.to_owned()),
             Some(ScriptedResponse::status(404)),
             "No scheduled event with that id exists in this server.",
         ),
-        // Anchored to an unknown event.
         (
             anchored_unknown,
             Some(OTHER.to_owned()),
             Some(ScriptedResponse::status(404)),
             "No scheduled event with that id exists in this server.",
         ),
-        // Anchor lives in another guild.
         (
             EVENT.to_owned(),
             Some(EVENT.to_owned()),
@@ -993,21 +941,18 @@ async fn unknown_and_cross_guild_occurrences_refuse_without_writes() {
             )),
             "Discord returned an invalid scheduled event status.",
         ),
-        // Anchor is cancelled.
         (
             EVENT.to_owned(),
             Some(EVENT.to_owned()),
             Some(event(4)),
             "That scheduled event is cancelled.",
         ),
-        // Anchor has an unknown status.
         (
             EVENT.to_owned(),
             Some(EVENT.to_owned()),
             Some(event(9)),
             "Discord returned an invalid scheduled event status.",
         ),
-        // Anchor lookup is unreadable: fail closed, not absent.
         (
             EVENT.to_owned(),
             Some(EVENT.to_owned()),
@@ -1017,14 +962,12 @@ async fn unknown_and_cross_guild_occurrences_refuse_without_writes() {
             }),
             "Discord returned an invalid scheduled event status.",
         ),
-        // Anchor lookup fails: fail closed with zero writes.
         (
             EVENT.to_owned(),
             Some(EVENT.to_owned()),
             Some(ScriptedResponse::status(500)),
             "Discord request failed: HTTP 500",
         ),
-        // Bare slugs name no anchorable event: refuse before any lookup.
         (
             "weekly-standup-2026-10-03".to_owned(),
             None,
@@ -1071,28 +1014,20 @@ async fn non_member_and_unverifiable_targets_refuse_without_writes() {
     let Some(fixture) = pool().await else {
         return;
     };
-    // RA-02 target membership: the resolved User proves identity, not
-    // membership. Departed, cross-guild and unverifiable targets refuse after
-    // a successful occurrence binding, writing zero rows. The acting host
-    // passes the RA-01 gate first, so every case carries its host lookup.
     let occ = anchored("2026-09-30");
     let cases: Vec<(ScriptedResponse, &str)> = vec![
-        // Departed, never-joined or cross-guild target.
         (
             ScriptedResponse::status(404),
             "That member is not in this server.",
         ),
-        // Live read names a different user: fail closed.
         (
             ScriptedResponse::json(200, json!({"user": {"id": USER}, "roles": []})),
             "Unable to verify attendance member.",
         ),
-        // Malformed member document: fail closed.
         (
             ScriptedResponse::json(200, json!({"no_user": true})),
             "Unable to verify attendance member.",
         ),
-        // Transport failure: fail closed without transport detail.
         (
             ScriptedResponse::status(500),
             "Unable to verify attendance member.",
@@ -1142,16 +1077,12 @@ async fn failed_final_reply_does_not_retry_committed_effects() {
     let Some(fixture) = pool().await else {
         return;
     };
-    // Anchored check-in occurrence: the trusted path still commits the fact
-    // before the reply edit, so a failed edit must not double-record.
     let occ = anchored("weekly");
     let mock = MockRest::start(
         vec![
             ScriptedResponse::status(204),
-            // RA-01 membership GET precedes the live-event lookup on mutations.
             member(USER),
             event(1),
-            // RA-03 post-write fence re-reads membership + event before the edit.
             member(USER),
             event(1),
             ScriptedResponse::status(500),
@@ -1160,15 +1091,12 @@ async fn failed_final_reply_does_not_retry_committed_effects() {
             ScriptedResponse::status(204),
             event(1),
             member_get(USER, None),
-            // RA-03 post-write fence re-reads the live event + membership
-            // before the edit; the failed edit still leaves one fact.
             event(1),
             member_get(USER, None),
             ScriptedResponse::status(500),
             ScriptedResponse::status(204),
             event(1),
             member_get(USER, None),
-            // Intended successful duplicate check-in edit: ID receipt required.
             ScriptedResponse::json(200, json!({"id": "99"})),
         ],
         ScriptedResponse::status(500),
@@ -1187,7 +1115,6 @@ async fn failed_final_reply_does_not_retry_committed_effects() {
         .handle(&attendance(601, MANAGE_EVENTS, USER, &occ))
         .await
         .is_err());
-    // The committed check-in leaves its fact and its audit row behind the failed edit.
     assert_eq!(counts(fixture.pool()).await, (1, 2, 1));
     assert_eq!(mock.requests().len(), 13);
     assert!(runtime
@@ -1195,7 +1122,6 @@ async fn failed_final_reply_does_not_retry_committed_effects() {
         .await
         .unwrap());
     assert_success_reply(&mock, &two_bot_core::checkin_duplicate_text(USER, &occ));
-    // The duplicate adds no fact and no audit row.
     assert_eq!(counts(fixture.pool()).await, (1, 2, 1));
     fixture.close().await;
     mock.shutdown().await;
@@ -1215,7 +1141,6 @@ async fn rsvp_mid_write_event_removal_is_compensated_and_refused() {
             ScriptedResponse::status(204),
             member(USER),
             event(1),
-            // Post-write fence: membership still current, event now gone.
             member(USER),
             ScriptedResponse::status(404),
             ScriptedResponse::json(200, json!({"id": "99"})),
@@ -1278,8 +1203,6 @@ async fn rsvp_refused_rewrite_restores_previous_response() {
             ScriptedResponse::status(204),
             member(USER),
             event(1),
-            // Post-write fence: transient membership lookup failure. The
-            // fence short-circuits, so no second event re-read runs.
             ScriptedResponse::status(403),
             ScriptedResponse::json(200, json!({"id": "99"})),
         ],
@@ -1290,8 +1213,6 @@ async fn rsvp_refused_rewrite_restores_previous_response() {
     assert_reply(&refused, "Unable to verify server membership.", true);
     assert_eq!(refused.requests().len(), 5);
     refused.shutdown().await;
-    // The refused rewrite left no trace: the exact prior row is back and
-    // only the first attempt's audit row remains.
     let after: (String, String) = sqlx::query_as(
         "SELECT status, responded_at::text FROM event_rsvps WHERE guild_id=$1 AND event_id=$2 AND user_id=$3",
     )
@@ -1325,11 +1246,8 @@ async fn checkin_mid_write_target_departure_is_compensated_and_refused() {
         vec![
             ScriptedResponse::status(204),
             event(1),
-            // RA-01 host gate: on-behalf target, so the acting host is read
-            // between the event and target lookups.
             member(USER),
             member_get(OTHER, None),
-            // Post-write fence: the anchor is still live, the target now gone.
             event(1),
             ScriptedResponse::status(404),
             ScriptedResponse::json(200, json!({"id": "99"})),
@@ -1363,8 +1281,6 @@ async fn checkin_deduped_audit_row_survives_mid_write_compensation() {
         return;
     };
     let occ = anchored("2026-09-30");
-    // A prior delivery of interaction 822 already wrote its audit row: the
-    // acting host is the actor, the on-behalf target in the target key.
     sqlx::query(
         "INSERT INTO announcements_audit_log \
          (id, guild_id, actor_id, action, target_key, outcome, created_at) \
@@ -1383,7 +1299,6 @@ async fn checkin_deduped_audit_row_survives_mid_write_compensation() {
             event(1),
             member(USER),
             member_get(OTHER, None),
-            // Post-write fence: the anchor is still live, the target now gone.
             event(1),
             ScriptedResponse::status(404),
             ScriptedResponse::json(200, json!({"id": "99"})),
@@ -1399,7 +1314,6 @@ async fn checkin_deduped_audit_row_survives_mid_write_compensation() {
     .await;
     assert_reply(&mock, "That member is no longer in this server.", true);
     assert_eq!(mock.requests().len(), 7);
-    // The refused fact is gone; the earlier attempt's audit row survives.
     assert_eq!(counts(fixture.pool()).await, (0, 1, 0));
     let audits: Vec<(String, Option<String>, Option<String>)> =
         sqlx::query_as("SELECT id, actor_id, target_key FROM announcements_audit_log")
@@ -1458,7 +1372,6 @@ async fn failed_compensation_keeps_refusal_and_emits_one_diagnostic() {
         true,
     );
     assert_eq!(mock.requests().len(), 6);
-    // The failed compensation kept this attempt's fact and its audit row.
     assert_eq!(counts(rsvp_db.pool()).await, (1, 1, 0));
     let audits: Vec<String> = sqlx::query_scalar("SELECT id FROM announcements_audit_log")
         .fetch_all(rsvp_db.pool())
@@ -1503,7 +1416,6 @@ async fn failed_compensation_keeps_refusal_and_emits_one_diagnostic() {
     .await;
     assert_reply(&mock, "That member is no longer in this server.", true);
     assert_eq!(mock.requests().len(), 7);
-    // The failed compensation kept this attempt's attendance fact and its audit row.
     assert_eq!(counts(checkin_db.pool()).await, (0, 1, 1));
     assert_single_failure(compensation_failures_since(mark), "checkin");
     mock.shutdown().await;
@@ -1551,7 +1463,6 @@ async fn failed_audit_delete_rolls_back_checkin_compensation() {
     .await;
     assert_reply(&mock, "That member is no longer in this server.", true);
     assert_eq!(mock.requests().len(), 7);
-    // The failed compensation kept this attempt's attendance fact and its audit row.
     assert_eq!(counts(fixture.pool()).await, (0, 1, 1));
     assert_single_failure(compensation_failures_since(mark), "checkin");
     mock.shutdown().await;
@@ -1635,8 +1546,6 @@ async fn rsvp_capacity_and_rate_refuse_without_extra_rows() {
     let Some(fixture) = pool().await else {
         return;
     };
-    // Fill the event at the store layer: 1,000 distinct members, no audits,
-    // so the per-user rate ledger stays empty for the live attempt.
     for i in 0..1_000 {
         two_bot_core::put_rsvp(
             fixture.pool(),
@@ -1661,8 +1570,6 @@ async fn rsvp_capacity_and_rate_refuse_without_extra_rows() {
         ScriptedResponse::status(500),
     )
     .await;
-    // Pre-write fence passes, then the store refuses the 1,001st member;
-    // the post-write fence never runs, so no re-read GETs follow.
     run(fixture.pool(), &mock, &rsvp(805, "going")).await;
     assert_reply(&mock, &two_bot_core::rsvp_event_full_text(), true);
     assert_eq!(mock.requests().len(), 4);
@@ -1673,11 +1580,6 @@ async fn rsvp_capacity_and_rate_refuse_without_extra_rows() {
     let Some(second) = pool().await else {
         return;
     };
-    // Ledger a full minute budget for USER at the store layer. The live
-    // attempt below stamps `now_iso()`, so the ledger must cover the minute
-    // that attempt lands in: three consecutive minutes starting with the
-    // current one (ledgering takes seconds, so the attempt cannot escape).
-    // 20 writes per minute collapse onto one RSVP row plus 60 audit rows.
     let epoch_ms = two_bot_core::funnel::now_millis_for_test();
     let base_minute = epoch_ms - epoch_ms.rem_euclid(60_000);
     for m in 0..3 {
@@ -1726,8 +1628,6 @@ async fn checkin_at_capacity_refuses_without_new_facts() {
     let Some(fixture) = pool().await else {
         return;
     };
-    // The live attempt records under the RA-02 canonical id, so the
-    // pre-fill uses that same string: an anchored occurrence of the live event.
     let occ = anchored("full");
     let human = two_bot_core::checkin_classification(false);
     for i in 0..1_000 {
@@ -1792,9 +1692,6 @@ fn lazy_pool() -> Pool<Postgres> {
 
 #[tokio::test]
 async fn prepare_refuses_rsvp_commands_while_live_announcements_off() {
-    // Boot ON in the router gates, but the ordered path resolves live-off:
-    // both RSVP commands refuse with the disabled reply, with no defer and
-    // no deferred completion enqueued.
     let mock = MockRest::start(vec![], ScriptedResponse::status(204)).await;
     let pool = lazy_pool();
     let runtime = runtime(&pool, &mock);
@@ -1822,9 +1719,6 @@ async fn prepare_refuses_rsvp_commands_while_live_announcements_off() {
 
 #[tokio::test]
 async fn prepare_defers_rsvp_commands_while_live_announcements_on() {
-    // Live-on resolves through the boot value: prepare defers exactly as
-    // before (completion owns the store work, so this pin stops at the
-    // defer and never touches the pool).
     let mock = MockRest::start(vec![], ScriptedResponse::status(204)).await;
     let pool = lazy_pool();
     let runtime = runtime(&pool, &mock);
@@ -1846,8 +1740,6 @@ async fn prepare_defers_rsvp_commands_while_live_announcements_on() {
 
 #[tokio::test]
 async fn prepare_ignores_the_live_bit_for_scorecard_attendance() {
-    // Scorecard `attendance` answers to its own gate, not the announcements
-    // one: live-off never refuses it.
     let mock = MockRest::start(vec![], ScriptedResponse::status(204)).await;
     let pool = lazy_pool();
     let runtime = runtime(&pool, &mock);
@@ -1875,9 +1767,6 @@ async fn mismatched_application_identity_is_refused_before_any_callback_or_store
     runtime.set_application_id(2222);
     let mut foreign = rsvp(700, "going");
     foreign.application_id = twilight_model::id::Id::new(9999);
-    // Same fence as `handle`/`handle_routed`: the split prepare path refuses
-    // before any callback or store work, and complete stays a no-op. Live-on
-    // keeps the boot outcome the fence refuses on.
     let prepared = runtime
         .prepare(foreign, true)
         .await
@@ -1888,15 +1777,6 @@ async fn mismatched_application_identity_is_refused_before_any_callback_or_store
     fixture.close().await;
     mock.shutdown().await;
 }
-
-// ── `is_rsvp_candidate` / `prepare` parity ───────────────────────────────────
-// The gateway admits RSVP backpressure slots from `is_rsvp_candidate` before
-// `prepare` runs. Every row below pins the literal candidate bit, then proves
-// the parity contract in both directions: a non-candidate prepares to
-// `ignored` (no callback, no deferred slot), and any deferred completion
-// implies the candidate bit was set. `prepare` never touches the store, so
-// these tests run on a lazy unroutable pool plus the scripted loopback REST
-// double: no database, no Discord.
 
 /// `prepare` never reaches the store, so a lazy pool that can never connect
 /// is sufficient: any store touch would fail loudly instead of mutating.
@@ -1913,11 +1793,6 @@ fn candidate_runtime_with_router(router: InteractionRouter, mock: &MockRest) -> 
 
 #[tokio::test]
 async fn rsvp_candidate_parity_rsvp_refusal_answers_without_deferring() {
-    // Regression: a refused RSVP is still an RSVP-path interaction (the
-    // candidate bit stays set), but the refusal is answered inline, so no
-    // deferred slot may be consumed. Counting this row as a deferred slot
-    // would stall the queue on a completion that never arrives; preparing to
-    // `ignored` instead would drop the denial silently.
     const EXPECTED_CANDIDATE: bool = true;
     let refused_router = InteractionRouter::new(RouterGates {
         configured_guild: Some(GUILD.parse().expect("guild snowflake")),
@@ -1965,10 +1840,6 @@ async fn rsvp_candidate_parity_rsvp_refusal_answers_without_deferring() {
 
 #[tokio::test]
 async fn rsvp_candidate_parity_foreign_application_is_ignored() {
-    // Regression: an interaction from another application must neither take
-    // an RSVP slot nor emit a callback to a foreign token. The candidate bit
-    // is the fence; `prepare` proving `ignored` (silence on the wire) is the
-    // matching half.
     const EXPECTED_CANDIDATE: bool = false;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let runtime = candidate_runtime(&mock);

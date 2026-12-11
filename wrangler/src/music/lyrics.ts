@@ -4,9 +4,8 @@ import { nntuneApi, type NntuneEnv } from "./nntune.ts";
 const TRACK_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_BODY_BYTES = 64 * 1024;
 const REVALIDATE_MS = 60_000;
-// Leave space for mention neutralization within the deferred transport's 2,000-unit cap.
 const MAX_PAGE_UNITS = 1_600;
-export const MAX_LYRICS_PAGES = 83; // Escaping can at most double the bounded response.
+export const MAX_LYRICS_PAGES = 83;
 export const LYRICS_UNAVAILABLE = "Lyrics unavailable right now";
 export const NO_LYRICS = "No lyrics for this song";
 
@@ -19,14 +18,12 @@ export type LyricsEnv = NntuneEnv & { TWO_MUSIC_LYRICS_ENABLED?: string };
 export type PlaybackPosition = { track: string; positionMs: number; durationMs: number | null };
 const NONE = { kind: "none" } as const;
 const UNAVAILABLE = { kind: "unavailable" } as const;
-// Retry-After is shared by displays on this binding within the current isolate.
 const retryUntil = new WeakMap<LyricsEnv, number>();
 
 export function lyricsEnabled(env: Pick<LyricsEnv, "TWO_MUSIC_LYRICS_ENABLED">): boolean {
   return env.TWO_MUSIC_LYRICS_ENABLED === "1";
 }
 
-/** Reuses /control status, which reads the same queue position as the card clock. */
 export function playbackPosition(status: unknown): PlaybackPosition | null {
   const { current, position_ms: positionMs, duration_ms: durationMs = null } = (status ?? {}) as Record<string, unknown>;
   if (current === null && positionMs === null) return null;
@@ -69,7 +66,6 @@ function reusableTag(headers: Headers, previousTag?: string): string | undefined
   return tag;
 }
 
-/** Revalidate only within the display that owns the response. */
 export function fetchLyricsForDisplay(env: LyricsEnv, track: string): Promise<DisplayLyrics> {
   const id = track.toLowerCase();
   const read = async (previous?: ValidatedLyrics): Promise<DisplayLyrics> => {
@@ -109,7 +105,6 @@ export function fetchLyricsForDisplay(env: LyricsEnv, track: string): Promise<Di
         lyrics = decode(data, id);
       }
       if (lyrics.kind !== "found" || !lyrics.lines.length) return { lyrics };
-      // Recheck the takedown decision on the same schedule regardless of HTTP freshness.
       const tag = reusableTag(response.headers, validated?.tag);
       return { lyrics, refresh: { after, read: () => read(tag ? { lyrics, tag } : undefined) } };
     } catch {
@@ -124,7 +119,6 @@ export async function fetchLyrics(env: LyricsEnv, track: string): Promise<Lyrics
   return (await fetchLyricsForDisplay(env, track)).lyrics;
 }
 
-// Keep lyric text literal in Discord and count escaped UTF-16 units.
 const escape = (char: string) => /[\\`*_~|\[\]<>#]/.test(char) ? `\\${char}` : char;
 
 function clip(text: string, limit: number): string {
@@ -137,16 +131,13 @@ function clip(text: string, limit: number): string {
   return result;
 }
 
-/** What a lyrics panel shows below the song header: one text display per part, with the seek buttons when `seek`. */
 export type Shown = { parts: string[]; seek: boolean };
 
-/** The full text of a song, or why there is none, cut to `limit` escaped units (Discord caps a message's text at 4,000). */
 export function lyricText(lyrics: Lyrics, limit: number): string {
   if (lyrics.kind !== "found") return lyrics.kind === "none" ? NO_LYRICS : LYRICS_UNAVAILABLE;
   return clip(lyrics.plain || lyrics.lines.map((cue) => cue.text).join("\n"), limit);
 }
 
-/** The Lyrics view: this song's text, once. */
 export async function showLyrics(
   initial: PlaybackPosition | null, load: (track: string) => Promise<DisplayLyrics>, edit: (shown: Shown, initial: boolean) => Promise<boolean>, limit: number,
 ): Promise<void> {
@@ -181,19 +172,15 @@ const SYNCED = "-# Synced lyrics";
 const MOVED_ON = "Playback moved on. Open Synced lyrics again for the current song.";
 const LINE_UNITS = 300;
 const BAR_CELLS = 34;
-// Lines are edited as they change; the elapsed time and bar only this often, which keeps a long song well under Discord's edit limits.
+// The elapsed time and bar are edited only this often, which keeps a long
+// song well under Discord's message edit limits.
 const CLOCK_EDIT_MS = 5_000;
 
-/** m:ss, or h:mm:ss from an hour on, as the card shows a length. */
 function clock(ms: number): string {
   const seconds = Math.floor(ms / 1_000), pad = (n: number) => String(n).padStart(2, "0");
   return seconds >= 3_600 ? `${Math.floor(seconds / 3_600)}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}` : `${Math.floor(seconds / 60)}:${pad(seconds % 60)}`;
 }
 
-/**
- * The synced view at `positionMs`: the line before, the current line, the next line and two after it, then the elapsed
- * time, a 34-cell bar and the length. Songs with plain text only show the full text, like Lyrics.
- */
 export function syncedView(lyrics: Lyrics, positionMs: number, durationMs: number | null, limit: number): Shown {
   if (lyrics.kind !== "found") return { parts: [SYNCED, lyricText(lyrics, limit)], seek: false };
   if (!lyrics.lines.length) return { parts: ["-# Lyrics:", lyricText(lyrics, limit)], seek: true };
@@ -219,7 +206,6 @@ export async function readPosition(response: Response): Promise<PlaybackPosition
   return playbackPosition(JSON.parse(new TextDecoder().decode(bytes)));
 }
 
-/** Follow this song on the actual playback clock for the interaction token's lifetime. */
 export async function followLyrics(
   initial: PlaybackPosition | null, load: (track: string) => Promise<DisplayLyrics>, read: () => Promise<PlaybackPosition | null>,
   edit: (shown: Shown, initial: boolean) => Promise<boolean>, until: number, limit: number, wait = delay,

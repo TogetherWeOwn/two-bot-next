@@ -84,7 +84,6 @@ fn shared_pipeline_captures_rejection_without_awards_and_skips_replay_and_edit()
     let Inspection::Matched(matched) = runtime.inspect(&delivery) else {
         panic!("expected match")
     };
-    // Main's replay clock and automod's capture-only seam share one dispatch.
     pipeline.handle_at_with_message_disposition(&event, "2026-09-30T00:00:01.000Z", matched.funnel);
     let guild = msg.guild_id.unwrap().get();
     let author = msg.author.id.get();
@@ -92,10 +91,8 @@ fn shared_pipeline_captures_rejection_without_awards_and_skips_replay_and_edit()
     assert_eq!(xp.0.load(Ordering::SeqCst), 0);
     assert!(store.rows().is_empty());
     assert!(store.activity(guild, author).is_none());
-    // InFlight/Replayed claims are cache-only; do not inspect or dispatch twice.
     pipeline.handle_with_message_disposition(&event, FunnelDisposition::None);
     assert_eq!(facts.0.load(Ordering::SeqCst), 1);
-    // A different, clean create follows the ordinary funnel exactly once.
     msg.id = Id::new(msg.id.get() + 1);
     msg.content = "clean".into();
     let event = Event::MessageCreate(Box::new(MessageCreate {
@@ -112,7 +109,6 @@ fn shared_pipeline_captures_rejection_without_awards_and_skips_replay_and_edit()
     assert_eq!(store.rows().len(), 1);
     assert!(store.activity(guild, author).is_some());
     pipeline.handle_with_message_disposition(&event, FunnelDisposition::None);
-    // Even an incorrectly supplied Accept on an edit cannot enter on_message.
     pipeline.handle_with_message_disposition(
         &Event::MessageUpdate(Box::new(MessageUpdate(msg))),
         FunnelDisposition::Accept,
@@ -293,9 +289,6 @@ fn role_enrichment_must_not_replace_blocked_create_with_edited_content() {
 #[test]
 fn raw_partial_edit_reaches_fetch_and_enrichment_without_full_decode() {
     use two_bot_discord::automod::{partial_edit_delivery, PartialEdit};
-    // Minimal Discord MESSAGE_UPDATE: IDs + changed content, no author,
-    // attachments or timestamps. Full-message decoding fails before any
-    // enrichment seam could run.
     let payload = serde_json::json!({
         "op": 0, "s": 1, "t": "MESSAGE_UPDATE", "d": {
             "id": "333333333333333333", "channel_id": "222222222222222222",
@@ -320,10 +313,8 @@ fn raw_partial_edit_reaches_fetch_and_enrichment_without_full_decode() {
         runtime().inspect(&delivery),
         Inspection::FetchMessage { .. }
     ));
-    // Missing IDs reject the dispatch instead of defaulting to empty strings.
     assert!(PartialEdit::from_dispatch(&serde_json::json!({"channel_id": "1"})).is_none());
     assert!(PartialEdit::from_dispatch(&serde_json::json!({"id": "1"})).is_none());
-    // Authoritative enrichment completes the same delivery like any fetch.
     let mut msg = message();
     msg.content = "blocked".into();
     let complete = with_fetched_message(&delivery, &msg, &["555555555555555555".into()]).unwrap();

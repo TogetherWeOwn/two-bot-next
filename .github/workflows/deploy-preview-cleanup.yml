@@ -1,15 +1,5 @@
 name: Clean up preview
 
-# Returns staging to main when `preview` is removed or the PR closes, and on
-# dispatch restores it whenever no labeled PR is open, which also retries the
-# closed labeled PRs. A label stays on a PR only while its teardown is
-# outstanding, so the retry lists exactly the failures. Restoring means
-# deploying main, taking staging over for it and ending the preview's use
-# window, so staging idles and the staging observers read it as idle.
-#
-# This runs under pull_request_target, so the workflow and the code it deploys
-# come from the default branch. No PR code runs here, which is why a PR cannot
-# edit its own teardown to reach secrets.
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] the workflow and the code it deploys come from main; no PR code runs, and the job only restores staging
     types: [unlabeled, closed]
@@ -46,8 +36,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      # Another labeled preview still owns staging; restoring main would pull it
-      # out from under that PR. Its own cleanup restores staging later.
       - name: Look for another open preview
         id: others
         env:
@@ -100,9 +88,6 @@ jobs:
           quiet: true
           command: deployments status --json
 
-      # Without this the restored Worker owns nothing and the last preview's
-      # use window outlives it, so the five-minute staging observers fail
-      # until that window expires. Staging ends up owned by main and idle.
       - name: Take over staging and end the preview's use window
         if: steps.others.outputs.others == ''
         working-directory: wrangler
@@ -126,15 +111,11 @@ jobs:
           OWNERSHIP_EXPECTED_DEPLOYMENT="$version" node scripts/ownership-control.mjs deployment-takeover
           node scripts/staging-use-pipeline.mjs retire
 
-      # Only reached after a successful restore. A failed one keeps the label,
-      # so a dispatch of this workflow picks the PR up again.
       - name: Clear the teardown marker
         if: github.event.action == 'closed'
         run: gh pr edit "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --remove-label preview
 
-      # An unlabeled event has already removed the label, so a failed teardown
-      # must put it back or no retry will ever see it. Labels added with
-      # GITHUB_TOKEN do not start new runs, so this does not redeploy.
+      # Labels added with GITHUB_TOKEN do not start new runs, so this does not redeploy.
       - name: Restore the teardown marker after a failed restore
         if: failure() && github.event.action == 'unlabeled'
         run: gh pr edit "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --add-label preview
@@ -155,8 +136,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      # The issues endpoint is paginated by gh, so there is no listing cap. Pull
-      # requests appear there with a `pull_request` key.
+      # The issues endpoint also lists pull requests, marked by a `pull_request` key.
       - name: List closed PRs labeled preview and open ones
         id: list
         run: |
@@ -212,9 +192,6 @@ jobs:
           quiet: true
           command: deployments status --json
 
-      # Without this the restored Worker owns nothing and the last preview's
-      # use window outlives it, so the five-minute staging observers fail
-      # until that window expires. Staging ends up owned by main and idle.
       - name: Take over staging and end the preview's use window
         if: steps.list.outputs.open == ''
         working-directory: wrangler

@@ -4,7 +4,7 @@
 //! only: no database, clock or Discord. `Queue` is a test model of the store's
 //! SQL predicates (`enabled AND next_run_at <= now ORDER BY next_run_at, id`
 //! over TEXT ISO timestamps); every timestamp it compares comes from
-//! `format_iso_ms`. See docs/schedule-queue-order.md.
+//! `format_iso_ms`.
 
 use two_bot_core::scheduled::{
     advance_next_run_iso, advance_next_run_ms, clamp_retry_delay_ms, format_iso_ms, lease_until_ms,
@@ -138,20 +138,16 @@ fn ok(_: &str) -> Post {
     Post::Ok
 }
 
-// ---- (1) /schedule-list orders by next_run_at ascending ----
-
 #[test]
 fn schedule_list_rows_order_by_next_run_at_ascending() {
-    // Inserted out of order, ids deliberately unrelated to time order, and
-    // instants straddling millisecond carries and day/month/year rollovers.
     let instants = [
         ("e", T0 + HOUR_MS),
         ("a", T0 + 1_000),
-        ("d", T0 - 1),            // 2025-12-31T23:59:59.999Z
-        ("b", T0 + 999),          // carry into the next second sorts after
-        ("f", T0 + 59_999),       // ...and before the next minute
-        ("c", 1_709_164_800_000), // 2024-02-29T00:00:00.000Z
-        ("g", 4_102_444_800_000), // 2100-01-01T00:00:00.000Z
+        ("d", T0 - 1),
+        ("b", T0 + 999),
+        ("f", T0 + 59_999),
+        ("c", 1_709_164_800_000),
+        ("g", 4_102_444_800_000),
         ("h", T0),
     ];
     let mut queue = Queue::default();
@@ -199,8 +195,6 @@ fn schedule_list_rows_order_by_next_run_at_ascending() {
 #[test]
 fn tick_claims_earliest_due_first_ties_by_id_and_caps_at_batch_limit() {
     let mut queue = Queue::default();
-    // Twelve due rows: two share an instant (tie broken by id), inserted in
-    // reverse; one future row stays untouched.
     for n in (0..12u64).rev() {
         queue.put(&format!("r{n:02}"), T0 - 12_000 + n * 1_000, None);
     }
@@ -218,15 +212,12 @@ fn tick_claims_earliest_due_first_ties_by_id_and_caps_at_batch_limit() {
     assert!(queue.tick(T0 + 2 * SCHEDULER_TICK_MS, ok).is_empty());
 }
 
-// ---- (2) advance_next_run_ms: from run time, no catch-up burst ----
-
 #[test]
 fn recurring_row_advances_from_run_time_without_catch_up_burst() {
     let interval_seconds = 3_600;
     let mut queue = Queue::default();
     queue.put("hourly", T0, Some(interval_seconds));
 
-    // Down for five intervals and change; the row is five occurrences behind.
     let resume = T0 + 5 * HOUR_MS + 7 * 60_000;
     let mut posts = Vec::new();
     let mut now = resume;
@@ -262,8 +253,6 @@ fn one_shot_disables_after_its_run() {
     assert!(queue.tick(T0 + 365 * 24 * HOUR_MS, ok).is_empty());
 }
 
-// ---- (3) lease_until_ms parks claimed rows past the horizon ----
-
 #[test]
 fn claimed_row_is_parked_past_the_horizon_so_a_restart_sees_it_not_due() {
     let horizon = lease_until_ms(T0) - T0;
@@ -278,15 +267,12 @@ fn claimed_row_is_parked_past_the_horizon_so_a_restart_sees_it_not_due() {
     queue.put("crashed", T0 - 2, Some(3_600));
     queue.put("other", T0 - 1, Some(3_600));
 
-    // Process A claims, then dies before recording the run.
     assert_eq!(queue.claim(T0).as_deref(), Some("crashed"));
     assert_eq!(
         queue.row("crashed").next_run_at,
         format_iso_ms(T0 + CLAIM_LEASE_MS)
     );
 
-    // Restarted process B: every tick inside the lease skips the parked row
-    // but still drains the rest of the queue.
     let mut b_posts = Vec::new();
     let mut now = T0 + SCHEDULER_TICK_MS;
     while now < T0 + CLAIM_LEASE_MS {
@@ -297,14 +283,11 @@ fn claimed_row_is_parked_past_the_horizon_so_a_restart_sees_it_not_due() {
     assert_eq!(b_posts, ["other"]);
     assert!(!queue.is_due("crashed", T0 + CLAIM_LEASE_MS - 1));
 
-    // Lease expiry is the recovery path: the row is reclaimed exactly once.
     assert_eq!(queue.tick(T0 + CLAIM_LEASE_MS, ok), ["crashed"]);
     assert!(queue
         .tick(T0 + CLAIM_LEASE_MS + SCHEDULER_TICK_MS, ok)
         .is_empty());
 }
-
-// ---- (4) retries are bounded and never wedge the queue ----
 
 #[test]
 fn permanent_failure_advances_or_disables_like_a_run() {
@@ -328,8 +311,6 @@ fn permanent_failure_advances_or_disables_like_a_run() {
     );
     assert!(queue.tick(T0 + SCHEDULER_TICK_MS, ok).is_empty());
 }
-
-// ---- (5) resolve_scheduled_id refuses missing and ambiguous ids ----
 
 #[test]
 fn prefix_resolution_refuses_missing_and_ambiguous_ids() {
@@ -356,7 +337,6 @@ fn prefix_resolution_refuses_missing_and_ambiguous_ids() {
         IdResolution::Missing,
         "longer than any id"
     );
-    // LIKE metacharacters are literal (the store uses `starts_with`).
     assert_eq!(resolve("a1b2%"), IdResolution::Missing);
     assert_eq!(resolve("a1b2_3d4"), IdResolution::Missing);
     assert_eq!(
@@ -382,7 +362,6 @@ fn prefix_resolution_refuses_missing_and_ambiguous_ids() {
         "an overlong prefix is refused"
     );
 
-    // Both refusals share one reply naming the input and the way out.
     for refused in ["zz", "a1b2"] {
         let reply = no_unique_match_text(refused);
         assert!(reply.contains(&format!("`{refused}`")), "{reply}");

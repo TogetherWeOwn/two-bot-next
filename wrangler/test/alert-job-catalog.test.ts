@@ -1,16 +1,3 @@
-/** Job-catalog drift guard (TOG-12376). `evaluateMetrics` covers jobs without
- * an entry in `JOB_INTERVAL_SECONDS`, outside `TICKER_STALE_JOBS`, and outside
- * `UNKNOWN_STALE_EXCLUDED` through the fail-closed `job_unknown_stale` ticket
- * (a coarse 2-hour fallback, never a precise cadence), so every label in the
- * Rust `JOBS` allowlist (`crates/core/src/metrics.rs`) must still have a
- * cadence equal to its registered Rust `*_INTERVAL_MS / 1000`, ticker_stale
- * coverage with a reason, or an explicit, reasoned unknown-stale entry, and
- * `docs/metrics.md` must list every label. Only a cadence, ticker coverage,
- * or event-driven exclusion in `src/alert-rules.ts` retires the coarse
- * fallback; a reasoned unknown-stale note alone does not. Unlisted future
- * labels ticket rather than staying silent in the meantime.
- * Reads the Rust sources as text; never compiles or runs anything.
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
@@ -31,13 +18,6 @@ const eventSocialRs = read("crates/bot/src/event_social.rs");
 const giveawayRuntimeRs = read("crates/bot/src/giveaway_runtime.rs");
 const metricsMd = read("docs/metrics.md");
 
-/** Labels with no fixed Worker cadence. `invite_snapshot`, `other`,
- * `audit_retry`, `feeds`, `self_role_recovery`, `member_unban_sweep` and
- * `automod_expiry` are covered by the fail-closed `job_unknown_stale`
- * ticket (`UNKNOWN_JOB_STALE_SECONDS`) instead of `job_stale`/`ticker_stale`;
- * `session_checkpoint` is event-driven and excluded from the fallback via
- * `UNKNOWN_STALE_EXCLUDED` (still listed here with its reason so the catalog
- * stays explicit). */
 const UNKNOWN_STALE_JOBS = new Map<string, string>([
   ["invite_snapshot", "no periodic caller; stays zero until a real caller records a completion"],
   ["session_checkpoint", "event-driven: one success per durable gateway commit, not a scheduled tick"],
@@ -53,7 +33,6 @@ const UNKNOWN_STALE_JOBS = new Map<string, string>([
   ["giveaway_draw", "covered by job_unknown_stale: 15 s due-scan draw, parked when the automations gate is off; registered in giveaway_runtime.rs; formerly folded into other"],
   ["audit_retry", "covered by job_unknown_stale, not ticker_stale: 30 s supervisor sweep with parked/halt reporting in audit_runtime.rs (parked when unconfigured, halted sweeps still record success); a wedged sweep that keeps failing surfaces via job_consecutive_failures, and only a truly wedged sweep tickets here; not registered through the website/community schedulers this catalog parses"],
 ]);
-/** 15 s tickers covered by `ticker_stale` (TICKER_STALE_SECONDS window), not `job_stale`. */
 const TICKER_COVERED = new Map<string, string>([
   ["scheduled_messages", "15 s ticker registered in scheduled_jobs.rs; covered by ticker_stale, not the website/community schedulers this catalog parses"],
   ["settings", "DB-only 15 s version poll registered in settings_jobs.rs, parked without DATABASE_URL; covered by ticker_stale, not the website/community schedulers this catalog parses"],
@@ -65,7 +44,6 @@ function parseJobs(source: string): string[] {
   return [...block[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
 }
 
-/** `pub const NAME: u64 = <integer product>;` across crates/core/src/*.rs. */
 function coreIntervalsMs(): Map<string, number> {
   const out = new Map<string, number>();
   const dir = "crates/core/src/";
@@ -80,7 +58,6 @@ function coreIntervalsMs(): Map<string, number> {
   return out;
 }
 
-/** `Kind::X => CONST` arms of a registration file's `fn cadence`. */
 function cadenceArms(source: string, file: string): Map<string, string> {
   const body = /\nfn cadence\(kind: Kind\) -> Duration \{([\s\S]*?)\n\}/.exec(source);
   assert.ok(body, `${file}: fn cadence not found`);
@@ -89,12 +66,10 @@ function cadenceArms(source: string, file: string): Map<string, string> {
   return arms;
 }
 
-/** Registered scheduled-job name -> its Rust cadence in seconds. */
 function rustCadenceSeconds(): Map<string, number> {
   const intervals = coreIntervalsMs();
   const pairs: [string, string, Map<string, string>][] = [];
 
-  // website_jobs.rs: `NAMES` zipped with the schedule returned at startup.
   const names = /pub const NAMES: \[&str; \d+\] = \[([^\]]*)\];/.exec(websiteJobsRs);
   const schedule = /\nfn website_tick_schedules\([\s\S]*?\n\}/.exec(websiteJobsRs);
   assert.ok(names && schedule && /\.zip\(website_tick_schedules\(/.test(websiteJobsRs),
@@ -105,7 +80,6 @@ function rustCadenceSeconds(): Map<string, number> {
   const webArms = cadenceArms(websiteJobsRs, "website_jobs.rs");
   webNames.forEach((name, i) => pairs.push([name, webKinds[i]!, webArms]));
 
-  // community_jobs.rs: `("presence_probe", Kind::PresenceProbe, gate)` tuples.
   const communityArms = cadenceArms(communityJobsRs, "community_jobs.rs");
   const tuples = [...communityJobsRs.matchAll(/\(\s*"([a-z_]+)",\s*Kind::(\w+),/g)];
   assert.ok(tuples.length > 0, "community_jobs.rs: registration tuples not found");
@@ -121,7 +95,6 @@ function rustCadenceSeconds(): Map<string, number> {
     assert.ok(!out.has(name), `${name} registered twice`);
     out.set(name, ms / 1000);
   }
-  // LFG uses a fixed supervised cadence rather than a Kind/_INTERVAL_MS table.
   const lfgCadence = /const CADENCE: Duration = Duration::from_secs\((\d+)\);/.exec(lfgJobsRs);
   assert.ok(lfgCadence, "lfg_jobs.rs: fixed CADENCE not found");
   assert.match(lfgJobsRs, /Job\s*\{\s*name:\s*NAME,\s*cadence:\s*CADENCE,/);
@@ -130,10 +103,6 @@ function rustCadenceSeconds(): Map<string, number> {
   return out;
 }
 
-/** Direct Job producers outside the website/community cadence catalogs.
- * Understands `name: "literal"`, `name: SOME_CONST` and the one
- * `name: NAMES[0]` indirection used by `member_runtime.rs`
- * (`NAMES = [SWEEP_JOB_NAME]`). */
 function directJobNames(source: string, file: string): string[] {
   const constants = new Map([...source.matchAll(/\bconst ([A-Z_]+): &str = "([^"]+)";/g)]
     .map((m) => [m[1]!, m[2]!]));
@@ -174,7 +143,6 @@ interface Catalog {
   exempt: ReadonlyMap<string, string>;
 }
 
-/** Every mismatch between the Rust allowlist/cadences and the Worker tables. */
 function catalogGaps({ jobs, registered, rust, worker, ticker, exempt }: Catalog): string[] {
   const gaps: string[] = [];
   const cadence = new Map(Object.entries(worker));
@@ -226,8 +194,6 @@ test("parses the full Rust job allowlist and every registered cadence", () => {
     "settings", "presence_probe", "community_scorecard", "inactivity", "audit_retry", "scheduled_messages",
     "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat", "retention", "event_social", "giveaway_countdown", "giveaway_draw", "other",
   ]);
-  // Rust *_INTERVAL_MS / 1000: community_snapshots.rs:45,47, scheduled_events.rs:26,
-  // presence.rs:36, community.rs:61, inactivity.rs:27.
   assert.deepEqual(Object.fromEntries(RUST), {
     counter: 60, rank: 600, scheduled_events: 600,
     presence_probe: 3600, community_scorecard: 60, inactivity: 3600,

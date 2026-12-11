@@ -127,21 +127,6 @@ async fn dispatch_on_dead_pool(interaction: &Interaction) -> String {
     reply
 }
 
-// ---------------------------------------------------------------------------
-// RED: `/feed-inspect` malformed shapes refuse before any store read
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// RED: `/feed-list` malformed shapes refuse before any store read
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Healthy controls (pass before and after): valid shapes still reach the
-// store, and value-invalid shapes keep their existing pre-store refusals.
-// On the dead pool, "reaches the store" is exactly the fixed failure text,
-// which also pins the storage-unavailable distinction for valid reads.
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn feed_read_strict_valid_shapes_still_reach_the_store() {
     let cases: Vec<(&str, Interaction)> = vec![
@@ -171,11 +156,6 @@ async fn feed_read_strict_valid_shapes_still_reach_the_store() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// DB layer: zero mutation / zero audit on refusals, and unchanged valid
-// reads (including a disabled/paused relay) against saved relays.
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
@@ -236,7 +216,6 @@ async fn feed_read_strict_malformed_invocations_leave_saved_relays_and_audit_unt
         runtime.on_interaction(interaction).await;
     }
 
-    // `patch_contents` pins mention safety on every completion.
     let contents = patch_contents(&mock);
     assert_eq!(contents.len(), malformed.len(), "one completion each");
     for (content, (option_name, command, expected)) in contents.iter().zip(&expected) {
@@ -275,8 +254,6 @@ async fn feed_read_strict_valid_reads_of_saved_relays_are_unchanged() {
     let rows_before = db.feed_rows().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
 
-    // Disabled/paused relays stay inspectable; absent and foreign-guild
-    // ids keep sharing the one non-oracle refusal.
     runtime
         .on_interaction(&inspect(vec![string_id("feed-paused")]))
         .await;
@@ -286,8 +263,6 @@ async fn feed_read_strict_valid_reads_of_saved_relays_are_unchanged() {
     runtime
         .on_interaction(&inspect(vec![string_id("feed-missing")]))
         .await;
-    // Absent page and explicit page 1 render the same first page; an
-    // out-of-range page keeps its navigation refusal.
     runtime.on_interaction(&list(Vec::new())).await;
     runtime
         .on_interaction(&list(vec![option("page", CommandOptionValue::Integer(1))]))

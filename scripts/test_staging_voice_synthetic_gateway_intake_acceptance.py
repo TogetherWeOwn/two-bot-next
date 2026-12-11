@@ -1,46 +1,3 @@
-"""Protected acceptance tests: voice-synthetic gateway intake caps and FAIL verdicts.
-
-Offline only. A fake socket feeds crafted gateway frame bytes to the real
-``WebSocket.recv`` reader, and a scripted fake gateway drives the real
-``Session`` hello parse, ``pump`` dispatch handling and ``main`` verdict
-rendering. No network, no tokens (the token below is a fake).
-
-Contract pinned for the Builder (D1 of the roadmap):
-
-- Gateway frame payloads and reassembled messages are each capped at
-  ``synth.MAX_BODY_BYTES`` (64 KiB), extending the REST ``BodyTooLarge``
-  precedent to the gateway path. An exact-cap frame/message passes; cap+1
-  refuses. The length declared on the wire is validated before the payload
-  is read, so a huge declared length refuses without an unbounded read.
-- Over-cap input, malformed hellos and malformed dispatches raise with a
-  fixed no-echo message (never a traceback-flavored ``KeyError``/``TypeError``
-  detail, never echoing wire bytes):
-
-  - ``FRAME_MSG``: a single frame payload over the cap.
-  - ``MESSAGE_MSG``: continuation accumulation over the cap.
-  - ``HELLO_MSG``: missing/non-object ``d``, missing/non-numeric
-    ``heartbeat_interval``, or close-before-hello.
-  - ``DISPATCH_MSG``: dispatch missing ``t``/``d``, or READY without
-    ``user.id``.
-
-- Only ``str(exc)`` is pinned: the exception type name is the Builder's
-  choice. Run-level FAIL details must contain the fixed message.
-- Valid hellos, valid dispatches and exact-cap inputs behave byte-identically
-  (controls); close frames still return None.
-
-Protected file: the Builder builds on this branch head and never edits this
-file. Test corrections go back to the author.
-
-Builder notes (not test assertions):
-
-- ``scripts/test_staging_voice_synthetic.py::WebSocketFrameTest`` feeds a
-  ~70 KiB fragmented message, which is over the new message cap. Shrink that
-  fixture under ``MAX_BODY_BYTES`` in the sibling file (fragmentation and
-  ping coverage stay); this file is not the place.
-- Wire this file into CI with one voice-gated line mirroring the existing
-  ``test_staging_voice_synthetic.py`` invocation in ``check.yml``.
-"""
-
 import contextlib
 import io
 import json
@@ -63,12 +20,9 @@ HELLO_MSG = "gateway hello was malformed"
 DISPATCH_MSG = "gateway dispatch was malformed"
 
 SENTINEL = "SENTINEL_WIRE_BYTES_must_not_echo"
-# Fake token, never sent (the gateway is stubbed). Lowercase fixed messages
-# stay intact under main()'s token scrub because this has no lowercase overlap.
 FAKE_TOKEN = "TOK"
 
 def frame(opcode, payload, fin=True):
-    """One server-to-client (unmasked) WebSocket frame."""
     head = bytes([(0x80 if fin else 0) | opcode])
     n = len(payload)
     if n < 126:
@@ -80,14 +34,11 @@ def frame(opcode, payload, fin=True):
     return head + payload
 
 def padded_json(obj, size):
-    """The object as JSON bytes padded with trailing whitespace to ``size``."""
     raw = json.dumps(obj).encode()
     assert len(raw) <= size, "fixture must fit the target size"
     return raw + b" " * (size - len(raw))
 
 class FakeSocket:
-    """Deterministic socket: scripted bytes, EOF when exhausted, reads logged."""
-
     def __init__(self, data):
         self._buf = bytearray(data)
         self.requested = []
@@ -111,8 +62,6 @@ class FakeSocket:
         self.closed = True
 
 class FakeGateway:
-    """Scripted ``WebSocket`` stand-in returning parsed messages."""
-
     def __init__(self, script):
         self._script = list(script)
         self.sent = []
@@ -130,14 +79,12 @@ class FakeGateway:
         self.closed = True
 
 def reader(data):
-    """The real ``WebSocket.recv`` reader over fake socket bytes."""
     ws = synth.WebSocket.__new__(synth.WebSocket)
     sock = FakeSocket(data)
     ws.sock, ws.lock = sock, threading.Lock()
     return ws, sock
 
 def pump_session(script):
-    """The real ``Session.pump`` over a scripted fake gateway."""
     session = synth.Session.__new__(synth.Session)
     session.ws = FakeGateway(script)
     session.seq, session.events, session.me = None, [], None
@@ -161,7 +108,6 @@ class GatewayCapTest(unittest.TestCase):
 
 class GatewayHelloTest(unittest.TestCase):
     def hello_fails(self, hello):
-        """Drive the real Session hello parse; return the raised message."""
         gateway = FakeGateway([hello])
         with mock.patch.object(synth, "WebSocket", return_value=gateway):
             try:

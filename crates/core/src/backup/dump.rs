@@ -130,7 +130,6 @@ async fn count_of(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     table: &str,
 ) -> Result<i64, DbDumpError> {
-    // Table name is gated by is_dump_table at every call site.
     let row: (i64,) = sqlx::query_as(audited(format!("SELECT COUNT(*) FROM {table}")))
         .fetch_one(&mut **tx)
         .await?;
@@ -206,7 +205,6 @@ async fn sequence_state(
     .bind(sequence)
     .fetch_one(&mut **tx)
     .await?;
-    // `quoted` is the catalog's own quote_ident spelling.
     let (last_value, is_called): (i64, bool) = sqlx::query_as(audited(format!(
         "SELECT last_value, is_called FROM {quoted}"
     )))
@@ -240,9 +238,6 @@ async fn restart_sequence(
     mark: Option<&SequenceMark>,
 ) -> Result<(), DbDumpError> {
     let state = sequence_state(tx, sequence).await?;
-    // The first source names the allocator in refusals and supplies the
-    // archive mark; later sources only widen the restored edge (0113 draws
-    // retry tickets from the ban-ownership sequence without owning a column).
     let (table, column) = sources[0];
     let exhausted =
         || DbDumpError::Refused(format!("{table}.{column}: restored sequence exhausted"));
@@ -367,8 +362,6 @@ pub async fn dump(pool: &PgPool, out_path: &Path) -> Result<DumpManifest, DbDump
         Vec::new()
     };
 
-    // Rows alone cannot show values handed out and then deleted; the marks
-    // let restore resume past them (the cutover allocator gate).
     let mut sequence_marks = Vec::new();
     for table in &tables {
         for (column, sequence) in table_sequences(&mut tx, &table.name).await? {
@@ -409,11 +402,6 @@ pub async fn dump(pool: &PgPool, out_path: &Path) -> Result<DumpManifest, DbDump
             .collect();
         let select_list = quoted.join(", ");
         let order = order_for(&table.columns);
-        // Stream row-by-row: each row passes through the bounded writer
-        // (8 MiB decoded-line cap, cumulative budgets) BEFORE the next row
-        // is materialised. An early oversized row refuses before later rows
-        // are read; a row-count ceiling never sizes this SELECT. Table/column
-        // names are gated; no values are interpolated here.
         let mut stream = sqlx::query(audited(format!(
             "SELECT {select_list} FROM {} ORDER BY {order}",
             table.name
@@ -436,8 +424,6 @@ pub async fn dump(pool: &PgPool, out_path: &Path) -> Result<DumpManifest, DbDump
     tx.commit().await?;
 
     writer.write_line(&serde_json::json!({"kind": "end", "rows": rows}))?;
-    // Only a finished, synced archive accepted by restore's reader becomes a
-    // final backup. Errors return before CLI retention or upload can run.
     writer.publish()?;
     Ok(manifest)
 }
@@ -539,8 +525,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             target_tables.push(*name);
         }
     }
-    // Historical targets need not have the excluded tables. When present,
-    // include them in both the lock and truncate sets, not the replay set.
     let mut cleared_tables = target_tables.clone();
     for &name in CLEARED_EXCLUDED_TABLES {
         // Catalog existence is independent of column visibility: a permission
@@ -555,12 +539,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             cleared_tables.push(name);
         }
     }
-    // Lock before changing guards. Only two named application triggers are
-    // suspended, never FK/check constraints or session_replication_role. ALTER
-    // TABLE is transactional: error/cancellation rolls back data AND guards.
-    // trg_guild_settings_version stays enabled: it allocates fresh CAS tokens.
-    // https://www.postgresql.org/docs/16/sql-altertable.html
-    // Take locks in the same order as erasure transactions.
     cleared_tables.sort_unstable();
     sqlx::query(audited(format!(
         "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
@@ -568,11 +546,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     )))
     .execute(&mut *tx)
     .await?;
-    // Moderation history fence: overwriting destination evidence could forget
-    // a post-backup PUT/DELETE or a newer permanent ban. Refuse while the
-    // lock is held so no concurrent writer slips evidence in after the check.
-    // Tables absent from the target (fresh migrated targets, legacy schemas)
-    // are skipped via to_regclass; never CASCADE through unrelated history.
     let has_history: bool = sqlx::query_scalar(
         "SELECT (to_regclass('moderation_member_bans') IS NOT NULL AND EXISTS (SELECT 1 FROM moderation_member_bans))
              OR (to_regclass('moderation_scheduled_unbans') IS NOT NULL AND EXISTS (SELECT 1 FROM moderation_scheduled_unbans))
@@ -643,7 +616,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     // A single explicit truncate covers all FK dependencies, without CASCADE
     // touching foreign/website tables. No RESTART IDENTITY: that would discard
     // the target's own high-water mark, which the restarts below preserve.
-    // Keep destination erasures. Count only newly inserted archive keys.
     let mut erasure_fence_counts = BTreeMap::new();
     for &(table, _) in ERASURE_FENCES {
         erasure_fence_counts.insert(table, count_of(&mut tx, table).await? as u64);
@@ -657,7 +629,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             .execute(&mut *tx)
             .await?;
     }
-    // Cooldowns are intentionally not archived; discard stale target throttles.
     if !columns_of(&mut tx, "xp_cooldowns").await?.is_empty() {
         sqlx::query("TRUNCATE xp_cooldowns")
             .execute(&mut *tx)
@@ -666,9 +637,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     if manifest.sequence_marks.is_empty() {
         tracing::warn!(version = manifest.version, "archive carries no sequence marks; allocators resume past the restored rows and the target's own position only");
     }
-    // Destination-owned columns (CAS tokens) are allocated by the inserts
-    // below. Move their allocator past the archive's mark first, so no restored
-    // row receives a token a client of the source may still hold.
     for &table in &target_tables {
         for (column, sequence) in table_sequences(&mut tx, table).await? {
             if is_destination_owned(table, &column) {
@@ -684,14 +652,10 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         }
     }
 
-    // Never trust manifest order: a legacy or reordered file can put children
-    // before parents. The same allowlist controls dump and restore FK order.
     for name in DUMP_TABLES {
         let Some(table) = manifest.tables.iter().find(|t| t.name == *name) else {
             continue;
         };
-        // Re-checked at the point of interpolation, not just at parse time:
-        // this is the line that builds SQL from file-supplied text.
         if !is_dump_table(&table.name) {
             return Err(DbDumpError::Refused(format!(
                 "manifest table {:?} is not a dump table",
@@ -709,10 +673,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             .iter()
             .map(|(c, t)| (c.as_str(), t.as_str()))
             .collect();
-        // Dumps written by legacy two-bot carry no column types; the
-        // target's own type is the safe fallback (text parses everywhere).
-        // Destination-owned columns are allocated by the target, so an archived
-        // value is skipped rather than restored or reported as dropped.
         let kept: Vec<(&String, &str)> = table
             .columns
             .iter()
@@ -756,7 +716,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             .join(", ");
         let batch = batch_size_for(kept.len());
         for page in rows.chunks(batch) {
-            // One multi-row INSERT per page: VALUES ($1::t1, $2::t2), ...
             // Identity GENERATED ALWAYS columns need explicit-value restore too.
             // https://www.postgresql.org/docs/16/sql-insert.html
             let mut sql = format!(
@@ -769,8 +728,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             for row in page {
                 let mut tuple = Vec::with_capacity(kept.len());
                 for (col, _dump_type) in &kept {
-                    // Cast to the TARGET's type: the target schema wins over
-                    // whatever the dump was taken from.
                     let target_type = target_types.get(col.as_str()).copied().unwrap_or("text");
                     tuple.push(format!("${index}::{target_type}"));
                     index += 1;
@@ -813,10 +770,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         }
     }
 
-    // Even a matching accepted snapshot intent cannot prove current remote
-    // ownership: a permanent ban may have superseded it after the backup.
-    // Quarantine ALL executable imports; preserve states in the original file,
-    // ownership evidence, and the independent fence of imported running DELETEs.
     sqlx::query(
         "UPDATE moderation_scheduled_unbans SET dispatch_uncertain = TRUE
          WHERE state = 'running'
@@ -832,12 +785,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     .await?
     .rows_affected();
 
-    // Pre-0142 archives carry no delivery_uncertain column: their restored
-    // pending rows would land at DEFAULT FALSE and replay past the fence.
-    // Re-fence exactly like the 0142 backfill when the archive never
-    // recorded the column. Archives that recorded it restore faithfully
-    // (the drill asserts the exact roundtrip); targets without the column
-    // predate the fence and take no update.
     let archive_fenced = manifest
         .tables
         .iter()
@@ -982,8 +929,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         )
         && count_of(&mut tx, "voice_guild_settings").await? > 0
     {
-        // Guilds the merge actually tightens: no enforced row yet, a switch
-        // about to turn off, or a role about to land where none is enforced.
         let (tightened,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM voice_guild_settings s \
               LEFT JOIN voice_access_controls a ON a.guild_id = s.guild_id \
@@ -1025,8 +970,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
 
     let mut initialized_tables = BTreeMap::new();
     if let Some(version) = installed_contract {
-        // Let replay validate the whole archived row first. Restore only the
-        // destination's version, leaving guild_id from replay (or NULL).
         if !manifest
             .tables
             .iter()
@@ -1043,9 +986,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         .await?;
     }
 
-    // v3 predates the required singleton. Clearing stale target data is not
-    // enough: settings writes would subsequently fail without this baseline.
-    // Never synthesize application settings/history or replace an archived row.
     if missing.contains(&"guild_settings_revision") {
         let columns = columns_of(&mut tx, "guild_settings_revision").await?;
         if columns.iter().any(|(name, _)| name == "singleton")
@@ -1077,12 +1017,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         .await?;
     }
 
-    // Every other allocator (owned serial/identity, including columns not
-    // named `id`, and the standalone table_sequences allocators) resumes past
-    // the restored rows, the archive's mark and the target's own position.
-    // 0113 draws retry queue tickets from the ban-ownership generation
-    // sequence without owning a column: resume past restored tickets too, or
-    // the next PUT or retry reuses a restored queue position.
     let has_retry_generation = columns_of(&mut tx, "moderation_scheduled_unbans")
         .await?
         .iter()
@@ -1159,9 +1093,6 @@ fn legacy_voice_command_roles(
             ))
         })
     }
-    // The legacy tables' CHECKs are not the only line of defence: the ids land
-    // in `command_roles`, whose own CHECK only wants a JSON object, so a bad id
-    // would block the guild's gate. Same rule as `voice_config::snowflake`.
     fn snowflake<'a>(id: &'a str, table: &str, column: &str) -> Result<&'a str, DbDumpError> {
         if id.starts_with('0')
             || !id.bytes().all(|c| c.is_ascii_digit())
@@ -1231,14 +1162,11 @@ mod tests {
         let roles = [
             legacy_row(&[("guild_id", "1"), ("command", "kick")]),
             legacy_row(&[("guild_id", "1"), ("command", "limit")]),
-            // Not a voice command: the gate refuses a row holding it.
             legacy_row(&[("guild_id", "1"), ("command", "notavoicecommand")]),
             legacy_row(&[("guild_id", "3"), ("command", "private")]),
-            // Dropped command only: no guild entry at all.
             legacy_row(&[("guild_id", "9"), ("command", "retired")]),
         ];
         let members = [
-            // Numeric order: shorter id first, then bytewise.
             legacy_row(&[("guild_id", "1"), ("command", "kick"), ("role_id", "2010")]),
             legacy_row(&[("guild_id", "1"), ("command", "kick"), ("role_id", "201")]),
             legacy_row(&[("guild_id", "1"), ("command", "kick"), ("role_id", "201")]),
@@ -1248,7 +1176,6 @@ mod tests {
                 ("role_id", "7"),
             ]),
             legacy_row(&[("guild_id", "3"), ("command", "private"), ("role_id", "44")]),
-            // A member row without a command row moves nothing.
             legacy_row(&[("guild_id", "5"), ("command", "kick"), ("role_id", "8")]),
         ];
         let translated = legacy_voice_command_roles(&roles, &members).unwrap();

@@ -90,7 +90,6 @@ export function hasAutomodReservation(use: StagingUse | undefined): boolean {
   return use?.purpose === AUTOMOD_STAGING_PURPOSE && use.phase !== "released";
 }
 
-/** All calls, including native scheduling and teardown, stay in the DO gate. */
 export class StagingLifecycle {
   private readonly storage: DurableObjectStorage;
 
@@ -119,8 +118,6 @@ export class StagingLifecycle {
     return use;
   }
 
-  /** Read the issued record under the ownership gate, including after expiry
-   * while recovery still holds the lease. Preparation and retirement are not issuance. */
   async readIssuedAutomodLease(scope: Readonly<Pick<StagingWindow, "runId" | "runAttempt">>, identity: StagingIdentity) {
     await this.sync();
     const use = await this.read();
@@ -128,22 +125,17 @@ export class StagingLifecycle {
       && use.runId === scope.runId && use.runAttempt === scope.runAttempt) return Object.freeze(use);
   }
 
-  /** Retain the original issued tuple for recovery after release or expiry.
-   * Ownership remains fenced to the same deployment, build and epoch. */
   async automodBinding(expected: Readonly<StagingUse>, identity: StagingIdentity, now: number) {
     const use = await this.requireAutomodLease(expected, identity);
     return { lease: Object.freeze({ ...use, phase: "active" as const }), active: activeFor(use, identity, now) };
   }
 
-  /** The protected caller checks completed cleanup under the same gate first. */
   async releaseAutomod(expected: Readonly<StagingUse>, identity: StagingIdentity): Promise<void> {
     const use = await this.requireAutomodLease(expected, identity);
     if (use.phase !== "released") await this.write({ ...use, phase: "released" });
     await this.sync();
   }
 
-  /** The Container calls this under its gate after confirming native stop.
-   * A preparing record has never issued a lease. Active journals stay held. */
   async retireExpiredAutomodPreparation(identity: StagingIdentity): Promise<StagingUse> {
     await this.sync();
     const use = await this.read();
@@ -182,16 +174,12 @@ export class StagingLifecycle {
     if (old?.purpose === AUTOMOD_STAGING_PURPOSE && old.phase !== "released"
       && (purpose !== old.purpose || old.expiresAt <= now)) throw new OwnershipRefused("staging_use_conflict");
     if (old && old.phase !== "released" && old.expiresAt > now) {
-      // A single workflow may rebind after a deployment or rollback, but may
-      // never extend its original finite window or steal another consumer's.
       if (!sameWindow(old, change)) throw new OwnershipRefused("staging_use_conflict");
       const sameBuild = old.deploymentId === identity.deploymentId && old.epoch === identity.owner.epoch
         && old.sha === identity.sha;
       if (old.purpose !== purpose || (purpose !== undefined && !sameBuild)) {
         throw new OwnershipRefused("staging_use_conflict");
       }
-      // An exact retry keeps its selection. A rebind may clear the capability
-      // for recovery but may never arm it on a different owner/build.
       if (sameBuild ? old.voiceMove !== change.voiceMove : change.voiceMove === true) {
         throw new OwnershipRefused("staging_use_conflict");
       }
@@ -214,21 +202,16 @@ export class StagingLifecycle {
     };
     const active = { ...pending, phase: "active" as const };
     const reservation = purpose === undefined ? {} : await new StagingAutomodRecovery(this.storage).reservation(active);
-    // Arm AutoMod expiry before persisting preparation so a crash cannot strand it.
-    // An active grant always has its expiry alarm. End markers prevent a
-    // delayed acquire retry from resurrecting a released workflow attempt.
     if (purpose !== undefined) await scheduleExpiry(pending.expiresAt);
     await this.write(pending, { [`${USED_PREFIX}${pending.runId}:${pending.runAttempt}`]: pending.expiresAt });
     await stop();
     if (purpose === undefined) await scheduleExpiry(pending.expiresAt);
     if (Date.now() >= pending.expiresAt) throw new OwnershipRefused("staging_expiry_invalid");
-    // The active grant and its unused evidence must become durable together.
     await this.write(active, reservation);
     if (purpose !== undefined) await this.sync();
     return active;
   }
 
-  /** Stop under the DO gate without consuming the grant needed by rollback. */
   async stop(change: StagingUseChange, identity: StagingIdentity, stop: () => Promise<void>): Promise<StagingUse> {
     const use = await this.requireTeardown(change, identity, true);
     await stop();
@@ -239,9 +222,6 @@ export class StagingLifecycle {
     const use = await this.requireTeardown(change, identity, false);
     const { voiceMove: _voiceMove, ...ended } = use;
     const released = { ...ended, phase: "released" as const };
-    // Keep the tombstone even after a confirmed stop. Repeat cleanup is safe;
-    // a release must name the window's own run, so only `retire` after a
-    // takeover can end another run's superseded window.
     await this.write(released);
     await stop();
     return released;

@@ -3,7 +3,6 @@ name: Deploy production
 # Every merge to main deploys production. This is the whole path: no staging
 # soak, no reviewer, no SHA input. It follows t3code's deploy-relay.yml.
 # A workflow_dispatch from main redeploys main; to undo a change, merge a revert.
-# Runbook: docs/production-deploy.md.
 on:
   push:
     branches:
@@ -19,9 +18,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # A pending migration is applied before the new code serves. The runner is
-  # built only when a migration changed since the live revision; the read-only
-  # plan below decides whether anything is actually pending.
   changes:
     name: Detect migrations
     if: github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main'
@@ -47,7 +43,6 @@ jobs:
         run: |
           set -euo pipefail
           live=""
-          # digest_resolve.py reports the live SHA as a step output.
           if GITHUB_OUTPUT="$RUNNER_TEMP/live.out" python3 scripts/digest_resolve.py >/dev/null 2>&1; then
             live="$(sed -n 's/^live_sha=//p' "$RUNNER_TEMP/live.out" | head -n1)"
           fi
@@ -162,9 +157,6 @@ jobs:
   deploy:
     name: Deploy production
     needs: [changes, migrate_plan, migrate_apply]
-    # A manual run from another branch would deploy that branch to production.
-    # A skipped migration job is fine; a failed one blocks the deploy (its
-    # dependents report skipped, so the plan is checked too).
     if: >-
       github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main' &&
       !cancelled() && needs.changes.result == 'success' &&
@@ -172,8 +164,6 @@ jobs:
       (needs.migrate_apply.result == 'success' || needs.migrate_apply.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # The snapshot's artifact name, set once it is uploaded. The rollback job
-    # reads it so a rerun of that job alone still finds this attempt's snapshot.
     outputs:
       snapshot: ${{ steps.snapshot_artifact.outputs.name }}
     permissions:
@@ -190,7 +180,6 @@ jobs:
       run:
         working-directory: wrangler
     steps:
-      # A rerun of an old push must not put an older commit over a newer one.
       - name: Refuse a rerun that is no longer the head of main
         if: github.run_attempt != '1'
         working-directory: .
@@ -212,7 +201,6 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-          # Deploys must not consume caches populated by untrusted PR checks.
           package-manager-cache: false
 
       - run: npm ci
@@ -232,16 +220,12 @@ jobs:
           fi
           node scripts/production-ownership-control.mjs preflight
 
-      # The deploy ID (`YYYY.MM.DD.N+sha7`) is /readyz's proof that the new
-      # container, not the old one, answered.
       - name: Compute the deploy ID
         env:
           GH_TOKEN: ${{ github.token }}
         run: | # zizmor: ignore[github-env] the script prints only DEPLOY_ID=<canonical id> (shape-enforced, no newlines)
           python3 ../scripts/deploy_id.py next --environment production --sha "$SHA" >> "$GITHUB_ENV"
 
-      # The serving Worker version and image before the change: a failed
-      # readiness check restores exactly this pair.
       - name: Snapshot the pre-deploy rollback state
         id: snapshot
         env:
@@ -251,8 +235,6 @@ jobs:
           python3 ../scripts/worker_container_rollback.py snapshot \
             --variant production --out "$RUNNER_TEMP/production-rollback-snapshot.json"
 
-      # The rollback job reads it, so a deploy job that times out mid-gate can
-      # still be rolled back by a fresh job with its own time limit.
       - name: Keep the rollback snapshot
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -283,7 +265,6 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           environment: production
-          # The message ties the Worker version to its commit in `wrangler versions list`.
           command: deploy --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ github.sha }} --var TWO_MUSIC_LYRICS_ENABLED:${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
 
       - name: Read the new active production version
@@ -297,8 +278,6 @@ jobs:
           quiet: true
           command: deployments status --json
 
-      # The new container starts fenced. Taking over at the epoch just read
-      # hands the gateway to exactly the version this run uploaded.
       - name: Take over production ownership
         env:
           AFTER: ${{ steps.after.outputs.command-output }}
@@ -324,8 +303,6 @@ jobs:
           esac
           node scripts/production-ownership-control.mjs takeover "$epoch"
 
-      # /health 200 and /readyz 200 with gateway=ready and this run's build
-      # identity, then a short stable window. A failure rolls back below.
       - name: Check /health and /readyz on the new build
         id: gate
         run: |
@@ -356,8 +333,6 @@ jobs:
           done
           echo "- /health 200, /readyz 200 with gateway ready on build $SHA" >> "$GITHUB_STEP_SUMMARY"
 
-      # The gate already decided; a GitHub outage while recording must not roll
-      # back a healthy deploy, so these two steps warn instead of failing the job.
       - name: Record the production deployment
         if: always() && steps.deploy.outcome == 'success'
         continue-on-error: true
@@ -393,9 +368,6 @@ jobs:
               target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
             });
 
-  # A failed or timed-out deploy restores the Worker version and container
-  # image read before it. The run still fails: the rollback restores service,
-  # it never certifies the build.
   rollback:
     name: Roll back production
     needs: deploy
@@ -428,8 +400,7 @@ jobs:
 
       - run: npm ci
 
-      # No artifact name means the deploy failed before the snapshot, so
-      # nothing changed. (An empty name would download every artifact.)
+      # An empty name would download every artifact.
       - name: Fetch the rollback snapshot
         id: snapshot
         if: needs.deploy.outputs.snapshot != ''
@@ -451,8 +422,6 @@ jobs:
           quiet: true
           command: deployments status --json
 
-      # A deploy that failed before it changed anything must not restart the
-      # live container with a rollback.
       - name: Decide whether the deploy changed production
         id: changed
         if: steps.snapshot.outcome == 'success'

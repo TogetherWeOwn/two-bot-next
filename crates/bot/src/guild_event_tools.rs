@@ -188,7 +188,6 @@ impl ScheduledEventMirror for HostEventMirror<'_> {
         observed_at: &str,
         event: &ScheduledEvent,
     ) -> Result<(), String> {
-        // Keep Discord's validated receipt if mirroring fails or retention has run.
         let _ = self.accepted.set(event.id.clone());
         let mut tx = host_write(self.pool, guild, self.interaction).await?;
         two_bot_core::website_store::upsert_host_event(&mut tx, observed_at, event)

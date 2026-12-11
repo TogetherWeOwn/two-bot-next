@@ -117,8 +117,6 @@ async fn malformed_event_elements_and_optionals_never_reach_storage() {
 
 #[test]
 fn valid_optional_combinations_keep_their_representation() {
-    // Channel strings must be canonical nonzero snowflakes; descriptions
-    // keep the empty/value string cases.
     let channel_values = [
         None,
         Some(Value::Null),
@@ -156,7 +154,6 @@ fn valid_optional_combinations_keep_their_representation() {
 
 #[test]
 fn canonical_snowflake_extremes_are_accepted() {
-    // Minimum nonzero (1) and maximum u64 snowflakes stay valid identities.
     let max = u64::MAX.to_string();
     for (id, channel) in [("1", max.as_str()), (max.as_str(), "1")] {
         let mut row = event(id);
@@ -245,7 +242,6 @@ async fn mirror(pool: &PgPool) -> Vec<String> {
         "member_ranks",
         "member_exclusions",
     ] {
-        // Fixed fixture-only identifiers; include every field and timestamp.
         let sql = sqlx::AssertSqlSafe(format!(
             "SELECT to_jsonb(t)::text FROM {table} t ORDER BY to_jsonb(t)::text"
         ));
@@ -383,8 +379,6 @@ async fn malformed_responses_preserve_full_mirror_and_valid_replacement_is_atomi
     }
     mock.shutdown().await;
 
-    // An insert failure after DELETE and the first INSERT must roll back both,
-    // including the contract pin. The constraint exists only in this disposable DB.
     sqlx::query(
         "ALTER TABLE scheduled_events ADD CONSTRAINT fixture_reject CHECK (event_id <> '3999')",
     )
@@ -510,12 +504,9 @@ fn duplicate_id_snapshots() -> Vec<Value> {
     let first = named_event("3000", "First name", "2026-10-01T19:00:00Z", 1);
     let second = named_event("3000", "Second name", "2026-10-02T19:00:00Z", 2);
     vec![
-        // Identical duplicates refuse under the same policy as conflicts.
         json!([event("3000"), event("3000")]),
-        // Conflicting duplicates refuse in either order; no last-row winner.
         json!([first.clone(), second.clone()]),
         json!([second, first]),
-        // A duplicate anywhere refuses the whole snapshot.
         json!([event("3001"), event("3000"), event("3000")]),
         json!([event("3000"), event("3001"), event("3002"), event("3000")]),
         json!([event("3000"), event("3000"), event("3000")]),
@@ -656,7 +647,6 @@ async fn stop_during_fetch_discards_snapshot_results_without_post_shutdown_publi
         assert!(!attempt.is_finished(), "the response is still withheld");
         stop.send_replace(true);
         stop.send_replace(true);
-        // Shutdown must complete while REST is gated, independently of scheduler speed.
         let cancelled = tokio::time::timeout(Duration::from_secs(5), &mut attempt).await;
         gate.release();
         tokio::time::timeout(Duration::from_secs(5), gate.wait_for_completion())
@@ -692,20 +682,6 @@ async fn stop_during_fetch_discards_snapshot_results_without_post_shutdown_publi
     }
     db.close().await.unwrap();
 }
-
-// ── Scheduled-event snapshot bounds (bounded-claim decision, caps item) ──
-// Tick-level pins for the caps the pure `normalize_events` suite cannot see:
-// the raw-body 1 MiB cap (body bytes never reach `normalize_*`), plus
-// tick wiring for the row and name bounds (refuse, never truncate-then-
-// accept). Every refusal below must surface as `Err(ErrorClass::Rest)`
-// with the poison pool untouched, which proves zero writes: no partial
-// application, and the last good snapshot kept by construction. Controls
-// assert `Err(ErrorClass::Database)`: with a poison pool that error is the
-// observable proof an in-bounds snapshot still attempted publication.
-// The channel-id length bound is pinned only in the pure core suite: the
-// tick's pre-existing canonical-snowflake check rejects non-snowflake
-// channels before normalization, so over-length channels are unreachable
-// here by a stricter, older property.
 
 /// Raw response-body cap: 1 MiB.
 const SNAPSHOT_BODY_CAP: usize = 1_048_576;
@@ -780,15 +756,11 @@ async fn stale_tick_returns_ok_and_writes_nothing() {
         return;
     };
     let pool = db.pool();
-    // Seed a newer snapshot with a far-future stamp: the live tick stamps
-    // `now`, strictly older, so the epoch gate must roll the swap back.
     let seed = normalize_events(&[raw_event(&event("3000"), "2222").unwrap()]).unwrap();
     replace_events(pool, "2222", "2036-01-01T00:00:00.000Z", &seed)
         .await
         .unwrap();
     let before = mirror(pool).await;
-    // The stale fetch carries a never-before-seen id: only the epoch gate
-    // stops the resurrection, and the tick still reports success.
     let mock = MockRest::start(
         vec![ScriptedResponse::json(
             200,

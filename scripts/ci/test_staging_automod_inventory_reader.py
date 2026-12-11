@@ -1,6 +1,5 @@
-"""Synthetic GitHub run and ZIP evidence for the dormant inventory reader."""
-
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO, StringIO
 import json
@@ -13,8 +12,9 @@ from zipfile import ZIP_DEFLATED, ZipFile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import staging_automod_inventory_reader as reader
 from rollback_proof import ProofError, REPO
+import staging_recovery_status
 from staging_rollout import GateError
-from test_staging_recovery_handoff import authenticated_plan, inventory_receipt
+from test_staging_recovery_status import ENV, VERSION, provider_fixture
 
 SHA, TIP = "a" * 40, "b" * 40
 RUN = "1234"
@@ -22,6 +22,22 @@ RUN_ROUTE = f"actions/runs/{RUN}"
 LIST_ROUTE = f"{RUN_ROUTE}/artifacts?per_page=2"
 ZIP_ROUTE = "actions/artifacts/42/zip"
 COMPARE_ROUTE = f"compare/{SHA}...{TIP}?per_page=1&page=1"
+
+def inventory_receipt(plan, *, running=False):
+    routes = provider_fixture()
+
+    class Provider:
+        def api(self, path):
+            return deepcopy(routes[path])
+
+    def ownership(_token, fingerprint):
+        return {"deploymentId": VERSION, "running": running,
+                "owner": {"deploymentId": VERSION, "phase": "active", "epoch": 7},
+                "runtimeDatabaseFingerprint": fingerprint}
+
+    return staging_recovery_status.read_status(
+        ENV, staging_recovery_status.checked_plan_summary(plan),
+        client_factory=lambda *args, **kwargs: Provider(), read=ownership)
 
 def receipt(plan=None, **fields):
     return {**inventory_receipt(plan), "workflow_sha": SHA, "workflow_run_id": int(RUN),

@@ -71,7 +71,6 @@ pub(super) fn events_from_dispatch(
     Ok(Some(events))
 }
 
-// Intake checks wire text bounds even for rows that project to removals.
 pub(super) fn strict_event_change(
     guild_id: Id<GuildMarker>,
     body: &str,
@@ -114,7 +113,6 @@ fn validate_baseline_row(input: &ScheduledEventInput) -> Result<(), ProjectionEr
         &input.scheduled_start_time,
         input.scheduled_end_time.as_deref(),
     )?;
-    // Match the v1 validator's millisecond precision, even for discarded rows.
     let millis = |time: wire::WireTime| time.0.unix_timestamp_nanos().div_euclid(1_000_000);
     if input.privacy_level != PrivacyLevel::GuildOnly
         || !valid_entity

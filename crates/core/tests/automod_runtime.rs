@@ -402,8 +402,6 @@ fn roles_remain_authoritative_for_inspection_and_preserved_target_protection() {
         .role_ids
         .push("666666666666666666".into());
     assert_eq!(DeliveryKey::from_delivery(&edit, false).unwrap(), key);
-    // A fresh inspection still sees bypass roles; stable identity does not
-    // discard current role facts. Preserved retries skip inspection instead.
     assert_eq!(
         runtime.inspect(&edit),
         Inspection::Accepted(FunnelDisposition::None)
@@ -465,10 +463,6 @@ fn attachment_blocklist_and_exemptions_apply_in_runtime() {
 
 #[test]
 fn raw_leading_dot_extensions_normalize_through_config_and_match() {
-    // Deferred `known-raw-leading-dot-policy` preserves the raw direct-policy
-    // divergence (raw `['.exe']` vs normalized `['exe']`) without behavior
-    // change. The production config path normalizes before matching; prove it
-    // here through the real runtime.
     let vars = HashMap::from([
         ("TWO_AUTOMOD".into(), "1".into()),
         ("TWO_AUTOMOD_ENFORCE".into(), "1".into()),
@@ -504,9 +498,6 @@ fn raw_leading_dot_extensions_normalize_through_config_and_match() {
 
 #[test]
 fn interleaved_update_does_not_erase_delayed_create_history() {
-    // Mixed resumed batch: identical creates at 0/10/20 s with an unrelated
-    // update from another author between them, all received at 60 s. The
-    // receipt-clocked update must not expire the pending message-clock batch.
     fn batch(with_update: bool) -> Inspection {
         let mut runtime = runtime(true);
         for (id, at_ms) in [("1", 0), ("2", 10_000)] {
@@ -615,8 +606,6 @@ fn same_author_batch(with_update: bool) -> Inspection {
         );
     }
     if with_update {
-        // More than the tracker's capacity: metadata must not evict history
-        // by insertion either, even when every update belongs to this author.
         for id in ["99", "100", "101", "102"] {
             let edit = timed_delivery(MessageDeliveryKind::Update, id, "unrelated", 60_000);
             assert_eq!(
@@ -642,11 +631,6 @@ fn same_author_unstamped_update_must_not_erase_delayed_creates() {
 
 #[test]
 fn same_revision_retry_reproduces_match_after_window_advance() {
-    // Pre-count resolver failure path: two creates establish repeat history,
-    // an edit matches, the claim is released before counting, and the same
-    // revision is retried after the receipt clock advances past the window.
-    // The stable edit stamp keeps the key and the clock identical, so the
-    // retry reproduces the match instead of degrading to a fresh acceptance.
     let mut runtime = runtime(true);
     for (id, at_ms) in [("1", 0), ("2", 10_000)] {
         let mut msg = delivery(MessageDeliveryKind::Create, "same");
@@ -682,9 +666,6 @@ fn same_revision_retry_reproduces_match_after_window_advance() {
 
 #[test]
 fn delayed_create_batch_keeps_repeat_history_on_message_clock() {
-    // Resumed gateway batch: three identical creates at 0/10/20 s, all
-    // received at 60 s. The sweep must run on the message clock, so the
-    // third create still matches RepeatedMessage like the timely control.
     let mut delayed = runtime(true);
     let mut outcomes = Vec::new();
     for (id, at_ms) in [("1", 0), ("2", 10_000), ("3", 20_000)] {
@@ -700,8 +681,6 @@ fn delayed_create_batch_keeps_repeat_history_on_message_clock() {
     assert!(
         matches!(&outcomes[2], Inspection::Matched(m) if m.filter == two_bot_core::AutomodFilter::RepeatedMessage)
     );
-    // The maintenance tick only expires idle authors; it never sweeps ahead
-    // of the newest observed message, so a later idle sweep keeps the repeat.
     delayed.expire_repeat_history(1_000_000_000);
     let mut late = delivery(MessageDeliveryKind::Create, "same");
     late.message_id = "4".into();

@@ -47,8 +47,6 @@ fn assert_refused(text: &str, label: &str) {
 
 #[test]
 fn duplicate_dispatch_object_is_refused_in_both_orders() {
-    // Both winners are valid edits, so last-wins delivers one of them
-    // today — a different verdict input per order.
     let a_first = format!(r#"{{"op":0,"s":7,"t":"MESSAGE_UPDATE","d":{EDIT_A},"d":{EDIT_B}}}"#);
     let b_first = format!(r#"{{"op":0,"s":7,"t":"MESSAGE_UPDATE","d":{EDIT_B},"d":{EDIT_A}}}"#);
     assert_refused(&a_first, "d duplicate, edit A first");
@@ -66,7 +64,6 @@ fn unique_dispatch_decodes_byte_identically() {
     assert!(delivery.edited_timestamp_ms.is_some());
     assert_eq!(delivery.observed_timestamp_ms, 1_790_726_400_000);
 
-    // Pre-existing `None` paths stay `None`: refusal adds no delivery.
     let create = r#"{"op":0,"s":1,"t":"MESSAGE_CREATE","d":{"id":"9","channel_id":"8"}}"#;
     assert!(partial_edit(create, 0).is_none());
     let missing_ids = r#"{"t":"MESSAGE_UPDATE","d":{"content":"no ids"}}"#;

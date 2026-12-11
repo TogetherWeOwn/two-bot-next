@@ -1,5 +1,3 @@
-"""Offline slow-burn tracker fixtures; stdlib only, no network access."""
-
 import importlib
 import json
 import os
@@ -21,9 +19,6 @@ NODE = shutil.which("node")
 DRIVER = Path(__file__).resolve().parent.parent / "wrangler" / "scripts" / "slow-burn-decide.mjs"
 
 def setUpModule():
-    # main() defaults its ring, coverage and evidence paths to the cwd. Run
-    # the module from private scratch so the suite never writes into the
-    # checkout it was started from.
     scratch = tempfile.TemporaryDirectory(prefix="slow-burn-tracker-cwd-")
     previous = Path.cwd()
     os.chdir(scratch.name)
@@ -37,7 +32,6 @@ def base_env(extra=None):
     return env
 
 class FakeGh:
-    """In-memory `gh issue` double driven by argv inspection."""
 
     def __init__(self, issues=None):
         self.issues = issues if issues is not None else []
@@ -193,8 +187,6 @@ class TrackerUnitTests(unittest.TestCase):
         self.assertEqual(writes, [])
 
     def test_body_scratch_cleanup_failure_keeps_the_completed_write(self):
-        # gh has already accepted the write; a cleanup fault must not turn
-        # that into a failure with no receipt for the completed action.
         fake = FakeGh()
         with mock.patch("subprocess.run", fake), \
                 mock.patch.object(tracker.tempfile.TemporaryDirectory, "cleanup",
@@ -219,8 +211,6 @@ class TrackerUnitTests(unittest.TestCase):
         self.assertEqual(stored["action"], "none")
 
     def test_uncovered_windows_never_close_and_keep_the_ring(self):
-        # Slow windows without full history are unknown, not clear: the open
-        # card stays open, yet the ring still persists so history rebuilds.
         now = 1_700_000_000
         body = tracker.with_marker("firing", now - 3600)
         fake = FakeGh([{"number": 7,
@@ -250,13 +240,6 @@ class TrackerUnitTests(unittest.TestCase):
         self.assertEqual(json.loads(Path(ring_path).read_text()), next_ring)
 
     def drive_unknown_loop(self, step, runs, start=1_700_000_000):
-        """Drive live unknown runs from an empty ring with no sidecar.
-
-        Mocks the scrape and the verdict (always uncovered) so the loop
-        proves the tracker warning, not the evaluator: the evaluator pins
-        that 420/590 s spacings stay uncovered in the driver tests below.
-        Returns (warn_chunks, last_evidence, ring_path, coverage_path).
-        """
         ring_path = self.dir / "ring.json"
         coverage_path = self.dir / "coverage.json"
         evidence = str(self.dir / "evidence.json")
@@ -310,8 +293,6 @@ class TrackerUnitTests(unittest.TestCase):
 class TrackerDriverTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Hand-built cadence fixtures need every companion series a Worker
-        # scrape requires; keep fixture_inputs itself under test unchanged.
         fixture = (DRIVER.parent.parent / "test" / "fixtures" / "metrics.ts").as_uri()
         import subprocess
         completed = subprocess.run(
@@ -340,7 +321,6 @@ class TrackerDriverTests(unittest.TestCase):
         return tracker.run_driver(NODE, str(DRIVER), expo, ring_path, now)
 
     def run_burn_loop(self, step_fn, snapshots):
-        """Replay a sustained 8x burn at the given per-step spacings."""
         now = int(time.time())
         stamps = [now]
         for index in range(snapshots):
@@ -368,7 +348,6 @@ class TrackerDriverTests(unittest.TestCase):
         return tracker.run_driver(NODE, str(DRIVER), expo, ring_path, now)
 
 class TrackerCacheDuplicateKeyTests(unittest.TestCase):
-    """Duplicate keys in the cached ring/sidecar rebuild, like other malformed cache data."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -382,7 +361,6 @@ class TrackerCacheDuplicateKeyTests(unittest.TestCase):
         self.assertEqual(tracker._load_sidecar_dict(str(sidecar)), {})
         self.assertIsNone(tracker.load_covered_at(str(sidecar)))
 
-# Keep protected intake acceptance tests in the existing CI entrypoint.
 from test_slow_burn_tracker_intake_acceptance import TrackerIntakeAcceptanceTests
 from test_slow_burn_tracker_scratch_acceptance import TrackerScratchAcceptanceTests
 

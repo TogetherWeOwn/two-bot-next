@@ -179,7 +179,6 @@ fn every_row_renders_its_expected_output_through_the_evaluator() {
             .unwrap_or_else(|error| panic!("context {name}: {error}"));
         let room = room_context(&context);
         let facts = condition_facts(&context);
-        // `GAME` must agree with the `@@game@@` the same name renders.
         let shown = match facts.games.as_slice() {
             [] => context.settings.no_game.clone(),
             titles => titles.join(" & "),

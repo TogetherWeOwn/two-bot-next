@@ -23,7 +23,6 @@ sys.path.pop(0)
 
 
 def artifact_context(expected):
-    """Use the checkout, selector and executable matrix shared by both jobs."""
     source = subprocess.run(
         ["git", "rev-parse", "--verify", "HEAD"], capture_output=True, text=True,
         timeout=15, check=True,
@@ -57,7 +56,6 @@ def artifact_context(expected):
 
 
 def check_leg_tokens(shard_legs):
-    """Each leg runs once: whole, or as one complete set of k/n partitions."""
     whole, parts = [], {}
     for legs in shard_legs:
         for token in legs.split():
@@ -75,12 +73,11 @@ def check_leg_tokens(shard_legs):
         raise ValueError("a coverage leg runs more than once in the matrix")
     for leg, found in parts.items():
         count = found[0][1]
-        # Compare sizes first so a huge claimed n cannot drive the enumeration.
         if count != len(found) or sorted(found) != [(index, count) for index in range(count)]:
             raise ValueError(f"coverage leg {leg} does not run every partition exactly once")
 
 
-IDENTITY_CAP = 1024 * 1024  # bytes read from an inventory or identity file
+IDENTITY_CAP = 1024 * 1024
 
 
 def partitioned_legs(legs):
@@ -88,14 +85,10 @@ def partitioned_legs(legs):
 
 
 def shard_inventory(legs):
-    """Digest of each partitioned sweep's per-binary inventory, which
-    coverage_partition.py appends to $TWO_COV_INVENTORY_DIR/<leg>.tsv. The
-    merge requires one digest per sweep across all of its shards."""
     inventory = {}
     for leg in partitioned_legs(legs):
         with Path(os.environ.get("TWO_COV_INVENTORY_DIR", ""), f"{leg}.tsv").open("rb") as rows:
             raw = rows.read(IDENTITY_CAP + 1)
-        # Reject overflow on the raw bytes, before splitting can drop any.
         lines = raw.decode("utf-8").splitlines() if len(raw) <= IDENTITY_CAP else []
         if not lines or not all(
                 re.fullmatch(r"[^\t]+\t[0-9]+\t[0-9a-f]{64}", line) for line in lines):
@@ -148,7 +141,6 @@ def artifact_reports(directory, expected):
 
 
 def _source_path(filename, source_roots):
-    """Relativize producer paths without guessing a suffix or resolving symlinks."""
     path = PurePosixPath(filename)
     if not filename or ".." in path.parts or "\x00" in filename:
         raise ValueError(f"invalid LCOV source path: {filename!r}")
@@ -168,11 +160,6 @@ def _source_path(filename, source_roots):
 
 
 def merge_lcov(paths, source_roots=()):
-    """Union {(repo-relative file, line): count} across shard LCOV reports.
-
-    Absolute SF paths must be under this checkout or an explicit producer root.
-    Raises ValueError on a missing, empty, malformed or unmappable report.
-    """
     roots = [PurePosixPath(ROOT)]
     for raw_root in source_roots:
         root = PurePosixPath(raw_root)

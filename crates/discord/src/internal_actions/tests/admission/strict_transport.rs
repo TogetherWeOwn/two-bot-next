@@ -125,7 +125,7 @@ async fn admission_strict_transport_blocked_lane_sends_zero_requests() {
     ));
     assert_eq!(mock.count(), 0, "blocked strict send must stay pre-wire");
     assert_eq!(lane(&db).await, before, "refusal must not touch the lane");
-    drop(held); // no release on drop; the ordinary claim stays occupied.
+    drop(held);
     db.close().await.unwrap();
 }
 
@@ -145,11 +145,9 @@ async fn admission_strict_transport_429_stalled_settlement_fences_past_lease() {
         .await
         .expect("strict claim must be armed and headers received");
     assert_eq!(mock.count(), 1);
-    // Headers are in but settlement has not run: the exact claim is pending.
     let armed = lane(&db).await;
     assert!(armed.in_flight && !armed.indefinite);
     assert_eq!(armed.pending, Some(armed.generation));
-    // The 429 arrived, yet an ordinary lease expiry must not reopen the lane.
     age_past_lease(&db).await;
     assert_fenced(&other, &other).await;
     assert_eq!(lane(&db).await, armed, "refused claims must not bump it");
@@ -158,7 +156,6 @@ async fn admission_strict_transport_429_stalled_settlement_fences_past_lease() {
     assert_eq!(settled.generation, armed.generation);
     assert!(!settled.in_flight, "exact generation settlement releases");
     assert_eq!(settled.pending, None);
-    // Status-only settlement carries no body timing: the hold stays shared.
     assert!(settled.indefinite || settled.held);
     assert_fenced(&other, &other).await;
     assert_eq!(mock.count(), 1, "no second wire attempt after the 429");

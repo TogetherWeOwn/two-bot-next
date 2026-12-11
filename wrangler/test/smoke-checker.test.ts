@@ -1,13 +1,3 @@
-/**
- * Gradual-promote smoke checker contract (bin/smoke.mjs).
- *
- * Pins the caller contract the shared central gradual-promote action relies
- * on: `node bin/smoke.mjs "https://$DOMAIN" [--allow-indexable]
- * --version-override '<worker-name>="<lowercase-version-uuid>"'` at the 5%,
- * 50% and 100-override stages (pinned to the NEW version) and without the
- * override at the apex/live stage. The action retries 6x10s; this file does
- * one pass. Loopback stub only: no staging call, no database, no secret.
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -129,9 +119,6 @@ function quiet() {
 test("version-override accepts the Cloudflare dictionary form and rejects the review bug", () => {
   assert.equal(assertVersionOverride(QUOTED), QUOTED);
   assert.ok(VERSION_OVERRIDE_PATTERN.test(QUOTED));
-  // The review bug this pins: the composite action once passed
-  // --version-override "$WORKER_NAME=$NEW_VERSION" (unquoted) while the
-  // checker only accepts worker-name="<uuid>". Every canary gate failed.
   for (const bad of [
     `${WORKER}=${NEW_VERSION}`,
     `${WORKER}='${NEW_VERSION}'`,
@@ -145,7 +132,6 @@ test("version-override accepts the Cloudflare dictionary form and rejects the re
 });
 
 test("parseArgs accepts the action's exact stage shapes", () => {
-  // 5%, 50%, 100-override: pinned canary with the quoted override.
   for (const extra of [[], ["--allow-indexable"]]) {
     const parsed = parseArgs([
       "https://probe.invalid",
@@ -157,16 +143,13 @@ test("parseArgs accepts the action's exact stage shapes", () => {
     assert.equal(parsed.versionOverride, QUOTED);
     assert.equal(parsed.allowIndexable, extra.length > 0);
   }
-  // Apex/live: no override, with the indexable flag.
   const live = parseArgs(["https://probe.invalid", "--allow-indexable"]);
   assert.equal(live.versionOverride, undefined);
   assert.equal(live.allowIndexable, true);
-  // Unquoted override is a usage shape the action must never send.
   assert.throws(
     () => parseArgs(["https://probe.invalid", "--version-override", `${WORKER}=${NEW_VERSION}`]),
     /version-override must look like/,
   );
-  // Unknown flags and missing override values are usage errors.
   assert.throws(() => parseArgs(["https://probe.invalid", "--nope"]), /Usage/);
   assert.throws(() => parseArgs(["https://probe.invalid", "--version-override"]), /Usage/);
   assert.throws(() => parseArgs([]), /Usage/);

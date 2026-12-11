@@ -106,10 +106,6 @@ fn assert_inert(out: &str) {
     assert_no_unescaped_markdown(rendered);
 }
 
-// --- Pins that pass today: normal names are byte-identical ---------------
-
-// --- RED today: hostile names must render inert --------------------------
-
 #[test]
 fn zero_width_obfuscated_mass_mentions_are_neutralized() {
     for separator in ['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}'] {

@@ -1,4 +1,4 @@
-//! Read-only automod verdict preview (docs/automod-preview-spec.md, slice 1).
+//! Read-only automod verdict preview.
 //!
 //! Answers, for one synthetic message: which single automod filter would
 //! decide it under the given config — or none. First-match order, exemption
@@ -208,7 +208,6 @@ pub fn preview_automod_with_history(
         Some(repeats) if repeats.preview_would_match(message, &normalized, &config.policy) => {
             return matched(AutomodFilter::RepeatedMessage);
         }
-        // Like the live tracker, normalized-empty text cannot complete a streak.
         None if !normalized.is_empty() => return PreviewVerdict::partial(config.dry_run),
         _ => {}
     }

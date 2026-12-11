@@ -13,7 +13,7 @@ use super::*;
 use serde_json::json;
 
 const CONNECT: u64 = 1 << 20;
-const VIEW_AND_SEND: u64 = VIEW_CHANNEL | SEND_MESSAGES; // 3072, as in the sibling fixtures
+const VIEW_AND_SEND: u64 = VIEW_CHANNEL | SEND_MESSAGES;
 const VIEW_SEND_CONNECT: u64 = VIEW_AND_SEND | CONNECT;
 
 fn access(everyone_permissions: u64, member_roles: &[&str]) -> MemberAccess {
@@ -42,11 +42,8 @@ fn overwrite(id: &str, kind: u64, allow: u64, deny: u64) -> serde_json::Value {
     json!({"id":id,"type":kind,"allow":allow.to_string(),"deny":deny.to_string()})
 }
 
-// --- RED at baseline: visible lobby, Connect missing or denied --------------
-
 #[test]
 fn voice_destination_without_connect_base_permission_is_not_recommended() {
-    // Everyone can see the lobby (VIEW_CHANNEL) but nothing grants CONNECT.
     let channel = voice_channel(json!([]));
     assert_eq!(
         access(VIEW_AND_SEND, &[]).permits_channel(&channel, 11, false),
@@ -68,5 +65,3 @@ fn voice_destination_member_connect_deny_wins_over_role_allow() {
         "the member overwrite is the final layer of the existing precedence"
     );
 }
-
-// --- Controls: must keep passing before and after the fix -------------------

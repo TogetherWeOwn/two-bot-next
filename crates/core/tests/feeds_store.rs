@@ -35,9 +35,6 @@ fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     {
         return Err("refusing non-test database or credential");
     }
-    // Never fall back to an inherited PGPASSWORD or .pgpass credential.
-    // The bootstrap database name is rewritten to agent_test so sweep data
-    // never lands in the bootstrap database.
     Ok(options.password("").database("agent_test"))
 }
 
@@ -71,7 +68,6 @@ async fn setup() -> (Pool<Postgres>, String) {
         .unwrap();
     pool.close().await;
     let pool = connect(&schema).await;
-    // Prove coexistence with the earlier shared audit-table migration.
     sqlx::raw_sql(include_str!("../../cutover/migrations/0160_rsvp.sql"))
         .execute(&pool)
         .await
@@ -312,7 +308,7 @@ async fn mock_delivery_crash_reconciliation_restart_and_overflow() {
         .unwrap()
         .unwrap();
     assert_eq!(delivery_action(claim, 0), DeliveryAction::Send);
-    discord.send(&p); // crash after accepting message, before mark_delivered
+    discord.send(&p);
     pool.close().await;
     let pool = connect(&schema).await;
     let claim = claim_delivery(&pool, "guild-1", &p, "after-restart", 120_000)

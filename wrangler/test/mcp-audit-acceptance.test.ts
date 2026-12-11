@@ -1,36 +1,3 @@
-/**
- * Failing-first acceptance for a real, bounded `get_audit` excerpt.
- * Test files only — no src changes. The Builder starts from this head and
- * must not edit this file.
- *
- * Contract under test (builder: implement exactly this):
- * - `tools/call get_audit` performs exactly one bounded container read,
- *   `GET http://c/ops/audit`, through the fenced singleton DO (deployment
- *   header stamped, caller bearer never forwarded) and returns the
- *   container excerpt as the tool result, verbatim and unaugmented.
- * - The excerpt shape is `{available: boolean, rows: [...], truncated:
- *   boolean}`; each row carries only the allowlisted id/metadata-free
- *   fields from the container endpoint (entry_id, kind, guild_id,
- *   occurred_at, actor_id, target_id, source_channel_id,
- *   destination_channel_id, message_id, action, delivery_state). The
- *   `{implemented: false}` stub outcome never occurs, and `tools/list`
- *   no longer describes `get_audit` as a stub.
- * - An unavailable excerpt (`available: false`, empty rows) is a normal
- *   success: never an error, never the stub marker, never faked rows.
- * - Malformed container answers fail closed like the other tools:
- *   non-bot statuses, non-JSON bodies, JSON that is not an audit excerpt
- *   (no rows array), and bodies over the existing 64 KiB outbound cap all
- *   surface a generic JSON-RPC error with no result and no upstream bytes
- *   echoed.
- * - The existing `/mcp` bearer and per-caller rate gates run before any
- *   container byte is read: refused callers resolve no DO and forward
- *   nothing, even for `get_audit`.
- *
- * Synthetic harness only, following wrangler/test/mcp.test.ts: the stub
- * TWO_BOT records what the Worker forwards; no endpoint, database or
- * secret is contacted.
- */
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import worker, { type Env } from "../src/index.ts";
@@ -50,7 +17,6 @@ function harness(respond: (req: Request) => Response | Promise<Response>) {
   const env = {
     REDIRECT_MAPPINGS_JSON: "[]",
     REDIRECT_FALLBACK_CODE: "fallbackCode",
-    // The ownership fence refuses forwards without a deployment id.
     CF_VERSION_METADATA: { id: "synthetic-mcp-audit-deployment" },
     MCP_TOKEN,
     TWO_BOT: {
@@ -75,10 +41,6 @@ function harness(respond: (req: Request) => Response | Promise<Response>) {
 
 let rpcCallerSeq = 0;
 const rpc = (method: string, params: unknown, auth: string | null = `Bearer ${MCP_TOKEN}`) => {
-  // mcpAuthBuckets is keyed by cf-connecting-ip (fallback "unknown") with a
-  // 10-burst/1-per-second budget: isolate callers per request so budgets
-  // never bleed across cases. The cap itself is pinned by the 429 test
-  // below, from its own fixed address.
   rpcCallerSeq += 1;
   return new Request("https://probe.invalid/mcp", {
     method: "POST",
@@ -99,7 +61,6 @@ async function rpcBody(res: Response): Promise<any> {
   return (await res.json()) as any;
 }
 
-/** Two newest-first excerpt rows with exactly the allowlisted fields. */
 const AUDIT_ROWS = [
   {
     entry_id: "synthetic-audit-entry-2",
@@ -243,8 +204,6 @@ test("get_audit: missing/invalid bearer -> 401 before any container read", async
 
 test("get_audit: exhausted per-caller budget -> 429 and no further container read", async () => {
   const h = harness(() => Response.json(AUDIT_EXCERPT));
-  // Own TEST-NET-3 caller, far from the rpc() pool: 10-burst, so the 11th
-  // rapid get_audit is shed by the rate gate before intake or any forward.
   const fixedGetAudit = () =>
     new Request("https://probe.invalid/mcp", {
       method: "POST",

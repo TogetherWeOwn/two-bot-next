@@ -42,7 +42,6 @@ impl LegacyAction {
     }
 
     async fn invoke(&self, pool: &PgPool) -> Result<bool, sqlx::Error> {
-        // Call the legacy entry points directly, never their actor-aware peers.
         match self {
             Self::Pause => store::pause_giveaway(pool, GUILD, TARGET, at(100)).await,
             Self::Resume => store::resume_giveaway(pool, GUILD, TARGET, at(1900))
@@ -84,8 +83,6 @@ async fn fixture(action: &LegacyAction) -> TestDatabase {
     .await
     .expect("seed one open giveaway");
     if matches!(action, LegacyAction::Resume) {
-        // Seed the precondition without invoking another lifecycle wrapper, so
-        // the system-resume oracle does not depend on system-pause auditing.
         sqlx::query("UPDATE giveaways SET status = 'paused', paused_at = $1 WHERE guild_id = $2 AND id = $3")
             .bind(at(100)).bind(GUILD).bind(TARGET).execute(db.pool()).await.expect("seed paused precondition");
     }
@@ -181,7 +178,6 @@ async fn success(action: LegacyAction) {
     }
     assert_eq!(after.ends_at, action.deadline());
     assert_ne!(after_tx, before_tx, "a real lifecycle write must commit");
-    // Isolate pre-existing create/setup facts instead of assuming an empty log.
     let added: Vec<_> = after_facts
         .iter()
         .filter(|(fact, _)| {
@@ -207,7 +203,6 @@ async fn rollback(action: LegacyAction) {
     let before = row(db.pool()).await;
     let before_tx = row_transaction(db.pool()).await;
     let before_facts = facts(db.pool()).await;
-    // Disposable-fixture fault injection only; no migration or grant changes.
     sqlx::query("ALTER TABLE automation_audit_log ADD CONSTRAINT reject_system_lifecycle_fact CHECK (action NOT IN ('giveaway.pause', 'giveaway.resume', 'giveaway.extend')) NOT VALID")
         .execute(db.pool()).await.expect("reject only lifecycle audit inserts");
     let result = action.invoke(db.pool()).await;

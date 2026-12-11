@@ -259,7 +259,6 @@ async fn faulted_audit_delete_keeps_first_write_attempt_and_diagnostic() {
             ScriptedResponse::status(204),
             member(USER),
             event(1),
-            // Post-write fence: membership still current, event now gone.
             member(USER),
             ScriptedResponse::status(404),
             ScriptedResponse::json(200, json!({"id": "99"})),

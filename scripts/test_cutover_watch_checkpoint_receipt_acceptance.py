@@ -1,22 +1,3 @@
-"""Protected acceptance: every checkpoint binds a structured receipt.
-
-Offline only (stdlib, fake fetches, no network). No implementation source
-or diff is used to derive expectations. The combined fix must retain this
-file byte-identically; the builder must make these tests pass without
-editing it.
-
-Contract: every recorded markdown checkpoint row names the validated
-production origin, the checkpoint label, and the expected/observed
-revision/build identity inside the single observation cell (one line, six
-pipes, existing GO/EXTEND phrases and same-run matching preserved; never
-an echo of unvalidated input). A --format {markdown,json} mode (default
-markdown) adds a machine receipt: exactly one JSON object with the stable
-keys checkpoint, verdict, reason, reason_detail, origin, expected,
-observed and next_action. Reasons are stable snake_case ids from the
-pinned table; origin/observed are null when nothing was validated. The
-watch guide documents the JSON mode with an example.
-"""
-
 import contextlib
 import io
 import json
@@ -88,7 +69,6 @@ class MarkdownBindingTests(unittest.TestCase):
         self.assertTrue(row.endswith(f"| {verdict} |"), row)
 
     def test_hostile_fetch_errors_leave_a_clean_row(self):
-        """Positive control: only the exception class name reaches the row."""
         marker = "sg%s%s%d" % ("ni", "p", id(object()))
         evil = OSError("conn\n| " + marker + " https://evil.example/x?k=v")
         code, row, _requested = self.run_markdown(evil)

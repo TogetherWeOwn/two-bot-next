@@ -210,7 +210,6 @@ async fn voice_snapshot_event_key_refuses_ambiguous_aliases() {
     db.cleanup().await;
 }
 
-// Public cross-implementation signing fixture, never runtime key material.
 fn signing_key() -> two_bot_core::internal_actions::SigningKey {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/internal-action-signing.json");
@@ -486,8 +485,6 @@ async fn staged_authentication_refuses_persisted_db_clock_rollback_after_restart
         signature: &signature,
     };
     let restarted = db.independent_pool().await;
-    // A new process clock must not be seeded from the independent DB domain.
-    // A locally fresh MAC still cannot pass the persisted DB rollback guard.
     let error = AuthenticatedRequest::verify(
         &headers,
         raw,
@@ -573,8 +570,6 @@ async fn nonce_race_restart_and_expiry_window() {
     .unwrap();
     assert!(retained >= (2 * SKEW_SECONDS + 1) as f64);
     assert_eq!(retained, NONCE_TTL_SECONDS as f64);
-    // A future expiry is refused. A known-past expiry is replaceable, with a
-    // full fresh interval. Alter BOTH timestamps to preserve the retention check.
     let now = db_now_secs(&db.pool).await.to_string();
     sqlx::query("UPDATE internal_nonces SET burned_at = clock_timestamp() - INTERVAL '240 seconds', expires_at = clock_timestamp() + INTERVAL '1 second'")
         .execute(&db.pool).await.unwrap();
@@ -590,9 +585,6 @@ async fn nonce_race_restart_and_expiry_window() {
         .burn_nonce(&nonce, &now)
         .await
         .unwrap());
-    // Built dynamically so static analysis does not read a hard-coded nonce.
-    // A malformed (non-numeric) timestamp fails the commit-time freshness
-    // check even though the nonce format check runs first.
     let invalid_nonce = ["not", "a", "valid", "nonce"].join("-");
     assert_eq!(
         a.burn_nonce(&invalid_nonce, "not-a-timestamp").await,
@@ -631,7 +623,6 @@ async fn nonce_db_rollback_after_expiry_refuses_capture() {
         .await
         .unwrap()
         .expect("first burn persists the high-water mark");
-    // The mark matches DB time to the second (whole-second commit instant).
     let db_ms: i64 =
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint")
             .fetch_one(&db.pool)
@@ -642,8 +633,6 @@ async fn nonce_db_rollback_after_expiry_refuses_capture() {
         "mark tracks the DB clock: mark={mark} db={db_ms}"
     );
 
-    // Expire and replace the nonce row so the old capture's only guard is the
-    // mark; a fresh store (new process) sees the same persisted mark.
     let now = db_now_secs(&db.pool).await.to_string();
     sqlx::query(
         "UPDATE internal_nonces SET burned_at = clock_timestamp() - INTERVAL '242 seconds', \
@@ -659,11 +648,6 @@ async fn nonce_db_rollback_after_expiry_refuses_capture() {
         "expired row is replaceable before rollback"
     );
 
-    // Inject a DB-time regression: advance the mark ~300 s into the future
-    // (keeping `observed_at` consistent with the CHECK) so the next genuine
-    // commit instant reads as regressed past the tolerance. The rolled-back
-    // capture is a FRESH nonce with a FRESH timestamp — only the clock policy
-    // refuses it, proving the rollback branch rather than expiry or staleness.
     let future_ms: i64 = db_ms + 300_000;
     sqlx::query(
         "UPDATE internal_clock_high_water SET high_water_ms = $1, \
@@ -682,7 +666,6 @@ async fn nonce_db_rollback_after_expiry_refuses_capture() {
         Err(InternalStoreError::InvalidInput),
         "regressed DB clock must refuse even a fresh capture"
     );
-    // The refused burn left no trace: neither a nonce row nor a mark advance.
     let nonce_rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM internal_nonces WHERE nonce_hash = $1")
             .bind(body_hash(regressed_nonce.as_bytes()))
@@ -697,9 +680,6 @@ async fn nonce_db_rollback_after_expiry_refuses_capture() {
         "refused burn must not advance the mark"
     );
 
-    // A fresh store with an earlier clock and the persisted mark also refuses:
-    // restore the guard from the table exactly as a restarted process would.
-    // The "earlier clock" is real DB time, ~300 s below the injected mark.
     let persisted = mark_after.expect("mark survives for a restarted process");
     let mut guard = ClockGuard::restore(persisted);
     let earlier = u64::try_from(db_ms).unwrap();
@@ -709,8 +689,6 @@ async fn nonce_db_rollback_after_expiry_refuses_capture() {
     );
     assert_eq!(err.high_water_ms, persisted);
 
-    // Forward DB time still behaves as before: clear the injected future mark
-    // and a fresh capture burns.
     sqlx::query("DELETE FROM internal_nonces")
         .execute(&db.pool)
         .await
@@ -790,7 +768,7 @@ async fn claims_race_bind_payload_action_caller_and_replay_after_restart() {
             .fetch_one(&db.pool)
             .await
             .unwrap();
-    assert_eq!(intent_count, 2); // One intent per caller slot, not per delivery.
+    assert_eq!(intent_count, 2);
     a.finish(&winner, &success()).await.unwrap();
     assert_eq!(
         a.finish(&winner, &success()).await,
@@ -850,7 +828,7 @@ async fn stale_and_unknown_claims_never_reexecute_and_reconciliation_is_terminal
     );
     let unknown = claimed(a.claim(&unknown_id, &subject()).await.unwrap());
     a.mark_unknown(&unknown).await.unwrap();
-    a.mark_unknown(&unknown).await.unwrap(); // Audit dedup, still never a new claim.
+    a.mark_unknown(&unknown).await.unwrap();
     assert!(matches!(
         restarted.claim(&unknown_id, &subject()).await.unwrap(),
         InternalClaim::NeedsReconciliation
@@ -918,7 +896,6 @@ async fn event_outcome_persists_and_replays_the_recorded_response() {
             "replay must return the recorded outcome, never a re-derived one"
         );
     }
-    // Announcement receipts carry no outcome: NULL persists and replays as None.
     let legacy = identity("outcome-legacy:123", "announcement.post", b"{}");
     let claim = claimed(store.claim(&legacy, &subject()).await.unwrap());
     store.finish(&claim, &success()).await.unwrap();
@@ -948,8 +925,6 @@ async fn purge_stop_reason_corrupt_outer_replay_fails_closed() {
         )
         .await
         .unwrap();
-    // Discover names, not an implementation-specific constraint name. Only
-    // remove stop_reason checks from the uniquely owned TestDatabase.
     let constraints: Vec<String> = sqlx::query_scalar(
         "SELECT conname FROM pg_constraint WHERE conrelid = 'internal_idempotency'::regclass \
          AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%stop_reason%'",
@@ -1064,8 +1039,6 @@ async fn audit_failures_roll_back_claim_and_terminal_without_leaking_details() {
     assert_eq!(terminal.get::<&str, _>("response_code"), "success");
     assert_eq!(terminal.get::<i32, _>("http_status"), 200);
     assert_eq!(terminal.get::<&str, _>("evidence_code"), "executor");
-    // Capture while the pool is still open: after `close` the burn fails at
-    // transaction begin (Unavailable) before any freshness logic runs.
     let attempt = db_now_secs(&db.pool).await.to_string();
     db.pool.close().await;
     assert!(matches!(
@@ -1164,7 +1137,6 @@ const MAPPED_EVENT: &str = "100000000000000002";
 async fn event_key_map_is_guild_fenced_and_repointable() {
     let db = TestDb::new().await;
     let store = db.store();
-    // Unmapped keys resolve to None: the receiver refuses them before Discord.
     assert_eq!(
         store.event_id_for_key(EVENT_GUILD, "launch").await.unwrap(),
         None
@@ -1177,7 +1149,6 @@ async fn event_key_map_is_guild_fenced_and_repointable() {
         store.event_id_for_key(EVENT_GUILD, "launch").await.unwrap(),
         Some(MAPPED_EVENT.to_owned())
     );
-    // The fence is the guild: the same key elsewhere stays unmapped.
     assert_eq!(
         store.event_id_for_key(OTHER_GUILD, "launch").await.unwrap(),
         None
@@ -1190,7 +1161,6 @@ async fn event_key_map_is_guild_fenced_and_repointable() {
         store.event_id_for_key(OTHER_GUILD, "launch").await.unwrap(),
         Some("100000000000000003".to_owned())
     );
-    // Re-pointing one guild leaves the other alone.
     store
         .put_event_key(EVENT_GUILD, "launch", "100000000000000004")
         .await
@@ -1272,7 +1242,6 @@ fn created_receipt(event_id: &str) -> TerminalResponse {
 async fn unknown_event_list_names_only_guild_unknown_events_oldest_first() {
     let db = TestDb::new().await;
     let store = db.store();
-    // Non-event unknowns and completed event intents are never listed.
     let member = unknown_event(
         &store,
         "unknown-list-member:1",
@@ -1331,8 +1300,6 @@ async fn unknown_event_list_names_only_guild_unknown_events_oldest_first() {
 async fn resolve_event_create_heals_mapping_and_replays_created() {
     let db = TestDb::new().await;
     let store = db.store();
-    // A create whose mapping write failed: Discord holds the event, the key
-    // resolves to nothing.
     let claim = unknown_event(&store, "unknown-heal-create:1", "event.upsert", EVENT_GUILD).await;
     assert_eq!(
         store.event_id_for_key(EVENT_GUILD, "launch").await.unwrap(),
@@ -1350,8 +1317,6 @@ async fn resolve_event_create_heals_mapping_and_replays_created() {
         )
         .await
         .unwrap();
-    // Mapping and terminal receipt commit together: replay serves the healed
-    // create, never a second effect.
     assert_eq!(
         store.event_id_for_key(EVENT_GUILD, "launch").await.unwrap(),
         Some(MAPPED_EVENT.to_owned())
@@ -1367,7 +1332,6 @@ async fn resolve_event_create_heals_mapping_and_replays_created() {
     .await
     .unwrap();
     assert_eq!(evidence, "discord_confirmed_effect");
-    // A resolved intent is terminal: resolving again refuses.
     assert_eq!(
         store
             .resolve_event_intent(
@@ -1410,8 +1374,6 @@ async fn resolve_event_cancel_retains_mapping_and_replays_cancelled() {
         )
         .await
         .unwrap();
-    // Cancel resolutions never rewrite mappings: the retained row survives so
-    // a later edit cannot silently recreate the event.
     assert_eq!(
         store.event_id_for_key(EVENT_GUILD, "launch").await.unwrap(),
         Some(MAPPED_EVENT.to_owned())
@@ -1463,10 +1425,6 @@ async fn resolve_event_intent_refuses_mismatched_rows_and_shapes() {
         stop_reason: None,
     };
     let effect = ReconciliationEvidence::DiscordConfirmedEffect;
-    // Wrong guild, wrong action, and unknown intent ids never resolve.
-    // Each case uses a shape-valid mapping/response for its action so the
-    // row-mismatch refusal (not the shape refusal) is what fires: cancels
-    // carry no mapping, upserts do.
     for (intent, action, guild, mapping, response) in [
         (
             id,
@@ -1492,7 +1450,6 @@ async fn resolve_event_intent_refuses_mismatched_rows_and_shapes() {
             "{action}/{guild}"
         );
     }
-    // Still fenced: the exact resolution still lands afterwards.
     store
         .resolve_event_intent(
             id,
@@ -1518,8 +1475,6 @@ async fn resolve_event_intent_refuses_invalid_evidence_and_mappings() {
     let malformed = TerminalResponse::Failure(TerminalFailure::Malformed);
     let effect = ReconciliationEvidence::DiscordConfirmedEffect;
     let no_effect_evidence = ReconciliationEvidence::DiscordConfirmedNoEffect;
-    // Evidence must support the response; only success/no-effect responses
-    // are operator evidence; mapping shape must match the resolution kind.
     for (action, guild, mapping, response, evidence) in [
         (
             "event.upsert",
@@ -1580,7 +1535,6 @@ async fn resolve_event_intent_refuses_invalid_evidence_and_mappings() {
             "{action}/{guild}"
         );
     }
-    // Non-positive intent ids refuse before any row lock.
     assert_eq!(
         store
             .resolve_event_intent(

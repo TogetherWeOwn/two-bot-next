@@ -191,7 +191,6 @@ fn as_level(v: &serde_json::Value) -> Option<u64> {
     match v {
         serde_json::Value::Number(n) => {
             let f = n.as_u64()?;
-            // Reject non-integers (e.g. 5.5 parses as f64, not u64).
             if n.as_f64().is_some_and(|x| x.fract() != 0.0) {
                 return None;
             }
@@ -372,8 +371,6 @@ pub fn plan_reward_role_import(
     let mut mapped: Vec<MappedReward> = Vec::new();
     let mut unmapped: Vec<UnmappedReward> = Vec::new();
 
-    // Level-first ordering makes the report byte-identical for any
-    // permutation of the same export, so two runs are diffable.
     let mut ordered: Vec<&Mee6RoleReward> = rewards.iter().collect();
     ordered.sort_by(|a, b| {
         a.level
@@ -522,8 +519,6 @@ pub fn plan_reward_role_import(
                 }),
             }
         }
-        // `replace_role_rewards` deletes first, so stored-but-unplanned rows
-        // are deletions the operator must see before applying.
         let removed: Vec<LevelRoleReward> = stored
             .iter()
             .filter(|r| !planned_map.contains_key(&r.level))
@@ -678,7 +673,7 @@ mod tests {
             assert_eq!(report.counts.rewards_in, 9);
             assert_eq!(report.counts.mapped, baseline.counts.mapped);
             assert_eq!(report.counts.unmapped, baseline.counts.unmapped + 2);
-            assert!(report.counts.unmapped > 0); // --require-all-mapped must fail.
+            assert!(report.counts.unmapped > 0);
             assert!(report.counts.balances);
             assert_eq!(report.counts.by_reason["role_everyone"], 2);
             for (reason, count) in baseline.counts.by_reason {

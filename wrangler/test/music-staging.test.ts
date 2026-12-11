@@ -5,7 +5,7 @@ import { RENEW_MS, smoke, type SmokeEnv } from "../src/music/staging.ts";
 
 const GUILD = "100000000000000001";
 const CHANNEL = "200000000000000001";
-const KEY = "a".repeat(64); // a fixture smoke key, not a credential
+const KEY = "a".repeat(64);
 
 function env(grant: object, answered = true, stopped = true, launched = true) {
   const calls: string[] = [];
@@ -45,13 +45,11 @@ test("the smoke runs one join through lease, launch, receipt and confirmed stop"
       `launch ${GUILD}:2 {"guild":"${GUILD}","channel":"${CHANNEL}","identity":2,"epoch":4,"qualification":true}`,
       "receipt 4", "stop 4", "release 2 4",
     ]);
-    // The receipt is forwarded as raw text, so a duplicate key reaches the strict gate intact.
     const duplicated = env({ identity: 2, epoch: 4 });
     const raw = '{"close_4017":1,"close_4017":0}';
     const twin = duplicated.value.MUSIC_BOT.getByName(`${GUILD}:2`);
     Object.assign(duplicated.value.MUSIC_BOT, { getByName: () => ({ ...twin, receipt: async () => ({ status: 200, body: raw }) }) });
     assert.equal((await (await smoke(post(), duplicated.value)).json()).receipt, raw);
-    // No receipt for this epoch is refused; an unconfirmed stop keeps the lease.
     const stale = env({ identity: 1, epoch: 4 }, false, false);
     const refusedReceipt = await smoke(post(), stale.value);
     assert.deepEqual([refusedReceipt.status, await refusedReceipt.json()], [409, { receipt: "", stop_confirmed: false }]);
@@ -102,11 +100,11 @@ test("a slow cold start keeps its lease renewed until the stop", async () => {
     Object.assign(slow.value.MUSIC_BOT, { getByName: () => ({ launch, receipt, stopAndConfirm }) });
     const pending = smoke(post(), slow.value);
     await Promise.resolve();
-    mock.timers.tick(RENEW_MS * 3); // past the 90 s lease while the container starts
+    mock.timers.tick(RENEW_MS * 3);
     started();
     assert.equal((await pending).status, 200);
     assert.deepEqual(slow.calls.filter((call) => call.startsWith("renew")), ["renew 1 9", "renew 1 9", "renew 1 9"]);
-    mock.timers.tick(RENEW_MS * 2); // after the stop, no further renewals
+    mock.timers.tick(RENEW_MS * 2);
     assert.equal(slow.calls.filter((call) => call.startsWith("renew")).length, 3);
   } finally {
     mock.timers.reset();

@@ -16,8 +16,6 @@
 //!
 //! Dev-only: never ships in the release binary.
 
-// The shared double also serves the gateway half (S2's test); this target
-// only drives its HTTP side, so the gateway members read as unused here.
 #[allow(dead_code)]
 mod common;
 
@@ -214,7 +212,6 @@ fn modal(custom_id: &str) -> Interaction {
 // the audit subscriber when the permission-denial callsite is first registered.
 static PERMISSION_AUDIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-// Capture structured security events without a global subscriber or a store.
 type PermissionAuditFields = std::collections::BTreeMap<String, String>;
 
 #[derive(Clone, Default)]
@@ -268,12 +265,6 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
         .iter()
         .filter(|row| row.surface == CommandSurface::BuiltinSlash && row.required_permissions != 0)
         .collect();
-    // 23 legacy restricted rows plus management-only command-inspect,
-    // command-clone, command-disable, command-enable, command-edit, giveaway
-    // and welcome-preview, plus purge-preview, channel-inspect, lockdown-preview,
-    // automod-preview, lfg-edit, lfg-list, feed-inspect, game-mix, tempban-list
-    // moderation-recent, mod-preflight, and stats. Discord defaults never replace any runtime
-    // permission gate.
     assert_eq!(
         restricted.len(),
         44,
@@ -281,16 +272,12 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
     );
     tracing::subscriber::with_default(audit.clone(), || {
         for row in &restricted {
-            // These staff reads accept Administrator as an alternative, so the
-            // hostile complement must lack both staff bits to remain denied.
             let missing_bits = if matches!(row.command, "game-mix" | "stats") {
                 !(32 | 8)
             } else {
                 !row.required_permissions
             };
             for permissions in [None, Some(0), Some(missing_bits)] {
-                // Discord delivered a real ApplicationCommand despite the picker
-                // defaults; bot permissions must not authorize the invoker.
                 let mut interaction = slash(row.command, permissions);
                 interaction.app_permissions = Some(Permissions::all());
                 let RoutedInteraction::Slash { outcome, .. } =
@@ -330,10 +317,7 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
                 event["required_permissions"],
                 row.required_permissions.to_string()
             );
-            // IDs are decimal strings, never debug Some(..) (docs/logging.md).
             assert_eq!(event["guild_id"], GUILD_ID.to_string());
-            // Exact metadata allowlist excludes tokens, options and user text.
-            // A missing permission set leaves no key at all.
             let mut expected = vec![
                 "command",
                 "guild_id",
@@ -352,9 +336,6 @@ fn overridden_discord_defaults_cannot_bypass_permissions_and_denials_are_audited
         }
         assert!(!events[0].contains_key("actor_permissions"));
         assert_eq!(events[1]["actor_permissions"], "0");
-        // The slash helper builds member permissions via
-        // Permissions::from_bits_truncate, so unknown high bits never reach
-        // the audit path; pin the truncated decimal, not the raw !bits.
         let missing_bits = if matches!(row.command, "game-mix" | "stats") {
             !(32 | 8)
         } else {
@@ -381,7 +362,6 @@ fn slash_outcome(router: &InteractionRouter, name: &str) -> SlashOutcome {
 fn custom_rows_and_unknown_names_get_explicit_outcomes() {
     let router = InteractionRouter::new(all_on());
     let custom = slash("faq", Some(0));
-    // Enabled row: everyone, no permission gate.
     assert_eq!(
         route_interaction(&router, &custom, Some(true)),
         RoutedInteraction::Slash {
@@ -391,7 +371,6 @@ fn custom_rows_and_unknown_names_get_explicit_outcomes() {
             },
         }
     );
-    // Disabled/missing rows and unknown names get the uniform private reply.
     for row in [Some(false), None] {
         assert_eq!(
             route_interaction(&router, &custom, row),
@@ -442,7 +421,6 @@ fn component_ids_and_prefixes_route() {
             "{id} routes by prefix",
         );
     }
-    // Unknown ids reply; disabled surfaces remain fenced.
     assert!(matches!(
         route_interaction(&router, &component("two:unknown:thing", Vec::new()), None),
         RoutedInteraction::Component {
@@ -480,8 +458,6 @@ fn component_ids_and_prefixes_route() {
 
 #[test]
 fn interaction_create_event_carries_routable_data() {
-    // The gateway delivers interactions boxed in the event; the payload
-    // survives the trip with name + guild intact.
     let interaction = slash("rank", Some(0));
     let event = twilight_model::gateway::event::Event::InteractionCreate(Box::new(
         InteractionCreate(interaction),
@@ -542,8 +518,6 @@ async fn unknown_ids_names_and_refusals_reply_without_invoking_a_handler() {
         let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body["type"], 4);
         assert_eq!(body["data"]["flags"], 64);
-        // Unknown slash names get the re-pick wording; stale
-        // components/modals get the expired-control wording.
         let expected = match i {
             0 => UNKNOWN_COMMAND_REPLY,
             1 | 2 => EXPIRED_COMPONENT_REPLY,

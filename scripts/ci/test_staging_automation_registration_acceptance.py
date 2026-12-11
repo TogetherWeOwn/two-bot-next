@@ -1,18 +1,3 @@
-"""Protected offline registration acceptance: exercise the CLI, not handlers.
-
-Discord contract: https://docs.discord.com/developers/interactions/application-commands
-and https://docs.discord.com/developers/reference (consulted 2026-10-19).
-Command id, application_id and version are required snowflakes (uint64 strings).
-Type may be omitted (defaults to 1); guild_id is optional on the object, but
-must agree with the fenced guild when supplied. Both reads must be independently
-valid. Versions may drift between GETs; the receipt reports the detail version,
-not a claim that the two responses form an atomic snapshot.
-
-The existing check.yml scripts/ci unittest discovery executes this separate file.
-Only transport is faked; parsing, admission, grading, stdout and artifact writes
-are real. A removed admission/identity/projection check must break these tests.
-"""
-
 import copy
 import importlib
 import io
@@ -54,7 +39,6 @@ def body(value):
     return 200, json.dumps(value).encode()
 
 def duplicate(raw, key, first, last):
-    """Retain a JSON duplicate on the wire; never round-trip it through a dict."""
     value = json.loads(raw)
     value.pop(key, None)
     rest = json.dumps(value)[1:]
@@ -91,8 +75,6 @@ class RegistrationAcceptanceTests(unittest.TestCase):
             self.requested.append(url)
             if url in routes:
                 return routes[url]
-            # Let malformed detail URLs reach a successful fake response so
-            # zero-request assertions detect URL admission, not a routing error.
             if url.startswith(LIST + "/"):
                 return body(commands()[0])
             raise AssertionError("unexpected offline request")
@@ -128,7 +110,6 @@ class RegistrationAcceptanceTests(unittest.TestCase):
 
     def assert_refused(self, result, target="rank", sentinel=SENTINEL):
         code, out, artifact, receipt = result
-        # Independent subtests expose both grading and projection defects on RED.
         with self.subTest(property="non-PASS exit"):
             self.assertEqual(code, 1, out)
         with self.subTest(property="no remote stdout echo"):
@@ -218,7 +199,6 @@ class RegistrationAcceptanceTests(unittest.TestCase):
         rows = commands()
         rows[1]["id"] = rows[0]["id"]
         routes = self.routes(rows)
-        # Each detail independently looks valid to a name-first inspector.
         routes[LIST + "/" + IDS[0]] = body(rows[0])
         self.assert_refused(self.run_cli(routes))
 

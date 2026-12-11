@@ -725,10 +725,6 @@ async fn refused_logging(
     failures
 }
 
-// ---------------------------------------------------------------------------
-// `/logging`: duplicated options refuse before any effect (RED on main).
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn logging_duplicate_level_refuses_before_effects() {
     let mut failures = vec![];
@@ -744,8 +740,6 @@ async fn logging_duplicate_level_refuses_before_effects() {
             failures.push(format!("level {label}: {failure}"));
         }
     }
-    // Name-count wins over type-check: a duplicated name refuses even when one
-    // value is also mistyped.
     for (label, first, second) in [
         (
             "valid/wrong-type",
@@ -766,13 +760,8 @@ async fn logging_duplicate_level_refuses_before_effects() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-// ---------------------------------------------------------------------------
-// `/logging`: valid, unknown-ignored, omitted and preserved controls (GREEN).
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn logging_valid_shapes_save_and_show_byte_identical() {
-    // Show renders the default summary without saving.
     let fixture = Fixture::new().await;
     let response = fixture.dispatch_logging(vec![sub("show", vec![])]).await;
     assert_eq!(private_text(&response), default_summary());
@@ -798,7 +787,6 @@ async fn logging_valid_shapes_save_and_show_byte_identical() {
         );
     }
 
-    // Level, channel and mention each save exactly their field.
     for (subs, level, channel, mention) in [
         (
             vec![sub("level", vec![str_opt("level", " FULL ")])],
@@ -856,7 +844,6 @@ async fn logging_valid_shapes_save_and_show_byte_identical() {
         );
     }
 
-    // Clearing the channel and mention keeps the level.
     let fixture = Fixture::new().await;
     fixture
         .dispatch_logging(vec![sub("level", vec![str_opt("level", "full")])])
@@ -899,9 +886,6 @@ async fn logging_unknown_options_are_ignored() {
             ),
         ]
     };
-    // Each valid shape keeps its byte-identical receipt with unknown args
-    // present (including duplicated unknowns and nested known names beneath
-    // an unknown option, which must not be promoted into fields).
     for (label, mut args, shape) in [
         ("show", hostile_unknown(), "show"),
         (
@@ -933,7 +917,6 @@ async fn logging_unknown_options_are_ignored() {
         ),
     ] {
         let fixture = Fixture::new().await;
-        // Unknowns bookend the known args so position cannot matter.
         args.insert(0, opt("future-option", CommandOptionValue::Integer(7)));
         let response = fixture.dispatch_logging(vec![sub(shape, args)]).await;
         let text = private_text(&response).to_owned();
@@ -960,8 +943,6 @@ async fn logging_unknown_options_are_ignored() {
 
 #[tokio::test]
 async fn logging_foreign_channel_still_refuses_without_saving() {
-    // Existing target validation is preserved: a channel outside this server
-    // refuses with the validation text, not a save.
     let fixture = Fixture::new().await;
     let before = fixture
         .state
@@ -981,11 +962,3 @@ async fn logging_foreign_channel_still_refuses_without_saving() {
     assert_eq!(observed.logging, before);
     assert!(observed.saved_logging.is_empty());
 }
-
-// ---------------------------------------------------------------------------
-// `/kick reason`: wrong-type and duplicate reasons refuse (RED on main).
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// `/kick`: omitted, valid and unknown-ignored controls (GREEN).
-// ---------------------------------------------------------------------------

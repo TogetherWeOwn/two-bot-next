@@ -19,9 +19,6 @@ mod backup_cli;
 mod backup_cli_pool_open_tests;
 #[cfg(test)]
 mod backup_stable_error_codes_acceptance_tests;
-// Pure burn math: no runtime caller yet, the offline pin test is the consumer.
-#[allow(dead_code)]
-mod burn_rate;
 mod command_analytics;
 mod command_runtime;
 #[cfg(test)]
@@ -58,13 +55,7 @@ mod gateway;
 mod gateway_capture;
 mod gateway_lifecycle_capture;
 mod guild_event_tools;
-#[cfg(test)]
-mod slow_burn_ticket_tests;
-// Supervised reconnect runner: test-only until the gateway loop adopts it,
-// so it lives in test builds instead of shipping dead code to the
-// container. The retry schedule itself lives in the library
-// (`two_bot::gateway_backoff`, re-exported here) and the gateway receive
-// loop already paces `Reconnect` failures on it.
+
 #[cfg(test)]
 #[path = "gateway_supervised.rs"]
 mod gateway_backoff;
@@ -144,8 +135,7 @@ mod server;
 mod settings_jobs;
 #[cfg(test)]
 mod stale_control_expired_reply_acceptance_tests;
-// TOG-10292: boot composes the gated service below; fixture-only seams keep
-// the module-level allowance.
+
 #[allow(dead_code)]
 mod self_role_handlers;
 #[allow(dead_code)]
@@ -162,8 +152,7 @@ mod ticket_runtime;
 #[cfg(test)]
 #[path = "../../core/tests/support/tracing_capture.rs"]
 mod tracing_capture;
-// Shared by the raid/containment tuning test modules; declared once so the
-// file is not loaded as two modules (clippy::duplicate_mod).
+
 #[cfg(test)]
 mod tuning_test_support;
 mod voice_snapshot;
@@ -221,16 +210,10 @@ async fn main() {
         }
         return;
     }
-    // Docker HEALTHCHECK probe: GET /health on the configured port and exit
-    // 0/1. Kept dependency-free (std + tokio only) so the check path cannot
-    // rot behind an HTTP-client upgrade.
     if std::env::args().any(|arg| arg == "--healthcheck") {
         std::process::exit(healthcheck().await);
     }
 
-    // Operator CLI (TOG-9881): backup/restore + sealed guild-config snapshot.
-    // No subcommand falls through to the gateway path below. sqlx is linked
-    // (core `db` feature) so these paths can open Postgres directly.
     if cli_args.first().is_some_and(|arg| arg == "commands") {
         std::process::exit(commands_cli::dispatch(&cli_args[1..]).await);
     }
@@ -240,7 +223,6 @@ async fn main() {
             print_backup_help_and_exit().await;
         }
         let code = backup_cli::dispatch(&cli_args).await;
-        // 100 = not a backup subcommand: fall through to serve.
         if code != 100 {
             std::process::exit(code);
         }
@@ -305,9 +287,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
         );
         std::process::exit(1);
     });
-    // Go-live delivery is a second, independent gate on the receiver: an
-    // enabled-but-invalid delivery config (including delivery without the
-    // receiver) refuses startup, never silently acks only.
     let eventsub_delivery_config =
         two_bot_core::eventsub_delivery_config::EventsubDeliveryConfig::from_env().unwrap_or_else(
             |_| {
@@ -334,11 +313,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
             std::process::exit(1);
         }
         tracing::warn!(msg = "config_invalid", reason = %err, "config invalid; continuing with safe defaults");
-        // `Config::from_env` only fails on `GUILD_ID`; keep the token and
-        // database values from the environment so an invalid guild does not
-        // misreport as `receiver_token_missing`. The guild stays `None` and
-        // surfaces through the store refusal, whose catalog row names both
-        // `DATABASE_URL` and `GUILD_ID`.
         Config {
             discord_token: std::env::var("DISCORD_TOKEN")
                 .ok()
@@ -346,15 +320,11 @@ async fn run(cli_args: &[String], row_staging: bool) {
             database_url: std::env::var("DATABASE_URL")
                 .ok()
                 .map(two_bot_core::Secret::new),
-            // Gateway config errors must not move the listener away from
-            // the Worker probes and Docker healthcheck's configured address.
             listen_addr: std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_owned()),
             guild_id: None,
         }
     });
 
-    // Evaluate all five capabilities once, before any handler registration.
-    // Refusals narrow the command surface, not liveness or analytics jobs.
     let activation = activation::BootActivation::from_config(&config);
     activation.log_refusals();
     if receiver_config.as_ref().is_some_and(|receiver| {
@@ -399,9 +369,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
         std::process::exit(1);
     }
 
-    // Outside canonical staging, the optional env-only registry sync runs
-    // before database init; refusal/failure exits before shard startup.
-    // Canonical staging waits for the gateway's activation-aware registry.
     if let Ok((token, _, guild_id)) = gateway_prerequisites(&config) {
         if let Err(error) = commands_cli::publish_on_boot(token, guild_id).await {
             tracing::error!(reason = %error, "boot command registry synchronization failed");
@@ -409,14 +376,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
         }
     }
 
-    // Staging-only boot reconcile for the help and Music fixtures: uses
-    // the token the process already holds, runs only when the staging
-    // deployment marker and staging guild both match, and never blocks or
-    // fails boot. Spawned detached so a slow Discord never delays gateway
-    // startup or database init. Needs the token alone, never the database.
-    // The handle is retained so a startup-failure exit below can drain an
-    // in-flight pass within a bounded budget instead of abandoning it; the
-    // happy path never waits on it, and every staging boot retries the pass.
     let smoke_reconcile = staging_help_smoke_reconcile::maybe_reconcile_on_boot(
         config
             .discord_token
@@ -438,8 +397,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
         let url = database_url?;
         let connect = tokio::time::timeout(
             Duration::from_secs(if row_staging { 120 } else { 30 }),
-            // Runtime is DML-only; the operator applies both store and gateway
-            // migrations and the web contract before normal startup.
             async {
                 let store = two_bot_store::Store::connect(url, true).await?;
                 if row_staging {
@@ -454,10 +411,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                 Some(store)
             }
             _ => {
-                // Drain the in-flight smoke reconcile within a bounded
-                // budget so this failed boot never abandons a channel
-                // create or overwrite mid-flight; the supervisor restart
-                // retries the pass on the next healthy boot.
                 staging_help_smoke_reconcile::drain_reconcile_on_failure(smoke_reconcile).await;
                 tracing::error!(
                     startup_phase = "database_init",
@@ -468,8 +421,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
             }
         }
     };
-    // Warm the dedicated writer connection beside the other pools. Its
-    // gateway-task owner joins it, so HTTP serving can start while it connects.
     let open_checkpoint_pool = gateway_database_url.map(|url| {
         let url = url.to_owned();
         tokio::spawn(
@@ -483,8 +434,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
             .in_current_span(),
         )
     });
-    // Normal runtime only opens connections here. Defer feature initialization
-    // and checkpoint reads until after the disable preflight.
     let (store, voice_boot) = tokio::join!(
         open_feature_pool,
         gateway::connect_voice_runtime(&config, VoiceGates::from_env().enabled),
@@ -495,19 +444,12 @@ async fn run(cli_args: &[String], row_staging: bool) {
     )
     .with_gateway_fail_injection(server::gateway_failure_injection_from_env());
     if state.gateway_fail_injected {
-        // Staging rollback drill only (the fence refuses everywhere else):
-        // loud once at boot so the drill is unmistakable in the deploy logs.
         tracing::warn!(
             msg = "gateway_readiness_failure_injection_active",
             "gateway readiness failure injection active; /readyz reports gateway down for the staging rollback drill"
         );
     }
 
-    // Disable guard: refuse to boot with moderation/automation disabled
-    // while releases are still owed (pending tempban unbans, active
-    // lockdowns, enabled scheduled messages). Enabled gates short-circuit without a
-    // database read; the explicit override proceeds and is logged loudly.
-    // Without a database there is no owed state to read.
     if let Some(pool) = store.as_ref().map(|s| s.pool().clone()) {
         let vars: std::collections::HashMap<String, String> = std::env::vars().collect();
         let gates = two_bot_core::disable_preflight::DisableGates::from_map(&vars);
@@ -539,16 +481,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
         }
     }
 
-    // Shared gateway voice-state cache: the receiver binds against it below
-    // and the gateway pipeline writes through it, so `voice.snapshot` reads
-    // live occupancy. Discord exposes no REST voice-state list; a receiver
-    // split from these writes answers `discord_unavailable`, never invented
-    // data. The receiver also binds the supervisor's gateway state below, so
-    // a warm cache while the gateway is disconnected (not `Connected`)
-    // refuses instead of serving stale occupancy with a fresh timestamp.
-    // Beside it, the join clock the pipeline observes through: witnessed
-    // voice joins stamp `rooms[].occupied_since`, and anything the gateway
-    // never saw reads `null`, never a fabricated start.
     let voice_cache = voice_snapshot::new_shared_cache();
     let voice_clock = voice_snapshot::VoiceOccupancyClock::new();
     let state = state
@@ -560,8 +492,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
             config.guild_id,
             Arc::clone(&voice_cache),
         ));
-    // Capture the authoritative pool before the gateway's async move owns it.
-    // Bind privately before starting tasks; enabled failures never fall back.
     let mut live_snapshot_owner = None;
     let receiver = match receiver_config {
         Some(mut receiver_config) => {
@@ -607,16 +537,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
         None => None,
     };
 
-    // Private EventSub listener: verified deliveries only. While delivery
-    // stays dark boot injects no dependencies and notifications are
-    // acknowledged without a send; with delivery enabled boot builds the
-    // production deps (bot pool ledger plus an admission-backed executor,
-    // the same send-admission construction as the command runtime) or
-    // refuses startup — see `eventsub_delivery`. The identity activation
-    // fence is evaluated first, like every other bot-identity posting job:
-    // a refused Announcements capability refuses startup rather than
-    // posting go-lives under an uncleared identity. Enabled failures never
-    // fall back; a bound listener that later fails stops the container.
     let eventsub_receiver = match eventsub_config {
         Some(eventsub_config) => {
             let delivery = eventsub_delivery_config.map(|delivery_config| {
@@ -624,8 +544,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     tracing::error!(error_class, "eventsub startup refused");
                     std::process::exit(1);
                 };
-                // A missing token also prevents pool construction; report
-                // that cause before checking the store it depends on.
                 let Some(token) = config
                     .discord_token
                     .as_ref()
@@ -641,9 +559,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                 let proxy = std::env::var("DISCORD_API_BASE")
                     .ok()
                     .filter(|value| !value.is_empty());
-                // One-line delegation: the capability choice lives in the
-                // tested `go_live_delivery_permitted` helper so a swap to a
-                // live-cleared capability cannot slip past the delivery tests.
                 let announcements_permitted = activation.go_live_delivery_permitted();
                 eventsub_delivery::build_delivery_deps(
                     pool,
@@ -669,11 +584,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
         None => None,
     };
 
-    // ONE optional self-role service: gateway dispatch and the supervised
-    // recovery job share this Arc. Empty/invalid catalogues, non-staging guilds
-    // and failed identity reads leave the surface and the job unregistered.
-    // The activation fence is evaluated first: a refused self_roles capability
-    // composes no service, so neither dispatch nor the recovery job can run.
     let self_roles = match (gateway_prerequisites(&config), store.as_ref()) {
         (Ok((token, _, guild_id)), Some(db))
             if activation.permitted(two_bot_core::activation::LiveCapability::SelfRoles) =>
@@ -682,18 +592,12 @@ async fn run(cli_args: &[String], row_staging: bool) {
         }
         _ => None,
     };
-    // ONE member-moderation consumer: gateway command dispatch and the
-    // supervised unban sweep share this Arc. Disabled, invalidly configured
-    // or non-staging guilds leave the verbs and the job unregistered.
     let member = match (gateway_prerequisites(&config), store.as_ref()) {
         (Ok((_, _, guild_id)), Some(db)) => {
             member_runtime::MemberRuntime::from_env(db.pool().clone(), guild_id)
         }
         _ => None,
     };
-    // V1 voice rooms: per-guild lifecycle actors fed by the gateway sink.
-    // Inert unless TWO_VOICE=1 with token + database present; any failure
-    // degrades to voice-off with a warn, never a boot failure.
     let (shutdown, stopping) = tokio::sync::watch::channel(false);
     let statbot_sizing = event_store_metrics::enabled(
         std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
@@ -710,10 +614,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
         .map(|(guild, store)| {
             event_store_metrics::start(store.pool().clone(), guild, stopping.clone())
         });
-    // The game-activity flush runs its final pass on its own latch, sent only
-    // once the gateway task (its only producer) has joined, never on the
-    // service watch: frames the draining writer still applies, and the spans
-    // its voice guard closes on exit, must land before that pass.
     let (activity_drained, activity_drain) = tokio::sync::watch::channel(false);
     let (capture, capture_task) = config
         .guild_id
@@ -736,21 +636,10 @@ async fn run(cli_args: &[String], row_staging: bool) {
         voice.set_event_capture(capture.clone());
     }
 
-    // M3.3 reconcile: once at startup plus a bounded interval while
-    // `TWO_EVENTSUB` is exactly `1`. The loop shares the bound receiver's
-    // live signing snapshot, so creates always carry the secret the
-    // receiver is verifying against (including after an armed refresh);
-    // a dark receiver means no snapshot and the task parks with an info
-    // log. Enabled-but-invalid configuration logs with an error class and
-    // never mutates. The handle is retained and joined after the
-    // supervisor drains below, never detached.
     let webhook_secret = eventsub_receiver
         .as_ref()
         .map(|receiver| receiver.secret_snapshot());
     let reconcile_task = eventsub_reconcile::spawn_if_enabled(shutdown.subscribe(), webhook_secret);
-    // Record when the shutdown watch latches so the reconcile join below
-    // shares the same `SHUTDOWN_TIMEOUT_SECONDS` budget instead of starting
-    // a second drain after the service drain has spent it.
     let latch_mark: Arc<std::sync::Mutex<Option<Instant>>> = Arc::new(std::sync::Mutex::new(None));
     let latch_mark_task = Arc::clone(&latch_mark);
     let mut latch_rx = shutdown.subscribe();
@@ -758,14 +647,9 @@ async fn run(cli_args: &[String], row_staging: bool) {
         let _ = latch_rx.wait_for(|latched| *latched).await;
         *latch_mark_task.lock().expect("latch mark") = Some(Instant::now());
     });
-    // Supervisor handles for the supervised workers (raid, join-risk,
-    // containment), filled by the gateway task below and joined after the
-    // supervisor drains: retaining them here is what holds the process open
-    // for the worker drains instead of aborting them with the runtime.
     let worker_supervisors: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
-    // Filled by the gateway task; read by the shared maintenance tick.
     let automod_slot: automod_gateway::Slot = Arc::default();
     let gateway_task = if let Ok((token, _, guild_id)) = gateway_prerequisites(&config) {
         let token = token.to_owned();
@@ -779,20 +663,12 @@ async fn run(cli_args: &[String], row_staging: bool) {
         let self_roles = self_roles.clone();
         let member = member.clone();
         let linger_stop = stopping.clone();
-        // Cloned before the move: each supervised worker (raid, join-risk,
-        // containment) subscribes its own drain receiver below, and its
-        // supervisor handle is retained in the shared slot for the shutdown
-        // join after the supervisor drains.
         let worker_shutdown = shutdown.clone();
         let worker_supervisors_task = Arc::clone(&worker_supervisors);
         let gateway_span = logging::gateway_span(guild_id);
         let task = async move {
-            // A panic is caught only to name it on /readyz; the task still ends
-            // in `Err`, which the supervisor treats exactly like a JoinError.
             let outcome: Result<Result<(), gateway_failure::StepFailure>, _> =
                 std::panic::AssertUnwindSafe(async {
-                    // Opt-in registry sync already ran before Store::connect; the
-                    // gateway task proceeds directly to checkpoint/shard startup.
                     let db = store.ok_or_else(|| {
                         step_failure(
                             FailureClass::StoreUnavailable,
@@ -826,7 +702,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     .with_resume_policy(two_bot_core::gateway_session::ResumePolicy::for_bootstrap(
                         gateway_url.as_deref(),
                     ))
-                    // Heartbeat refreshes never touch the writer's connection.
                     .with_refresh_pool(pool.clone());
                     let load_checkpoint = async {
                         logging::time_startup(
@@ -845,7 +720,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     let gates = match two_bot_core::OnboardingGates::from_env() {
                         Ok(gates) => gates,
                         Err(_) => {
-                            // Inspect and discard an invalid checkpoint before refusing boot.
                             let _ = load_checkpoint.await?;
                             return Err(step_failure(
                                 FailureClass::OnboardingGatesInvalid,
@@ -854,10 +728,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             ));
                         }
                     };
-                    // ONE router + REST executor + sqlx stores over the feature pool.
-                    // Bad command env gates still park only the command surface.
-                    // The ordered leveling path shares this runtime's
-                    // executor/pacing for XP awards and role rewards.
                     let runtime = command_runtime::CommandRuntime::from_env(
                         pool.clone(),
                         &token,
@@ -876,9 +746,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             runtime.enable_lobby_beacon();
                         }
                     }
-                    // Ordered RSVP surface over the runtime's governed executor.
-                    // `None` whenever the command runtime is parked; the gateway
-                    // and funnel still boot.
                     let interactions = runtime.as_ref().and_then(|runtime| {
                         build_interaction_runtime(
                             &pool,
@@ -945,11 +812,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                                 )
                             })?;
                         }
-                        // Onboarding renders through that same executor: one shared
-                        // admission lane and pacing, never a private Discord client.
-                        // Its identity probe honors the mock REST seam through the
-                        // executor's `DISCORD_API_BASE` proxy. A parked command
-                        // runtime (bad env gates) parks onboarding too.
                         let onboarding = match runtime.as_ref() {
                             Some(runtime) => Some(Arc::new(
                                 logging::time_startup(
@@ -980,25 +842,11 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         };
                         Ok::<_, gateway_failure::StepFailure>(onboarding)
                     };
-                    // The ordered checkpoint pool has a single connection, separate
-                    // from the feature pool used by Discord command setup. Finish
-                    // both before opening the shard or publishing its registry.
                     let (loaded, onboarding) = tokio::join!(load_state, initialize_commands);
                     let (saved, pipeline) = loaded?;
                     let onboarding = onboarding?;
-                    // Voice-session clock: register the pipeline's transition
-                    // observer so witnessed joins stamp `voice.snapshot`
-                    // `rooms[].occupied_since`. Always on and ungated like the
-                    // cache writes themselves — tracking is memory-only, and
-                    // unwitnessed occupancy still reads `null`.
                     pipeline.set_voice_transition_observer(voice_clock.clone());
-                    // Community voice + message capture: arm the Postgres
-                    // facts sink only when the scorecard job is enabled, so a
-                    // staging-gated rollout captures exactly while it scores.
                     if std::env::var("TWO_COMMUNITY_SCORECARD").is_ok_and(|v| v == "1") {
-                        // A fresh pipeline cannot be poisoned yet, but the
-                        // refusal is typed so boot says so instead of panicking:
-                        // capture stays disabled, exactly like the flag being off.
                         if let Err(error) = pipeline.enable_community_facts(pool.clone()) {
                             tracing::warn!(
                                 reason = %error,
@@ -1006,9 +854,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             );
                         }
                     }
-                    // Join-burst watch is always on, as legacy raid watch was (TWO-56),
-                    // and independent of the anti-nuke flags. It shares the command
-                    // runtime's REST executor and runs behind the funnel's join row.
                     let raid_executor = match runtime.as_ref() {
                         Some(runtime) => runtime.executor(),
                         None => two_bot_discord::ActionExecutor::with_proxy(
@@ -1035,11 +880,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         .lock()
                         .expect("worker supervisors")
                         .push(raid_supervisor);
-                    // Join-risk delivery (R2) shares the raid observer slot:
-                    // the pipeline takes one observer, so risk chains behind
-                    // the raid watch and both stay behind the funnel's join
-                    // row. Without exact TWO_ANTI_NUKE=1 on the staging guild
-                    // the chain is the raid watch alone.
                     let (join_chain, risk_supervisor) = join_risk_runtime::chain_from_env(
                         pool.clone(),
                         raid_executor.clone(),
@@ -1054,11 +894,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             .expect("worker supervisors")
                             .push(supervisor);
                     }
-                    // Containment (R3) watches the audit-log entry slot, a
-                    // separate observer from the join slot above. Without
-                    // exact TWO_ANTI_NUKE=1 on the staging guild there is no
-                    // observer at all; dry-run is the default and only an
-                    // armed worker executes removals.
                     if let Some((containment, supervisor)) = containment_runtime::start_from_env(
                         pool.clone(),
                         raid_executor,
@@ -1071,13 +906,8 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             .push(supervisor);
                         pipeline.set_audit_entry_observer(containment);
                     }
-                    // Automod shares the command runtime's REST executor; it never
-                    // builds a private client, router or timer.
                     let vars: std::collections::HashMap<String, String> =
                         std::env::vars().collect();
-                    // A refused automod capability is never resolved or validated:
-                    // stale env on a live identity can neither start the engine
-                    // nor fail the gateway. The refusal was already logged once.
                     let automod_config = if activation
                         .permitted(two_bot_core::activation::LiveCapability::Automod)
                     {
@@ -1123,10 +953,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         }
                         None => None,
                     };
-                    // V4 `kick` collision: the router answers every `/kick`
-                    // and delegates the room vote to the voice sink when
-                    // moderation refuses an occupant. Both runtimes exist
-                    // only inside this task, so the delegate wires here.
                     if let (Some(runtime), Some(voice)) = (runtime.as_ref(), voice.as_ref()) {
                         let beacons = Arc::clone(voice);
                         runtime.set_voice_beacon_dismissal(Arc::new(move |guild, member| {
@@ -1138,10 +964,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             Box::pin(async move { voice.kick_vote(interaction).await })
                         }));
                     }
-                    // Staging-only music voice-update capture (dry-run): wraps
-                    // the voice sink so VoiceServerUpdate/self VoiceStateUpdate
-                    // feed the Lavalink pairing without touching rooms. Inert
-                    // unless TWO_MUSIC=1; the tap refuses non-staging guilds.
                     let music = runtime.as_ref().and_then(|runtime| {
                         let dispatcher = Arc::clone(runtime);
                         let owns =
@@ -1154,7 +976,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         );
                         music.inspect(|_| runtime.enable_music())
                     });
-                    // The music service asks for the `/music` command ID to mention it on its cards.
                     if let (Some(callback), Some(runtime)) = (&music_callback, runtime.as_ref()) {
                         callback.set_identities(runtime.executor().command_identities());
                     }
@@ -1189,20 +1010,12 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     if let Some(writers) = server::statbot_capture_writers(&shard_state, intents) {
                         let _ = statbot_capture_writers.set(writers);
                     }
-                    // Voice-room game names need GUILD_PRESENCES; record
-                    // whether this boot requested it so a missing game
-                    // rename is diagnosable from logs alone (the flag may
-                    // be a secret binding whose value is never printed).
                     info!(
                         msg = "gateway_intents",
                         voice_presences =
                             intents.contains(twilight_model::gateway::Intents::GUILD_PRESENCES),
                         "gateway intents resolved"
                     );
-                    // One intents value drives both the shard subscription
-                    // and the pipeline's length measurement: without
-                    // MESSAGE_CONTENT, Discord delivers content only for
-                    // bot mentions, so the pipeline must not measure it.
                     pipeline.set_message_content_delivered(
                         intents.contains(twilight_gateway::Intents::MESSAGE_CONTENT),
                     );
@@ -1222,8 +1035,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     info!(
                         msg = "gateway_connecting",
                         resume = saved.is_some(),
-                        // Which cursor the RESUME offers, and how old its
-                        // stamp is, so a refused cold RESUME is diagnosable.
                         sequence = saved.as_ref().map(|saved| saved.sequence),
                         checkpoint_age_ms = saved.as_ref().map(|saved| {
                             two_bot_core::funnel::now_millis_for_test()
@@ -1270,9 +1081,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
             match failed {
                 None => Ok(()),
                 Some(failed) => {
-                    // Only a running-gateway failure lingers 75 s so a
-                    // keepalive scrape sees the checkpoint counter; startup
-                    // failures keep the short 15 s linger.
                     let linger = shutdown::failure_linger(failed.class);
                     publish_gateway_failure(&state, &failure_slot, &failed, linger_stop, linger)
                         .await;
@@ -1308,22 +1116,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         Some(task) => supervise_gateway(task, http, gateway, shutdown).await,
         None => http.await,
     };
-    // The gateway task has joined, so nothing feeds the game-activity
-    // collector anymore: release its final flush now so it runs concurrently
-    // with the joins below. After a drain-deadline cut, or a fatal queue
-    // worker return that drops the writer unjoined (`run_shard`), the writer
-    // may still be running; the pass is then best effort within the remaining
-    // budget, and the fatal path restarts the container anyway.
     activity_drained.send_replace(true);
-    // Both branches latch the shutdown watch before returning (the gateway
-    // supervisor sends it before its drain; the HTTP/job serve path sends
-    // it before joining its supervisor), so the reconcile task has been
-    // draining concurrently. Join it with what is left of the same shutdown
-    // deadline — never a fresh drain — rather than exiting over a possibly
-    // in-flight subscription mutation. The whole drain stays bounded by
-    // `SHUTDOWN_TIMEOUT_SECONDS`; a zero budget still reaps an
-    // already-finished task and only aborts one that outlived the deadline
-    // it already had concurrently.
     latch_observer.abort();
     let elapsed = latch_mark
         .lock()
@@ -1331,18 +1124,12 @@ async fn run(cli_args: &[String], row_staging: bool) {
         .map(|latched_at| latched_at.elapsed())
         .unwrap_or_default();
     eventsub_reconcile::join(reconcile_task, reconcile_join_budget(elapsed)).await;
-    // The supervised workers (raid, join-risk, containment) have been
-    // draining concurrently since the latch; join their retained supervisor
-    // handles with what is left of the same shutdown deadline so the process
-    // stays open for the drains instead of aborting them with the runtime.
-    // The lock is released before any await: only the handles move on.
     let supervisors = worker_supervisors
         .lock()
         .expect("worker supervisors")
         .drain(..)
         .collect::<Vec<_>>();
     join_worker_supervisors(supervisors, &latch_mark).await;
-    // Same remaining deadline for the game-activity flush released above.
     join_worker_supervisors(flush_task.into_iter().collect(), &latch_mark).await;
     join_worker_supervisors(capture_task.into_iter().collect(), &latch_mark).await;
     join_worker_supervisors(sizing_task.into_iter().collect(), &latch_mark).await;
@@ -1378,9 +1165,6 @@ fn build_interaction_runtime(
             return None;
         }
     };
-    // Mirror `CommandRuntime::from_env`: a denied capability never reaches its
-    // feature-specific validation, so stale moderation env cannot re-enable a
-    // refused surface on this path.
     let moderation = if activation.permitted(two_bot_core::activation::LiveCapability::Moderation) {
         match two_bot_core::ModerationGates::from_env() {
             Ok(moderation) => moderation,
@@ -1407,8 +1191,6 @@ fn build_interaction_runtime(
             ..Default::default()
         },
     );
-    // Apply the exact boot activation narrowing so the ordered router carries
-    // the same capability policy as the shared command runtime. Never widen.
     let router = two_bot_core::InteractionRouter::new(activation.constrain_router(gates));
     Some(Arc::new(
         two_bot_discord::interactions::InteractionRuntime::with_router(
@@ -1483,7 +1265,6 @@ async fn publish_gateway_failure(
 }
 
 /// `--help` covers the gateway server and both operator CLI surfaces.
-// Stdout lives in the CLI modules; the entrypoint only dispatches.
 async fn print_backup_help_and_exit() -> ! {
     commands_cli::print_all_usage();
     eprintln!("{}", steam_jobs::USAGE);
@@ -1658,18 +1439,11 @@ async fn supervise_gateway_bounded(
     let (http_result, gateway_stopped) = tokio::select! {
         biased;
         _ = server::shutdown_requested(stopping) => (None, false),
-        // Check the essential task before the first HTTP poll: cancellation
-        // must be sticky even if the HTTP/job owner has not subscribed yet.
-        // Never expose task/SQL errors: they may contain connection secrets.
         _ = &mut task => (None, true),
         result = &mut http => (Some(result), false),
     };
     *state.write().await = GatewayState::Draining;
     shutdown.send_replace(true);
-    // Retain the gateway JoinHandle through HTTP/job cleanup, never abort its
-    // non-cancellable blocking writer. Poll both drains so neither failure can
-    // skip the other's cleanup. A fatal deadline returns Err; main exits rather
-    // than waiting for Tokio to shut down a detached blocking writer.
     tokio::time::timeout(shutdown_max, async {
         let drain_http = async {
             match http_result {
@@ -1708,7 +1482,6 @@ async fn healthcheck() -> i32 {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_owned());
-    // Inside the container 0.0.0.0 is not diallable; loopback is equivalent.
     let addr = addr.replacen("0.0.0.0", "127.0.0.1", 1);
     let mut stream = match tokio::net::TcpStream::connect(&addr).await {
         Ok(stream) => stream,

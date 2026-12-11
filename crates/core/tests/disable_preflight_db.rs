@@ -137,8 +137,6 @@ async fn imported_enum_unban_states_keep_ids_and_running_tags() {
     ] {
         seed_unban(db.pool(), request, state).await;
     }
-    // Imported deployments may retain an enum state column (migration 0111).
-    // Alter only this disposable fixture, preserving rows and the pending index.
     for statement in [
         "CREATE TYPE imported_unban_state AS ENUM
            ('staged', 'pending', 'running', 'quarantined', 'done', 'superseded', 'cancelled')",
@@ -183,8 +181,6 @@ async fn imported_enum_unban_states_keep_ids_and_running_tags() {
 #[tokio::test]
 async fn running_unban_left_by_a_stopped_worker_is_tagged_with_the_recovery_pointer() {
     let Some(db) = fixture().await else { return };
-    // A worker claimed the job, dispatched the DELETE and stopped before it
-    // recorded the outcome: the row keeps `running` and its claim token.
     seed_unban(db.pool(), "req-stranded", "running").await;
     sqlx::query(
         "UPDATE moderation_scheduled_unbans
@@ -218,7 +214,6 @@ async fn running_unban_left_by_a_stopped_worker_is_tagged_with_the_recovery_poin
         !report.contains("secret-claim-token"),
         "the claim token fences the close and is never reported: {report}"
     );
-    // The boot guard refuses and carries the same detail.
     assert_eq!(
         boot_check(db.pool(), &gates_off(), false)
             .await
@@ -294,7 +289,6 @@ async fn enabled_scheduled_refuses_but_disabled_is_clear() {
 #[tokio::test]
 async fn missing_tables_read_as_empty_never_unknown() {
     let Some(db) = fixture().await else { return };
-    // A database that never ran a slice's migrations cannot hold its releases.
     sqlx::query("DROP TABLE scheduled_messages")
         .execute(db.pool())
         .await
@@ -326,7 +320,6 @@ async fn boot_check_honors_gates_and_override() {
     seed_unban(db.pool(), "req-owed", "pending").await;
     seed_scheduled(db.pool(), "msg-owed", true).await;
 
-    // Moderation off alone still refuses the owed unban (scheduled ignored).
     let moderation_only = DisableGates {
         moderation: false,
         automations: true,
@@ -342,7 +335,6 @@ async fn boot_check_honors_gates_and_override() {
         }),
     );
 
-    // Automations off alone still refuses the owed schedule (unbans ignored).
     let automations_only = DisableGates {
         moderation: true,
         automations: false,
@@ -358,15 +350,12 @@ async fn boot_check_honors_gates_and_override() {
         }),
     );
 
-    // The explicit override proceeds but carries the owed set for the log.
     let verdict = boot_check(db.pool(), &gates_off(), true)
         .await
         .expect("override proceeds");
     assert!(matches!(verdict, BootVerdict::Overridden(_)));
     assert!(!matches!(verdict, BootVerdict::Proceed));
 
-    // Both gates on short-circuits before any database read: even a closed
-    // pool proceeds, so enabled boot pays no query and cannot fail here.
     let closed = db.pool().clone();
     closed.close().await;
     assert_eq!(

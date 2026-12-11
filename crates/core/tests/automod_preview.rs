@@ -1,6 +1,4 @@
-//! Slice-1 acceptance for the read-only automod preview core
-//! (docs/automod-preview-spec.md §8): T1–T6 and the T19 struct shape.
-//! Audit, rate limiting, and reply mapping land in later slices.
+//! Acceptance for the read-only automod preview core.
 
 use std::collections::{HashMap, HashSet};
 
@@ -203,7 +201,6 @@ fn t6_exemptions() {
     base.bypass_role_ids = HashSet::from(["bypass-role".to_owned()]);
     let config = config(base);
     let live = RepeatTracker::default();
-    // Bypass role alone.
     let verdict = preview_automod(
         &AutomodMessage {
             role_ids: vec!["bypass-role".to_owned()],
@@ -217,7 +214,6 @@ fn t6_exemptions() {
     assert_eq!(verdict.exemption, Some(PreviewExemption::BypassRole));
     assert_eq!(verdict.filter, None);
     assert_eq!(verdict.knobs, ["TWO_AUTOMOD_BYPASS_ROLE_IDS"]);
-    // Exempt channel alone, and channel wins when both apply.
     for (roles, why) in [
         (vec![], "channel alone"),
         (vec!["bypass-role".to_owned()], "channel wins over role"),

@@ -1,22 +1,3 @@
-/**
- * Reviewed `TWO_*` runtime flags the Worker forwards into the Container
- * (TOG-12020). Before this list, `containerEnvVars` forwarded only the token,
- * database, guild and listener, so every feature gate fell back to its
- * default under the Worker (docs/cutover.md "Runtime gates").
- *
- * Explicit names only — never a prefix wildcard. A name joins
- * FORWARDED_FLAGS when it is a non-secret runtime flag the bot reads from
- * its process environment. Everything else the Rust crates mention goes in
- * NOT_FORWARDED with a reason; test/container-env-drift.test.ts fails when a
- * `TWO_*` name in crates/ is in neither list. Classification reference:
- * `crates/core/src/settings.rs` (`SETTING_CLASSES`, `is_env_only_key`,
- * `is_declared_env_only`) — env-only there means "never from the database",
- * not "secret": reach bounds such as TWO_OWEN_USER_ID must arrive via env.
- *
- * Secrets never pass through here. A secret the Container needs gets its own
- * explicit line in `containerEnvVars`, like DISCORD_TOKEN and DATABASE_URL.
- */
-
 export const EVENT_STORE_CAPTURE_FLAGS = [
   "TWO_EVENT_STORE_CAPTURE",
   "TWO_EVENT_STORE_LIFECYCLE",
@@ -30,7 +11,6 @@ export const EVENT_STORE_CAPTURE_FLAGS = [
 
 export const FORWARDED_FLAGS = [
   ...EVENT_STORE_CAPTURE_FLAGS,
-  // Feature gates read at gateway boot (FeatureGates, ModerationGates).
   "TWO_ANNOUNCEMENTS",
   "TWO_LFG_PILOT_CHANNEL_ID",
   "TWO_AUTOMATIONS",
@@ -40,10 +20,7 @@ export const FORWARDED_FLAGS = [
   "TWO_MODERATION",
   "TWO_MODERATION_PROTECTED_ROLE_IDS",
   "TWO_OWEN_USER_ID",
-  // Disable-guard escape hatch: explicit boot/CLI override that proceeds
-  // with owed releases. Unset by default so refusal is the default.
   "TWO_ALLOW_OWED_RELEASES",
-  // Automod (gateway intents + AutomodConfig).
   "TWO_AUTOMOD",
   "TWO_AUTOMOD_ALLOWED_DOMAINS",
   "TWO_AUTOMOD_BAD_WORDS",
@@ -55,15 +32,12 @@ export const FORWARDED_FLAGS = [
   "TWO_AUTOMOD_REPEAT_COUNT",
   "TWO_AUTOMOD_REPEAT_WINDOW_SECONDS",
   "TWO_AUTOMOD_SANCTIONS",
-  // Onboarding and self-roles.
   "TWO_ONBOARDING_MODE",
   "TWO_ONBOARDING_DRY_RUN",
   "TWO_SELF_ROLE_PANELS",
   "TWO_SELF_ROLE_DRY_RUN",
-  // Guild command registry drift CLI and opt-in boot publish (TOG-10860).
   "TWO_COMMANDS_PUBLISH_ON_BOOT",
   "TWO_COMMANDS_ALLOW_LIVE_GUILD",
-  // Community scorecard, classifier and jobs.
   "TWO_COMMUNITY_SCORECARD",
   "TWO_COMMUNITY_RECOMMENDATIONS",
   "TWO_COMMUNITY_CORRECTION_CYCLES",
@@ -78,7 +52,6 @@ export const FORWARDED_FLAGS = [
   "TWO_INACTIVITY_DAYS",
   "TWO_PRESENCE_PROBE",
   "TWO_TICKET_COOLDOWN_SECONDS",
-  // Raid watch, join risk and anti-nuke.
   "TWO_RAID_JOIN_THRESHOLD",
   "TWO_RAID_WINDOW_SECONDS",
   "TWO_JOIN_RISK_THRESHOLD",
@@ -91,10 +64,7 @@ export const FORWARDED_FLAGS = [
   "TWO_ANTI_NUKE_WINDOW_SECONDS",
   "TWO_ANTI_NUKE_PROTECTED_USER_IDS",
   "TWO_ANTI_NUKE_TRUSTED_USER_IDS",
-  // Temporary voice rooms.
   "TWO_VOICE",
-  // Privileged GUILD_PRESENCES for room-name game/stream facts
-  // (docs/voice-presence.md); needs the app's Presence Intent grant first.
   "TWO_VOICE_PRESENCE",
   "TWO_VOICE_LOBBY_BEACON_P0",
   "TWO_TEMP_VOICE",
@@ -108,89 +78,45 @@ export const FORWARDED_FLAGS = [
   "TWO_TEMP_VOICE_NAME_TEMPLATE",
   "TWO_TEMP_VOICE_PANEL_CHANNEL_ID",
   "TWO_TEMP_VOICE_PROTECTED_CHANNEL_IDS",
-  // Staging-only synthetic voice test identities (docs/voice-synthetic.md).
   "TWO_TEMP_VOICE_SYNTHETIC_HUMAN_IDS",
   "TWO_TEMP_VOICE_SWEEP_SECONDS",
-  // Event voice channels (per-event create + after-party handoff): required
-  // category id. Non-secret runtime flag; the bot fails closed (inactive,
-  // TBD `no_category`) until a usable category exists.
   "TWO_EVENT_VOICE_CATEGORY_ID",
-  // Staging-only music voice-node spike (docs/music-voice-node-spike.md):
-  // attaches the Lavalink voice-update forwarder. Staging vars only, same
-  // treatment as TWO_VOICE; the node password travels as its own Container
-  // secret, never through this flag allowlist.
   "TWO_MUSIC",
-  // Template assistant (V12): non-secret endpoint URL + model name; the
-  // endpoint credential (if any) travels as its own Container secret, never
-  // through this flag allowlist.
   "TWO_ASSISTANT_ENDPOINT",
   "TWO_ASSISTANT_MODEL",
-  // Retention scheduler mode (retention_jobs.rs MODE_SETTING): exact
-  // `dry-run`/`execute`/`off`, missing defaults to dry run. Non-secret
-  // runtime flag read from the process environment.
   "TWO_RETENTION_MODE",
   "TWO_BOT_STEAM_IMPORT_ENABLED",
   "TWO_BOT_STEAM_IMPORT_HOUR_UTC",
   "TWO_BOT_STEAM_SOURCE_GUILD_ID",
   "TWO_DISCORD_INTENT_PREFLIGHT",
   "TWO_HOME_RANK_ROLE_IDS",
-  // Game-activity aggregate expiry horizon in days
-  // (game_activity_store.rs AGGREGATE_RETENTION_DAYS_SETTING): read on the
-  // retention cadence, defaulting to 90 when unset. Non-secret runtime flag
-  // read from the process environment.
   "TWO_GAME_ACTIVITY_AGGREGATE_RETENTION_DAYS",
-  // Deployment-environment marker (server.rs drill fence): committed only
-  // in [env.staging.vars] as exactly "staging" (check-env-bindings.py
-  // denies it top-level and in production), so the container can refuse
-  // the gateway-readiness failure injection anywhere else. The injection
-  // switch itself is NOT forwarded here (see NOT_FORWARDED).
   "TWO_DEPLOY_ENV",
 ] as const;
 
 export type ForwardedFlag = (typeof FORWARDED_FLAGS)[number];
 
-/** Optional Worker vars, one per forwarded flag (mixed into `Env`). */
 export type ForwardedFlagEnv = { [K in ForwardedFlag]?: string };
 
-/**
- * Non-secret `DISCORD_*` snowflake IDs the Rust loaders read from the process
- * environment (TOG-19025, roadmap M3.6). Explicit names only — never a prefix
- * wildcard, never a secret (`DISCORD_TOKEN`, keys and URLs stay on their own
- * explicit `containerEnvVars` lines or are never forwarded).
- *
- * Readers: `crates/bot/src/audit_runtime.rs` (audit/voice/moderation log
- * channels), raid/join-risk/containment (staff alert channel),
- * `crates/bot/src/ticket_runtime.rs` + `preflight.rs` (ticket
- * category/panel/staff role), `crates/discord/src/onboarding_config.rs` +
- * `crates/bot/src/onboarding.rs` (landing/goodbye/anchor-welcome, session
- * lobby/looking-to-play).
- */
 export const FORWARDED_DISCORD_IDS = [
-  // Audit mirror destinations (audit_runtime.rs CHANNEL_KEYS).
   "DISCORD_AUDIT_LOG_CHANNEL_ID",
   "DISCORD_VOICE_LOG_CHANNEL_ID",
   "DISCORD_MODERATION_LOG_CHANNEL_ID",
-  // Staff alert channel (raid/join-risk/containment CHANNEL_KEY).
   "DISCORD_STAFF_ALERT_CHANNEL_ID",
-  // Ticket triple (ticket_runtime.rs + preflight ticket_complete gate).
   "DISCORD_TICKET_CATEGORY_ID",
   "DISCORD_TICKET_PANEL_CHANNEL_ID",
   "DISCORD_TICKET_STAFF_ROLE_ID",
-  // Onboarding destinations (onboarding_config.rs + preflight Targets).
   "DISCORD_LANDING_CHANNEL_IDS",
   "DISCORD_GOODBYE_CHANNEL_IDS",
   "DISCORD_ANCHOR_WELCOME_CHANNEL_ID",
-  // Session onboarding pair (onboarding_config.rs Session mode).
   "DISCORD_SESSION_LOBBY_VOICE_CHANNEL_ID",
   "DISCORD_SESSION_LOOKING_TO_PLAY_CHANNEL_ID",
 ] as const;
 
 export type ForwardedDiscordId = (typeof FORWARDED_DISCORD_IDS)[number];
 
-/** Optional Worker vars, one per forwarded Discord ID (mixed into `Env`). */
 export type ForwardedDiscordIdEnv = { [K in ForwardedDiscordId]?: string };
 
-/** Comma-separated ID lists (every non-empty segment is one snowflake). */
 const DISCORD_ID_LISTS: ReadonlySet<string> = new Set([
   "DISCORD_LANDING_CHANNEL_IDS",
   "DISCORD_GOODBYE_CHANNEL_IDS",
@@ -198,13 +124,6 @@ const DISCORD_ID_LISTS: ReadonlySet<string> = new Set([
 
 const MAX_U64 = (1n << 64n) - 1n;
 
-/**
- * A nonzero Discord snowflake as the Rust loaders accept it: trimmed ASCII
- * digits parsing to a `u64` in `1..=u64::MAX` (onboarding_config.rs `id`,
- * preflight.rs `snowflake`). Leading zeros are accepted — Rust's
- * `parse::<u64>` accepts them — and forwarding stays verbatim so each Rust
- * reader keeps its own strictness (audit_runtime.rs stays canonical-only).
- */
 export function isSnowflake(value: string): boolean {
   const trimmed = value.trim();
   if (trimmed === "" || !/^[0-9]+$/.test(trimmed)) return false;
@@ -216,11 +135,6 @@ export function isSnowflake(value: string): boolean {
   }
 }
 
-/**
- * A comma-separated snowflake list as `channel_ids` accepts it: every
- * non-empty comma segment (after trimming) is a snowflake; segments that are
- * empty after trimming are ignored. All-empty means "no IDs".
- */
 export function isSnowflakeList(value: string): boolean {
   const parts = value
     .split(",")
@@ -229,11 +143,9 @@ export function isSnowflakeList(value: string): boolean {
   return parts.every(isSnowflake);
 }
 
-/** True when `value` is a forwardable payload for `name`. */
 function isForwardableDiscordId(name: string, value: string): boolean {
   if (value.trim() === "") return false;
   if (DISCORD_ID_LISTS.has(name)) {
-    // An all-empty list carries no IDs; drop it so Rust sees "unset".
     const parts = value
       .split(",")
       .map((part) => part.trim())
@@ -243,24 +155,12 @@ function isForwardableDiscordId(name: string, value: string): boolean {
   return isSnowflake(value);
 }
 
-/**
- * Copy the allowlisted Discord IDs that the Worker env defines as valid
- * snowflakes, verbatim (an invalid, empty or whitespace-only value is
- * dropped: the Rust readers treat it as unset/disabled, never as a secret).
- * Unlisted names and non-string bindings are dropped.
- *
- * A present-but-invalid value is dropped loudly: the Worker logs the variable
- * name (never the value) so a typo surfaces in Worker logs instead of
- * silently disabling the destination while Rust reports it as unset.
- */
 export function forwardedDiscordIdVars(env: object): Record<string, string> {
   const source = env as Readonly<Record<string, unknown>>;
   const vars: Record<string, string> = {};
   for (const name of FORWARDED_DISCORD_IDS) {
     const value = source[name];
     if (typeof value !== "string" || value.trim() === "") continue;
-    // An all-empty list carries no IDs; keep dropping it silently so Rust
-    // sees "unset", as before.
     if (
       DISCORD_ID_LISTS.has(name) &&
       value.split(",").every((part) => part.trim() === "")
@@ -291,7 +191,6 @@ const RECEIVER_BIND =
 const LEGACY = "legacy input with no Next reader; settings.rs keeps it only to refuse storage";
 const REDIRECT = "go.two.gg redirect is served by the Worker (REDIRECT_*), not the Container";
 
-/** Every other `TWO_*` name in crates/, with why it stays out of the Container. */
 export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_GAME_PRICE: "game price gate forwarded explicitly only with the Game Data API Worker secret",
   TWO_MUSIC_ENABLED: "music gate forwarded explicitly only with a valid control key and binding",
@@ -415,7 +314,6 @@ export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_INTERNAL_FUTURE_GATE: TEST,
   TWO_INTERNAL_NEW_GATE: TEST,
   TWO_INTERNALISED_GREETING: TEST,
-  // Deliberate unknown-key fixtures in settings_map_hostile.rs, not runtime inputs.
   TWO_ASSISTANT_ENDPOINTS: TEST,
   TWO_OWEN_USER_IDS: TEST,
   TWO_NEW_GATE: TEST,
@@ -428,24 +326,11 @@ export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_TUNING_LOG_TEST_CHILD: TEST,
   TWO_TEST_VOICE_OVERFLOW_METRICS_CHILD: TEST,
   TWO_QUERY_OBSERVER_CALLSITE_CHILD: TEST,
-  // Store-only guild setting: the invite responder resolves it from the live
-  // settings snapshot, never from the process environment, so there is
-  // nothing to forward.
   TWO_GUILD_INVITE_CODE: "store-only guild setting; read from the live settings snapshot, never from the process environment",
-  // /ops override enforcement (Slice 0a): the Rust settings poll GETs this
-  // URL on every tick for the DO ops record. URL-shaped values are never
-  // flags (the allowlist test rejects `_URL`), so it travels only here.
   TWO_OPS_CONFIG_URL: "ops-record fetch URL; reaches the Container only through an explicit containerEnvVars line when the Operator sets it, never this flag allowlist",
-  // Bearer the container sends on that fetch: the ops control token's value,
-  // forwarded only while the fetch URL is set, on its own secret line.
   TWO_OPS_CONFIG_TOKEN: SECRET,
 };
 
-/**
- * Copy the allowlisted flags that the Worker env defines as strings,
- * verbatim (an empty string is forwarded: set-but-empty is not unset to the
- * Rust readers). Unlisted names and non-string bindings are dropped.
- */
 export function forwardedFlagVars(env: object): Record<string, string> {
   const source = env as Readonly<Record<string, unknown>>;
   const vars: Record<string, string> = {};

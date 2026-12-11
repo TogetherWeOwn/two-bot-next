@@ -54,7 +54,6 @@ def bare(name):
 
 
 def split_clauses(body):
-    """Split an ALTER TABLE body on commas outside parentheses."""
     clauses, depth, current = [], 0, []
     for char in body:
         depth += char == "("
@@ -69,7 +68,6 @@ def split_clauses(body):
 
 
 def findings(sql):
-    """Return (kind, name) pairs: kind is 'drop' (check usage) or 'not-null'."""
     found = []
     for statement in strip_comments(sql).split(";"):
         for match in DROP_TABLE.finditer(statement):
@@ -96,7 +94,6 @@ def findings(sql):
 
 
 def used_in_base(base, name):
-    """Does the base source mention the name outside the migration files?"""
     out = subprocess.run(
         ["git", "grep", "-l", "-i", "-w", "-F", "-e", name, base, "--", *SOURCE_PATHS,
          *(f":(exclude){d}" for d in MIGRATION_DIRS)],

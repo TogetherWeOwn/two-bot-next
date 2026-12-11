@@ -115,8 +115,8 @@ it runs the gateway/HTTP service; there is **no `serve` or `restart` subcommand*
 Use the top-level help above: backup subcommands do not implement per-command
 `--help`, despite the old comment in `backup_cli.rs`.
 
-For read-only admin change history, see the compact [ops audit contract](ops-control.md)
-(response allowlist, byte/row bounds, refusal actions and offline checks).
+For read-only admin change history, see the `/ops/audit` contract in
+[ops-control.ts](../wrangler/src/ops-control.ts).
 
 ## Is it alive?
 
@@ -206,9 +206,7 @@ read-only `CLOUDFLARE_API_TOKEN` can query without starting the container:
 `python3 scripts/container_stdout_read.py --service <container-application-id>`
 (see [Reading container stdout](startup-diagnostics.md#reading-container-stdout)).
 That script keeps each line's message and a fixed allowlist of fields that excludes
-`voice_event`; it can find a voice line by message, and the
-[staging voice-event verification](staging-voice-event-verification.md) dashboard procedure
-reads the `voice_event` field.
+`voice_event`; it can find a voice line by message but cannot show that field.
 
 Rust uses JSON `tracing` logs, configured by `RUST_LOG`, fallback
 `error,two_bot={LOG_LEVEL:-info}` (dependency crates stay ERROR-only unless
@@ -244,8 +242,7 @@ The DO renews activity and probes `/readyz` every `KEEPALIVE_SECONDS` (default
 60); `sleepAfter` is 30 minutes. Outbound gateway traffic alone does not keep
 an idle container awake. Do not disable the keepalive or increase capacity
 without measured evidence. `lite`, `max_instances=1` is the declared placement,
-not a measurement or B2 acceptance criterion. B2 requires flat memory and has
-no accepted numeric RSS threshold; see [staging soak](staging-soak.md).
+not a measurement. There is no accepted numeric RSS threshold.
 
 ### Sustained-unready alerts
 
@@ -418,30 +415,17 @@ headers) are not counted here; they surface through job timeout classes.
 
 First response: read the hot route from the `route` label on
 `two_bot_rest_requests_total{route,result="5xx"}` via the authorized
-`/ops/metrics` scrape; confirm whether a deploy or promotion is in progress
-(check the staging workflow result and recent merges — a fresh deploy can
+`/ops/metrics` scrape; confirm whether a deploy is in progress
+(check the `deploy-production` run and recent merges — a fresh deploy can
 explain a new hot route). Do not replay uncertain writes: a 5xx leaves the
 effect unknown, so reconcile through the recorded disposition before retrying
 anything the burst may have executed twice.
 
 Evaluate rollback when the burst starts with the deployed revision: compare the
-alert's first-firing window with the staging-rollout evidence (or the gated
-production run) for that SHA. A 5xx share introduced by a promotion stage
-requires a manual rollback decision unless the staging `error_rate_gate`
-step invokes the `evaluatePromotionGate` helper
-(`wrangler/src/alert-rules.ts`, 5xx-only, via
-`wrangler/scripts/promotion-error-gate.mjs`) and fails on its verdict. When
-that gate fails, the existing staging auto-rollback restores the recorded
-pre-promote Worker version and container image; a manual rollback names the
-recorded Worker version and container image from the failed run's snapshot.
-The gate enforces live traffic only once the `STAGING_METRICS_SCRAPE_TOKEN`
-secret is provisioned — without it the step records a skip, and the
-dispatch-only `inject_error_rate_spike` input judges a rehearsal firing to
-prove the rollback chain (see `docs/runbook-observability.md` for the exact
-coverage limits). A live window with fewer than 10 REST requests records
-`insufficient_data`, never a pass, so only a `pass` with `rest_requests >= 10`
-counts as enforcement proof. Production has no error-rate gate: a burst on the
-production revision still needs a manual rollback decision. A burst on an
+alert's first-firing window with the merge that deployed that SHA. Only a failed
+deploy rolls back on its own (the `rollback` job in `deploy-production.yml`); a
+burst after a successful deploy needs a manual rollback decision (see
+[Redeploy and rollback](#redeploy-and-rollback)). A burst on an
 unchanged revision is a Discord incident or a dependency regression, not a
 rollback.
 
@@ -480,7 +464,7 @@ component separately. That fatal latch refuses all new REST attempts, including
 essential acknowledgements. Once outstanding responses finish and the window
 drains, the breaker closes and this ticket resolves even while the token latch
 stays set and readiness stays **503**. **Ticket resolution is not REST recovery.**
-Follow the [fatal-token procedure](rest-guard.md#fatal-bot-token-and-readiness):
+Follow the fatal-token procedure:
 the authorized credential operator verifies provisioning/token validity, then
 restarts with corrected configuration. Waiting for the window cannot clear
 the token latch; never automatically rotate a token or bypass the guard.
@@ -508,8 +492,7 @@ malformed or failed scrapes hold the page without manufacturing recovery.
 First response: stop retries at once — every retry refuses and burns no
 budget, but it pages the same incident. Read the `discord_token_invalid` log
 line and confirm `/readyz` shows `token_invalid` down via the keepalive
-breakdown. Then follow the [fatal-token
-procedure](rest-guard.md#fatal-bot-token-and-readiness): the authorized
+breakdown. Then follow the fatal-token procedure: the authorized
 credential operator verifies provisioning/token validity under the normal
 credential approval procedure, then restarts with the corrected configuration.
 Never log, swap in an unrelated credential, or automatically rotate a token.
@@ -614,8 +597,8 @@ It means every checkout is held — new queries wait rather than fail fast —
 not proof that the database itself is down (pool gauges
 sample SQLx bookkeeping, not DB reachability).
 
-First response: check the affected provider's status (PlanetScale for
-production, Neon for staging) before touching the bot; then look at recent
+First response: check PlanetScale's status (staging and production both run
+on it) before touching the bot; then look at recent
 deploys for a change that could hold checkouts open (new query path, widened
 job fan-out, a job whose cadence no longer matches its duration). Compare
 against the scrape window — a short burst that self-clears across the next
@@ -641,8 +624,8 @@ than firing, and a slow trickle below threshold stays silent. Failed jobs
 may also surface through `job_consecutive_failures`; that rule does not
 cover every storage path.
 
-First response: check the affected provider's status (PlanetScale for
-production, Neon for staging) before touching the bot; then correlate with
+First response: check PlanetScale's status (staging and production both run
+on it) before touching the bot; then correlate with
 the `op` label and recent deploys (a new query path or migration can explain
 a fresh error burst). For voice actor load failures, read `voice actor load
 failed; retrying with capped backoff` in container stdout (or `voice actor
@@ -688,9 +671,7 @@ fix belongs to the on-call engineer, not another redeploy.
 Voice room lifecycle failures between two keepalive samples
 (`two_bot_voice_operations_total`, `two_bot_voice_dead_letters_total`,
 `two_bot_voice_orphans_total`, `two_bot_voice_vote_kick_total`). Fires when failed operations exceed 5% of
-room operations with at least 10 operations in the window (the T3 room
-create/move/delete budget in
-[voice-cutover-rollback-triggers.md](voice-cutover-rollback-triggers.md)),
+room operations with at least 10 operations in the window,
 when any new dead-letter (a queue write that exhausted 10 attempts) or
 orphan (an untracked creator-channel orphan needing manual deletion)
 appears — so a low-volume stranded-member failure still pages — or when any
@@ -718,9 +699,7 @@ First response: scope the failing operation from the `op`/`outcome` labels
 on `two_bot_voice_operations_total` and the `outcome` label on
 `two_bot_voice_vote_kick_total` via the authorized `/ops/metrics`
 scrape; confirm no deploy is in progress; then read the container logs for
-the matching `voice_event="voice_operation"` warn lines (see the lifecycle
-signal inventory in
-[voice-lifecycle-alert-drill.md](voice-lifecycle-alert-drill.md)). Do not
+the matching `voice_event="voice_operation"` warn lines. Do not
 retry uncertain room writes, replay member moves, or delete untracked
 channels by hand — untracked-channel deletion by the bot is never allowed.
 
@@ -1072,8 +1051,7 @@ recoveries (`two_bot_gateway_resumes_total` plus fresh READY from
 `two_bot_gateway_events_total{event="READY"}`) have not caught up for 3
 consecutive completed samples. Every disconnect should pair with a later
 RESUMED or fresh READY; an unpaired one means the gateway never came back.
-This is page severity (SEV-1 in the
-[watch escalation path](watch-escalation-path.md)).
+This is page severity.
 
 The bound is 3 samples. Samples arrive about every 60 s and a normal reconnect
 resumes within seconds. A RESUMED that lands before the next sample or the one
@@ -1088,8 +1066,7 @@ the outstanding loss at once, even when the same window also added
 disconnects: the disconnect series counts every failed Twilight retry, close
 frame, op 9 invalid session and cold-resume IDENTIFY, so one recovered outage
 routinely adds several disconnects against a single recovery, and subtracting
-the growths would page forever on the leftover (see the pairing warning in
-[cutover dashboard queries](cutover-dashboard-queries.md)). The alert fires
+the growths would page forever on the leftover. The alert fires
 when a loss stays outstanding for 3 consecutive samples and resolves on the
 first sample with recovery growth. The first sample only stores the baseline. A
 missing, duplicated, mislabeled, or invalid counter sample changes nothing and
@@ -1145,8 +1122,7 @@ The scraped `/readyz` gateway component stayed non-ready (`starting` or
 needs no disconnect edge: it catches a gateway stuck starting (Armed,
 reconnecting but never connecting), parked (Unconfigured, so the shard never
 starts) or draining, where `two_bot_gateway_disconnects_total` never grows
-and the pairing rule stays silent. This is page severity (SEV-1 in the
-[watch escalation path](watch-escalation-path.md)).
+and the pairing rule stays silent. This is page severity.
 
 The bound is 3 samples. Samples arrive about every 60 s, so the third
 consecutive non-ready sample comes about two to three minutes after the
@@ -1215,9 +1191,8 @@ at once. A clean boot (Connected within ~1 min, first ACK within another
 interval) never reaches the third sample. The first valid sample only stores
 the baseline and never fires; malformed rows (duplicated, labeled, negative,
 infinite) and missing rows hold the previous state, and a failed scrape
-re-baselines the streak while holding a firing page. This is page severity
-(SEV-1 in the [watch escalation path](watch-escalation-path.md)). The firing
-key is the constant `gateway_latency_dead`.
+re-baselines the streak while holding a firing page. This is page severity.
+The firing key is the constant `gateway_latency_dead`.
 
 Read this page beside [`gateway_not_ready`](#alert-gateway-not-ready): both
 firing together mean the gateway never connected (follow the not-ready
@@ -1259,8 +1234,7 @@ three consecutive rising windows (~2-3 min, the sibling gateway bound). A
 flat window resolves at once, a backwards counter (process restart)
 re-baselines, the first valid sample only stores the baseline and never
 fires, and missing or malformed samples hold a firing page without
-manufacturing evidence. This is page severity (SEV-1 in the [watch
-escalation path](watch-escalation-path.md)). The firing key is the constant
+manufacturing evidence. This is page severity. The firing key is the constant
 `gateway_reconnect_flapping`.
 
 A flapping transport usually pairs with climbing disconnects; what it does
@@ -1371,7 +1345,7 @@ class, failing step and SQLSTATE code plus the `release`/`worker_version` tags
 — both checkpoint stages map to `gateway_runtime_failed` — but never the
 checkpoint `stage`. Once the process has restarted, the stage is not
 recoverable: the counter resets to zero. Do not wait for the stage then; check
-the `gateway` component on `/readyz` and the Neon status for the staging branch
+the `gateway` component on `/readyz` and PlanetScale's status
 instead: a `commit` failure next to DB-error or pool alerts points at the
 database, not the gateway. Do not restart manually: the process exits on its own
 after
@@ -1568,8 +1542,7 @@ through the existing authorized `/ops/metrics` path and correlate the window
 with `eventsub_receiver` log lines; do not re-post announcements, touch the
 durable ledger, retry sends, or reconcile subscriptions from this alert. No
 broadcaster, body, token or free-text label ever reaches the alert. For delivery
-shape and subscription health, follow the existing [stream funnel](stream-funnel.md#transport-webhook)
-transport/webhook section and the [EventSub operator runbook](eventsub-runbook.md)
+shape and subscription health, follow the [EventSub operator runbook](eventsub-runbook.md)
 (refusal matrix, challenge verification, dark-unless-enabled behavior) through
 their authorized read paths. Record only fixed outcome names and sanitized
 counts, never broadcaster IDs, tokens, bodies or scrape secrets.
@@ -1655,8 +1628,7 @@ Confirm a healthy readable sweep.
 Unhalt only through the existing durable store contract, after the authorized
 operator confirms the hold is no longer needed: `delivery_halt()` reads its
 presence and `disengage_halt()` clears it under the store's existing fence.
-See the [audit control boundary](#containment-kill-switches-and-feature-flags) and
-[audit store protocol](audit-store.md#crash-and-halt-protocol-for-the-service-slice).
+See the [audit control boundary](#containment-kill-switches-and-feature-flags).
 There is **no supported binary audit-halt/unhalt command or operator HTTP
 endpoint** here; do not invent one, issue ad hoc SQL, clear pending/quarantined
 rows, or reset accepted-send evidence. If that execution path is unavailable,
@@ -1926,8 +1898,8 @@ There is no manual breaker reset: do not restart the container to "clear" it —
 a restart only resets the counters and destroys the evidence. As with the
 sustained-open ticket, check `two_bot_rest_guard_token_invalid` separately:
 ticket resolution on a cooled window is not REST recovery while the fatal
-token latch stays set — follow the
-[fatal-token procedure](rest-guard.md#fatal-bot-token-and-readiness).
+token latch stays set — follow the fatal-token procedure under
+[Alert: REST token invalid](#alert-rest-token-invalid).
 
 Escalate when trips repeat across windows after the rolling window should have
 cleared, when invalid requests keep arriving with no suspect deploy (a caller
@@ -2420,8 +2392,7 @@ persisted `deploymentId + epoch + phase` grants ownership. Missing/unreadable
 storage fails closed. Startup/proxy/keepalive gates cover the pinned SDK's
 separate auto-start paths. A changed version stops an inactive reattached
 process and cannot auto-claim the record. The fence coordinates **only one shared
-DO namespace/singleton**, not legacy or another namespace. See the full
-[control protocol and staging rehearsal](cutover.md#workerdo-ownership-fence-implemented-rehearsal-still-required).
+DO namespace/singleton**, not legacy or another namespace.
 
 The staging-only client validates a `two-bot-next-staging.<subdomain>.workers.dev`
 HTTPS origin, refuses redirects, reads the dedicated `OWNERSHIP_CONTROL_TOKEN`
@@ -2609,7 +2580,7 @@ plan login also holds `two_bot_migrator`, a reference is missing, `--apply` has 
 has no producing-run manifest or that manifest does not carry the bound hashes,
 or either ledger has a failed/incomplete
 row, a SHA-384 mismatch or a version unknown to the source. The database name needs no `staging`
-substring (the verified shared-Neon staging database is `two_bot`); the pinned
+substring; the pinned
 host plus the binding-match check is the staging identity. It never resets,
 reverts, restores, creates roles or grants. The sanitized JSON manifest (source
 SHA, per-migration SHA-384, ledger before/after, applied count, plus its own
@@ -2627,7 +2598,8 @@ SHA-256 of the JSON or ZIP.
 Before dispatching **apply**, verify the pinned staging identity and the
 complete pre-change recovery set: the Next schema, both migration ledgers,
 object ownership, ACLs and logins. The generic legacy backup omits Next tables
-and the SQLx history, and unverified Neon PITR is not a working recovery. Bind
+and the SQLx history, and unverified provider point-in-time recovery is not a
+working recovery. Bind
 that recovery evidence and the [reviewed ACL sequence](database-roles.md) to the
 producing read-only plan. Before submitting `mode: apply`, compare its inputs with
 the authenticated manifest and run ID, including
@@ -2761,19 +2733,16 @@ Caches and open voice durations are not full durable recovery; READY/RESUMED
 clears open voice sessions. There is no operator command to restore them.
 Source: [`gateway.rs`](../crates/bot/src/gateway.rs),
 [`gateway_session.rs`](../crates/core/src/gateway_session.rs),
-[`durable store`](../crates/cutover/src/gateway_session.rs),
-[recovery notes](gateway-recovery.md).
+[`durable store`](../crates/cutover/src/gateway_session.rs).
 
 ### Force-fresh IDENTIFY (first production boot only)
 
 First production boot only: the age policy above alone would RESUME a
 checkpoint up to 15 minutes old, so the first production boot arms a one-shot
-directive to force a fresh IDENTIFY instead. Authority and full contract:
-[Force-fresh IDENTIFY](gateway-recovery.md#force-fresh-identify-first-production-boot).
+directive to force a fresh IDENTIFY instead.
 `TWO_DATABASE_URL` is the bot database the target Container uses; `GUILD_ID`
-is that Container's configured guild, and `--guild` must equal it. Quoted
-verbatim from the authority (only the `two-bot` binary ships in the image;
-run from an operator checkout):
+is that Container's configured guild, and `--guild` must equal it. Run from an
+operator checkout (only the `two-bot` binary ships in the image):
 
 ```sh
 # 1. Dry run (default): prints guild, shard 0, checkpoint age and directive; writes nothing.
@@ -2790,6 +2759,15 @@ directive; the directive never deletes or rewrites `gateway_sessions` — the
 bot's existing discard path clears the checkpoint before IDENTIFY, and the
 next boot after READY has no directive and RESUMEs normally.
 
+Then confirm the first READY: `/readyz` reports the gateway connected, and the
+dry run shows a checkpoint with a small age whose `seq` restarted below the
+value printed in step 1 (a RESUME would continue above it). Residual window:
+the directive is consumed when the boot read commits, so if the process dies
+before the discard and READY commit, a restart within 15 minutes could RESUME
+the old checkpoint. After every armed boot, run the dry run; if the directive
+is consumed but no new READY checkpoint was recorded, arm again before the
+next start.
+
 ## Containment, kill switches and feature flags
 
 **Do not confuse a feature gate with a bot-wide stop control.** Moderation and
@@ -2803,7 +2781,7 @@ do not prove every builtin has a handler. Internal-action HTTP is the
 dark-by-default private announcement receiver (see the Internal actions row).
 There is no settings hot-reload/admin endpoint to recommend; the audit halt
 handle for disposable agent-testdb fixtures is the `audit_switch` operator
-binary ([usage](audit-store.md#operator-handle)). No halt command for a
+binary (usage in `crates/cutover/src/bin/audit_switch.rs`). No halt command for a
 deployed staging/production store is provided. See the
 [incident playbooks](#incident-playbooks) for persistent
 ownership containment, actual degradation and stop boundaries.
@@ -2816,12 +2794,12 @@ tokens, or redeploy with an unreviewed wiring change during this docs procedure.
 
 | Control | Ported contract | Current operational boundary |
 |---|---|---|
-| Audit kill switch | Durable `audit_kill_switch`, singleton `id=1`; `engage_halt(actor_id)` / `disengage_halt()` library methods. Halt blocks queue discovery/claim/preparation, not fact recording or an already prepared/in-flight send. | Store and delivery sweep exist (`crates/bot/src/website_jobs.rs:294` registers `audit_runtime`; `crates/bot/src/audit_runtime.rs:141-159` installs the `audit_retry` sweep). Operator handle for disposable agent-testdb fixtures is the `audit_switch` binary ([usage](audit-store.md#operator-handle)); no command in the bot binary itself, and no halt command for a deployed staging/production store. Durable DB errors propagate; legacy pure-model read-fail-open is **not** send authorization. See [audit store](audit-store.md). |
+| Audit kill switch | Durable `audit_kill_switch`, singleton `id=1`; `engage_halt(actor_id)` / `disengage_halt()` library methods. Halt blocks queue discovery/claim/preparation, not fact recording or an already prepared/in-flight send. | Store and delivery sweep exist (`crates/bot/src/website_jobs.rs:294` registers `audit_runtime`; `crates/bot/src/audit_runtime.rs:141-159` installs the `audit_retry` sweep). Operator handle for disposable agent-testdb fixtures is the `audit_switch` binary; no command in the bot binary itself, and no halt command for a deployed staging/production store. Durable DB errors propagate; legacy pure-model read-fail-open is **not** send authorization. |
 | Automod | Exact `TWO_AUTOMOD=1` enables config. Dry-run by default; exact `TWO_AUTOMOD_ENFORCE=1` selects enforce. | Forwarded and composed into the gateway when activation/configuration permit. Requires valid Owen/protected-role configuration; enforcement can sanction. `TWO_AUTOMOD=1` requests MESSAGE_CONTENT intent. Flags alone do not override identity/permission gates or stop the bot. Filter/effect semantics, repeat expiry, corpus care and triage: [automod operator guide](automod-operator-guide.md). |
 | Moderation | Exact `TWO_MODERATION=1`; enabled config requires `TWO_OWEN_USER_ID`; protected-role policy applies. | Forwarded; channel handlers `/purge`, `/slowmode`, `/lockdown`, `/unlock` are registered and subject to activation and permission checks. Do not infer every member-moderation builtin executes. No config toggle demonstrated as an emergency stop. |
 | Automations/announcements/text | `TWO_AUTOMATIONS=1`, `TWO_ANNOUNCEMENTS=1`; text needs automations **and** `TWO_TEXT_COMMANDS=1`. | Per-feature gates, not operational containment. Verify the affected deployed handler; registry publishing or a periodic job alone does not prove a specific action is active. |
 | Onboarding | `TWO_ONBOARDING_MODE=legacy|session|anchor`, default legacy; `TWO_ONBOARDING_DRY_RUN=1`. | Mode/dry-run contracts are feature-scoped, not bot-wide stop controls. Verify the affected handler and staging evidence; a catalogue value alone is not a runtime activation or reload receipt. |
-| Community scorecard | `TWO_COMMUNITY_SCORECARD=1`; recommendations on unless `TWO_COMMUNITY_RECOMMENDATIONS=0`. | Conditionally registered supervised job; durable retry budget and completion rules apply. A successful/no-op tick is not fresh publication proof. See the [database playbook](#neon-or-hyperdrive-outage). |
+| Community scorecard | `TWO_COMMUNITY_SCORECARD=1`; recommendations on unless `TWO_COMMUNITY_RECOMMENDATIONS=0`. | Conditionally registered supervised job; durable retry budget and completion rules apply. A successful/no-op tick is not fresh publication proof. See the [database playbook](#database-or-hyperdrive-outage). |
 | Internal actions | Direct-container support and optional gates are described in the [receiver contract](internal-actions-receiver.md#implementation-and-deployment-boundary), not proof of shipped Worker capabilities. | Staging-only and default dark under both ingress gates. The Worker does not forward role keys or optional receiver capability gates; adding secrets cannot enable them. Use the [single wiring table](internal-actions-receiver.md#container-wiring) and [intake/forwarding recovery contract](internal-actions-receiver.md#intake-forwarding-and-correlation). Production has no ingress. |
 | Settings hot reload | Typed catalogue/store with env-only secret/moderation keys. | Poller/runtime rebuilding remains follow-up; no promise of changes applying without restart. |
 
@@ -3068,7 +3046,7 @@ or existing operator handoff; see [backup.md](backup.md) for unit contracts.
 |---|---|
 | Token missing / invalid | Missing `DISCORD_TOKEN` parks the gateway. A present rejected token can produce generic gateway failure rather than a dedicated invalid-token log. Confirm the expected secret **name/environment** with its provisioner; stop on rejection. Do not use legacy `DISCORD_BOT_TOKEN` as an automatic replacement or rotate credentials in this procedure. |
 | Missing Discord intents | GUILD_MEMBERS is always requested. MESSAGE_CONTENT is conditional on automod or all three ticket identifiers. Check the intended bot's Developer Portal intent grants and runtime configuration through the authorized actor; no speculative privilege expansion or token switch. There is no separate intents health component. |
-| DB unreachable / missing schema or grants | `DATABASE_URL` is required. Gateway connect/hydration/checkpoint failure can exit the process; its SQL error is withheld. Gateway and lazy jobs are DML-only; runtime will not provision schema. Job failures may coexist with ready gateway state, while the live `database` ping can independently make `/readyz` 503. Follow the [database outage playbook](#neon-or-hyperdrive-outage); repair the named dependency through its owner, not another credential, SQL probe or widened grant. |
+| DB unreachable / missing schema or grants | `DATABASE_URL` is required. Gateway connect/hydration/checkpoint failure can exit the process; its SQL error is withheld. Gateway and lazy jobs are DML-only; runtime will not provision schema. Job failures may coexist with ready gateway state, while the live `database` ping can independently make `/readyz` 503. Follow the [database outage playbook](#database-or-hyperdrive-outage); repair the named dependency through its owner, not another credential, SQL probe or widened grant. |
 | HTTP 200 health but persistent 503 ready | Listener works; inspect `gateway`, `database` and `token_invalid` state and sanitized logs. A database failure or rejected-token latch need not be a gateway transport outage. Never soften readiness or count the scaffold-era deploy gate as recovery. |
 | Reconnect / RESUME refused | Follow [restart semantics](#restart-semantics-durable-resume-not-full-state-recovery); 4007/4009 force fresh IDENTIFY. Preserve the durable checkpoint, don't hand-edit sequence or start another shard. |
 | Discord REST 429 / suspected breaker | Separate token-wide durable admission, executor-local pacing, process-wide global pause/invalid-request breaker, and the private announcement governor. Refusal can precede HTTP; retry bounds vary by action. There is no manual reset endpoint. Do not hammer Discord, replay uncertain moderation writes or restart/delete state to clear a hold. Identify the actual writer and use verified containment; see the [Discord playbook](#discord-gateway-or-api-outage). |
@@ -3100,16 +3078,9 @@ never change credentials or bypass the gate.
 
 A dry-run walkthrough is non-disruptive: observe the authorized staging
 baseline, walk the hypothetical outage branches below, and record what evidence
-would permit recovery. Do not actually disconnect Discord, change a Neon/
-Hyperdrive binding, delete a checkpoint, send a moderation action, or stop the
-staging container. [Tabletop evidence](incident-tabletop-2026-10-01.md) separates
-local source rehearsal, actual staging observations and unfinished acceptance.
-The [October-6 staging record](incident-tabletop-2026-10-06.md) is the Discord and
-Neon dry run against the live staging baseline, with its open evidence gaps.
-The [October-15 production postmortem](production-incident-2026-10-15-postmortem.md)
-records the production gateway crash-loop, its provisional schema-gap cause, and
-the rollback receipts; read it before any production gateway recovery.
-A denied observation or successful offline test is not a completed staging drill.
+would permit recovery. Do not actually disconnect Discord, change a database
+binding, delete a checkpoint, send a moderation action, or stop the staging
+container. A denied observation or successful offline test is not a completed staging drill.
 
 ### Discord gateway or API outage
 
@@ -3214,8 +3185,7 @@ redacted evidence, admission/retry decisions, uncertain effects, lost-event/
 voice-duration limitations, verification and follow-up owner. Separate observed
 facts from inferred cause and from the hypothetical tabletop.
 
-Source: [gateway and durable recovery](gateway-recovery.md),
-[`gateway.rs`](../crates/bot/src/gateway.rs),
+Source: [`gateway.rs`](../crates/bot/src/gateway.rs),
 [`gateway_metrics.rs`](../crates/bot/src/gateway_metrics.rs),
 [`metrics.rs`](../crates/core/src/metrics.rs),
 [`command_runtime.rs` admission wiring](../crates/bot/src/command_runtime.rs),
@@ -3227,10 +3197,9 @@ Source: [gateway and durable recovery](gateway-recovery.md),
 [`announcement cooldown governor`](../crates/discord/src/internal_actions/governor.rs),
 [Discord connection lifecycle](https://docs.discord.com/developers/events/gateway#connections).
 
-### Neon or Hyperdrive outage
+### Database or Hyperdrive outage
 
-**Detection.** Production is live on PlanetScale; Neon hosts the staging
-database. Gateway Postgres uses the forwarded `DATABASE_URL` directly.
+**Detection.** Staging and production run on PlanetScale. Gateway Postgres uses the forwarded `DATABASE_URL` directly.
 Hyperdrive `REDIRECT_DB` is a separate redirect binding, **not** the Rust
 connection path. With `REDIRECT_DB`, the Worker supplies `connectPostgres` to
 `RedirectStore`: live lookup and click insertion are implemented. Without that
@@ -3265,7 +3234,7 @@ The `/readyz` `database` component performs a bounded live ping (two-second
 probe timeout) against the registered Store pool. Missing pool, failed ping or
 timeout produces `database=down` and HTTP 503 even when `gateway=ready`.
 `token_invalid` is also a readiness component; `down` means a bot-authenticated
-401 has latched refusal, not a Neon outage. The ping does not validate every
+401 has latched refusal, not a database outage. The ping does not validate every
 feature's schema/grants or another pool. Use the actual component breakdown and
 existing authorized [metrics exposure](#is-it-alive); never expose metrics
 publicly. Preserve sanitized evidence, not URLs or unredacted SQL errors.
@@ -3273,14 +3242,11 @@ publicly. Preserve sanitized evidence, not URLs or unredacted SQL errors.
 **First five minutes.**
 
 1. Identify the affected dependency from approved non-secret deployment
-   metadata. For staging, [staging configuration](staging-soak.md#provisioning-operator-once)
-   records the dedicated `two_bot` DB/role on Neon, separate from the web's
-   `two`/`two_app`; production uses PlanetScale. Never derive a replacement URL
-   from another application's secrets. The deployed binding must be confirmed,
-   not merely assumed from this configuration document.
+   metadata. Staging and production both use PlanetScale. Never derive a
+   replacement URL from another application's secrets. Confirm the deployed
+   binding; do not assume it.
 2. Save both bot health responses and available sanitized startup/checkpoint
-   logs. Check the affected provider's status—[Neon](https://neonstatus.com/)
-   for staging or PlanetScale for production—and
+   logs. Check PlanetScale's status and
    [Cloudflare status](https://www.cloudflarestatus.com/) alongside the actual
    dependency owner's evidence. Missing schema/grants, rejected credentials,
    startup failure and provider unavailability require different repairs.
@@ -3336,7 +3302,7 @@ funnel/projections. The first 22 tables are the frozen **v3 prefix**, not the
 current coverage limit. Inspect the actual archive version, complete manifest,
 column/type metadata and counts; do not infer coverage from its filename.
 Derived views and website-owned data are not included, and this is not a full
-Neon, Discord or Hyperdrive configuration restore. See [backup formats](backup.md).
+database-provider, Discord or Hyperdrive configuration restore. See [backup formats](backup.md).
 Never restore over the affected DB as a connectivity fix. File-only archive
 verification and a prepared **agent-testdb** restore rehearsal are available in
 [backup/restore](#backup-restore-and-drill-commands); no staging/production restore
@@ -3510,7 +3476,7 @@ into this Rust binary without an implemented dispatch path.
 | Redeploy/rollback/Coolify deployment | Replaced by explicit Wrangler environment/version/image procedure. Current production cutover remains separate; no Coolify action is prescribed here. |
 | Backup/restore, off-box storage, timers | Ported CLI/unit templates; [backup.md](backup.md). Only test-container rehearsals authorized here; no assertion timers are installed. |
 | Guild-config snapshot/restore/seal/drift | Ported staging-guarded CLI; not permission to run a real restore or use a live token. |
-| Operational audit kill switch/MAC reasons | Core/store port exists; delivery sweep wired (`crates/bot/src/website_jobs.rs:294`, `crates/bot/src/audit_runtime.rs:141-159`); operator handle for disposable agent-testdb fixtures is the `audit_switch` binary ([usage](audit-store.md#operator-handle)); no halt command for a deployed staging/production store. No fake SQL replacement. |
+| Operational audit kill switch/MAC reasons | Core/store port exists; delivery sweep wired (`crates/bot/src/website_jobs.rs:294`, `crates/bot/src/audit_runtime.rs:141-159`); operator handle for disposable agent-testdb fixtures is the `audit_switch` binary; no halt command for a deployed staging/production store. No fake SQL replacement. |
 | Automod, moderation, feature toggles | Forwarded gates, channel-command handlers and gateway automod are implemented and identity/permission gated. This is not blanket builtin coverage or cutover approval; use the current containment table and verify the deployed writer. |
 | Health/REST rate limits/429 breaker | Liveness/readiness, durable token admission, executor-local pacing and process-wide guard are implemented. They differ from the legacy control topology; no manual reset endpoint. The private announcement receiver has a separate governor; a legacy writer uses its own runbook. |
 | Attribution/scorecard/plan/onboarding/automation reports | Legacy read-only reporting CLIs intentionally dropped by parity decision; core calculations/store presence does not add operator commands. |

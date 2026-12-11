@@ -30,16 +30,12 @@ function sender(owner: object | null, deploymentId = "B", running = false) {
 
 test("client pins the approved production origin before any request", async () => {
   const noSend = () => { throw new Error("must not send"); };
-  // Staging, attacker, path/query/port/credentials, non-https: all refused.
   for (const url of [STAGING, "https://attacker.invalid/", `${PRODUCTION}unexpected`, `${PRODUCTION}?secret=x`,
       "http://two-bot-next-production.fixture.workers.dev/", "https://two-bot-next-production.fixture.workers.dev:8443/"]) {
     await assert.rejects(control({ ...args, url, action: "takeover" }, noSend));
   }
-  // URL that is not the approved production origin: refused.
   await assert.rejects(control({ ...args, url: "https://other-production.fixture.workers.dev/" }, noSend));
-  // Production URL equal to the staging URL: refused.
   await assert.rejects(control({ ...args, stagingUrl: PRODUCTION }, noSend));
-  // Missing/short token and unknown action: refused without sending.
   await assert.rejects(control({ ...args, token: "", action: "preflight" }, noSend));
   await assert.rejects(control({ ...args, action: "deploy" }, noSend));
   assert.deepEqual(await control({ ...args, action: "preflight" }, noSend), { configured: true });
@@ -51,19 +47,13 @@ test("status reads without starting and refuses deployment or running mismatches
   assert.equal(state.owner.epoch, 3);
   assert.equal(s.calls.length, 1);
   assert.equal(s.calls[0]!.redirect, "error");
-  // Serving version is still not the deployed one after the propagation
-  // window: NO-GO, no POST.
   const moved = sender({ epoch: 3, deploymentId: "B", phase: "active" }, "C");
   await assert.rejects(control({ ...args, action: "status" }, moved.send, async () => {}), /deployment mismatch/);
   assert.equal(moved.calls.length, 34);
   assert.ok(moved.calls.every((call) => call.method === "GET"));
-  // Container already running before takeover: NO-GO.
   const running = sender({ epoch: 3, deploymentId: "B", phase: "active" }, "B", true);
   await assert.rejects(control({ ...args, action: "status" }, running.send), /not confirmed/);
   assert.equal(running.calls.length, 1);
-  // Malformed control response: retried inside the status budget like any
-  // transient failure, then refused with the classified cause. The no-op
-  // wait keeps the suite fast: the default 10 s wait would sleep ~330 s.
   let bogusCalls = 0;
   await assert.rejects(control({ ...args, action: "status" }, async () => {
     bogusCalls++;
@@ -209,7 +199,6 @@ test("routine takeover refuses to unpark a fenced/pristine singleton", async () 
     await assert.rejects(control({ ...args, action: "takeover", expectedEpoch: 2 }, s.send), /explicit production release required/);
     assert.equal(s.calls.length, 1);
   }
-  // Explicit release initializes at epoch 0 and requires an actor.
   const s = sender(null);
   assert.equal((await control({ ...args, action: "takeover", expectedEpoch: 0, releaseFence: true }, s.send)).owner.epoch, 1);
   await assert.rejects(control({ ...args, actor: "", action: "takeover" }, sender(null).send));
@@ -232,7 +221,6 @@ test("client never retries authentication, validation or epoch conflicts", async
     }), new RegExp(`HTTP ${status}`));
     assert.equal(calls, 1);
   }
-  // A POST conflict is not retried either.
   let calls = 0;
   await assert.rejects(control({ ...args, action: "takeover", takeoverRetryDelayMs: 1 }, async (_url, init) => {
     calls++;
@@ -279,7 +267,6 @@ test("client refuses unconfirmed transitions and never reflects response bodies"
   await assert.rejects(control({ ...args, action: "takeover" }, async (_url, init) =>
     Response.json(init.method === "GET" ? { deploymentId: "B", owner: { epoch: 3, deploymentId: "B", phase: "active" }, running: false }
       : { deploymentId: "B", owner: { epoch: 4, deploymentId: "B", phase: "active" }, running: true })), /not confirmed/);
-  // Unknown refusal reasons and hostile bodies print as unrecognized, verbatim-free.
   for (const body of [{ error: "ownership_fenced", reason: leak }, `${leak} plain text`, { bogus: true }]) {
     const message = await control({ ...args, action: "status" }, async () =>
       new Response(typeof body === "string" ? body : JSON.stringify(body), { status: 503 })).then(
@@ -316,7 +303,6 @@ test("status never retries other refusals", async () => {
     }, async () => {}), /Ownership control failed/);
     assert.equal(calls, 1, `${status} ${reason}`);
   }
-  // A running container on the new version is a NO-GO, not propagation.
   let calls = 0;
   await assert.rejects(control({ ...args, action: "status" }, async () => {
     calls += 1;

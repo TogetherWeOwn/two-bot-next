@@ -178,15 +178,12 @@ pub async fn run<F: Future>(meta: FlowMeta, work: F) -> F::Output {
         started: Instant::now(),
         finished: false,
     };
-    // Guard inside the scoped future: completion sees this flow's task-local
-    // and span even on drop. The catch is at this flow's own poll boundary (a
-    // sibling's panic reads as cancelled). Boxing keeps debug stacks small.
     let work = Box::pin(work);
     let flow = async move {
         let owned = async move {
             let mut work = work;
             let output = (&mut work).await;
-            drop(work); // inside the catch: a destructor panic counts as ours
+            drop(work);
             output
         };
         match AssertUnwindSafe(owned).catch_unwind().await {
@@ -266,8 +263,6 @@ pub fn reference_line(reference: Reference) -> String {
 #[must_use]
 pub fn with_reference(content: &str, reference: Reference) -> String {
     let line = reference_line(reference);
-    // Only an exact `Ref:` line or the generic copy's `(ref …)` counts; a
-    // longer token such as `-# Ref: <ref>0` must not suppress the real one.
     let shown = content.lines().any(|candidate| candidate == line)
         || content.contains(&format!("(ref {reference})"));
     if shown && text_len(content) <= CONTENT_LIMIT {
@@ -332,7 +327,6 @@ impl Drop for Completion {
             );
         }
         let _entered = self.span.enter();
-        // Every guild message is a flow; only failed ones log (volume tracks commands).
         let quiet = meta.kind == FlowKind::Message && outcome == Outcome::Ok;
         if !quiet {
             tracing::info!(
@@ -385,7 +379,6 @@ pub(crate) fn builtin_commands() -> &'static [&'static str] {
             crate::moderation::moderation_commands(),
             crate::voice_rooms::voice_commands(),
             crate::voice_assistant::assistant_commands(),
-            // Published separately by the router when staging enables it.
             vec![crate::automod_preview::automod_preview_definition()],
         ]
         .into_iter()
@@ -394,7 +387,6 @@ pub(crate) fn builtin_commands() -> &'static [&'static str] {
         .collect();
         names.sort_unstable();
         names.dedup();
-        // One leak per distinct built-in name, bounded by the static registry.
         names
             .into_iter()
             .map(|name| &*Box::leak(name.into_boxed_str()))
@@ -423,7 +415,6 @@ mod tests {
         fn record(summary: &InteractionSummary<'_>) {
             if let Ok(mut seen) = SEEN.lock() {
                 seen.push((summary.command.into(), summary.outcome, summary.error_class));
-                // Observers see the completing flow's own task-local.
                 if summary.command == "inner"
                     && SCOPE.try_with(|state| state.meta.source_id) == Ok(2)
                 {
@@ -462,7 +453,6 @@ mod tests {
             std::panic::panic_any("bug")
         }));
         assert!(own.await.is_err(), "the flow's own panic still propagates");
-        // A sibling panics while this flow is pending inside the same task.
         let mut sibling = Box::pin(run(named("sibling"), std::future::pending::<()>()));
         assert!(futures_util::poll!(&mut sibling).is_pending());
         let unwound = std::panic::catch_unwind(AssertUnwindSafe(move || {
@@ -475,7 +465,6 @@ mod tests {
         assert_eq!(outcomes("cancelled"), [(Outcome::Cancelled, None)]);
         assert_eq!(outcomes("panicked"), [(Outcome::Panicked, Some("panic"))]);
         assert_eq!(outcomes("sibling"), [(Outcome::Cancelled, None)]);
-        // The work returns Ready from poll; only its destructor panics.
         struct ReadyThenPanicsOnDrop;
         impl Future for ReadyThenPanicsOnDrop {
             type Output = ();
@@ -500,7 +489,6 @@ mod tests {
             "the original panic propagates"
         );
         assert_eq!(outcomes("cleanup"), [(Outcome::Panicked, Some("panic"))]);
-        // A nested flow completes under its own task-local, not the outer one.
         let outer = FlowMeta {
             source_id: 1,
             ..named("outer")

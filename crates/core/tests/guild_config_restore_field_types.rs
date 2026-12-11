@@ -76,9 +76,6 @@ fn assert_snapshot_field_refused(pointer: &str, path: &str, invalid_values: Vec<
             if sealed {
                 verify_snapshot_integrity(&source).expect("valid seal over mistyped input");
             }
-            // A returned plan is already too late: its earlier operations could
-            // succeed before Discord rejects the mistyped field. Err exposes no
-            // executable operations at all, including for correctly sealed input.
             match plan_restore(&source, &current) {
                 Ok(plan) => failures.push(format!(
                     "{path}={invalid} (sealed={sealed}): emitted {} operations instead of refusing",

@@ -185,8 +185,6 @@ async fn opt_out(
     if !valid_actor(actor) {
         return Err(sqlx::Error::InvalidArgument("invalid opt-out actor".into()));
     }
-    // Share the guild/identity matching with erasure. Cached Discord audit
-    // entries remain available for moderation on analytics opt-out.
     let reviewed = plan();
     let mut predicates = Vec::with_capacity(PURGE_TABLES.len());
     for table in PURGE_TABLES {
@@ -225,8 +223,6 @@ async fn opt_out(
             return Ok(OptOutOutcome::Cooldown);
         }
     }
-    // One stable ordering for all opt-outs, audit table included so a
-    // missing/denied receipt insert cannot lead to an unrecorded commit.
     let mut locked: Vec<&str> = Vec::with_capacity(PURGE_TABLES.len() + 2);
     locked.extend(PURGE_TABLES.iter().copied());
     locked.push("privacy_opt_outs");
@@ -417,7 +413,6 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_cooldown_refuses_before_connecting() {
-        // No connection is opened: argument validation must finish first.
         let db = CutoverDb::from_pool(
             sqlx::postgres::PgPoolOptions::new()
                 .connect_lazy_with(sqlx::postgres::PgConnectOptions::new()),

@@ -1,47 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only rollback-readiness probe for the B4 cutover (stdlib only).
-
-Four checks, one PASS/FAIL line each; exit 1 if any fails, 0 if all pass:
-
-  manifest       the newest `two-funnel-*.ndjson.gz` in the backup directory
-                 (the drill's `ls -1t` selector) has a parseable v3/v4/v5/v6/v7/v8 manifest
-                 and an end marker whose row total matches the manifest counts.
-  sequences      every live serial/identity sequence, from a saved result of
-                 SEQUENCES_QUERY, has a manifest high-water at or past its live
-                 `last_value`. A restore restarts allocators from the archive,
-                 so anything less rewinds them (docs/cutover.md, allocator gate).
-  readyz         the staging Worker answers /readyz with the bot's truthful
-                 component breakdown (wrangler/scripts/check-readyz.mjs).
-  deploy-config  each named environment in wrangler.toml declares the required
-                 TWO_* vars, non-empty (vars are not inherited).
-
-The probe never writes, migrates or connects to a database. The live sequence
-state is an operator-supplied file: run `--print-sequences-query` through the
-approved read-only binding, never a URL argument. The only network call is one
-GET to an origin matching the staging Worker pattern; anything else, including
-a redirect, is refused before or instead of being followed. This is a screen,
-not a restore verification: `two-bot restore --dry-run` remains the full
-archive inspection (docs/backup.md).
-
-Body-cap refusal contract: the transport reads at most READYZ_BODY_CAP+1
-bytes on both the normal and HTTPError paths so a hidden suffix is detected.
-Any body longer than READYZ_BODY_CAP (64 KiB) is refused before JSON parsing
-with the fixed message "/readyz answered over the body cap"; exact-cap valid
-input passes, and the extra byte never reaches a successful JSON path.
-Refusals never echo the body, headers, URL or parse exceptions.
-
-Input budgets: the gzip stream is metered against DECOMPRESSED_CAP (payload
-plus newline bytes; exactly the cap passes, one byte more refuses, and reads
-stop at the breach). The operator-supplied sequences file and wrangler config
-are each read as bounded bytes before any decode, refusing past
-SEQUENCES_FILE_CAP and CONFIG_FILE_CAP. The manifest createdAt is
-shape- and length-validated before it can reach verdict output. All of these
-refuse with fixed vocabulary naming no input content.
-
-Usage:
-  python3 scripts/rollback_readiness_probe.py --backup-dir DIR \\
-      --sequences live-sequences.json [--staging-url URL] [--config wrangler.toml]
-"""
+"""Read-only rollback-readiness probe for the B4 cutover (stdlib only)."""
 
 import argparse
 from dataclasses import dataclass
@@ -70,14 +28,9 @@ DEFAULT_CONFIG = ROOT / "wrangler/wrangler.toml"
 ARCHIVE_PREFIX = "two-funnel-"
 ARCHIVE_SUFFIX = ".ndjson.gz"
 DUMP_VERSIONS = (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
-# Same budgets as the Rust reader (crates/core/src/backup/dump_file.rs),
-# whose decoded budget equals its compressed budget and counts newlines.
 COMPRESSED_CAP = 1 << 30
 DECOMPRESSED_CAP = 1 << 30
 LINE_CAP = 8 << 20
-# Operator-supplied inputs: live sequence dumps are kilobytes and wrangler
-# configs tens of kilobytes, so 1 MiB each is generous headroom that still
-# bounds the gate's reads before any parse runs.
 SEQUENCES_FILE_CAP = 1 << 20
 CONFIG_FILE_CAP = 1 << 20
 I64_MAX = (1 << 63) - 1
@@ -85,29 +38,20 @@ DEFAULT_ENVS = ("staging", "production")
 # Required beyond the TWO_* keys of top-level [vars], which every named env
 # must repeat (scripts/check-env-bindings.py EXTRA_REQUIRED_VARS).
 REQUIRED_TWO_KEYS = ("TWO_GUILD_NAME",)
-# The approved staging origin (wrangler/scripts/ownership-control.mjs).
 STAGING_HOST = re.compile(r"two-bot-next-staging\.[a-z0-9-]+\.workers\.dev")
 READYZ_TIMEOUT_SECONDS = 10
 READYZ_BODY_CAP = 64 << 10
 # Cloudflare rejects the default "Python-urllib/x.y" agent at the edge with 403
 # (error 1010), so an explicit agent is required for the probe to reach the Worker.
 USER_AGENT = "two-bot-next-staging-rollout/1.0"
-# The dumper writes UTC createdAt ("...T00:00:00.000Z"); accept that shape with
-# optional sub-second precision (nanoseconds at most) and numeric offsets, and
-# bound the length well above any of those so hostile text never reaches output.
 CREATED_AT_RE = re.compile(
     r"(?P<Y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})"
     r"T(?P<H>\d{2}):(?P<M>\d{2}):(?P<S>\d{2})"
     r"(?:\.(?P<frac>\d{1,9}))?(?:Z|(?P<oh>[+-]\d{2}):(?P<om>\d{2}))", re.ASCII)
 CREATED_AT_MAX_LEN = 64
-# Component names from crates/bot/src/server.rs; the drift test pins them to the source.
-# Per-surface allowlist: exactly the four components the container serves.
-# Anything else is refused with fixed vocabulary naming no component data.
 READYZ_STATES = ("ready", "starting", "down")
 READYZ_REQUIRED = ("process", "gateway", "database", "token_invalid")
 READYZ_ALLOWED = frozenset({"process", "gateway", "database", "token_invalid"})
-# Only the gateway parks: a 503 is accepted only with it starting or down. A database ping failure or a
-# latched bot token is a fault for this process (docs/runbook.md, docs/rest-guard.md), never parked.
 READYZ_PARKED = {"gateway": ("down", "starting")}
 # Owned serial/identity sequences via pg_get_serial_sequence, plus the standalone
 # guild_settings_version_seq (guarded by to_regclass), mirroring the restore
@@ -133,7 +77,6 @@ WHERE t.seq IS NOT NULL;
 """
 
 
-# CPython's old default recursion limit, which bounded the C JSON decoder.
 MAX_JSON_DEPTH = 1000
 
 
@@ -164,7 +107,6 @@ def _reject_duplicate_keys(pairs):
 
 
 def decode_strict(body):
-    """Decode JSON while refusing duplicate object keys at any depth."""
     return _loads_bounded(body, object_pairs_hook=_reject_duplicate_keys)
 
 
@@ -195,7 +137,6 @@ def read_line(stream):
 
 
 class BudgetedStream:
-    """Counts decompressed bytes (payload plus newlines) as they are read."""
 
     def __init__(self, stream):
         self._stream = stream
@@ -228,7 +169,6 @@ def valid_created_at(value):
 
 
 def validate_manifest(obj):
-    """Mirror the Rust reader's manifest refusals, minus the table inventory."""
     if not isinstance(obj, dict) or obj.get("kind") != "manifest":
         raise ProbeError("first line is not a manifest")
     if not is_int(obj.get("version")) or obj["version"] not in DUMP_VERSIONS:
@@ -270,7 +210,6 @@ def validate_manifest(obj):
 
 
 def read_manifest(path):
-    """Parse the manifest, then stream to the end marker; rows are not decoded."""
     size = path.stat().st_size
     if size > COMPRESSED_CAP:
         raise ProbeError(f"{path.name} is {size} bytes, past the {COMPRESSED_CAP}-byte cap")
@@ -330,7 +269,6 @@ def load_live_sequences(path):
     except DuplicateKeyError:
         raise ProbeError(f"{path} carries duplicate JSON object keys")
     except (ValueError, RecursionError):
-        # Excessively nested input exhausts the decoder's recursion budget.
         raise ProbeError(f"{path} is not JSON; expected the SEQUENCES_QUERY result")
     if not isinstance(rows, list):
         raise ProbeError(f"{path} is not a JSON array; expected the SEQUENCES_QUERY result")
@@ -410,7 +348,6 @@ def staging_readyz_url(url):
 
 
 def fetch(url):
-    """One GET without redirects; returns (status, body bytes)."""
     opener = no_redirect_opener()
     try:
         with opener.open(urllib.request.Request(url, headers={"User-Agent": USER_AGENT},
@@ -429,8 +366,6 @@ def readyz_state(status, body):
     except DuplicateKeyError:
         raise ProbeError(f"/readyz {status} carries duplicate JSON object keys")
     except (ValueError, RecursionError):
-        # Excessively nested input exhausts the decoder's recursion budget
-        # below READYZ_BODY_CAP; grade it as no breakdown, never a crash.
         report = None
     components = report.get("components") if isinstance(report, dict) else None
     if (not isinstance(components, list) or "error" in report

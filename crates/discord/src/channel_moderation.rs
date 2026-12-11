@@ -64,8 +64,6 @@ pub fn register_channel_handlers(router: &mut InteractionRouter) {
         HandlerId::PurgePreview,
         HandlerId::ChannelInspect,
         HandlerId::LockdownPreview,
-        // Dark until the publication slice: routed and adjudicated like the
-        // other private reads, with no published definition yet.
         HandlerId::AutomodPreview,
     ] {
         router.register(Box::new(ChannelHandler(handler)));
@@ -331,12 +329,6 @@ impl ChannelModerationRuntime {
         if !Self::accepts(interaction) {
             return Ok(false);
         }
-        // The router's silent fence runs before any defer: `accepts` matches
-        // preview buttons by custom id alone, so with moderation off or in a
-        // foreign guild the press still arrives here although the router says
-        // `Ignore`. Answering (even deferring) would break the fence contract
-        // and surface the reconciliation fallback for a press that ran
-        // nothing, so stay silent exactly like the shared interaction path.
         if matches!(
             route_interaction(router, interaction, None),
             RoutedInteraction::Component {
@@ -349,11 +341,6 @@ impl ChannelModerationRuntime {
         ) {
             return Ok(false);
         }
-        // A press that addresses a live entry collapses its message: the
-        // deferred update targets the button message, and the completion edit
-        // below clears its components (the entry is consumed, so no press may
-        // arm again from it). Every other press answers with a fresh ephemeral
-        // notice and leaves live buttons alone.
         let collapse = self.component_collapse(interaction);
         let defer = if collapse {
             InteractionResponse {
@@ -395,10 +382,6 @@ impl ChannelModerationRuntime {
             _ => None,
         };
         let edit = if collapse {
-            // The entry is consumed or gone: clear the buttons so no further
-            // press can address it. A double-press loser overwrites the
-            // winner's outcome text here; that race is cosmetic — the buttons
-            // die either way and the audit ledger stays the source of truth.
             self.executor
                 .edit_interaction_response_with_components_and_blocked_retry(
                     interaction.application_id.get(),
@@ -439,10 +422,6 @@ impl ChannelModerationRuntime {
                     }),
                 ],
             })];
-            // Blocked-retry like every other channel reply: a Blocked
-            // attempt never reached the wire, so retrying it cannot repeat
-            // an accepted edit, and the moderator is not left on a stuck
-            // deferred reply under admission contention.
             self.executor
                 .edit_interaction_response_with_components_and_blocked_retry(
                     interaction.application_id.get(),
@@ -528,10 +507,6 @@ impl ChannelModerationRuntime {
             RoutedInteraction::Component { custom_id, .. }
                 if parse_preview_custom_id(&custom_id).is_some() =>
             {
-                // A preview press the router did not handle (moderation off
-                // or a foreign guild reaching `execute` directly): the wire
-                // path stays silent in `respond`, and a direct caller gets
-                // the expired notice instead of the reconciliation fallback.
                 return Ok(Some(ChannelReply {
                     text: EXPIRED_COMPONENT_REPLY.to_owned(),
                     outcome: PREVIEW_EXPIRED.to_owned(),
@@ -547,11 +522,6 @@ impl ChannelModerationRuntime {
                 reads::execute(self, router, interaction, handler, outcome).await,
             ));
         }
-        // The lockdown preview takes no idempotency claim, no channel lane and
-        // no lease, and records no enforcement sample: it renders one diff
-        // and arms one pending entry. A confirmed execution enters the
-        // mutation path below with the pending reason and the confirm
-        // interaction id.
         if name == "lockdown-preview" {
             return Ok(Some(
                 self.execute_preview(router, interaction, outcome).await?,
@@ -627,9 +597,6 @@ impl ChannelModerationRuntime {
             }
             ChannelClaim::InFlight => {
                 let reply = ChannelReply::uncertain();
-                // The first uncertain dispatch uses the plain interaction id,
-                // which is also the idempotency key for slash and confirm.
-                // This refusal is distinct, but still deduplicates redelivery.
                 let interaction_id = request.row.idempotency_key.clone();
                 request.row.request_id.push_str(":in_progress");
                 request.row.metadata_json = json!({
@@ -941,9 +908,6 @@ impl ChannelModerationRuntime {
                 "Could not record the preview audit row; try again. Nothing was rendered and nothing was changed.",
             ));
         }
-        // The audit row exists, so a later failed replacement may restore
-        // this attempt's entry. Unarmed previews store no entry and mark
-        // nothing: there is nothing a replacement could displace.
         if plan.armed {
             let _marked = self
                 .preview_pending
@@ -1023,9 +987,6 @@ impl ChannelModerationRuntime {
         let Some(press) = parse_preview_custom_id(custom_id) else {
             return Ok(expired());
         };
-        // Ownership from the authenticated interaction, never from the custom
-        // id alone: a press by anyone but the button's owner expires without
-        // touching the entry.
         let presser = interaction
             .member
             .as_ref()
@@ -1121,8 +1082,6 @@ impl ChannelModerationRuntime {
         let key = (guild_id, channel_id, press.actor());
         let at = time::OffsetDateTime::now_utc();
         let now = at.unix_timestamp();
-        // Consume-once: a second press, a forged digest or a post-restart
-        // press finds no entry and expires with no audit row.
         let pending = self
             .preview_pending
             .lock()
@@ -1131,9 +1090,6 @@ impl ChannelModerationRuntime {
         let Some(pending) = pending else {
             return Ok(expired());
         };
-        // Re-run the preview's own adjudication on the pressing member before
-        // any read. The gate or the `ManageChannels` check can only have
-        // closed since the preview; the entry stays consumed either way.
         let actor_permissions = interaction
             .member
             .as_ref()
@@ -1178,9 +1134,6 @@ impl ChannelModerationRuntime {
             Err(reply) => return Ok(reply),
         };
         if plan.digest != pending.digest {
-            // Stale: one refused row pinning the divergence, no mutation at
-            // risk. If the row itself fails to land, the refusal still stands;
-            // log the fixed token like the missing-context path does.
             let mut row =
                 confirm_request_row(interaction, &guild, &channel, presser, &pending, &at);
             row.row.outcome = "refused".to_owned();
@@ -1283,7 +1236,6 @@ impl ChannelModerationRuntime {
                 {
                     return Ok(Err("Recovery guild does not match this channel.".to_owned()));
                 }
-                // GET is read-only: a read failure has not dispatched a mutation.
                 let current = match self
                     .executor
                     .get_everyone_overwrite(&channel_id, &guild_id)
@@ -1302,13 +1254,6 @@ impl ChannelModerationRuntime {
                     Ok(plan) => plan,
                     Err(_) => return Ok(Err("Invalid channel permission masks.".to_owned())),
                 };
-                // A confirmed preview must reproduce the previewed write here:
-                // an external edit between the confirm recheck and this lane
-                // GET refuses before any seed or PUT (spec section 3 step 5).
-                // The masks parsed for the plan above, so only a mismatch can
-                // fail these numeric reads; fail closed either way. An empty
-                // overwrite appearing or disappearing carries the same masks
-                // as no row, so existence is compared too.
                 if let Some(expected) = expected {
                     let prior: Option<(bool, u64, u64)> = match current.as_ref() {
                         Some(ow) => ow
@@ -1342,8 +1287,6 @@ impl ChannelModerationRuntime {
                         return Ok(Err("The channel permissions changed after this preview; run /lockdown-preview again for a fresh diff. Nothing was changed.".to_owned()));
                     }
                 }
-                // Persist before PUT. Keep the first seed while locked; a live
-                // overwrite without the send deny starts a new recovery cycle.
                 let rec = self
                     .store
                     .record_lockdown(
@@ -1451,7 +1394,6 @@ impl ChannelModerationRuntime {
                 .expect("UTC formats"),
         };
         if self.store.record_audit(&row).await.is_err() {
-            // Incomplete context still gets its fixed refusal if storage fails.
             tracing::error!(
                 action = action.action_name(),
                 "channel_refusal_audit_failed"
@@ -1571,8 +1513,6 @@ fn request(interaction: &Interaction, action: ModerationAction) -> Option<Reques
         .map_err(Clone::clone)
         .and_then(|()| numeric.as_ref().map(|_| ()).map_err(Clone::clone));
     let reason = validated_reason.unwrap_or_default();
-    // Hash action, actor, channel and the original typed options, not permissions
-    // or tokens. The action is also independently compared by the durable claim.
     let canonical = json!([
         action.action_name(),
         guild_id,
@@ -1628,8 +1568,6 @@ fn confirm_request_row(
     at: &time::OffsetDateTime,
 ) -> Request {
     let confirm_id = interaction.id.to_string();
-    // Hash the claim identity, not permissions or tokens: the action, the
-    // parties and the exact preview this confirm spends.
     let canonical = json!([
         ModerationAction::Lockdown.action_name(),
         guild,

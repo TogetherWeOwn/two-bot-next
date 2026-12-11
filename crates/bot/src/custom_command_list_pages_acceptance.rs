@@ -6,15 +6,6 @@
 
 use super::*;
 use std::collections::HashMap;
-use two_bot_testsupport::TestDatabase;
-
-#[allow(dead_code)]
-async fn database() -> TestDatabase {
-    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit disposable test bootstrap");
-    TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
-        .await
-        .expect("guarded disposable database; no application credential fallback")
-}
 
 async fn dispatch(pool: PgPool, interaction: Interaction, automations: bool) -> Vec<RestRequest> {
     let (mock, origin) = MockRest::start(Vec::new()).await;

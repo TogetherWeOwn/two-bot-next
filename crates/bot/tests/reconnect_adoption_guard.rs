@@ -10,9 +10,6 @@
 
 const GATEWAY_SRC: &str = include_str!("../src/gateway.rs");
 
-// Lex only what this narrow structural check needs. As in
-// timing_sleep_removal.rs, comments (including nested blocks), raw strings,
-// escaped strings and character literals cannot supply executable tokens.
 fn skip_non_code(bytes: &[u8], at: usize) -> Option<usize> {
     if bytes.get(at..at + 2) == Some(b"//") {
         return Some(
@@ -73,7 +70,6 @@ fn skip_non_code(bytes: &[u8], at: usize) -> Option<usize> {
         let quote = bytes[at];
         let mut cursor = at + 1;
         while cursor < bytes.len() {
-            // A lifetime is not a character literal.
             if quote == b'\'' && cursor - at > 12 {
                 return None;
             }
@@ -148,8 +144,6 @@ fn awaited_spread_is_adopted(source: &str) -> bool {
         return false;
     };
     let body = &tail[open + 3..end];
-    // No stacked exponential wait, additional sleep, bypass or conditional
-    // adoption. Any deliberate arm redesign needs a new protected test.
     if body.iter().any(|t| {
         matches!(
             *t,

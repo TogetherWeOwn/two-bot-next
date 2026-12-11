@@ -15,7 +15,6 @@ use crate::scheduled::format_iso_ms;
 const DEFAULT_LEAD_MINUTES: i16 = 15;
 /// Default delivery window for a guild without a saved rule.
 pub const EVENT_REMINDER_LEAD_MS: u64 = DEFAULT_LEAD_MINUTES as u64 * 60_000;
-// Leave room in the existing ticker's timeout for scheduled-message cleanup.
 const EVENT_REMINDER_BATCH_LIMIT: i64 = 2;
 /// Replay evidence is retained, not recycled. A full guild stops admission.
 const DELIVERY_CAP: i64 = 10_000;
@@ -171,7 +170,6 @@ pub async fn begin_host_event_write<'guild>(
     .execute(&mut *tx)
     .await?;
     lock_guild(&mut tx, guild).await?;
-    // Retention takes the audit table before any of the later tables a host write uses.
     sqlx::query("LOCK TABLE automation_audit_log, guild_event_tools IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;

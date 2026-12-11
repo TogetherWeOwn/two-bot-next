@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline voice-room denied-copy fixtures; stdlib only, no network access."""
 
 import sys
 import unittest
@@ -23,7 +22,6 @@ EXPECTED_NAMES = {
 
 class DeniedCopyTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the classifier never fetches.
         guard = mock.patch("urllib.request.OpenerDirector.open",
                            side_effect=AssertionError("network access in a unit test"))
         guard.start()
@@ -33,8 +31,6 @@ class DeniedCopyTests(unittest.TestCase):
     def test_create_member_denial_matches_the_handler_source(self):
         self.assertIn(denied.CREATE_MEMBER_DENIAL, VOICE_ROOMS.read_text())
 
-# A unique marker, readable on purpose so a leak is unmistakable and no
-# credential-shaped literal is stored anywhere in this file.
 HOSTILE_SENTINEL = "VoiceDeniedNeverEcho4Z"
 
 TRUTHY_NON_STRINGS = (123, -1, 4.5, True, b"reply-bytes", ["not", "a", "string"],
@@ -42,8 +38,6 @@ TRUTHY_NON_STRINGS = (123, -1, 4.5, True, b"reply-bytes", ["not", "a", "string"]
 
 
 class HostilePackTests(unittest.TestCase):
-    """Malformed packs are fixed refusals that never echo hostile bytes."""
-
     def assert_fixed_cases_refusal(self, pack, label):
         with self.assertRaises(ValueError, msg=f"no fixed cases refusal in {label}") as caught:
             denied.classify_pack(pack)

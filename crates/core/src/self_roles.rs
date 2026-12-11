@@ -334,7 +334,6 @@ pub fn plan_select_delta(
         .map(String::as_str)
         .filter(|id| offered.contains(id))
         .collect();
-    // Keep catalogue order so repeated plans have stable mutation ordering.
     let add_role_ids: Vec<String> = panel
         .options
         .iter()
@@ -366,9 +365,6 @@ pub fn plan_select_delta(
     } else {
         SettledOutcome::AlreadyHeld
     };
-    // Select rows audit under the first desired option when any is chosen
-    // (legacy audits `optionKey: values[0] ?? null`); deselect-all audits
-    // a null option.
     let (option_key, role_id) = match desired_role_ids.first() {
         Some(first) => {
             let key = panel
@@ -477,7 +473,6 @@ pub fn reaction_endpoint_emoji(value: &str) -> String {
 /// mentions.
 fn custom_emoji_parts(value: &str) -> Option<(&str, &str)> {
     let mut inner = value.strip_prefix('<')?.strip_suffix('>')?;
-    // Animated marker: consume the `a` only when `<a:` opens the mention.
     if let Some(rest) = inner.strip_prefix('a') {
         if rest.starts_with(':') {
             inner = rest;
@@ -496,10 +491,6 @@ fn custom_emoji_parts(value: &str) -> Option<(&str, &str)> {
 pub fn is_snowflake(value: &str) -> bool {
     (17..=20).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit())
 }
-
-// ---------------------------------------------------------------------------
-// Permissions
-// ---------------------------------------------------------------------------
 
 /// Discord permission bits a member-facing role may carry, as `(name, bit)`
 /// in ascending bit order. Everything else is rejected, including bits
@@ -736,10 +727,6 @@ fn effective_permissions(
     (base & !deny) | allow
 }
 
-// ---------------------------------------------------------------------------
-// Catalogue config
-// ---------------------------------------------------------------------------
-
 /// Invalid panel catalogue (legacy `SelfRoleConfigError`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
@@ -882,10 +869,6 @@ pub fn validate_panel_roles(
     }
     for panel in panels {
         for option in &panel.options {
-            // The guild @everyone role is held implicitly and cannot be
-            // removed like an ordinary member role. Reject it as soon as the
-            // guild id is known; it stays in the snapshot as the channel
-            // permission baseline.
             if guild_id == Some(option.role_id.as_str()) {
                 return Err(SelfRoleConfigError::new(format!(
                     "panel \"{}\" option \"{}\" role {} is the guild @everyone role and cannot be self-served",
@@ -1107,7 +1090,6 @@ fn get_opt<'a>(
     obj.get(key)
 }
 
-// Match legacy JavaScript string.length: astral characters use two UTF-16 units.
 fn capped_text(
     value: &serde_json::Value,
     at: &str,
@@ -1176,10 +1158,6 @@ fn optional_boolean(
             .map(Some),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Dispatch validation
-// ---------------------------------------------------------------------------
 
 /// A role snapshot for dispatch validation (framework-free view of the
 /// discord.js `Role` fields `validateSelfRoleDispatch` reads).
@@ -1304,9 +1282,6 @@ pub fn validate_self_role_dispatch(check: &DispatchCheck<'_>) -> Option<Dispatch
         if !seen.insert(role_id.as_str()) {
             continue;
         }
-        // The guild @everyone role is held implicitly and cannot be
-        // removed like an ordinary member role. Unconditional at dispatch:
-        // a configured catalogue id must never reach a role mutation.
         if role_id == check.guild_id {
             return Some(DispatchFailure {
                 code: "everyone_role",
@@ -1392,10 +1367,6 @@ pub fn validate_self_role_dispatch(check: &DispatchCheck<'_>) -> Option<Dispatch
     }
     None
 }
-
-// ---------------------------------------------------------------------------
-// Replies, leases, ordering
-// ---------------------------------------------------------------------------
 
 /// Ephemeral reply for a settled outcome (legacy `editReply` content in
 /// `applyClaimedRoleDelta`).
@@ -1512,20 +1483,17 @@ mod tests {
     #[test]
     fn button_add_remove_and_duplicates_are_idempotent() {
         let panel = panel();
-        // Fresh claim adds.
         let plan = plan_self_role_change(&panel, "chess", &held(&[]), PanelMode::Button, false)
             .expect("plans");
         assert_eq!(plan.operation, RoleOperation::Add);
         assert_eq!(plan.add_role_ids, [ROLE_A]);
         assert!(plan.remove_role_ids.is_empty());
         assert_eq!(plan.outcome, SettledOutcome::Assigned);
-        // Duplicate delivery is a no-op, not a second mutation.
         let plan =
             plan_self_role_change(&panel, "chess", &held(&[ROLE_A]), PanelMode::Button, false)
                 .expect("plans");
         assert!(plan.add_role_ids.is_empty());
         assert_eq!(plan.outcome, SettledOutcome::AlreadyHeld);
-        // Explicit removal revokes; removing what is absent is a no-op.
         let plan =
             plan_self_role_change(&panel, "chess", &held(&[ROLE_A]), PanelMode::Button, true)
                 .expect("plans");
@@ -1557,7 +1525,6 @@ mod tests {
     #[test]
     fn exclusive_replace_switches_and_collapses_duplicates() {
         let panel = exclusive_panel();
-        // Holding B and picking A switches exactly those two roles.
         let plan =
             plan_self_role_change(&panel, "chess", &held(&[ROLE_B]), PanelMode::Button, false)
                 .expect("plans");
@@ -1565,13 +1532,11 @@ mod tests {
         assert_eq!(plan.add_role_ids, [ROLE_A]);
         assert_eq!(plan.remove_role_ids, [ROLE_B]);
         assert_eq!(plan.outcome, SettledOutcome::Switched);
-        // Re-delivering the same pick after the switch is already-held.
         let plan =
             plan_self_role_change(&panel, "chess", &held(&[ROLE_A]), PanelMode::Button, false)
                 .expect("plans");
         assert!(plan.add_role_ids.is_empty() && plan.remove_role_ids.is_empty());
         assert_eq!(plan.outcome, SettledOutcome::AlreadyHeld);
-        // Reaction-remove on an exclusive panel only drops its own role.
         let plan = plan_self_role_change(
             &panel,
             "chess",
@@ -1633,11 +1598,9 @@ mod tests {
     fn allowlist_blocks_privilege_but_permits_cosmetic_bits() {
         assert_eq!(find_disallowed_permission(0), None);
         assert_eq!(find_disallowed_permission(SELF_ROLE_ALLOWED_MASK), None);
-        // Single cosmetic bits pass.
         for bit in [1 << 6, 1 << 11, 1 << 20, 1 << 26, 1 << 31] {
             assert_eq!(find_disallowed_permission(bit), None);
         }
-        // Privilege is named, including future high bits by name.
         assert_eq!(
             find_disallowed_permission(1 << 3),
             Some("Administrator".to_owned())
@@ -1658,7 +1621,6 @@ mod tests {
 
     #[test]
     fn channel_safety_blocks_hidden_channel_unlocks() {
-        // Role overwrite granting ManageMessages is unsafe.
         let channels = [ChannelSnapshot {
             id: "999999999999999999".to_owned(),
             name: None,
@@ -1672,7 +1634,6 @@ mod tests {
         let grant = find_unsafe_channel_grant(GUILD, ROLE_A, 0, 0, &channels).expect("unsafe");
         assert_eq!(grant.permission, "ManageMessages");
         assert_eq!(grant.kind, UnsafeGrantKind::UnsafePermission);
-        // @everyone cannot see the channel but the role grants ViewChannel.
         let channels = [ChannelSnapshot {
             id: "999999999999999999".to_owned(),
             name: Some("secret".to_owned()),
@@ -1687,7 +1648,6 @@ mod tests {
             find_unsafe_channel_grant(GUILD, ROLE_A, 0, 1 << 11, &channels).expect("unlock");
         assert_eq!(grant.permission, "ViewChannel");
         assert_eq!(grant.kind, UnsafeGrantKind::NewChannelAccess);
-        // Public channel with cosmetic overwrites is safe.
         let channels = [ChannelSnapshot {
             id: "999999999999999999".to_owned(),
             name: None,
@@ -1729,13 +1689,11 @@ mod tests {
     fn dispatch_refuses_hierarchy_and_capability_gaps() {
         let panel = panel();
         let ids = [ROLE_A.to_owned()];
-        // Happy path: no failure.
         let roles = vec![dispatch_role(ROLE_A)];
         assert_eq!(
             validate_self_role_dispatch(&check(&panel, &roles, &ids)),
             None
         );
-        // Bot without ManageRoles.
         let roles = vec![dispatch_role(ROLE_A)];
         let mut full = check(&panel, &roles, &ids);
         full.bot_has_manage_roles = false;
@@ -1743,7 +1701,6 @@ mod tests {
             validate_self_role_dispatch(&full).map(|f| f.code),
             Some("missing_manage_roles")
         );
-        // Managed role and role above the bot both refuse hierarchy.
         let mut roles = vec![dispatch_role(ROLE_A)];
         roles[0].managed = true;
         assert_eq!(
@@ -1759,7 +1716,6 @@ mod tests {
             failure.public_message,
             "I cannot manage that role because the role hierarchy is wrong."
         );
-        // Unknown role id.
         let roles: Vec<DispatchRole> = vec![];
         assert_eq!(
             validate_self_role_dispatch(&check(&panel, &roles, &ids)).map(|f| f.code),
@@ -1769,12 +1725,6 @@ mod tests {
 
     #[test]
     fn dispatch_refuses_everyone_role_unconditionally() {
-        // Witness: guild 111..., select panel with one option targeting the
-        // guild id, ViewChannel mask 1024, nonexclusive non-color; @everyone
-        // resolved with a matching mask; a nonempty public channel snapshot
-        // with no overwrites; dispatch role unmanaged at rank 0, bot rank 1
-        // with ManageRoles. Catalogue validation without guild context cannot
-        // see the collision; dispatch must still refuse unconditionally.
         let raw = serde_json::json!([{
             "id": "games",
             "channelId": GUILD,
@@ -1799,12 +1749,9 @@ mod tests {
             permissions: 1 << 10,
             color: None,
         }];
-        // Catalogue validation rejects @everyone once guild context is known.
         let err = validate_panel_roles(&panels, &live, &channels, Some(GUILD))
             .expect_err("@everyone is not a mutable target");
         assert!(err.message().contains("guild @everyone role"), "{err}");
-        // @everyone stays in the snapshot as the channel permission baseline:
-        // an ordinary role on the same public channel still validates.
         let mut ordinary = panels.clone();
         ordinary[0].options[0].role_id = ROLE_A.to_owned();
         let mut live_ordinary = live.clone();
@@ -1815,8 +1762,6 @@ mod tests {
             color: None,
         });
         assert!(validate_panel_roles(&ordinary, &live_ordinary, &channels, Some(GUILD)).is_ok());
-        // Dispatch refuses even a catalogue that was approved without guild
-        // context, before any hierarchy or channel reasoning.
         let ids = [GUILD.to_owned()];
         let roles = vec![DispatchRole {
             id: GUILD.to_owned(),
@@ -1834,9 +1779,6 @@ mod tests {
             failure.public_message,
             "That role is not safe for self-service. Staff have been notified in the logs."
         );
-        // The impossible removal the old code produced is now unreachable:
-        // held @everyone with an empty desired state plans a removal, so the
-        // dispatch fence must stay unconditional.
         let plan = plan_select_delta(&panels[0], &held(&[GUILD]), &[]).expect("plans");
         assert_eq!(plan.remove_role_ids, [GUILD]);
     }
@@ -1845,14 +1787,12 @@ mod tests {
     fn dispatch_refuses_drift_privilege_and_color_gaps() {
         let panel = panel();
         let ids = [ROLE_A.to_owned()];
-        // Live mask drifted from the deployment approval.
         let mut roles = vec![dispatch_role(ROLE_A)];
         roles[0].permissions = 1 << 11;
         assert_eq!(
             validate_self_role_dispatch(&check(&panel, &roles, &ids)).map(|f| f.code),
             Some("role_permissions_changed")
         );
-        // Live privilege is refused even when the panel approves it.
         let mut privileged = panel.clone();
         privileged.options[0].permissions = (1 << 3).to_string();
         let mut roles = vec![dispatch_role(ROLE_A)];
@@ -1861,7 +1801,6 @@ mod tests {
             validate_self_role_dispatch(&check(&privileged, &roles, &ids)).map(|f| f.code),
             Some("disallowed_role_permission")
         );
-        // Color panel with a colorless role.
         let mut color_panel = exclusive_panel();
         color_panel.color = true;
         let roles = vec![dispatch_role(ROLE_A)];
@@ -1889,14 +1828,12 @@ mod tests {
         let panels = parse_self_role_panels(&raw).expect("parses");
         assert_eq!(panels.len(), 1);
         assert_eq!(panels[0].options[0].permissions, "2048");
-        // Malformed JSON, non-array, and bad mode are startup errors.
         assert!(parse_self_role_panels("{bad").is_err());
         assert!(parse_self_role_panels("{}").is_err());
         assert!(parse_self_role_panels(
             r#"[{"id":"a","channelId":"1","messageId":"1","mode":"poll","options":[]}]"#
         )
         .is_err());
-        //Privileged deployment masks are rejected at parse time.
         let raw = serde_json::json!([{
             "id": "games",
             "channelId": GUILD,
@@ -1914,7 +1851,6 @@ mod tests {
                 .contains("disallowed permission Administrator"),
             "{err}"
         );
-        // Reaction options require emoji; color requires exclusive.
         let raw = serde_json::json!([{
             "id": "react",
             "channelId": GUILD,
@@ -1927,7 +1863,6 @@ mod tests {
         }])
         .to_string();
         assert!(parse_self_role_panels(&raw).is_err());
-        // Duplicate panel ids, shared messages, and shared roles are rejected.
         let two = |second: serde_json::Value| {
             serde_json::json!([
                 {"id": "one", "channelId": GUILD, "messageId": MSG, "mode": "button",
@@ -1980,7 +1915,6 @@ mod tests {
             err.message().contains("100-character custom id limit"),
             "{err}"
         );
-        // Selects use only the panel id; reaction options have no custom id.
         for mode in ["select", "reaction"] {
             raw[0]["mode"] = serde_json::json!(mode);
             assert!(parse_self_role_panels(&raw.to_string()).is_ok(), "{mode}");
@@ -2043,9 +1977,7 @@ mod tests {
             ]
         };
         assert!(validate_panel_roles(&panels, &live(1 << 11), &[], None).is_ok());
-        // Drifted live mask is a startup error.
         assert!(validate_panel_roles(&panels, &live(1 << 11 | 1 << 14), &[], None).is_err());
-        // Missing channel-access context is a startup error when given channels.
         let channels = [ChannelSnapshot {
             id: "999999999999999999".to_owned(),
             name: None,

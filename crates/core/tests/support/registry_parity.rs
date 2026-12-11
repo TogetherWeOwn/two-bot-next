@@ -116,17 +116,12 @@ pub fn expected_registry() -> Value {
         .iter_mut()
         .find(|c| c["name"] == "attendance" && c["options"][0]["name"] == "event-id")
         .expect(INTENTIONAL_DIFFERENCES[0].1);
-    // The exception changes ONLY this name, never its options or permissions.
     rsvp["name"] = json!(INTENTIONAL_DIFFERENCES[0].0);
-    // The bound exception advertises ONLY this max_length on the scorecard
-    // `event-occurrence` option; every other field stays legacy-identical.
     let scorecard = commands
         .iter_mut()
         .find(|c| c["name"] == "attendance" && c["options"][0]["name"] == "event-occurrence")
         .expect(INTENTIONAL_DIFFERENCES[2].1);
     scorecard["options"][0]["max_length"] = json!(OCCURRENCE_ID_MAX_CHARS);
-    // Duration exceptions add ONLY the service ceiling to each picker option;
-    // preserve the frozen legacy payload and compare every other field strictly.
     for (name, max, reference) in [
         ("tempban", 31_536_000_i64, INTENTIONAL_DIFFERENCES[3].1),
         ("timeout", 2_419_200_i64, INTENTIONAL_DIFFERENCES[4].1),
@@ -145,8 +140,6 @@ pub fn expected_registry() -> Value {
         assert!(duration["max_value"].is_null());
         duration["max_value"] = json!(max);
     }
-    // Custom-command caps: advertise ONLY max_length matching the runtime
-    // validators; every other field stays legacy-identical.
     for (name, option_name, max, reference) in [
         (
             "command",
@@ -200,9 +193,6 @@ pub fn expected_registry() -> Value {
         .position(|c| c["name"] == INTENTIONAL_DIFFERENCES[1].0)
         .expect(INTENTIONAL_DIFFERENCES[1].1);
     commands.remove(rota);
-    // Next-only `/help` discovery surface: no legacy counterpart. Insert at
-    // the publish position (third, after the leveling core) as the exact
-    // published definition, so parity pins its shape too.
     let help = serde_json::to_value(CommandDefinition::new("help", HELP_DESCRIPTION).options(
         vec![CommandOption::new(
                 "command",
@@ -219,9 +209,6 @@ pub fn expected_registry() -> Value {
     ))
     .expect("help serializes");
     commands.insert(2, help);
-    // Next-only `/privacy` member self-serve: no legacy counterpart. Insert
-    // at the publish position (fourth, after help) as the exact published
-    // definition — the same subcommand shape `core_commands` publishes.
     let privacy = serde_json::to_value(
         CommandDefinition::new("privacy", PRIVACY_DESCRIPTION).options(vec![
             CommandOption::new(
@@ -286,9 +273,6 @@ pub fn expected_registry() -> Value {
     )
     .expect("privacy serializes");
     commands.insert(3, privacy);
-    // Next-only `/reopen` self-service picker recovery: no legacy
-    // counterpart. Insert at the publish position (fifth, after privacy) as
-    // the exact published definition, so parity pins its shape too.
     let reopen = serde_json::to_value(
         CommandDefinition::new("reopen", REOPEN_DESCRIPTION).options(vec![CommandOption::new(
             "kind",
@@ -322,9 +306,6 @@ pub fn expected_registry() -> Value {
     )
     .expect("welcome preview serializes");
     commands.insert(5, welcome_preview);
-    // Next-only private staff aggregate, immediately after welcome-preview. Keep the
-    // legacy snapshot frozen and pin the whole additive definition literally,
-    // including the optional browse selectors (never a guild/member override).
     commands.insert(
         6,
         json!({
@@ -361,9 +342,6 @@ pub fn expected_registry() -> Value {
             ]
         }),
     );
-    // Next-only saved-response inspection or unsaved draft preview. This
-    // independent literal pins the whole publication contract; never
-    // manufacture it from production shapes.
     let inspect = json!({
         "name": "command-inspect",
         "description": "Inspect saved state and text-trigger eligibility, or preview an unsaved draft",
@@ -390,7 +368,6 @@ pub fn expected_registry() -> Value {
         .expect("legacy command-list remains published")
         + 1;
     commands.insert(after_list, inspect);
-    // Next-only create-only clone: no trigger, overwrite or enable options.
     commands.insert(
         after_list + 1,
         json!({
@@ -406,8 +383,6 @@ pub fn expected_registry() -> Value {
             ]
         }),
     );
-    // Next-only metadata and increase-only seat editing reuse LFG's parity row,
-    // never the frozen legacy snapshot. Pin the wire shape independently of production.
     assert!(commands.iter().all(|command| command["name"] != "lfg-edit"));
     let edit = json!({
         "name": "lfg-edit",
@@ -433,7 +408,6 @@ pub fn expected_registry() -> Value {
         .expect("legacy lfg-close remains published")
         + 1;
     commands.insert(after_close, edit);
-    // Saved-response lifecycle is intentionally independent of replacement.
     for (offset, name, description) in [
         (
             2,
@@ -456,8 +430,6 @@ pub fn expected_registry() -> Value {
             }),
         );
     }
-    // Next-only in-place correction: an independent literal, never built from
-    // production shapes. Published immediately after `command-enable`.
     let after_enable = commands
         .iter()
         .position(|command| command["name"] == "command-enable")
@@ -484,8 +456,6 @@ pub fn expected_registry() -> Value {
             ]
         }),
     );
-    // Next-only current-channel discovery has its own independent literal.
-    // No production constants or registry builders supply either expectation.
     let lfg_list = json!({
         "name": "lfg-list",
         "description": "List open game posts in this channel",
@@ -502,10 +472,6 @@ pub fn expected_registry() -> Value {
         .expect("lfg-edit is published")
         + 1;
     commands.insert(after_edit, lfg_list);
-    // Next-only `/giveaway` timed entry: no legacy counterpart. Insert at the
-    // publish position (index 21, immediately after sticky-remove, with
-    // game-mix, welcome-preview, clone, pause/resume, edit and inspection inserts above)
-    // as the exact published definition, so parity pins its shape too.
     let giveaway = serde_json::to_value(
         CommandDefinition::new("giveaway", "Create, draw, reroll or cancel a giveaway")
             .permissions(PERM_MANAGE_GUILD)
@@ -644,10 +610,6 @@ pub fn expected_registry() -> Value {
     )
     .expect("giveaway serializes");
     commands.insert(21, giveaway);
-    // Next-only feed lifecycle pair. These independent literals pin the whole
-    // publication contract; never manufacture them from production shapes.
-    // The feed-remove lookup stays dynamic so the giveaway insert above does
-    // not shift the pair's expected position.
     let pause = json!({
         "name": "feed-pause",
         "description": "Pause a feed relay without deleting its history",
@@ -675,8 +637,6 @@ pub fn expected_registry() -> Value {
         + 1;
     commands.insert(after_remove, pause);
     commands.insert(after_remove + 1, resume);
-    // Next-only read surfaces follow the nine historical mutations. Literal
-    // payloads keep the frozen snapshot intact and compare every read field.
     let after_unlock = commands
         .iter()
         .position(|command| command["name"] == "unlock")
@@ -715,9 +675,6 @@ pub fn expected_registry() -> Value {
                 "type": 4, "min_value": 1, "max_value": 20}]
         }),
     );
-    // Picker-copy exceptions (registry golden exceptions table): command and
-    // option descriptions intentionally differ from legacy. Pointers mirror
-    // the published option order.
     for (name, pointer, value) in [
         (
             "attendance",
@@ -766,9 +723,6 @@ pub fn expected_registry() -> Value {
             .expect("copy exception names a published command");
         *command.pointer_mut(pointer).expect("copy field exists") = json!(value);
     }
-    // Further caps from the input-bound fix: advertise ONLY max_length
-    // matching the runtime validators; the frozen legacy registry fixture
-    // remains untouched. Custom-command caps are covered by the loop above.
     for (name, option_name, max_length, reference) in [
         (
             "schedule",
@@ -851,7 +805,6 @@ pub fn expected_registry() -> Value {
         );
         option["max_length"] = json!(max_length);
     }
-    // Sticky preview adds only an optional Boolean to the legacy setup fields.
     {
         let reference = "docs/parity.md §1 #20 preview";
         assert!(INTENTIONAL_DIFFERENCES.contains(&("sticky", reference)));
@@ -869,11 +822,6 @@ pub fn expected_registry() -> Value {
             "type": 5
         }));
     }
-    // LFG private preview: the Next-only additive fourth `preview` boolean
-    // keeps the signup form submittable without posting. The three legacy
-    // string options (title, starts-at, roles) and their bounds stay
-    // untouched; the option itself is optional (`required` omitted, which the
-    // canonical form normalizes to false) with no bounds or choices.
     {
         let _ = INTENTIONAL_DIFFERENCES
             .iter()
@@ -908,9 +856,6 @@ pub fn expected_registry() -> Value {
             "type": 5
         }));
     }
-    // Absolute-time scheduling adds ONLY one optional string to the legacy
-    // body / in-minutes / every-minutes options, leaving their fields intact.
-    // Keep this independent of the compiled production registry.
     {
         let reference = "docs/parity.md §1 #17 absolute-time";
         assert!(INTENTIONAL_DIFFERENCES.contains(&("schedule", reference)));
@@ -932,11 +877,6 @@ pub fn expected_registry() -> Value {
             "max_length": 64
         }));
     }
-    // Proposed-post preview adds ONLY one optional boolean after `at`: the
-    // picker shows the post and its first firing without saving anything.
-    // The four earlier options and their bounds stay untouched; the option
-    // itself is optional (`required` omitted, which the canonical form
-    // normalizes to false) with no bounds or choices.
     {
         let reference = "docs/parity.md §1 #17 preview";
         assert!(INTENTIONAL_DIFFERENCES.contains(&("schedule", reference)));
@@ -955,10 +895,6 @@ pub fn expected_registry() -> Value {
             "type": 5
         }));
     }
-    // Schedule-list pagination: the Next-only additive `page` option keeps
-    // every configured id discoverable within Discord's 2,000-unit cap.
-    // Legacy publishes no options on `schedule-list`; permissions and the
-    // command name stay legacy-identical.
     {
         let _ = INTENTIONAL_DIFFERENCES
             .iter()
@@ -986,10 +922,6 @@ pub fn expected_registry() -> Value {
         .expect("page option serializes");
         command["options"] = json!([page]);
     }
-    // Feed-list pagination: the Next-only additive `page` option keeps every
-    // stored relay id discoverable as whole rows within Discord's 2,000-unit
-    // cap. Legacy publishes no options on `feed-list`; permissions and the
-    // command name stay legacy-identical.
     {
         let _ = INTENTIONAL_DIFFERENCES
             .iter()
@@ -1017,8 +949,6 @@ pub fn expected_registry() -> Value {
         .expect("page option serializes");
         command["options"] = json!([page]);
     }
-    // Custom-command paging changes ONLY the formerly empty option list.
-    // Keep descriptions, permissions and every other legacy field pinned.
     {
         let _ = INTENTIONAL_DIFFERENCES
             .iter()
@@ -1046,9 +976,6 @@ pub fn expected_registry() -> Value {
         .expect("page option serializes");
         command["options"] = json!([page]);
     }
-    // Next-only saved-relay inspection has no frozen legacy counterpart.
-    // Pin the documented shape independently: guild-only, Manage Server, and
-    // exactly one required stable-id string capped at 128.
     let feed_inspect_position = commands
         .iter()
         .position(|command| command["name"] == "feed-list")
@@ -1116,7 +1043,6 @@ pub fn canonical_registry(mut commands: Value) -> Value {
             obj.remove("dm_permission");
         }
         // Twilight sends a server-assigned version placeholder on bulk set.
-        // No other non-default field (including a different version) is ignored.
         if obj.get("version") == Some(&json!("1")) {
             obj.remove("version");
         }

@@ -108,9 +108,6 @@ fn app(pool: sqlx::PgPool, mock: &MockDiscord) -> Router {
     let effect = adapter(pool.clone())
         .with_loopback_test_origin(&mock.origin)
         .unwrap();
-    // Announcement-only harness: membership, event.read, event-mutation, the
-    // member-moderation verbs and the channel-moderation verbs never arrive
-    // here, so the doubles only assert they stay uncalled.
     let member = Arc::new(MockEffect::new(MockOutcome::Success));
     router(Arc::new(ReceiverState::new(
         config(),
@@ -177,9 +174,6 @@ async fn real_adapter_success_and_429_replay_preserve_cross_pool_shared_hold() {
             requests[0]["path"],
             "/api/v10/channels/333333333333333333/messages"
         );
-        // Kit embed treatment: the validated text renders as one branded
-        // embed — ember default, Announcements surface footer — with no
-        // plain content (colour + footer are asserted discord-side).
         assert!(requests[0]["body"].get("content").is_none());
         assert_eq!(
             requests[0]["body"]["embeds"][0]["title"],
@@ -197,8 +191,6 @@ async fn real_adapter_success_and_429_replay_preserve_cross_pool_shared_hold() {
     assert_eq!(refused["error"]["retryable"], false);
     assert_eq!(mock.count(), 2, "429 must not be retried internally");
 
-    // New pools, stores, adapter and local governor: only the durable lane and
-    // receipts survive. Key rotation must not grant a second execution.
     let second = db.independent_pool().await.unwrap();
     let restarted = app(second.clone(), &mock);
     for (intent, code) in [

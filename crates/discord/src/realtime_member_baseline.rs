@@ -188,7 +188,6 @@ impl Collection {
         }
         self.chunk_count = Some(chunk.chunk_count);
         for Object(member) in chunk.members {
-            // Match the snapshot codec's row-local constraints.
             let mut roles = HashSet::new();
             if member.roles.len() > 250
                 || !member.roles.iter().all(|role| roles.insert(*role))

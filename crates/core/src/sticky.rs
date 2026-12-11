@@ -44,10 +44,6 @@
 
 use std::collections::HashMap;
 
-// ---------------------------------------------------------------------------
-// Constants (legacy `service.ts` + `0015_automations.sql`)
-// ---------------------------------------------------------------------------
-
 /// Default quiet window before a re-post (legacy `debounceSeconds ?? 5`).
 pub const DEFAULT_DEBOUNCE_SECONDS: u64 = 5;
 /// Debounce floor (legacy `debounce < 1` rejected + `setMinValue(1)`).
@@ -61,10 +57,6 @@ pub const MAX_BODY_CHARS: usize = 2000;
 /// Stale-claim horizon (legacy `expiredClaimCutoff = now - 60_000`): a claim
 /// older than this no longer blocks a new attempt (crashed re-poster).
 pub const CLAIM_EXPIRY_SECONDS: u64 = 60;
-
-// ---------------------------------------------------------------------------
-// Validation (legacy `putSticky`: `requireBody` + debounce range)
-// ---------------------------------------------------------------------------
 
 /// Invalid `/sticky` input (legacy `Error('Sticky body must be …')` /
 /// `Error('Debounce must be between 1 and 300 seconds.')`).
@@ -147,10 +139,6 @@ impl<'a> StickySetup<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Reply text (legacy `discord.ts` ephemeral confirmations)
-// ---------------------------------------------------------------------------
-
 /// `/sticky` confirmation (legacy `` `Sticky set for <#${channelId}>` `` plus
 /// `` `, ${debounce}s debounce` `` only when the option was passed).
 #[must_use]
@@ -171,10 +159,6 @@ pub fn sticky_removed_reply(removed: bool) -> &'static str {
         "No sticky in this channel."
     }
 }
-
-// ---------------------------------------------------------------------------
-// State + decisions (framework-free projection of the sticky row)
-// ---------------------------------------------------------------------------
 
 /// Framework-free projection of one `sticky_messages` row: everything the
 /// debounce decision needs, no sqlx/time/Discord types.
@@ -271,11 +255,6 @@ pub fn decide_activity(
         previous_message_id: row.last_message_id.clone(),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Service-level outcomes (legacy `onChannelActivity` / `deleteSticky`
-// results — the strings the router/executor will map)
-// ---------------------------------------------------------------------------
 
 /// Result of one `onChannelActivity` pass (legacy `'reposted' | 'held' |
 /// 'none'`). `Held` covers both debounce-hold and lost-claim races; neither
@@ -395,11 +374,6 @@ impl StickyAuditOutcome {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Env gates (legacy `src/automations/config.ts` — shared with the whole
-// automation slice; re-exported shape so the router reads one place)
-// ---------------------------------------------------------------------------
-
 /// Read the automation env gates from an explicit map (tests, staged config).
 /// `TWO_AUTOMATIONS=1` publishes + serves `/sticky` / `/sticky-remove`
 /// (same gate as the sibling automation slices); `TWO_TEXT_COMMANDS` does not
@@ -408,10 +382,6 @@ impl StickyAuditOutcome {
 pub fn automations_enabled(vars: &HashMap<String, String>) -> bool {
     vars.get("TWO_AUTOMATIONS").is_some_and(|v| v == "1")
 }
-
-// ---------------------------------------------------------------------------
-// Store (`store.ts` port — one statement per method, validation lives above)
-// ---------------------------------------------------------------------------
 
 /// sqlx store for sticky state. Timestamps cross the boundary as millisecond
 /// Unix times (`i64`); SQL converts via `to_timestamp(ms / 1000.0)` and reads
@@ -728,7 +698,6 @@ mod tests {
         }
         assert!(validate_body("می\u{200c}روم").is_ok());
         assert!(validate_body("@eve\u{200c}ryone").is_ok());
-        // Truncation can remove the only visible character even if raw input has one.
         assert_eq!(
             validate_body(&("\u{200b}".repeat(1999) + "😀")),
             Err(StickyError::BodyLength)
@@ -737,12 +706,10 @@ mod tests {
 
     #[test]
     fn decide_activity_covers_the_gateway_matrix() {
-        // Bot's own re-post never retriggers.
         assert_eq!(
             decide_activity(Some(&state()), true, true, true, NOW),
             ActivityDecision::Ignore
         );
-        // Foreign guild / missing channel never reach the check.
         assert_eq!(
             decide_activity(Some(&state()), false, false, true, NOW),
             ActivityDecision::Ignore
@@ -751,7 +718,6 @@ mod tests {
             decide_activity(Some(&state()), false, true, false, NOW),
             ActivityDecision::Ignore
         );
-        // No row, or a disabled row, reports none (never held).
         assert_eq!(
             decide_activity(None, false, true, true, NOW),
             ActivityDecision::NoSticky
@@ -762,15 +728,12 @@ mod tests {
             decide_activity(Some(&disabled), false, true, true, NOW),
             ActivityDecision::NoSticky
         );
-        // Inside the window → hold (burst coalescing).
         let mut fresh = state();
         fresh.last_posted_at_ms = Some(NOW - 1_000);
         assert_eq!(
             decide_activity(Some(&fresh), false, true, true, NOW),
             ActivityDecision::Hold
         );
-        // Outside the window → repost carries body + previous id for the
-        // post → record → delete-previous order.
         assert_eq!(
             decide_activity(Some(&state()), false, true, true, NOW),
             ActivityDecision::Repost {
@@ -778,7 +741,6 @@ mod tests {
                 previous_message_id: Some("m-old".to_owned()),
             }
         );
-        // First post after set (never posted) reposts with nothing to delete.
         let mut never = state();
         never.last_posted_at_ms = None;
         never.last_message_id = None;

@@ -26,9 +26,6 @@ type Batch = (
     Vec<MemberJoinWrite>,
 );
 
-// Baseline has no observable eviction counters. Zero is its truthful baseline,
-// not an implementation of requeue. An inherent Builder method wins resolution.
-// The qualified control below keeps this adapter live after that method exists.
 trait BaselineDropCounts {
     fn dropped_counts(&self) -> Result<Counts, CommunityFactsError>;
 }
@@ -72,10 +69,6 @@ tokio::task_local! {
     static STORE: Arc<Mutex<StoreState>>;
 }
 
-// External persistence boundary only. The queue, transforms, loops, successful
-// progress, return values and cancellation behavior all belong to the REAL drain.
-// Other existing library tests retain the real store outside our scoped double.
-// Our cases never connect: a scoped store is active for every drain below.
 pub(super) async fn record_fact(
     pool: &PgPool,
     write: &FactWrite,

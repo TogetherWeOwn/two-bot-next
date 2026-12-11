@@ -64,13 +64,10 @@ impl Reference {
             return None;
         }
         let trimmed = input.trim();
-        // A leading `Ref:` in any case (`get` keeps a multibyte start safe).
         let trimmed = match trimmed.get(..4) {
             Some(prefix) if prefix.eq_ignore_ascii_case("ref:") => trimmed[4..].trim(),
             _ => trimmed,
         };
-        // A decimal snowflake: 15-20 digits, so it never collides with a
-        // 13-symbol reference.
         if (15..=20).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit()) {
             return trimmed.parse().ok().map(Self);
         }
@@ -87,7 +84,6 @@ impl Reference {
             if digits > REFERENCE_LEN {
                 return None;
             }
-            // The leading symbol of a 13-digit reference holds 4 bits.
             value = value.checked_mul(32)?.checked_add(symbol)?;
         }
         (digits == REFERENCE_LEN).then_some(Self(value))
@@ -97,7 +93,6 @@ impl Reference {
 impl fmt::Display for Reference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let encoded = self.encode();
-        // ALPHABET is ASCII, so the buffer is always valid UTF-8.
         f.write_str(std::str::from_utf8(&encoded).map_err(|_| fmt::Error)?)
     }
 }

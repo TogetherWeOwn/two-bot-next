@@ -111,7 +111,6 @@ impl Discord {
                                     let index = state.posts.len();
                                     let id = (9_000_000_000_000_000_100u64 + index as u64).to_string();
                                     state.posts.push(body.clone());
-                                    // Model acceptance independently of the response the client sees.
                                     if index != 0 || !matches!(first, FirstPost::Rejected) {
                                         state.live.insert(id.clone(), body);
                                     }
@@ -173,7 +172,6 @@ impl Discord {
     }
 
     fn runtime(&self, pool: PgPool, automations: bool) -> Arc<CommandRuntime> {
-        // The real HTTP executor bounds a held response; no synthetic outcome injection.
         let executor = ActionExecutor::with_proxy_and_moderation_timeout(
             "test-token".into(),
             Some(self.origin.clone()),
@@ -210,7 +208,6 @@ impl Discord {
     }
 }
 
-// Always tear down the owned disposable database, including behavioral RED.
 async fn fixture(
     run: impl for<'a> FnOnce(&'a TestDatabase) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
 ) {
@@ -464,7 +461,6 @@ async fn crash_after_accept_and_expired_lease_cannot_admit_another_worker() {
                 .independent_pool()
                 .await
                 .expect("independent restarted worker");
-            // Age the ordinary claim, not any new delivery uncertainty state.
             sqlx::query(
                 "UPDATE sticky_messages SET claimed_at = clock_timestamp() - interval '2 minutes'",
             )
@@ -487,7 +483,6 @@ async fn obsolete_completion_after_admin_update_never_overwrites_new_body() {
     fixture(|db| {
         Box::pin(async move {
             let discord = Discord::start(FirstPost::Held, Cleanup::Deleted).await;
-            // Use the ordinary executor budget so the explicit release controls the race.
             let runtime = CommandRuntime::new(
                 db.pool().clone(),
                 executor_at(discord.origin.clone()),
@@ -613,8 +608,6 @@ async fn admission_refusal_allows_retry(refusal: AdmissionError) {
     fixture(move |db| {
         Box::pin(async move {
             let discord = Discord::start(FirstPost::Confirm, Cleanup::Deleted).await;
-            // Inject only the durable admission boundary. The HTTP executor,
-            // error conversion, sticky handler, fence and store remain real.
             let admission = Arc::new(RefusedAdmission {
                 key: TokenKey::for_bot_token("test-token").expect("synthetic token key"),
                 refusal: Mutex::new(Some(refusal)),

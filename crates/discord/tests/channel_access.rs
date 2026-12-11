@@ -61,13 +61,11 @@ fn full() -> Permissions {
         | Permissions::MANAGE_MESSAGES
 }
 
-// (1) ADMINISTRATOR short-circuits to full access regardless of overwrites.
 #[test]
 fn administrator_short_circuits_channel_overwrites() {
     let none = Permissions::empty();
     let all = full();
     let roles = [role(GUILD, none), role(2, Permissions::ADMINISTRATOR)];
-    // Deny everything at every overwrite stage, including @everyone.
     let overwrites = [
         role_overwrite(GUILD, none, all),
         role_overwrite(2, none, all),
@@ -86,7 +84,6 @@ fn administrator_short_circuits_channel_overwrites() {
     );
 }
 
-// (2) Guild union covers @everyone + held roles only; unheld roles excluded.
 #[test]
 fn guild_union_covers_everyone_and_held_roles_only() {
     let roles = [
@@ -94,12 +91,10 @@ fn guild_union_covers_everyone_and_held_roles_only() {
         role(2, Permissions::SEND_MESSAGES),
         role(9, Permissions::EMBED_LINKS | Permissions::MANAGE_MESSAGES),
     ];
-    // Unheld role 9 contributes nothing.
     assert_eq!(
         guild_permissions(GUILD, &held(&[2]), &roles),
         Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES
     );
-    // ... so its bits never surface in resolution either.
     let result = access(&[2], &roles, &[]);
     assert_eq!(
         result,
@@ -113,7 +108,6 @@ fn guild_union_covers_everyone_and_held_roles_only() {
     );
 }
 
-// (3) Overwrites apply in Discord order for view/send/embed/manage_messages.
 #[test]
 fn everyone_deny_removes_access_without_held_rescue() {
     let roles = [role(GUILD, full()), role(2, Permissions::empty())];
@@ -155,8 +149,6 @@ fn member_overwrite_decides_after_role_overwrites() {
         role_overwrite(2, Permissions::empty(), Permissions::SEND_MESSAGES),
         role_overwrite(3, Permissions::SEND_MESSAGES, Permissions::empty()),
     ];
-    // Member deny wins over the role-level allow: send (and therefore embed)
-    // drop while view and manage_messages survive.
     let denied = access(
         &[2, 3],
         &roles,
@@ -176,7 +168,6 @@ fn member_overwrite_decides_after_role_overwrites() {
             admin: false,
         }
     );
-    // Member allow rescues the role-level deny.
     let allowed = access(
         &[2],
         &roles,
@@ -192,7 +183,6 @@ fn member_overwrite_decides_after_role_overwrites() {
 #[test]
 fn capability_gating_follows_view_and_send() {
     let roles = [role(GUILD, full())];
-    // Deny embed only: view + send + manage survive.
     let no_embed = access(
         &[2],
         &roles,
@@ -212,7 +202,6 @@ fn capability_gating_follows_view_and_send() {
             admin: false,
         }
     );
-    // Deny manage only: view + send + embed survive.
     let no_manage = access(
         &[],
         &roles,
@@ -232,7 +221,6 @@ fn capability_gating_follows_view_and_send() {
             admin: false,
         }
     );
-    // Send without view is not usable.
     let send_only = [role(GUILD, Permissions::SEND_MESSAGES)];
     let result = access(&[], &send_only, &[]);
     assert_eq!(
@@ -247,12 +235,9 @@ fn capability_gating_follows_view_and_send() {
     );
 }
 
-// (4) Overwrites for another channel/member do not leak into the result.
 #[test]
 fn unheld_role_and_foreign_member_overwrites_do_not_leak() {
     let roles = [role(GUILD, full()), role(2, Permissions::empty())];
-    // Role overwrite for unheld role 9 and member overwrite for another
-    // member (BOT + 1) must not change the outcome.
     let overwrites = [
         role_overwrite(9, Permissions::empty(), Permissions::VIEW_CHANNEL),
         member_overwrite(BOT + 1, Permissions::empty(), full()),

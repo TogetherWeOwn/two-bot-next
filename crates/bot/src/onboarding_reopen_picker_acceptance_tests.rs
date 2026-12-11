@@ -345,9 +345,6 @@ fn assert_no_success_markers(content: &str) {
     }
 }
 
-// RED at baseline: the slash is not captured, so nothing defers. Pin the
-// whole success shape: capture, ephemeral defer-first, current-role
-// defaults through the existing renderer, mention safety, zero mutations.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_games_menu_opens_privately_with_current_role_defaults() {
@@ -399,8 +396,6 @@ async fn reopen_games_menu_opens_privately_with_current_role_defaults() {
     }
 }
 
-// RED at baseline: no capture, no menus. Every open re-reads the member —
-// a stale role snapshot from an earlier open must not leak into a later one.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_games_rereads_roles_on_every_open() {
@@ -451,7 +446,6 @@ async fn reopen_games_rereads_roles_on_every_open() {
     }
 }
 
-// Malformed options receive private guidance that names both valid choices.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_malformed_options_name_both_choices() {
@@ -501,9 +495,6 @@ async fn reopen_malformed_options_name_both_choices() {
     }
 }
 
-// RED at baseline: no capture, so an ambiguous ack vanishes with zero
-// requests. The unconfirmed path answers once, retries nothing, reads
-// nothing, and claims nothing was applied twice.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_unconfirmed_ack_never_retries_and_claims_nothing() {
@@ -546,9 +537,6 @@ async fn reopen_unconfirmed_ack_never_retries_and_claims_nothing() {
     }
 }
 
-// RED at baseline: no menu opens, so there is no select to submit. The
-// reopened menu's own select id feeds the existing component handler with
-// unchanged effects — one integration, not a second mutation writer.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_then_existing_game_selection_reuses_the_picker_path() {
@@ -600,8 +588,6 @@ async fn reopen_then_existing_game_selection_reuses_the_picker_path() {
     }
 }
 
-// Control: the configured-guild fence binds the new command — a foreign
-// guild stays silent with zero requests.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_wrong_guild_stays_silent_control() {
@@ -629,8 +615,6 @@ async fn reopen_wrong_guild_stays_silent_control() {
     }
 }
 
-// Control: bot and memberless invocations are never captured and stay
-// silent with zero requests.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_bot_and_memberless_invocations_stay_silent_control() {
@@ -663,8 +647,6 @@ async fn reopen_bot_and_memberless_invocations_stay_silent_control() {
     }
 }
 
-// Control: the existing game selection path is unchanged — the reopen work
-// adds a menu opener, not a second mutation writer.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn existing_game_selection_still_grants_and_records_control() {
@@ -703,9 +685,6 @@ async fn existing_game_selection_still_grants_and_records_control() {
     }
 }
 
-// Control (offline): an interrupted interaction still serializes to a
-// non-replayable marker — reopening never blindly replays an uncertain
-// selection, it opens a fresh menu for a fresh submission.
 #[test]
 fn interrupted_interactions_stay_non_replayable_control() {
     let interaction = reopen("games");

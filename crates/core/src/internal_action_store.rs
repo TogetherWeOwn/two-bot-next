@@ -1,7 +1,7 @@
 //! Durable guards for internal actions; only a new committed claim permits execution.
 //!
 //! Stale/unknown intents are never reclaimed. Reconciliation records a proven
-//! terminal outcome, not a new execution lease. See `docs/internal-action-store.md`.
+//! terminal outcome, not a new execution lease.
 
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
@@ -20,8 +20,6 @@ use crate::internal_actions::{
 /// process-local wall clock, so the durable mark lives in its own domain row.
 pub const NONCE_DB_CLOCK_DOMAIN: &str = "internal_nonce_db";
 
-// Operator `--list` page: the default rows per listing and the ceiling an
-// explicit `--limit` clamps to. The reconcile-event CLI documents both.
 pub const OPERATOR_LIST_DEFAULT_LIMIT: i64 = 25;
 pub const OPERATOR_LIST_MAX_LIMIT: i64 = 100;
 
@@ -238,7 +236,6 @@ impl TerminalResponse {
                     .try_get::<Option<&str>, _>("outcome")?
                     .map(EventOutcome::from_str)
                     .transpose()?,
-                // An unknown word fails closed: never a completed replay.
                 stop_reason: row
                     .try_get::<Option<&str>, _>("stop_reason")?
                     .map(|name| {
@@ -408,21 +405,6 @@ impl InternalActionStore {
             .execute(&mut *tx)
             .await?;
         }
-        // Commit-time freshness AND clock policy: the wait above may have
-        // crossed the skew window (or expiry) after the receiver's pre-burn
-        // check passed, and the DB clock itself may have regressed. Decide
-        // against database time — never the caller's clock — with the same
-        // whole-second `within_skew` semantics as the domain check, and roll
-        // the whole burn back when the attempt is no longer fresh. An invalid
-        // (non-numeric) timestamp fails `within_skew` and is refused the same
-        // way; format-validated nonces are unaffected.
-        //
-        // The guard compares the commit instant against the persisted
-        // high-water mark in the SAME transaction (locked via FOR UPDATE), so
-        // a regression check cannot race a concurrent advancing burn. The
-        // tolerance covers a commit that sampled its instant before an
-        // earlier-committed burn advanced the mark: within tolerance the mark
-        // decides freshness. Past tolerance the burn refuses fail-closed.
         let commit_ms: i64 = sqlx::query_scalar(
             "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint",
         )
@@ -823,11 +805,6 @@ impl InternalActionStore {
         if !is_snowflake(guild_id) {
             return Err(InternalStoreError::InvalidInput);
         }
-        // Page before counting, against the same WHERE clause: a row arriving
-        // between the two reads then prints a (converging) receipt instead of
-        // hiding behind a stale count, while a row resolved between them only
-        // stales already-shown rows — and the resolution re-checks its exact
-        // row under lock before writing.
         let rows: Vec<UnknownEventIntent> = sqlx::query(
             "SELECT intent_id, action, \
              to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at_utc \
@@ -891,8 +868,6 @@ impl InternalActionStore {
         let upsert_success = matches!(response, TerminalResponse::Success { .. })
             && expected_action == "event.upsert";
         match (upsert_success, key_mapping) {
-            // Upsert effects (re)point the key; every other resolution must
-            // not rewrite mappings.
             (true, Some(_)) | (false, None) => {}
             (true, None) | (false, Some(_)) => return Err(InternalStoreError::InvalidInput),
         }
@@ -1167,8 +1142,6 @@ mod tests {
 
     #[tokio::test]
     async fn windowed_event_voice_keys_rejects_non_snowflake_guild_without_querying() {
-        // The shape guard runs before any query: a lazy pool that could never
-        // connect still yields `InvalidInput`, never a connection error.
         let pool = PgPool::connect_lazy("postgres://127.0.0.1:9/unused")
             .expect("lazy pool builds without connecting");
         let err = InternalActionStore::new(pool)

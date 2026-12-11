@@ -136,7 +136,6 @@ async fn idle_counter_replay_matches_a_scan_every_tick() {
     db.close().await.unwrap();
 }
 
-// Idle ticks scan once per interval (the replay proves it): 96 a day at most.
 const _: () = assert!(24 * 60 * 60 / ROSTER_RECONCILE_INTERVAL.as_secs() <= 96);
 
 /// Freshness before grants: a stale roster that looks non-nested is rescanned

@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# Sets up a fresh worktree of two-bot-next.
 # T3 runs setup in the background, so agents can start before it ends.
-# `setup-running` holds this PID until setup ends with `setup-done` or
-# `setup-failed`, so agents wait instead of racing it with their own install.
 set -euo pipefail
 
 worktree=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

@@ -1,5 +1,3 @@
-"""Cutover watch-checkpoint regressions: canned /readyz only, no network or databases."""
-
 import contextlib
 import io
 import json
@@ -70,8 +68,6 @@ class CutoverWatchCheckpointTests(unittest.TestCase):
         self.assertEqual(row.count("|"), 6, row)
 
     def test_malformed_remote_identity_is_fixed_extend_without_echo(self):
-        # Runtime-built marker: it cannot match a literal in the script, so its
-        # absence proves the remote value never reached the row.
         marker = "sg%s%s%d" % ("ni", "p", id(object()))
         evils = [
             {"revision": "ab|cd\nef" + marker, "build_id": BUILD_ID},
@@ -93,7 +89,6 @@ class CutoverWatchCheckpointTests(unittest.TestCase):
                 self.assertEqual(code, 1, row)
                 self.assertTrue(row.endswith("| EXTEND |"), row)
                 self.assertIn("unexpected shape", row)
-                # One intact row: no injected columns or line breaks, no echo.
                 self.assertNotIn("\n", row)
                 self.assertEqual(row.count("|"), 6, row)
                 self.assertNotIn(marker, row)
@@ -127,13 +122,6 @@ class CutoverWatchCheckpointTests(unittest.TestCase):
                 self.assertEqual(requested, [])
 
 class DuplicateJsonKeysTests(unittest.TestCase):
-    """Duplicate /readyz object keys refuse before any identity grading.
-
-    Plain json.loads keeps the last duplicate, so a repeated
-    build_revision could mask a stale container as this run's build.
-    Every object at any depth is strict: identical repeats and both
-    conflicting orders fail closed with fixed vocabulary.
-    """
 
     COMPONENTS = [["process", "ready"], ["gateway", "ready"],
                   ["database", "ready"], ["token_invalid", "ready"]]
@@ -147,7 +135,6 @@ class DuplicateJsonKeysTests(unittest.TestCase):
             # Reversed: last-wins would read SHA and pass.
             '{"build_revision": "%s", "components": %s, "build_revision": "%s", "build_id": "%s"}'
             % (OTHER_SHA, comps, SHA, BUILD_ID),
-            # Identical repeat still refuses.
             '{"components": %s, "build_revision": "%s", "build_id": "%s", "build_revision": "%s"}'
             % (comps, SHA, BUILD_ID, SHA),
         ]

@@ -71,8 +71,6 @@ fn limit_writes(trace: &Trace) -> Vec<String> {
         .collect()
 }
 
-// --- parsing and gate names ---------------------------------------------------
-
 #[test]
 fn parse_limit_reads_the_optional_count() {
     let bare = voice_interaction(Some(command_data("limit", Vec::new())), None, true);
@@ -89,7 +87,6 @@ fn parse_limit_reads_the_optional_count() {
         parse_voice_command(&counted),
         Some(VoiceCommand::Limit(LimitArg::Value(5)))
     );
-    // A wrongly typed count is refused later, never read as "lock the room".
     let malformed = voice_interaction(
         Some(command_data("limit", vec![command_option("count", "five")])),
         None,
@@ -112,8 +109,6 @@ fn parse_unlimit_takes_no_options() {
     assert_eq!(parse_voice_command(&guildless), None);
 }
 
-// --- the pure decision, as the worker feeds it ----------------------------------
-
 #[test]
 fn decide_limit_maps_the_documented_edge_table() {
     let arg = |value| LimitCommand::Limit(LimitArg::Value(value));
@@ -127,8 +122,6 @@ fn decide_limit_maps_the_documented_edge_table() {
     }
     let malformed = decide_limit(LimitCommand::Limit(LimitArg::Malformed), 4);
     assert!(malformed.expect_err("malformed").contains("0 to 99"));
-    // No argument locks at the headcount: an empty room is unlimited and a
-    // crowd above 99 clamps to 99.
     let lock = LimitCommand::Limit(LimitArg::Absent);
     assert_eq!(decide_limit(lock, 0), Ok(RoomLimit::Unlimited));
     assert_eq!(decide_limit(lock, 3), Ok(RoomLimit::Limited(3)));
@@ -140,8 +133,6 @@ fn decide_limit_maps_the_documented_edge_table() {
         Ok(RoomLimit::Unlimited)
     );
 }
-
-// --- worker: decisions, gates and writes ----------------------------------------
 
 #[tokio::test]
 async fn limit_sets_the_room_limit_through_the_queue() {
@@ -184,7 +175,6 @@ async fn limit_above_the_range_is_refused_before_anything_is_queued() {
 async fn limit_without_a_count_locks_at_the_human_headcount() {
     let (live, store, http, trace) = owned_room();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // A bot in the room is not counted: two humans, so the lock is 2.
     worker
         .live
         .voice_update_at(777, Some(500), Some(true), 1_000);
@@ -242,8 +232,6 @@ async fn limit_refuses_a_caller_who_is_not_in_voice() {
     assert_eq!(text, "You need to be in a voice room to use /limit.");
     let (text, _) = run_once(&mut worker, OUTSIDER, false, LimitCommand::Unlimit).await;
     assert_eq!(text, "You need to be in a voice room to use /unlimit.");
-    // Admins have no room to name either: the commands act on the room they
-    // are standing in.
     let (text, _) = run_once(&mut worker, OUTSIDER, true, LimitCommand::Unlimit).await;
     assert!(text.contains("need to be in a voice room"), "{text}");
     assert!(limit_writes(&trace).is_empty());
@@ -273,7 +261,6 @@ async fn limit_refuses_an_unmanaged_voice_channel() {
 async fn an_admin_in_the_room_may_limit_it_without_owning_it() {
     let (live, store, http, trace) = owned_room();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // 301 is a plain occupant; the admin flag is the override.
     let (text, ack) = run_once(
         &mut worker,
         301,
@@ -352,14 +339,12 @@ async fn a_terminal_discord_refusal_is_reported_and_recorded() {
     assert_eq!(ack, Some(LimitAck::Refused(RoomHttpError::AccessDenied)));
     assert!(text.contains("Manage Channels"), "{text}");
     assert!(text.contains("Nothing was changed"), "{text}");
-    // The write left the queue for good and surfaces under `/setup`.
     assert_eq!(worker.queue.pending_counts(GUILD), (0, 0));
     assert_eq!(limit_writes(&trace), ["limit:500:3"]);
     assert!(worker.failures().contains(&LifecycleFailure::Discord {
         channel_id: 500,
         error: RoomHttpError::AccessDenied,
     }));
-    // The live limit still shows what Discord has.
     let live = worker.live.inner.read().unwrap();
     assert_eq!(live.channels.get(&500).unwrap().user_limit, Some(8));
 }
@@ -378,8 +363,6 @@ async fn a_write_for_a_room_that_is_gone_is_dropped() {
     assert!(limit_writes(&trace).is_empty());
     assert_eq!(worker.queue.pending_counts(GUILD), (0, 0));
 }
-
-// --- interaction path through the real actor ------------------------------------
 
 /// Runtime whose single guild actor shares `access` and scripts `errors` for
 /// the limit write, warmed up like `ownership_room_runtime`: one tracked room
@@ -429,7 +412,6 @@ async fn the_per_command_role_gate_covers_limit_and_unlimit() {
         controls.command_roles.insert("unlimit".to_owned(), vec![7]);
     }
     let runtime = limit_room_runtime(trace.clone(), access, Vec::new()).await;
-    // The owner lacks role 7: both commands are refused before the worker.
     for interaction in [
         limit_interaction(MEMBER, vec![int_option("count", 5)]),
         voice_interaction_as(Some(command_data("unlimit", Vec::new())), None, MEMBER),
@@ -446,7 +428,6 @@ async fn the_per_command_role_gate_covers_limit_and_unlimit() {
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(limit_writes(&trace).is_empty());
-    // With the role the same command goes through.
     let mut allowed = limit_interaction(MEMBER, vec![int_option("count", 5)]);
     allowed.member.as_mut().expect("member").roles = vec![Id::new(7)];
     let (_, response) = handle_capture(&runtime, &allowed).await;
@@ -454,8 +435,6 @@ async fn the_per_command_role_gate_covers_limit_and_unlimit() {
     assert!(text.contains("limited to 5 people"), "{text}");
     assert_eq!(limit_writes(&trace), ["limit:500:5"]);
 }
-
-// --- concurrency regressions (independent review) -------------------------------
 
 fn room_members() -> Vec<VoiceMember> {
     vec![
@@ -475,9 +454,6 @@ fn room_members() -> Vec<VoiceMember> {
 #[tokio::test]
 async fn a_newer_gateway_update_survives_a_late_rest_completion() {
     let (live, store, mut http, trace) = owned_room();
-    // The gateway republishes the room (still limit 8) while the PATCH for 5
-    // is in flight: the revision moves, so the completion must not roll the
-    // cache back to the just-written value.
     let gateway = live.clone();
     http.before_limit = Some(Arc::new(move || {
         gateway.upsert_channel(channel(500, 2, Some(CATEGORY)));
@@ -496,7 +472,6 @@ async fn a_newer_gateway_update_survives_a_late_rest_completion() {
         let live = worker.live.inner.read().unwrap();
         assert_eq!(live.channels.get(&500).unwrap().user_limit, Some(8));
     }
-    // ...so asking for 5 again still writes instead of falsely skipping.
     let (text, ack) = run_once(
         &mut worker,
         MEMBER,
@@ -512,8 +487,6 @@ async fn a_newer_gateway_update_survives_a_late_rest_completion() {
 #[tokio::test]
 async fn a_transient_guard_loss_requeues_instead_of_retiring() {
     let (live, store, mut http, trace) = owned_room();
-    // The disconnect lands after the pre-write state check but before the
-    // adapter's final guard: the room and channel are still tracked.
     let gateway = live.clone();
     http.before_limit = Some(Arc::new(move || {
         gateway.disconnect();
@@ -525,15 +498,10 @@ async fn a_transient_guard_loss_requeues_instead_of_retiring() {
         panic!("the limit must queue");
     };
     assert!(worker.dispatch_one(0).await);
-    // Resumable, not retired: the caller is told it is queued, nothing was
-    // written, and the action waits for the reconnect without a failure.
     assert_eq!(ack.await.ok(), Some(LimitAck::Delayed));
     assert!(limit_writes(&trace).is_empty());
     assert_eq!(worker.queue.pending_counts(GUILD), (1, 0));
     assert!(worker.failures().is_empty());
-    // The reconnect retries the same write to completion.
-    // The writer handle is shared with the watchdog sibling, so clear the
-    // hook through the sole owner instead of a direct field write.
     Arc::get_mut(&mut worker.http)
         .expect("sole writer handle")
         .before_limit = None;
@@ -567,8 +535,6 @@ async fn a_not_found_write_invalidates_the_cached_channel() {
         channel_id: 500,
         error: RoomHttpError::NotFound,
     }));
-    // The cached channel is gone: a command matching the old cached value
-    // must refuse, never report Applied without a write.
     assert!(!worker
         .live
         .inner
@@ -592,18 +558,12 @@ async fn a_not_found_write_invalidates_the_cached_channel() {
 async fn a_delete_overtaking_a_queued_limit_settles_its_waiter() {
     let (live, store, http, trace) = owned_room();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // This scenario predates the ordinary empty-room grace and asserts the
-    // delete runs first: shorten the grace to zero via the fixture-only seam
-    // so reconcile queues the delete immediately. Production keeps the default.
     worker.live.set_empty_grace(Duration::ZERO);
-    // Everyone leaves: reconcile queues the delete ahead of any new command.
     worker
         .live
         .voice_update_at(MEMBER, None, Some(false), 1_000);
     worker.live.voice_update_at(301, None, Some(false), 1_000);
     worker.reconcile();
-    // The owner briefly rejoins and queues a limit behind the delete, then
-    // leaves before anything dispatches.
     worker
         .live
         .voice_update_at(MEMBER, Some(500), Some(false), 2_000);
@@ -616,8 +576,6 @@ async fn a_delete_overtaking_a_queued_limit_settles_its_waiter() {
         .live
         .voice_update_at(MEMBER, None, Some(false), 3_000);
     assert!(worker.dispatch_one(4_000).await, "the delete runs first");
-    // The delete discarded the limit: its waiter ends obsolete with no
-    // queued-success wording, and nothing is retained.
     assert_eq!(ack.await.ok(), Some(LimitAck::Obsolete));
     assert!(worker.limit_acks.is_empty());
     assert_eq!(worker.queue.pending_counts(GUILD), (0, 0));

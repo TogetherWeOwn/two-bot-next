@@ -101,8 +101,6 @@ pub(super) fn decide_limit(command: LimitCommand, headcount: u32) -> Result<Room
     let arg = match command {
         LimitCommand::Unlimit => return Ok(unlimit()),
         LimitCommand::Limit(LimitArg::Absent) => None,
-        // A negative or enormous count cannot be a limit: park it above the
-        // range so the core refuses it.
         LimitCommand::Limit(LimitArg::Value(count)) => {
             Some(u32::try_from(count).unwrap_or(u32::MAX))
         }
@@ -261,8 +259,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         if !writable {
             return LimitReply::Done(refused_text(RoomHttpError::AccessDenied));
         }
-        // Answers whose caller gave up are closed; drop their senders so the
-        // map only holds writes somebody is still waiting on.
         self.limit_acks.retain(|_, ack| !ack.is_closed());
         let (ack, receiver) = oneshot::channel();
         let id = self.queue.enqueue(
@@ -334,11 +330,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 self.queue.mark_succeeded(&action);
                 {
                     let mut live = self.live.write_state();
-                    // A gateway update, disconnect or republication that landed
-                    // while the PATCH was in flight is newer evidence: keep it
-                    // instead of rolling the cache back to the just-written
-                    // value, or a later command for that value would falsely
-                    // skip its write.
                     let fresh = live.ready
                         && live.generation == generation
                         && live.channel_revisions.get(&channel_id) == revision.as_ref();
@@ -368,11 +359,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 tell(ack, LimitAck::Delayed);
             }
             Err(RoomHttpError::Cancelled) => {
-                // The write guard failed mid-flight. When the room and its
-                // channel are still tracked the failure is transient (a
-                // disconnect during backoff): requeue without consuming the
-                // failure budget so a reconnect retries it. A room that is
-                // truly gone stays gone.
                 let still_tracked = {
                     let live = self.live.read_state();
                     self.rooms.contains_key(&channel_id) && live.channels.contains_key(&channel_id)
@@ -387,10 +373,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 }
             }
             Err(RoomHttpError::NotFound) => {
-                // Discord says the channel is gone: drop the cached evidence
-                // so a later command cannot acknowledge the stale limit, and
-                // let reconcile converge the tracked room through the normal
-                // delete path.
                 self.live.remove_channel(channel_id);
                 self.complete_error(action, channel_id, RoomHttpError::NotFound);
                 tell(ack, LimitAck::Refused(RoomHttpError::NotFound));
@@ -442,10 +424,6 @@ where
                 reply,
             })
             .ok()?;
-        // Actor acceptance shares the reply budget with the queued write: a
-        // prior operation holding the actor must not push the reply past
-        // Discord's interaction window. An unaccepted command queued nothing
-        // through us, so its outcome is unconfirmed, never applied.
         let start = Instant::now();
         let reply = match tokio::time::timeout(LIMIT_ACK_WAIT, inbox).await {
             Ok(Ok(reply)) => reply,
@@ -465,8 +443,6 @@ where
                 let remaining = LIMIT_ACK_WAIT.saturating_sub(start.elapsed());
                 let outcome = match tokio::time::timeout(remaining, ack).await {
                     Ok(Ok(outcome)) => Some(outcome),
-                    // The worker dropped the write unanswered (it halted, or
-                    // the room was forgotten): we cannot say it landed.
                     Ok(Err(_)) => {
                         return Some((
                             "I couldn't confirm the change. Check the room's limit, then try \

@@ -106,17 +106,12 @@ struct ReadFixture {
 
 impl ReadFixture {
     fn start(mut worker: Worker) -> Self {
-        // Setup effects have already settled. Inspect must neither write now
-        // nor leave a mutation waiting for a later dispatch.
         let trace = worker.store.trace.clone();
         trace.lock().unwrap().clear();
         let privacy = worker.privacy.clone();
         let stored_privacy = worker.store.privacy.lock().unwrap().clone();
         let grants = worker.store.join_grants.lock().unwrap().clone();
         let rooms = worker.store.rooms.lock().unwrap().clone();
-        // run_actor's start flushes join-only presence spans for snapshot
-        // occupants before it reads the inbox; that is actor startup, not
-        // the read, so exactly these entries are excused below.
         let startup_presence = worker
             .live
             .read_state()
@@ -204,7 +199,6 @@ impl ReadFixture {
     }
 
     async fn unchanged(self) {
-        // Closing only the sender avoids GuildDelete changing the live fixture.
         self.runtime.actors.lock().unwrap().remove(&GUILD);
         drop(self.runtime);
         let mut worker = tokio::time::timeout(Duration::from_secs(5), self.task)
@@ -317,8 +311,6 @@ async fn control_existing_public_dispatch_is_private_and_read_only_when_already_
     let mut fixture = ReadFixture::start(worker(false, &[], &[], &[]).await);
     let text = fixture.invoke("public", MEMBER, None, vec![]).await;
     assert!(text.contains("already public"), "{text}");
-    // The existing owner dispatch refreshes the cached owner display name;
-    // that cosmetic cache is not access state, so only it may move here.
     fixture
         .privacy
         .get_mut(&ROOM)

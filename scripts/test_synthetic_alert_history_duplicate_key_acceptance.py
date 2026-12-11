@@ -1,12 +1,3 @@
-"""Protected offline duplicate-key refusal for the synthetic history reader.
-
-Failing-first acceptance for `synthetic_alert_history._get`: bare
-`json.loads` parses duplicate object keys last-wins, so a corrupted history
-body can decide a wrong alert verdict instead of reporting unknown history.
-Offline only: the GitHub transport is a fake opener, no network, no
-credentials.
-"""
-
 import contextlib
 import importlib
 import io
@@ -56,8 +47,6 @@ class _FakeResponse:
         return self._body[:size]
 
 class _Router:
-    """Fake opener serving one runs page and one jobs body by URL."""
-
     def __init__(self, runs, jobs):
         self.runs = runs
         self.jobs = jobs
@@ -144,14 +133,8 @@ class HistoryDuplicateKeyAcceptanceTests(unittest.TestCase):
         }
 
     def test_refused_history_yields_no_body_derived_recovery(self):
-        # Last-wins parses the fixtures below to a delivered incident, so a
-        # healthy probe decides "recovery" from the refused body. Unknown
-        # history must decide nothing instead (green stays green).
         cases = [(f"runs:{family}", body, valid_jobs_body())
                  for family, body in self.duplicate_runs_bodies().items()]
-        # The failure-then-success jobs order last-wins to a healthy sample,
-        # which decides None with or without the fix; every other order
-        # last-wins to a delivered incident and wrongly decides "recovery".
         cases += [(f"jobs:{key}", valid_runs_body(), body)
                   for key, body in self.duplicate_jobs_bodies().items()
                   if key != "conflicting"]

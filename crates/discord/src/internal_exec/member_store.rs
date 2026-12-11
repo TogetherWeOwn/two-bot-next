@@ -2,7 +2,7 @@
 //!
 //! Authenticate and burn the durable nonce BEFORE calling this module. Caller
 //! identity must be stable across signing-key rotation. Unknown exchanges never
-//! release a slot or silently retry a mutation (docs/internal-action-store.md).
+//! release a slot or silently retry a mutation.
 
 use super::{
     numeric_id, ActionError, ActionExecutor, ErrorCode, GuildAddMemberRequest, MemberError,
@@ -58,8 +58,6 @@ fn replay(action: &str, response: TerminalResponse) -> Result<MemberExecution, A
             _ => return Err(storage_error(InternalStoreError::Unavailable)),
         },
         TerminalResponse::Failure(failure) => {
-            // Exhaustive mapping: reconciliation can record any terminal failure.
-            // Provider detail is not stored; NoEffect uses the legacy 502 code.
             let (code, message, reason) = match failure {
                 TerminalFailure::Malformed => (
                     ErrorCode::Malformed,
@@ -81,8 +79,6 @@ fn replay(action: &str, response: TerminalResponse) -> Result<MemberExecution, A
                     "The recorded attempt had no effect",
                     "no_effect",
                 ),
-                // Member intents never record a settings CAS conflict; a stored
-                // version_conflict here is a database inconsistency, not a replay.
                 TerminalFailure::VersionConflict => {
                     return Err(storage_error(InternalStoreError::Unavailable));
                 }
@@ -109,8 +105,6 @@ impl ActionExecutor {
         authenticated_payload: &[u8],
         config: &MemberActionConfig<'_>,
     ) -> Result<MemberExecution, ActionError> {
-        // The same parser `authorize` used: one document per signed body, and
-        // a repeated key at any depth refuses before any store or REST call.
         let body = &parse_body_object(authenticated_payload)?;
         let action = require_field_str(body, "action")?;
         let (user, role_request, member_request) = match action {
@@ -172,7 +166,6 @@ impl ActionExecutor {
             self.assign_internal_role_once(config.guild_id, config.bot_user_id, &request)
                 .await
         } else {
-            // Already validated; never format the parsed body or this local.
             let token = require_field_str(body, "access_token")?;
             self.add_internal_member_once(
                 config.guild_id,

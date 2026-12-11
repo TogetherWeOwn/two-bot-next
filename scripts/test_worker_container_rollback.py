@@ -1,10 +1,3 @@
-"""Offline pins for scripts/worker_container_rollback.py.
-
-No Cloudflare or ownership credentials: the control plane is faked in
-memory, time is scripted, and the ownership client is a recording stub.
-Nothing here dispatches a workflow or moves traffic.
-"""
-
 import dataclasses
 import io
 import json
@@ -16,8 +9,6 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-# E402-safe by convention: every scripts/ test adds its own directory first,
-# then imports the sibling module under test (no linter runs on scripts/).
 import staging_rollout as base
 import worker_container_rollback as rollback
 from staging_cloudflare_fixture import CloudflareFake, LAG_COUNTERS
@@ -61,8 +52,6 @@ def rollout_row(rollout_id, image, created="2026-10-15T00:00:00Z", status="compl
 
 
 def unconverged_row(rollout_id, image, **overrides):
-    """A replaced rollout superseded in flight: steps still running, no
-    instance updated. Status alone must never prove the image served."""
     overrides.setdefault("status", "replaced")
     overrides.setdefault("steps", [{"status": "in_progress"}])
     overrides.setdefault("progress", {"total_steps": 1, "current_step": 1,
@@ -71,8 +60,6 @@ def unconverged_row(rollout_id, image, **overrides):
 
 
 class FakeClient(rollback.RollbackClient):
-    """In-memory Cloudflare: routes are (method, path) -> handler."""
-
     def __init__(self, routes):
         super().__init__(ACCOUNT, "token")
         self.routes = routes
@@ -255,14 +242,9 @@ class SnapshotTests(unittest.TestCase):
                                  "serving_sha": SHA, "provenance_complete": True,
                                  "serving_rollout_id": "r-prev", "serving_image": good_image(),
                                  "recorded_at": state["recorded_at"]})
-        # The previous target configuration is re-read at rollback time and
-        # held in memory only: it must never reach the snapshot artifact.
         self.assertNotIn("target_configuration", json.dumps(state))
 
     def test_snapshot_of_pre_stamp_version_records_no_sha(self):
-        # A version deployed before --message stamping has no SHA member:
-        # the snapshot records the incomplete receipt instead of blocking
-        # the deploy it precedes. A non-SHA message is just as absent.
         for message in (None, "deploy from dashboard", "0123abc"):
             with self.subTest(message=message):
                 prev = rollout_row("r-prev", good_image(), created="2026-10-14T00:00:00Z")
@@ -396,10 +378,6 @@ class GatePassTests(unittest.TestCase):
         self.assertTrue(rb.evidence.get("pre_stamp_recorded"))
 
     def test_snapshot_rollback_ignores_the_failed_build_revision(self):
-        # Auto-rollback restores the previous build, whose /readyz reports
-        # the previous revision instead of the failed SHA. Without
-        # --expected-sha the gate trusts the version header plus gateway
-        # readiness; with it, the same answer must still fail.
         routes = self.routes(version=BAD_VERSION, revision="f" * 40)
         rb, _, _ = make_rollback(routes, expected_sha=None)
         passed, observation = rb.gate_pass(BAD_VERSION)
@@ -563,12 +541,9 @@ class RollbackRunTests(unittest.TestCase):
                           and not path.endswith("deployments"))
         self.assertEqual(image_post["strategy"], "rolling")
         self.assertEqual(image_post["step_percentage"], 100)
-        # Image only: the deploy changes nothing else, and a full re-post
-        # could revert a rotated secret.
         self.assertEqual(image_post["target_configuration"], {"image": good_image()})
         actions = [action for action, _, _ in calls]
         self.assertEqual(actions, ["status", "fence", "status", "deployment-takeover"])
-        # The takeover pins the restored version, never a stale answer.
         self.assertEqual(calls[-1][2], GOOD_VERSION)
         self.assertEqual(evidence["restored_version"], GOOD_VERSION)
         self.assertEqual(evidence["from_version"], BAD_VERSION)
@@ -791,7 +766,6 @@ class RollbackRunTests(unittest.TestCase):
 
     def test_failed_restore_leaves_fixed_vocabulary_only(self):
         routes, _ = self.routes()
-        # The replacement rollout is superseded mid-flight: fail closed.
         routes[(f"GET", f"/containers/applications/{APP_ID}/rollouts/r-new")] = \
             lambda: {"success": True, "result": dict(
                 rollout_row("r-new", good_image(),
@@ -942,8 +916,6 @@ class ProvenanceReceiptTests(unittest.TestCase):
 
 
 class MainProvenanceTests(unittest.TestCase):
-    """Manual and snapshot rollbacks refuse a bad receipt before any POST."""
-
     def test_ordinary_production_rollback_guards_before_restore_during_propagation(self):
         application = rollback.APPLICATIONS["production"]
         image = f"registry.cloudflare.com/{ACCOUNT}/{application}@sha256:" + "a" * 64
@@ -1053,8 +1025,6 @@ class MainProvenanceTests(unittest.TestCase):
                                          "manual_rollback_needs_expected_sha")
 
     def test_manual_rollback_refuses_a_sha_the_version_was_not_built_from(self):
-        # The dispatch SHA is CI-green-shaped but is not this version's
-        # commit: the version annotation refuses the pairing.
         argv = self.manual_argv("--expected-sha", "f" * 40)
         self.assert_refused_before_posts(argv, self.live_routes(), "provenance_mismatch")
 
@@ -1076,9 +1046,6 @@ class MainProvenanceTests(unittest.TestCase):
             "provenance_image_never_served")
 
     def test_manual_rollback_refuses_an_image_from_a_rollout_that_never_served(self):
-        # The only rollout carrying the image never completed: without the
-        # served-before filter it would pass as "served" and traffic would
-        # move to an image from a failed, reverted or still-running rollout.
         for status in ("failed", "reverted", "pending", "progressing"):
             with self.subTest(status=status):
                 served = rollout_row("r-prev", good_image(), status=status)
@@ -1126,8 +1093,6 @@ class MainProvenanceTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), "provenance_image_never_served")
 
     def test_receipt_refuses_a_replaced_rollout_without_convergence_evidence(self):
-        # Any malformed convergence shape reads as unconverged: fail
-        # closed instead of trusting status alone.
         shapes = {
             "no steps": {"steps": []},
             "step pending": {"steps": [{"status": "pending"}]},
@@ -1200,9 +1165,6 @@ class MainProvenanceTests(unittest.TestCase):
                                              "invalid_snapshot_sha")
 
     def test_snapshot_rollback_revalidates_the_receipt_against_live_state(self):
-        # A stale or hand-edited snapshot whose recorded SHA is not the
-        # version's stamped deploy SHA refuses before any POST, exactly
-        # like a manual rollback: never at the stable gate after restore.
         routes = self.snapshot_routes()
         routes[("GET", f"/workers/scripts/{WORKER}/versions/{GOOD_VERSION}")] = \
             version_route(message="f" * 40)
@@ -1212,10 +1174,6 @@ class MainProvenanceTests(unittest.TestCase):
                                              "provenance_mismatch")
 
     def snapshot_run_routes(self, revision):
-        """Full main() snapshot-path routes: the recorded receipt
-        revalidates, the worker leg is skipped (the snapshot names the
-        serving version), the image leg posts, and the gate polls the
-        restored build reporting `revision`."""
         handler, health = ready_probe(GOOD_VERSION, revision=revision)
         created = {"n": 0}
 
@@ -1250,8 +1208,6 @@ class MainProvenanceTests(unittest.TestCase):
         }
 
     def run_snapshot_main(self, tmp, revision, route_overrides=None):
-        """Run main() on a complete snapshot with a stubbed ownership
-        client and a scripted clock; capture the gate's expected SHA."""
         routes = self.snapshot_run_routes(revision)
         routes.update(route_overrides or {})
         client = FakeClient(routes)
@@ -1284,9 +1240,6 @@ class MainProvenanceTests(unittest.TestCase):
         return code, stdout.getvalue(), captured, client, evidence
 
     def test_snapshot_rollback_pins_the_gate_to_the_recorded_sha(self):
-        # The receipt SHA becomes the stable gate's expected revision, so
-        # the restored build must report it. Deleting the pin leaves the
-        # gate unpinned (None) and this assertion fails.
         with tempfile.TemporaryDirectory() as tmp:
             code, out, captured, client, evidence = self.run_snapshot_main(tmp, SHA)
             self.assertEqual(code, 0, out)
@@ -1298,10 +1251,6 @@ class MainProvenanceTests(unittest.TestCase):
                         client.calls)
 
     def test_snapshot_rollback_restores_when_the_snapshot_rollout_was_superseded(self):
-        # Drill shape: the deploy completed a newer rollout, so the
-        # snapshot's rollout now reads replaced (same image) and the list
-        # carries the newer completed rollout beside it. The rollback must
-        # still validate the receipt and restore the snapshot image.
         overrides = {
             ("GET", f"/containers/applications/{APP_ID}/rollouts/r-prev"):
                 lambda: {"success": True, "result": rollout_row(
@@ -1324,10 +1273,6 @@ class MainProvenanceTests(unittest.TestCase):
                         client.calls)
 
     def test_snapshot_rollback_refuses_when_the_snapshot_rollout_never_converged(self):
-        # Snapshot path of the in-flight replaced shape: the recorded
-        # image matches the live re-read (no drift), but the row never
-        # converged, so served-before membership still refuses before
-        # any POST.
         row = unconverged_row("r-prev", good_image())
         overrides = {
             ("GET", f"/containers/applications/{APP_ID}/rollouts/r-prev"):
@@ -1343,8 +1288,6 @@ class MainProvenanceTests(unittest.TestCase):
                          client.calls)
 
     def test_snapshot_rollback_gate_refuses_a_revision_other_than_the_receipt_sha(self):
-        # Without the pin this answer passes on the version header alone;
-        # with it the gate polls to its deadline and fails closed.
         with tempfile.TemporaryDirectory() as tmp:
             code, out, captured, _, _ = self.run_snapshot_main(tmp, "f" * 40)
         self.assertEqual(code, 1)
@@ -1353,9 +1296,6 @@ class MainProvenanceTests(unittest.TestCase):
 
 
 class PostStatusTests(unittest.TestCase):
-    """A created rollout (201) is success; the 10-16 staging auto-rollback
-    posted its rollout, read 201 and failed the run as api_http_failure."""
-
     class Response:
         def __init__(self, status, body):
             self.status, self.body = status, body
@@ -1414,14 +1354,8 @@ class ControlFenceHintTests(unittest.TestCase):
         return raised.exception
 
     def test_fenced_refusal_carries_no_release_hint(self):
-        # The client must stay hint-free: its takeover calls run with
-        # OWNERSHIP_RELEASE_FENCE=true (pinned below), so the fenced refusal
-        # is unreachable through them, and production throws the same prefix
-        # with a different release route. The scoped fence guidance lives in
-        # the deploy-staging takeover step instead.
         error = self.refusal(self.FENCED)
         self.assertEqual(str(error), "ownership_control_failed")
-        # Only the allowlisted prefix reaches the detail, with no hint.
         self.assertEqual(error.detail, "Singleton is intentionally fenced or uninitialized")
         self.assertNotIn("secret-token", error.detail)
 
@@ -1436,9 +1370,6 @@ class ControlFenceHintTests(unittest.TestCase):
         self.assertEqual(error.detail, "Ownership transition not confirmed")
 
     def test_transient_control_lines_reach_the_detail(self):
-        # The production client's classified request failures are fixed
-        # vocabulary with integers only, so the rollback log may carry the
-        # cause instead of dropping it: attempts/elapsed stay out.
         cases = [
             ("Ownership control request timeout attempts=3 elapsed=45s; stop, do not change credentials\n",
              "Ownership control request timeout"),
@@ -1455,9 +1386,6 @@ class ControlFenceHintTests(unittest.TestCase):
                 self.assertNotIn("secret-token", error.detail)
 
     def test_fence_env_contract_that_makes_the_hint_dead(self):
-        # Pins the env contract behind the hint removal: takeover-style
-        # actions release the fence, fence/status do not. A fenced refusal
-        # can therefore never answer this client's takeover calls.
         seen = {}
 
         def fake_run(command, **kwargs):
@@ -1499,8 +1427,6 @@ class ControlDeepStdoutTests(unittest.TestCase):
         self.assertIsNone(caught.exception.detail)
 
     def test_deeply_nested_status_refuses_before_any_restore_post(self):
-        # BAD serves and GOOD is the restore target, so a parseable status
-        # would fence first and then POST; the deep stdout refuses instead.
         routes = {("GET", f"/workers/scripts/{WORKER}/deployments"):
                   lambda: {"success": True, "result": {"deployments": [
                       {"versions": [{"version_id": BAD_VERSION,

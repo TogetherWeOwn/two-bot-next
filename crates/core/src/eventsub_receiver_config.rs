@@ -92,9 +92,6 @@ impl EventsubReceiverConfig {
             )
         })?;
 
-        // Optional arming for no-restart rotation: absent keeps the legacy
-        // startup-secret behavior, but a present-but-short key refuses
-        // startup rather than silently running unrefreshable.
         let reload_key = match lookup("TWO_EVENTSUB_RELOAD_KEY") {
             Err(env::VarError::NotPresent) => None,
             Ok(value) if value.len() >= MIN_KEY_SECRET_LEN => Some(Secret::new(value.into_bytes())),
@@ -211,6 +208,15 @@ mod tests {
         let mut vars_bad_bind = vars.clone();
         vars_bad_bind.insert("TWO_EVENTSUB_BIND".to_owned(), "127.0.0.1:0".to_owned());
         assert!(load(&vars_bad_bind).is_err());
+    }
+
+    #[test]
+    fn a_short_reload_key_refuses_startup_instead_of_running_unrefreshable() {
+        let mut vars = vars();
+        vars.insert("TWO_EVENTSUB_RELOAD_KEY".to_owned(), "k".repeat(31));
+        assert!(load(&vars).is_err());
+        vars.insert("TWO_EVENTSUB_RELOAD_KEY".to_owned(), "k".repeat(32));
+        assert!(load(&vars).unwrap().is_some());
     }
 
     #[test]

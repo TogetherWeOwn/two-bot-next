@@ -4,9 +4,6 @@
 #[path = "containment_tuning_refusal_acceptance_tests.rs"]
 mod tuning_refusal_acceptance;
 
-// Protected fail-open acceptance lives in its own file: a dropped
-// quarantine outcome must surface as outcome-unknown with a metric. The
-// implementation change must not edit the protected file.
 #[path = "fail_open_containment_acceptance_tests.rs"]
 mod fail_open_containment_acceptance;
 
@@ -209,11 +206,6 @@ struct TestSchema {
 
 impl TestSchema {
     async fn new() -> Self {
-        // PID + counter + nanos: wall-clock nanos can repeat across parallel
-        // tests on a coarse clock (run 39175965289 attempt 1: duplicate
-        // schema `tog10430_*` -> 23505). The counter keeps same-tick
-        // names distinct, the PID separates test binaries, and nanos keeps a
-        // leaked schema plus PID reuse from ever repeating a name.
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -406,8 +398,6 @@ async fn containment_worker_armed_removes_in_snapshot_order() {
     let store = ContainmentStore::from_pool(db.pool.clone());
     let mock = discord(Fixture::Open).await;
 
-    // Two channel deletes reach heat 6 over threshold 5: the armed worker
-    // removes role 77 once, in snapshot order, and reports contained.
     run(
         Scripted(settings(Some(CHANNEL))),
         store,
@@ -440,9 +430,6 @@ async fn containment_worker_armed_partial_failure_is_uncertain_and_blocks() {
     let store = ContainmentStore::from_pool(db.pool.clone());
     let mock = discord_partial().await;
 
-    // The second DELETE fails with a 500: the first role stays removed, no
-    // third call runs, the outcome is uncertain, and the next entry is
-    // blocked (uncertain never releases), so only one staff post exists.
     run(
         Scripted(settings(Some(CHANNEL))),
         store,

@@ -171,7 +171,6 @@ impl Pace {
             self.last_due = None;
         }
         let gap = self.last.replace(now).map(|last| now - last);
-        // Expected frames follow the schedule, so a catch-up burst counts each frame once.
         let frames = self.last_due.replace(due).map_or(1, |last| {
             ((due - last) + FRAME / 2).as_micros() / FRAME.as_micros()
         });
@@ -260,7 +259,6 @@ pub fn monitor() -> Monitor {
     Monitor(tokio::spawn(async {
         let (mut seen, mut due) = (0, Instant::now() + Duration::from_secs(30));
         loop {
-            // Probe only while audio flows: an idle voice session should cost nothing.
             let sent = CADENCE.get(Metric::FramesSent);
             if sent == seen {
                 tokio::time::sleep(Duration::from_secs(1)).await;

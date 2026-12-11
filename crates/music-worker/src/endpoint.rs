@@ -12,7 +12,6 @@ pub fn voice_url(endpoint: &str) -> Result<String, Failure> {
         Some((host, port)) => (host, Some(port_number(port)?)),
         None => (endpoint, None),
     };
-    // Unit tests point the session at a scripted local voice server.
     #[cfg(test)]
     if let ("127.0.0.1", Some(port)) = (host, port) {
         return Ok(format!("ws://127.0.0.1:{port}/?v=8"));

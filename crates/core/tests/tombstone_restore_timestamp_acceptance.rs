@@ -82,7 +82,6 @@ macro_rules! rejects {
     ($name:ident, $value:expr) => {
         #[test]
         fn $name() {
-            // Prove the same archive shape is valid before changing one cell.
             assert!(inspect_bytes(&tombstone_archive(Some(json!(CANONICAL)))).is_ok());
             let value = $value;
             assert_refusal(
@@ -161,7 +160,6 @@ async fn generated_canonical_tombstone_dump_round_trips(
             .bind(ECHO_SENTINEL).bind("roundtrip").fetch_one(db.pool()).await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((archived, report.ok, restored))
     }.await;
-    // Explicitly release the fixture even when a fallible operation fails.
     let closed = db.close().await;
     let _ = std::fs::remove_file(&path);
     closed?;

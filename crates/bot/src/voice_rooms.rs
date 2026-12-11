@@ -535,8 +535,6 @@ impl RoomPersistence for PgRoomStore {
     ) -> Result<(), StoreError> {
         match self.save_access_controls(guild, expected, controls).await {
             Ok(()) => Ok(()),
-            // The store's compare-and-swap sentinel: an import changed the
-            // controls between the `/access` read and this write.
             Err(sqlx::Error::RowNotFound) => Err(StoreError::Conflict),
             Err(error) => Err(store_error(error)),
         }
@@ -627,8 +625,6 @@ impl RoomPersistence for PgRoomStore {
     ) -> Result<(), StoreError> {
         match self.voice_configs().apply(guild, config, expected).await {
             Ok(()) => Ok(()),
-            // The store's compare-and-swap sentinel: the guild changed
-            // between the Confirm re-read and the locked write.
             Err(sqlx::Error::RowNotFound) => Err(StoreError::Conflict),
             Err(error) => Err(store_error(error)),
         }
@@ -727,8 +723,6 @@ impl RoomPersistence for PgRoomStore {
         &self,
         guild: Snowflake,
     ) -> Result<Vec<EventVoiceBinding>, StoreError> {
-        // A corrupt (non-numeric) binding cannot map to live channels; the
-        // bound reconcile pass already reports it, so the repair skips it.
         self.bound_event_voice_channels_for_guild(&guild.to_string())
             .await
             .map_err(store_error)
@@ -894,11 +888,7 @@ fn voice_dead_action(action: &RoomAction) -> &'static str {
         | RoomAction::RevokeCompanionView { .. } => "companion",
         RoomAction::UpdateOwnership { .. } => "ownership",
         RoomAction::KickMember { .. } => "kick",
-        // The override write belongs to the rename family: same feature,
-        // and the bounded `action` label set stays as documented.
         RoomAction::RenameRoom { .. } | RoomAction::SetCustomName { .. } => "rename",
-        // V3 privacy writes share the unknown-shape family so the bounded
-        // metric label set stays unchanged.
         RoomAction::SetEveryoneConnect { .. }
         | RoomAction::CreateJoinChannel { .. }
         | RoomAction::DeleteJoinChannel { .. }
@@ -908,11 +898,6 @@ fn voice_dead_action(action: &RoomAction) -> &'static str {
         | RoomAction::RevokeJoinAccess { .. }
         | RoomAction::RetireJoinPrompt { .. } => "other",
         RoomAction::SetUserLimit { .. } => "limit",
-        // Post-move respace repairs share the unknown-shape family so the
-        // bounded metric label set stays unchanged. Every dispatch path
-        // marks the repair succeeded or rate-limited, never failed, so it
-        // cannot dead-letter today; if it ever could, it would read as
-        // `other`, not as a room lifecycle family.
         RoomAction::RespaceChannels { .. } => "other",
     }
 }
@@ -2040,10 +2025,6 @@ impl LiveGuild {
             .map(|channel| (channel.id.get(), channel))
             .collect();
         live.channel_revisions = live.channels.keys().map(|id| (*id, 0)).collect();
-        // One shared stamp: bootstrap order is unknown, so tenure ties
-        // break by member id until transitions establish real seniority.
-        // A snapshot rebuild resets tenure — tenure is continuous tracked
-        // presence in this session, not a durable fact.
         let published_at_ms = wall_ms();
         live.members = snapshot
             .members
@@ -2139,8 +2120,6 @@ impl LiveGuild {
             let category = channel
                 .parent_id
                 .and_then(|parent| live.channels.get(&parent.get()));
-            // A creator outside a category, or whose category is not cached,
-            // has no category-level evidence: only guild and channel scopes.
             let (category_id, category_overwrites) = category.map_or_else(
                 || (0, Vec::new()),
                 |category| {
@@ -2240,8 +2219,6 @@ impl LiveGuild {
             live.member_roles
                 .insert(member, access.roles.iter().map(|role| role.get()).collect());
         }
-        // A partial interaction member can seed an off-voice caller. A full
-        // member update in this generation takes precedence over that seed.
         if access.from_member_update
             || live
                 .lobby_members
@@ -2334,10 +2311,6 @@ impl LiveGuild {
     /// Stored roles can become managed/unmentionable or be deleted after a save.
     /// Never use the bot's Mention Everyone permission to override mentionability.
     fn safe_notice_role(&self, id: Snowflake) -> bool {
-        // No readiness gate: delivery filters last-known cache evidence, which
-        // survives a gateway reconnect, so a due notice still reaches the
-        // configured channel with its mention instead of leaking to the
-        // system channel. Absent evidence fails the lookups below on its own.
         let live = self.read_state();
         id != self.guild_id
             && live.bot.as_ref().is_some_and(|bot| {
@@ -2348,8 +2321,6 @@ impl LiveGuild {
     }
 
     fn text_notice_channel(&self, id: Snowflake) -> bool {
-        // No readiness gate here either: see `safe_notice_role`. An uncached
-        // channel fails the lookup below on its own.
         let live = self.read_state();
         live.channels.get(&id).is_some_and(|channel| {
             channel.guild_id.map(Id::get) == Some(self.guild_id)
@@ -2614,7 +2585,6 @@ impl LiveGuild {
         let observed = Arc::clone(&permission_failure);
         let check = Arc::new(move || {
             let state = live.read_state();
-            // Lost authority or a member who left is not a permission finding.
             if !state.ticket_valid(ticket) {
                 return false;
             }
@@ -3365,9 +3335,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             .into_iter()
             .map(|c| (c.room_channel_id, c))
             .collect();
-        // Creates whose persist or compensation never finished (a crash, or a
-        // refused delete) keep their cap slot and their channel witness; the
-        // first authoritative reconcile deletes or confirms absence of each.
         let mut compensation = HashSet::new();
         let mut compensation_reservations = HashMap::new();
         for (reservation, channel) in store.orphaned_create_channels(live.guild_id).await? {
@@ -3383,11 +3350,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         let (mut privacy, join_deletable) =
             Self::load_privacy(&rooms, store.privacy(live.guild_id).await?);
         let join_grants = store.join_grants(live.guild_id).await?;
-        // Hydrate approved Connect grants: a private room remembers its
-        // approvals so a later `/public` revokes them; a grant whose room is
-        // public or gone still needs its revocation, which the queue lost on
-        // restart, so it is re-queued here. Only a safe revoke or a fresh
-        // intent's definitively refused PUT retires it, never this hydration.
         let mut pending_revokes = Vec::new();
         for (room, members) in &join_grants {
             match privacy.get_mut(room) {
@@ -3417,8 +3379,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             .await?
             .into_iter()
             .collect();
-        // Unreadable settings keep the defaults until the next reload
-        // retries: automatic names never block room creation.
         let (name_settings, name_settings_loaded) = match store.config_snapshot(live.guild_id).await
         {
             Ok(config) => (NameSettings::from_config(&config), true),
@@ -3584,9 +3544,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         created_at: String,
         received: tokio::time::Instant,
     ) -> bool {
-        // Every refusal path is a metric plus a log line: silent drops
-        // caused the 2026-10-12 lobby stall to need guessing. No member,
-        // channel or name content is logged.
         let refusal = if self.halted {
             Some("halted")
         } else if !may_create_room(&self.access) {
@@ -3699,8 +3656,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 return false;
             }
         };
-        // Create the room under its template name: the later name pass then
-        // finds it unchanged, so most rooms never spend a rename.
         let (seed, template_name) = self.first_room_name(ticket.creator_id, ticket.member_id, seed);
         let name = match template_name {
             Some(template_name) => {
@@ -3992,8 +3947,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         {
             return None;
         }
-        // The worker's configured creators are the ones that accept join
-        // tickets. The occupancy filter also includes protected infrastructure.
         self.creators
             .keys()
             .filter_map(|id| {
@@ -4100,9 +4053,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             })
             .map(|(member_id, _)| *member_id)
             .collect();
-        // Manage Channels admins ride `Role` View allows, resolved live so a
-        // later promotion is covered. Administrator roles and the guild owner
-        // bypass overwrites; occupying admins also get the occupant grants.
         let admin_role_ids = live.admin_role_ids(self.live.guild_id);
         let admin_ids: &[Snowflake] = &[];
         let facts = VoiceRoomFacts {
@@ -4138,10 +4088,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         let mut occupied = Vec::new();
         let mut suspended: u64 = 0;
         let mut resumed: u64 = 0;
-        // Held creates found at load have no tracked room: they still need the
-        // same access evidence and delete/absence confirmation as a room.
-        // Delete-protected channels (explicit list or categories) skip the
-        // lane either way.
         let held: Vec<Snowflake> = self
             .rooms
             .keys()
@@ -4177,8 +4123,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             } else {
                 can_manage_room(permissions)
             };
-            // Pending moves must reach their failure/compensation path even if
-            // Move Members was revoked between the create and move.
             if !accessible && !self.moves.contains_key(&channel) {
                 if self.queue.suspend(self.live.guild_id, channel) {
                     suspended = suspended.saturating_add(1);
@@ -4216,9 +4160,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             if !live.channels.contains_key(&text_channel_id) {
                 continue;
             }
-            // Suspended (access-lost) rooms skip view syncs along with the
-            // rest of their lane: grants/revokes enqueue once access returns
-            // and the diff is recomputed from the last synced occupancy.
             if self.queue.is_suspended(self.live.guild_id, channel) {
                 continue;
             }
@@ -4348,9 +4289,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         updated.owner_id = next.owner_id;
         updated.original_creator_id = next.original_creator_id;
         self.rooms.insert(channel, updated);
-        // One structured transition per handoff: the reconcile aggregate
-        // counts it, this line names it. The next tick finds the new owner
-        // present and stays silent, so repeats never re-emit.
         info!(
             channel_id = channel.to_string(),
             previous_owner_id = previous_owner_id,
@@ -4420,11 +4358,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     EmbedKind::Warn,
                 );
             }
-            // Admins may use owner commands in any room: an admin invoking
-            // `/transfer` with no tracked room of their own falls back to the
-            // recipient's room (for example, an admin parked in an untracked
-            // channel). Ordinary members only ever act on the room they are
-            // in, so any untracked-channel failure is reported as-is.
             let own = live
                 .members
                 .get(&actor_id)
@@ -4499,13 +4432,8 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         updated.owner_id = next.owner_id;
         updated.original_creator_id = next.original_creator_id;
         self.rooms.insert(channel, updated);
-        // The occupants snapshot just proved this room needs no succession, so
-        // any lingering post-move uncertainty is stale — clear it so the next
-        // reconcile (and the persisted handoff) stop skipping this channel.
         self.uncertain_moves.remove(&channel);
         self.queue_owner_handoff(channel, previous_owner_id);
-        // The reply observes the commit: register a waiter settled by the
-        // first UpdateOwnership execution, for the command arm to stage on.
         let (commit_tx, commit_rx) = oneshot::channel();
         self.ownership_commit_waiters
             .entry(channel)
@@ -4533,7 +4461,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
     }
 
     fn queue_owner_handoff(&mut self, channel_id: Snowflake, previous_owner_id: Snowflake) {
-        // Requests raised to the previous owner can no longer be answered.
         self.join_owner_changed(channel_id);
         self.ownership_repairs.entry(channel_id).or_insert(0);
         if self.ownership_queued.insert(channel_id) {
@@ -4589,17 +4516,9 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             if tokio::time::Instant::now() >= deadline {
                 let StagedOwnershipReply { reply, .. } = staged;
                 reply.send(ownership_finalizing_reply());
-                // Dropping the waiter keeps the attempt's late commit
-                // silent; the handoff itself stays queued for retry.
                 self.ownership_commit_deadline = None;
                 return;
             }
-            // Pumping executes whatever is due in queue order — the handoff
-            // when its turn comes. Race one pump against the reply budget:
-            // a held Discord grant must not hold the reply past the
-            // deadline. Always yield past a miss so a queue that keeps
-            // reporting progress cannot spin the reply budget away
-            // without advancing the clock.
             let mut pump = Box::pin(self.dispatch_one(now_ms));
             let expired = tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => true,
@@ -4607,17 +4526,8 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             };
             if expired {
                 let StagedOwnershipReply { reply, waiter, .. } = staged;
-                // Close the waiter before the in-flight attempt reaches
-                // its store leg: the commit step only honors the reply
-                // deadline while a waiter is still listening, so the
-                // held write finishes unbounded instead of timing out
-                // against a budget nobody is waiting on.
                 drop(waiter);
                 reply.send(ownership_finalizing_reply());
-                // The reply is out; the attempt still owns its queued
-                // action, so run it to completion instead of cancelling.
-                // Awaiting consumes the heap-pinned pump, ending its
-                // borrow of `self` before the deadline is cleared.
                 pump.await;
                 self.ownership_commit_deadline = None;
                 return;
@@ -4678,8 +4588,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             if !live.ready {
                 return Err(RoomHttpError::Cancelled);
             }
-            // A deleted channel drops its revision too, so test presence first:
-            // the cleanup caller must see NotFound, not a retryable Cancelled.
             let channel = live
                 .channels
                 .get(&channel_id)
@@ -4693,8 +4601,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 .permissions(self.live.guild_id, channel_id)
                 .is_some_and(|p| p.contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_ROLES));
             if !can_write {
-                // A stranded former-owner grant keeps the handoff pending
-                // until access returns.
                 if current.iter().any(|o| {
                     o.kind == PermissionOverwriteType::Member
                         && o.id.get() != owner_id
@@ -4703,16 +4609,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 }) {
                     return Err(RoomHttpError::AccessDenied);
                 }
-                // A revoke-only fallback may have cleared that grant without
-                // granting the new owner yet: the cache then looks exactly
-                // like a category-synced room with nothing to move, but
-                // closing here would drop the journal and leave the new owner
-                // without permissions permanently. Keep the handoff pending
-                // only for channels the fallback actually revoked. Rooms
-                // created without Manage Roles are category-synced and carry
-                // no bot-issued owner grant to move: return Ok for them
-                // ("Do not invent one"). The guard is scoped so it dies
-                // before any await, keeping this future `Send`.
                 let grant_owed = {
                     self.grants_owed
                         .lock()
@@ -4745,7 +4641,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 .iter_mut()
                 .find(|o| o.kind == PermissionOverwriteType::Member && o.id.get() == owner_id)
             {
-                // Preserve independent denies, like creation-time inheritance.
                 owner.allow = (owner.allow | owner_bits) & !owner.deny;
             } else {
                 overwrites.push(PermissionOverwrite {
@@ -4759,8 +4654,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             (overwrites, changed, current.to_vec(), live.generation)
         };
         if !changed {
-            // The overwrites already converge: no grant is owed, even if this
-            // channel was marked by an earlier fallback.
             self.grants_owed
                 .lock()
                 .expect("grant-owed marker")
@@ -4768,8 +4661,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             return Ok(());
         }
         match write_owner_overwrite_delta(
-            // The writer handle is shared with the watchdog sibling: pass
-            // the inner writer, not the `Arc`, to the `RoomWrites` bound.
             &*self.http,
             &self.live,
             channel_id,
@@ -4782,9 +4673,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         {
             Ok(()) => {}
             Err(RoomHttpError::AccessDenied) => {
-                // Recompute from the current cache, not the pre-send snapshot,
-                // so a gateway change that landed during the denied write is
-                // preserved rather than clobbered.
                 let expected = self
                     .live
                     .read_state()
@@ -4799,8 +4687,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     return Err(RoomHttpError::AccessDenied);
                 };
                 match write_owner_overwrite_delta(
-                    // The writer handle is shared with the watchdog sibling:
-                    // pass the inner writer, not the `Arc`, to the bound.
                     &*self.http,
                     &self.live,
                     channel_id,
@@ -4812,8 +4698,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 .await
                 {
                     Ok(()) => {
-                        // The grant is still owed: keep the journal pending
-                        // until the new-owner overwrite can be written.
                         self.mark_grant_owed_unless_granted(channel_id, owner_id);
                         return Err(RoomHttpError::AccessDenied);
                     }
@@ -4829,16 +4713,10 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 }
             }
             Err(error) => {
-                // The per-target sequence is not atomic: an earlier step may
-                // have revoked the former owner before this one failed. If the
-                // incoming owner holds no grant, keep the handoff pending even
-                // if bot access is lost before the retry.
                 self.mark_grant_owed_unless_granted(channel_id, owner_id);
                 return Err(error);
             }
         }
-        // The grant landed: nothing is owed anymore, even if an earlier
-        // fallback marked this channel.
         self.grants_owed
             .lock()
             .expect("grant-owed marker")
@@ -4974,9 +4852,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             return Err(KickRefusal::Unavailable);
         }
         let room = self.rooms.get(&room_id).ok_or(KickRefusal::NotARoom)?;
-        // Guild-scoped authority in this worker's guild: the target's effective
-        // Kick Members / Administrator from guild roles only, never channel
-        // overwrites or another guild. `None` fails closed downstream.
         let privileged = live.target_privileged(self.live.guild_id, target_id);
         Ok((
             room.owner_id,
@@ -4995,8 +4870,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             .or_insert_with(|| kick_ballots::KickBallot::new(update))
             .update = update;
         if update.status != VoteKickStatus::Active {
-            // A finished vote answers later ballots with its terminal status;
-            // only the pass that still held it active records the result.
             let was_active = self
                 .active_votes
                 .iter()
@@ -5227,9 +5100,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         let started =
             self.votes
                 .start(vote_id, facts, initiator_id, target_id, &ActorClock(now_ms));
-        // The start's own pass may have reaped other votes: drop their maps
-        // before inserting the new vote's, so a reused interaction ID (legal
-        // past the horizon) never loses its fresh entries to the drain.
         self.drop_evicted_vote_maps();
         let update = started.map_err(KickRefusal::Vote)?;
         self.vote_refs.insert(vote_id, update.vote);
@@ -5264,15 +5134,9 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         let cast = self
             .votes
             .cast(reference, facts, voter_id, ballot, &ActorClock(now_ms));
-        // The ballot's own pass may have reaped other votes; the current vote
-        // is untouched on success (it was just acted on), so draining first is
-        // safe for the settle below, which still needs its initiator.
         self.drop_evicted_vote_maps();
         let update = match cast {
             Err(VoteKickError::UnknownVote) => {
-                // The core reaped this vote past its retention horizon (or it
-                // never existed here): drop the worker's maps so they stay
-                // bounded too, keeping the enforcement fence intact.
                 self.forget_vote_maps(vote_id);
                 return Err(KickRefusal::Vote(VoteKickError::UnknownVote));
             }
@@ -5305,9 +5169,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             let (owner_id, original_creator_id, occupants, target_privileged) =
                 match self.kick_facts(reference.room_id, reference.target_id) {
                     Ok(facts) => facts,
-                    // Evidence went stale mid-pass: leave the vote untouched.
                     Err(KickRefusal::Unavailable) => continue,
-                    // A room that is gone has no occupants.
                     Err(KickRefusal::NotARoom | KickRefusal::Vote(_)) => Default::default(),
                 };
             let facts = VoteRoomFacts {
@@ -5318,15 +5180,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 occupants: &occupants,
                 target_privileged,
             };
-            // A room that is gone has no occupants, so the core cancels the vote.
-            // A vote this worker never settled can still come back unknown: the
-            // core's lazy sweep expires elapsed votes with a backdated deadline,
-            // so a sibling refreshed earlier in this same pass can push a vote
-            // past the horizon before its own turn (or a command's pass reaped
-            // it between ticks). That vote expired — every other terminal path
-            // settles through the worker first — so audit the expiry instead of
-            // silently dropping the result row. Progress is best-effort from
-            // current facts: the ballots were reaped with the vote.
             let update = match self.votes.refresh(reference, facts, &ActorClock(now_ms)) {
                 Ok(update) => update,
                 Err(VoteKickError::UnknownVote)
@@ -5359,16 +5212,9 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 finished.push(update);
             }
         }
-        // Reap only after every live vote had the chance to settle above: at
-        // this point every evictable vote is worker-settled — directly, or
-        // through the UnknownVote expiry backstop in the loop — so eviction
-        // drops no unaudited terminal. The initiator still survives while its
-        // enforcement is queued.
         for evicted in self.votes.prune(&ActorClock(now_ms)) {
             self.forget_vote_maps(evicted);
         }
-        // The settle loop's own refreshes buffer through the same drain; the
-        // timer prune already collected them, so this is normally a no-op.
         self.drop_evicted_vote_maps();
         finished
     }
@@ -5435,7 +5281,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         let settings = match self.store.logging_settings(self.live.guild_id).await {
             Ok(settings) => settings,
             Err(error) => {
-                // Unreadable settings: send nothing, look again next interval.
                 warn!(
                     guild = self.live.guild_id.to_string(),
                     ?error,
@@ -5506,8 +5351,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 .await
             {
                 Ok(()) => return true,
-                // Rate limits are retries, never outcomes: skip the warn
-                // before the classifier, like its other callers.
                 Err(RoomHttpError::RateLimited { .. }) => {}
                 Err(error) => {
                     let guild = self.live.guild_id.to_string();
@@ -5531,13 +5374,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             creator_channel_id: self.creators.keys().min().copied(),
             setup_user_id: None,
         };
-        // Bounded by construction (TOG stall follow-up, verified): each
-        // iteration clears exactly one candidate facet and
-        // `resolve_log_target` returns `None` once all three are gone, so
-        // this runs at most three sends plus the configured-channel attempt
-        // above. Every send carries the RoomHttp wire timeout plus the
-        // global-backoff cap, so no unbounded await chain can park the actor
-        // here.
         while let Some(target) = resolve_log_target(candidates) {
             let (notice_target, role) = match target {
                 LogTarget::SystemChannel { channel_id, .. } => {
@@ -5728,13 +5564,9 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         let creator = live.channels.get(&room.creator_channel_id)?;
         let settings = self.creators.get(&room.creator_channel_id)?;
         let room_channel = live.channels.get(&room_channel_id)?;
-        // The room must still sit in its creator's category: a delete or a
-        // hand-move between enqueue and dispatch needs no repair.
         if room_channel.parent_id != creator.parent_id {
             return None;
         }
-        // Guard evidence from the same snapshot: the bot can still manage
-        // both the creator and the room, mirroring the create guard.
         let permissions = live.permissions(self.live.guild_id, room.creator_channel_id);
         let room_permissions = live.permissions(self.live.guild_id, room_channel_id);
         if !can_manage_room(permissions) || !can_manage_room(room_permissions) {
@@ -5768,17 +5600,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             })
             .collect();
         rest.sort_by_key(|entry| (entry.position, entry.id));
-        // Same slot as the create plan: anchor on the block's real edge
-        // (`plan_placement`'s first for Above, last+1 for Below) and apply
-        // the seniority offset only among block members contiguous at that
-        // edge. A bare min-rank plus seniority count assumes a contiguous
-        // block and repairs rooms the create already placed; a bare
-        // `plan_placement` on the rest frame moves older rooms behind newer
-        // ones. The repair plans from the frame the create saw: rooms newer
-        // than the repaired room (a second join queued before this repair
-        // ran) are left out of the block and out of the `plan_placement`
-        // call, then the slot is mapped back into the live order for
-        // `suffix_respace`, so a burst converges on the sequential order.
         let group_room_ids: Vec<Snowflake> = if settings.group_by_category {
             category_room_ids(creator, &live.channels, &self.rooms)
                 .into_iter()
@@ -5805,9 +5626,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             )
         };
         let room_senior = (room.created_at.clone(), room_channel_id);
-        // Only rooms the create saw: a room created after this one belongs
-        // to a later frame and must not anchor this repair. Missing rooms
-        // fail the lookup and are left out rather than misplaced.
         let visible_group_ids: Vec<Snowflake> = group_room_ids
             .iter()
             .copied()
@@ -5817,8 +5635,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     .is_some_and(|mate| (mate.created_at.clone(), mate.channel_id) <= room_senior)
             })
             .collect();
-        // The create-time frame: the live order without rooms newer than the
-        // repaired room. `rest` stays sorted, so the filtered frame is too.
         let frame: Vec<CategoryChannel> = rest
             .iter()
             .copied()
@@ -5830,10 +5646,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             })
             .collect();
         let index = if visible_group_ids.is_empty() {
-            // First room in its block: creator-adjacent, as the create plan.
-            // Planned on the create-time frame, then mapped back so newer
-            // rooms keep their side: Above lands before the successor, Below
-            // after the predecessor.
             let side = match settings.position {
                 RoomPosition::Above => PlacementSide::Above,
                 RoomPosition::Below => PlacementSide::Below,
@@ -5952,8 +5764,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             .collect();
         for channel_id in retries {
             if let Some((name, _)) = self.rename_retries.remove(&channel_id) {
-                // A detached completion can lag a newer proposal. Never let
-                // that old retry replace work already on the deferred lane.
                 if self.desired_names.get(&channel_id) != Some(&name)
                     || self
                         .queue
@@ -5976,8 +5786,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         }
         self.enqueue_owner_repairs(now_ms);
         let Some(action) = self.queue.pop_due(self.live.guild_id, now_ms) else {
-            // Status lines are the lowest priority: only when no queued
-            // write is due and the guild is not rate limited.
             if self.queue.backed_off(self.live.guild_id, now_ms) {
                 return false;
             }
@@ -6041,9 +5849,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                         return true;
                     }
                 };
-                // Durable admission (caps, cooldown, rolling burst) runs after
-                // the cheap checks and before the only Discord create call. A
-                // refusal never reaches Discord; a 429 requeue keeps its claim.
                 let reservation = match creation.reservation.clone() {
                     Some(held) => held,
                     None => {
@@ -6102,11 +5907,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     }
                 };
                 let mut attributes = attributes;
-                // Deferred respacing: the create never waits on a bulk
-                // reorder. When the plan needed a gap, create at the
-                // fallback tie instead (nothing above the slot: no
-                // position); the post-move repair, enqueued when the
-                // creator move succeeds, opens the gap afterwards.
                 if !attributes.respace.is_empty() {
                     attributes.respace.clear();
                     attributes.position = attributes.fallback_position;
@@ -6127,17 +5927,11 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     Ok(channel) => {
                         self.queue.mark_succeeded(&action);
                         self.creations.remove(&action.id);
-                        // Retain the exact successful create result even when SQL fails.
                         let channel_id = channel.id.get();
                         let room = VoiceRoom::from_spec(creation.spec, channel_id);
                         self.live.upsert_channel(channel);
                         self.rooms.insert(channel_id, room.clone());
                         self.capture_room_event(channel_id, RoomEvent::Created);
-                        // The room and its reservation transfer commit together.
-                        // On failure, keep the hold through compensation; neither
-                        // a SQL error nor elapsed time proves channel absence.
-                        // The channel is bound to its claim first so a restart
-                        // can still find it if persist and compensation fail.
                         let persist_started = tokio::time::Instant::now();
                         let transferred = match self
                             .store
@@ -6150,10 +5944,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                         creation.timing.persist += persist_started.elapsed();
                         match transferred {
                             Ok(()) => {
-                                // Snapshot companion settings now; the priority
-                                // move goes ahead of it and all unrelated writes.
-                                // Later `/textchannels` changes still cannot
-                                // alter this creation-time companion plan.
                                 observe_voice_operation("create", "success");
                                 self.observe_voice_state();
                                 self.enqueue_companion_create(channel_id);
@@ -6205,8 +5995,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     }
                     Err(error) => {
                         creation.timing.finish(voice_outcome_from_http(&error));
-                        // Unknown outcomes must never produce another POST or
-                        // refund capacity: Discord may have created the room.
                         self.creations.remove(&action.id);
                         if error != RoomHttpError::UnknownOutcome {
                             self.settle_reservation(&reservation, None).await;
@@ -6271,13 +6059,8 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     Ok(()) => {
                         self.queue.mark_succeeded(&action);
                         self.moves.remove(&channel_id);
-                        // Occupancy may lag the successful REST response. Wait for
-                        // this member's transition or a complete refresh before pruning.
                         self.uncertain_moves.insert(channel_id, ticket);
                         observe_voice_operation("move", "success");
-                        // Deferred respacing: when the fresh snapshot still
-                        // needs a repair for this room, queue it behind the
-                        // move it follows. Planned and guarded under one lock.
                         if self.respace_for(channel_id).is_some() {
                             self.queue.enqueue(
                                 self.live.guild_id,
@@ -6319,13 +6102,8 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 }
             }
             RoomAction::RespaceChannels { room_channel_id } => {
-                // Same-snapshot plan and guard: the slot plan, the tracked
-                // room and the permission evidence are rebuilt from one lock
-                // hold, so a gateway interleave cannot pair an old plan with
-                // newer-state evidence.
                 let patch = self.respace_for(room_channel_id);
                 let Some(patch) = patch else {
-                    // Converged while queued, or the room went away.
                     self.queue.mark_succeeded(&action);
                     return true;
                 };
@@ -6336,8 +6114,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                         self.queue.mark_succeeded(&action);
                     }
                     Err(RoomHttpError::RateLimited { retry_after_ms, .. }) => {
-                        // Route-level backoff: every pending reorder waits
-                        // while creates, moves and renames keep flowing.
                         self.queue.mark_rate_limited(
                             self.live.guild_id,
                             retry_after_ms,
@@ -6346,10 +6122,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                         );
                     }
                     Err(error) => {
-                        // Cosmetic: a refusal or an unknown outcome drops the
-                        // repair without touching the room. The create used
-                        // the fallback tie, which renders on the correct
-                        // side; the next move rechecks the slot.
                         observe_voice_respace(voice_outcome_from_http(&error));
                         self.queue.mark_succeeded(&action);
                     }
@@ -6366,9 +6138,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 let live = self.live.clone();
                 let compensate = self.compensation.contains(&channel_id);
                 if !compensate {
-                    // Ordinary deletes need current durable provenance, not a
-                    // stale loaded row or a caller's queued channel ID. A lost
-                    // row leaks the live channel rather than guessing ownership.
                     match self.store.rooms(self.live.guild_id).await {
                         Ok(rooms) => {
                             if !rooms.iter().any(|room| {
@@ -6438,16 +6207,8 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 match result {
                     Ok(()) | Err(RoomHttpError::NotFound) => {
                         self.live.remove_channel(channel_id);
-                        // V9c: the companion goes with its room. Its Discord
-                        // delete runs first so a failed companion delete
-                        // retries with the room delete instead of leaking the
-                        // channel; NotFound (or no companion at all) is
-                        // success, keeping the delete idempotent.
                         let companion_gone = self.delete_companion_for(channel_id).await;
                         if !companion_gone {
-                            // Companion Discord delete failed (or its row
-                            // write did): retry with the room delete instead
-                            // of leaking the text channel.
                             self.mark_failed_observed(
                                 action,
                                 "companion delete unavailable".to_owned(),
@@ -6455,8 +6216,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                             );
                             return true;
                         }
-                        // V3: the Join channel goes with its room, ahead of the
-                        // row: a failed delete retries instead of leaking it.
                         if !self.delete_join_for(channel_id).await {
                             self.mark_failed_observed(
                                 action,
@@ -6469,17 +6228,9 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                         {
                             if !self.settle_reservation(&held, Some(channel_id)).await {
                                 if self.halted {
-                                    // Keep the hold but drop the delete marker:
-                                    // the next post-recovery reconcile re-queues
-                                    // the delete (queue_delete dedups on
-                                    // `deletes`), retrying the unsettled hold
-                                    // instead of counting it against admission
-                                    // caps until a restart.
                                     self.deletes.remove(&channel_id);
                                     self.queue.mark_succeeded(&action);
                                 } else {
-                                    // The channel is known gone; retry only SQL,
-                                    // keeping the hold and never creating again.
                                     self.mark_failed_observed(
                                         action,
                                         "voice create reservation unavailable".to_owned(),
@@ -6493,10 +6244,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                         match self.store.forget(self.live.guild_id, channel_id).await {
                             Ok(()) => {
                                 self.queue.mark_succeeded(&action);
-                                // A limit queued behind this delete never
-                                // dispatches: settle its acknowledgement as
-                                // obsolete now instead of leaving the sender
-                                // orphaned until the next limit command.
                                 let dropped =
                                     self.queue.drain_for_channel(self.live.guild_id, channel_id);
                                 self.settle_dropped_limits(dropped);
@@ -6606,10 +6353,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     self.queue.mark_succeeded(&action);
                     return true;
                 }
-                // Idempotent: a companion already tracked (or persisted by a
-                // racing dispatch) is success without another POST. One whose
-                // row write failed earlier retries only the row, never the
-                // POST.
                 if let Some(companion) = self.companions.get(&room_channel_id).cloned() {
                     if self.unpersisted_companions.contains(&room_channel_id) {
                         self.persist_companion(
@@ -6663,10 +6406,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                         );
                     }
                     Err(RoomHttpError::UnknownOutcome) => {
-                        // The POST may have succeeded: never blindly retry a
-                        // create. Adopt the channel when the live snapshot
-                        // already shows it; otherwise back off and let the
-                        // next dispatch recheck.
                         if let Some(adopted) = self.adopt_companion(&plan) {
                             let companion = TextCompanion::from_plan(&plan, adopted, now_iso());
                             self.persist_companion(
@@ -6739,8 +6478,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     self.queue.mark_succeeded(&action);
                     return true;
                 };
-                // A grant is never issued without durable recipient provenance.
-                // Retries/reloads retain every earlier possible recipient.
                 let intent = match self
                     .store
                     .prepare_owner_grants(&room, previous_owner_id)
@@ -6756,12 +6493,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                             self.halted = true;
                             self.queue.mark_succeeded(&action);
                         } else if error == StoreError::Conflict {
-                            // Preparation reports a conflict only when the
-                            // room row is gone (a concurrent write surfaces
-                            // later as a superseded completion instead).
-                            // Retrying a deleted row every minute converges
-                            // on nothing, so drop the repair like a room the
-                            // worker no longer tracks.
                             self.ownership_queued.remove(&channel_id);
                             self.ownership_repairs.remove(&channel_id);
                             self.grants_owed
@@ -6780,8 +6511,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                         return true;
                     }
                 };
-                // Always converge to the latest worker owner, never a stale
-                // queued recipient. After a restart that is the SQL owner.
                 if let Err(error) = self
                     .rewrite_owner_grant(channel_id, &intent.members, room.owner_id)
                     .await
@@ -6796,9 +6525,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                             );
                         }
                         RoomHttpError::Unauthorized => {
-                            // Discord-credential halt: the writer's auth latch
-                            // never clears in-process, so the store re-probe
-                            // must not clear this either.
                             self.halted = true;
                             self.halted_by_discord = true;
                             self.record(LifecycleFailure::Discord { channel_id, error });
@@ -6816,12 +6542,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     self.notify_ownership_commit(channel_id, OwnershipCommit::Pending);
                     return true;
                 }
-                // A staged Ownership reply bounds its own commit: an attempt
-                // past the reply budget stays queued and keeps retrying, but
-                // the reply must already have gone out as finalizing. Once
-                // that reply is out its waiter is gone, so a resumed attempt
-                // finishes unbounded instead of cancelling a write nobody
-                // is waiting on.
                 let commit_deadline = self.ownership_commit_deadline.filter(|_| {
                     self.ownership_commit_waiters
                         .get(&channel_id)
@@ -6892,28 +6612,15 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     .live
                     .read_state()
                     .permissions(self.live.guild_id, channel_id);
-                // Recheck guild authority immediately before enforcement (VK-01):
-                // a promotion granted after the vote passed, or an unavailable
-                // guild-authority lookup, must produce no Discord write.
-                // Statement-temporary guards: no named `RwLockReadGuard`
-                // (`!Send`) is held across the Discord awaits below, so this
-                // future stays `Send` for the actor spawn.
                 let privileged = self
                     .live
                     .read_state()
                     .target_privileged(self.live.guild_id, member_id);
-                // What a clean `Ok` below means; each skip or partial write
-                // overrides it so the audit row says what Discord was asked.
                 let mut applied = EnforcementOutcome::ConnectDeniedAndDisconnected;
                 let result = if self.rooms.get(&channel_id).is_none_or(|room| {
                     member_id == room.owner_id || member_id == room.original_creator_id
                 }) || privileged != Some(false)
                 {
-                    // Either the room is gone and its overwrites went with it, or
-                    // ownership changed after the vote passed and the target is now
-                    // the owner, original creator, or a Kick Members /
-                    // Administrator holder (or the lookup is unavailable): write
-                    // nothing.
                     applied = if self.rooms.contains_key(&channel_id) {
                         EnforcementOutcome::SkippedTargetProtected
                     } else {
@@ -6923,9 +6630,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 } else if !can_enforce_kick(permissions) {
                     Err(RoomHttpError::AccessDenied)
                 } else {
-                    // Deny first so the target cannot rejoin between the writes.
-                    // The deny is room-scoped, so the target having left does not
-                    // skip it; the disconnect is not, so it re-checks presence.
                     match self
                         .http
                         .deny_connect(channel_id, member_id, self.live.room_guard(channel_id))
@@ -6940,8 +6644,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                             )
                             .await
                         {
-                            // The target left or moved on since the deny landed:
-                            // nothing to disconnect.
                             Err(RoomHttpError::Cancelled) => {
                                 applied = EnforcementOutcome::ConnectDeniedTargetAbsent;
                                 Ok(())
@@ -6965,8 +6667,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                         );
                     }
                     Err(RoomHttpError::UnknownOutcome) => {
-                        // Both writes are idempotent, so a retry is safe. Only
-                        // the attempt that exhausts the budget is terminal.
                         let exhausted = action.attempts.saturating_add(1) >= QUEUE_MAX_ATTEMPTS;
                         let released = self.mark_failed_observed(
                             action,
@@ -7058,11 +6758,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     self.queue.mark_succeeded(&action);
                     return true;
                 }
-                // Member-requested renames pass the same automod name filter
-                // as every other naming path: a blocked name is refused
-                // here, before any Discord call, with the stable
-                // `name_blocked` outcome. Allowed names fall through
-                // unchanged.
                 {
                     let owner_id = self
                         .rooms
@@ -7089,11 +6784,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                         return true;
                     }
                 }
-                // Flush-time uniqueness recheck (legacy 38041a1 drops a
-                // throttled rename that would now duplicate): a literal
-                // custom rename is dropped when the folded name is held by
-                // a landed channel or another room's still-queued rename.
-                // Template restores stay exempt, matching submit time.
                 let duplicate = {
                     let literal = self
                         .custom_names
@@ -7118,10 +6808,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     );
                     metrics::global().voice_name("rename_duplicate");
                     self.desired_names.remove(&channel_id);
-                    // The override never landed: clear it (memory plus store)
-                    // so the room falls back to its template instead of
-                    // stranding a custom name the channel does not carry and
-                    // the template pass would keep skipping.
                     if self.custom_names.remove(&channel_id).is_some() {
                         self.queue.enqueue(
                             self.live.guild_id,
@@ -7134,8 +6820,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     self.queue.mark_succeeded(&action);
                     return true;
                 }
-                // One rename per channel at a time: a newer name waits for
-                // the outcome of the one still running.
                 if self.renames_in_flight.contains_key(&channel_id) {
                     log_rename_decision(
                         self.live.guild_id,
@@ -7208,11 +6892,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                             action,
                         );
                     }
-                    // A rename that timed out before an outcome retries soon:
-                    // a short-lived room would otherwise be deleted before a
-                    // five-minute retry. If it did land, the gateway's channel
-                    // update makes the retry a no-op; a Discord limit answers
-                    // with its own retry-after.
                     Err(RoomHttpError::RenameDeferred) => {
                         log_rename_decision(
                             self.live.guild_id,
@@ -7377,9 +7056,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             .channels
             .contains_key(&text_channel_id);
         if present {
-            // The room is already gone from the live map when its companion
-            // is deleted, so the guard reads the text channel's own
-            // permissions (View + Manage Channels) rather than the room's.
             let live = self.live.clone();
             let guild_id = self.live.guild_id;
             let guard: WriteGuard = Arc::new(move || {
@@ -7617,7 +7293,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     continue;
                 }
             };
-            // A newer name already waiting keeps its place.
             self.rename_retries
                 .entry(channel_id)
                 .or_insert((name, now_ms.saturating_add(retry_in)));
@@ -7672,8 +7347,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         write: Option<RefusedWrite>,
     ) {
         if error == RoomHttpError::Unauthorized {
-            // A 401 needs a token fix and a restart: record the cause so the
-            // store re-probe never clears this latch.
             self.halted = true;
             self.halted_by_discord = true;
         }
@@ -7711,8 +7384,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
 fn elapsed_ms(now_ms: u64, started: tokio::time::Instant) -> u64 {
     now_ms.saturating_add(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
 }
-
-// --- V1 runtime: per-guild actors + gateway sink ------------------------------
 
 /// Gateway-loop sink for voice events. The shard runner calls [`VoiceEventSink::handle`]
 /// after the pipeline's cache update, so every snapshot the runtime builds is
@@ -8592,9 +8263,6 @@ where
         actor
             .live
             .protect_creators(self.creator_channels.iter().copied());
-        // Boot fallback first, then the stored per-guild override: a stored
-        // change reaches new actors without a restart; unset and out-of-range
-        // rows keep the boot value.
         let fallback = self.empty_grace.unwrap_or(EMPTY_ROOM_GRACE);
         let guild_id = guild.to_string();
         let snapshot = (self.live_source)();
@@ -8605,8 +8273,6 @@ where
         if self.empty_grace.is_some() || stored.is_some() {
             actor.live.set_empty_grace(grace);
         }
-        // Else leave `empty_grace` unset: `empty_grace_elapsed` falls back to
-        // `EMPTY_ROOM_GRACE`, byte-identical to today.
         let synthetic = synthetic_humans_for(guild, &self.synthetic_humans);
         if !synthetic.is_empty() {
             actor.live.set_synthetic_humans(synthetic);
@@ -8629,16 +8295,8 @@ where
             let mut worker = worker.with_name_policy(name_policy);
             worker.event_capture = event_capture;
             worker.live_source = live_source;
-            // `load` captures the fallback from the shared live state, which
-            // already holds the stored override here; restore the true boot
-            // value so a later row removal or out-of-range edit falls back
-            // to boot, not to the stale stored grace.
             worker.empty_grace_fallback = fallback;
-            // Apply the stored override at spawn; later stored changes arrive
-            // through the maintenance refresh without a restart.
             worker.refresh_empty_grace();
-            // Apply the boot admission config at spawn; without one the
-            // worker keeps its `temp_voice_admission` default untouched.
             if let Some(config) = admission_config {
                 worker.set_admission_config(config);
             }
@@ -8760,14 +8418,6 @@ where
         let previous = actor.live.member_channel(member);
         let command = match actor.live.voice_update_with_occupancy(member, channel, bot) {
             Some((ticket, occupancy_at_join)) => {
-                // Seeding TEST (occupancy-to-join curve): one label-free
-                // counter sample per organic ticketed join. No member,
-                // channel or guild IDs are recorded, and no per-event log
-                // line is emitted: VOICE_STATE_UPDATE is hot per
-                // docs/log-volume-guard.md. Mechanical transitions (the
-                // creator and generator joins and the bot's move echo)
-                // carry no sample but still dispatch their ticket so room
-                // creation is unaffected.
                 if let Some(occupancy) = occupancy_at_join {
                     metrics::global().voice_join_occupancy(occupancy);
                 }
@@ -8789,9 +8439,6 @@ where
                 ActorCommand::Reconcile
             }
         };
-        // Event-voice presence persists on the transition itself, ahead of
-        // room handling: same-channel frames (mute, video, role-only) send
-        // nothing, so this costs one command per join/leave/move only.
         if previous != channel {
             let _ = actor.try_send_command(ActorCommand::EventVoicePresence {
                 member_id: member,
@@ -9085,8 +8732,6 @@ where
         {
             actor.live.disconnect();
         }
-        // Game-activity wiring: nothing for the guild persists after removal,
-        // and a rejoin starts fresh.
         self.game_activity.clear_guild(guild);
     }
 
@@ -9107,10 +8752,6 @@ where
                 let _ = actor.try_send_command(ActorCommand::RoomFactsChanged(room));
             }
         }
-        // Game-activity wiring: fold the flag into the member's voice span.
-        // Runs without an actor on purpose: the span tracker is
-        // actor-independent (bounded buffers), so pre-bootstrap frames still
-        // count. The flag never creates overlap on its own.
         self.game_activity.observe_self_stream(
             guild,
             member,
@@ -9237,12 +8878,6 @@ where
         let Some(actor) = self.live_actor(guild_id) else {
             return;
         };
-        // One lossless batch, not one gated send per member: a guild with
-        // more cached members than inbox slots would otherwise refuse the
-        // tail (room-owner names included), and the periodic settings reload
-        // never repopulates the directory. The batch holds one uncounted
-        // ledger slot until the worker receives it (see
-        // `send_command_lossless`).
         let seed = cached_display_names(cache, guild_id);
         if !seed.is_empty() {
             let _ = actor.send_command_lossless(ActorCommand::DisplaySeed(seed));
@@ -9300,12 +8935,7 @@ where
     }
 
     pub fn disconnect(&self) {
-        // Clear before invalidating the views so a concurrent dispatch
-        // cannot heal a view this transport loss is about to invalidate.
         self.gateway_connected.store(false, Ordering::Release);
-        // Live path (transport loss): fail loud on a poisoned registry.
-        // `VoiceConnectionGuard::drop` must never call this; it calls
-        // `disconnect_from_drop` through the sink instead.
         let actors = self.actors.lock().expect("voice runtime lock");
         self.disconnect_locked(&actors);
     }
@@ -9317,8 +8947,6 @@ where
     /// `VoiceEventSink::disconnect_from_drop`); live callers use loud
     /// `disconnect`.
     pub fn disconnect_from_drop(&self) {
-        // Clear before invalidating the views so a concurrent dispatch
-        // cannot heal a view this transport loss is about to invalidate.
         self.gateway_connected.store(false, Ordering::Release);
         let actors = two_bot_core::metrics::recover_drop_poison(
             self.actors.lock(),
@@ -9331,8 +8959,6 @@ where
         for actor in actors.values() {
             actor.live.transport_lost();
         }
-        // Game-activity wiring: transport loss invalidates live voice state,
-        // so open spans close here instead of covering the offline gap.
         self.game_activity
             .close_all_opens(i64::try_from(wall_ms()).unwrap_or(i64::MAX));
     }
@@ -9362,9 +8988,6 @@ where
             presence::member_id(&update.0),
             presence::facts(&update.0),
         );
-        // Game-activity wiring: the same update feeds the analytics delta
-        // buffer (in-memory, guild-aggregate-only). No funnel, audit or
-        // durable effect here, same as the room-name facts above.
         let observed_at_ms = i64::try_from(wall_ms()).unwrap_or(i64::MAX);
         self.game_activity.observe_presence(
             update.0.guild_id.get(),
@@ -9385,9 +9008,6 @@ where
         if !self.enabled {
             return;
         }
-        // READY, RESUMED and GUILD_CREATE publish (or wait for) snapshots
-        // themselves; every other dispatch on a connected gateway retries a
-        // live view that was left not ready.
         match event {
             Event::Ready(_) | Event::Resumed | Event::GuildCreate(_) => {}
             Event::VoiceStateUpdate(update) => self.heal_not_ready(
@@ -9418,11 +9038,6 @@ where
                             presence::facts(member),
                         );
                     }
-                    // Game-activity wiring: reconcile open spans against the
-                    // snapshot. Members in voice open idempotently (a later
-                    // join keeps the earlier join); members missing from the
-                    // snapshot close now, so a leave lost during a
-                    // non-resumed reconnect never inflates voice time.
                     let snapshot_ms = i64::try_from(wall_ms()).unwrap_or(i64::MAX);
                     let mut snapshot_present = Vec::new();
                     for state in &guild.voice_states {
@@ -9448,9 +9063,6 @@ where
                     presence::member_id(&update.0),
                     presence::facts(&update.0),
                 );
-                // Game-activity wiring, same delta as `presence()` above. An
-                // update routed through both paths records twice; duplicates
-                // merge harmlessly (same member, game and timestamp).
                 let observed_at_ms = i64::try_from(wall_ms()).unwrap_or(i64::MAX);
                 self.game_activity.observe_presence(
                     update.0.guild_id.get(),
@@ -9463,9 +9075,6 @@ where
                 };
                 let member_id = update.user_id.get();
                 let bot = update.member.as_ref().map(|member| member.user.bot);
-                // Prefer the event's member roles when present; otherwise fall
-                // back to the cache. A member with no known roles stays absent
-                // and fails closed on the next authority check.
                 let roles: Option<Vec<Snowflake>> = update
                     .member
                     .as_ref()
@@ -9493,8 +9102,6 @@ where
                     member_id,
                     update.self_stream && update.channel_id.is_some(),
                 );
-                // Game-activity wiring: channel transitions open/close the
-                // member's voice span (moves keep it open; idempotent).
                 let now_ms = i64::try_from(wall_ms()).unwrap_or(i64::MAX);
                 if update.channel_id.is_some() {
                     self.game_activity.observe_join(guild_id, member_id, now_ms);
@@ -9556,12 +9163,6 @@ where
                     }
                 }
                 let member_id = updated.user.id.get();
-                // A nickname change renders into `@@owner@@` rooms: forward it
-                // as a display update so the worker's directory (which the
-                // background re-render reads) never stays behind the fresh
-                // directory a `/name` submit just rendered from. Read the name
-                // from the event itself, not the cache, so a lagging cache
-                // cannot re-apply the old nickname.
                 let display = updated
                     .nick
                     .clone()
@@ -9697,13 +9298,8 @@ async fn load_actor_worker<S: RoomPersistence, H: RoomWrites>(
                 },
             }
         }
-        // A timed-out attempt future is dropped here, abandoning its
-        // in-flight reads; the next attempt starts from a fresh pair.
         match finished {
             Some(Ok(worker)) => {
-                // Drain what is already queued and re-check the cancel
-                // signal: a load that finished after every sender dropped
-                // (guild removed) is discarded, never published.
                 loop {
                     match inbox.try_recv() {
                         Ok(command) => {
@@ -9727,12 +9323,8 @@ async fn load_actor_worker<S: RoomPersistence, H: RoomWrites>(
                 observe_voice_actor_load_timeout(guild_id);
             }
         }
-        // The attempt failed: waiting reply-bearing callers resolve now
-        // instead of hanging across the backoff window. State stays queued.
         purge_unanswerable_buffered(&mut buffered);
         failed_attempts = failed_attempts.saturating_add(1);
-        // Jittered by guild id: after a store outage every guild actor
-        // wakes from the same deterministic backoff in lockstep.
         let wait = tokio::time::sleep(voice_actor_load_backoff_jittered(failed_attempts, guild_id));
         tokio::pin!(wait);
         loop {
@@ -9937,9 +9529,6 @@ fn publish_voice_gauges<S: RoomPersistence, H: RoomWrites>(
         worker.creators_generation,
         creator_map_age_secs(worker.creators_merged_ms, now_ms),
     );
-    // Recompute the in-flight REST age from attempts still live, so the
-    // gauge shows a currently-stalled request instead of the begin/drop
-    // snapshots (0 at begin, already removed at drop).
     worker.http.republish_rest_age();
     gauges.set_voice_actor_queue(
         guild,
@@ -10028,31 +9617,18 @@ impl<H: RoomWrites> StallShared<H> {
     /// Reads only: safe to run on the sibling task while the main task is
     /// hung in dispatch.
     fn observe(&self, stuck_after: Duration, last_fire: &mut Option<tokio::time::Instant>) {
-        // The queue age derives from the snapshot's first-enqueue stamp on
-        // this task's own clock, so a frozen snapshot (hung dispatch) still
-        // yields a climbing age. Readiness comes from the live view instead:
-        // the gateway mutates it off the actor task, so a snapshot copy
-        // would go stale in both directions (false page after a republish,
-        // missed page after a reconnect stamps a new not-ready clock). Read
-        // the live view before the snapshot lock.
         let now = tokio::time::Instant::now();
         let queue_now = std::time::Instant::now();
         let (live_ready, not_ready_since) = {
             let live = self.live.read_state();
             (live.ready, live.not_ready_since)
         };
-        // Publish under the snapshot lock: the metric guard sets `retired`
-        // under the same lock before removing this actor's contribution,
-        // so a publish either lands before that removal or not at all.
         let snap = {
             let state = self.state.lock().expect("stall snapshot lock");
             if self.retired.load(Ordering::Relaxed) {
                 return;
             }
             let snap = *state;
-            // Recompute the in-flight REST age from attempts still live, so
-            // the gauge shows a currently-stalled request instead of the
-            // begin/drop snapshots (0 at begin, already removed at drop).
             self.http.republish_rest_age();
             let gauges = metrics::global();
             gauges.set_voice_actor_halted(self.guild, self.generation, snap.halted);
@@ -10074,9 +9650,6 @@ impl<H: RoomWrites> StallShared<H> {
             );
             snap
         };
-        // Stuck-worker watchdog: queued work with no completed turn for the
-        // full window. Log + metric only; the queue keeps its retries so a
-        // transient outage still drains on recovery.
         let fire_cooled =
             last_fire.is_none_or(|fired| now.saturating_duration_since(fired) >= stuck_after);
         if fire_cooled
@@ -10133,9 +9706,6 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
     let mut complete_join_pair = false;
     let mut last_progress = tokio::time::Instant::now();
     let mut last_halt_probe = tokio::time::Instant::now();
-    // Watchdog sibling: observes the shared snapshot on its own timer, so a
-    // dispatch hung in an unbounded await still counts stucks and publishes
-    // gauges. The sibling never touches `worker`.
     let stall = Arc::new(StallShared {
         guild: worker.live.guild_id,
         generation,
@@ -10156,9 +9726,6 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
     stall.snapshot(worker, last_progress);
     metrics::global()
         .set_voice_actor_inbox_turn_bound(u64::from(VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS));
-    // Retires this incarnation's stall contribution on every exit path
-    // (inbox close or panic unwind). Declared after `stall`, so it drops
-    // while the strong ref is still alive and its retire fence can engage.
     let _metric_guard = VoiceActorMetricGuard {
         actor: worker.live.guild_id,
         generation,
@@ -10166,10 +9733,6 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
     };
     let stop_watchdog = Arc::new(AtomicBool::new(false));
     let watchdog = {
-        // Weak, not a clone: the actor task owns the only strong ref. If a
-        // dispatch panics, the task unwinds past the stop code below, so the
-        // sibling must exit on the dead weak instead of alarming forever
-        // from the stale snapshot of a worker that no longer exists.
         let weak = Arc::downgrade(&stall);
         let stop = Arc::clone(&stop_watchdog);
         let stuck_after = limits.watchdog_stuck_after;
@@ -10187,10 +9750,6 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
             }
         })
     };
-    // Commands buffered while the worker loaded (initialization retry)
-    // apply first, in arrival order, under the same read-through and
-    // apply path as inbox commands; stale joins are refused by the usual
-    // ticket guards inside `apply_command`.
     for command in initial {
         let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         if let ActorCommand::Join { ticket, .. } = &command {
@@ -10212,8 +9771,6 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
             .await;
         }
         let accepted = apply_command(worker, command, now_ms, backpressure);
-        // An Ownership command stages its reply on the durable commit;
-        // drive it before the next command so replies stay ordered.
         worker.drive_staged_ownership(now_ms).await;
         metrics::global().voice_actor_inbox_turn();
         if accepted {
@@ -10221,12 +9778,6 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
         }
         dispatch_ready |= accepted;
     }
-    // Snapshot occupants never sent a transition (`publish_snapshot` only
-    // sends `Reconcile`): flush them join-only so a member already sitting
-    // in a bound event channel owns an open span. Collected before any
-    // await so no live-state lock crosses a store write; the helper caps
-    // the whole flush at one total budget and the 60s repair picks up any
-    // occupants skipped past it.
     let snapshot_occupants: Vec<(Snowflake, Snowflake)> = {
         let live = worker.live.read_state();
         live.members
@@ -10246,11 +9797,6 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
     loop {
         tokio::select! {
             biased;
-            // Fair scheduling: park the inbox once the consecutive-turn
-            // bound is reached so a ready dispatch, timer or maintenance
-            // branch runs instead. The count resets on any timer or
-            // maintenance turn, or on a no-op dispatch with none due; a
-            // progressing dispatch keeps the park (see below).
             command = inbox.recv(), if consecutive_inbox_turns < VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS => {
                 let Some(command) = command else { break };
                 backpressure.release_for(&command);
@@ -10258,14 +9804,9 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     .elapsed()
                     .as_millis()
                     .min(u128::from(u64::MAX)) as u64;
-                // Read-through on a stale creator view: a join for a channel
-                // id that is a voice_creators row is never refused for being
-                // unknown. Known creators and known rooms skip the store read.
                 if let ActorCommand::Join { ticket, .. } = &command {
                     worker.revalidate_creator(ticket.creator_id).await;
                 }
-                // Event-voice presence persists on the transition, before the
-                // room handling below; the store write is idempotent.
                 if let ActorCommand::EventVoicePresence {
                     member_id,
                     previous,
@@ -10282,8 +9823,6 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     .await;
                 }
                 let accepted = apply_command(worker, command, now_ms, backpressure);
-                // An Ownership command stages its reply on the durable commit;
-                // drive it before the next command so replies stay ordered.
                 worker.drive_staged_ownership(now_ms).await;
                 consecutive_inbox_turns = consecutive_inbox_turns.saturating_add(1);
                 metrics::global().voice_actor_inbox_turn();
@@ -10293,19 +9832,11 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 stall.snapshot(worker, last_progress);
                 dispatch_ready |= accepted;
             }
-            // Inbox first between writes, but no timer between a persisted
-            // create and its priority move. A backed-off/idle queue returns
-            // false, disarming this wake until a command or timer can retry.
             _ = std::future::ready(()), if dispatch_ready && (dispatch_budget > 0 || complete_join_pair) => {
                 let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 let pending_moves = worker.moves.len();
                 let dispatch_started = tokio::time::Instant::now();
                 let progressed = worker.dispatch_one(now_ms).await;
-                // Observe-only bound: the future runs to completion (dropping
-                // it would leak the creation record), but an over-budget turn
-                // means a constituent await has no cap — count it loudly.
-                // While the turn is still in flight, the watchdog sibling is
-                // the stuck signal: this counter only fires after a return.
                 if dispatch_started.elapsed() >= limits.dispatch_observe_after {
                     metrics::global().voice_dispatch_timeout();
                     warn!(
@@ -10322,10 +9853,6 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 complete_join_pair = worker.moves.len() > pending_moves;
                 dispatch_budget = dispatch_budget.saturating_sub(1);
                 metrics::global().voice_actor_dispatch_turn();
-                // A progressing dispatch keeps the inbox parked so the drain
-                // finishes (a create runs with its priority move); a no-op
-                // turn yields back to the inbox unless maintenance is already
-                // due, in which case it runs next.
                 if !progressed && !maintenance_ready {
                     consecutive_inbox_turns = 0;
                 }
@@ -10333,21 +9860,12 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
             _ = timer.tick() => {
                 let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 publish_voice_gauges(worker, generation, now_ms);
-                // The stuck-worker watchdog lives on the sibling task now, so
-                // it fires while a dispatch is hung: see `StallShared`. The
-                // tick arm keeps the fresh gauge publish plus recovery below.
                 let now = tokio::time::Instant::now();
-                // Halted-latch recovery: a CredentialRefused parks the worker
-                // silently. Re-probe credentials under a timeout; a healthy
-                // read clears the latch so the next join flows.
                 if worker.halted()
                     && now.saturating_duration_since(last_halt_probe) >= limits.halt_reprobe_interval
                 {
                     last_halt_probe = now;
                     let guild = worker.live.guild_id;
-                    // A Discord-401 halt needs a token fix and a restart: the
-                    // writer's auth latch never clears in-process, so a store
-                    // re-probe must not report recovery here.
                     if worker.halted_by_discord() || worker.http.is_unauthorized() {
                         debug!(
                             guild = guild.to_string(),
@@ -10390,36 +9908,22 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     .elapsed()
                     .as_millis()
                     .min(u128::from(u64::MAX)) as u64;
-                // Expire votes and react to roster changes before the queue
-                // drains, so a passed vote's enforcement is dispatchable now.
                 worker.kick_refresh(now_ms);
-                // V5: re-render template names whose facts changed (create,
-                // join/leave, owner handoff); the rename lane paces them.
                 worker.refresh_template_names(now_ms);
                 stall.snapshot(worker, last_progress);
                 dispatch_ready = worker.has_pending_dispatch();
                 maintenance_ready = true;
                 consecutive_inbox_turns = 0;
             }
-            // Never interpose maintenance SQL/notices between create and move.
             _ = std::future::ready(()), if maintenance_ready => {
                 maintenance_ready = false;
                 let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 worker.reload_creators(now_ms).await;
-                // Republish the merge stamp now, not next tick: until then
-                // the watchdog sibling would keep ageing the pre-merge stamp.
                 stall.snapshot(worker, last_progress);
                 worker.reload_name_settings(now_ms).await;
-                // A stored empty-grace change applies without a restart;
-                // revision-gated so steady-state ticks stay cheap.
                 worker.refresh_empty_grace();
                 worker.send_notices(now_ms).await;
                 worker.flush_kick_audit(now_ms).await;
-                // Event-voice presence repair (at most every 60s): re-open a
-                // lost join and close a lost leave against the live occupant
-                // snapshot. The snapshot is collected before any await so no
-                // live-state lock crosses a store write; guilds with no
-                // bound event channels cost one cheap bindings read.
                 if now_ms >= ev_repair_due_ms {
                     ev_repair_due_ms = now_ms.saturating_add(
                         crate::event_voice_channels::EVENT_VOICE_REPAIR_INTERVAL_MS,
@@ -10443,24 +9947,15 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 dispatch_budget = 8;
                 consecutive_inbox_turns = 0;
             }
-            // Yield after a bounded turn even when the next timer is not due.
-            // A persisted creator move is allowed to finish the current pair.
             _ = tokio::task::yield_now(), if dispatch_ready => {
-                // Budget refill only, not a fairness turn: the inbox stays
-                // parked so the refilled dispatch runs next instead of
-                // starving behind new churn.
                 dispatch_budget = 8;
             }
         }
     }
-    // Inbox closed: stop the sibling first so no watchdog publish outlives
-    // the actor (and its tests).
     stop_watchdog.store(true, Ordering::Relaxed);
     watchdog.abort();
     let _ = watchdog.await;
     worker.finish_pending_joins();
-    // Inbox closed: append what is left (one failed batch ends it) so a clean
-    // shutdown keeps the trail.
     while worker.flush_kick_audit(u64::MAX).await {}
 }
 
@@ -10484,10 +9979,6 @@ fn apply_command<S: RoomPersistence, H: RoomWrites>(
         ActorCommand::NameSettingsChanged(settings) => {
             worker.update_name_settings(settings);
             worker.name_settings_loaded = true;
-            // Creator rows refresh only via reload_name_settings. Clear the
-            // stamp so the next tick re-reads the same snapshot including
-            // creators, instead of pushing their refresh a full interval past
-            // an /import that changed a creator template.
             worker.name_settings_read_ms = None;
         }
         #[cfg(test)]
@@ -10508,20 +9999,13 @@ fn apply_command<S: RoomPersistence, H: RoomWrites>(
             created_at,
             received,
         } => {
-            // Received-vs-handled accounting (TOG stall follow-up): every
-            // creator-channel join the sink delivers bumps `received`, whether
-            // or not the worker accepts it. `handled` is the create/move
-            // success counters; received > handled for >2min means a stall.
             metrics::global().voice_join_received();
             worker.capture_room_peak(ticket);
             accepted_join =
                 worker.accept_join_received(ticket, &display, seed, created_at, received);
             worker.reconcile();
         }
-        ActorCommand::EventVoicePresence { .. } => {
-            // Recorded by the actor loop before apply (the store write is
-            // async); nothing left to do here.
-        }
+        ActorCommand::EventVoicePresence { .. } => {}
         ActorCommand::CreatorAdded(creator) => {
             worker.live.protect_creators([creator.channel_id]);
             let _ = worker.creator_misses.remove(&creator.channel_id);
@@ -10562,9 +10046,6 @@ fn apply_command<S: RoomPersistence, H: RoomWrites>(
         } => {
             let result = worker.apply_ownership_classified(actor_id, is_admin, command);
             let reply = OwnershipReply { text: reply, kind };
-            // An accepted handoff stages its reply on the commit: the actor
-            // loop drives it right after this dispatch. Anything else
-            // (refusal, halt, cold worker) answers immediately.
             match worker.pending_commit_wait.take() {
                 Some(waiter) => {
                     worker.staged_ownership_reply = Some(StagedOwnershipReply {
@@ -10663,8 +10144,6 @@ pub fn build_production_runtime(
     name_policy: AutomodPolicy,
     live_source: impl Fn() -> Option<two_bot_core::settings::LiveSettings> + Send + Sync + 'static,
 ) -> Result<VoiceResponder<PgRoomStore, RoomHttp, RoomHttp>, RoomHttpError> {
-    // Fatal settings name only the first refused key, in existing validation
-    // order, before the gateway's generic `voice HTTP setup failed` event.
     let protected = configured_protected_channels(|key| std::env::var(key).ok())
         .map_err(invalid_boot_setting)?;
     let generator = configured_generator_channel(|key| std::env::var(key).ok())
@@ -10690,11 +10169,6 @@ pub fn build_production_runtime(
             .with_protected_channels(protected)
             .with_creator_channels(generator.into_iter().collect())
             .with_empty_grace(empty_grace)
-            // Resolve at the install site (not a `let` above): the
-            // acceptance wiring pin greps for this exact loader call, so
-            // extracting it would let a dropped temporary pass the pin.
-            // Unusable values fail closed per knob with an `invalid_value`
-            // warning; they never refuse the runtime.
             .with_admission_config(configured_admission(|key| std::env::var(key).ok()))
             .with_synthetic_humans(synthetic_humans)
             .with_name_policy(name_policy)
@@ -10917,9 +10391,6 @@ fn snapshot_from_cache(cache: &DefaultInMemoryCache, guild_id: Snowflake) -> Opt
             })
         })
         .collect();
-    // Guild-scoped member roles for VK-01 target-authority checks. Only voice
-    // members are needed (a vote target must be an occupant); a member the
-    // cache has not populated yet stays absent and fails closed.
     let mut member_roles = HashMap::new();
     for member in &members {
         let user_id = Id::new(member.member_id);
@@ -11129,8 +10600,6 @@ fn resolve_room_name(
     resolve_create_name(ROOM_NAME_TEMPLATE, &username, 0, 0, policy, context)
 }
 
-// --- `/create` + `/setup` decisions (pure, no Discord) -------------------------
-
 /// `/create` input: the admin-supplied name for a new creator channel.
 pub struct CreateChannelRequest {
     pub guild_id: Snowflake,
@@ -11264,13 +10733,6 @@ pub fn decide_text_channels_with_resets(
     }
     TextChannelsPlan::Update(creator)
 }
-
-// --- V8 per-creator settings decisions (pure, no Discord) ------------------------
-//
-// Each command edits one creator row through `add_creator` (single-field
-// write) with the same bounds the V11 import validates: limits 0-99,
-// first numbers >= 1, permission sources creator/category/channel. The
-// stored row only governs rooms created afterwards; open rooms keep theirs.
 
 /// `/position` input after parsing. Unset options keep the stored value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11500,8 +10962,6 @@ where
     let Some(bot) = live.bot.as_ref() else {
         return Some(not_ready());
     };
-    // Missing effective permissions fail closed: without them the View check
-    // cannot run, so refuse rather than storing an unvalidated source.
     let actor_permissions = match source {
         None => None,
         Some(source) => effective_permissions(
@@ -11887,8 +11347,6 @@ fn setup_row_pages(summary: &SetupSummary) -> Vec<(usize, usize)> {
         return Vec::new();
     }
     let (prefix, suffix) = setup_page_lines(summary, &rows);
-    // Each line plus its joining newline; the one extra newline this counts
-    // keeps every estimate conservative, never over the bound.
     let fixed: usize = prefix
         .iter()
         .chain(suffix.iter())
@@ -12012,13 +11470,6 @@ pub fn voice_command_set(gates: &VoiceGates) -> Vec<CommandDefinition> {
     }
 }
 
-// --- V11 `/export` + `/import` decisions (pure, no Discord) ---------------------
-//
-// `/export` snapshots the store and encodes it; `/import` previews an upload
-// against a trusted inventory and only writes on Confirm. Parsing, skipping,
-// revalidation, diffing and hashing stay testable here; the S4 handlers below
-// supply the store snapshot, the attachment bytes and the pending preview.
-
 /// Preview lines in one `/import` message body. The diff renderer also caps
 /// the whole body at its Discord limit; this bounds the line count.
 pub const MAX_IMPORT_PREVIEW_LINES: usize = 20;
@@ -12112,10 +11563,6 @@ pub fn plan_import_preview(
             message: format!("Could not import that file: {error} Nothing was changed."),
         };
     }
-    // Diff the full upload, not the pruned remainder: `diff_configuration`
-    // re-skips unknown channels itself, so diffing `remaining` would always
-    // report an empty skipped list and an unknown-channels-only file would
-    // read as `No changes`. The pruned `remaining` stays the candidate.
     let diff = diff_configuration(current, &incoming, inventory);
     plan_reviewable_import(current, remaining, &diff)
 }
@@ -12192,8 +11639,6 @@ pub fn plan_import_confirm(
             ),
         };
     }
-    // Retain facts about channels newly skipped by this inventory. The
-    // remembered candidate is already pruned by the original preview.
     let diff = diff_configuration(current, candidate, inventory);
     plan_reviewable_import(current, remaining, &diff)
 }
@@ -12405,13 +11850,6 @@ async fn command_gate_classified<S: RoomPersistence + Send + 'static>(
         Err(_) => None,
     }
 }
-
-// --- `/create` + `/setup` interaction handlers (S4) ---------------------------
-//
-// Pure parse and auth stay testable without Discord; execution runs one
-// guarded REST/SQL round-trip per command and answers with a single
-// ephemeral response. Reply transport errors are the caller's to log: the
-// handler attempts the response exactly once.
 
 /// A voice slash command carried by an interaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12679,9 +12117,6 @@ fn setup_shape_refusal(command: &str, options: &[CommandDataOption]) -> Option<&
     for option in options {
         let Some(&(name, kind)) = fields.iter().find(|field| option.name.as_str() == field.0)
         else {
-            // `/textchannels` carries clearing flags: an unrecognised boolean
-            // may be a mistyped reset or toggle, so refuse instead of saving
-            // without it. Other unknown names stay ignored.
             if command == "textchannels" && matches!(option.value, CommandOptionValue::Boolean(_)) {
                 return Some(UNRECOGNISED_OPTION);
             }
@@ -12736,8 +12171,6 @@ fn parse_voice_command_with_registry(
     interaction: &Interaction,
     identities: &two_bot_discord::command_identity::CommandIdentities,
 ) -> Option<VoiceCommand> {
-    // Ballot buttons bypass the slash parser: the custom ID carries the vote.
-    // Unknown custom IDs stay silent here so the shared router keeps them.
     if interaction.kind == InteractionType::MessageComponent {
         let InteractionData::MessageComponent(component) = interaction.data.as_ref()? else {
             return None;
@@ -12958,9 +12391,6 @@ fn parse_voice_command_with_registry(
         "private" => Some(VoiceCommand::Private),
         "public" => Some(VoiceCommand::Public),
         "transfer" => {
-            // The `member` option is required at registration, so Discord
-            // always sends it; zero means a malformed payload and refuses
-            // with "choose a member" in the handler, never silence.
             let target_id = command
                 .options
                 .iter()
@@ -12990,11 +12420,6 @@ fn parse_voice_command_with_registry(
                 }
             }),
         }),
-        // The published shape may be ours (`member`, reason optional) or the
-        // moderation one (`target`, reason required): runtime dispatch, not
-        // the published shape, decides vote-kick versus moderation kick, so
-        // accept both. An unparsable shape stays silent here so the shared
-        // router keeps the interaction.
         "kick" => parse_kick_target(&command.options).map(|target| {
             if kick_reason_malformed(&command.options) {
                 VoiceCommand::KickReasonInvalid { target }
@@ -13101,8 +12526,6 @@ fn split_www_prefix(text: &str) -> String {
             .next_back()
             .is_none_or(|ch| !ch.is_alphanumeric());
         out.push_str(head);
-        // `tail` starts with four ASCII bytes (`www.` in any case), so these
-        // byte indices are always character boundaries.
         out.push_str(&tail[..3]);
         if boundary {
             out.push('\u{200b}');
@@ -13143,7 +12566,6 @@ fn split_bare_domain_dots(text: &str) -> String {
     let mut rest = text;
     while let Some(dot) = rest.find('.') {
         let (head, tail) = rest.split_at(dot);
-        // `tail[0]` is the ASCII dot, so `tail[1..]` starts on a boundary.
         let after_dot = &tail[1..];
         let mut matched = 0usize;
         if head
@@ -13158,7 +12580,6 @@ fn split_bare_domain_dots(text: &str) -> String {
                 if !prefix.eq_ignore_ascii_case(tld) {
                     continue;
                 }
-                // The match is ASCII, so this index is a character boundary.
                 let boundary = after_dot[tld.len()..]
                     .chars()
                     .next()
@@ -13455,8 +12876,6 @@ impl VoiceCommand {
             Self::Logging(_) | Self::LoggingShapeInvalid { .. } => "logging",
             Self::Export => "export",
             Self::Import { .. } => "import",
-            // Ballots share the `kick` restriction surface: one role gate
-            // covers starting votes and casting them.
             Self::Kick { .. } | Self::KickReasonInvalid { .. } | Self::Ballot { .. } => "kick",
             Self::Limit(_) => "limit",
             Self::Unlimit => "unlimit",
@@ -13650,9 +13069,6 @@ fn ballot_response(
         kind,
         data: Some(InteractionResponseData {
             content: Some(content.to_owned()),
-            // Ballots never carry embeds: suppress link previews so a reason
-            // URL that survived sanitizing still raises no embed. Sanitizing
-            // already splits `://`, so this is the second fence (gate VK-04).
             flags: Some(MessageFlags::SUPPRESS_EMBEDS),
             allowed_mentions: Some(AllowedMentions {
                 parse: Vec::new(),
@@ -13901,9 +13317,6 @@ async fn execute_create<S: RoomPersistence, H: RoomWrites>(
             let compensation = http.delete(channel_id, always).await;
             let removed = compensation.is_ok();
             if !removed {
-                // Untracked orphan: reconcile will not delete it, so count it
-                // here with no channel ID. The ephemeral reply above names the
-                // channel for manual cleanup.
                 metrics::global().voice_orphan();
                 warn!(
                     voice_event = "voice_creator_orphan",
@@ -13965,8 +13378,6 @@ fn access_row_units(command: &str, roles: &[Snowflake], capacity: usize) -> Vec<
     if roles.is_empty() || text_len(&whole) <= capacity {
         return vec![whole];
     }
-    // Worst-case segment label over every segment (a segment holds at least
-    // one role, so the segment count never exceeds the role count).
     let wide = "9".repeat(roles.len().to_string().len().max(1));
     let safe = two_bot_core::message_safety::neutralize_mentions(command);
     let label = |index: usize, total: usize| format!("- /{safe} (part {index} of {total}): ");
@@ -14012,8 +13423,6 @@ fn access_page_capacity(controls: &AccessControls) -> usize {
         .sum::<usize>()
         + text_len("Restricted commands:")
         + 1;
-    // Check the complete legacy reply before reserving navigation: chrome
-    // that will never be shown must not split a fitting restriction row.
     let whole_rows: usize = controls
         .command_roles
         .iter()
@@ -14175,8 +13584,6 @@ async fn execute_access<S: RoomPersistence>(
     action: AccessAction,
     on_saved: impl FnOnce(AccessControls),
 ) -> String {
-    // Malformed shapes refuse before any store touch: no read cost,
-    // no save, no actor/config/audit mutation.
     if matches!(&action, AccessAction::Invalid) {
         return access_invalid_refusal();
     }
@@ -14207,7 +13614,6 @@ async fn execute_access<S: RoomPersistence>(
             }
             return access_show_page(&controls, number);
         }
-        // Refused before the store read above; kept for exhaustiveness.
         AccessAction::Invalid => return access_invalid_refusal(),
         AccessAction::Creation(enabled) => {
             controls.room_creation_enabled = enabled;
@@ -14218,10 +13624,6 @@ async fn execute_access<S: RoomPersistence>(
             access_required_role_ack(role)
         }
         AccessAction::Restrict { command, roles } => {
-            // `/myroom` is a real voice command but carries no per-command
-            // role policy: refuse truthfully without a write so a rollback
-            // image never meets a saved key it cannot decode. The guild-wide
-            // `required_role` gate still applies to it.
             if command == "myroom" {
                 return format!(
                     "/{command} cannot be restricted with /access, so nothing was changed."
@@ -14416,8 +13818,6 @@ where
     H: RoomWrites + Send + 'static,
     F: Future<Output = ()> + Send,
 {
-    // Keep the command state machine shared across initial-response capture and
-    // deferred completion; only this small adapter depends on the callback type.
     let reply: VoiceReply<'_> = Box::new(move |response| Box::pin(reply(response)));
     handle_voice_interaction_shared(runtime, interaction, invite_code, inventory, names, reply)
         .await
@@ -14457,15 +13857,10 @@ where
     let Some(command) = runtime.parse_voice_command(interaction) else {
         return false;
     };
-    // Ambiguous setup options refuse before guild authority, role gates and
-    // every read or effect: the parser already proved the shape unusable.
     if let VoiceCommand::SetupShapeInvalid { command, field } = &command {
         reply(ephemeral_response(&setup_shape_correction(command, field))).await;
         return true;
     }
-    // Ambiguous `/logging` and `/kick` options refuse the same way, so a
-    // duplicate or wrong-typed option never saves a setting or posts a
-    // ballot that silently dropped the stated reason.
     if let VoiceCommand::LoggingShapeInvalid { field } = &command {
         reply(ephemeral_response(&logging_shape_correction(field))).await;
         return true;
@@ -14478,17 +13873,11 @@ where
         .await;
         return true;
     }
-    // Cold guild-role facts are not a permanent denial: a command that
-    // needs that authority gets the retryable warming-up reply and fails
-    // closed before any gate read or protected effect. Missing-member
-    // interactions keep their existing handling.
     let authority = runtime.guild_authority(interaction);
     if matches!(authority, GuildAuthority::WarmingUp) && requires_guild_authority(&command) {
         reply(ephemeral_response(WARMING_UP_REPLY)).await;
         return true;
     }
-    // Guild-level role gate first. Settings that cannot be read fail closed for
-    // members: only an admin proceeds without them.
     let member = access_member(interaction, runtime.guild_permissions(interaction));
     let (gate_store, _) = runtime.make_pair();
     if let Some((denial, kind)) =
@@ -14595,7 +13984,6 @@ where
                 .await;
                 return true;
             }
-            // Same lock as `/access`: admin-only and rare, so one lock is enough.
             let _serialized = runtime.access_lock.lock().await;
             if matches!(
                 action,
@@ -14627,14 +14015,7 @@ where
                 .await;
                 return true;
             };
-            // Resolve the room first. The sink only reaches this arm for
-            // claimed votes (it returns before deferring otherwise, leaving
-            // the router to answer), so a refusal here is exactly once.
-            // `kick_start` revalidates atomically, so a join in between
-            // cannot corrupt the ledger.
             let lookup = runtime.kick_room_of(guild_id, target).await;
-            // A known worker that never answered is a transient failure; a
-            // failed lookup must not claim the target has no tracked room.
             if lookup.is_none() && runtime.has_actor(guild_id) {
                 reply(kick_text_response(
                     WORKER_LOST_REPLY,
@@ -14727,7 +14108,6 @@ where
                 guild_id,
                 creators,
                 tracked_rooms: status.as_ref().map_or(0, |status| status.tracked_rooms),
-                // Current health findings first: they are live, failures are history.
                 failures: status.as_ref().map_or_else(Vec::new, |status| {
                     status
                         .health
@@ -14795,7 +14175,6 @@ where
                     request,
                     resets,
                 } => (channel_id, request, resets),
-                // Cannot happen: the arm only matches the two variants above.
                 _ => return false,
             };
             let permissions = runtime.guild_permissions(interaction);
@@ -14809,9 +14188,6 @@ where
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
                 Err(error) => format!("Could not read the creator channel ({error}). Try again."),
-                // Channel alone reads back the saved settings; nothing is saved.
-                // A reset control always takes the update path, even when every
-                // replacement field is omitted.
                 Ok(Some(creator))
                     if request.enabled.is_none()
                         && request.name.is_none()
@@ -14855,7 +14231,6 @@ where
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
                 Err(error) => format!("Could not read the creator channel ({error}). Try again."),
-                // Channel alone reads back the saved settings; nothing is saved.
                 Ok(Some(creator))
                     if request.position.is_none() && request.first_number.is_none() =>
                 {
@@ -14893,7 +14268,6 @@ where
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
                 Err(error) => format!("Could not read the creator channel ({error}). Try again."),
-                // Channel alone reads back the saved settings; nothing is saved.
                 Ok(Some(creator)) if request.enabled.is_none() => group_summary(&creator),
                 Ok(creator) => match decide_group(creator, &request) {
                     GroupPlan::Refuse { message } => message,
@@ -15023,9 +14397,6 @@ where
             true
         }
         VoiceCommand::SetupShapeInvalid { command, field } => {
-            // Unreachable through the shared handler (answered above before
-            // any read), but a second dispatch path must still refuse here,
-            // never run.
             reply(ephemeral_response(&setup_shape_correction(command, field))).await;
             true
         }
@@ -15055,8 +14426,6 @@ where
                 )
                 .await
                 .unwrap_or_else(|| {
-                    // A known worker that never answered is a transient
-                    // failure, not a cold cache.
                     if runtime.has_actor(guild_id) {
                         (
                             WORKER_LOST_REPLY.to_owned(),
@@ -15082,8 +14451,6 @@ where
                 .await;
                 return true;
             };
-            // Zero is a malformed payload, not a member (parse default): fail
-            // closed before touching the worker.
             if target_id == 0 {
                 reply(limit::limit_response(
                     "Choose a member in the room to transfer to.".to_owned(),
@@ -15101,8 +14468,6 @@ where
                 )
                 .await
                 .unwrap_or_else(|| {
-                    // A known worker that never answered is a transient
-                    // failure, not a cold cache.
                     if runtime.has_actor(guild_id) {
                         (
                             WORKER_LOST_REPLY.to_owned(),
@@ -15177,8 +14542,6 @@ where
                 )
                 .await
                 .unwrap_or_else(|| {
-                    // A known worker that never answered is a transient
-                    // failure, not a cold cache.
                     let text = if runtime.has_actor(guild_id) {
                         WORKER_LOST_REPLY.to_owned()
                     } else {
@@ -15452,8 +14815,6 @@ where
         reply(denial).await;
         return true;
     }
-    // Cancel needs no inventory: dropping a pending preview must work even
-    // when the guild cache is briefly unavailable.
     if !confirm {
         runtime.cancel_pending_import(guild_id, member_id, &hash);
         reply(ephemeral_response("Import cancelled. Nothing was changed.")).await;
@@ -15473,15 +14834,10 @@ where
         .await;
         return true;
     };
-    // Same lock as `/access`: import writes the access controls
-    // `/access` read-modify-writes, and the store's advisory lock only
-    // serializes imports. Held from the re-read through the apply.
     let _serialized = runtime.access_lock.lock().await;
     let current = match store.config_snapshot(guild_id).await {
         Ok(config) => config,
         Err(_) => {
-            // A transient store blip must not force a re-upload: keep the
-            // preview so Confirm can be retried.
             runtime.remember_pending_import(guild_id, member_id, &hash, candidate);
             reply(ephemeral_response(
                 "Could not read the current configuration. Nothing was changed; try confirming again.",
@@ -15525,11 +14881,6 @@ where
                     reply(ephemeral_response(&message)).await;
                 }
                 Err(StoreError::Conflict) => {
-                    // Compare-and-swap lost under the lock: the guild changed
-                    // between the Confirm re-read and the locked write. The
-                    // preview hash already bound (`current`, `candidate`); that
-                    // binding stays, and the admin gets a fresh preview of the
-                    // new state instead of a silent overwrite.
                     match store.config_snapshot(guild_id).await {
                         Ok(fresh) => {
                             match plan_import_confirm(&fresh, &candidate, inventory, &hash) {
@@ -15732,8 +15083,6 @@ impl InteractionReplies for RoomHttp {
         let content = data
             .and_then(|data| data.content.as_deref())
             .unwrap_or_default();
-        // Discord limits message content to 2000 characters, including setup
-        // listings. Keep the transport valid even in a large guild.
         let content: String = content.chars().take(2000).collect();
         let attachments: &[Attachment] = data
             .and_then(|data| data.attachments.as_deref())
@@ -15899,9 +15248,6 @@ where
         inventory: Option<GuildInventory>,
         names: NameDirectory,
     ) {
-        // `/kick` is answered by the shared router alone (moderation first,
-        // then `kick_vote` for the occupants it refused). Acknowledging here
-        // would race it and could answer twice.
         if matches!(
             runtime.parse_voice_command(interaction),
             Some(VoiceCommand::Kick { .. } | VoiceCommand::KickReasonInvalid { .. })
@@ -15976,8 +15322,6 @@ where
             }
             return;
         }
-        // Retain the registry-resolved name through the deferred completion.
-        // The HTTP completion router has no registry of its own.
         let identities = match runtime.command_identities.read() {
             Ok(identities) => identities.clone(),
             Err(_) => return,
@@ -16051,8 +15395,6 @@ where
                 "voice vote response failed; not retried");
         }
         if public_ballot {
-            // Even an ambiguous callback may have posted the ballot. This GET
-            // cannot create a duplicate and tokens never enter worker state.
             match replies.original_message(interaction).await {
                 Ok(Some(message)) => {
                     runtime.kick_message(guild, interaction.id.get(), message);
@@ -16149,7 +15491,6 @@ where
         }
         if let Event::InteractionCreate(created) = event {
             let command = self.runtime.parse_voice_command(&created.0);
-            // The shared router answers `/kick`; see `kick_vote`.
             if matches!(
                 command,
                 Some(VoiceCommand::Kick { .. } | VoiceCommand::KickReasonInvalid { .. })
@@ -16169,9 +15510,6 @@ where
             };
             let interaction = created.0.clone();
             if matches!(command, Some(VoiceCommand::MyRoom)) {
-                // A member outside voice may be absent from the last voice
-                // snapshot. Record this Discord member before handing off to
-                // the responder, so later member updates can supersede it.
                 let actor = interaction_guild(&interaction)
                     .and_then(|guild| self.runtime.live_actor(guild));
                 if let (Some(actor), Some(member)) = (actor, interaction.member.as_ref()) {
@@ -16191,10 +15529,6 @@ where
                 }
             }
             let vanity_code = vanity_code_from_cache(cache, &interaction);
-            // The stored override resolves only for `/invite` (the sole
-            // renderer of `invite_code`): other interactions keep the plain
-            // vanity code, so an invalid row warns on invites, not on every
-            // voice interaction.
             let invite_code = if matches!(command, Some(VoiceCommand::Invite)) {
                 let snapshot = (self.runtime.live_source)();
                 stored_invite_code_with(
@@ -16214,7 +15548,6 @@ where
             let runtime = Arc::clone(&self.runtime);
             let replies = Arc::clone(&self.replies);
             tokio::spawn(async move {
-                // Hold admission until the responder finishes or is cancelled.
                 let _permit = permit;
                 Self::respond_named(
                     &runtime,

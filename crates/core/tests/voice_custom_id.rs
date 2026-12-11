@@ -66,7 +66,6 @@ proptest! {
 
 #[test]
 fn rejects_garbage_overlong_and_non_numeric() {
-    // Garbage: wrong prefix, unknown verbs, missing or extra segments.
     for id in [
         "",
         "two:voice:",
@@ -86,11 +85,9 @@ fn rejects_garbage_overlong_and_non_numeric() {
     ] {
         assert_eq!(parse_voice_custom_id(id), None, "{id}");
     }
-    // Overlong: a valid shape padded past the 100-char limit.
     let long = format!("two:voice:name-custom:{}", "1".repeat(90));
     assert!(long.len() > MAX_VOICE_CUSTOM_ID_CHARS);
     assert_eq!(parse_voice_custom_id(&long), None);
-    // Non-numeric: signs, whitespace, hex, floats and overflow.
     for id in [
         "two:voice:join-approve:+10:1",
         "two:voice:join-approve: 10:1",
@@ -103,7 +100,6 @@ fn rejects_garbage_overlong_and_non_numeric() {
     ] {
         assert_eq!(parse_voice_custom_id(id), None, "{id}");
     }
-    // Zero ids: no voice id is ever zero.
     for id in [
         "two:voice:join-approve:0:1",
         "two:voice:join-approve:10:0",
@@ -125,15 +121,12 @@ fn no_collision_with_lfg_or_self_role_namespaces() {
         );
         assert_eq!(parse_voice_custom_id(id), None);
     }
-    // The voice prefix does not match the other namespaces either.
     assert!(!"two:voice:kick-yes:1".starts_with("two:lfg:"));
     assert!(!"two:voice:kick-yes:1".starts_with("two:self-role:"));
 }
 
 #[test]
 fn hostile_name_ids_refuse_without_panic() {
-    // Forged verbs, prefixes and lookalike separators: casing, whitespace,
-    // underscores and foreign namespaces never decode.
     for id in [
         "two:voice:Name-Custom:500",
         "two:voice:NAME-CUSTOM:500",
@@ -156,7 +149,6 @@ fn hostile_name_ids_refuse_without_panic() {
     ] {
         assert_eq!(parse_voice_custom_id(id), None, "{id:?}");
     }
-    // Truncated shapes: missing verbs, missing rooms and cut-off tails.
     for id in [
         "two:voice:name-",
         "two:voice:name",
@@ -173,8 +165,6 @@ fn hostile_name_ids_refuse_without_panic() {
     ] {
         assert_eq!(parse_voice_custom_id(id), None, "{id:?}");
     }
-    // Separator confusion: extra segments, doubled colons and non-colon
-    // separators never decode to a name action.
     for id in [
         "two:voice:name-custom:500:600",
         "two:voice:name-restore:500:600",
@@ -196,7 +186,6 @@ fn hostile_name_ids_refuse_without_panic() {
     ] {
         assert_eq!(parse_voice_custom_id(id), None, "{id:?}");
     }
-    // Non-numeric rooms: signs, whitespace, hex, floats, overflow and zero.
     for id in [
         "two:voice:name-custom:0",
         "two:voice:name-restore:00",
@@ -216,7 +205,6 @@ fn hostile_name_ids_refuse_without_panic() {
     ] {
         assert_eq!(parse_voice_custom_id(id), None, "{id:?}");
     }
-    // Control bytes, NUL and non-ASCII rooms never decode and never panic.
     for id in [
         "two:voice:name-custom:\u{0}",
         "two:voice:name-custom:500\u{0}",
@@ -232,7 +220,6 @@ fn hostile_name_ids_refuse_without_panic() {
     ] {
         assert_eq!(parse_voice_custom_id(id), None, "{id:?}");
     }
-    // Overlong hostile runs stay rejections, never hangs.
     let padded = format!("two:voice:name-custom:{}", "1".repeat(90));
     assert!(padded.len() > MAX_VOICE_CUSTOM_ID_CHARS);
     assert_eq!(parse_voice_custom_id(&padded), None);
@@ -244,7 +231,6 @@ fn hostile_name_ids_refuse_without_panic() {
         parse_voice_custom_id(&format!("two:voice:name-modal:{}", "\u{1f600}".repeat(64))),
         None
     );
-    // Determinism: hostile inputs parse the same way twice.
     for id in [
         "two:voice:name-custom:500:600",
         "two:voice:Name-Custom:500",

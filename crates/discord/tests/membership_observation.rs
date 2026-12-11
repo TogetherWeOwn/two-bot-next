@@ -17,7 +17,6 @@ use two_bot_core::send_admission::{
 use two_bot_discord::executor::{self_roles::SelfRoleRestError, HyperTransport};
 use two_bot_discord::ActionExecutor;
 
-// Source: two-bot@bffccf3 test/unit.membership-rest-observation.test.ts:55.
 #[tokio::test]
 async fn failed_roster_page_has_no_evidence_and_ordinary_get_is_data_only() {
     let mock = MockRest::start(
@@ -99,13 +98,6 @@ impl SendAdmission for SingleFlightLane {
             let held = Arc::clone(&self.held);
             let released = Arc::clone(&self.released);
             Box::pin(async move {
-                // Real admission pays latency (a DB round trip) before
-                // granting. An instant grant lets nested wire timers tie and
-                // hides a missing outer margin: the outer abort would win the
-                // tie and orphan the permit, but the test would still pass.
-                // This pause pins the ordering — only a header timer that
-                // lives inside the permit scope (where a GET releases the
-                // lane) keeps the retries `Blocked`-free.
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 Ok(AdmissionPermit::new(Box::new(SingleFlightRelease {
                     held,
@@ -150,7 +142,6 @@ async fn transport_truncated_body_releases_lane() {
         );
         let _ = stream.write_all(head.as_bytes()).await;
         let _ = stream.write_all(body).await;
-        // Drop the socket with a byte missing: the body read errors.
     });
     let lane = Arc::new(SingleFlightLane {
         key: TokenKey::for_bot_token("fixture-token").unwrap(),
@@ -234,7 +225,6 @@ async fn transport_post_truncated_body_keeps_lane_held() {
         );
         let _ = stream.write_all(head.as_bytes()).await;
         let _ = stream.write_all(body).await;
-        // Drop the socket with a byte missing: the body read errors.
     });
     let lane = Arc::new(SingleFlightLane {
         key: TokenKey::for_bot_token("fixture-token").unwrap(),

@@ -34,8 +34,6 @@ use two_bot_cutover::settings::SettingsStore;
 use two_bot_store::PgFunnelStore;
 use two_bot_testsupport::TestDatabase;
 
-// --- shared fixture -------------------------------------------------------
-
 fn bootstrap_url(test: &str) -> Option<String> {
     match std::env::var("TWO_TEST_DATABASE_URL") {
         Ok(url) => Some(url),
@@ -56,12 +54,6 @@ async fn fixture(bootstrap: &str) -> TestDatabase {
         .await
         .unwrap()
 }
-
-// --- retention ------------------------------------------------------------
-
-// --- burst ----------------------------------------------------------------
-
-// --- settings -------------------------------------------------------------
 
 const SGUILD: &str = "100000000000000001";
 const SKEY: &str = "TWO_RAID_JOIN_THRESHOLD";
@@ -93,8 +85,6 @@ async fn scoped_get_reads_only_the_target_guild() {
     assert_eq!(missing, None, "an unset key reads back absent");
     db.close().await.unwrap();
 }
-
-// --- funnel ---------------------------------------------------------------
 
 const FGUILD: u64 = 111;
 const FMEMBER: u64 = 222;

@@ -59,7 +59,6 @@ impl XpSource {
 /// `totalXpForLevel(0) == 0`; panics on negative input like the legacy throw.
 #[must_use]
 pub fn total_xp_for_level(level: u64) -> u64 {
-    // floor((5/6) * L * (2L² + 27L + 91)) — integer arithmetic, no float drift.
     (5 * level * (2 * level * level + 27 * level + 91)) / 6
 }
 
@@ -805,18 +804,14 @@ mod tests {
 
     #[test]
     fn award_honours_cooldown_and_ceiling() {
-        // First award ever (no prior timestamp) grants.
         let first = adjudicate_award(0, MESSAGE_XP, None, MAX_STORED_XP);
         assert_eq!(first.awarded, MESSAGE_XP);
         assert!(!first.leveled_up);
-        // 59s later the same source is still cooling down.
         let cooled = adjudicate_award(first.total_xp, MESSAGE_XP, Some(59), MAX_STORED_XP);
         assert_eq!(cooled.awarded, 0);
         assert_eq!(cooled.total_xp, first.total_xp);
-        // At exactly 60s it fires again (legacy `<=` boundary).
         let fired = adjudicate_award(first.total_xp, MESSAGE_XP, Some(60), MAX_STORED_XP);
         assert_eq!(fired.awarded, MESSAGE_XP);
-        // No headroom: ceiling rejection awards nothing.
         let capped = adjudicate_award(MAX_STORED_XP, MESSAGE_XP, Some(3600), 0);
         assert_eq!(capped.awarded, 0);
         assert!(!capped.leveled_up);
@@ -824,7 +819,6 @@ mod tests {
 
     #[test]
     fn level_up_detected_on_threshold_cross() {
-        // 99 XP + 15 → 114 crosses the L1 floor at 100.
         let award = adjudicate_award(99, MESSAGE_XP, Some(3600), MAX_STORED_XP);
         assert_eq!(
             (award.total_xp, award.level, award.previous_level),
@@ -977,7 +971,6 @@ mod tests {
             }]),
             Err(RewardConfigError::InvalidRoleId("not-an-id".to_owned()))
         );
-        // Last row per level wins, ascending by level (legacy Map.set).
         let normalized = normalize_role_rewards(&[
             LevelRoleReward {
                 level: 10,
@@ -1035,7 +1028,6 @@ mod tests {
         assert!(error
             .to_string()
             .starts_with("level role revoke cap exceeded"));
-        // Suppressed role writes never refuse, even over the cap.
         assert!(plan_reward_roles(level, &ladder, &[], false, true)
             .unwrap()
             .grant
@@ -1054,7 +1046,6 @@ mod tests {
                 role_id: "400000000000000010".to_owned(),
             },
         ];
-        // Level 10 holding nothing: grants both rungs.
         let plan = plan_reward_roles(10, &rewards, &[], true, false).expect("under cap");
         assert_eq!(
             plan.grant,
@@ -1066,11 +1057,8 @@ mod tests {
         assert!(plan.revoke.is_empty());
         assert_eq!(plan.grant_reason, "TWO leveling: reached level 10");
         assert!(plan.revoke_reason.is_none());
-        // Re-planning after applying is empty (idempotent grants).
         let replan = plan_reward_roles(10, &rewards, &plan.grant, true, false).expect("under cap");
         assert!(replan.grant.is_empty() && replan.revoke.is_empty());
-        // Level 5 holding the level-10 role: keeps 5, revokes 10, grants
-        // nothing; non-ladder roles are never touched.
         let plan = plan_reward_roles(
             5,
             &rewards,
@@ -1089,7 +1077,6 @@ mod tests {
             plan.revoke_reason.as_deref(),
             Some("TWO leveling: below level thresholds at level 5")
         );
-        // Session mode: no writes at all.
         let plan = plan_reward_roles(10, &rewards, &[], false, true).expect("suppressed");
         assert!(plan.grant.is_empty() && plan.revoke.is_empty());
     }

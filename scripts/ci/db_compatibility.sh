@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Runs only in the check.yml container job with its unpublished Postgres service.
 set -euo pipefail
 export LC_ALL=C
 [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_EVENT_NAME:-} == pull_request ]]
@@ -31,11 +30,9 @@ printf 'Candidate merge %s, PR head %s, candidate base %s, event base %s, merge 
 [[ $(git -C "$prior_tree" rev-parse HEAD) == "$prior_sha" ]]
 
 adapter_source() {
-  # A base that already has the lane must supply its own adapters.
   if [[ -f $1/scripts/ci/db_compatibility.sh ]]; then printf '%s\n' "$1"; else printf '%s\n' "$candidate_tree"; fi
 }
 
-# Exercise the future merge-base route even on the bootstrap PR.
 probe=$scratch/adapter-selection
 mkdir -p "$probe/scripts/ci"
 touch "$probe/scripts/ci/db_compatibility.sh"
@@ -101,7 +98,6 @@ with_db TWO_DATABASE_URL compat_migrate "$source_db" "$prior/examples/db_compati
 "$prior/two-bot" db roles plan | admin "$source_db"
 with_db TWO_DATABASE_URL compat_audit "$source_db" "$prior/two-bot" db roles verify
 
-# Clone the migrated database before adding source archive rows.
 admin postgres -c "CREATE DATABASE $target_db TEMPLATE $source_db"
 admin postgres -c "GRANT CONNECT, CREATE ON DATABASE $target_db TO two_bot_migrator"
 with_db TWO_DATABASE_URL compat_migrate "$target_db" "$head/examples/db_compatibility_schema" target
@@ -165,8 +161,6 @@ set_additions() {
     echo 'Role matrix must preserve prior rows and add only new objects' >&2
     return 1
   }
-  # The verifier follows a table's owned sequences implicitly. An added table
-  # must not bring a pre-existing sequence into its new privilege expectations.
   for database in "$source_db" "$target_db"; do
     sql compat_audit "$database" -c "SELECT json_build_array(n.nspname, s.relname, d.refobjid::regclass::text, d.refobjsubid)
       FROM pg_class s JOIN pg_namespace n ON n.oid = s.relnamespace
@@ -189,8 +183,6 @@ verify_prior() {
     [[ $rc == 0 ]] && grep -Fxq 'DATABASE ROLES VERIFIED (groups only; login bindings require operator audit)' "$scratch/strict.log"
     return
   fi
-  # Keep every prior catalog check. Only extend its expected objects; a
-  # connection/inspection error never counts as expected additive drift.
   if [[ $rc == 0 ]]; then
     grep -Fxq 'DATABASE ROLES VERIFIED (groups only; login bindings require operator audit)' "$scratch/strict.log" || return 1
   else
@@ -247,7 +239,6 @@ if verify_prior >"$scratch/revoked.log" 2>&1; then
   exit 1
 fi
 cat "$scratch/revoked.log"
-# Only the expanded verifier prints the finding without the "drift: " prefix.
 grep -Fx 'missing table privilege: two_bot_runtime/public.scheduled_messages/UPDATE' "$scratch/revoked.log"
 {
   printf '### Database rollback compatibility\n\n'

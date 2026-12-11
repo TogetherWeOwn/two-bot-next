@@ -22,26 +22,20 @@ import re
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
-# The authored commands.md landing stays indexed. This optional build output
-# has separate read-only drift tests and still obeys the byte budget if present.
 GENERATED_DOCS = frozenset({"docs/generated/commands.md"})
 DOC_LIMIT = 64 * 1024
-INDEX_LIMIT = 12_000  # Strictly below 12 KB, including UTF-8 and Markdown syntax.
+INDEX_LIMIT = 12_000
 LARGE_DOCS = {
     "docs/metrics.md": "Existing metric catalog; split by area in a separate content change.",
     "docs/observability-event-catalog.md": "Existing observability event catalog; split by area in a separate content change.",
     "docs/parity.md": "Historical parity ledger; use the start-here section map.",
-    "docs/production-deploy.md": "Promotion-gate reference for every pre- and post-deploy gate; use section navigation.",
     "docs/runbook.md": "Existing operations guide; use section and alert navigation.",
-    "docs/soak-checklist.md": "Generated coverage ledger; use the start-here section map.",
 }
 ROW = re.compile(r"- \[([^\]\n]+)\]\(([A-Za-z0-9_./-]+\.md)\)")
 
 
 def check(root=ROOT, large_docs=LARGE_DOCS):
     docs = root / "docs"
-    # Case-insensitive inventory: ROW only accepts lowercase .md targets, so an
-    # uppercase .MD file lands in missing until renamed, never silently ignored.
     files = {
         p.relative_to(root).as_posix(): p
         for p in docs.rglob("*")
@@ -85,12 +79,6 @@ def check(root=ROOT, large_docs=LARGE_DOCS):
 
 
 def dedupe_text(text):
-    """Canonical index text after a union merge: first occurrence wins.
-
-    Exact-duplicate non-blank lines drop out, blank runs collapse to one
-    blank line, and the result ends with exactly one newline (empty stays
-    empty). Lines are never reordered or rewritten beyond that.
-    """
     seen = set()
     kept = []
     for line in text.splitlines():
@@ -108,12 +96,6 @@ def dedupe_text(text):
 
 
 def dedupe(root=ROOT):
-    """Rewrite docs/README.md under root deduped; return True if it changed.
-
-    A missing (or non-file) index is a no-op, and UnicodeDecodeError
-    propagates without any write, so the caller falls through to the normal
-    fail-closed check report in both cases.
-    """
     index = root / "docs" / "README.md"
     if not index.is_file():
         return False

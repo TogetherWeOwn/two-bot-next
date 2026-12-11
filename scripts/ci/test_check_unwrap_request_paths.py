@@ -1,12 +1,3 @@
-"""Offline tests for the unwrap request-path HARD gate.
-
-The gate must fail on new `.unwrap()` in scope, stay silent when the diff
-adds none, warn (never fail) on new shared-advisory findings only, and fail
-closed when it is blind. Fixtures use a throwaway git repo and a fake
-ast-grep binary; the real rule file shape is pinned so the gate cannot
-drift off the committed rule.
-"""
-
 import io
 import json
 import stat

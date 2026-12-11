@@ -133,7 +133,6 @@ fn assert_saved(text: &str, status: &str, timestamp: &str, totals: &str) {
             "personal response must not become an attendee roster: {text}"
         );
     }
-    // A link is optional, but if present its authority must be the trusted pair.
     if text.contains("https://discord.com/events/") {
         assert!(text.contains(&format!("https://discord.com/events/{GUILD}/{EVENT}")));
     }
@@ -144,7 +143,6 @@ async fn personal_lookup_is_scoped_to_guild_event_and_invoker() {
     let Some(fixture) = fixture().await else {
         return;
     };
-    // Different timestamps and choices make first-row/last-row selection wrong.
     for (guild, event, user, status, at) in [
         (
             GUILD,
@@ -220,7 +218,6 @@ async fn analytics_opt_out_does_not_rewrite_transactional_rsvp_history() {
         SAVED_AT,
     )
     .await;
-    // Existing analytics opt-out deliberately does not erase transactional RSVPs.
     let db = two_bot_cutover::db::CutoverDb::from_pool(fixture.pool().clone());
     two_bot_cutover::privacy::opt_out_member(&db, GUILD, USER, "acceptance-test")
         .await
@@ -356,7 +353,6 @@ async fn wrong_guild_and_dm_are_unhandled_before_any_callback_or_store_read() {
     let Some(fixture) = fixture().await else {
         return;
     };
-    // A closed pool ensures any accidental store access fails, not just reads empty.
     fixture.pool().close().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     for guild in [
@@ -394,7 +390,6 @@ async fn store_failure_is_not_reported_as_no_saved_response_or_zero_totals() {
         SAVED_AT,
     )
     .await;
-    // Rename instead of deleting data: the historical read cannot access its table.
     sqlx::query("ALTER TABLE event_rsvps RENAME TO unavailable_event_rsvps")
         .execute(fixture.pool())
         .await

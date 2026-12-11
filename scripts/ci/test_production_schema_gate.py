@@ -1,5 +1,3 @@
-"""Offline gate-contract tests; no database, no Actions dispatch, no secrets."""
-
 import json
 import os
 import tempfile
@@ -104,8 +102,6 @@ class PinsFromUrlTests(unittest.TestCase):
 
 
 class VerifyBindingTests(unittest.TestCase):
-    """The binding is compared with independently pinned vars, never itself."""
-
     def test_matching_binding_passes_and_returns_pins(self):
         self.assertEqual(verify_binding(PROD_URL, PROD_HOST, PROD_DB, ""), (PROD_HOST, PROD_DB, ""))
 
@@ -118,8 +114,6 @@ class VerifyBindingTests(unittest.TestCase):
             verify_binding(wrong_host, PROD_HOST, PROD_DB, "")
 
     def test_prod_like_pins_stay_allowed(self):
-        # The production host and database are production-like by
-        # construction; only the staging fence applies.
         self.assertEqual(
             verify_binding(
                 "postgresql://two_bot_migrator_ro:pw@ep-prod-1.example.com:5432/two_bot_prod",
@@ -177,8 +171,6 @@ class VerifyBindingTests(unittest.TestCase):
 
 
 class RunGateArgvTests(unittest.TestCase):
-    """run_gate must forward the identity pins to the binary, not just to main."""
-
     def capture_argv(self, *args):
         captured = []
 
@@ -212,7 +204,6 @@ class RunGateArgvTests(unittest.TestCase):
         self.assertEqual(self.flag_value(argv, "--production-database"), "postgres")
 
     def test_forwards_empty_branch_for_non_planetscale_host(self):
-        # The binary treats an empty --production-branch-id as no-pin.
         argv = self.capture_argv(PROD_URL, PROD_HOST, PROD_DB, "")
         self.assertEqual(self.flag_value(argv, "--production-branch-id"), "")
 
@@ -445,14 +436,6 @@ class ConnectionWarningTests(unittest.TestCase):
 
 
 class DuplicateManifestRefusalTests(unittest.TestCase):
-    """Duplicate manifest fields refuse with fixed vocabulary, never last-wins.
-
-    A duplicated ``pending_before`` must not read last-wins (the gate
-    could pass on the second copy); every object at any depth is
-    strict, and an excessively nested manifest maps to the existing
-    invalid-JSON refusal instead of escaping as a traceback.
-    """
-
     def run_with_stdout(self, stdout):
         def fake_run(argv, **kwargs):
             return types.SimpleNamespace(returncode=0, stdout=stdout, stderr="")

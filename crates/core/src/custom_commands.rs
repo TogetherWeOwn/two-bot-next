@@ -174,7 +174,6 @@ pub fn render_template(template: &str, ctx: &TemplateContext) -> Result<String, 
                 continue;
             }
         }
-        // Advance one char (templates are validated UTF-8 by construction).
         let ch = template[i..].chars().next().expect("char boundary");
         out.push(ch);
         i += ch.len_utf8();
@@ -951,8 +950,6 @@ pub fn format_command_list_page(
             )
         })
         .collect();
-    // A single page needs no next hint. Do not reject a complete snapshot
-    // that fits exactly with its shorter footer.
     let single_page = format!("{}\n\nPage 1 of 1", lines.join("\n"));
     if single_page.encode_utf16().count() <= MAX_RENDERED_CHARS {
         return if page == 1 {
@@ -1264,11 +1261,7 @@ fn text_blockers(row: &StoredCommand, gate: Option<bool>) -> Vec<TextBlocker> {
 fn text_eligibility_lines(row: &StoredCommand, gate: Option<bool>) -> String {
     let blockers = text_blockers(row, gate);
     let name = &row.name;
-    // Stored names predate validation on raw rows, so display echoes go
-    // through the same escape as the summary examples; the reservation
-    // check below keeps the raw stored value.
     let shown = escape_inspect_text(name);
-    // Both replacement and resume enforce the wider write reservation.
     let reserved = reserved_command_names();
     let name_reserved = reserved.contains(name);
     if blockers.is_empty() {
@@ -1397,9 +1390,6 @@ fn format_bounded_view(heading: &str, escaped: &str) -> String {
     if head_units + total_units <= MAX_RENDERED_CHARS {
         return format!("{heading}\n{escaped}");
     }
-    // Reserve marker space generously: the marker below never exceeds 60
-    // units (fixed text plus two bounded counts), so the prefix plus the
-    // exact marker always fits.
     let budget = MAX_RENDERED_CHARS
         .saturating_sub(head_units)
         .saturating_sub(60);
@@ -1461,10 +1451,6 @@ pub fn format_inspect_preview(row: &StoredCommand, ctx: &TemplateContext) -> Str
             );
         }
     };
-    // Previews stay truthful about delivery: a render with no message text
-    // (for example an `{args}`-only template with an empty sample) refuses
-    // at run time, so the preview says so instead of showing a blank body.
-    // Fixed copy only — the rendered text may carry member content.
     if !crate::message_safety::has_message_text(&rendered) {
         let shown = escape_inspect_text(&row.name);
         return format!(
@@ -1491,8 +1477,6 @@ pub fn format_draft_preview(template: &str, ctx: &TemplateContext) -> String {
                 &escape_inspect_text(&rendered),
             )
         }
-        // A draft that renders no message text would refuse at run time, so
-        // the preview says so. Fixed copy only — never the rendered text.
         Ok(_) => "Draft renders no message text with these arguments. Add text around {args} and retry /command-inspect draft:Hello. Nothing was saved or published."
             .to_owned(),
         Err(error) => {
@@ -1587,8 +1571,6 @@ mod tests {
         }
     }
 
-    // --- template -----------------------------------------------------------
-
     #[test]
     fn template_unknown_placeholder_is_definition_time_error() {
         assert_eq!(
@@ -1599,11 +1581,6 @@ mod tests {
 
     #[test]
     fn template_render_hostile_expansion_refused_without_panic() {
-        // Degenerate expansion: many placeholders over a large context must
-        // fail as a bounded RenderTooLong, never panic, hang, or blow up to
-        // the full expansion. The byte tripwire refuses once buffered bytes
-        // breach it (here the second push sees 10_000 buffered bytes),
-        // reporting bytes always past the ceiling.
         let ctx = TemplateContext {
             user: "y".repeat(10_000),
             username: String::new(),
@@ -1637,8 +1614,6 @@ mod tests {
         );
     }
 
-    // --- validation ---------------------------------------------------------
-
     #[test]
     fn put_validation_rejects_bad_names() {
         let builtins = builtin_command_names();
@@ -1651,7 +1626,6 @@ mod tests {
             "semi;colon",
         ] {
             let mut input = put_input(bad);
-            // Trigger must stay valid so the name is what fails.
             input.text_trigger = None;
             assert_eq!(
                 validate_put_input(&input, &builtins),
@@ -1664,7 +1638,6 @@ mod tests {
     #[test]
     fn put_validation_refuses_builtin_collision() {
         let builtins = builtin_command_names();
-        // Moderation, leveling, and the builder commands themselves reserve.
         for reserved in [
             "ban",
             "rank",
@@ -1684,8 +1657,6 @@ mod tests {
         }
     }
 
-    // --- gates ---------------------------------------------------------------
-
     #[test]
     fn run_renders_enabled_row_and_ignores_rest() {
         assert_eq!(
@@ -1695,15 +1666,11 @@ mod tests {
                 template: "Hello {user}, welcome to {server} via faq!".to_owned(),
             }
         );
-        // Unknown name: silent.
         assert_eq!(adjudicate_run(true, None), RunOutcome::Ignored);
-        // Disabled row: silent (it should never have been published).
         let mut row = stored("faq");
         row.enabled = false;
         assert_eq!(adjudicate_run(true, Some(&row)), RunOutcome::Ignored);
     }
-
-    // --- triggers ------------------------------------------------------------
 
     #[test]
     fn trigger_word_reads_first_token_lowercased() {
@@ -1747,8 +1714,6 @@ mod tests {
             );
         }
     }
-
-    // --- decisions -----------------------------------------------------------
 
     fn patch(
         template: Option<&str>,
@@ -1810,7 +1775,6 @@ mod tests {
                 reason: None,
             }
         );
-        // Clearing an absent trigger is a no-op, not a change.
         let slash_only = stored("faq");
         let decision = adjudicate_edit(
             GUILD,
@@ -1859,7 +1823,6 @@ mod tests {
             ),
             Err(CommandError::InvalidTextTrigger)
         );
-        // An untouched stored builtin-named trigger does not block unrelated edits.
         let mut grandfathered = stored("faq");
         grandfathered.text_trigger = Some("!rank".to_owned());
         let keep = patch(Some("Hi"), None, TriggerPatch::Keep);
@@ -1874,11 +1837,9 @@ mod tests {
         valid.text_trigger = Some("!faq".to_owned());
         valid.enabled = false;
         assert!(validate_toggle_enable(&valid, &reserved, &dispatch).is_ok());
-        // A slash-only row has no trigger to collide.
         let mut slash_only = valid.clone();
         slash_only.text_trigger = None;
         assert!(validate_toggle_enable(&slash_only, &reserved, &dispatch).is_ok());
-        // Reserved names stay reserved, like writes.
         for name in ["help", "command", "command-enable", "setup"] {
             let mut row = valid.clone();
             row.name = name.to_owned();
@@ -1888,14 +1849,12 @@ mod tests {
                 "{name} refused"
             );
         }
-        // Invalid stored content refuses without reactivating.
         let mut broken = valid.clone();
         broken.template = "Unknown {guild}".to_owned();
         assert!(matches!(
             validate_toggle_enable(&broken, &reserved, &dispatch),
             Err(CommandError::InvalidTemplate(_))
         ));
-        // A builtin-named trigger can never fire, so it must not resume.
         for trigger in ["!rank", "!ban"] {
             let mut row = valid.clone();
             row.text_trigger = Some(trigger.to_owned());
@@ -1905,8 +1864,6 @@ mod tests {
                 "{trigger} refused"
             );
         }
-        // A grandfathered voice-named trigger still fires while voice is
-        // off, so dispatch — not the write set — judges triggers.
         let mut voice_trigger = valid.clone();
         voice_trigger.text_trigger = Some("!setup".to_owned());
         assert!(validate_toggle_enable(&voice_trigger, &reserved, &dispatch).is_ok());
@@ -1995,8 +1952,6 @@ mod tests {
         }
     }
 
-    // --- list / registry -----------------------------------------------------
-
     #[test]
     fn dynamic_commands_join_registry_without_shadowing() {
         let feature = super::super::feature_commands::feature_commands();
@@ -2006,7 +1961,6 @@ mod tests {
             registry_with_custom(&[feature, moderation], &rows).expect("merges under the ceiling");
         let names: Vec<_> = merged.iter().map(|d| d.name.as_str()).collect();
         assert!(names.contains(&"faq"));
-        // `ban` collides with the moderation builtin: first definition wins.
         assert_eq!(names.iter().filter(|n| ***n == *"ban").count(), 1);
         let ban = merged
             .iter()
@@ -2017,8 +1971,6 @@ mod tests {
             Some(super::super::commands::PERM_BAN_MEMBERS.to_string())
         );
     }
-
-    // --- inspect ------------------------------------------------------------
 
     #[test]
     fn inspect_escape_keeps_mentions_literal_and_breaks_markdown() {

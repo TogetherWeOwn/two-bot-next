@@ -1,5 +1,3 @@
-"""Offline navigation, orphan and byte-budget regressions; synthetic fixtures only."""
-
 import json
 import os
 import re

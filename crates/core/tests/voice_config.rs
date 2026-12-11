@@ -25,7 +25,6 @@ use two_bot_core::voice_config::{
     VoiceConfiguration,
 };
 
-// Synthetic IDs only. Exercise every version-1 field without Discord or a DB.
 fn fixture() -> (VoiceConfiguration, GuildInventory) {
     let config = serde_json::from_value(json!({
         "version": 1,
@@ -304,7 +303,6 @@ fn export_drops_deleted_command_roles_and_keeps_the_restriction() {
         1
     );
     assert_eq!(stale, config);
-    // Every role deleted: the command stays restricted to admins.
     let mut emptied = config.clone();
     let command = emptied.settings.command_roles[0].command.clone();
     emptied.settings.command_roles[0].role_ids = vec!["999".into(), "998".into()];
@@ -320,8 +318,6 @@ fn export_drops_deleted_command_roles_and_keeps_the_restriction() {
 #[test]
 fn export_keeps_command_roles_when_the_role_cache_is_not_loaded() {
     let (config, mut inventory) = fixture();
-    // No @everyone role: the cache has not loaded the guild's roles, so a
-    // missing role may be live. Nothing is pruned and export still refuses.
     inventory.roles.clear();
     let mut unloaded = config.clone();
     assert_eq!(
@@ -330,7 +326,6 @@ fn export_keeps_command_roles_when_the_role_cache_is_not_loaded() {
     );
     assert_eq!(unloaded, config);
     assert!(export_configuration(&unloaded, &inventory).is_err());
-    // A partial set without @everyone is treated the same way.
     inventory
         .roles
         .insert("999".to_owned(), inventory.guild_id.clone());
@@ -400,7 +395,6 @@ fn decode_is_strict_about_the_top_level_shape() {
     ));
     let canonical = serde_json::to_vec(&object).unwrap();
     assert_eq!(decode_configuration(&canonical).unwrap(), config);
-    // Trailing data after the document is malformed, not ignored.
     let mut trailing = canonical;
     trailing.extend_from_slice(b" {}");
     assert!(matches!(
@@ -423,12 +417,6 @@ fn template_lint_never_echoes_the_uploaded_source() {
 
 #[test]
 fn command_roles_accept_only_restrictable_voice_commands() {
-    // Config import and runtime enforcement share one store,
-    // `voice_access_controls.command_roles`, whose vocabulary is `VOICE_COMMANDS`.
-    // `/myroom` carries no per-command role policy at all, so it is outside the
-    // restrictable `VOICE_COMMANDS` vocabulary and config import must refuse
-    // it too. Otherwise a guild would believe `myroom` is gated while it stays
-    // unrestricted. This pins both sides: runtime excludes, config excludes.
     assert!(
         !VOICE_COMMANDS.contains(&"myroom"),
         "precondition: myroom is not restrictable"
@@ -443,7 +431,6 @@ fn command_roles_accept_only_restrictable_voice_commands() {
         "kick ",
         "not-a-command",
         "setup\u{0}",
-        // A published voice command with no per-command role policy.
         "myroom",
     ] {
         let mut value = original.clone();
@@ -457,8 +444,6 @@ fn command_roles_accept_only_restrictable_voice_commands() {
             &format!("{bad:?}"),
         );
     }
-    // Config-supported commands are the runtime allowlist, which excludes
-    // `myroom`. Established valid commands still import.
     let roles: Vec<Value> = VOICE_COMMANDS
         .iter()
         .filter(|command| **command != "myroom")
@@ -489,7 +474,6 @@ fn imports_refuse_a_new_unsupported_time_zone_but_keep_a_stored_one() {
             "{zone}"
         );
     }
-    // A zone stored before the check existed still exports and re-imports.
     config.settings.time_zone = "US/Eastern".to_owned();
     assert!(validate_time_zone_change("US/Eastern", &config).is_ok());
     assert!(export_configuration(&config, &inventory).is_ok());

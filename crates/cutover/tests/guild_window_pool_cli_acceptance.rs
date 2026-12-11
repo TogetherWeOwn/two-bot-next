@@ -10,7 +10,6 @@ const MESSAGES: &str = env!("CARGO_BIN_EXE_backfill-messages");
 const ENV_GUILD_BINS: [&str; 2] = [CAPTURE, MESSAGES];
 const GUILD: &str = "100000000000000001";
 const TOKEN: &str = "synthetic-offline-token-never-send";
-// Neither SQLx nor the admission authority can open a socket for this scheme.
 const POISON_DB: &str = "not-a-database-url-private-sentinel";
 const PRIVATE_INPUT: &str = "private-input-sentinel-never-echo";
 
@@ -22,7 +21,6 @@ fn run(bin: &str, args: &[&str], guild: &str, pool: Option<&str>) -> Output {
         .env("DISCORD_GUILD_ID", guild)
         .env("TWO_DATABASE_URL", POISON_DB)
         .args(args);
-    // Preserve coverage instrumentation without inheriting application settings.
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile);
     }
@@ -45,7 +43,6 @@ fn refusal(output: Output, field: &str) -> String {
     no_fixture_leak(&stderr);
     assert!(stderr.starts_with("input error: "), "{stderr}");
     assert!(stderr.contains(field), "missing field {field}: {stderr}");
-    // Pin machine-readable vocabulary, not a builder's choice of code/action.
     let code = stderr
         .split_whitespace()
         .find_map(|word| word.strip_prefix("code="))

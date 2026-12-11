@@ -22,7 +22,6 @@ async fn database() -> TestDatabase {
 async fn cross_pool_atomic_admission_and_restart_do_not_expire_claims() {
     let db = database().await;
     let second = db.independent_pool().await.unwrap();
-    // An unrelated search_path must NOT give this credential a second lane.
     sqlx::query("CREATE SCHEMA unrelated")
         .execute(&second)
         .await
@@ -44,7 +43,6 @@ async fn cross_pool_atomic_admission_and_restart_do_not_expire_claims() {
         (other.unwrap(), first)
     };
     assert!(matches!(denied, Err(AdmissionError::Blocked)));
-    // Simulate process loss: no destructor releases the durable claim.
     drop(permit);
     drop(a);
     second.close().await;
@@ -111,10 +109,6 @@ async fn cancellation_and_storage_failure_leave_lane_occupied() {
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb or CI service"]
 async fn completion_outage_then_next_boot_proceeds() {
-    // Replay of the 2026-10-05 staging wedge: a completion lost to a storage
-    // outage left the single lane row occupied, and every later boot's
-    // admission was refused, so the container never served. The lease must
-    // keep blocking fresh holders yet let the next boot reclaim the dead one.
     let db = database().await;
     let outage = db.independent_pool().await.unwrap();
     let first = PgSendAdmission::new(outage.clone(), "fixture-token").unwrap();
@@ -122,10 +116,7 @@ async fn completion_outage_then_next_boot_proceeds() {
     outage.close().await;
     assert_eq!(permit.complete(None).await, Err(AdmissionError::Storage));
     let reboot = PgSendAdmission::new(db.pool().clone(), "fixture-token").unwrap();
-    // A just-taken lane still blocks: the lease never steals a live holder.
     assert!(matches!(reboot.admit().await, Err(AdmissionError::Blocked)));
-    // Stand in for the crashed boot retries without sleeping the real lease:
-    // age the dead holder's stamp just past it on the database clock.
     sqlx::query(
         "UPDATE public.discord_send_admission SET in_flight_since_ms = \
            (extract(epoch FROM clock_timestamp()) * 1000)::bigint - $1 - 1 \
@@ -135,7 +126,6 @@ async fn completion_outage_then_next_boot_proceeds() {
     .execute(db.pool())
     .await
     .unwrap();
-    // The next boot proceeds with a fresh generation and releases normally.
     reboot.admit().await.unwrap().complete(None).await.unwrap();
     reboot.admit().await.unwrap().complete(None).await.unwrap();
     db.close().await.unwrap();
@@ -144,12 +134,7 @@ async fn completion_outage_then_next_boot_proceeds() {
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb or CI service"]
 async fn lease_backfill_fences_legacy_held_lane() {
-    // Fence proof for the production 0419 apply: a lane held through the
-    // legacy (pre-lease) path keeps stamp 0, which reads as older than the
-    // 60 s lease. Without the 0420 backfill the next admit reclaims a live
-    // sender; with it the live holder keeps blocking.
     let db = database().await;
-    // Fenced lane first: legacy-held stamp, then the real 0420 backfill file.
     let fenced = PgSendAdmission::new(db.pool().clone(), "fenced-token").unwrap();
     let fenced_permit = fenced.admit().await.unwrap();
     sqlx::query("UPDATE public.discord_send_admission SET in_flight_since_ms = 0 WHERE in_flight")
@@ -168,7 +153,6 @@ async fn lease_backfill_fences_legacy_held_lane() {
         Err(AdmissionError::Blocked)
     ));
     fenced_permit.complete(None).await.unwrap();
-    // The lane is healthy again after release.
     fenced_next
         .admit()
         .await
@@ -176,8 +160,6 @@ async fn lease_backfill_fences_legacy_held_lane() {
         .complete(None)
         .await
         .unwrap();
-    // Hazard lane: the same legacy-held state with no backfill is reclaimed,
-    // which in production would be two senders on one Discord token.
     let hazard = PgSendAdmission::new(db.pool().clone(), "hazard-token").unwrap();
     let hazard_permit = hazard.admit().await.unwrap();
     sqlx::query("UPDATE public.discord_send_admission SET in_flight_since_ms = 0 WHERE in_flight")

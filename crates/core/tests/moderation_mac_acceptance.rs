@@ -2,8 +2,7 @@
 //!
 //! Parity: the legacy moderation-audit token + HMAC reason markers
 //! (`moderationAuditToken`, `moderationAuditReason`,
-//! `parseModerationAuditReason`; see `docs/audit-core.md`
-//! `two_bot_core::mac` and `docs/moderation-mac-acceptance.md`).
+//! `parseModerationAuditReason`; see `two_bot_core::mac`).
 //!
 //! Pins, through the existing public `mac` API only: the token is a stable
 //! 32-hex one-way binding of `(guild_id, idempotency_key)`; minting without
@@ -52,7 +51,6 @@ fn fixture_secret() -> String {
 #[test]
 fn no_secret_passes_through_and_parses_none() {
     let plain = "plain reason without marker";
-    // Empty secret built at runtime, as in the inline `mac` tests.
     let empty_secret = String::new();
     assert_eq!(
         moderation_audit_reason(None, GUILD, KEY, "moderation.ban", ACTOR, plain),
@@ -77,7 +75,6 @@ fn no_secret_passes_through_and_parses_none() {
         parse_moderation_audit_reason(Some(empty_secret.as_str()), GUILD, Some(plain)),
         None
     );
-    // Even a well-formed marker is uncorrelated without a secret.
     let secret = fixture_secret();
     let minted = moderation_audit_reason(Some(&secret), GUILD, KEY, "moderation.ban", ACTOR, plain);
     assert_eq!(
@@ -94,7 +91,6 @@ fn no_secret_passes_through_and_parses_none() {
 fn minted_marker_verifies_and_tampering_fails() {
     let vectors = fixture_vectors();
     let (secret, golden) = &vectors[0];
-    // The public Node vector pins the exact minted wire form.
     let minted = moderation_audit_reason(
         Some(secret),
         GUILD,
@@ -109,16 +105,12 @@ fn minted_marker_verifies_and_tampering_fails() {
     assert_eq!(marker.token, moderation_audit_token(GUILD, "idem-1"));
     assert_eq!(marker.action, "moderation.ban");
     assert_eq!(marker.actor_id, ACTOR);
-    // The fixture reason parses as-is, without re-minting.
     assert!(parse_moderation_audit_reason(Some(secret), GUILD, Some(golden)).is_some());
 
     let marker_only = minted.split("] ").next().expect("marker").to_owned() + "]";
     let suffixed = format!("{marker_only} trailing prose");
-    // Tampering with any one authenticated field breaks verification; the
-    // replacements keep the public shape so each case exercises the MAC.
     let tampered_action = marker_only.replace("moderation.ban", "moderation.kick");
     let tampered_actor = marker_only.replace(ACTOR, "987654321098765433");
-    // Flip the first token nibble whatever it is; shape stays valid 32-hex.
     let token_start = marker_only.find("v1:").expect("version") + 3;
     let mut tampered_token = marker_only.clone();
     let token_replacement = if &tampered_token[token_start..token_start + 1] == "a" {
@@ -148,13 +140,11 @@ fn minted_marker_verifies_and_tampering_fails() {
             "tampered {field} must not verify"
         );
     }
-    // Untouched marker prose stays correlated; a different guild does not.
     assert!(parse_moderation_audit_reason(Some(secret), GUILD, Some(&suffixed)).is_some());
     assert_eq!(
         parse_moderation_audit_reason(Some(secret), OTHER_GUILD, Some(&minted)),
         None
     );
-    // A secret that was never used to mint fails verification.
     let wrong_secret = format!("{secret}-wrong");
     assert_eq!(
         parse_moderation_audit_reason(Some(&wrong_secret), GUILD, Some(&minted)),

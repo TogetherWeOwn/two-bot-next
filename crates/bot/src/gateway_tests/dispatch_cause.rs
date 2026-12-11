@@ -4,9 +4,9 @@
 //! SQLSTATE, and schema-gap drains must skip like retention instead of
 //! holding the cursor.
 //!
-//! Contract under test (postmortem `docs/production-incident-2026-10-15-postmortem.md`
-//! open gap): the worker synthesizes `InvalidArgument` for drain failures,
-//! discarding the real database error, so `gateway_failed` carries
+//! Contract under test (2026-10-15 production crash-loop): the worker
+//! synthesizes `InvalidArgument` for drain failures, discarding the real
+//! database error, so `gateway_failed` carries
 //! `error_code=none` and a missing-table drain crash-loops like 2026-10-15.
 //! The implementation must:
 //!
@@ -186,8 +186,6 @@ async fn start_runner(pool: &PgPool, peer: &Peer, leveling_pool: &PgPool) -> Run
         saved.as_ref(),
         Some(&peer.url),
     );
-    // `dry_run` keeps awards off Discord REST: the executor below is never
-    // called, so the drain outcome depends only on the database fault.
     let executor = two_bot_discord::ActionExecutor::with_proxy(
         "mock-token".into(),
         Some("http://127.0.0.1:1".into()),
@@ -202,9 +200,6 @@ async fn start_runner(pool: &PgPool, peer: &Peer, leveling_pool: &PgPool) -> Run
             dry_run: true,
         },
     );
-    // Pin the fixture precondition explicitly: the message must queue a
-    // leveling award, or these tests would exercise the commit path instead
-    // of the drain-failure site.
     assert!(
         build_pipeline(vec![], None)
             .collect_at(
@@ -318,11 +313,6 @@ async fn run_message_dispatch(
 async fn leveling_drain_check_violation_holds_cursor_with_cause_and_sanitized_logs() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
-    // `CHECK (false)` fails every seasonal insert with 23514. The constraint
-    // name rides in the raw Postgres error text, so it doubles as the leak
-    // canary: sanitized logs must never contain it.
-    // The constraint name is the fixed `LEAK_MARKER` const (alphanumeric
-    // plus underscores), so this is audited-static SQL like `TestDb::create`.
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "ALTER TABLE member_season_xp ADD CONSTRAINT {LEAK_MARKER} CHECK (false)"
     )))
@@ -343,8 +333,6 @@ async fn leveling_drain_check_violation_holds_cursor_with_cause_and_sanitized_lo
         "raw error must carry the canary"
     );
     let mut peer = Peer::new().await;
-    // Keep the shutdown sender alive: dropping it resolves the runner's
-    // shutdown watch at once and the shard would never connect.
     let Running {
         store,
         stop: _stop,

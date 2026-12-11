@@ -1,14 +1,5 @@
 name: CI
 
-# two-bot-next's CI: the blueprint's rust jobs (changes, lint, build, test, Check)
-# carrying the product checks the old check.yml ran, plus `worker check` (the
-# Cloudflare Worker and the offline deploy-tooling suites), `container smoke`
-# (the runtime image build) and `migration safety` (new migrations must be
-# expand/contract). deploy-production.yml runs after the merge and does not wait
-# for this workflow; deploy-music-production.yml reads `Check`, `worker check`
-# and `container smoke` from its latest push run on main by those exact names:
-# renaming a job breaks it.
-
 on:
   pull_request:
   push:
@@ -23,11 +14,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Skips jobs a pull request cannot affect: a documentation or repository
-  # metadata change runs nothing, and a change under a test directory skips the build.
-  # .github/scripts/ci-changes.cjs maps changed files to the gates below. Pushes to
-  # main still run every job. Detection fails open: if the diff cannot be
-  # resolved, or a path is not listed there, everything runs.
   changes:
     name: Changes
     runs-on: ubuntu-latest
@@ -37,8 +23,6 @@ jobs:
       build: ${{ steps.detect.outputs.build }}
       test: ${{ steps.detect.outputs.test }}
     steps:
-      # Only the script and its action; it reads the diff, not the sources.
-      # Depth 2 brings the base commit the change is diffed against.
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -53,15 +37,6 @@ jobs:
         id: detect
         uses: ./.github/actions/ci-changes
 
-  # Lint always runs: it checks every file, docs included. Kept from the old
-  # check job: rustfmt, clippy over the whole workspace and the DB-only core
-  # build, rustdoc -D warnings, cargo-deny, the Secret<T> Debug guard
-  # (SECURITY.md), the generated command reference and the voice template fixtures.
-  #
-  # Runners (unchanged from the old setup): first attempts on protected main and
-  # same-repository PRs into main from the trusted actors use Boat when the
-  # repository variable CI_HEAVY_RUNNER is `boat`; everything else runs on
-  # GitHub-hosted ubuntu-latest.
   lint:
     name: Lint
     runs-on: &boat-main-or-heavy-pr >-
@@ -89,6 +64,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Job-container prerequisites
         shell: bash
@@ -107,13 +83,20 @@ jobs:
             exit 1
           fi
 
+      - name: Markdown links resolve and every doc is indexed
+        run: |
+          python3 scripts/ci/check_doc_links.py
+          python3 scripts/check_docs_index.py
+
+      - name: Ratchet Python script intake
+        run: python3 scripts/ci/check-python-intake.py --hard HEAD^1
+
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           package-manager-cache: false
 
-      # The release scripts and the workflow safety rules are tested like any code.
       - name: Test workflow scripts
         shell: bash
         run: node --test .github/scripts/*.test.cjs
@@ -129,31 +112,24 @@ jobs:
       - name: Install Rust toolchain
         shell: bash
         env:
-          RUST_TOOLCHAIN: "1.100.0" # Match rust-toolchain.toml and the Dockerfile builder.
+          RUST_TOOLCHAIN: "1.100.0"
           RUST_COMPONENTS: rustfmt, clippy
         run: bash .github/scripts/install-rust-toolchain.sh
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      # SECURITY.md: secrets live in Secret<T>; a derived Debug must not print one.
       - name: Prevent raw secrets under derived Debug
         run: |
           python3 scripts/check-secret-debug.py --test
           python3 scripts/check-secret-debug.py
 
-      - name: Verify Docker dependency layer (offline)
-        run: python3 scripts/test-docker-deps.py
 
       - name: Docker dependency-layer manifests (offline)
-        run: |
-          python3 scripts/check-docker-manifests.py
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_check_docker_manifests.py' -v
+        run: python3 scripts/check-docker-manifests.py
 
       - name: Validate voice template fixtures (hermetic, no renderer)
-        run: |
-          python3 tests/voice_templates/validate.py
-          python3 -m unittest discover -s tests/voice_templates -p 'test_*.py' -v
+        run: python3 tests/voice_templates/validate.py
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -164,7 +140,6 @@ jobs:
       - name: Verify Docker dependency layer (locked fetch)
         run: python3 scripts/test-docker-deps.py --cargo
 
-      # Test targets include the generated reference, so generate it before compiling.
       - name: Generate command reference
         run: |
           python3 scripts/generate_command_reference.py
@@ -172,7 +147,6 @@ jobs:
       - name: Check lints
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
-      # Keep the DB-only lint build alongside the all-features workspace build.
       - name: Check lints (two-bot-core with db only)
         run: cargo clippy -p two-bot-core --features db --all-targets --locked -- -D warnings
 
@@ -221,8 +195,6 @@ jobs:
       - name: Generate command reference
         run: python3 scripts/generate_command_reference.py
 
-      # Typecheck and build share one target, so they run one after the other; each
-      # reports on its own so neither result hides the other.
       - name: Typecheck
         id: typecheck
         if: ${{ !cancelled() && needs.changes.outputs.typecheck != 'false' }}
@@ -232,10 +204,6 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
         run: cargo build --workspace --locked --all-features
 
-  # The full workspace suite against a disposable Postgres 18, ported from the old
-  # `rust tests` lane (which ran it daily; per-PR runs went through coverage shards).
-  # Database isolation stays inside the job container network: the service
-  # resolves as agent-testdb:5432 and no host port is published.
   test:
     name: Test
     needs: changes
@@ -287,13 +255,9 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends python3 python3-pip postgresql-client socat cmake >/dev/null
-          # Disk hygiene for hosted overflow runners (TOG-12134): the package
-          # lists stay on the job-container overlay otherwise.
           rm -rf /var/lib/apt/lists/*
           set -e
           # /etc/hosts is mounted in the job container; sed -i cannot rename over it.
-          # Remove any runner/image mapping first so resolution uses the
-          # disposable service's current job-scoped address.
           hosts_tmp="${RUNNER_TEMP:?RUNNER_TEMP must be set}/hosts"
           sed -E 's/(^|[[:space:]])agent-testdb([[:space:]]|$)/ /g' /etc/hosts > "$hosts_tmp"
           cat "$hosts_tmp" > /etc/hosts
@@ -320,32 +284,20 @@ jobs:
             echo "agent-testdb hosts pin did not take effect"
             exit 1
           fi
-          # Tests that pin 127.0.0.1/localhost:5432 reach the service through
-          # this job-private forward.
           nohup setsid socat TCP-LISTEN:5432,bind=127.0.0.1,reuseaddr,fork TCP:agent-testdb:5432 >/dev/null 2>&1 &
           # shellcheck disable=SC2034 # loop counter only bounds the wait
           for i in $(seq 1 30); do pg_isready -q -h 127.0.0.1 -U agent_test -d agent_test && exit 0; sleep 1; done
           exit 1
 
-      # Disk guard (run 39209332791): the ignored-db-stores lane died mid-suite
-      # with Postgres `PANIC: could not write to file "pg_wal/xlogtemp.*": No
-      # space left on device` on a 1 GiB tmpfs, and two Oct 2 main heads died
-      # with 98 MB left on the job-container overlay at link time. A runner
-      # that starts exhausted cannot finish a Rust build, so fail fast here
-      # with a clear infra verdict instead of a mid-suite PANIC. Service
-      # containers start before any step runs and steps see only the job
-      # container, so host-side reclaims (docker prune, toolchain removal) are
-      # not possible from here; the tmpfs-side mitigation is the bounded WAL
-      # budget in the prepare steps plus the storage-headroom report.
+      # Service containers start before any step runs and steps see only the job
+      # container, so host-side reclaims (docker prune, toolchain removal) are not
+      # possible from here.
       - name: Guard runner disk headroom
         shell: bash
         run: |
           set -euo pipefail
           df -h / "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           du -sh "$GITHUB_WORKSPACE" 2>/dev/null || true
-          # 1 GiB free on both the job-container overlay (/) and the
-          # host-mounted workspace: below that the toolchain install and cache
-          # restore cannot fit, so stop now with an infra verdict (rerun).
           floor=1073741824
           for mount in / "$GITHUB_WORKSPACE"; do
             free_bytes=$(df -B1 --output=avail "$mount" | tail -n 1 | tr -d '[:space:]')
@@ -360,19 +312,11 @@ jobs:
         id: toolchain
         shell: bash
         env:
-          RUST_TOOLCHAIN: "1.100.0" # Match rust-toolchain.toml; floating stable can drift.
+          RUST_TOOLCHAIN: "1.100.0"
           RUST_COMPONENTS: rustfmt, clippy
         run: bash .github/scripts/install-rust-toolchain.sh
-        # The installer retries only checksum-rotation failures, so a
-        # transient download failure (`Network is unreachable` syncing the
-        # channel manifest, as on main 2026-10-13) fails the job before any
-        # test runs. Continue so the next step can retry the same pin; it
-        # fails closed below.
         continue-on-error: true
 
-      # Retry the exact pin above when the installer hits a transient network
-      # failure. Skipped when the installer succeeds. Fails the job when the
-      # toolchain stays missing, so a broken pin still fails closed.
       - name: Retry Rust toolchain install on transient network failure
         if: steps.toolchain.outcome == 'failure'
         # Container steps default to sh, where pipefail aborts before any retry.
@@ -399,14 +343,6 @@ jobs:
       - name: Prepare isolated test databases
         id: prepare_test_databases
         run: |
-          # The database service stores data and WAL on a 1 GiB tmpfs. The tight
-          # budget stays from when the HARD coverage replay ran in this lane:
-          # the replay exhausted the previous 512 MB soft WAL target
-          # (run 39360867142). max_wal_size is a soft checkpoint target, not a
-          # hard ceiling: heavy WAL can still exceed it, so checkpoint earlier
-          # and leave room for relation files and transient segments. Do not
-          # raise the memory ceiling or relax fsync, full_page_writes or
-          # synchronous_commit. The pre/post suite reports bracket the run.
           psql 'postgres://agent_test@agent-testdb:5432/agent_test' -X -w -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_wal_size = '128MB'"
           psql 'postgres://agent_test@agent-testdb:5432/agent_test' -X -w -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET min_wal_size = '32MB'"
           psql 'postgres://agent_test@agent-testdb:5432/agent_test' -X -w -v ON_ERROR_STOP=1 -c 'SELECT pg_reload_conf()'
@@ -447,12 +383,6 @@ jobs:
           print('Disposable Postgres defaults:', json.dumps(settings, sort_keys=True))
           PY
 
-      # Storage-headroom evidence (run 39209332791): the tmpfs holding PGDATA
-      # is invisible from this container, so report what Postgres sees: per-DB
-      # sizes, WAL segment bytes, and the bounded WAL budget. Runs right after
-      # verify so the sizes give the next incident a prepare-time baseline.
-      # Fail-closed like the verify probe: a broken report must not read as
-      # headroom.
       - name: Report Postgres storage headroom
         run: |
           psql 'postgres://agent_test:@agent-testdb:5432/agent_test' -X -w -v ON_ERROR_STOP=1 \
@@ -460,45 +390,27 @@ jobs:
             -c "SELECT pg_size_pretty(COALESCE(sum(size), 0)::bigint) AS wal_bytes, count(*) AS wal_segments FROM pg_ls_waldir()" \
             -c "SELECT name, setting FROM pg_settings WHERE name IN ('data_directory', 'max_wal_size', 'min_wal_size') ORDER BY 1"
 
-      # Preserve cargo test's default unit/binary, integration and doc targets.
-      # Migrated suites create/drop unique databases; this bootstrap is not reset.
       - name: Generate command reference and verify isolated lifecycle
         run: python3 scripts/generate_command_reference.py --verify-lifecycle
 
       - name: cargo test (unit and binary, including RSVP store)
         env:
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        # The ticket skip/budget log-assertion modules assert exact counts via
-        # first-match on the process-wide tracing capture; they run serially
-        # in their own step below, so skip them here where sibling and
-        # revision tests emit the same messages concurrently.
         run: |
           cargo test --workspace --lib --bins --features two-bot-core/db --locked -- --skip ticket_runtime::cursor_budget --skip settings_jobs::tests::ops_overrides_acceptance_tests::
 
-      # The ops fixture mutates process env; a private DB/reader does not
-      # isolate it from the supervised guild poll in the threaded sweep.
       - name: cargo test (isolated ops override acceptance)
         env:
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
         run: |
           cargo test -p two-bot --bin two-bot --features two-bot-core/db --locked settings_jobs::tests::ops_overrides_acceptance_tests:: -- --test-threads=1
 
-      # Global metric deltas must not be satisfied by a sibling hostile-name test.
-      # Reuse the compiled feature graph, in a fresh process with serial tests.
       - name: cargo test (isolated voice-name filter acceptance)
         run: cargo test -p two-bot --lib --features two-bot-core/db --locked voice_rooms::tests::name_filter_acceptance -- --test-threads=1
 
-      # Ticket skip/budget log-assertion modules assert exact skip/dropped
-      # counts via first-match on the process-wide tracing capture, while
-      # sibling and revision tests calling recovery_batch emit the same
-      # messages with different counts. Run these modules alone, serially, in
-      # a fresh process (skipped in the parallel step above); reused feature
-      # graph, no DB.
       - name: cargo test (isolated ticket skip/budget acceptance)
         run: cargo test -p two-bot --bin two-bot --features two-bot-core/db --locked ticket_runtime::cursor_budget -- --test-threads=1
 
-      # The gateway lifecycle acceptance target is generated from live source
-      # (never committed), so the integration sweep below compiles and runs it.
       - name: prepare gateway lifecycle acceptance
         run: python3 tests/gateway_lifecycle/prepare.py --prepare
 
@@ -506,31 +418,19 @@ jobs:
         id: rsvp_reply_capture
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         run: |
-          # The PR job can test a synthetic merge; record the actual source tree.
           checkout=$(git rev-parse HEAD)
           tree=$(git rev-parse 'HEAD^{tree}')
           printf 'RSVP capture source: %s (tree %s)\n' "$checkout" "$tree"
           directory=$(mktemp -d "$RUNNER_TEMP/rsvp-replies.XXXXXX")
           printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
-          # Keep CI-only artifact output out of the mirrored DB step environment.
           printf 'RSVP_REPLY_CAPTURE_DIR=%s\n' "$directory" >> "$GITHUB_ENV"
 
-      # The standalone backup fixture has its own scratch-only URL guard.
-      # Supplying it here executes the round trip rather than its local skip.
       - name: cargo test (integration, including website acceptance and backup round trip)
         env:
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-          # RSVP runtime acceptance isolates per-test schemas, so it shares the
-          # consolidated bootstrap; no slice-specific bootstrap names.
           TWO_RSVP_RUNTIME_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
           TWO_BOT_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_next_backup_ci
           PAPERCLIP_RUN_SCRATCH_DIR: ${{ runner.temp }}/two-bot-backup-tests
-        # The publication regression has its own guarded DB and actual binary
-        # in the dedicated step below; never feed it the round-trip fixture URL.
-        # The invite saturation tests build throwaway schema names from a
-        # wall-clock nanos nonce plus pid, so two tests starting on sibling
-        # threads can observe the same tick and collide on CREATE SCHEMA;
-        # they run serially in their own step below, so skip them here.
         run: >-
           cargo test --workspace --test '*' --features two-bot-core/db --locked --
           --skip cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dump
@@ -544,7 +444,6 @@ jobs:
       - name: Verify synthetic RSVP reply capture
         if: steps.rsvp_reply_capture.outputs.directory != ''
         run: |
-          # Do not capture from any later test step in this job.
           printf 'RSVP_REPLY_CAPTURE_DIR=\n' >> "$GITHUB_ENV"
           for name in saved.json cancelled.json historical.json; do
             file="${RSVP_REPLY_CAPTURE_DIR:?}/$name"
@@ -567,18 +466,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Invite saturation acceptance is DB-backed and racy under parallelism
-      # (nanos+pid schema nonce; one head collided on CREATE SCHEMA with a
-      # duplicate pg_namespace key), so it runs alone, serially, in a fresh
-      # process (skipped in the parallel sweep above). Sequential tests drop
-      # their schema at finish, so back-to-back nonces cannot collide.
       - name: cargo test (isolated invite saturation acceptance)
         env:
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
         run: cargo test -p two-bot-store --test invite_uses_saturation_acceptance --features two-bot-core/db --locked -- --test-threads=1
 
-      # Reuse the exact feature/target graph above so this measures execution,
-      # not a second compilation. Property tests are pure fixtures (64 cases).
       - name: property tests stay under 30 seconds
         run: |
           start=$SECONDS
@@ -593,9 +485,6 @@ jobs:
       - name: Measure metrics RSS (local fixtures only)
         run: cargo run -p two-bot-core --example metrics_rss --locked
 
-      # Post-suite storage evidence: max_wal_size is a soft target, so the
-      # pre-suite report cannot show peak WAL. This always-runs report brackets
-      # the run with post-suite sizes for the next ENOSPC triage.
       - name: Report Postgres storage headroom (post-suite)
         if: always()
         run: |
@@ -604,10 +493,6 @@ jobs:
             -c "SELECT pg_size_pretty(COALESCE(sum(size), 0)::bigint) AS wal_bytes, count(*) AS wal_segments FROM pg_ls_waldir()" \
             -c "SELECT name, setting FROM pg_settings WHERE name IN ('data_directory', 'max_wal_size', 'min_wal_size') ORDER BY 1"
 
-  # The Cloudflare Worker (wrangler/: npm audit, typecheck, tests, env bindings)
-  # and the offline fixture suites for the deploy, rollback, staging and
-  # synthetic-probe tooling the deploy workflows run. Keep the job name
-  # `worker check`: deploy-production.yml and deploy-music-production.yml require it.
   worker:
     name: worker check
     runs-on: >-
@@ -658,155 +543,11 @@ jobs:
           key: ${{ steps.npm-cache.outputs.cache-primary-key }}
       - run: npm run typecheck
       - run: npm test
-      # TOG-9907: named envs do not inherit bindings; fail if any [env.*]
-      # omits the Container/DO/exports/vars wiring (staging HTTP 1101).
-      # Both [env.staging] and [env.production] must be present; a missing
-      # environment or an unreadable/invalid TOML fails with a fixed diagnostic.
       - name: check env bindings are explicit
-        run: |
-          python3 scripts/check-env-bindings.py wrangler.toml
-          python3 scripts/test-env-bindings.py
-          python3 scripts/test-music-deploy.py
-      - name: Verify frozen legacy registry export preconditions
-        run: node --test ../scripts/test-export-legacy-registry.mjs
-      - name: Verify production deploy guards
-        run: python3 ../scripts/test-deploy-production.py
-      - name: Verify immutable bot promotion intake (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_immutable_bot_promotion.py -v
-      - name: Verify immutable promotion subprocess bounds (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_bot_promotion_command_adapter.py -v
-      - name: Verify immutable promotion image copy (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_bot_promotion_copy_adapter.py -v
-      - name: Verify immutable promotion runtime identity (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_production_promotion_runtime_adapters.py -v
-      - name: Verify immutable promotion saved bundles (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_promotion_integration_acceptance.py -v
-      # Always runs, even on docs/asset-only fast-pass: the offline suite
-      # pins this step with no `if:` (test_required_worker_ci_runs_this_offline_suite).
-      - name: Verify staging rollout provenance (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_rollout.py -v
-      - name: Verify staging rollout receipt validation (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_rollout_receipt_validation_acceptance.py -v
-      - name: Verify staging rollout baseline domain (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_rollout_baseline_domain.py -v
-      - name: Verify staging rollout baseline deploy ID (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_rollout_baseline_deploy_id.py -v
-      - name: Verify deploy ID format and Deployment record (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_deploy_id.py -v
-      - name: Verify daily staging rollback proof and freshness (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_rollback_proof.py -v
-      - name: Verify staging rollback migration-source compatibility (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/ci/test_staging_rollback_compatibility.py -v
-      - name: Verify protected staging bootstrap (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/ci/test_staging_bootstrap.py -v
-      - name: Verify worker-container rollback (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_worker_container_rollback.py -v
-      - name: Verify worker-container rollback duplicate-key refusal (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_worker_container_rollback_duplicate_key_acceptance.py -v
-      - name: Verify worker-container rollback listing lag (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_worker_container_rollback_listing.py -v
-      - name: Verify worker-container rollback dry-run plan (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_worker_container_rollback_dry_run_acceptance.py -v
-      - name: Verify worker-container rollback dry-run pins (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_worker_container_rollback_dry_run_pins.py -v
-      - name: Verify production rollback-target preflight (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_rollback_target_preflight.py -v
-      - name: Verify staging rollout duplicate-key refusal (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_rollout_duplicate_key_acceptance.py -v
-      - name: Verify ownership, voice and release intake (offline Node fixtures)
-        # Node's test runner still gives each file its own process. Keep the
-        # files serial and explicit so the fast pass runs the same fixtures.
-        run: |
-          set -- \
-            scripts/test-ownership-control.mjs \
-            scripts/test-ownership-control-response-validation.mjs \
-            scripts/test-ownership-control-response.mjs \
-            scripts/test-production-ownership-control.mjs \
-            scripts/test-promotion-gate-intake-cap.mjs \
-            scripts/test-slow-burn-decide-intake-cap.mjs
-          # A multi-file Node invocation can ignore a missing path.
-          for fixture in "$@"; do
-            if [ ! -f "$fixture" ]; then
-              printf 'Missing offline Node fixture: %s\n' "$fixture" >&2
-              exit 1
-            fi
-          done
-          node --test --test-concurrency=1 "$@"
-      - name: Verify staging redirect smoke (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s ../scripts -p 'test_staging_redirect_smoke*.py' -v
-      - name: Verify staging automation read smoke (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_automation_read_smoke.py -v
-      - name: Verify staging help embed smoke (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_help_embed_smoke.py -v
-      - name: Verify staging voice smoke (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_voice_smoke.py -v
-      # Voice synthetic offline suite, only when voice inputs change (owner
-      # policy 2026-10-11).
-      - name: Verify staging voice synthetic (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_voice_synthetic.py -v
-      - name: Verify staging voice synthetic dry-run (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_voice_synthetic_dry_run_acceptance.py -v
-      - name: Verify staging voice synthetic gateway intake (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_voice_synthetic_gateway_intake_acceptance.py -v
-      - name: Verify staging voice synthetic owned-room probes (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_voice_synthetic_owned_room_acceptance.py -v
-      - name: Verify staging health-contract probe (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_health_contract_probe.py -v
-      - name: Verify staging health-contract build identity (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_health_contract_probe_build_identity_acceptance.py -v
-      - name: Verify staging health-contract duplicate-key refusal (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_health_contract_probe_duplicate_key_acceptance.py -v
-      - name: Verify passive production probe (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_prod_passive_probe.py -v
-      - name: Verify passive production probe build identity (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_prod_passive_probe_build_identity_acceptance.py -v
-      - name: Verify passive production probe duplicate-key refusal (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_prod_passive_probe_duplicate_key_acceptance.py -v
-      - name: Verify incident issue sink (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_incident_issue.py -v
-      - name: Verify synthetic alert delivery (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_synthetic_alert.py -v
-      - name: Verify synthetic history admission boundaries (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_synthetic_alert_admission.py -v
-      - name: Verify synthetic alert dry-run (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_synthetic_alert_dry_run_acceptance.py -v
-      - name: Verify synthetic alert history rollover (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_synthetic_alert_history_rollover.py -v
-      - name: Verify slow-burn card filer (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_slow_burn_tracker.py -v
-      - name: Verify voice denied-copy fixtures (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_voice_denied_copy.py -v
-      - name: Verify staging-guild E2E prep skeleton (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_guild_e2e_prep.py -v
-      - name: Verify staging smoke edge-case fixtures (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_edge_cases.py -v
-      - name: Verify staging smoke edge-case honesty (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_edge_cases_smoke_honesty_acceptance.py -v
-      - name: Verify staging smoke run (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_staging_smoke_run.py -v
-      - name: Verify cutover acceptance probes (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_qa_cutover_probes.py -v
-      - name: Verify cutover probe bounded redacted verdicts (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_qa_cutover_verdict_acceptance.py -v
-      - name: Verify cutover freeze drill (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_cutover_freeze_drill.py -v
-      - name: Verify rollback readiness probe (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_rollback_readiness_probe.py -v
-      - name: Verify cutover watch checkpoint (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_cutover_watch_checkpoint.py -v
-      - name: Verify cutover watch checkpoint origin admission (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_cutover_watch_checkpoint_origin_acceptance.py -v
-      - name: Verify cutover watch checkpoint structured receipt (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_cutover_watch_checkpoint_receipt_acceptance.py -v
-      - name: Verify the production digest resolver (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_digest_resolve.py -v
-      - name: Verify the missing-digest alert (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_digest_alert.py -v
+        run: python3 scripts/check-env-bindings.py wrangler.toml
+      - name: Script tests (every test file under scripts/, wrangler/scripts/ and tests/)
+        run: python3 ../scripts/ci/run_script_tests.py
 
-  # Builds the runtime image from Dockerfile, smoke-tests it, and on pushes to
-  # main publishes it as the artifact two-bot-runtime-<run>-<attempt> that
-  # music deploys use. Keep the job
-  # name `container smoke`.
   container:
     name: container smoke
     runs-on: *boat-main-or-heavy-pr
@@ -814,32 +555,15 @@ jobs:
     env:
       IMAGE: two-bot-next:smoke-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      # The image's COPY . . needs the full tree.
       - name: Check out full image context
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           persist-credentials: false
-      - name: Offline smoke-test regressions
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_container_smoke.py' -v
-      - name: Offline smoke cleanup-failure acceptance
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_container_smoke_cleanup_acceptance.py' -v
-      - name: Offline smoke inspect-shape acceptance
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_container_smoke_inspect_refusal_acceptance.py' -v
-      - name: Offline smoke budget-refusal acceptance
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_container_smoke_budget_acceptance.py' -v
-      - name: Offline smoke fail-paths acceptance
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_container_smoke_fail_paths_acceptance.py' -v
-      - name: Offline smoke inspect-fields regressions
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_container_smoke_inspect_fields_regression.py' -v
-      - name: Offline smoke dry-run acceptance
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_container_smoke_dry_run_acceptance.py' -v
       - name: Offline JSON-log smoke parser regressions
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-logging-container.py --self-test
       - name: Set up BuildKit
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      # Same cache-restore policy as the Rust lanes (#2955): import BuildKit
-      # layers only on main's scope chain, compared case-sensitively here.
       - name: Cache scope (trusted only on main's chain)
         id: cache_scope
         shell: bash
@@ -873,9 +597,6 @@ jobs:
         env:
           IMAGE_ID: ${{ steps.build.outputs.imageid }}
         run: python3 scripts/container-smoke.py "$IMAGE_ID"
-      # Structured-log contract on the image just built: token-free, network
-      # disabled, every combined stdout/stderr line must be a JSON object
-      # (docs/logging.md). Reuses this job's image, so no second build.
       - name: Structured JSON log smoke (token-free, no network)
         env:
           IMAGE_ID: ${{ steps.build.outputs.imageid }}
@@ -927,12 +648,7 @@ jobs:
           if docker image inspect "$IMAGE" > /dev/null 2>&1; then
             docker image rm "$IMAGE"
           fi
-      - name: Rehearse a finite synthetic predecessor writer (no network)
-        if: ${{ !cancelled() }}
-        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_predecessor_execution_boundary.py -v
 
-  # Production deploys on every merge, and its migrations apply before the new
-  # code serves, so the release still live must keep working on the new schema.
   migration:
     name: migration safety
     runs-on: ubuntu-latest
@@ -947,12 +663,13 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 scripts/check_migration_rollback_safe.py --base "$BASE_SHA"
+      - name: Applied migrations are unchanged and locked
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 scripts/check-migrations.py --base-ref "$BASE_SHA"
       - name: Offline fixtures for the migration safety check
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_migration_rollback_safe.py
 
-  # Branch protection requires this job by its name, `Check`. It fails when any
-  # other job fails, is cancelled, or is skipped without a reason, so splitting
-  # or resharding jobs needs no ruleset change. Add every new job to `needs`.
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.
   check:
@@ -976,8 +693,6 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          # A job may skip only when `changes` said every gate it represents was
-          # not needed. Gates are keyed by job name, except merged Build.
           echo "$RESULTS" | jq -e '.changes.outputs as $gates
             | {build: ["build", "typecheck"]} as $renamed
             | all(to_entries[];

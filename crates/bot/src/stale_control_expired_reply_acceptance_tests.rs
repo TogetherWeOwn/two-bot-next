@@ -238,14 +238,6 @@ async fn new_mock() -> MockRest {
     MockRest::start(Vec::new(), ScriptedResponse::json(200, json!({"id": "99"}))).await
 }
 
-// ---------------------------------------------------------------------------
-// RED: stale controls get the expired reply (fail until the build lands)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// GREEN: silence, ownership, and no-regression pins (pass before and after)
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn foreign_application_stays_silent() {
     let mock = new_mock().await;

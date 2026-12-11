@@ -56,7 +56,6 @@ fn leave(member: u64, at: &str) -> LeaveRow {
 
 #[test]
 fn live_start_with_no_end_is_still_open_never_resolved() {
-    // The member may be in voice right now: report it, never invent a duration.
     let result = reconcile_voice_halves(&[start(MEMBER, "2026-09-20T12:00:00.000Z")], &[], &[]);
     assert!(result.resolved.is_empty());
     assert_eq!(result.complete, 0);
@@ -69,7 +68,6 @@ fn live_start_with_no_end_is_still_open_never_resolved() {
 
 #[test]
 fn restart_gap_pairs_forgotten_start_with_unknown_end() {
-    // Tracker forgot the start (restart loss) but the database still holds it.
     let result = reconcile_voice_halves(
         &[start(MEMBER, "2026-09-20T12:00:00.000Z")],
         &[end(MEMBER, "2026-09-20T12:05:00.000Z", false, None, None)],
@@ -87,7 +85,6 @@ fn restart_gap_pairs_forgotten_start_with_unknown_end() {
 
 #[test]
 fn clock_skew_clamps_to_zero_with_note() {
-    // End stamped before the recorded start: clamp, never go negative.
     let result = reconcile_voice_halves(
         &[],
         &[end(
@@ -108,8 +105,6 @@ fn clock_skew_clamps_to_zero_with_note() {
 
 #[test]
 fn superseded_start_is_flagged_never_stamped() {
-    // Two starts before any end: the earlier session ended sometime before
-    // the later start, but the instant is unknowable — never stamp it.
     let result = reconcile_voice_halves(
         &[
             start(MEMBER, "2026-09-20T12:00:00.000Z"),
@@ -143,7 +138,6 @@ fn superseded_start_is_flagged_never_stamped() {
 
 #[test]
 fn members_never_cross_pair() {
-    // A's start must not rescue B's orphan end, and vice versa.
     let result = reconcile_voice_halves(
         &[start(MEMBER, "2026-09-20T12:00:00.000Z")],
         &[end(
@@ -179,7 +173,6 @@ fn unparseable_leave_is_skipped_never_paired() {
         }],
     );
     assert_eq!(result.skipped, 1);
-    // The start stays open: a corrupt leave proves nothing.
     assert!(result.resolved.is_empty());
     assert_eq!(result.unresolvable.len(), 1);
     assert_eq!(result.unresolvable[0].reason, UnresolvableReason::StillOpen);

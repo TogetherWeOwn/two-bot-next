@@ -116,9 +116,6 @@ async fn drain_custom(worker: &mut GuildRoomWorker<Store, Http>) {
 async fn set_custom_name_dispatch_refuses_hostile_names_with_zero_discord_calls() {
     for hostile in HOSTILE_NAMES {
         let (mut worker, trace) = custom_name_worker().await;
-        // Mirror `commit_name`: the override is recorded in the worker
-        // before its persistence action is queued. Without this the
-        // dispatch guard treats the action as superseded and no-ops.
         worker.custom_names.insert(500, (*hostile).to_owned());
         worker.queue.enqueue(
             GUILD,
@@ -159,5 +156,3 @@ async fn set_custom_name_dispatch_refuses_hostile_names_with_zero_discord_calls(
         );
     }
 }
-
-// --- runtime: the member-facing modal submit --------------------------------

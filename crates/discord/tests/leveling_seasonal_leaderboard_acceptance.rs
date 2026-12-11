@@ -249,7 +249,6 @@ async fn routed_leaderboard_ranks_current_season_not_lifetime_or_prior_season() 
         !content.contains(&PRIOR_ONLY.to_string()),
         "prior-season-only member must not appear on the current-season board"
     );
-    // Public, mention-safe rendering is preserved on the completion edit.
     assert_eq!(bodies[1]["allowed_mentions"]["parse"], json!([]));
     mock.shutdown().await;
     db.close().await;
@@ -261,7 +260,6 @@ async fn routed_leaderboard_empty_current_season_never_falls_back_to_lifetime() 
     let db = TestDb::new().await;
     let current = current_season();
     let prior = previous_season(&current);
-    // Lifetime and prior-season rows exist; the current season is empty.
     db.seed_lifetime(MEMBER, 9_000).await;
     db.seed_lifetime(PRIOR_ONLY, 9_500).await;
     db.seed_season(PRIOR_ONLY, &prior, 9_000).await;
@@ -334,8 +332,6 @@ async fn routed_rank_stays_lifetime_and_foreign_guild_stays_fenced() {
     assert_eq!(bodies.len(), 2, "one defer plus one completion edit");
     assert_eq!(bodies[0]["type"], 5, "leveling acknowledges with a defer");
     assert_eq!(bodies[0]["data"]["flags"], 64, "/rank defers ephemerally");
-    // MEMBER holds 9,000 lifetime XP: rank 2 of 6 behind PRIOR_ONLY (9,500),
-    // whatever the seasonal board shows.
     assert_eq!(
         bodies[1]["content"],
         rank_text("Global name", level_for_xp(9_000), Some(2), 6, 9_000),

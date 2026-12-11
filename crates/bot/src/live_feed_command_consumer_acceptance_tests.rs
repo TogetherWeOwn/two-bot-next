@@ -38,9 +38,6 @@ async fn fixture(boot: bool) -> (Arc<CommandRuntime>, MockRest) {
 #[tokio::test]
 async fn real_feed_dispatch_reports_disabled_not_permission_to_unprivileged_members_while_live_off()
 {
-    // Live-off gate-before-permission order: a member without Manage Server
-    // hears the disabled reply (not a permission fetch-quest) on every feed
-    // verb, matching boot-off routing. Live-on keeps the permission refusal.
     let (runtime, mock) = fixture(true).await;
     let (mut writer, live) = live_channel();
     runtime.set_live_settings(live);

@@ -104,8 +104,6 @@ fn member(user_id: u64, pending: bool, joined: &str) -> Member {
     }
 }
 
-// --- pipeline translation tests -----------------------------------------------
-
 fn message_event(member_id: u64, seq: u64, at: &str) -> Event {
     let message = Message {
         activity: None,
@@ -122,8 +120,6 @@ fn message_event(member_id: u64, seq: u64, at: &str) -> Event {
         flags: Some(MessageFlags::empty()),
         guild_id: Some(Id::new(GUILD)),
         id: Id::new(4_000_000_000_000_000_000 + seq),
-        // `interaction` is deprecated in favour of `interaction_metadata`
-        // but still a required literal field on 0.17.1.
         #[allow(deprecated)]
         interaction: None,
         interaction_metadata: None,
@@ -146,7 +142,6 @@ fn message_event(member_id: u64, seq: u64, at: &str) -> Event {
         tts: false,
         webhook_id: None,
     };
-    // Serialize the message alone so the fixture has no event-only channel_type.
     let payload = serde_json::to_value(&message).expect("serialize fixture message");
     let create: MessageCreate = serde_json::from_value(payload).expect("fixture MESSAGE_CREATE");
     assert_eq!(
@@ -218,7 +213,6 @@ fn pipeline_messages_and_dm_drop() {
     assert_eq!(rows[0].occurred_at, stamp("12:01:00"));
     assert_eq!(rows[0].source, format!("channel:{CH_TEXT}"));
 
-    // DM: no guild_id → dropped.
     let mut dm = message_event(A, 3, "12:03:00");
     if let Event::MessageCreate(ref mut m) = dm {
         m.guild_id = None;
@@ -242,11 +236,9 @@ fn pipeline_voice_boundaries_and_reconnect_drop() {
             .open_count(),
         1
     );
-    // Mute-only frame (same channel): no boundary.
     pipeline.handle(&voice_event(A, Some(CH_VOICE_A)));
-    assert_eq!(pipeline.handlers().store().rows().len(), 2); // start + first
+    assert_eq!(pipeline.handlers().store().rows().len(), 2);
 
-    // Move A→B: end(A) then start(B).
     pipeline.handle(&voice_event(A, Some(CH_VOICE_B)));
     let rows = pipeline.handlers().store().rows();
     let ends: Vec<&StoredRow> = rows
@@ -256,7 +248,6 @@ fn pipeline_voice_boundaries_and_reconnect_drop() {
     assert_eq!(ends.len(), 1);
     assert_eq!(ends[0].source, format!("channel:{CH_VOICE_A}"));
 
-    // Reconnect drops the open session: the next leave is startKnown:false.
     pipeline.handle(&Event::Resumed);
     assert_eq!(
         pipeline
@@ -558,7 +549,6 @@ struct CancelMoveOnExit<'a>(&'a MoveGate);
 
 impl Drop for CancelMoveOnExit<'_> {
     fn drop(&mut self) {
-        // Cleanup must also wake the peer when a panic poisoned the mutex.
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         state.cancelled = true;
         self.0.changed.notify_all();
@@ -597,7 +587,6 @@ impl MoveGate {
             .wait_timeout_while(state, timeout, |s| s.arrivals < 2 && !s.cancelled)
             .expect("move gate");
         if state.arrivals == 2 {
-            // Once both arrived, a later frame exit does not undo the handshake.
             Ok(())
         } else if state.cancelled {
             Err("voice move rendezvous cancelled")
@@ -621,7 +610,6 @@ impl FactsSink for &MoveGate {
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_in_flight.fetch_max(now, Ordering::SeqCst);
         if nth == 0 {
-            // Mid-move: release the competing frame, then hold the window open.
             self.rendezvous(MoveGate::RENDEZVOUS_TIMEOUT)
                 .expect("first move rendezvous");
             let state = self.state.lock().expect("move gate");
@@ -664,7 +652,6 @@ fn pipeline_serializes_same_member_voice_frames() {
         });
         scope.spawn(|| {
             let _cancel = gate.cancel_on_exit();
-            // Released from inside frame 1's hook: frame 1 is provably mid-move.
             gate.rendezvous(MoveGate::RENDEZVOUS_TIMEOUT)
                 .expect("competing frame rendezvous");
             pipeline.handle_at(&voice_event(A, Some(CH_VOICE_C)), &stamp("12:00:20"));

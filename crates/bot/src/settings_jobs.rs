@@ -49,7 +49,7 @@ static LIVE: OnceLock<LiveSettings> = OnceLock::new();
 /// `Some` reader before the first successful poll sees the empty revision-0
 /// cache, so lookups fall through to the environment either way.
 #[must_use]
-#[cfg_attr(not(test), allow(dead_code))] // Feature consumers are wired in follow-up slices.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn live() -> Option<LiveSettings> {
     LIVE.get().cloned()
 }
@@ -135,9 +135,6 @@ impl Poll {
     }
 
     async fn tick(&self) -> Result<(), ErrorClass> {
-        // The /ops override layer polls first and always, independent of
-        // pool init: the incident lever must land during a Postgres outage
-        // too (the tick still fails as Database below).
         if let Some(fetched) = poll_ops_record().await {
             let mut guild = self.guild.lock().await;
             let outcome = guild
@@ -148,7 +145,6 @@ impl Poll {
         let pool = self
             .pool
             .get_or_try_init(|| async {
-                // Runtime is DML-only; the operator migrates before startup.
                 let db =
                     two_bot_cutover::connect(&self.url, two_bot_cutover::DB_POOL_MAX_DEFAULT, true)
                         .await
@@ -166,8 +162,6 @@ impl Poll {
 
 impl GuildPoll {
     async fn tick(&mut self, store: &SettingsStore<'_>, now: Instant) -> Result<(), ErrorClass> {
-        // Take the mark before awaiting SQL so a failure or cancellation
-        // forces reconciliation on the next tick.
         if let Some((checked, at)) = self
             .last_count
             .take()
@@ -193,14 +187,10 @@ impl GuildPoll {
                 .await
                 .map_err(|_| ErrorClass::Database)?;
             if let Err(reason) = validate_snapshot(&snapshot) {
-                // Refuse the whole snapshot: a partial apply could pair a new
-                // value with a stale neighbouring row.
                 tracing::error!(reason, "settings_snapshot_rejected");
                 return Err(ErrorClass::Configuration);
             }
             log_applied(&self.writer.publish(&snapshot));
-            // A concurrent commit can move the snapshot beyond the count.
-            // Reconcile again before trusting the fast path for that revision.
             if snapshot.revision != checked.revision {
                 return Ok(());
             }
@@ -223,8 +213,6 @@ async fn poll_ops_record(
 ) -> Option<Result<two_bot_core::settings::OpsRecord, two_bot_core::ops_fetch::OpsFetchError>> {
     let Some(url) = two_bot_core::ops_fetch::ops_url_from_env() else {
         if std::env::var(two_bot_core::ops_fetch::OPS_CONFIG_URL_ENV).is_ok() {
-            // Set but off-shape: loud, so a paste error surfaces instead of
-            // silently disabling the incident lever.
             tracing::warn!("ops_config_url_invalid");
         }
         return None;
@@ -258,7 +246,6 @@ fn log_ops(
         }
         Outcome::FetchFailedKeptGood => {
             if let Some(error) = fetch_error {
-                // Kind-only: the error carries no URL, token, or values.
                 tracing::warn!(error = %error, "ops_overrides_fetch_failed");
             }
         }
@@ -301,7 +288,6 @@ fn log_applied(report: &RefreshReport) {
     keys.dedup();
     tracing::info!(version = report.to_revision, keys = ?keys, "settings_applied");
     for change in &report.hot {
-        // Hot keys are never secret-class; legacy parity logs the values.
         tracing::info!(
             key = change.key.as_str(),
             guild_id = change.guild_id.as_str(),
@@ -359,8 +345,6 @@ mod ops_log_tests {
         const TEST_NAME: &str =
             "settings_jobs::ops_log_tests::ops_env_bearer_reaches_authenticated_poll";
         let Ok(mode) = std::env::var(CHILD_MODE) else {
-            // Each env case runs in its own process. No variable is mutated
-            // in the threaded parent, including the coverage environment.
             for mode in ["unset", "empty", "set"] {
                 let output = tokio::task::spawn_blocking(move || {
                     let mut command = std::process::Command::new(

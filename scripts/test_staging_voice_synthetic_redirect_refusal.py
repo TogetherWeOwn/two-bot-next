@@ -1,19 +1,3 @@
-"""Protected acceptance tests: staging voice-synthetic token readers refuse redirects.
-
-Offline only. The transport is faked at ``http.client`` so the real urllib
-opener/handler chain runs above it: on the unfixed readers a 3xx response is
-followed to a second destination, and a redirected 2xx is then reported as a
-successful read. Correct readers refuse every redirect before any second
-destination is contacted.
-
-Covers all four token-bearing call sites in ``staging_voice_synthetic.py``:
-``metrics_snapshot``, ``rest``, ``rest_patch`` and ``metrics_value``.
-
-No source strings are asserted, and ``urlopen`` is deliberately not mocked:
-the tests exercise whichever opener construction the readers use, so long as
-it stays on the stdlib urllib/http.client stack.
-"""
-
 import email.message
 import http.client
 import importlib
@@ -37,8 +21,6 @@ STAGING_URL = "https://two-bot-next-staging.example.workers.dev"
 CHANNEL_PATH = "/channels/5001"
 
 class FakeResponse:
-    """Minimal HTTPResponse stand-in for the urllib machinery above it."""
-
     def __init__(self, status, headers, body):
         self.status = status
         self.code = status
@@ -74,12 +56,9 @@ def headers_for(**items):
     return message
 
 class FakeTransport:
-    """Replaces http.client connections; records every attempted destination."""
-
     def __init__(self, script):
-        # script: list of (status, headers, body) returned in request order.
         self.script = list(script)
-        self.requests = []  # (scheme, host, method, selector, body, timeout)
+        self.requests = []
 
     def connection_class(self, scheme):
         transport = self
@@ -133,16 +112,12 @@ class RedirectRefusalTests(unittest.TestCase):
             return func(*args, **kwargs)
 
     def redirect_transport(self, status, location, follow_body=b'{"id": "5001"}'):
-        # A followed redirect would land on a scripted 200: exactly the false
-        # "successful read" outcome these tests exist to forbid.
         return FakeTransport([
             (status, headers_for(Location=location), BODY_SENTINEL.encode()),
             (200, headers_for(), follow_body),
         ])
 
     def assert_no_leak(self, text, location=EVIL):
-        # Refusal messages carry a status only: never the token, the
-        # redirect target, or the response body.
         for sentinel in (TOKEN_SENTINEL, location, BODY_SENTINEL):
             self.assertNotIn(sentinel, text)
 

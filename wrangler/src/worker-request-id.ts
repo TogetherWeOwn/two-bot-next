@@ -5,7 +5,6 @@ export function requestErrorText(message: string, requestId: string): string {
   return `${message.trimEnd()}\nRef: ${requestId}\n`;
 }
 
-/** Use the Ray ID as the fallback for edge requests. Ray-derived IDs sort by Ray ID. */
 export async function withRequestId(
   request: Request,
   handle: (request: Request, requestId: string) => Response | Promise<Response>,
@@ -19,7 +18,6 @@ export async function withRequestId(
   try {
     ctx?.tracing?.getActiveSpan()?.setAttribute("request_id", id);
   } catch {
-    // Trace annotation must never prevent an HTTP response.
   }
   let response: Response;
   try {
@@ -27,7 +25,6 @@ export async function withRequestId(
     // stream before the handler authenticates the request.
     response = await handle(request, id);
   } catch (error) {
-    // Error objects can contain upstream credentials, URLs or member input.
     const errorClass = error instanceof TypeError ? "type_error" : "unexpected_exception";
     console.error(JSON.stringify({ event: "worker_request_failed", request_id: id, error_class: errorClass }));
     response = new Response(request.method === "HEAD" ? null : requestErrorText("internal server error", id), {
@@ -37,7 +34,6 @@ export async function withRequestId(
   }
   const text = await visibleRefBody(request, response);
   if (text !== null) {
-    // Human-facing plain-text errors show the same ID as the header and logs.
     const headers = new Headers(response.headers);
     headers.delete("content-length");
     headers.set(REQUEST_ID_HEADER, id);
@@ -50,11 +46,6 @@ export async function withRequestId(
 
 const MAX_REF_BODY_BYTES = 1024;
 
-/**
- * The body of a small plain-text GET error that does not show a reference yet,
- * else null. Reads at most MAX_REF_BODY_BYTES from a clone, so a large or
- * streaming body is passed through untouched.
- */
 async function visibleRefBody(request: Request, response: Response): Promise<string | null> {
   if (request.method !== "GET" || response.status < 400 || response.body === null || response.bodyUsed) return null;
   const type = response.headers.get("content-type") ?? "text/plain";

@@ -116,10 +116,6 @@ pub fn picker_components_with_apply_id(
                     })
                     .collect(),
             );
-            // Self-only no-effect preview alongside the apply route. No
-            // defaults: the member proposes an answer, they do not confirm
-            // current roles. Min 0 keeps a deliberately empty proposal
-            // distinct from unknown-only input; max covers the full catalog.
             let preview = select_row(
                 GAME_PREVIEW_SELECT_ID,
                 "Preview only — no role changes",

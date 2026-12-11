@@ -116,7 +116,6 @@ async fn community_facts_gate_suppression_and_family_toggles() {
     };
     let pool = db.pool();
 
-    // Defaults: everything persists.
     let message = message_fact(MessageFactInput {
         guild_id: GUILD,
         message_id: "msg-1",
@@ -132,7 +131,6 @@ async fn community_facts_gate_suppression_and_family_toggles() {
         "default settings persist message facts"
     );
 
-    // Activity off: message facts drop, voice facts persist.
     set_analytics_settings(&db, GUILD, true, false, true)
         .await
         .unwrap();
@@ -165,7 +163,6 @@ async fn community_facts_gate_suppression_and_family_toggles() {
         "voice facts survive a disabled activity switch"
     );
 
-    // Suppression drops every fact type for the pair only.
     suppress(&db, GUILD, MEMBER_A).await;
     for (label, fact) in [
         (
@@ -222,8 +219,6 @@ async fn community_facts_gate_suppression_and_family_toggles() {
         content_length: None,
         classification: verdict(),
     });
-    // Activity is still disabled, so B's message drops on the toggle, not on
-    // suppression; the voice fact below proves B still persists.
     assert!(!record_fact(pool, &other).await.unwrap());
     let other_voice = voice_ended_fact(
         GUILD,
@@ -307,7 +302,6 @@ async fn suppressed_inviter_attribution_is_blanked_not_repersisted() {
     };
     suppress(&db, GUILD, MEMBER_A).await;
 
-    // Event writer: the join persists, the inviter does not.
     let mut join = funnel_event(GUILD, MEMBER_C, "member_join", "2026-10-13T00:00:00.000Z");
     join.metadata = Some(format!("{{\"inviterId\":\"{MEMBER_A}\"}}"));
     let (inserted, _) = record_event(&db, &join).await.unwrap();
@@ -325,7 +319,6 @@ async fn suppressed_inviter_attribution_is_blanked_not_repersisted() {
         stored.0
     );
 
-    // Community writer: same strip, same surviving fact.
     let fact = member_join_fact(
         GUILD,
         &actor(MEMBER_C),
@@ -350,7 +343,6 @@ async fn suppressed_inviter_attribution_is_blanked_not_repersisted() {
         fact_meta.0
     );
 
-    // Capture baseline: uses keep counting, inviter blanks.
     store_counters(
         db.pool(),
         GUILD,
@@ -580,8 +572,6 @@ async fn concurrent_write_during_opt_out_never_persists() {
 
     let writer_db = db.clone();
     let writer = tokio::spawn(async move {
-        // `member_join` is repeatable per timestamp, so each iteration is a
-        // distinct row racing the purge.
         for i in 0..50 {
             let at = format!("2026-10-13T00:{i:02}.000Z");
             let event = funnel_event(GUILD, MEMBER_A, "member_join", &at);

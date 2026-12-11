@@ -321,8 +321,6 @@ fn special_audit_files_refuse_before_token_access_and_relative_regular_files_wor
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("ids"), A).unwrap();
     let fifo = root.join("fifo");
-    // FIFO fixture without unsafe: the `mkfifo` utility creates the same named
-    // pipe the audit guard must refuse as a non-regular file.
     let mkfifo = std::process::Command::new("mkfifo")
         .arg(&fifo)
         .status()

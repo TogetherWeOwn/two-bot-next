@@ -84,8 +84,6 @@ fn subset_refusal(objs: &[Value]) -> String {
 
 #[test]
 fn acceptance_inspect_accepts_row_carrying_every_manifest_column() {
-    // Regression guard: the completeness check refuses subsets only. A
-    // complete row, and declared-but-empty tables, stay valid.
     let contents = inspect_bytes(&gzip_lines(&complete_dump())).unwrap();
     assert_eq!(contents.rows, 1);
     assert_eq!(contents.buffers["events"][0].len(), 2);
@@ -93,9 +91,6 @@ fn acceptance_inspect_accepts_row_carrying_every_manifest_column() {
 
 #[test]
 fn acceptance_inspect_refuses_subset_row_in_real_frozen_v3_archive() {
-    // Real v3 evidence: this archive came from the actual frozen writer
-    // and every row carries exactly its manifest columns, so it passes
-    // unchanged...
     let mut objs: Vec<Value> = include_str!("fixtures/legacy-v3-native.ndjson")
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -105,9 +100,6 @@ fn acceptance_inspect_refuses_subset_row_in_real_frozen_v3_archive() {
     assert_eq!(contents.manifest.version, 3);
     assert_eq!(contents.rows, 2);
 
-    // ...and removing one declared column from one of its rows refuses
-    // with the same fixed message as a current-version subset row,
-    // because restore would refuse that row's missing cell too.
     let row = objs
         .iter_mut()
         .find(|obj| obj.get("kind").and_then(Value::as_str) == Some("row"))

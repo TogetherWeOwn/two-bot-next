@@ -162,9 +162,6 @@ fn replies(mock: &MockRest) -> Vec<RestRequest> {
         .collect()
 }
 
-// Onboarding resolves the registered command identity before capture, so a
-// stale payload name neither silences the preview nor double-answers another
-// command, and an obsolete ID cannot spoof the preview name.
 #[tokio::test]
 async fn onboarding_preview_resolves_registered_identity_before_capture() {
     let pool = closed_pool();
@@ -214,9 +211,6 @@ async fn onboarding_preview_resolves_registered_identity_before_capture() {
     );
 }
 
-// Authorization precedes settings: a non-admin gets the exact shared refusal
-// even when configuration is unavailable (closed pool), never the
-// configuration-failure guidance. Loading configuration first must fail this.
 #[tokio::test]
 async fn onboarding_preview_refusal_precedes_unavailable_settings() {
     for permissions in [Some("0"), None] {

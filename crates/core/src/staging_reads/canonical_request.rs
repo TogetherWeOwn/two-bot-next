@@ -194,7 +194,6 @@ mod tests {
     const CHALLENGE: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     const INCARNATION: &str = "000000010000000200000003ffffffff";
 
-    // These files are the exact synthetic packet bytes, with no final LF.
     const BEGIN: &str = include_str!("../../tests/fixtures/counted_read_begin.json");
     const READ: &str = include_str!("../../tests/fixtures/counted_read_read.json");
 

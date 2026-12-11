@@ -5,9 +5,6 @@
 //! Capacity reads, writes and audit can share a transaction holding the guild
 //! advisory lock. Audit records contain ids/outcomes, never member content.
 
-// Both pools and transaction connections implement Executor. Passing &mut *tx
-// keeps capacity reads, writes and audit on the connection holding the lock.
-// https://docs.rs/sqlx/0.9.0/sqlx/trait.Executor.html
 use sqlx::{Executor, Postgres, Row};
 
 use super::custom_commands::{AuditRecord, StoredCommand};

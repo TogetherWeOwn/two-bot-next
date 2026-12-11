@@ -5,8 +5,7 @@
 //! `ScheduledEventsSkip`, `SCHEDULED_EVENTS_INTERVAL_MS`); no REST, timer,
 //! or SQL. Pins the schema tripwire: a failed or malformed read keeps the
 //! last good snapshot in place and never publishes an empty snapshot, while
-//! a successful empty response *is* a valid empty mirror. See
-//! `docs/scheduled-events-skip-acceptance.md`.
+//! a successful empty response *is* a valid empty mirror.
 
 use two_bot_core::{
     normalize_events, EventStatus, RawScheduledEvent, ScheduledEvent, ScheduledEventsSkip,

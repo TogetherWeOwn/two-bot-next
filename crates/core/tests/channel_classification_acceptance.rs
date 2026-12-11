@@ -84,19 +84,17 @@ fn human_and_welcome_sets_classify_and_unlisted_is_other() {
 
 #[test]
 fn malformed_and_non_snowflake_values_are_ignored_never_fatal() {
-    // Each of these is present in the map, so `from_map` sees it; none may
-    // be kept, and none may stop the valid sibling entry from classifying.
     for bad in [
         "abc",
         "general",
-        "123",                     // digits, far too short
-        "2000000000000000a",       // trailing letter
-        "-200000000000000001",     // signed
-        "+200000000000000001",     // signed
-        "2.0e17",                  // float notation
-        "<#200000000000000001>",   // channel-mention form is not a raw id
-        "200 000 000 000 000 001", // grouped digits are not one id
-        "200000000000000001\n300", // embedded newline junk
+        "123",
+        "2000000000000000a",
+        "-200000000000000001",
+        "+200000000000000001",
+        "2.0e17",
+        "<#200000000000000001>",
+        "200 000 000 000 000 001",
+        "200000000000000001\n300",
     ] {
         let value = format!("{bad},200000000000000002");
         let config =

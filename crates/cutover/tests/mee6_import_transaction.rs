@@ -28,7 +28,6 @@ const EXPORT: &[u8] = br#"{"players":[
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-// Parallel tests share one pid and can read the same clock tick.
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
 struct TestDb {
@@ -39,9 +38,6 @@ struct TestDb {
 
 impl TestDb {
     async fn new() -> TestResult<Self> {
-        // Same fixed-endpoint guard as settings_db: never parse an app/test URL.
-        // Refuse inherited PG overrides; supply an explicit empty password and
-        // disable pgpass for the admin connection. No credential fallback.
         for key in ["PGOPTIONS", "PGSSLCERT", "PGSSLKEY", "PGSSLROOTCERT"] {
             assert!(
                 std::env::var_os(key).is_none(),
@@ -71,9 +67,6 @@ impl TestDb {
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
             NEXT_DB.fetch_add(1, Ordering::Relaxed)
         );
-        // Like legacy_verify_db, use an owned database so the public CutoverDb
-        // API cannot open another connection outside a test search_path.
-        // Identifier is a fixed prefix plus decimal PID/time/sequence only.
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&admin)
             .await?;
@@ -84,7 +77,6 @@ impl TestDb {
                 true,
             )
             .await?;
-            // Only the real leveling migration, in our just-created database.
             let seeded = async {
                 sqlx::raw_sql(include_str!("../migrations/0002_leveling.sql"))
                     .execute(db.pool())
@@ -113,7 +105,6 @@ impl TestDb {
     }
 
     async fn drop_database(admin: &Pool<Postgres>, name: &str) -> TestResult {
-        // Exact generated database only; do not reset shared test data.
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
             .execute(admin)
             .await?;
@@ -368,7 +359,6 @@ async fn rollback(db: CutoverDb) -> TestResult {
     Ok(())
 }
 
-// Run exercises in tasks so cleanup also happens after a failing assertion.
 #[tokio::test]
 async fn dry_run_changes_no_member_or_audit_rows() -> TestResult {
     let scratch = TestDb::new().await?;

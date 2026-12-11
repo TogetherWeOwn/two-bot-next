@@ -1,8 +1,7 @@
 //! Hermetic V9 companion text-channel lifecycle acceptance.
 //!
 //! Pins the existing `two_bot_core::voice_text_channel` public API to the
-//! lifecycle in `docs/voice-rooms.md` V9 and
-//! `docs/voice-text-channel-core.md`: visibility matrix, name sanitisation,
+//! lifecycle in `docs/voice-rooms.md` V9: visibility matrix, name sanitisation,
 //! occupancy transitions and companion deletion. No database, Redis, Discord
 //! or staging identity is used.
 
@@ -52,8 +51,6 @@ fn deny(target: OverwriteTarget) -> ChannelOverwrite {
         deny_view: true,
     }
 }
-
-// ---- (1) text_channel_plan visibility matrix ----
 
 #[test]
 fn toggle_off_plans_nothing() {
@@ -106,10 +103,6 @@ fn locked_room_adds_the_viewer_role_but_stays_hidden_from_everyone() {
         .contains(&allow(OverwriteTarget::Member(MEMBER))));
 }
 
-// ---- (2) sanitise_channel_name ----
-
-// ---- (3) occupancy_diff transitions ----
-
 #[test]
 fn join_grants_the_new_occupant() {
     let diff = occupancy_diff(&[OWNER], &[OWNER, MEMBER], &[]);
@@ -145,10 +138,6 @@ fn protected_viewers_and_admins_are_never_revoked() {
     assert!(diff.revokes.is_empty());
 }
 
-// ---- (4) plan_companion_deletion ----
-
-// ---- (5) companion deletion never touches the voice room itself ----
-
 #[test]
 fn companion_deletion_leaves_the_voice_room_facts_untouched() {
     let occupants = [OWNER, MEMBER];
@@ -159,8 +148,6 @@ fn companion_deletion_leaves_the_voice_room_facts_untouched() {
     let deletion = plan_companion_deletion(facts.room_id);
     assert_eq!(deletion.room_id, plan_before.room_id);
 
-    // The voice room itself is unchanged: same IDs, same occupants, and the
-    // companion can still be planned from those facts.
     assert_eq!(facts.room_id, ROOM);
     assert_eq!(facts.guild_id, GUILD);
     assert_eq!(facts.category_id, CATEGORY);

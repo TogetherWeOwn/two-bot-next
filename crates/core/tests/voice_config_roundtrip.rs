@@ -28,8 +28,6 @@ use two_bot_core::voice_config::{
 
 const GUILD: &str = "18446744073709551615";
 
-// Synthetic guild inventory plus a complete version-1 configuration that
-// exercises every exported section. IDs are synthetic only.
 fn fixture() -> (VoiceConfiguration, GuildInventory) {
     let config = serde_json::from_value(json!({
         "version": 1,
@@ -123,7 +121,6 @@ fn fixture() -> (VoiceConfiguration, GuildInventory) {
     (config, inventory)
 }
 
-// Mutates an exported JSON value to plant one unknown reference.
 type Mutation = Box<dyn Fn(&mut Value)>;
 
 fn import_value(
@@ -138,8 +135,6 @@ fn unknown_channel_ids_are_reported_and_skippable_with_nothing_written() {
     let (config, inventory) = fixture();
     let original = serde_json::to_value(&config).unwrap();
 
-    // Each unknown channel ID is reported with its field and kind, never
-    // echoing uploaded text.
     let rows: Vec<(&str, Mutation, &str)> = vec![
         (
             "creator channel",
@@ -187,16 +182,12 @@ fn unknown_channel_ids_are_reported_and_skippable_with_nothing_written() {
             !error.to_string().contains("untrusted"),
             "{name}: error echoes uploaded text"
         );
-        // Nothing written until confirm: inputs are untouched and a valid
-        // import still succeeds afterwards.
         assert_eq!(bytes, saved_bytes);
         assert_eq!(inventory, saved_inventory);
         let valid = export_configuration(&config, &inventory).unwrap();
         assert_eq!(import_configuration(&valid, &inventory).unwrap(), config);
     }
 
-    // Skipped caller-side: dropping the unknown creator entry leaves a valid
-    // configuration with the remaining sections intact.
     let mut skipped = original.clone();
     skipped["creators"][0]["channel_id"] = json!("999");
     assert!(import_value(&skipped, &inventory).is_err());

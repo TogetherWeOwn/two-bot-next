@@ -1,5 +1,3 @@
-"""Offline CLI fixtures for the optional operator handoff report."""
-
 import hashlib
 import json
 from pathlib import Path

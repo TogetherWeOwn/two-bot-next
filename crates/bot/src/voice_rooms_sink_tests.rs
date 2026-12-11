@@ -335,8 +335,6 @@ impl RoomWrites for GatedHttp {
 type Runtime = VoiceRuntime<Arc<Store>, GatedHttp>;
 
 fn runtime(store: Arc<Store>, http: GatedHttp) -> Runtime {
-    // These races predate the empty-room grace and run in real time, so they
-    // shorten it; the grace itself is pinned by the paused-time guard tests.
     VoiceRuntime::new(
         move || (store.clone(), http.clone()),
         Duration::from_millis(10),
@@ -574,8 +572,6 @@ async fn poisoned_live_lock_does_not_restart_the_gateway() {
     let pipeline = MemPipeline::for_replay();
     bootstrap(&runtime, &pipeline, &[]);
     let actor = runtime.live_actor(GUILD).unwrap();
-    // Poison the room lock from another thread: panic while holding the
-    // write guard, as a crashed holder would.
     let live = actor.live.clone();
     std::thread::spawn(move || {
         let _guard = live.write_state();
@@ -583,10 +579,8 @@ async fn poisoned_live_lock_does_not_restart_the_gateway() {
     })
     .join()
     .expect_err("poisoning thread must panic");
-    // The dispatch worker (`gateway.rs` `voice.handle(...)`) still returns.
     feed(&runtime, &pipeline, voice_event(MEMBER, Some(CREATOR)));
     feed(&runtime, &pipeline, voice_event(MEMBER, None));
-    // The recovered lock still serves reads and writes.
     assert!(actor.live.read_state().ready);
     actor.live.disconnect();
     assert!(!actor.live.read_state().ready);
@@ -633,8 +627,6 @@ async fn warm_resume_reopens_voice_span_for_cached_member() {
     let now = i64::try_from(wall_ms()).unwrap_or(i64::MAX);
     let start = now - 10 * MIN;
     collector.observe_presence(GUILD, game_activity_delta(MEMBER, Some("Apex"), start));
-    // The span opens at `start` for determinism; the voice frame populates
-    // the gateway cache (its idempotent join keeps the earlier join).
     collector.observe_join(GUILD, MEMBER, start);
     feed(&runtime, &pipeline, voice_event(MEMBER, Some(CREATOR)));
 
@@ -705,8 +697,6 @@ async fn warm_resume_after_guild_voice_empties_keeps_moving_creator_joins() {
     let pipeline = MemPipeline::for_replay();
     bootstrap(&runtime, &pipeline, &[PLAIN_VOICE]);
     assert!(live_ready(&runtime));
-    // The guild's last voice member leaves; Twilight removes the now-empty
-    // guild entry from its voice-state index (re-created on the next join).
     feed(
         &runtime,
         &pipeline,
@@ -720,7 +710,6 @@ async fn warm_resume_after_guild_voice_empties_keeps_moving_creator_joins() {
             .is_none(),
         "fixture precondition: Twilight drops the empty guild voice-state set"
     );
-    // Production saw ~10 transport losses, each followed by a warm RESUME.
     for resume in 1..=3 {
         runtime.disconnect();
         assert!(!live_ready(&runtime));
@@ -730,7 +719,6 @@ async fn warm_resume_after_guild_voice_empties_keeps_moving_creator_joins() {
             "live view must be ready again after warm RESUMED #{resume}"
         );
     }
-    // The owner joins "Create a Lobby": the join must be ticketed and moved.
     feed(&runtime, &pipeline, voice_event(MEMBER, Some(CREATOR)));
     wait_moves(&trace, MEMBER, 1).await;
 }
@@ -771,8 +759,6 @@ async fn guild_create_seeds_display_names_for_restarted_rooms() {
         "user": {"id": MEMBER.to_string(), "username": "alex", "global_name": "Alex", "discriminator": "0"},
         "roles": [], "deaf": false, "mute": false, "flags": 0, "joined_at": NOW
     }));
-    // Without the presence intent Discord's GuildCreate carries the members
-    // in voice together with their voice states.
     guild["voice_states"] = json!([{
         "channel_id": CREATOR.to_string(), "user_id": MEMBER.to_string(), "session_id": "voice",
         "deaf": false, "mute": false, "self_deaf": false, "self_mute": false,
@@ -800,8 +786,6 @@ async fn creator_ids(runtime: &Runtime) -> Vec<u64> {
 }
 
 async fn settle_first_merge(runtime: &Runtime) {
-    // Let the spawned actor load and run its first (interval) merge, so a
-    // row pushed afterwards can only converge via a flagged refresh.
     for _ in 0..50 {
         tokio::time::advance(Duration::from_millis(100)).await;
         tokio::task::yield_now().await;

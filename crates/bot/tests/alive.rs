@@ -32,7 +32,7 @@ struct TestDb {
 
 impl TestDb {
     async fn new_with_claim_fault(schema: String, lose_commit_ack: bool) -> Self {
-        let options = database_guard::test_options(); // Guard BEFORE any connection.
+        let options = database_guard::test_options();
         let admin = PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(STEP)
@@ -41,8 +41,6 @@ impl TestDb {
             .expect("disposable database connection");
         let created = Self::claim_schemas(&admin, &schema, lose_commit_ack).await;
         if !matches!(created, Ok(Ok(()))) {
-            // A failed or timed-out COMMIT has an uncertain outcome. Do not
-            // drop either name without proof that this transaction committed.
             eprintln!("schema setup failed or was uncertain; retain {schema} and its companion");
             if matches!(created, Ok(Err(sqlx::Error::Protocol(ref message)))
                 if message == "injected lost commit acknowledgement")
@@ -51,18 +49,10 @@ impl TestDb {
             }
             panic!("isolated schema creation failed");
         }
-        // sqlx's to_url_lossy does NOT serialize options. Explicitly put the
-        // search_path in the URL so the harness migration bootstrap and the
-        // child binary both stay inside our schema.
         let mut url = options.to_url_lossy();
         url.query_pairs_mut()
             .append_pair("options[search_path]", &schema);
         let child_url = url.to_string();
-        // The gateway binary is DML-only and never migrates: the harness
-        // performs the operator's migration step before spawning the child,
-        // exactly like the documented production bootstrap.
-        // Bootstrap can fail after opening a connection, before returning its
-        // pool. Treat its whole lifetime as uncertain until close completes.
         let mut migration_close_uncertain = true;
         let setup = AssertUnwindSafe(async {
             let migration_pool =
@@ -126,8 +116,6 @@ impl TestDb {
         assert!(schema
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-        // Claim both names in one transaction; never drop names after an
-        // unsuccessful or uncertain claim.
         timeout(STEP, async {
             let mut transaction = admin.begin().await?;
             for name in [schema, &format!("{schema}_web_v1")] {
@@ -184,7 +172,6 @@ fn fixture_schema_collision_preserves_existing_companion() {
             .expect("disposable database connection");
         let schema = TestDb::new_schema_name();
         let companion = format!("{schema}_web_v1");
-        // Only remove this name if this test successfully created it.
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {companion}")))
             .execute(&admin)
             .await
@@ -200,7 +187,6 @@ fn fixture_schema_collision_preserves_existing_companion() {
         .fetch_all(&admin)
         .await
         .expect("inspect collision outcome");
-        // This test owns only the empty sentinel; never drop the primary name.
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA IF EXISTS {companion}"
         )))
@@ -244,8 +230,6 @@ fn fixture_lost_commit_ack_retains_both_schemas() {
         let setup = AssertUnwindSafe(TestDb::new_with_claim_fault(schema.clone(), true))
             .catch_unwind()
             .await;
-        // Only this injected panic proves that our transaction committed. Any
-        // other outcome leaves ownership uncertain and must not trigger cleanup.
         let panic = match setup {
             Err(panic) => panic,
             Ok(_) => panic!("injected setup failure did not occur"),

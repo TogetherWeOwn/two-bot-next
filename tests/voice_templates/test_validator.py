@@ -1,5 +1,3 @@
-"""Negative fixture controls. No renderer, network, DB, or third-party packages."""
-
 import copy
 import hashlib
 import json

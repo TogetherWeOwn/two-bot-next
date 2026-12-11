@@ -66,32 +66,15 @@ pub const DUMP_TABLES: &[&str] = &[
     "self_role_panel_claims",
     "self_role_exchanges",
     "self_role_exchange_baselines",
-    // Appended after the frozen v3 prefix: per-delivery automod arbitration
-    // (0221 + counted/preserved-match columns in 0222/0223), one-shot gateway
-    // boot directives (0321) and the erasure accountability log (0410). None
-    // carries foreign keys, so order among them is free.
     "automod_delivery_claims",
     "gateway_boot_directives",
     "member_erasure_audit",
-    // Opt-out control plane (0433/0434): suppression tombstones must survive
-    // backup/restore, or a restore would silently resume per-user persistence
-    // members refused. No foreign keys, so order is free.
     "privacy_opt_outs",
     "guild_analytics_settings",
     "privacy_opt_out_audit",
-    // Game-activity guild aggregates (0441/0442): guild-keyed counters with
-    // no member column, archived like the other aggregate tables. No foreign
-    // keys, so order is free.
     "game_activity_guild_aggregates",
-    // Assistant monthly-cap ledger (0446/0447): one guild-keyed counter row
-    // per guild with no member column, archived so caps survive a restore
-    // fail-closed (an excluded ledger would grant a fresh quota after every
-    // restore). No foreign keys, so order is free.
     "assistant_monthly_builds",
     "member_levels",
-    // Seasonal XP projection (0100): append-only mirror of lifetime XP per
-    // quarter, guild-keyed with no foreign keys, so order beside
-    // member_levels is free.
     "member_season_xp",
     "xp_awards",
     "level_role_rewards",
@@ -110,23 +93,8 @@ pub const DUMP_TABLES: &[&str] = &[
     "rank_snapshots",
     "member_ranks",
     "scheduled_events",
-    // Scheduled-event mirror epoch-claim guard (0450/0451, v10): one row per
-    // guild, rewritten on every winning fetch. Archived so a restore stays
-    // fail-closed (an excluded guard would grant a fresh epoch after every
-    // restore and let a stale in-flight fetch resurrect rows); see
-    // [`V10_ADDED_TABLES`]. No foreign keys, so order beside the mirror is free.
     "scheduled_events_claim",
-    // Scheduled-event mirror delete tombstones (0452/0453, v11): one row per
-    // removed id, suppressing equal-stamp stale replays. Archived so a
-    // restore stays fail-closed (an excluded tombstone set would let a stale
-    // in-flight fetch resurrect rows); see [`V11_ADDED_TABLES`]. No foreign
-    // keys, so order beside the mirror is free.
     "scheduled_events_tombstone",
-    // Event voice channels (0455, v13): the per-instance idempotency row plus
-    // the per-member presence spans behind after-party ownership. Archived so
-    // a restore keeps the claim (an excluded row would let a second worker
-    // create a duplicate channel) and the attendance spans; see
-    // [`V13_ADDED_TABLES`]. No foreign keys, so order beside the mirror is free.
     "event_voice_channels",
     "event_voice_presence",
     "counter_snapshots",
@@ -140,10 +108,6 @@ pub const DUMP_TABLES: &[&str] = &[
     "guild_settings_revision",
     "guild_settings",
     "guild_settings_audit",
-    // Admin API token registry (0456/0457, v12): operator-issued tokens with
-    // hash-only secrets. Archived so a restore keeps admin API access working
-    // (secrets are shown once at issuance and cannot be re-derived); see
-    // [`V12_ADDED_TABLES`]. No foreign keys, so order here is free.
     "admin_api_tokens",
     "audit_kill_switch",
     "internal_nonces",
@@ -152,26 +116,18 @@ pub const DUMP_TABLES: &[&str] = &[
     "internal_action_log",
     "internal_discord_events",
     "internal_event_keys",
-    // Stream go-live dedup ledger (0440/0443, v8): one row per go-live, no
-    // foreign keys, so order among the internal tables is free; see
-    // [`V8_ADDED_TABLES`].
     "stream_live_claims",
     "moderation_channel_executions",
     "moderation_member_bans",
     "invite_campaigns",
     "voice_creators",
     "voice_rooms",
-    // V3 block list: references voice_rooms, so it restores after it.
     "voice_room_blocks",
-    // V3 approved Connect grants (0418): references voice_rooms, so it
-    // restores after it, beside the block list it complements.
     "voice_join_grants",
     "voice_owner_grants",
     "voice_text_companions",
     "voice_access_controls",
     "voice_logging_settings",
-    // V11b configuration tables (0229). Guild-keyed, no foreign keys, so order
-    // among them is free.
     "voice_channel_templates",
     "voice_game_aliases",
     "voice_random_lists",
@@ -182,44 +138,20 @@ pub const DUMP_TABLES: &[&str] = &[
     "voice_guild_settings",
     "voice_command_roles",
     "voice_command_role_members",
-    // V4 vote-kick audit trail (0417): append-only, guild-keyed, no foreign keys.
     "voice_vote_kick_audit",
-    // V5 adds accepted-create history; see [`V5_ADDED_TABLES`]. The seasonal
-    // XP projection beside `member_levels` is a v7 addition; see
-    // [`V7_ADDED_TABLES`].
     "voice_create_reservations",
-    // V6 adds the shared event-store table for the S1-S8 slices (0427 S4
-    // voice capture plus 0428 S3 presence plus 0429 S6 thread lifecycle plus
-    // 0430 S5 message/reaction capture plus 0431 S8
-    // stage/interaction-observe/audit-log capture plus 0432 S2 member
-    // capture plus 0439 S7 invite/scheduled-event capture); see
-    // [`V6_ADDED_TABLES`]. V7 adds the retention queues (0438)
-    // alongside the seasonal XP projection; see [`V7_ADDED_TABLES`]. The
-    // retention queues are guild-purge intent and user-deletion ledger with
-    // receipts: both must survive restore (a lost purge resurrects departed
-    // guild data; a lost request breaches the deletion SLA and drops
-    // receipts), so they are dumped, not excluded. Event-store capture is
-    // append-only gateway deltas, guild-keyed. No foreign keys on any of
-    // them, so order among the appended tables is free.
     "retention_guild_purge_queue",
     "retention_deletion_requests",
     "event_store",
-    // V14 starboard history and configuration (0458/0459), no foreign keys.
     "starboard_config",
     "starboard_starrers",
     "starboard_posts",
-    // V15 giveaways: parent before entries and immutable draw rounds (0460/0461).
     "giveaways",
     "giveaway_entries",
     "giveaway_draws",
-    // V16 event instance windows (0472): non-member lifecycle, order and
-    // revocation evidence for accepted Discord event observations. No foreign
-    // keys. Archived so a restore keeps the revocation/order fences; an
-    // excluded table would let a stale observation revive a revoked instance.
     "event_instance_windows",
     "event_attendance_windows",
     "event_voice_sessions",
-    // V18: keep earned state, both visibility preferences and their detail.
     "voice_seeding_daily",
     "voice_spark_events",
     "member_voice_seeding_stats",
@@ -363,77 +295,29 @@ pub const OPTIONAL_LEGACY_TABLES: &[&str] = &[];
 
 /// Explicit migrated-schema exclusions, checked by the schema coverage test.
 pub const EXCLUDED_TABLES: &[&str] = &[
-    // No per-row write times exist to distinguish erased music data in a
-    // historic archive. Only the replay cutoff is recoverable.
     "music_favorites",
     "music_member_settings",
-    // Member-linked playback is disposable and never replayed on restore.
     "music_play_history",
-    // Private names and tracks cannot be replayed after member erasure.
     "music_playlist_items",
     "music_playlists",
     "steam_member_games",
     "steam_member_links",
-    // INSERT is rewritten to a settled-reservation DELETE. No rows are stored.
     "voice_create_reservation_deletions",
-    // Short-lived XP award throttles, not XP totals/history. Never replay a
-    // pre-restore cooldown into a recovered process.
     "xp_cooldowns",
-    // Durable send admission is per-credential runtime lane state: occupancy
-    // generations and Discord cooldown timing, not application data. Never
-    // replay a pre-restore lane hold into a recovered process; a restored
-    // database re-admits from generation zero and re-learns cooldowns.
     "discord_send_admission",
-    // Keep the destination's live-hub watermark. An archive could rewind it
-    // below sequences the hub already observed.
     "live_sequence_watermarks",
-    // Preserve the destination's acknowledged event keys. Importing an older
-    // ledger could replace an acknowledgment with a pending publication.
     "event_social_deliveries",
-    // Onboarding restart-recovery queue: captured member state and delivery
-    // receipts bound to a gateway session. Never replay a pre-restore job
-    // into a recovered process; welcome/goodbye state of record lives in the
-    // onboarding stores, which are archived.
     "gateway_onboarding_jobs",
-    // Custom-command pending-publication marker (0468): which guilds still
-    // owe Discord a full registry republish. A recovered process republishes
-    // the complete saved set on boot regardless, so a restored marker could
-    // only cost one redundant republish; the definitions themselves are in
-    // `automation_commands`, which is archived.
     "automation_command_registry_resync",
-    // Durable cutover rollback journal and per-table watermarks (store chain
-    // 0406). The journal is append-only cutover evidence: the PgFunnelStore
-    // funnel append and the production gateway batch writer journal each
-    // events insert inside the primary transaction under a savepoint
-    // best-effort via journal::record_in, and rows stay re-capturable
-    // during the watch window.
-    // Never replay pre-restore cutover cursors into a recovered process: a
-    // restored watermark could mark post-backup writes as already journaled
-    // and silently break rollback coverage.
     "rollback_journal",
     "rollback_watermarks",
-    // Resumable Discord backfill progress (store 0408/0409, cutover 0433
-    // mirror, cutover 0434 member catch-up): per-family pagination cursors,
-    // channel-history metadata catch-up, per-guild member rows and resume
-    // cursors. Rows are re-capturable from the Discord API on the next worker
-    // run (the cutover ledger marks 0408/0433/0434 re-runnable: drop and
-    // re-checkpoint). Never replay a pre-restore cursor into a recovered
-    // process: a restored cursor could mark post-backup messages as already
-    // backfilled and silently skip them, the same watermark hazard as
-    // rollback_watermarks above.
     "backfill_cursors",
     "backfill_history_messages",
     "backfill_history_counts",
     "backfill_metadata_daily_counts",
     "member_catchup_cursors",
     "member_catchup_members",
-    // Short-lived derived voice calibration, not source data. Restore clears
-    // any target rows rather than mixing them with later observations.
     "voice_heat_hours",
-    // Migration ledgers describe target DDL; replacing them would falsely mark
-    // unapplied migrations as applied. Legacy schema_migrations is diagnostic
-    // manifest metadata only, never restored application data. The store
-    // chain's own runner bookkeeping belongs beside cutover's ledger.
     "_sqlx_migrations",
     "schema_migrations",
     "_two_bot_migrations",
@@ -598,8 +482,6 @@ const INSPECT_LIMITS: InspectLimits = InspectLimits {
     retained: MAX_DUMP_RETAINED_BYTES,
 };
 
-// Both paths count the newline, not just the JSON payload. Check before
-// growing a buffer or handing another line to the compressor.
 fn reserve_decoded_bytes(
     decoded: &mut u64,
     line_len: u64,
@@ -647,8 +529,6 @@ fn read_capped_line(
     }
 }
 
-// Deliberately over-count value/map/vector bookkeeping so tiny native JSON
-// nodes cannot evade the cumulative cap. Per-line input is bounded separately.
 fn retained_weight(value: &Value) -> u64 {
     128 + match value {
         Value::String(s) => s.capacity() as u64,
@@ -753,8 +633,6 @@ pub fn finish_gzip(enc: GzEncoder<Vec<u8>>) -> Result<Vec<u8>, DumpError> {
     enc.finish().map_err(|e| DumpError::Gzip(e.to_string()))
 }
 
-// Unlike the fixture helpers above, the live writer is bounded while encoding
-// and never writes under a backup filename until the exact reader accepts it.
 #[cfg(any(feature = "db", test))]
 struct CappedWrite<W> {
     inner: W,
@@ -788,8 +666,6 @@ struct TemporaryDump(std::path::PathBuf);
 #[cfg(any(feature = "db", test))]
 impl Drop for TemporaryDump {
     fn drop(&mut self) {
-        // Error/cancellation unwinding removes only our exclusively-created
-        // temporary. A killed process can leave a .tmp, never a backup candidate.
         let _ = std::fs::remove_file(&self.0);
     }
 }
@@ -823,8 +699,6 @@ impl DumpWriter {
             .unwrap_or_default()
             .as_nanos();
         loop {
-            // Neither retention's two-funnel-*.ndjson.gz predicate nor the
-            // restore drill's glob can match this name. Same directory = same FS.
             let path = parent.join(format!(
                 ".dump-writing-{}-{stamp}-{}.tmp",
                 std::process::id(),
@@ -861,8 +735,6 @@ impl DumpWriter {
     }
 
     pub(crate) fn write_line(&mut self, value: &Value) -> Result<(), DumpError> {
-        // Bound JSON escaping before allocation (a source cell can expand on
-        // serialization). Reserve room for the newline in the same line cap.
         let mut line = CappedWrite {
             inner: Vec::new(),
             written: 0,
@@ -873,9 +745,6 @@ impl DumpWriter {
             .map_err(|e| refuse(format!("cannot serialise dump line: {e}")))?;
         line.write_all(b"\n")?;
         reserve_decoded_bytes(&mut self.decoded, 0, line.written, self.limits)?;
-        // The reader budgets allocated capacities, not just string lengths.
-        // Parse the actual bytes so writer/reader accounting sees the same
-        // capacities, rather than capacities inherited from database values.
         let parsed: Value = serde_json::from_slice(&line.inner)
             .map_err(|e| refuse(format!("cannot parse encoded dump line: {e}")))?;
         if matches!(
@@ -904,8 +773,6 @@ impl DumpWriter {
         // https://doc.rust-lang.org/std/fs/struct.File.html#method.sync_all
         output.inner.sync_all()?;
         drop(output);
-        // The full structural/count/gzip validation is exactly restore's reader,
-        // not merely the writer's expectation of what it emitted.
         drop(inspect_with_limits(&temporary.0, limits)?);
         let parent = destination
             .parent()
@@ -944,7 +811,6 @@ fn rename_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     };
     let source = path(source)?;
     let destination = path(destination)?;
-    // Linux UAPI: AT_FDCWD=-100; RENAME_NOREPLACE=1.
     // SAFETY: the `renameat2` declaration matches the Linux UAPI
     // (`int renameat2(int, const char *, int, const char *, unsigned int)`).
     // Both pointers come from live `CString`s that outlive the call, so they
@@ -961,7 +827,6 @@ fn rename_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
 
 #[cfg(all(any(feature = "db", test), not(target_os = "linux")))]
 fn rename_no_replace(_source: &Path, _destination: &Path) -> std::io::Result<()> {
-    // Fail closed, rather than fall back to an overwrite-prone check + rename.
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "atomic no-replace dump publication requires Linux renameat2",
@@ -1003,8 +868,6 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
     let decoder = GzDecoder::new(input);
     let mut reader = std::io::BufReader::new(decoder);
     let mut manifest: Option<DumpManifest> = None;
-    // Per-table manifest-column membership sets, built once when the manifest
-    // validates so the row arm below stays O(row keys) per row.
     let mut column_sets: BTreeMap<String, HashSet<String>> = BTreeMap::new();
     let mut saw_end = false;
     let mut declared_rows: u64 = 0;
@@ -1045,11 +908,6 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
                 }
                 retain_within_cap(&mut retained, &obj, limits.retained)?;
                 let validated = validate_manifest(&obj)?;
-                // Build the membership sets once (O(total columns)): testing
-                // each row key against them is O(row keys), while a linear
-                // `columns.contains` per key would be O(keys x columns) per
-                // row and let a hostile archive hang inspect inside the byte
-                // caps of docs/backup.md.
                 let mut sets = BTreeMap::new();
                 for table in &validated.tables {
                     sets.insert(
@@ -1084,16 +942,6 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
                     Some(Value::Object(data)) => data,
                     _ => return Err(refuse("dump row has no data object")),
                 };
-                // The manifest column list gates row keys here, before any
-                // publish/restore or `--dry-run` success: a row key it never
-                // declared refuses, and so does a row missing a column it
-                // did declare. Both messages are fixed vocabulary: they
-                // never echo row content.
-                // Membership is tested against the per-table set built with the
-                // manifest, so the per-row cost is O(row keys). The fallback
-                // linear scan is unreachable (the set is built from the same
-                // manifest `info` came from) and only preserves the refusal if
-                // that invariant ever breaks.
                 let has_outside_key = match column_sets.get(&table) {
                     Some(known) => data.keys().any(|key| !known.contains(key)),
                     None => data.keys().any(|key| !info.columns.contains(key)),
@@ -1103,17 +951,6 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
                         "{table} row on line {line_no} has a column outside the manifest"
                     )));
                 }
-                // Completeness is the other half of the restore contract:
-                // restore binds one parameter per kept manifest column and
-                // refuses a row with a missing cell (`missing cell`,
-                // dump.rs), so a row carrying a subset of its table's
-                // declared columns refuses here too. The check runs for
-                // every dump version including frozen v3, whose untyped
-                // rows still declare columns; the message names neither
-                // the missing column nor any cell value.
-                // Outside keys have already refused, so equality with the
-                // deduplicated set's size proves completeness in O(1), even
-                // when the manifest repeats a column many times.
                 let is_missing_column = match column_sets.get(&table) {
                     Some(known) => data.len() != known.len(),
                     None => info.columns.iter().any(|col| !data.contains_key(col)),
@@ -1135,8 +972,6 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
                         "event_instance_windows row requires canonical millisecond UTC ordering fences",
                     ));
                 }
-                // Frozen v3 has native driver-decoded cells and no type metadata.
-                // This port's text-output encoding must remain strings/nulls.
                 if !info.column_types.is_empty() {
                     for (col, value) in &data {
                         if !(value.is_string() || value.is_null()) {
@@ -1179,8 +1014,6 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
             "no manifest: not a two-bot dump, or the file is truncated",
         ));
     };
-    // A dump that stops mid-file is the disk-full case. Refuse it rather than
-    // restoring a prefix of the data and calling it a success.
     if !saw_end {
         return Err(refuse(
             "dump has no end marker - it is truncated, treat it as lost",
@@ -1225,7 +1058,6 @@ fn inspect_with_limits(path: &Path, limits: InspectLimits) -> Result<DumpContent
             path.display(), limits.compressed
         )));
     }
-    // Also bound reads if a file grows after the metadata check.
     inspect_reader(file.take(limits.compressed), limits)
 }
 
@@ -1247,8 +1079,6 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
     {
         return Err(refuse("manifest has an invalid schemaMigrations list"));
     }
-    // Frozen v3 omits this additive metadata. When present, do not silently
-    // ignore malformed marks just because this reader restores only events.
     if let Some(sequences) = obj.get("sequences") {
         let sequences = sequences
             .as_object()
@@ -1269,8 +1099,6 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
     if let Some(marks) = obj.get("sequenceMarks") {
         validate_sequence_marks(marks)?;
     }
-    // Additive like sequenceMarks: archives predating the field omit it, but
-    // a present list must be usable evidence, never silently ignored.
     if let Some(versions) = obj.get("cutoverMigrations") {
         let valid = versions.as_array().is_some_and(|versions| {
             versions
@@ -1313,10 +1141,6 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
                 "manifest table {name} has an invalid column list"
             )));
         }
-        // `column_types` is parallel to `columns`: when present and non-empty
-        // its length must match, or the restore cast for some column is
-        // ambiguous. Absent or empty stays legacy-readable (frozen v3 omits it
-        // entirely). Fixed vocabulary: never echo the hostile type entries.
         if let Some(types) = row.get("column_types") {
             let types = types.as_array().ok_or_else(|| {
                 refuse(format!(
@@ -1354,13 +1178,6 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
     serde_json::from_value(obj.clone()).map_err(|e| refuse(format!("manifest is malformed: {e}")))
 }
 
-// Historical inventories are pinned by fixtures. Each old version waives
-// only tables first covered by a later version. New archives require
-// the full inventory, including both guild counters (0441/0442/0446/0447),
-// the epoch-claim guard (0450/0451), the delete tombstones (0452/0453),
-// the token registry (0456/0457), the event voice pair (0455) and
-// the starboard tables (0458/0459) and giveaways (0460/0461),
-// the event instance windows (0472), attendance (0480) and Voice Seeding (0483).
 fn required_manifest_tables(version: Option<u64>) -> Vec<&'static str> {
     DUMP_TABLES
         .iter()
@@ -1530,8 +1347,6 @@ mod tests {
     use super::*;
     use flate2::write::GzEncoder as WEnc;
 
-    // Literal additions in archive order, independent of the reader's waivers.
-    // A fixture may declare an older version than the inventory it carries.
     const LATE_FIXTURE_TABLES: &[(u64, &[&str])] = &[
         (
             14,
@@ -1773,7 +1588,6 @@ mod tests {
             .sequence_marks;
         let next: Vec<_> = marks.iter().map(SequenceMark::next).collect();
         assert_eq!(next, vec![Some(42), Some(17), Some(-10), None]);
-        // Absent marks (v3, older v4) default to none and are not re-emitted.
         let manifest = inspect_bytes(&gzip_lines(&empty_dump())).unwrap().manifest;
         assert!(manifest.sequence_marks.is_empty());
         assert!(serde_json::to_value(&manifest)
@@ -1904,6 +1718,96 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn live_writer_refuses_an_oversized_row_before_it_reaches_the_archive() {
+        let dir = publication_dir("line-cap");
+        let path = dir.join("two-funnel-big.ndjson.gz");
+        let mut objs = good_dump();
+        let line = serde_json::to_string(&objs[0]).unwrap().len() as u64 + 64;
+        objs[1]["data"]["guild_id"] = serde_json::json!("x".repeat(line as usize));
+        let limits = InspectLimits {
+            line,
+            ..INSPECT_LIMITS
+        };
+        let mut writer = DumpWriter::with_limits(&path, limits).unwrap();
+        writer.write_line(&objs[0]).unwrap();
+        let err = writer.write_line(&objs[1]).unwrap_err();
+        assert!(err.to_string().contains("decoded line exceeds"), "{err}");
+        drop(writer);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tiny_json_nodes_cannot_evade_the_retained_cap() {
+        let nulls = Value::Array(vec![Value::Null; 10_000]);
+        assert!(serde_json::to_string(&nulls).unwrap().len() < 64 * 1024);
+        let mut retained = 0;
+        let err = retain_within_cap(&mut retained, &nulls, 64 * 1024).unwrap_err();
+        assert!(err.to_string().contains("retained data exceeds"), "{err}");
+    }
+
+    #[test]
+    fn a_current_archive_missing_any_table_refuses() {
+        for table in [
+            "privacy_opt_outs",
+            "admin_api_tokens",
+            "event_voice_channels",
+        ] {
+            let mut objs = empty_dump();
+            objs[0]["tables"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|t| t["name"] != table);
+            let err = inspect_bytes(&gzip_lines(&objs)).unwrap_err();
+            assert!(
+                err.to_string().contains("manifest is missing tables"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_keeps_fences_and_ledgers_and_never_replays_runtime_cursors() {
+        let must_survive_restore = [
+            "privacy_opt_outs",
+            "assistant_monthly_builds",
+            "scheduled_events_claim",
+            "scheduled_events_tombstone",
+            "event_voice_channels",
+            "admin_api_tokens",
+            "retention_guild_purge_queue",
+            "retention_deletion_requests",
+        ];
+        let required = required_manifest_tables(Some(u64::from(DUMP_VERSION)));
+        for table in must_survive_restore {
+            assert!(DUMP_TABLES.contains(&table), "{table} must be archived");
+            assert!(required.contains(&table), "{table} must be required");
+        }
+        let never_replayed = [
+            "music_favorites",
+            "music_play_history",
+            "music_playlist_items",
+            "xp_cooldowns",
+            "discord_send_admission",
+            "gateway_onboarding_jobs",
+            "rollback_journal",
+            "rollback_watermarks",
+            "backfill_cursors",
+            "member_catchup_cursors",
+            "_sqlx_migrations",
+            "schema_migrations",
+        ];
+        for table in never_replayed {
+            assert!(EXCLUDED_TABLES.contains(&table), "{table} must be excluded");
+            assert!(
+                !DUMP_TABLES.contains(&table),
+                "{table} must not be archived"
+            );
+        }
+    }
+
+    #[test]
     fn accepts_a_well_formed_dump() {
         let contents = inspect_bytes(&gzip_lines(&good_dump())).expect("good dump");
         assert_eq!(contents.rows, 1);
@@ -1913,8 +1817,6 @@ mod tests {
 
     #[test]
     fn refuses_a_foreign_table_on_the_read_path() {
-        // A backup file is not a trusted input; restore() interpolates table
-        // names into SQL, so the gate belongs on the read path.
         let mut over = BTreeMap::new();
         over.insert("events", (vec!["id"], 0));
         let bytes = gzip_lines(&[
@@ -1959,9 +1861,6 @@ mod tests {
 
     #[test]
     fn inspect_still_reads_v5_archives_and_refuses_unknown_versions() {
-        // The version gate in `inspect_reader` is a second half of the v8
-        // bump: `validate_manifest` waives newer tables for v5, but the gate
-        // must also let a v5 archive reach it.
         let mut v5 = good_dump();
         v5[0]["version"] = serde_json::json!(5);
         v5[0]["tables"].as_array_mut().unwrap().retain(|t| {
@@ -2031,8 +1930,6 @@ mod tests {
 
     #[test]
     fn inspect_refuses_an_oversize_file_from_metadata_without_reading_it() {
-        // Sparse file: the length is metadata, no bytes are allocated, and
-        // `inspect` refuses from the metadata before `fs::read` runs.
         let dir = publication_dir("reader-metadata");
         let path = dir.join("oversize.ndjson.gz");
         std::fs::File::create(&path)
@@ -2056,12 +1953,6 @@ mod tests {
         assert!(err.to_string().contains("before the manifest"), "{err}");
     }
 
-    // Acceptance corpus: dump-inspect refusal shapes. The duplicate/missing/
-    // undeclared/non-object cases pin refusals the reader already makes; the
-    // column-parity and row-key cases are the new inspect checks. Every
-    // refusal must use fixed vocabulary: a sentinel string that only exists
-    // inside the hostile archive must never appear in the error, so an
-    // archive cannot smuggle its own contents into operator output.
     const ECHO_SENTINEL: &str = "sentinel_archive_echo_7c1d";
 
     fn acceptance_refusal(objs: &[Value]) -> String {
@@ -2101,8 +1992,6 @@ mod tests {
 
     #[test]
     fn acceptance_dump_inspect_refuses_missing_manifest() {
-        // An end marker alone and a wholly empty archive both lack the one
-        // line every other check keys off.
         for objs in [vec![serde_json::json!({"kind":"end","rows":0})], Vec::new()] {
             let err = acceptance_refusal(&objs);
             assert!(err.contains("no manifest"), "{err}");
@@ -2112,8 +2001,6 @@ mod tests {
 
     #[test]
     fn acceptance_dump_inspect_refuses_row_for_undeclared_table() {
-        // A v5 manifest legitimately omits event_store, so a row naming it
-        // is a row for a real dump table this manifest never declared.
         let mut objs = good_dump();
         objs[0]["version"] = serde_json::json!(5);
         objs[0]["tables"]
@@ -2155,9 +2042,6 @@ mod tests {
 
     #[test]
     fn acceptance_dump_inspect_refuses_column_types_length_mismatch() {
-        // column_types is parallel to columns: a non-empty type list whose
-        // length differs (either direction, including types for no columns)
-        // leaves the restore cast for some column ambiguous.
         for (columns, types) in [
             (vec!["id", "guild_id"], vec!["text"]),
             (vec!["id", "guild_id"], vec!["text", "text", ECHO_SENTINEL]),
@@ -2176,8 +2060,6 @@ mod tests {
 
     #[test]
     fn acceptance_dump_inspect_refuses_row_keys_outside_manifest_columns() {
-        // The manifest column list is the restore contract: a row key it
-        // never declared must refuse at inspect, typed or legacy-untyped.
         for strip_types in [false, true] {
             let mut objs = good_dump();
             if strip_types {
@@ -2216,10 +2098,6 @@ mod tests {
 
     #[test]
     fn acceptance_dump_inspect_refuses_row_missing_a_manifest_column() {
-        // Completeness is the restore contract: restore binds one parameter
-        // per kept manifest column and refuses a row with a missing cell, so
-        // a row carrying only a subset of the declared columns refuses at
-        // inspect with fixed vocabulary that never echoes row content.
         let mut subset = good_dump();
         subset[1]["data"]
             .as_object_mut()
@@ -2233,8 +2111,6 @@ mod tests {
 
     #[test]
     fn acceptance_dump_inspect_accepts_legacy_v3_without_column_types() {
-        // Frozen v3 has declared columns but no column_types at all, and its
-        // cells are native JSON scalars; parity checks must not refuse it.
         let mut objs = good_dump();
         objs[0]["version"] = serde_json::json!(3);
         for table in objs[0]["tables"].as_array_mut().unwrap() {

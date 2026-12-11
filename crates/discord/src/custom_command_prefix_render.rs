@@ -80,9 +80,6 @@ mod tests {
 
     #[test]
     fn args_only_template_with_no_text_refuses_as_render() {
-        // An `{args}`-only template with absent, empty or whitespace-only
-        // arguments renders no message text, so the boundary refuses instead
-        // of posting an empty payload.
         for args in ["", "   ", "\u{a0}"] {
             assert_eq!(
                 render_prefix_response(
@@ -96,7 +93,6 @@ mod tests {
                 Err(PrefixRenderRefusal::Render)
             );
         }
-        // Text around the placeholder still renders normally.
         assert_eq!(
             render_prefix_response(
                 Some("Test guild"),

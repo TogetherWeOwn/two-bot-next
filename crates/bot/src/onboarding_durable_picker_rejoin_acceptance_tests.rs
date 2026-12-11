@@ -194,8 +194,6 @@ fn role_id_for(key: &str) -> String {
         .to_owned()
 }
 
-// RED at baseline: the game branch records, replies, then commits, so a
-// commit failure shows the saved claim before the correction.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_game_commit_failure_yields_failure_reply_with_no_saved_claim() {
@@ -253,10 +251,6 @@ async fn onboarding_game_commit_failure_yields_failure_reply_with_no_saved_claim
     }
 }
 
-// RED at baseline: the first failed role write aborts the loop with the
-// generic reply, which names neither the applied nor the pending roles. The
-// retry half is the convergence contract: once the pending role grants, the
-// same submission succeeds instead of erroring on the already-applied role.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_game_partial_role_failure_names_applied_vs_pending_and_retry_converges() {
@@ -298,8 +292,6 @@ async fn onboarding_game_partial_role_failure_names_applied_vs_pending_and_retry
             !state.lock().unwrap().roles.contains(&survival),
             "the pending role was not granted"
         );
-        // The pending role becomes grantable; the member retries the same
-        // whole-answer submission and converges to full success.
         state.lock().unwrap().fail_roles.clear();
         runtime
             .handle(
@@ -342,7 +334,6 @@ async fn onboarding_game_partial_role_failure_names_applied_vs_pending_and_retry
     }
 }
 
-// RED at baseline: the surviving guard swallows the rejoin welcome.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_rejoin_after_goodbye_rewelcomes() {
@@ -374,8 +365,6 @@ async fn onboarding_rejoin_after_goodbye_rewelcomes() {
     }
 }
 
-// Control: suppression survives the new clearing path. A suppressed member is
-// never welcomed, and goodbye plus rejoin does not resurrect the welcome.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_suppressed_member_stays_silent_across_goodbye_and_rejoin_control() {

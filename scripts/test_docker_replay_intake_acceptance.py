@@ -1,10 +1,3 @@
-"""Protected offline acceptance for confined replay and both verifier layers.
-
-All mutated paths stay inside a disposable fixture. The manifest gate's fetch
-is a local witness, never Cargo; CLI mutations change only COPY, so no mutated
-RUN text is passed to a shell. Run this module normally and with python -O.
-"""
-
 import contextlib
 import importlib.util
 import os
@@ -29,7 +22,6 @@ SPEC.loader.exec_module(manifests)
 _WRITE_WATCH = None
 
 def _audit_writes(event, args):
-    """Observe real filesystem writes, including ones erased by temp cleanup."""
     if _WRITE_WATCH is None or event not in ("open", "os.mkdir"):
         return
     if event == "open" and not args[2] & (
@@ -41,8 +33,6 @@ def _audit_writes(event, args):
     path = Path(os.fsdecode(args[0])).resolve()
     if not path.is_relative_to(fixture):
         return
-    # Creating the empty temporary layer itself is not replay. Creating its
-    # contents is: even a late refusal must leave no earlier replay writes.
     if event == "os.mkdir" and path.parent == scratch:
         return
     writes.append((event, str(path.relative_to(fixture))))
@@ -61,7 +51,6 @@ def watch_writes(fixture, scratch):
         _WRITE_WATCH = previous
 
 def make_fixture(parent, with_scripts=False):
-    """Copy the committed manifests and Dockerfiles, not application sources."""
     root = parent / "root"
     members = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]
     files = ["Cargo.toml", "Cargo.lock", *DOCKERFILES,
@@ -71,8 +60,6 @@ def make_fixture(parent, with_scripts=False):
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, dest)
     if with_scripts:
-        # Copy the script tree so a shared parser/helper can be used without
-        # requiring any particular helper name or module layout.
         shutil.copytree(ROOT / "scripts", root / "scripts",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     return root
@@ -108,8 +95,6 @@ class DockerReplayConfinementAcceptanceTests(unittest.TestCase):
                             extra = f"RUN echo overwritten > {shlex.quote(target + '/sentinel')}"
                     docker = (root / name).read_text()
                     self.assertIn("COPY . .", docker)
-                    # Put the bad instruction last to catch validation that
-                    # starts replaying a valid prefix before inspecting it.
                     mutated = docker.replace("COPY . .", extra + "\nCOPY . .", 1)
                     fetched = []
                     error = None

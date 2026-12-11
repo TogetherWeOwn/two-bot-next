@@ -216,7 +216,6 @@ async fn holder_id_only_fixture_refuses_both_modes_without_data_or_audit_changes
     .execute(db.pool())
     .await
     .unwrap();
-    // No other identity alias or unsettled replay guard can mask holder_id.
     sqlx::query(
         "CREATE TABLE privacy_holder_tripwire (guild_id TEXT, holder_id TEXT, payload TEXT)",
     )
@@ -303,11 +302,6 @@ async fn dry_run_execute_counts_scope_survivors_and_second_run_zero() {
             entry.table, entry.table, entry.predicate, entry.table
         )))
         .bind(GUILD).bind(USER).fetch_all(db.pool()).await.unwrap();
-        // The other member and both members in the other guild survive.
-        // event_store seeds five rows per member: one presence row binding
-        // user_id plus three S8 rows (actor-only, target-only, user-only)
-        // plus one S7 invite row binding inviter_id only, so each erasure
-        // predicate branch is exercised independently.
         let expected_survivors = if entry.table == "event_store" { 15 } else { 3 };
         assert_eq!(
             rows.len(),
@@ -483,7 +477,6 @@ async fn unsettled_automod_delivery_claims_refuse_erasure() {
             .rows,
         1
     );
-    // Started-but-uncertain: no recorded outcome, so a retry must stay blocked.
     sqlx::query("UPDATE automod_delivery_claims SET result_json = NULL, completed_at = NULL WHERE guild_id = $1 AND matched_author_id = $2")
         .bind(GUILD).bind(USER).execute(db.pool()).await.unwrap();
     assert!(erase_member(
@@ -501,7 +494,6 @@ async fn unsettled_automod_delivery_claims_refuse_erasure() {
             .await
             .unwrap()
     );
-    // Another member's unsettled claim does not block this member's erasure.
     sqlx::query("UPDATE automod_delivery_claims SET result_json = '{}'::jsonb, completed_at = now() WHERE guild_id = $1 AND matched_author_id = $2")
         .bind(GUILD).bind(USER).execute(db.pool()).await.unwrap();
     sqlx::query("UPDATE automod_delivery_claims SET result_json = NULL, completed_at = NULL WHERE guild_id = $1 AND matched_author_id = $2")
@@ -630,8 +622,6 @@ async fn nested_inviter_session_keys_and_owned_children_are_included() {
     sqlx::query("UPDATE community_facts SET actor_id = NULL, metadata = 'malformed session=' || $1 || ':' || $2,
         source_event_id = 'opaque-source', idempotency_key = 'opaque-key' WHERE guild_id = $1 AND actor_id = $2")
         .bind(GUILD).bind(USER).execute(db.pool()).await.unwrap();
-    // Erasing a creator removes post-owned signups too, even if their subject
-    // differs. The other member's separate post and other-guild rows survive.
     sqlx::query(
         "INSERT INTO lfg_signups (lfg_id, user_id, role_key, joined_at)
         VALUES ($1 || ':' || $2, $3, 'tank', now())",
@@ -681,8 +671,6 @@ async fn nested_inviter_session_keys_and_owned_children_are_included() {
 async fn checkin_audit_target_key_namesake_is_erased() {
     let Some(db) = database().await else { return };
     seed(db.pool()).await;
-    // On-behalf host check-in of USER: actor OTHER, member USER in the
-    // target key, seeded through the same constructor the handler uses.
     let audit = two_bot_core::RsvpAudit::for_checkin(
         "checkin:erase-target",
         GUILD,
@@ -751,8 +739,6 @@ async fn operator_released_request_survives_operator_and_actor_erasure_as_replay
         panic!("expected a new claim");
     };
     assert!(store.claim_channel(&ticket, CHANNEL).await.unwrap());
-    // The original actor's audit is selected by member ID, the operator's by
-    // actor ID; the shared ledger row is reachable through either audit key.
     sqlx::query(
         "INSERT INTO moderation_audit
            (request_id, guild_id, actor_id, action, target_id, channel_id, reason, outcome,
@@ -845,7 +831,6 @@ async fn operator_released_request_survives_operator_and_actor_erasure_as_replay
             "different content under the retired key must not be reported as replay"
         );
     }
-    // The released lane stays free for a new request on the same channel.
     let ChannelClaim::Claimed { ticket } = store
         .claim(GUILD, "next-attempt", "moderation.unlock", "hash", TIME)
         .await

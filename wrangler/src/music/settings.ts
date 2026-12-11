@@ -10,12 +10,10 @@ const MANAGE_GUILD = 1n << 5n;
 const PERMISSIONS = /^(?:0|[1-9]\d{0,19})$/;
 export const STAFF_ONLY = "Only server staff can change TWO Music settings.";
 
-/** The panel's buttons: `twms:tab:<tab>` switches tab, `twms:toggle:<setting>` flips a server setting. */
 const SETTINGS_ID = /^twms:(tab|toggle):([a-z_0-9]{1,20})$/;
 
 type Toggle = "stay_247" | "pause_when_empty" | "small_art";
 type Row = { setting: Toggle; title: string; description?: string };
-// Tabs show only rows TWO Music acts on; Euphony's others are tracked in the parity checklist.
 const TABS = {
   playback: { label: "Playback", rows: [
     { setting: "stay_247", title: "24/7", description: "TWO Music stays connected in the voice channel indefinitely." },
@@ -31,7 +29,6 @@ const isTab = (value: string): value is Tab => Object.hasOwn(TABS, value);
 const toggleTab = (setting: string): Tab | undefined =>
   (Object.keys(TABS) as Tab[]).find((tab) => TABS[tab].rows.some((row) => row.setting === setting));
 
-/** The Settings message for one tab, with each toggle drawn from the server's current settings. */
 export function settingsPanel(settings: MusicSettings, emoji: Record<string, string>, tab: Tab = FIRST): Record<string, unknown> {
   const icon = (name: string) => (emoji[name] ? { emoji: { id: emoji[name], name } } : { label: name });
   const heading = emoji.Settings ? `### <:Settings:${emoji.Settings}> Settings` : "### Settings";
@@ -54,7 +51,6 @@ export function settingsPanel(settings: MusicSettings, emoji: Record<string, str
 
 type Guild = { settings(): Promise<MusicSettings>; toggleSetting(guild: string, setting: Toggle, press: { id: string; until: number }, to?: boolean): Promise<MusicSettings> };
 
-/** Whether a signed press came from server staff; undefined when the member fields are malformed. */
 function staffPress(payload: Record<string, any>): boolean | undefined {
   const permissions: unknown = payload.member?.permissions;
   if (!SNOWFLAKE.test(payload.id) || !SNOWFLAKE.test(payload.member?.user?.id) || typeof permissions !== "string" || !PERMISSIONS.test(permissions)) return;
@@ -64,7 +60,6 @@ function staffPress(payload: Record<string, any>): boolean | undefined {
 const staffOnly = () => Response.json({ type: 4, data: { content: STAFF_ONLY, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
 type Panel = { kind: "tab"; tab: Tab } | { kind: "toggle"; setting: Toggle; tab: Tab; staff: boolean };
 
-/** A press on the Settings panel, or undefined when the payload is anything else. */
 function panelPress(payload: Record<string, any>, guild: string | undefined): Panel | undefined {
   const match = payload?.type === 3 && payload.data?.component_type === 2 && typeof payload.data.custom_id === "string"
     ? SETTINGS_ID.exec(payload.data.custom_id) : null;
@@ -77,10 +72,6 @@ function panelPress(payload: Record<string, any>, guild: string | undefined): Pa
   return { kind, setting: name as Toggle, tab, staff };
 }
 
-/**
- * Opens the panel from the card's gear (a new private message), or answers a press on it by
- * redrawing it in place. `until` is when the press's signature expires. Undefined when the payload is not the panel's.
- */
 export async function settingsResponse(payload: Record<string, any>, env: MusicEnv, identity: number, until: number, open = false): Promise<Response | undefined> {
   const guildId = env.MUSIC_GUILD_ID;
   const panel = open ? { kind: "tab" as const, tab: FIRST } : panelPress(payload, guildId);
@@ -92,7 +83,6 @@ export async function settingsResponse(payload: Record<string, any>, env: MusicE
   return Response.json(open ? { type: 4, data: { ...body, flags: EPHEMERAL | SILENT | COMPONENTS_V2 } } : { type: 7, data: body });
 }
 
-/** The paused card's 24/7 button: staff turn 24/7 on, and the player redraws its card once it re-reads the setting. */
 export async function cardStay247(payload: Record<string, any>, env: MusicEnv, until: number): Promise<Response> {
   const guildId = env.MUSIC_GUILD_ID;
   const staff = staffPress(payload);

@@ -51,23 +51,17 @@ use two_bot_discord::{
 };
 use two_bot_store::{migrate, DB_POOL_MAX};
 
-// Historical fixture insert for pre-retirement data. Use only in this
-// disposable fixture, with no production writer or runtime privileges.
 const PUT_HISTORY_MESSAGE_SQL: &str = "INSERT INTO backfill_history_messages
     (message_id, channel_id, author_id, sent_at)
     VALUES ($1, $2, $3, $4::timestamptz)
     ON CONFLICT (message_id) DO NOTHING";
 
-// Mirrors the builder's `record_backfill_history_count`: per-channel aggregate
-// counts only, refreshed on every page.
 const RECORD_HISTORY_COUNT_SQL: &str = "INSERT INTO backfill_history_counts
     (channel_id, message_count, updated_at)
     VALUES ($1, $2, now())
     ON CONFLICT (channel_id) DO UPDATE
       SET message_count = excluded.message_count, updated_at = now()";
 
-// Slice-2 cursor contract (family `history`), byte-identical to
-// `backfill_cursors.rs` so both slices share one table.
 const PUT_HISTORY_CURSOR_SQL: &str = "INSERT INTO backfill_cursors (family, cursor, updated_at)
     VALUES ('history', $1, now())
     ON CONFLICT (family) DO UPDATE
@@ -154,11 +148,6 @@ async fn get_history_cursor(pool: &Pool<Postgres>) -> Option<String> {
         .await
         .unwrap()
 }
-
-// ── Lean loopback double ──────────────────────────────────────────────
-// Same scripted-queue shape as the slice-1 rate-limit acceptance: replays a
-// response queue while recording every request's method and path. Everything
-// defined here is used below, so no lint waiver is needed.
 
 #[derive(Debug, Clone)]
 struct FakeResponse {
@@ -358,11 +347,6 @@ async fn fetch_history_page(
         .clone()
 }
 
-// ── Disposable-DB fixture ────────────────────────────────────────────
-// Same isolation shape as `backfill_cursors.rs`: agent-testdb or a CI service
-// container only, agent_test identity, per-test schema, DATABASE_URL never
-// consulted.
-
 static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
@@ -429,7 +413,6 @@ impl Fixture {
 
     async fn finish(self) {
         self.pool.close().await;
-        // Only schemas created by this fixture; never shared tables or roles.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             self.schema
@@ -443,9 +426,6 @@ impl Fixture {
 
 const CHANNEL: &str = "123456789012345678";
 
-// (1) Pagination: limit lands on the wire inside Discord's 1-100 range and
-// each cursor shape (before/after/around) reaches the history endpoint. Page 2
-// continues from page 1's floor id, and the fetched rows persist as metadata.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn history_pagination_honors_limit_range_and_before_after_around_cursors() {
@@ -482,10 +462,8 @@ async fn history_pagination_honors_limit_range_and_before_after_around_cursors()
     let guard = Arc::new(RateLimitGuard::new(GuardConfig::default()).expect("guard"));
     let exec = history_executor(&mock.origin(), &guard);
 
-    // Newest-first page with an in-range limit; the limit is on the wire.
     let first = fetch_history_page(&exec, CHANNEL, None, 2, None, None).await;
     assert_eq!(first.len(), 2);
-    // Floor id of page 1 continues page 2 via `before`.
     let floor = first
         .last()
         .and_then(|m| m.get("id"))
@@ -495,7 +473,6 @@ async fn history_pagination_honors_limit_range_and_before_after_around_cursors()
     assert_eq!(floor, "222222222222222222");
     let second = fetch_history_page(&exec, CHANNEL, Some(&floor), 2, None, None).await;
     assert_eq!(second.len(), 1);
-    // Forward and anchored cursor shapes reach the same endpoint.
     for (after, around) in [
         (Some("111111111111111111"), None),
         (None, Some("222222222222222222")),
@@ -531,7 +508,6 @@ async fn history_pagination_honors_limit_range_and_before_after_around_cursors()
     );
     mock.shutdown().await;
 
-    // Fetched rows persist as metadata; the cursor advances to the new floor.
     let f = Fixture::new().await;
     put_history_rows(&f.pool, &metadata_of(&first)).await;
     put_history_rows(&f.pool, &metadata_of(&second)).await;
@@ -551,10 +527,6 @@ async fn history_pagination_honors_limit_range_and_before_after_around_cursors()
     f.finish().await;
 }
 
-// (2) Every history read passes through the shared rate-limit client: a 429
-// carrying a header-driven Retry-After waits before retrying (the wait comes
-// from the header, never a literal), the guard tallies the invalid request,
-// and the wire shows history paths only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn history_reads_all_pass_through_rate_limit_guard() {
@@ -577,7 +549,6 @@ async fn history_reads_all_pass_through_rate_limit_guard() {
 
     let task =
         tokio::spawn(async move { fetch_history_page(&exec, CHANNEL, None, 2, None, None).await });
-    // No second request may leave during the header-driven pause.
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(
         mock.requests().len(),
@@ -607,8 +578,6 @@ async fn history_reads_all_pass_through_rate_limit_guard() {
     );
     mock.shutdown().await;
 
-    // The retried page still persists as metadata, proving the guarded read
-    // feeds the store rather than bypassing it.
     let f = Fixture::new().await;
     put_history_rows(&f.pool, &metadata_of(&rows)).await;
     let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM backfill_history_messages")
@@ -619,9 +588,6 @@ async fn history_reads_all_pass_through_rate_limit_guard() {
     f.finish().await;
 }
 
-// (3) Privacy fence: message rows hold exactly message/channel/author ids plus
-// the send timestamp, count rows hold exactly channel id plus the aggregate
-// count, and a fixture carrying a message body fails if persisted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn history_rows_hold_ids_timestamps_counts_only_with_body_tripwire() {
@@ -673,7 +639,6 @@ async fn history_rows_hold_ids_timestamps_counts_only_with_body_tripwire() {
         ],
         "count rows must hold exactly the channel id plus the aggregate count"
     );
-    // The body text that rode along in the fixture appears nowhere on disk.
     let leaked: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM backfill_history_messages
          WHERE to_jsonb(backfill_history_messages.*)::text LIKE '%SECRET-BODY-TOG-22942%'",
@@ -682,7 +647,6 @@ async fn history_rows_hold_ids_timestamps_counts_only_with_body_tripwire() {
     .await
     .unwrap();
     assert_eq!(leaked, 0, "message body must never reach a persisted row");
-    // There is no body column to write to: persisting one fails.
     let refused = sqlx::query(
         "INSERT INTO backfill_history_messages
             (message_id, channel_id, author_id, sent_at, content)
@@ -700,9 +664,6 @@ async fn history_rows_hold_ids_timestamps_counts_only_with_body_tripwire() {
     f.finish().await;
 }
 
-// (4) Resume: the catch-up checkpoints its floor id under family `history`;
-// after a crash-restart the worker continues from the persisted cursor with
-// `before`, never by replaying the window from zero.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn history_resume_continues_from_persisted_cursor_after_restart() {
@@ -717,7 +678,6 @@ async fn history_resume_continues_from_persisted_cursor_after_restart() {
     record_history_count(&f.pool, CHANNEL, 1).await;
     put_history_cursor(&f.pool, "222222222222222222").await;
 
-    // Crash-restart: the pool drops and reconnects; only durable state reads back.
     f.restart_pool().await;
     let resumed = get_history_cursor(&f.pool).await;
     assert_eq!(
@@ -725,7 +685,6 @@ async fn history_resume_continues_from_persisted_cursor_after_restart() {
         Some("222222222222222222".to_owned()),
         "restart must resume history from its persisted cursor"
     );
-    // An untouched window replays nothing from zero: no zero/empty cursor row.
     let zero_rows: i64 =
         sqlx::query_scalar("SELECT count(*) FROM backfill_cursors WHERE cursor IN ('', '0')")
             .fetch_one(&f.pool)
@@ -733,7 +692,6 @@ async fn history_resume_continues_from_persisted_cursor_after_restart() {
             .unwrap();
     assert_eq!(zero_rows, 0, "no zero/empty cursor row may exist");
 
-    // The next page continues from the persisted cursor over the wire.
     let next = serde_json::json!([history_message(
         "111111111111111111",
         CHANNEL,

@@ -21,8 +21,6 @@ pub(crate) const SCHEMA_GAP_REFUSAL: &str = "erasure schema coverage incomplete"
 pub(crate) const REPLAY_GUARD_REFUSAL: &str = "unresolved erasure replay guard";
 const HISTORY_GAP: &str = "uncovered identity: backfill_history_messages.author_id";
 
-// The scoped role plan assigns Store tables and their ledger to the public
-// schema owner. Bind to those catalog identities without needing ledger rows.
 const HISTORY_RELATION: &str = "
     SELECT h.oid::bigint,
            l.oid IS NOT NULL OR counts.oid IS NOT NULL,
@@ -137,7 +135,6 @@ pub fn is_identity_column(column: &str) -> bool {
 /// stale plan/exception (renamed or missing columns) before any deletion.
 pub async fn schema_gaps(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
     // information_schema.columns hides ungranted columns from the gateway.
-    // A hidden identity table can still hold data that a receipt must cover.
     let columns: Vec<(String, String)> = sqlx::query_as(
         "SELECT c.relname::text, a.attname::text
          FROM pg_catalog.pg_attribute a
@@ -197,8 +194,8 @@ pub(crate) async fn privacy_coverage_gaps(
     if !gaps.is_empty() && gaps != [HISTORY_GAP] {
         return Ok(gaps);
     }
-    // A refused lock or read must not abort independent retention expiry.
     // Releasing this savepoint on execute keeps its locks until outer commit.
+    // A refused lock or read must not abort independent retention expiry.
     let mut probe = tx.begin().await?;
     let covered = prove_empty_history(&mut probe, dry_run, !gaps.is_empty()).await;
     match covered {
@@ -226,12 +223,9 @@ async fn prove_empty_history(
         .fetch_optional(&mut *conn)
         .await?;
     let Some((Some(oid), _, true)) = relation else {
-        // Cutover-only installations have no Store footprint. A missing or
-        // malformed 0409 table in a Store installation needs investigation.
         return Ok(!gap_found && relation == Some((None, false, false)));
     };
     let (lock, mode) = if dry_run {
-        // Preview is read-only and uses its existing repeatable-read snapshot.
         sqlx::query("SET LOCAL row_security = off")
             .execute(&mut *conn)
             .await?;
@@ -291,13 +285,7 @@ const REPLAY_GUARDS: &[(&str, &str)] = &[
         "self_role_panel_claims",
         "processing_expires_at > clock_timestamp()",
     ),
-    // Only a settled claim (result recorded) is a receipt. Every
-    // other state - fresh, started-uncertain, counted, released - must
-    // keep its row or a gateway retry could sanction twice.
     ("automod_delivery_claims", "result_json IS NULL"),
-    // An in-flight or uncertain incident is the anti-nuke block and
-    // receipt: removing it could release a block or let a retry
-    // re-contain. Only settled incidents are erased.
     ("containment_incidents", "state IN ('containing', 'uncertain')"),
     // The reservation holds admission capacity and may be the only durable
     // witness for compensating a Discord channel create after a restart.
@@ -355,12 +343,6 @@ pub async fn has_unresolved_guild_guards(
             .iter()
             .find(|entry| entry.table == table)
             .expect("replay guards must be in the erasure plan");
-        // Table names and predicates come from reviewed code, never caller input.
-        // No member exclusions: any unresolved guard anywhere in the guild
-        // defers the purge, including guards of members with a pending
-        // user-deletion request. Those rows are replay fences, not stale data,
-        // and the plan's per-member predicates go NULL on nullable columns, so
-        // an exclusion would hide other members' guards (NOT NULL is NULL).
         let sql = format!(
             "SELECT EXISTS (SELECT 1 FROM {table} WHERE guild_id = $1 AND ({unresolved_predicate}))"
         );
@@ -413,8 +395,6 @@ pub async fn erase_member(
         .await?;
     let plan = plan();
     if matches!(mode, ErasureMode::Execute { .. }) {
-        // One stable ordering for all erasures. Lock the audit table too so a
-        // missing/denied audit insert cannot lead to an unaudited commit.
         let mut tables: Vec<&str> = plan
             .tables
             .iter()
@@ -455,9 +435,6 @@ pub async fn erase_member(
         });
     }
     if let ErasureMode::Execute { actor } = mode {
-        // An unresolved intent is a replay/side-effect safety guard, not stale
-        // member data. Preserve it and fail the whole operation until resolved.
-        // Shared with the retention user-deletion path via has_unresolved_guards.
         if has_unresolved_guards(&mut tx, guild, member).await? {
             return Err(sqlx::Error::InvalidArgument(REPLAY_GUARD_REFUSAL.into()));
         }

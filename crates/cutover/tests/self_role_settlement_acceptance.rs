@@ -82,14 +82,6 @@ use two_bot_cutover::self_role_store::{
     AuditEffects, ExchangeIntent, ExchangeReceipt, ExchangeTicket, SelfRoleAudit, SelfRoleStore,
 };
 
-// ---------------------------------------------------------------------------
-// Baseline adapter (offline behavior + unfiltered recovery query)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Offline tests: the definite/ambiguous classifier (no database)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn settlement_classifier_marks_ambiguous_statuses() {
     for status in [200, 201, 206, 301, 302, 500, 503, 599] {
@@ -100,10 +92,6 @@ fn settlement_classifier_marks_ambiguous_statuses() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// Disposable-database fixture (agent-testdb only, isolated schema per test)
-// ---------------------------------------------------------------------------
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -121,12 +109,8 @@ const BASE_MIGRATIONS: [&str; 8] = [
 static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn schema_name_at(pid: u32, timestamp: std::time::Duration) -> String {
-    // Low 64 bits of the nanosecond clock: real timestamps fit entirely, and
-    // Duration::MAX stays bounded. The atomic sequence distinguishes identical
-    // PID/clock samples across concurrent fixtures in this process.
     let nonce = timestamp.as_nanos() as u64;
     let sequence = SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
-    // At most 59 bytes: prefix 17 + PID 8 + separators 2 + nanos 16 + sequence 16.
     format!("self_role_settle_{pid:x}_{nonce:x}_{sequence:016x}")
 }
 
@@ -242,8 +226,6 @@ async fn exchange_row(
     ),
     Box<dyn std::error::Error + Send + Sync>,
 > {
-    // (disposition, response_status, outcome_class, attempt_no, settled_as,
-    // settled_at-is-set)
     let row: (
         String,
         Option<i16>,
@@ -268,10 +250,6 @@ async fn exchange_row(
         row.5.then_some("set".to_owned()),
     ))
 }
-
-// ---------------------------------------------------------------------------
-// Database tests: ambiguous completion writes outcome_class; definite stays NULL
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[ignore = "requires agent-testdb; run explicitly with --ignored"]
@@ -322,10 +300,6 @@ async fn settlement_ambiguous_completion_replay_keeps_class() -> TestResult {
     .await
 }
 
-// ---------------------------------------------------------------------------
-// Database tests: timeout / loop-exhaustion outcomes on pending tickets
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 #[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_timeout_outcome_pins_pending_without_receipt() -> TestResult {
@@ -374,10 +348,6 @@ async fn settlement_unknown_outcome_class_is_refused() -> TestResult {
     .await
 }
 
-// ---------------------------------------------------------------------------
-// Database tests: wire retries and replacement tickets
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 #[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_replacement_links_and_settles_superseded_row() -> TestResult {
@@ -400,8 +370,6 @@ async fn settlement_replacement_links_and_settles_superseded_row() -> TestResult
             store.supersede_role_exchange(&old, &replacement).await?,
             "supersede must link the replacement"
         );
-        // Exactly the old row names its replacement and settles; the link
-        // resolves to the other row for the same event.
         let linked: Vec<(String, String, bool)> = sqlx::query_as(
             "SELECT o.superseded_by, o.settled_as, o.settled_at IS NOT NULL \
              FROM self_role_exchanges o \
@@ -435,10 +403,6 @@ async fn settlement_replacement_links_and_settles_superseded_row() -> TestResult
     .await
 }
 
-// ---------------------------------------------------------------------------
-// Database tests: retirement and age-out settle; recovery skips settled rows
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 #[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_retire_settles_ambiguous_rows_as_expired_unknown() -> TestResult {
@@ -462,8 +426,6 @@ async fn settlement_retire_settles_ambiguous_rows_as_expired_unknown() -> TestRe
             .retire_role_receipts(&claim, None)
             .await?
             .expect("live owner must retire");
-        // Existing evidence semantics are preserved: the ambiguous effect
-        // stays unresolved even as the ticket settles.
         assert!(
             evidence
                 .effects
@@ -575,8 +537,6 @@ async fn settlement_retry_candidates_skip_settled_rows() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
         journal_ticket(&store, "candidate-settled", "101").await?;
-        // Simulate post-builder settled state directly: the recovery filter
-        // reads the settled columns, however they were written.
         sqlx::query(
             "UPDATE self_role_exchanges SET settled_as = 'superseded_settled', \
              settled_at = clock_timestamp(), superseded_by = 'replacement-ticket' \

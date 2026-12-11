@@ -62,9 +62,6 @@ async fn private_room_from(
     (live, store, http, trace): (LiveGuild, Store, Http, Trace),
 ) -> (Worker, Trace) {
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // This scenario predates the empty-room grace and asserts immediate
-    // deletion, so it shortens it; the grace itself is pinned by the
-    // paused-time guard tests.
     worker.live.set_empty_grace(Duration::ZERO);
     worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
     drain(&mut worker).await;
@@ -209,7 +206,6 @@ async fn entering_the_join_channel_asks_the_owner_once() {
     let (mut worker, trace) = private_room().await;
     enter(&worker, OUTSIDER, 2_000);
     worker.reconcile();
-    // The request is pending at once; nothing is sent until the queue runs.
     let request = request_of(&worker, OUTSIDER);
     assert_eq!(request.owner_id, MemberId(OWNER));
     assert_ne!(request.id.0, 0);
@@ -218,7 +214,6 @@ async fn entering_the_join_channel_asks_the_owner_once() {
     let sent = prompts(&worker);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].channel, ROOM);
-    // Only the owner is pinged; the requester is named by id, never by text.
     assert_eq!(sent[0].mention, Some(OWNER));
     assert!(sent[0].content.contains(&format!("<@{OWNER}>")));
     assert!(sent[0].content.contains(&format!("<@{OUTSIDER}>")));
@@ -245,7 +240,6 @@ async fn entering_the_join_channel_asks_the_owner_once() {
             ),
         ]
     );
-    // The same stay, however many ticks, raises nothing more.
     worker.reconcile();
     worker.reconcile();
     drain(&mut worker).await;
@@ -276,8 +270,6 @@ async fn a_bot_and_a_blocked_member_raise_nothing() {
 async fn a_public_room_has_no_join_channel_to_enter() {
     let (live, store, http, _trace) = parts();
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // A channel that happens to sit where a Join channel would, in a room that
-    // never went private.
     worker
         .live
         .upsert_channel(voice_channel(JOIN, "⇩ Join Ana"));
@@ -296,7 +288,6 @@ async fn only_the_owner_can_decide() {
     drain(&mut worker).await;
     trace.lock().unwrap().clear();
     let request = request_of(&worker, OUTSIDER);
-    // An occupant and an admin are both refused: admin status is no input.
     for actor in [GUEST, ADMIN, OUTSIDER] {
         for decision in [
             JoinDecision::Approve,
@@ -327,7 +318,6 @@ async fn approve_grants_connect_on_the_room_only_and_moves_the_member_in() {
     assert!(decided(&reply).contains(&format!("<@{OUTSIDER}>")));
     assert!(pending(&worker).is_empty());
     assert!(worker.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)));
-    // Nothing is written until the queue runs, and then in this order.
     assert!(calls(&trace).is_empty());
     drain(&mut worker).await;
     assert_eq!(
@@ -343,10 +333,8 @@ async fn approve_grants_connect_on_the_room_only_and_moves_the_member_in() {
     assert_eq!(*channel_id, ROOM);
     assert_eq!(grant.id.get(), OUTSIDER);
     assert_eq!(grant.kind, PermissionOverwriteType::Member);
-    // Connect on this member and this room only: nothing else is touched.
     assert_eq!(grant.allow, Permissions::CONNECT);
     assert!(grant.deny.is_empty());
-    // The same button again is stale: answered, and nothing more is written.
     let again = press(&mut worker, OWNER, JoinDecision::Approve, request.id.0);
     assert!(refused(&again).contains("no longer pending"), "{again:?}");
     drain(&mut worker).await;
@@ -361,7 +349,6 @@ async fn approve_never_lifts_a_vote_kick_deny() {
     drain(&mut worker).await;
     trace.lock().unwrap().clear();
     let request = request_of(&worker, OUTSIDER);
-    // A passed vote left a member-scoped Connect deny on the room.
     let mut overwrites = worker.live_overwrites(ROOM).unwrap();
     overwrites.push(PermissionOverwrite {
         allow: Permissions::empty(),
@@ -374,7 +361,6 @@ async fn approve_never_lifts_a_vote_kick_deny() {
     worker.live.upsert_channel(channel);
     let reply = press(&mut worker, OWNER, JoinDecision::Approve, request.id.0);
     assert!(refused(&reply).contains("by a vote"), "{reply:?}");
-    // Nothing changed: the request is still pending and can be denied.
     assert_eq!(pending(&worker), [request]);
     assert!(worker.privacy[&ROOM].granted.is_empty());
     let deny = press(&mut worker, OWNER, JoinDecision::Deny, request.id.0);
@@ -398,10 +384,8 @@ async fn deny_grants_nothing_and_allows_a_fresh_request() {
     assert!(pending(&worker).is_empty());
     assert!(worker.privacy[&ROOM].granted.is_empty());
     assert!(worker.privacy[&ROOM].blocked.is_empty());
-    // Still waiting in the Join channel is the same stay: no new request.
     worker.reconcile();
     assert!(pending(&worker).is_empty());
-    // Leaving and coming back asks again, under a fresh id.
     leave(&worker, OUTSIDER, 3_000);
     worker.reconcile();
     enter(&worker, OUTSIDER, 4_000);
@@ -410,7 +394,6 @@ async fn deny_grants_nothing_and_allows_a_fresh_request() {
     let second = request_of(&worker, OUTSIDER);
     assert!(second.id.0 > first.id.0);
     assert_eq!(prompts(&worker).len(), 2);
-    // The first request's buttons stay dead.
     let stale = press(&mut worker, OWNER, JoinDecision::Approve, first.id.0);
     assert!(refused(&stale).contains("no longer pending"), "{stale:?}");
     assert_eq!(pending(&worker), [second]);
@@ -432,7 +415,6 @@ async fn block_is_persisted_and_refuses_future_requests_even_after_a_restart() {
         [format!("save_privacy:{ROOM}:true:Some({JOIN}):1")]
     );
     assert_eq!(stored_blocks(&worker), [OUTSIDER]);
-    // Coming back asks nobody.
     leave(&worker, OUTSIDER, 3_000);
     worker.reconcile();
     enter(&worker, OUTSIDER, 4_000);
@@ -440,7 +422,6 @@ async fn block_is_persisted_and_refuses_future_requests_even_after_a_restart() {
     drain(&mut worker).await;
     assert!(pending(&worker).is_empty());
     assert_eq!(prompts(&worker).len(), 1);
-    // The block is durable: a restarted worker still refuses silently.
     let mut after = restarted(&worker).await;
     leave(&after, OUTSIDER, 5_000);
     after.reconcile();
@@ -467,17 +448,11 @@ async fn an_ownership_transfer_withdraws_pending_requests_and_asks_the_new_owner
         OwnershipCommand::Transfer { target_id: GUEST },
     );
     assert!(reply.contains("Transferred"), "{reply}");
-    // The request raised to the previous owner is withdrawn at once.
     assert!(pending(&worker).is_empty());
     assert_eq!(worker.privacy[&ROOM].owner_id, MemberId(GUEST));
-    // Its buttons answer nobody, whoever presses them.
     let by_new = press(&mut worker, GUEST, JoinDecision::Approve, old.id.0);
     assert!(refused(&by_new).contains("no longer pending"), "{by_new:?}");
-    // The withdrawal was the transfer, not a leave: the copy must not claim
-    // they left the Join channel.
     assert!(!refused(&by_new).contains("left the Join"), "{by_new:?}");
-    // The still-waiting requester gets the neutral withdrawal, not an
-    // impossible leave-and-rejoin instruction.
     let by_requester = press(&mut worker, OUTSIDER, JoinDecision::Approve, old.id.0);
     assert!(
         refused(&by_requester).contains("withdrawn"),
@@ -489,8 +464,6 @@ async fn an_ownership_transfer_withdraws_pending_requests_and_asks_the_new_owner
     );
     let by_old = press(&mut worker, OWNER, JoinDecision::Approve, old.id.0);
     assert!(refused(&by_old).contains("current owner"), "{by_old:?}");
-    // The member is still waiting, so the new owner is asked, and the old
-    // prompt loses its buttons.
     worker.reconcile();
     let fresh = request_of(&worker, OUTSIDER);
     assert_eq!(fresh.owner_id, MemberId(GUEST));
@@ -519,7 +492,6 @@ async fn deleting_the_room_forgets_its_requests_and_their_prompts() {
     drain(&mut worker).await;
     assert_eq!(worker.join.prompts.len(), 1);
     trace.lock().unwrap().clear();
-    // Everyone leaves: the room is deleted, and its privacy state goes with it.
     worker.live.voice_update_at(OWNER, None, Some(false), 3_000);
     worker.live.voice_update_at(GUEST, None, Some(false), 3_001);
     worker.reconcile();
@@ -527,7 +499,6 @@ async fn deleting_the_room_forgets_its_requests_and_their_prompts() {
     assert!(worker.privacy.is_empty());
     assert!(worker.join.prompts.is_empty());
     assert!(worker.join.entries.is_empty());
-    // The prompt lives in the room's chat and goes with the channel: no edit.
     assert!(!calls(&trace)
         .iter()
         .any(|call| call.starts_with("edit_prompt")));
@@ -556,8 +527,6 @@ async fn public_takes_approved_access_back_and_retires_open_prompts() {
     assert!(reply.contains("public again"), "{reply}");
     drain(&mut worker).await;
     let log = calls(&trace);
-    // The approved member's own Connect allow goes (the room is open to all
-    // again), and the request nobody answered loses its buttons.
     assert!(
         log.contains(&format!("delete_overwrite:{ROOM}:{OUTSIDER}")),
         "{log:?}"
@@ -576,9 +545,6 @@ async fn public_takes_approved_access_back_and_retires_open_prompts() {
     assert!(!live_overwrites
         .iter()
         .any(|overwrite| overwrite.id.get() == OUTSIDER));
-    // A button from before `/public` is dead. The withdrawal was the room
-    // going public, not a leave: the copy must not claim they left the Join
-    // channel they can no longer rejoin.
     let stale = press(&mut worker, OWNER, JoinDecision::Approve, open.id.0);
     assert!(refused(&stale).contains("no longer pending"), "{stale:?}");
     assert!(!refused(&stale).contains("left the Join"), "{stale:?}");
@@ -591,14 +557,10 @@ async fn a_button_from_before_a_restart_never_matches_a_request_raised_after() {
     worker.reconcile();
     drain(&mut worker).await;
     let before = request_of(&worker, OUTSIDER);
-    // Restart: requests are runtime-only, so the worker forgets this one. The
-    // member is still waiting, so the new worker asks the owner again.
     let mut after = restarted(&worker).await;
     assert_ne!(after.join.epoch, worker.join.epoch);
     after.reconcile();
     let fresh = request_of(&after, OUTSIDER);
-    // The numeric counter restarted at the SAME id. Replay prevention must
-    // come from the epoch, not a clock gap or process-global counter.
     assert_eq!(fresh.id, before.id);
     for decision in [
         JoinDecision::Approve,
@@ -617,7 +579,6 @@ async fn a_button_from_before_a_restart_never_matches_a_request_raised_after() {
     }
     assert_eq!(pending(&after), [fresh]);
     assert!(after.privacy[&ROOM].granted.is_empty());
-    // The new button works.
     let reply = press(&mut after, OWNER, JoinDecision::Approve, fresh.id.0);
     assert!(decided(&reply).contains("Approved"), "{reply:?}");
 }
@@ -672,10 +633,6 @@ async fn a_room_chat_the_bot_cannot_post_in_drops_the_request_and_records_it() {
     worker.reconcile();
     drain(&mut worker).await;
     assert_eq!(prompts(&worker).len(), 1);
-    // The chat refuses the next post. There is no DM fallback (a press on a DM
-    // carries no guild), so nobody can be asked: the request is not left
-    // pending behind buttons that were never delivered, and the failure is
-    // recorded for `/setup`.
     worker
         .http
         .prompt_errors
@@ -693,7 +650,6 @@ async fn a_room_chat_the_bot_cannot_post_in_drops_the_request_and_records_it() {
         .contains_key(&MemberId(OUTSIDER)));
     assert_eq!(prompts(&worker).len(), 1);
     assert!(!worker.failures().is_empty());
-    // Coming back asks again, and the next post works.
     leave(&worker, OTHER, 4_000);
     worker.reconcile();
     enter(&worker, OTHER, 5_000);
@@ -707,8 +663,6 @@ async fn a_request_answered_before_its_prompt_is_sent_posts_nothing() {
     let (mut worker, trace) = private_room().await;
     enter(&worker, OUTSIDER, 2_000);
     worker.reconcile();
-    // The owner answers through another path before the queue reaches the
-    // prompt: the queued prompt must not resurrect the request.
     let request = request_of(&worker, OUTSIDER);
     let reply = press(&mut worker, OWNER, JoinDecision::Deny, request.id.0);
     assert!(decided(&reply).contains("Denied"), "{reply:?}");
@@ -733,8 +687,6 @@ async fn a_failed_approval_write_is_not_claimed_so_the_member_can_ask_again() {
     let reply = press(&mut worker, OWNER, JoinDecision::Approve, request.id.0);
     assert!(decided(&reply).contains("Approved"), "{reply:?}");
     drain(&mut worker).await;
-    // Discord refused the grant, so the state stops claiming it and the
-    // witness retires with it: nothing survives for `/public` to revoke.
     assert!(worker.privacy[&ROOM].granted.is_empty());
     assert!(stored_grants(&worker).is_empty());
     assert!(!worker.failures().is_empty());
@@ -746,8 +698,6 @@ async fn a_failed_approval_write_is_not_claimed_so_the_member_can_ask_again() {
         .iter()
         .any(|request| request.member_id == MemberId(OUTSIDER)));
 }
-
-// --- the interaction surface --------------------------------------------------
 
 fn join_id(decision: JoinDecision, room: u64, request: u64) -> String {
     join_requests::runtime_join_custom_id(decision, room, request, [1; 16])
@@ -791,7 +741,6 @@ fn only_join_buttons_are_claimed_and_other_voice_ids_stay_silent() {
         let interaction = component_interaction(custom_id, None, OWNER);
         assert_eq!(join_component_action(&interaction), None, "{custom_id}");
     }
-    // Neither a guild-less press nor a slash command is a join button.
     assert_eq!(
         join_component_action(&guildless_component_interaction(&join_id(
             JoinDecision::Approve,
@@ -832,7 +781,6 @@ async fn the_private_command_gate_applies_to_the_buttons() {
         response_text(&response.expect("denial")),
         access_denied_text(AccessDenyReason::CommandRestricted)
     );
-    // With the role the press reaches the worker (which has no such room).
     let (_, response) = handle_capture(&runtime, &with_roles(click(), &[7])).await;
     assert!(response_text(&response.expect("worker reply")).contains("no longer exists"));
 }
@@ -840,8 +788,6 @@ async fn the_private_command_gate_applies_to_the_buttons() {
 #[tokio::test]
 async fn a_grant_survives_a_restart_and_public_revokes_only_its_connect_bit() {
     let (mut worker, trace) = private_room().await;
-    // The member already holds unrelated bits on the room: an extra allow and
-    // an unrelated deny. The approval must carry those over untouched.
     let mut overwrites = worker.live_overwrites(ROOM).unwrap();
     overwrites.push(PermissionOverwrite {
         allow: Permissions::SPEAK,
@@ -859,8 +805,6 @@ async fn a_grant_survives_a_restart_and_public_revokes_only_its_connect_bit() {
     let request = request_of(&worker, OUTSIDER);
     press(&mut worker, OWNER, JoinDecision::Approve, request.id.0);
     drain(&mut worker).await;
-    // The intent is persisted before the PUT (trace order), and the PUT keeps
-    // the unrelated bits.
     let log = calls(&trace);
     assert_eq!(
         log[0],
@@ -878,16 +822,12 @@ async fn a_grant_survives_a_restart_and_public_revokes_only_its_connect_bit() {
     assert_eq!(grant.1.allow, Permissions::CONNECT | Permissions::SPEAK);
     assert_eq!(grant.1.deny, Permissions::MUTE_MEMBERS);
     assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    // A restart forgets the prompts and the request ids but hydrates the
-    // approval, so `/public` still knows whose Connect bit to take back.
     let mut after = restarted(&worker).await;
     assert!(after.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)));
     assert!(pending(&after).is_empty());
     let reply = after.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public);
     assert!(reply.contains("public again"), "{reply}");
     drain(&mut after).await;
-    // Only the approval's Connect bit moved: the extra allow and the unrelated
-    // deny are still on the member's entry, and the witness is retired.
     let kept = after
         .live_overwrites(ROOM)
         .unwrap()
@@ -920,9 +860,6 @@ async fn an_unknown_grant_outcome_keeps_its_witness() {
     worker.reconcile();
     drain(&mut worker).await;
     let request = request_of(&worker, OUTSIDER);
-    // Every attempt reports an unknown outcome: the PUT may have landed, so
-    // the witness must survive even after the queue gives up. Unknown outcomes
-    // are retried without a `/setup` failure line; only the witness matters.
     for _ in 0..40 {
         worker
             .http
@@ -947,7 +884,6 @@ async fn a_grant_witness_older_than_a_block_hydrates_cleanly_after_a_restart() {
     press(&mut worker, OWNER, JoinDecision::Approve, request.id.0);
     drain(&mut worker).await;
     assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    // `/public` with a refused revoke: the room opens but the witness stays.
     let reply = worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public);
     assert!(reply.contains("public again"), "{reply}");
     assert!(worker.dispatch_one(1_000_000).await);
@@ -959,12 +895,9 @@ async fn a_grant_witness_older_than_a_block_hydrates_cleanly_after_a_restart() {
         .push_back(RoomHttpError::AccessDenied);
     drain(&mut worker).await;
     assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    // Private again, and the same member is now blocked: both the grant
-    // witness and the block row exist for them.
     let reply = worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Private);
     assert!(reply.contains("private"), "{reply}");
     drain(&mut worker).await;
-    // The re-created Join channel has a fresh id: meet the member there.
     let join = worker
         .join_channel_of(ROOM)
         .expect("recreated Join channel");
@@ -979,9 +912,6 @@ async fn a_grant_witness_older_than_a_block_hydrates_cleanly_after_a_restart() {
     drain(&mut worker).await;
     assert_eq!(stored_blocks(&worker), [OUTSIDER]);
     assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    // The restart must not hydrate a blocked member into `granted` (the core
-    // refuses that intersection and would wedge the room): the grant becomes a
-    // revocation instead, and `/public` still works.
     let mut after = restarted(&worker).await;
     assert!(!after.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)));
     assert!(after.privacy[&ROOM].blocked.contains(&MemberId(OUTSIDER)));
@@ -992,8 +922,6 @@ async fn a_grant_witness_older_than_a_block_hydrates_cleanly_after_a_restart() {
     assert!(!after.privacy[&ROOM].private);
     assert_eq!(stored_blocks(&after), [OUTSIDER]);
 }
-
-// --- stale or unknown overwrite evidence ---------------------------------------
 
 fn outsider_entry(allow: Permissions, deny: Permissions) -> PermissionOverwrite {
     PermissionOverwrite {
@@ -1093,8 +1021,6 @@ async fn an_approval_without_overwrite_evidence_claims_nothing() {
     let known = hide_overwrites(&worker);
     trace.lock().unwrap().clear();
     drain(&mut worker).await;
-    // Nothing is persisted or sent on unknown evidence, so the approval is not
-    // claimed either.
     let log = calls(&trace);
     assert!(
         !log.contains(&format!("save_join_grant:{ROOM}:{OUTSIDER}")),
@@ -1104,7 +1030,6 @@ async fn an_approval_without_overwrite_evidence_claims_nothing() {
     assert!(!log.contains(&format!("move:{OUTSIDER}:{ROOM}")), "{log:?}");
     assert!(!worker.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)));
     assert!(stored_grants(&worker).is_empty());
-    // Once the evidence returns, the member can ask again.
     worker.live.upsert_channel(known);
     leave(&worker, OUTSIDER, 3_000);
     worker.reconcile();
@@ -1162,16 +1087,12 @@ async fn a_revoke_without_overwrite_evidence_retries_once_it_returns() {
     let (mut worker, trace, _) = approved_over(None).await;
     let reply = worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public);
     assert!(reply.contains("public again"), "{reply}");
-    // Land `/public`'s own write first; the revoke is queued behind it.
     assert!(worker.dispatch_one(1_000_000).await);
     let known = hide_overwrites(&worker);
     assert!(worker.dispatch_one(2_000_000).await);
-    // Absent evidence is not proof the entry is gone: nothing is sent and the
-    // witness stays.
     assert!(!calls(&trace).contains(&format!("delete_overwrite:{ROOM}:{OUTSIDER}")));
     assert!(outsider_writes(&worker).is_empty());
     assert_eq!(stored_grants(&worker), [OUTSIDER]);
-    // The same queued revoke retries after its backoff, without a restart.
     worker.live.upsert_channel(known);
     assert!(worker.dispatch_one(10_000_000).await);
     assert!(calls(&trace).contains(&format!("delete_overwrite:{ROOM}:{OUTSIDER}")));
@@ -1190,9 +1111,6 @@ async fn a_revoke_put_overtaken_by_a_newer_entry_replans_before_retiring() {
     *overtake.lock().unwrap() = Some(newer);
     worker.apply_privacy(OWNER, false, "Ana", PrivacyCommand::Public);
     drain(&mut worker).await;
-    // The first revoke landed, but a newer entry beat its projection. The
-    // queued revoke replans from that entry, so a second write keeps every
-    // newer bit, and only then does the witness retire.
     assert_eq!(outsider_writes(&worker), [before, newer]);
     assert_eq!(cached_outsider(&worker), Some(newer));
     assert!(stored_grants(&worker).is_empty());
@@ -1209,7 +1127,6 @@ async fn lost_join_decision_worker_reply(drop_reply: bool) {
         _ = &mut call => panic!("join handler did not reach its worker boundary"),
     };
     assert!(matches!(command, ActorCommand::JoinDecision { .. }));
-    // Retain the accepted sender to exercise timeout, or drop it to exercise closure.
     let held = if drop_reply {
         drop(command);
         None

@@ -1,5 +1,3 @@
-"""Rollback-readiness probe regressions: local fixtures only, no network or databases."""
-
 import contextlib
 from email.message import Message
 import gzip
@@ -24,7 +22,6 @@ def readyz_body(*components):
                        "build_revision": "unknown", "build_id": "unknown"}).encode()
 
 
-# The bot's real /readyz bodies (crates/bot/src/server.rs), one per state the gate must classify.
 READYZ = {
     "ready": (200, readyz_body(("process", "ready"), ("gateway", "ready"),
                                ("database", "ready"), ("token_invalid", "ready"))),
@@ -107,7 +104,6 @@ class Fixture:
 
 class RollbackReadinessProbeTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the probe only gets fake fetches here.
         guard = mock.patch.object(probe.urllib.request.OpenerDirector, "open",
                                   side_effect=AssertionError("network access in a unit test"))
         guard.start()
@@ -680,12 +676,6 @@ class RedirectTransportTests(unittest.TestCase):
 
 
 class DeepNestingRefusalTests(unittest.TestCase):
-    """Excessively nested JSON fails closed, never aborting the probe.
-
-    Fixtures stay under READYZ_BODY_CAP so the byte cap cannot mask the
-    decoder backstop; shallow valid/malformed controls prove the decode
-    entry points still classify ordinary input.
-    """
 
     ARRAY_DEPTH = 10000
     OBJECT_DEPTH = 10000
@@ -818,7 +808,6 @@ class DeepNestingRefusalTests(unittest.TestCase):
 
 
 class BodyCapRefusalTests(unittest.TestCase):
-    """Oversized /readyz bodies are refused before JSON parsing (M4.42)."""
 
     def setUp(self):
         guard = mock.patch.object(probe.urllib.request.OpenerDirector, "open",
@@ -932,13 +921,6 @@ class BodyCapRefusalTests(unittest.TestCase):
 
 
 class DuplicateJsonKeyRefusalTests(unittest.TestCase):
-    """Duplicate JSON object keys refuse at every probe decode site.
-
-    Plain json.loads keeps the last duplicate, so a repeated manifest
-    ``version`` or ``components`` could mask a stale backup or a down
-    gateway. Every object at any depth is strict with fixed vocabulary
-    that never echoes keys or values.
-    """
 
     ARCHIVE = "two-funnel-20261002T041700Z.ndjson.gz"
     READY_PAIR = ('[["process", "ready"], ["gateway", "ready"], '
@@ -1102,7 +1084,6 @@ class DuplicateJsonKeyRefusalTests(unittest.TestCase):
 
 
 def load_tests(loader, tests, pattern):
-    # Keep protected acceptance coverage on the existing CI and direct-script routes.
     import test_rollback_readiness_input_limits_acceptance as input_limits
 
     tests.addTests(loader.loadTestsFromModule(input_limits))

@@ -1,6 +1,5 @@
 //! `/lockdown-preview` slash state: bounded pending store, rate limiter and
-//! ephemeral render (`docs/lockdown-preview-spec.md` sections 3-6, option B,
-//! build slices 4-5).
+//! ephemeral render.
 //!
 //! The preview slash (wired in `channel_moderation.rs`) renders the exact
 //! `@everyone` diff and arms one Confirm button; the Confirm/Cancel component
@@ -199,10 +198,6 @@ impl PendingStore {
         }
         self.entries.remove(&key);
         if let Some(entry) = prior {
-            // Cap-safe without re-checking: this key's slot just freed, no
-            // await intervenes while the store lock is held, and an expired
-            // or never-committed prior stays swept away instead of occupying
-            // a slot with no audit row behind it.
             let committed = self.committed.contains_key(&entry.preview_request_id);
             if committed && entry.expires_at > now {
                 self.entries.insert(key, entry);
@@ -468,10 +463,6 @@ pub fn render_preview(
         plan.member_overwrite_allows,
         plan.administrator_roles,
     );
-    // Measure the neutralized wire form, not the raw text: the four
-    // `@everyone` tokens each gain one unit on the way out. The keeper
-    // names the fallback drops are never mass mentions, so the fallback is
-    // always strictly shorter on the wire than the full render it replaces.
     if wire_len(&full) <= MAX_RENDER_UTF16 {
         return full;
     }
@@ -502,14 +493,12 @@ mod tests {
         store
             .insert((1, 2, 3), pending(&"a".repeat(64), 300), 1)
             .expect("inserts");
-        // now == expires is expired: take refuses (LP-11) and the slot frees.
         assert!(store.take((1, 2, 3), &"a".repeat(32), 300).is_none());
         assert_eq!(store.len(300), 0);
         store
             .insert((1, 2, 4), pending(&"b".repeat(64), 301), 300)
             .expect("expired slot is reusable");
         assert!(store.take((1, 2, 4), &"b".repeat(32), 300).is_some());
-        // Double press and foreign digest both refuse.
         store
             .insert((1, 2, 5), pending(&"c".repeat(64), 400), 300)
             .expect("inserts");
@@ -544,7 +533,6 @@ mod tests {
         store
             .insert((1, 2, 3), owned_entry('a', "7", next_seq()), 1)
             .expect("inserts");
-        // Short, long, empty and non-hex prefixes all refuse.
         for malformed in [
             "a".repeat(31),
             "a".repeat(33),
@@ -568,15 +556,12 @@ mod tests {
         store
             .insert(key, owned_entry('a', "111", next_seq()), 1)
             .expect("inserts");
-        // A newer same-key preview supersedes the redelivered attempt's entry.
         store
             .insert(key, owned_entry('a', "222", next_seq()), 2)
             .expect("replaces");
-        // The stale attempt's unwind must not delete the newer entry.
         assert!(!store.cancel_owned(key, "111", 3));
         assert_eq!(store.len(3), 1);
         assert!(store.take(key, &"a".repeat(32), 3).is_some());
-        // An owner-matched unwind removes its own entry.
         store
             .insert(key, owned_entry('b', "333", next_seq()), 4)
             .expect("inserts");
@@ -591,7 +576,6 @@ mod tests {
         store
             .insert(key, owned_entry('a', "111", next_seq()), 1)
             .expect("inserts");
-        // The prior's audit committed before the replacement arrived.
         store.mark_committed("111", 300, 2);
         let prior = store.peek(key, 2);
         assert_eq!(
@@ -601,14 +585,11 @@ mod tests {
             Some("111"),
             "peek clones the live entry without consuming it"
         );
-        // A replacement supersedes the prior entry...
         let seq = next_seq();
         store
             .insert(key, owned_entry('b', "222", seq), 2)
             .expect("replaces");
         assert!(store.take(key, &"a".repeat(32), 2).is_none());
-        // ...then its audit fails: the failed attempt unwinds and the prior
-        // preview's Confirm survives.
         assert!(store.unwind_replacement(key, "222", seq, prior, 3));
         assert!(store.take(key, &"a".repeat(32), 3).is_some());
         assert_eq!(store.len(3), 0);
@@ -618,9 +599,6 @@ mod tests {
     fn unwind_replacement_never_revives_an_uncommitted_prior() {
         let mut store = PendingStore::new();
         let key = (1, 2, 3);
-        // Two overlapping same-key attempts; neither audit commits. The
-        // first attempt's entry is displaced before its own audit result is
-        // known, so the peeked prior is unaudited.
         let seq_a = next_seq();
         let seq_b = next_seq();
         store
@@ -630,13 +608,8 @@ mod tests {
         store
             .insert(key, owned_entry('b', "222", seq_b), 2)
             .expect("replaces");
-        // Predecessor-first failure order: the first attempt's unwind finds
-        // the second attempt owning the key and touches nothing...
         assert!(!store.unwind_replacement(key, "111", seq_a, None, 3));
         assert_eq!(store.len(3), 1);
-        // ...then the second failure unwinds its own entry but must not
-        // revive the first failure's unaudited entry: the store is empty and
-        // no audit row backs any live preview.
         assert!(store.unwind_replacement(key, "222", seq_b, prior, 3));
         assert_eq!(store.len(3), 0);
         assert!(store.take(key, &"a".repeat(32), 3).is_none());
@@ -649,14 +622,11 @@ mod tests {
         for _ in 0..10 {
             assert!(limiter.admit(7, 9, 0));
         }
-        // 11th preview by one actor inside 10 min refuses (LP-15).
         assert!(!limiter.admit(7, 9, 1));
-        // A different actor in the same guild still passes until the guild cap.
         for actor in 100..120 {
             assert!(limiter.admit(actor, 9, 2));
         }
         assert!(!limiter.admit(999, 9, 3));
-        // The window slides: the first hits expire 600 s later.
         assert!(limiter.admit(7, 8, 600));
         assert!(limiter.admit(999, 9, 602));
     }
@@ -699,10 +669,8 @@ mod tests {
     #[test]
     fn press_parser_rejects_everything_that_is_not_ours() {
         let digest = "ab12cd34ef56ab12cd34ef56ab12cd34";
-        // Foreign prefixes never route to the preview slice.
         assert!(parse_preview_custom_id("gw:123").is_none());
         assert!(parse_preview_custom_id("lockdown-preview:hold:333:").is_none());
-        // Non-numeric, zero and overflowing actors are not addressable.
         assert!(
             parse_preview_custom_id(&format!("{LOCKDOWN_PREVIEW_CONFIRM_PREFIX}abc:{digest}"))
                 .is_none()
@@ -711,7 +679,6 @@ mod tests {
             parse_preview_custom_id(&format!("{LOCKDOWN_PREVIEW_CONFIRM_PREFIX}0:{digest}"))
                 .is_none()
         );
-        // The digest must be exactly 32 hex characters.
         assert!(parse_preview_custom_id(&format!(
             "{LOCKDOWN_PREVIEW_CONFIRM_PREFIX}333:{}",
             &digest[..31]
@@ -725,17 +692,14 @@ mod tests {
             "{LOCKDOWN_PREVIEW_CONFIRM_PREFIX}333:zz12cd34ef56ab12cd34ef56ab12cd34"
         ))
         .is_none());
-        // Uppercase hex still parses: the pending lookup is byte-exact.
         assert!(parse_preview_custom_id(&format!(
             "{LOCKDOWN_PREVIEW_CANCEL_PREFIX}333:{}",
             digest.to_ascii_uppercase()
         ))
         .is_some());
-        // Past the 100-unit component bound the id cannot be a button.
         let long = format!("{LOCKDOWN_PREVIEW_CONFIRM_PREFIX}333:{digest}extra-padding-to-overflow-the-bound-0123456789");
         assert!(long.len() > 100);
         assert!(parse_preview_custom_id(&long).is_none());
-        // Missing separator or empty id.
         assert!(
             parse_preview_custom_id(&format!("{LOCKDOWN_PREVIEW_CONFIRM_PREFIX}333")).is_none()
         );

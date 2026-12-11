@@ -1,4 +1,3 @@
-// Shared fixture also contains a gateway double unused by this REST-only suite.
 #[allow(dead_code)]
 mod common;
 

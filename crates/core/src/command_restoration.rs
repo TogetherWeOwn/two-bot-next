@@ -1,6 +1,5 @@
-//! Command restoration rehearsal (TOG-12143): dry-run harness for the
-//! `docs/cutover.md` precondition "Command definitions and separate guild
-//! permission recovery".
+//! Command restoration rehearsal (TOG-12143): dry-run harness for command
+//! definitions and separate guild permission recovery.
 //!
 //! Cutover requires restoration to be rehearsed for **both global and guild
 //! scopes**, permission-restore access to be verified upfront (the bot token
@@ -66,8 +65,8 @@ impl CommandScope {
     }
 }
 
-/// Role/user/channel target of a guild permission override. `cutover.md`
-/// requires retaining these IDs verbatim, including `guild_id` (`@everyone`)
+/// Role/user/channel target of a guild permission override. Restoration
+/// retains these IDs verbatim, including `guild_id` (`@everyone`)
 /// and `guild_id - 1` (All Channels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum OverrideTarget {
@@ -232,10 +231,6 @@ pub fn diff_scopes(
     let mut deleted: BTreeSet<String> =
         baseline_names.difference(&current_names).cloned().collect();
 
-    // Approved lineage first: each pair consumes one add and one delete.
-    // Unlisted pairs stay add+delete; ambiguous lineage (one `from` mapping
-    // to several live names, or vice versa) is reported by the reconciler as
-    // frozen, not guessed here.
     let mut renames: Vec<(String, String)> = Vec::new();
     for (from, to) in lineage.iter() {
         if deleted.remove(from) && added.remove(to) {
@@ -253,7 +248,6 @@ pub fn diff_scopes(
         drifts.push(RegistryDrift::Deleted { name });
     }
 
-    // Shared names: wire-shape comparison, then the inherited default.
     let mut shared: Vec<String> = baseline_names
         .intersection(&current_names)
         .cloned()
@@ -263,9 +257,6 @@ pub fn diff_scopes(
         let before = baseline.definition_by_name(&name).expect("shared name");
         let after = current.definition_by_name(&name).expect("shared name");
         if let Some(field) = first_definition_field_diff(before, after) {
-            // The default bitfield is access-critical, so it gets its own
-            // class with both values; every other first-difference shares the
-            // generic modified class.
             if field == "default_member_permissions" {
                 drifts.push(RegistryDrift::DefaultChanged {
                     name: name.clone(),
@@ -299,15 +290,11 @@ fn first_definition_field_diff(
     if before.dm_permission != after.dm_permission {
         return Some("dm_permission".to_owned());
     }
-    // Options compare by serialized wire shape so option renames, reorders,
-    // bound changes and choice edits all surface with one field label.
     let before_options = serde_json::to_value(&before.options).expect("options serialize");
     let after_options = serde_json::to_value(&after.options).expect("options serialize");
     if before_options != after_options {
         return Some("options".to_owned());
     }
-    // Both sides are built from `CommandDefinition`, so any remaining
-    // difference is unexpected input shape rather than a named field.
     let before_wire = serde_json::to_value(before).expect("definition serializes");
     let after_wire = serde_json::to_value(after).expect("definition serializes");
     if before_wire != after_wire {
@@ -367,8 +354,6 @@ fn diff_overrides(
     }
     drifts
 }
-
-// --- permission-restore access ----------------------------------------------
 
 /// Upfront access mapping for permission restoration. Permission writes
 /// require an existing authorized OAuth2 Bearer token carrying
@@ -453,10 +438,8 @@ pub fn verify_permission_restore_access(
     Ok(())
 }
 
-// --- watch-window drift + reconciliation ------------------------------------
-
 /// One watch-window registry/permission change to simulate against the frozen
-/// baseline (every class `cutover.md` requires rehearsing).
+/// baseline (every class the rehearsal must cover).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriftEvent {
     /// An allow entry was removed (role/user/channel): a revocation.
@@ -618,9 +601,6 @@ pub fn reconcile_watch_window(
     let staged_names = staged.definition_names();
     let live_names = live.definition_names();
 
-    // Live additions missing from staged: preserve legitimate ones, freeze on
-    // unsupported definitions (empty description/shape signals a capture the
-    // reconciler cannot approve blindly).
     let mut additions: Vec<String> = live_names.difference(&baseline_names).cloned().collect();
     additions.sort();
     for name in additions {
@@ -634,7 +614,6 @@ pub fn reconcile_watch_window(
         if !staged_names.contains(&name) {
             report.target_definitions.push(live_def.clone());
         }
-        // Live overrides on the preserved addition travel with it.
         for row in live.explicit_overrides(&name) {
             if !report
                 .target_overrides
@@ -647,9 +626,6 @@ pub fn reconcile_watch_window(
         report.preserved_additions.push(name);
     }
 
-    // Live deletions of baseline names: preserve when the staged registry
-    // also drops them (deliberate removal); if staged still wants the command
-    // but the window deleted it, that is unexplained drift — freeze.
     let mut deletions: Vec<String> = baseline_names.difference(&live_names).cloned().collect();
     deletions.sort();
     for name in deletions {
@@ -666,9 +642,6 @@ pub fn reconcile_watch_window(
         }
     }
 
-    // Approved renames: staged must carry the new name (or the preserved
-    // addition above already added it); overrides follow the lineage, and the
-    // old name must be gone from the target.
     let mut renames = lineage.to_vec();
     renames.sort();
     for (from, to) in renames {
@@ -700,11 +673,6 @@ pub fn reconcile_watch_window(
         }
     }
 
-    // Staged deliberately drops a baseline command the window kept: the
-    // full-replacement PUT applies staged's approved removal, so record it as
-    // a preserved deletion rather than leaving the report silent about a
-    // deletion the target applies. Rename sources are skipped here — they are
-    // accounted for in `applied_renames`, not as deletions.
     let mut staged_drops: Vec<String> = baseline_names
         .intersection(&live_names)
         .filter(|name| {
@@ -721,9 +689,6 @@ pub fn reconcile_watch_window(
     }
     report.preserved_deletions.sort();
 
-    // Ambiguous rename shape: several baseline names vanished while unrelated
-    // live names appeared, with no lineage explaining them. Guessing a map
-    // would risk restoring the wrong permissions onto the wrong command.
     let unexplained_adds: Vec<String> = live_names
         .difference(&baseline_names)
         .filter(|name| !report.preserved_additions.contains(name))
@@ -745,11 +710,6 @@ pub fn reconcile_watch_window(
         ));
     }
 
-    // Revocations and tightenings: compare live against the staged target and
-    // carry the stricter side. A removed allow stays removed; a tightened
-    // default (live `Some` narrower than staged, or staged open while live
-    // gates) stays tight. Loosenings in live are NOT carried — they need a
-    // named disposition, so they freeze.
     for def in live.definitions.clone() {
         let Some(target) = report
             .target_definitions
@@ -785,7 +745,6 @@ pub fn reconcile_watch_window(
         }
         let key = override_key(&row);
         match live_overrides.get(&key) {
-            // Staged allows what live revoked outright: carry the revocation.
             None => {
                 report
                     .target_overrides
@@ -794,8 +753,6 @@ pub fn reconcile_watch_window(
                     .carried_revocations
                     .push(format!("{}:{}", row.command_name, row.resource_id));
             }
-            // Staged allows what live flipped to deny: the live deny replaces
-            // the staged allow so the window's revocation is not reintroduced.
             Some(live_row) if !live_row.allow => {
                 for existing in report.target_overrides.iter_mut() {
                     if override_key(existing) == key {
@@ -809,8 +766,6 @@ pub fn reconcile_watch_window(
             Some(_) => {}
         }
     }
-    // Live explicit rows missing from the target (added or flipped during the
-    // window) join the target; flips toward deny are revocations to carry.
     for row in live.overrides.iter().filter(|row| !row.synced) {
         if !report.target_overrides.iter().any(|existing| {
             existing.command_name == row.command_name && existing.resource_id == row.resource_id
@@ -819,8 +774,6 @@ pub fn reconcile_watch_window(
         }
     }
 
-    // ID map: every target command resolves old (baseline-era) and current
-    // (live) server IDs; restored IDs fill in at apply time.
     let mut target_names: Vec<String> = report
         .target_definitions
         .iter()
@@ -852,8 +805,6 @@ fn is_tightening(staged: &Option<String>, live: &Option<String>) -> bool {
         (None, None) => false,
     }
 }
-
-// --- mock Discord transport -------------------------------------------------
 
 /// Recorded mock transport operation (dry-run receipt, no network).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -896,8 +847,6 @@ impl MockDiscord {
             mock.definitions
                 .insert(key.clone(), scope.definitions.clone());
             for def in &scope.definitions {
-                // Hoisted: `issue_id` borrows `mock` mutably, which conflicts
-                // with the `ids` borrow inside `insert`.
                 let fresh = mock.issue_id();
                 mock.ids.insert((key.clone(), def.name.clone()), fresh);
             }
@@ -956,8 +905,6 @@ impl MockDiscord {
     /// names receive fresh IDs.
     pub fn put_definitions(&mut self, scope: &CommandScope, target: &[CommandDefinition]) {
         let key = scope.key();
-        // Collect the removals first so the ID map below cannot observe a
-        // half-applied transport state.
         let removed: Vec<String> = self
             .definitions
             .get(&key)
@@ -1013,8 +960,6 @@ impl MockDiscord {
         self.log.push(MockOp::ReadBack {
             scope: target.scope.key(),
         });
-        // Inline capture (not `snapshot`, which logs separately): read-back
-        // is one logged operation comparing live state against the target.
         let key = target.scope.key();
         let live = ScopedRegistry {
             scope: target.scope.clone(),
@@ -1054,8 +999,6 @@ impl MockDiscord {
         mismatches
     }
 }
-
-// --- rehearsal ----------------------------------------------------------------
 
 /// One-scope dry-run rehearsal: diff, access check, drift, reconcile, apply,
 /// read-back. Every step is in-memory; the only writes are mock-transport
@@ -1101,9 +1044,6 @@ pub fn rehearse_scope(input: &RehearsalInput, mock: &mut MockDiscord) -> Rehears
     let scope = input.baseline.scope.clone();
     let staged_drifts = diff_scopes(&input.baseline, &input.staged, &[]);
 
-    // Access first: one failing command fails the rehearsal closed, before
-    // any definition PUT. Every staged command with explicit overrides (or a
-    // changed default) needs the permission route.
     let mut access_gaps = Vec::new();
     let mut seen = BTreeSet::new();
     for row in input
@@ -1119,8 +1059,6 @@ pub fn rehearse_scope(input: &RehearsalInput, mock: &mut MockDiscord) -> Rehears
             }
         }
     }
-    // A changed default also needs the permission route (defaults restore
-    // through the separately authorized path, never the definition PUT).
     for drift in &staged_drifts {
         if let RegistryDrift::DefaultChanged { name, .. } = drift {
             if seen.insert(name.clone()) {
@@ -1131,19 +1069,11 @@ pub fn rehearse_scope(input: &RehearsalInput, mock: &mut MockDiscord) -> Rehears
         }
     }
 
-    // Simulate the watch window on the mock's live state, then recapture.
     let (simulated_live, lineage) = simulate_watch_window(&input.baseline, &input.drift);
     mock.put_definitions(&scope, &simulated_live.definitions);
     if input.access.bearer_scope_update && !input.access.attempted_with_bot_token {
         mock.grant_bearer_access();
     }
-    // Mirror the simulated live overrides into the mock, one complete
-    // per-command array at a time (a PUT replaces the array wholesale, so a
-    // command whose rows were all revoked gets an empty array). Commands come
-    // from both snapshots so revocations of baseline-only rows are mirrored
-    // too. The mirror applies the same fail-closed rule: without bearer
-    // access the live drift itself cannot land, which the report surfaces as
-    // an access gap rather than silently dropped drift.
     let mut drifted_commands: BTreeSet<String> = BTreeSet::new();
     for row in input
         .baseline
@@ -1175,14 +1105,12 @@ pub fn rehearse_scope(input: &RehearsalInput, mock: &mut MockDiscord) -> Rehears
 
     if access_gaps.is_empty() && reconcile.is_go() {
         mock.put_definitions(&scope, &reconcile.target_definitions);
-        // Fill restored IDs into the map now that the PUT assigned them.
         let restored = mock.live_ids_for_scope(&scope);
         for (_, name, current) in reconcile.id_map.iter_mut() {
             if let Some(new_id) = restored.get(name) {
                 *current = format!("{current}->{new_id}");
             }
         }
-        // Reapply each reconciled explicit array to its mapped command.
         let mut commands: Vec<String> = reconcile
             .target_overrides
             .iter()

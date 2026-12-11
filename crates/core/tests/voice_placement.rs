@@ -60,17 +60,12 @@ fn with_insertion(category: &[CategoryChannel], index: usize, new_id: u64) -> Ve
     order
 }
 
-// ---- next_room_number ----
-
 #[test]
 fn numbering_fills_gaps_instead_of_appending() {
-    // A deleted room's number is reused by the next room.
     assert_eq!(next_room_number(&[1, 2, 4], 1), 3);
     assert_eq!(next_room_number(&[2, 3, 4], 2), 5);
     assert_eq!(next_room_number(&[1, 3, 5], 1), 2);
 }
-
-// ---- plan_placement: ungrouped ----
 
 #[test]
 fn creator_only_category_places_adjacent_to_creator() {
@@ -87,7 +82,6 @@ fn creator_only_category_places_adjacent_to_creator() {
 
 #[test]
 fn placement_uses_display_order_not_input_order() {
-    // Input in any order; positions may be sparse and out of sequence.
     let category = [other(20, 100), creator(10, 0), room(30, 50)];
     assert_eq!(display_order(&category), vec![10, 30, 20]);
     assert_eq!(
@@ -99,8 +93,6 @@ fn placement_uses_display_order_not_input_order() {
         Ok(0)
     );
 }
-
-// ---- plan_placement: grouped ----
 
 #[test]
 fn group_with_no_rooms_yet_starts_beside_the_creator() {
@@ -117,7 +109,6 @@ fn group_with_no_rooms_yet_starts_beside_the_creator() {
 
 #[test]
 fn group_block_spanning_two_creators_stays_contiguous() {
-    // Category: creator A, room of A, creator B, room of B, unrelated tail.
     let category = [
         creator(10, 0),
         room(11, 1),
@@ -126,17 +117,14 @@ fn group_block_spanning_two_creators_stays_contiguous() {
         other(30, 4),
     ];
     let group = [11, 21];
-    // Below: after the last group room, not beside the triggering creator.
     assert_eq!(
         plan_placement(request(10, RoomPosition::Below, true, &group, &category)),
         Ok(4)
     );
-    // Above: before the first group room.
     assert_eq!(
         plan_placement(request(20, RoomPosition::Above, true, &group, &category)),
         Ok(1)
     );
-    // Triggering creator does not matter, only the side and the group set.
     assert_eq!(
         plan_placement(request(20, RoomPosition::Below, true, &group, &category)),
         Ok(4)
@@ -146,8 +134,6 @@ fn group_block_spanning_two_creators_stays_contiguous() {
         Ok(1)
     );
 }
-
-// ---- plan_placement: successive rooms ----
 
 /// Creates `count` rooms one after another from creator 10, inserting each at
 /// its planned index and renumbering positions densely as Discord would, and
@@ -178,8 +164,6 @@ fn create_rooms_in_sequence(side: RoomPosition, grouped: bool, count: u64) -> Ve
 
 #[test]
 fn ungrouped_rooms_keep_the_newest_next_to_the_creator() {
-    // Existing rooms are not moved, so each new room takes the slot beside
-    // the creator and pushes older rooms outward.
     assert_eq!(
         create_rooms_in_sequence(RoomPosition::Below, false, 3),
         vec![10, 103, 102, 101]
@@ -192,7 +176,6 @@ fn ungrouped_rooms_keep_the_newest_next_to_the_creator() {
 
 #[test]
 fn grouped_rooms_extend_the_block_in_creation_order() {
-    // `/group` keeps one contiguous block and appends at its outer edge.
     assert_eq!(
         create_rooms_in_sequence(RoomPosition::Below, true, 3),
         vec![10, 101, 102, 103]
@@ -202,8 +185,6 @@ fn grouped_rooms_extend_the_block_in_creation_order() {
         vec![103, 102, 101, 10]
     );
 }
-
-// ---- plan_placement: refusals ----
 
 #[test]
 fn placement_refusals_name_the_bad_entry() {
@@ -261,8 +242,6 @@ fn placement_refusals_name_the_bad_entry() {
     );
 }
 
-// ---- resolve_initial_state ----
-
 #[test]
 fn initial_state_refuses_out_of_range_limits_instead_of_clamping() {
     for limit in [100, 101, 500, u16::MAX] {
@@ -272,8 +251,6 @@ fn initial_state_refuses_out_of_range_limits_instead_of_clamping() {
         );
     }
 }
-
-// ---- property: adjacency ----
 
 /// Stand-in ID for the new room; synthetic channel IDs stay far below it.
 const NEW_ROOM: u64 = u64::MAX;
@@ -312,8 +289,6 @@ fn adjacency_case() -> impl Strategy<Value = AdjacencyCase> {
                     }
                     kinds.extend(middle);
                     kinds.extend(vec![CategoryEntryKind::Other; tail]);
-                    // Strictly increasing but sparse positions: the layout
-                    // above is the display order regardless of channel IDs.
                     let mut position = start;
                     let mut category = Vec::with_capacity(len);
                     for ((&id, &kind), &step) in ids.iter().zip(&kinds).zip(&steps) {
@@ -376,8 +351,6 @@ proptest! {
                 RoomPosition::Below => case.block.last(),
             };
             prop_assert_eq!(neighbour, edge);
-            // Slots are collected in display order, so first and last bound
-            // the block; no outsider fits between them when the span matches.
             let slots: Vec<usize> = after
                 .iter()
                 .enumerate()
@@ -401,11 +374,9 @@ proptest! {
         let next = next_room_number(&taken, first_number);
         prop_assert!(next >= first_number);
         prop_assert!(!taken.iter().any(|&n| n == next && n >= first_number));
-        // Filling a gap or appending: nothing between first and next is free.
         for candidate in first_number..next {
             prop_assert!(taken.contains(&candidate));
         }
-        // Lower numbers and duplicates never change the answer.
         let mut padded = taken.clone();
         for noise in [0u32, 1, first_number.saturating_sub(1)] {
             if noise < first_number {
@@ -416,5 +387,3 @@ proptest! {
         prop_assert_eq!(next_room_number(&padded, first_number), next);
     }
 }
-
-// ---- suffix_respace (deferred post-move repair) ----

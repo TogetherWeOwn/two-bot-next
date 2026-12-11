@@ -8,7 +8,7 @@ pub const SESSION_MAX_AGE_MS: i64 = 15 * 60 * 1000;
 /// Minimum wall time between heartbeat refreshes of a live session's
 /// checkpoint. `updated_at` must mean "last known alive", not "last commit":
 /// a quiet guild's last commit can outlive [`SESSION_MAX_AGE_MS`] while
-/// heartbeats keep the session resumable (docs/gateway-recovery.md item 2).
+/// heartbeats keep the session resumable.
 pub const CHECKPOINT_TOUCH_AFTER_MS: i64 = SESSION_MAX_AGE_MS / 3;
 
 /// Whether a heartbeat ACK should refresh the checkpoint again, given the
@@ -165,8 +165,6 @@ pub fn boot_decision_with_policy(
     let (action, resume_endpoint_policy_refused) = match (directive, saved) {
         (BootDirective::ForceIdentify, _) => (DiscardAndIdentify, false),
         (BootDirective::None, None) => (Identify, false),
-        // An empty endpoint may already have been normalized during persistence.
-        // Missing, stale and future-dated checkpoints cannot establish a refusal.
         (BootDirective::None, Some(saved))
             if saved.session_id.is_empty()
                 || saved.resume_url.is_empty()

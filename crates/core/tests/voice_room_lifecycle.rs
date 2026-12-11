@@ -64,12 +64,6 @@ fn create_tracked(store: &MemRoomStore, member: u64, seed: u64, channel: u64) ->
     room
 }
 
-// ---- (1) create ----
-
-// ---- (2) member join/leave ----
-
-// ---- (3) empty-room cleanup ----
-
 #[test]
 fn last_human_leave_deletes_and_untracks_the_room() {
     let store = MemRoomStore::new();
@@ -82,12 +76,9 @@ fn last_human_leave_deletes_and_untracks_the_room() {
         decision,
         RoomLeaveDecision::DeleteRoom { room: room.clone() }
     );
-    // The executor deletes the channel, then drops the tracked row.
     assert_eq!(store.remove_room(GUILD, 501), Some(room));
     assert!(store.rooms_in_guild(GUILD).is_empty());
 }
-
-// ---- (4) reconcile diff ----
 
 #[test]
 fn reconcile_deletes_empty_present_rooms() {
@@ -121,7 +112,6 @@ fn reconcile_suspends_inaccessible_rooms_and_keeps_them_tracked() {
     assert!(plan.forget.is_empty());
     assert!(plan.delete_empty.is_empty());
     assert_eq!(plan.suspend, vec![locked.clone()]);
-    // Suspended rows stay tracked; access loss alone never untracks.
     assert_eq!(store.room_for(GUILD, 503), Some(locked));
 }
 
