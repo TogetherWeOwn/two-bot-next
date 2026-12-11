@@ -171,6 +171,41 @@ fn legacy_copy_required_policy_refuses_loopback_plaintext_before_any_socket() {
     required_policy_refuses_loopback_plaintext_before_any_socket("legacy_copy");
 }
 
+#[test]
+fn legacy_verify_refuses_inherited_pg_settings_before_any_socket() {
+    let spy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = spy.local_addr().unwrap().port();
+    let source = spy_url(port, "fixture-source", "disable");
+    let target = spy_url(port, "fixture-target", "disable");
+    for key in ["PGHOST", "PGPASSWORD", "PGSSLMODE"] {
+        let label = format!("verify inherited {key}");
+        let mut command = legacy_verify(&source, &target, Some("local-only"));
+        command.env(key, "fixture-inherited");
+        let output = run_bounded(&mut command, &label);
+        assert_tls_refusal(
+            &output,
+            "inherited PG connection settings are forbidden",
+            &label,
+        );
+        assert_no_dial(&spy, &label);
+    }
+}
+
+#[test]
+fn legacy_verify_refuses_a_bad_target_before_dialing_the_source() {
+    let spy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = spy.local_addr().unwrap().port();
+    let source = spy_url(port, "fixture-source", "disable");
+    let target = "postgres://fixture-user:fixture-secret@ep-fixture-host.us-east-2.aws.neon.tech/fixture-db?sslmode=require";
+    let label = "verify remote target before source dial";
+    let output = run_bounded(
+        &mut legacy_verify(&source, target, Some("local-only")),
+        label,
+    );
+    assert_tls_refusal(&output, REMOTE_REFUSED, label);
+    assert_no_dial(&spy, label);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FirstMessage {
     SslRequest,
