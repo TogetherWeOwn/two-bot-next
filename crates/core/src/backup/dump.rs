@@ -716,6 +716,8 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
                 "INSERT INTO {} ({quoted}) OVERRIDING SYSTEM VALUE VALUES ",
                 table.name
             );
+            // Identity GENERATED ALWAYS columns need explicit-value restore too.
+            // https://www.postgresql.org/docs/16/sql-insert.html
             let mut params: Vec<Option<String>> = Vec::with_capacity(page.len() * kept.len());
             let mut placeholders: Vec<String> = Vec::with_capacity(page.len());
             let mut index = 1;

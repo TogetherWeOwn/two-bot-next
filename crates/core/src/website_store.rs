@@ -602,6 +602,8 @@ pub async fn apply_web_contract(pool: &Pool<Postgres>) -> Result<(), sqlx::Error
     // Multi-statement DDL with plpgsql bodies: `raw_sql`, not `query` (the
     // extended protocol runs one statement; `;`-splitting would shred the
     // function bodies). https://docs.rs/sqlx/0.9.0/sqlx/fn.raw_sql.html
+    // SQLx 0.9 requires an explicit audit of dynamic SQL.
+    // https://docs.rs/sqlx/0.9.0/sqlx/struct.AssertSqlSafe.html
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
         .execute(&mut *connection)
         .await?;
