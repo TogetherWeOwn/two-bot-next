@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import worker, { type Env } from "../src/index.ts";
 import { isRequestId } from "../src/request-id.ts";
+import { dashboardRefusal } from "../src/ops-dashboard.ts";
 
 interface Forwarded {
   method: string;
@@ -163,13 +164,15 @@ test("/ops/metrics: short token 404s as not configured with one redacted log lin
   const orig = console.error;
   console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
   try {
-    const res = await worker.fetch(
-      new Request("https://probe.invalid/ops/metrics", { headers: { authorization: `Bearer ${short}` } }),
-      { ...h.env, METRICS_SCRAPE_TOKEN: short } as Env,
-      h.ctx,
-    );
-    assert.equal(res.status, 404);
-    assert.equal(await res.text(), `not found\nRef: ${res.headers.get("x-request-id")}\n`);
+    for (let i = 0; i < 2; i++) {
+      const res = await worker.fetch(
+        new Request("https://probe.invalid/ops/metrics", { headers: { authorization: `Bearer ${short}` } }),
+        { ...h.env, METRICS_SCRAPE_TOKEN: short } as Env,
+        h.ctx,
+      );
+      assert.equal(res.status, 404);
+      assert.equal(await res.text(), `not found\nRef: ${res.headers.get("x-request-id")}\n`);
+    }
     assert.equal(h.forwarded.length, 0, "short-token scrapes never reach the container");
   } finally {
     console.error = orig;
@@ -178,6 +181,40 @@ test("/ops/metrics: short token 404s as not configured with one redacted log lin
   assert.ok(errors[0]!.includes("metrics_scrape_token_misconfigured"), "line names the event");
   assert.ok(errors[0]!.includes("32"), "line names the 32-character requirement");
   assert.ok(!errors[0]!.includes(short), "line never carries the token value");
+});
+
+test("/ops/metrics: non-GET methods 404 like an unconfigured token, even with the right bearer", async () => {
+  const h = harness();
+  const token = "synthetic-metrics-scrape-token-0123456789";
+  for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+    const res = await worker.fetch(
+      new Request("https://probe.invalid/ops/metrics", { method, headers: { authorization: `Bearer ${token}` } }),
+      { ...h.env, METRICS_SCRAPE_TOKEN: token } as Env,
+      h.ctx,
+    );
+    assert.equal(res.status, 404, method);
+  }
+  assert.equal(h.forwarded.length, 0, "method probes never reach the container");
+});
+
+test("dashboard: a short Operator secret logs one redacted line per isolate", async () => {
+  const short = "short-dashboard-secret";
+  const errors: string[] = [];
+  const orig = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+  try {
+    for (let i = 0; i < 2; i++) {
+      const refusal = await dashboardRefusal(new Request("https://probe.invalid/ops/summary"), {
+        OPS_DASHBOARD_CLIENT_ID: "synthetic-dashboard-client-id", OPS_DASHBOARD_CLIENT_SECRET: short,
+      });
+      assert.equal(refusal?.status, 404);
+    }
+  } finally {
+    console.error = orig;
+  }
+  assert.equal(errors.length, 1, "scanners cannot flood the logs");
+  assert.ok(errors[0]!.includes("dashboard_token_misconfigured"));
+  assert.ok(!errors[0]!.includes(short), "line never carries the secret value");
 });
 
 test("/ops/metrics: repeated wrong bearers throttle per caller before comparison; other callers unaffected", async () => {
