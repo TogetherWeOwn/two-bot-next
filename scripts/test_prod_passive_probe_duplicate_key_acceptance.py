@@ -1,19 +1,3 @@
-"""Protected acceptance: prod passive probe must refuse duplicate JSON keys.
-
-Offline only (stdlib, fake fetches, no network). No implementation source
-or diff is used to derive expectations. The combined fix must retain this
-file byte-identically; the builder must make these tests pass without
-editing it.
-
-Contract (baseline 8978f1249): bare json.loads last-wins before verdict
-grading. Fixed code uses object_pairs_hook=_reject_duplicate_keys
-(precedent: rollback_readiness_probe, qa_cutover_probes) and refuses with
-fixed vocabulary containing "duplicate", echoing no raw key, value, body
-or header. Refused /health fails only health; refused /readyz fails
-readyz and build with no identity retained. Valid bodies stay
-byte-identical.
-"""
-
 import importlib
 import io
 import json

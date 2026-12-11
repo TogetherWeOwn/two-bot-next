@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline fixtures for the daily staging rollback proof; no live dispatches."""
 
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from copy import deepcopy
@@ -33,7 +32,6 @@ EXPECTED_STEPS = {
 
 @contextmanager
 def local_gh(script):
-    """Replace only gh's executable, retaining real pipes, timeouts and cleanup."""
     popen = subprocess.Popen
     children = []
     scripts = None if isinstance(script, str) else iter(script)
@@ -57,17 +55,12 @@ def gh_output(value, *, status=None):
 
 
 def gh_http_error(status, message=None):
-    """A failed gh call: no stdout, and gh's closing status line on stderr.
-
-    gh prints `gh: <message> (HTTP nnn)` for a JSON body with a message and a
-    bare `gh: HTTP nnn` otherwise; `message=""` selects the bare form."""
     text = f"gh: HTTP {status}" if message == "" else f"gh: {message or 'Fixture'} (HTTP {status})"
     return ("import sys; sys.stdin.buffer.read(); "
             f"sys.stderr.write('private-stderr\\n' + {text!r}); sys.exit(1)")
 
 
 def gh_no_response():
-    """gh never reached GitHub, so stderr carries no HTTP status."""
     return ("import sys; sys.stdin.buffer.read(); "
             "sys.stderr.write('private-stderr: dial tcp: connect: connection refused'); sys.exit(1)")
 
@@ -366,7 +359,6 @@ class RollbackProofTests(unittest.TestCase):
                 self.assertNotIn("private-", raw + output.getvalue() + errors.getvalue())
 
     def prove_with_reads(self, reads):
-        """Dispatch, read the exact completed child, then answer later reads from `reads`."""
         responses = [gh_output({"workflow_run_id": 123}), gh_output(run(), status=200), *reads]
         pause = Mock()
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, ENV), \

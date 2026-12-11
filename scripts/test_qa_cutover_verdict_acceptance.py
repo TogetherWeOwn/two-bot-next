@@ -1,11 +1,3 @@
-"""Protected acceptance for bounded, redacted cutover probe verdicts.
-
-Run with stdlib unittest; all HTTP is replaced below the real grading boundary.
-No sockets, databases, credentials, implementation diffs or source-text pins.
-The paired implementation must retain this file unchanged. See the adjacent
-JSON manifest for the handoff and the deliberately small machine contract.
-"""
-
 import contextlib
 import importlib
 import io
@@ -46,7 +38,6 @@ def reply(payload, status=200):
     return status, json.dumps(payload).encode()
 
 class CutoverVerdictAcceptance(unittest.TestCase):
-    """Breaks caught: reflection, unbounded parsing, and false attestation."""
 
     def invoke(self, mapping=None, *flags, origin=ORIGIN):
         answers = {"/health": reply({"status": "ok"}),

@@ -1,4 +1,3 @@
-"""Pin scratch archive compatibility to the preserved full legacy definitions."""
 import re
 import unittest
 from pathlib import Path

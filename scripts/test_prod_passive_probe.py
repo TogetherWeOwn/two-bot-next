@@ -1,5 +1,3 @@
-"""Offline passive production probe fixtures; stdlib only, no network access."""
-
 import importlib
 import io
 import json

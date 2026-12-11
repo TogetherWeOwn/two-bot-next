@@ -46,7 +46,6 @@ def docker(*args, timeout=30):
 
 
 def observation(*args, timeout):
-    """Run one Docker command; returns (record, raw stdout bytes)."""
     timed_out = False
     try:
         result = docker(*args, timeout=timeout)
@@ -105,7 +104,6 @@ def normalize(name):
 
 
 def resolve(members, path, hops=40):
-    """Resolve symlinks inside the exported image (absolute links stay inside)."""
     parts = [part for part in path.split("/") if part not in ("", ".")]
     done = []
     while parts:
@@ -130,7 +128,6 @@ def resolve(members, path, hops=40):
 
 
 def stanza(text, source):
-    """Parse exactly one deb822 control paragraph; continuation lines are kept."""
     fields, current, ended = {}, None, False
     for line in text.split("\n"):
         if not line:
@@ -197,7 +194,6 @@ def package_files(contents):
 
 
 def elf_linkage(data):
-    """Interpreter and DT_NEEDED sonames of a little-endian ELF64 executable."""
     if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         raise ValueError("Runtime binary is not a little-endian ELF64 file")
     phoff, = struct.unpack_from("<Q", data, 0x20)
@@ -230,7 +226,6 @@ def elf_linkage(data):
 
 
 def check_runtime_filesystem(members, filesystem):
-    """Enforce the selected zlib-free, dynamically linked runtime composition."""
     binary = filesystem["binary"]
     if not binary["interpreter"] or "libc.so.6" not in binary["needed"]:
         raise ValueError("Runtime must retain dynamically linked, inventoried glibc")

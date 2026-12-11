@@ -1,17 +1,4 @@
-"""Production deploy build identity and the /readyz revision check.
-
-`render` writes the Wrangler config for `wrangler deploy --config`: the checked-in
-TOML with absolute paths and the three non-secret build arguments (`image_vars`)
-that /readyz reports as `build_revision`, `build_id` and `deploy_id`. `readyz`
-decides whether one /readyz answer proves the revision the workflow deployed or
-rolled back to.
-
-`readyz` refuses bodies over 64 KiB before decoding or parsing. It refuses
-ambiguous or unsafe evidence before grading: duplicate JSON object keys,
-nesting past the depth bound, and remote revision/build-ID
-shapes outside `unknown`/40-hex/bounded digits-digits yield a fixed
-single-line nonzero refusal that echoes no remote value.
-"""
+"""Production deploy build identity and the /readyz revision check."""
 
 import argparse
 import json
@@ -55,7 +42,6 @@ def _reject_duplicate_keys(pairs):
 
 
 def _too_deeply_nested(record, limit=MAX_READYZ_DEPTH):
-    """Iterative depth check; True when nesting exceeds limit."""
     stack = [(record, 1)]
     while stack:
         obj, depth = stack.pop()
@@ -114,12 +100,6 @@ def reject(reason):
 
 
 def _gateway_ready(report):
-    """True when the component breakdown reports the gateway ready.
-
-    The breakdown is untrusted service output: only an exact
-    ["gateway", "ready"] pair counts, and nothing remote reaches the
-    verdict text, so a hostile answer cannot forge a passing state.
-    """
     components = report.get("components")
     if not isinstance(components, list):
         return False

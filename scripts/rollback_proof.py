@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Run the on-demand staging-only rollback proof, or use the legacy scheduled watcher.
-
-`run --dry-run` prints the fixed dispatch contract without any network calls.
-`run` dispatches deploy-staging on main exactly once, using GitHub REST
-2026-03-10's returned workflow_run_id (never a search for the latest run).
-The child MUST fail its error-rate gate and successfully restore both snapshot
-members. A green child is a failure of the drill. `watch` is read-only except
-for its `incident` GitHub issue: a finding opens (or comments on) the one
-`staging-rollback-proof` issue, and a passing watch closes it.
-"""
+"""Run the on-demand staging-only rollback proof, or use the legacy scheduled watcher."""
 
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -141,11 +132,6 @@ def gh(path, *, body=None, binary=False, first_child_read=False, classify=False)
 
 
 def read(path, *, binary=False, sleep=None):
-    """GET `path`, repeating a transient GitHub 5xx or transport fault twice.
-
-    The proof makes dozens of reads over up to 70 minutes; one 502 must not
-    discard a child that restored staging. Anything else fails at once, and
-    the fixed code of the last failure is the one reported."""
     sleep = time.sleep if sleep is None else sleep
     for delay in READ_RETRY_DELAYS:
         try:

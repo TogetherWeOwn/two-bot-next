@@ -1,5 +1,3 @@
-"""Offline contracts for shell-free, non-deploying runtime image inspection."""
-
 from datetime import datetime, timezone
 import contextlib
 import importlib.util
@@ -36,7 +34,6 @@ def scratch():
 
 
 def elf(needed=("libgcc_s.so.1", "libc.so.6"), interpreter="/lib64/ld-linux-x86-64.so.2"):
-    """A minimal little-endian ELF64 with PT_INTERP, one PT_LOAD and PT_DYNAMIC."""
     interp = interpreter.encode() + b"\0"
     strtab, names = b"\0", []
     for soname in needed:
@@ -61,7 +58,6 @@ def control(package, version, arch="amd64", extra=""):
 
 
 class ImageFixture:
-    """The merged filesystem `docker export` streams for a distroless image."""
 
     def __init__(self):
         status = evidence.STATUS_DIR
@@ -486,7 +482,6 @@ class RuntimeContractTests(unittest.TestCase):
 
 
 class InspectShapeRegressionTests(unittest.TestCase):
-    """Review regressions: deep nesting and wrong-typed fields fail clean."""
 
     def collect_with(self, stdout):
         calls = []

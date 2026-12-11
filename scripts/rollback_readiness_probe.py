@@ -1,47 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only rollback-readiness probe for the B4 cutover (stdlib only).
-
-Four checks, one PASS/FAIL line each; exit 1 if any fails, 0 if all pass:
-
-  manifest       the newest `two-funnel-*.ndjson.gz` in the backup directory
-                 (the drill's `ls -1t` selector) has a parseable v3/v4/v5/v6/v7/v8 manifest
-                 and an end marker whose row total matches the manifest counts.
-  sequences      every live serial/identity sequence, from a saved result of
-                 SEQUENCES_QUERY, has a manifest high-water at or past its live
-                 `last_value`. A restore restarts allocators from the archive,
-                 so anything less rewinds them.
-  readyz         the staging Worker answers /readyz with the bot's truthful
-                 component breakdown (wrangler/scripts/check-readyz.mjs).
-  deploy-config  each named environment in wrangler.toml declares the required
-                 TWO_* vars, non-empty (vars are not inherited).
-
-The probe never writes, migrates or connects to a database. The live sequence
-state is an operator-supplied file: run `--print-sequences-query` through the
-approved read-only binding, never a URL argument. The only network call is one
-GET to an origin matching the staging Worker pattern; anything else, including
-a redirect, is refused before or instead of being followed. This is a screen,
-not a restore verification: `two-bot restore --dry-run` remains the full
-archive inspection (docs/backup.md).
-
-Body-cap refusal contract: the transport reads at most READYZ_BODY_CAP+1
-bytes on both the normal and HTTPError paths so a hidden suffix is detected.
-Any body longer than READYZ_BODY_CAP (64 KiB) is refused before JSON parsing
-with the fixed message "/readyz answered over the body cap"; exact-cap valid
-input passes, and the extra byte never reaches a successful JSON path.
-Refusals never echo the body, headers, URL or parse exceptions.
-
-Input budgets: the gzip stream is metered against DECOMPRESSED_CAP (payload
-plus newline bytes; exactly the cap passes, one byte more refuses, and reads
-stop at the breach). The operator-supplied sequences file and wrangler config
-are each read as bounded bytes before any decode, refusing past
-SEQUENCES_FILE_CAP and CONFIG_FILE_CAP. The manifest createdAt is
-shape- and length-validated before it can reach verdict output. All of these
-refuse with fixed vocabulary naming no input content.
-
-Usage:
-  python3 scripts/rollback_readiness_probe.py --backup-dir DIR \\
-      --sequences live-sequences.json [--staging-url URL] [--config wrangler.toml]
-"""
+"""Read-only rollback-readiness probe for the B4 cutover (stdlib only)."""
 
 import argparse
 from dataclasses import dataclass
@@ -149,7 +107,6 @@ def _reject_duplicate_keys(pairs):
 
 
 def decode_strict(body):
-    """Decode JSON while refusing duplicate object keys at any depth."""
     return _loads_bounded(body, object_pairs_hook=_reject_duplicate_keys)
 
 
@@ -180,7 +137,6 @@ def read_line(stream):
 
 
 class BudgetedStream:
-    """Counts decompressed bytes (payload plus newlines) as they are read."""
 
     def __init__(self, stream):
         self._stream = stream
@@ -213,7 +169,6 @@ def valid_created_at(value):
 
 
 def validate_manifest(obj):
-    """Mirror the Rust reader's manifest refusals, minus the table inventory."""
     if not isinstance(obj, dict) or obj.get("kind") != "manifest":
         raise ProbeError("first line is not a manifest")
     if not is_int(obj.get("version")) or obj["version"] not in DUMP_VERSIONS:
@@ -255,7 +210,6 @@ def validate_manifest(obj):
 
 
 def read_manifest(path):
-    """Parse the manifest, then stream to the end marker; rows are not decoded."""
     size = path.stat().st_size
     if size > COMPRESSED_CAP:
         raise ProbeError(f"{path.name} is {size} bytes, past the {COMPRESSED_CAP}-byte cap")
@@ -394,7 +348,6 @@ def staging_readyz_url(url):
 
 
 def fetch(url):
-    """One GET without redirects; returns (status, body bytes)."""
     opener = no_redirect_opener()
     try:
         with opener.open(urllib.request.Request(url, headers={"User-Agent": USER_AGENT},

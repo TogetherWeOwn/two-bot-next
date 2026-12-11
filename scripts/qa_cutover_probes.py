@@ -1,125 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only cutover acceptance probes for the bot HTTP surface (stdlib only).
-
-Five checks, one PASS/FAIL line each; exit 1 if any fails, 0 if all pass.
-Every check takes only GETs against {base}/health and {base}/readyz, follows
-no redirect, sends no credential and writes nothing. The same invocation runs
-against a local preview container now and the staging Worker later:
-
-  python3 scripts/qa_cutover_probes.py --base-url http://127.0.0.1:8080
-  python3 scripts/qa_cutover_probes.py --base-url https://two-bot-next-staging.<id>.workers.dev
-
-Probes and the code path each one checks:
-
-  liveness         /health answers 200 {"status":"ok"}.
-                   Source: crates/bot/src/server.rs health().
-  readiness-shape  /readyz answers with the bot's truthful breakdown: a
-                   components array of [name, status] pairs with known
-                   vocabulary, plus build_revision and build_id.
-                   Source: crates/bot/src/server.rs ReadinessReport,
-                   crates/core/src/health.rs HealthReport.
-  gateway-state    the gateway component is truthful (ready means READY
-                   dispatch committed; down/starting means parked, which is
-                   not E2E approval). readiness-shape already proves the HTTP
-                   status matches the breakdown, so gateway-ready + 503 (e.g.
-                   database down) passes: only the service is not ready.
-                   Pass --expect-ready when the gate needs readiness itself.
-                   Source: crates/bot/src/gateway.rs GatewayState::status,
-                   crates/bot/src/server.rs readiness_after_ping.
-  jobs-map         /readyz carries the informational jobs map (each entry
-                   with boolean parked/running). Jobs never flip readiness,
-                   but when the service reports ready (200) or --expect-ready
-                   is set, every unparked job with a known code-constant
-                   cadence must show a recent last_success: a job older than
-                   its max_last_success_age_seconds (2x cadence + timeout)
-                   fails and is named; a job with no success but failed
-                   attempts (consecutive_failures > 0, or a last_start older
-                   than the fail line) fails and is named. A nonfinite
-                   last_success, last_start or consecutive_failures (JSON
-                   NaN/Infinity, including an overflowing exponent decoded
-                   to Infinity) fails and is named with bounded diagnostics,
-                   never a traceback and never a verified-fresh count.
-                   Absurd finite magnitudes are display-capped (ages at
-                   9,999,999,999 s, failure counts at 999,999,999), far above
-                   every fail line, so an in-cap body cannot expand
-                   digit-for-digit past the machine output bound; grading is
-                   unchanged, since anything past a cap was already stale.
-                   While degraded without --expect-ready the jobs map stays
-                   informational so a truthful parked 503 stays green. feeds
-                   is ungraded (its cadence is env-configured), as is any
-                   unknown job name. Parked and ungraded entries skip numeric
-                   grading entirely.
-                   Source: crates/bot/src/jobs.rs statuses,
-                   crates/bot/src/server.rs failing_jobs test.
-  fence-watch      the /readyz body is the container's breakdown, never a
-                   Worker ownership refusal (503 {"error":"ownership_fenced"}).
-                   A refusal fails: the probe did not reach the container.
-                   Source: wrangler/src/ownership.ts, wrangler/src/index.ts.
-
-A parked preview (503, gateway down, database down) is a PASS: the probe
-grades truthfulness, not service readiness, and the jobs map is not graded
-for freshness while degraded. Pass --expect-ready when the cutover gate
-needs the service itself ready (200, gateway ready); then a
-parked-but-truthful server fails gateway-state and stale/failing jobs fail
-jobs-map.
-
-Body-cap refusal contract: the transport reads at most BODY_CAP+1 bytes on
-both the normal and HTTPError paths so a hidden suffix is detected. Any body
-longer than BODY_CAP (64 KiB) is refused before JSON parsing with the fixed
-message "/health answered over the body cap" or "/readyz answered over the
-body cap"; exact-cap valid input passes, and the extra byte never reaches a
-successful JSON path. Refusals never echo the body, headers, URL or parse
-exceptions.
-
-Duplicate-key refusal contract: every JSON object on both routes is decoded
-with duplicate keys refused instead of last-wins, at any depth and after
-escape decoding. A repeated key is refused before liveness, readiness-shape,
-gateway, jobs or fence grading with the fixed message "/health carries
-duplicate JSON object keys" or "/readyz <status> carries duplicate JSON
-object keys"; identical repeats and both conflicting orders fail closed, and
-unique objects still parse. Refusals leave no receipt and never echo keys,
-values, paths or parse exceptions.
-
-Nesting budget: decoded JSON nesting past 32 levels (precedent:
-scripts/check_run_record.py MAX_NESTING_DEPTH) is unusable like malformed
-JSON, so the route fails an ordinary check. The walk is iterative, so deep
-input cannot exhaust the stack, and the verdict never depends on the
-interpreter's own recursion limit.
-
-Usage:
-  python3 scripts/qa_cutover_probes.py --base-url URL [--expect-ready]
-      [--timeout SECONDS] [--evidence FILE] [--json]
-
-Origin admission contract: the base URL must be a usable nonempty bare
-http(s) origin before either route is fetched. A refusal names only a
-fixed-vocabulary reason (missing, malformed, unusable port, non-http(s)
-scheme, credentials, path/query/fragment present, empty host, or unusable
-host); it never echoes the rejected URL, not even truncated, and attempts
-zero requests.
-
-Build identity contract: /readyz build_revision/build_id must be the
-canonical stamped shape (40-char lowercase hex revision, digits-digits
-build id; scripts/build_identity.py) or the exact unstamped unknown/unknown
-pair. Anything else fails readiness-shape with fixed vocabulary that echoes
-neither field.
-
-Remote-field projection contract: only supported values reach diagnostics.
-Job names outside the graded cadence map are counted, never listed; a
-last_error_class outside the seven JobErrorClass values
-(crates/core/src/metrics.rs) is reported as unrecognized, never echoed; a
-top-level error payload is reported as present, never quoted. Unknown extra
-fields are ignored in both text and evidence output.
-
-Machine verdict contract: --json prints exactly one JSON object on stdout
-(verdict, report next_action, and one row per check with stable id, verdict,
-code, next_action and detail) with empty stderr. A failed verdict never
-claims result=pass and, like text failures, never creates or overwrites
---evidence; the success-only evidence receipt keeps its existing schema.
-When the checks pass but the receipt itself cannot be written, the verdict
-is FAIL with an additional evidence row (code evidence_not_written): stdout
-still holds exactly one JSON object, stderr stays empty, and the exit code
-is 1, so a verdict consumer never proceeds as if attested.
-"""
+"""Read-only cutover acceptance probes for the bot HTTP surface (stdlib only)."""
 
 import argparse
 import http.client
@@ -199,12 +79,6 @@ CHECK_PASSED_ACTION = "no action needed"
 
 
 class ProbeError(Exception):
-    """A check's one-line failure reason, with a stable machine code.
-
-    The message is fixed vocabulary: it never carries remote input. The code
-    is a bounded lowercase token and next_action a short remediation; both
-    are stable across equivalent failures and feed the --json verdict rows.
-    """
 
     def __init__(self, message, code=DEFAULT_FAIL_CODE,
                  next_action=DEFAULT_FAIL_ACTION):
@@ -222,7 +96,6 @@ def _reject_duplicate_keys(pairs):
 
 
 def decode_strict(body):
-    """Decode JSON while refusing duplicate object keys at any depth."""
     return decode_legacy_json(body, object_pairs_hook=_reject_duplicate_keys)
 
 
@@ -254,16 +127,10 @@ SRC_FENCE = "wrangler/src/ownership.ts"
 
 
 def valid_timeout(value):
-    """A --timeout is usable only when finite and within (0, 60]."""
     return math.isfinite(value) and 0 < value <= TIMEOUT_MAX_SECONDS
 
 
 def normalize_base(url):
-    """Accept a usable nonempty bare http(s) origin; probes append paths.
-
-    Every refusal is fixed vocabulary with its own code: the rejected URL is
-    never echoed, not even truncated, and no request is attempted.
-    """
     if not url:
         raise ProbeError("no base URL given (--base-url or QA_PROBE_BASE_URL)",
                          code="origin_missing",
@@ -324,7 +191,6 @@ def normalize_base(url):
 
 
 def fetch(url, timeout):
-    """One GET without redirects; returns (status, body bytes)."""
     opener = no_redirect_opener()
     try:
         with opener.open(urllib.request.Request(url, headers={"User-Agent": USER_AGENT},
@@ -339,10 +205,6 @@ MAX_NESTING_DEPTH = 32
 
 
 def exceeds_nesting_budget(value):
-    """True when any container nests deeper than MAX_NESTING_DEPTH levels.
-
-    Iterative, so deep input cannot exhaust the stack.
-    """
     pending = [(value, 1)]
     while pending:
         node, level = pending.pop()
@@ -359,13 +221,6 @@ def exceeds_nesting_budget(value):
 
 
 def decode(body):
-    """Decode a route body, or None when it is not usable JSON.
-
-    Duplicate keys stay a loud refusal; malformed JSON, a decoder
-    RecursionError (not a ValueError), and input nesting past the budget
-    become None so the caller fails an ordinary check instead of escaping
-    the verdict path.
-    """
     try:
         parsed = decode_strict(body)
     except DuplicateKeyError:
@@ -378,7 +233,6 @@ def decode(body):
 
 
 def canonical_build_identity(report):
-    """Return a canonical stamped identity or the exact unstamped pair."""
     if not isinstance(report, dict):
         return None
     revision, build_id = report.get("build_revision"), report.get("build_id")
@@ -519,13 +373,6 @@ def check_gateway(state, status, expect_ready):
 
 
 def _field_age_seconds(entry, field, now_ms):
-    """Seconds since the entry's field, or None when absent/non-numeric.
-
-    A timestamp ahead of this clock clamps to 0, never negative. A
-    nonfinite float (JSON NaN/Infinity, including an overflowing exponent
-    decoded to Infinity) raises ProbeError: freshness is unassessable,
-    never fresh and never a traceback.
-    """
     last = entry.get(field)
     if isinstance(last, bool) or not isinstance(last, (int, float)):
         return None
@@ -539,22 +386,10 @@ def _field_age_seconds(entry, field, now_ms):
 
 
 def job_age_seconds(entry, now_ms):
-    """Seconds since the entry's last_success, or None when unassessable.
-
-    None covers a job with no recorded success, an absent field, or a
-    non-numeric value from an older build. Whether that is evidence of stuck
-    is decided by check_jobs via consecutive_failures/last_start, not here.
-    """
     return _field_age_seconds(entry, "last_success", now_ms)
 
 
 def consecutive_failures(entry):
-    """Non-negative failure count, tolerating absent/malformed values.
-
-    A nonfinite float (JSON NaN/Infinity, including an overflowing
-    exponent decoded to Infinity) raises ProbeError: the count is
-    unassessable, never zero and never a traceback.
-    """
     failures = entry.get("consecutive_failures")
     if isinstance(failures, bool) or not isinstance(failures, (int, float)):
         return 0
@@ -568,11 +403,6 @@ def consecutive_failures(entry):
 
 
 def check_jobs(report, now_ms=None, enforce_freshness=True):
-    """Grade the informational jobs map, naming only graded job names.
-
-    Unknown job names are remote input: they stay ungraded and are counted,
-    never listed. Only names with a known cadence constant reach diagnostics.
-    """
     jobs = report.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
         raise ProbeError("/readyz carries no informational jobs map",
@@ -663,7 +493,6 @@ def check_jobs(report, now_ms=None, enforce_freshness=True):
 
 
 def run(args, fetch_fn=None):
-    """Fetch once per route, then evaluate every probe on the bodies."""
     results = []
     shape_source = f"{SRC_SERVER}, {SRC_HEALTH}"
     no_breakdown = "fix the readiness-shape failure first"

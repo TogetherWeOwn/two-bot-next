@@ -1,34 +1,3 @@
-"""Lock the secret-scan trigger/concurrency surface; no GitHub or PyYAML needed.
-
-TOG-12059 landed this guard on the standalone secret-scan.yml; TOG-11810
-folded that workflow into supply-chain.yml, so the guard now reads the
-folded workflow. The workflow has no inline script to exec (unlike
-pr-lint), so this test parses the YAML as text the way
-scripts/test-pr-lint.py does: indentation aware, stdlib only, hermetic.
-
-Guards:
-- pull_request fires on opened/synchronize/reopened, including drafts, plus
-  `edited` for the co-hosted pr-lint job (a title/body edit must re-run
-  the convention check). Readiness and size-exception changes refresh the
-  combined gate.
-- gitleaks can start alongside pr-lint and runs on every admitted event.
-  An `edited` run shares the concurrency group, so it can cancel the
-  synchronize run's scan. The edit must scan the head itself, even when
-  lint fails. Only `!cancelled()` may gate the job.
-- push to main is untouched: every main commit still gets a scan.
-- workflow_dispatch is untouched: release-please PRs opened with
-  GITHUB_TOKEN trigger no workflows, so the release dispatch in
-  release.yml is the only path that runs the required checks there.
-- concurrency keys on the PR number and event, with cancel-in-progress
-  for PR updates. Main pushes and dispatches use the workflow run ID.
-- the gitleaks archive is verified against a pinned SHA-256 before it is
-  extracted or run, and a PR is scanned with the base branch's policy
-  (.github/scripts/gitleaks-scan.sh) after an offline self-test, so a PR
-  cannot allowlist its own leak. The behaviour is exercised by
-  .github/scripts/test-gitleaks-scan.sh inside the gitleaks job, where the
-  verified binary exists; this file pins that the wiring stays in place.
-"""
-
 import re
 import unittest
 from pathlib import Path
@@ -43,7 +12,6 @@ REQUIRED_PR_TYPES = ["opened", "edited", "synchronize", "reopened",
 
 
 def section_lines(text, header, indent):
-    """Return the raw lines belonging to the block opened by `header`."""
     lines = text.splitlines()
     start = next(i for i, line in enumerate(lines) if line.strip() == header)
     base = len(lines[start]) - len(lines[start].lstrip())
@@ -125,7 +93,6 @@ class SecretScanSurfaceTests(unittest.TestCase):
         self.assertRegex(self.text, r"(?m)^\s*name:\s*gitleaks\s*$")
 
     def gitleaks_step(self, name):
-        """Return the text of one `gitleaks` job step, header line included."""
         job_block, _ = section_lines(self.text, "gitleaks:", 2)
         starts = [i for i, line in enumerate(job_block) if line.strip().startswith("- name:")]
         for n, start in enumerate(starts):

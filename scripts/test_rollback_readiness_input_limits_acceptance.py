@@ -1,16 +1,3 @@
-"""Protected offline acceptance contract for rollback-readiness input budgets.
-
-Breaks caught: missing cumulative gzip budget, cap-after-parse/read-all file
-handling, character-count instead of byte-count limits, exclusive boundaries,
-and unvalidated createdAt text reaching verdict output. No production changes.
-
-The Builder supplies DECOMPRESSED_CAP, SEQUENCES_FILE_CAP and CONFIG_FILE_CAP
-module constants. Tests lower them to 8 KiB to exercise real gzip/files cheaply;
-create=True lets the unimplemented baseline reach behavioral assertions rather
-than fail importing a missing constant. Production defaults are not prescribed.
-Fixed refusal messages below are the output contract, never parser/input text.
-"""
-
 import builtins
 import contextlib
 import gzip

@@ -1,10 +1,3 @@
-"""Pin explicit standard GitHub-hosted runners in this public repository.
-
-Ordinary jobs select ubuntu-latest directly, with scoped Boat and Blacksmith
-routes for CI gates. A private conversion requires fresh runner and cost
-qualification before execution. This check uses only the standard library.
-"""
-
 from pathlib import Path
 import re
 import unittest
@@ -25,7 +18,6 @@ LEGACY_ROUTED = (
 
 
 def jobs(text):
-    """Map each job id under the top-level `jobs:` key to its own lines."""
     found, job, inside = {}, None, False
     for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
@@ -42,7 +34,6 @@ def jobs(text):
 
 
 def violations(text, workflow_name=None):
-    """Reject indirect or nonstandard runners, including dormant routing."""
     problems = []
     runner_anchors = {}
     runner_keys = 0

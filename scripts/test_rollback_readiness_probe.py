@@ -1,5 +1,3 @@
-"""Rollback-readiness probe regressions: local fixtures only, no network or databases."""
-
 import contextlib
 from email.message import Message
 import gzip
@@ -678,12 +676,6 @@ class RedirectTransportTests(unittest.TestCase):
 
 
 class DeepNestingRefusalTests(unittest.TestCase):
-    """Excessively nested JSON fails closed, never aborting the probe.
-
-    Fixtures stay under READYZ_BODY_CAP so the byte cap cannot mask the
-    decoder backstop; shallow valid/malformed controls prove the decode
-    entry points still classify ordinary input.
-    """
 
     ARRAY_DEPTH = 10000
     OBJECT_DEPTH = 10000
@@ -816,7 +808,6 @@ class DeepNestingRefusalTests(unittest.TestCase):
 
 
 class BodyCapRefusalTests(unittest.TestCase):
-    """Oversized /readyz bodies are refused before JSON parsing (M4.42)."""
 
     def setUp(self):
         guard = mock.patch.object(probe.urllib.request.OpenerDirector, "open",
@@ -930,13 +921,6 @@ class BodyCapRefusalTests(unittest.TestCase):
 
 
 class DuplicateJsonKeyRefusalTests(unittest.TestCase):
-    """Duplicate JSON object keys refuse at every probe decode site.
-
-    Plain json.loads keeps the last duplicate, so a repeated manifest
-    ``version`` or ``components`` could mask a stale backup or a down
-    gateway. Every object at any depth is strict with fixed vocabulary
-    that never echoes keys or values.
-    """
 
     ARCHIVE = "two-funnel-20261002T041700Z.ndjson.gz"
     READY_PAIR = ('[["process", "ready"], ["gateway", "ready"], '

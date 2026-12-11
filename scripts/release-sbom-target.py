@@ -65,18 +65,6 @@ def parse_response(raw):
 
 
 def github_object(path):
-    """Fetch one git ref object; refuse transport, intake and shape failures with fixed vocabulary.
-
-    gh stderr is discarded so service diagnostics never precede the fixed
-    refusal, and undecodable stdout refuses as invalid shape. The reply is
-    parsed with the intake guard (byte cap, duplicate keys, non-finite
-    numbers, nesting depth), whose refusals propagate; any other parse
-    failure (malformed JSON, over-limit integer tokens) refuses as
-    invalid shape, never raw parser text.
-    Returns the full ``gh api`` response dict; the ``object`` member is
-    guaranteed present and a dict. Callers index ``["object"]`` as before,
-    so the pre-existing mock contract (outer shape) is preserved.
-    """
     repo = os.environ.get("GH_REPO")
     if repo is None:
         raise ValueError("GH_REPO is not set")
