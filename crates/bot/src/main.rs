@@ -19,9 +19,6 @@ mod backup_cli;
 mod backup_cli_pool_open_tests;
 #[cfg(test)]
 mod backup_stable_error_codes_acceptance_tests;
-// Pure burn math: no runtime caller yet, the offline pin test is the consumer.
-#[allow(dead_code)]
-mod burn_rate;
 mod command_analytics;
 mod command_runtime;
 #[cfg(test)]
@@ -58,8 +55,6 @@ mod gateway;
 mod gateway_capture;
 mod gateway_lifecycle_capture;
 mod guild_event_tools;
-#[cfg(test)]
-mod slow_burn_ticket_tests;
 // Supervised reconnect runner: test-only until the gateway loop adopts it,
 // so it lives in test builds instead of shipping dead code to the
 // container. The retry schedule itself lives in the library
