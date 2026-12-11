@@ -115,7 +115,6 @@ class PRLintTests(unittest.TestCase):
             self.assertIn("contents/release-notes.md", url)
             assert stored_notes is not None, "Unexpected stored-notes fetch"
             if "Accept: application/vnd.github.raw" in args:
-                # Raw media carries the bytes at any size.
                 return stored_notes
             # Documented Contents JSON boundary
             # (docs.github.com/rest/repos/contents): object bodies above 1 MiB
