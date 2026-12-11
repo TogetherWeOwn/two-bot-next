@@ -49,8 +49,6 @@ fn markers_are_random_and_controls_round_trip() {
             })
         );
     }
-    // Every rendered button parses back to its own action name, so a renamed or added button
-    // that the parser does not know fails here.
     let body = render(&card).body;
     let rows = body["components"][0]["components"].as_array().unwrap();
     for row in rows.iter().filter(|part| part["type"] == 1) {
@@ -61,7 +59,6 @@ fn markers_are_random_and_controls_round_trip() {
             else {
                 continue;
             };
-            // The Worker answers these itself, so the container has no action for them.
             if ["browse", "settings", "playlists", "toggle_247"]
                 .iter()
                 .any(|own| id.ends_with(&format!(":{own}")))
@@ -75,7 +72,6 @@ fn markers_are_random_and_controls_round_trip() {
             );
         }
     }
-    // The music Worker's interactions.ts decodes the same fixture, so both parsers agree.
     let fixture: Value = serde_json::from_str(include_str!("fixtures/controls.json")).unwrap();
     for case in fixture["valid"].as_array().unwrap() {
         let id = case[0].as_str().unwrap();
@@ -141,22 +137,21 @@ fn recovery_selects_only_this_bots_marked_card_in_the_channel() {
     let poll = json!({"components": [{"type": 1, "components": [{"custom_id": "poll:1"}]}]});
     let messages = [
         reply,
-        message(650, 99, 30, &created), // another bot's copy of our buttons
+        message(650, 99, 30, &created),
         json!({"id": "660", "author": {"id": "020"}, "channel_id": "30", "components": created["components"]}),
         // `u64::from_str` accepts a leading `+`; a canonical snowflake never has one.
         json!({"id": "110", "author": {"id": "+20"}, "channel_id": "30", "components": created["components"]}),
         json!({"id": "120", "author": {"id": "20"}, "channel_id": "+30", "components": created["components"]}),
         json!({"id": "+130", "author": {"id": "20"}, "channel_id": "30", "components": created["components"]}),
         json!({"id": "670", "author": {"id": "20"}, "channel_id": "30", "components": [{"type": 1,
-            "components": [{"type": 3, "custom_id": format!("twm:{MARKER}:41:play")}]}]}), // a select menu
-        message(640, 20, 31, &created), // our own card in another channel
+            "components": [{"type": 3, "custom_id": format!("twm:{MARKER}:41:play")}]}]}),
+        message(640, 20, 31, &created),
         message(500, 20, 30, &newer),
         message(300, 20, 30, &stopped),
         message(200, 20, 30, &created),
-        message(200, 20, 30, &created), // a page retry repeats it
+        message(200, 20, 30, &created),
         message(100, 20, 30, &poll),
     ];
-    // Deleting at session end touches only this bot's cards with this marker in this channel.
     let found = recover(20, 30, MARKER, &messages);
     assert_eq!(
         found,

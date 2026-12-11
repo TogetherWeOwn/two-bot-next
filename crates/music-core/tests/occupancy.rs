@@ -120,7 +120,6 @@ fn two_minutes_without_authority_ends_the_session_in_any_order() {
     ] {
         run(&[&unverified[..], &[(last, UNVERIFIED)]].concat());
     }
-    // Authority dates from when the check was sent, not when the answer arrived.
     run(&[
         (Tick(30_000), check(1)),
         (Answer(100_000, req(1), Occupied), NONE),

@@ -214,7 +214,6 @@ impl Queue {
             self.upcoming.push_back(entry);
             return;
         }
-        // After the requester's last turn, give each other requester one turn.
         let first = self
             .upcoming
             .iter()
@@ -374,7 +373,6 @@ impl Queue {
 
     fn advance(&mut self, loop_mode: LoopMode) -> Option<&Track> {
         if let Some(mut finished) = self.current.take() {
-            // A replay comes from NNTune's own copy, not the live fetch.
             finished.live = None;
             if loop_mode == LoopMode::Track
                 && (finished.requester.is_some() || self.upcoming.is_empty())
@@ -413,7 +411,6 @@ impl Queue {
             return None;
         }
         let entry = self.previous.take()?;
-        // A queue loop may already have put this exact entry back in rotation.
         self.upcoming
             .retain(|queued| !Arc::ptr_eq(&queued.track, &entry.track));
         if let Some(mut interrupted) = self.current.take() {

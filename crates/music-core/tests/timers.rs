@@ -40,7 +40,6 @@ fn nothing_playing_for_the_idle_timeout_leaves() {
     timers.playing(10_000, true);
     assert_eq!(run(&mut timers, 20_000, Occupied), []);
     timers.playing(20_000, false);
-    // A later stop keeps the idle clock's start.
     timers.playing(25_000, false);
     assert_eq!(run(&mut timers, 1_000_000, Occupied), [(65_000, Idle)]);
     assert_eq!(timers.next_wake(), None);

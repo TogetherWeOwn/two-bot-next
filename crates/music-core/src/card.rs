@@ -287,7 +287,6 @@ fn render_queue(
         }
         option
     };
-    // Clear History is offered unless the open History view is empty; the queue view cannot tell.
     let mut options = vec![
         option("Reverse Queue", "reverse_queue", "ReverseOrder"),
         option("Clear Queue", "clear_queue", "DeleteQueue"),
@@ -490,7 +489,6 @@ fn controls(card: &Card, track: &Track) -> Vec<Value> {
         }
         option
     };
-    // A loop setting that is on swaps its own value and icon, so picking it turns the loop off.
     let looped = |label, on: bool, value, icon_name, enabled| match on {
         true => option(label, "loop_off", enabled),
         false => option(label, value, icon_name),
