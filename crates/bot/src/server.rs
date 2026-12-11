@@ -218,6 +218,8 @@ pub(crate) fn router_with_guard(
         .merge(readback)
         .merge(music)
         .merge(crate::metrics_http::router_with_guard(Arc::clone(&guard)))
+        // Read-only operator roll-ups; the Worker gates off-container reads
+        // behind the scrape bearer, as with `/metrics`.
         .merge(crate::ops_http::router_with_state(state, jobs, guard))
         .layer(
             TraceLayer::new_for_http()

@@ -803,6 +803,10 @@ async fn moderation_resolve(
             "moderation_actor_forbidden",
         ));
     }
+    // A departed target bans at `@everyone` standing: hierarchy still applies
+    // against the actor and the bot. The bot flag is unknowable off-guild, so
+    // the shared service's any-bot guard cannot fire for departed users; the
+    // owner-id and hierarchy guards still can.
     let (target_roles, is_bot) =
         match moderation_fetched_member(executor, guild_id, request.target_id()).await? {
             Some(found) => found,
@@ -1595,6 +1599,9 @@ async fn receive(
         (Ok(Err(error)), true) => return reject(Failure::from_action(error), unknown),
         _ => return reject(Failure::code(ErrorCode::UpstreamTimeout), unknown),
     };
+    // The enabled set is the env-only flag gate, never the settings store: the
+    // website must not be able to grant itself verbs. Verbs without a wired
+    // effect adapter stay refused by the per-effect fences below.
     let mut flags = InternalFlags::from_env();
     if state.voice_move.is_some() {
         flags.enabled.insert("voice.move_member".to_owned());
@@ -1937,6 +1944,7 @@ async fn execute_member(
             ) else {
                 return reject(Failure::code(ErrorCode::Malformed));
             };
+            // The legacy signature covers the body, so require a signed copy of the key.
             if decision.body.len() != 5 || field("intent_id") != Some(idempotency) {
                 return reject(Failure::code(ErrorCode::Malformed));
             }
@@ -2231,6 +2239,10 @@ async fn moderation_member(
         }
         Err(_) => return reject(Failure::code(ErrorCode::Internal)),
     };
+    // Resolution (guild facts, actor/target/bot snapshots) and the shared
+    // moderation service run inside the effect. Keep the caller-correlated `id`
+    // for logs and wire responses; ledger rows need a container-owned identity
+    // so a caller cannot collide separate moderation executions.
     let now = now_ms() as i64;
     let ledger_id = two_bot_core::internal_actions::new_request_id(now as u64, &rand::random());
     match state
@@ -2753,6 +2765,9 @@ async fn mutate_event(
             ErrorCode::RateLimited,
         ));
     }
+    // No `observed_at` here: the executor stamps the mirror write after
+    // Discord returns, so a slow PATCH is never recorded under a pre-send
+    // instant and never loses last-observed-wins to a newer poller snapshot.
     match state.event_mutate.execute_mutation(guild_id, &call).await {
         Ok(result) => {
             let event_id = match result
@@ -3558,6 +3573,10 @@ fn terminal_response(
             "request_id": id,
         }))
         .into_response(),
+        // Membership receipts: `None` + `0/1` is the stored-member contract.
+        // `1` applied the effect, `0` is the idempotent no-op. Anything else
+        // (including a message-shaped receipt for a membership action) is a
+        // store inconsistency, never a success.
         TerminalResponse::Success {
             resource_id: None,
             affected,

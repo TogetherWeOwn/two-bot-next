@@ -320,6 +320,11 @@ impl OnboardingRuntime {
         .map_err(|_| RuntimeError::Settings)?;
         let cache = SettingsCache::load(&snapshot);
         let stored = cache.env_snapshot(Some(&self.guild_id.to_string()));
+        // A legacy stored dry-run row must not fail the worker closed: see
+        // `merge_stored_vars`. A refused row keeps deployment and logs the key
+        // (never the value), so the job keeps running instead of poisoning
+        // itself into `failed` and blocking every later boot in
+        // `recover_onboarding_jobs`.
         let (vars, refused) = merge_stored_vars(&self.deployment, &stored);
         if refused {
             tracing::error!(
@@ -484,6 +489,8 @@ impl OnboardingRuntime {
         interaction: &Interaction,
         received: tokio::time::Instant,
     ) -> bool {
+        // Include executor scheduling/HTTP in one receive-relative deadline,
+        // leaving margin below Discord's three-second limit. Never retry defer.
         matches!(
             tokio::time::timeout_at(
                 received + Duration::from_millis(2500),

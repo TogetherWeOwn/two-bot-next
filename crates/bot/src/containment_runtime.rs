@@ -399,6 +399,7 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                     let Some(entry) = msg else {
                         return;
                     };
+                    // An internal failure must never end containment: log and carry on.
                     if AssertUnwindSafe(self.handle(entry))
                         .catch_unwind()
                         .await
@@ -465,6 +466,7 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 (event, heat)
             }
             Ok(EventClaim::Duplicate(_)) => {
+                // Already claimed: a replay must not recount or re-alert.
                 debug!(entry_id = entry.entry_id, "containment_duplicate");
                 return;
             }
@@ -484,6 +486,8 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
         {
             Ok(IncidentClaim::Started(incident)) => incident,
             Ok(IncidentClaim::Blocked { incident_id, state }) => {
+                // A same-guild/executor incident still blocks: log the
+                // suppression proof, never a second alert.
                 error!(
                     incident_id = %incident_id,
                     state = ?state,
@@ -754,6 +758,8 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
             completion.removed.clone(),
         )
         .staff_message();
+        // The shared executor always sends empty allowed mentions; refuse a
+        // proposal that asks for anything else rather than widen that boundary.
         if message.mentions != MentionPolicy::None {
             error!(channel, "containment_refused: mention policy is not empty");
             return;

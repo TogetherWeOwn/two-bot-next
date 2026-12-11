@@ -367,6 +367,11 @@ async fn cmd_backup() -> i32 {
         }
     };
 
+    // Semantic acceptance precedes retention and upload: a refused dump
+    // must never evict the last usable archive or reach off-box storage.
+    // A failed dump publishes nothing (the `.dump-writing-*.tmp` temporary
+    // neither matches retention's predicate nor survives its own Drop), so
+    // both error paths below leave every existing recovery point untouched.
     match dump::dump(&pool, &out).await {
         Ok(manifest) => {
             for table in &manifest.tables {
@@ -569,6 +574,9 @@ async fn cmd_restore(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // Restore deliberately does not apply migrations. The independently
+    // provisioned target must already carry the current cutover schema;
+    // dump()/restore() refuse with a named table when it does not.
     match dump::restore(&pool, Path::new(&file)).await {
         Ok(report) => {
             println!("restore: dump taken {}", report.manifest.created_at);
@@ -1022,6 +1030,11 @@ fn atomic_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
+    // Unique temp per call (pid + nanos): exclusive creation can never
+    // collide with a stale temp from a crashed run, and `create_new` refuses
+    // a planted symlink or file at the temp path instead of following or
+    // truncating it (CWE-59). A collision fails closed with the existing
+    // "cannot write" error.
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1504,6 +1517,10 @@ async fn cmd_guild_config_restore(args: &[String]) -> i32 {
         return 0;
     }
 
+    // Completion prints only as each operation lands: pre-printing every DID
+    // left operators believing pending operations had run when the apply
+    // failed halfway. A mid-apply failure names landed vs pending operations
+    // (labels only, never request bodies) with a stable code.
     let restored_ids =
         match guild_config_restore::apply_restore_plan_with_progress(&mut api, &plan, |op| {
             println!("DID {}", op.label)

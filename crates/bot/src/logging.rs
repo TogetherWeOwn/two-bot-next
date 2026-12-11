@@ -72,6 +72,7 @@ pub fn init() {
         .as_deref()
         .is_some_and(|v| v != "json" && v != "pretty")
     {
+        // Never echo configuration values: even a malformed setting can be a secret.
         tracing::warn!(msg = "log_format_invalid", "using JSON log format");
     }
 }

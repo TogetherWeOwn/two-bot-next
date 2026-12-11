@@ -588,6 +588,8 @@ impl SelfRoleService {
         match result {
             Ok(result) => result,
             Err(error) => {
+                // Repairs need fresh typed evidence ownership and a new lane;
+                // never enter in dry-run or report success for the old event.
                 if !self.dry_run
                     && matches!(&error, RuntimeError::Stale)
                     && panel.exclusive

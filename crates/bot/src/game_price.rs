@@ -253,6 +253,7 @@ impl PriceLookup {
         let search = format!("{ORIGIN}/v1/games?q={query}&limit=8");
         let matches: Data<Vec<Game>> = serde_json::from_slice(&self.gda.get(search).await?)
             .map_err(|_| Failure::Unavailable)?;
+        // The display-entitled search is used only for matching. No catalog title or metadata enters a reply.
         let matches_title = |game: &Game| {
             game.display
                 .as_ref()

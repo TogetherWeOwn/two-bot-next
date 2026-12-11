@@ -407,6 +407,15 @@ async fn expire_stale_game_aggregates(
         }
         None => (None, 0),
     };
+    // Advance per guild BEFORE that guild's delete, and bound each delete
+    // with `lock_timeout`/`statement_timeout` (see the store batch): a row
+    // lock held by a stuck session fails that guild fast as an isolated
+    // retryable error instead of blocking the pass until the supervisor
+    // cancels it and pins its pooled connection. The cursor always points at
+    // the last attempted guild, so the next pass resumes after it and reaches
+    // the later guilds on the same page, even when the whole fleet fits on
+    // one page. Failed rows stay in the table, so a later cycle retries them;
+    // nothing is ever marked expired except by an actual delete.
     let mut stale = 0u64;
     let mut failed = false;
     if mode == RetentionMode::Execute {
@@ -495,6 +504,9 @@ async fn sweep_voice_heat(
     horizon: i32,
 ) -> Result<Option<u64>, VoiceHeatStoreError> {
     let mut conn = pool.acquire().await?;
+    // The dormant table is deliberately migrator-only. Do not attempt heat
+    // SQL on a pool with neither privilege, or treat an attempted failure as
+    // parked. Partial grants and probe errors are not silently swallowed.
     let has_access: bool = sqlx::query_scalar(
         "SELECT has_table_privilege('public.voice_heat_hours', 'SELECT, DELETE')",
     )

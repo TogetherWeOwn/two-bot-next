@@ -41,6 +41,9 @@ pub const USAGE: &str = "\
       See docs/preflight.md for coverage and interpretation.
 ";
 
+// Discord's session-start budget is a hard daily limit (usually 1000
+// starts). A cutover spends at least one on the forced IDENTIFY, so
+// preflight fails closed with margin and warns earlier at 10%.
 const SESSION_START_FAIL_FLOOR: u32 = 10;
 const SESSION_START_WARN_THRESHOLD: u32 = 100;
 

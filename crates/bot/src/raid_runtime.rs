@@ -577,6 +577,8 @@ impl<S: CheckedSettingsSource> RaidWorker<S> {
         if join.guild_id != self.guild_id {
             return;
         }
+        // The source logs state changes. Drop before updating the watch, so a
+        // refused join cannot contribute to a later alert or consume cooldown.
         let Ok(settings) = self.settings.try_current().await else {
             return;
         };

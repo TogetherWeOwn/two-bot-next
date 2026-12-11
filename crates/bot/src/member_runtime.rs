@@ -977,6 +977,8 @@ async fn execute(
         return Err(COOLDOWN_REPLY.to_owned());
     }
     let guild_id = member.guild_id.clone();
+    // Identity and command content only: no interaction-time authority survives
+    // into dispatch. The callback below fills these deliberately empty facts.
     let execution = MemberExecution {
         action,
         guild_id,

@@ -549,6 +549,8 @@ async fn receive(
     id: &str,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response {
+    // Exact path, no query: the Worker forwards only the sanitized shape, but
+    // a direct `containerFetch` must not reach verification with extras.
     let path = request.uri().path();
     if path != EVENTSUB_PATH {
         return refuse(

@@ -274,6 +274,10 @@ struct LiveInteraction {
     generation: u64,
 }
 
+// Upper bound on committed interactions awaiting a worker claim. Claims
+// queue behind `ONBOARDING_WORKER_LIMIT` workers (90 s each), so a sustained
+// burst would otherwise grow the map without limit. An evicted entry is not
+// lost: its claim falls back to the durable `OnboardingJob::recover` path.
 const LIVE_INTERACTION_CAP: usize = 1024;
 
 /// Arrival-ordered live-interaction cache: at most `LIVE_INTERACTION_CAP`
@@ -681,6 +685,7 @@ async fn complete_acknowledgement(
                 warn!("interaction acknowledgement blocked; advancing past lost callback");
                 return true;
             }
+            // Do not replay uncertain effects or log interaction tokens.
             warn!("interaction response failed; not replaying command");
             return true;
         }
@@ -1196,6 +1201,7 @@ fn requests_or_hold_cursor(
     match collected {
         Ok(requests) => requests,
         Err(error) => {
+            // Runtime Display is sanitized; never log its SQL/HTTP source.
             tracing::warn!(
                 error = %error,
                 committed_awards = error.committed_awards().len(),
@@ -1462,6 +1468,11 @@ fn apply_dispatch<I: InviteSource>(
     let mut acknowledgement_held = false;
     let automod_enabled = automod.is_some();
     let mut dispatch_error: Option<sqlx::Error> = None;
+    // Staff audit rows: translated pre-update (member deltas and
+    // voice boundaries need the rows the funnel is about to
+    // mutate), stored before the checkpoint commits. The store
+    // write is idempotent, so a crash between the two replays
+    // safely; a failed write never stalls this worker.
     let mut audit_events = Vec::new();
     let mut event_capture = None;
     let mut music_departure = None;
@@ -1599,6 +1610,14 @@ fn apply_dispatch<I: InviteSource>(
                 }
             }
         }
+        // Community facts: drain buffered voice_session_started/ended,
+        // message_created and rules_accepted writes on every dispatch, even
+        // when no XP award queued — bots, webhooks and staff automation
+        // capture facts but never awards, and a move's end+start pair
+        // buffers two rows for one frame, so gating on `requests` would leak
+        // the buffer. A failed write never stalls the worker (audit
+        // precedent): warn and continue; the scorecard fails closed on
+        // missing coverage.
         let drained = handle.block_on(tokio::time::timeout(deadline, pipeline.drain_facts()));
         count_community_facts_drain_failure(two_bot_core::metrics::global(), &drained);
         match drained {
@@ -1615,6 +1634,10 @@ fn apply_dispatch<I: InviteSource>(
                 tracing::warn!("gateway community facts dispatch timed out");
             }
         }
+        // A Blocked receipt-callback exhaustion leaves the command
+        // never-acknowledged: hold the cursor instead of
+        // silently passing it. The error path below releases
+        // a cold-resume wait and records the fence.
         acknowledgement_held = if let Some(completion) = dispatch.completion {
             match handle.block_on(await_interaction_completion(completion)) {
                 Ok(completed) => !completed,
@@ -1949,6 +1972,16 @@ pub async fn run_shard<I: InviteSource + 'static>(
             voice.set_command_identities(executor.command_identities());
         }
     }
+    // ONE complete serialized registry owner at boot. The detached command
+    // runtime's publisher merges persisted enabled custom rows with the
+    // constrained builtin surface; the ordered `publish_current` path would
+    // PUT a builtins-only replacement (`publish_set(&[])`) that drops custom
+    // slash rows until a later management republish. Resolve the token
+    // identity once through the shared executor, arm the ordered fence from
+    // the same lookup, then publish the merged set. READY/RESUMED dispatch
+    // stays publication-free unless a pending resync marker says the picker
+    // is stale, so this boot sync is otherwise the single writer.
+    // Without the command runtime, keep the ordered builtins-only sync.
     if let Some(ordered) = &interactions {
         crate::logging::time_startup("command_registry", async {
             let registry_error =
@@ -2415,6 +2448,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                         dispatch.completion = Some(completion);
                                     }
                                     None => {
+                                        // At capacity an RSVP interaction refuses
+                                        // without spawning or queueing. The dispatch
+                                        // advances with no RSVP completion (same as
+                                        // a non-interaction event) instead of wedging
+                                        // the funnel, checkpoint or dispatch worker.
+                                        // Bypassed non-RSVP interactions never count.
                                         if candidate {
                                             two_bot_core::metrics::global().gateway_rsvp_refused();
                                         }
@@ -2549,6 +2588,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     committed
                 }
                 ReceivedWork::Advance(deadline, cursor) => {
+                    // Writer intake skips presence updates once Draining
+                    // starts or the transport generation moves, and records
+                    // each skip before later work in this FIFO; an ACK
+                    // advance must not commit past one.
                     if !writer_liveness.advance_allowed(&cursor) {
                         return Ok(());
                     }
@@ -2856,6 +2899,11 @@ async fn onboarding_queue(
     live_interactions: LiveInteractions,
     mut signals: OnboardingQueueSignals,
 ) -> Result<(), sqlx::Error> {
+    // Claim nothing until the opening is confirmed. A cooperative shutdown
+    // before Hello leaves the durable jobs for the next boot instead of waiting
+    // out the drain budget. A closed sender (reception ended) waits for the
+    // writer drain, never returns first, so the dispatch result is the one the
+    // runner reports.
     loop {
         let notified = signals.signal.notified();
         if *signals.opening_confirmed.borrow() {

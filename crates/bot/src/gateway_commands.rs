@@ -185,6 +185,8 @@ impl GatewayCommands {
             .configured_guild
             .and_then(Id::new_checked)
             .ok_or_else(config_error)?;
+        // The cause is a fixed token (never the error text), so a failed boot
+        // names the read and why without exposing provider or transport detail.
         let application_id = executor.current_application_id().await.map_err(|error| {
             tracing::warn!(
                 step = "application_lookup",

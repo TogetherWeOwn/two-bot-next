@@ -405,6 +405,10 @@ async fn presence_tick(
         tracing::debug!(job = "presence_probe", "presence_probe_live_disabled");
         return Ok(());
     }
+    // Overlap guard (TOG-12142): decide and claim under one lock acquisition,
+    // so two triggers can never both see a free lease, and skip before any
+    // REST call, so a slow cycle cannot duplicate the daily roster scan. A
+    // stale holder is taken over on the spot.
     {
         let mut lease = state.probe_lease.lock().await;
         match decide_probe_lease(*lease, now_ms, PRESENCE_PROBE_LEASE_MS) {

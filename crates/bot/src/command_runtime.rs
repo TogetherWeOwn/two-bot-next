@@ -2290,6 +2290,11 @@ impl CommandRuntime {
                         }
                     }
                     Err(err) => {
+                        // Record failed — the post may be live but unrecorded.
+                        // Only proven orphan absence reopens the window;
+                        // anything else re-arms the fence claim-blind: an
+                        // administrator reconfigure during the POST may have
+                        // disarmed the fence the claim armed.
                         warn!(
                             reason = db_class(&err),
                             "sticky record failed; confirming orphan absence"
@@ -2329,6 +2334,11 @@ impl CommandRuntime {
                 ActivityOutcome::Held
             }
             Err(err) => {
+                // Only a proven no-send reopens the window (explicit
+                // rejection, rate limit, local guard, or a pre-wire
+                // admission refusal — none of them reached Discord as a
+                // mutation). Timeouts, transport losses and ambiguous
+                // statuses re-arm the fence: the post may be live.
                 let admission_refused = err.is_admission_blocked()
                     || matches!(
                         discord_class(&err),

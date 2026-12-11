@@ -3354,6 +3354,11 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         for (room, members) in &join_grants {
             match privacy.get_mut(room) {
                 Some(state) if state.private => {
+                    // A grant witness can outlive a later Block (approve,
+                    // failed revoke, re-private, Block): hydrating it blindly
+                    // would put a blocked member into `granted`, which
+                    // `validate()` refuses and wedges the room. Blocked
+                    // members keep only their revocation.
                     for member in members {
                         if state.blocked.contains(&MemberId(*member)) {
                             pending_revokes.push((*room, *member));
@@ -3558,6 +3563,10 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         };
         if let Some(reason) = refusal {
             metrics::global().voice_join_refused(reason);
+            // Name the refusal reason, the refusing channel, and the
+            // creator-map state at join time: the next restart-cured stall
+            // must not need guessing. No member, name or token content is
+            // logged: counts, booleans, clocks and ids only.
             let live_state = self.live.read_state();
             let creators_len = self.creators.len() as u64;
             let known = self.creators.contains_key(&ticket.creator_id);
@@ -5864,6 +5873,11 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                             }
                             Ok(CreateClaim::Refused(reason)) => {
                                 observe_voice_operation("create", "refused");
+                                // The recorded refusal stays context-free: it is an
+                                // operator diagnostic (`/setup`, logging notices) with
+                                // no per-member reply, so member room ids do not
+                                // belong in it or in its dedup key. Members find their
+                                // rooms with `/myroom`.
                                 let message = reason.user_message(&self.admission);
                                 self.record(LifecycleFailure::CreateRefused {
                                     creator_id: creator_channel_id,
@@ -14065,6 +14079,9 @@ where
             let permissions = runtime.guild_permissions(interaction);
             let status = runtime.worker_status(guild_id).await;
             if !is_voice_admin(permissions) {
+                // No store read for a member: the generic view needs none, and
+                // an open command should not cost a query per invocation.
+                // Forged `page` input never enters the admin/store path.
                 let panel = setup_member_panel(
                     status.as_ref().is_some_and(|status| status.halted),
                     status.as_ref().is_some_and(|status| {
@@ -14281,6 +14298,10 @@ where
                 .await;
                 return true;
             }
+            // A channel source must resolve in this guild, be a copyable
+            // kind, and be visible to the actor: otherwise every later room
+            // creation fails with AccessDenied, or the bot copies overwrites
+            // the admin could not see. Fail closed before touching the store.
             if request.source.as_deref() == Some("channel") {
                 if let Some(source_id) = request.source_channel.filter(|id| *id != 0) {
                     if let Some(refusal) =

@@ -212,6 +212,8 @@ async fn schedule_event(
     let scheduled =
         |event: &str| format!("Scheduled your event. https://discord.com/events/{guild}/{event}");
     let mut tx = host_write(pool, guild, interaction).await?;
+    // Keep the fence after an uncertain create. A fresh interaction that
+    // requests the same event must check Discord instead of sending again.
     sqlx::query(
         "DELETE FROM automation_audit_log WHERE guild_id = $1 AND action = 'event_tools.schedule'
          AND created_at < clock_timestamp() - interval '366 days'",

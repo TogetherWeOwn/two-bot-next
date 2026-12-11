@@ -391,6 +391,9 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 EmbedKind::Danger,
             );
         };
+        // A private room whose Discord overwrite no longer denies Connect
+        // (edited by hand, or a crash between the write and its record) is
+        // re-asserted; otherwise a repeat changes nothing.
         let drifted = state.private && !self.live_everyone_denies_connect(channel);
         if (!state.private || drifted) && !can_edit_overwrites(bot_permissions) {
             return (NEEDS_MANAGE_ROLES.to_owned(), EmbedKind::Danger);

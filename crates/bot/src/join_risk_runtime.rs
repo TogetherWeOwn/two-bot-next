@@ -336,6 +336,7 @@ impl<S: SettingsSource> JoinRiskWorker<S> {
                     let Some(join) = msg else {
                         return;
                     };
+                    // An internal failure must never end scoring: log it and carry on.
                     if AssertUnwindSafe(self.handle(join))
                         .catch_unwind()
                         .await

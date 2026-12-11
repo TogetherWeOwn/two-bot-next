@@ -582,6 +582,8 @@ impl SelfRoleRuntime {
         mark_attempt(&mut attempted, role, add);
         let journaled = AtomicBool::new(false);
         let ticket = tokio::sync::OnceCell::new();
+        // Journal AFTER pacing; fence again after the database wait. A crash
+        // after journal cannot be distinguished from an unknown in-flight send.
         let exchange = self
             .executor
             .self_role_step_journaled(
@@ -648,6 +650,7 @@ impl SelfRoleRuntime {
             }
         };
         prepared.audit.effects = attempted;
+        // A later acknowledged rollback cannot erase an earlier unknown send.
         prepared.event.exchange_pending = prior_pending || !exchange.response_received;
         match exchange.result {
             Ok(()) => {
@@ -786,6 +789,8 @@ impl SelfRoleRuntime {
         if !settled {
             return Err(RuntimeError::Stale);
         }
+        // The write above is authoritative. Release failure must not falsely
+        // turn an already committed success into a rejected audit/user reply.
         if let Some(lane) = &prepared.panel {
             release_lane_or_warn(&self.store, lane, &prepared.audit.event_id).await;
         }
@@ -1502,6 +1507,7 @@ impl SelfRoleRuntime {
                 return Err(RuntimeError::Stale);
             }
         }
+        // Fail closed on catalogue drift, not by filtering persisted intent away.
         if !effects_match_catalogue(&event.effects, &offered) {
             return Err(RuntimeError::InvalidSnapshot);
         }

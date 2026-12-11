@@ -137,6 +137,8 @@ impl VoiceOccupancyClock {
 
     fn stamp_rooms(&self, guild_id: Snowflake, drafts: &mut [RoomDraft]) {
         let rooms = self.rooms.lock().expect("voice occupancy clock");
+        // Drafts may predate a gateway mutation. Reads must not delete newer
+        // evidence; witnessed leaves and lifecycle resets own all pruning.
         for draft in drafts {
             let members: HashSet<_> = draft.member_ids.iter().copied().collect();
             draft.occupied_since = rooms

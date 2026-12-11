@@ -240,6 +240,8 @@ pub(crate) async fn dispatch(args: &[String]) -> i32 {
         eprintln!("reconcile-member: TWO_DATABASE_URL is required");
         return 1;
     };
+    // Shared parser refuses unknown query keys before driver diagnostics can
+    // disclose secrets. Never print connection/SQL errors or identifiers.
     let db = match two_bot_cutover::connect(&url, 1, true).await {
         Ok(db) => db,
         Err(_) => {

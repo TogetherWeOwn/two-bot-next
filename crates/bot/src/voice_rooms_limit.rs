@@ -288,6 +288,9 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         started: tokio::time::Instant,
     ) {
         let ack = self.limit_acks.remove(&action.id);
+        // The generation and channel revision fence the post-write cache
+        // publication below: gateway evidence that lands while the PATCH is
+        // in flight is newer and must survive.
         let state = {
             let live = self.live.read_state();
             match (

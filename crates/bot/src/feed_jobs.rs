@@ -617,6 +617,8 @@ async fn deliver(
         None
     };
     let token = new_id();
+    // Empty content denotes a ledger-only recovery placeholder, never an XML
+    // send. Only the bounded pending queue may take over an expired claim.
     let acquired = if post.content.is_empty() {
         store::claim_delivery(pool, &feed.guild_id, post, &token, now_millis_for_test()).await
     } else {
@@ -632,6 +634,8 @@ async fn deliver(
         }
     };
     if claim == DeliveryClaim::Fresh && post.content.is_empty() {
+        // A queued recovery row was removed concurrently. Its placeholder must
+        // never become a fresh POST; this acquisition is known never sent.
         if store::release_unposted(pool, &feed.guild_id, post, &token)
             .await
             .is_err()
@@ -666,6 +670,10 @@ async fn deliver(
                 .await
             {
                 Ok(id) if valid_id(&id) => id,
+                // Only a pre-wire guard refusal proves nothing reached the
+                // transport. A wire rejection (even a definitive-looking
+                // 403) stays pending: the stable per-item nonce has only a
+                // short dedupe window, so a later repost is not safe.
                 Err(DiscordError::Guard(_)) => {
                     stats.failed += 1;
                     *error = Some(ErrorClass::Rest);
@@ -702,6 +710,8 @@ async fn deliver(
                 stats.delivered += 1;
             }
         }
+        // A successful POST followed by a DB error or lost fence is not a
+        // failed send. Keep the ledger claim, never release or repost it.
         _ => recovery_required(pool, feed, stats, "completion_unconfirmed", error).await,
     }
 }

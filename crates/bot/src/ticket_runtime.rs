@@ -1177,6 +1177,8 @@ impl TicketRuntime {
                 .map_err(Failure::Store)?;
         }
         self.bot_id()?;
+        // Discord silently returns [] without READ_MESSAGE_HISTORY, so require
+        // the bot's explicit ticket overwrite before treating [] as complete.
         let channel = ticket
             .channel_id
             .as_deref()
@@ -1348,6 +1350,10 @@ impl TicketRuntime {
                 break;
             }
             if pages >= MAX_HISTORY_PAGES {
+                // A full 10th page cannot prove the end (see
+                // exact_full_page_requires_a_final_empty_page): fetch one
+                // boundary probe past its floor. Empty proves exactly 1000;
+                // anything else proves depth, so cap with the marker.
                 let probe_before = floor.ok_or(Failure::InvalidEvidence)?.to_string();
                 let probe = self
                     .executor

@@ -187,6 +187,8 @@ async fn run(file: &Path, evidence_root: &Path) -> Result<PathBuf, &'static str>
         "archive": {"sha256": archive_hash, "bytes": bytes, "created_at": manifest.created_at},
     });
     receipt(&dir, "planned", &identity)?;
+    // Make the child directory's entry durable before CREATE DATABASE can
+    // commit. The protected evidence root is pre-provisioned, never invented.
     std::fs::File::open(evidence_root)
         .and_then(|root| root.sync_all())
         .map_err(|_| "cannot sync retained drill directory entry; no database provisioned")?;
