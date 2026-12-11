@@ -416,11 +416,6 @@ export async function gateOpsRequest(request: Request, env: OpsEnv): Promise<Res
   return null;
 }
 
-/** Test seam: forget per-isolate ops admission state. */
-export function resetOpsLimits(): void {
-  opsShortTokenLogged = false;
-}
-
 /**
  * Durable-Object half: epoch-checked state plus append-only audit, called
  * inside the DO's blockConcurrencyWhile gate by the container class.
