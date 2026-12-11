@@ -44,8 +44,6 @@ export class Storage {
   }
 }
 
-// Only the fake knows which command this publication created and whether its
-// remote outcome is settled. It never attributes ownership by name alone.
 export class Registry implements AutomodCleanup {
   calls: string[] = [];
   target: CommandRevision | undefined;
@@ -73,7 +71,6 @@ export class Registry implements AutomodCleanup {
     };
     if (!this.target) return { ...proof, registry: "absent" as const };
     const command = { ...this.target };
-    // Change the adapter's copy after validation but before recover resumes.
     if (this.mutateReturnedRevision) queueMicrotask(() => queueMicrotask(() => { command.version = other.version; }));
     return { ...proof, registry: "owned" as const, command };
   }

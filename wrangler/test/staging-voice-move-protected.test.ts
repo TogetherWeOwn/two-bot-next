@@ -215,7 +215,6 @@ test("protected voice adapter credits only observations completed before their d
         ...input, now: () => at,
         async observe(request) {
           const state = await input.observe(request);
-          // Resolve in the same turn, with no chance for the timeout callback to run.
           if (request.checkpoint === "after:not_connected") at += duration;
           return state;
         },

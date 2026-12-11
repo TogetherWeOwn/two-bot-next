@@ -55,7 +55,6 @@ test("the bridge binding needs an explicit selection and the OIDC request variab
   assert.deepEqual(binding?.wiring?.reservation, plan.reservation);
   assert.equal(fetch.mock.callCount(), 0);
 
-  // A fetch-only stub is not an in-process host.
   const stub = { fetch: t.mock.fn(unexpected) };
   const result = await runStagingAutomodDispatch(runner, { serving, inventorySource,
     host: stub as unknown as Binding["host"] });
@@ -124,8 +123,6 @@ test("direct dispatch refuses borrowed guild or lease approvals for a matching d
   };
   const binding = { serving, inventorySource, host };
 
-  // The other run has the same serving build and ownership epoch. Inventory
-  // alone cannot distinguish its lease or confirm an approval's guild.
   for (const [label, scope] of [
     ["another guild", { target: { ...target, guildId: "1000000000000000000" }, issuedLease }],
     ["another lease", { target, issuedLease: { ...issuedLease, runId: String(run.id + 2) } }],

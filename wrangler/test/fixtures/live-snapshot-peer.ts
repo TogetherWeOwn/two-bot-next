@@ -5,8 +5,6 @@ import type { StagingUse } from "../../src/staging-lifecycle.ts";
 
 export const origin = "https://bot.test";
 export const path = "/internal/actions";
-// https://github.com/TogetherWeOwn/two-web-next/blob/0d1f56a0965820afab0e9f3cdf8f5b79cc3e798e/src/live/transport.ts
-// https://github.com/TogetherWeOwn/two-web-next/blob/0d1f56a0965820afab0e9f3cdf8f5b79cc3e798e/src/live/ingress.ts
 export const webSnapshot = { responseBytes: 1_048_576, deadlineMs: 2_500 };
 export const scope = { keyId: "snapshot-fixture", guildId: "18446744073709551615" };
 export const body = `{ "guild_id": "${scope.guildId}",\n  "action": "live.snapshot" }\n`;

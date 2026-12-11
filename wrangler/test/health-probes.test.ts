@@ -1,11 +1,3 @@
-/**
- * TOG-12245 (threat-model F7): public /health, /readyz and /version are
- * bounded GET/HEAD probes at the Worker. Synthetic bindings only — the stub DO
- * records what the Worker forwards; no endpoint, database or secret is
- * contacted. The Container's own alarm probe bypasses the Worker entirely,
- * so it is covered by the keepalive tests in container.test.ts (full suite).
- */
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import worker, { type Env } from "../src/index.ts";
@@ -24,7 +16,6 @@ function harness() {
   const env = {
     REDIRECT_MAPPINGS_JSON: "[]",
     REDIRECT_FALLBACK_CODE: "fallbackCode",
-    // The ownership fence refuses forwards without a deployment id.
     CF_VERSION_METADATA: { id: "synthetic-probe-deployment" },
     TWO_BOT: {
       getByName: (name: string) => {
@@ -103,7 +94,6 @@ for (const path of ["/health", "/readyz", "/version"]) {
       "only the Worker-stamped deployment id and the correlation id reach the fenced DO",
     );
     assert.equal(fwd!.headers["x-two-bot-deployment-id"], "synthetic-probe-deployment");
-    // No inbound id here, so the edge minted one: a valid join key, not a leak.
     assert.ok(isRequestId(fwd!.headers["x-request-id"] ?? ""));
     assert.equal(fwd!.body, "", "no caller body may be forwarded");
   });
@@ -126,7 +116,6 @@ test("a burst over budget gets 429 with retry-after; other callers and 405s are 
   const h = harness();
   const get = (ip: string) =>
     worker.fetch(probe("/health", { headers: { "cf-connecting-ip": ip } }), h.env, h.ctx);
-  // Default bucket: 60 burst. Sequential probes refill negligibly.
   for (let i = 0; i < 60; i++) {
     const res = await get("10.9.9.9");
     assert.equal(res.status, 200);
@@ -136,7 +125,6 @@ test("a burst over budget gets 429 with retry-after; other callers and 405s are 
   assert.equal(over.status, 429);
   assert.ok(Number(over.headers.get("retry-after")) >= 1);
   assert.equal(h.forwarded.length, 60, "throttled probes must not reach the container");
-  // A different caller still has budget, and the method gate precedes the throttle.
   const other = await get("10.9.9.10");
   assert.equal(other.status, 200);
   await other.text();
@@ -204,7 +192,6 @@ test("/ops/metrics: repeated wrong bearers throttle per caller before comparison
       e,
       h.ctx,
     );
-  // Bucket: 10 burst. Ten failures are plain 401s.
   for (let i = 0; i < 10; i++) {
     const res = await get("10.7.7.7", "Bearer wrong-bearer-value");
     assert.equal(res.status, 401, `failure ${i} must stay 401`);
@@ -215,10 +202,6 @@ test("/ops/metrics: repeated wrong bearers throttle per caller before comparison
   assert.ok(Number(throttled.headers.get("retry-after")) >= 1);
   assert.equal(await throttled.text(), `slow down\nRef: ${throttled.headers.get("x-request-id")}\n`);
   assert.equal(h.forwarded.length, 0, "failed scrapes never reach the container");
-  // A throttled caller is refused before the secret comparison: even the
-  // correct bearer from that address is 429 while the bucket is exhausted,
-  // so guessing cannot confirm a bearer. Buckets are per caller, so another
-  // caller's failures cannot throttle a correct bearer elsewhere.
   const guessedRight = await get("10.7.7.7", `Bearer ${token}`);
   assert.equal(guessedRight.status, 429, "throttled caller gets 429 without a comparison");
   assert.ok(Number(guessedRight.headers.get("retry-after")) >= 1);
@@ -229,7 +212,6 @@ test("/ops/metrics: repeated wrong bearers throttle per caller before comparison
   const ok = await get("10.7.7.8", `Bearer ${token}`);
   assert.equal(ok.status, 200);
   assert.equal(h.forwarded.length, 1);
-  // No token value in any response body seen above.
 });
 
 test("/ops/metrics: concurrent burst cannot share one token across comparisons", async () => {
@@ -244,10 +226,6 @@ test("/ops/metrics: concurrent burst cannot share one token across comparisons",
       e,
       h.ctx,
     );
-  // Budget is taken synchronously before the awaited digest comparison, so 30
-  // concurrent wrong guesses plus the correct bearer last fit only the
-  // 10-burst: everything else — including the correct bearer — is refused
-  // without a comparison.
   const attempts = Array.from({ length: 30 }, () => get("10.8.8.8", "Bearer wrong-bearer-value"));
   attempts.push(get("10.8.8.8", `Bearer ${token}`));
   const results = await Promise.all(attempts);
@@ -297,15 +275,11 @@ test("/ops/metrics: a full caller table never locks out the authenticated scrape
       e,
       h.ctx,
     );
-  // Fill the 10,000-caller table the way the review probed it: bearerless
-  // requests, each from a distinct documentation-range IPv6 address.
   for (let i = 0; i < 10_000; i++) {
     const res = await get(`2001:db8::${i.toString(16)}`);
     assert.equal(res.status, 401, `fill ${i} must stay compared, not shed`);
     await res.text();
   }
-  // The table is full, so a fresh wrong bearer is still compared (401) while
-  // the authenticated scraper from another fresh address is served (200).
   const wrong = await get("2001:db8::ffff", "Bearer wrong-bearer-value");
   assert.equal(wrong.status, 401);
   await wrong.text();

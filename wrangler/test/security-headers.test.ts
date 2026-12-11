@@ -1,14 +1,3 @@
-/**
- * Worker security headers (TOG-22701): every Worker-constructed response
- * carries MIME-sniffing / clickjacking hardening.
- *
- * Decided set: `x-content-type-options: nosniff`,
- * `referrer-policy: no-referrer` (matches the existing 302), and
- * `x-frame-options: DENY` (probe/metrics/control/redirect bodies are
- * machine-consumed text or JSON). Only the HTML dashboard adds a CSP;
- * ops-dashboard.test.ts checks that page-specific policy.
- */
-
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -112,8 +101,6 @@ test("Worker-constructed responses carry the decided set", async () => {
   const get = (path: string, init?: RequestInit) =>
     worker.fetch(new Request(`https://worker.invalid${path}`, init), env, ctx);
 
-  // Probe method gate (405), probe throttle (429), metrics auth (401),
-  // unconfigured metrics (404), reserved slug (404).
   assertHardened((await get("/health", { method: "POST" })).headers, "probe 405");
   const burst = (ip: string) => get("/health", { headers: { "cf-connecting-ip": ip } });
   for (let i = 0; i < 60; i++) await (await burst("192.0.2.50")).text();
@@ -136,7 +123,6 @@ test("Worker-constructed responses carry the decided set", async () => {
   );
   assertHardened((await get("/metrics")).headers, "reserved 404");
 
-  // Control path without a token (401) and misconfigured redirect (503).
   assertHardened(
     (await get("/internal/ownership", { method: "GET" })).headers,
     "control 401",
@@ -150,7 +136,6 @@ test("Worker-constructed responses carry the decided set", async () => {
   assert.equal(bad.status, 503);
   assertHardened(bad.headers, "redirect 503");
 
-  // Container-unavailable 500: a non-bot upstream becomes the fixed 500.
   const failing = {
     ...env,
     TWO_BOT: { getByName: () => ({ fetch: async () => new Response("boom", { status: 500 }) }) },
@@ -165,12 +150,6 @@ test("Worker-constructed responses carry the decided set", async () => {
 });
 
 test("Worker probe edge copy stamps the decided set on bot-shaped upstream", async () => {
-  // Pins wrangler/src/index.ts:1010: the /health and /readyz edge copy must
-  // harden the Worker's answer even when the DO/container bytes arrive
-  // without the headers. Deleting the applySecurityHeaders line leaves the
-  // upstream headers bare, so these assertions fail without the stamp.
-  // Fresh caller IPs: the probe budget is module-level per isolate and the
-  // earlier burst test already exhausts 192.0.2.50.
   const ctx = { waitUntil() {} } as unknown as ExecutionContext;
   const botUpstream = (upstream: Response) =>
     ({
@@ -180,7 +159,6 @@ test("Worker probe edge copy stamps the decided set on bot-shaped upstream", asy
       TWO_BOT: { getByName: () => ({ fetch: async () => upstream }) },
     }) as unknown as Env;
 
-  // Bot-shaped 200: status 200 always counts as a bot probe response.
   const ok = await worker.fetch(
     new Request("https://worker.invalid/health", {
       headers: { "cf-connecting-ip": "192.0.2.60" },
@@ -196,7 +174,6 @@ test("Worker probe edge copy stamps the decided set on bot-shaped upstream", asy
     "synthetic-edge-copy-deployment",
   );
 
-  // Parked readiness: JSON 503 also counts as a bot probe response.
   const parkedUpstream = Response.json({ ready: false }, { status: 503 });
   assert.equal(parkedUpstream.headers.get("x-content-type-options"), null);
   const parked = await worker.fetch(
@@ -265,7 +242,6 @@ for (const ingress of INGRESS_CASES) {
   test(`${ingress.name} path 429 carries the decided set and retry-after`, async (t) => {
     t.mock.method(console, "warn", () => {});
     const requestId = newRequestId();
-    // A separate caller keeps this burst independent of the preceding 415.
     const burstCaller = ingress.name === "actions" ? "192.0.2.72" : "192.0.2.73";
     const post = () => ingress.handle(new Request(url, {
       method: "POST",
@@ -478,19 +454,13 @@ function doRequest(path: string, init?: RequestInit): Request {
 }
 
 test("Durable Object responses carry the decided set", async (t) => {
-  // Pins the ten withSecurityHeaders call sites inside TwoBotContainer:
-  // the DO 404, the metrics 200/502/503/504 answers, the control
-  // 401/405/400 answers and both control JSON answers. Reverting those
-  // calls to plain objects leaves the suite green without these cases.
   const { bot } = await headersDoHarness(t);
 
-  // DO 404 for unknown paths.
   const missing = await bot.fetch(doRequest("/no-such-route"));
   assert.equal(missing.status, 404);
   assertHardened(missing.headers, "do 404");
   await missing.text();
 
-  // DO metrics answers via a mocked container fetch.
   t.mock.method(bot, "containerFetch", async () => new Response("# HELP x\n", { status: 200 }));
   const metricsOk = await bot.fetch(doRequest("/ops/metrics"));
   assert.equal(metricsOk.status, 200);
@@ -517,7 +487,6 @@ test("Durable Object responses carry the decided set", async (t) => {
   assertHardened(metricsHuge.headers, "do metrics 502");
   assert.equal(await metricsHuge.text(), "metrics unavailable\n");
 
-  // DO control answers: 401/405/400 before the gate, JSON answers inside it.
   const controlNoAuth = await bot.fetch(doRequest(CONTROL_PATH));
   assert.equal(controlNoAuth.status, 401);
   assertHardened(controlNoAuth.headers, "do control 401");

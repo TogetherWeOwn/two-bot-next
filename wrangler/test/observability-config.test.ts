@@ -1,7 +1,3 @@
-/**
- * Per-environment Workers Logs regressions (TOG-12193). Parses wrangler.toml and
- * fixture copies with Wrangler's own config loader: no deploy, no API calls.
- */
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -13,7 +9,6 @@ import { experimental_readRawConfig, unstable_readConfig } from "wrangler";
 const CONFIG = fileURLToPath(new URL("../wrangler.toml", import.meta.url));
 const MUSIC_CONFIG = fileURLToPath(new URL("../music.wrangler.toml", import.meta.url));
 const FOLLOWUPS_CONFIG = fileURLToPath(new URL("../music-followups.wrangler.toml", import.meta.url));
-// staging: deploy-preview.yml; production: B4 (TOG-9699). Any other [env.*] is checked too.
 const REQUIRED_ENVS = ["staging", "production"];
 
 const MISSING = "missing (an inherited top-level block does not count)";
@@ -55,7 +50,6 @@ function observabilityErrors(raw: RawConfig): string[] {
     if (name === "staging") {
       if ((traceRate ?? rate) !== 1) errors.push(`${prefix}: traces must not be head-sampled (rate 1)`);
     } else if (typeof traceRate !== "number" || !(traceRate > 0 && traceRate <= MAX_TRACE_RATE)) {
-      // Trace volume drives cost; logs stay unsampled, so errors are kept.
       errors.push(`${prefix}: traces.head_sampling_rate must be a number in (0, ${MAX_TRACE_RATE}]`);
     }
   }
@@ -84,12 +78,10 @@ test("every environment explicitly defaults ops alert forwarding to off", () => 
 test("named envs deploy full Logs, sampled Traces and query redaction", () => {
   const raw = experimental_readRawConfig({ config: CONFIG }).rawConfig as RawConfig;
   assert.deepEqual(observabilityErrors(raw), []);
-  // What wrangler deploys per env is exactly the declared block.
   for (const env of REQUIRED_ENVS) {
     const resolved = unstable_readConfig({ config: CONFIG, env }).observability;
     assert.deepEqual(resolved, raw.env?.[env]?.observability, env);
     assert.deepEqual({ ...resolved?.logs }, { enabled: true, head_sampling_rate: 1, invocation_logs: true });
-    // observabilityErrors above bounds each env's trace sample rate.
     assert.equal(resolved?.traces?.enabled, true, env);
   }
 });
@@ -180,7 +172,6 @@ test("fixture TOML strings reject each unsafe per-env shape", () => {
     const config = parseFixture(`name = "fixture"\n${body}${valid}`);
     assert.deepEqual(observabilityErrors(config), [`[env.staging.observability]: ${error}`]);
   }
-  // A future named env is held to the same rule without editing REQUIRED_ENVS.
   const canary = parseFixture(production(`${valid}[env.canary.vars]\nBOT_PORT = "8080"\n`));
   assert.deepEqual(observabilityErrors(canary), [`[env.canary.observability]: ${MISSING}`]);
 });

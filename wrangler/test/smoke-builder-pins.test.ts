@@ -1,18 +1,3 @@
-/**
- * Builder-owned pins for the bounded smoke probe (bin/smoke.mjs).
- *
- * These cases pin behaviors the protected acceptance suite
- * (smoke-bounded-intake-acceptance.test.ts) does not execute: the
- * fetch-rejection transport path, the JSON-mode --allow-indexable
- * suppression, and fragment-level no-echo of hostile values. The builder
- * must not edit the protected file, so the pins live here instead.
- *
- * Offline only: rejecting/injected fetchImpl fakes plus loopback 127.0.0.1
- * stubs for the CLI spawn. No staging, production, database, Discord or
- * secret is contacted.
- * Run: npm run test:smoke (from wrangler/).
- */
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -27,8 +12,6 @@ const QUOTED = `${WORKER}="${NEW_VERSION}"`;
 const HEALTH_SMALL = JSON.stringify({ status: "ok" });
 const READYZ_SMALL = JSON.stringify({ build_revision: "smoke-pin", ok: true });
 
-// Hostile no-echo fixtures, runtime-built so no credential-shaped literal
-// appears in source (secret scanners flag such literals even in tests).
 const SECRET_TOKEN = ["synthetic", "pin-token", "must-not-leak", "0123456789abcdef"].join("-");
 const SECRET_KEY = ["synthetic", "pin-key", "must-not-leak", "0123456789"].join("-");
 const OVERLONG = "a".repeat(5000);
@@ -124,11 +107,6 @@ function runSmoker(
   });
 }
 
-/**
- * Fragments a hostile value must never leak: the full value, its
- * JSON-escaped form, a fixed-length prefix, and every control-delimited
- * run of at least 12 characters, each checked once.
- */
 function echoFragments(value: string): string[] {
   const escaped = JSON.stringify(value).slice(1, -1);
   const segments = value.split(/[\u0000-\u001f]+/).filter((part) => part.length >= 12);
@@ -170,8 +148,6 @@ test("pin: rejected fetch becomes a probe_error fail verdict, never a throw", as
 });
 
 test("pin: CLI against a closed port exits 1 with one JSON fail verdict", async (t) => {
-  // Reserve a loopback port, then close it: the probe below is guaranteed
-  // connection-refused without depending on any fixed port being free.
   const holder = createServer();
   holder.listen(0, "127.0.0.1");
   await once(holder, "listening");

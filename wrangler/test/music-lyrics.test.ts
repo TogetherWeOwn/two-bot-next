@@ -45,7 +45,6 @@ test("the timed view holds while paused, follows seeks and stops when the track 
     lyrics: { kind: "found", lines: [...fixture.lines].reverse(), plain: fixture.plain },
   }), async () => reads.shift() ?? { track: track(2), positionMs: 0, durationMs: 10_000 },
   async ({ parts }, initial) => (edits.push([parts, initial]), true), Date.now() + 5_000, 4_000, async () => {});
-  // The second read (same line, same second) changes nothing; the bar alone is not re-edited within five seconds.
   assert.deepEqual(edits, [
     [["-# Synced lyrics\n## First line\n### Second line", `-# 0:01 ${"=".repeat(3)}${"-".repeat(31)} 0:10`], true],
     [["-# Synced lyrics\n-# First line\n## Second line", `-# 0:03 ${"=".repeat(12)}${"-".repeat(22)} 0:10`], false],
@@ -217,13 +216,11 @@ test("synced previews follow position, and full pages preserve plain or synced-o
   assert.equal(window(999), "-# Synced lyrics\n### First line\nSecond line");
   assert.equal(window(1000), "-# Synced lyrics\n## First line\n### Second line");
   assert.equal(window(3400), "-# Synced lyrics\n-# First line\n## Second line");
-  // The bar is 34 cells, rounded to the nearest, and the length gains hours from 1:00:00 (Euphony's 5:29 of 5:54 shows 32 filled).
   assert.deepEqual(syncedView(synced, 329_000, 354_000, 4_000).parts[1], `-# 5:29 ${"=".repeat(32)}-- 5:54`);
   assert.deepEqual(syncedView(synced, 0, 354_000, 4_000).parts[1], `-# 0:00 ${"-".repeat(34)} 5:54`);
   assert.deepEqual(syncedView(synced, 9_999_999, 3_725_000, 4_000).parts[1], `-# 1:02:05 ${"=".repeat(34)} 1:02:05`);
   assert.deepEqual(lyricPages(synced), [fixture.plain]);
   assert.deepEqual(lyricPages(await fetchLyrics(env, ID)), ["First line\nSecond line"]);
-  // Without timed lines the synced view is the full text, with the seek buttons like Lyrics.
   assert.deepEqual(syncedView(await fetchLyrics(env, ID), 0, 354_000, 4_000), { parts: ["-# Lyrics:", "Opening\nSecond line\nThird line\nLast line"], seek: true });
   const long = await fetchLyrics(env, ID);
   const pages = lyricPages(long);

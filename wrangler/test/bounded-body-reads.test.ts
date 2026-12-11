@@ -1,6 +1,3 @@
-/** Worker source never buffers a whole request or response body: `.json()`, `.text()`,
- * `.arrayBuffer()`, `.formData()` and `.blob()` trust the sender's size, and the fixes that
- * replaced them with capped reads kept coming back (#654, #782, #797, #829, #1575). */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
@@ -22,7 +19,6 @@ test("Worker source reads bodies through a capped reader", () => {
   const findings = sources(src).flatMap((file) => {
     let browser = false;
     return readFileSync(file, "utf8").split("\n").flatMap((line, index) => {
-      // A page's <script> runs in the operator's browser, not in the Worker.
       if (line.includes("<script")) browser = true;
       if (line.includes("</script>")) browser = false;
       if (browser || !RAW_READ.test(line)) return [];

@@ -1,10 +1,3 @@
-/**
- * Exercise the bot's real lifecycle and SQLite schedules against a fake
- * workerd Container binding.
- * Runtime storage/TCP are in-memory; all env values are synthetic. No Discord,
- * database, deployed Worker, Docker daemon or secret bindings are contacted.
- * Run: node --import ./test/cloudflare-loader.mjs --test test/container.test.ts
- */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -38,14 +31,6 @@ import { EMPTY_STATE, LOG_QUERY_URL, type MetricsAlertState } from "../src/alert
 import { metricsBody, metricsLines } from "./fixtures/metrics.ts";
 
 let scrapeSerial = 0;
-/**
- * Full fixture exposition with a fresh ACK latency per serve. The harnesses
- * below serve a static exposition across many keepalive ticks; without a
- * moving latency those ticks would (correctly) trip gateway_latency_dead on
- * the third consecutive serve, since a healthy gateway ACKs every heartbeat
- * interval. Dead-gateway behavior itself is pinned in
- * gateway-transport-alert.test.ts against static expositions.
- */
 function liveMetricsBody(rankFailures = 0): string {
   scrapeSerial += 1;
   return metricsBody(rankFailures).replace(
@@ -157,8 +142,6 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
     start(options: StartConfig) {
       assert.equal(this.running, false, "must not start an already-running container");
       starts.push(structuredClone(options));
-      // Model LISTEN_ADDR wiring (or the image default), not the SDK target.
-      // Rust's invalid-gateway-config fallback is tested by bot/tests/startup.rs.
       listenerPort = Number(options.env?.LISTEN_ADDR?.split(":").at(-1) ?? 8080);
       this.running = true;
     },
@@ -178,8 +161,6 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
           assert.equal(headers.has("authorization") || headers.has(PREVIEW_HEADER), false);
         }
         if (port !== listenerPort) throw new Error("connection refused: wrong container port");
-        // Liveness is not readiness, even with a configured token. Preserve
-        // gateway-down; a synthetic env fixture is NOT proof of a READY event.
         const status = pathname === "/readyz" ? probeStatus : 200;
         const response = probeResponse?.(status, pathname, input instanceof Request ? input.redirect : init?.redirect)
           ?? Response.json({ ready: status === 200, gateway_connected: status === 200 }, { status });
@@ -209,7 +190,6 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
         put: (key: string, value: unknown) => { values.set(key, value); },
         delete: (key: string) => values.delete(key),
       },
-      // Execute production schedule SQL in real in-memory SQLite.
       sql: {
         exec(query: string, ...bindings: (string | number | null)[]) {
           return database.prepare(query).all(...bindings);
@@ -360,7 +340,6 @@ test("protected AutoMod purpose excludes ordinary and voice staging callers", as
     await assert.rejects(staging.automodBinding(issued, identity, Date.now()), /staging_use_conflict/);
   }
 
-  // Exercise purpose persistence solely in the isolated mock store.
   values.delete(STAGING_USE_KEY);
   const change = { ...window, action: "acquire" as const, deploymentId: ID, sha, expectedEpoch: issued.epoch };
   const publicSelection = probeRequest(`https://worker.invalid${STAGING_USE_PATH}`, { method: "POST",
@@ -540,7 +519,6 @@ test("the private AutoMod host acquires the exact approved lease and recovers wi
   assert.deepEqual(h.starts, []);
   assert.deepEqual(h.requests, []);
 
-  // Expire after the preparing record is persisted but before issuance.
   effects.enabled = true;
   const next = { ...change, runId: "123457", expiresAt: Date.now() + 2_000 };
   reservation = { change: next, pin, target };
@@ -688,7 +666,6 @@ async function exerciseAutomodInstanceHost(t: TestContext, loseRecovery: boolean
         assert.ok(deadline);
         assert.deepEqual(await instance.acquireLease(...scope), issued);
         assert.deepEqual(h.values.get(STAGING_USE_KEY), issued);
-        // The original artifact ages out before the first action reads it.
         t.mock.timers.setTime(now + 2);
         deadline.abort(new DOMException("synthetic acquisition deadline expired after issuance", "TimeoutError"));
         steps.push("lost-acquire-reply");
@@ -701,8 +678,6 @@ async function exerciseAutomodInstanceHost(t: TestContext, loseRecovery: boolean
         assert.deepEqual(call.issuedLease, issued);
         if (call.action === "recover" && !recoveryReachable) throw new Error("synthetic recovery unavailable");
         if (call.action === "start") {
-          // Seed the independently confirmed publication receipt locally. The
-          // private startup caller consumes it and performs no publication.
           const publishBefore = issued.expiresAt - 5_000;
           const intent = { lease: issued, target, publishBefore, baseline: "b".repeat(64) };
           await journal.persistIntent(intent, async () => ({ lease: issued, baselineAbsent: true, publishBefore }));
@@ -755,7 +730,6 @@ async function exerciseAutomodInstanceHost(t: TestContext, loseRecovery: boolean
   assert.deepEqual(steps.slice(4, 6).sort(), ["approve:recover", "approve:start"]);
   assert.deepEqual(steps.slice(6), ["inventory", "inventory"]);
 
-  // Continue the same rehearsal run with a fresh observation of the original rollout.
   steps.length = 0;
   assert.deepEqual(await runStagingAutomodInstanceHost(optionsFor(inventoryRun + 2), wiring), {
     verdict: loseRecovery ? "failed" : "passed", start: true, recover: !loseRecovery,
@@ -985,7 +959,6 @@ test("the protected AutoMod host keeps a lost publication attributable across re
           assert.deepEqual(issuedLease, issued);
           approvals.push({ lease: issuedLease, readIndex: readback.length });
           if (rollLease) {
-            // The replacement resolves for the same run after the external approval lookup.
             h.values.set(OWNER_KEY, { ...owner, epoch: replacement.epoch, oldEpoch: owner.epoch });
             h.values.set(STAGING_USE_KEY, replacement);
           }
@@ -1020,7 +993,6 @@ test("the protected AutoMod host keeps a lost publication attributable across re
       const pending = structuredClone(h.values.get(AUTOMOD_JOURNAL_KEY));
       assert.deepEqual(pending, { phase: "publishing", intent, created: null });
 
-      // Give both paths the same independently reconciled registry.
       assert.equal(registry.delete(preview.id), true);
       t.mock.timers.setTime(issued.expiresAt);
       const workflow = ".github/workflows/staging-automod-preview.yml";
@@ -1162,7 +1134,6 @@ test("protected AutoMod scopes startup and cleanup to the exact exclusive stagin
   let observed: typeof pin | undefined = pin;
   const readServing = t.mock.fn(async () => observed);
   const run = (action: "start" | "recover", issuedLease = issued, enabled = true) => {
-    // A loosely typed adapter may carry extra properties. Only the Worker clock is authoritative.
     const adapter = { ...effects, enabled, now: () => 0 };
     const invoke = TwoBotContainer.bindProtectedAutomodInvoker(h.bot, readServing, adapter);
     return invoke(pin, { action, issuedLease }, new AbortController().signal);
@@ -1222,8 +1193,6 @@ test("protected AutoMod scopes startup and cleanup to the exact exclusive stagin
   assert.deepEqual(calls, []);
   assert.deepEqual(values.get(STAGING_USE_KEY), issued);
 
-  // Seed the journal through its offline storage API. Launch runs through
-  // the real DO entry and cleanup never calls a live provider.
   const journal = new StagingAutomodRecovery(storage);
   const intent = { lease: issued, target: STAGING_AUTOMOD_TARGET, publishBefore: cutoff, baseline: "b".repeat(64) };
   await journal.persistIntent(intent, async () => ({ lease: issued, baselineAbsent: true, publishBefore: cutoff }));
@@ -1235,7 +1204,6 @@ test("protected AutoMod scopes startup and cleanup to the exact exclusive stagin
   assert.equal(calls.filter(call => call === "start").length, 1);
   await assert.rejects(run("start"), refused);
 
-  // Disable startup while keeping the transport's original serving pin.
   invoke = TwoBotContainer.bindProtectedAutomodInvoker(h.bot, readServing, { ...effects, enabled: false });
   t.mock.timers.tick(issued.expiresAt - Date.now());
   values.set(STAGING_USE_KEY, { ...issued, phase: "released" });
@@ -1261,7 +1229,6 @@ test("protected AutoMod scopes startup and cleanup to the exact exclusive stagin
   assert.ok(await journal.pending());
 
   reportedRunning = undefined;
-  // The journal can finish before the lease retirement write succeeds.
   values.set(STAGING_USE_KEY, issued);
   const put = h.ctx.storage.put;
   const failRelease = t.mock.method(h.ctx.storage, "put", async (...args: Parameters<typeof put>) => {
@@ -1832,7 +1799,6 @@ test("bounded staging: preparing AutoMod reservation retries native stop", async
   const use: StagingUse = { ...stagingWindow(), deploymentId: ID, sha: BOUNDED_STAGING_ENV.CONTAINER_RELEASE,
     epoch: ACTIVE_OWNER.epoch, acquiredAt: Date.now(), phase: "preparing", purpose: AUTOMOD_STAGING_PURPOSE };
   const values = new Map<string, unknown>([[OWNER_KEY, ACTIVE_OWNER], [STAGING_USE_KEY, use]]);
-  // A reconstruction can find the durable reservation after the old process's stop failed.
   const h = await harness(t, BOUNDED_STAGING_ENV, { running: true, stopError: true, values });
   assert.equal(h.runtime.destroys, 1);
   assert.equal(h.runtime.running, true);
@@ -2056,16 +2022,10 @@ for (const path of ["/health", "/readyz"]) {
 }
 
 for (const path of ["/health", "/readyz"]) {
-  // The outer Worker stamps the deployment fence from its own version
-  // identity, so the serving deployment id must match the fenced DO (the
-  // default harness deploys ID). The container still answers with a spoofed
-  // version header: only the outer serving Worker counts for provenance.
   for (const metadata of [{ id: ID }]) {
     const provenance = "serving metadata";
     for (const status of path === "/health" ? [200] : [200, 503]) {
       test(`outer Worker ${path} (${status}) replaces/removes SDK spoofed version with ${provenance}`, async (t) => {
-        // The container answers with a spoofed version header; only the
-        // outer serving Worker counts for provenance.
         const h = await harness(t);
         h.setProbeStatus(status);
         const body = JSON.stringify(path === "/health" ? { status: "ok" } : {
@@ -2172,8 +2132,6 @@ for (const path of ["/health", "/readyz"]) {
   }
 }
 
-// Only 200 and JSON 503 are the bot's own probe answers; anything else that
-// reaches the container port is replaced, whatever its status or media type.
 for (const [status, contentType, forwarded] of [
   [503, "application/json; charset=utf-8", true],
   [503, "text/plain", false],
@@ -2193,7 +2151,6 @@ for (const [status, contentType, forwarded] of [
       else response.headers.delete("content-type");
       return response;
     });
-    // The fenced DO requires the stamped deployment header even for probes.
     const response = await h.bot.fetch(probeRequest("https://worker.invalid/readyz"));
     const body = await response.text();
     if (forwarded) {
@@ -2238,8 +2195,6 @@ test("ownership failure after native startup destroys the unconfirmed process", 
   assert.equal(h.starts.length, 1, "no second start after loss of ownership");
 });
 
-// Without a version identity the outer Worker cannot stamp the deployment
-// fence: the probe is refused, never blamed on the container.
 for (const path of ["/health", "/readyz"]) {
   test(`outer Worker ${path} without version identity is fenced`, async (t) => {
     const h = await harness(t);
@@ -2319,9 +2274,6 @@ test("cold keepalive passes env through the SDK's string-URL fetch path", async 
   })));
 });
 
-// Each probe-failure branch stamps the same attribution line: release stays
-// "unknown" (no probe body was parsed this tick) and worker_version names the
-// serving deployment, so Workers Logs can join the line to the deploy receipt.
 const PROBE_FAILED_LINE = JSON.stringify({
   event: "container_keepalive_probe_failed",
   release: "unknown",
@@ -2360,8 +2312,6 @@ test("keepalive probe failure (completes past deadline) stamps release and worke
         controller.enqueue(new TextEncoder().encode(JSON.stringify({ ready: true })));
         return;
       }
-      // Complete the body and trip the deadline in the same pull: the read
-      // finishes, but the probe signal is aborted before the tick trusts it.
       controller.close();
       ac.abort();
     },
@@ -2370,8 +2320,6 @@ test("keepalive probe failure (completes past deadline) stamps release and worke
   assert.ok(h.logs.includes(PROBE_FAILED_LINE));
 });
 
-// TOG-13044: the bot reports why its gateway task failed on /readyz; the
-// Worker passes it through and logs the fixed phase/class once per keepalive.
 function readyzWith(gatewayFailure: unknown, extra: Record<string, unknown> = {}): string {
   return JSON.stringify({
     components: [["process", "ready"], ["gateway", "starting"]],
@@ -2495,9 +2443,6 @@ test("keepalive logs only phase and class even when the failure object carries m
   assert.ok(h.logs.every((entry) => !entry.includes("hunter2")));
 });
 
-// Release-tagged error tracking groups gateway failures by `class`: the keepalive
-// re-emits the container failure with the /readyz git SHA as `release`
-// (Workers Logs filters by release and groups by class).
 const RELEASE_SHA = "9f3a1c7e2b4d6a8c0e1f3a5b7c9d2e4f6a8b0c1d";
 
 test("keepalive tags the gateway failure with the container release and worker version", async (t) => {
@@ -2540,7 +2485,6 @@ test("container_error after a container stop stamps unknown, not the previous re
     { phase: "durable_gateway", class: "checkpoint_load_failed" },
     { build_revision: RELEASE_SHA, build_id: "123-1" },
   ));
-  // The old image stops; the replacement is unprobed when its startup fails.
   h.bot.onStop();
   assert.throws(() => h.bot.onError(new Error("synthetic restart failure")),
     { message: "container_lifecycle_failed" });
@@ -2590,8 +2534,6 @@ test("keepalive tags an unparseable build revision as unknown without echoing it
 });
 
 test("keepalive drops a hostile deploy_id to unknown, never logging it", async (t) => {
-  // Shape-only: the deploy gates own canonical validation (leading-zero N
-  // parses here and refuses there), this only gates log echo.
   for (const deployId of [
     "2026.10.21.1+ABC1234",
     "2026-10-21.1+abc1234",
@@ -2637,7 +2579,6 @@ test("gateway component parsing reads only the ready/starting/down vocabulary", 
   assert.equal(gatewayComponentReady([["process", "ready"], ["gateway", "starting"]]), false);
   assert.equal(gatewayComponentReady([["process", "ready"], ["gateway", "down"]]), false);
   assert.equal(gatewayComponentReady([["process", "ready"], ["gateway", "down"], ["token_invalid", "down"]]), false);
-  // Anything else holds the stuck-gateway rule instead of guessing.
   assert.equal(gatewayComponentReady([["process", "ready"]]), undefined);
   assert.equal(gatewayComponentReady([["process", "ready"], ["gateway", "restarting"]]), undefined);
   assert.equal(gatewayComponentReady([["process", "ready"], ["gateway", 7]]), undefined);
@@ -2665,7 +2606,6 @@ test("keepalive pages gateway_not_ready on the third tick with the gateway compo
   await tickKeepalive(h.bot);
   assert.ok(metricsAlerts().some((content) => content.includes("two-bot-next ALERT gateway_not_ready")),
     `expected a gateway_not_ready page, got: ${JSON.stringify(metricsAlerts())}`);
-  // Recovery clears on the first ready sample.
   gatewayStatus = "ready";
   await tickKeepalive(h.bot);
   assert.ok(metricsAlerts().some((content) => content.includes("two-bot-next RESOLVED gateway_not_ready")),
@@ -2687,8 +2627,6 @@ test("keepalive treats oversize /readyz as a failed probe without logging the bo
   const oversizeMarker = `synthetic-readyz-oversize-${"m".repeat(64)}`;
   const oversizeBody = `${JSON.stringify({ ready: true, marker: oversizeMarker })}\n${"m 1\n".repeat(20000)}`;
   assert.ok(new TextEncoder().encode(oversizeBody).byteLength > 64 * 1024);
-  // A 200 with a huge body would be ready if the cap were removed (buffered
-  // parse), so this tick only passes when the bounded reader rejects it.
   // Mock containerFetch to bypass the SDK proxy pipe: cancelling the pipe's
   // destination readable rejects its internal pipeTo (unhandled in the test
   // runtime), while the mocked Response exercises the same bounded reader.
@@ -2734,7 +2672,7 @@ test("public probe releases an untrusted upstream body without draining it", asy
   const encoder = new TextEncoder();
   const firstChunk = encoder.encode(marker + "x".repeat(8192));
   const chunk = encoder.encode("x".repeat(8192));
-  const totalChunks = 32; // ~256 KiB streamed, well over the 64 KiB cap
+  const totalChunks = 32;
   let pulls = 0;
   let cancelled = 0;
   h.setProbeResponse((_, path) => path !== "/readyz" ? Response.json({}) : new Response(new ReadableStream({
@@ -2942,7 +2880,6 @@ for (const path of ["/metrics", "/metrics?token=synthetic", "/metrics/", "/metri
       const request = probeRequest(`https://worker.invalid${path}`, { method });
       const env = {
         ...WORKER_ENV,
-        // Even a configured invite campaign cannot make the reserved route public.
         REDIRECT_MAPPINGS_JSON: JSON.stringify([{ slug: "metrics", invite_code: "synthetic" }]),
         TWO_BOT: { getByName: () => { throw new Error("metrics must not access the DO"); } },
       } as unknown as Env;
@@ -3079,11 +3016,7 @@ test("exact schema fence refuses a routed version mismatch and confirms a matchi
 });
 
 test("authenticated takeover is CAS audited, tears down first and never auto-starts", async (t) => {
-  // A same-owner exact-epoch repeat is a no-op, so the commit path is
-  // exercised by a fresh deployment at the fresh epoch.
   const h = await harness(t, { ...WORKER_ENV, CF_VERSION_METADATA: { id: "deployment-B" } }, { running: true });
-  // Reconstruction already tore down the previous owner's live process
-  // (destroys is 1); the takeover below must not start a replacement.
   const asB = (body?: object) => {
     const request = controlRequest(body);
     request.headers.set(DEPLOYMENT_HEADER, "deployment-B");
@@ -3114,7 +3047,6 @@ test("same-owner exact-epoch takeover repeat is a read-only no-op", async (t) =>
   await h.bot.fetch(probeRequest("https://worker.invalid/health"));
   const destroys = h.runtime.destroys;
   const logMark = h.logs.length;
-  // The harness presets deployment-A active at epoch 1, so this is a repeat.
   const repeat = await h.bot.fetch(controlRequest({ action: "takeover", expectedEpoch: 1, actor: "fixture-operator" }));
   assert.equal(repeat.status, 200);
   const state = await repeat.json();
@@ -3133,8 +3065,6 @@ test("same-owner exact-epoch takeover while recoveryFailed still destroys and cl
   const epoch2 = { ...ACTIVE_OWNER, epoch: 2, oldEpoch: 1 };
   const h = await harness(t, WORKER_ENV, { owner: epoch2 });
   await h.bot.fetch(probeRequest("https://worker.invalid/health"));
-  // Simulate an unconfirmed teardown: the repeat must re-run the full
-  // sequence, never silently clear the flag without tearing down.
   (h.bot as unknown as { recoveryFailed: boolean }).recoveryFailed = true;
   const destroys = h.runtime.destroys;
   const logMark = h.logs.length;
@@ -3302,10 +3232,8 @@ for (const path of ["/INTERNAL/OWNERSHIP", "/internal/%6fwnership", "//internal/
 
 test("DO /ops/metrics: hung container fetch aborts within the bound (504, generic body)", async (t) => {
   const h = await harness(t);
-  // Prove the 6 s bound without sleeping through it: the runner cancels
-  // live waits near ~5 s, so shrink only the timer and assert the production
-  // code requested the full bound. The SDK resolves aborts as a 500
-  // Response (never a rejection), so the fixture mirrors that shape.
+  // The SDK resolves aborts as a 500 Response (never a rejection), so the
+  // fixture mirrors that shape.
   const realTimeout = AbortSignal.timeout;
   const timeout = t.mock.method(AbortSignal, "timeout", (ms: number) =>
     realTimeout(ms === 6000 ? 50 : ms));
@@ -3419,10 +3347,6 @@ for (const path of ["/ops/summary", "/ops/gateway", "/ops/backfill", "/ops/backf
 }
 
 test("DO /ops/backfill/progress: forwards x-two-* signing headers to the container", async (t) => {
-  // Regression for the 504-every-call review finding: the SDK builds a bare
-  // request from a string URL, so the DO must attach the signing headers
-  // explicitly — the container 401s without them and the proxy maps that to
-  // 504. The mock asserts on the request the DO hands to containerFetch.
   const h = await harness(t);
   const seen: unknown[] = [];
   t.mock.method(h.bot, "containerFetch", async (input: unknown) => {
@@ -3449,8 +3373,6 @@ test("DO /ops/backfill/progress: forwards x-two-* signing headers to the contain
 });
 
 test("DO /ops/backfill/progress: container 401 stays 401 with a generic body", async (t) => {
-  // A bad signature, skew, replay or unknown key is the route's own 401, not
-  // an outage: the DO must not map it to 504 "ops unavailable".
   const h = await harness(t);
   t.mock.method(h.bot, "containerFetch", async () => new Response('{"error":"unauthorized"}\n', { status: 401 }));
   const response = await h.bot.fetch(new Request("https://worker.invalid/ops/backfill/progress", {
@@ -3485,8 +3407,6 @@ test("DO /ops/backfill: rejected container fetch returns 504 with a generic body
 test("Worker gates the ops JSON roll-ups behind the scrape bearer, before the redirect lookup", async (t) => {
   const token = "synthetic-ops-json-scrape-token-0123456789";
   const body = '{"ready":true,"tables":[]}\n';
-  // A campaign row can never shadow the reserved roll-ups: the exact-path
-  // gate runs before the invite-redirect lookup.
   const env = {
     ...WORKER_ENV,
     METRICS_SCRAPE_TOKEN: token,
@@ -3496,9 +3416,6 @@ test("Worker gates the ops JSON roll-ups behind the scrape bearer, before the re
     TWO_BOT: { getByName: () => { throw new Error("unauthenticated calls must not reach the DO"); } },
   } as unknown as Env;
   const ctx = { waitUntil: () => {} } as ExecutionContext;
-  // Attempt buckets are per caller and module-level, so every sub-request
-  // below carries its own caller IP: earlier tests in this isolate share the
-  // default "unknown" budget and must not throttle these assertions.
   let caller = 0;
   const gated = (path: string, init?: RequestInit) => {
     caller += 1;
@@ -3520,7 +3437,6 @@ test("Worker gates the ops JSON roll-ups behind the scrape bearer, before the re
     });
     assert.equal(post.status, 404);
   }
-  // No token configured: the routes do not exist.
   const unconfigured = { ...env, METRICS_SCRAPE_TOKEN: undefined } as unknown as Env;
   for (const path of ["/ops/summary", "/ops/gateway", "/ops/backfill"]) {
     caller += 1;
@@ -3529,7 +3445,6 @@ test("Worker gates the ops JSON roll-ups behind the scrape bearer, before the re
     }), unconfigured, ctx);
     assert.equal(response.status, 404);
   }
-  // Authorized reads proxy the container JSON untouched.
   const h = await harness(t, { METRICS_SCRAPE_TOKEN: token });
   const upstream = t.mock.method(h.bot, "containerFetch", async () => new Response(body));
   const authed = {
@@ -3549,8 +3464,6 @@ test("Worker gates the ops JSON roll-ups behind the scrape bearer, before the re
     assert.equal(await response.text(), body);
   }
   assert.equal(upstream.mock.callCount(), 3);
-  // Unknown /ops subpaths never reach the container: the slug allowlist
-  // rejects them in the redirect lookup, with no Location header.
   const before = upstream.mock.callCount();
   caller += 1;
   const unknown = await worker.fetch(new Request("https://worker.invalid/ops/unknown", {
@@ -3562,8 +3475,6 @@ test("Worker gates the ops JSON roll-ups behind the scrape bearer, before the re
 });
 
 test("short scrape token stamps release and worker version on the misconfigured line", async (t) => {
-  // The misconfiguration line fires once per isolate; this is the only test
-  // in this file that trips it.
   const logs: string[] = [];
   t.mock.method(console, "error", (...args: unknown[]) => {
     logs.push(args.map(String).join(" "));
@@ -3594,9 +3505,6 @@ test("short scrape token stamps release and worker version on the misconfigured 
 });
 
 test("Worker forwards /ops/backfill/progress with x-two-* headers and no scrape bearer", async () => {
-  // The signed progress read is container-authenticated (x-two-* HMAC), so
-  // unlike the scrape-gated roll-ups it forwards with no bearer and no
-  // configured token — and the signing headers must arrive unchanged.
   const seen: Request[] = [];
   const env = {
     ...WORKER_ENV,
@@ -3704,7 +3612,6 @@ test("Worker /ops/backfill/progress: over-budget caller is 429 without reaching 
     },
   } as unknown as Env;
   const ctx = { waitUntil: () => {} } as ExecutionContext;
-  // Attempt buckets are module-level: one caller IP burns one 10-token budget.
   const headers = {
     "cf-connecting-ip": "10.99.7.5",
     "x-two-key-id": "synthetic-progress-key",
@@ -3721,16 +3628,11 @@ test("Worker /ops/backfill/progress: over-budget caller is 429 without reaching 
   assert.equal(reached, 10);
 });
 
-// Readiness monitoring uses synthetic responses only. Global fetch is stubbed
-// in every alert test: no configured webhook, Worker or database is contacted.
 async function alertHarness(t: TestContext, env: Partial<Env> = {}, values?: Map<string, unknown>) {
   const h = await harness(t, { KEEPALIVE_SECONDS: "60", DISCORD_TOKEN: WORKER_ENV.DISCORD_TOKEN, ...env }, values);
   let status: number | Error = 503;
   t.mock.method(h.bot, "containerFetch", async (input: string | Request) => {
     if (status instanceof Error) throw status;
-    // Readiness is the subject here: keep the metrics scrape healthy and
-    // quiet so sustained scrape-loss tickets never ride along. Tests that
-    // exercise scrape failure override this mock with their own /metrics.
     const path = new URL(typeof input === "string" ? input : input.url).pathname;
     if (path === "/metrics") return new Response(liveMetricsBody());
     return new Response(null, { status });
@@ -3748,10 +3650,6 @@ async function alertHarness(t: TestContext, env: Partial<Env> = {}, values?: Map
     schedules,
     setStatus: (next: number | Error) => { status = next; },
     tick: () => tickKeepalive(h.bot),
-    // Transition/webhook sequence without the per-tick readiness
-    // observations: container_readyz_unhealthy and
-    // container_keepalive_probe_failed ride every failing tick and are pinned
-    // by the alert-line release battery, not by the alert-sequence tests.
     events: () => h.logs.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
       .filter((event) => event.event !== "container_readyz_unhealthy"
         && event.event !== "container_keepalive_probe_failed"),
@@ -3769,8 +3667,6 @@ for (const failure of ["http", "fetch", "body", "missing", "invalid"] as const) 
     const h = await alertHarness(t, ALERT_ENV);
     let count = 20;
     let failed = false;
-    // Complete scrapes: the background validator rejects partial bodies, so the
-    // streak grows from full exposition with only the reactions lane rising.
     const reactions = (value: string) => liveMetricsBody().replace(
       'two_bot_dispatch_drops_total{lane="reactions"} 0',
       `two_bot_dispatch_drops_total{lane="reactions"} ${value}`,
@@ -3917,7 +3813,6 @@ for (const forwarding of ["on", "off"] as const) {
       await first.tick();
       await first.tick();
       assert.deepEqual(messages(first), []);
-      // Simulated eviction: the third valid sample continues only persisted state.
       const rebuilt = await alertHarness(t, env, first.values);
       mockMetrics(rebuilt);
       await rebuilt.tick();
@@ -3930,7 +3825,6 @@ for (const forwarding of ["on", "off"] as const) {
       await rebuilt.tick();
       assert.deepEqual(stored(rebuilt)?.firing, ["audit_delivery_halt"], "failure is not a recovery");
       assert.equal(messages(rebuilt).length, 1);
-      // Reconstruct an active ticket too: steady engagement must not notify again.
       const active = await alertHarness(t, env, rebuilt.values);
       mockMetrics(active);
       failed = false;
@@ -3954,7 +3848,6 @@ test("DO failed EventSub reconcile passes ticket once, survive a failed scrape, 
   let pending = 2;
   let failedPasses = 4;
   let scrapeFails = false;
-  // Complete scrapes from the shared fixture with only the pass counters moving.
   const bodyWithPasses = () => liveMetricsBody()
     .replace('two_bot_eventsub_reconcile_passes_total{outcome="healthy"} 0', `two_bot_eventsub_reconcile_passes_total{outcome="healthy"} ${healthy}`)
     .replace('two_bot_eventsub_reconcile_passes_total{outcome="pending"} 0', `two_bot_eventsub_reconcile_passes_total{outcome="pending"} ${pending}`)
@@ -4005,9 +3898,6 @@ async function senderHarness(t: TestContext, sender: AlertSender, env: Partial<E
   t.mock.method(h.bot, "containerFetch", async (input: string | Request) => {
     const path = new URL(typeof input === "string" ? input : input.url).pathname;
     if (path === "/metrics") {
-      // The readiness sender keeps a healthy quiet scrape: its subject is
-      // readiness forwarding, and a permanently failed scrape would now
-      // (by design) ticket its own sustained-loss incident mid-test.
       if (sender !== "metrics") return new Response(liveMetricsBody());
       const rankClass = `two_bot_job_last_error_class{job="rank",class="database"} ${failing ? 1 : 0}`;
       return new Response(liveMetricsBody(failing ? 3 : 0).replace('two_bot_job_last_error_class{job="rank",class="database"} 0', rankClass));
@@ -4030,7 +3920,6 @@ function assertAlertRecorded(h: Awaited<ReturnType<typeof senderHarness>>, sende
 }
 
 async function fireSdkAlarm(t: TestContext, bot: TwoBotContainer, advance = 60_000) {
-  // Fire the native alarm over SDK-format rows before advancing the clock.
   await bot.alarm();
   t.mock.timers.tick(advance);
   await setImmediate();
@@ -4084,9 +3973,6 @@ test("native runtime keeps one persistent chain across concurrent health traffic
 
   const h = await harness(t, env, { running: true, values: first.values }, first.database);
   assert.deepEqual(h.retentions, [30 * 60_000]);
-  // Chain continuity is the subject here: serve a healthy quiet scrape so the
-  // ticks under test never trip the sustained scrape-loss ticket, while
-  // readiness probes still travel the recorded TCP path below.
   const containerFetch = h.bot.containerFetch.bind(h.bot);
   t.mock.method(h.bot, "containerFetch", (...args: Parameters<typeof containerFetch>) => {
     const input = args[0];
@@ -4165,8 +4051,6 @@ for (const warm of [false, true]) {
       assert.equal(h.pending().length, 1, "keep the retryable task after lookup failure");
       assert.ok(h.logs.every((line) => !line.includes(LEGACY_WEBHOOK_URL)));
 
-      // Resume using only the persisted task: no inbound request or onStart to
-      // repair a lost chain, and no in-memory guard survives this eviction.
       const resumed = await harness(t, env, h.values, h.database);
       resumed.setProbeStatus(status);
       await fireSdkAlarm(t, resumed.bot);
@@ -4469,7 +4353,6 @@ for (const sender of ["readiness", "metrics"] as const) {
         ? "container_unready_webhook_failed" : "metrics_alert_webhook_failed");
       assert.equal(h.events()[1].status, null);
       assert.equal(h.events()[1].worker_version, ID);
-      // A one-digit malformed ID can occur in an unrelated version, count or timestamp.
       if (id.length > 1) assert.ok(h.logs.every((line) => !line.includes(id)));
       assert.equal(h.schedules.mock.callCount(), 2);
     });
@@ -4625,9 +4508,6 @@ async function backgroundMetricsHarness(t: TestContext) {
     ...h, previous, puts,
     setMetricsResponse: (next: typeof response) => { response = next; },
     assertInterrupted: () => {
-      // A failed scrape resets dispatch-drop, breaker, pending-global and
-      // audit-halt evidence, preserving firing keys and unrelated baselines
-      // without a recovery.
       const writes = puts.mock.calls.filter((call) => call.arguments[0] === METRICS_KEY);
       assert.equal(writes.length, 1, "one scrape-interrupt write");
       assert.deepEqual(writes[0]!.arguments[1], { ...previous, dispatchDrops: {}, dispatchDropStreaks: {}, breakerOpenStreak: 0, restPendingStuckStreak: 0, auditHaltStreak: 0 });
@@ -4757,8 +4637,7 @@ for (const failure of ["fetch stall", "late response", "body stall", "abort resp
       });
       return new Promise((resolve) => { release = () => resolve(new Response(stream())); });
     });
-    // Keep node alive: AbortSignal.timeout is an unref'ed timer. The guard
-    // also fails a regression rather than leaving the test runner hanging.
+    // Keep node alive: AbortSignal.timeout is an unref'ed timer.
     const guard = setTimeout(() => {}, 1000);
     try {
       await h.tick();

@@ -8,16 +8,6 @@ import {
 import { ALERT_INPUT_LABELS, ALERT_OPTIONAL_INPUT_LABELS, parseAlertScrape } from "../src/metrics-scrape.ts";
 import { metricsBody, metricsLines } from "./fixtures/metrics.ts";
 
-/**
- * Failed EventSub reconciliation passes raise one ticket.
- *
- * The Rust process records exactly one outcome per completed reconcile pass
- * (`two_bot_eventsub_reconcile_passes_total{outcome}`), alongside detailed
- * per-site error counters. The Worker observes only the pass outcome: one
- * failed-pass raise however many internal error counters moved, recovery
- * only from a later healthy pass, and no per-broadcaster/subscription/body
- * labels or subjects anywhere.
- */
 const KEY = "eventsub_reconcile_failed";
 const FAMILY = "two_bot_eventsub_reconcile_passes_total";
 
@@ -26,7 +16,6 @@ const passes = (healthy: number | string, pending: number | string, failed: numb
   `${FAMILY}{outcome="pending"} ${pending}`,
   `${FAMILY}{outcome="failed"} ${failed}`,
 ];
-/** Detailed reconcile error sites: present in the exposition, never alert inputs. */
 const errors = (action: number, prior: number, unhealthy: number, failed: number): string[] => [
   `two_bot_eventsub_reconcile_errors_total{error_class="reconcile_action_failed"} ${action}`,
   `two_bot_eventsub_reconcile_errors_total{error_class="reconcile_prior_failed"} ${prior}`,
@@ -35,7 +24,6 @@ const errors = (action: number, prior: number, unhealthy: number, failed: number
 ];
 const ev = (lines: string[], state = EMPTY_STATE) => evaluateMetrics(parseExposition(lines.join("\n")), state, 1_000_000);
 
-/** Baseline then one failed pass: the firing state most tests start from. */
 function firingState(): MetricsAlertState {
   const baseline = ev(passes(10, 2, 7)).state;
   const fired = ev(passes(10, 2, 8), baseline);
@@ -49,8 +37,6 @@ test("pass outcomes are optional-when-present and pinned to the fixed Rust outco
   assert.ok(outcomes);
   const fixed = [...outcomes[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
   assert.deepEqual(fixed, ["healthy", "pending", "failed"]);
-  // Optional, never required: an older container without the family must
-  // still scrape (a required family would silence every rule on rollback).
   assert.equal(ALERT_INPUT_LABELS[FAMILY], undefined, "pass outcomes must not be a required scrape input");
   assert.deepEqual(ALERT_OPTIONAL_INPUT_LABELS[FAMILY], { outcome: fixed });
   const rule = RULES.find((r) => r.id === KEY);
@@ -128,8 +114,6 @@ test("simultaneous healthy and failed deltas fire and never falsely recover", ()
 });
 
 test("counter resets rebaseline without fabricating events", () => {
-  // Not firing: a restart sample fires nothing, and the next failed delta
-  // measured from the new baseline fires once.
   let state = ev(passes(10, 2, 7)).state;
   const reset = ev(passes(0, 0, 0), state);
   assert.deepEqual(reset.firing, []);
@@ -137,8 +121,6 @@ test("counter resets rebaseline without fabricating events", () => {
   state = ev(passes(0, 0, 1), reset.state).state;
   assert.deepEqual(state.firing, [KEY]);
 
-  // Firing: the reset sample invents neither an ALERT nor a RESOLVED; the
-  // ticket holds until a healthy pass lands in the new process.
   const firing = firingState();
   const held = ev(passes(1, 0, 0), firing);
   assert.deepEqual(held.firing, [KEY]);
@@ -148,10 +130,6 @@ test("counter resets rebaseline without fabricating events", () => {
 });
 
 test("a restart sample with failed passes already counted fires (failed startup pass)", () => {
-  // Healthy went backwards, so this window is a rebaseline, not a delta —
-  // but every count in the reset sample happened in the new process (the
-  // Rust reconcile loop runs its startup pass before the first scrape), so
-  // a failed count on the reset sample is a post-restart failure and fires.
   const state = ev(passes(10, 2, 7)).state;
   const restarted = ev(passes(3, 2, 99), state);
   assert.deepEqual(restarted.firing, [KEY], "the new process already counted failed passes");
@@ -159,8 +137,6 @@ test("a restart sample with failed passes already counted fires (failed startup 
 });
 
 test("a failed startup pass after a deploy tickets, then a healthy pass resolves it", () => {
-  // The deploy/restart scenario: healthy baseline, then the new process
-  // counts a failed startup pass before its first scrape.
   let state = ev(passes(25, 0, 0)).state;
   const restarted = ev(passes(0, 0, 1), state);
   assert.deepEqual(restarted.firing, [KEY], "the failed boot pass is ticketed, not swallowed");
@@ -198,8 +174,6 @@ for (const [name, lines] of Object.entries(invalidSamples)) {
     const held = ev(lines, firing);
     assert.deepEqual(held.firing, [KEY], "missing evidence never resolves the ticket");
     assert.deepEqual(transitionMessages(firing.firing, held.firing), []);
-    // The pre-gap baseline survives: a healthy increase measured against it
-    // (10 -> 11 healthy, failed still 8) is the recovery evidence.
     assert.deepEqual(ev(passes(11, 2, 8), held.state).firing, []);
 
     const baseline = ev(passes(10, 2, 7)).state;
@@ -237,8 +211,6 @@ test("state survives DO reconstruction (JSON round-trip) mid-incident", () => {
 });
 
 test("legacy DO storage written before this rule baselines on its first sample", () => {
-  // The stored shape from before this rule existed (no reconcile fields):
-  // the evaluator must treat it as no baseline, never fire on sight.
   const legacy = JSON.parse(JSON.stringify({
     firing: [], jobErrorClasses: {}, rest429: 0, rest5xx: 0, restTotal: 0, poolStreak: 0,
     dbErrors: 0, sendBlocked: 0, sendBlockedStreak: 0, voiceOps: 0, voiceFailures: 0,
@@ -270,7 +242,6 @@ test("scrape validation: absent family parses, present family is fully validated
       `malformed present value must fail the scrape: ${value}`,
     );
   }
-  // No broadcaster, subscription id, body or free-text label ever validates.
   assert.equal(
     parseAlertScrape(metricsBody().replace(`${FAMILY}{outcome="failed"} 0`, `${FAMILY}{outcome="failed",broadcaster="synthetic"} 0`)),
     null,

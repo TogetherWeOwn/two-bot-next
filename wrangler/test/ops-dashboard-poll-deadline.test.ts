@@ -1,16 +1,3 @@
-/**
- * Poll-deadline render pin: a hanging poll must visibly time out at the
- * deadline, not ride on the previous READY until freshness expiry.
- *
- * Drives the exact Worker-served script with controllable time (via the
- * read-only lifecycle harness import; protected acceptance files untouched).
- * Lands a fresh READY, starts a poll that never settles, advances just past
- * the poll deadline (well before the 30s freshness expiry), and asserts the
- * timeout render owns both the status line and the main panel while keeping
- * the last-observed time. Disabling the deadline render must fail this test.
- *
- * Run: node --import ./test/cloudflare-loader.mjs --test test/ops-dashboard-poll-deadline.test.ts
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
@@ -66,13 +53,9 @@ test("a hanging poll renders the timeout state at the deadline, before freshness
   const stamp = p.snapshot().status.replace(/^updated\s+/i, "").trim();
   assert.match(stamp, /\d.*\d/, "successful observation has a human-readable time");
 
-  // Start a second poll and leave it hanging on headers: no reply, no failure.
   await p.tick();
   assert.equal(p.requests.length, 2, "interval must start the hanging poll");
 
-  // Advance to just past the poll deadline. The pending one-shots are the
-  // 30s freshness expiry from the landed observation and the shorter poll
-  // deadline, so the minimum delay isolates the deadline render.
   const delays = [...p.timeouts.values()].map((t) => t.at - p.now());
   const deadline = Math.min(...delays);
   assert.ok(deadline > 1, "deadline must allow an ordinary response");

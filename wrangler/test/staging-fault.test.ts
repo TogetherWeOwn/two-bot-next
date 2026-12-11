@@ -1,14 +1,3 @@
-/**
- * Staging-only fault injector for the guarded auto-remediation soak.
- *
- * The Worker cannot stall itself, so the soak arms synthetic trigger input
- * through the generated staging deploy config only: held creator-map gauges
- * (generation 1, age past the two-interval bound) and/or an advancing
- * gateway-disconnect counter with no recovery. The overlay sits between the
- * scrape and `evaluateMetrics`, so the alert rules and the remediation guard
- * run unmodified. Dark by default: production and unarmed staging see the
- * scraped samples untouched.
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -95,7 +84,6 @@ test("voice drill replaces a fresh map instead of duplicating the series", () =>
     gauge("two_bot_voice_creator_map_generation", FAULT_CREATOR_MAP_GENERATION),
     gauge("two_bot_voice_creator_map_age_seconds", FAULT_CREATOR_MAP_AGE_SECONDS),
   ]);
-  // The caller's scrape is never mutated.
   assert.deepEqual(samples, [
     gauge("two_bot_voice_creator_map_generation", 7),
     gauge("two_bot_voice_creator_map_age_seconds", 12),
@@ -111,28 +99,22 @@ test("held voice gauges fire voice_creator_map_stale through the unmodified rule
 test("unpaired drill opens an outstanding disconnect and holds it to the page bound", () => {
   let prev: MetricsAlertState = EMPTY_STATE;
   let firing: string[] = [];
-  // One baseline tick plus three outstanding ticks: the rule pages on the
-  // third consecutive outstanding sample.
   for (let tick = 0; tick < 4; tick++) {
     const faulted = applyStagingFaultInjection(gatewaySamples(5), prev, UNPAIRED_ARMED);
     ({ firing, state: prev } = evaluateMetrics(faulted, prev, NOW + tick * 60));
   }
   assert.ok(firing.includes("gateway_unpaired_disconnect"), `expected unpaired firing, got ${firing}`);
-  // A flat container keeps firing while the drill stays armed: the injector
-  // advances the counter past its own stored baseline each tick.
   const held = applyStagingFaultInjection(gatewaySamples(5), prev, UNPAIRED_ARMED);
   const next = evaluateMetrics(held, prev, NOW + 4 * 60);
   assert.ok(next.firing.includes("gateway_unpaired_disconnect"));
 });
 
 test("unpaired drill never invents a recovery: real growth still clears", () => {
-  // Reach firing first.
   let prev: MetricsAlertState = EMPTY_STATE;
   for (let tick = 0; tick < 4; tick++) {
     const faulted = applyStagingFaultInjection(gatewaySamples(5), prev, UNPAIRED_ARMED);
     ({ state: prev } = evaluateMetrics(faulted, prev, NOW + tick * 60));
   }
-  // A RESUMED landing on staging clears the outstanding loss even mid-drill.
   const recovered = applyStagingFaultInjection(gatewaySamples(5, 3, 3), prev, UNPAIRED_ARMED);
   const { firing } = evaluateMetrics(recovered, prev, NOW + 4 * 60);
   assert.ok(!firing.includes("gateway_unpaired_disconnect"));

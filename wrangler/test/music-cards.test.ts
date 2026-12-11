@@ -52,14 +52,12 @@ function setup(t: TestContext, reply: Reply, db = new DatabaseSync(":memory:"), 
   // The runtime clears a fired alarm before calling alarm().
   const fire = () => { state.alarm = null; return music.alarm(); };
   const cards = () => db.prepare("SELECT marker, state, failures, alerted, due, cursor FROM cards").all();
-  /** A session that begins MARKER, optionally settles it, and ends. */
   const ended = async (message?: string | null) => {
     await music.lease(GUILD, CHANNEL);
     await music.cardBegin(1, 1, MARKER);
     if (message !== undefined) await music.cardSettled(1, 1, MARKER, message);
     await music.release(1, 1);
   };
-  /** Fires each due alarm until the records are gone or `limit` wakes have passed. */
   const drain = async (limit = 8) => {
     for (let wake = 0; wake < limit && cards().length; wake++) {
       time.now = Math.max(time.now, state.alarm ?? time.now);
@@ -76,7 +74,6 @@ const card = (id: string, author: string, marker: string, channel = CHANNEL) => 
 const READABLE = String((1n << 10n) | (1n << 16n));
 const ID = "300000000000000001";
 
-/** A Discord stand-in: the bot user, a guild where @everyone can read history, and routed messages. */
 function discord(messages: (call: Call) => Response | undefined, overwrites: unknown[] = []): Reply {
   return (call) => {
     const routed = messages(call);
@@ -108,7 +105,6 @@ test("the next card edit clears erased requester and radio tags without pinging"
   const update = () => {
     const components = card(ID, BOT, MARKER).components;
     const text = (content: string) => ({ type: 10, content });
-    // The player card keeps its tags in the section beside the thumbnail.
     const section = { type: 9, components: [`-# \`03\`・<@${ID}>`, `-# Community Radio · from <@${ID}>'s favorites`].map(text),
       accessory: { type: 11, media: { url: "https://example.com/cover.png" } } };
     components[0]!.components.push(section as never, text(`**Track** - Artist\n-# \`04\`・<@${OTHER_BOT}>`) as never);
@@ -243,34 +239,34 @@ test("a card is recorded before its create, deleted by its verified ID when the 
   const dup = [card(sf(9), BOT, MARKER)];
   const { music, calls, state, fire, cards, time, drain } = setup(t, discord((call) => {
     if (call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}`) return Response.json(card(ID, BOT, MARKER));
-    if (history(call)) return Response.json(dup.splice(0)); // a retried create's second copy, once
+    if (history(call)) return Response.json(dup.splice(0));
   }));
   assert.deepEqual(await music.lease(GUILD, CHANNEL), { identity: 1, epoch: 1 });
   await assert.rejects(music.cardBegin(1, 1, "ABCDEFGHIJ0123456789"), /invalid marker/);
   await assert.rejects(music.cardBegin(1, 1, "twm:abcdefghij012345"), /invalid marker/);
-  assert.equal(await music.cardBegin(1, 2, MARKER), false); // a stale epoch never creates a card
+  assert.equal(await music.cardBegin(1, 2, MARKER), false);
   assert.equal(await music.cardBegin(1, 1, MARKER), true);
-  assert.equal(await music.cardBegin(1, 1, MARKER), true); // a retried begin is idempotent
-  assert.equal(await music.cardBegin(2, 1, MARKER), false); // no slot: identity 2 holds no lease
+  assert.equal(await music.cardBegin(1, 1, MARKER), true);
+  assert.equal(await music.cardBegin(2, 1, MARKER), false);
   await assert.rejects(music.cardSettled(1, 1, MARKER, "1 OR 1=1"), /invalid message/);
   await music.cardSettled(1, 1, MARKER, ID);
-  await music.cardSettled(1, 1, MARKER, "300000000000000009"); // only the first outcome counts
+  await music.cardSettled(1, 1, MARKER, "300000000000000009");
   time.now += 1000;
   await music.release(1, 1);
   assert.equal(state.alarm, time.now);
-  assert.equal(await music.cardBegin(1, 1, NEWER), false); // the ended lease cannot add cards
+  assert.equal(await music.cardBegin(1, 1, NEWER), false);
   await fire();
   assert.deepEqual(calls.map((call) => `${call.method} ${call.path}`), [
     "GET /users/@me", `GET /channels/${CHANNEL}/messages/${ID}`, `DELETE /channels/${CHANNEL}/messages/${ID}`,
   ]);
-  await fire(); // the record finishes with readable marker scans
+  await fire();
   assert.deepEqual(deletes(calls), [ID, sf(9)]);
-  assert.equal(cards().length, 1); // one readable pass is not enough
+  assert.equal(cards().length, 1);
   await drain();
   assert.ok(calls.every((call) => call.auth === "Bot token-one"));
   assert.deepEqual(cards(), []);
   const count = calls.length;
-  time.now = state.alarm!; // the pre-claimed retry wakes once and finds nothing
+  time.now = state.alarm!;
   await fire();
   assert.equal(calls.length, count);
   assert.equal(state.alarm, null);
@@ -287,7 +283,7 @@ test("a reported ID that is missing or not this card is never deleted; the card 
       if (call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}`) return reply();
       if (history(call)) return Response.json(copy.splice(0));
     }));
-    await ended(ID); // a caller bug: another message's ID
+    await ended(ID);
     await fire();
     assert.deepEqual(cards().map((row) => row.state), ["created"]);
     await drain();
@@ -304,16 +300,16 @@ test("every copy of an unresolved card is deleted by exact marker and author, an
     { id: sf(2), channel_id: CHANNEL, author: { id: "500000000000000001" }, content: `twm:${MARKER}:3:pause` },
     card(sf(1), BOT, MARKER),
   ];
-  const pages = [page, [card(sf(7), BOT, MARKER)]]; // a late create lands before the settle pass
+  const pages = [page, [card(sf(7), BOT, MARKER)]];
   const { calls, fire, cards, time, state, ended, drain } = setup(t, discord((call) => (history(call) ? Response.json(pages.shift() ?? []) : undefined)));
   const started = time.now;
-  await ended(); // crashed between create and ID save
+  await ended();
   await fire();
   const boundary = (BigInt(started - MINUTE) - 1_420_070_400_000n) << 22n;
   assert.equal(calls.filter(history).map((call) => call.path).join(), `/channels/${CHANNEL}/messages?limit=100&after=${boundary}`);
   assert.deepEqual(deletes(calls), [sf(6), sf(1)]);
   assert.deepEqual(cards().map((row) => row.state), ["unresolved"]);
-  time.now = state.alarm!; // the pre-claimed retry wakes once and rearms for the settle time
+  time.now = state.alarm!;
   await fire();
   time.now = started + SETTLED_MS;
   await drain();
@@ -330,18 +326,18 @@ test("an ambiguous create is scanned in pages and retired only after it settles 
   await ended();
   time.now += 1000;
   await fire();
-  assert.equal(state.alarm, time.now); // the next page is due at once
+  assert.equal(state.alarm, time.now);
   assert.equal(cards()[0]!.cursor, last);
   await fire();
   assert.ok(calls.filter(history).at(-1)!.path.endsWith(`after=${last}`));
   // A first empty scan cannot prove absence: Discord may still finish the create.
   assert.deepEqual(cards().map((row) => row.state), ["unresolved"]);
-  time.now = state.alarm!; // the pre-claimed retry wakes once and rearms for the settle time
+  time.now = state.alarm!;
   await fire();
   assert.equal(state.alarm, started + SETTLED_MS);
   time.now = started + SETTLED_MS;
   await fire();
-  assert.equal(cards()[0]!.state, "unresolved"); // the first settled pass needs a second one
+  assert.equal(cards()[0]!.state, "unresolved");
   time.now += MINUTE;
   await fire();
   assert.deepEqual(cards(), []);
@@ -355,11 +351,11 @@ test("a scan without permission to read history, before or after its pages, is a
   const { calls, fire, cards, state, time, ended } = setup(t, discord((call) => (history(call) ? Response.json(full) : undefined), overwrites));
   await ended(null);
   await fire();
-  assert.deepEqual(calls.filter(history), []); // unreadable before the first page
+  assert.deepEqual(calls.filter(history), []);
   assert.deepEqual(cards().map((row) => [row.state, row.failures]), [["failed", 1]]);
   overwrites.length = 0;
   time.now = state.alarm!;
-  await fire(); // page one is readable; then history is revoked and page two comes back empty
+  await fire();
   overwrites.push({ id: GUILD, type: 0, allow: "0", deny: String(1n << 16n) });
   full.length = 0;
   time.now = state.alarm!;
@@ -378,9 +374,9 @@ test("only Discord's Unknown Channel retires a card's record; any other 404 is a
 });
 
 test("a history page that does not advance or is malformed is a failure, not an endless or finished scan", async (t) => {
-  const stripped = { id: sf(1), channel_id: CHANNEL, author: { id: BOT } }; // the card without its components
+  const stripped = { id: sf(1), channel_id: CHANNEL, author: { id: BOT } };
   const elsewhere = card(sf(1), BOT, MARKER, "200000000000000002");
-  const listed = { ...card(sf(1), BOT, MARKER), author: { id: [BOT] } }; // an author ID that is not a string
+  const listed = { ...card(sf(1), BOT, MARKER), author: { id: [BOT] } };
   for (const page of [Array.from({ length: 100 }, () => card(ID, BOT, NEWER)), [{}], [stripped], [elsewhere], [listed], null]) {
     const { fire, cards, state, time, ended } = setup(t, discord((call) => (history(call) ? Response.json(page) : undefined)));
     await ended(null);
@@ -407,7 +403,6 @@ test("failed cleanups back off, alert once after 24 h with a fixed reason and ke
   t.mock.method(console, "error", (line: unknown) => String(line).includes("music_card_cleanup_exhausted") && errors.push(String(line)));
   await ended(ID);
   const endedAt = time.now;
-  // The retry is claimed and armed before the network wait, so a reset still retries.
   let release!: () => void;
   hold = new Promise((resolve) => { release = resolve; });
   const pending = fire();
@@ -432,10 +427,10 @@ test("failed cleanups back off, alert once after 24 h with a fixed reason and ke
   assert.equal(errors.length, 1);
   assert.deepEqual(JSON.parse(errors[0]!), { event: "music_card_cleanup_exhausted", failures: 10, state: "created", reason: "delete_500" });
   assert.deepEqual(cards().map((row) => [row.failures, row.alerted]), [[11, 1]]);
-  status = 404; // deleted by someone else meanwhile
+  status = 404;
   time.now += DAY;
   await fire();
-  await drain(); // then readable marker scans find no other copy
+  await drain();
   assert.deepEqual(cards(), []);
 });
 
@@ -465,12 +460,10 @@ test("the exhausted cleanup alert reaches ops once, after the retry is recorded,
   outcome = () => { throw Error("two-bot is unreachable"); };
   time.now = endedAt + DAY;
   await fire();
-  // The alert carries no card, channel or member data, and the retry was already recorded.
   assert.deepEqual(seen, [{ event: "music_card_cleanup_exhausted", guild: GUILD }]);
   const [recorded] = rows[0] as { failures: number; alerted: number; due: number }[];
   assert.deepEqual([recorded!.failures, recorded!.alerted], [10, 1]);
   assert.ok(recorded!.due > time.now, JSON.stringify([recorded, time.now]));
-  // The refused alert is not lost: the card is reported again on its next daily retry.
   assert.deepEqual(cards().map((row) => [row.failures, row.alerted]), [[10, 0]]);
   outcome = () => new Response(null, { status: 204 });
   time.now = state.alarm!;
@@ -485,7 +478,7 @@ test("the exhausted cleanup alert reaches ops once, after the retry is recorded,
 test("an identity without a token keeps its card record and retries", async (t) => {
   const { music, fire, cards, calls } = setup(t, discord(() => undefined));
   await music.lease(GUILD, CHANNEL);
-  await music.lease(GUILD, "200000000000000002"); // identity 2 has no token
+  await music.lease(GUILD, "200000000000000002");
   await music.cardBegin(2, 1, MARKER);
   await music.cardSettled(2, 1, MARKER, ID);
   await music.release(2, 1);
@@ -510,13 +503,13 @@ test("the settle window follows the latest begin of a create retried late in a s
   const { music, fire, cards, state, time, drain } = setup(t, discord((call) => (history(call) ? Response.json([]) : undefined)));
   await music.lease(GUILD, CHANNEL);
   await music.cardBegin(1, 1, MARKER);
-  for (let step = 0; step < 90; step++) { // two hours of heartbeats
+  for (let step = 0; step < 90; step++) {
     time.now += 80_000;
     assert.equal(await music.renew(1, 1), true);
   }
-  assert.equal(await music.cardBegin(1, 1, MARKER), true); // the first create is only now sent
+  assert.equal(await music.cardBegin(1, 1, MARKER), true);
   const begun = time.now;
-  await music.release(1, 1); // crashed with that create in flight
+  await music.release(1, 1);
   await drain(2);
   assert.deepEqual(cards().map((row) => row.state), ["unresolved"]);
   assert.equal(state.alarm, begun + SETTLED_MS);
@@ -529,7 +522,7 @@ test("card records are capped per lease", async (t) => {
   await music.lease(GUILD, CHANNEL);
   for (const index of [0, 1, 2, 3]) assert.equal(await music.cardBegin(1, 1, `abcdefghij012345678${index}`), true);
   assert.equal(await music.cardBegin(1, 1, "abcdefghij0123456784"), false);
-  assert.equal(await music.cardBegin(1, 1, "abcdefghij0123456783"), true); // a retried begin still succeeds
+  assert.equal(await music.cardBegin(1, 1, "abcdefghij0123456783"), true);
 });
 
 test("guild music settings default to autoplay off, the cover accent and small art, and persist validated staff changes", async (t) => {
@@ -569,7 +562,7 @@ test("a settings change asks each live player to re-read it at once; autoplay an
 });
 
 test("a cleanup 429 waits out a valid Retry-After across a reload, then deletes only the ended card", async (t) => {
-  let limit: string | null = "600"; // ten minutes, past the two-minute backoff
+  let limit: string | null = "600";
   const page = [card(sf(1), OTHER_BOT, MARKER), card(sf(2), BOT, NEWER), card(sf(3), BOT, MARKER)];
   const { make, calls, state, time, cards, ended } = setup(t, discord((call) => {
     if (call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}`) return Response.json(card(ID, BOT, MARKER));
@@ -586,8 +579,8 @@ test("a cleanup 429 waits out a valid Retry-After across a reload, then deletes 
   await fire();
   assert.deepEqual(deletes(calls), [ID]);
   assert.deepEqual(cards().map((row) => [row.failures, row.due]), [[1, first + 30_000 + 10 * MINUTE]]);
-  music = make(); // a reload keeps the persisted retry
-  time.now = state.alarm!; // the pre-claimed two-minute retry wakes once and rearms for Retry-After
+  music = make();
+  time.now = state.alarm!;
   const count = calls.length;
   await fire();
   assert.equal(calls.length, count);
@@ -623,7 +616,6 @@ test("a rate-limited read defers the identity's other due cards without another 
   await music.release(1, 1);
   await fire();
   assert.deepEqual(calls.map((call) => call.path), ["/users/@me", `/channels/${CHANNEL}/messages/${ID}`]);
-  // Both wait out Retry-After; the skipped card records no failure.
   assert.deepEqual(cards().map((row) => [row.failures, row.due]).sort(), [[0, time.now + 10 * MINUTE], [1, time.now + 10 * MINUTE]]);
 });
 

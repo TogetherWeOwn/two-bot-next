@@ -72,7 +72,6 @@ test("search is live and marks playable tracks, falls back to the index only on 
   await search("語".repeat(120));
   assert.equal(searches().at(-1)!.url.searchParams.get("q"), "語".repeat(100));
 
-  // Only an outage falls back to the local index, which is still warming here; a refusal does not.
   for (const status of [429, 500, 503]) {
     answer = () => new Response(null, { status });
     const fallback = await search("rain");
@@ -83,7 +82,6 @@ test("search is live and marks playable tracks, falls back to the index only on 
   answer = () => new Response(JSON.stringify({ error: "bad_request" }), { status: 400 });
   assert.equal((await search("rain")).status, 502);
 
-  // A request names the recording only and maps NNTune's answer to the bot's statuses.
   answer = () => Response.json({ id: "r1", outcome: "created", kind: "recording", mbid: track.mbid, title: "Song", artist_name: "Artist" }, { status: 201 });
   const created = await request(track.mbid.toUpperCase());
   assert.equal(created.status, 200);

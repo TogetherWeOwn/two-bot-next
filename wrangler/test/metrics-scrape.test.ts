@@ -14,7 +14,6 @@ test("alert input dimensions match the Rust always-emitted scrape contract", () 
     const expected = Object.fromEntries(Object.entries(axes).map(([key, dimension]) => [key, rustLabels(dimension)]));
     assert.deepEqual(validatedLabels[name], expected, name);
   }
-  // New consumed families cannot silently bypass validation.
   const rules = readFileSync(new URL("../src/alert-rules.ts", import.meta.url), "utf8");
   const consumed = [...rules.matchAll(/gauge\("([^"]+)"\)/g)].map((m) => m[1]!);
   assert.deepEqual([...new Set(consumed)].sort(), Object.keys(validatedLabels).sort());
@@ -22,8 +21,6 @@ test("alert input dimensions match the Rust always-emitted scrape contract", () 
 });
 
 const isOptionalLine = (line: string) => Object.hasOwn(ALERT_OPTIONAL_INPUT_LABELS, line.split(/[{ ]/)[0]!);
-// The `voice` internal-actions family validates when present but is never
-// required: a rolled-back pre-`voice` container must still scrape.
 const isVoiceFamilyLine = (line: string) =>
   line.startsWith("two_bot_internal_actions_total{") && line.includes('family="voice"');
 
@@ -45,9 +42,6 @@ test("older exposition without the voice family still parses", () => {
 });
 
 test("a partially present voice family fails the scrape", () => {
-  // All-or-nothing: a missing outcome row would undercount refusals and
-  // clear a rising-refusal streak, so eleven of twelve voice rows is a
-  // failed scrape while zero of twelve is a rolled-back container.
   const lines = metricsLines();
   const voiceIndex = lines.findIndex(isVoiceFamilyLine);
   assert.ok(voiceIndex >= 0);
@@ -86,10 +80,6 @@ test("every consumed series rejects nonfinite, negative, fractional and nonnumer
   const lines = metricsLines();
   for (const name of Object.keys(validatedLabels)) {
     const index = lines.findIndex((line) => line.startsWith(`${name}{`) || line.startsWith(`${name} `));
-    // The lag gauge is a duration, not a counter: fractional positives are
-    // valid samples, while non-finite, negative and non-numeric stay rejected.
-    // The latency gauge additionally accepts NaN (no ACK yet on this
-    // connection); infinities, negatives and non-numeric stay rejected.
     const values = name === "two_bot_event_store_consumer_lag_seconds"
       ? ["NaN", "+Inf", "-Inf", "Infinity", "1e999", "-1", "0x10", "garbage", "1e20"]
       : name === "two_bot_gateway_latency_seconds"
@@ -105,13 +95,9 @@ test("every consumed series rejects nonfinite, negative, fractional and nonnumer
 });
 
 test("gateway pairing inputs fail the scrape when renamed, missing or malformed", () => {
-  // A Rust-side rename must fail loudly, never silently hold the unpaired
-  // rule off: the required resumes row is absent under its new name.
   assert.equal(parseAlertScrape(valid.replaceAll("two_bot_gateway_resumes_total", "two_bot_gateway_resumes_renamed_total")), null);
   assert.equal(parseAlertScrape(valid.replaceAll("two_bot_gateway_disconnects_total", "two_bot_gateway_disconnects_renamed_total")), null);
-  // Absent gateway rows are a failed scrape, not a quiet rule.
   assert.equal(parseAlertScrape(metricsLines().filter((line) => !line.startsWith("two_bot_gateway_")).join("\n")), null);
-  // Fractional, negative and nonfinite disconnects never reach the rule.
   for (const value of ["0.5", "-1", "NaN", "1e20"]) {
     assert.equal(parseAlertScrape(valid.replace("two_bot_gateway_disconnects_total 0", `two_bot_gateway_disconnects_total ${value}`)), null, value);
   }
@@ -142,8 +128,6 @@ test("additional series, new dimensions, reordered labels and unrelated NaN/Inf 
   const samples = parseAlertScrape(text);
   assert.ok(samples);
   assert.equal(samples.find((s) => s.name === "two_bot_gateway_latency_seconds")?.value, 0);
-  // The validated latency gauge accepts its unknown marker and fractional
-  // seconds; both are ordinary exposition, not malformed rows.
   const nanLatency = parseAlertScrape(valid.replace("two_bot_gateway_latency_seconds 0", "two_bot_gateway_latency_seconds NaN"));
   assert.ok(nanLatency);
   assert.ok(Number.isNaN(nanLatency.find((s) => s.name === "two_bot_gateway_latency_seconds")?.value));

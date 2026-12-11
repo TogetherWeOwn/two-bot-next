@@ -1,40 +1,3 @@
-/**
- * Acceptance tests (protected): one end-to-end deadline per ops path.
- *
- * Contract under test: the summary proxy, every read-only ops proxy
- * (`proxyOpsBody`: metrics, gateway, backfill, signed backfill-progress) and
- * the keepalive readiness read each enforce ONE six-second deadline across
- * the container fetch AND the bounded body consumption, and body cleanup is
- * best-effort. A container SDK fetch or response stream that ignores abort
- * must not be able to hold the caller (and the ownership gate) past the
- * budget:
- *
- * - a fetch that never resolves settles the caller at the deadline;
- * - a body whose stream stalls mid-read settles the caller at the deadline;
- * - a valid response that only arrives after the deadline is discarded,
- *   never proxied and never recorded as readiness;
- * - a `body.cancel()` whose promise never resolves cannot extend a
- *   refusal/error path (or any path) past the budget.
- *
- * Preserved behavior: generic failure bodies, byte caps (502 on oversize),
- * the summary `ready:false` 200-to-503 mapping, the signed-read 401, the
- * ownership fence, and keepalive scheduling (a failed probe still rearms;
- * a stale epoch drains without probing).
- *
- * These tests were written test-first against a baseline where the three
- * paths above passed a timeout signal to the fetch but not to the body
- * read, awaited the fetch without an abort race, and awaited
- * `body.cancel()` on refusal paths. The deadline tests are expected to
- * FAIL there (each hits the settle guard below) and PASS once the paths
- * use the same abortable pattern as the background metrics scrape. Do not
- * edit this file to make an implementation pass; fix the implementation.
- *
- * Runtime storage/TCP are in-memory; all env values are synthetic. No
- * Discord, database, deployed Worker, Docker daemon or secret bindings
- * are contacted. All transports and clocks are mocked: the production
- * 6000 ms `AbortSignal.timeout` is shrunk to 30 ms and asserted by value.
- * Run: node --import ./test/cloudflare-loader.mjs --test test/ops-proxy-deadlines-acceptance.test.ts
- */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -60,7 +23,6 @@ const WORKER_ENV = {
   OPS_ALERT_CHANNEL_ID: "123456789012345678",
   OPS_ALERT_FORWARDING: "on",
 };
-/** Shrunk deadline is 30 ms; a correct caller settles far inside this. */
 const SETTLE_BUDGET_MS = 800;
 
 function probeRequest(input: string, init?: RequestInit): Request {
@@ -140,21 +102,11 @@ async function harness(t: TestContext) {
   return { bot, logs, values, ctx, database };
 }
 
-/**
- * Shrink only the production 6000 ms deadline to 30 ms (the runner cancels
- * live waits near ~5 s) and hand back the mock so a test can assert the
- * production code really requested 6000.
- */
 function shrinkDeadline(t: TestContext) {
   const realTimeout = AbortSignal.timeout;
   return t.mock.method(AbortSignal, "timeout", (ms: number) => realTimeout(ms === 6000 ? 30 : ms));
 }
 
-/**
- * Fail (do not hang) when the caller does not settle inside the budget.
- * On the unfixed baseline this rejection is the RED evidence: the awaited
- * fetch/body/cancel never settles, so the guard fires first.
- */
 async function settleWithin<T>(work: Promise<T>, label: string, ms = SETTLE_BUDGET_MS): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const guard = new Promise<never>((_, reject) => {
@@ -175,7 +127,6 @@ function pathOf(input: unknown): string {
   return new URL(typeof input === "string" ? input : (input as Request).url).pathname;
 }
 
-/** A stream that yields an optional prefix chunk, then stalls forever. */
 function stalledStream(prefix?: string, onCancel?: () => void) {
   let pulled = false;
   return new ReadableStream<Uint8Array>({
@@ -194,7 +145,6 @@ function stalledStream(prefix?: string, onCancel?: () => void) {
   }, { highWaterMark: 0 });
 }
 
-/** A stream whose cancel hook runs but whose cancel promise never resolves. */
 function cancelStallStream(onCancel: () => void) {
   return new ReadableStream<Uint8Array>({
     pull() {},
@@ -206,10 +156,6 @@ function cancelStallStream(onCancel: () => void) {
 }
 
 const NEVER_FETCH = () => new Promise<Response>(() => {});
-
-// ---------------------------------------------------------------------------
-// Summary proxy (/ops/summary)
-// ---------------------------------------------------------------------------
 
 test("summary: fetch that ignores abort and never resolves settles 504 at the deadline", async (t) => {
   const h = await harness(t);
@@ -312,10 +258,6 @@ test("summary (preserved): ready=false maps 200 to 503 and oversize stays 502 ge
   assert.equal(await oversize.text(), "summary unavailable\n");
 });
 
-// ---------------------------------------------------------------------------
-// proxyOpsBody paths (/ops/metrics, /ops/gateway, /ops/backfill)
-// ---------------------------------------------------------------------------
-
 const OPS_PATHS = [
   { path: "/ops/metrics", unavailable: "metrics unavailable\n", validBody: "# HELP x\n" },
   { path: "/ops/gateway", unavailable: "ops unavailable\n", validBody: '{"ready":true}\n' },
@@ -384,8 +326,6 @@ for (const { path, unavailable, validBody } of OPS_PATHS) {
     assert.ok(cancelled >= 1, "refusal body cleanup attempted");
   });
 }
-
-// Signed backfill-progress rides the same proxy with headers attached.
 
 test("/ops/backfill/progress: never-resolving signed fetch settles 504 (not 401) at the deadline", async (t) => {
   const h = await harness(t);
@@ -456,10 +396,6 @@ test("ops proxies (preserved): wrong deployment fence refuses before any contain
   assert.equal(upstream.mock.callCount(), 0, "fenced calls never reach the container");
 });
 
-// ---------------------------------------------------------------------------
-// Keepalive readiness read
-// ---------------------------------------------------------------------------
-
 type ReadyzFixture = (signal: AbortSignal | undefined) => Promise<Response>;
 
 async function keepaliveHarness(t: TestContext, readyz: ReadyzFixture) {
@@ -476,7 +412,6 @@ async function keepaliveHarness(t: TestContext, readyz: ReadyzFixture) {
     if (path === "/metrics") return Promise.resolve(new Response(null, { status: 503 }));
     return readyz(signalOf(input, init));
   });
-  // Alert already firing: a failed/stale probe must never clear it.
   h.values.set(READINESS_KEY, {
     failures: 2, firstFailureAt: 123, alerted: true, lastProbeAt: 123, lastStatus: 503,
   });

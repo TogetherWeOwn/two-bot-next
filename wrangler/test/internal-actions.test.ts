@@ -1,11 +1,3 @@
-/**
- * TOG-12980: staging-only, default-dark Worker ingress for the private
- * internal-actions receiver (CISO conditions C1-C10, TOG-12979). The installed
- * Container SDK runs unmodified; runtime storage and TCP are in-memory and every
- * value is synthetic. No Discord, database, deployed Worker or secret is
- * contacted.
- * Run: node --import ./test/cloudflare-loader.mjs --test test/internal-actions.test.ts
- */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -41,10 +33,8 @@ const OWNER = {
 const SIGNATURE = `sha256=${"a".repeat(64)}`;
 const NONCE = "synthetic-nonce-0001";
 const BODY = '{"action":"announcement.post","channel":"smoke-throwaway"}';
-// Generated per run so no literal signing key exists in source.
 const KEYS = `web-staging:${randomBytes(32).toString("hex")}`;
 const CALLER_SECRET = `Bearer ${randomBytes(8).toString("hex")}`;
-// Runtime-generated too: a literal "idempotency-key" value trips gitleaks' generic-api-key rule.
 const INTENT_ID = `intent-${randomBytes(6).toString("hex")}`;
 
 const DARK_ENV = {
@@ -62,7 +52,6 @@ const RECEIVER_SECRETS = {
   TWO_INTERNAL_CHANNEL_KEYS: "smoke-throwaway:222333444555666777",
   TWO_INTERNAL_KEYS: KEYS,
 };
-/** What staging runs after the Operator's last step. */
 const ENABLED_ENV = { ...DARK_ENV, INTERNAL_ACTIONS_INGRESS: "1", ...RECEIVER_SECRETS };
 
 const SIGNED_HEADERS: Record<string, string> = {
@@ -75,7 +64,6 @@ const SIGNED_HEADERS: Record<string, string> = {
 };
 
 let clientCounter = 0;
-/** A fresh edge IP per request: per-IP buckets are module-level state. */
 function post(body: BodyInit | null = BODY, headers: Record<string, string> = SIGNED_HEADERS, path = ACTIONS_PATH, method = "POST") {
   const init: RequestInit & { duplex?: "half" } = {
     method,
@@ -184,7 +172,6 @@ async function harness(t: TestContext, env: Record<string, unknown>,
   workerEnv["TWO_BOT"] = { getByName: () => bot };
   const call = (request: Request) =>
     worker.fetch(request, workerEnv as unknown as Env, {} as ExecutionContext);
-  /** Probes (not public ingress) start the container, as in production. */
   const warm = async () => {
     const response = await bot.fetch(new Request("https://worker.invalid/health", { headers: { [DEPLOYMENT_HEADER]: ID } }));
     assert.equal(response.status, 200);
@@ -201,8 +188,6 @@ async function harness(t: TestContext, env: Record<string, unknown>,
 async function bodyOf(response: Response): Promise<string> {
   return response.text();
 }
-
-// ---------------------------------------------------------------- dark by default
 
 test("dark states are indistinguishable from today's behavior and never touch the container", async (t) => {
   const baseline = await harness(t, DARK_ENV);
@@ -235,7 +220,6 @@ test("production-shaped env (no ingress var) stays dark even with receiver secre
   const response = await h.call(post());
   assert.notEqual(response.status, 200);
   assert.deepEqual(h.seen, []);
-  // The DO route is dark too, whatever reaches it.
   const direct = await h.bot.fetch(new Request(`https://worker.invalid${ACTIONS_PATH}`, {
     method: "POST", body: BODY, headers: { ...SIGNED_HEADERS, [DEPLOYMENT_HEADER]: ID },
   }));
@@ -276,8 +260,6 @@ test("production Web Jobs ingress requires a valid dedicated secret and excludes
   assert.equal(call?.headers["x-two-key-id"], keyId);
   assert.equal(new TextDecoder().decode(call?.body ?? undefined), body);
 });
-
-// ---------------------------------------------------------------- enabled: refusals before the container
 
 test("enabled route refuses non-POST, query and unsigned shapes without touching the container", async (t) => {
   const h = await harness(t, ENABLED_ENV);
@@ -334,7 +316,6 @@ test("wrong content type, content encoding and missing signing headers are refus
     try {
       response = await h.call(post(BODY, headers));
     } catch {
-      // The runtime itself rejects some header values before the Worker runs.
       continue;
     }
     assert.equal(response.status, status, name);
@@ -350,11 +331,9 @@ test("oversize, empty and slow bodies are refused before the container", async (
   await h.warm();
   const before = h.seen.length;
 
-  // Declared too large: refused without reading a byte.
   const declared = await h.call(post(new Uint8Array(MAX_BODY_BYTES + 1)));
   assert.equal(declared.status, 413);
 
-  // Undeclared (streamed) too large.
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(new Uint8Array(MAX_BODY_BYTES));
@@ -371,7 +350,6 @@ test("oversize, empty and slow bodies are refused before the container", async (
   assert.ok([400, 413].includes(bad.status));
   assert.equal(h.seen.length, before);
 
-  // A body that never ends is cut at the body timeout.
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const stalled = new ReadableStream<Uint8Array>({ pull: () => new Promise(() => {}) });
   const pending = h.call(post(stalled));
@@ -414,7 +392,6 @@ test("per-IP bucket returns 429 before the container; the in-flight cap bounds c
   assert.match(retryAfter ?? "", /^\d+$/);
   assert.ok(h.seen.length - before < 25, "refused requests never reached the container");
 
-  // Concurrency: stall the DO and exceed the per-isolate cap from distinct IPs.
   resetIngressLimits();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -455,12 +432,9 @@ test("a stalled upstream is cut at the request deadline with a fixed envelope", 
   assert.deepEqual(h.seen, []);
 });
 
-// ---------------------------------------------------------------- enabled: forwarding
-
 test("forwards exactly the allowlisted headers and unchanged bytes to the fixed receiver port", async (t) => {
   const h = await harness(t, ENABLED_ENV);
   await h.warm();
-  // Not valid UTF-8, CRLFs, trailing whitespace and NUL: forwarded verbatim.
   const payload = new Uint8Array([0x7b, 0x22, 0xff, 0xfe, 0x00, 0x0d, 0x0a, 0x20, 0x7d, 0x20, 0x0a]);
   const request = post(payload, {
     ...SIGNED_HEADERS,
@@ -485,7 +459,6 @@ test("forwards exactly the allowlisted headers and unchanged bytes to the fixed 
     "content-type", "idempotency-key", "x-request-id",
     "x-two-key-id", "x-two-nonce", "x-two-signature", "x-two-timestamp",
   ]);
-  // No inbound id here, so the edge minted one: a valid join key, not a leak.
   assert.ok(isRequestId(call.headers["x-request-id"] ?? ""));
   assert.equal(call.headers["x-two-signature"], SIGNATURE);
   assert.equal(call.headers["x-two-nonce"], NONCE);
@@ -528,8 +501,7 @@ test("receiver answers relay with allowlisted headers only; container error text
   assert.equal((await relayed.json() as { ok: boolean }).ok, false);
   assert.ok(upstream.bodyUsed && !upstream.body?.locked, "the native reader must release the consumed body");
 
-  // Refused shapes bypass the SDK proxy pipe. The pinned SDK (0.3.7,
-  // unmodified) forwards container bodies through
+  // The pinned SDK (0.3.7, unmodified) forwards container bodies through
   // `res.body?.pipeTo(writable).finally(...)` with no rejection handler, so an
   // early consumer cancel aborts that internal pipe and rejects with
   // `undefined` — the same wart the /ops/metrics cancel path already lives
@@ -594,7 +566,6 @@ test("the ownership fence refuses ingress; a stale or spoofed deployment never f
     assert.deepEqual(h.seen, []);
   }
 
-  // Straight to the DO with a wrong id: the fence refuses even a well-formed request.
   const h = await harness(t, ENABLED_ENV);
   await h.warm();
   const before = h.seen.length;
@@ -639,8 +610,6 @@ test("snapshot dispatch returns direct v1 while ordinary ingress keeps its envel
       assert.equal(headers[LIVE_SNAPSHOT_DISPATCH_HEADER], undefined);
       return Response.json({ ok: true, request_id: headers["x-request-id"], result: { message_id: "1" } });
     }
-    // In-memory peer for the Rust snapshot HTTP contract. Verify the MAC on
-    // received bytes so a syntactically valid but mismatched MAC is refused.
     if (headers[LIVE_SNAPSHOT_DISPATCH_HEADER] !== "1" || method !== "POST" || !body ||
       headers["x-two-key-id"] !== scope.keyId ||
       !headers["x-two-timestamp"] || !headers["x-two-nonce"] ||
@@ -765,7 +734,6 @@ test("snapshot relay requires the configured guild, key, owner and staging use",
 
   h.setReceiver(() => new Response(new ReadableStream<Uint8Array>({
     pull(controller) {
-      // No eager pull. The grant expires when the relay reads the body.
       t.mock.timers.setTime(stagingUse.expiresAt);
       controller.enqueue(new TextEncoder().encode(JSON.stringify(fresh)));
       controller.close();
@@ -798,11 +766,6 @@ test("logs carry only scalar event, status, error class, request id, release and
   for (const line of h.logs) for (const secret of secrets) assert.ok(!line.includes(secret), secret);
 });
 
-// Paperclip Review (PR #1116): pin the edge wiring with an exact SHA. The
-// shape test above accepts `sha|unknown`, so replacing `env.CONTAINER_RELEASE`
-// with `undefined` at the edge call site stays green. This test drives a real
-// 40-hex SHA through `worker.fetch` and asserts the span line carries it
-// verbatim; a hostile value must bucket to the visible "unknown".
 test("edge stamps the deploy CONTAINER_RELEASE on span lines; hostile values bucket to unknown", async (t) => {
   const sha = "9f3a1c7e2b4d6a8c0e1f3a5b7c9d2e4f6a8b0c1d";
   const withSha = await harness(t, { ...ENABLED_ENV, CONTAINER_RELEASE: sha });
@@ -834,11 +797,6 @@ test("edge stamps the deploy CONTAINER_RELEASE on span lines; hostile values buc
   assert.ok(hostile.logs.every((line) => !line.includes("hunter2")), "hostile release must not echo");
 });
 
-// Paperclip Review (PR #1116): pin the DO wiring with an exact SHA. Warming
-// the keepalive probe with a /readyz `build_revision` SHA sets `lastRelease`;
-// a DO-side refusal (malformed header, before the ownership fence) must carry
-// that SHA verbatim. Passing `null` at any DO call site logs "unknown" and
-// fails this test.
 test("DO stamps the probed build_revision on span lines", async (t) => {
   const sha = "9f3a1c7e2b4d6a8c0e1f3a5b7c9d2e4f6a8b0c1d";
   const h = await harness(t, ENABLED_ENV);
@@ -875,9 +833,6 @@ test("DO stamps the probed build_revision on span lines", async (t) => {
   }
 });
 
-// Paperclip Review round 4 (PR #1116): pin the merged-in #1181 refusal sites
-// with an exact SHA. The abort/throw/relay branches arrived from main without
-// the trailing `release` argument and logged `unknown` despite a valid SHA.
 test("abort/throw/relay refusals stamp the SHA (no unknown leak)", async (t) => {
   const sha = "9f3a1c7e2b4d6a8c0e1f3a5b7c9d2e4f6a8b0c1d";
   const lines: string[] = [];
@@ -887,7 +842,6 @@ test("abort/throw/relay refusals stamp the SHA (no unknown leak)", async (t) => 
   resetIngressLimits();
   t.after(() => resetIngressLimits());
 
-  // 1. Synchronous forward throw -> 503 unavailable.
   const syncThrow = await handleActionsIngress(
     post(BODY, SIGNED_HEADERS),
     `span-release-sync-${randomBytes(4).toString("hex")}`,
@@ -897,7 +851,6 @@ test("abort/throw/relay refusals stamp the SHA (no unknown leak)", async (t) => 
   assert.equal(syncThrow.status, 503);
   await syncThrow.arrayBuffer();
 
-  // 2. Abort-driven forward rejection -> 504 upstream_timeout.
   const timeoutMock = t.mock.method(AbortSignal, "timeout", () => AbortSignal.abort());
   try {
     const aborted = await handleActionsIngress(
@@ -912,7 +865,6 @@ test("abort/throw/relay refusals stamp the SHA (no unknown leak)", async (t) => 
     timeoutMock.mock.restore();
   }
 
-  // 3. Relay with an already-aborted signal -> 503 unavailable.
   const relayed = await relayReceiverResponse(
     Response.json({ ok: true }),
     "01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -952,7 +904,6 @@ test("minted request id survives header filtering and an upstream refusal", asyn
 test("honored request id survives ingress refusal and receiver forward", async (t) => {
   const h = await harness(t, ENABLED_ENV);
   await h.warm();
-  // Hand-built 26-char Crockford id (no I/L/O/U, no lowercase).
   const sent = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
   assert.equal(sent.length, 26);
   const refused = await h.call(post(BODY, { ...SIGNED_HEADERS, "content-type": "text/plain", "x-request-id": sent }));
@@ -965,7 +916,6 @@ test("honored request id survives ingress refusal and receiver forward", async (
   assert.equal(calls[0]?.headers["x-request-id"], sent);
   const ingress = h.logs.filter((line) => line.includes("internal_actions_ingress"));
   assert.ok(ingress.every((line) => line.includes(sent)), "refusal log must join by the sent id");
-  // An attacker-shaped value is never honored, forwarded or logged.
   const attacker = "Bearer synthetic-ingress-secret";
   const refusedAttacker = await h.call(post(BODY, { ...SIGNED_HEADERS, "content-type": "text/plain", "x-request-id": attacker }));
   assert.equal(refusedAttacker.status, 415);
@@ -989,8 +939,6 @@ test("receiver relay refusal keeps the request id from the incoming request", as
   assert.equal(response.status, 503);
   assert.equal((await response.json() as { request_id: string }).request_id, sent);
 });
-
-// ---------------------------------------------------------------- container wiring
 
 test("receiver env reaches the Container only while TWO_INTERNAL_ACTIONS is exactly 1", async (t) => {
   const dark = await harness(t, { ...DARK_ENV, INTERNAL_ACTIONS_INGRESS: "1", TWO_INTERNAL_KEYS: KEYS, TWO_INTERNAL_CALLERS: "x:y" });
@@ -1053,7 +1001,6 @@ test("a receiver that never listens fails startup instead of reporting ready", a
   t.mock.method(h.runtime, "start", (config: { env?: Record<string, string> }) => {
     h.starts.push(structuredClone(config));
     h.runtime.running = true;
-    // Only the health port ever listens; the sidecar cannot reach the receiver.
   });
   const tcp = t.mock.method(h.runtime, "getTcpPort", (port: number) => ({
     fetch: async () => {
@@ -1068,8 +1015,6 @@ test("a receiver that never listens fails startup instead of reporting ready", a
   assert.ok(tcp.mock.calls.some(({ arguments: [port] }) => port === RECEIVER_PORT));
 });
 
-// TOG-16851: with the receiver on and listening on the Worker's wildcard bind,
-// the startup port check for both ports succeeds and the container is healthy.
 test("health and receiver ports listening together pass startup while enabled", async (t) => {
   const h = await harness(t, ENABLED_ENV);
   await h.bot.startAndWaitForPorts(8080, { portReadyTimeoutMS: 2000, waitInterval: 50 });
@@ -1080,8 +1025,6 @@ test("health and receiver ports listening together pass startup while enabled", 
   assert.equal(env[CONTAINER_MARKER], CONTAINER_MARKER_VALUE);
   assert.deepEqual(h.bot.requiredPorts, [8080, RECEIVER_PORT]);
 });
-
-// ---------------------------------------------------------------- TOG-20884: incremental relay cap
 
 function trackedChunks(chunks: Uint8Array[], hooks: { onCancel?: () => void } = {}) {
   const state = { pulls: 0, delivered: 0, cancelled: false };
@@ -1144,7 +1087,6 @@ test("relay admits a below-cap envelope, projects it and filters headers with re
   assert.deepEqual(await relayed.json(), envelope);
   assert.equal(state.cancelled, false);
 
-  // Invalid retry-after is stripped, not forwarded.
   const { stream: badRetry } = trackedChunks([payload]);
   const invalid = await relayReceiverResponse(jsonResponse(badRetry, 200, { "retry-after": "7.5" }), requestId);
   assert.equal(invalid.status, 200);
@@ -1156,7 +1098,6 @@ test("relay admits a valid envelope at exactly the 64 KiB cap", async (t) => {
   t.mock.method(console, "warn", () => {});
   const requestId = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
   const envelope = { ok: true, request_id: requestId, result: { message_id: "1" } };
-  // Whitespace fills the byte budget without changing the envelope.
   const padded = JSON.stringify(envelope).padEnd(MAX_RESPONSE_BYTES, " ");
   assert.equal(padded.length, MAX_RESPONSE_BYTES);
   const bytes = new TextEncoder().encode(padded);
@@ -1189,7 +1130,6 @@ test("relay cancels rejected shapes without reading a never-ending tail", async 
   const endless = () =>
     new ReadableStream<Uint8Array>({ pull: () => { pulls++; return new Promise<never>(() => {}); }, cancel() { cancelled = true; } });
 
-  // Wrong media with a tail that never ends: must resolve promptly via cancel.
   const textTail = await relayReceiverResponse(
     new Response(endless(), { status: 500, headers: { "content-type": "text/plain" } }),
   );
@@ -1245,7 +1185,6 @@ test("relay stream errors and oversize sentinels become the fixed envelope", asy
   const errorText = await fixedEnvelope(errored);
   assert.ok(!errorText.includes("boom") && !errorText.includes(KEYS));
 
-  // Oversize body carrying the sentinel: cancelled early, sentinel never leaves.
   const big = new Uint8Array(MAX_RESPONSE_BYTES + 1).fill(0x7a);
   const { stream } = trackedChunks([big]);
   const oversize = await relayReceiverResponse(jsonResponse(stream));

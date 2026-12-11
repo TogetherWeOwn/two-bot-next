@@ -29,7 +29,6 @@ function signed(body: string, { target = TARGET, time = NOW, key = KEY } = {}) {
 }
 
 function setup(t: TestContext, overrides: Partial<MusicEnv> = {}, { legacyRadio = false, now = () => NOW * 1000, shared = undefined as DatabaseSync | undefined } = {}) {
-  // A `shared` database and its clock belong to the caller, so one fixture can restart the object over the same storage.
   const db = shared ?? new DatabaseSync(":memory:");
   if (legacyRadio) db.exec("CREATE TABLE settings (id INTEGER PRIMARY KEY, autoplay INTEGER NOT NULL, accent TEXT NOT NULL); INSERT INTO settings VALUES (1, 1, 'cover')");
   if (!shared) {
@@ -188,7 +187,6 @@ test("a live play keeps NNTune's own answer when it takes up to 15 s", async (t)
     budgets.set(signal, ms);
     return signal;
   });
-  // NNTune answering after `ms`: the call fails if its own deadline is shorter.
   const answerAfter = (ms: number) => metadata.mock.mockImplementationOnce(async (_url: URL, init: RequestInit) => {
     if (ms >= budgets.get(init.signal!)!) throw new DOMException("timed out", "TimeoutError");
     return Response.json({ status: "not_available" });

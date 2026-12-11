@@ -12,20 +12,6 @@ import {
 import { ALERT_INPUT_LABELS, ALERT_OPTIONAL_INPUT_LABELS, parseAlertScrape } from "../src/metrics-scrape.ts";
 import { metricsBody, metricsLines, rustLabels } from "./fixtures/metrics.ts";
 
-// Acceptance contract: the eleven emitted domain-outcome and voice-liveness
-// series with zero alert-rule hits get pipeline coverage. Seven are consumed
-// here, each a ticket: feed-fetch error growth, a sustained EventSub
-// receive/classify gap, reconcile prior-failed findings, automod sanction
-// refusals, moderation enforcement failures, a stuck voice REST attempt, and
-// voice global-backoff caps. Four families stay deliberately unconsumed:
-// feed fetch attempts (every non-success pairs 1:1 with an error increment,
-// so the errors sum carries the same signal with finer reason codes),
-// presence capture (no production producer yet; the family renders zeros
-// until the event-store S3 cutover lands), join occupancy (distribution
-// telemetry for capacity curves; no bucket is a fault), and reconcile
-// actions (successful mutations; failures ticket through the failed-pass
-// rule). Each deferral is recorded in the catalog, never silent.
-
 const FEED = "feed_fetch_failures";
 const GAP = "eventsub_receive_gap";
 const PRIOR = "eventsub_reconcile_prior_failed";
@@ -93,10 +79,6 @@ test("catalog: rule ids match the Rust evidence list, preserve append positions 
   const rustIds = /pub const ALERT_RULE_IDS: \[&str; \d+\] = \[([\s\S]*?)\];/.exec(evidence);
   assert.ok(rustIds, "ALERT_RULE_IDS not found in crates/core/src/evidence.rs");
   assert.deepEqual(RULES.map((r) => r.id), [...rustIds[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!));
-  // The 39-rule historical prefix ends with the global-pause ticket,
-  // then the four gateway-transport tickets and the three guard-health
-  // pages; the seven domain-outcome rules append after all three without
-  // displacing anything.
   assert.equal(RULES[28]?.id, "prefix_trigger_verdict_refusals");
   assert.equal(RULES[32]?.id, "voice_queue_stall");
   assert.equal(RULES[38]?.id, "rest_global_pauses");
@@ -184,8 +166,6 @@ test("scrape validation: the seven consumed families are optional-when-present w
     .filter((l) => !names.some((family) => l.startsWith(`${family} `) || l.startsWith(`${family}{`)))
     .join("\n");
   assert.ok(parseAlertScrape(older), "older exposition without the domain-outcome families still parses");
-  // Present but malformed fails the whole scrape: a bad row must never
-  // silently hold a rule off or on.
   const poison = (family: string, value: string) => {
     const lines = full.split("\n");
     const i = lines.findIndex((l) => l.startsWith(`${family}{`) || l.startsWith(`${family} `));
@@ -304,12 +284,10 @@ test("healthy moderation outcomes never fire without an enforcement failure", ()
 
 for (const { id, build, get } of counterCases) {
   test(`${id} tickets on any increase, never on the first sample or a reset`, () => {
-    // First sample only stores the baseline, even with a large nonzero count.
     assert.deepEqual(ev(build(0)).firing, []);
     const baseline = ev(build(10_000));
     assert.deepEqual(baseline.firing, []);
     assert.equal(get(baseline.state), 10_000);
-    // Any increase tickets, however small; each increase is one window verdict.
     const fired = ev(build(10_001), baseline.state);
     assert.deepEqual(fired.firing, [id]);
     const ticket = transitionMessages(baseline.firing, fired.firing)[0]!;
@@ -319,7 +297,6 @@ for (const { id, build, get } of counterCases) {
     assert.deepEqual(flat.firing, [], "a flat window is a quiet window, not a held ticket");
     assert.match(transitionMessages(fired.firing, flat.firing)[0]!, new RegExp(`RESOLVED ${id}\\.`));
     assert.deepEqual(ev(build(10_005), flat.state).firing, [id], "the next increase tickets again");
-    // A counter that went backwards means the process restarted: re-baseline silently.
     const restart = ev(build(2), fired.state);
     assert.deepEqual(restart.firing, []);
     assert.equal(get(restart.state), 2);
@@ -330,12 +307,9 @@ for (const { id, build, get } of counterCases) {
 test("feed failures sum every error class, including unknown collapses", () => {
   const baseline = ev(feedLines({}));
   assert.deepEqual(baseline.firing, []);
-  // Growth isolated to `other` still tickets: the errors family records
-  // failures only, so an unknown class is a failed fetch with a lost reason.
   assert.deepEqual(ev(feedLines({ other: 1 }), baseline.state).firing, [FEED]);
   const http = ev(feedLines({ http_error: 4, deadline: 2 }));
   assert.deepEqual(ev(feedLines({ http_error: 4, deadline: 3 }), http.state).firing, [FEED]);
-  // A hostile extra row is ignored, never a subject: the fixed twelve still judge.
   const hostile = [...feedLines({ transport: 1 }), `${FEED_SERIES}{error_class="__proto__"} 99`];
   assert.deepEqual(ev(hostile, baseline.state).firing, [FEED]);
 });
@@ -344,18 +318,12 @@ test("prior-failed findings stay silent on windows where a failed pass grew", ()
   const window = reconcileWindow;
   const baseline = ev(window(10, 2, 7, 3));
   assert.deepEqual(baseline.firing, []);
-  // The pass found prior failures and failed to converge: the failed-pass
-  // ticket already names this window, so the finding stays silent.
   const failed = ev(window(10, 2, 8, 5), baseline.state);
   assert.deepEqual(failed.firing, ["eventsub_reconcile_failed"], "one failed pass raises exactly one ticket");
   assert.deepEqual(ev(window(11, 3, 8, 5), baseline.state).firing, ["eventsub_reconcile_failed"],
     "failed growth suppresses findings even beside healthy and pending growth");
-  // The same finding beside healthy growth tickets on its own: the repair
-  // landed and no other rule names the window.
   const repaired = ev(window(11, 2, 8, 6), failed.state);
   assert.deepEqual(repaired.firing, [PRIOR]);
-  // A finding without the failed-pass row is no window: suppression cannot
-  // be judged, so the baseline survives it.
   const noPasses = ev([`${RECONCILE_ERRORS_SERIES}{error_class="reconcile_prior_failed"} 9`], repaired.state);
   assert.deepEqual(noPasses.firing, []);
   assert.deepEqual(ev(window(12, 2, 8, 10), noPasses.state).firing, [PRIOR], "growth after the gap tickets");
@@ -363,8 +331,6 @@ test("prior-failed findings stay silent on windows where a failed pass grew", ()
 
 test("prior-failed findings wait for a completed pass across mid-pass scrapes", () => {
   const baseline = ev(reconcileWindow(5, 0, 0, 0));
-  // The Rust producer records the finding before awaiting the repair and
-  // verification calls. Repeated mid-pass scrapes must not consume it.
   let state = baseline.state;
   for (let i = 0; i < 2; i++) {
     const midPass = ev(reconcileWindow(5, 0, 0, 1), state);
@@ -377,7 +343,6 @@ test("prior-failed findings wait for a completed pass across mid-pass scrapes", 
   assert.equal(failed.state.reconcilePriorFailed, 1, "failed completion consumes the finding");
   assert.deepEqual(ev(reconcileWindow(6, 0, 1, 1), failed.state).firing, [],
     "later recovery cannot re-ticket the failed pass's finding");
-  // A completed non-failed outcome judges the retained finding exactly once.
   for (const completed of [reconcileWindow(6, 0, 0, 1), reconcileWindow(5, 1, 0, 1)]) {
     const repaired = ev(completed, state);
     assert.deepEqual(repaired.firing, [PRIOR], "healthy and pending completions both ticket");
@@ -388,9 +353,9 @@ test("prior-failed findings wait for a completed pass across mid-pass scrapes", 
 test("prior-failed suppression re-baselines when any companion counter goes backwards", () => {
   const baseline = ev(reconcileWindow(5, 2, 2, 0));
   for (const [healthy, pending, failed] of [
-    [5, 2, 1], // failed counter reset, prior counter grew
-    [4, 3, 2], // healthy counter reset
-    [6, 1, 2], // pending counter reset
+    [5, 2, 1],
+    [4, 3, 2],
+    [6, 1, 2],
   ] as const) {
     const restarted = ev(reconcileWindow(healthy, pending, failed, 1), baseline.state);
     assert.deepEqual(restarted.firing, ["eventsub_reconcile_failed"],
@@ -458,7 +423,6 @@ test("a sustained receive gap tickets on the third consecutive sample", () => {
   const gap = (received: number, classified: number) =>
     [`${RECEIVED_SERIES} ${received}`, ...classifiedLines({ notification: classified })];
   assert.deepEqual(ev(gap(100, 100)).firing, [], "paired counts are silent");
-  // One or two gapped samples stay quiet: a scrape can land mid-delivery.
   let state = ev(gap(100, 100)).state;
   state = ev(gap(101, 100), state).state;
   assert.deepEqual(state.firing, []);
@@ -469,7 +433,6 @@ test("a sustained receive gap tickets on the third consecutive sample", () => {
   const ticket = transitionMessages(state.firing, fired.firing)[0]!;
   assert.match(ticket, new RegExp(`ALERT ${GAP} \\(ticket\\):`));
   assert.ok(ticket.includes(runbookUrl(ruleFor(GAP)!)), "ticket carries the runbook deep link");
-  // A closed gap resolves; the ticket does not re-notify while held open.
   const closed = ev(gap(110, 110), fired.state);
   assert.deepEqual(closed.firing, []);
   assert.match(transitionMessages(fired.firing, closed.firing)[0]!, new RegExp(`RESOLVED ${GAP}\\.`));
@@ -494,24 +457,17 @@ test("receive gap: partial families and negative gaps are no window", () => {
   const full = (received: number, classified: number) =>
     [`${RECEIVED_SERIES} ${received}`, ...classifiedLines({ notification: classified })];
   const baseline = ev(full(50, 50)).state;
-  // Missing received row, missing classified family, or one kind row short:
-  // no window, baseline untouched, never a firing reason.
   const partialKinds = classifiedLines({ notification: 50 }).slice(1);
   for (const lines of [[`${RECEIVED_SERIES} 51`], classifiedLines({ notification: 50 }), [`${RECEIVED_SERIES} 51`, ...partialKinds]] as const) {
     assert.deepEqual(ev([...lines], baseline).firing, [], "missing evidence is not a firing reason");
   }
-  // Classified ahead of received cannot happen in one process (every
-  // classification was received first); a corrupt sample holds, never judges.
   assert.deepEqual(ev(full(50, 55), baseline).firing, [], "a negative gap is no window");
-  // A process restart (both counters reset together) closes the gap: the
-  // wedge died with the old process, so the ticket resolves.
   let firing = ev(full(50, 50)).state;
   firing = ev(full(55, 50), firing).state;
   firing = ev(full(56, 50), firing).state;
   const fired = ev(full(57, 50), firing);
   assert.deepEqual(fired.firing, [GAP]);
   assert.deepEqual(ev(full(2, 2), fired.state).firing, [], "a joint reset resolves");
-  // A gap (missing family) breaks the streak but preserves a firing ticket.
   const held = ev([`${RECEIVED_SERIES} 60`], fired.state);
   assert.deepEqual(held.firing, [GAP]);
   assert.deepEqual(ev(full(60, 60), held.state).firing, [], "the return sample can still resolve");
@@ -520,9 +476,6 @@ test("receive gap: partial families and negative gaps are no window", () => {
 test("a failed scrape breaks the gap and stuck streaks without firing", () => {
   const gap = (received: number, classified: number) =>
     [`${RECEIVED_SERIES} ${received}`, ...classifiedLines({ notification: classified })];
-  // Two gapped samples, a failed scrape, then two more: the streak restarts,
-  // so the fourth gapped sample stays quiet and only the third consecutive
-  // post-scrape sample tickets.
   let state = ev(gap(100, 100)).state;
   state = ev(gap(101, 100), state).state;
   state = ev(gap(102, 100), state).state;
@@ -534,7 +487,6 @@ test("a failed scrape breaks the gap and stuck streaks without firing", () => {
   resumed = ev(gap(104, 100), resumed).state;
   assert.deepEqual(resumed.firing, [], "two post-scrape gaps stay quiet");
   assert.deepEqual(ev(gap(105, 100), resumed).firing, [GAP]);
-  // Same for the stuck gauge: two stuck samples, a failed scrape, one more.
   const age = (n: number) => [`${STUCK_SERIES} ${n}`];
   let stuck = ev(age(61), ev(age(61)).state).state;
   stuck = ev(age(61), interruptDispatchDrops(stuck)).state;
@@ -556,13 +508,11 @@ test("a stuck voice REST attempt tickets on the third consecutive sample", () =>
   const ticket = transitionMessages(state.firing, fired.firing)[0]!;
   assert.match(ticket, new RegExp(`ALERT ${STUCK} \\(ticket\\):`));
   assert.ok(ticket.includes(runbookUrl(ruleFor(STUCK)!)), "ticket carries the runbook deep link");
-  // At or below the bound resolves; further stuck samples do not re-notify.
   const cleared = ev(age(60), fired.state);
   assert.deepEqual(cleared.firing, []);
   assert.match(transitionMessages(fired.firing, cleared.firing)[0]!, new RegExp(`RESOLVED ${STUCK}\\.`));
   assert.deepEqual(transitionMessages(fired.firing, ev(age(120), fired.state).firing), [],
     "further stuck samples must not re-notify");
-  // A healthy ceiling never fires, however often it is sampled.
   let ceiling = ev(age(10)).state;
   for (const n of [10, 9, 10, 60, 0]) ceiling = ev(age(n), ceiling).state;
   assert.deepEqual(ceiling.firing, [], "at-or-below-bound reads stay silent");
@@ -632,8 +582,6 @@ for (const { id, series, build, get } of counterCases) {
     const baseline = ev(build(5));
     const fired = ev(build(6), baseline.state);
     assert.deepEqual(fired.firing, [id]);
-    // No window, no verdict: the ticket lifecycle is per increase, so a gap
-    // carries no evidence either way and the baseline survives it.
     for (const gap of [[], [`${series} NaN`]] as const) {
       const unknown = ev([...gap], fired.state);
       assert.deepEqual(unknown.firing, []);
@@ -669,7 +617,6 @@ for (const { id, series, build, get } of counterCases) {
   test(`${id}: a partial family is no window`, () => {
     const fired = ev(build(7), ev(build(6)).state);
     assert.deepEqual(fired.firing, [id]);
-    // Every fixed series must be present: a partial family keeps the baseline.
     const partial = build(9).slice(1);
     const unknown = ev(partial.length > 0 ? partial : [`${series}{other="x"} 9`], fired.state);
     assert.deepEqual(unknown.firing.filter((k) => k === id), [],
@@ -680,13 +627,10 @@ for (const { id, series, build, get } of counterCases) {
 
 test("domain-outcome state survives DO reconstruction and reads legacy storage without the new fields", () => {
   const count = (n: number) => [`${BACKOFF_SERIES} ${n}`];
-  // A baseline round-tripped through JSON keeps judging windows.
   let state = ev(count(40)).state;
   state = ev(count(40), JSON.parse(JSON.stringify(state))).state;
   assert.deepEqual(state.firing, []);
   assert.deepEqual(ev(count(41), JSON.parse(JSON.stringify(state))).firing, [BACKOFF]);
-  // Storage written before these rules existed has none of their fields: the
-  // first counter sample is a baseline, never a firing.
   const legacy = {
     firing: [] as string[], rest429: 0, restTotal: 0, poolStreak: 0, dbErrors: 0,
     sendBlocked: 0, sendBlockedStreak: 0, voiceOps: 0, voiceFailures: 0,

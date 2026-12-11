@@ -1,14 +1,3 @@
-/**
- * Read-only ops dashboard (TOG-22861): static ungated Worker-served page
- * polling the gated `GET /ops/summary`, human auth via Cloudflare Access
- * service tokens on the summary only (both headers, strict mode),
- * strictly read-only, staging + production workers.dev break-glass until a
- * custom domain exists (pinned by scripts/test-env-bindings.py). Synthetic
- * bindings only — no endpoint, database or secret is contacted.
- *
- * Run: node --import ./test/cloudflare-loader.mjs --test test/ops-dashboard.test.ts
- */
-
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -58,8 +47,6 @@ function workerEnv(secrets?: { id?: string; secret?: string; scrape?: string }) 
 }
 
 const ctx = {} as ExecutionContext;
-// The attempt cap is per caller: isolate every request on its own caller so
-// one case cannot spend another's budget (the cap itself gets its own test).
 let callerSeq = 0;
 const freshCaller = () => `test-caller-${++callerSeq}`;
 const creds = {
@@ -161,8 +148,6 @@ test(`${OPS_DASHBOARD_PATH}: serves the static read-only page with the right hea
   for (const token of ['"POST"', '"PUT"', '"DELETE"', '"PATCH"', "method:"]) {
     assert.ok(!html.includes(token), `page must be strictly read-only (found ${token})`);
   }
-  // Pins the /readyz shape: readiness comes from components (or the 200 vs
-  // 503 status), never a `ready` field the bot never sends.
   assert.ok(!html.includes("data.ready"), "page must not read a ready field");
   assert.ok(html.includes("application/json"), "page must check the JSON content type");
   assert.ok(html.includes("res.status === 503"), "page must render the 503 readiness report");
@@ -196,7 +181,6 @@ test(`${OPS_DASHBOARD_PATH}: CSP authorizes only the page's inline blocks`, asyn
   assert.equal(directives.length, Object.keys(expected).length, "no duplicate or extra directives");
   assert.deepEqual(Object.fromEntries(directives.map(([name, ...sources]) => [name, sources])), expected);
   assert.doesNotMatch(html, /\s(?:on[\w:-]+|style)\s*=/i, "no inline event handlers or style attributes");
-  // CSP hashes are header-only, so they do not rewrite the body. Re-pin when the static page changes.
   assert.equal(
     createHash("sha256").update(html).digest("hex"),
     "c3e6f5e94c69fd5f8739635bac712573662bc417841a1af781b05a8474fa22f9",
@@ -290,8 +274,6 @@ function runPageScript(script: string, fetchImpl: StubFetch) {
     console,
   };
   vm.createContext(sandbox);
-  // Expose poll/render for the drive below; the parse test above covers the
-  // raw served script, so appending a hook here cannot hide a SyntaxError.
   vm.runInContext(`${script}\n;globalThis.__hook = { poll, render };`, sandbox);
   const hook = vm.runInContext("__hook", sandbox) as {
     poll: () => Promise<void>;
@@ -547,8 +529,6 @@ test("DO /ops/summary: fetches the summary roll-up and maps ready:false to 503",
       headers: { "content-type": "application/json" },
     });
   });
-  // 200 + ready:false -> 503: the roll-up always answers 200, and the
-  // dashboard renders readiness from the HTTP status alone.
   upstreamStatus = 200;
   upstreamBody = JSON.stringify({
     ready: false,
@@ -559,7 +539,6 @@ test("DO /ops/summary: fetches the summary roll-up and maps ready:false to 503",
   assert.equal(res.status, 503);
   assert.equal(res.headers.get("content-type"), "application/json");
   assert.equal(await res.text(), upstreamBody);
-  // 200 + ready:true stays 200.
   upstreamBody = JSON.stringify({
     ready: true,
     components: [["process", "ready"]],
@@ -568,13 +547,10 @@ test("DO /ops/summary: fetches the summary roll-up and maps ready:false to 503",
   res = await bot.fetch(summaryRequest());
   assert.equal(res.status, 200);
   assert.equal(await res.text(), upstreamBody);
-  // 200 with a non-JSON body proxies untouched (the roll-up never sends it).
   upstreamBody = "not-json-at-all";
   res = await bot.fetch(summaryRequest());
   assert.equal(res.status, 200);
   assert.equal(await res.text(), "not-json-at-all");
-  // Every fetch hit the roll-up, never /readyz (which would silently drop
-  // the gateway, pool, event-store and backfill sections).
   assert.equal(urls.length, 3);
   for (const u of urls) {
     assert.equal(new URL(u).pathname, OPS_SUMMARY_PATH);
@@ -583,33 +559,23 @@ test("DO /ops/summary: fetches the summary roll-up and maps ready:false to 503",
 
 test(`${OPS_SUMMARY_PATH}: accepts either credential with scrape 429 as hard fence`, async () => {
   const both = workerEnv({ id: CLIENT_ID, secret: CLIENT_SECRET, scrape: SCRAPE_TOKEN });
-  // Bearer only opens the summary.
   let res = await get(both.env, OPS_SUMMARY_PATH, {
     headers: { authorization: `Bearer ${SCRAPE_TOKEN}` },
   });
   assert.equal(res.status, 503);
   await res.text();
-  // Service-token creds only open the summary.
   res = await get(both.env, OPS_SUMMARY_PATH, { headers: creds });
   assert.equal(res.status, 503);
   await res.text();
-  // Neither credential is 401 while either secret is configured (not 404).
   res = await get(both.env, OPS_SUMMARY_PATH);
   assert.equal(res.status, 401);
   await res.text();
-  // Wrong bearer + valid creds falls through to the dashboard gate.
   res = await get(both.env, OPS_SUMMARY_PATH, {
     headers: { ...creds, authorization: "Bearer wrong-bearer-not-a-secret-0123456789" },
   });
   assert.equal(res.status, 503);
   await res.text();
   assert.equal(both.calls.length, 3, "only forwards reach the container");
-  // Scrape 429 is a hard fence for bearer-presenting requests: exhaust the
-  // scrape budget with 10 bearer forwards on one caller (dashboard budget
-  // untouched, since bearer-only requests never spend it and scrape success
-  // returns before it), then both credentials on the same caller still 429.
-  // A dashboard-only request presents no bearer, so it skips the spent scrape
-  // gate (per-credential budgets, TOG-29408).
   const ip = freshCaller();
   const onIp = (headers: Record<string, string>) =>
     get(both.env, OPS_SUMMARY_PATH, { headers: { ...headers, "cf-connecting-ip": ip } });
@@ -624,13 +590,11 @@ test(`${OPS_SUMMARY_PATH}: accepts either credential with scrape 429 as hard fen
   assert.equal(fenced.status, 429);
   await fenced.text();
   assert.equal(both.calls.length, 13, "fenced attempts never reach the container");
-  // Scrape-only configured + dashboard creds is 401.
   const scrapeOnly = workerEnv({ scrape: SCRAPE_TOKEN });
   res = await get(scrapeOnly.env, OPS_SUMMARY_PATH, { headers: creds });
   assert.equal(res.status, 401);
   await res.text();
   assert.equal(scrapeOnly.calls.length, 0);
-  // Dashboard-only configured + bearer is 401.
   const dashOnly = workerEnv({ id: CLIENT_ID, secret: CLIENT_SECRET });
   res = await get(dashOnly.env, OPS_SUMMARY_PATH, {
     headers: { authorization: `Bearer ${SCRAPE_TOKEN}` },

@@ -1,11 +1,3 @@
-/** Worker event-name catalog drift guard. `docs/metrics.md` is the stable
- * event-name catalog: it lists the four Rust-side `voice_event` names and the
- * one Worker-side `container_gateway_failure` event with its `phase`/`class`
- * vocabulary. The Worker emits that event from `wrangler/src/index.ts` (phase
- * plus class from the bot's `/readyz` `gateway_failure`), and the class tokens
- * are the `FailureClass` variants in `crates/bot/src/gateway_failure.rs`.
- * Reads the sources as text; never compiles or runs anything.
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -16,13 +8,11 @@ const metricsMd = read("docs/metrics.md");
 const gatewayFailureRs = read("crates/bot/src/gateway_failure.rs");
 const workerIndex = read("wrangler/src/index.ts");
 
-/** GitHub-style heading slugs for a doc's text (mirrors alert-rules.test.ts). */
 function headingAnchors(text: string): Set<string> {
   return new Set([...text.matchAll(/^#+ (.+)$/gm)].map((m) =>
     m[1]!.toLowerCase().replace(/[^a-z0-9 _-]/g, "").replace(/ /g, "-")));
 }
 
-/** `Self::Variant => "token"` arms of `FailureClass::as_str`. */
 function failureClasses(source: string): string[] {
   const implStart = source.indexOf("impl FailureClass");
   assert.ok(implStart >= 0, "crates/bot/src/gateway_failure.rs: impl FailureClass not found");
@@ -39,7 +29,6 @@ interface Catalog {
   workerIndex: string;
 }
 
-/** Every mismatch between the catalog entry, the Rust vocabulary and the Worker. */
 function eventGaps({ metricsMd: md, classes, workerIndex: worker }: Catalog): string[] {
   const gaps: string[] = [];
   if (!md.includes('event="container_gateway_failure"')) {
@@ -95,7 +84,6 @@ test("a missing worker emission fails the catalog", () => {
 
 const DIAGNOSTIC_DOCS = ["metrics.md"] as const;
 
-/** Anchors of every `startup-diagnostics.md#…` link in a doc's text. */
 function diagnosticAnchors(text: string): string[] {
   return [...text.matchAll(/startup-diagnostics\.md#([A-Za-z0-9_-]+)/g)].map((m) => m[1]!);
 }

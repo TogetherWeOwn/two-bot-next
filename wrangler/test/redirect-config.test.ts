@@ -1,4 +1,3 @@
-/** Worker ingress regressions: synthetic bindings only, no endpoint/DB probes. */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import worker, { type Env } from "../src/index.ts";
@@ -40,8 +39,6 @@ test("invalid fallback or snapshot returns a sanitized 503 before serving", asyn
 });
 
 test("reserved healthz aliases never redirect, and the exact probe stays healthy", async () => {
-  // A reserved row cannot be accepted as a mapping; aliases are still rejected
-  // before parsing configuration, with no Container or click side effects.
   const polluted = env({ REDIRECT_MAPPINGS_JSON: JSON.stringify([{ ...ROW, slug: "healthz" }]) });
   for (const path of ["/HEALTHZ", "/%68ealthz", "//healthz", "/healthz/", "/%2fhealthz", "/healthz/extra"]) {
     for (const method of ["GET", "HEAD", "POST"]) {

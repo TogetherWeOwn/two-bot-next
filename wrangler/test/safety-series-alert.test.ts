@@ -9,15 +9,6 @@ import {
 import { ALERT_INPUT_LABELS, ALERT_OPTIONAL_INPUT_LABELS, parseAlertScrape } from "../src/metrics-scrape.ts";
 import { metricsBody, metricsLines } from "./fixtures/metrics.ts";
 
-// Acceptance contract: the seven emitted safety/liveness series with zero
-// alert-rule hits get pipeline coverage. Six are consumed here, each ticketing
-// on any increase between valid samples: the retention purge-skip counter,
-// the voice dispatch-timeout, watchdog-stuck and halt-recovery counters, and
-// the REST-breaker opens and global-pause counters. Breaker closes
-// (`two_bot_rest_guard_breaker_closes_total`) is deliberately unconsumed: a
-// close is the cooling of an episode the opens ticket already named, so it
-// stays resolution evidence with its deferral recorded in the catalog.
-
 const RETENTION = "retention_replay_needed";
 const TIMEOUTS = "voice_dispatch_timeouts";
 const STUCKS = "voice_watchdog_stucks";
@@ -57,9 +48,6 @@ test("catalog: rule ids match the Rust evidence list, preserve append positions 
   const rustIds = /pub const ALERT_RULE_IDS: \[&str; \d+\] = \[([\s\S]*?)\];/.exec(evidence);
   assert.ok(rustIds, "ALERT_RULE_IDS not found in crates/core/src/evidence.rs");
   assert.deepEqual(RULES.map((r) => r.id), [...rustIds[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!));
-  // The 29-rule historical prefix ends with the prefix-verdict ticket; the
-  // voice-stall quartet appends at 29-32 and the six safety-series rules
-  // stack after it at 33-38 without displacing anything.
   assert.equal(RULES[28]?.id, "prefix_trigger_verdict_refusals");
   assert.equal(RULES[29]?.id, "voice_worker_halted");
   assert.equal(RULES[30]?.id, "voice_live_self_heal");
@@ -128,8 +116,6 @@ test("scrape validation: the six consumed families are optional-when-present and
     .filter((l) => !families.some((family) => l.startsWith(`${family} `) || l.startsWith(`${family}{`)))
     .join("\n");
   assert.ok(parseAlertScrape(older), "older exposition without the safety-series family still parses");
-  // Present but malformed fails the whole scrape: a bad row must never
-  // silently hold a rule off or on.
   for (const value of ["NaN", "+Inf", "-1", "0.5", "garbage", "1e20"]) {
     for (const family of families) {
       assert.equal(parseAlertScrape(full.replace(`${family} 0`, `${family} ${value}`)), null,
@@ -157,12 +143,10 @@ test("breaker closes stay unconsumed: cooling alone never fires any rule", () =>
 for (const { id, series, get } of counterCases) {
   test(`${id} tickets on any increase, never on the first sample or a reset`, () => {
     const count = (n: number | string) => [line(series, n)];
-    // First sample only stores the baseline, even with a large nonzero count.
     assert.deepEqual(ev(count(0)).firing, []);
     const baseline = ev(count(10_000));
     assert.deepEqual(baseline.firing, []);
     assert.equal(get(baseline.state), 10_000);
-    // Any increase tickets, however small; each increase is one window verdict.
     const fired = ev(count(10_001), baseline.state);
     assert.deepEqual(fired.firing, [id]);
     const ticket = transitionMessages(baseline.firing, fired.firing)[0]!;
@@ -172,7 +156,6 @@ for (const { id, series, get } of counterCases) {
     assert.deepEqual(flat.firing, [], "a flat window is a quiet window, not a held ticket");
     assert.match(transitionMessages(fired.firing, flat.firing)[0]!, new RegExp(`RESOLVED ${id}\\.`));
     assert.deepEqual(ev(count(10_005), flat.state).firing, [id], "the next increase tickets again");
-    // A counter that went backwards means the process restarted: re-baseline silently.
     const restart = ev(count(2), fired.state);
     assert.deepEqual(restart.firing, []);
     assert.equal(get(restart.state), 2);
@@ -192,8 +175,6 @@ for (const { id, series, get } of counterCases) {
     const baseline = ev(count(5));
     const fired = ev(count(6), baseline.state);
     assert.deepEqual(fired.firing, [id]);
-    // No window, no verdict: the ticket lifecycle is per increase, so a gap
-    // carries no evidence either way and the baseline survives it.
     for (const gap of [[], [line(series, "NaN")]] as const) {
       const unknown = ev([...gap], fired.state);
       assert.deepEqual(unknown.firing, []);
@@ -231,13 +212,10 @@ for (const { id, series, get } of counterCases) {
 
 test("safety-series state survives DO reconstruction and reads legacy storage without the new fields", () => {
   const count = (n: number) => [line(TIMEOUTS_SERIES, n)];
-  // A baseline round-tripped through JSON keeps judging windows.
   let state = ev(count(40)).state;
   state = ev(count(40), JSON.parse(JSON.stringify(state))).state;
   assert.deepEqual(state.firing, []);
   assert.deepEqual(ev(count(41), JSON.parse(JSON.stringify(state))).firing, [TIMEOUTS]);
-  // Storage written before these rules existed has none of their fields: the
-  // first counter sample is a baseline, never a firing.
   const legacy = {
     firing: [] as string[], rest429: 0, restTotal: 0, poolStreak: 0, dbErrors: 0,
     sendBlocked: 0, sendBlockedStreak: 0, voiceOps: 0, voiceFailures: 0,

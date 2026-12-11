@@ -1,11 +1,3 @@
-/**
- * TOG-22862: admin control surface behind the least-privilege ops token.
- * Worker-gate tests use synthetic bindings only (the stub DO records what
- * the Worker forwards); OpsControl state tests use Map-backed storage.
- * No endpoint, database or secret is contacted.
- * Run: node --import ./test/cloudflare-loader.mjs --test test/ops-control.test.ts
- */
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -214,9 +206,6 @@ test("authenticated GET stamps the deployment id; the DO re-checks the bearer", 
   const [fwd] = h.forwarded;
   assert.equal(fwd?.method, "GET");
   assert.equal(new URL(fwd?.url ?? "").pathname, OPS_AUDIT_PATH);
-  // The Worker-stamped deployment id is always overwritten server-side; the
-  // bearer travels with the forward so the DO re-authenticates (defense in
-  // depth, mirroring CONTROL_PATH and OPS_METRICS_PATH).
   assert.equal(fwd?.headers["x-two-bot-deployment-id"], "synthetic-ops-deployment");
   assert.equal(fwd?.headers["authorization"], `Bearer ${TOKEN}`);
 });
@@ -406,13 +395,6 @@ test("corrupt or unreadable state fails closed with no token in the refusal", as
     (error: unknown) => error instanceof OpsRefused && error.reason === "storage_unavailable",
   );
 });
-
-// ---------------------------------------------------------------- DO half
-//
-// The Worker-gate tests above stub the DO fetch, so they never run the
-// container's own re-checks. These tests call the Durable Object directly:
-// the DO is the authority for stored state and re-checks the bearer, the
-// write switches and the deployment fence itself (defense in depth).
 
 const DO_ID = "synthetic-ops-do-deployment";
 const DO_OWNER = {
@@ -615,18 +597,6 @@ test("DO serves the full state machine: PUT, GET, kill-switch and audit", async 
   assert.deepEqual(rows.rows.map((r) => r.action), ["kill_switch", "config_put"]);
 });
 
-// ------------------------------------------------ protected audit acceptance
-// Offline contract: GET /ops/audit returns {deploymentId, rows, truncated}.
-// Rows expose only {id, actor, action, epoch, timestamp, detail}; id is the
-// existing append-only storage key, never a stored/forged id. Detail projects
-// only matching overrides/fences. Unknown row/detail fields are not echoed.
-// The 64 KiB budget covers the entire UTF-8 JSON body, not only rows. Return
-// the longest newest-first prefix of whole rows, with truncated=true whenever
-// history is incomplete (including a newest row too large to fit by itself).
-// Storage refusals keep reason and code stable, with machine next_action:
-// storage_invalid -> escalate_storage; storage_unavailable -> retry_read.
-// These are read-only tests: no repair, delete, enforcement or new permission.
-// Run: node --import ./test/cloudflare-loader.mjs --test test/ops-control.test.ts
 const AUDIT_RESPONSE_BYTES = 64 * 1024;
 const AUDIT_PREFIX = "two-bot:ops-audit:v1:";
 const AUDIT_SENTINEL = "SYNTHETIC_PRIVATE_AUDIT_SENTINEL";
@@ -801,8 +771,6 @@ const malformedAuditRows: [string, unknown][] = [
 ];
 for (const [name, row] of malformedAuditRows) {
   test(`audit acceptance: ${name} refuses the entire listing as storage_invalid`, async () => {
-    // The bad row sits behind a good one: skipping it or returning a successful
-    // prefix would falsely claim validated history. Stored content is untouched.
     const result = await auditReadHarness([[auditKey(1), row], [auditKey(2), configAudit()]]).read();
     assertAuditRefusal(result, "storage_invalid");
   });
@@ -812,15 +780,10 @@ test("audit acceptance: storage.list rejection has stable safe code and next_act
   assertAuditRefusal(await auditReadHarness([], true).read(), "storage_unavailable");
 });
 
-// Independent wire oracle. Four 4096-character override values per row are
-// writer-valid; backslashes double when encoded. Change some backslashes to
-// ASCII to put the *whole envelope* at the requested byte boundary.
 function auditBoundaryFixture(targetBytes: number) {
   const values = {
     TWO_AUTOMATIONS: "\\".repeat(4096),
     TWO_AUTOMOD: "\\".repeat(4096),
-    // TWO_DEPLOY_ENV, not TWO_MODERATION: fixtures must stay PUT-writable,
-    // and both names are 14 characters so the byte tuning is unchanged.
     TWO_DEPLOY_ENV: "\\".repeat(4096),
     TWO_TEXT_COMMANDS: "\\".repeat(4096),
   };
@@ -844,8 +807,6 @@ test("audit acceptance control: boundary fixtures parse as writer-supported chan
     for (const row of expected.rows) {
       assert.ok(parseConfigPut({ ...row.detail, actor: row.actor, expectedEpoch: 0 }));
     }
-    // Fixture-only control: confirm our independent size oracle agrees with
-    // the platform serializer before using it to judge the real DO response.
     const wire = await Response.json(expected).text();
     assert.equal(new TextEncoder().encode(wire).byteLength, AUDIT_RESPONSE_BYTES + offset);
     assert.deepEqual(JSON.parse(wire), expected);
@@ -899,8 +860,6 @@ for (const count of [99, 100, 101]) {
 
 test("audit acceptance control: audit GET still rechecks auth and deployment with write switches dark", async () => {
   const h = auditReadHarness([[auditKey(1), configAudit()]]);
-  // These refusals have existing non-audit envelopes; inspect them directly,
-  // since an unauthenticated response need not be JSON.
   const wrong = await h.bot.fetch(doRequest(OPS_AUDIT_PATH, { headers: { authorization: "Bearer wrong" } }));
   assert.equal(wrong.status, 401);
   await wrong.text();

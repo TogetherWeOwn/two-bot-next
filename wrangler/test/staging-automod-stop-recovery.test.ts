@@ -28,7 +28,6 @@ test("AutoMod recovery holds after a lost stop acknowledgement and rechecks abse
   const rows = () => command ? [help, command] : [help];
   const start = (enabled = false) => new StagingAutomodLifecycle({
     enabled, storage, now,
-    // The test awaits each operation before reconstructing the coordinator.
     exclusive: operation => operation(),
     env: { ...env, STAGING_RUNTIME_POLICY: "bounded", TWO_MODERATION: "1", TWO_OWEN_USER_ID: preview.id },
     get: async url => {
@@ -94,7 +93,6 @@ test("AutoMod recovery holds after a lost stop acknowledgement and rechecks abse
         return Response.json(command);
       }
       calls.push("absence");
-      // DELETE's own readback succeeded. Lose the journal's independent read.
       if (++absenceReads === 2) throw new Error("final absence read lost");
       return Response.json({ code: 10063 }, { status: 404 });
     },
