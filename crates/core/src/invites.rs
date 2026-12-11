@@ -224,13 +224,6 @@ pub fn referral_counts(events: &[FunnelEvent]) -> HashMap<Snowflake, u64> {
     out
 }
 
-// --- join-downtime unknown attribution (TOG-5719) ---------------------------
-//
-// Joins while the bot is down file `unknown` with no accounting of how much
-// of `unknown` that explains. These functions name each bot-down window and
-// count the `unknown` joins inside it — a count, never a re-attribution.
-// Only `unknown` counts; the result is an UPPER BOUND, not a proof.
-
 /// One interval in which the bot was not writing. Shape-matches `BlindWindow`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DowntimeWindow {
@@ -283,21 +276,6 @@ pub fn count_downtime_unknown_joins(
     }
     out
 }
-
-// --- live tracker ------------------------------------------------------------
-//
-// Snapshot freshness (TOG-11716): counters only move on joins, creates and
-// deletes, so a recent baseline diffs honestly — but after a long quiet
-// stretch (bot down, missed `InviteDelete`, deleted-and-recreated codes)
-// the next diff cannot tell genuine growth from drift. A baseline older
-// than `INVITE_SNAPSHOT_STALENESS_BOUND_MS` is therefore re-seeded, not
-// diffed: the read stores the fresh counters, credits NOTHING, and the
-// join in that window files `vanity`/`unknown`. The NEXT join measures
-// against the fresh baseline.
-//
-// Freshness lives in the tracker, not the store: the `InviteSnapshotStore`
-// seam stays timeless so the S6 sqlx implementation and the transactional
-// commit path (`gateway_session`) need no changes.
 
 /// Maximum age of a successful full invite snapshot before its counters stop
 /// being trusted for attribution.
@@ -402,11 +380,6 @@ impl<S: InviteSnapshotStore> InviteTracker<S> {
         let mut grew = Vec::new();
         if !stale {
             for inv in current {
-                // Compare in the clamped domain the column can persist: `load`
-                // returns at most `MAX_INVITE_USES`, so comparing raw live
-                // counters would credit a saturated code on every diff,
-                // forever. The store below persists (and warns on) the same
-                // clamp, so the comparison and the stored baseline agree.
                 let uses = saturate_invite_uses(inv.uses);
                 if let Some(before) = prev.get(&inv.code) {
                     if uses > *before {
@@ -418,7 +391,6 @@ impl<S: InviteSnapshotStore> InviteTracker<S> {
         self.store.store_all(guild_id, current);
         let live: HashSet<String> = current.iter().map(|s| s.code.clone()).collect();
         self.store.delete_missing(guild_id, &live);
-        // The re-seed IS the new baseline — including on the stale path.
         self.last_observed_ms
             .lock()
             .expect("freshness lock")
@@ -446,10 +418,6 @@ impl<S: InviteSnapshotStore> InviteTracker<S> {
         new_code: &str,
     ) -> Option<InviteState> {
         let current = self.store.load(guild_id);
-        // A rotation that hands back the same code (Discord reusing an invite
-        // when `unique` is false) must not zero the live row: the next full
-        // diff would count the whole history as growth and misattribute a
-        // join. Returning the stored row unchanged keeps attribution.
         if old_code == new_code {
             return current.into_iter().find(|state| state.code == old_code);
         }
@@ -569,14 +537,11 @@ mod tests {
     #[test]
     fn live_diff_ignores_new_codes() {
         let t = InviteTracker::new(MemSnapshots::new());
-        // Seed snapshot.
         assert!(t.diff_and_store(1, &[state("a", 5)]).is_empty());
-        // Existing code grew → credited; brand-new code stored, not credited.
         let grew = t.diff_and_store(1, &[state("a", 6), state("new", 4)]);
         assert_eq!(grew, vec!["a".to_owned()]);
         assert_eq!(t.attribute(&grew, false), "invite:a");
         assert_eq!(t.inviter_for(1, "a"), Some(7));
-        // Vanished code dropped: recreating it later counts as new, not growth.
         let grew = t.diff_and_store(1, &[state("a", 6)]);
         assert!(grew.is_empty());
         let grew = t.diff_and_store(1, &[state("a", 6), state("new", 9)]);
@@ -615,8 +580,6 @@ mod tests {
     fn rotate_same_code_keeps_row_and_uses() {
         let t = InviteTracker::new(MemSnapshots::new());
         t.diff_and_store(1, &[state("a", 5)]);
-        // Same-code rotation stores nothing and keeps the live uses: the next
-        // full diff credits only real growth instead of the whole history.
         assert_eq!(t.rotate_code(1, "a", "a"), Some(state("a", 5)));
         assert!(t.diff_and_store(1, &[state("a", 5)]).is_empty());
         assert_eq!(t.rotate_code(1, "missing", "missing"), None);
@@ -625,23 +588,18 @@ mod tests {
     #[test]
     fn window_attribution_rules() {
         let g = HashMap::from([("b".to_owned(), 1), ("a".to_owned(), 2)]);
-        // Arithmetic closes (3 joins): per-code counts in sorted order.
         let out = attribute_joins(&g, 3, false);
         assert_eq!(out.len(), 3);
         assert!(out.iter().all(|a| !a.exact));
         assert_eq!(out[0].source, "invite:a");
         assert_eq!(out[2].source, "invite:b");
-        // Mismatch: honest ambiguous.
         let out = attribute_joins(&g, 5, false);
         assert!(out.iter().all(|a| a.source == "ambiguous:a+b" && !a.exact));
-        // One code, closes: exact proof.
         let one = HashMap::from([("a".to_owned(), 2)]);
         let out = attribute_joins(&one, 2, false);
         assert!(out.iter().all(|a| a.source == "invite:a" && a.exact));
-        // One code, mismatch: best guess, not proof.
         let out = attribute_joins(&one, 3, false);
         assert!(out.iter().all(|a| a.source == "invite:a" && !a.exact));
-        // Nothing moved.
         assert_eq!(
             attribute_joins(&HashMap::new(), 2, true)[0].source,
             "vanity"
@@ -656,15 +614,11 @@ mod tests {
     fn stale_snapshot_reseeds_without_credit_and_next_join_attributes() {
         let t = InviteTracker::new(MemSnapshots::new());
         let t0 = 1_700_000_000_000_i64;
-        // Baseline at t0.
         assert!(t
             .diff_and_store_at(1, &[state("a", 5)], Some(t0))
             .is_empty());
-        // Fresh read shortly after: growth credits normally.
         let grew = t.diff_and_store_at(1, &[state("a", 6)], Some(t0 + 60_000));
         assert_eq!(grew, vec!["a".to_owned()]);
-        // Stale read past the bound: counters stored, nothing credited —
-        // this window files vanity/unknown, never drift.
         let grew = t.diff_and_store_at(
             1,
             &[state("a", 9)],
@@ -672,7 +626,6 @@ mod tests {
         );
         assert!(grew.is_empty());
         assert_eq!(t.attribute(&grew, false), "unknown");
-        // Next fresh read measures against the re-seeded baseline (9 → 10).
         let grew = t.diff_and_store_at(
             1,
             &[state("a", 10)],
@@ -684,11 +637,7 @@ mod tests {
     #[test]
     fn seed_baseline_attributes_next_join_without_refreshing_clock() {
         let t = InviteTracker::new(MemSnapshots::new());
-        // InviteCreate witness: code seeded at its live uses (0).
         t.seed(1, state("fresh", 0));
-        // The next full read shows uses=1: growth of 1, not of the whole
-        // counter — even far in the future, because a witnessed
-        // creation-time baseline is trusted (nothing stale to distrust).
         let grew = t.diff_and_store_at(
             1,
             &[state("fresh", 1)],
@@ -707,8 +656,8 @@ mod tests {
         }];
         let joins = vec![
             ("2026-09-20T11:00:00.000Z", "unknown"),
-            ("2026-09-20T12:00:00.000Z", "unknown"), // at end: observed, excluded
-            ("2026-09-20T11:30:00.000Z", "invite:x"), // attributed despite gap
+            ("2026-09-20T12:00:00.000Z", "unknown"),
+            ("2026-09-20T11:30:00.000Z", "invite:x"),
         ];
         let c = count_downtime_unknown_joins(&w, &joins);
         assert_eq!(c[0].downtime_unknown, 1);
@@ -727,8 +676,6 @@ mod tests {
                 dedupe_token: None,
             }
         }
-        // Review probe: three joins by member 5 plus a self-join by inviter 7
-        // must not read back as `{7: 4}`.
         let events = vec![
             credited_join(5, 7),
             credited_join(5, 7),

@@ -458,8 +458,6 @@ pub fn lfg_content_body(post: &LfgPost, roles: &[LfgRole], signups: &[LfgSignup]
 /// footer (`LFG id: ... — close with /lfg-close`).
 #[must_use]
 pub fn lfg_content(post: &LfgPost, roles: &[LfgRole], signups: &[LfgSignup]) -> String {
-    // Reserve the footer before truncating a full roster: the close identifier
-    // must remain discoverable even when the member list fills the message.
     let footer = crate::message_safety::content(&format!(
         "\nLFG id: `{}` — close with `/lfg-close`",
         truncate_utf16(&post.id, crate::commands::MAX_RESOURCE_ID_CHARS)
@@ -494,9 +492,6 @@ pub fn preview_lfg_content(
     let starts_at =
         normalize_starts_at(starts_at, now_unix_ms).map_err(|error| error.to_string())?;
     let specs = parse_role_spec(roles).map_err(|error| error.to_string())?;
-    // In-memory only: the body renderer never reads identity, guild, channel
-    // or audit fields, and no footer is rendered, so no synthetic persisted
-    // identity can leak into the reply.
     let post = LfgPost {
         id: String::new(),
         guild_id: String::new(),
@@ -530,10 +525,7 @@ fn break_mention_pills(text: &str) -> String {
         let (before, from) = rest.split_at(index);
         broken.push_str(before);
         broken.push('<');
-        // `<` is one byte, so this split is always on a boundary.
         let after = &from[1..];
-        // `a` needs its colon: a bare `<a` is ordinary text, while `<a:`
-        // starts an animated emoji. Every other prefix is pill-only.
         if after.starts_with(['@', '#', ':', '/']) || after.starts_with("a:") {
             broken.push('\u{200b}');
         }
@@ -774,7 +766,6 @@ mod tests {
 
     #[test]
     fn role_spec_refusals_match_legacy() {
-        // Not key:label:slots triplets.
         assert_eq!(parse_role_spec("tank:2"), Err(RoleSpecError::BadShape));
         assert_eq!(parse_role_spec("a:b:c:d"), Err(RoleSpecError::BadShape));
         assert_eq!(parse_role_spec(""), Err(RoleSpecError::BadShape));
@@ -782,7 +773,6 @@ mod tests {
             parse_role_spec("tank:Tank:2,"),
             Err(RoleSpecError::BadShape)
         );
-        // Bad keys (checked after trim+lowercase; message carries the raw field).
         assert_eq!(
             parse_role_spec("Tank!:Tank:2"),
             Err(RoleSpecError::BadKey("Tank!".to_owned()))
@@ -799,13 +789,11 @@ mod tests {
             parse_role_spec(&format!("{}:Tank:2", "k".repeat(33))),
             Err(RoleSpecError::BadKey("k".repeat(33)))
         );
-        // Bad labels.
         assert_eq!(parse_role_spec("tank::2"), Err(RoleSpecError::BadLabel));
         assert_eq!(
             parse_role_spec(&format!("tank:{}:2", "L".repeat(81))),
             Err(RoleSpecError::BadLabel)
         );
-        // Bad slots: zero, over max, fractions, non-numeric, empty.
         for bad in [
             "tank:Tank:0",
             "tank:Tank:100",
@@ -815,12 +803,10 @@ mod tests {
         ] {
             assert_eq!(parse_role_spec(bad), Err(RoleSpecError::BadSlots), "{bad}");
         }
-        // Count bounds.
         assert_eq!(
             parse_role_spec(&vec!["a:A:1"; 21].join(",")),
             Err(RoleSpecError::BadCount)
         );
-        // Duplicates compare normalized keys.
         assert_eq!(
             parse_role_spec("tank:Tank:1,TANK:Other:1"),
             Err(RoleSpecError::DuplicateKey("tank".to_owned()))
@@ -855,7 +841,6 @@ mod tests {
     #[test]
     fn role_spec_refuses_reserved_leave_key() {
         let reserved = RoleSpecError::ReservedKey(LFG_LEAVE_VALUE.to_owned());
-        // Refused in every position.
         assert_eq!(parse_role_spec("__leave__:Leave:1"), Err(reserved.clone()));
         assert_eq!(
             parse_role_spec("tank:Tank:1,__leave__:Leave:1"),
@@ -869,7 +854,6 @@ mod tests {
             parse_role_spec("tank:Tank:1,dps:DPS:1,__leave__:Leave:1"),
             Err(reserved.clone())
         );
-        // Case and surrounding-whitespace variants normalize to the sentinel.
         for raw in [
             "__LEAVE__",
             "__Leave__",
@@ -889,7 +873,6 @@ mod tests {
                 "{raw:?}"
             );
         }
-        // Near-sentinel keys stay valid, keeping the leave action distinct.
         let roles = parse_role_spec("tank:Tank:1,leave:Leave:1,__leave___:Near:1").expect("parses");
         assert_eq!(
             roles
@@ -898,8 +881,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["tank", "leave", "__leave___"]
         );
-        // Duplicate detection is unchanged: plain duplicates still report the
-        // normalized key, and the reserved key refuses before dedup can fire.
         assert_eq!(
             parse_role_spec("tank:Tank:1,TANK:Other:1"),
             Err(RoleSpecError::DuplicateKey("tank".to_owned()))
@@ -928,18 +909,15 @@ mod tests {
 
     #[test]
     fn starts_at_requires_future_iso8601() {
-        let now_ms = 1_789_034_400_000; // 2026-09-10T10:00:00Z
-                                        // Normalized to UTC millis form.
+        let now_ms = 1_789_034_400_000;
         assert_eq!(
             normalize_starts_at("2026-09-11T20:00:00Z", now_ms),
             Ok("2026-09-11T20:00:00.000Z".to_owned())
         );
-        // Offsets shift to UTC.
         assert_eq!(
             normalize_starts_at("2026-09-11T22:00:00+02:00", now_ms),
             Ok("2026-09-11T20:00:00.000Z".to_owned())
         );
-        // Past and present are refused.
         assert_eq!(
             normalize_starts_at("2026-09-10T10:00:00Z", now_ms),
             Err(StartsAtError::NotFuture)
@@ -948,8 +926,6 @@ mod tests {
             normalize_starts_at("2020-01-01T00:00:00Z", now_ms),
             Err(StartsAtError::NotFuture)
         );
-        // Non-ISO input is refused (legacy Date.parse would accept some of
-        // these; the port only honors the documented ISO-8601 contract).
         for bad in ["tomorrow", "2026-09-11 20:00:00", "not-a-date", ""] {
             assert_eq!(
                 normalize_starts_at(bad, now_ms),
@@ -969,27 +945,22 @@ mod tests {
 
     #[test]
     fn adjudication_order_matches_legacy_transaction() {
-        // Missing post.
         assert_eq!(
             adjudicate_signup(false, LfgStatus::Open, Some(1), None, "tank", 0),
             SignupOutcome::Missing
         );
-        // Closed post locks signups.
         assert_eq!(
             adjudicate_signup(true, LfgStatus::Closed, Some(1), None, "tank", 0),
             SignupOutcome::Closed
         );
-        // Unknown role.
         assert_eq!(
             adjudicate_signup(true, LfgStatus::Open, None, None, "nope", 0),
             SignupOutcome::Missing
         );
-        // Same-role re-signup reports joined without consulting capacity.
         assert_eq!(
             adjudicate_signup(true, LfgStatus::Open, Some(1), Some("tank"), "tank", 1),
             SignupOutcome::Joined
         );
-        // Full role (used excludes the requester, per the store count).
         assert_eq!(
             adjudicate_signup(true, LfgStatus::Open, Some(1), None, "tank", 1),
             SignupOutcome::Full
@@ -998,7 +969,6 @@ mod tests {
             adjudicate_signup(true, LfgStatus::Open, Some(1), Some("dps"), "tank", 1),
             SignupOutcome::Full
         );
-        // Switch vs first join.
         assert_eq!(
             adjudicate_signup(true, LfgStatus::Open, Some(2), Some("dps"), "tank", 0),
             SignupOutcome::Moved
@@ -1045,14 +1015,11 @@ mod tests {
         assert!(!preview.contains("@everyone"));
         assert!(!preview.contains("<@3333>"));
         assert!(!preview.contains("<@&5555>"));
-        // Animated emoji and command mentions break too, while timestamps
-        // and bare `<a` text pass through visibly unchanged.
         assert_eq!(
             break_mention_pills("<a:dance:123> </lfg:456> <t:789:F> 1<a <#12> <:e:34>"),
             "<\u{200b}a:dance:123> <\u{200b}/lfg:456> <t:789:F> 1<a <\u{200b}#12> <\u{200b}:e:34>"
         );
         assert!(preview.encode_utf16().count() <= MAX_MESSAGE_CHARS);
-        // Maximum valid inputs stay bounded with the title retained.
         let title = "😀".repeat(50);
         let roles = (0..20)
             .map(|n| format!("{n:032}:{}:99", "😀".repeat(40)))
@@ -1079,7 +1046,6 @@ mod tests {
                 post_id: "lfg-proof".to_owned()
             })
         );
-        // Unknown values still route to signup (the store answers `missing`).
         assert_eq!(
             parse_lfg_select("two:lfg:lfg-proof", ""),
             Some(LfgSelectAction::Signup {
@@ -1094,7 +1060,6 @@ mod tests {
     #[test]
     fn permission_gate_matches_legacy_runtime_check() {
         assert!(require_manage_events(PERM_MANAGE_EVENTS).is_ok());
-        // Extra permission bits do not matter (ManageEvents is bit 33).
         assert!(require_manage_events(PERM_MANAGE_EVENTS | 8).is_ok());
         assert!(require_manage_events(8).is_err());
         assert_eq!(
@@ -1210,7 +1175,6 @@ mod tests {
                 }
             }
         }
-        // Overlong hostile titles/labels refuse with fixed text, never echo.
         for hostile in [
             format!("@everyone {}", "x".repeat(200)),
             "x".repeat(600),

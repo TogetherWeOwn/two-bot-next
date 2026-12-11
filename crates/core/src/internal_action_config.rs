@@ -142,7 +142,6 @@ impl InternalActionConfig {
         }
 
         let keys = parse_keys(&required(&mut lookup, "TWO_INTERNAL_KEYS")?)
-            // KeySpecError may contain an untrusted key ID. Do not forward it.
             .map_err(|_| invalid("TWO_INTERNAL_KEYS", "invalid signing-key specification"))?;
         if keys.len() > 64 {
             return Err(invalid("TWO_INTERNAL_KEYS", "at most 64 signing keys"));
@@ -161,8 +160,6 @@ impl InternalActionConfig {
                 "map every signing key exactly once, with no extra entries",
             ));
         }
-        // The key ID is not part of the signature. Reusing one secret across
-        // different principals would let a caller select the other's identity.
         for (index, key) in keys.iter().enumerate() {
             if keys[..index].iter().any(|other| {
                 key.secret.expose() == other.secret.expose()
@@ -210,9 +207,6 @@ impl InternalActionConfig {
             ));
         }
 
-        // Membership role map: optional, empty by default. An explicit map lets
-        // `role.assign` resolve a caller-supplied key; empty refuses every key,
-        // which is the correct answer for an unconfigured bot, not a gap.
         let role_spec = match lookup("TWO_INTERNAL_ROLE_KEYS") {
             Ok(spec) => spec,
             Err(env::VarError::NotPresent) => String::new(),
@@ -553,9 +547,6 @@ mod tests {
 
     #[test]
     fn wildcard_bind_requires_the_container_marker() {
-        // TOG-16851: the Worker binds 0.0.0.0 inside the private container
-        // network because the port check cannot reach loopback. The marker is
-        // Worker-set; without exactly "1" the wildcard stays refused.
         for addr in ["0.0.0.0:8091", "[::]:8091"] {
             let mut vars = vars();
             vars.insert("TWO_INTERNAL_BIND", addr.to_owned());
@@ -573,7 +564,6 @@ mod tests {
                 "{addr} with the marker"
             );
         }
-        // The marker changes nothing for a specific private bind.
         let mut vars = vars();
         vars.insert("TWO_INTERNAL_CONTAINER", "1".to_owned());
         assert_eq!(
@@ -606,8 +596,6 @@ mod tests {
         assert!(!debug.contains(&secret));
         assert!(!debug.contains(&new_secret));
         assert!(!debug.contains("website-staging"));
-        // Rotation uses distinct secrets even when the logical caller is the
-        // same. The shared parser refuses aliases before caller resolution.
         vars.insert("TWO_INTERNAL_KEYS", format!("old:{secret},new:{secret}"));
         for callers in [
             "old:website-staging,new:website-staging",

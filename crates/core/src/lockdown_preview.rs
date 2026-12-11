@@ -237,7 +237,6 @@ pub fn plan_preview(snapshot: &PreviewSnapshot) -> Result<PreviewPlan, PreviewEr
         deny: prior_deny.to_string(),
     });
     let lockdown = plan_lockdown(current.as_ref())?;
-    // plan_lockdown only emits masks it formatted from parsed u64s.
     let planned_allow = lockdown.write.allow.parse::<u64>().map_err(|_| MaskError)?;
     let planned_deny = lockdown.write.deny.parse::<u64>().map_err(|_| MaskError)?;
     let armed = (planned_allow, planned_deny) != (prior_allow, prior_deny);

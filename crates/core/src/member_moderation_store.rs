@@ -44,9 +44,6 @@ impl PgMemberModerationStore {
         Ok(())
     }
 
-    // Both temporary and permanent bans create their fence before dispatch.
-    // Only an explicitly rejected exact identity can reuse a request id, and
-    // it receives a fresh sequence generation even if its clock moved back.
     async fn prepare(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -79,10 +76,6 @@ impl PgMemberModerationStore {
         Ok(BanAttempt { generation })
     }
 
-    // Acceptance, current generation and the exact staged schedule are checked
-    // by the same UPDATE. Recovery never guesses whether dispatch succeeded.
-    // Supersession belongs to confirm_ban, not activation: a delayed older
-    // activation cannot supersede a newer permanent or temporary ban.
     async fn activate(
         &self,
         guild: &str,
@@ -124,13 +117,6 @@ impl PgMemberModerationStore {
         Ok(())
     }
 
-    // Either direction of unresolved HTTP mutation fences this member. A
-    // late DELETE can undo a new PUT; a late PUT can outlive a newer expiry.
-    // Generations order local ownership, not unfinished remote effects.
-    // This is a read-only fence query: a failure here precedes any write
-    // for the request, so it is classified mutation-free (safe to release a
-    // newly claimed key). Ambiguous commits and post-dispatch failures keep
-    // their fenced classification at their own sites.
     async fn refuse_uncertain_effects(
         executor: impl sqlx::Executor<'_, Database = Postgres>,
         guild: &str,
@@ -233,11 +219,6 @@ impl PgMemberModerationStore {
         limit: i64,
     ) -> Result<(Vec<UncertainRow>, i64), StoreError> {
         self.ensure_guild(guild_id)?;
-        // Page before counting, against the same UNION ALL: a row arriving
-        // between the two reads then prints a (converging) receipt instead of
-        // hiding behind a stale count, while a row resolved between them only
-        // stales already-shown rows — and every resolution re-checks its
-        // exact row under lock before writing.
         let rows = sqlx::query(
             "SELECT request_id, user_id, generation, NULL::text AS execute_at,
                'prepared_ban' AS kind
@@ -278,13 +259,9 @@ impl PgMemberModerationStore {
     }
 }
 
-// The request id is already owned by a durable non-rejected intent: the
-// request itself is fenced, never safe to retry under the same key.
 const REQUEST_ID_IN_USE: &str = "ban request id is already in use";
 const UNBAN_REQUEST_ID_IN_USE: &str = "unban request id is already in use";
 
-// Operator `--list` page: the default rows per listing and the ceiling an
-// explicit `--limit` clamps to. The reconcile-member CLI documents both.
 pub const OPERATOR_LIST_DEFAULT_LIMIT: i64 = 25;
 pub const OPERATOR_LIST_MAX_LIMIT: i64 = 100;
 
@@ -304,8 +281,6 @@ fn rolled_back_error(error: sqlx::Error) -> StoreError {
     StoreError::rolled_back(format!("postgres moderation ledger: {classification}"))
 }
 
-// Never log SQL parameter values or database DETAIL (which can contain a
-// moderator's reason). The SQLSTATE is enough to diagnose a ledger failure.
 fn db_error(error: sqlx::Error) -> StoreError {
     let classification = match &error {
         sqlx::Error::Database(db) => db
@@ -326,8 +301,6 @@ impl MemberModerationStore for PgMemberModerationStore {
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = T> + Send,
     {
-        // The generic result cannot report a guild error here. Each operation
-        // inside the closure independently fences its guild before any write.
         self.queues.run(guild_id, user_id, run).await
     }
 
@@ -475,7 +448,6 @@ impl MemberModerationStore for PgMemberModerationStore {
         .bind(row.outcome)
         .bind(&row.idempotency_key)
         .bind(&row.metadata_json)
-        // Preserve accepted-effect evidence when only completion is uncertain.
         .bind(
             (row.outcome == "in_progress")
                 .then(|| row.request_id.strip_suffix(":in_progress"))
@@ -498,9 +470,6 @@ impl MemberModerationStore for PgMemberModerationStore {
         now: &str,
     ) -> Result<(), StoreError> {
         self.ensure_guild(guild)?;
-        // Acquisition failed before the INSERT could be sent: release only
-        // this new command's claim. Once acquired, every execution error is
-        // conservatively uncertain, including a lost write acknowledgment.
         let mut connection = self.pool.acquire().await.map_err(rolled_back_error)?;
         sqlx::query(
             "INSERT INTO moderation_warnings (id, guild_id, user_id, actor_id, reason, request_id, created_at)
@@ -519,18 +488,8 @@ impl MemberModerationStore for PgMemberModerationStore {
         now: &str,
     ) -> Result<BanAttempt, StoreError> {
         self.ensure_guild(guild)?;
-        // No transaction, intent, schedule or dispatch exists yet: a
-        // begin failure is provably mutation-free, so the new key may be
-        // released. Ambiguous commits stay fenced at their own site below.
         let mut tx = self.pool.begin().await.map_err(rolled_back_error)?;
         Self::refuse_uncertain_effects(&mut *tx, &self.guild_id, user).await?;
-        // A fresh intent that survives the fence must itself fence; every
-        // staging path owns the member queue, so the check-then-insert is
-        // atomic against this store's consumers. Every `prepare` failure
-        // happens before any write for this request (the fence-only
-        // refusal writes nothing; the insert either conflicts with a live
-        // row or fails the statement), so the whole transaction rolls back
-        // mutation-free and the error already carries that provenance.
         let attempt = self.prepare(&mut tx, guild, user, request, now).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(attempt)
@@ -568,15 +527,6 @@ impl MemberModerationStore for PgMemberModerationStore {
         .await
         .map_err(db_error)?;
         let generation = generation.ok_or_else(|| StoreError::new("lost prepared ban intent"))?;
-        // A permanent ban has no schedule, but supersedes old expiries too.
-        // Strict generation comparison prevents a late older confirmation
-        // from superseding any newer schedule. Failure rolls acceptance back
-        // to prepared, retaining its conservative fence against older jobs.
-        // Only never-dispatched schedules (`staged`/`pending`) supersede
-        // here: a `running` row holds a dispatched DELETE whose remote effect
-        // may still land, so only authoritative `resolve_uncertain_unban`
-        // evidence may close it — clearing its token here would let the late
-        // DELETE remove this newly confirmed ban.
         sqlx::query(
             "UPDATE moderation_scheduled_unbans AS job SET state = 'superseded',
                completed_at = $1::text::timestamptz, claim_token = NULL
@@ -608,8 +558,6 @@ impl MemberModerationStore for PgMemberModerationStore {
         self.ensure_guild(guild)?;
         let audit = evidence.audit_row(guild, user, request, attempt)?;
         let mut tx = self.pool.begin().await.map_err(db_error)?;
-        // The generation comparison selects a durable successor, NOT remote
-        // ordering proof. The trusted workflow supplies that separately.
         let changed = sqlx::query(
             "UPDATE moderation_member_bans AS older SET state = 'accepted',
                completed_at = $4::text::timestamptz
@@ -638,8 +586,6 @@ impl MemberModerationStore for PgMemberModerationStore {
                 "lost historical ban attempt or accepted successor",
             ));
         }
-        // Do not silently ignore conflicting audit evidence. Any audit failure
-        // rolls acceptance and expiry changes back, keeping uncertainty fenced.
         sqlx::query(
             "INSERT INTO moderation_audit
              (request_id, guild_id, actor_id, action, target_id, channel_id, reason,
@@ -659,8 +605,6 @@ impl MemberModerationStore for PgMemberModerationStore {
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
-        // Only this historical PUT's never-dispatched schedule is superseded.
-        // Running/imported-uncertain DELETE evidence requires its own resolution.
         sqlx::query(
             "UPDATE moderation_scheduled_unbans SET state = 'superseded',
                completed_at = $4::text::timestamptz, claim_token = NULL
@@ -687,12 +631,8 @@ impl MemberModerationStore for PgMemberModerationStore {
         now: &str,
     ) -> Result<BanAttempt, StoreError> {
         self.ensure_guild(guild)?;
-        // As in `stage_ban`: no transaction, intent, schedule or dispatch
-        // exists yet, so a begin failure is provably mutation-free.
         let mut tx = self.pool.begin().await.map_err(rolled_back_error)?;
         Self::refuse_uncertain_effects(&mut *tx, &self.guild_id, user).await?;
-        // As in `stage_ban`: `prepare` failures precede any write for this
-        // request, so the rolled-back transaction stays mutation-free.
         let attempt = self.prepare(&mut tx, guild, user, request, now).await?;
         let changed = sqlx::query(
             "INSERT INTO moderation_scheduled_unbans
@@ -759,9 +699,6 @@ impl MemberModerationStore for PgMemberModerationStore {
         if changed != 1 {
             return Err(StoreError::new("lost prepared ban intent"));
         }
-        // If this write fails, prepared -> rejected also rolls back. Otherwise
-        // a rejected tempban could leave an automatically recoverable expiry
-        // capable of removing an existing permanent ban.
         sqlx::query(
             "UPDATE moderation_scheduled_unbans SET state = 'cancelled',
                completed_at = $4::text::timestamptz
@@ -784,10 +721,6 @@ impl MemberModerationStore for PgMemberModerationStore {
         limit: i64,
     ) -> Result<Vec<UnbanJob>, StoreError> {
         self.ensure_guild(guild)?;
-        // Both phases honor the same bound. Activate earliest expiries first
-        // so future rows cannot consume a limit-one pass and stop the sweep
-        // while due rows remain staged. Equal expiries take oldest intents
-        // first; candidate dispatch keeps its generation/retry ordering.
         let staged = sqlx::query(
             "SELECT job.request_id, job.user_id FROM moderation_scheduled_unbans AS job
              JOIN moderation_member_bans AS intent ON intent.request_id = job.request_id
@@ -820,10 +753,6 @@ impl MemberModerationStore for PgMemberModerationStore {
             })
             .await?;
         }
-        // Read candidates without claiming. The transition to dispatch ownership
-        // must own the SAME queue as staging, then recheck the candidate: a ban
-        // may commit/supersede it while this sweep waits. Cancellation while
-        // waiting leaves the row pending, never an uncertain running DELETE.
         let candidates = sqlx::query(
             "SELECT job.request_id, job.user_id FROM moderation_scheduled_unbans AS job
              JOIN moderation_member_bans AS intent ON intent.request_id = job.request_id
@@ -937,9 +866,6 @@ impl MemberModerationStore for PgMemberModerationStore {
 
     async fn surface_uncertain(&self, guild_id: &str) -> Result<Vec<UncertainRow>, StoreError> {
         self.ensure_guild(guild_id)?;
-        // Identifiers only: claim tokens never leave the ledger. Every fenced
-        // state surfaces — prepared intents, running dispatches, and all
-        // quarantined imports — so the operator reconciles rather than reaps.
         let rows = sqlx::query(
             "SELECT request_id, user_id, generation, NULL::text AS execute_at,
                'prepared_ban' AS kind
@@ -986,9 +912,6 @@ impl MemberModerationStore for PgMemberModerationStore {
         token: &str,
         resolution: UnbanResolution,
     ) -> Result<(), StoreError> {
-        // Resolve only the exact dispatched operation. Voiding a DELETE
-        // preserves a trusted expiry unless a newer ACCEPTED ban replaced it;
-        // a prepared newer intent is uncertainty, not a cancelled obligation.
         let state = resolution.as_str();
         let changed = sqlx::query(
             "WITH resolved AS (

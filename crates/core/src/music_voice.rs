@@ -366,9 +366,6 @@ mod tests {
         pairing.observe_server(10, "old-token", "old-endpoint");
         pairing.observe_state(10, "old-session", Some(30));
         assert!(pairing.complete(10).is_some());
-        // State-first rejoin: no server half arrived after the old pair
-        // completed, so the stored one is stale and must not combine with
-        // the new session.
         pairing.observe_state(10, "new-session", Some(30));
         assert_eq!(
             pairing.complete(10),
@@ -388,9 +385,6 @@ mod tests {
         pairing.observe_server(10, "old-token", "old-endpoint");
         pairing.observe_state(10, "old-session", Some(30));
         assert!(pairing.complete(10).is_some());
-        // Server-first rejoin without a reset: the flagged half is the new
-        // generation's, so the new state keeps it instead of stalling for
-        // a server update that never comes.
         pairing.observe_server(10, "new-token", "new-endpoint");
         pairing.observe_state(10, "new-session", Some(30));
         let update = pairing.complete(10).expect("server-first rejoin pairs");
@@ -404,16 +398,11 @@ mod tests {
         let mut pairing = VoicePairing::new();
         pairing.observe_server(10, "old-token", "old-endpoint");
         pairing.observe_state(10, "session", Some(30));
-        // Region moves send no state afterwards: the new half must PATCH
-        // at once, paired with the unchanged session.
         pairing.observe_server(10, "new-token", "new-endpoint");
         let update = pairing.complete(10).expect("region move stays complete");
         assert_eq!(update.session_id, "session");
         assert_eq!(update.token.expose(), "new-token");
         assert_eq!(update.endpoint, "new-endpoint");
-        // No state follows: that is the region-move premise. The
-        // confirming-state path is pinned by
-        // `same_session_state_disarms_post_completion_flag` instead.
     }
 
     #[test]
@@ -422,14 +411,9 @@ mod tests {
         pairing.observe_server(10, "old-token", "old-endpoint");
         pairing.observe_state(10, "session", Some(30));
         pairing.observe_server(10, "region-token", "region-endpoint");
-        // A redundant same-session state confirms the region half and
-        // disarms the flag without dropping anything.
         pairing.observe_state(10, "session", Some(30));
         let update = pairing.complete(10).expect("confirmed pair stays");
         assert_eq!(update.endpoint, "region-endpoint");
-        // A later new session now drops the confirmed half: the flag is
-        // gone, so this is a fresh generation, not a server-first rejoin.
-        // Deleting the disarm makes this pair instead of returning `None`.
         pairing.observe_state(10, "new-session", Some(30));
         assert_eq!(
             pairing.complete(10),
@@ -447,8 +431,6 @@ mod tests {
         let mut pairing = VoicePairing::new();
         pairing.observe_server(10, "token", "endpoint");
         pairing.observe_state(10, "session", Some(30));
-        // Redelivered self state (mute/deafen frames carry the same session)
-        // must not invalidate the handshake.
         pairing.observe_state(10, "session", Some(30));
         assert!(
             pairing.complete(10).is_some(),
@@ -469,8 +451,6 @@ mod tests {
             pairing.complete(11).is_some(),
             "sibling guild keeps its entry"
         );
-        // Reset is the rejoin generation boundary: after it, fresh halves
-        // pair in either order with no stale mix.
         pairing.observe_server(10, "rejoin-token", "rejoin-endpoint");
         assert_eq!(
             pairing.complete(10),
