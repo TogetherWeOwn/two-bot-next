@@ -531,6 +531,36 @@ mod tests {
     }
 
     #[test]
+    fn forged_refresh_cannot_move_the_freshness_mark_or_burn_a_nonce() {
+        let (verifier, key) = verifier();
+        let old = fresh_material();
+        let new = fresh_material();
+        let current = lock_for(&old);
+        let nonce = fresh_nonce();
+        let mut forged = signed_headers(&key, &new, now_secs(), &nonce);
+        forged.insert(
+            HEADER_SIGNATURE.to_owned(),
+            sign(
+                b"not-the-reload-key",
+                &now_secs().to_string(),
+                &nonce,
+                REQUEST_ID,
+                new.as_bytes(),
+            ),
+        );
+        let future_ms = NOW_MS + 86_400_000;
+        assert_eq!(
+            refresh_before_verify(&verifier, &current, lookup(&forged), REQUEST_ID, future_ms),
+            Err(RefreshRejection::BadSignature)
+        );
+        let genuine = signed_headers(&key, &new, now_secs(), &nonce);
+        assert_eq!(
+            refresh_before_verify(&verifier, &current, lookup(&genuine), REQUEST_ID, NOW_MS),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn clock_rollback_after_nonce_sweep_cannot_rearm_an_old_secret() {
         let (verifier, key) = verifier();
         let old = fresh_material();
