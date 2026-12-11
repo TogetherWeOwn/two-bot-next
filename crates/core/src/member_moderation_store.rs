@@ -953,3 +953,16 @@ impl MemberModerationStore for PgMemberModerationStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ledger_errors_keep_only_the_classification() {
+        let error = db_error(sqlx::Error::Protocol(
+            "fixture moderator reason in DETAIL".to_owned(),
+        ));
+        assert_eq!(error.message, "postgres moderation ledger: query");
+    }
+}
