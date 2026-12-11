@@ -1,5 +1,3 @@
-"""Offline regressions for image-restore listing lag; no live traffic or credentials."""
-
 import io
 import json
 import sys

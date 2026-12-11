@@ -1,10 +1,3 @@
-"""Offline pins for scripts/worker_container_rollback.py.
-
-No Cloudflare or ownership credentials: the control plane is faked in
-memory, time is scripted, and the ownership client is a recording stub.
-Nothing here dispatches a workflow or moves traffic.
-"""
-
 import dataclasses
 import io
 import json
@@ -59,8 +52,6 @@ def rollout_row(rollout_id, image, created="2026-10-15T00:00:00Z", status="compl
 
 
 def unconverged_row(rollout_id, image, **overrides):
-    """A replaced rollout superseded in flight: steps still running, no
-    instance updated. Status alone must never prove the image served."""
     overrides.setdefault("status", "replaced")
     overrides.setdefault("steps", [{"status": "in_progress"}])
     overrides.setdefault("progress", {"total_steps": 1, "current_step": 1,
@@ -69,8 +60,6 @@ def unconverged_row(rollout_id, image, **overrides):
 
 
 class FakeClient(rollback.RollbackClient):
-    """In-memory Cloudflare: routes are (method, path) -> handler."""
-
     def __init__(self, routes):
         super().__init__(ACCOUNT, "token")
         self.routes = routes
@@ -927,8 +916,6 @@ class ProvenanceReceiptTests(unittest.TestCase):
 
 
 class MainProvenanceTests(unittest.TestCase):
-    """Manual and snapshot rollbacks refuse a bad receipt before any POST."""
-
     def test_ordinary_production_rollback_guards_before_restore_during_propagation(self):
         application = rollback.APPLICATIONS["production"]
         image = f"registry.cloudflare.com/{ACCOUNT}/{application}@sha256:" + "a" * 64
@@ -1187,10 +1174,6 @@ class MainProvenanceTests(unittest.TestCase):
                                              "provenance_mismatch")
 
     def snapshot_run_routes(self, revision):
-        """Full main() snapshot-path routes: the recorded receipt
-        revalidates, the worker leg is skipped (the snapshot names the
-        serving version), the image leg posts, and the gate polls the
-        restored build reporting `revision`."""
         handler, health = ready_probe(GOOD_VERSION, revision=revision)
         created = {"n": 0}
 
@@ -1225,8 +1208,6 @@ class MainProvenanceTests(unittest.TestCase):
         }
 
     def run_snapshot_main(self, tmp, revision, route_overrides=None):
-        """Run main() on a complete snapshot with a stubbed ownership
-        client and a scripted clock; capture the gate's expected SHA."""
         routes = self.snapshot_run_routes(revision)
         routes.update(route_overrides or {})
         client = FakeClient(routes)
@@ -1315,9 +1296,6 @@ class MainProvenanceTests(unittest.TestCase):
 
 
 class PostStatusTests(unittest.TestCase):
-    """A created rollout (201) is success; the 10-16 staging auto-rollback
-    posted its rollout, read 201 and failed the run as api_http_failure."""
-
     class Response:
         def __init__(self, status, body):
             self.status, self.body = status, body

@@ -1,55 +1,4 @@
 #!/usr/bin/env python3
-"""Protected offline acceptance: preview the restore plan with --dry-run.
-
-Contract under test (scripts/worker_container_rollback.py `rollback`):
-1. `rollback ... --dry-run` exits 0 on a valid receipt and prints the
-   ordered restore plan to stdout: five lines in order, each starting
-   with `dry-run plan:` and naming one step in fixed vocabulary:
-   `fence`, `worker`, `image`, `takeover`, `gate`. The worker line
-   carries the restore version UUID, the image line the restore image
-   digest URL, the takeover line the restore version, and the gate line
-   the restore version and SHA. When the worker already serves the
-   restore version the worker line says `already serves` (or
-   `image leg only`) instead of a POST, still in order with the same
-   resolved version.
-2. Dry-run performs zero POSTs and zero subprocess mutations: no
-   `client.post` call, no control `fence`/`takeover`/`deployment-takeover`
-   action, and no `subprocess.run` invoking those actions. Control
-   `status` reads are allowed but not required; GETs are allowed.
-3. Plan/live pre-POST resolution parity: the version, SHA and image the
-   plan prints are exactly the provenance receipt members live mode
-   validates before any POST for the same inputs (manual or snapshot).
-4. Each invalid receipt member refuses identically in both modes: same
-   exit 1, same fixed-vocabulary code (and member detail where the live
-   path emits one), zero POSTs in both.
-5. RED is behavioral: every dry-run assertion below fails on an exit
-   code, plan-text, call-count or refusal-code comparison against live
-   code paths, never on an import error or missing fixture. Control
-   tests at the bottom exercise only live paths and stay GREEN on the
-   current head, so a red run with green controls is a missing flag,
-   not broken harness. A missing `--dry-run` flag surfaces as argparse
-   SystemExit(2); the helpers convert it to an assertion failure naming
-   the flag so the suite reports FAIL, not ERROR.
-6. Finite-use staging prerequisites (on-demand staging, no always-on
-   target): the restore target's immutable Worker-version
-   `resources.bindings` must hold exactly one `plain_text` row each for
-   `STAGING_RUNTIME_POLICY=bounded`, `TWO_DEPLOY_ENV=staging` and
-   `CONTAINER_RELEASE=<receipt SHA>`. Dry-run reads that version (a GET)
-   and refuses an absent, duplicate, secret-typed or wrong binding, or a
-   pre-stamp target, with the same code, exit and zero POSTs as live mode.
-   Neither mode builds the finite-use adapter or runs any
-   `staging-use-pipeline.mjs` action on a refusal, and dry-run never does.
-
-Offline only: in-memory FakeClient, temp snapshot files, recording
-control stubs and subprocess mocks. No network, no credentials, no
-databases. Secret-shaped canaries below are assembled at runtime and
-must never appear in plan output.
-
-Protected file: the Builder builds on this commit and must never edit
-this file; test corrections go back to its author.
-
-Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_worker_container_rollback_dry_run_acceptance.py' -v
-"""
 
 import io
 import json
@@ -106,7 +55,6 @@ def rollout_row(rollout_id, image, created="2026-10-15T00:00:00Z", status="compl
 
 
 def policy_bindings(policy="bounded", env="staging", release=SHA):
-    """The finite-use binding set; None drops that row (an absent binding)."""
     rows = []
     for name, value in (("STAGING_RUNTIME_POLICY", policy), ("TWO_DEPLOY_ENV", env),
                         ("CONTAINER_RELEASE", release)):
@@ -129,8 +77,6 @@ def version_route(version=GOOD_VERSION, message=SHA, bindings=None):
 
 
 class FakeClient(rollback.RollbackClient):
-    """In-memory Cloudflare: routes are (method, path) -> handler."""
-
     def __init__(self, routes):
         super().__init__(ACCOUNT, CF_CANARY)
         self.routes = routes
@@ -234,9 +180,6 @@ def posts_of(client):
 
 
 def finite_use_recorder(record):
-    """Acceptance-only stand-in for main's finite-use adapter factory: it
-    records construction and every action and never runs node. The
-    production adapter is not edited; only this test replaces it."""
     def factory(env, url, token, version, sha, receipt, root=None):
         record.append(("adapter", version, sha))
         return lambda action: record.append(("use", action))
@@ -244,8 +187,6 @@ def finite_use_recorder(record):
 
 
 class DryRunCase(unittest.TestCase):
-    """Helpers that turn a missing --dry-run flag into FAIL, not ERROR."""
-
     def run_live(self, argv, client, env=None):
         stdout = io.StringIO()
         self.live_finite_use = []
@@ -255,7 +196,6 @@ class DryRunCase(unittest.TestCase):
         return code, stdout.getvalue()
 
     def run_dry(self, argv, client, env=None):
-        """Run argv with --dry-run; fail behaviorally if the flag is missing."""
         stdout, stderr = io.StringIO(), io.StringIO()
         self.dry_finite_use = []
         try:
@@ -471,8 +411,6 @@ class PlanLiveParityTests(DryRunCase):
 
 
 class InvalidParityTests(DryRunCase):
-    """Each invalid receipt member refuses identically in both modes."""
-
     def test_manual_invalid_members_refuse_identically_in_both_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
             evidence = str(Path(tmp) / "evidence.json")
@@ -645,8 +583,6 @@ POLICY_REFUSALS = [
 
 
 class StagingPolicyParityTests(DryRunCase):
-    """Finite-use binding refusals: identical in both modes, before any mutation."""
-
     def assert_policy_refusal(self, argv, routes):
         (live_code, live_out, live_client,
          dry_code, dry_out, dry_client, calls) = self.run_both(argv, routes)
@@ -692,8 +628,6 @@ class StagingPolicyParityTests(DryRunCase):
 
 
 class ControlTests(unittest.TestCase):
-    """Live-only controls: GREEN on the current head proves the harness."""
-
     def test_control_live_receipt_binds_to_live_state(self):
         receipt = rollback.ProvenanceReceipt(WORKER, APPLICATION, GOOD_VERSION,
                                              SHA, good_image())

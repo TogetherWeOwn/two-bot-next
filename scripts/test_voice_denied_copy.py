@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline voice-room denied-copy fixtures; stdlib only, no network access."""
 
 import sys
 import unittest
@@ -39,8 +38,6 @@ TRUTHY_NON_STRINGS = (123, -1, 4.5, True, b"reply-bytes", ["not", "a", "string"]
 
 
 class HostilePackTests(unittest.TestCase):
-    """Malformed packs are fixed refusals that never echo hostile bytes."""
-
     def assert_fixed_cases_refusal(self, pack, label):
         with self.assertRaises(ValueError, msg=f"no fixed cases refusal in {label}") as caught:
             denied.classify_pack(pack)

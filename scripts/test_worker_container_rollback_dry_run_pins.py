@@ -1,24 +1,4 @@
 #!/usr/bin/env python3
-"""Builder-owned pins for `rollback --dry-run` review findings.
-
-The protected acceptance suite
-(`test_worker_container_rollback_dry_run_acceptance.py`) cannot be edited by
-the Builder, so the review-requested pins live here instead, reusing its
-offline fixtures by import (read-only; the protected file is unchanged):
-
-1. Staging fence wording: the first plan line must fence before restoring,
-   whether both legs run or only the image changes. The plan skips the
-   Worker POST when the restore version is already serving.
-2. Pre-stamp staging snapshot dry-run: a snapshot with no recorded SHA
-   refuses before planning or mutation. It never prints a no-sha gate line.
-3. No evidence write: a dry-run leaves the `--evidence` path absent, and a
-   pre-existing evidence file byte-identical.
-
-Offline only: in-memory fakes from the acceptance module, temp snapshot
-files, recording control stubs. No network, no credentials, no databases.
-
-Run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_worker_container_rollback_dry_run_pins.py -v
-"""
 
 import sys
 import tempfile

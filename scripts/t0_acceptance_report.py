@@ -144,7 +144,6 @@ def production_watch_window(value):
 
 
 def production_watch_observation(kind, report, window):
-    """Read the fixed fields projected from authorized execution-card rows."""
     rows = report.get("rows")
     checks = WATCH_OBSERVATIONS[kind]
     if (report.keys() != {"schema", "signal", "window", "rows"} or report["signal"] != kind

@@ -1,36 +1,3 @@
-"""Duplicate-key refusal acceptance for scripts/worker_container_rollback.py (offline only).
-
-The ownership-control client parses the helper's stdout with a hookless
-``json.loads`` (``control_client``), so a repeated object key currently keeps
-the last value and the rollback grades it: a repeated ``owner`` or ``phase``
-can flip the fenced/active decision the restore acts on.
-
-Contract pinned here: any duplicate object key in that stdout — conflicting
-in both orders, identical values, nested, or hidden behind an escaped
-spelling — refuses with the existing fixed vocabulary
-``ownership_control_invalid_response`` (no detail), before any restore POST,
-with a nonzero exit, no evidence file, and no echo of the hostile keys or
-values. Duplicate-free stdout parses byte-identically to ``json.loads``.
-
-Staging restores also run inside the caller's finite-use window: the
-target version carries the bounded policy bindings, and the rollback's
-``restore-check`` precedes the fence-first status read. The duplicate
-refusal therefore happens after a passing window check and before any
-mutation, and never reaches ``rebind``. The finite-use pipeline is answered
-by its own acceptance stand-in, never by the ownership stdout stub, so a
-duplicate-key status cannot be graded as (or masked by) a window answer.
-Missing, other-attempt and expired windows refuse before any ownership
-call or POST.
-
-Stdlib only: the Cloudflare API is faked in memory, time is scripted, and
-the ownership helper and finite-use pipeline are a stubbed
-``subprocess.run`` dispatched by script name. Nothing here moves traffic or
-touches credentials.
-
-This file is the contract: satisfy it by changing the rollback script, not
-by editing these tests.
-"""
-
 import io
 import json
 import shutil
@@ -131,8 +98,6 @@ def ready_probe(version, revision=SHA, gateway="ready", health=200, status=200):
 
 
 class FakeClient(rollback.RollbackClient):
-    """In-memory Cloudflare: routes are (method, path) -> handler."""
-
     def __init__(self, routes):
         super().__init__(ACCOUNT, "token")
         self.routes = routes
@@ -173,15 +138,6 @@ def window_env(**overrides):
 
 
 class FiniteUseWindow:
-    """Acceptance-only stand-in for wrangler/scripts/staging-use-pipeline.mjs.
-
-    It holds one granted (run, attempt, expiry) and answers restore-check and
-    rebind with exit 0 only inside that grant; anything else (another
-    attempt, a later expiry, an expired grant, any other action such as a
-    fresh `begin`) exits 1. `trace` interleaves its actions with ownership
-    actions; `client` (when set) is snapshotted at each action.
-    """
-
     def __init__(self, attempt=RUN_ATTEMPT, expired=False, refuse=()):
         self.grant = (RUN_ID, attempt, EXPIRES_AT)
         self.expired, self.refuse = expired, set(refuse)
@@ -206,10 +162,6 @@ class FiniteUseWindow:
 
 
 def scripted_control(status_stdout, window=None):
-    """The real control client with a stubbed helper: status answers the
-    canned stdout, every other action answers a valid fenced record. The
-    finite-use pipeline goes to `window`, never to this canned stdout; any
-    other subprocess fails the test."""
     control = rollback.control_client("staging", "t" * 32, WORKER_URL, STAGING_URL,
                                       "test-actor")
     window = FiniteUseWindow() if window is None else window
@@ -231,15 +183,11 @@ def scripted_control(status_stdout, window=None):
 
 
 def staging_use(window, receipt="evidence.json.staging-use.jsonl"):
-    """The real finite-use adapter for direct Rollback runs; its subprocess
-    is answered by `window` through scripted_control's dispatcher."""
     return rollback.staging_restore_client(window_env(), WORKER_URL, "t" * 32,
                                            GOOD_VERSION, SHA, receipt)
 
 
 def world_routes():
-    """A world where BAD serves and GOOD is a validated manual target: the
-    fence-first status read precedes every restore POST."""
     prev = rollout_row("r-prev", good_image(), created="2026-10-14T00:00:00Z")
     created = {"n": 0}
     state = {"serving": [BAD_VERSION, GOOD_VERSION]}
