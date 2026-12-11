@@ -132,3 +132,18 @@ pub async fn get_backfill_cursor(
         .await?;
     Ok(cursor)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_error_display_and_debug_hide_sqlx_text() {
+        let err: BackfillCursorError =
+            sqlx::Error::InvalidArgument("fixture member display name".into()).into();
+        for shown in [err.to_string(), format!("{err:?}")] {
+            assert!(!shown.contains("fixture"), "{shown}");
+        }
+        assert!(std::error::Error::source(&err).is_none());
+    }
+}
