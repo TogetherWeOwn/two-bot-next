@@ -537,17 +537,7 @@ mod tests {
         let new = fresh_material();
         let current = lock_for(&old);
         let nonce = fresh_nonce();
-        let mut forged = signed_headers(&key, &new, now_secs(), &nonce);
-        forged.insert(
-            HEADER_SIGNATURE.to_owned(),
-            sign(
-                b"not-the-reload-key",
-                &now_secs().to_string(),
-                &nonce,
-                REQUEST_ID,
-                new.as_bytes(),
-            ),
-        );
+        let forged = signed_headers(fresh_material().as_bytes(), &new, now_secs(), &nonce);
         let future_ms = NOW_MS + 86_400_000;
         assert_eq!(
             refresh_before_verify(&verifier, &current, lookup(&forged), REQUEST_ID, future_ms),
