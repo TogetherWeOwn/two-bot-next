@@ -1293,6 +1293,30 @@ async fn health_router_has_no_action_route() {
 }
 
 #[test]
+fn whitespace_only_auth_headers_read_as_missing() {
+    let headers = |key_id: &str| {
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in [
+            ("content-type", "application/json"),
+            ("x-two-key-id", key_id),
+            ("x-two-timestamp", "1720000000000"),
+            ("x-two-nonce", "fixture-nonce"),
+            ("x-two-signature", "v1=fixture"),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        headers
+    };
+    assert!(signed_json_headers(&headers("fixture-key")).is_some());
+    for blank in [" ", "\t", "  \t "] {
+        assert!(
+            signed_json_headers(&headers(blank)).is_none(),
+            "{blank:?} must read as a missing credential header"
+        );
+    }
+}
+
+#[test]
 fn receiver_prerequisites_refuse_incomplete_or_non_staging_runtime() {
     let mut config = two_bot_core::Config {
         discord_token: None,
