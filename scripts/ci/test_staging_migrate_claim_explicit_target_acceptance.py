@@ -1,12 +1,3 @@
-"""Acceptance: the staging claim requires the explicit migration_target.
-
-Protected acceptance for the paired build card. The staging gate must refuse
-a field-less or wrong-target manifest with fixed vocabulary, and the checked-in
-fixture must carry the explicit staging marker. The denylist pins lock the
-staging gate's refusal of prod-like targets.
-
-Offline only: no Actions dispatch, database or approval.
-"""
 from copy import deepcopy
 import json
 import os
@@ -45,14 +36,12 @@ NOT_STAGING = "manifest is not a staging plan"
 
 
 def marked(plan):
-    """The stored vector with the explicit staging marker the producer emits."""
     plan = deepcopy(plan)
     plan["migration_target"] = "staging"
     return plan
 
 
 def unmarked(plan):
-    """The stored vector with any marker removed: a hand-crafted manifest."""
     plan = deepcopy(plan)
     plan.pop("migration_target", None)
     return plan

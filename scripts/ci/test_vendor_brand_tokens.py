@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline tests for scripts/vendor_brand_tokens.py (no network, no real writes)."""
 
 import contextlib
 import importlib.util

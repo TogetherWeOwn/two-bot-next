@@ -1,6 +1,3 @@
-"""Behavior guards for the workflows and the policy scanners CI relies on."""
-
-
 from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
@@ -37,7 +34,6 @@ IGNORE_MARK = re.compile(r"^[ \t]*#\[ignore\b", re.MULTILINE)
 
 
 def _skip_trivia(text, pos):
-    """Skip whitespace, line/block comments and `#[...]` lines from `pos`."""
     end = len(text)
     while pos < end:
         char = text[pos]
@@ -67,7 +63,6 @@ def _skip_trivia(text, pos):
 
 
 def _match_fn_name(text, pos):
-    """The fn name at `pos`, allowing an `async` prefix on the same line."""
     end = len(text)
     if text.startswith("async", pos) and pos + 5 < end and text[pos + 5] in " \t":
         pos += 5
@@ -90,7 +85,6 @@ def _match_fn_name(text, pos):
 
 
 def ignored_test_names(suite):
-    """Find ignored test fns, refusing any ignore mark the scanner cannot map."""
     [path] = ROOT.glob(f"crates/*/tests/{suite}.rs")
     text = path.read_text(encoding="utf-8")
     marks = list(IGNORE_MARK.finditer(text))
@@ -137,12 +131,6 @@ BACKFILL_QUARANTINE_SUITES = (
 
 
 def ignored_test_reasons(suite):
-    """Map ignored test fns to their ignore-mark source line.
-
-    Same discovery as ignored_test_names, but keeps the `#[ignore ...]`
-    line so the quarantine tripwire can require a tracking ref in it.
-    Unsupported syntax fails closed exactly like ignored_test_names.
-    """
     [path] = ROOT.glob(f"crates/*/tests/{suite}.rs")
     text = path.read_text(encoding="utf-8")
     marks = list(IGNORE_MARK.finditer(text))
@@ -164,21 +152,10 @@ def ignored_test_reasons(suite):
 
 
 def backfill_quarantine_members(reasons):
-    """Select explicit quarantine markers, not passing tests' DB opt-ins."""
     return {name: reason for name, reason in reasons.items() if "quarantined red" in reason}
 
 
 def backfill_quarantine_errors(pinned, current):
-    """Shrink-only tripwire for the quarantined red backfill tests.
-
-    `pinned` maps test fn -> tracking ref (BACKFILL_QUARANTINE); `current`
-    maps test fn -> ignore-mark line, derived from the suite sources.
-    Only reasons marked "quarantined red" are quarantine members. A fixed
-    test can retain its plain DB ignore while leaving quarantine.
-    Growth is blocked outright; shrinkage must ratchet the pin down in the
-    same PR; every surviving member must carry its tracking ref in its
-    ignore reason. Returns a list of error strings (empty when clean).
-    """
     current = backfill_quarantine_members(current)
     errors = []
     for name in sorted(set(current) - set(pinned)):

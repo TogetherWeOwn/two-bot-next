@@ -1,21 +1,3 @@
-"""Protected offline registration acceptance for staging_voice_smoke (E1).
-
-Port of the merged automation-copy admission contract to the voice copy:
-admit every targeted entry before the first resource read (exactly-one
-name match, canonical snowflake id), bind the detail id back to the
-admitted entry, and never project hostile versions into reason text or
-receipts. Valid registrations render byte-identically to today.
-
-Only transport is faked; parsing, admission, grading, stdout and artifact
-writes are real. A removed admission/identity/projection check must break
-these tests. This file is protected: the builder must not edit it.
-
-Offline only: no network, no tokens. Run:
-  PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.ci.test_staging_voice_registration_acceptance -v
-from the repo root, or:
-  PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/ci -p 'test_staging_voice_registration_acceptance.py' -v
-"""
-
 import copy
 import importlib
 import io
@@ -44,7 +26,6 @@ MISSING = object()
 NAMES = ("rank", *smoke.VOICE_COMMANDS, *smoke.EXTENDED_COMMANDS)
 
 def entry(index, name):
-    """Valid registration fixture: same shape as the smoke's own fixtures."""
     return {"id": f"{3000000000000000000 + index}", "name": name, "type": 1,
             "guild_id": GUILD, "version": f"{4000000000000000000 + index}",
             "options": list(smoke.MOCK_OPTIONS.get(name, []))}

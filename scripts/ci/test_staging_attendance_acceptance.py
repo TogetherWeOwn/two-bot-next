@@ -1,5 +1,3 @@
-"""Offline signed attendance acceptance with synthetic response envelopes."""
-
 from copy import deepcopy
 from datetime import timedelta
 from email.message import Message

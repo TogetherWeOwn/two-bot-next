@@ -1,4 +1,3 @@
-"""Offline producer contract tests; no Actions dispatch, database or approval."""
 from copy import deepcopy
 import hashlib
 import io

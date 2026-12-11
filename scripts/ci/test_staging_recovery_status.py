@@ -1,5 +1,3 @@
-"""Disposable provider, ownership and dispatch evidence for the protected inventory."""
-
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from hashlib import sha256

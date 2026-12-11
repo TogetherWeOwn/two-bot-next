@@ -1,5 +1,3 @@
-"""Offline gate-contract tests; no database, no Actions dispatch, no secrets."""
-
 import json
 from pathlib import Path
 import tempfile
@@ -145,8 +143,6 @@ class PinsFromUrlTests(unittest.TestCase):
 
 
 class VerifyBindingTests(unittest.TestCase):
-    """The binding is compared with independently pinned vars, never itself."""
-
     STAGING_HOST = "ep-staging-123.us-east-2.aws.neon.tech"
     STAGING_DB = "two_bot"
     STAGING_URL = f"postgresql://two_bot_migrator_ro:pw@{STAGING_HOST}/{STAGING_DB}"
@@ -317,14 +313,6 @@ class ConnectionWarningTests(unittest.TestCase):
 
 
 class DuplicateManifestRefusalTests(unittest.TestCase):
-    """Duplicate manifest fields refuse with fixed vocabulary, never last-wins.
-
-    A duplicated ``pending_before`` must not read last-wins (the gate
-    could pass on the second copy); every object at any depth is
-    strict, and an excessively nested manifest maps to the existing
-    invalid-JSON refusal instead of escaping as a traceback.
-    """
-
     STAGING_HOST = "ep-staging-123.us-east-2.aws.neon.tech"
     STAGING_DB = "two_bot"
     STAGING_URL = f"postgresql://two_bot_migrator_ro:pw@{STAGING_HOST}/{STAGING_DB}"

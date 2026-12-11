@@ -1,5 +1,3 @@
-"""Synthetic GitHub run and ZIP evidence for the dormant inventory reader."""
-
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from hashlib import sha256

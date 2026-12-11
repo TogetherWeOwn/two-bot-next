@@ -1,22 +1,3 @@
-"""Protected offline acceptance: a clean schema verdict must attest this plan.
-
-Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/ci \
-    -p 'test_schema_gate_plan_binding_acceptance.py' -v
-
-Only the plan subprocess is doubled; the real CLI entry point, argument/env
-parsing, binding verification, JSON decoding, grading and artifact I/O execute.
-No network, database, Actions dispatch, apply, credentials or production access.
-The complete synthetic report follows staging_migrate's existing v1 fields.
-
-Consumer contract: the last nonempty stdout line is a JSON object with verdict
-(clean/drift/refused/error, plus waived for existing production exemptions), a
-stable nonempty code token, and nonempty next_action. Code spelling is left to
-the Builder; tests require stable classifications independent of hostile data.
-These files are a RED handoff, not a standalone merge candidate. Existing
-minimal-manifest success fixtures must be upgraded by the Builder, not treated
-as a reason to retain acceptance of unbound reports.
-"""
-
 import contextlib
 import copy
 import io
@@ -43,7 +24,6 @@ PS_BRANCH = "cnlmx96ec5kw"
 
 
 def report(target, host=None, database="two_bot", branch=""):
-    """Hand-authored producer-shaped read-only report, not a gate-derived oracle."""
     if host is None:
         host = STAGING_HOST if target == "staging" else PRODUCTION_HOST
     return {
@@ -97,7 +77,6 @@ def environment(target, host=None, database="two_bot", branch="", padded=False):
 
 def invoke(target, payload=None, *, stdout=None, stderr="", returncode=0,
            fault=None, env=None, sha=SHA, extra=(), unwritable=False):
-    """Execute the real __main__ boundary while replacing only external work."""
     calls = []
     output = io.StringIO()
     errors = io.StringIO()
@@ -200,7 +179,6 @@ class SchemaGatePlanBindingAcceptance(unittest.TestCase):
         self.assert_failed_evidence_only(result)
 
     def test_complete_bound_read_only_plan_is_clean(self):
-        """Reject an implementation that refuses every report to pass negative cases."""
         for target in self.TARGETS:
             with self.subTest(target=target):
                 result = invoke(target, report(target))

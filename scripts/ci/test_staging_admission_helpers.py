@@ -1,5 +1,3 @@
-"""Reusable offline checks for staging admission; not scheduler evidence."""
-
 import os
 import subprocess
 import tempfile
@@ -14,7 +12,6 @@ def needs(job):
 
 
 def descendants(jobs, selected):
-    """Model the documented selected-job rerun closure, not the Actions scheduler."""
     found = {selected}
     while True:
         expanded = found | {name for name, job in jobs.items() if needs(job) & found}
@@ -24,7 +21,6 @@ def descendants(jobs, selected):
 
 
 def assert_refusal(test, jobs, condition):
-    """Check terminal refusal shape, closure and its executable failure."""
     sentinel = jobs["rerun-refusal"]
     test.assertEqual(needs(sentinel), set(jobs) - {"rerun-refusal"}, "refusal dependencies")
     test.assertEqual(sentinel["permissions"], {}, "refusal permissions")
@@ -43,7 +39,6 @@ def assert_refusal(test, jobs, condition):
 
 
 def assert_admission(test, script):
-    """Exercise the admission shell and exact outputs with synthetic inputs."""
     sha = "a" * 40
     for source, admitted, attempt, accepted in (
         (sha, sha, "1", True), (sha, sha, "2", True),
@@ -66,7 +61,6 @@ def assert_admission(test, script):
 
 
 def assert_policy_mutations(test, workflow, checker, diagnostic, mutations):
-    """Require a clean fixture and a matching diagnostic per independent mutation."""
     test.assertEqual(checker(workflow), [])
     for label, mutate in mutations.items():
         changed = deepcopy(workflow)
@@ -76,7 +70,6 @@ def assert_policy_mutations(test, workflow, checker, diagnostic, mutations):
 
 
 def admission_step_mutations():
-    """Mutate the uniquely named admission step, not a positional neighbor."""
     def mutate(workflow, field, value):
         steps = workflow["jobs"]["soak-hold"]["steps"]
         matches = [step for step in steps if step.get("id") == "admit"]
@@ -93,7 +86,6 @@ def admission_step_mutations():
 
 
 def masked_refusal_mutations():
-    """Replace the failing script or mask its job result."""
     return {"success": lambda w: w["jobs"]["rerun-refusal"]["steps"][0].update(run="exit 0"),
             "echo": lambda w: w["jobs"]["rerun-refusal"]["steps"][0].update(run="echo exit 1"),
             "comment": lambda w: w["jobs"]["rerun-refusal"]["steps"][0].update(run="# exit 1"),

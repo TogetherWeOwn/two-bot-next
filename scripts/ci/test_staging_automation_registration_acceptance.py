@@ -1,18 +1,3 @@
-"""Protected offline registration acceptance: exercise the CLI, not handlers.
-
-Discord contract: https://docs.discord.com/developers/interactions/application-commands
-and https://docs.discord.com/developers/reference (consulted 2026-10-19).
-Command id, application_id and version are required snowflakes (uint64 strings).
-Type may be omitted (defaults to 1); guild_id is optional on the object, but
-must agree with the fenced guild when supplied. Both reads must be independently
-valid. Versions may drift between GETs; the receipt reports the detail version,
-not a claim that the two responses form an atomic snapshot.
-
-The existing check.yml scripts/ci unittest discovery executes this separate file.
-Only transport is faked; parsing, admission, grading, stdout and artifact writes
-are real. A removed admission/identity/projection check must break these tests.
-"""
-
 import copy
 import importlib
 import io
@@ -54,7 +39,6 @@ def body(value):
     return 200, json.dumps(value).encode()
 
 def duplicate(raw, key, first, last):
-    """Retain a JSON duplicate on the wire; never round-trip it through a dict."""
     value = json.loads(raw)
     value.pop(key, None)
     rest = json.dumps(value)[1:]
