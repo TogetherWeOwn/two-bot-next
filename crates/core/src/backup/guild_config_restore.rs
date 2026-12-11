@@ -61,17 +61,17 @@ fn overwrite_value(o: &GuildOverwrite, guild_id: &str) -> Value {
 #[derive(Debug, Clone)]
 pub struct RestoreOperation {
     pub label: String,
-    pub method: String, // "POST" | "PATCH"
+    pub method: String,
     pub path: RestorePath,
     pub body: Value,
-    pub capture_id: Option<(String, String)>, // (resource, source_id)
+    pub capture_id: Option<(String, String)>,
 }
 
 /// A Discord path: literal, or a channel created earlier in the same plan.
 #[derive(Debug, Clone)]
 pub enum RestorePath {
     Literal(String),
-    Channel(String), // source channel id
+    Channel(String),
 }
 
 /// A channel needing overwrite restoration (for the permission preflight).
@@ -108,7 +108,7 @@ pub struct RestoreIdMaps {
 pub struct RestorePlan {
     pub counts: RestoreCounts,
     pub known_ids: RestoreIdMaps,
-    pub overwrite_roles: Vec<(String, String, i64)>, // (id, name, position)
+    pub overwrite_roles: Vec<(String, String, i64)>,
     pub overwrite_targets: Vec<OverwriteTarget>,
     pub operations: Vec<RestoreOperation>,
 }
@@ -210,10 +210,6 @@ fn validate_guild_id<'a>(
     })
 }
 
-// A valid seal proves integrity, not shape. Validate both inputs before the
-// forgiving legacy accessors can turn malformed data into empty/default values.
-// Absent optional collections retain their legacy meaning; present ones must
-// have the documented shape. Unknown additive fields are intentionally ignored.
 fn validate_input_shape(input: &Map<String, Value>, label: &str) -> Result<(), RestorePlanError> {
     let guild = input
         .get("guild")
@@ -232,10 +228,6 @@ fn validate_input_shape(input: &Map<String, Value>, label: &str) -> Result<(), R
             }
         }
     }
-    // The guild-settings planner copies these fields verbatim into the guild
-    // PATCH. A mistyped value would 400 mid-plan after roles/channels already
-    // landed, so refuse it here. Absent fields stay valid; only present values
-    // must match the documented Discord-bound shape.
     if let Some(value) = guild.get("name") {
         if !nonempty_string(Some(value)) {
             return Err(shape_error(
@@ -299,14 +291,9 @@ fn validate_input_shape(input: &Map<String, Value>, label: &str) -> Result<(), R
             if !nonempty_string(row.get("id")) {
                 return Err(shape_error(&format!("{path}.id"), "a nonempty ID string"));
             }
-            // Discord can return a null name for unavailable managed emojis.
             if collection != "emojis" && !nonempty_string(row.get("name")) {
                 return Err(shape_error(&format!("{path}.name"), "a nonempty string"));
             }
-            // Unvalidated emoji names reach the planner: "" plans a create
-            // that Discord rejects after earlier writes land, while a
-            // non-string name is silently skipped. Null stays valid for
-            // unavailable managed emojis.
             if collection == "emojis"
                 && row
                     .get("name")
@@ -329,9 +316,6 @@ fn validate_input_shape(input: &Map<String, Value>, label: &str) -> Result<(), R
                     return Err(shape_error(&format!("{path}.position"), "an integer"));
                 }
             }
-            // `role_body` copies these verbatim into role create/patch bodies.
-            // Scoped to roles: a same-named additive field on another
-            // collection is intentionally ignored.
             if collection == "roles" {
                 if let Some(value) = row.get("permissions") {
                     if !decimal_mask(Some(value)) {
@@ -369,9 +353,6 @@ fn validate_input_shape(input: &Map<String, Value>, label: &str) -> Result<(), R
                         ));
                     }
                 }
-                // `channel_core_body` copies these verbatim into channel
-                // create/patch bodies. Absent channel-specific fields stay
-                // valid; null stays valid only for the nullable topic.
                 for field in ["bitrate", "user_limit", "rate_limit_per_user"] {
                     if let Some(value) = row.get(field) {
                         if value.as_i64().is_none_or(|value| value < 0) {
@@ -485,8 +466,6 @@ pub fn plan_restore(
     let snapshot_roles = &snapshot_role_list;
     let snapshot_channels = &snapshot_channel_list;
 
-    // Reserve ALL surviving compatible identities before any name fallback,
-    // including identities processed later (names/parents may have drifted).
     for role in snapshot_roles {
         if current_roles.iter().any(|actual| {
             str_field(actual, "id") == str_field(role, "id")
@@ -606,7 +585,6 @@ pub fn plan_restore(
         counts.roles += 1;
     }
 
-    // Categories first (channels need their parents).
     let mut channel_positions_differ = false;
     let mut source_channel_positions: Vec<Value> = Vec::new();
     let mut source_categories: Vec<&Map<String, Value>> = snapshot_channels
@@ -617,12 +595,6 @@ pub fn plan_restore(
     for category in &source_categories {
         let name = str_field(category, "name");
         let actual = existing_candidate(category, None, &current_channels, None, &channel_ids)?;
-        // TOG-9970 finding 1: resolve the full saved overwrite set BEFORE
-        // creation, so a private category is restricted from its first
-        // instant — never initially public with a later repair. Role
-        // references stay symbolic; role creates precede channel creates in
-        // op order, so they resolve at apply time. The separate overwrite
-        // PATCH below stays as an idempotent repair.
         let expected = overwrites_of(category);
         let create_overwrites = Value::Array(
             expected
@@ -693,7 +665,6 @@ pub fn plan_restore(
         }
     }
 
-    // Non-category channels.
     let mut source_noncat: Vec<&Map<String, Value>> = snapshot_channels
         .iter()
         .filter(|c| c.get("type").and_then(Value::as_i64) != Some(4))
@@ -727,9 +698,6 @@ pub fn plan_restore(
         );
         let target_body = channel_core_body(channel, target_parent);
 
-        // TOG-9970 finding 1: full saved overwrite set goes into the create
-        // POST too — a private channel is restricted from its first instant.
-        // Expected value first; the overwrite PATCH below stays as repair.
         let expected = overwrites_of(channel);
         let create_overwrites = Value::Array(
             expected
@@ -816,7 +784,6 @@ pub fn plan_restore(
         counts.channels += 1;
     }
 
-    // Guild settings (channel-id fields as references).
     let snapshot_guild_obj = snapshot.get("guild").and_then(Value::as_object);
     let current_guild_obj = current.get("guild").and_then(Value::as_object);
     let guild_fields: Vec<&str> = GUILD_CONFIG_FIELDS
@@ -887,7 +854,6 @@ pub fn plan_restore(
         counts.settings += 1;
     }
 
-    // Emojis.
     let snapshot_emojis: Vec<Map<String, Value>> = snapshot
         .get("emojis")
         .and_then(Value::as_array)
@@ -898,10 +864,6 @@ pub fn plan_restore(
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_object).cloned().collect())
         .unwrap_or_default();
-    // TOG-9970 finding 6: reserve compatible surviving unmanaged emoji IDs
-    // first — identity is the ID, not the name. A surviving emoji renamed
-    // after capture patches its original ID; name fallback below is only
-    // for genuinely missing identities.
     for emoji in snapshot_emojis
         .iter()
         .filter(|e| !e.get("managed").and_then(Value::as_bool).unwrap_or(false))
@@ -954,10 +916,6 @@ pub fn plan_restore(
                     .any(|r| !role_ids.contains_key(r))
             })
             .unwrap_or(false);
-        // Identity first: a surviving ID wins over any name. Name fallback
-        // applies only when the ID is genuinely gone, and only to a unique,
-        // unclaimed unmanaged live emoji — swapped/duplicate names must not
-        // crosswire or merge distinct identities.
         let actual: Option<&Map<String, Value>> = match emoji_ids.get(source_id).and_then(|live| {
             current_emojis
                 .iter()
@@ -1195,7 +1153,6 @@ fn existing_candidate<'a>(
     known: &BTreeMap<String, String>,
 ) -> Result<Option<&'a Map<String, Value>>, RestorePlanError> {
     let channel_type = channel.get("type").and_then(Value::as_i64);
-    // Identity wins even with duplicate/swapped names or moved parents.
     if let Some(id) = known.get(str_field(channel, "id")) {
         return Ok(current.iter().find(|c| str_field(c, "id") == id));
     }
@@ -1227,7 +1184,6 @@ fn existing_candidate<'a>(
 
 fn emoji_image(emoji: &Map<String, Value>) -> Result<String, RestorePlanError> {
     let image = emoji.get("image").and_then(Value::as_str).unwrap_or("");
-    // data:image/(png|gif|jpg|jpeg);base64,...
     let (mime, data) = image.split_once(";base64,").ok_or_else(|| {
         RestorePlanError(format!(
             "Snapshot emoji {} has no restorable image data URI.",
@@ -1289,8 +1245,6 @@ fn overwrites_differ(
         let mut overwrite = overwrite.clone();
         if overwrite.overwrite_type == 0 {
             let Some(id) = roles.get(&overwrite.id) else {
-                // This role must be created earlier; placeholders belong only
-                // in operations, never in the literal-live-ID comparison.
                 return true;
             };
             overwrite.id.clone_from(id);
@@ -1300,8 +1254,6 @@ fn overwrites_differ(
     !same_overwrites(&mapped, &actual.map(overwrites_of).unwrap_or_default())
 }
 
-// Replay the complete operation graph without writes. Symbolic IDs become
-// available only AFTER a supported create, so forward references also refuse.
 fn validate_ordered_dependencies(plan: &RestorePlan) -> Result<RestoreIdMaps, RestorePlanError> {
     let mut available = plan.known_ids.clone();
     for op in &plan.operations {
@@ -1340,8 +1292,6 @@ fn validate_ordered_dependencies(plan: &RestorePlan) -> Result<RestoreIdMaps, Re
     Ok(available)
 }
 
-// Check even references in unchanged or managed resources, not just emitted
-// operations: a matching literal string is not proof the dependency exists.
 fn validate_snapshot_dependencies(
     snapshot: &Map<String, Value>,
     available: &RestoreIdMaps,
@@ -1516,7 +1466,6 @@ pub async fn apply_restore_plan_with_progress(
     plan: &RestorePlan,
     mut on_landed: impl FnMut(&RestoreOperation),
 ) -> Result<RestoreIdMaps, (RestorePlanError, usize)> {
-    // Plans are public/mutable: defend the write boundary as well as planning.
     validate_ordered_dependencies(plan).map_err(|err| (err, 0))?;
     let mut roles = plan.known_ids.roles.clone();
     let mut channels = plan.known_ids.channels.clone();
@@ -1667,9 +1616,6 @@ mod tests {
             "generatedAt": "2026-09-24T00:00:00.000Z",
             "applicationId": STAGING_BOT_APPLICATION_ID,
             "guildId": TWO_STAGING_GUILD_ID,
-            // A real Discord guild object always carries every documented
-            // field (nulls included); the planner compares key-for-key, so
-            // the fixture must too.
             "guild": {
                 "name": "TWO Staging",
                 "description": "d",
@@ -1701,7 +1647,6 @@ mod tests {
     }
 
     fn live_like_snapshot() -> Map<String, Value> {
-        // Same ids, one drifted channel name + one drifted role colour.
         let mut live = snapshot();
         live["channels"].as_array_mut().unwrap()[1]["name"] =
             Value::String("general-renamed".to_owned());
@@ -1722,8 +1667,6 @@ mod tests {
 
     #[test]
     fn rename_matches_by_id_not_by_name_no_duplicate_create() {
-        // TOG-3513 live finding: a renamed channel matches by Discord id, so
-        // the plan patches (not creates) it.
         let snap = seal_snapshot(snapshot());
         let plan = plan_restore(&snap, &live_like_snapshot()).expect("plan");
         assert!(
@@ -1758,8 +1701,6 @@ mod tests {
     #[test]
     fn duplicate_live_channels_are_ambiguous_not_merged() {
         let snap = seal_snapshot(snapshot());
-        // Two live channels with the same name+parent (different Discord ids):
-        // the restore target is ambiguous and the plan is refused.
         let mut live = snapshot();
         live.remove("integrity");
         live["channels"].as_array_mut().unwrap()[1]["id"] =

@@ -259,8 +259,6 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_http_is_allowed_and_timeouts_surface() {
-        // Nothing listens here: connection refused (transport), not a
-        // clear-text refusal — and a black-hole would surface as Timeout.
         let port = closed_port().await;
         let err = get(&format!("http://127.0.0.1:{port}/x"), vec![], 5)
             .await
@@ -270,8 +268,6 @@ mod tests {
 
     #[tokio::test]
     async fn oversize_response_is_refused_instead_of_buffered() {
-        // A wrong (or compromised) endpoint must fail the run, not eat the
-        // host's RAM: bodies past MAX_RESPONSE_BYTES surface as TooLarge.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {

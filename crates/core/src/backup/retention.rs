@@ -36,8 +36,6 @@ pub fn parse_keep(raw: Option<&str>) -> Result<usize, RetentionError> {
     if trimmed.is_empty() {
         return Ok(DEFAULT_KEEP);
     }
-    // ASCII digits only: rejects "1_4", "1e3", "0x0", "1.5", "-1", "fourteen".
-    // (Rust's own parser would accept the underscores and the float forms.)
     if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return Err(RetentionError(format!(
             "TWO_BACKUP_KEEP={raw:?} is not a positive whole number"
@@ -75,7 +73,6 @@ mod tests {
 
     #[test]
     fn values_that_used_to_prune_everything_are_now_refused() {
-        // Each of these previously reached slice() as 0 or NaN.
         for raw in [
             "fourteen", "1_4", "0", "-1", "1.5", "1e3", "0x0", "null", "NaN", "14 days",
         ] {
@@ -88,7 +85,7 @@ mod tests {
 
     #[test]
     fn keeps_the_newest_and_returns_the_rest() {
-        let five = ["n1", "n2", "n3", "n4", "n5"]; // newest first
+        let five = ["n1", "n2", "n3", "n4", "n5"];
         assert_eq!(to_prune(&five, 2), &["n3", "n4", "n5"]);
         assert_eq!(to_prune(&five, 1), &["n2", "n3", "n4", "n5"]);
     }
