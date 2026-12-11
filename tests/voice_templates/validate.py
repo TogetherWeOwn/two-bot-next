@@ -150,7 +150,6 @@ def casefold_expansions():
 
 
 def folded_output_lengths(target):
-    """Possible preimage lengths up to 100 for an already-folded target."""
     expansions = casefold_expansions()
     if len(target) > 100 * max(expansions, default=1):
         return set()
@@ -166,7 +165,6 @@ def folded_output_lengths(target):
 
 
 def spec_inventory(spec):
-    """Derive token/keyword/style inventory independently of coverage.json."""
     v5 = spec.split("## V5:", 1)[1].split("## V7:", 1)[0]
     tokens = set(re.findall(r"@@[a-z_]+@@", v5))
     tokens.update(["##", "$#", "$0#", "$00#", "+#"])

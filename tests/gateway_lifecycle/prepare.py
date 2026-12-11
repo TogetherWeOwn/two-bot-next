@@ -17,7 +17,6 @@ TARGET = ROOT / "crates/bot/tests/gateway_lifecycle_generated.rs"
 
 
 def block(source, start):
-    """Return a balanced Rust block, ignoring comments and string literals."""
     opening = source.index("{", start)
     depth = 0
     index = opening
