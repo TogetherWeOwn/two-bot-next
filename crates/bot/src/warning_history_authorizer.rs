@@ -66,8 +66,6 @@ pub(super) async fn authorize(
     .await
     .map_err(|_| Refusal::Unavailable)?;
 
-    // A transport can finish settling a read after its wire deadline. Only
-    // the executor owns that single GET's cleanup, with no caller continuation.
     if Instant::now() >= deadline {
         return Err(Refusal::Unavailable);
     }

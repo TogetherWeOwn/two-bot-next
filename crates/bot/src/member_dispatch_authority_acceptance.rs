@@ -499,9 +499,6 @@ async fn queued_ban_and_tempban_recheck_after_the_existing_member_lane_is_acquir
             let mut command = tokio::spawn(async move {
                 runtime.on_interaction(&interaction).await;
             });
-            // Drive actual REST/DB awaits while the lane is owned. A fix may
-            // acquire the lane before ALL reads; it need not preserve preflight
-            // request counts. Either way no effect may pass the held lane.
             let waiting = tokio::time::timeout(Duration::from_millis(150), &mut command)
                 .await
                 .is_err();
@@ -612,8 +609,6 @@ async fn valid_current_facts_and_nonmember_bans_still_work_and_completed_replay_
         };
         match case {
             "nonmember ban" | "nonmember tempban" => facts.fault = Some(("/members/3333", 404)),
-            // Administrator expands permissions only: with no explicit ban bit it
-            // can act on a lower target, but keeps its real top-role position.
             "current administrator" => {
                 facts.guild["roles"][1]["permissions"] = json!("8");
             }

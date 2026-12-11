@@ -229,8 +229,6 @@ fn live_scorecard_gates_with(
             if !LIVE_KEYS.contains(&key.as_str()) {
                 continue;
             }
-            // The only fallible key: a garbage count keeps boot, the other
-            // stored rows still apply.
             if key == "TWO_COMMUNITY_CORRECTION_CYCLES" && value.parse::<u32>().is_err() {
                 continue;
             }
@@ -305,7 +303,6 @@ pub(crate) fn register(context: Arc<Context>) -> Registration {
     let state = Arc::new(State {
         capture_started_at: now_iso(),
         classifier_version: ClassifierConfig::from_env().version,
-        // Parked jobs never read these; the fallbacks are unreachable.
         gates: gates.scorecard.unwrap_or(ScorecardGates {
             enabled: false,
             recommendations_enabled: false,
@@ -404,16 +401,10 @@ async fn presence_tick(
     state: &State,
     now_ms: i64,
 ) -> Result<(), ErrorClass> {
-    // Live gate first: a stored `0` stops the probe within one poll, before
-    // any lease or REST call. A boot-parked job has no tick to re-enable.
     if !live_presence_enabled(guild) {
         tracing::debug!(job = "presence_probe", "presence_probe_live_disabled");
         return Ok(());
     }
-    // Overlap guard (TOG-12142): decide and claim under one lock acquisition,
-    // so two triggers can never both see a free lease, and skip before any
-    // REST call, so a slow cycle cannot duplicate the daily roster scan. A
-    // stale holder is taken over on the spot.
     {
         let mut lease = state.probe_lease.lock().await;
         match decide_probe_lease(*lease, now_ms, PRESENCE_PROBE_LEASE_MS) {
@@ -429,9 +420,6 @@ async fn presence_tick(
         *lease = Some(now_ms);
     }
     let outcome = presence_tick_inner(pool, rest, guild, now_ms).await;
-    // Success or failure, release only this cycle's own claim. A cancelled
-    // cycle (supervisor timeout) never gets here; its lease goes stale and the
-    // next tick takes it over.
     let mut lease = state.probe_lease.lock().await;
     *lease = release_probe_lease(*lease, now_ms);
     outcome
@@ -444,8 +432,6 @@ async fn presence_tick_inner(
     now_ms: i64,
 ) -> Result<(), ErrorClass> {
     let counts = get(rest, &format!("/guilds/{guild}?with_counts=true")).await?;
-    // Sanitize before the roster read: a missing/negative count is a failed
-    // read and consumes no bot-floor listing budget.
     let Some(presence) = sanitize_presence_count(counts["approximate_presence_count"].as_i64())
     else {
         tracing::warn!(job = "presence_probe", "presence_probe_read_failed");
@@ -516,9 +502,6 @@ async fn reserve_attempt(
     .bind(&week_key)
     .fetch_one(&mut *tx)
     .await?;
-    // A run may have committed before cancellation or a failed completion
-    // write. Reconcile it before retrying, even if the watermark/classifier
-    // changed. An incomplete scorecard is also a successful persisted output.
     let (_, week_end) = previous_closed_week(now_ms);
     let published: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM community_scorecard_runs
@@ -564,9 +547,6 @@ async fn scorecard_once(
     state: &State,
     now_ms: i64,
 ) -> Result<(), ErrorClass> {
-    // Live gates: a stored scorecard `0` stops the tick within one poll,
-    // before the lane or any reservation. A boot-parked job has no tick to
-    // re-enable.
     let gates = live_scorecard_gates(&state.gates, guild);
     if !gates.enabled {
         tracing::debug!(
@@ -586,10 +566,6 @@ async fn scorecard_once(
     };
     let (week_start, week_end) = previous_closed_week(now_ms);
     let generated_at = format_iso_millis(now_ms);
-    // A Monday boot captured none of the closed week. Do not insert an
-    // inverted coverage interval or invent coverage: only streams with a live
-    // writer (`CAPTURED_STREAMS`) are marked, and the builder fails closed on
-    // the unmarked remainder while retaining honestly persisted coverage.
     if state.capture_started_at <= week_end {
         for stream in CAPTURED_STREAMS {
             mark_stream_coverage(
@@ -665,8 +641,6 @@ async fn inactivity_tick(
         max_pages: INACTIVITY_PASS_PAGES,
         deadline: started + INACTIVITY_PASS_BUDGET,
     };
-    // Let an active transaction settle after the soft deadline. If it stalls,
-    // cancellation leaves the scheduler holding the last safe checkpoint.
     let (outcome, completed) = tokio::time::timeout_at(
         (started + INACTIVITY_PASS_TIMEOUT).into(),
         sweep.run_pass(pool, budget),

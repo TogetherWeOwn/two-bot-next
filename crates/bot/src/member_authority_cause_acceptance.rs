@@ -126,8 +126,6 @@ impl CauseFacts {
                     json!({"message": "identity unavailable", "code": 0}),
                 );
             }
-            // A builder refactor may read roles separately; keep that healthy so
-            // only the pinned fault can refuse.
             if path.ends_with("/roles") {
                 return json_response(200, self.guild_body["roles"].clone());
             }
@@ -162,7 +160,6 @@ impl CauseFacts {
         if method == "PATCH" && path.ends_with("/messages/@original") {
             return json_response(200, json!({"id": "99"}));
         }
-        // Any other mutation is a test-harness bug: fail loud, never 200.
         RestResponse {
             status: 500,
             body: Some(json!({"message": "unexpected mutation", "code": 0}).to_string()),

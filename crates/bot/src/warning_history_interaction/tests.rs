@@ -25,7 +25,7 @@ use Action::{Empty, Fail, Pass, Public, Wait};
 pub(super) struct Fake<'a> {
     pub(super) caller: Invocation,
     executor: Option<&'a ActionExecutor>,
-    script: [Action; 5], // ACK, first authority, read, final authority, original edit
+    script: [Action; 5],
     trace: RefCell<Vec<&'static str>>,
     reply: RefCell<Option<Reply>>,
     delivered: Cell<bool>,
@@ -230,7 +230,6 @@ async fn stop_uses_the_same_expired_status_for_invalid_scope_and_handles() {
         run(&state, &fake, Input::Stop(token)).await;
         fake.control_status(EXPIRED);
     }
-    // A failed retirement edit spends the binding and is attempted only once.
     let failed = Fake::new([Pass, Pass, Pass, Pass, Fail]);
     run(&state, &failed, Input::Stop(&handle)).await;
     failed.control_status(Outcome::Stopped);

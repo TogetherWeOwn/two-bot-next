@@ -10,9 +10,6 @@ use crate::discord_test_common::{MockRest, ScriptedResponse};
 const GUILD: &str = "3333";
 const CHILD: &str = "COMMUNITY_LIVE_TICK_CHILD";
 
-// Poll::new installs a process-wide OnceLock. Exercise that real publication
-// path in a child, never install a reader in the threaded test-suite process.
-// Inherit coverage variables; only the child gets fixture-only TLS and no ops URL.
 async fn isolated_child(test: &'static str) -> bool {
     if std::env::var(CHILD).as_deref() == Ok(test) {
         return true;
@@ -52,7 +49,6 @@ async fn fixture() -> (TestDatabase, Job) {
     let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
         .await
         .expect("create disposable database");
-    // The poll opens its own runtime pool, but only against this owned fixture.
     let url = format!("postgres://agent_test:@agent-testdb:5432/{}", db.name());
     two_bot_testsupport::guard_database_url(&url).expect("guard poll fixture URL");
     assert!(crate::settings_jobs::live().is_none(), "fresh child");
@@ -99,8 +95,6 @@ fn executor(mock: &MockRest) -> ActionExecutor {
         .expect("fixture REST executor")
 }
 
-// Removing presence_tick's live gate must produce REST requests and a row
-// during the disabled tick, not merely change a helper's return value.
 #[tokio::test]
 async fn presence_tick_obeys_published_disable_and_delete() {
     if !isolated_child(
@@ -158,8 +152,6 @@ async fn presence_tick_obeys_published_disable_and_delete() {
     db.close().await.expect("drop disposable database");
 }
 
-// Replacing scorecard_once's live gates with state.gates must reserve and
-// publish a run on the disabled Monday tick, failing the zero-row assertions.
 #[tokio::test]
 async fn scorecard_tick_obeys_published_disable_and_delete() {
     if !isolated_child(
@@ -229,7 +221,6 @@ async fn persisted_scorecard_tick(
     )
     .await
     .expect("scorecard tick");
-    // Exact generated_at requires a fresh output, not reuse of a completed week.
     let payload: String = sqlx::query_scalar(
         "SELECT scorecard_json FROM community_scorecard_runs WHERE guild_id=$1 AND generated_at=$2",
     )
@@ -243,7 +234,6 @@ async fn persisted_scorecard_tick(
     scorecard
 }
 
-// A boot-only correction field at ScorecardLoad must miss the live kill switch.
 #[tokio::test]
 async fn scorecard_tick_uses_published_corrections_and_boot_fallback() {
     if !isolated_child(
@@ -260,8 +250,6 @@ async fn scorecard_tick_uses_published_corrections_and_boot_fallback() {
     let mut state = state();
     state.gates.recommendations_enabled = true;
     state.capture_started_at = "2026-09-28T06:15:00.000Z".to_owned();
-    // This late boot leaves both weeks incompletely covered, so two corrections
-    // trip the kill switch. Boot zero and deletion must leave recommendations on.
     for (now, stored, kill_switch) in [
         ("2026-09-28T06:15:00.000Z", Some(json!(2)), true),
         ("2026-10-05T06:15:00.000Z", None, false),

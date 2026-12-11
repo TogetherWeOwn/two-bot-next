@@ -216,7 +216,6 @@ fn authenticate(
     raw: &[u8],
     now_ms: u64,
 ) -> Result<(), Denial> {
-    // Same bounds as the receiver's wire headers: ids travel, secrets never do.
     let key_id = header_value(headers, "x-two-key-id", 128).ok_or(Denial::Missing)?;
     let timestamp = header_value(headers, "x-two-timestamp", 15).ok_or(Denial::Missing)?;
     let nonce = header_value(headers, "x-two-nonce", 32).ok_or(Denial::Missing)?;
@@ -224,9 +223,6 @@ fn authenticate(
     if !internal_actions::valid_nonce_format(nonce) {
         return Err(Denial::Malformed);
     }
-    // Evaluate the constant-time compare unconditionally, exactly like
-    // `KeyRing::verify`: an unknown id still costs one HMAC, and only the
-    // `known &&` term below can refuse it.
     let secret: &[u8] = ring
         .keys
         .get(key_id)
@@ -242,8 +238,6 @@ fn authenticate(
     if !internal_actions::within_skew(timestamp, SKEW_SECONDS, guarded / 1000) {
         return Err(Denial::Stale);
     }
-    // Burn at the guarded mark, mirroring the receiver: `offer` already
-    // sweeps, so no separate sweep call.
     if !ring.nonces.offer(nonce, guarded) {
         return Err(Denial::Replay);
     }
@@ -357,17 +351,11 @@ async fn handler(
     State((shared, _jobs)): State<(crate::server::SharedState, crate::jobs::SharedStatus)>,
     request: axum::extract::Request,
 ) -> Response {
-    // `State + Request` pair (proven by `internal_action_http::handle` and
-    // `server::readyz`): the ring rides in listener state, never an
-    // `Extension` layer, so one body-consuming extractor is enough.
-    // The std-mutex guard never crosses an await: the whole authenticate
-    // section is lexically scoped so the handler future stays Send.
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
     let body_bytes = match axum::body::to_bytes(body, 64 * 1024).await {
         Ok(bytes) => bytes,
         Err(_) => {
-            // Fail closed: an unreadable body can never authenticate.
             return refusal(&internal_actions::new_request_id(now_ms(), &rand::random()));
         }
     };
@@ -540,8 +528,6 @@ mod tests {
 
     #[tokio::test]
     async fn actions_signature_never_authorizes_a_backfill_read() {
-        // The canonical string is path-bound: a signature cut for the
-        // receiver's path must refuse here even under a known key id.
         let app = test_app(test_ring());
         let forged = signed_headers_for("fixture-ops-key", &fixture_secret(), "/internal/actions");
         let (status, body) = get(&app, forged).await;
@@ -552,7 +538,6 @@ mod tests {
     #[tokio::test]
     async fn malformed_and_stale_signatures_refuse() {
         let app = test_app(test_ring());
-        // A nonce outside the 32-hex shape refuses before any HMAC runs.
         let mut malformed = signed_headers(&fixture_secret());
         if let Some(nonce) = malformed.iter_mut().find(|(name, _)| name == "x-two-nonce") {
             nonce.1 = "not-hex".to_owned();
@@ -560,7 +545,6 @@ mod tests {
         let (malformed_status, malformed_body) = get(&app, malformed).await;
         assert_eq!(malformed_status, StatusCode::UNAUTHORIZED);
         assert_eq!(malformed_body["error"]["code"], "unauthorized");
-        // A correctly signed but day-old capture refuses like any other denial.
         let past = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("test clock")
@@ -590,10 +574,6 @@ mod tests {
 
     #[tokio::test]
     async fn regressed_clock_burns_nonce_at_guarded_mark() {
-        // A 3 s regression sits inside the 5 s clock tolerance, so freshness
-        // still evaluates against the high-water mark. The nonce must burn at
-        // that mark: burning at the regressed read would expire the entry
-        // early and reopen a replay window for a capture near the +120 s edge.
         fn headers_for(nonce: &str, timestamp: &str, signature: &str) -> HeaderMap {
             let mut headers = HeaderMap::new();
             headers.insert("x-two-key-id", "fixture-ops-key".parse().expect("key id"));
@@ -604,16 +584,12 @@ mod tests {
         }
 
         let ring = test_ring();
-        // Millisecond clock with whole-second boundary for exact skew math.
         let base_ms = 1_700_000_000_000u64;
-        // Near the +120 s future edge, so the capture stays fresh at replay.
         let timestamp = ((base_ms / 1000) + 119).to_string();
         let mut guard = ring
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // First read advances the high-water mark to base_ms.
-        // Random nonces only: hard-coded hex would trip the crypto-value gate.
         let first_nonce = format!("{:032x}", rand::random::<u128>());
         let first_sig = mint_signature(&fixture_secret(), BACKFILL_PATH, &timestamp, &first_nonce);
         authenticate(
@@ -623,8 +599,6 @@ mod tests {
             base_ms,
         )
         .expect("first read burns");
-        // Second read with the clock 3 s behind: freshness still passes
-        // against the mark, and the nonce must burn at the mark.
         let regressed_ms = base_ms - 3_000;
         let second_nonce = loop {
             let candidate = format!("{:032x}", rand::random::<u128>());
@@ -636,8 +610,6 @@ mod tests {
             mint_signature(&fixture_secret(), BACKFILL_PATH, &timestamp, &second_nonce);
         let second_headers = headers_for(&second_nonce, &timestamp, &second_sig);
         authenticate(&mut guard, &second_headers, b"", regressed_ms).expect("regressed read burns");
-        // Just past the regressed entry's TTL but inside the guarded entry's:
-        // the capture must still refuse as a replay.
         let replay_ms = base_ms + 238_001;
         let replay = authenticate(&mut guard, &second_headers, b"", replay_ms);
         assert!(

@@ -31,7 +31,6 @@ async fn isolated(test: &'static str) -> bool {
         std::process::Command::new(std::env::current_exe().expect("test executable"))
             .args([test, "--exact", "--nocapture"])
             .env(CHILD, test)
-            // Inherit LLVM_PROFILE_FILE so the child contributes coverage.
             .output()
             .expect("isolated live consumer probe")
     })
@@ -96,7 +95,6 @@ async fn fenced_feed_registration_follows_live_announcements_across_ticks() {
             Box::pin(async { Ok(()) })
         }
     });
-    // This is the production registration chain, not the injectable gate helper.
     let job =
         feed_jobs::register_fenced(gates, &fixtures::staging(), action, guild.to_owned()).unwrap();
     for (revision, stored, expected) in [
@@ -134,7 +132,6 @@ fn panels(message: &str, reaction_message: &str) -> Vec<SelfRolePanel> {
 }
 
 fn catalogue(panels: &[SelfRolePanel]) -> serde_json::Value {
-    // The parser's public input shape is camelCase; the model is not a wire DTO.
     serde_json::Value::Array(
         panels
             .iter()

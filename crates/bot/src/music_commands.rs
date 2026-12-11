@@ -70,15 +70,12 @@ const PLAY_REQUEST_LIMIT: &[u8] = br#"{"kind":"request_limit"}"#;
 /// Button `custom_id` of a pick: `twmp:<member>:<n|p>:<recording>`.
 const PICK_PREFIX: &str = "twmp:";
 const PICKS: usize = 3;
-// Matches the Worker ceiling and leaves five seconds for clock skew.
 const _: () = assert!(PLAY_TIMEOUT.as_secs() + 5 <= 50);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
-// Matches the Worker's search expiry ceiling and leaves two seconds for clock skew.
 const _: () = assert!(REQUEST_TIMEOUT.as_secs() + 2 <= 10);
 /// Autocomplete value of a song NNTune does not have yet: asking for it sends a request.
 const REQUEST_PREFIX: &str = "request:";
 const SESSION_TIMEOUT: Duration = Duration::from_secs(8);
-// Matches the Worker ceiling and leaves two seconds for clock skew.
 const _: () = assert!(SESSION_TIMEOUT.as_secs() + 2 <= 10);
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -279,7 +276,6 @@ impl PlaylistCommand {
             ("add", "queue", 1) => {
                 Some(name()?.and_then(|name| Ok(Self::AddQueue(in_voice()?, name))))
             }
-            // The Worker shows history to listeners, so saving it needs voice too.
             ("add", "history", 1) => {
                 Some(name()?.and_then(|name| in_voice().map(|_| Self::AddHistory(name))))
             }
@@ -595,8 +591,6 @@ impl MusicControl for SignedMusic {
             if query.encode_utf16().count() > MUSIC_QUERY_MAX as usize {
                 return Err(ControlError::Unavailable);
             }
-            // Wall clock first: any pause before the monotonic read only shortens
-            // the wait, so the signed expiry never outlasts the caller's deadline.
             let wall = SystemTime::now();
             let now = Instant::now();
             let cutoff = deadline.min(now + TIMEOUT);
@@ -675,13 +669,11 @@ impl MusicControl for SignedMusic {
             let body =
                 tokio::time::timeout(TIMEOUT, self.post("/internal/settings/v2", request)).await;
             let body = body.ok().flatten().ok_or(ControlError::Unavailable)?;
-            // Only an object: a positional array would fill the fields unnamed.
             let object = body.first() == Some(&b'{');
             let settings: Settings = serde_json::from_slice(&body)
                 .ok()
                 .filter(|_| object)
                 .ok_or(ControlError::Unavailable)?;
-            // An answer that doesn't show the change was not a save.
             let saved = match setting {
                 Setting::Stay247(on) => settings.stay_247 == on,
                 Setting::Autoplay(mode) => settings.autoplay_mode == mode,
@@ -975,7 +967,6 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
         let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
         let jobs = Arc::clone(&self.jobs);
         let permit = match busy.remove(&key) {
-            // A newer autocomplete takes over the older one's slot: only the latest text is worth an answer.
             Some(old) if suggest => {
                 old.task.abort();
                 old.permit
@@ -984,7 +975,6 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
                 busy.insert(key, old);
                 return;
             }
-            // Autocomplete takes two slots at once and keeps one, so a command can still answer.
             None if suggest => match jobs.try_acquire_many_owned(2) {
                 Ok(mut two) => {
                     drop(two.split(1));
@@ -998,7 +988,6 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             },
         };
         let (music, replies) = (Arc::clone(&self.music), Arc::clone(&self.replies));
-        // A spawned task inherits no flow: open one so a failure shows its `Ref:`.
         let flow = two_bot_discord::flow::interaction_meta(&interaction.0);
         let run = Self::run(music, replies, interaction.0.clone(), job);
         let flights = Arc::clone(&self.busy);
@@ -1123,7 +1112,6 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             _ => None,
         };
         if let Some(setting) = setting {
-            // Discord resolves the member's permissions in this channel; settings need no voice.
             let staff = interaction
                 .member
                 .as_ref()
@@ -1220,7 +1208,6 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
                         ..Default::default()
                     }),
                 };
-                // An expired window gets no callback: Discord would refuse it anyway.
                 if tokio::time::Instant::now() < deadline {
                     let reply = replies.respond(&interaction, response);
                     let _ = tokio::time::timeout_at(deadline, reply).await;
@@ -1229,8 +1216,6 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             }
             job => job,
         };
-        // A pick press clears its own buttons at once and says it is working, so a second press finds
-        // nothing to click while the song is fetched; the answer is then written over the same message.
         let acknowledged = if is_pick(&interaction) {
             let clear = InteractionResponse {
                 kind: InteractionResponseType::UpdateMessage,
@@ -1314,7 +1299,6 @@ fn lyrics_embed(result: Option<Result<Reply, ControlError>>) -> Embed {
 
 fn playlist_page(rows: &[music_member::Playlist], requested: usize) -> String {
     use std::fmt::Write as _;
-    // Eight 100-character names fit even after escaping or UTF-16 expansion.
     const PER_PAGE: usize = 8;
     if rows.is_empty() {
         return "You have no playlists in this server.".into();
@@ -1346,7 +1330,6 @@ async fn playlist_store<T>(
 async fn queue_playlist(music: &dyn MusicControl, at: &Invocation, tracks: Vec<String>) -> String {
     let total = tracks.len();
     let mut queued = 0;
-    // One budget for the whole playlist, so it can't hold a job slot for ten plays.
     let deadline = Instant::now() + PLAYLIST_PLAY_BUDGET;
     for track in tracks
         .into_iter()
@@ -1389,7 +1372,6 @@ async fn queued_recordings(
                 if page >= pages {
                     break;
                 }
-                // The Worker holds at most 20 pages; refuse a longer answer.
                 if page >= QUEUE_READ_PAGES {
                     return Err(ControlError::Unavailable);
                 }
@@ -1463,7 +1445,6 @@ async fn remove_favorites(
 
 async fn configure(music: &dyn MusicControl, guild_id: u64, setting: Setting) -> String {
     if music.configure(guild_id, setting).await.is_err() {
-        // A late answer may still save it; repeating the change is harmless.
         return unconfirmed("Couldn't confirm the change. Try again.").to_owned();
     }
     match setting {

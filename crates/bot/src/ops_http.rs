@@ -129,9 +129,6 @@ async fn store_snapshot_with_budget(
     failed: &AtomicBool,
     budget: std::time::Duration,
 ) -> Option<StoreSnapshot> {
-    // No database is configured state (parked boot), not a failure: stay
-    // silent and leave the latch alone, like the backfill route's own
-    // no-database baseline.
     let pool = pool?;
     snapshot_probe_result(
         tokio::time::timeout(budget, two_bot_store::journal::snapshot(pool)).await,
@@ -494,8 +491,6 @@ impl AuditExcerpt {
             rows,
             truncated,
         };
-        // Field bounds keep valid excerpts below this budget; pin the actual
-        // serialized size too, so future schema growth cannot lift the cap.
         if serde_json::to_vec(&excerpt).is_ok_and(|bytes| bytes.len() <= AUDIT_MAX_BYTES) {
             excerpt
         } else {
@@ -510,9 +505,6 @@ async fn audit(
     let Some(pool) = state.database.as_ref() else {
         return no_store_json(AuditExcerpt::unavailable());
     };
-    // Fixed SELECT only. Bound TEXT at the database boundary before allocating;
-    // 129-byte/character sentinels fail validation, never become truncated facts.
-    // One extra row detects truncation in the same snapshot as the excerpt.
     let fetch = sqlx::query_as::<_, AuditRow>(
         "SELECT left(entry_id, 129) AS entry_id, left(event_kind, 129) AS kind,
                 left(guild_id, 129) AS guild_id,
@@ -620,7 +612,6 @@ mod tests {
             "/ops/audit",
         )
         .await;
-        // Close the disposable fixture even if the contract assertions fail.
         db.close().await.expect("close fixture database");
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["available"], true);
@@ -696,11 +687,7 @@ mod tests {
 
     #[tokio::test]
     async fn unreachable_database_degrades_to_unavailable_not_500() {
-        // Its failing probes emit `ops_snapshot_failed`: hold the
-        // diagnostic lock so the counting tests keep absolute windows.
         let _diagnostics = OPS_SNAPSHOT_DIAGNOSTIC_LOCK.lock().await;
-        // `connect_lazy` performs no I/O, so the queries fail and the
-        // endpoints must report unavailable sections with 200, never 500.
         let pool = lazy_pool();
         for uri in ["/ops/summary", "/ops/backfill"] {
             let (status, json) = get(

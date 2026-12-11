@@ -43,8 +43,6 @@ async fn scorecard_database_failure_then_restart_success_publishes_once() {
     };
     let pool = fixture.pool();
     let monday = at("2026-09-28T06:15:00.000Z");
-    // Missing relations simulate transient coverage and scoring failures in
-    // this unique disposable database only; no production/staging store.
     for (guild, hide_table, restore_table) in [
         (
             "coverage",
@@ -81,8 +79,6 @@ async fn scorecard_database_failure_then_restart_success_publishes_once() {
             saved(pool, guild, "2026-09-28").await,
             (2, monday + 2 * RETRY_DELAY_MS, true)
         );
-        // Simulate output committed but completion acknowledgement lost. A
-        // changed classifier would defeat the old run-key reuse mechanism.
         sqlx::query("UPDATE community_scorecard_attempts SET completed=FALSE WHERE guild_id=$1")
             .bind(guild)
             .execute(pool)
@@ -173,8 +169,6 @@ async fn scorecard_concurrent_claims_share_one_durable_budget() {
             .count(),
         1
     );
-    // A cancelled/crashed worker never settles its reservation. Reloading the
-    // row still preserves its delay and counts it toward the three-slot cap.
     for attempt in 2..=3 {
         assert!(
             reserve_attempt(pool, "claims", monday + (attempt - 1) * RETRY_DELAY_MS)

@@ -48,8 +48,6 @@ fn missing_configuration_is_dry_run_and_only_exact_execute_opts_in() {
 }
 
 fn fixture_job() -> Job {
-    // Lazy and never used: cadence tests replace only the action on the REAL
-    // retention registration. No network or environment credential is consulted.
     let pool = PgPoolOptions::new().connect_lazy_with(
         PgConnectOptions::new_without_pgpass()
             .host("agent-testdb")
@@ -149,8 +147,6 @@ impl Drop for InFlight {
 async fn retention_busy_ticks_never_overlap_or_catch_up_after_release() {
     let mut registered = fixture_job();
     let cadence = registered.cadence;
-    // Stretch the attempt budget ONLY to exercise overrun handling in the same
-    // supervisor; fixture_job above independently checks the production bound.
     registered.timeout = cadence * 10;
     let calls = Arc::new(AtomicUsize::new(0));
     let active = Arc::new(AtomicUsize::new(0));
@@ -232,8 +228,6 @@ async fn retention_timeout_cancels_then_retries_without_detached_work() {
     settle().await;
     advance(budget).await;
     assert_eq!(active.load(Ordering::SeqCst), 0);
-    // Equal deadlines can be observed in either task order: if the cadence
-    // tick sees the attempt still active, it is skipped, not caught up later.
     if budget < cadence {
         assert_eq!(
             status.read().await["retention"].last_error_class,

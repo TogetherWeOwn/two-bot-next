@@ -165,8 +165,6 @@ impl StrictFacts {
                     return json_response(body.clone());
                 }
             }
-            // Unknown members read as departed (404): ban/tempban tolerate,
-            // kick/timeout/warn refuse. Never the remote marker.
             if path.contains("/members/") {
                 return RestResponse {
                     status: 404,
@@ -440,7 +438,6 @@ async fn duplicated_options_refuse_before_any_read_or_mutation() {
     let db = database().await;
     let mut key = 110_000u64;
     for verb in VERBS {
-        // Duplicate target (same value twice): baseline last-wins succeeds.
         let mut dup_target = vec![
             option("target", CommandOptionValue::User(Id::new(TARGET))),
             option("target", CommandOptionValue::User(Id::new(TARGET))),
@@ -456,7 +453,6 @@ async fn duplicated_options_refuse_before_any_read_or_mutation() {
         assert_strict_refusal(db.pool(), &rest, key, verb, "target", "duplicate target").await;
         key += 1;
 
-        // Duplicate reason: baseline last-wins keeps the second text.
         let mut dup_reason = vec![
             option("target", CommandOptionValue::User(Id::new(TARGET))),
             option("reason", CommandOptionValue::String("wiring".to_owned())),
@@ -495,8 +491,6 @@ async fn duplicated_options_refuse_before_any_read_or_mutation() {
             key += 1;
         }
     }
-    // Duplicate target with different values retargets on the baseline: the
-    // second id wins and the wrong member is evaluated. Strict decode refuses.
     let retarget = vec![
         option("target", CommandOptionValue::User(Id::new(TARGET))),
         option("target", CommandOptionValue::User(Id::new(9999))),
@@ -515,8 +509,6 @@ async fn duplicated_options_refuse_before_any_read_or_mutation() {
         "duplicate target retargets",
     )
     .await;
-    // Hostile duplicate reason: baseline persists the second text; strict
-    // decode refuses without echoing it.
     let hostile = vec![
         option("target", CommandOptionValue::User(Id::new(TARGET))),
         option("reason", CommandOptionValue::String("wiring".to_owned())),
@@ -547,8 +539,6 @@ async fn duplicated_options_refuse_before_any_read_or_mutation() {
 async fn strict_refusal_consumes_no_cooldown_or_idempotency() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;
-    // Cooldown: a malformed command must not block the next valid one from the
-    // same actor. Baseline consumes the 5 s actor cooldown before decoding.
     let mut key = 140_000u64;
     for verb in VERBS {
         let rest = StrictRest::start(StrictFacts::default()).await;
@@ -566,8 +556,6 @@ async fn strict_refusal_consumes_no_cooldown_or_idempotency() {
         };
         rt.on_interaction(&strict_interaction(verb, key, malformed))
             .await;
-        // The strict refusal itself carries the correction; the cooldown proof
-        // is that the immediate valid retry succeeds instead of cooldown.
         key += 1;
         rt.on_interaction(&strict_interaction(verb, key, valid_options(verb)))
             .await;
@@ -595,9 +583,6 @@ async fn strict_refusal_consumes_no_cooldown_or_idempotency() {
         );
         key += 1;
     }
-    // Idempotency: same key, first malformed then corrected. Baseline writes a
-    // denied audit for the first, so the key ends with two rows; strict decode
-    // writes nothing for the first, so exactly one accepted audit remains.
     let idem_key = 150_000u64;
     let rest = StrictRest::start(StrictFacts::default()).await;
     let rt = runtime(db.pool(), &rest);
@@ -639,7 +624,6 @@ async fn valid_hierarchy_cooldown_and_replay_controls_stay_byte_identical() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;
     let mut key = 160_000u64;
-    // Valid controls for all five verbs: byte-identical success shape.
     for verb in VERBS {
         let rest = StrictRest::start(StrictFacts::default()).await;
         let rt = runtime(db.pool(), &rest);
@@ -674,7 +658,6 @@ async fn valid_hierarchy_cooldown_and_replay_controls_stay_byte_identical() {
         .await
         .expect("idempotency state");
         assert_eq!(state.as_deref(), Some("done"), "valid/{verb}: done claim");
-        // Replay the same interaction: no second mutation, replay marker last.
         rt.on_interaction(&interaction).await;
         let replayed = rest.requests();
         assert_eq!(
@@ -695,8 +678,6 @@ async fn valid_hierarchy_cooldown_and_replay_controls_stay_byte_identical() {
         );
         key += 1;
     }
-    // Hierarchy control: a higher target still denies with an audit, after
-    // reads. Strict decode must not swallow policy refusals.
     let mut promoted = StrictFacts::default();
     promoted.target["roles"] = json!([HIGH_ROLE]);
     let rest = StrictRest::start(promoted).await;
@@ -726,8 +707,6 @@ async fn valid_hierarchy_cooldown_and_replay_controls_stay_byte_identical() {
     .expect("denied audit");
     assert_eq!(denied, 1, "hierarchy control keeps its denial audit");
     key += 1;
-    // Cooldown control: two rapid valid commands, the second cooldowns. Strict
-    // decode preserves the 5 s actor cooldown for valid work.
     let rest = StrictRest::start(StrictFacts::default()).await;
     let rt = runtime(db.pool(), &rest);
     rt.on_interaction(&strict_interaction("warn", key, valid_options("warn")))

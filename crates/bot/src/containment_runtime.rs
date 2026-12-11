@@ -157,7 +157,6 @@ impl ContainmentSettings {
 
 /// Whole positive i64 milliseconds; sub-millisecond, overflow and non-finite input give `None`.
 fn seconds_to_ms(seconds: f64) -> Option<i64> {
-    // Upper bound is 2^63: the first f64 that no longer fits in an i64.
     let ms = seconds * 1000.0;
     let upper = (1_u64 << 63) as f64;
     (1.0..upper).contains(&ms).then_some(ms as i64)
@@ -268,7 +267,6 @@ impl StoreSettings {
         }
         let mut vars = self.deployment.clone();
         if let Some(cache) = &self.cache {
-            // A stored row wins; deletion hands the key back to deployment.
             vars.extend(
                 cache
                     .env_snapshot(Some(self.guild_id.as_str()))
@@ -360,8 +358,6 @@ struct ContainmentWorker<S> {
 
 impl<S: CheckedSettingsSource> ContainmentWorker<S> {
     async fn run(mut self) {
-        // Verified identity before any entry: the staging application check
-        // fails closed, and the bot ID seeds the protected-executor fence.
         let verified = match self.executor.current_application_id().await {
             Ok(id) if id.to_string() == STAGING_BOT_APPLICATION_ID => true,
             Ok(id) => {
@@ -401,11 +397,8 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 }
                 msg = self.entries.recv() => {
                     let Some(entry) = msg else {
-                        // Unlatched sender-drop: every buffered entry already
-                        // yielded above, so the legacy full drain exits here.
                         return;
                     };
-                    // An internal failure must never end containment: log and carry on.
                     if AssertUnwindSafe(self.handle(entry))
                         .catch_unwind()
                         .await
@@ -420,7 +413,6 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
     }
 
     async fn handle(&mut self, entry: AuditLogObservation) {
-        // The shard serves one configured guild; other guilds are not watched.
         if entry.guild_id != self.guild_id {
             return;
         }
@@ -437,8 +429,6 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
             );
             return;
         };
-        // State changes are logged at the source, not once per entry. Refuse
-        // before building policy, claiming heat or attempting any Discord IO.
         let Ok(settings) = self.settings.try_current().await else {
             return;
         };
@@ -475,7 +465,6 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 (event, heat)
             }
             Ok(EventClaim::Duplicate(_)) => {
-                // Already claimed: a replay must not recount or re-alert.
                 debug!(entry_id = entry.entry_id, "containment_duplicate");
                 return;
             }
@@ -495,8 +484,6 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
         {
             Ok(IncidentClaim::Started(incident)) => incident,
             Ok(IncidentClaim::Blocked { incident_id, state }) => {
-                // A same-guild/executor incident still blocks: log the
-                // suppression proof, never a second alert.
                 error!(
                     incident_id = %incident_id,
                     state = ?state,
@@ -614,11 +601,6 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 return PlanOutcome::Failed;
             }
         };
-        // A latched shutdown starts no new Discord step (checked before every
-        // read and between removals), so the drain after the latch is one
-        // in-flight call plus the outcome persist. Without it a slow-but-
-        // healthy plan outlives the drain budget and the abort strands the
-        // incident in `Containing`.
         if let Some(outcome) = self.latched_plan(dry_run) {
             return outcome;
         }
@@ -677,17 +659,12 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
             }
             QuarantinePlan::RemoveRoles { role_ids } => {
                 if !self.armed {
-                    // Unreachable: `dry_run` is `!armed`, and a dry run never
-                    // plans removals. Refuse loudly rather than execute.
                     error!("containment_refused: removals planned while disarmed");
                     return PlanOutcome::Failed;
                 }
                 let mut removed = Vec::new();
                 let mut failure: Option<QuarantineFailure> = None;
                 for role_id in role_ids {
-                    // Stop between removals once latched: the confirmed
-                    // removals persist and the incident is uncertain, instead
-                    // of timing out mid-loop and stranding it in `Containing`.
                     if self.shutdown.is_latched() {
                         failure = Some(QuarantineFailure::Shutdown);
                         break;
@@ -757,7 +734,6 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
         incident: &ContainmentIncident,
         completion: &Completion,
     ) {
-        // Always log first. If the post fails the evidence still exists.
         error!(
             incident_id = %incident.id,
             executor_id = %incident.executor_id,
@@ -778,8 +754,6 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
             completion.removed.clone(),
         )
         .staff_message();
-        // The shared executor always sends empty allowed mentions; refuse a
-        // proposal that asks for anything else rather than widen that boundary.
         if message.mentions != MentionPolicy::None {
             error!(channel, "containment_refused: mention policy is not empty");
             return;

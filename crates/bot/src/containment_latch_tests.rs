@@ -30,10 +30,6 @@ fn ensure_crypto_provider() {
     }
 }
 
-// Loopback-only REST double, trimmed from `tests/support/containment_rest.rs`
-// (same axum shape and scripted API, without request-body recording): this
-// lib-compiled test module cannot import the binary-only `discord_test_common`
-// shim, and the latch pins only assert method-plus-path trails.
 #[derive(Clone)]
 struct RestRequest {
     method: String,
@@ -177,8 +173,6 @@ async fn discord(shutdown: Arc<crate::raid_runtime::WorkerShutdown>, latch_on: &
                 ScriptedResponse::json(200, json!({"user":{"id":"5001"},"roles":["77","79"]}))
             }
             FIRST_REMOVAL | SECOND_REMOVAL => ScriptedResponse::status(204),
-            // Unscripted routes fail the plan; each test asserts the exact
-            // trail afterwards, so a stray request cannot pass silently.
             _ => ScriptedResponse::status(404),
         }
     })

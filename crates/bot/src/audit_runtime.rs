@@ -437,8 +437,6 @@ impl<M: AuditMirror + Clone> AuditRuntime<M> {
 
     async fn wired(&self) -> Result<Arc<Wired<M>>, ErrorClass> {
         self.refresh_channels_with(crate::settings_jobs::live().as_ref());
-        // Refresh outside the slot lock so a concurrent channel change lands
-        // on the next call instead of racing this one.
         let current = self
             .destinations
             .lock()

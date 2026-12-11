@@ -22,8 +22,6 @@ const MOD_CH: &str = "3333";
 const BOT: &str = "9999";
 const OPERATOR: &str = "18446744073709551611";
 
-// ------------------------------------------------------------- env gating --
-
 fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
     pairs
         .iter()
@@ -69,8 +67,6 @@ fn channels() -> AuditChannelIds {
     }
 }
 
-// ------------------------------------------------------- live destinations --
-
 use two_bot_core::settings::{live_channel, SettingRow, SettingsSnapshot};
 
 /// A runtime whose connector is never called: destination refresh is pure.
@@ -91,8 +87,6 @@ fn stored_destination_rows_move_the_live_mirror_without_restart() {
     let runtime = unconnected_runtime(all_vars());
     assert_eq!(runtime.channels_for_test(), channels());
 
-    // A stored audit row wins over the boot deployment value on the next
-    // refresh; the other two destinations are untouched.
     writer.publish(&SettingsSnapshot {
         revision: 1,
         rows: vec![SettingRow {
@@ -108,7 +102,6 @@ fn stored_destination_rows_move_the_live_mirror_without_restart() {
     assert_eq!(moved.voice.as_deref(), Some(VOICE_CH));
     assert_eq!(moved.moderation.as_deref(), Some(MOD_CH));
 
-    // Deleting the row hands the key back to the boot deployment value.
     writer.publish(&SettingsSnapshot {
         revision: 2,
         rows: vec![],
@@ -138,8 +131,6 @@ fn malformed_stored_destination_keeps_the_last_good() {
         "a malformed stored row must not move or park a running mirror"
     );
 }
-
-// ---------------------------------------------------------- mirror double --
 
 type PostResult = Result<String, MirrorError>;
 type DocResult = Result<MirrorChannel, MirrorError>;
@@ -189,7 +180,6 @@ fn private_document() -> MirrorChannel {
         guild_id: GUILD.to_owned(),
         everyone: Some(MirrorOverwrite {
             allow: "0".to_owned(),
-            // VIEW_CHANNEL denied to @everyone: the private-mirror gate.
             deny: "1024".to_owned(),
         }),
     }
@@ -248,8 +238,6 @@ impl AuditMirror for ScriptMirror {
             .unwrap_or_else(|| Ok(vec![]))
     }
 }
-
-// ----------------------------------------------------------------- shared --
 
 fn event(entry: &str) -> AuditEvent {
     let mut e = AuditEvent::new(
@@ -377,15 +365,8 @@ fn delivered(entry: &str, message_id: &str) -> (String, DeliverOutcome) {
     )
 }
 
-// --------------------------------------------------------------- sweeping --
-
 #[test]
 fn halt_transitions_cover_engage_disengage_and_clear() {
-    // M4.48: the same booleans the sweep feeds to `two_bot_audit_delivery_halt`
-    // (1 engaged, 0 cleared) transition here. No database: the first clear
-    // from a fresh process reports clear with no edge, engage reports halted,
-    // a repeat reports the same state with no new edge, and disengage returns
-    // to clear.
     let runtime = unconnected_runtime(all_vars());
     assert_eq!(runtime.halted_for_test(), None);
     assert!(!runtime.note_halt(false));
@@ -444,16 +425,12 @@ async fn halt_skips_sends_and_releases_held_claims() {
     record(&runtime, "halt-1").await;
     assert_eq!(runtime.halted_for_test(), None);
 
-    // The operator engages the halt after the claim, before the POST.
     *mirror.halt_on_document.lock().unwrap() = Some(operator.clone());
     assert_eq!(
         drained(&runtime).await,
         [("halt-1".to_owned(), DeliverOutcome::Held)]
     );
     assert!(mirror.posts().is_empty());
-    // The sweep started unhalted, so the halt memory stays clear even though
-    // the service honored the mid-sweep halt per row. The sweep read an
-    // unhalted store, so the gauge reports clear.
     assert_eq!(runtime.halted_for_test(), Some(false));
     assert_eq!(halt_gauge(metrics), "two_bot_audit_delivery_halt 0");
     let store = AuditStore::new(db.pool());
@@ -461,7 +438,6 @@ async fn halt_skips_sends_and_releases_held_claims() {
     assert_eq!(row.state, DeliveryState::Pending, "held claim released");
     assert_eq!(row.attempts, 0, "released unattempted");
 
-    // While the halt stays engaged the sweep claims nothing at all.
     let calls = mirror.calls();
     assert!(matches!(runtime.sweep().await.unwrap(), Sweep::Halted));
     assert_eq!(mirror.calls(), calls, "no mirror traffic while halted");
@@ -504,8 +480,6 @@ async fn ambiguous_post_is_reconciled_without_a_resend() {
         .unwrap();
     assert_eq!(row.search_before.as_deref(), Some("501"));
 
-    // The next sweep owns a reconcile-only claim: it finds the accepted
-    // mirror after the boundary and adopts it instead of posting again.
     mirror.script_history(vec![marked("777", &event("amb-1"))]);
     assert_eq!(
         drained(&runtime).await,
@@ -526,8 +500,6 @@ async fn ambiguous_post_is_reconciled_without_a_resend() {
     assert_eq!(row.mirror_message_id.as_deref(), Some("777"));
     db.close().await.unwrap();
 }
-
-// -------------------------------------------------------- metrics and logs --
 
 /// The current value of one `/metrics` sample line.
 fn sample(text: &str, series: &str) -> Option<u64> {
@@ -591,13 +563,6 @@ async fn unreachable_dependencies_fail_the_job_and_retry_next_sweep() {
     );
 }
 
-// ------------------------------------------- refresh coherence acceptance --
-// Protected acceptance suite: destination channels and the settings revision
-// must stay coherent under refresh. Written against the existing test surface
-// only (`refresh_channels_with`, `channels_for_test`, the live settings
-// channel); the implementation handoff must make these pass without editing
-// this section. No database, poller or Discord is involved.
-
 fn acceptance_row(key: &str, value: &str) -> SettingRow {
     SettingRow {
         guild_id: GUILD.to_owned(),
@@ -626,7 +591,6 @@ fn acceptance_current_publication_refresh_repairs_destinations_at_reused_revisio
     runtime.refresh_channels_with(Some(&live));
     assert_eq!(runtime.channels_for_test().audit.as_deref(), Some("4444"));
 
-    // Same revision, different published row set: this reaches live readers.
     writer.publish(&SettingsSnapshot {
         revision: 7,
         rows: vec![
@@ -646,8 +610,6 @@ fn acceptance_current_publication_refresh_repairs_destinations_at_reused_revisio
     assert_eq!(repaired.voice.as_deref(), Some("6666"));
     assert_eq!(repaired.moderation.as_deref(), Some(MOD_CH));
 
-    // Rows deleted again at the same revision: destinations fall back to the
-    // boot deployment values instead of stranding the last stored ones.
     writer.publish(&SettingsSnapshot {
         revision: 7,
         rows: vec![],
@@ -659,7 +621,3 @@ fn acceptance_current_publication_refresh_repairs_destinations_at_reused_revisio
         "deleting every stored row hands destinations back to deployment"
     );
 }
-
-// ----------------------------------------------- drain-report outcomes --
-
-// ------------------------------------------ protected cursor budget tests --

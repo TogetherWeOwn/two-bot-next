@@ -63,9 +63,6 @@ async fn refused_worker_does_not_claim_alert_or_remove_roles() {
                 assert_eq!(errors[0].fields["key"], key);
                 assert!(errors[0].fields["message"].contains("containment_tuning_refused"));
                 support::assert_no_discord(&trap);
-                // Positive control: the same entry reaches claim_event after
-                // a valid read. The closed pool reports that attempt, without
-                // ever connecting to a database or recording a real claim.
                 worker.settings.deployment.clear();
                 assert!(worker
                     .settings
@@ -125,7 +122,6 @@ async fn malformed_cold_lists_refuse_boot_before_identity_or_effects() {
             .is_none());
             support::assert_no_discord(&trap);
         }
-        // Disabled fences stay disabled; malformed lists grant no activation.
         let (executor, trap) = support::no_discord();
         assert!(start_from_vars(
             closed_pool().await,
@@ -170,9 +166,6 @@ async fn production_vars_constructor_defaults_to_dry_run_and_joins_with_live_obs
             .expect("staging fence ID");
         let (executor, mock) = support::containment_identity().await;
         let (shutdown, stopping) = tokio::sync::watch::channel(false);
-        // No explicit dry-run override: the production default must install
-        // observation without arming role removals. Only startup identity
-        // GETs can run; no events are queued for DB-dependent processing.
         let (observer, mut supervisor) = start_from_vars(
             closed_pool().await,
             executor,

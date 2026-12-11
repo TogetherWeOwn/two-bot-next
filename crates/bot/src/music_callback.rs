@@ -45,7 +45,6 @@ const HISTORY: &str = "/internal/music/history";
 const COMMAND: &str = "/internal/music/command";
 const MAX_NONCES: usize = 1024;
 const MAX_MEMBERS: usize = 1024;
-// 350 records with a 20-digit user, UUID and 64 hex digits fit the relay's 64 KiB.
 const MAX_CANDIDATES: i64 = 350;
 const DB_BUDGET: Duration = Duration::from_secs(2);
 
@@ -139,7 +138,6 @@ enum HistoryAction {
 
 impl Readback {
     pub(crate) fn from_env(guild: Option<u64>, cache: Arc<SharedCache>) -> Option<Self> {
-        // The Worker forwards this secret to the container only while music routing is enabled.
         let key = std::env::var("MUSIC_CONTROL_HMAC").ok()?;
         let mut readback = Self::new(guild.filter(|id| *id != 0)?, lowercase_hex(&key)?, cache);
         readback.actor = SignedMusic::new(&key).map(|worker| Actor::Worker(Box::new(worker)));
@@ -448,7 +446,6 @@ async fn member_data(
     }
     let input: Confirmation = serde_json::from_slice(bytes).map_err(|_| Code::BAD_REQUEST)?;
     let version = lowercase_hex::<32>(&input.candidate_version).ok_or(Code::BAD_REQUEST)?;
-    // The attempt and the envelope nonce are the same single-use value.
     if snowflake(&input.guild_id) != Some(readback.guild)
         || snowflake(&input.user_id).is_none()
         || headers

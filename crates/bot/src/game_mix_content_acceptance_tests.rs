@@ -71,8 +71,6 @@ fn staff() -> Interaction {
         MEMBER_ID,
         Permissions::MANAGE_GUILD,
     );
-    // Do not confuse an interaction/correlation id or a synthetic callback
-    // token with a member identity when checking diagnostics.
     interaction.id = Id::new(774_411);
     interaction.token = "game-mix-content-test-token".to_owned();
     let member = interaction.member.as_mut().expect("guild member fixture");
@@ -198,8 +196,6 @@ fn report(text: &str) -> (serde_json::Value, String) {
         let name = row["game"].as_str().expect("game string");
         assert!(!name.is_empty(), "shortening must leave a readable label");
         assert!(!name.contains(['\n', '\r']), "single-line game label");
-        // Hand-derived from the fixture's distinct descending totals, not
-        // the renderer/CLI: no rounding, clamping, stringifying or reordering.
         assert_eq!(row["total_play_ms"].as_i64(), Some(HUGE_PLAY - rank as i64));
         assert_eq!(row["in_voice_ms"].as_i64(), Some(HUGE_VOICE - rank as i64));
         assert_eq!(
@@ -294,8 +290,6 @@ async fn configured_live_guild_gets_an_activation_refusal_even_when_store_is_una
     let live: u64 = two_bot_core::backup::guild_config::LIVE_GUILD_ID
         .parse()
         .expect("canonical live-guild id");
-    // The configured id is synthetic routing input only. All storage remains
-    // this owned disposable database; no live connection or data is used.
     sqlx::query("DROP TABLE game_activity_guild_aggregates")
         .execute(db.pool())
         .await
@@ -330,8 +324,6 @@ async fn configured_live_guild_gets_an_activation_refusal_even_when_store_is_una
         "no implicit opt-in to a live report"
     );
     assert!(!reply.contains(&HUGE_PLAY.to_string()), "no report numbers");
-    // Missing-table failure cannot masquerade as the required activation
-    // refusal. This does not claim to instrument/count SQL read attempts.
 }
 
 #[tokio::test]
@@ -347,7 +339,6 @@ async fn success_denial_and_store_errors_do_not_log_or_render_member_identity() 
     non_staff.member.as_mut().expect("member").permissions = Some(Permissions::empty());
     let denied = dispatch(db.pool().clone(), non_staff).await;
     let after = state(db.pool()).await;
-    // Only this disposable fixture is damaged; no shared schema is touched.
     sqlx::query("DROP TABLE game_activity_guild_aggregates")
         .execute(db.pool())
         .await

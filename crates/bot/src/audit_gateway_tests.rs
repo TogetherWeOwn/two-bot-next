@@ -233,15 +233,11 @@ fn event_type_for(action: ModerationAuditAction) -> AuditLogEventType {
     }
 }
 
-// ----------------------------------------------------------------- translate --
-
 #[test]
 fn member_update_without_baseline_or_change_records_nothing() {
     let cache = build_cache();
-    // No cached member: the baseline is untrustworthy, so no row.
     assert!(translate_with(&member_update(&[12], None), &cache, AT, 7, None, None).is_empty());
 
-    // Seeded with the same roles and nick: no delta, no row.
     seed_member(&cache, MEMBER, &[12], None);
     assert!(translate_with(&member_update(&[12], None), &cache, AT, 7, None, None).is_empty());
 }
@@ -302,8 +298,6 @@ fn correlated_audit_log_row_matches_moderation_service_shape() {
         "reasons never enter rows"
     );
 }
-
-// ------------------------------------------------------------------- record --
 
 /// Trivial mirror: recording never delivers, so these bodies never run.
 #[derive(Clone, Default)]
@@ -434,7 +428,6 @@ async fn translated_fixtures_produce_stored_rows() {
             None,
         ));
     }
-    // 1 member + 1 voice + 1 edit + 1 delete + 14 audit-log rows.
     assert_eq!(events.len(), 18);
 
     record_into(&runtime, &events).await;
@@ -466,6 +459,5 @@ async fn store_failure_is_logged_as_a_scalar_while_the_event_continues() {
         AT.to_owned(),
     );
     assert!(runtime.record(&event).await.is_err());
-    // The gateway path swallows that failure and continues with the event.
     record_into(&runtime, &[event]).await;
 }

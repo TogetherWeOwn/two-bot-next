@@ -272,8 +272,6 @@ async fn reporting_never_reads_member_bearing_tables_even_if_they_are_empty() {
     assert!(!tables.is_empty(), "real member-store surfaces were found");
     for (index, table) in tables.iter().enumerate() {
         let quoted = table.replace('"', "\"\"");
-        // A volatile set-returning function runs even for an empty backing
-        // store. A projected expression over an empty table would miss reads.
         let sql = format!(
             "ALTER TABLE \"{quoted}\" RENAME TO mix_member_saved_{index};
              CREATE FUNCTION mix_member_probe_{index}() RETURNS SETOF mix_member_saved_{index}
@@ -294,7 +292,6 @@ async fn reporting_never_reads_member_bearing_tables_even_if_they_are_empty() {
         .fetch_one(db.pool())
         .await
         .expect("member-read witness");
-    // Independently prove an empty-table COUNT(*) activates this observer.
     let quoted = tables[0].replace('"', "\"\"");
     let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM \"{quoted}\""

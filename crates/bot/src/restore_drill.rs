@@ -2,7 +2,6 @@
 //! database, applies the shipped migrations, and uses the normal safety guard.
 //! This is not a general-purpose database provisioner or production recovery.
 
-// Operator commands intentionally emit human-readable output to stdout.
 #![allow(clippy::print_stdout)]
 
 use std::env;
@@ -35,8 +34,6 @@ const PG_ENV: &[&str] = &[
 ];
 
 fn authorize_bootstrap(url: &str, is_set: impl Fn(&str) -> bool) -> Result<(), &'static str> {
-    // A prefix alone does not authorize a database. The only currently
-    // authorized allocator is the explicitly bound disposable test service.
     if !matches!(
         url,
         BOOTSTRAP | "postgresql://agent_test:@agent-testdb:5432/postgres"
@@ -89,8 +86,6 @@ async fn restore_fresh(
         .connect_with(options("postgres"))
         .await
         .map_err(|_| "cannot connect to approved scratch allocator")?;
-    // Only an internally generated CSPRNG hexadecimal identifier reaches SQL.
-    // CREATE has no IF NOT EXISTS: a collision refuses, never reuses a target.
     let created = sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
         .execute(&admin)
         .await;
@@ -107,9 +102,6 @@ async fn restore_fresh(
         two_bot_cutover::db::migrate_pool(&target)
             .await
             .map_err(|_| "scratch migration failed; target retained")?;
-        // S6 has not yet ported seven legacy archive tables. Rehearsal uses
-        // their pinned full legacy DDL only in this new disposable target,
-        // never as a foreign-feature migration or runtime initializer.
         sqlx::raw_sql(include_str!("restore_drill_schema.sql"))
             .execute(&target)
             .await
@@ -182,8 +174,6 @@ async fn run(file: &Path, evidence_root: &Path) -> Result<PathBuf, &'static str>
     if bytes > dump_file::MAX_DUMP_BYTES {
         return Err("drill archive grew beyond compressed size budget");
     }
-    // Inspect the retained private copy, not a path the nightly writer can
-    // replace between validation, migration and restore. No DB exists yet.
     let manifest = dump_file::inspect(&archive)
         .map_err(|_| "invalid drill archive; no database provisioned")?
         .manifest;
@@ -197,8 +187,6 @@ async fn run(file: &Path, evidence_root: &Path) -> Result<PathBuf, &'static str>
         "archive": {"sha256": archive_hash, "bytes": bytes, "created_at": manifest.created_at},
     });
     receipt(&dir, "planned", &identity)?;
-    // Make the child directory's entry durable before CREATE DATABASE can
-    // commit. The protected evidence root is pre-provisioned, never invented.
     std::fs::File::open(evidence_root)
         .and_then(|root| root.sync_all())
         .map_err(|_| "cannot sync retained drill directory entry; no database provisioned")?;

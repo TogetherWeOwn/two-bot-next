@@ -9,7 +9,6 @@
 //! by age or current remote state. Claim tokens never print: fetch a token
 //! with a direct database read when a resolution needs one.
 
-// Operator command intentionally emits its dry-run/execute report to stdout.
 #![allow(clippy::print_stdout)]
 
 use two_bot_core::{
@@ -163,8 +162,6 @@ fn parse(args: &[String]) -> Result<Args, ()> {
         }
     }
     let guild = guild.filter(|id| snowflake(id)).ok_or(())?;
-    // The row cap belongs to listings only: silently ignoring it on a
-    // resolution would mislead the operator about what ran.
     if !matches!(mode, Some("--list")) && limit.is_some() {
         return Err(());
     }
@@ -243,8 +240,6 @@ pub(crate) async fn dispatch(args: &[String]) -> i32 {
         eprintln!("reconcile-member: TWO_DATABASE_URL is required");
         return 1;
     };
-    // Shared parser refuses unknown query keys before driver diagnostics can
-    // disclose secrets. Never print connection/SQL errors or identifiers.
     let db = match two_bot_cutover::connect(&url, 1, true).await {
         Ok(db) => db,
         Err(_) => {
@@ -300,7 +295,6 @@ async fn run(
                             format!("execute_at={}", row.execute_at.as_deref().unwrap_or(""))
                         }
                     };
-                    // Imported rows can contain the member ID in the request ID.
                     let request = if row.request_id.contains(row.user_id.as_str()) {
                         "[redacted]"
                     } else {
@@ -308,9 +302,6 @@ async fn run(
                     };
                     println!("{}\t{request}\t[redacted]\t{detail}", row.kind.as_str());
                 }
-                // The store pages before counting, so a listing that ends
-                // exactly at the cap prints no receipt; only a capped one
-                // names its total and the way to see the rest.
                 if let Some(receipt) = truncation_receipt(shown, total) {
                     println!("{receipt}");
                 }

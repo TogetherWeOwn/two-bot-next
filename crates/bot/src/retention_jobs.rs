@@ -179,26 +179,7 @@ pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cu
                     );
                     ErrorClass::Database
                 })?;
-                // Stale per-guild game-activity aggregates expire on this same
-                // cadence, never on the hourly flush/send path: quiet guilds
-                // stop accumulating rows while active guilds keep every fresh
-                // row. Execute deletes at most AGGREGATE_ROWS_PER_GUILD_PER_PASS
-                // rows per visited guild; drier modes count the full stale
-                // rows of the visited page under the same event, so the dry
-                // run is a same-predicate upper bound per pass, not an exact
-                // future-delete promise under concurrent writes. The expiry
-                // runs before the
-                // success report below so a failed tick never leaves behind the
-                // plain success line. When the expiry fails after `run_retention`
-                // has already committed, the committed counters still get one
-                // structured `retention_run` WARN with distinct text before
-                // returning, so the report is never dropped.
                 let game_expiry = expire_stale_game_aggregates(&pool, mode).await;
-                // Voice-heat hourly rows expire on this same cadence: a single
-                // whole-table predicate delete (rows carry no guild scope), so
-                // no page or cursor. Runs after the game-aggregate sweep even
-                // when that sweep failed, so a failed tick keeps the same
-                // committed-counters report shape.
                 let heat_expiry = expire_stale_voice_heat(&pool, mode).await;
                 let failure = match (game_expiry.is_err(), heat_expiry.is_err()) {
                     (true, true) => Some(
@@ -379,9 +360,6 @@ async fn expire_stale_game_aggregates(
         }
     };
     if page.is_empty() && resume_after.is_some() {
-        // The cursor ran past the end of the eligible list: wrap to the first
-        // page inside this same pass, so every pass with remaining work visits
-        // at least one guild instead of idling one tick per cycle boundary.
         page = match game_activity_store::list_aggregate_guild_page(
             pool,
             horizon,
@@ -403,9 +381,6 @@ async fn expire_stale_game_aggregates(
             }
         };
     }
-    // An empty page here means no stale guild holds rows anywhere: still fall
-    // through to the sweep event with zero counts, so "swept clean" stays
-    // distinguishable from "expiry never ran".
     let (last_visited, deferred) = match page.last() {
         Some((last, _)) => {
             let last = last.clone();
@@ -432,15 +407,6 @@ async fn expire_stale_game_aggregates(
         }
         None => (None, 0),
     };
-    // Advance per guild BEFORE that guild's delete, and bound each delete
-    // with `lock_timeout`/`statement_timeout` (see the store batch): a row
-    // lock held by a stuck session fails that guild fast as an isolated
-    // retryable error instead of blocking the pass until the supervisor
-    // cancels it and pins its pooled connection. The cursor always points at
-    // the last attempted guild, so the next pass resumes after it and reaches
-    // the later guilds on the same page, even when the whole fleet fits on
-    // one page. Failed rows stay in the table, so a later cycle retries them;
-    // nothing is ever marked expired except by an actual delete.
     let mut stale = 0u64;
     let mut failed = false;
     if mode == RetentionMode::Execute {
@@ -456,9 +422,6 @@ async fn expire_stale_game_aggregates(
             {
                 Ok(deleted) => stale = stale.saturating_add(deleted),
                 Err(err) => {
-                    // Identified like the unbounded path, but isolated: the
-                    // failed guild keeps its rows for a later retry while the
-                    // pass moves on, so one guild cannot starve later guilds.
                     tracing::warn!(
                         message = "game_activity_aggregate_expiry_failed",
                         guild_id = guild_id.as_str(),
@@ -472,21 +435,11 @@ async fn expire_stale_game_aggregates(
             }
         }
     } else {
-        // Dry-run never blocks (no deletes, only an in-memory sum), so one
-        // page-level write is enough; only the cursor makes progress here.
         if let Some(ref last_visited) = last_visited {
             expiry_cursor_set(pool, last_visited);
         }
         stale = page.iter().map(|(_, count)| *count).sum();
     }
-    // In execute mode the cursor already points at the last attempted guild,
-    // so a failure or cancellation above still moves on to later guilds next
-    // pass. In dry-run mode it points at the visited page end for the same
-    // reason.
-    // The sweep event always emits, even with zero stale rows, so a clean
-    // sweep stays distinguishable from expiry never running.
-    // `guilds_visited`/`guilds_deferred` are counts only, never per-guild
-    // labels.
     tracing::info!(
         message = "game_activity_aggregate_expiry",
         stale_rows = stale,
@@ -542,9 +495,6 @@ async fn sweep_voice_heat(
     horizon: i32,
 ) -> Result<Option<u64>, VoiceHeatStoreError> {
     let mut conn = pool.acquire().await?;
-    // The dormant table is deliberately migrator-only. Do not attempt heat
-    // SQL on a pool with neither privilege, or treat an attempted failure as
-    // parked. Partial grants and probe errors are not silently swallowed.
     let has_access: bool = sqlx::query_scalar(
         "SELECT has_table_privilege('public.voice_heat_hours', 'SELECT, DELETE')",
     )

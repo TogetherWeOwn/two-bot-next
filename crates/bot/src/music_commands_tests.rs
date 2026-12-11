@@ -549,7 +549,6 @@ async fn favorite_removal_changes_only_the_invokers_saved_tracks() {
         [vec![format!("10:7:{other_song}")], others.to_vec()].concat()
     );
 
-    // Opt-out removes the membership projection while preserving saved music.
     sqlx::raw_sql(
         "DELETE FROM members WHERE guild_id = '10' AND member_id = '7';
          INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ('10', '7')",
@@ -786,7 +785,6 @@ async fn a_song_nntune_cannot_source_is_unavailable_and_never_requested() {
         assert_eq!(text(&sent), "That song isn't available.");
         assert!(music.2.lock().unwrap().is_empty(), "no allowance is spent");
     }
-    // Anything but a recording ID after the prefix is searched like any other text.
     let music = Arc::new(Asks(
         Vec::new(),
         Err(ControlError::Unavailable),
@@ -882,7 +880,6 @@ async fn search_rows_say_whether_nntune_can_play_them() {
     );
     assert_eq!(songs[2].duration_ms, Some(235_000));
     assert!(songs[2].explicit && !songs[1].explicit && songs[1].duration_ms.is_none());
-    // A play names a song its search returned, and only that one.
     let known = music.known("b").unwrap();
     assert_eq!(
         added(&known).title.as_deref(),
@@ -940,7 +937,6 @@ async fn each_search_waits_only_as_long_as_its_caller() {
         waits[0] > Duration::from_millis(900) && waits[0] <= SUGGEST,
         "{waits:?}"
     );
-    // 3 s window - 1.5 s old - 1 s kept for the reply leaves at most 0.5 s.
     assert!(
         waits[1] > Duration::ZERO && waits[1] <= Duration::from_millis(500),
         "{waits:?}"
@@ -1551,7 +1547,6 @@ async fn search_reads_at_most_25_songs_and_fails_closed() {
     let row = r#"{"mbid":"m","title":"T","artist":"A","release":"R"}"#;
     let (music, served) = serve("200 OK", format!("[{}]", [row; 25].join(","))).await;
     let over = Err(ControlError::Unavailable);
-    // 81 supplementary characters are 162 UTF-16 units but only 81 scalars.
     let notes = |count| "🎵".repeat(count);
     assert_eq!(
         music.search(&notes(81), soon()).await,
@@ -1593,10 +1588,8 @@ async fn search_reads_at_most_25_songs_and_fails_closed() {
 
 #[tokio::test]
 async fn search_refuses_positional_repeated_and_oversized_answers() {
-    // Three values fill Song's three fields, so only the object rule refuses it.
     let positional = r#"[["0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0","T","A"]]"#.to_owned();
     let repeated = r#"[{"mbid":"m","mbid":"n","title":"T","artist":"A"}]"#.to_owned();
-    // One valid row of exactly `bytes`, so only the 64 KiB cap decides.
     let sized = |bytes: usize| {
         let pad = bytes - r#"[{"mbid":"m","title":"","artist":"A"}]"#.len();
         format!(
@@ -1641,11 +1634,9 @@ fn a_search_expires_with_its_wait_and_never_past_the_relay_window() {
     assert_eq!(at(Duration::from_secs(10)), Some(1_700_000_010_123));
     assert_eq!(at(Duration::from_secs(60)), Some(1_700_000_010_123));
     assert_eq!(at(Duration::MAX), Some(1_700_000_010_123));
-    // No wait, or an expiry before 1970, sends no search at all.
     assert_eq!(at(Duration::ZERO), None);
     let before_epoch = UNIX_EPOCH - Duration::from_secs(20);
     assert_eq!(expires_at_ms(before_epoch, Duration::from_secs(1)), None);
-    // A clock just before 1970 whose wait crosses it still has an expiry.
     let just_before = UNIX_EPOCH - Duration::from_millis(1);
     assert_eq!(
         expires_at_ms(just_before, Duration::from_secs(1)),
@@ -1657,7 +1648,6 @@ fn a_search_expires_with_its_wait_and_never_past_the_relay_window() {
 async fn signed_expiry(deadline: Instant, late: Duration) -> (Json, u64) {
     let row = r#"[{"mbid":"m","title":"T","artist":"A"}]"#;
     let (music, served) = serve("200 OK", row.to_owned()).await;
-    // Polled late: the expiry must still be the caller's deadline, not later.
     tokio::time::sleep(late).await;
     let found = music.search("rain", deadline).await;
     assert_eq!(found.map(|songs| songs.len()), Ok(1));
@@ -1683,8 +1673,6 @@ async fn the_signed_search_body_expires_at_the_callers_deadline() {
     let (body, expires) = signed_expiry(deadline, Duration::from_millis(300)).await;
     assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
     assert_eq!(body["q"], "rain");
-    // Never after the deadline (1 ms for flooring); a stall between the bot's
-    // two clock reads may only make it earlier, so the lower bound is loose.
     let window = before + 1_450..=after + 1_501;
     assert!(window.contains(&expires), "{expires} not in {window:?}");
     let before = wall_ms();
@@ -1972,11 +1960,8 @@ async fn settings_travel_signed_in_the_body_and_answers_decode_strictly() {
         assert!(request.starts_with("POST /internal/settings/v2 HTTP/1.1\r\n"));
         assert!(request.contains("x-music-signature: "));
         let (_, body) = request.split_once("\r\n\r\n").unwrap();
-        // The Worker accepts only these exact bytes: guild first, then the one setting.
         assert_eq!(body, expected);
     }
-    // A positional, repeated, unknown, missing or out-of-range field fails
-    // closed, and so does an answer that doesn't show the requested change.
     for body in [
         r#"[true,true,"radio","off"]"#,
         r#"{"stay_247":true,"pause_when_empty":true,"autoplay_mode":"off","accent":"off"}"#,
@@ -2178,7 +2163,6 @@ async fn pressing_a_pick_plays_it_live_for_its_member_only() {
     let press = press(&id);
     let job = owner.accept(&press, &cache(Some(20))).unwrap();
     MusicCommands::run(owner.music, Arc::clone(&owner.replies), press, job).await;
-    // The press empties the buttons before the song is fetched, then the answer lands on the same message.
     assert_eq!(*owner.replies.1.lock().unwrap(), ["respond", "complete"]);
     let clear = owner.replies.0.lock().unwrap().remove(0);
     assert_eq!(clear.kind, InteractionResponseType::UpdateMessage);
@@ -2195,7 +2179,6 @@ async fn pressing_a_pick_plays_it_live_for_its_member_only() {
 
 #[tokio::test]
 async fn a_live_play_the_worker_cannot_start_tells_the_member_to_try_again() {
-    // The Worker answers 503 when NNTune answers 5xx or times out.
     let (music, _) = serve("503 Service Unavailable", String::new()).await;
     let at = Invocation::default();
     assert_eq!(live_play(&music, at, MBID, false).await, LIVE_UNAVAILABLE);
