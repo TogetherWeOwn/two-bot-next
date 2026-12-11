@@ -332,6 +332,7 @@ impl Session {
     }
 }
 
+// Release builds never contain the fixture loader, even with every feature on.
 #[cfg(all(any(test, feature = "fixture"), debug_assertions, target_os = "linux"))]
 mod fixture;
 #[cfg(all(feature = "fixture", debug_assertions, target_os = "linux"))]

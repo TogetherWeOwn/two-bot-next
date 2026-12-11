@@ -257,6 +257,8 @@ async fn run_with(
         joins.spend();
         *joined = Some(target);
         link.shard.command(&target.state(Some(channel)));
+        // Only an attempt whose credentials both arrived may be retried: after a
+        // partial exchange, a late server update could pair with the next join.
         let (result, confirmed, paired) =
             match timeout(JOIN_DEADLINE, credentials(link, &target)).await {
                 Ok(Ok(join)) => {
@@ -312,6 +314,7 @@ async fn credentials(link: &mut Link, target: &Target) -> Result<Join, Failure> 
                     .endpoint
                     .map(|endpoint| (endpoint, Secret::new(update.token)));
             }
+            // A fresh gateway session must not pair with half the old credentials.
             Event::Ready(_) => return Err(Failure::Gateway),
             _ => {}
         }

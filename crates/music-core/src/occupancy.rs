@@ -117,6 +117,7 @@ impl Occupancy {
         }
         match (presence, self.grace) {
             (Presence::Occupied, _) if signalled => self.check(now),
+            // Once the grace is over, only the final check can cancel teardown.
             (Presence::Occupied, Some(deadline)) if sent < deadline && now >= deadline => None,
             (Presence::Occupied, _) => self.release(),
             (Presence::Empty, _) if self.mode == EmptyMode::Play => self.release(),
