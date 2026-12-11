@@ -2275,6 +2275,8 @@ async fn retire_exchange_evidence(
         &legacy_removed,
         &receipts,
     );
+    // Missing columns abort a PostgreSQL transaction. Isolate the new-column
+    // write in a savepoint so the legacy fallback can use the enclosing one.
     let mut settlement = conn.begin().await?;
     let retired = sqlx::query(
         "UPDATE self_role_exchanges SET retired_at=$2,retired_generation=$3,

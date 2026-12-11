@@ -284,6 +284,9 @@ impl CustomCommandRuntime {
         interaction: &Interaction,
         guild_name: Option<&str>,
     ) -> Result<bool, CustomCommandError> {
+        // Receipt-relative acknowledgement budget: the bounded pre-wire retry
+        // below must cover this lookup plus admission/transport, leaving margin
+        // below Discord's three-second initial deadline.
         let received = tokio::time::Instant::now();
         if interaction.application_id.get() != self.application_id
             || interaction.guild_id.map(|id| id.get()) != self.router.gates().configured_guild

@@ -130,6 +130,8 @@ async fn begin_member_change<'a>(
     member: &str,
 ) -> Result<Transaction<'a, Postgres>, sqlx::Error> {
     let mut tx = db.pool().begin().await?;
+    // Counts taken after the purge lock must see writes that committed while
+    // this transaction was waiting for it.
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut *tx)
         .await?;

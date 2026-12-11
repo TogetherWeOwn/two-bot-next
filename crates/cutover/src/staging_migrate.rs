@@ -588,6 +588,10 @@ pub fn validate_request(req: &Request) -> Result<(), RunError> {
             }
         }
     }
+    // Session SET ROLE and the SQLx advisory lock are unsound behind
+    // transaction pooling. PlanetScale serves PgBouncer on port 6432 of the
+    // same host (never a `-pooler` hostname), so the hostname check alone
+    // cannot exclude it.
     if req.expected_host.to_ascii_lowercase().contains("-pooler") {
         return refuse("pooler endpoints are refused; use the direct endpoint");
     }
@@ -745,6 +749,10 @@ fn verify_target(req: &Request, tls: TlsPolicy) -> Result<PgConnectOptions, RunE
     if host.contains("-pooler") {
         return refuse("pooler endpoints are refused; use the direct endpoint");
     }
+    // PlanetScale serves PgBouncer on the same host at port 6432 (with a
+    // `|name` username suffix for dedicated poolers), so the `-pooler` host
+    // check cannot see it. SQLx percent-decodes the username, so one `|`
+    // check covers both the raw and `%7C` forms.
     if req.target == Target::Production {
         if options.get_port() != 5432 {
             return refuse("production refuses a non-5432 binding port; use the direct endpoint");

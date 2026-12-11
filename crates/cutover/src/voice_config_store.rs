@@ -70,6 +70,7 @@ impl PgVoiceConfigStore {
     pub async fn snapshot(&self, guild_id: u64) -> Result<VoiceConfiguration, sqlx::Error> {
         let guild = guild_id.to_string();
         let mut tx = self.pool.begin().await?;
+        // Must be the first statement of the transaction.
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
