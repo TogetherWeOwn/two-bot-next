@@ -70,14 +70,9 @@ DEFAULT_CONFIG = ROOT / "wrangler/wrangler.toml"
 ARCHIVE_PREFIX = "two-funnel-"
 ARCHIVE_SUFFIX = ".ndjson.gz"
 DUMP_VERSIONS = (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
-# Same budgets as the Rust reader (crates/core/src/backup/dump_file.rs),
-# whose decoded budget equals its compressed budget and counts newlines.
 COMPRESSED_CAP = 1 << 30
 DECOMPRESSED_CAP = 1 << 30
 LINE_CAP = 8 << 20
-# Operator-supplied inputs: live sequence dumps are kilobytes and wrangler
-# configs tens of kilobytes, so 1 MiB each is generous headroom that still
-# bounds the gate's reads before any parse runs.
 SEQUENCES_FILE_CAP = 1 << 20
 CONFIG_FILE_CAP = 1 << 20
 I64_MAX = (1 << 63) - 1
@@ -85,29 +80,20 @@ DEFAULT_ENVS = ("staging", "production")
 # Required beyond the TWO_* keys of top-level [vars], which every named env
 # must repeat (scripts/check-env-bindings.py EXTRA_REQUIRED_VARS).
 REQUIRED_TWO_KEYS = ("TWO_GUILD_NAME",)
-# The approved staging origin (wrangler/scripts/ownership-control.mjs).
 STAGING_HOST = re.compile(r"two-bot-next-staging\.[a-z0-9-]+\.workers\.dev")
 READYZ_TIMEOUT_SECONDS = 10
 READYZ_BODY_CAP = 64 << 10
 # Cloudflare rejects the default "Python-urllib/x.y" agent at the edge with 403
 # (error 1010), so an explicit agent is required for the probe to reach the Worker.
 USER_AGENT = "two-bot-next-staging-rollout/1.0"
-# The dumper writes UTC createdAt ("...T00:00:00.000Z"); accept that shape with
-# optional sub-second precision (nanoseconds at most) and numeric offsets, and
-# bound the length well above any of those so hostile text never reaches output.
 CREATED_AT_RE = re.compile(
     r"(?P<Y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})"
     r"T(?P<H>\d{2}):(?P<M>\d{2}):(?P<S>\d{2})"
     r"(?:\.(?P<frac>\d{1,9}))?(?:Z|(?P<oh>[+-]\d{2}):(?P<om>\d{2}))", re.ASCII)
 CREATED_AT_MAX_LEN = 64
-# Component names from crates/bot/src/server.rs; the drift test pins them to the source.
-# Per-surface allowlist: exactly the four components the container serves.
-# Anything else is refused with fixed vocabulary naming no component data.
 READYZ_STATES = ("ready", "starting", "down")
 READYZ_REQUIRED = ("process", "gateway", "database", "token_invalid")
 READYZ_ALLOWED = frozenset({"process", "gateway", "database", "token_invalid"})
-# Only the gateway parks: a 503 is accepted only with it starting or down. A database ping failure or a
-# latched bot token is a fault for this process (docs/runbook.md), never parked.
 READYZ_PARKED = {"gateway": ("down", "starting")}
 # Owned serial/identity sequences via pg_get_serial_sequence, plus the standalone
 # guild_settings_version_seq (guarded by to_regclass), mirroring the restore
@@ -133,7 +119,6 @@ WHERE t.seq IS NOT NULL;
 """
 
 
-# CPython's old default recursion limit, which bounded the C JSON decoder.
 MAX_JSON_DEPTH = 1000
 
 
@@ -330,7 +315,6 @@ def load_live_sequences(path):
     except DuplicateKeyError:
         raise ProbeError(f"{path} carries duplicate JSON object keys")
     except (ValueError, RecursionError):
-        # Excessively nested input exhausts the decoder's recursion budget.
         raise ProbeError(f"{path} is not JSON; expected the SEQUENCES_QUERY result")
     if not isinstance(rows, list):
         raise ProbeError(f"{path} is not a JSON array; expected the SEQUENCES_QUERY result")
@@ -429,8 +413,6 @@ def readyz_state(status, body):
     except DuplicateKeyError:
         raise ProbeError(f"/readyz {status} carries duplicate JSON object keys")
     except (ValueError, RecursionError):
-        # Excessively nested input exhausts the decoder's recursion budget
-        # below READYZ_BODY_CAP; grade it as no breakdown, never a crash.
         report = None
     components = report.get("components") if isinstance(report, dict) else None
     if (not isinstance(components, list) or "error" in report

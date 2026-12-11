@@ -82,9 +82,6 @@ class SecretScanSurfaceTests(unittest.TestCase):
         self.assertFalse(any(line.startswith(" " * (indent + 2) + "if:") for line in job_block))
 
     def test_gitleaks_can_start_in_parallel_on_every_admitted_event(self):
-        # An `edited` run can cancel the synchronize run's scan (same
-        # concurrency group), and a skipped job passes a required check, so
-        # the edit run must rescan even when pr-lint fails.
         job_block, _ = section_lines(self.text, "gitleaks:", 2)
         keys = [line.strip() for line in job_block
                 if len(line) - len(line.lstrip()) == 4 and not line.strip().startswith("#")]
@@ -116,11 +113,9 @@ class SecretScanSurfaceTests(unittest.TestCase):
         group_line = next(line for line in concurrency_block if line.strip().startswith("group:"))
         group = group_line.split("group:", 1)[1]
         self.assertIn("github.event.pull_request.number", group)
-        # Each main run gets its own group, including repeated runs on a SHA.
         self.assertRegex(group, r"\|\|\s*github\.run_id\s*\}\}\s*$")
         self.assertNotIn("github.ref", group)
         cancel_line = next(line for line in concurrency_block if line.strip().startswith("cancel-in-progress:"))
-        # Main pushes and manual dispatches must run to completion.
         self.assertEqual(
             cancel_line.split("cancel-in-progress:", 1)[1].strip(),
             "${{ github.event_name == 'pull_request' }}",
@@ -152,11 +147,8 @@ class SecretScanSurfaceTests(unittest.TestCase):
         self.assertNotRegex(self.text, r"gitleaks\"? git ", "scan only through gitleaks-scan.sh")
         scan = self.gitleaks_step("Scan the full history")
         self.assertIn("run: bash .github/scripts/gitleaks-scan.sh", scan)
-        # Context values reach the shell as env vars, never interpolated into `run:`.
         self.assertIn("EVENT_NAME: ${{ github.event.pull_request.number && 'pull_request' || "
                       "github.event_name }}", scan)
-        # base_ref is empty on merge_group; the queue target arrives as a full
-        # ref and the wrapper strips the prefix. Dispatch uses trusted main.
         self.assertIn(
             "BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref || "
             "(github.event_name == 'workflow_dispatch' && 'refs/heads/main') }}",
@@ -177,8 +169,6 @@ class SecretScanSurfaceTests(unittest.TestCase):
         self.assertNotIn("--no-git", script)
         self.assertIn('== "pull_request"', script)
         self.assertIn('== "merge_group"', script)
-        # merge_group.base_ref arrives as refs/heads/<branch>; strip it before
-        # resolving the fetched base.
         self.assertIn('base_ref="${BASE_REF#refs/heads/}"', script)
         self.assertIn("refs/remotes/origin/${base_ref}", script)
         self.assertIn(':.gitleaks.toml"', script)
@@ -203,7 +193,6 @@ class SecretScanSurfaceTests(unittest.TestCase):
                      "merge_group: fingerprint added in .gitleaksignore does not silence the scan",
                      "merge_group: unfetched base branch fails"):
             self.assertIn(case, script)
-        # The planted token is derived at run time, never written as a literal.
         self.assertRegex(script, r'token="ghp_\$\(printf [^\n]*sha256sum')
         self.assertNotRegex(script, r"ghp_[0-9A-Za-z]{36}")
 

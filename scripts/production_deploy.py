@@ -39,8 +39,6 @@ from script_intake import (
 MAX_READYZ_BYTES = 64 * 1024
 MAX_STARTUP_EVIDENCE_BYTES = 1024
 
-# Well below CPython's default recursion limit (1000): any report deeper
-# than this is refused up front with an explicit stack instead of recursing.
 MAX_READYZ_DEPTH = 100
 CAPTURE_FLAGS = (
     "TWO_EVENT_STORE_CAPTURE", "TWO_EVENT_STORE_CHANNEL_ACTIVITY", "TWO_EVENT_STORE_LIFECYCLE",
@@ -78,8 +76,6 @@ def render(args):
     if not (is_build_revision_shape(args.sha) and DIGITS.fullmatch(args.run_id) and DIGITS.fullmatch(args.attempt)
             and is_deploy_id_shape(args.deploy_id)):
         sys.exit("render: needs a 40-hex SHA, numeric run id and attempt, and a canonical deploy ID")
-    # The stamped ID must name this SHA: an ID computed for another commit
-    # refuses here, not after the deploy it cannot match.
     if parse_deploy_id(args.deploy_id)[2] != args.sha[:7]:
         sys.exit("render: the deploy ID names a different commit")
     source = Path(args.config).resolve()
@@ -102,9 +98,6 @@ def render(args):
     containers[0]["image_vars"] = {"BOT_BUILD_REVISION": args.sha,
                                   "BOT_BUILD_ID": f"{args.run_id}-{args.attempt}",
                                   "BOT_DEPLOY_ID": args.deploy_id}
-    # Worker-edge span lines log this SHA as `release` (same commit as the
-    # container image). Generated-only: a committed value would go stale, so
-    # the committed TOML must never carry it.
     production_vars = config["env"]["production"].setdefault("vars", {})
     if not isinstance(production_vars, dict):
         sys.exit("render: production vars have the wrong shape")
@@ -162,12 +155,6 @@ def load_gateway_startup(path):
 def readyz(args):
     if args.status not in ("200", "503"):
         return reject(f"/readyz answered {args.status}")
-    # The expected deploy ID is optional during the stamping transition:
-    # callers that predate it judge the legacy revision/build-ID shape
-    # exactly as before (the protected body-cap suite pins those verdicts
-    # byte-for-byte). Present callers always pass it — the workflow pins the
-    # flag — and then it must be canonical and name the guarded SHA in both
-    # modes. getattr: direct callers may predate the attribute itself.
     expected = getattr(args, "deploy_id", None)
     if expected is not None:
         try:
@@ -180,8 +167,6 @@ def readyz(args):
     try:
         with open(args.body, "rb") as handle:
             raw = read_with_overflow(handle, MAX_READYZ_BYTES)
-        # The sentinel detects a hidden suffix; size wins over all parser
-        # verdicts, without decoding or echoing any oversized remote input.
         if len(raw) > MAX_READYZ_BYTES:
             return reject("/readyz answered over the body cap")
         text = raw.decode("utf-8")
@@ -191,7 +176,6 @@ def readyz(args):
     except DuplicateKeyError:
         return reject("/readyz carries duplicate JSON object keys")
     except RecursionError:
-        # Decoder-level backstop behind the lexical pre-scan above.
         return reject("/readyz JSON is too deeply nested")
     except (OSError, ValueError):
         return reject("/readyz did not return JSON")
@@ -202,24 +186,12 @@ def readyz(args):
     revision, build_id = report.get("build_revision"), report.get("build_id")
     if not isinstance(revision, str) or not isinstance(build_id, str):
         return reject("/readyz has no build_revision and build_id")
-    # Remote shapes are validated before any value enters diagnostics: only
-    # the unstamped marker, a 40-char hex revision, or a bounded
-    # digits-digits build ID can appear in output. Anything else (newline,
-    # pipe, control, overlong, secret-shaped) yields a fixed refusal with no
-    # echo, so a hostile answer cannot forge log/summary lines or leak into
-    # evidence. The explicit unstamped rollback exception below is preserved,
-    # as are valid historical numeric run-attempt build IDs.
     if revision != UNSTAMPED and not is_build_revision_shape(revision):
         return reject("/readyz build_revision has an unexpected shape")
     if build_id != UNSTAMPED and not is_build_id_shape(build_id):
         return reject("/readyz build_id has an unexpected shape")
     deploy_id = report.get("deploy_id")
     if args.mode == "deploy" and expected is not None:
-        # A fresh build always reports its stamped ID; a missing key is a
-        # previous container still serving, never a pass. Rollback mode —
-        # and legacy callers without an expectation — ignore the reported
-        # value entirely: the restored build predates stamping or carries
-        # its original stamped ID (like build_id).
         if not isinstance(deploy_id, str):
             return reject("/readyz has no deploy_id")
         if deploy_id != UNSTAMPED and not is_deploy_id_shape(deploy_id):
@@ -235,10 +207,6 @@ def readyz(args):
                 f"deploy_id {deploy_id} is not this run's deploy ({expected}): "
                 "a previous container still serves this SHA"
             )
-        # A parked gateway is never a pass: the release gate requires
-        # /readyz 200 with gateway=ready, or it fails and the run rolls
-        # back. A truthful 503 while the gateway reconnects keeps polling
-        # in the workflow; it must never certify the deploy.
         if args.status != "200" or not _gateway_ready(report):
             return reject("gateway not ready: /readyz is not 200 with gateway ready; roll back")
         if getattr(args, "require_statbot_capture", False) and report.get("statbot_capture_active") is not True:
@@ -253,14 +221,10 @@ def readyz(args):
                 startup = gateway_startup_evidence(report.get("gateway_startup"))
                 Path(startup_path).write_text(json.dumps(startup) + "\n", encoding="utf-8")
             except OSError:
-                # Optional evidence must never change the readiness verdict.
                 pass
         print(f"gateway ready, revision matches the SHA, build {build_id}")
         return 0
     if args.mode == "rollback" and revision == build_id == UNSTAMPED:
-        # Pre-stamp identity is recorded, not verified: it still needs a live
-        # 200 with gateway ready, so parked 503s never count as a stable pass
-        # on a rollback to a build from before stamping.
         if args.status != "200" or not _gateway_ready(report):
             return reject("gateway not ready: /readyz is not 200 with gateway ready; roll back")
         print("pre-stamp version: build identity unknown, revision not verifiable (recorded; rollback not failed)")
@@ -289,15 +253,7 @@ def main(argv=None):
     readyz_cmd.add_argument("--body", required=True)
     readyz_cmd.add_argument("--sha", required=True)
     readyz_cmd.add_argument("--mode", choices=("deploy", "rollback"), required=True)
-    # This run's `<run id>-<attempt>` (ignored in rollback mode, where the
-    # serving version was built by an older run). Deploy mode requires it so a
-    # same-SHA redeploy cannot pass on the previous container's answer.
     readyz_cmd.add_argument("--build-id", required=True)
-    # This run's `YYYY.MM.DD.N+sha7` deploy ID. Deploy mode requires the
-    # report to carry it; rollback mode ignores the reported value (the
-    # restored build carries its original stamped ID) but still requires a
-    # canonical expectation naming the guarded SHA. Absent, the legacy
-    # revision/build-ID verdicts apply unchanged (stamping transition).
     readyz_cmd.add_argument("--deploy-id", required=False, default=None)
     readyz_cmd.add_argument("--startup-evidence", help="save startup timing from a passing deploy probe")
 

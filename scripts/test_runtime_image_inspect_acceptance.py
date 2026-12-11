@@ -58,7 +58,6 @@ IMAGE_ID = _base.IMAGE_ID
 SOURCE_SHA = _base.SOURCE_SHA
 METADATA = _base.METADATA
 
-# Assembled from fragments so no credential-shaped literal is stored.
 BODY_SENTINEL = "InspectBody" + "NeverEcho" + "7Q"
 MAX_DIAGNOSTIC_LINE = 300
 
@@ -162,8 +161,6 @@ class InspectAcceptanceTests(unittest.TestCase):
         self.assertIs(written["complete"], False)
         self.assertEqual(stub.calls, [("image", "inspect", "two-bot:fixture")])
 
-    # --- malformed inspection ------------------------------------------------
-
     def test_non_json_inspect_becomes_collection_error(self):
         for stdout in (
             b"not json " + BODY_SENTINEL.encode(),
@@ -174,10 +171,6 @@ class InspectAcceptanceTests(unittest.TestCase):
             with self.subTest(stdout=stdout[:12]):
                 report, stub = self.collect_with(stdout)
                 self.assert_collection_error(report, stub, f"non-json-{stdout[:12]!r}")
-
-    # --- CLI exit contract ---------------------------------------------------
-
-    # --- passing controls ----------------------------------------------------
 
 if __name__ == "__main__":
     unittest.main()

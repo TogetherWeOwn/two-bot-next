@@ -102,10 +102,6 @@ class ProdDuplicateKeyAcceptanceTests(unittest.TestCase):
             self.assertNotIn(HEADER_SENTINEL, text)
             self.assertNotIn("SENTINEL_DUP", text)
 
-    # -- controls ------------------------------------------------------------
-
-    # -- /health duplicates ---------------------------------------------------
-
     def assert_health_refused(self, health_raw: bytes):
         headers = {"X-Dup-Sentinel": HEADER_SENTINEL}
         code, results, _, out, receipt_text, receipt = self.drive(
@@ -116,8 +112,6 @@ class ProdDuplicateKeyAcceptanceTests(unittest.TestCase):
         self.assert_no_raw_echo(out, receipt_text, results["FAIL health"])
         self.assertEqual(receipt["result"], "fail")
         self.assertEqual(receipt["build_revision"], SHA)
-
-    # -- /readyz duplicates ---------------------------------------------------
 
     def assert_readyz_refused(self, readyz_raw: bytes, status=200):
         headers = {"X-Dup-Sentinel": HEADER_SENTINEL}

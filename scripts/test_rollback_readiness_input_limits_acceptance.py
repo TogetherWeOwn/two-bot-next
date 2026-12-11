@@ -95,7 +95,6 @@ class RollbackInputLimitsAcceptanceTests(unittest.TestCase):
         lines = archive_lines(manifest())
         raw = b"\n".join(lines) + b"\n"
         self.assertLessEqual(len(raw), size)
-        # Whitespace in a row line preserves both JSON and end/count semantics.
         lines[1] += b" " * (size - len(raw))
         return b"\n".join(lines) + b"\n"
 
@@ -187,7 +186,6 @@ class RollbackInputLimitsAcceptanceTests(unittest.TestCase):
         self.assert_refuses("manifest", STREAM_REASON)
 
     def test_per_line_cap_remains_enforced_below_total_budget(self):
-        # Both lines are individually valid JSON; only the row exceeds LINE_CAP.
         raw = self.sized_archive(4096)
         self.write_archive(raw)
         with mock.patch.object(probe, "LINE_CAP", 1024):

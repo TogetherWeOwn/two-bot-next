@@ -148,50 +148,13 @@ from script_intake import (
 
 BODY_CAP = 64 << 10
 DEFAULT_TIMEOUT_SECONDS = 10
-# Per-request timeout cap: --timeout must be finite and within (0, 60].
-# 60 s is 6x the 10 s default and covers the slowest healthy surface;
-# anything larger is a misconfiguration, not a slower check.
 TIMEOUT_MAX_SECONDS = 60
 # Cloudflare rejects the default "Python-urllib/x.y" agent at the edge with 403
 # (error 1010), so an explicit agent is required for the probe to reach the Worker.
 USER_AGENT = "two-bot-next-staging-rollout/1.0"
 KNOWN_STATUSES = ("ready", "starting", "down")
 REQUIRED_COMPONENTS = ("process", "gateway")
-# Per-surface allowlist for this probe: the container's full breakdown is
-# process/gateway (required here) plus database/token_invalid (legitimate
-# optional; older fixtures may omit them). Anything else is refused with a
-# fixed-vocabulary error that names no component data.
 KNOWN_COMPONENTS = frozenset({"process", "gateway", "database", "token_invalid"})
-# Per-job last_success freshness bands, in seconds, derived from the jobs'
-# real cadences plus their per-attempt timeouts (a healthy sample's age runs
-# up to about one cadence plus runtime; last_success only advances on success,
-# crates/bot/src/jobs.rs record_completion). Warn is ~1x cadence + timeout
-# (one missed cycle is suspicious); max is ~2x cadence + timeout (two missed
-# cycles proves stuck, not jittered):
-#   counter: 60s cadence (LIVE_COUNTER_INTERVAL_MS, community_snapshots.rs:45)
-#     + 45s timeout (website_jobs.rs) -> warn 105, max 165
-#   member_unban_sweep: 30s cadence (UNBAN_SWEEP_INTERVAL_SECONDS,
-#     member_moderation.rs:69) + 180s timeout (SWEEP_TIMEOUT,
-#     member_runtime.rs:57) -> warn 210, max 240
-#   self_role_recovery: 30s cadence + 25s timeout (recovery_job,
-#     self_role_handlers.rs:303-310) -> warn 55, max 85
-#   automod_expiry: 60s cadence (EXPIRY_CADENCE, automod_gateway.rs:44) + 5s
-#     timeout (expiry_job, automod_gateway.rs:339-344) -> warn 65, max 125
-#   scheduled_messages: 15s cadence (SCHEDULER_TICK_MS, scheduled.rs:49)
-#     + 120s timeout (scheduled_jobs.rs) -> warn 135, max 150
-#   settings: 15s cadence (POLL_SECONDS, settings.rs:47) + 10s timeout
-#     (TIMEOUT, settings_jobs.rs:41) -> warn 25, max 40
-#   rank / scheduled_events: 600s cadence (RANK_SNAPSHOT_INTERVAL_MS,
-#     community_snapshots.rs:47; SCHEDULED_EVENTS_INTERVAL_MS,
-#     scheduled_events.rs:26) + 120s timeout (website_jobs.rs) ->
-#     warn 720, max 1320
-#   inactivity / presence_probe: 3600s cadence (INACTIVITY_SWEEP_INTERVAL_MS,
-#     inactivity.rs:27; PRESENCE_PROBE_INTERVAL_MS, presence.rs:36) + 120s
-#     timeout (community_jobs.rs) -> warn 3720, max 7320
-# feeds is deliberately ungraded: its cadence is env-configured
-# (TWO_FEED_POLL_SECONDS, default 300, validated 60-86400,
-# feature_commands.rs:337-359; 120s JOB_TIMEOUT, feed_jobs.rs:41), so the
-# probe cannot know the configured value and must not grade it.
 JOB_CADENCE_SECONDS = {
     "counter": 60,
     "member_unban_sweep": 30,
@@ -224,24 +187,12 @@ MAX_LAST_SUCCESS_AGE_SECONDS = {
     name: 2 * JOB_CADENCE_SECONDS[name] + JOB_TIMEOUT_SECONDS[name]
     for name in JOB_CADENCE_SECONDS
 }
-# Display caps for remote-derived magnitudes. The largest graded fail line is
-# 7320 s (inactivity/presence_probe) and failure counts are small ints, so
-# capping here never changes a grading decision: anything past a cap was
-# already stale or failing. Without the caps a single in-cap body carrying
-# e.g. last_success=-(10**4200) would expand digit-for-digit into diagnostics
-# past the 16 KiB machine output bound.
 MAX_DISPLAY_AGE_SECONDS = 9_999_999_999
 MAX_DISPLAY_FAILURES = 999_999_999
-# Only these last_error_class values may reach diagnostics; anything else is
-# reported as unrecognized, never echoed. Source: JobErrorClass,
-# crates/core/src/metrics.rs (serde snake_case); null means no failure yet.
 JOB_ERROR_CLASSES = frozenset({
     "database", "rest", "configuration", "timeout", "panic", "feed",
     "recovery_required",
 })
-# Fallback machine code/action for a ProbeError raised without either. Every
-# raise site in this module passes explicit values; the defaults only keep
-# direct constructions (and older callers) on the verdict path.
 DEFAULT_FAIL_CODE = "check_failed"
 DEFAULT_FAIL_ACTION = "inspect the failing check and re-run the probe"
 CHECK_PASSED_ACTION = "no action needed"
@@ -384,9 +335,6 @@ def fetch(url, timeout):
         return e.code, read_with_overflow(e, BODY_CAP)
 
 
-# Keeps every decoded walk far below the interpreter's recursion limit.
-# Legitimate route shapes nest about 4 levels; anything past 32 is refused
-# as unusable, like malformed JSON.
 MAX_NESTING_DEPTH = 32
 
 
@@ -502,8 +450,6 @@ def check_readyz_shape(status, body):
                          "(expected [[name, ready|starting|down], ...])",
                          code="readyz_bad_shape",
                          next_action=inspect_breakdown)
-    # Reject duplicates before any readiness math: last-wins would let a
-    # later ready mask an earlier down.
     names = [c[0] for c in components]
     if len(set(names)) != len(names):
         raise ProbeError(f"/readyz {status} repeats a component name",
@@ -548,10 +494,6 @@ def check_readyz_shape(status, body):
 def check_gateway(state, status, expect_ready):
     gateway = state["gateway"]
     if gateway == "ready":
-        # readiness-shape already proved the status matches the breakdown,
-        # so gateway-ready + 503 (e.g. database down) is truthful, not a lie:
-        # only the service itself is not ready. Gateway truthfulness and
-        # service readiness are separate verdicts.
         note = "gateway ready: READY dispatch committed"
         if status == 200:
             return note
@@ -651,8 +593,6 @@ def check_jobs(report, now_ms=None, enforce_freshness=True):
     parked_while_degraded = sum(1 for entry in jobs.values()
                                 if entry.get("parked"))
     if not enforce_freshness:
-        # Degraded without --expect-ready: the probe grades truthfulness, not
-        # scheduler progress, so a truthful parked 503 stays green.
         return (f"{len(jobs)} jobs reported while degraded: freshness not "
                 f"graded ({parked_while_degraded} parked; informational, "
                 f"never gates readiness)")
@@ -666,15 +606,8 @@ def check_jobs(report, now_ms=None, enforce_freshness=True):
             continue
         limit = MAX_LAST_SUCCESS_AGE_SECONDS.get(name)
         if limit is None:
-            # feeds (env-configured cadence) or a newer build's unknown job:
-            # not ours to grade, and never counted as verified fresh.
             ungraded.append(name)
             continue
-        # Nonfinite floats (JSON NaN/Infinity, including overflowing
-        # exponents decoded to Infinity) are unassessable freshness: fail
-        # the job with bounded diagnostics naming the job and field, never
-        # a traceback and never a verified-fresh count. Parked and ungraded
-        # jobs above stay exempt; absent and finite values flow below.
         nonfinite_field = None
         for field in ("last_success", "last_start", "consecutive_failures"):
             value = entry.get(field)
@@ -687,10 +620,6 @@ def check_jobs(report, now_ms=None, enforce_freshness=True):
             continue
         age = job_age_seconds(entry, now_ms)
         if age is None:
-            # No success recorded yet. A fresh boot (no attempts yet) is not
-            # evidence of stuck, but attempts that all failed are: a failed
-            # attempt leaves last_success unchanged (jobs.rs), and cutover
-            # runs right after a deploy, exactly when last_success is null.
             failures = consecutive_failures(entry)
             if failures > 0:
                 detail = f"{name}=no-success {failures} consecutive failures"
@@ -707,7 +636,7 @@ def check_jobs(report, now_ms=None, enforce_freshness=True):
                              f"success (>{limit}s)")
                 continue
             not_yet += 1
-            continue  # never ran yet; not evidence of stuck
+            continue
         if age > limit:
             stale.append(f"{name}={age}s > {limit}s")
         else:
@@ -770,12 +699,10 @@ def run(args, fetch_fn=None):
                               f"/readyz did not respond ({e.__class__.__name__})",
                               shape_source, "readyz_no_response", unreachable))
         return None, results
-    # Liveness first: it is independent of the readyz body.
     record("liveness", SRC_SERVER, check_liveness, health_status, health_body,
            ok_code="liveness_ok")
 
     if len(readyz_body) > BODY_CAP:
-        # Refuse before any JSON parsing: the extra byte never reaches decode.
         oversize = "/readyz answered over the body cap"
         oversize_action = ("inspect why /readyz answered over the 64 KiB "
                            "body cap")
@@ -794,8 +721,6 @@ def run(args, fetch_fn=None):
     try:
         report = decode(readyz_body)
     except DuplicateKeyError:
-        # No last-wins breakdown survives: grading sees no report, the
-        # refusal below fails closed, and no receipt is written.
         report = None
     try:
         state, shape_reason = check_readyz_shape(readyz_status, readyz_body)
@@ -907,15 +832,11 @@ def main(argv=None, fetch_fn=None):
         failed = sum(not r.ok for r in results)
         print(f"cutover acceptance probes: {len(results) - failed}/{len(results)} checks passed")
     if evidence_error is not None:
-        # The verdict above already carries the failure in --json mode, so
-        # stderr stays empty there; text mode keeps the one-line notice.
         if not args.json:
             print(f"cutover acceptance probes failed: evidence not written "
                   f"({evidence_error})")
         return 1
     if not passed:
-        # Refusals and failures leave no receipt to attest: --evidence is
-        # neither created nor overwritten here.
         return 1
     return 0
 

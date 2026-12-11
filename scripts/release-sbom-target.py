@@ -23,9 +23,7 @@ BAD_CONST = "Release tag response carries a non-finite number"
 TOO_DEEP = "Release tag response is too deeply nested"
 SOURCE_OVER_CAP = "SBOM source file exceeds the byte cap"
 SOURCE_MISSING = "SBOM source file is missing or unreadable"
-# Real gh responses are under 1 KiB; the 2 MiB fixture must refuse.
 RESPONSE_CAP = 1 << 20
-# Real ref responses nest two levels deep.
 MAX_DEPTH = 32
 
 def require_env(name):
@@ -105,8 +103,6 @@ def github_object(path):
 def resolve_tag(tag):
     if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
         raise ValueError("Publication requires a stable vX.Y.Z release tag")
-    # The Git refs API names only tags: a same-named branch cannot win checkout.
-    # github_object() guarantees the outer shape, so this index cannot KeyError.
     obj = github_object(f"ref/tags/{tag}")["object"]
     for _ in range(8):
         sha = obj.get("sha", "")

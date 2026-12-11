@@ -204,7 +204,7 @@ class CadenceTest(unittest.TestCase):
     def test_one_stale_job_fails_and_names_it(self):
         body = readyz_with_jobs({
             "counter": (False, 10),
-            "rank": (False, 1400),  # fail line is 1320 s (2x600 + 120)
+            "rank": (False, 1400),
         })
         code, out = run(double({"/health": HEALTH, "/readyz": body}),
                         "--base-url", "http://h/")
@@ -226,8 +226,6 @@ class CadenceTest(unittest.TestCase):
         self.assertIn("consecutive failures", out)
 
     def test_degraded_503_with_failing_jobs_stays_green(self):
-        # Truthful 503 (database down) without --expect-ready grades
-        # truthfulness, not scheduler progress: failing jobs stay green.
         now_ms = int(time.time() * 1000)
         body = (503, json.dumps({
             "components": [["process", "ready"], ["gateway", "ready"],
@@ -288,7 +286,6 @@ class FixedCadenceJobGradingTest(unittest.TestCase):
     (60 s cadence, 5 s timeout) have fixed cadences, so they are graded with
     the same cadence+timeout / 2x cadence+timeout bands as their siblings."""
 
-    # name: (warn line, max line), pinned from the Rust constants.
     BANDS = {
         "self_role_recovery": (55, 85),
         "automod_expiry": (65, 125),

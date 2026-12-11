@@ -514,10 +514,6 @@ class InspectShapeRegressionTests(unittest.TestCase):
         self.assertEqual(report["collection_error"], evidence.UNPARSEABLE_INSPECTION, label)
 
     def test_deeply_nested_inspect_becomes_collection_error(self):
-        # 20000 open brackets raise RecursionError on CPython (the
-        # RecursionError/JSONDecodeError crossover sits near 8000-10000
-        # brackets); either way the contract is the collection_error path
-        # with the JSON file written, never a traceback.
         self.assert_unparseable(self.collect_with(b"[" * 20000), "deep-nesting")
 
     def test_deeply_nested_inspect_exits_clean(self):
@@ -552,8 +548,6 @@ class InspectShapeRegressionTests(unittest.TestCase):
             return json.dumps([body]).encode()
 
         cases = {
-            # A list Id must not take the identity-mismatch path: it is
-            # malformed output, so it becomes collection_error instead.
             "id-list": entry(Id=[IMAGE_ID]),
             "id-number": entry(Id=123),
             "architecture-number": entry(Architecture=123),
@@ -561,9 +555,6 @@ class InspectShapeRegressionTests(unittest.TestCase):
             "user-number": entry(Config={"User": 123}),
             "entrypoint-string": entry(Config={"Entrypoint": "/home/nonroot/two-bot"}),
             "cmd-string": entry(Config={"Cmd": "run"}),
-            # A non-string element is malformed too: the fields are string
-            # arrays per the image spec, so [123] must not land in a
-            # complete report.
             "entrypoint-number-element": entry(
                 Config={"Entrypoint": ["/home/nonroot/two-bot", 123]}),
             "cmd-number-element": entry(Config={"Cmd": [123]}),

@@ -16,8 +16,6 @@ from ci.runner_policy import (
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
-# Negative fixture: the former public-first branch still collected private
-# self-hosted/overflow routing in source, even when it was never selected.
 LEGACY_ROUTED = (
     "${{ fromJSON((!github.event.repository.private && '[\"ubuntu-latest\"]') || "
     "(contains(fromJSON(vars.CI_OVERFLOW_JOBS || '[]'), '{job}') && "
@@ -55,7 +53,6 @@ def violations(text, workflow_name=None):
             if re.match(r"^    [A-Za-z0-9_-]+:", line)
         }
         if "uses" in keys:
-            # A reusable-workflow call has no runner; the called file is checked.
             if "runs-on" in keys:
                 problems.append(f"{job}: reusable call must not set runs-on")
             if (workflow_name, job) == ("supply-chain.yml", "pr-size-gate"):
@@ -86,7 +83,6 @@ def violations(text, workflow_name=None):
                     runner_anchors[folded[1]] = actual
         if actual != expected:
             problems.append(f"{job}: runs-on is {actual!r}, expected {expected!r}")
-    # Catch a runs-on hidden anywhere else (nested, flow style, odd indent).
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     if len(re.findall(r"(?m)^\s*runs-on:", code)) != runner_keys:
         problems.append("unexpected runs-on key count")

@@ -24,7 +24,6 @@ def readyz_body(*components):
                        "build_revision": "unknown", "build_id": "unknown"}).encode()
 
 
-# The bot's real /readyz bodies (crates/bot/src/server.rs), one per state the gate must classify.
 READYZ = {
     "ready": (200, readyz_body(("process", "ready"), ("gateway", "ready"),
                                ("database", "ready"), ("token_invalid", "ready"))),
@@ -107,7 +106,6 @@ class Fixture:
 
 class RollbackReadinessProbeTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the probe only gets fake fetches here.
         guard = mock.patch.object(probe.urllib.request.OpenerDirector, "open",
                                   side_effect=AssertionError("network access in a unit test"))
         guard.start()
@@ -1102,7 +1100,6 @@ class DuplicateJsonKeyRefusalTests(unittest.TestCase):
 
 
 def load_tests(loader, tests, pattern):
-    # Keep protected acceptance coverage on the existing CI and direct-script routes.
     import test_rollback_readiness_input_limits_acceptance as input_limits
 
     tests.addTests(loader.loadTestsFromModule(input_limits))

@@ -37,7 +37,6 @@ PROD = "https://two-bot-next.example-sub.workers.dev"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 BUILD_ID = "37512552064-1"
 
-# Assembled at runtime so no credential-shaped literal sits in the source.
 CREDENTIAL_URL = "".join(
     ("https://", "fixture-user", ":", "synthetic-fixture-secret",
      "@evil.example", "/collect?x=1"))
@@ -60,7 +59,6 @@ def ready(revision=SHA, build_id=BUILD_ID):
 
 class BuildIdentityAcceptanceTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the probe only gets fake fetches here.
         guard = mock.patch.object(probe.urllib.request.OpenerDirector, "open",
                                   side_effect=AssertionError("network access in a unit test"))
         guard.start()
@@ -104,13 +102,8 @@ class BuildIdentityAcceptanceTests(unittest.TestCase):
             self.assertNotIn(sentinel, out)
             self.assertNotIn(sentinel, err)
             self.assertNotIn(sentinel, receipt_text)
-        # The probe stays passive: exactly the two documented GET routes.
         self.assertEqual(self.requested, [PROD + "/health", PROD + "/readyz"])
         return out, receipt
-
-    # -- controls: canonical identities keep passing -------------------------
-
-    # -- malformed identity: build fails, readyz classification unchanged ----
 
     def test_arbitrary_printable_revision_fails_build_without_echo(self):
         sentinel = "noncanonical-printable-sentinel"
@@ -122,8 +115,6 @@ class BuildIdentityAcceptanceTests(unittest.TestCase):
     def test_credential_shaped_url_revision_never_reaches_evidence(self):
         self.assert_rejected_without_echo(
             ready(CREDENTIAL_URL), CREDENTIAL_URL, CREDENTIAL_FRAGMENT)
-
-    # -- seams below the CLI: reasons and the receipt shape itself -----------
 
 if __name__ == "__main__":
     unittest.main()

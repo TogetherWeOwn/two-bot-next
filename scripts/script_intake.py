@@ -8,8 +8,6 @@ import math
 import re
 import urllib.request
 
-# Consume even an unterminated string as one token so malformed input stays
-# linear and brackets inside strings never count against the nesting limit.
 _JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{}]', re.DOTALL)
 
 
@@ -84,8 +82,6 @@ class _EarlyRefusal(_NoRedirect):
         self._error = error
 
     def http_error_302(self, request, response, code, message, headers):
-        # Some callers treat a redirect as refusal without inspecting Location
-        # or reading the body, even when the response has no target.
         response.close()
         raise self._error()
 

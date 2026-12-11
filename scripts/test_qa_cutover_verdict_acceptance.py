@@ -26,7 +26,6 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 BUILD_ID = "700-1"
 CHECK_IDS = {"liveness", "readiness-shape", "gateway-state", "jobs-map", "fence-watch"}
 SENTINEL = "REMOTE_SENTINEL_cutover_do_not_print"
-# Synthetic only, constructed to exercise token-shaped diagnostic input.
 TOKEN = "ghp_" + "Q" * 36
 NOW = 1_800_000_000
 OUTPUT_BOUND = 16_384
@@ -64,8 +63,6 @@ class CutoverVerdictAcceptance(unittest.TestCase):
             self.fail("probe attempted an unexpected route")
 
         out, err = io.StringIO(), io.StringIO()
-        # Guard against accidental real HTTP, including a regression ignoring
-        # fetch_fn. Environment credential/origin fallbacks are not test inputs.
         with mock.patch.dict(os.environ, {}, clear=True), \
                 mock.patch("socket.socket", side_effect=AssertionError("network forbidden")), \
                 mock.patch.object(probe.time, "time", return_value=NOW), \
@@ -117,7 +114,6 @@ class CutoverVerdictAcceptance(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)), "stable IDs must be unique")
         self.assertEqual(report["verdict"] == "PASS",
                          all(check["verdict"] == "PASS" for check in checks))
-        # A failed verdict is not the existing success-only attestation schema.
         if code:
             self.assertNotEqual(report.get("result"), "pass")
         self.assert_redacted(json.dumps(report))
@@ -145,7 +141,6 @@ class CutoverVerdictAcceptance(unittest.TestCase):
                 self.assertIn("FAIL", out)
 
     def test_in_cap_deep_json_on_either_route_is_an_ordinary_failed_check(self):
-        # Construct wire JSON without invoking the fixture encoder recursively.
         nested = b"[" * 2000 + b"0" + b"]" * 2000
         for route, check_id in (("/health", "liveness"), ("/readyz", "readiness-shape")):
             payload = {"status": "ok"} if route == "/health" else ready_payload()
