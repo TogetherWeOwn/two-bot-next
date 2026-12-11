@@ -83,4 +83,24 @@ mod tests {
             Err("unknown or malformed argument".to_owned())
         );
     }
+
+    struct ClosedStdout;
+
+    impl std::io::Write for ClosedStdout {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_stdout_write_is_an_error_not_a_report() {
+        assert!(deliver(Ok("{}".to_owned()), &mut ClosedStdout).is_err());
+        let mut out = Vec::new();
+        assert_eq!(deliver(Ok("{}".to_owned()), &mut out), Ok(()));
+        assert_eq!(out, b"{}");
+    }
 }
