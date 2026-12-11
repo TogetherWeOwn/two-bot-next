@@ -436,13 +436,11 @@ async fn checkpoint_io<T>(
             failures.fetch_add(1, Ordering::AcqRel);
             *state = GatewayState::Armed;
         }
-    } else {
-        if *state == GatewayState::Armed
-            && generation.load(Ordering::Acquire) == observed_generation
-            && failures.load(Ordering::Acquire) == observed_failures
-        {
-            *state = previous;
-        }
+    } else if *state == GatewayState::Armed
+        && generation.load(Ordering::Acquire) == observed_generation
+        && failures.load(Ordering::Acquire) == observed_failures
+    {
+        *state = previous;
     }
     result
 }

@@ -1380,18 +1380,16 @@ async fn snapshot_once(
     let ladder = rank_config.resolve(guild, &guild_object)?;
     let mut snapshot =
         build_community_snapshot(&observed.members, &ladder, &windows).ok_or(ErrorClass::Rest)?;
-    if !snapshot.nested {
-        if observed.started_at.elapsed() > MAX_SHARED_ROSTER_AGE {
-            observed = match scan_roster(kind, rest, guild, observation).await? {
-                Some(scanned) => scanned,
-                None => return Ok(()),
-            };
-            if publication_stopped(shutdown) {
-                return Ok(());
-            }
-            snapshot = build_community_snapshot(&observed.members, &ladder, &windows)
-                .ok_or(ErrorClass::Rest)?;
+    if !snapshot.nested && observed.started_at.elapsed() > MAX_SHARED_ROSTER_AGE {
+        observed = match scan_roster(kind, rest, guild, observation).await? {
+            Some(scanned) => scanned,
+            None => return Ok(()),
+        };
+        if publication_stopped(shutdown) {
+            return Ok(());
         }
+        snapshot = build_community_snapshot(&observed.members, &ladder, &windows)
+            .ok_or(ErrorClass::Rest)?;
     }
     let mut healed = false;
     if !snapshot.nested {

@@ -1513,10 +1513,8 @@ impl CommandRuntime {
         application_id: Option<u64>,
     ) -> Result<(), RegistrySyncError> {
         let mut synced = self.registry_synced.lock().await;
-        if application_id.is_none() && *synced {
-            if !self.registry_resync_pending().await {
-                return Ok(());
-            }
+        if application_id.is_none() && *synced && !self.registry_resync_pending().await {
+            return Ok(());
         }
         if let Some(custom) = self.gateway_commands.get() {
             let application_id = match application_id {

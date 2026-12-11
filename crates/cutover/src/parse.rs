@@ -74,7 +74,6 @@ pub fn member_id_from_embed(e: &EmbedView) -> Option<String> {
                 return Some(digits);
             }
         }
-        if footer.contains("ID:") {}
     }
     let desc = e.description.as_deref().unwrap_or("");
     // `<@id>` / `<@!id>` nickname form.
