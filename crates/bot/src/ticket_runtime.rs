@@ -107,10 +107,6 @@ pub(crate) const MAX_TICKET_COMPONENT_IN_FLIGHT: usize = 16;
 /// window so a burst is O(1) lines.
 const COMPONENT_SATURATION_LOG_WINDOW_SECS: u64 = 60;
 
-// Ticket fairness rides the shared per-member budget: one member holds at
-// most PER_USER_IN_FLIGHT executions, strictly below the global cap, so a
-// single-member burst can never fill the runtime and another member at
-// available capacity still makes progress.
 const _: () = assert!(
     PER_USER_IN_FLIGHT < MAX_TICKET_COMPONENT_IN_FLIGHT,
     "per-member ticket budget must leave room for other members"
@@ -137,7 +133,6 @@ impl TicketSupervisor {
     pub async fn shutdown(self) {
         self.runtime.stop_tasks();
         self.shutdown.send_replace(true);
-        // Await by reference because Drop remains the cancellation fallback.
         let mut this = self;
         let _ = (&mut this.task).await;
         let mut tasks = {
@@ -216,20 +211,10 @@ where
     if tickets.is_empty() {
         return None;
     }
-    // Imported timestamps may have sub-ms precision that decoding discards.
-    // Sort by the same decoded key the cursor uses, not the database's full instant.
     tickets
         .sort_unstable_by(|a, b| (a.created_at, a.id.as_str()).cmp(&(b.created_at, b.id.as_str())));
     let after = cursor.lock().expect("ticket recovery cursor").clone();
     if let Some((created_at, id)) = after {
-        // Steady state is a skip, not a replay: behind-cursor Open rows are
-        // settled and never attempted again. Any other status is an in-flight
-        // workflow whose immutable created_at key can sit behind the cursor
-        // while the row is still unfinished — a Creating row turns actionable
-        // only after the 15-minute stale cutoff, an Open row can move to
-        // Closing/CleanupPending after a pass attempted it, and a failed or
-        // cancelled attempt leaves the row behind the cursor — so those rows
-        // are always re-attempted, keeping the cursor monotonic.
         let behind = tickets
             .iter()
             .position(|ticket| (ticket.created_at, ticket.id.as_str()) > (created_at, id.as_str()))
@@ -261,10 +246,6 @@ where
             tracing::warn!(dropped, "ticket recovery budget exhausted");
             break;
         }
-        // Advance before await: even whole-scope cancellation skips past
-        // this row next time. The durable row, not this cursor, remains truth.
-        // Never move backwards: a re-attempted behind-cursor row must not
-        // rewind past newer rows the cursor already passed.
         {
             let mut guard = cursor.lock().expect("ticket recovery cursor");
             let key = (ticket.created_at, ticket.id.clone());
@@ -274,10 +255,6 @@ where
         }
         let ticket_id = ticket.id.clone();
         let status = ticket.status.as_str();
-        // The timeout arm reports no attempted action: the future never
-        // finished selecting one. `None` likewise covers a transcript-probe
-        // failure before any action was selected. The timeout wraps the
-        // tuple future directly (`bounded` only wraps `Result` futures).
         let (result, attempted) = match tokio::time::timeout(
             remaining.min(RECOVERY_ITEM_TIMEOUT),
             action(ticket),
@@ -328,11 +305,9 @@ async fn maintenance_loop(
                 ready.borrow_and_update();
             }
             deadline = interval.tick() => {
-                // Do not replay ticks that elapsed during a slow action.
                 if completed_at.is_some_and(|end| deadline < end) { continue; }
             }
         }
-        // Work is inline, not detached, so shutdown/drop cancels its future.
         let result = tokio::select! {
             biased;
             _ = crate::server::shutdown_requested(shutdown.clone()) => return,
@@ -450,8 +425,6 @@ pub(crate) struct TicketRuntime {
     /// without conflating the guild revision with an effective publication.
     live_vars: TaskMutex<Option<HashMap<String, String>>>,
     bot_id: AtomicU64,
-    // Ready, buttons and recovery share this lane. Purge has its own lane so
-    // slow Discord I/O cannot postpone the privacy ceiling.
     lane: Mutex<()>,
     purge_lane: Mutex<()>,
     recovery_cursor: TaskMutex<Option<(i64, String)>>,
@@ -508,27 +481,13 @@ impl Failure {
     pub fn reply(&self) -> String {
         match self {
             Self::Store(StoreError::Domain(error)) => error.to_string(),
-            // Lane admission times out before any store reservation exists, so
-            // no unfinished work was left for recovery to retry. Stay a
-            // truthful retry-later refusal without claiming a recovery job.
-            // This is deliberately distinct from `Timeout`: the cumulative
-            // deadline wrapping the whole lane-held operation can expire after
-            // `reserve`/`begin_close` stored a state that recovery resumes.
             Self::LaneBusy => {
                 "Ticket action timed out waiting for another operation. Try again later.".into()
             }
-            // Claim/close in a channel with no tracked ticket ends before any
-            // operation: name the refusal specifically without promising
-            // recovery or exposing storage details.
             Self::NoTicket => "This channel is not a ticket.".into(),
-            // A lost claim race names the durable winner. The id is
-            // Discord-owned, never a user-controlled name, and the shared
-            // router suppresses the mention, so this cannot ping.
             Self::TicketClaimedBy(winner) => {
                 format!("This ticket is already claimed by <@{winner}>.")
             }
-            // Claiming a closing or otherwise non-open ticket is a lifecycle
-            // refusal, never an ownership conflict or a recovery promise.
             Self::TicketNotOpen => "This ticket is not open.".into(),
             _ => {
                 "Ticket action failed; recovery will retry unfinished work. Try again later.".into()
@@ -621,7 +580,6 @@ impl<'a> OpenRetryGuard<'a> {
         let preexisting = retries.contains_key(&ticket.id);
         if !preexisting {
             if retries.len() >= OPEN_RETRY_RETAINED_CAP {
-                // At capacity: the attempt proceeds once without eligibility.
                 return None;
             }
             retries.insert(
@@ -687,10 +645,6 @@ impl Drop for OpenRetryGuard<'_> {
         if self.settled {
             return;
         }
-        // The attempt was cancelled or timed out mid-flight: retain
-        // eligibility with the same backoff step an explicit failure would
-        // take. Never panic here: a poisoned set keeps the speculative entry
-        // that `enter` inserted, which is itself a valid deferral.
         if let Ok(mut retries) = self.runtime.open_retries.lock() {
             if let Some(entry) = retries.get_mut(&self.ticket_id) {
                 backoff_entry(entry);
@@ -714,13 +668,7 @@ impl TicketRuntime {
         config: TicketConfig,
         deployment: HashMap<String, String>,
     ) -> std::result::Result<Self, StoreError> {
-        // The layered refresh needs a complete boot fallback, including
-        // destinations already resolved in config but omitted from deployment.
-        // Preserve explicit deployment destinations and the effective boot
-        // cooldown so ops-only updates and deleted rows can rebuild config.
-        // Keep this normalization separate from later live snapshot layering.
         let deployment = boot_deployment(&config, deployment);
-        // Live settings are layered over these boot defaults at each refresh.
         Ok(Self {
             store: TicketStore::new(pool, config.guild_id.clone())?,
             executor,
@@ -865,10 +813,6 @@ impl TicketRuntime {
     }
 
     fn stop_tasks(&self) {
-        // Live path (async `shutdown`): fail loud on a poisoned scope. The
-        // lock acquisition panics before any mutation, so a poisoned live
-        // call fences nothing, aborts nothing and counts nothing. `Drop`
-        // must never call this; it calls `stop_tasks_from_drop` instead.
         let mut tasks = self.tasks.lock().expect("ticket task scope");
         self.stopping.store(true, Ordering::Release);
         tasks.abort_all();
@@ -1027,8 +971,6 @@ impl TicketRuntime {
     pub async fn execute(&self, interaction: &Interaction, action: TicketAction) -> Result<String> {
         self.authorize(interaction, action)
             .map_err(StoreError::Domain)?;
-        // Includes admission: an already-deferred interaction must not spend
-        // its token lifetime queued behind somebody else's history capture.
         bounded(BUTTON_TIMEOUT, self.execute_in_lane(interaction, action)).await
     }
 
@@ -1157,8 +1099,6 @@ impl TicketRuntime {
         {
             Ok(channel) => channel,
             Err(error) => {
-                // A single-attempt rejection proves no channel was created;
-                // timeout/transport/malformed successes keep the reservation.
                 if error.is_safe_pre_mutation() {
                     let prior = ticket.status.as_str();
                     if self.store.abandon_creating(&ticket.id).await? {
@@ -1182,7 +1122,6 @@ impl TicketRuntime {
                 return Err(error.into());
             }
         };
-        // If this write fails, leave creating: recovery finds the exact topic.
         self.store.record_channel(&ticket.id, &channel).await?;
         self.store.activate(&ticket.id, &channel).await?;
         if let Err(error) = self
@@ -1230,9 +1169,6 @@ impl TicketRuntime {
     /// Runs the full close workflow and returns the transcript truncation
     /// flag and capture timestamp for the member-visible reply.
     async fn close(&self, ticket: &Ticket) -> Result<(bool, i64)> {
-        // State first: a repeat Close on a non-Open ticket (or a ticket with
-        // no channel) must fail with the state error before any Discord I/O,
-        // preserving the pre-gate behavior (no GET, InvalidTransition copy).
         {
             let mut probe = ticket.clone();
             probe
@@ -1240,19 +1176,7 @@ impl TicketRuntime {
                 .map_err(StoreError::Domain)
                 .map_err(Failure::Store)?;
         }
-        // Resolve identity first so a cold-RESUMED bot id (0) propagates as
-        // InvalidEvidence (retry copy), not as a permission-loss refusal.
         self.bot_id()?;
-        // Gate before any mutation: a hand-edited channel missing the bot's
-        // explicit overwrite refuses with the ticket still Open and the
-        // opener's writes untouched, instead of wedging in Closing until
-        // recovery reopens. Discord silently returns [] without
-        // READ_MESSAGE_HISTORY, so require the bot's explicit ticket
-        // overwrite before treating [] as complete. The opener's overwrite is
-        // validated next to the gate for the same reason: set_writes reads it
-        // after begin_close, and recovery restores through the same lookup,
-        // so a missing opener overwrite would wedge in Closing with no
-        // self-heal.
         let channel = ticket
             .channel_id
             .as_deref()
@@ -1278,7 +1202,6 @@ impl TicketRuntime {
             .store
             .save_transcript(&ticket.id, started_at, now_millis_for_test(), snapshot)
             .await?;
-        // The store call above returns only after INSERT + cleanup state COMMIT.
         self.cleanup(&ticket.id, channel).await?;
         Ok((truncated, transcript.created_at))
     }
@@ -1323,7 +1246,7 @@ impl TicketRuntime {
             staff_role_id: &config.staff_role_id,
             bot_id: &self.bot_id()?,
             opener_id: &ticket.opener_id,
-            username: "", // Verification never constructs a channel name.
+            username: "",
             reservation_id: &ticket.id,
         }
         .verify_receipt(doc)?;
@@ -1355,7 +1278,6 @@ impl TicketRuntime {
             .queue_open_rollback(&ticket.id, now_millis_for_test())
             .await?;
         if present {
-            // Reuse the just-verified fetch: one listing + one fetch + one DELETE.
             self.executor.delete_ticket_channel(channel).await?;
         }
         self.store
@@ -1404,8 +1326,6 @@ impl TicketRuntime {
                 return Err(Failure::InvalidEvidence);
             }
             let count = page.len();
-            // Retain at most one page of IDs. Strictly decreasing cursors and
-            // IDs prove global uniqueness without a history-sized seen set.
             let mut page = page
                 .into_iter()
                 .map(|message| {
@@ -1428,11 +1348,6 @@ impl TicketRuntime {
                 break;
             }
             if pages >= MAX_HISTORY_PAGES {
-                // A full 10th page cannot prove the end (see
-                // exact_full_page_requires_a_final_empty_page): fetch one
-                // boundary probe past its floor. Empty proves exactly 1000
-                // (complete, no marker); anything else proves depth, so cap
-                // with the marker without storing the probe page.
                 let probe_before = floor.ok_or(Failure::InvalidEvidence)?.to_string();
                 let probe = self
                     .executor
@@ -1461,9 +1376,6 @@ impl TicketRuntime {
         match self.executor.fetch_ticket_channel(channel).await? {
             ChannelPresence::Present(doc) => {
                 self.validate_channel(&doc, channel, 0)?;
-                // Open rollback has no close token. Re-prove creation on every
-                // retry, but preserve captured-close cleanup (opener writes are
-                // frozen there, and retention may already have purged the body).
                 if ticket.closing_started_at.is_none() {
                     self.verify_creation_channel(&doc, &ticket, channel, &self.live_config())?;
                 }
@@ -1479,8 +1391,6 @@ impl TicketRuntime {
         let Ok(_guard) = self.lane.try_lock() else {
             return Ok(());
         };
-        // A cold RESUMED lookup can fail once without another gateway event.
-        // Periodic recovery retries only authenticated identity until it is known.
         if self.bot_id.load(Ordering::Acquire) == 0 {
             let bot_id = bounded(IDENTITY_TIMEOUT, async {
                 self.executor
@@ -1496,10 +1406,6 @@ impl TicketRuntime {
             self.store.recoverable().await.map_err(Failure::from)
         })
         .await;
-        // The retry phase shares this row envelope: captured here so it matches
-        // the deadline the forward batch computes internally. `recovery_batch`
-        // keeps its signature because cursor/budget seam tests call it
-        // directly; retries never extend row work past the existing budget.
         let rows_deadline = Instant::now() + RECOVERY_ROWS_BUDGET;
         let mut failed = match tickets {
             Ok(tickets) => {
@@ -1510,14 +1416,9 @@ impl TicketRuntime {
             }
             Err(error) => Some(error.class()),
         };
-        // Due Open retries run after the forward scan, so new rows keep their
-        // priority; the retry phase re-reads every row and sheds terminal or
-        // removed entries without Discord I/O.
         if let Some(class) = self.retry_open_rows(rows_deadline).await {
             failed = Some(class);
         }
-        // Rows consume at most 180s, leaving a separate bounded panel slot
-        // inside the 240s supervisor budget, even with a permanent slow prefix.
         if let Err(error) = bounded(PANEL_TIMEOUT, self.ensure_panel()).await {
             failed = Some(error.class());
         }
@@ -1554,9 +1455,6 @@ impl TicketRuntime {
                 tracing::warn!(dropped, "ticket open retry budget exhausted");
                 break;
             }
-            // The re-read is bounded by the row's item timeout: an unbounded
-            // pool wait here could otherwise push row work past the shared
-            // envelope and starve the panel slot.
             let fresh = tokio::time::timeout(
                 remaining.min(RECOVERY_ITEM_TIMEOUT),
                 self.store.get(&ticket_id),
@@ -1573,32 +1471,24 @@ impl TicketRuntime {
                     continue;
                 }
                 Ok(Err(error)) => {
-                    // A sick store defers without attempting: no Discord I/O.
                     let failure = Failure::from(error);
                     self.defer_open_retry_read(&ticket_id, &failure);
                     failed = Some(failure.class());
                     continue;
                 }
                 Err(_) => {
-                    // A stalled re-read defers like a sick store.
                     let failure = Failure::Timeout;
                     self.defer_open_retry_read(&ticket_id, &failure);
                     failed = Some(failure.class());
                     continue;
                 }
             };
-            // Size the attempt from a fresh reading: the re-read above already
-            // spent part of this row's share of the envelope.
             let remaining = rows_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 let dropped = total - index;
                 tracing::warn!(dropped, "ticket open retry budget exhausted");
                 break;
             }
-            // The timeout arm drops the attempt future, so the guard retains
-            // the entry and reports `interrupted`; only the pass outcome is
-            // recorded here. The guard reports explicit outcomes from inside
-            // the attempt.
             match tokio::time::timeout(
                 remaining.min(RECOVERY_ITEM_TIMEOUT),
                 self.recover_ticket_traced(&ticket),
@@ -1656,9 +1546,6 @@ impl TicketRuntime {
         );
     }
 
-    // Test-only shim over the traced recovery: the ticket acceptance suites
-    // drive recovery through the untraced API while production calls
-    // `recover_ticket_traced` directly.
     #[cfg(test)]
     async fn recover_ticket(&self, ticket: &Ticket) -> Result<()> {
         self.recover_ticket_traced(ticket).await.0
@@ -1669,9 +1556,6 @@ impl TicketRuntime {
     /// that failed. The token is `None` when selection itself failed (the
     /// transcript probe) or selected no action.
     async fn recover_ticket_traced(&self, ticket: &Ticket) -> (Result<()>, Option<&'static str>) {
-        // Entered before the probe: a probe failure, a later Discord
-        // failure, and a mid-flight cancellation or timeout all retain Open
-        // retry eligibility for a later eligible pass.
         let retry = OpenRetryGuard::enter(self, ticket);
         let saved = match self.store.transcript_exists(&ticket.id).await {
             Ok(saved) => saved,
@@ -1706,7 +1590,6 @@ impl TicketRuntime {
                     .await?;
                 let mut matches = Vec::new();
                 for doc in channels {
-                    // Validate the complete listing before inferring absence.
                     let id = doc["id"].as_str().ok_or(Failure::InvalidEvidence)?;
                     valid_id(id)?;
                     if doc["type"].as_u64().is_none() {
@@ -1808,8 +1691,6 @@ impl TicketRuntime {
                 return Ok(());
             }
         };
-        // Reattachment must not post controls into a reparented, retopiced or
-        // de-privated channel: prove the creation receipt before history/post.
         self.verify_creation_channel(&doc, ticket, channel, &config)?;
         if !self
             .executor
@@ -1833,9 +1714,6 @@ impl TicketRuntime {
             return Ok(());
         }
         if isolated > 0 {
-            // Uncertain evidence cannot prove absence: a malformed message
-            // may hide the controls, so refuse instead of posting a possible
-            // duplicate. A later eligible pass re-reads the full history.
             return Err(Failure::InvalidEvidence);
         }
         self.executor
@@ -1865,8 +1743,6 @@ impl TicketRuntime {
             .await?;
         let (panels, isolated) = panels_with_isolation(messages)?;
         if panel_needed(&self.bot_id()?, &panels) {
-            // A malformed row may hide an existing panel. Preserve found-first
-            // handling, but never treat uncertain history as proof of absence.
             if isolated > 0 {
                 return Err(Failure::InvalidEvidence);
             }

@@ -97,8 +97,6 @@ static ENTRANT_SALT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// Test-only, never a real credential.
 fn next_entrant_salt() -> u64 {
     use std::sync::atomic::Ordering;
-    // +1 keeps the salt nonzero; % 4095 keeps the low-bits assert green no
-    // matter how many tests share this process.
     ENTRANT_SALT_SEQ.fetch_add(1, Ordering::Relaxed) % 4095 + 1
 }
 
@@ -377,11 +375,6 @@ async fn giveaway_audits(pool: &PgPool) -> Vec<(String, Option<String>, String)>
     .expect("audit evidence")
 }
 
-// ---------------------------------------------------------------------------
-// Contract: permission row, router enforcement, registry, docs, manifest.
-// No database; these run in the default suite.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn giveaway_router_refuses_without_manage_guild_and_handles_with_it() {
     let router = InteractionRouter::new(all_gates_on());
@@ -430,10 +423,6 @@ fn giveaway_entry_button_routes_by_opaque_prefix() {
         "out-of-guild button presses stay silent"
     );
 }
-
-// ---------------------------------------------------------------------------
-// Dispatch: create, entry, cancel through the real runtime + MockRest.
-// ---------------------------------------------------------------------------
 
 fn create_with_prize(id: u64, token: &str, prize: &str) -> Interaction {
     let mut interaction = giveaway_create(id, token, Permissions::MANAGE_GUILD, Vec::new());
@@ -555,8 +544,6 @@ async fn giveaway_create_posts_button_message_and_audits() {
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn giveaway_create_without_manage_guild_posts_nothing() {
-    // Control: the router refuses before any handler runs, so this passes on
-    // the base commit too — and must keep passing once handlers exist.
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
 
@@ -709,8 +696,6 @@ async fn giveaway_entry_refuses_ineligible_members_without_effects() {
         "refused entries never touch the message"
     );
 
-    // Control inside the same giveaway: a fully eligible member enters, so a
-    // broken create cannot masquerade as three correct refusals.
     runtime
         .on_interaction(&giveaway_entry(
             71_011,
@@ -765,7 +750,6 @@ async fn giveaway_double_entry_collapses_to_one() {
         "the first entry refreshes the message"
     );
 
-    // Double-click: a second interaction for the same entrant.
     runtime
         .on_interaction(&giveaway_entry(
             71_014,
@@ -785,7 +769,6 @@ async fn giveaway_double_entry_collapses_to_one() {
         reply.text
     );
 
-    // Double-POST: Discord retries the first delivery byte-identically.
     runtime
         .on_interaction(&giveaway_entry(
             71_013,

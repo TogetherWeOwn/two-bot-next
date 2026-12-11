@@ -143,12 +143,9 @@ fn live_panels_resolve_store_first_with_boot_fallback() {
     assert_eq!(boot.len(), 1);
     assert_eq!(boot[0].id, "games");
     let guild = GUILD.to_string();
-    // No snapshot (poller parked or pre-first-poll) reads boot.
     assert_eq!(live_panels_with(&guild, &boot, None), boot);
     let (mut writer, live) = live_channel();
     assert_eq!(live_panels_with(&guild, &boot, Some(&live)), boot);
-    // Every publish moves the revision: the channel only republishes on
-    // moved marks, so a repeated revision would read back stale.
     let mut revision = 0;
     let mut publish = |rows: Vec<SettingRow>| {
         revision += 1;
@@ -160,16 +157,12 @@ fn live_panels_resolve_store_first_with_boot_fallback() {
         value,
         version: 1,
     };
-    // A stored catalogue wins over the boot one.
     publish(vec![row(&guild, live_catalogue())]);
     let resolved = live_panels_with(&guild, &boot, Some(&live));
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].id, "live-games");
-    // A stored empty array resolves to no panels (live disable).
     publish(vec![row(&guild, json!([]))]);
     assert!(live_panels_with(&guild, &boot, Some(&live)).is_empty());
-    // Unparsable rows fall back to boot: a bypassed write guard must not
-    // blank live pickers.
     for stored in [json!("not-json"), json!({"panels": []}), json!(7)] {
         publish(vec![row(&guild, stored.clone())]);
         assert_eq!(
@@ -178,10 +171,8 @@ fn live_panels_resolve_store_first_with_boot_fallback() {
             "{stored} must fall back to boot"
         );
     }
-    // Another guild's row never leaks across.
     publish(vec![row("other-guild", live_catalogue())]);
     assert_eq!(live_panels_with(&guild, &boot, Some(&live)), boot);
-    // Deleting the row hands the catalogue back to boot.
     publish(vec![]);
     assert_eq!(live_panels_with(&guild, &boot, Some(&live)), boot);
 }
@@ -203,8 +194,6 @@ async fn empty_or_denied_catalogue_never_registers_a_surface() {
 
 #[tokio::test]
 async fn invalid_catalogue_parks_service_at_boot() {
-    // A catalogue the strict parser refuses (21 reactions exceeds Discord's
-    // 20-reaction bound) must park `from_env` before any REST or store use.
     let key = "TWO_SELF_ROLE_PANELS";
     let prior = std::env::var(key).ok();
     let options = (0..21)

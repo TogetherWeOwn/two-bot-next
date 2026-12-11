@@ -80,8 +80,6 @@ fn last_reply(mock: &MockRest) -> String {
     reply["content"].as_str().unwrap().to_owned()
 }
 
-// RED at baseline: the member overwrite denies CONNECT on a visible lobby,
-// yet the picker replies with the lobby link and records a successful route.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_session_join_voice_member_connect_deny_withholds_link_and_route_fact() {
@@ -132,9 +130,6 @@ async fn onboarding_session_join_voice_member_connect_deny_withholds_link_and_ro
     }
 }
 
-// RED at baseline: with an @everyone Connect deny, a mixed submission routes
-// both rooms; only the text room may route, with the voice pick reported
-// unavailable, catalog order and deduplication preserved.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_session_join_voice_everyone_connect_deny_still_routes_text_pick() {
@@ -172,8 +167,6 @@ async fn onboarding_session_join_voice_everyone_connect_deny_still_routes_text_p
     }
 }
 
-// Control: a role Connect allow overrides the @everyone Connect deny, per
-// the existing overwrite precedence, and the route succeeds.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_session_join_voice_role_connect_allow_routes() {
@@ -204,7 +197,6 @@ async fn onboarding_session_join_voice_role_connect_allow_routes() {
     }
 }
 
-// Control: View denied withholds the lobby even when Connect is allowed.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_session_join_voice_view_deny_withholds_link_and_route_fact() {

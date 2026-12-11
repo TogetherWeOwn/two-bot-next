@@ -56,8 +56,6 @@ async fn seed(
     message: &str,
     paused: bool,
 ) {
-    // Seed facts rather than issuing create/pause: listing must work after a
-    // restart, including a definition whose delivery has no recorded message.
     sqlx::query(
         "INSERT INTO giveaways
          (guild_id, id, prize, channel_id, message_id, created_by, winners_count,
@@ -99,8 +97,6 @@ async fn snapshot(pool: &PgPool) -> Value {
 }
 
 async fn fence_writes(pool: &PgPool) {
-    // A sequence is nontransactional: an attempted write is evidence even if
-    // the handler rolls back, restores its old value, or swallows an SQL error.
     sqlx::raw_sql(sqlx::AssertSqlSafe(
         "CREATE SEQUENCE list_write_attempt;
          CREATE FUNCTION observe_list_write() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -205,7 +201,7 @@ fn replies(mock: &MockRest, interaction: &Interaction) -> Vec<String> {
         };
         let text = reply_text(body);
         if text.is_empty() {
-            continue; // a private defer carries no user-visible list text
+            continue;
         }
         assert_eq!(
             body["allowed_mentions"]["parse"],
@@ -266,8 +262,6 @@ async fn unavailable_control_never_masquerades_as_empty_or_leaks_storage_details
     .await;
     let before = snapshot(db.pool()).await;
     fence_writes(db.pool()).await;
-    // Remove only the read name inside this disposable database. Restore it
-    // before checking state; no app credentials or real database is consulted.
     sqlx::query("ALTER TABLE giveaways RENAME TO fixture_unavailable_giveaways")
         .execute(db.pool())
         .await
@@ -363,8 +357,6 @@ async fn authority_and_activation_controls_refuse_without_disclosure_or_effects(
         }
         runtime.on_interaction(&interaction).await;
         let text = if matches!(case, "absent-guild" | "foreign-guild") {
-            // Preserve the existing non-moderation Ignore fence: replying
-            // here would widen the configured-guild invocation contract.
             assert!(mock.requests().is_empty(), "{case}: Ignore stays silent");
             String::new()
         } else {

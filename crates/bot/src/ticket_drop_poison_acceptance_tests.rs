@@ -19,7 +19,6 @@ impl Drop for Cancelled {
 
 async fn supervisor_drop(poisoned: bool) {
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    // No READY is delivered: maintenance never queries this lazy test pool.
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://agent_test:@agent-testdb:5432/two_bot_test_local")
         .expect("lazy disposable test pool");
@@ -66,16 +65,12 @@ async fn supervisor_drop(poisoned: bool) {
         assert!(runtime.tasks.is_poisoned());
     }
 
-    // The poison counter series is process-global: hold the shared lock so
-    // this drop cannot land inside a counter test's delta window.
     let outcome = {
         let _serial = DROP_POISON_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         catch_unwind(AssertUnwindSafe(|| drop(supervisor)))
     };
     let stopping = runtime.stopping.load(Ordering::Acquire);
     let notified = *shutdown.borrow();
-    // Unfixed code panics before aborting anything. Clean up only after saving
-    // the observations; never strand pending tasks when the RED assertion fires.
     if outcome.is_err() {
         runtime
             .tasks

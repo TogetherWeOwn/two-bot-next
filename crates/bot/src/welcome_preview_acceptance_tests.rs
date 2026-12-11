@@ -69,13 +69,6 @@
 use super::*;
 use two_bot_discord::onboarding_messages::picker_components;
 
-// --- fixed fixture identity -------------------------------------------------
-// Documented synthetic newcomer. NOT a real member: no test resolves this
-// id over Discord, and the preview must not either. Roles: none (a
-// newcomer arrives roleless, so no game option preselects). Display name:
-// never resolved and never rendered — the only fixture slot the live
-// renderer substitutes is the member mention.
-
 /// Synthetic newcomer id the preview renders for. Stable across runs.
 const PREVIEW_FIXTURE_MEMBER_ID: u64 = 765_432_109_876_543_210;
 /// Fixture mention pill, the single `<@` the live welcome bodies carry.
@@ -443,8 +436,6 @@ fn assert_no_success_markers(content: &str) {
     }
 }
 
-// Live anchor delivery substitutes the configured destination after rendering
-// the occurrence. The fixture uses channel 14, not the built-in Sunday channel.
 fn configured_anchor_welcome_text() -> String {
     let deployment = vars("anchor", false);
     anchor_welcome_text(PREVIEW_FIXTURE_MEMBER_ID, now_secs(), SUNDAY_SQUAD).replace(
@@ -470,9 +461,6 @@ fn assert_no_welcome_body(content: &str, mode: &str) {
     );
 }
 
-// Missing preview-origin fencing must never turn a visual sample into a real
-// game-role grant or session-route event. Exercise the actual rendered menus,
-// not a new custom ID; broken config must not move this fence behind a lookup.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn preview_rendered_picker_clicks_are_read_only_before_config_lookup() {
@@ -504,7 +492,6 @@ async fn preview_rendered_picker_clicks_are_read_only_before_config_lookup() {
                 );
                 let click = click_rendered_picker(&body, mode);
                 if broken_config {
-                    // Seed a corrupt legacy row without the validated settings writer.
                     sqlx::query(
                         "INSERT INTO guild_settings (guild_id, key, value, updated_by) VALUES ($1, $2, $3, $4)",
                     )
@@ -516,8 +503,6 @@ async fn preview_rendered_picker_clicks_are_read_only_before_config_lookup() {
                     .await
                     .unwrap();
                 }
-                // A separate strict responder records only the click lifecycle.
-                // Any member read/role write on a sample click panics here.
                 let click_mock =
                     preview_discord(Arc::new(Mutex::new(PreviewDiscordState::default()))).await;
                 let click_runtime = super::runtime(&db.pool, &click_mock, &vars(mode, false));
@@ -547,17 +532,11 @@ async fn preview_rendered_picker_clicks_are_read_only_before_config_lookup() {
     }
 }
 
-// RED at baseline: no capture, no guidance. Broken stored config fails the
-// render closed: hostile values never echo raw, the welcome never renders,
-// and the guidance carries retry words. Three breaks, one shared shape.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn preview_broken_stored_config_fails_privately_with_retry_guidance() {
-    // Hostile landing ids in legacy mode: mention pills, a mass mention and
-    // a link smuggled through stored config.
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
-        // Seed a corrupt legacy row without the validated settings writer.
         sqlx::query(
             "INSERT INTO guild_settings (guild_id, key, value, updated_by) VALUES ($1, $2, $3, $4)",
         )
@@ -601,7 +580,6 @@ async fn preview_broken_stored_config_fails_privately_with_retry_guidance() {
         std::panic::resume_unwind(error);
     }
 
-    // Emptied anchor channel in anchor mode: the mode requires it.
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
         SettingsStore::new(&db.pool)
@@ -635,10 +613,8 @@ async fn preview_broken_stored_config_fails_privately_with_retry_guidance() {
         std::panic::resume_unwind(error);
     }
 
-    // Non-snowflake session pick in session mode.
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
-        // Seed a corrupt legacy row without the validated settings writer.
         sqlx::query(
             "INSERT INTO guild_settings (guild_id, key, value, updated_by) VALUES ($1, $2, $3, $4)",
         )
@@ -676,10 +652,6 @@ async fn preview_broken_stored_config_fails_privately_with_retry_guidance() {
     }
 }
 
-// RED at baseline: the slash is not captured, so nothing refuses. Capture
-// admits the invocation (guild + human member present) and the handler
-// refuses privately with the exact shared Manage Server sentence — zero
-// permission bits and missing resolved permissions alike. Zero writes.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn preview_non_admin_refused_privately_with_zero_writes() {
@@ -713,8 +685,6 @@ async fn preview_non_admin_refused_privately_with_zero_writes() {
     }
 }
 
-// Control: the capture fence stays first — foreign guilds, bots and
-// memberless payloads are silent no-ops, today and after the build.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn preview_wrong_guild_bot_and_memberless_stay_silent() {

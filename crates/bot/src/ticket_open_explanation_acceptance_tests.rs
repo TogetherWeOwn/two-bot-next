@@ -289,16 +289,12 @@ fn assert_mentions_suppressed(body: &Value) {
     assert_ne!(body["allowed_mentions"]["replied_user"], json!(true));
 }
 
-// Reserve decisions are unchanged: cooldown boundary is exact and an active
-// ticket keeps precedence over cooldown. CONTROL via store decisions only
-// (no inner-shape pin, so the enriched projection stays compatible).
 #[tokio::test]
 async fn cooldown_boundary_and_active_precedence_are_preserved() {
     let Some(db) = database().await else { return };
     let mock = refusal_mock().await;
     let tickets = runtime(db.pool().clone(), &mock);
 
-    // Exact boundary: just-before refuses, exactly-at and after reserve.
     assert!(matches!(
         tickets
             .store
@@ -307,7 +303,6 @@ async fn cooldown_boundary_and_active_precedence_are_preserved() {
             .unwrap(),
         OpenResult::Created(_)
     ));
-    // Close it so only the cooldown (last_created_at = 0) remains.
     tickets.store.record_channel("bd-1", "630").await.unwrap();
     tickets.store.activate("bd-1", "630").await.unwrap();
     let closing = tickets.store.begin_close("bd-1", 1).await.unwrap();
@@ -339,9 +334,6 @@ async fn cooldown_boundary_and_active_precedence_are_preserved() {
         OpenResult::Created(_)
     ));
 
-    // Active precedence: with an active ticket, reserve refuses even where a
-    // bare cooldown would also refuse; the refusal is the active-ticket one.
-    // Opener 511 holds an active Creating reservation from t=0.
     assert!(matches!(
         tickets
             .store
@@ -359,19 +351,12 @@ async fn cooldown_boundary_and_active_precedence_are_preserved() {
         matches!(active_refusal, OpenResult::Refused(_)),
         "active ticket refuses"
     );
-    // Same timestamps without an active ticket would be a cooldown refusal;
-    // both refuse, but the runtime renders them differently (state vs time).
-    // That rendering split is pinned by the state and cooldown tests above.
-    // Rows: bd-1 (closed), bd-3 (active at boundary), ap-1 (active).
     assert_eq!(ticket_count(db.pool()).await, 3);
     assert!(mock.requests().is_empty(), "store-only, no Discord");
     db.close().await.unwrap();
     mock.shutdown().await;
 }
 
-// Per-(guild, opener) isolation: the same opener in another guild and another
-// member in the same guild are unaffected, and neither learns the other's
-// channel. CONTROL.
 #[tokio::test]
 async fn same_opener_in_other_guild_and_other_member_are_isolated() {
     let Some(db) = database().await else { return };
@@ -379,7 +364,6 @@ async fn same_opener_in_other_guild_and_other_member_are_isolated() {
     let tickets = runtime(db.pool().clone(), &mock);
     setup_open(&tickets, "iso-mine", "500", "640").await;
 
-    // Same opener, other guild: a fresh reserve, not a refusal.
     let other_guild = TicketStore::new(db.pool().clone(), "101".into()).unwrap();
     let cross = other_guild.reserve("iso-cross", "500", 0, 0).await.unwrap();
     assert!(
@@ -387,7 +371,6 @@ async fn same_opener_in_other_guild_and_other_member_are_isolated() {
         "guild isolation: same opener may open elsewhere"
     );
 
-    // Other member, same guild: also a fresh reserve.
     let peer = tickets
         .store
         .reserve("iso-peer", "501", 0, 0)
@@ -398,7 +381,6 @@ async fn same_opener_in_other_guild_and_other_member_are_isolated() {
         "opener isolation: another member may open"
     );
 
-    // Neither new ticket discloses the existing channel.
     let stored: Vec<(String, Option<String>)> =
         sqlx::query_as("SELECT id, channel_id FROM tickets WHERE id IN ('iso-cross', 'iso-peer')")
             .fetch_all(db.pool())
@@ -416,9 +398,6 @@ async fn same_opener_in_other_guild_and_other_member_are_isolated() {
     mock.shutdown().await;
 }
 
-// Concurrent double Open keeps a single reservation: one Created, one
-// Refused, one row. CONTROL: the per-(guild, opener) lock still serializes
-// inside the reservation transaction (no extra preflight decides eligibility).
 #[tokio::test]
 async fn concurrent_double_open_keeps_single_row() {
     let Some(db) = database().await else { return };
@@ -445,14 +424,10 @@ async fn concurrent_double_open_keeps_single_row() {
     mock.shutdown().await;
 }
 
-// Invalid stored timestamps and sick stores stay honest: a generic failure,
-// never cooldown copy or a fabricated timestamp. CONTROL.
 #[tokio::test]
 async fn invalid_timestamp_and_store_failure_stay_honest() {
     let Some(db) = database().await else { return };
 
-    // Invalid created_at breaks the reservation's timestamptz ordering, so the
-    // store errors and the runtime must not call it a cooldown.
     sqlx::query(
         "INSERT INTO tickets (id, guild_id, opener_id, status, created_at) VALUES ('bad-ts', '100', '500', 'closed', 'not-a-timestamp')",
     )
@@ -486,7 +461,6 @@ async fn invalid_timestamp_and_store_failure_stay_honest() {
     );
     assert_eq!(bad_requests.len(), 1, "category fetch precedes the failure");
 
-    // Sick store (tables dropped): same honest generic failure, no cooldown.
     sqlx::query("DROP TABLE ticket_transcripts")
         .execute(db.pool())
         .await
@@ -500,7 +474,6 @@ async fn invalid_timestamp_and_store_failure_stay_honest() {
     let sick_result = sick.execute(&open_button("501"), TicketAction::Open).await;
     let sick_reply = member_reply(sick_result);
     let sick_requests = mock.requests();
-    // The disposable database is dropped by close even without its tables.
     db.close().await.unwrap();
     mock.shutdown().await;
 
@@ -516,11 +489,6 @@ async fn invalid_timestamp_and_store_failure_stay_honest() {
     assert_eq!(sick_requests.len(), 1);
 }
 
-// Actual button path: a hostile display name pressing Open on a Closing
-// ticket gets a private state-aware refusal with suppressed mentions and no
-// Discord work beyond defer + category + edit. RED on the copy (baseline says
-// "already have a ticket"), CONTROL on the ephemeral/suppression/no-work
-// shape.
 #[tokio::test]
 async fn router_refusal_is_private_suppressed_and_state_aware_with_hostile_name() {
     let Some(db) = database().await else { return };
@@ -582,9 +550,6 @@ async fn router_refusal_is_private_suppressed_and_state_aware_with_hostile_name(
     );
 }
 
-// Cooldown never discloses transcript bodies or another member's channel.
-// CONTROL: the bare baseline reply already avoids both; the enriched reply
-// must keep that property.
 #[tokio::test]
 async fn cooldown_does_not_disclose_transcript_or_other_member_channel() {
     assert_cooldown_disclosure_collision(4_102_445_360_000, 4_102_445_660).await;
@@ -595,9 +560,7 @@ async fn assert_cooldown_disclosure_collision(created: i64, expected_seconds: u6
     const SENTINEL: &str = "SENTINEL_PRIVATE_SUPPORT_DETAIL_MUST_NOT_LEAK";
     let mock = refusal_mock().await;
     let tickets = runtime(db.pool().clone(), &mock);
-    // Other member's usable ticket.
     setup_open(&tickets, "leak-other", "501", "660").await;
-    // My closed ticket with a transcript body carrying the sentinel.
     assert!(matches!(
         tickets
             .store
@@ -685,8 +648,6 @@ async fn assert_cooldown_disclosure_collision(created: i64, expected_seconds: u6
     }
 }
 
-// Wrong-guild Open still refuses before any storage or Discord work.
-// CONTROL.
 #[tokio::test]
 async fn wrong_guild_still_refuses_before_storage_or_discord() {
     let Some(db) = database().await else { return };

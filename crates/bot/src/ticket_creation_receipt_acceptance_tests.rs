@@ -196,8 +196,6 @@ fn safe_uncertain_reply(reply: &str) -> bool {
 }
 
 async fn trace_activation(pool: &PgPool) {
-    // Persist observations in the owned fixture so an activate-then-revert cannot
-    // hide a transiently committed open state from the final row assertion.
     sqlx::raw_sql(
         "CREATE TABLE receipt_status_events (status text NOT NULL);
          CREATE FUNCTION trace_receipt_status() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -250,7 +248,6 @@ async fn invalid_flow(evidence: Evidence) -> Vec<String> {
             "{evidence:?}: create not tied to durable reservation"
         ));
     }
-    // Repeated member action must reuse the uncertainty, not create under a new reservation.
     let _ = tickets
         .execute(&another_open_button(), TicketAction::Open)
         .await;
@@ -377,8 +374,6 @@ async fn recover(evidence: Evidence, recorded: bool) -> Vec<String> {
     };
     let mock = MockRest::with_responder(move |request| {
         match (request.method.as_str(), request.path.as_str()) {
-            // Listing identifies a candidate, not authority to delete it. Fetch evidence
-            // must still match the reservation and expected private-channel contract.
             ("GET", "/api/v10/guilds/100/channels") => ScriptedResponse::json(
                 200,
                 json!([receipt("two-ticket:recovery-reservation", Evidence::Valid)]),

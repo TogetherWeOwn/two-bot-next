@@ -147,8 +147,6 @@ fn private_channel(topic: &str) -> Value {
     body
 }
 
-// Only these successful lifecycle scripts use a request-bound topic. Identity and
-// private overwrites remain independent fixture literals, not request echoes.
 async fn creation_receipt_mock(
     script: Vec<ScriptedResponse>,
     default: ScriptedResponse,
@@ -454,7 +452,6 @@ async fn legacy_saved_close_and_member_erasure_preserve_guild_fences() {
         )
         .await
         .unwrap();
-    // Emulate a legacy crash between INSERT and the separate cleanup transition.
     sqlx::query("UPDATE tickets SET status='closing', closed_at=NULL WHERE id='legacy'")
         .execute(&db.pool)
         .await
@@ -562,7 +559,6 @@ async fn missing_open_retirement_rechecks_guild_channel_state_and_saved_capture(
         .retire_missing_open("fenced", "600", 5)
         .await
         .is_err());
-    // A legacy inconsistent open row must not erase or reinterpret saved evidence.
     sqlx::query("UPDATE tickets SET status='open', closing_started_at=NULL, closed_at=NULL WHERE id='fenced'")
         .execute(&db.pool).await.unwrap();
     assert!(runtime

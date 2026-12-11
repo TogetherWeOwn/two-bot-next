@@ -43,8 +43,6 @@ async fn closed_runtime(
     (runtime, mock)
 }
 
-// Accept either an immediate private response or the existing private defer/edit
-// lifecycle. Extra REST calls (including channel reads/writes) are forbidden.
 fn private_payload(mock: &MockRest) -> serde_json::Value {
     let requests = mock.requests();
     assert!(!requests.is_empty(), "interaction must receive an answer");
@@ -132,7 +130,6 @@ async fn answer(input: &Interaction) -> String {
     text
 }
 
-// Catches falling through preview:true to save or requiring saved-state reads.
 #[tokio::test]
 async fn valid_preview_works_with_unavailable_store_and_preserves_proposed_fields() {
     for (body, debounce, expected) in [
@@ -153,8 +150,6 @@ async fn valid_preview_works_with_unavailable_store_and_preserves_proposed_field
     }
 }
 
-// Catches preview using a weaker validator, auditing invalid proposals, or
-// truncating invalid input into apparently valid input before validation.
 #[tokio::test]
 async fn invalid_preview_uses_save_validation_before_persistence() {
     let cases = vec![
@@ -179,8 +174,6 @@ async fn invalid_preview_uses_save_validation_before_persistence() {
     }
 }
 
-// Catches dropping proposed mentions or leaving them active; short input cannot
-// accidentally satisfy the mention-safety oracle merely by being truncated.
 #[tokio::test]
 async fn short_preview_neutralizes_mentions_without_dropping_proposed_content() {
     let text = answer(&proposed(
@@ -203,7 +196,6 @@ async fn short_preview_neutralizes_mentions_without_dropping_proposed_content() 
     assert!(!text.to_lowercase().contains("truncat"));
 }
 
-// Catches a new preview path bypassing the existing guild/staff/feature gates.
 #[tokio::test]
 async fn preview_obeys_existing_authority_and_activation_fences() {
     for case in 0..5 {
@@ -234,7 +226,6 @@ async fn preview_obeys_existing_authority_and_activation_fences() {
     }
 }
 
-// Always tear down the owned test database, including assertion-failure RED.
 async fn fixture(
     run: impl for<'a> FnOnce(&'a TestDatabase) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
 ) {
@@ -281,8 +272,6 @@ async fn snapshot(pool: &PgPool) -> serde_json::Value {
         .fetch_one(pool).await.expect("whole rows including claim/fence/timestamps/audits/jobs")
 }
 
-// Observe acquisition at the real SQL boundary. The warmed single-connection
-// pool avoids network timing; both reads and rolled-back writes trip the spy.
 async fn observed_runtime(
     db: &TestDatabase,
 ) -> (Arc<CommandRuntime>, MockRest, PgPool, Arc<AtomicU64>) {
@@ -312,8 +301,6 @@ async fn observed_runtime(
     (runtime, mock, pool, calls)
 }
 
-// Catches resetting delivery uncertainty merely by previewing, including after
-// restart/lease expiry. The explicit false save remains the supported reset.
 #[tokio::test]
 async fn preview_preserves_uncertainty_then_false_save_revalidates_and_recovers() {
     fixture(|db| Box::pin(async move {

@@ -63,12 +63,10 @@ fn ticket_destinations_resolve_and_conflicts_refuse() {
     assert_eq!(config.staff_role_id, "300");
     assert_eq!(config.cooldown_seconds, COOLDOWN_SECONDS);
 
-    // The staff role must not be the guild id.
     let mut staff_is_guild = vars.clone();
     staff_is_guild.insert("DISCORD_TICKET_STAFF_ROLE_ID".to_owned(), "100".to_owned());
     assert!(TicketConfig::from_vars(&staff_is_guild, 100, COOLDOWN_SECONDS).is_none());
 
-    // Category and panel must differ.
     let mut panel_is_category = vars.clone();
     panel_is_category.insert(
         "DISCORD_TICKET_PANEL_CHANNEL_ID".to_owned(),
@@ -76,7 +74,6 @@ fn ticket_destinations_resolve_and_conflicts_refuse() {
     );
     assert!(TicketConfig::from_vars(&panel_is_category, 100, COOLDOWN_SECONDS).is_none());
 
-    // Malformed and missing ids refuse without a config.
     for bad in ["0", "abc", " 200", "0200"] {
         let mut malformed = vars.clone();
         malformed.insert("DISCORD_TICKET_CATEGORY_ID".to_owned(), bad.to_owned());
@@ -107,8 +104,6 @@ async fn stored_destination_rows_move_the_live_ticket_config_without_restart() {
     .unwrap();
 
     let (mut writer, live) = live_channel();
-    // A stored category row wins over the boot deployment value on the next
-    // refresh; panel, staff and cooldown have no rows so are untouched.
     writer.publish(&SettingsSnapshot {
         revision: 1,
         rows: vec![SettingRow {
@@ -125,7 +120,6 @@ async fn stored_destination_rows_move_the_live_ticket_config_without_restart() {
     assert_eq!(moved.staff_role_id, "300");
     assert_eq!(moved.cooldown_seconds, COOLDOWN_SECONDS);
 
-    // A malformed stored row keeps the last good config.
     writer.publish(&SettingsSnapshot {
         revision: 2,
         rows: vec![SettingRow {
@@ -138,7 +132,6 @@ async fn stored_destination_rows_move_the_live_ticket_config_without_restart() {
     runtime.refresh_config_with(Some(&live));
     assert_eq!(runtime.config_for_test(), moved);
 
-    // Deleting the row hands the key back to the boot deployment value.
     writer.publish(&SettingsSnapshot {
         revision: 3,
         rows: vec![],

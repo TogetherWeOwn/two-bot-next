@@ -41,7 +41,6 @@ fn all_valid_batch_preserves_order_authors_and_custom_ids() {
             panel("600", &[TICKET_CLAIM_ID, TICKET_CLOSE_ID]),
         ]
     );
-    // The bot's own live panel is recognised: no duplicate panel is posted.
     assert!(!panel_needed("400", &got));
 }
 
@@ -61,14 +60,11 @@ fn one_malformed_middle_message_is_skipped_and_valid_rows_still_panel() {
             panel("400", &[TICKET_OPEN_ID]),
         ]
     );
-    // Panel repair is not stalled and no duplicate panel is posted.
     assert!(!panel_needed("400", &got));
 }
 
 #[test]
 fn a_message_with_one_malformed_row_is_skipped_wholesale_not_partially_kept() {
-    // The first row parses, the second does not: isolation is per message,
-    // so the partially parsed message must not leak its first row's ids.
     let got = panels(vec![
         json!({
             "author": {"id": "400"},
@@ -82,15 +78,11 @@ fn a_message_with_one_malformed_row_is_skipped_wholesale_not_partially_kept() {
     .ok()
     .expect("partially malformed message is isolated, batch stays Ok");
     assert_eq!(got, vec![panel("600", &[TICKET_CLAIM_ID])]);
-    // The dropped bot message does not count as a live panel: repair reposts.
     assert!(panel_needed("400", &got));
 }
 
 #[test]
 fn buttons_without_a_string_custom_id_are_ignored_not_fatal() {
-    // Link buttons carry a url instead of a custom_id, and foreign
-    // components are common in real channels: they contribute no id and
-    // must neither fail the batch nor discard the rest of the message.
     let got = panels(vec![json!({
         "author": {"id": "400"},
         "components": [{
@@ -129,7 +121,6 @@ fn member_overwrite_strictness_is_unchanged() {
         ],
     });
     assert_eq!(member_overwrite(&doc, "500").ok(), Some((1024, 8)));
-    // A role row (type 0) is not a member overwrite, and a stranger has none.
     assert!(member_overwrite(&doc, "300").is_err());
     assert!(member_overwrite(&doc, "999").is_err());
     for bad_doc in [

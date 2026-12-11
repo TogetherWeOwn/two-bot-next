@@ -128,8 +128,6 @@ async fn committed_claim_posts_named_marker_after_commit_and_replay_posts_nothin
     let worker = Arc::clone(&tickets);
     let event = interaction.clone();
     let mut task = tokio::spawn(async move { worker.execute(&event, TicketAction::Claim).await });
-    // If the post is missing, the baseline completes instead of reaching the
-    // gate. Never manufacture a timeout and call it behavioral RED.
     let (reached_post, first_result) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             _ = gate.wait_for_request() => (true, None),
@@ -325,8 +323,6 @@ fn assert_retention_without_retrieval_promise(reply: &str, retention: i64) {
         lower.contains("up to") || lower.contains("at most"),
         "not a guaranteed minimum: {reply}"
     );
-    // No transcript read API is being built by this slice. A documented
-    // retrieval decision can be reviewed separately; do not invent a link.
     for promise in [
         "download",
         "retrieve",

@@ -205,16 +205,10 @@ async fn ticket_component_preserves_authorization_and_routing() {
     let runtime = runtime_with_tickets(&mock);
     let _guard = runtime.dispatch_guard();
 
-    // Unauthorized claim: staff-only text, immediate type-4, no defer, no
-    // edit, no other effect. Green before and after the bound lands.
     runtime.on_interaction(&claim_by(501, 1, vec![], 0)).await;
-    // Foreign guild stays silent through the router fence.
     let mut foreign = open_for(502, 2);
     foreign.guild_id = Some(twilight_model::id::Id::new(999));
     runtime.on_interaction(&foreign).await;
-    // Single valid open defers ephemerally exactly once. The lazy pool fails
-    // the later store step, so the completion edit carries the existing error
-    // text; the defer shape is what this control pins.
     runtime.on_interaction(&open_for(500, 3)).await;
 
     settle_requests(&mock).await;

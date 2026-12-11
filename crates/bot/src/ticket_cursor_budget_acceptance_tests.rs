@@ -48,7 +48,6 @@ fn skip_budget_log_capture() -> &'static crate::tracing_capture::Capture {
 
 #[tokio::test(start_paused = true)]
 async fn mid_batch_cursor_resumes_past_the_cursor_without_over_skip() {
-    // Cursor sits mid-batch: rows 1..=4 are behind, 5..=11 resume in order.
     let log_start = skip_budget_log_capture().text().len();
     let cursor = TaskMutex::new(Some((4, "4".to_string())));
     let attempted = TaskMutex::new(Vec::new());
