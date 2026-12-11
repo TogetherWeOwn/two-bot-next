@@ -296,6 +296,8 @@ def reconcile_uncertain_post(transport, channel_id, application_id, anchor_id):
     anchor = int(anchor_id) if anchor_id is not None else None
     for _ in range(RECONCILE_MAX_PAGES):
         path = f"/channels/{channel_id}/messages?limit={RECONCILE_PAGE_SIZE}"
+        # Discord treats `before`/`after`/`around` as mutually exclusive, so the
+        # anchor is a stop condition on the walk, never a second cursor.
         if before is not None:
             path += f"&before={before}"
         messages = call_json(transport, "GET", path)

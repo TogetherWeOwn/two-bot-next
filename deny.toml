@@ -1,3 +1,5 @@
+# Run `cargo deny --workspace --all-features check all`; without `--workspace`
+# cargo-deny's graph is only the root package.
 [graph]
 targets = [{ triple = "x86_64-unknown-linux-gnu" }]
 

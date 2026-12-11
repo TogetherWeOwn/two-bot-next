@@ -609,6 +609,7 @@ class WebSocket:
                 n = struct.unpack(">Q", self._exact(8))[0]
             if n > MAX_BODY_BYTES:
                 raise BodyTooLarge("gateway frame answered over the byte cap")
+            # Control frames carry at most 125 payload bytes (RFC 6455 section 5.5).
             if op & 0x8 and n > 125:
                 raise GatewayShapeError("gateway frame was malformed")
             if op in (0x1, 0x0) and total + n > MAX_BODY_BYTES:

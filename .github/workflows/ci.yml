@@ -289,6 +289,9 @@ jobs:
           for i in $(seq 1 30); do pg_isready -q -h 127.0.0.1 -U agent_test -d agent_test && exit 0; sleep 1; done
           exit 1
 
+      # Service containers start before any step runs and steps see only the job
+      # container, so host-side reclaims (docker prune, toolchain removal) are not
+      # possible from here.
       - name: Guard runner disk headroom
         shell: bash
         run: |

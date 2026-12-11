@@ -28,6 +28,7 @@ _POLICY_ABSENT = (errno.ENOENT,)
 
 def bounded_pool_present():
     try:
+        # stat(), not Path.is_file(): is_file() swallows ELOOP and ENOTDIR into False.
         mode = BOUNDED_POOL_POLICY.stat().st_mode
     except OSError as exc:
         if exc.errno in _POLICY_ABSENT:

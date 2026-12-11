@@ -79,6 +79,8 @@ jobs:
           set -euo pipefail
           python3 scripts/synthetic_alert.py --env staging --evidence "synthetic-staging-$RUN_ID.json" --decide-only
       - name: File or close the incident issue on transition
+        # Without a status function GitHub adds an implicit success() &&, which would
+        # skip the post after a failed probe, exactly when an alert is due.
         if: ${{ !cancelled() && steps.decide.outputs.event != '' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

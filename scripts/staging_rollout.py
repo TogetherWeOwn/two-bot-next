@@ -235,6 +235,8 @@ def command_line(row):
 
 
 def wrangler_sessions(records):
+    # Wrangler appends one session record per invocation, and wrangler-action
+    # probes `wrangler --version` before it deploys.
     sessions = [row for row in records if row.get("type") == "wrangler-session"]
     require(all(row.get("version") == 1 and row.get("wrangler_version") == WRANGLER
                 for row in sessions), "wrong_wrangler_receipt")
@@ -344,6 +346,8 @@ def validate_baseline(baseline):
     started = baseline.get("started")
     require(isinstance(started, (int, float)) and not isinstance(started, bool),
             "invalid_baseline_receipt")
+    # Only floats take the finiteness check: math.isfinite() raises OverflowError
+    # on ints beyond the float range instead of returning False.
     require(started > 0 and (isinstance(started, int) or math.isfinite(started)),
             "invalid_baseline_receipt")
     for member in ("application_id", "namespace_id"):

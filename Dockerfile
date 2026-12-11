@@ -86,4 +86,5 @@ ENV LISTEN_ADDR=0.0.0.0:8080 LOG_FORMAT=json
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/home/nonroot/two-bot", "--healthcheck"]
 
+# PID 1 receives the Container SIGTERM via the exec form.
 ENTRYPOINT ["/home/nonroot/two-bot"]

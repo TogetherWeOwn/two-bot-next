@@ -117,6 +117,7 @@ Fetch = Callable[[str, str], Reply]
 
 def make_fetch(origin: str, timeout: float = 20.0) -> Fetch:
     parts = urllib.parse.urlsplit(origin)
+    # http.client never follows redirects.
     connection = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
 
     def fetch(method: str, path: str) -> Reply:
