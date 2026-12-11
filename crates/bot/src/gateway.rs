@@ -152,10 +152,6 @@ impl GatewayState {
 /// Returns `None` when the shard has no active session (invalidated and not
 /// yet reconnected). S5 stores `Session::id` + `Session::sequence` in
 /// Postgres and offers them back via `ConfigBuilder::session` at boot.
-///
-/// Only called by the S5 persistence task (and its test); allow dead code
-/// until that slice wires it up.
-#[allow(dead_code)]
 #[must_use]
 pub fn session_snapshot(shard: &Shard) -> Option<Session> {
     shard.session().cloned()

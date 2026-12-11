@@ -866,20 +866,6 @@ impl ContainmentRuntime {
     pub fn shutdown(&self) {
         self.shutdown.latch();
     }
-
-    /// Dequeued entries handled to completion, caught panics included.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn finished(&self) -> u64 {
-        self.shutdown.finished()
-    }
-
-    /// Queued entries dropped without starting after a latched shutdown.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn dropped_shutdown(&self) -> u64 {
-        self.shutdown.dropped()
-    }
 }
 
 impl AuditEntryObserver for ContainmentRuntime {

@@ -78,8 +78,6 @@ static HANDLE: OnceLock<AuditHandle> = OnceLock::new();
 
 /// The process's audit runtime once registration built one; `None` while
 /// audit is unconfigured or the gateway prerequisites are missing.
-// First callers: the gateway recording slice and TOG-10346 (moderation).
-#[allow(dead_code)]
 pub(crate) fn handle() -> Option<AuditHandle> {
     HANDLE.get().cloned()
 }
@@ -482,8 +480,6 @@ impl<M: AuditMirror + Clone> AuditRuntime<M> {
 
     /// Durably record one event (route + insert) for the next sweep to
     /// deliver. A failed write is `database`; nothing is sent either way.
-    // First callers: the gateway recording slice and TOG-10346 (moderation).
-    #[allow(dead_code)]
     pub(crate) async fn record(&self, event: &AuditEvent) -> Result<RecordOutcome, ErrorClass> {
         self.wired()
             .await?
