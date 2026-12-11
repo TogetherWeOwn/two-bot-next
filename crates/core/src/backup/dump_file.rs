@@ -1718,6 +1718,76 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn live_writer_refuses_an_oversized_row_before_it_reaches_the_archive() {
+        let dir = publication_dir("line-cap");
+        let path = dir.join("two-funnel-big.ndjson.gz");
+        let mut objs = good_dump();
+        let line = serde_json::to_string(&objs[0]).unwrap().len() as u64 + 64;
+        objs[1]["data"]["guild_id"] = serde_json::json!("x".repeat(line as usize));
+        let limits = InspectLimits {
+            line,
+            ..INSPECT_LIMITS
+        };
+        let mut writer = DumpWriter::with_limits(&path, limits).unwrap();
+        writer.write_line(&objs[0]).unwrap();
+        let err = writer.write_line(&objs[1]).unwrap_err();
+        assert!(err.to_string().contains("decoded line exceeds"), "{err}");
+        drop(writer);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tiny_json_nodes_cannot_evade_the_retained_cap() {
+        let nulls = Value::Array(vec![Value::Null; 10_000]);
+        assert!(serde_json::to_string(&nulls).unwrap().len() < 64 * 1024);
+        let mut retained = 0;
+        let err = retain_within_cap(&mut retained, &nulls, 64 * 1024).unwrap_err();
+        assert!(err.to_string().contains("retained data exceeds"), "{err}");
+    }
+
+    #[test]
+    fn restore_keeps_fences_and_ledgers_and_never_replays_runtime_cursors() {
+        let must_survive_restore = [
+            "privacy_opt_outs",
+            "assistant_monthly_builds",
+            "scheduled_events_claim",
+            "scheduled_events_tombstone",
+            "event_voice_channels",
+            "admin_api_tokens",
+            "retention_guild_purge_queue",
+            "retention_deletion_requests",
+        ];
+        let required = required_manifest_tables(Some(u64::from(DUMP_VERSION)));
+        for table in must_survive_restore {
+            assert!(DUMP_TABLES.contains(&table), "{table} must be archived");
+            assert!(required.contains(&table), "{table} must be required");
+        }
+        let never_replayed = [
+            "music_favorites",
+            "music_play_history",
+            "music_playlist_items",
+            "xp_cooldowns",
+            "discord_send_admission",
+            "gateway_onboarding_jobs",
+            "rollback_journal",
+            "rollback_watermarks",
+            "backfill_cursors",
+            "member_catchup_cursors",
+            "_sqlx_migrations",
+            "schema_migrations",
+        ];
+        for table in never_replayed {
+            assert!(EXCLUDED_TABLES.contains(&table), "{table} must be excluded");
+            assert!(
+                !DUMP_TABLES.contains(&table),
+                "{table} must not be archived"
+            );
+        }
+    }
+
+    #[test]
     fn accepts_a_well_formed_dump() {
         let contents = inspect_bytes(&gzip_lines(&good_dump())).expect("good dump");
         assert_eq!(contents.rows, 1);
