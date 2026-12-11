@@ -135,7 +135,7 @@ fn record_ack_outcome(
     metrics.record_interaction_outcome(
         kind,
         meta.command_static.unwrap_or("other"),
-        succeeded && !missed,
+        succeeded,
         missed,
     );
 }
@@ -465,6 +465,50 @@ mod tests {
         assert!(!metrics
             .render(None)
             .contains("command=\"totally-custom-name\""));
+    }
+
+    /// `rank` series (handled, errored, missed) after one flow that confirms its
+    /// callback after `confirmed` (never, if `None`) and fails if `failed`.
+    async fn rank_counts(confirmed: Option<Duration>, failed: bool) -> [u64; 3] {
+        let metrics: &'static Metrics = Box::leak(Box::default());
+        run(meta(5), async move {
+            observe_ack(metrics);
+            if let Some(elapsed) = confirmed {
+                confirm_ack(5, elapsed);
+            }
+            if failed {
+                record_failure("boom");
+            }
+        })
+        .await;
+        let text = metrics.render(None);
+        ["handled", "errored", "missed_3s_deadline"].map(|outcome| {
+            let prefix = format!(
+                "two_bot_command_invocations_total{{command=\"rank\",outcome=\"{outcome}\"}} "
+            );
+            let line = text.lines().find_map(|line| line.strip_prefix(&prefix));
+            line.and_then(|count| count.parse().ok()).unwrap_or(0)
+        })
+    }
+
+    #[tokio::test]
+    async fn a_late_ack_is_missed_without_turning_a_success_into_an_error() {
+        let late = Some(Duration::from_secs(4));
+        assert_eq!(
+            rank_counts(Some(Duration::from_millis(100)), false).await,
+            [1, 0, 0]
+        );
+        assert_eq!(rank_counts(late, false).await, [1, 0, 1], "late success");
+        assert_eq!(
+            rank_counts(None, false).await,
+            [1, 0, 1],
+            "success, no ack seen"
+        );
+        assert_eq!(rank_counts(late, true).await, [0, 1, 1], "late failure");
+        assert_eq!(
+            rank_counts(Some(Duration::from_millis(100)), true).await,
+            [0, 1, 0]
+        );
     }
 
     #[tokio::test]

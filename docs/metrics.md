@@ -626,10 +626,13 @@ as dynamic labels.
 
 ### Member command quality
 
-`handled` requires a confirmed callback within 3 seconds and a flow with no recorded failure.
-Failures after a timely defer count as `errored`. Late or unconfirmed callbacks count as
-both `errored` and `missed_3s_deadline`. Timely policy or input refusals without a recorded
-failure count as handled. Silent Help refusals for a different guild or application are excluded.
+`handled` and `errored` describe the flow: `errored` is a flow that recorded a failure, panicked
+or was cancelled, and `handled` is every other flow, including timely policy or input refusals.
+`missed_3s_deadline` is counted independently when the initial callback was unconfirmed or
+confirmed after 3 seconds, so a command that succeeded but acknowledged late reads `handled` and
+`missed_3s_deadline`, never `errored`. A flow whose callback task could not be admitted never
+ran, so it counts `errored` and `missed_3s_deadline`. Silent Help refusals for a different guild
+or application are excluded.
 
 The optloop reads authenticated `/ops/metrics` and reports `errored / (handled + errored)`
 when the denominator is nonzero. Ack p95 is the first histogram bucket's upper bound
