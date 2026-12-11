@@ -101,9 +101,6 @@ fn lifecycle_rig(pool: sqlx::PgPool, capacity: usize, released: bool) -> Lifecyc
         Arc::new(MockChannel::default()),
     );
     receiver.capacity = Arc::new(Semaphore::new(capacity));
-    // A gate wait far longer than any probe timeout: an admitted probe child
-    // queued behind the gate cannot complete on its own during a probe, so a
-    // prompt `busy` answer can only come from held capacity.
     receiver.event_gate_wait = Duration::from_secs(30);
     LifecycleRig {
         state: Arc::new(receiver),

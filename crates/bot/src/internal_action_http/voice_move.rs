@@ -37,7 +37,6 @@ pub(super) fn lease_deadline(
         return None;
     }
     let remaining = raw.parse::<u64>().ok()?.checked_sub(now_ms)?;
-    // Bound late delivery as well as a timely request.
     if remaining == 0 || remaining > 20_000 {
         return None;
     }
@@ -55,7 +54,6 @@ pub(super) async fn execute(
     let (task_state, id, delivery) = (state.clone(), id.to_owned(), body_hash(nonce.as_bytes()));
     {
         let mut children = state.children.lock().await;
-        // Hold receiver capacity through audit even if the caller times out.
         children.spawn(
             async move {
                 let _permit = permit;

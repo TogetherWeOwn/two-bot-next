@@ -61,8 +61,7 @@ mod game_mix_acceptance_tests;
 mod game_mix_browse_acceptance_tests;
 #[path = "game_mix_content_acceptance_tests.rs"]
 mod game_mix_content_acceptance_tests;
-// Builder-owned: pins the classified store-failure warn the protected
-// modules cannot cover without Test Author edits.
+
 #[path = "game_mix_store_error_log_tests.rs"]
 mod game_mix_store_error_log_tests;
 #[path = "giveaway_admission_edge_acceptance_tests.rs"]
@@ -138,12 +137,6 @@ const GUILD: u64 = 2222;
 const GUILD_S: &str = "2222";
 const CHANNEL: u64 = 3333;
 const CHANNEL_S: &str = "3333";
-
-// ---------------------------------------------------------------------------
-// Mock REST double (compact mirror of crates/discord/tests/common/mod.rs —
-// that file is dev-only inside the discord crate's test tree and cannot be
-// imported here, so the scripted-queue TCP double is reproduced).
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 struct RestRequest {
@@ -332,10 +325,6 @@ async fn read_rest_request(stream: &mut TcpStream) -> Option<(String, String, Ve
     Some((method, path, body))
 }
 
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
-
 fn gates(automations: bool, announcements: bool) -> RouterGates {
     RouterGates {
         configured_guild: Some(GUILD),
@@ -392,8 +381,6 @@ pub(crate) fn message(id: u64, channel: u64, bot: bool, guild: Option<u64>) -> M
         flags: Some(MessageFlags::empty()),
         guild_id: guild.map(Id::new),
         id: Id::new(4_000_000_000_000_000_000 + id),
-        // `interaction` is deprecated in favour of `interaction_metadata`
-        // but still a required literal field on 0.17.1.
         #[allow(deprecated)]
         interaction: None,
         interaction_metadata: None,
@@ -432,9 +419,6 @@ pub(crate) fn slash(
             guild: Some(AnonymizableId::Id(Id::new(GUILD))),
             user: None,
         },
-        // Real Discord populates both for guild slash commands: the
-        // registration guild (identity resolution scopes guild receipts by
-        // it) and the channel object (template context needs it).
         channel: channel.map(|id| {
             serde_json::from_value::<twilight_model::channel::Channel>(serde_json::json!({
                 "id": id.to_string(),
@@ -665,10 +649,6 @@ async fn wait_for_timeout<F: Fn() -> bool>(predicate: F, what: &str, timeout: Du
     .unwrap_or_else(|_| panic!("deadline waiting for {what}"));
 }
 
-// ---------------------------------------------------------------------------
-// Units (no database)
-// ---------------------------------------------------------------------------
-
 /// Exercises the same narrowed composition as `from_env`, with no env races,
 /// database connection, or external Discord calls.
 fn activation_runtime(guild: u64, token: &str, origin: String) -> Arc<CommandRuntime> {
@@ -709,7 +689,6 @@ async fn activation_boot_publishes_only_permitted_capabilities() {
     };
     const STAGING: u64 = 1545644954272137297;
     const LIVE: u64 = 326474832151838730;
-    // Public ids encoded in synthetic credentials for the local double only.
     const STAGING_TOKEN: &str = "MTQ2OTEzNzYzNjY2Mzc1ODg4OA.mock.signature";
     const LIVE_TOKEN: &str = "MTUzOTcxMTY4Mzg5ODExODE1NA.mock.signature";
     const THIRD_TOKEN: &str = "MTU1NTU1NTU1NTU1NTU1NTU1Ng.mock.signature";
@@ -784,8 +763,6 @@ async fn activation_boot_publishes_only_permitted_capabilities() {
                 "conditional {handler:?} registration, guild={guild}, app={app}, prefixed={prefixed}"
             );
         }
-        // LFG adapter ownership is composed unconditionally, unlike the
-        // activation-fenced publication and invocation checked separately.
         for handler in [
             HandlerId::Lfg,
             HandlerId::LfgClose,
@@ -813,8 +790,6 @@ async fn activation_boot_publishes_only_permitted_capabilities() {
         let activation = crate::activation::BootActivation::from_token(Some(guild), Some(&token));
         assert_eq!(activation.permitted(LiveCapability::Automod), staging);
         if !staging {
-            // Even old sticky state cannot trigger the message hook. A lazy
-            // test pool proves the hook exits before any database access.
             let msg = message(4444, CHANNEL, false, Some(guild));
             assert_eq!(runtime.on_message(&msg).await, ActivityOutcome::None);
             assert_eq!(mock.requests().len(), 1, "no sticky side effect");
@@ -856,13 +831,10 @@ async fn activation_boot_publishes_only_permitted_capabilities() {
                     "{context}"
                 );
                 if matches!(expected, SlashOutcome::Handled { .. }) {
-                    // Positive routing control only: do not execute the DB read.
                     continue;
                 }
                 let mut interaction = slash("lfg-list", Some(CHANNEL), Vec::new());
                 interaction.application_id = Id::new(app);
-                // Global-registration payload: an unpublished command has no
-                // guild registration to resolve, so the router must see it.
                 interaction.guild_id = interaction_guild.map(Id::new);
                 if let Some(InteractionData::ApplicationCommand(command)) =
                     interaction.data.as_mut()
@@ -1150,8 +1122,6 @@ fn actor_id_prefers_member_user_then_top_level_user() {
 #[tokio::test]
 async fn message_gate_short_circuits_before_db_and_rest() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
-    // Bot author, wrong guild and automations-off each exit before touching
-    // the lazy pool or the wire.
     for (automations, bot, guild) in [
         (true, true, Some(GUILD)),
         (true, false, Some(9999)),
@@ -1177,15 +1147,12 @@ mod preview_callback_acceptance {
         send_admission::PgSendAdmission,
     };
 
-    // Keep the invocation distinct from the synthetic word in the stored policy.
     const SAMPLE: &str = "ＳyntheticCanary PreviewWord";
 
     tokio::task_local! {
         static DISPATCH_WORKER: Cell<Option<JoinHandle<()>>>;
     }
 
-    // Capture the real join handle only when this test scopes one dispatch.
-    // The runtime retains its abort handle, so shard cancellation is unchanged.
     pub(crate) fn capture_dispatch_worker(worker: JoinHandle<()>) {
         let _ = DISPATCH_WORKER.try_with(|slot| {
             assert!(
@@ -1286,7 +1253,6 @@ mod preview_callback_acceptance {
             (803, SAMPLE, "2026-08-01T01:02:12Z", "matched", "bad_words"),
         ] {
             if id != 801 {
-                // Move only the admission clock; perform all database and REST I/O unpaused.
                 tokio::time::pause();
                 tokio::time::advance(Duration::from_secs(6)).await;
                 tokio::time::resume();
@@ -1346,7 +1312,6 @@ mod preview_callback_acceptance {
                 format!("/api/v10/interactions/{id}/preview-{id}/callback")
             );
             let body: serde_json::Value = serde_json::from_slice(&request.body)?;
-            // Twilight omits empty role/user lists and a false reply-mention flag.
             assert_eq!(
                 body,
                 serde_json::json!({
@@ -1470,8 +1435,6 @@ async fn boot_registry_reuses_custom_context_application_id_and_checks_pin() {
 #[tokio::test]
 async fn unwired_commands_preserve_disabled_and_permission_refusals() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
-    // A stale picker entry after a gate transition must still receive its
-    // existing refusal, before considering runtime availability.
     for (router_gates, name, permitted, expected) in [
         (
             gates(false, false),
@@ -1503,10 +1466,6 @@ async fn unwired_commands_preserve_disabled_and_permission_refusals() {
     assert_eq!(mock.requests().len(), 3, "only refusal callbacks");
     mock.shutdown().await;
 }
-
-// ---------------------------------------------------------------------------
-// Member-moderation router-to-executor wiring (member runtime slice)
-// ---------------------------------------------------------------------------
 
 /// Runtime with the member-moderation consumer attached over a never-used
 /// lazy pool — for the routing paths that return before any DB work.
@@ -1569,8 +1528,6 @@ async fn member_refusal_database() -> two_bot_testsupport::TestDatabase {
 async fn member_verbs_reach_executor_facts_then_fail_closed_with_audit() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
-    // Identity resolution fails before any authority/mutation. The failure
-    // must still persist an attributable denial, so this now needs a ledger.
     for name in ["ban", "tempban", "kick", "timeout", "warn"] {
         let (mock, origin) = MockRest::start(vec![200, 500, 200]).await;
         let runtime = runtime_with_member(member_gates(), origin, db.pool().clone());
@@ -1600,7 +1557,6 @@ async fn member_verbs_reach_executor_facts_then_fail_closed_with_audit() {
 #[tokio::test]
 #[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn member_verbs_refuse_unknown_bot_hierarchy_before_claim_or_mutation() {
-    // Keep process-global outcome assertions isolated from website tests.
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
     for name in ["ban", "tempban", "kick", "timeout", "warn"] {
@@ -1705,7 +1661,6 @@ async fn member_verbs_that_need_a_present_target_refuse_a_departed_one_without_e
     for name in ["kick", "timeout", "warn"] {
         let mut script = vec![RestResponse::status(200)];
         script.extend(authority_reads(true));
-        // A strict target-member 404 is a confirmed departure.
         script.push(RestResponse::status(404));
         script.push(RestResponse::status(200));
         let (mock, origin) = MockRest::start_script(script).await;
@@ -1776,8 +1731,6 @@ async fn a_completed_kick_replays_after_its_target_left_without_a_denial() {
     ));
     script.push(RestResponse::status(204));
     script.push(RestResponse::status(200));
-    // Redelivery of the same interaction: the kick removed the target, so its
-    // member read is now a strict 404.
     script.push(RestResponse::status(200));
     script.extend(authority_reads(false));
     script.push(RestResponse::status(404));
@@ -1798,8 +1751,6 @@ async fn a_completed_kick_replays_after_its_target_left_without_a_denial() {
                 .to_owned()
         })
         .collect();
-    // The fixture interaction carries no resolved user block, so the reply
-    // slot falls back to the raw target user id.
     assert_eq!(
         replies,
         [
@@ -1837,8 +1788,6 @@ async fn a_completed_kick_replays_after_its_target_left_without_a_denial() {
 
 #[tokio::test]
 async fn member_ban_refuses_without_ban_permission() {
-    // Moderation on, but the actor holds only MANAGE_GUILD: the shared router
-    // refuses before any defer, DB or REST work.
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let runtime = runtime_with_member(member_gates(), origin, lazy_pool());
     let interaction = slash("ban", Some(CHANNEL), Vec::new());
@@ -1863,10 +1812,6 @@ async fn member_ban_refuses_without_ban_permission() {
 #[tokio::test]
 #[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
-    // The sweep continues past per-job failures, but the tick must report
-    // them: Ok would reset the member_unban_sweep consecutive-failure
-    // streak and silence its failure-only alert while expired tempbans
-    // never lift.
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
     let mut script = vec![RestResponse::status(200)];
@@ -1894,8 +1839,6 @@ async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
         mock.deferred_reply()["content"],
         "Temporarily banned 3333. Severity: high."
     );
-    // The successful PUT activates the row staged -> pending; the sweep
-    // claims pending rows whose execute_at has passed.
     let scheduled: (String,) =
         sqlx::query_as("SELECT state FROM moderation_scheduled_unbans WHERE guild_id = $1")
             .bind(GUILD_S)
@@ -1912,8 +1855,6 @@ async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
     .expect("backdate the staged job");
     mock.shutdown().await;
 
-    // The DELETE is refused: the job requeues, the failure is audited, and
-    // the tick reports Rest so the job streak records the failure.
     let (sweep_mock, sweep_origin) = MockRest::start_script(vec![
         scripted_json(serde_json::to_value(user(4444, true)).unwrap()),
         RestResponse::status(403),
@@ -1938,8 +1879,6 @@ async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
     assert_eq!(sweep_mock.deletes().len(), 1, "one refused DELETE");
     sweep_mock.shutdown().await;
 
-    // Nothing due anywhere else stays a clean Ok: the failure signal fires
-    // only when a job actually failed.
     let (idle_mock, idle_origin) = MockRest::start_script(vec![scripted_json(
         serde_json::to_value(user(4444, true)).unwrap(),
     )])
@@ -2117,17 +2056,11 @@ async fn shared_defer_slash_busy_and_router_refusals_use_gateway_receipt() {
 async fn dispatch_remaining_ready_mismatch_keeps_boot_pin_unarmed() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let runtime = runtime_without_db(gates(false, false), false, origin);
-    // Boot token pins the application identity on both the runtime and the
-    // ordered surface; the bot user stays unknown until a matching READY.
-    // `ready()` carries a foreign application (1111).
     runtime.set_identity(0, 2222);
     runtime.dispatch_remaining(&ready());
-    // Mismatch: the old pin survives, the bot user never arms, and no
-    // registry or store work runs under the foreign identity.
     assert_eq!(runtime.test_interactions().test_application_id(), 2222);
     assert_eq!(runtime.test_interactions().test_bot_user_id(), 0);
     assert!(mock.requests().is_empty(), "no registry or identity HTTP");
-    // A READY matching the boot pin still initializes the bot user.
     let mut matching = ready();
     if let Event::Ready(ref mut ready) = matching {
         ready.application.id = Id::new(2222);
@@ -2146,8 +2079,6 @@ fn callback_json(request: &RestRequest) -> serde_json::Value {
 
 #[tokio::test]
 async fn saturated_interaction_lane_still_answers_a_moderator_command() {
-    // Sixteen members fill the shared interaction lane; each worker is held on
-    // its first callback.
     let (mock, origin) = MockRest::start_script(held_callbacks(16)).await;
     let runtime = runtime_without_db(gates(false, false), false, origin);
     let _guard = runtime.dispatch_guard();
@@ -2199,7 +2130,6 @@ async fn reserved_lane_is_not_reachable_without_the_permission() {
     for member in 1..=16 {
         assert!(runtime.dispatch(&open_command(member)));
     }
-    // Same command, same lane pressure, but the invoker lacks MODERATE_MEMBERS.
     let impostor = interaction_event(from_member(
         slash("timeout", Some(CHANNEL), Vec::new()),
         901,
@@ -2228,20 +2158,12 @@ async fn reserved_lane_is_not_reachable_without_the_permission() {
     mock.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// Consolidated LFG + sticky/feed runtime (no database)
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn lfg_sticky_and_feed_routes_coexist_without_db() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let runtime = runtime_without_db(gates(true, true), true, origin);
     runtime.set_identity(1111, 1111);
 
-    // Each accepted route fails validation before SQL: LFG lacks required
-    // options, sticky has no channel, and feeds lack required options (a
-    // strict-decode refusal naming the option with a correction).
-    // This exercises feature execution, not just registry coexistence.
     for (index, (name, channel, permissions, expected)) in [
         (
             "lfg",
@@ -2380,8 +2302,6 @@ async fn ordinary_member_lfg_select_reaches_the_feature_before_db() {
         let (mock, origin) = MockRest::start(Vec::new()).await;
         let runtime = runtime_without_db(gates(true, true), true, origin);
         runtime.set_identity(1111, 1111);
-        // Zero admin permissions are intentional: signup is not gated by
-        // ManageEvents/ManageGuild. Invalid cardinality avoids store access.
         let interaction = lfg_select(values);
         tokio::time::timeout(Duration::from_secs(2), runtime.on_interaction(&interaction))
             .await
@@ -2411,8 +2331,6 @@ async fn production_build_requires_authoritative_custom_rows_before_full_publica
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");
         pool.close().await;
-        // Use the production constructor, not `new`'s Some(empty) fixture.
-        // Closing the lazy pool proves publication needs no DB connection.
         let executor = executor_at(origin);
         let leveling = two_bot_discord::LevelingRuntime::new(
             pool.clone(),
@@ -2502,10 +2420,6 @@ async fn foreign_application_interactions_never_reach_a_feature() {
     mock.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// Feed slice units (no database)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn feed_add_options_strict_decodes_valid_and_ignores_unknown_names() {
     let interaction = slash(
@@ -2540,8 +2454,6 @@ fn feed_remove_option_strict_decodes_valid_and_ignores_unknown_names() {
         feed_remove_option_strict(&interaction),
         Ok("feed-1".to_owned())
     );
-    // Present-but-empty still decodes: the planner's `validate_id` owns
-    // that refusal.
     let empty = slash(
         "feed-remove",
         Some(CHANNEL),
@@ -2550,13 +2462,6 @@ fn feed_remove_option_strict_decodes_valid_and_ignores_unknown_names() {
     assert_eq!(feed_remove_option_strict(&empty), Ok(String::new()));
 }
 
-// ---------------------------------------------------------------------------
-// Schedule slice units (no database)
-// ---------------------------------------------------------------------------
-
-// Exact value pins for the production strict decoders: the lenient helpers
-// above are test-only, so these are what catch a corrupted body, a scaled
-// delay or a swapped timing field on the path the handlers actually run.
 #[test]
 fn schedule_options_strict_decodes_exact_distinct_values() {
     let interaction = slash(
@@ -2572,7 +2477,6 @@ fn schedule_options_strict_decodes_exact_distinct_values() {
         schedule_options_strict(&interaction),
         Ok((Some("hello".to_owned()), Some(30), Some(90)))
     );
-    // Option order must not change which value lands in which slot.
     let reordered = slash(
         "schedule",
         Some(CHANNEL),
@@ -2591,8 +2495,6 @@ fn schedule_options_strict_decodes_exact_distinct_values() {
 #[tokio::test]
 async fn feed_commands_refuse_ephemerally_while_announcements_off() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
-    // announcements OFF in the router gates → the shared router refuses all
-    // six feed commands; the runtime answers through the shared executor.
     let runtime = runtime_without_db(gates(true, false), true, origin);
     for name in [
         "feed-add",
@@ -2664,11 +2566,7 @@ async fn feed_commands_fall_back_to_boot_when_live_row_absent_or_deleted() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let runtime = runtime_without_db(gates(true, true), true, origin);
     let (mut writer, live) = live_channel();
-    // Option-less `feed-add`: the planner refuses the missing kind before
-    // any store work, so admitted invocations stay pool-free while the defer
-    // still proves the live overlay let them through.
     let admitted = || slash("feed-add", Some(CHANNEL), Vec::new());
-    // Absent row: an empty snapshot executes through the boot-on value ...
     writer.publish(&SettingsSnapshot {
         revision: 1,
         rows: vec![],
@@ -2676,7 +2574,6 @@ async fn feed_commands_fall_back_to_boot_when_live_row_absent_or_deleted() {
     runtime
         .on_interaction_with_live(&admitted(), Some(&live))
         .await;
-    // ... and so does a deleted row: store `0`, then delete it.
     writer.publish(&SettingsSnapshot {
         revision: 2,
         rows: vec![announcements_row(GUILD_S, serde_json::json!(0))],
@@ -2688,9 +2585,7 @@ async fn feed_commands_fall_back_to_boot_when_live_row_absent_or_deleted() {
     runtime
         .on_interaction_with_live(&admitted(), Some(&live))
         .await;
-    // ... as does no snapshot at all (pre-first-poll).
     runtime.on_interaction_with_live(&admitted(), None).await;
-    // All three invocations deferred (type 5): admitted, never refused.
     let callbacks = mock.posts_to("/callback").await;
     assert_eq!(callbacks.len(), 3, "one defer per invocation");
     for callback in &callbacks {
@@ -2706,8 +2601,6 @@ async fn feed_commands_ignore_live_rows_for_other_guilds() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let runtime = runtime_without_db(gates(true, true), true, origin);
     let (mut writer, live) = live_channel();
-    // Another guild's stored `0` never refuses this guild's invocations ...
-    // (option-less `feed-add` keeps the admitted path pool-free; see above).
     writer.publish(&SettingsSnapshot {
         revision: 1,
         rows: vec![announcements_row("other-guild", serde_json::json!(0))],
@@ -2715,7 +2608,6 @@ async fn feed_commands_ignore_live_rows_for_other_guilds() {
     runtime
         .on_interaction_with_live(&slash("feed-add", Some(CHANNEL), Vec::new()), Some(&live))
         .await;
-    // ... while this guild's stored `0` refuses beside another guild's `1`.
     writer.publish(&SettingsSnapshot {
         revision: 2,
         rows: vec![
@@ -2818,9 +2710,6 @@ async fn feed_add_wrong_typed_source_names_the_option_at_dispatch() {
             ],
         ))
         .await;
-    // Exact dispatch pin: a fixed-text regression (e.g. always replying the
-    // missing-kind text) must fail here even though the corrected invocation
-    // names both options.
     assert_eq!(
         mock.deferred_reply()["content"],
         "Invalid source. Use /feed-add kind:rss source:<https-url>."
@@ -2883,7 +2772,6 @@ async fn ready_publish_carries_the_voice_set_only_while_voice_is_live() {
                 "upload stays an attachment"
             );
         }
-        // The non-voice registry is untouched either way.
         for expected in [
             "rank",
             "leaderboard",
@@ -3002,10 +2890,6 @@ async fn staging_preview_survives_both_runtime_registry_publishers(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// agent-testdb acceptance (CI's Postgres service; never production/staging)
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 #[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn shared_runtime_routes_leveling_once_with_legacy_visibility_and_guild_fence() {
@@ -3040,8 +2924,6 @@ async fn shared_runtime_routes_leveling_once_with_legacy_visibility_and_guild_fe
         assert!(pipeline.handle(&event).await.unwrap().is_empty());
         runtime.on_interaction(interaction).await;
     }
-    // The routed board reads the current season only: lifetime stays empty,
-    // so every row below must come from `member_season_xp`.
     let season = two_bot_core::leveling::season_id_for_ms(now_millis_for_test());
     for member in 77..89 {
         sqlx::query("INSERT INTO member_season_xp (guild_id,season_id,member_id,seasonal_xp,updated_at) VALUES ($1,$2,$3,$4,NOW())")
@@ -3134,7 +3016,6 @@ impl TestDb {
             _ => panic!("non-test database refused"),
         };
         assert!(std::env::var_os("PGOPTIONS").is_none());
-        // Do not read .pgpass or inherit credentials, TLS or URL overrides.
         let options = PgConnectOptions::new_without_pgpass()
             .host(host)
             .port(5432)
@@ -3245,8 +3126,6 @@ impl TestDb {
     /// Seed a feed relay directly (other-guild isolation rows, missing-id
     /// targets) without going through the command path under test.
     async fn seed_feed(&self, guild_id: &str, id: &str, kind: &str) {
-        // Distinct sources respect UNIQUE (guild_id, channel_id, kind, source).
-        // created_at/updated_at are NOT NULL without defaults (0180_feeds.sql).
         sqlx::query(
             "INSERT INTO feed_relays
                (id, guild_id, channel_id, kind, source, created_by, created_at, updated_at)
@@ -3291,8 +3170,6 @@ impl TestDb {
     /// extra-id targets for ambiguous prefixes) without going through the
     /// command path under test.
     async fn seed_schedule(&self, guild_id: &str, id: &str) {
-        // next_run_at/created_at/updated_at are NOT NULL TEXT without
-        // defaults (0140_scheduled_messages.sql).
         sqlx::query(
             "INSERT INTO scheduled_messages
                (id, guild_id, channel_id, body, next_run_at, interval_seconds, enabled,
@@ -3464,9 +3341,6 @@ async fn db_runtime_script(
     script: Vec<RestResponse>,
 ) -> (Arc<CommandRuntime>, MockRest) {
     let (mock, origin) = MockRest::start_script(script).await;
-    // Automations + announcements ON: one runtime serves the sticky slice and
-    // the feed slice off the same router/executor/pool — the coexistence the
-    // composition card requires.
     let runtime = CommandRuntime::new(
         db.pool.clone(),
         executor_at(origin),
@@ -3516,10 +3390,6 @@ async fn unusable_success_receipt_retains_uncertainty_fence() {
         r#"{"id":""}"#,
         r#"{"id":"0"}"#,
         r#"{"id":"abc"}"#,
-        // "+123" is covered by its own seeded test below: the executor
-        // accepts it (`u64` parses a leading '+') while the runtime
-        // all-digits guard rejects it, so only a fresh fence exercises
-        // the Ok(_) unusable-receipt branch.
         r#"{"id":"18446744073709551616"}"#,
     ]
     .into_iter()
@@ -3548,7 +3418,6 @@ async fn unusable_success_receipt_retains_uncertainty_fence() {
             claim.is_some(),
             "uncertain delivery keeps the fence for {body}"
         );
-        // Only the first attempt reaches the wire; the fence holds the rest.
         assert_eq!(
             mock.posts_to("/messages").await.len(),
             usize::from(index == 0),
@@ -3562,8 +3431,6 @@ async fn unusable_success_receipt_retains_uncertainty_fence() {
         vec![("sticky.run".to_owned(), "post_failed".to_owned())],
         "only the first attempt audits; fenced holds stay silent"
     );
-    // The fence outlives the 60s claim lease: a probe past expiry is held,
-    // and the next accepted message holds without posting a duplicate.
     assert!(
         store::claim_sticky_post(
             &db.pool,
@@ -3599,8 +3466,6 @@ async fn burst_coalesces_to_one_repost_and_retires_previous() {
     db.seed(Some("8000000000000000001"), 120_000, 5).await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
 
-    // Three racing accepted messages: the atomic claim (and the debounce
-    // clause on the post-record row) leave exactly one re-post.
     let outcomes = futures_util::future::join_all((0..3).map(|i| {
         let runtime = runtime.clone();
         async move {
@@ -3625,7 +3490,6 @@ async fn burst_coalesces_to_one_repost_and_retires_previous() {
     assert_eq!(posted["content"], "remember this");
     assert_eq!(posted["enforce_nonce"], true, "nonce dedupe rides along");
 
-    // The previous sticky is retired best-effort after the record.
     let deletes = mock.deletes();
     assert_eq!(deletes.len(), 1);
     assert_eq!(
@@ -3653,8 +3517,6 @@ async fn held_claim_blocks_the_second_attempt() {
     db.seed(Some("8000000000000000002"), 120_000, 5).await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
 
-    // A foreign attempt holds the claim; the pure precheck can still say
-    // Repost — only the store claim authorizes the wire call.
     let grant = store::claim_sticky_post(
         &db.pool,
         GUILD_S,
@@ -3681,7 +3543,6 @@ async fn held_claim_blocks_the_second_attempt() {
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn debounce_window_holds_the_repost() {
     let db = TestDb::new().await;
-    // Posted one second ago with a 5s debounce: inside the window.
     db.seed(Some("8000000000000000003"), 1_000, 5).await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
 
@@ -3700,7 +3561,6 @@ async fn debounce_window_holds_the_repost() {
 async fn post_transport_failure_retains_uncertainty_fence() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000004"), 120_000, 5).await;
-    // First request (the replacement post) fails 500; default 200 after.
     let (runtime, mock) = db_runtime(&db, vec![500]).await;
 
     let outcome = runtime
@@ -3715,7 +3575,6 @@ async fn post_transport_failure_retains_uncertainty_fence() {
     assert_eq!(last_id.as_deref(), Some("8000000000000000004"), "unchanged");
     assert!(claim.is_some(), "ambiguous 500 keeps the fence");
 
-    // The fence holds the next activity: no duplicate reaches the wire.
     let outcome = runtime
         .on_message(&message(23, CHANNEL, false, Some(GUILD)))
         .await;
@@ -3739,9 +3598,6 @@ async fn post_transport_failure_retains_uncertainty_fence() {
 async fn completion_db_failure_audits_post_failed_and_preserves_newer_claim() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000012"), 120_000, 5).await;
-    // Scoped completion-only fault: the trigger rejects only the record that
-    // carries this test's orphan id. The claim (no post columns) and the
-    // release (post columns untouched) pass through.
     sqlx::query(
         "CREATE OR REPLACE FUNCTION sticky_test_fail_orphan() RETURNS trigger AS $$
          BEGIN
@@ -3801,8 +3657,6 @@ async fn completion_db_failure_audits_post_failed_and_preserves_newer_claim() {
         .await
         .expect("remove fault function");
 
-    // Claim ownership: releasing a stale unrelated token cannot clear a newer
-    // claim — the property the post_failed rollback relies on.
     let grant = store::claim_sticky_post(
         &db.pool,
         GUILD_S,
@@ -3921,7 +3775,6 @@ async fn sticky_set_rejection_audits_rejected_and_still_replies() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
 
-    // Empty body fails the 1–2000 UTF-16 validation.
     runtime
         .on_interaction(&slash(
             "sticky",
@@ -3939,24 +3792,6 @@ async fn sticky_set_rejection_audits_rejected_and_still_replies() {
     mock.shutdown().await;
     db.close().await;
 }
-
-// --- acceptance: sticky store-failure refusals audit like rejections ------
-//
-// Locked contract: every sticky store-failure refusal (the `put_sticky`
-// failure in `/sticky` and the `delete_sticky` failure in `/sticky-remove`)
-// writes exactly one `automation_audit_log` row per refusal whenever the
-// pool accepts it, in the existing refusal shape: the attempted `sticky.*`
-// action (`sticky.create` when no row exists yet, `sticky.update` when one
-// does — the same existence read the validation rejection already uses to
-// name its action — and `sticky.delete` for a remove), outcome `rejected`,
-// the invoking channel as `target_key`, the invoking member as `actor_id`,
-// and a bounded single-token `reason` (a fixed error class such as the log
-// line's `db_class` token, or an equivalent fixed token — never the raw
-// sqlx / Postgres message, which can carry statement or fixture detail).
-// The user reply stays the existing fixed store-failure text. A dead pool
-// (audit write itself impossible) degrades to that same safe reply with no
-// panic and no leaked internals. Every other sticky path keeps its existing
-// audit behavior.
 
 const STICKY_STORE_FAILURE_REPLY: &str = "Sticky command failed; try again.";
 
@@ -4188,8 +4023,6 @@ async fn automation_quota_refusals_reply_with_a_remedy_and_write_no_rows_or_audi
     );
     assert_eq!(db.schedule_rows().await.len(), 25);
     assert_eq!(db.feed_rows().await.len(), 25);
-    // Schedule capacity refusal audits one `scheduled.create`/`rejected` row
-    // (reason `quota`); feed capacity refusal still audits nothing.
     let schedule_audits = db.schedule_audits().await;
     assert_eq!(
         schedule_audits.len(),
@@ -4206,8 +4039,6 @@ async fn automation_quota_refusals_reply_with_a_remedy_and_write_no_rows_or_audi
     mock.shutdown().await;
     db.close().await;
 }
-
-// --- feed slice: guild-scoped CRUD + announcements_audit_log ---------------
 
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
@@ -4321,13 +4152,6 @@ async fn feed_remove_deletes_present_and_reports_missing() {
     mock.shutdown().await;
     db.close().await;
 }
-
-// ── Acceptance: removal serialized with delivery (command path) ──────────
-// Protected acceptance tests. While a relay carries unresolved pending
-// delivery evidence, `/feed-remove` must refuse with a fixed
-// recovery-required reply, retain the relay and its exact ledger row, and
-// audit a recovery outcome — never claim removal, report the id missing,
-// or fall back to the generic store-failure "try again" reply.
 
 async fn seed_feed_delivery(db: &TestDb, feed_id: &str, state: &str) {
     sqlx::query(
@@ -4546,7 +4370,6 @@ async fn feed_add_plan_errors_write_nothing() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
 
-    // Unknown kind → InvalidKind; non-HTTPS source → SSRF guard refusal.
     for (kind, source) in [
         ("atom", "https://example.com/feed.xml"),
         ("rss", "http://example.com/feed.xml"),
@@ -4579,24 +4402,6 @@ async fn feed_add_plan_errors_write_nothing() {
     mock.shutdown().await;
     db.close().await;
 }
-
-// --- acceptance: feed store-failure refusals audit like other refusals ----
-//
-// Locked contract: every feed-add / feed-remove store-failure refusal
-// writes exactly one `announcements_audit_log` row per refusal whenever the
-// pool accepts it, in the existing refusal shape: the attempted command's
-// `feed.*` action (`feed.create` for add, `feed.remove` for remove),
-// outcome `rejected`, the invoking member as `actor_id`, and a bounded
-// single-token `reason` (a fixed error class — never the raw sqlx /
-// Postgres message, which can carry statement or fixture detail).
-// `target_key` names the attempted relay: the fresh attempt id for adds,
-// the user-supplied id for removes. The user reply stays the existing
-// fixed store-failure text. Feed-list and feed-inspect stay unaudited even
-// on failure (legacy list parity): a failed read replies with the same safe
-// text and writes no audit row. A dead pool (the audit write itself
-// impossible)
-// degrades to a warn log plus that same safe reply with no panic and no
-// leaked internals.
 
 const FEED_STORE_FAILURE_REPLY: &str = "Feed command failed; try again.";
 
@@ -4803,8 +4608,6 @@ async fn feed_failed_defer_leaves_store_untouched() {
     db.close().await;
 }
 
-// --- schedule slice: guild-scoped CRUD + automation_audit_log -------------
-
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_create_persists_one_shot_for_the_invoking_channel_and_audits() {
@@ -4857,7 +4660,6 @@ async fn schedule_create_rejects_invalid_input_and_audits_rejected() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
 
-    // No timing option: validation's missing-timing refusal, no row.
     runtime
         .on_interaction(&slash(
             "schedule",
@@ -4868,7 +4670,6 @@ async fn schedule_create_rejects_invalid_input_and_audits_rejected() {
             )],
         ))
         .await;
-    // Out-of-range in-minutes: same refusal posture.
     runtime
         .on_interaction(&slash(
             "schedule",
@@ -4912,14 +4713,6 @@ async fn schedule_create_rejects_invalid_input_and_audits_rejected() {
     db.close().await;
 }
 
-// --- acceptance: quota-capacity refusal audits like other refusals --------
-//
-// Locked contract: one capacity refusal writes exactly one audit row with
-// action `scheduled.create`, outcome `rejected` and reason `quota`, in the
-// same shape as a validation rejection (fresh attempt id as `target_key`,
-// invoking member as `actor_id`). A repeated refusal is a new refusal: it
-// writes its own single row and no extra row (`1 refusal = 1 audit` parity).
-
 /// (action, target_key, outcome, reason, actor_id) for this guild's rows in
 /// the shared automation audit log.
 async fn schedule_audit_rows(
@@ -4942,29 +4735,6 @@ async fn schedule_audit_rows(
     .expect("automation audit rows with reasons")
 }
 
-// --- schedule-list pagination: every configured id stays discoverable -----
-//
-// Locked contract for the builder (test-author handoff; do not edit these
-// tests to fit an implementation):
-//
-// - `/schedule-list` gains ONE optional integer option, `page` (1-based,
-//   minimum 1 in the published registry). Omitting it means page 1.
-// - Each reply holds only whole rows in the existing row format
-//   (`schedule_list_line`), ordered by (`next_run_at`, `id`), and never
-//   exceeds 2,000 UTF-16 units. No id is ever split or silently dropped.
-// - Whenever the guild's rows need more than one page, every page's reply
-//   carries the indicator `Page <current> of <total>` (exact substring), so
-//   staff can walk the pages and enumerate every configured id exactly once.
-//   A single-page reply may or may not carry `Page 1 of 1`.
-// - Empty guild: page 1 (or no page) replies `Nothing scheduled.`; any
-//   higher page is out of range against a total of 1 page.
-// - `page < 1` replies exactly `Page must be at least 1.`
-// - `page > total` replies exactly
-//   `Page <page> is out of range: this server has <total> page(s) of schedules.`
-//   Refusals list no rows and must not overflow on extreme page values.
-// - Listing stays guild-scoped, ephemeral, audit-free and write-free, and
-//   keeps disabled/recurring markers visible on each row.
-
 /// Invoke `/schedule-list` through the shared runtime, optionally with the
 /// `page` option.
 async fn invoke_schedule_list(runtime: &Arc<CommandRuntime>, page: Option<i64>) {
@@ -4985,7 +4755,6 @@ async fn schedule_remove_deletes_by_unique_prefix_and_refuses_ambiguous() {
     db.seed_schedule(GUILD_S, "xyz999").await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
 
-    // Unique prefix resolves and deletes one row.
     runtime
         .on_interaction(&slash(
             "schedule-remove",
@@ -4993,7 +4762,6 @@ async fn schedule_remove_deletes_by_unique_prefix_and_refuses_ambiguous() {
             vec![option("id", CommandOptionValue::String("xyz".to_owned()))],
         ))
         .await;
-    // Ambiguous prefix refuses and mutates nothing.
     runtime
         .on_interaction(&slash(
             "schedule-remove",
@@ -5001,7 +4769,6 @@ async fn schedule_remove_deletes_by_unique_prefix_and_refuses_ambiguous() {
             vec![option("id", CommandOptionValue::String("abc".to_owned()))],
         ))
         .await;
-    // No match refuses the same way.
     runtime
         .on_interaction(&slash(
             "schedule-remove",
@@ -5042,8 +4809,6 @@ async fn schedule_remove_deletes_by_unique_prefix_and_refuses_ambiguous() {
         missing["content"],
         "No unique scheduled message matches `zzz`. Use the full id from /schedule-list."
     );
-    // Only the successful delete audits: ambiguous/missing prefixes resolve
-    // to nothing and mutate nothing.
     assert_eq!(
         db.schedule_audits().await,
         vec![(
@@ -5068,8 +4833,6 @@ async fn schedule_remove_invalid_ids_refuse_before_database_access() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let runtime = runtime_without_db(gates(true, true), true, origin);
 
-    // Lengths are UTF-16 units (the guard's unit), not bytes: `é` is one
-    // unit, `😀` is two (a surrogate pair).
     let ascii_over = "x".repeat(129);
     let multibyte_over = "é".repeat(129);
     let surrogate_over = "😀".repeat(65);
@@ -5085,7 +4848,6 @@ async fn schedule_remove_invalid_ids_refuse_before_database_access() {
         "No unique scheduled message matches that id. Use the full id from /schedule-list.";
     let store_failure = "Schedule command failed; try again.";
 
-    // Missing option and empty string both hit the empty guard.
     let cases: Vec<(Vec<CommandDataOption>, &str)> = vec![
         (Vec::new(), empty_reply),
         (
@@ -5141,7 +4903,6 @@ async fn schedule_remove_invalid_ids_refuse_before_database_access() {
         );
         assert_eq!(reply["allowed_mentions"]["parse"], serde_json::json!([]));
     }
-    // The overlong reply is a hard-coded literal: hostile input is never echoed.
     for edit in &edits[2..] {
         let reply: serde_json::Value = serde_json::from_slice(&edit.body).unwrap();
         let content = reply["content"].as_str().expect("string reply");
@@ -5193,10 +4954,6 @@ async fn schedule_remove_invalid_ids_leave_store_untouched() {
         "No unique scheduled message matches `{multibyte_exact}`. Use the full id from /schedule-list."
     );
 
-    // Invalid: missing, empty, overlong ASCII / multibyte / surrogate /
-    // hostile. Boundary/missing controls: whitespace-only (a missing-ID
-    // control under current behavior, not a pre-lookup refusal) and the two
-    // exact-128-unit ids (they pass the guard, miss in the store, and echo).
     let invalid_cases: Vec<(Vec<CommandDataOption>, String)> = vec![
         (Vec::new(), empty_reply.to_owned()),
         (
@@ -5238,7 +4995,6 @@ async fn schedule_remove_invalid_ids_leave_store_untouched() {
             .await;
     }
 
-    // Forbidden effects: no row removed, no audit written.
     let remaining: Vec<String> = db
         .schedule_rows()
         .await
@@ -5259,8 +5015,6 @@ async fn schedule_remove_invalid_ids_leave_store_untouched() {
         "refusals write no scheduled.delete audit row"
     );
 
-    // Permitted vs forbidden Discord effects: one defer + one completion edit
-    // per refusal; no channel post, delete, or registry publish.
     let requests = mock.requests();
     assert_eq!(
         mock.posts_to("/callback").await.len(),
@@ -5300,9 +5054,6 @@ async fn schedule_remove_invalid_ids_leave_store_untouched() {
         "overlong reply never echoes hostile input"
     );
 
-    // Valid control: the uniquely-resolving prefix still deletes exactly one
-    // row through the same router, proving the fixture was live and the
-    // invalid inputs left the store usable.
     runtime
         .on_interaction(&slash(
             "schedule-remove",
@@ -5344,25 +5095,6 @@ async fn schedule_remove_invalid_ids_leave_store_untouched() {
     mock.shutdown().await;
     db.close().await;
 }
-
-// --- acceptance: store-failure refusals audit like other refusals ---------
-//
-// Locked contract: every schedule store-failure refusal (create read,
-// create write, remove resolve, remove delete, list read) writes exactly
-// one `automation_audit_log` row per refusal whenever the pool accepts it,
-// in the existing refusal shape: the command's `scheduled.*` action,
-// outcome `rejected`, the invoking member as `actor_id`, and a bounded
-// single-token `reason` (a fixed error class such as the log line's
-// `db_class` token, or an equivalent fixed token — never the raw sqlx /
-// Postgres message, which can carry statement or fixture detail).
-// `target_key` names the attempted row where one exists: the fresh attempt
-// id for creates, the user-supplied prefix when resolution itself fails,
-// the resolved id when the delete fails. A failed list has no schedule id,
-// so its `target_key` carries none (NULL or empty) rather than inventing
-// one. The user reply stays the existing fixed store-failure text. A dead
-// pool (audit write itself impossible) degrades to that same safe reply
-// with no panic and no leaked internals. Successful lists keep writing no
-// audit row; only the refusal audits.
 
 const SCHEDULE_STORE_FAILURE_REPLY: &str = "Schedule command failed; try again.";
 
@@ -5502,17 +5234,6 @@ async fn schedule_remove_delete_store_failure_audits_one_rejected_row() {
     db.close().await;
 }
 
-// --- acceptance: deep-pagination list failures audit like other refusals --
-//
-// Locked contract: the two deep-pagination `/schedule-list` failure paths —
-// a failed hidden-window read on a page past the first window's packed
-// pages, and an unknown-overflow deep page whose count read failed — each
-// write exactly one `automation_audit_log` row in the refusal shape above
-// (`scheduled.list` / `rejected`, the invoking member as actor, no target,
-// the failing read's bounded error-class token as reason), keeping the
-// existing fixed store-failure reply. A successful deep page still writes
-// no audit row and the page-1 over-cap render does not change.
-
 /// Dead-pool control: with a closed pool, the audit write is impossible by
 /// construction, so every schedule command must still finish with the
 /// fixed safe reply — no panic, no hang, no sqlx internals, pool address
@@ -5640,10 +5361,6 @@ async fn sole_ephemeral_reply(mock: &MockRest, case: &str) -> String {
     reply["data"]["content"].as_str().unwrap().to_owned()
 }
 
-// The router is the only answerer of `/kick`. A passing moderation gate or the
-// guild fence decides the interaction before the voice delegate is consulted,
-// so sitting in a voice room never shields a member from a moderator and a
-// foreign guild never reaches the vote path.
 #[tokio::test]
 async fn kick_moderation_outcomes_never_consult_the_voice_delegate() {
     let cases = [
@@ -5665,7 +5382,6 @@ async fn kick_moderation_outcomes_never_consult_the_voice_delegate() {
     for (case, permissions, moderation, guild, expected) in cases {
         let (mock, origin) = MockRest::start(Vec::new()).await;
         let runtime = runtime_without_db(kick_gates(moderation), false, origin);
-        // A delegate that would claim every interaction must still not run.
         let calls = wire_kick_vote(&runtime, true);
         runtime.on_interaction(&kick_as(permissions, guild)).await;
         assert_eq!(calls.load(Ordering::Relaxed), 0, "{case} skips voice");
@@ -5674,9 +5390,6 @@ async fn kick_moderation_outcomes_never_consult_the_voice_delegate() {
     }
 }
 
-// Moderation off, or the invoker lacking Kick Members, still serves the V4
-// vote for room occupants: the delegate is asked once and, when it answers
-// the interaction, the router stays silent.
 #[tokio::test]
 async fn refused_kick_hands_the_interaction_to_the_voice_delegate() {
     let cases = [
@@ -5980,7 +5693,6 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     .await
     .expect("seed custom command");
 
-    // Bootstrap reads first: the application id, then the guild name.
     let (mock, origin) = MockRest::start_script(vec![
         RestResponse {
             status: 200,
@@ -6015,7 +5727,6 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
         .await
         .expect("custom-command bootstrap (loopback REST, isolated DB)");
 
-    // The worker call site: the trigger verdict feeds `dispatch_with_verdict`.
     let accept_event = verdict_event(verdict_message(61, "3333"));
     let split_event = verdict_event(verdict_message(62, "3334"));
     let unscreened_event = verdict_event(verdict_message(63, "3335"));
@@ -6033,9 +5744,6 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
         Some(Some(FunnelDisposition::Accept)),
         "accepted create forwards its accept trigger"
     );
-    // Fail-closed: the split create never dispatches, so it can post no
-    // reply and enqueue no sticky work; the `posts.len() == 1` assertion
-    // below proves it.
     let split_trigger = worker_prefix_trigger(split, &split_event, true);
     assert!(
         split_trigger.is_none(),
@@ -6079,10 +5787,6 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     mock.shutdown().await;
     db.close().await;
 }
-
-// ---------------------------------------------------------------------------
-// `/privacy` member self-serve (parity §1 row 32)
-// ---------------------------------------------------------------------------
 
 fn privacy_interaction(member: u64, subcommand: Option<&str>) -> Interaction {
     let options = subcommand
@@ -6147,7 +5851,6 @@ fn privacy_action_decodes_known_analytics_and_deletion_subcommands() {
         privacy_action(&privacy_interaction(88, Some("delete"))),
         PrivacyAction::DeletionRequest
     );
-    // Lookup actions require their complete published request-id shape.
     assert_eq!(
         privacy_action(&privacy_request_interaction_in(
             100000000000000431,
@@ -6166,8 +5869,6 @@ fn privacy_action_decodes_known_analytics_and_deletion_subcommands() {
         )),
         PrivacyAction::DeletionReceipt
     );
-    // Missing options, a non-subcommand value and an unknown name all
-    // refuse before any database access.
     assert_eq!(
         privacy_action(&privacy_interaction(88, None)),
         PrivacyAction::Invalid
@@ -6186,7 +5887,6 @@ fn privacy_action_decodes_known_analytics_and_deletion_subcommands() {
         privacy_action(&privacy_interaction(88, Some("erase-everything"))),
         PrivacyAction::Invalid
     );
-    // A non-command interaction never dispatches.
     let mut component = privacy_interaction(88, Some("opt-out"));
     component.data = None;
     assert_eq!(privacy_action(&component), PrivacyAction::Invalid);
@@ -6250,8 +5950,6 @@ async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispat
             .await
             .expect("migrated test database; no credential fallback");
     let cutover = CutoverDb::from_pool(db.pool().clone());
-    // Real-shaped snowflakes: `opt_out_member` validates both identities
-    // (17–20 digits), so the small `GUILD`/`88` fixtures would refuse.
     const PRIVACY_GUILD: u64 = 100000000000000411;
     const MEMBER_A: u64 = 100000000000000412;
     const MEMBER_B: u64 = 100000000000000413;
@@ -6316,7 +6014,6 @@ async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispat
         }
     };
 
-    // `opt-out`: purge + suppress + exactly one receipt, other member kept.
     runtime
         .on_interaction(&privacy_interaction_in(
             PRIVACY_GUILD,
@@ -6357,13 +6054,11 @@ async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispat
         ),
         "receipt scopes the pair with a subject-free actor label"
     );
-    // A write that passes after the purge still drops for the pair.
     let (inserted, _) = two_bot_cutover::db::record_event(&cutover, &seed(&member_a_s))
         .await
         .expect("post-purge write attempts");
     assert!(!inserted, "suppressed pair stays dropped");
 
-    // `status`: opted out, guild switches default on.
     runtime
         .on_interaction(&privacy_interaction_in(
             PRIVACY_GUILD,
@@ -6371,7 +6066,6 @@ async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispat
             Some("status"),
         ))
         .await;
-    // `opt-in`: suppression clears, purged rows stay gone.
     runtime
         .on_interaction(&privacy_interaction_in(
             PRIVACY_GUILD,
@@ -6381,7 +6075,6 @@ async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispat
         .await;
     assert!(!suppressed(&member_a_s).await, "opt-in clears suppression");
     assert_eq!(events_for(&member_a_s).await, 0, "opt-in restores nothing");
-    // `status` again: persistence back on.
     runtime
         .on_interaction(&privacy_interaction_in(
             PRIVACY_GUILD,
@@ -6389,7 +6082,6 @@ async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispat
             Some("status"),
         ))
         .await;
-    // Unknown subcommand shape: usage reply, no writes.
     runtime
         .on_interaction(&privacy_interaction_in(PRIVACY_GUILD, MEMBER_A, None))
         .await;
@@ -6399,8 +6091,6 @@ async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispat
         "usage path writes nothing"
     );
 
-    // Guild-less invocation refuses on a direct call (dispatch itself stays
-    // silent outside the configured guild via the router fence).
     let mut dm = privacy_interaction_in(PRIVACY_GUILD, MEMBER_A, Some("status"));
     dm.guild_id = None;
     crate::privacy_command::privacy_command(db.pool(), &executor, &dm, None).await;
@@ -6544,8 +6234,6 @@ async fn privacy_deletion_dispatch_binds_request_status_and_receipt_to_invoker()
         ))
         .await;
 
-    // Simulate only the settled ledger state needed to exercise receipt reads;
-    // no erasure, purge, scheduler, or production database is involved.
     sqlx::query(
         "UPDATE retention_deletion_requests \
          SET status = 'completed', completed_at = clock_timestamp(), receipt_id = 'test-receipt' \
@@ -6589,8 +6277,6 @@ async fn privacy_deletion_dispatch_binds_request_status_and_receipt_to_invoker()
         ))
         .await;
 
-    // Change only the interaction id: a new tap must not reuse the completed
-    // request even though the authenticated guild and member are unchanged.
     let mut next_delete = delete.clone();
     next_delete.id = Id::new(NEXT_DELETE_INTERACTION);
     runtime.on_interaction(&next_delete).await;
@@ -6723,7 +6409,6 @@ async fn privacy_command_repeat_opt_out_skips_purge_and_cooldown_blocks_rapid_re
         .expect("suppression reads")
     }
 
-    // First purge: one receipt, suppression installed.
     runtime
         .on_interaction(&privacy_interaction_in(
             GUARD_GUILD,
@@ -6734,7 +6419,6 @@ async fn privacy_command_repeat_opt_out_skips_purge_and_cooldown_blocks_rapid_re
     assert_eq!(receipts(db.pool(), &guild_s, &member_s).await, 1);
     assert!(suppressed(db.pool(), &guild_s, &member_s).await);
 
-    // Repeat tap while suppressed: no new receipt, suppression stays.
     runtime
         .on_interaction(&privacy_interaction_in(
             GUARD_GUILD,
@@ -6749,7 +6433,6 @@ async fn privacy_command_repeat_opt_out_skips_purge_and_cooldown_blocks_rapid_re
     );
     assert!(suppressed(db.pool(), &guild_s, &member_s).await);
 
-    // Opt back in clears suppression without a receipt.
     runtime
         .on_interaction(&privacy_interaction_in(
             GUARD_GUILD,
@@ -6760,8 +6443,6 @@ async fn privacy_command_repeat_opt_out_skips_purge_and_cooldown_blocks_rapid_re
     assert!(!suppressed(db.pool(), &guild_s, &member_s).await);
     assert_eq!(receipts(db.pool(), &guild_s, &member_s).await, 1);
 
-    // Rapid re-opt inside the cooldown: blocked, still no receipt and no
-    // suppression reinstall.
     runtime
         .on_interaction(&privacy_interaction_in(
             GUARD_GUILD,
@@ -6779,8 +6460,6 @@ async fn privacy_command_repeat_opt_out_skips_purge_and_cooldown_blocks_rapid_re
         "cooldown path installs no suppression"
     );
 
-    // Past the cooldown the purge runs again: backdate the receipt, then a
-    // fresh opt-out receipts and suppresses.
     sqlx::query(
         "UPDATE privacy_opt_out_audit
          SET opted_out_at = clock_timestamp() - make_interval(mins => 11)
@@ -6846,12 +6525,6 @@ async fn privacy_command_repeat_opt_out_skips_purge_and_cooldown_blocks_rapid_re
     mock.shutdown().await;
     db.close().await.expect("drop own disposable database");
 }
-
-// ---------------------------------------------------------------------------
-// Stale-control review pins: voice-epoch/ballot silence, cross-channel stale
-// replies, and split bot-author arms. The protected acceptance module owns the
-// normative suite; these pin the review fixes without touching it.
-// ---------------------------------------------------------------------------
 
 fn stale_unknown_component(
     custom_id: &str,
@@ -6964,7 +6637,6 @@ async fn cross_channel_replaced_self_role_gets_expired_reply() {
         .expect("lazy pool");
     let executor = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin.clone()))
         .expect("mock executor");
-    // The panel moved to a new channel and message; the old source survives.
     let service = Arc::new(
         SelfRoleService::new(
             SelfRoleRuntime {
@@ -7016,7 +6688,6 @@ async fn cross_channel_replaced_self_role_gets_expired_reply() {
         true,
         service,
     );
-    // A press on the old panel message in the old channel.
     let mut press = slash("unused", Some(OLD_CHANNEL), Vec::new());
     press.guild_id = Some(Id::new(SR_GUILD));
     press.id = Id::new(SR_EVENT);
@@ -7081,8 +6752,6 @@ async fn music_ingress_decision_survives_a_republication() {
         body: Some(serde_json::to_string(&receipt).expect("registry receipt")),
         ..RestResponse::status(200)
     };
-    // The first receipt confirms `/music` as 9002; the republication reissues
-    // it as 9004, retiring the ID the member already invoked.
     let (mock, origin) = MockRest::start_script(vec![
         body(music_receipt(&defs, Some(9002))),
         body(music_receipt(&defs, Some(9004))),
@@ -7103,17 +6772,13 @@ async fn music_ingress_decision_survives_a_republication() {
         .publish_registry_checked(Some(1111))
         .await
         .expect("republication");
-    // The live registry no longer owns the old ID, but the decision made at
-    // ingress still reaches the observer, so the member gets one answer.
     assert!(!runtime.music_owns_interaction(&in_flight));
     assert!(runtime.music_yielded(&in_flight));
-    // Nothing is yielded retroactively: a late arrival on the retired ID is not.
     let late = music_invocation(5002, 9002);
     assert!(!runtime.yield_to_music(&late));
     assert!(!runtime.music_yielded(&late));
     let fresh = music_invocation(5003, 9004);
     assert!(runtime.yield_to_music(&fresh) && runtime.music_yielded(&fresh));
-    // The shared dispatcher never answered the yielded interaction.
     assert_eq!(mock.requests().len(), 2);
     mock.shutdown().await;
 }
@@ -7288,7 +6953,7 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
         interaction
     };
     let connect = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
-    let now = 1_798_761_600_000; // 2027-01-01 UTC
+    let now = 1_798_761_600_000;
     let submit =
         async |interaction: &Interaction| execute(GUILD, &db.pool, &rest, interaction, now).await;
     assert!(submit(&schedule(connect)).await.is_err());
@@ -7393,7 +7058,6 @@ async fn member_moderation_failure_shows_its_reference_and_a_refusal_does_not() 
     assert_eq!(completed["ref"], reference.to_string());
     mock.shutdown().await;
 
-    // No target option: refused before any cooldown, read or mutation.
     let (mock, origin) = MockRest::start(Vec::new()).await;
     let runtime = runtime_with_member(member_gates(), origin, lazy_pool());
     let mut refused = slash("ban", Some(CHANNEL), Vec::new());

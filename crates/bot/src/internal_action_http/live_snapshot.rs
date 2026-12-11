@@ -25,7 +25,6 @@ use two_bot_core::{
     realtime_wire::{Id, WireTime},
 };
 
-// Leave room for the response in the Web client's 2.5-second pull budget.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct SnapshotScope {

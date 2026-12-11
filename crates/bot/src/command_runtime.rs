@@ -194,9 +194,6 @@ pub(crate) const LANE_PRIVILEGED: usize = 3;
 pub(crate) const LANE_BUSY: usize = 4;
 pub(crate) const LANE_REACTIONS: usize = 5;
 
-// A single member's reaction burst must leave room for other members: the
-// per-member budget stays strictly below the lane cap, so fairness holds even
-// before the saturation drop is reached.
 const _: () = assert!(
     PER_USER_IN_FLIGHT < DISPATCH_LIMITS[LANE_REACTIONS],
     "per-member reaction budget must leave room for other members"
@@ -244,7 +241,6 @@ impl DispatchTasks {
     }
 }
 
-// Lane labels stay in `DISPATCH_LIMITS` order with the global metric allowlist.
 const _: () = assert!(two_bot_core::metrics::DISPATCH_LANES.len() == DISPATCH_LIMITS.len());
 
 /// Cancels admitted work on gateway exit, including supervisor cancellation.
@@ -351,8 +347,6 @@ pub struct CommandRuntime {
 /// Recent `/music` yields kept for the observer; far above any ingress backlog.
 const MUSIC_YIELD_WINDOW: usize = 4096;
 
-// Each in-flight LFG execution holds up to two connections of the shared pool;
-// the gateway checkpoint writer must still find one free.
 const _: () = assert!(
     two_bot_discord::lfg_interactions::LFG_MAX_IN_FLIGHT * 2 < two_bot_store::DB_POOL_MAX as usize
 );
@@ -385,8 +379,6 @@ impl CommandRuntime {
     ) -> Arc<Self> {
         let automations = router.gates().automations;
         let mut router = router;
-        // Registration documents the ownership the router outcome names; the
-        // shared router routes member verbs by name table regardless.
         if member.is_some() {
             router.register(Box::new(SliceHandler(HandlerId::TempbanList)));
             for action in [
@@ -465,9 +457,6 @@ impl CommandRuntime {
     }
 
     pub(crate) fn set_automod(&self, activation: Arc<crate::automod_gateway::ProductionAutomod>) {
-        // Boot attaches AutoMod before the shard can publish. Both READY and
-        // custom-command republication use this same router, even if custom
-        // commands bootstrapped before AutoMod was attached.
         self.automod.get_or_init(|| activation).preview(|automod| {
             self.interactions
                 .router
@@ -542,9 +531,6 @@ impl CommandRuntime {
                 return None;
             }
         };
-        // A denied capability never reaches its feature-specific validation:
-        // live/unknown identities must retain unrelated commands even with
-        // stale moderation env. Permitted staging still validates every gate.
         let moderation =
             if activation.permitted(two_bot_core::activation::LiveCapability::Moderation) {
                 match ModerationGates::from_env() {
@@ -595,9 +581,6 @@ impl CommandRuntime {
                 return None;
             }
         };
-        // A refused tickets capability never constructs its runtime, so a
-        // live identity gets no supervisor, no component execution, and a
-        // narrowed router gate; unrelated commands keep working.
         let tickets = if activation.permitted(two_bot_core::activation::LiveCapability::Tickets) {
             match ticket_config {
                 Some(config) => match crate::ticket_runtime::TicketRuntime::new(
@@ -650,23 +633,17 @@ impl CommandRuntime {
         activation: &BootActivation,
     ) -> Arc<Self> {
         let gates = activation.constrain_router(gates);
-        // The service only serves an open, permitted surface.
         let self_roles = self_roles.filter(|_| gates.self_roles);
-        // A refused tickets capability keeps no runtime even when the caller
-        // composed one: no supervisor, no component execution, narrowed gate.
         let tickets = tickets.filter(|_| gates.tickets);
         let guild_id = gates
             .configured_guild
             .expect("boot supplies configured guild");
-        // The ordered leveling path shares this runtime's executor/pacing.
         let leveling = LevelingRuntime::new(
             pool.clone(),
             Arc::new(executor.clone()),
             guild_id,
             onboarding,
         );
-        // No custom-command store exists on main yet: an empty slice is the
-        // authoritative baseline (same as before LFG).
         let mut router = router_with_commands(gates);
         if let Some(application_id) = activation.application_id() {
             router.enable_mod_preflight(application_id);
@@ -685,12 +662,7 @@ impl CommandRuntime {
             tickets,
             member,
         );
-        // Pin the token-derived application identity before any READY arming:
-        // a READY-supplied id stays untrusted until this boot pin confirms it
-        // in `publish_registry_checked`. Zero means unpinned (unparseable
-        // token); such a runtime never publishes on faith.
         if let Some(application_id) = activation.application_id() {
-            // Cold RESUME has no READY to identify the bot user.
             runtime.set_identity(application_id, application_id);
         }
         runtime
@@ -779,7 +751,6 @@ impl CommandRuntime {
                 dry_run: false,
             },
         );
-        // Tests provide an authoritative empty custom-command fixture.
         let runtime = Self::build(
             pool,
             executor,
@@ -791,10 +762,6 @@ impl CommandRuntime {
             None,
             member,
         );
-        // Tests pin the mock-Discord application identity (1111), like a boot
-        // whose token parses to it, so READY/RESUMED trust flows exercise
-        // the pin. The bot user stays unknown (0), so nonce recovery still
-        // resolves it through the executor exactly as on main.
         runtime.interactions.set_application_id(1111);
         runtime.application_id.store(1111, Ordering::Relaxed);
         runtime
@@ -818,9 +785,6 @@ impl CommandRuntime {
         }
         match event {
             Event::Ready(ready) => {
-                // The ordered surface owns registry publication; identity still
-                // initializes here so LFG keeps READY's ids without a REST read.
-                // A READY-supplied id never overwrites the boot pin on faith.
                 let ready_application = ready.application.id.get();
                 let pinned = self.application_id.load(Ordering::Relaxed);
                 if pinned == 0 || pinned == ready_application {
@@ -832,10 +796,6 @@ impl CommandRuntime {
                     );
                 }
                 self.dispatch_ticket_connection(event);
-                // A reconnect still heals a failed publication: republish the
-                // full set when a durable pending marker says the picker is
-                // stale. Without a marker this spawns no REST work, so the
-                // boot sync stays the single writer.
                 let runtime = Arc::clone(self);
                 let application_id = ready.application.id.get();
                 self.spawn(LANE_REGISTRY, async move {
@@ -847,8 +807,6 @@ impl CommandRuntime {
             }
             Event::Resumed => {
                 self.dispatch_ticket_connection(event);
-                // Same reconnect-time healing as READY: the marker read keeps
-                // this publication-free unless a publication actually failed.
                 let runtime = Arc::clone(self);
                 self.spawn(LANE_REGISTRY, async move {
                     runtime.publish_registry_if_resync_pending(None).await;
@@ -1035,8 +993,6 @@ impl CommandRuntime {
         let runtime = Arc::clone(self);
         let flow = target.flow;
         let work = async move {
-            // Shedding load is a member-visible failure: the busy reply
-            // carries the flow's reference like any other error.
             two_bot_core::interaction_scope::record_failure("dispatch_busy");
             let (id, token) = (target.interaction_id, &target.token);
             let response = ephemeral(BUSY_REPLY);
@@ -1170,9 +1126,6 @@ impl CommandRuntime {
         {
             let unshared = Arc::get_mut(&mut runtime).expect("unshared test runtime");
             unshared.tickets = Some(tickets);
-            // No boot token pins this constructor: registry publication may
-            // resolve the application id through the token-authenticated
-            // lookup, exactly like a boot whose token never parses.
             unshared.application_id.store(0, Ordering::Relaxed);
         }
         runtime
@@ -1205,7 +1158,6 @@ impl CommandRuntime {
     /// between them could leave a member without a reply (retired ID) or with
     /// two (ID reassigned to the dispatcher).
     pub(crate) fn yield_to_music(&self, interaction: &Interaction) -> bool {
-        // A song pick button belongs to `/music` while `/music` is published.
         let pick = two_bot::music_commands::is_pick(interaction)
             && self.interactions.router.music_owns_command("music");
         if !pick && !self.music_owns_interaction(interaction) {
@@ -1298,12 +1250,6 @@ impl CommandRuntime {
                 else {
                     return true;
                 };
-                // The gateway also delivers these to their feature owners. Yield
-                // before user-slot/lane admission so overload cannot race the
-                // voice, onboarding preview or reopen defer with the shared
-                // busy callback. Preview picker clicks yield the same way:
-                // onboarding owns their defer and guidance, so a saturated
-                // shared lane must not race it with a competing busy callback.
                 if self.yield_to_music(&interaction)
                     || self.voice_command_owned(&interaction)
                     || crate::onboarding::owns_welcome_preview(&interaction)
@@ -1333,12 +1279,6 @@ impl CommandRuntime {
                         if TicketAction::from_custom_id(&component.custom_id).is_some()
                 );
                 if let Some(tickets) = self.tickets.as_ref().filter(|_| is_ticket) {
-                    // Ticket components never entered the shared
-                    // user-slot/lane admission: the ticket runtime admits
-                    // synchronously before spawning, and overload gets the
-                    // same one-call ephemeral busy reply as the shared lanes
-                    // instead of silence. The busy target is captured before
-                    // the handler moves the interaction.
                     let busy = self.busy_target(&interaction);
                     let interaction_id = interaction.id.get();
                     let user = interaction.author_id().map(|id| id.get());
@@ -1374,10 +1314,6 @@ impl CommandRuntime {
             Event::ReactionAdd(reaction) => self.dispatch_self_role_reaction(&reaction.0, false),
             Event::ReactionRemove(reaction) => self.dispatch_self_role_reaction(&reaction.0, true),
             Event::Ready(ready) => {
-                // A READY-supplied application id never overwrites the boot
-                // pin on faith: arm identity only when the token-derived pin
-                // confirms it (or no pin exists). Publication re-checks this
-                // in `publish_registry_checked`.
                 let ready_application = ready.application.id.get();
                 let pinned = self.application_id.load(Ordering::Relaxed);
                 if pinned == 0 || pinned == ready_application {
@@ -1398,9 +1334,6 @@ impl CommandRuntime {
                 })
             }
             Event::Resumed => {
-                // Saved sessions emit RESUMED without READY: wake ticket
-                // maintenance through the shared ticket scope before the
-                // registry sync, exactly as the ordered surface does.
                 self.dispatch_ticket_connection(event);
                 let runtime = Arc::clone(self);
                 self.spawn(LANE_REGISTRY, async move {
@@ -1420,8 +1353,6 @@ impl CommandRuntime {
             Event::Ready(ready) => tickets.on_ready(ready.user.id.get()),
             Event::Resumed => {
                 let runtime = Arc::clone(self);
-                // Application ids are not author ids. Keep this lookup within
-                // the ticket shutdown scope, independent of registry sync.
                 tickets.spawn(async move {
                     runtime.ready_tickets_after_resume().await;
                 });
@@ -1467,9 +1398,6 @@ impl CommandRuntime {
             return;
         };
         let Some(input) = service.component_input(interaction) else {
-            // Stale reference (removed panel, replaced source message, or
-            // removed option): one expired-control reply, zero mutation.
-            // Malformed input stays silent.
             if service.stale_component(interaction) {
                 self.answer(
                     interaction,
@@ -1532,7 +1460,6 @@ impl CommandRuntime {
         };
         match self.executor.current_bot_user_id().await {
             Ok(bot_id) => {
-                // Reuse this lookup for LFG nonce recovery; no extra REST read.
                 self.interactions.set_bot_user_id(bot_id);
                 tickets.on_ready(bot_id);
             }
@@ -1587,23 +1514,15 @@ impl CommandRuntime {
     ) -> Result<(), RegistrySyncError> {
         let mut synced = self.registry_synced.lock().await;
         if application_id.is_none() && *synced {
-            // A management publication failed after this flag was set, so the
-            // picker is stale and this reconnect republishes. An absent or
-            // unreadable marker keeps the no-op; a later management publish
-            // or the boot resync still heals.
             if !self.registry_resync_pending().await {
                 return Ok(());
             }
         }
-        // Once bootstrapped, custom commands own the full-set publisher: it
-        // loads persisted rows and serializes add/remove republication.
         if let Some(custom) = self.gateway_commands.get() {
             let application_id = match application_id {
                 Some(id) => id,
                 None => match self.executor.current_application_id().await {
                     Ok(id) => {
-                        // RESUMED carries no application: arm the interaction
-                        // fence from this registry lookup, as below.
                         self.interactions.set_application_id(id);
                         self.application_id.store(id, Ordering::Relaxed);
                         id
@@ -1627,9 +1546,6 @@ impl CommandRuntime {
             return Ok(());
         };
         let application_id = match application_id {
-            // A READY-supplied id is untrusted: the boot token's own identity
-            // must confirm it before anything is published. A runtime with no
-            // boot pin (zero) never publishes on faith.
             Some(id) => {
                 let pinned = self.application_id.load(Ordering::Relaxed);
                 if pinned == 0 || pinned != id {
@@ -1647,9 +1563,6 @@ impl CommandRuntime {
                     .current_application_id()
                     .await
                     .map_err(|_| RegistrySyncError::ApplicationLookup)?;
-                // The token-authenticated lookup answers for this very token;
-                // a boot pin (always present for a parseable token) must still
-                // agree before anything is published.
                 let pinned = self.application_id.load(Ordering::Relaxed);
                 if pinned != 0 && pinned != id {
                     warn!(
@@ -1658,8 +1571,6 @@ impl CommandRuntime {
                     );
                     return Ok(());
                 }
-                // RESUMED carries no application: arm the interaction fence from
-                // this registry lookup instead of a separate identity read.
                 self.interactions.set_application_id(id);
                 self.application_id.store(id, Ordering::Relaxed);
                 id
@@ -1728,8 +1639,6 @@ impl CommandRuntime {
             return;
         };
         let interaction = interaction.as_ref();
-        // The onboarding ingress already owns the preview's receive-relative
-        // ACK and private refusal. Never double-answer it here.
         if crate::onboarding::owns_welcome_preview(interaction) {
             return;
         }
@@ -1744,13 +1653,6 @@ impl CommandRuntime {
             return;
         }
         let routed = route_interaction(&self.interactions.router, interaction, None);
-        // Per-invocation live overlay (self-role per-dispatch pattern): the
-        // live snapshot wins over the boot value the router already admitted,
-        // so a stored `0` refuses with the disabled reply while an absent row
-        // executes. Refuse-only, so boot-off registration is unchanged. The
-        // name-aware overlay also rewrites a live-gated permission refusal to
-        // the disabled reply while live-off, matching boot-off
-        // gate-before-permission order for unprivileged members.
         let routed = match routed {
             RoutedInteraction::Slash { name, outcome } => {
                 let guild = interaction
@@ -1837,12 +1739,6 @@ impl CommandRuntime {
         };
         let owner = self.shared_defer_handler(&name, interaction.application_id.get());
         let callback_receipt = owner.map(|_| receipt.received_at);
-        // V4 `kick` collision: this router is the only answerer. The guild
-        // fence, the moderation gate and the Kick Members check run first, and
-        // a moderator who passes them is never turned into a voter (a target
-        // sitting in a room is no shield). Only a refusal that the V4 vote
-        // contract can still serve reaches the voice runtime: moderation off,
-        // or the invoker lacking Kick Members. The guild fence never does.
         if name == "kick"
             && matches!(
                 outcome,
@@ -1930,39 +1826,21 @@ impl CommandRuntime {
             return;
         }
         if handler == HandlerId::Reopen {
-            // The onboarding worker owns `/reopen` end to end (ingress defer
-            // at reception plus the durable menu job through the same
-            // pipeline as the picker components). Answering here — even the
-            // unavailable terminal below — would race that owner for the
-            // single initial callback, so this runtime stays silent exactly
-            // like it does for the `GamePicker`/`SessionPicker` components.
             return;
         }
         if matches!(handler, HandlerId::Rank | HandlerId::Leaderboard) {
-            // Leveling owns its defer-then-edit lifecycle: an ephemeral defer
-            // for rank, a public defer for leaderboard, each completed by one
-            // original-response edit (a sanitized unavailable reply when the
-            // acknowledged store read fails). Never send the generic ephemeral
-            // defer as well, and never answer here: a failed or uncertain
-            // defer already returned with zero reads and nothing further to
-            // send, so this branch only logs the sanitized cause.
             if let Err(error) = self.leveling.handle_interaction(interaction, handler).await {
                 warn!(interaction_id = %interaction.id.get(), command = %name, reason = leveling_class(&error), "leveling interaction failed");
             }
             return;
         }
         if handler == HandlerId::Help {
-            // Read the actual confirmed publication, including DB-backed
-            // custom rows and successful add/remove refreshes. No store wait.
-            // An omitted selector keeps the grouped index; a selector reads
-            // one confirmed definition, never an unconfirmed refresh.
             let response = match self.published_commands() {
                 Some(defs) => match (
                     help_command_selector(interaction),
                     help_focus_selector(interaction),
                 ) {
                     (None, HelpSubcommand::Absent) => help_response(&defs),
-                    // A focused path without a root is malformed, not an index.
                     (None, _) => help_detail_response(unknown_help_branch_correction()),
                     (Some(raw), focus) => {
                         let def = canonical_help_selector(&raw).and_then(|name| {
@@ -1998,8 +1876,6 @@ impl CommandRuntime {
                 .await;
             return;
         }
-        // Acknowledge before any database wait or Discord cleanup. If the
-        // acknowledgement fails, do not mutate state without a reply path.
         if !self.defer(interaction, &name, callback_receipt).await {
             return;
         }
@@ -2042,16 +1918,10 @@ impl CommandRuntime {
             }
             "game-mix" => {
                 let guild_id = self.guild_id.to_string();
-                // The CLI requires an explicit live-guild opt-in. This
-                // Discord read has no rollout approval mechanism, and the
-                // browse selectors never become one.
                 if guild_id == two_bot_core::backup::guild_config::LIVE_GUILD_ID {
                     self.finish(interaction, "Game activity reports are not enabled for the live guild. This command does not authorize production reporting.").await;
                     return;
                 }
-                // Strict selector decode before any storage read: an
-                // invalid, duplicated, unknown or type-confused option is
-                // one private correction, never a silently served report.
                 let browse = match game_mix_browse_request(interaction) {
                     Ok(browse) => browse,
                     Err(correction) => {
@@ -2066,9 +1936,6 @@ impl CommandRuntime {
                 {
                     Ok(rows) => {
                         let reply = match browse {
-                            // The optionless default render is byte-stable:
-                            // browse rendering applies only once a selector
-                            // was explicitly chosen.
                             None => {
                                 two_bot_core::game_activity::render_game_activity_discord_report(
                                     self.guild_id,
@@ -2207,8 +2074,6 @@ impl CommandRuntime {
             "feed-resume" => Some(HandlerId::FeedResume),
             "feed-list" => Some(HandlerId::FeedList),
             "feed-inspect" => Some(HandlerId::FeedInspect),
-            // Member verbs and the staff ledger use the shared defer only
-            // when their consumer is wired.
             "tempban-list" if self.member.is_some() => Some(HandlerId::TempbanList),
             "ban" if self.member.is_some() => Some(HandlerId::Moderation(ModerationAction::Ban)),
             "tempban" if self.member.is_some() => {
@@ -2278,10 +2143,6 @@ impl CommandRuntime {
         let reply = match tickets.execute(interaction, action).await {
             Ok(reply) => reply,
             Err(error) => {
-                // Failures answered with the generic retry copy show a Ref:
-                // (storage, timeout, lane, REST, missing evidence); domain
-                // refusals (already claimed or closing, not open, no
-                // ticket) stay unmarked.
                 use crate::ticket_runtime::Failure;
                 if error.is_storage_failure()
                     || matches!(
@@ -2295,11 +2156,6 @@ impl CommandRuntime {
                     two_bot_core::interaction_scope::record_failure("ticket_action");
                 }
                 let action_token = ticket_action_token(action);
-                // Best-effort enrichment: when the failure is itself a SQL
-                // storage failure, skip the decorating lookup instead of
-                // spending a second pool acquisition on a sick store. The
-                // lookup is also time-boxed so a slow store cannot delay the
-                // user-visible error reply; expiry degrades to no context.
                 let context = if error.is_storage_failure() {
                     None
                 } else {
@@ -2380,7 +2236,6 @@ impl CommandRuntime {
                 }
             })
         else {
-            // Debounced, disabled, claimed, or fenced by an uncertain delivery.
             return ActivityOutcome::Held;
         };
 
@@ -2437,11 +2292,6 @@ impl CommandRuntime {
                         }
                     }
                     Err(err) => {
-                        // Record failed — the post may be live but unrecorded.
-                        // Only proven orphan absence reopens the window;
-                        // anything else re-arms the fence claim-blind: an
-                        // administrator reconfigure during the POST may have
-                        // disarmed the fence the claim armed.
                         warn!(
                             reason = db_class(&err),
                             "sticky record failed; confirming orphan absence"
@@ -2461,9 +2311,6 @@ impl CommandRuntime {
                                 ActivityOutcome::Held
                             }
                             Err(cleanup_err) => {
-                                // An administrator reconfigure during the POST
-                                // may have disarmed the claim's fence; re-arm
-                                // claim-blind before diagnosing.
                                 self.fence_uncertain(&guild_id, &channel_id).await;
                                 self.diagnose_uncertain(
                                     &guild_id,
@@ -2478,22 +2325,12 @@ impl CommandRuntime {
                 }
             }
             Ok(_) => {
-                // A 2xx without a usable id is not a confirmed replacement
-                // (the executor normally rejects these before they arrive).
-                // Discord may have accepted the post, so re-arm the fence
-                // claim-blind — an administrator reconfigure during the POST
-                // may have disarmed the claim's fence — then diagnose.
                 self.fence_uncertain(&guild_id, &channel_id).await;
                 self.diagnose_uncertain(&guild_id, &channel_id, "receipt_id_unusable")
                     .await;
                 ActivityOutcome::Held
             }
             Err(err) => {
-                // Only a proven no-send reopens the window (explicit
-                // rejection, rate limit, local guard, or a pre-wire
-                // admission refusal — none of them reached Discord as a
-                // mutation). Timeouts, transport losses and ambiguous
-                // statuses re-arm the fence: the post may be live.
                 let admission_refused = err.is_admission_blocked()
                     || matches!(
                         discord_class(&err),
@@ -2513,9 +2350,6 @@ impl CommandRuntime {
                     )
                     .await;
                 } else {
-                    // Ambiguous outcome, possibly live: re-arm claim-blind
-                    // (an administrator reconfigure during the POST may have
-                    // disarmed the fence) before diagnosing.
                     self.fence_uncertain(&guild_id, &channel_id).await;
                     self.diagnose_uncertain(&guild_id, &channel_id, discord_class(&err))
                         .await;
@@ -2766,8 +2600,6 @@ impl CommandRuntime {
                     self.finish(interaction, FEED_STORE_FAILURE_REPLY).await;
                 }
             },
-            // `FeedCommand::Add` can only plan to `Add`; the other arms are
-            // unreachable, not silently wrong.
             Ok(plan) => {
                 warn!(?plan, "feed-add planned to a non-add variant");
             }
@@ -2784,8 +2616,6 @@ impl CommandRuntime {
     /// options refuse before any store read or audit via
     /// [`feed_remove_option_strict`].
     async fn feed_remove(&self, interaction: &Interaction) {
-        // Remove does not bind to the invoking channel; `channel_id` is only
-        // context the planner ignores for this command.
         let channel_id = interaction_channel(interaction).unwrap_or_default();
         let inputs = self.feed_inputs(interaction);
         let context = inputs.context(&channel_id);
@@ -2849,8 +2679,6 @@ impl CommandRuntime {
     /// A store failure audits one `feed.pause`/`rejected` refusal row, then
     /// replies safe.
     async fn feed_pause(&self, interaction: &Interaction) {
-        // Pause does not bind to the invoking channel; `channel_id` is only
-        // context the planner ignores for this command.
         let channel_id = interaction_channel(interaction).unwrap_or_default();
         let inputs = self.feed_inputs(interaction);
         let context = inputs.context(&channel_id);
@@ -2917,8 +2745,6 @@ impl CommandRuntime {
     /// failure audits one `feed.resume`/`rejected` refusal row, then replies
     /// safe.
     async fn feed_resume(&self, interaction: &Interaction) {
-        // Resume does not bind to the invoking channel; `channel_id` is only
-        // context the planner ignores for this command.
         let channel_id = interaction_channel(interaction).unwrap_or_default();
         let inputs = self.feed_inputs(interaction);
         let context = inputs.context(&channel_id);
@@ -3008,8 +2834,6 @@ impl CommandRuntime {
     /// Malformed `id` options refuse before any store read via
     /// [`feed_inspect_options_strict`].
     async fn feed_inspect(&self, interaction: &Interaction) {
-        // Inspect does not bind to the invoking channel; `channel_id` is only
-        // context the planner ignores for this command.
         let channel_id = interaction_channel(interaction).unwrap_or_default();
         let inputs = self.feed_inputs(interaction);
         let context = inputs.context(&channel_id);
@@ -3444,8 +3268,6 @@ pub(crate) fn feed_add_options_strict(
     if sources.len() > 1 {
         return Err(FEED_ADD_DUPLICATE_SOURCE);
     }
-    // Wrong-type phase: a present-but-unusable option refuses before any
-    // missing option is named, in declared order.
     if !matches!(kinds.first(), None | Some(CommandOptionValue::String(_))) {
         return Err(FEED_ADD_INVALID_KIND);
     }
@@ -3784,17 +3606,11 @@ pub(crate) fn router_with_commands(gates: RouterGates) -> InteractionRouter {
     let mut router = InteractionRouter::new(gates);
     if gates.moderation {
         register_channel_handlers(&mut router);
-        // The staff ledger read executes in this runtime (member consumer
-        // present); registration documents the ownership the router names.
         router.register(Box::new(SliceHandler(HandlerId::ModerationRecent)));
     }
     if gates.automations {
         router.register(Box::new(StickyHandler));
         router.register(Box::new(SliceHandler(HandlerId::Giveaway)));
-        // Custom commands are an automations capability: a refused identity
-        // must not even resolve their handlers (4014 isolation depends on the
-        // narrowed intent too). Dispatch refuses and publish withholds when
-        // off, but registration alone would advertise the surface.
         two_bot_discord::custom_commands::CustomCommandRuntime::register(&mut router);
     }
     if gates.announcements {
@@ -3805,8 +3621,6 @@ pub(crate) fn router_with_commands(gates: RouterGates) -> InteractionRouter {
             HandlerId::FeedResume,
             HandlerId::FeedList,
             HandlerId::FeedInspect,
-            // The ordered RSVP surface executes these ids; registration
-            // documents the ownership the router outcome names.
             HandlerId::Rsvp,
             HandlerId::RsvpAttendance,
         ] {
@@ -3816,32 +3630,18 @@ pub(crate) fn router_with_commands(gates: RouterGates) -> InteractionRouter {
     if gates.scorecard {
         router.register(Box::new(SliceHandler(HandlerId::ScorecardAttendance)));
     }
-    // Leveling is not an activation-fenced capability: the core rank and
-    // leaderboard commands stay available to every permitted identity.
     for id in [HandlerId::Rank, HandlerId::Leaderboard] {
         router.register(Box::new(SliceHandler(id)));
     }
     if two_bot_core::router::next_event_guild(gates.configured_guild) {
         router.register(Box::new(SliceHandler(HandlerId::NextEvent)));
     }
-    // `/help` discovery is never activation-fenced either: it renders from
-    // the live publish set, so gated-off features simply do not appear.
     router.register(Box::new(SliceHandler(HandlerId::Help)));
-    // `/privacy` member self-serve is never activation-fenced either: every
-    // member may opt out of analytics in any guild.
     router.register(Box::new(SliceHandler(HandlerId::Privacy)));
-    // `/reopen` picker recovery is never activation-fenced either: every
-    // member may reopen their own pickers in any gate state. Execution
-    // lives in the onboarding worker (`on_interaction` below stays silent
-    // for it, exactly like the picker components); this registration only
-    // advertises the ownership the router outcome names.
     router.register(Box::new(SliceHandler(HandlerId::Reopen)));
-    // Onboarding ingress owns the preview, including its private refusal.
     router.register(Box::new(SliceHandler(HandlerId::WelcomePreview)));
     router.register(Box::new(SliceHandler(HandlerId::GameMix)));
     router.register(Box::new(SliceHandler(HandlerId::HomeStats)));
-    // Registered always; publication stays off until `TWO_EVENT_TOOLS=1`
-    // calls `enable_event_tools`, so an unset flag advertises nothing.
     router.register(Box::new(SliceHandler(HandlerId::EventTools)));
     router
 }
@@ -3887,8 +3687,6 @@ fn preview_attempt_response(
     result: AttemptResult,
     metrics: &two_bot_core::metrics::Metrics,
 ) -> InteractionResponse {
-    // Count the outcome once, before delivery. Callback failure or retry does
-    // not change it, and a successful replay has no metric to record.
     if let Some(labels) = result.metric {
         metrics.automod_preview(labels);
     }
@@ -4017,8 +3815,6 @@ pub(crate) fn sticky_options_strict(
     if debounces.len() > 1 {
         return Err(STICKY_DUPLICATE_DEBOUNCE);
     }
-    // Wrong-type phase: a present-but-unusable option refuses before a
-    // missing `body` is named, in declared order.
     if !matches!(bodies.first(), None | Some(CommandOptionValue::String(_))) {
         return Err(STICKY_INVALID_BODY);
     }
