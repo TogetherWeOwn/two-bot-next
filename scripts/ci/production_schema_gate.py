@@ -1,27 +1,4 @@
 #!/usr/bin/env python3
-"""Pre-deploy schema-drift gate for deploy-production (read-only plan, fail closed).
-
-Runs the reviewed `staging-migrate --target production --plan` binary against
-the production database through the no-reviewer `production-migrate-plan`
-environment binding and refuses a new build when either `pending_before` or
-`pending_store_before` is non-empty. The expected host, database and branch pins are non-secret
-workflow vars (`vars.TWO_BOT_PRODUCTION_HOST/DATABASE/BRANCH_ID`), read here
-from the environment
-independently of the secret binding; a pooled, unparseable or mismatched
-binding refuses before any plan runs, exactly as the manual plan does. DDL
-never runs here: drift is fixed by the manual `production-migrate` apply
-dispatch named in the failure, never by this workflow.
-
-A rollback restores the previously serving Worker version and container image
-without introducing a new build, and a live-SHA takeover redeploy re-serves
-the build already running in production: neither changes the schema the
-source needs, so both waive this gate (recorded in the manifest, never a
-silent skip). Every other deploy must prove a drift-free production ledger
-first: the 10-15 incident crash-looped a build whose migrations (event-store
-capture, retention queues, member catch-up) staging had and production
-lacked, and the release gate cannot catch a missing table the binary needs
-at gateway startup.
-"""
 
 import os
 import subprocess
@@ -43,7 +20,6 @@ CONNECTION_WARN_PCT = 80.0
 
 
 def is_staging_host(host_lower):
-    """Mirror the binary's staging fence: production never targets these."""
     return (
         host_lower == "agent-testdb"
         or host_lower == "127.0.0.1"
@@ -87,7 +63,6 @@ def pins_from_url(url):
 
 
 def branch_id_valid(value):
-    """Mirror the binary's bare branch-id shape (alphanumerics, dash, underscore, <=63)."""
     return (
         isinstance(value, str)
         and 0 < len(value) <= 63
@@ -96,20 +71,6 @@ def branch_id_valid(value):
 
 
 def verify_binding(url, expected_host, expected_database, expected_branch):
-    """Refuse unless the secret binding matches the independently pinned identity.
-
-    Mirrors `validate_request` + `verify_target` in staging_migrate.rs for the
-    production target: the expected pins are production-fenced (non-empty bare
-    names, never a staging host; the `prod` substring stays allowed because
-    the production host and database are production-like by construction; a
-    PlanetScale pin requires a bare branch id), the binding shape is parsed
-    by `pins_from_url`, and the binding host/database must equal the pins
-    (host case-insensitively, database exactly). A non-empty expected branch
-    must equal the binding username's `{role}.{branch_id}` suffix
-    case-insensitively; an empty expected branch refuses a PlanetScale
-    binding, so an unpinned gate cannot read an unpinned branch. Every
-    refusal is a fixed string: nothing echoes the URL or the pins.
-    """
     host_pin = (expected_host or "").strip()
     db_pin = (expected_database or "").strip()
     branch_pin = (expected_branch or "").strip()
@@ -141,7 +102,6 @@ def verify_binding(url, expected_host, expected_database, expected_branch):
 
 
 def drift_message(pending, source_sha, store_pending=()):
-    """Fail-closed deploy refusal naming each lagging chain and its manual fix."""
     chains = []
     if pending:
         versions = ",".join(str(v) for v in pending)
@@ -165,7 +125,6 @@ def drift_message(pending, source_sha, store_pending=()):
 
 
 def waive_reason(mode, allow_unstaged):
-    """Why this run skips the ledger check, or None when it must run."""
     if mode == "rollback":
         return "rollback restores the previously serving build without a new schema"
     if allow_unstaged == "true":
@@ -174,16 +133,6 @@ def waive_reason(mode, allow_unstaged):
 
 
 def connection_warning(manifest):
-    """Surface a hot production pool in logs; never a gate failure.
-
-    Reads the real plan-manifest shape the binary emits:
-    ``manifest["audit"]["connection_usage"]`` with ``used`` and
-    ``max_connections`` counts. The ratio uses the non-superuser ceiling
-    the binary warns on: ``effective_max_connections`` when present, else
-    ``max_connections - reserved_connections``, else raw ``max_connections``
-    (older manifests). Degenerate or absent usage never warns, mirroring
-    the binary's own warning boundary (strictly above 80%).
-    """
     if not isinstance(manifest, dict):
         return None
     audit = manifest.get("audit")
@@ -215,13 +164,6 @@ def connection_warning(manifest):
 
 
 def run_gate(binary, source_sha, url, expected_host, expected_database, expected_branch):
-    """Run the plan binary and return its manifest dict (raises on refusal).
-
-    The independently pinned identity is verified against the binding first,
-    then passed to the binary (never derived from the binding), so the
-    binary's own `verify_target` compares the secret with the pins, as the
-    manual plan does.
-    """
     validate_source_sha(source_sha)
     host, database, branch = verified_pins(
         verify_binding, url, expected_host, expected_database, expected_branch,

@@ -59,11 +59,6 @@ def schema_ddl_lines(literal, first_line):
 
 
 def run_scan(ast_grep, all_rules=False):
-    """Return enforced hits as (path, line) or (rule_id, path, line) tuples.
-
-    Duplicates are kept: several findings can share one line (chained calls).
-    Callers build a set for diff intersection.
-    """
     try:
         proc = subprocess.run(
             [ast_grep, "scan", "--json", "--warning"],
@@ -127,7 +122,6 @@ def run_scan(ast_grep, all_rules=False):
 
 
 def added_lines(base_ref, head_ref):
-    """Added (file, new-line) pairs from a zero-context diff of Rust files."""
     try:
         proc = subprocess.run(
             ["git", "-C", str(ROOT), "-c", "core.quotepath=false", "diff",

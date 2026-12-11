@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Phase 4c join gate (deploy-music-staging.yml): one JSON line per join on stdin, each
-{join, status, at, body} with the Worker's answer raw, and the DAVE listener's result file.
-Passes (exit 0) only with exactly one receipt per join 1..N, every receipt measured, >=98%
-sent and heard on the same joins, zero 4017 and player ingress, and a listener that
-stayed without a 4017. With soak seconds as a third argument it also gates the sender's send cadence
-and the listener's arrival gaps (docs/music-voice-node-spike.md)."""
 import json
 import sys
 from pathlib import Path
@@ -24,7 +18,6 @@ def count(value) -> bool:
 
 
 def numbers(value):
-    """The numbers in a container's cadence summary, and the lists and objects of them; nothing else."""
     if type(value) in (int, float) or isinstance(value, list) and all(type(n) in (int, float) for n in value):
         return value
     if isinstance(value, dict):
@@ -33,7 +26,6 @@ def numbers(value):
 
 
 def gaps(hist) -> dict | None:
-    """A gap histogram in the GAP_MS buckets as numbers; a gap counts as over a bound when its bucket lies above it."""
     if not isinstance(hist, dict) or hist.get("le_ms") != GAP_MS or not count(hist.get("max_us")) or hist["max_us"] > 10**12:
         return None
     n = hist.get("n")
@@ -49,8 +41,6 @@ def gaps(hist) -> dict | None:
 
 
 def sender_soak(cadence, seconds: int) -> dict:
-    """The send cadence over a soak: no gap above 40 ms, p99 gap bucket at most 25 ms, no underrun, and at least
-    99% of the soak's frames sent (and of those the container itself expected)."""
     counters = cadence.get("counters") if isinstance(cadence, dict) else None
     gap = gaps(cadence.get("gap")) if isinstance(cadence, dict) else None
     keys = ("frames_sent", "frames_expected", "underruns")
@@ -63,8 +53,6 @@ def sender_soak(cadence, seconds: int) -> dict:
 
 
 def listener_soak(listener: dict, sent: int) -> bool:
-    """A GitHub runner's network is noisy, so only a real outage fails: no gap above 250 ms, under 0.5% above
-    100 ms, and at least 98% of the sent frames heard."""
     arrival, heard = listener.get("arrival"), listener.get("media_datagrams")
     return (arrival is not None and arrival["gaps"] > 0 and arrival["over_250"] == 0
             and arrival["over_100"] * 200 < arrival["gaps"] and heard is not None and heard * 100 >= sent * 98)
@@ -75,7 +63,6 @@ def valid_ssrc(value) -> bool:
 
 
 def strict(text) -> dict | None:
-    """One JSON object, duplicate keys and non-finite numbers refused."""
     try:
         value = decode_json(text) if isinstance(text, str) else None
     except (ValueError, RecursionError):
@@ -84,8 +71,6 @@ def strict(text) -> dict | None:
 
 
 def unmeasured(line: dict) -> dict:
-    """What an unmeasured join still says: the player's failure name (letters only) and its
-    cadence numbers, whenever the Worker's answer carries a receipt that parses."""
     raw = line.get("body")
     answer = strict(raw) if isinstance(raw, str) and len(raw.encode()) <= 4096 else None
     body = strict(answer.get("receipt")) if answer else None
@@ -96,8 +81,6 @@ def unmeasured(line: dict) -> dict:
 
 
 def receipt(line: dict) -> dict | None:
-    """The container's receipt inside the Worker's {receipt, stop_confirmed} answer, only if every
-    field it always sends has its exact type and the stop was confirmed."""
     raw = line.get("body")
     if line.get("status") not in ("200", "503") or not isinstance(raw, str) or len(raw.encode()) > 4096:
         return None
@@ -118,7 +101,6 @@ def receipt(line: dict) -> dict | None:
 
 
 def heard(text: str, joins: int) -> tuple[dict, set[int] | None]:
-    """One bounded result. Its SSRCs stay private to the join matcher."""
     line = strict(text)
     value = line.get("listener") if line else None
     value = value if isinstance(value, dict) else {}

@@ -1,5 +1,3 @@
-"""Verify the bounds and database identities for a protected history page."""
-
 import datetime as dt
 import os
 import re

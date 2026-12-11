@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""Fail when a tracked Markdown file links to a repository path or heading that does not exist.
-
-Agents rename or delete a file, or reword a heading, without opening the docs that link
-to it. This check resolves every relative Markdown link (and its #anchor, for Markdown
-targets) against the tracked tree. Links that were already dead are listed in BASELINE, so
-only a change that adds a dead link fails. Fixing a listed link also fails until --baseline
-drops it, so the baseline only shrinks.
-
-    python3 scripts/ci/check_doc_links.py            # check the working tree
-    python3 scripts/ci/check_doc_links.py --baseline # rewrite BASELINE from today's dead links
-"""
+"""Fail when a tracked Markdown file links to a repository path or heading that does not exist."""
 
 import argparse
 import os
@@ -42,7 +32,6 @@ def slug(heading):
 
 
 def markdown_lines(text):
-    """Lines outside fenced code blocks."""
     fenced = False
     for number, line in enumerate(text.splitlines(), 1):
         if FENCE.match(line):

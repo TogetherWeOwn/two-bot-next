@@ -67,11 +67,6 @@ FLAKY_TAGS = frozenset({"flakyFailure", "flakyError"})
 
 
 def case_outcome(case):
-    """Map one <testcase> element to pass/fail/error/skipped.
-
-    Retry children (flaky*/rerun*) never decide the outcome: a testcase
-    carrying only flakyFailure children passed its final attempt.
-    """
     for child in case:
         if child.tag == "failure":
             return "fail"
@@ -84,12 +79,10 @@ def case_outcome(case):
 
 
 def retry_children(case):
-    """Failed-attempt children: one per exhausted retry (nextest shape)."""
     return [child for child in case if child.tag in RETRY_TAGS]
 
 
 def parse_junit(path):
-    """Return ledger rows for a JUnit file. Raises on missing/invalid input."""
     try:
         tree = ET.parse(str(path))
     except FileNotFoundError:

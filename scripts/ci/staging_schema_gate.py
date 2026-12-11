@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""Pre-deploy schema-drift gate for deploy-staging (read-only plan, fail closed).
-
-Runs the reviewed `staging-migrate --plan` binary against the staging
-database through the no-reviewer `staging-migrate-plan` environment binding
-and refuses the deploy when `pending_before` or `pending_store_before` is
-non-empty: either chain behind source means the DML-only container would
-boot against a schema it cannot migrate. The expected
-host, database and branch pins are non-secret workflow vars
-(`vars.TWO_BOT_STAGING_HOST/DATABASE/BRANCH_ID`), read here from the
-environment independently of the secret binding; a pooled, unparseable or
-mismatched binding refuses before any plan runs, exactly as the manual plan
-does. DDL never runs here: drift is fixed by the manual `staging-migrate`
-apply dispatch, exactly as the drift message says.
-"""
 import os
 import subprocess
 import sys
@@ -66,7 +52,6 @@ def pins_from_url(url):
 
 
 def branch_id_valid(value):
-    """Mirror the binary's bare branch-id shape (alphanumerics, dash, underscore, <=63)."""
     return (
         isinstance(value, str)
         and 0 < len(value) <= 63
@@ -75,19 +60,6 @@ def branch_id_valid(value):
 
 
 def verify_binding(url, expected_host, expected_database, expected_branch):
-    """Refuse unless the secret binding matches the independently pinned identity.
-
-    Mirrors `validate_request` + `verify_target` in staging_migrate.rs for the
-    staging target: the expected pins are staging-fenced (non-empty, never
-    production-like, never a pooler host; a PlanetScale pin requires a bare
-    branch id), the binding shape is parsed by `pins_from_url`, and the
-    binding host/database must equal the pins (host case-insensitively,
-    database exactly). A non-empty expected branch must equal the binding
-    username's `{role}.{branch_id}` suffix case-insensitively; an empty
-    expected branch refuses a PlanetScale binding, so an unpinned dispatch
-    cannot reach an unpinned branch. Every refusal is a fixed string: nothing
-    echoes the URL or the pins.
-    """
     host_pin = (expected_host or "").strip()
     db_pin = (expected_database or "").strip()
     branch_pin = (expected_branch or "").strip()
@@ -118,7 +90,6 @@ def verify_binding(url, expected_host, expected_database, expected_branch):
 
 
 def drift_message(pending, source_sha, store_pending=()):
-    """Fail-closed deploy refusal naming the drift and its manual fix."""
     versions = ",".join(str(v) for v in pending)
     message = (
         f"schema drift: staging database is behind source {source_sha}: "
@@ -140,16 +111,6 @@ def drift_message(pending, source_sha, store_pending=()):
 
 
 def connection_warning(manifest):
-    """Surface a hot staging pool in logs; never a gate failure.
-
-    Reads the real plan-manifest shape the binary emits:
-    ``manifest["audit"]["connection_usage"]`` with ``used`` and
-    ``max_connections`` counts. The ratio uses the non-superuser ceiling
-    the binary warns on: ``effective_max_connections`` when present, else
-    ``max_connections - reserved_connections``, else raw ``max_connections``
-    (older manifests). Degenerate or absent usage never warns, mirroring
-    the binary's own warning boundary (strictly above 80%).
-    """
     if not isinstance(manifest, dict):
         return None
     audit = manifest.get("audit")
@@ -181,13 +142,6 @@ def connection_warning(manifest):
 
 
 def run_gate(binary, source_sha, url, expected_host, expected_database, expected_branch):
-    """Run the plan binary and return its manifest dict (raises on refusal).
-
-    The independently pinned identity is verified against the binding first,
-    then passed to the binary (never derived from the binding), so the
-    binary's own `verify_target` compares the secret with the pins, as the
-    manual plan does.
-    """
     validate_source_sha(source_sha)
     host, database, branch = verified_pins(
         verify_binding, url, expected_host, expected_database, expected_branch,

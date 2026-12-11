@@ -303,7 +303,6 @@ _PLANNER_FILES = frozenset(
 
 
 def classify_path(path):
-    """Classify a repo-relative path for shard planning."""
     text = str(path)
     if text in ("Cargo.lock", "Cargo.toml"):
         return "widen"
@@ -329,7 +328,6 @@ def classify_path(path):
 
 
 def crate_for_path(path):
-    """Workspace package for a repo-relative path, or None."""
     text = str(path)
     if text.endswith("build.rs") or "/migrations/" in text:
         return None
@@ -344,12 +342,6 @@ def crate_for_path(path):
 
 
 def reverse_deps_from_metadata(metadata):
-    """Reverse dependents from ``cargo metadata`` JSON.
-
-    Returns {package: set(direct workspace dependents)}. Raises ValueError
-    on malformed metadata. Dev-only edges are included (conservative:
-    test deps affect coverage).
-    """
     if not isinstance(metadata, dict):
         raise ValueError("cargo metadata must be an object")
     packages = metadata.get("packages")
@@ -447,14 +439,6 @@ def partition_token(leg_id, index, count):
 
 
 def execution_shards(result, partitions=SWEEP_PARTITIONS):
-    """Runner layout: sweep partition shards, the sweep-extras shard, then
-    dedicated-leg shards.
-
-    ``result["shards"]`` keeps the per-leg plan. Here each selected sweep is
-    replaced by ``partitions`` partition tokens, one per sweep shard. The
-    once-per-run steps that follow the non-ignored sweep get one shard. The
-    dedicated legs keep their planned shards and run without a sweep.
-    """
     count = int(partitions)
     if count < 1:
         raise ValueError("sweep partitions must be at least 1")
@@ -477,7 +461,6 @@ def execution_shards(result, partitions=SWEEP_PARTITIONS):
 
 
 def plan(changed_files, shard_count, *, event_name, ref, metadata):
-    """Plan coverage legs/shards. Never raises; errors widen to full set."""
     try:
         return _plan_inner(
             changed_files,

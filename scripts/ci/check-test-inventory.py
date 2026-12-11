@@ -70,8 +70,6 @@ _FN_RE = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)")
 
 
 def ignored_fns(source):
-    """``#[ignore]``d fn names; only blank, attribute or comment lines may
-    separate the marker from its ``fn`` (else no name, so no route)."""
     names, pending = [], False
     for line in source.splitlines():
         text = line.strip()
@@ -86,14 +84,6 @@ def ignored_fns(source):
 
 
 def extract_run_blocks(text):
-    """Return the shell text of each ``run:`` value, one entry per step.
-
-    Inline values contribute one line; block scalars (``|``, ``>-`` and
-    friends) contribute their indented body. An empty value (such as the
-    ``defaults.run`` mapping) is not a shell command and is skipped. Lines
-    consumed by a block scalar are not rescanned, so a ``run:``-looking
-    line inside a script body cannot start a phantom step.
-    """
     lines = text.splitlines()
     blocks = []
     index = 0
@@ -142,7 +132,6 @@ def extract_run_blocks(text):
 
 
 def _logical_lines(body):
-    """Join backslash-continued shell lines into single logical lines."""
     logical = []
     pending = ""
     for line in body:
@@ -178,7 +167,6 @@ def _strip_inline_comment(line):
 
 
 def _split_segments(line):
-    """Split a logical line on ``;``, ``&&``, ``||`` and ``|`` outside quotes."""
     segments = []
     start = 0
     depth = 0
@@ -221,12 +209,6 @@ _TOKEN_RE = re.compile(r"^\s*(\S+)")
 
 
 def _is_print_segment(segment):
-    """True for echo/printf commands, which print a name without running it.
-
-    Peel shell keywords, ``VAR=value`` prefixes and wrappers such as
-    ``sudo``/``env`` (and their flags) so a wrapped or path-qualified
-    ``echo`` still counts as a print, not a route.
-    """
     rest = segment
     after_wrapper = False
     while True:
@@ -246,7 +228,6 @@ def _is_print_segment(segment):
 
 
 def executable_block_text(body):
-    """Shell text stripped of comments, echo/printf prints and --skip args."""
     kept = []
     for line in _logical_lines(body):
         line = _strip_inline_comment(line)
@@ -264,9 +245,6 @@ LEGS_IF = ("        if: always() && !cancelled() && steps.prepare_test_databases
 
 
 def sweep_skip_lists(text):
-    """``--skip`` list of the planner's exact ``sweep-ignored`` line, run right
-    after ``if selected sweep-ignored; then`` by the coverage-shard legs step
-    under its pinned condition and without ``continue-on-error``; else none."""
     spec = importlib.util.spec_from_file_location(
         "plan_coverage_shards", Path(__file__).with_name("plan-coverage-shards.py"))
     planner = importlib.util.module_from_spec(spec)
@@ -294,8 +272,6 @@ def sweep_skip_lists(text):
 
 
 def sweep_runs_ignored_test(source, skips):
-    """True when the sweep runs an ``#[ignore]``d test of ``source``; a skip
-    filter hides any fn containing its last segment, or the file via a mod."""
     # The sweep enables only `db` features and llvm-cov sets `cfg(coverage)`;
     # block comments can hide tests, so a file with either is not credited.
     if (set(re.findall(r'feature\s*=\s*"([^"]+)"', source)) - {"db"}
@@ -310,7 +286,6 @@ def sweep_runs_ignored_test(source, skips):
 
 
 def routed_targets(*workflow_texts):
-    """Return (executably routed target names, executable texts per workflow)."""
     routed = set()
     executable_texts = []
     for text in workflow_texts:
@@ -336,7 +311,6 @@ def routed_targets(*workflow_texts):
 
 
 def consolidated_layout(tests, targets):
-    """Validate the shared harness entry point and its unconditional modules."""
     harness = {"name": "it", "path": "tests/it/main.rs"}
     if targets.count(harness) != 1:
         raise ValueError("missing or conditional shared integration target")

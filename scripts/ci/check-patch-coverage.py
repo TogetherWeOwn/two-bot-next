@@ -31,7 +31,6 @@ MAX_ANNOTATIONS = 10
 
 
 def read_lcov(path):
-    """Map of (file, line) -> hit count for executable lines."""
     try:
         text = Path(path).read_text()
     except OSError as exc:
@@ -158,7 +157,6 @@ def _parse_new_file_header(raw):
 
 
 def added_lines(base_ref, head_ref):
-    """Added (file, new-line) pairs from a zero-context diff of Rust files."""
     try:
         proc = subprocess.run(
             ["git", "-C", str(ROOT), "diff", "-U0", "--no-color", "--no-renames",
@@ -209,7 +207,6 @@ def added_lines(base_ref, head_ref):
 
 
 def normalize(path):
-    """Match lcov source paths (absolute or workspace-relative) to diff paths."""
     text = str(path)
     try:
         return str(Path(text).relative_to(ROOT))
@@ -218,12 +215,6 @@ def normalize(path):
 
 
 def is_measurable_source(path):
-    """Workspace-relative Rust sources the lib+bins+tests report must instrument.
-
-    Test-only files (``*_test.rs``, ``*_tests.rs``, ``test_*.rs``,
-    ``tests.rs``, or anything under a ``tests`` directory) are excluded:
-    changing only tests must not fail the gate.
-    """
     if not path.endswith(".rs"):
         return False
     parts = path.split("/")
@@ -243,20 +234,6 @@ def is_measurable_source(path):
 
 
 def _contains_fn_body(source):
-    """Whether any ``fn`` item has a ``{`` body before its closing ``;``.
-
-    Linear scan (no regular expressions): ``;`` inside ``()``/``[]`` pairs
-    (for example ``[u8; 32]``) never terminates the signature, so only a
-    ``{`` or ``;`` at nesting depth zero decides. Double-quoted strings,
-    character literals, and ``//``/``/* */`` comments are skipped *after* an
-    ``fn`` token so a brace
-    inside them cannot fake a body. No text before an ``fn`` token is ever
-    used to skip it (a glob like ``src/*`` in a comment or string is an
-    unbalanced ``/*`` that would hide every later function), so an ``fn``
-    token inside a comment still scans forward. That is the fail-closed
-    choice: it can only report a body (uncovered), never silence a
-    measurable file.
-    """
     total = len(source)
     pos = 0
     while True:
@@ -326,7 +303,6 @@ def _contains_fn_body(source):
 
 
 def has_instrumentable_function(path):
-    """Whether a source file contains a function body the coverage report can map."""
     try:
         source = (ROOT / path).read_text()
     except OSError:
@@ -335,7 +311,6 @@ def has_instrumentable_function(path):
 
 
 def evaluate(hits, added):
-    """(covered, coverable, uncovered-added-lines) over changed executable lines."""
     by_file = {}
     for (path, line), count in hits.items():
         by_file.setdefault(normalize(path), {})[line] = count

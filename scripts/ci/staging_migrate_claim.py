@@ -44,12 +44,6 @@ def versions(values):
 
 
 def projection_hash(manifest):
-    """Match crates/cutover/src/staging_migrate.rs::manifest_hash byte-for-byte.
-
-    source SHA + LF; each pending i64 decimal + LF; ALL up migrations in source
-    order as version:description:sha384 + LF. Not JSON bytes or a ZIP digest.
-    Target/role/approval references need separate binding checks below.
-    """
     source = manifest.get("source_sha")
     require(isinstance(source, str) and SHA40.fullmatch(source), "source SHA is invalid")
     pending = versions(manifest.get("pending_before"))
@@ -76,12 +70,6 @@ def projection_hash(manifest):
 
 
 def store_projection_hash(manifest):
-    """Match the runner's store projection byte-for-byte.
-
-    Same shape as `projection_hash`, over the store chain's own pending list
-    (`pending_store_before`) and migration table (`source_store_migrations`).
-    The cutover projection above is unchanged, so old manifests keep matching.
-    """
     source = manifest.get("source_sha")
     require(isinstance(source, str) and SHA40.fullmatch(source), "source SHA is invalid")
     pending = versions(manifest.get("pending_store_before"))

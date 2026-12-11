@@ -1,5 +1,3 @@
-"""Shared read-only schema evidence validation and bounded CLI outcomes."""
-
 import argparse
 import json
 import math
@@ -40,14 +38,10 @@ def _loads_bounded(raw, **kwargs):
 
 
 class Refused(ValueError):
-    """A bounded, non-secret refusal; never include rejected input in errors."""
-
     code = "manifest_invalid"
 
 
 class GateFailure(Refused):
-    """An outcome selected from RESULTS, not from exception text or wire data."""
-
     def __init__(self, code):
         super().__init__(code)
         self.code = code
@@ -89,7 +83,6 @@ def finite_float(raw):
 
 
 def pending_versions(manifest, key="pending_before"):
-    """Return the strictly-ascending pending list; refuse malformed manifests."""
     require(isinstance(manifest, dict), "plan manifest is not an object")
     pending = manifest.get(key)
     require(isinstance(pending, list), "pending versions are invalid")
@@ -100,12 +93,6 @@ def pending_versions(manifest, key="pending_before"):
 
 
 def validate_manifest(manifest, source_sha, migration_target, pins):
-    """Bind the existing v1 report to this read-only request, not to itself.
-
-    Pins must come from verify_binding's independently verified, trimmed vars.
-    Host/branch matching follows that verifier; database matching stays exact.
-    No hash/ledger/provenance redesign is implied by this consumer contract.
-    """
     require(isinstance(manifest, dict), "plan manifest is not an object")
     require(type(manifest.get("runner_version")) is int
             and manifest["runner_version"] == 1, "plan runner version is unsupported")
@@ -136,7 +123,6 @@ def verified_pins(verify_binding, url, host, database, branch):
 
 
 def run_plan(argv, run):
-    """Decode only the final report line; never expose child stdout/stderr."""
     try:
         proc = run(
             argv, capture_output=True, text=True, check=False, timeout=600,
@@ -162,11 +148,6 @@ def run_plan(argv, run):
 
 
 def write_manifest(path, manifest):
-    """Publish validated evidence atomically; a failed write publishes nothing.
-
-    The only removable file is this call's owned temporary sibling. Never
-    truncate the destination before serialization, flushing and close succeed.
-    """
     temporary = None
     try:
         text = json.dumps(manifest, sort_keys=True, allow_nan=False) + "\n"
@@ -193,7 +174,6 @@ def result(code):
 
 
 def cli(main):
-    """Keep every CLI failure inside a fixed vocabulary, including parser errors."""
     try:
         return main()
     except Refused as error:
