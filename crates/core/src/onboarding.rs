@@ -52,8 +52,6 @@ pub const ANCHOR_CHANNEL_ID: &str = "1175127344072118405";
 pub const STAGING_LOOKING_TO_PLAY_CHANNEL_ID: &str = "1546211377847337020";
 pub const STAGING_LOBBY_VOICE_CHANNEL_ID: &str = "1546211378430345286";
 
-// --- modes ------------------------------------------------------------------
-
 /// Onboarding flow selector (`TWO_ONBOARDING_MODE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OnboardingMode {
@@ -140,8 +138,6 @@ impl OnboardingGates {
     }
 }
 
-// --- prompt decision ----------------------------------------------------------
-
 /// Why a member is (not) due a welcome (legacy `PromptDecision`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptDecision {
@@ -194,8 +190,6 @@ pub fn welcome_trigger(trigger: MembershipTrigger) -> bool {
         MembershipTrigger::GateCleared => true,
     }
 }
-
-// --- game catalog ---------------------------------------------------------------
 
 /// One game-menu entry (legacy `GamePick`). Ids are the live TWO ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,7 +433,6 @@ pub fn plan_game_selection(keys: &[&str], visible: &dyn Fn(&str) -> bool) -> Gam
     let mut unknown_keys = Vec::new();
     let mut seen = HashSet::new();
     for key in keys {
-        // First occurrence wins for known and unknown keys alike.
         if !seen.insert(*key) {
             continue;
         }
@@ -639,10 +632,6 @@ pub fn adjudicate_game_select(
     }
     let plan = plan_game_selection(selected_keys, visible);
     if selected_keys.is_empty() {
-        // The clear branch replies and returns before either recorder call —
-        // roles are removed but no funnel rows are written. Only a raw empty
-        // submission clears; wholly unrecognized input falls through to the
-        // stale branch below and preserves every role.
         return Some(GamePickerOutcome {
             add_role_ids: Vec::new(),
             remove_role_ids: GAME_PICKS
@@ -658,9 +647,6 @@ pub fn adjudicate_game_select(
         });
     }
     if plan.role_ids.is_empty() {
-        // Stale menu: the member answered, but no key matched the catalog.
-        // Preserve every role, record nothing, and invite a retry from a
-        // fresh menu. Mixed known/stale input still takes the normal branch.
         return Some(GamePickerOutcome {
             add_role_ids: Vec::new(),
             remove_role_ids: Vec::new(),
@@ -678,8 +664,6 @@ pub fn adjudicate_game_select(
         .filter(|r| !selected.contains(r) && member_role_ids.contains(r))
         .map(str::to_owned)
         .collect();
-    // Provisional: finalize_after_grant refreshes the reply, plan and recording
-    // flag together after successful role writes, using current permissions.
     Some(GamePickerOutcome {
         add_role_ids: plan.role_ids.clone(),
         remove_role_ids,
@@ -690,11 +674,6 @@ pub fn adjudicate_game_select(
         routed: plan,
     })
 }
-
-// --- session picker ------------------------------------------------------------
-// Roleless routing (TOG-1654/TOG-1644): "what do you want to do right now"
-// hands a member a link to a room, never a role. The zero-role-delta
-// guarantee is structural — no role field exists anywhere in this section.
 
 /// One session-menu entry (legacy `SessionPick`). Keys are stable: they ride
 /// in the select-menu value and in event metadata, and a posted panel
@@ -877,11 +856,6 @@ pub fn adjudicate_session_select(
     }
 }
 
-// --- anchor (Sunday Squad) ------------------------------------------------------
-// Spec: TWO-66 §5.3–§5.4 via `src/onboarding/anchorEvent.ts`. The recurrence is
-// 20:00 America/New_York — wall-clock, never a fixed second count, so the
-// week US DST ends (169 hours, not 168) cannot drift.
-
 /// Anchor spec (legacy `AnchorEventSpec`). Only Sunday is exercised; the
 /// weekday field stays so the spec's shape survives the port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -959,14 +933,11 @@ fn nth_weekday_of_month(y: i32, m: u32, weekday: u32, n: u32) -> u32 {
 fn ny_offset_secs(utc_secs: i64) -> i64 {
     let days = utc_secs.div_euclid(86_400);
     let (mut y, m, _) = civil_from_days(days);
-    // The March Sundays that fall in January/February belong to the DST year
-    // starting that March; a November UTC date is past the fall-back.
     if m < 3 {
         y -= 1;
     }
     let spring_day = nth_weekday_of_month(y, 3, 0, 2);
     let fall_day = nth_weekday_of_month(y, 11, 0, 1);
-    // 02:00 local = 07:00Z (EDT) in spring, 06:00Z (EST) in fall.
     let spring_utc = days_from_civil(y, 3, spring_day) * 86_400 + 7 * 3600;
     let fall_utc = days_from_civil(y, 11, fall_day) * 86_400 + 6 * 3600;
     if utc_secs >= spring_utc && utc_secs < fall_utc {
@@ -994,9 +965,6 @@ pub fn zoned_epoch_secs(year: i32, month: u32, day: u32, hour: u32, minute: u32)
 pub fn next_anchor_occurrence(now_secs: i64, spec: AnchorSpec) -> i64 {
     let local_now = now_secs + ny_offset_secs(now_secs);
     let today = local_now.div_euclid(86_400);
-    // Any 9-day window contains the weekday; 10 iterations bound the loop.
-    // Today is checked first: a member joining Sunday 19:00 local is told
-    // about *today's* 20:00, not next week's.
     for add in 0..10 {
         let days = today + add;
         if weekday_of_days(days) != spec.weekday {
@@ -1008,8 +976,6 @@ pub fn next_anchor_occurrence(now_secs: i64, spec: AnchorSpec) -> i64 {
             return start;
         }
     }
-    // Defensive: unreachable for weekday 0–6, but a garbage spec must not
-    // hang the caller.
     zoned_epoch_secs(2030, 1, 6, spec.hour, spec.minute)
 }
 
@@ -1084,12 +1050,6 @@ pub fn anchor_welcome_text(member_id: u64, now_secs: i64, spec: AnchorSpec) -> S
     ]
     .join("\n")
 }
-
-// --- welcome + goodbye effects ---------------------------------------------------
-// One outcome enum per gateway event. The router matches; the REST executor
-// renders. `Skip.reason` mirrors the legacy debug/log line names so staging
-// logs stay greppable (`onboarding_skip`, `anchor_welcome_skip`,
-// `session_welcome_no_channel`, `session_goodbye_posted`).
 
 /// Welcome outcome for join / gate-clear (all three modes).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1302,12 +1262,6 @@ pub fn adjudicate_goodbye(
     }
 }
 
-// --- funnel rows ---------------------------------------------------------------
-// Pure row builders for the funnel log (`OnboardingRecorder` /
-// `SessionRecorder` writes). The store module inserts them; the idempotency
-// keys are byte-identical to legacy `idempotencyKey()` so rows written by
-// either implementation dedupe against each other.
-
 /// Funnel event type strings written by onboarding (legacy `EVENT_TYPES`
 /// spellings — also the `event_type` column values).
 pub const EVENT_ONBOARDING_PROMPTED: &str = "onboarding_prompted";
@@ -1464,10 +1418,6 @@ mod tests {
         staging_session_picks()
     }
 
-    // --- gates ------------------------------------------------------------------
-
-    // --- prompt gate ----------------------------------------------------------------
-
     #[test]
     fn prompt_gate_refuses_bots_pending_and_repeats_in_that_order() {
         assert_eq!(
@@ -1483,7 +1433,6 @@ mod tests {
             PromptDecision::Skip(PromptSkip::AlreadyPrompted)
         );
         assert_eq!(decide_prompt(false, false, false), PromptDecision::Prompt);
-        // Bots are refused before the gate is even consulted.
         assert_eq!(
             decide_prompt(true, true, false),
             PromptDecision::Skip(PromptSkip::Bot)
@@ -1500,8 +1449,6 @@ mod tests {
         }));
         assert!(welcome_trigger(MembershipTrigger::GateCleared));
     }
-
-    // --- game catalog -----------------------------------------------------------------
 
     #[test]
     fn visible_room_is_used_dark_room_falls_back_hubless_pick_is_not_degraded() {
@@ -1570,13 +1517,10 @@ mod tests {
         assert!(!reply.contains("discord.com/channels") && !reply.contains("<#"));
     }
 
-    // --- game picker --------------------------------------------------------------------
-
     #[test]
     fn picker_adds_and_removes_roles_to_match_the_menu() {
         let shooters = pick_by_key("shooters").expect("catalog").role_id;
         let horror = pick_by_key("horror").expect("catalog").role_id;
-        // Member holds shooters, now picks horror: horror added, shooters removed.
         let out = adjudicate_game_select(
             OnboardingMode::Legacy,
             &["horror"],
@@ -1624,9 +1568,6 @@ mod tests {
 
     #[test]
     fn welcome_copy_is_byte_identical_to_the_pure_renderers() {
-        // Goodbye already pins byte-identity; session/anchor/legacy welcome
-        // had substring tests only. Pin the exact bytes so a copy drift (or
-        // a wiring change that renders a different string) fails loudly.
         let legacy = legacy_welcome_text(MEMBER);
         assert_eq!(
             legacy,
@@ -1651,8 +1592,6 @@ mod tests {
 
     #[test]
     fn welcome_effects_post_the_renderer_bytes_unchanged() {
-        // The adjudicated Post content is the renderer output verbatim —
-        // no wrapper, no footer, no truncation.
         let legacy = adjudicate_welcome(
             OnboardingMode::Legacy,
             MEMBER,
@@ -1705,8 +1644,6 @@ mod tests {
             );
         }
     }
-
-    // --- session picker -------------------------------------------------------------------
 
     #[test]
     fn session_plan_routes_both_picks_deduped_and_ordered() {
@@ -1783,22 +1720,15 @@ mod tests {
         assert!(hidden.channel_ids.is_empty());
     }
 
-    // --- anchor recurrence ------------------------------------------------------------------
-
     #[test]
     fn occurrence_context_names_the_live_event_not_next_week() {
-        // Twenty minutes before run 1: near, not live.
         let ctx = occurrence_context(RUN_1 - 1200, SUNDAY_SQUAD);
         assert_eq!((ctx.start_epoch, ctx.near, ctx.live), (RUN_1, true, false));
-        // Half an hour in: the running event is named.
         let ctx = occurrence_context(RUN_1 + 1800, SUNDAY_SQUAD);
         assert_eq!((ctx.start_epoch, ctx.near, ctx.live), (RUN_1, true, true));
-        // Saturday noon: far voice with a relative timestamp.
         let ctx = occurrence_context(BEFORE_RUN_1, SUNDAY_SQUAD);
         assert_eq!((ctx.start_epoch, ctx.near, ctx.live), (RUN_1, false, false));
     }
-
-    // --- welcome + goodbye ---------------------------------------------------------------------
 
     #[test]
     fn welcome_posts_picker_per_mode_and_skips_without_a_channel() {
@@ -1846,7 +1776,6 @@ mod tests {
             assert_eq!(picker, Some(PickerKind::Session));
             assert!(content.contains("whole application"));
         }
-        // Anchor posts the one message with no picker, channel config aside.
         let anchor = adjudicate_welcome(
             OnboardingMode::Anchor,
             MEMBER,
@@ -1897,7 +1826,6 @@ mod tests {
                 WelcomeEffect::Skip { reason: "dry_run" }
             ));
         }
-        // Session's roleless welcome still posts in dry run, like legacy.
         assert!(matches!(
             adjudicate_welcome(
                 OnboardingMode::Session,
@@ -1956,8 +1884,6 @@ mod tests {
             assert_eq!(channel_id, "999");
             assert!(content.starts_with("**dave** left the server (was here 3 days)."));
         }
-        // GoodbyeEffect::Post uses explicit MentionPolicy::None — the
-        // executor renders allowedMentions { parse: [] }.
         assert!(matches!(
             adjudicate_goodbye(OnboardingMode::Session, "dave", None, None, false),
             Some(GoodbyeEffect::Skip { .. })
@@ -1968,13 +1894,10 @@ mod tests {
         ));
     }
 
-    // --- funnel rows ------------------------------------------------------------------------------
-
     #[test]
     fn routed_row_names_unavailable_picks_only_when_a_pick_has_no_route() {
         let shooters = pick_by_key("shooters").unwrap();
         let primary = shooters.primary_channel_id.unwrap();
-        // Mixed: shooters keeps its room, the hub-only pick has none.
         let mixed = plan_game_selection(&["shooters", "rocketleague"], &|id| id == primary);
         assert_eq!(mixed.unavailable_keys(), vec!["rocketleague"]);
         let row = channel_routed_row(
@@ -1995,7 +1918,6 @@ mod tests {
                 "unavailable": ["rocketleague"],
             })
         );
-        // Fully routed rows keep the legacy two-key shape.
         let routed = plan_game_selection(&["shooters", "rocketleague"], &see_everything());
         assert!(routed.unavailable_keys().is_empty());
         let row = channel_routed_row(

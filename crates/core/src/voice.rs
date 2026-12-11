@@ -151,13 +151,6 @@ pub fn resolve_voice_end(
     }
 }
 
-// --- blind-window reconcile (TOG-5683) --------------------------------------
-//
-// A voice gap while the bot is down can never be recovered, but it can be
-// quantified: gaps in the bot's own write series show when it stopped
-// looking, and every `voice_session_end` with `start_known: false` after a
-// gap is a session that gap made unmeasurable. Counts, never averages.
-
 /// One interval in which the bot was not looking.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlindWindow {
@@ -241,12 +234,6 @@ pub fn count_unknown_starts_per_window(
     }
     out
 }
-
-// --- duration averages (TOG-5684) -------------------------------------------
-//
-// The single enforcement point: every average filters on the FLAG
-// (`start_known`), never on null durations. An unknown start with a number
-// is still excluded — the start was never seen.
 
 /// The only two fields any duration average may read from an end row.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -360,14 +347,11 @@ mod tests {
                 duration_seconds: Some(330),
             }
         );
-        // No open session: credited to the leave channel, unmeasured.
         let end = resolve_voice_end(None, 99, "2026-09-20T12:05:30.000Z", "now");
         assert!(!end.start_known && end.duration_seconds.is_none() && end.channel_id == 99);
-        // Garbage leave stamps processing time (TOG-7512), never the garbage.
         let end = resolve_voice_end(None, 99, "garbage", "2026-09-20T12:05:31.000Z");
         assert_eq!(end.end_at, "2026-09-20T12:05:31.000Z");
         assert!(!end.start_known);
-        // Negative clamp: clocks disagree, zero not negative.
         let open = OpenSession {
             channel_id: 10,
             started_at: "2026-09-20T12:06:00.000Z".to_owned(),
@@ -391,7 +375,6 @@ mod tests {
         assert_eq!(
             end,
             VoiceEnd {
-                // The open session still decides the credited channel.
                 channel_id: 10,
                 end_at: "2026-09-20T12:05:31.000Z".to_owned(),
                 start_known: false,
@@ -467,7 +450,6 @@ mod tests {
                 duration_seconds: Some(-5.0),
             },
         ];
-        // Removing `.filter(|r| r.start_known)` yields 330, not 60.
         assert_eq!(average_known_voice_duration(&rows), Some(60.0));
         assert_eq!(known_voice_durations(&rows), vec![60.0]);
         assert_eq!(
@@ -478,7 +460,6 @@ mod tests {
                 excluded_unknown_starts: 1,
             }
         );
-        // Unparseable metadata never claims unknown start.
         let r = parse_voice_end_metadata(None);
         assert!(r.start_known && r.duration_seconds.is_none());
     }

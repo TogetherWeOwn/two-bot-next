@@ -149,15 +149,8 @@ pub async fn claim_live(
             return Ok(ClaimOutcome::Claimed(token.into()));
         }
         if inserted.is_some() {
-            // A tokenless row can only come from a pre-token writer; treat
-            // it as owned elsewhere rather than inventing ownership.
             return Ok(ClaimOutcome::InFlight);
         }
-        // Classify the conflict (and take it over if it is a stale
-        // never-started claim) so `claim_live` alone is the receiver's
-        // entry point and its outcome needs no follow-up call. `None`
-        // means the row vanished mid-classification: loop back to the
-        // insert rather than acknowledging a go-live nobody posted.
         if let Some(outcome) = classify_conflict(pool, claim, STALE_CLAIM_LEASE_SECS).await? {
             return Ok(outcome);
         }
@@ -299,7 +292,6 @@ pub async fn reclaim_stale_live(
 ) -> Result<ClaimOutcome, sqlx::Error> {
     match classify_conflict(pool, claim, stale_secs).await? {
         Some(outcome) => Ok(outcome),
-        // The conflicting row vanished: claim it fresh.
         None => claim_live(pool, claim).await,
     }
 }
@@ -382,15 +374,8 @@ async fn classify_conflict(
         return Ok(Some(ClaimOutcome::Claimed(token.into())));
     }
     if updated.is_some() {
-        // Tokenless row (pre-token writer): owned elsewhere, never ours.
         return Ok(Some(ClaimOutcome::InFlight));
     }
-    // The takeover lost: distinguish a fresh never-started claim (retry
-    // later, answer 5xx) from a permanently fenced started/delivered row
-    // (acknowledge, 200) — and from a row that is gone entirely (retry
-    // the insert). A row that turns stale between the UPDATE and this
-    // read still reports `InFlight`, which is safe: the next retry takes
-    // it over.
     let row: Option<(bool,)> = sqlx::query_as(
         "SELECT delivered_at IS NULL AND send_started_at IS NULL
          FROM stream_live_claims WHERE dedup_key = $1",
@@ -553,7 +538,6 @@ where
     if !config.broadcasters.contains(&stream.broadcaster_user_id) {
         return settled(GoLiveOutcome::NotAllowed, Stage::AllowlistDenied);
     }
-    // Render first so an invalid invite never burns the claim.
     let content = match live_announcement(stream, None, &config.invite_url) {
         Ok(content) => content,
         Err(_) => {
@@ -595,8 +579,6 @@ where
         }
     };
     let token = token.expose().to_owned();
-    // Commit the start fence BEFORE the first Discord POST. A stale token
-    // (a takeover rotated ownership) sends nothing: this delivery lost.
     match ledger.mark_started(&claim.dedup_key, &token).await {
         Ok(true) => {}
         Ok(false) => return settled(GoLiveOutcome::Duplicate, Stage::Duplicate),
@@ -612,22 +594,10 @@ where
     let message_id = match sender.send_live(&claim.channel_id, &claim.content).await {
         Ok(message_id) => message_id,
         Err(LiveSendError::ProvenNoSend) => {
-            // The one releasable failure: Discord provably never got the
-            // post, so freeing the started row lets the Twitch retry claim
-            // again. If the release itself fails (error or noop) the row
-            // stays fenced, the retry answers Duplicate, and the
-            // announcement is lost without ever being posted: report that
-            // distinctly so it cannot be mistaken for a retryable
-            // `send_failed`. Either way nothing here sends twice — the
-            // release path never posts.
             let released = ledger.release_started(&claim.dedup_key, &token).await;
             let reason = match released {
                 Ok(true) => "send_failed",
                 Ok(false) | Err(_) => {
-                    // Fixed class, safe to alert on as-is: the message and
-                    // fields are literals, never delivery data (no
-                    // broadcaster, channel, invite, claim token or dedup
-                    // key) and never the database error text.
                     tracing::warn!(
                         target: "two_bot_core::stream_live",
                         reason = "send_failed_unreleased",
@@ -641,9 +611,6 @@ where
             return settled(GoLiveOutcome::Failed { reason }, Stage::SendFailed);
         }
         Err(LiveSendError::Ambiguous) => {
-            // Same settle posture as a stamp failure: the post may have
-            // landed, so the started row stays fenced and is never
-            // released; the 5xx retry is answered Duplicate.
             return settled(
                 GoLiveOutcome::Failed {
                     reason: "ambiguous_send",
@@ -669,8 +636,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // --- deliver_go_live glue over injected fakes (no database, no wire) ---
 
     use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
@@ -1007,11 +972,6 @@ mod tests {
         assert_eq!(sender.calls().len(), 2);
     }
 
-    // The control for the two lost-go-live tests below is
-    // `deliver_proven_no_send_releases_started_claim_for_the_retry`
-    // above: a successful release stays exactly `send_failed`, frees
-    // the row, and the retry may claim and post.
-
     #[tokio::test]
     async fn deliver_proven_no_send_with_release_error_reports_lost_and_retry_dedupes() {
         let capture = WarnCapture::default();
@@ -1102,7 +1062,6 @@ mod tests {
         assert_eq!(out.disposition, disposition(Stage::ClaimFailed));
         assert!(sender.calls().is_empty());
 
-        // A fresh never-started claim held by someone else: InFlight, no send.
         let ledger = FakeLedger::default();
         ledger
             .rows

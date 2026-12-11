@@ -293,8 +293,6 @@ pub fn classify(message_type: &str, body: &[u8]) -> Result<Delivery, EventSubErr
     }
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| EventSubError::InvalidBody)?;
-    // Second pass over bytes that already parsed: syntax and nesting depth
-    // are proven, so the only refusal left is a repeated key.
     crate::duplicate_keys::reject_duplicate_keys(body).map_err(|_| EventSubError::DuplicateKeys)?;
     let subscription = value
         .get("subscription")
@@ -434,7 +432,6 @@ pub fn plan_live_post(
     if !allowed_broadcasters.contains(&stream.broadcaster_user_id) {
         return Ok(NotificationPlan::Skip(SkipReason::BroadcasterNotAllowed));
     }
-    // Render first so an invalid invite never burns the claim.
     let content = live_announcement(stream, None, discord_invite_url)?;
     let dedup_key = live_dedup_key(stream);
     if !recent.claim(&dedup_key, now_ms) {
@@ -719,7 +716,6 @@ mod tests {
                 "{bad}"
             );
         }
-        // The id and timestamp are part of the signed message.
         let h = headers("other-id", TS, &sig, "notification");
         assert_eq!(
             verify_delivery(&signing_secret, &h, &body, NOW_MS),
@@ -902,7 +898,6 @@ mod tests {
                 "{challenge}"
             );
         }
-        // A rerun is not a go-live: the helper rejects it and so does the transport.
         let rerun = String::from_utf8(live_body())
             .unwrap()
             .replace("\"live\"", "\"rerun\"");
@@ -950,7 +945,6 @@ mod tests {
                 NotificationPlan::Skip(SkipReason::Duplicate)
             );
         }
-        // A new stream start is a new go-live.
         assert!(matches!(
             plan_live_post(
                 &stream("2025-10-09T20:00:00Z"),
@@ -1004,7 +998,6 @@ mod tests {
             ),
             Err(StreamFunnelError::InvalidInviteUrl)
         );
-        // Neither refusal burned the claim.
         assert!(matches!(
             plan_live_post(&s, INVITE, &allowed, &mut recent, NOW_MS).unwrap(),
             NotificationPlan::Post(_)
@@ -1104,7 +1097,6 @@ mod tests {
                 },
             ]
         );
-        // Steady state: nothing to do. The foreign-callback s5 is never touched.
         let steady = vec!["1".to_owned()];
         let healthy_only: Vec<_> = existing.into_iter().filter(|s| s.id != "s2").collect();
         assert_eq!(

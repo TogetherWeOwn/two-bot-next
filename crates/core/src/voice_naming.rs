@@ -364,17 +364,10 @@ impl ExtensionPolicy for PassthroughExtensions {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Parsing
-// ---------------------------------------------------------------------------
-
 struct Cursor<'a> {
     src: &'a str,
     pos: usize,
     depth_exceeded: bool,
-    // Separator scans reuse construct parsing, recording only successful spans.
-    // Extension bodies are opaque in this mode, so scanning cannot recurse into
-    // conditional reservation scans or reinterpret raw styling delimiters.
     balanced_ends: Option<Vec<Option<usize>>>,
 }
 
@@ -464,15 +457,11 @@ fn parse_segments(cursor: &mut Cursor, stops: Stops, depth: usize) -> Vec<Segmen
     }
     let mut segments = Vec::new();
     let mut literal = String::new();
-    // Push a pending literal, merging is automatic: everything literal flows
-    // through the one buffer, so adjacent `Text` segments never occur.
     let flush = |segments: &mut Vec<Segment>, literal: &mut String| {
         if !literal.is_empty() {
             segments.push(Segment::Text(std::mem::take(literal)));
         }
     };
-    // Never rewind speculative body parses. Preserve the consumed source on
-    // failure and continue from there, merging it with any pending literal.
     macro_rules! try_construct {
         ($parse:expr, $opener:literal) => {{
             let start = cursor.pos;
@@ -517,7 +506,6 @@ fn parse_segments(cursor: &mut Cursor, stops: Stops, depth: usize) -> Vec<Segmen
             cursor.pos += 2;
             segments.push(Segment::Number(NumberStyle::Roman));
         } else if rest.starts_with('$') || rest.starts_with('+') {
-            // Lone `$`/`+` that starts no token: one literal char.
             literal.push(cursor.bump_char().expect("peeked char"));
         } else if rest.starts_with("@@") {
             try_construct!(parse_at_token(cursor), "@@");
@@ -617,7 +605,6 @@ fn parse_plural(cursor: &mut Cursor, depth: usize) -> Option<Segment> {
     })
 }
 
-// The literal payload and consumed width after a choice's opening `[[`.
 fn named_list_payload(input: &str) -> Option<(&str, usize)> {
     let payload = input.strip_prefix("list:")?;
     let end = payload.find("]]")?;
@@ -628,8 +615,6 @@ fn named_list_payload(input: &str) -> Option<(&str, usize)> {
 /// Parse `[[a/b/c]]` or `[[list:name]]`, without rewinding malformed bodies.
 fn parse_choice(cursor: &mut Cursor, depth: usize) -> Option<Segment> {
     cursor.pos += 2;
-    // List identifiers are literal keys, not nested templates. In particular,
-    // token case, plural separators and slashes must survive lookup unchanged.
     if let Some((name, width)) = named_list_payload(cursor.rest()) {
         let name = name.to_string();
         cursor.pos += width;
@@ -744,8 +729,6 @@ fn parse_conditional(cursor: &mut Cursor, outer_depth: usize) -> Option<Segment>
     None
 }
 
-// Split syntax only: no condition truth is evaluated here. An unclosed V5
-// construct must not hide a conditional separator and swallow the next branch.
 fn conditional_branch_sources(inner: &str) -> Vec<&str> {
     let Some(question) = conditional_separator(inner, "??") else {
         return vec![inner];
@@ -759,11 +742,6 @@ fn conditional_branch_sources(inner: &str) -> Vec<&str> {
 }
 
 fn conditional_separator(input: &str, separator: &str) -> Option<usize> {
-    // Pair styles from the right before the non-backtracking parser pass. An
-    // unclosed style in one branch must not steal the next branch's opener as
-    // its closer. Failed styles consume only their opener in this scan, so
-    // balanced children still hide their own separators. Other constructs use
-    // the parser's boundaries (e.g. `>>` inside styled text stays opaque).
     let mut cursor = Cursor::new(input);
     cursor.balanced_ends = Some(separator_style_ends(input));
     parse_segments(&mut cursor, Stops::NONE, 0);
@@ -774,16 +752,12 @@ fn conditional_separator(input: &str, separator: &str) -> Option<usize> {
         if rest.starts_with(separator) {
             return Some(pos);
         }
-        // Balanced choices may contain empty options (`[[a//b]]`); unclosed
-        // constructs remain literal and cannot hide the next branch boundary.
         pos = ends[pos]
             .unwrap_or_else(|| pos + rest.chars().next().expect("nonempty suffix").len_utf8());
     }
     None
 }
 
-// Each payload and quote pair is visited once; mode headers are disjoint.
-// Only a colon before a quote or newline forms a header, matching parse_styled.
 fn separator_style_ends(input: &str) -> Vec<Option<usize>> {
     let mut payload_starts = vec![None; input.len()];
     let mut payload_end = 0;
@@ -793,7 +767,7 @@ fn separator_style_ends(input: &str) -> Vec<Option<usize>> {
         }
         let suffix = &input[start + 2..];
         if !suffix.contains("]]") {
-            break; // No subsequent list can close either; scan this suffix once.
+            break;
         }
         if let Some((_, width)) = named_list_payload(suffix) {
             payload_end = start + 2 + width;
@@ -806,16 +780,13 @@ fn separator_style_ends(input: &str) -> Vec<Option<usize>> {
     for pair in quotes.windows(2).rev() {
         let (start, close) = (pair[0], pair[1]);
         if payload_starts[start].is_some() || ends[close].is_some() {
-            continue; // Literal list keys cannot open styles.
+            continue;
         }
         let modes = &input[start + 2..close];
         if let Some((colon, ':')) = modes
             .char_indices()
             .find(|(_, c)| matches!(c, ':' | '"' | '\n'))
         {
-            // A style already opened before a list still uses its first raw
-            // quote as a closer. But a colon in the list's opaque payload must
-            // not turn the preceding style's closer into another opener.
             if payload_starts[close].is_none_or(|list| start + 2 + colon < list) {
                 ends[start] = Some(close + 2);
             }
@@ -848,7 +819,6 @@ fn parse_styled(cursor: &mut Cursor, depth: usize) -> Option<Segment> {
     }
     let modes = cursor.src[modes_start..cursor.pos - 1].to_string();
     let body_start = cursor.pos;
-    // First `""` wins as the closer; nested styling semantics belong to V6.
     while cursor.pos < cursor.src.len() && !cursor.rest().starts_with("\"\"") {
         cursor.bump_char();
     }
@@ -865,10 +835,6 @@ fn parse_styled(cursor: &mut Cursor, depth: usize) -> Option<Segment> {
         body,
     }))
 }
-
-// ---------------------------------------------------------------------------
-// Display (canonical rendering, used for round-trip property tests)
-// ---------------------------------------------------------------------------
 
 impl fmt::Display for Template {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -906,8 +872,6 @@ fn display_template(segments: &[Segment]) -> String {
                 };
                 out.push_str("<<");
                 out.push_str(&display_template(&singular.0));
-                // Omitting an explicit separator can move trailing `>` text
-                // outside the singular branch. Separator-free sources stay small.
                 if *has_separator {
                     out.push(sep);
                     out.push_str(&display_template(&plural.0));
@@ -933,10 +897,6 @@ fn display_template(segments: &[Segment]) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Evaluation
-// ---------------------------------------------------------------------------
-
 /// Deterministic SplitMix64 dice: random picks derive from the room seed
 /// plus their position in the template, so renames never re-roll.
 struct Dice {
@@ -951,7 +911,6 @@ impl Dice {
     }
 
     fn next(&mut self) -> u64 {
-        // SplitMix64.
         self.state = self.state.wrapping_add(0x9E3779B97F4A7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
@@ -970,7 +929,6 @@ impl Dice {
 /// truncate to [`MAX_NAME_LEN`] characters → fallback name when empty.
 pub fn render<E: ExtensionPolicy>(template: &Template, ctx: &RoomContext, ext: &E) -> String {
     let rendered = Evaluation::new(ctx, ext).evaluate(template);
-    // Pipeline tail: trim → emoji separator → truncate → fallback.
     let joined = join_emoji_separator(rendered.trim());
     let mut out = truncate_chars(&joined, MAX_NAME_LEN);
     out = out.trim_end().to_string();
@@ -1075,15 +1033,12 @@ fn render_segments<E: ExtensionPolicy>(
                         evaluation,
                     ));
                 } else {
-                    // A separator-free body is the same node in both states.
                     out.push_str(&evaluation.evaluate(resting));
                 }
             }
             Segment::Extension(Extension::Conditional { source, body }) => {
                 let end = evaluation.dice_index + random_choice_count(body);
                 out.push_str(&ext.conditional(source, evaluation));
-                // A policy can evaluate additional syntax; never reuse a slot
-                // it consumed even if it exceeds the syntax-only reservation.
                 evaluation.dice_index = evaluation.dice_index.max(end);
             }
             Segment::Extension(Extension::Styled {
@@ -1093,8 +1048,6 @@ fn render_segments<E: ExtensionPolicy>(
             }) => {
                 let end = evaluation.dice_index + random_choice_count(body);
                 out.push_str(&ext.styled(modes, body, source, evaluation));
-                // A policy can evaluate additional syntax; never reuse a slot
-                // it consumed even if it exceeds the syntax-only reservation.
                 evaluation.dice_index = evaluation.dice_index.max(end);
             }
         }
@@ -1102,8 +1055,6 @@ fn render_segments<E: ExtensionPolicy>(
     out
 }
 
-// Reserve random positions in every branch, including inactive branches.
-// Otherwise a headcount change can re-roll choices later in the template.
 fn random_choice_count(template: &Template) -> u64 {
     template
         .0
@@ -1269,9 +1220,7 @@ fn civil_parts(timestamp: i64, offset_minutes: i32) -> (usize, usize, u32) {
     let adjusted = timestamp + i64::from(offset_minutes) * 60;
     let days = adjusted.div_euclid(86_400);
     let hour = (adjusted.rem_euclid(86_400) / 3600) as u32;
-    // 1970-01-01 was a Thursday; Monday-based index.
     let weekday = ((days + 3).rem_euclid(7)) as usize;
-    // Howard Hinnant's days-to-civil.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -1344,10 +1293,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     let end = s.char_indices().nth(max_chars).map_or(s.len(), |(i, _)| i);
     s[..end].to_string()
 }
-
-// ---------------------------------------------------------------------------
-// Room-number allocation and majority-game resolution
-// ---------------------------------------------------------------------------
 
 /// Lowest free room number at or above `start`, given the numbers already
 /// in use. The caller passes the creator channel's numbers, or the
@@ -1447,10 +1392,6 @@ pub fn majority_games(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Room create/rename wiring (V5b)
-// ---------------------------------------------------------------------------
-
 /// Default name template for new rooms (spec V5).
 pub const DEFAULT_NAME_TEMPLATE: &str =
     "@@random_emoji@@ @@owner@@'s [[den/crew/lair/hangout/base/club]]";
@@ -1466,15 +1407,15 @@ pub const EMOJI_NAME_SEPARATOR: char = '\u{3022}';
 /// `©`/`®` and keycap leads (`#`, `*`, digits) are deliberately excluded:
 /// those open literal names where a space stays a space.
 const EMOJI_LEAD_RANGES: &[(u32, u32)] = &[
-    (0x231A, 0x231B),   // ⌚ ⌛
-    (0x23E9, 0x23F3),   // ⏩ through ⏳
-    (0x23F8, 0x23FA),   // ⏸ ⏹ ⏺
-    (0x24C2, 0x24C2),   // Ⓜ
-    (0x25B6, 0x25B6),   // ▶
-    (0x25C0, 0x25C0),   // ◀
-    (0x2600, 0x27BF),   // miscellaneous symbols and dingbats
-    (0x2B00, 0x2BFF),   // miscellaneous symbols and arrows
-    (0x1F000, 0x1FAFF), // pictographs, emoticons, transport, regional indicators
+    (0x231A, 0x231B),
+    (0x23E9, 0x23F3),
+    (0x23F8, 0x23FA),
+    (0x24C2, 0x24C2),
+    (0x25B6, 0x25B6),
+    (0x25C0, 0x25C0),
+    (0x2600, 0x27BF),
+    (0x2B00, 0x2BFF),
+    (0x1F000, 0x1FAFF),
 ];
 
 /// Byte length of the leading emoji run in `name`, or `None` when the name
@@ -1594,10 +1535,6 @@ fn finalize_raw(raw_name: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1616,7 +1553,7 @@ mod tests {
             stream_title: String::new(),
             members_playing: 3,
             parties: Vec::new(),
-            timestamp: 1_790_683_200, // 2026-09-29 12:00:00 UTC (a Tuesday).
+            timestamp: 1_790_683_200,
             room_minutes: 0,
             game_minutes: 0,
             tz_offset_minutes: 0,
@@ -1626,8 +1563,6 @@ mod tests {
         }
     }
 
-    // -- golden corpus --------------------------------------------------------
-
     #[test]
     fn default_template_renders() {
         let c = ctx();
@@ -1635,13 +1570,10 @@ mod tests {
         let name = render_str(template, &c);
         assert!(name.contains("Ava's "), "unexpected {name:?}");
         assert!(name.chars().count() <= MAX_NAME_LEN);
-        // Stable across renames: same template + seed, changed headcount.
         let mut renamed = c.clone();
         renamed.member_count = 7;
         assert_eq!(name, render_str(template, &renamed));
     }
-
-    // -- emoji separator (〢 U+3022) ------------------------------------------
 
     #[test]
     fn shared_resting_body_has_one_ast_and_one_random_identity() {
@@ -1662,7 +1594,6 @@ mod tests {
                 })
                 .sum()
         }
-        // This 201-byte input used to duplicate its leaf 2^25 times.
         let input = format!("{}x{}", "__[[".repeat(25), "]]__".repeat(25));
         let template = parse(&input);
         assert_eq!(node_count(&template), 51);
@@ -1682,15 +1613,6 @@ mod tests {
             assert_eq!(empty, render(&template, &c, &PassthroughExtensions));
         }
     }
-    // -- numbering ------------------------------------------------------------
-
-    // -- plurals, slots, resting ----------------------------------------------
-
-    // -- game resolution -------------------------------------------------------
-
-    // -- parser edge cases -----------------------------------------------------
-
-    // -- hand-rolled property tests (seeded, deterministic) ---------------------
 
     /// Tiny deterministic generator so the "property" runs are reproducible
     /// without extra dev-dependencies.
@@ -1734,7 +1656,6 @@ mod tests {
     fn fuzz_template(gen: &mut Gen, max_pieces: usize) -> String {
         let mut out = String::new();
         for _ in 0..gen.below(max_pieces) {
-            // Bias toward delimiter-heavy strings to stress the parser.
             out.push_str(FUZZ_ALPHABET[gen.below(FUZZ_ALPHABET.len())]);
         }
         out
@@ -1755,6 +1676,4 @@ mod tests {
             );
         }
     }
-
-    // -- create/rename wiring (V5b) ------------------------------------------
 }

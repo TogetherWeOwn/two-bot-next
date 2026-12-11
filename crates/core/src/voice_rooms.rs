@@ -61,8 +61,6 @@ pub const MAX_FAILED_ACTIONS: usize = 100;
 /// action still pops first) and counted by [`ActionQueue::overflow_dropped`].
 pub const MAX_QUEUE_PENDING_PER_GUILD: usize = 1024;
 
-// --- creator channels -------------------------------------------------------
-
 /// Where a new room copies its permission overrides from (V8 owns the
 /// `/inheritpermissions` command; V1 only stores the choice).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,8 +210,6 @@ pub enum CreatorSettingsError {
     #[error("text viewer role must be a nonzero snowflake, got {0}")]
     TextViewerRoleInvalid(Snowflake),
 }
-
-// --- tracked rooms ----------------------------------------------------------
 
 /// One tracked temporary room. The Discord channel id is known only after
 /// the create call succeeds, so joins first produce a [`NewRoomSpec`];
@@ -463,8 +459,6 @@ impl RoomStore for MemRoomStore {
     }
 }
 
-// --- lifecycle decisions ----------------------------------------------------
-
 /// One voice join, resolved against the creator config the caller looked up.
 /// Bots are included: a bot joining a creator creates a room whose zero
 /// human occupancy deletes it again on the next frame — exactly one room
@@ -571,8 +565,6 @@ pub fn decide_room_leave(report: RoomLeaveReport) -> RoomLeaveDecision {
     }
 }
 
-// --- reconciliation ---------------------------------------------------------
-
 /// A live channel seen at (re)connect: occupancy plus whether the bot still
 /// holds View Channel, Connect, Manage Channels and Move Members on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -611,8 +603,6 @@ pub fn reconcile(tracked: &[VoiceRoom], seen: &[SeenChannel]) -> ReconcilePlan {
     }
     plan
 }
-
-// --- rename coalescer -------------------------------------------------------
 
 /// One pending rename per channel (spec "Discord API notes": keep one
 /// pending name, coalesce updates, skip unchanged names).
@@ -730,8 +720,6 @@ impl RenameCoalescer {
             .map(|pending| pending.name.clone())
     }
 }
-
-// --- action queue -----------------------------------------------------------
 
 /// A Discord write the executor performs. Renames are deferred; everything
 /// else is urgent so rename backlogs never delay creating or deleting
@@ -1130,8 +1118,6 @@ impl ActionQueue {
                 return Some(pending.id);
             }
         }
-        // The dispatch recomputes the positions fresh, so a newer respace
-        // for the same room supersedes a still-queued one.
         if let RoomAction::RespaceChannels { room_channel_id } = action {
             if let Some(pending) = inner.deferred.get_mut(&guild_id).and_then(|queue| {
                 queue.iter_mut().find(|queued| {
@@ -1170,10 +1156,6 @@ impl ActionQueue {
             Lane::Deferred => &mut inner.deferred,
         };
         let queue = lane.entry(guild_id).or_default();
-        // Complete a persisted room's join before unrelated work or companion
-        // creation, without overtaking prior writes to the same room (notably
-        // a backed-off delete). Companion creation has no channel_id scope.
-        // pop_due still enforces suspension, the single-writer fence and 429s.
         if let RoomAction::MoveMember { channel_id, .. } = action {
             let index = queue
                 .iter()
@@ -1203,13 +1185,7 @@ impl ActionQueue {
         {
             return None;
         }
-        // Urgent lane (create/move/delete) drains before deferred (rename)
-        // so rename backlogs never delay room lifecycle writes. Suspension
-        // is snapshotted first so the scan closure holds no `inner` borrow.
         let suspended: Vec<(Snowflake, Snowflake)> = inner.suspended.iter().copied().collect();
-        // Carry waiting room scopes into the deferred lane too: a rename
-        // must not overtake that room's delayed lifecycle action.
-        // The reorder-route backoff is snapshotted for the same reason.
         let respace_held = inner
             .respace_not_before_ms
             .get(&guild_id)
@@ -1226,8 +1202,6 @@ impl ActionQueue {
             };
             let mut idx = None;
             for (i, queued) in queue.iter().enumerate() {
-                // A backed-off reorder route waits out every pending reorder
-                // while renames, moves and creates keep flowing past it.
                 if respace_held && matches!(queued.action, RoomAction::RespaceChannels { .. }) {
                     continue;
                 }
@@ -1529,8 +1503,6 @@ impl ActionQueue {
         self.inner.lock().expect("queue lock").failed.clear();
     }
 }
-
-// --- commands and gates -----------------------------------------------------
 
 /// V1 slash-command shapes. `/create` makes a new creator channel (admin
 /// only); `/setup` is the viewable-by-anyone status panel whose actions
@@ -2014,7 +1986,6 @@ mod tests {
 
     #[test]
     fn each_join_produces_exactly_one_room() {
-        // Spec V1 accept: two members joining at the same moment get two rooms.
         let a = decide_room_join(join_req(MEMBER, 1));
         let b = decide_room_join(join_req(MEMBER + 1, 2));
         let (RoomJoinDecision::CreateRoom { spec: sa }, RoomJoinDecision::CreateRoom { spec: sb }) =
@@ -2025,7 +1996,6 @@ mod tests {
         assert_eq!(sa.owner_id, MEMBER);
         assert_eq!(sb.owner_id, MEMBER + 1);
         assert_ne!(sa.seed, sb.seed);
-        // Completing the specs yields distinct tracked rooms.
         let ra = VoiceRoom::from_spec(sa, 500);
         let rb = VoiceRoom::from_spec(sb, 501);
         assert_eq!(ra.owner_id, ra.original_creator_id);
@@ -2034,7 +2004,6 @@ mod tests {
 
     #[test]
     fn leave_rules_follow_human_occupancy() {
-        // Untracked channel: never touch.
         assert_eq!(
             decide_room_leave(RoomLeaveReport {
                 room: None,
@@ -2042,7 +2011,6 @@ mod tests {
             }),
             RoomLeaveDecision::Ignore
         );
-        // Occupied room (bots don't count, but one human is still there).
         assert_eq!(
             decide_room_leave(RoomLeaveReport {
                 room: Some(tracked(500, MEMBER)),
@@ -2050,7 +2018,6 @@ mod tests {
             }),
             RoomLeaveDecision::Ignore
         );
-        // Last human left: delete within seconds.
         assert_eq!(
             decide_room_leave(RoomLeaveReport {
                 room: Some(tracked(500, MEMBER)),
@@ -2091,7 +2058,6 @@ mod tests {
                     human_occupants: 2,
                     manageable: true,
                 },
-                // Never tracked: must never appear in the plan.
                 SeenChannel {
                     channel_id: 999,
                     human_occupants: 0,
@@ -2143,7 +2109,6 @@ mod tests {
         assert!(q.suspend(GUILD, 501));
         assert!(!q.suspend(GUILD, 501));
         assert!(q.is_suspended(GUILD, 501));
-        // The suspended delete waits; the rename still runs.
         assert_eq!(
             q.pop_due(GUILD, 0).map(|a| {
                 q.mark_succeeded(&a);
@@ -2164,7 +2129,6 @@ mod tests {
             }),
             Some(RoomAction::DeleteRoom { channel_id: 501 })
         );
-        // Forgetting a room drops its pending writes.
         q.enqueue(
             GUILD,
             RoomAction::RenameRoom {
@@ -2191,8 +2155,6 @@ mod tests {
             bad.validate(),
             Err(CreatorSettingsError::NumberStartOutOfRange(0))
         );
-        // The V11 export codec stores the start as u32: anything above
-        // u32::MAX breaks `/export` and `/import`.
         let mut capped = creator();
         capped.first_room_number = MAX_FIRST_ROOM_NUMBER;
         assert!(capped.validate().is_ok());
@@ -2257,8 +2219,6 @@ mod tests {
             .channel_id(),
             Some(500)
         );
-        // The Join delete names its own target and scopes to no room, so a
-        // room deleted meanwhile cannot drop it and leak the channel.
         let delete = RoomAction::DeleteJoinChannel {
             room_channel_id: 500,
             channel_id: 700,
@@ -2310,7 +2270,6 @@ mod tests {
                 "room-access-inspect"
             ]
         );
-        // `/create` is admin-gated (Manage Channels) with a required name.
         assert_eq!(
             defs[0].default_member_permissions,
             Some(PERM_MANAGE_CHANNELS.to_string())
@@ -2318,8 +2277,6 @@ mod tests {
         assert_eq!(defs[0].options.len(), 1);
         assert_eq!(defs[0].options[0].name, "name");
         assert!(defs[0].options[0].required == Some(true));
-        // `/setup` is viewable by anyone; handler actions need admin. It
-        // takes one optional 1-based creator page.
         assert_eq!(defs[1].default_member_permissions, None);
         assert_eq!(defs[1].options.len(), 1);
         assert_eq!(defs[1].options[0].name, "page");
@@ -2327,13 +2284,10 @@ mod tests {
         assert_eq!(defs[1].options[0].required, None);
         assert_eq!(defs[1].options[0].min_value, Some(1));
         assert_eq!(defs[1].options[0].max_value, None);
-        // `/ping` and `/invite` are open to everyone and take no options.
         for def in &defs[2..4] {
             assert_eq!(def.default_member_permissions, None);
             assert!(def.options.is_empty());
         }
-        // `/textchannels` is admin-gated like `/create`: a required creator
-        // channel plus optional toggle, name, viewer role and their two resets.
         assert_eq!(
             defs[4].default_member_permissions,
             Some(PERM_MANAGE_CHANNELS.to_string())
@@ -2368,8 +2322,6 @@ mod tests {
             defs[4].options[2].max_length,
             Some(MAX_TEXT_CHANNEL_NAME_CHARS as u32)
         );
-        // `/access` is admin-gated and is all sub-commands, each with its
-        // required options listed before the optional ones.
         let access = &defs[5];
         let logging = &defs[8];
         assert_eq!(
@@ -2384,7 +2336,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["show", "creation", "role", "restrict", "unrestrict"]
         );
-        // `/access show` takes one optional 1-based settings page.
         assert_eq!(access.options[0].name, "show");
         assert_eq!(access.options[0].options.len(), 1);
         assert_eq!(access.options[0].options[0].name, "page");
@@ -2416,8 +2367,6 @@ mod tests {
                 .all(|o| o.required != Some(true));
             assert!(required_first, "{} lists a required option late", sub.name);
         }
-        // V8 per-creator settings: admin-gated, each names its creator
-        // channel first (required) with the tuned field after it.
         for name in [
             "position",
             "group",
@@ -2438,7 +2387,6 @@ mod tests {
             assert_eq!(def.options[0].kind, CommandOptionType::Channel.as_u8());
             assert!(def.options[0].required == Some(true));
         }
-        // `/position` carries an optional side plus an optional start number.
         let position = defs.iter().find(|def| def.name == "position").unwrap();
         assert_eq!(
             position
@@ -2448,12 +2396,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["channel", "position", "first-number"]
         );
-        // `/position first-number` bounds match the V11 export codec (u32):
-        // a larger value would break `/export` and `/import`.
         assert_eq!(position.options[2].min_value, Some(1));
         assert_eq!(position.options[2].max_value, Some(MAX_FIRST_ROOM_NUMBER));
-        // `/inheritpermissions` requires its source; the channel rides along
-        // only for the channel source.
         let inherit = defs
             .iter()
             .find(|def| def.name == "inheritpermissions")
@@ -2468,12 +2412,9 @@ mod tests {
         );
         assert!(inherit.options[1].required == Some(true));
         assert_eq!(inherit.options[1].max_length, Some(8));
-        // `/defaultlimit` bounds match the import validation (0-99).
         let limit = defs.iter().find(|def| def.name == "defaultlimit").unwrap();
         assert_eq!(limit.options[1].min_value, Some(0));
         assert_eq!(limit.options[1].max_value, Some(MAX_USER_LIMIT));
-        // `/kick` is open to every occupant; the worker refuses
-        // non-occupant initiators and protected targets.
         let kick = &defs[16];
         assert_eq!(kick.default_member_permissions, None);
         assert_eq!(
@@ -2485,8 +2426,6 @@ mod tests {
         );
         assert_eq!(kick.options[0].required, Some(true));
         assert_eq!(kick.options[1].required, None);
-        // `/limit` and `/unlimit` are owner commands the worker gates: open in
-        // the definition, with one optional 0-99 count and no options.
         let limit = defs.iter().find(|def| def.name == "limit").unwrap();
         assert_eq!(limit.default_member_permissions, None);
         assert_eq!(limit.options.len(), 1);
@@ -2498,21 +2437,13 @@ mod tests {
         let unlimit = defs.iter().find(|def| def.name == "unlimit").unwrap();
         assert_eq!(unlimit.default_member_permissions, None);
         assert!(unlimit.options.is_empty());
-        // `/myroom` is a read-only member listing: open in the definition,
-        // no options (the caller is the authenticated invoker), and the
-        // worker filters to their currently owned live rooms.
         let myroom = defs.iter().find(|def| def.name == "myroom").unwrap();
         assert_eq!(myroom.default_member_permissions, None);
         assert!(myroom.options.is_empty());
-        // `/name` is open to every member with no options: the panel and modal
-        // carry the name, and the worker refuses everyone but the owner or an
-        // admin.
         let name = &defs[17];
         assert_eq!(name.name, "name");
         assert_eq!(name.default_member_permissions, None);
         assert!(name.options.is_empty());
-        // `/export` takes no options; `/import` takes one required file
-        // attachment. Both are Manage Server (Manage Guild) gated.
         let export = &defs[9];
         let import = &defs[10];
         for def in [export, import] {
@@ -2529,7 +2460,6 @@ mod tests {
             CommandOptionType::Attachment.as_u8()
         );
         assert!(import.options[0].required == Some(true));
-        // `/reclaim` takes no options; `/transfer` names its recipient.
         assert_eq!(defs[6].default_member_permissions, None);
         assert!(defs[6].options.is_empty());
         assert_eq!(defs[7].default_member_permissions, None);
@@ -2537,19 +2467,12 @@ mod tests {
         assert_eq!(defs[7].options[0].name, "member");
         assert_eq!(defs[7].options[0].kind, CommandOptionType::User as u8);
         assert!(defs[7].options[0].required == Some(true));
-        // `/private` and `/public` take no options and are not permission
-        // gated here: the handler allows only the room owner or an admin.
         assert_eq!(defs[18].name, "private");
         assert_eq!(defs[19].name, "public");
         for def in &defs[18..20] {
             assert_eq!(def.default_member_permissions, None);
             assert!(def.options.is_empty());
         }
-        // `/room-access-inspect` is owner-gated at the handler like
-        // `/private`, so it carries no staff default gate. It publishes
-        // exactly one option, an optional 1-based Integer page: removing
-        // the selector or shifting its minimum must fail here, independent
-        // of the rendered reference docs.
         let inspect = defs
             .iter()
             .find(|def| def.name == "room-access-inspect")
@@ -2560,10 +2483,6 @@ mod tests {
         assert_eq!(inspect.options[0].kind, CommandOptionType::Integer.as_u8());
         assert_eq!(inspect.options[0].required, None);
         assert_eq!(inspect.options[0].min_value, Some(1));
-        // Merges cleanly alongside the other slices, first-wins.
-        // Moderation's `kick` sorts before the voice one, so the shared
-        // merge keeps the moderation definition; runtime dispatch (not the
-        // published shape) decides vote-kick versus moderation kick.
         let merged = merge_commands(
             &[feature_commands(), moderation_commands(), voice_commands()],
             &[],

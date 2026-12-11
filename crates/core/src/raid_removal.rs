@@ -44,7 +44,6 @@ pub fn decide_removal(
     match state {
         Some(TargetState::Missing) => RemovalDecision::AlreadyGone,
         Some(TargetState::Eligible) => RemovalDecision::Kick,
-        // Unknown protection is not permission to kick.
         Some(TargetState::Protected) | None => RemovalDecision::Protected,
     }
 }

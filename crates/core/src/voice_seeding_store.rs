@@ -11,9 +11,7 @@ use crate::voice_seeding::{
 };
 
 const DAY_MS: u64 = 86_400_000;
-// Keep a full UTC day of replay headroom before the 90-day expiry.
 const REPLAY_HORIZON_MS: u64 = 89 * DAY_MS;
-// The gateway and Postgres can disagree at the instant a Spark matures.
 const FUTURE_SKEW_MS: u64 = 30_000;
 
 /// Completed evidence from the observer, ready for the durable award fence.
@@ -55,8 +53,6 @@ async fn begin_credit<'a>(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut *tx)
         .await?;
-    // Match the analytics privacy writer's pair lock. Spark callers supply
-    // snowflake order, so awards involving the same members cannot cycle.
     for member in members {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("privacy:{guild}:{member}"))
@@ -73,7 +69,6 @@ async fn begin_credit<'a>(
             return Ok(None);
         }
     }
-    // Use erasure table order before taking the leveling locks.
     sqlx::query(
         "LOCK TABLE member_levels, member_season_xp, member_voice_seeding_stats,
                     voice_seeding_daily, voice_spark_events, xp_awards IN ROW EXCLUSIVE MODE",
@@ -211,7 +206,6 @@ pub async fn record_spark(
     if inserted.rows_affected() == 0 {
         return Ok(None);
     }
-    // Match the seasonal decay worker's member_id order while returning by role.
     let roles = [(&starter, starter_credit), (&joiner, joiner_credit)];
     let first = usize::from(joiner < starter);
     let (member, credit) = roles[first];
@@ -294,8 +288,6 @@ async fn refresh_streak(
     guild: &str,
     member: &str,
 ) -> Result<(), sqlx::Error> {
-    // Recompute only when a day first qualifies. A late day can join two
-    // streaks. Readers use last_qualified_day to age the latest streak.
     sqlx::query(
         "WITH days AS (
            SELECT utc_day, utc_day - row_number() OVER (ORDER BY utc_day)::integer AS streak

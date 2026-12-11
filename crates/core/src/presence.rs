@@ -446,12 +446,10 @@ mod tests {
 
     #[test]
     fn failed_presence_read_writes_nothing() {
-        // Null count: skip, no row, no floor side effects.
         assert_eq!(
             decide_probe_cycle(None, None, Some(BotFloorScan::Complete(23)), 1_000),
             ProbeDecision::Skip
         );
-        // Negative count: same as unreadable.
         assert_eq!(
             decide_probe_cycle(Some(-1), None, Some(BotFloorScan::Complete(23)), 1_000),
             ProbeDecision::Skip
@@ -469,7 +467,6 @@ mod tests {
                 bot_floor_scan_truncated: true,
             }
         );
-        // An unattempted hourly tick cannot repeat the truncation evidence.
         assert_eq!(
             decide_probe_cycle(Some(43), Some(now), Some(BotFloorScan::Truncated), now + H),
             ProbeDecision::Record {
@@ -531,12 +528,10 @@ mod tests {
     fn overlap_lease_skips_concurrent_cycle_and_heals_stale_holder() {
         let now = ms("2026-09-07T06:15:00.000Z");
         let lease_ms = PRESENCE_PROBE_LEASE_MS;
-        // No cycle in flight: take the lease and run.
         assert_eq!(
             decide_probe_lease(None, now, lease_ms),
             ProbeLeaseDecision::Run
         );
-        // A fresh holder blocks the next trigger: skip, no roster rescan.
         assert_eq!(
             decide_probe_lease(Some(now), now, lease_ms),
             ProbeLeaseDecision::Skip
@@ -545,7 +540,6 @@ mod tests {
             decide_probe_lease(Some(now), now + lease_ms as i64 - 1, lease_ms),
             ProbeLeaseDecision::Skip
         );
-        // `>=` boundary takes over: a cycle slower than the lease is dead.
         assert_eq!(
             decide_probe_lease(Some(now), now + lease_ms as i64, lease_ms),
             ProbeLeaseDecision::Takeover
@@ -554,10 +548,6 @@ mod tests {
             decide_probe_lease(Some(now), now + lease_ms as i64 + 1, lease_ms),
             ProbeLeaseDecision::Takeover
         );
-        // A stale holder's lease never leaks into the next decision: after
-        // takeover the new holder's own start governs the following trigger,
-        // so a prompt next trigger skips while a holder that never finishes
-        // is taken over again once its own lease expires.
         let taken_over = now + lease_ms as i64;
         assert_eq!(
             decide_probe_lease(Some(taken_over), taken_over + 60_000, lease_ms),

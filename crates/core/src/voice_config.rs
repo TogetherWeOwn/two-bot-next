@@ -423,8 +423,6 @@ pub fn validate_configuration(
         nonempty(&alias.alias, &format!("{path}.alias"))?;
         unique(&mut games, &alias.game, &format!("{path}.game"))?;
     }
-    // Hold imported aliases to the table the runtime loads them into: count and
-    // length bounds, no control characters, case-folded keys, no chains.
     let mut table = AliasTable::new();
     for (i, alias) in config.aliases.iter().enumerate() {
         table
@@ -492,10 +490,6 @@ pub fn validate_configuration(
     let mut commands = BTreeSet::new();
     for (i, restriction) in settings.command_roles.iter().enumerate() {
         let path = format!("settings.command_roles[{i}]");
-        // Config import writes the live access-policy store
-        // (`voice_access_controls.command_roles`), and the gate refuses a row
-        // holding any name outside the restrictable vocabulary
-        // (`VOICE_COMMANDS`); `myroom` is not in it and refuses here.
         if !is_voice_command(&restriction.command) {
             return Err(invalid(
                 &format!("{path}.command"),

@@ -168,7 +168,6 @@ pub enum SparkState {
 #[derive(Debug, Default)]
 pub struct ChannelState {
     spark: SparkState,
-    // Member and cursor for completed solo blocks.
     solo: Option<(u64, u64)>,
     last_ms: u64,
     humans: usize,

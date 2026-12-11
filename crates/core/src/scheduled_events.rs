@@ -241,7 +241,6 @@ mod tests {
 
     #[test]
     fn normalizes_offsets_to_utc_millis() {
-        // Legacy test vector: +01:00 renders back one hour earlier in Z.
         let event = normalize_event(&raw(
             "event-1",
             "Sunday Squad",

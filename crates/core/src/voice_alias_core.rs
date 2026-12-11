@@ -72,15 +72,12 @@ pub fn normalize_game_name(raw: &str) -> String {
 /// matching row, exactly as stored.
 #[must_use]
 pub fn resolve_alias<'a>(normalized: &str, rows: &[AliasRow<'a>]) -> Option<&'a str> {
-    // Exact match first: it always beats any prefix, whatever the row order.
     if let Some(row) = rows
         .iter()
         .find(|row| normalize_game_name(row.key) == normalized)
     {
         return Some(row.target);
     }
-    // Longest prefix wins; strictly-greater comparison keeps the first row on
-    // ties, which cannot occur in a well-formed (fold-unique) table.
     let mut best: Option<(&'a str, usize)> = None;
     for row in rows {
         let key = normalize_game_name(row.key);

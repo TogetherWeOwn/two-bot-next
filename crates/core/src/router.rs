@@ -89,8 +89,6 @@ fn voice_command_names() -> &'static HashSet<String> {
     NAMES.get_or_init(|| voice_commands().into_iter().map(|def| def.name).collect())
 }
 
-// --- component ids (legacy exact) --------------------------------------------
-
 /// Ticket panel buttons (`src/discord/tickets.ts`).
 pub const TICKET_OPEN_ID: &str = "two:tickets:open";
 /// Ticket claim button.
@@ -107,11 +105,6 @@ pub const SELF_ROLE_PREFIX: &str = "two:self-role:";
 pub const LOCKDOWN_PREVIEW_CONFIRM_PREFIX: &str = "lockdown-preview:confirm:";
 /// `/lockdown-preview` Cancel button prefix, same suffix shape as confirm.
 pub const LOCKDOWN_PREVIEW_CANCEL_PREFIX: &str = "lockdown-preview:cancel:";
-
-// --- refusal texts ------------------------------------------------------------
-// Actionable denials: every refusal names the Discord permission, who to ask,
-// or the admin-only enable path. Legacy one-liners live in git history; these
-// are what Discord shows.
 
 /// Automations gate: env-gated, not a Discord role — say who enables it.
 pub const AUTOMATIONS_DISABLED_REPLY: &str = "Automations are disabled on this server. Ask a server admin to enable them in the bot configuration — this is a host setting, not a Discord role.";
@@ -148,8 +141,6 @@ pub const MOD_PREFLIGHT_COMMAND: &str = "mod-preflight";
 /// refuse the names instead of accepting rows that can never publish.
 pub const DARK_RESERVED_NAMES: &[&str] =
     &["lockdown-preview", "automod-preview", MOD_PREFLIGHT_COMMAND];
-
-// --- handler identity ----------------------------------------------------------
 
 /// Which feature slice owns a routed slash command (parity §1 row).
 ///
@@ -219,8 +210,6 @@ pub trait InteractionHandler: Send + Sync + std::fmt::Debug {
     /// The [`HandlerId`] this handler executes.
     fn id(&self) -> HandlerId;
 }
-
-// --- gates ---------------------------------------------------------------------
 
 /// Everything the router needs to decide route vs refusal vs publish.
 ///
@@ -308,8 +297,6 @@ impl RouterGates {
     }
 }
 
-// --- slash routing ---------------------------------------------------------------
-
 /// Framework-free slash-command invocation: what the adapter extracted from
 /// the twilight interaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,8 +352,6 @@ impl RouterRefusal {
             Self::TempbanListPermission => "You need the Ban Members permission to use /tempban-list. Ask a server moderator or admin to grant it.".to_owned(),
             Self::ModerationRecentPermission => "You need the Moderate Members permission to use /moderation-recent. Ask a server moderator or admin to grant it.".to_owned(),
             Self::ModPreflightPermission => "You need the Moderate Members permission and access to this channel to use /mod-preflight.".to_owned(),
-            // Names the Discord permission (Ban Members, …) and the slash
-            // command, not the internal `moderation.ban` action id.
             Self::ModerationPermission(action) => {
                 format!(
                     "You need the {} permission to use /{}. Ask a server moderator or admin to grant it.",
@@ -475,8 +460,6 @@ pub enum ComponentOutcome {
     Unknown,
     Ignore,
 }
-
-// --- router ------------------------------------------------------------------------
 
 /// The single interaction router: slash commands by name, components and
 /// modal submits by `custom_id` (exact ids, then `two:lfg:` / `two:self-role:`
@@ -704,7 +687,6 @@ impl InteractionRouter {
         let mut router = InteractionRouter::new(gates);
         let mut register = |id: HandlerId| router.register(Box::new(ProductionMarker(id)));
         if gates.moderation {
-            // Channel slice: the non-member verbs (`register_channel_handlers`).
             for action in ModerationAction::ALL
                 .into_iter()
                 .filter(|a| !a.targets_member())
@@ -718,7 +700,6 @@ impl InteractionRouter {
             register(HandlerId::ModerationRecent);
         }
         if gates.automations {
-            // Sticky/admin plus custom rows (`CustomCommandRuntime::register`).
             register(HandlerId::AutomationAdmin);
             register(HandlerId::AutomationCustom);
             register(HandlerId::Giveaway);
@@ -758,7 +739,6 @@ impl InteractionRouter {
         }
         if member_present {
             register(HandlerId::TempbanList);
-            // Member verbs (`CommandRuntime::build`, while the consumer exists).
             for action in [
                 ModerationAction::Ban,
                 ModerationAction::TempBan,
@@ -769,7 +749,6 @@ impl InteractionRouter {
                 register(HandlerId::Moderation(action));
             }
         }
-        // LFG management (`InteractionRuntime::with_router`, ungated).
         register(HandlerId::Lfg);
         register(HandlerId::LfgClose);
         register(HandlerId::LfgEdit);
@@ -819,8 +798,6 @@ impl InteractionRouter {
         if row.allows(actor_permissions) {
             return true;
         }
-        // Metadata-only security audit: never include interaction tokens,
-        // options, message bodies, or target/member display names.
         tracing::warn!(
             target: "two_bot_core::command_permissions",
             command = row.command,
@@ -853,8 +830,6 @@ impl InteractionRouter {
                 SlashOutcome::Ignore
             };
         }
-        // Built-in table first (reserved names shadow custom rows, same as
-        // the publish merge).
         if let Some(outcome) = self.route_builtin(ctx.name, ctx.guild_id, ctx.actor_permissions) {
             return outcome;
         }
@@ -866,11 +841,6 @@ impl InteractionRouter {
         if self.music_owns_command(ctx.name) {
             return SlashOutcome::Ignore;
         }
-        // Voice names belong to the bot-crate voice sink, which answers every
-        // one exactly once. Yield silently so the shared runtime never adds an
-        // unknown-command reply (or runs a same-named custom row) on top. Only
-        // while `TWO_VOICE=1`: with the gate off nothing is published and the
-        // names stay free for custom commands.
         if self.gates.voice && voice_command_names().contains(ctx.name) {
             return SlashOutcome::Ignore;
         }
@@ -887,11 +857,6 @@ impl InteractionRouter {
                 handler: HandlerId::EventTools,
             };
         }
-        // The assistant has no handler yet and stays unpublished until its
-        // slice lands. Keep the explicit unknown-command reply in every gate
-        // state, rather than executing a pre-existing custom row under the
-        // squatted name (publish withholds it via `reserved_names`, and
-        // custom-command validation rejects new rows).
         if ctx.name == "templateassistant" {
             return if self.guild_ok(ctx.guild_id) {
                 SlashOutcome::Unknown
@@ -899,9 +864,6 @@ impl InteractionRouter {
                 SlashOutcome::Ignore
             };
         }
-        // Dynamic DB-backed custom commands (#22): everyone while automations
-        // are on; explicit refusal while off. Missing/disabled rows in the
-        // configured guild get the same reply as other stale interactions.
         match ctx.custom_row {
             Some(true) => {
                 if !self.guild_ok(ctx.guild_id) {
@@ -946,7 +908,6 @@ impl InteractionRouter {
                 },
             );
         }
-        // Moderation carries its own guild fence (refusal, not silence).
         let moderation = match name {
             "tempban-list" => Some((HandlerId::TempbanList, RouterRefusal::TempbanListPermission)),
             "purge-preview" => Some((
@@ -957,14 +918,10 @@ impl InteractionRouter {
                 HandlerId::ChannelInspect,
                 RouterRefusal::ChannelInspectPermission,
             )),
-            // Dark until the publication slice: routed and adjudicated like
-            // the other channel reads, but with no published definition.
             "lockdown-preview" => Some((
                 HandlerId::LockdownPreview,
                 RouterRefusal::LockdownPreviewPermission,
             )),
-            // Publication is staging-only; stale invocations still use the
-            // same guild and Manage Server checks as other moderation reads.
             "automod-preview" => Some((
                 HandlerId::AutomodPreview,
                 RouterRefusal::AutomodPreviewPermission,
@@ -1053,28 +1010,16 @@ impl InteractionRouter {
                 gate: RowGate::Always,
                 permission_refusal: None,
             },
-            // Next-only discovery surface: always on, open to
-            // everyone, answered from the live publish set.
             "help" => Row {
                 handler: HandlerId::Help,
                 gate: RowGate::Always,
                 permission_refusal: None,
             },
-            // Member privacy self-serve: always on, open to everyone.
-            // The subject is always the invoker (no target option), so no
-            // permission gate applies; guild scoping is enforced by the
-            // guild fence above plus the handler's own guild check.
             "privacy" => Row {
                 handler: HandlerId::Privacy,
                 gate: RowGate::Always,
                 permission_refusal: None,
             },
-            // Self-service picker recovery: always on, open to everyone.
-            // The subject is always the invoker (a `kind` choice, no target
-            // option), so no permission gate applies; an unavailable kind
-            // gets private no-effect guidance from the handler after the
-            // defer, where the kind is visible — the router never sees
-            // options, so kind-level enablement cannot live here.
             "reopen" => Row {
                 handler: HandlerId::Reopen,
                 gate: RowGate::Always,
@@ -1121,9 +1066,6 @@ impl InteractionRouter {
                 gate: RowGate::Announcements,
                 permission_refusal: None,
             },
-            // Namespaced: legacy RSVP-totals `attendance` collides with the
-            // scorecard `attendance` on `guild.commands.set` — see
-            // `commands.rs`. The two names route to different handlers.
             "rsvp-attendance" => Row {
                 handler: HandlerId::RsvpAttendance,
                 gate: RowGate::Announcements,
@@ -1255,10 +1197,6 @@ impl InteractionRouter {
                 .strip_prefix(LOCKDOWN_PREVIEW_CANCEL_PREFIX)
                 .is_some()
         {
-            // Same disclosure basis as the `/lockdown-preview` slash: the
-            // moderation gate and guild fence run here; the `ManageChannels`
-            // check on the pressing member re-runs in the channel slice
-            // before any read (spec sections 3 step 5 and 5).
             if !self.gates.moderation || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
             }
@@ -1343,9 +1281,6 @@ impl InteractionRouter {
             );
         }
         reserved.insert("templateassistant".to_owned());
-        // Dark routed names (see [`DARK_RESERVED_NAMES`]): dispatch shadows
-        // each one until its publish slice lands, so a custom row under it
-        // could publish yet never execute.
         reserved.extend(DARK_RESERVED_NAMES.iter().map(|name| (*name).to_owned()));
         reserved
     }
@@ -1443,9 +1378,6 @@ impl InteractionRouter {
         if withheld.is_empty() {
             return;
         }
-        // Operator signal for a guild whose stored custom commands no
-        // longer fit beside the builtins (for example after a release adds
-        // one). Names are validated slash names, never member content.
         tracing::warn!(
             target: "two_bot_core::command_registry",
             guild_id = configured_guild.map(|id| id.to_string()),
@@ -1509,17 +1441,10 @@ impl InteractionRouter {
                     .filter(|definition| Some(definition.name.as_str()) != withhold_builtin)
                     .collect(),
             );
-            // No assistant push: the name stays reserved (see
-            // `reserved_names`) and dispatch keeps shadowing it, so the
-            // slice re-activates by publishing again.
         }
         if self.lobby_beacon.get().is_some() {
             extra.push(crate::commands::lobby_beacon_commands());
         }
-        // `merge_commands` reserves the active builtins; the router additionally
-        // withholds disabled builtin names (same precedence as dispatch) and
-        // all custom rows while automations are off. `merge_commands` still
-        // applies its enabled/dedupe/ceiling rules on top.
         let mut reserved = self.reserved_names();
         let music = |name: &String| MUSIC_COMMANDS.contains(&name.as_str());
         let music_taken = self.gates.automations && custom.iter().any(|cmd| music(&cmd.name));
@@ -1536,14 +1461,11 @@ impl InteractionRouter {
             Vec::new()
         };
         let mut merged = merge_registry(&extra, &visible)?;
-        // Preview may use a spare slot but must not evict persisted custom
-        // commands or change the existing /myroom deferral decision.
         if self.staging_automod_preview.get().is_some()
             && merged.commands.len() < GUILD_COMMAND_LIMIT
         {
             merged.commands.push(automod_preview_definition());
         }
-        // `/music` also takes only a spare slot, so it never evicts a custom row.
         if let Some(&lyrics) = self
             .music
             .get()
@@ -1725,7 +1647,6 @@ mod tests {
                 "{name} refuses while disabled",
             );
         }
-        // Always-on core still routes.
         assert_eq!(
             r.route_slash(&ctx("rank", Some(GUILD), Some(0))),
             SlashOutcome::Handled {
@@ -1736,10 +1657,6 @@ mod tests {
 
     #[test]
     fn live_gate_refuses_only_the_live_announcement_surface() {
-        // The per-dispatch live overlay: a stored `0` refuses the eight
-        // live-gated announcement commands with the same disabled reply the
-        // boot-off router produces; LFG (slash and signup share one arm) and
-        // the scorecard surface stay boot-gated.
         for handler in [
             HandlerId::FeedAdd,
             HandlerId::FeedRemove,
@@ -1763,7 +1680,6 @@ mod tests {
                 "{handler:?} executes while live-on"
             );
         }
-        // Boot-gated surface passes through untouched either way.
         for handler in [
             HandlerId::Lfg,
             HandlerId::LfgClose,
@@ -1778,8 +1694,6 @@ mod tests {
                 );
             }
         }
-        // Non-handled outcomes pass through: the router already refused
-        // boot-off rows, and silence/unknown are not announcements business.
         for outcome in [
             SlashOutcome::Refuse {
                 refusal: RouterRefusal::AnnouncementsDisabled,
@@ -1850,21 +1764,18 @@ mod tests {
     #[test]
     fn permission_checks_match_legacy() {
         let r = router();
-        // Automation admin without ManageGuild.
         assert_eq!(
             r.route_slash(&ctx("command", Some(GUILD), Some(0))),
             SlashOutcome::Refuse {
                 refusal: RouterRefusal::ManageServerRequired
             }
         );
-        // LFG without ManageEvents.
         assert_eq!(
             r.route_slash(&ctx("lfg", Some(GUILD), Some(0))),
             SlashOutcome::Refuse {
                 refusal: RouterRefusal::ManageEventsRequired
             }
         );
-        // LFG with exactly ManageEvents passes.
         assert_eq!(
             r.route_slash(&ctx("lfg", Some(GUILD), Some(PERM_MANAGE_EVENTS))),
             SlashOutcome::Handled {
@@ -1890,22 +1801,18 @@ mod tests {
                 "{name} accepts exactly ManageEvents"
             );
         }
-        // Feed without ManageGuild.
         assert_eq!(
             r.route_slash(&ctx("feed-add", Some(GUILD), Some(PERM_MANAGE_EVENTS))),
             SlashOutcome::Refuse {
                 refusal: RouterRefusal::ManageServerRequired
             }
         );
-        // Moderation without the verb's bit.
         assert_eq!(
             r.route_slash(&ctx("ban", Some(GUILD), Some(0))),
             SlashOutcome::Refuse {
                 refusal: RouterRefusal::ModerationPermission(ModerationAction::Ban)
             }
         );
-        // DM (no permissions) refuses on gated commands, routes open ones
-        // only when the guild fence passes — DMs never pass the fence.
         assert_eq!(
             r.route_slash(&ctx("rank", None, None)),
             SlashOutcome::Ignore
@@ -1935,7 +1842,6 @@ mod tests {
     #[test]
     fn guild_fence_binds_everything() {
         let r = router();
-        // Wrong guild: silence everywhere except moderation's refusal.
         for name in ["rank", "attendance", "command", "rsvp", "lfg", "feed-list"] {
             assert_eq!(
                 r.route_slash(&ctx(name, Some(9999), Some(u64::MAX))),
@@ -1949,7 +1855,6 @@ mod tests {
                 refusal: RouterRefusal::GuildRestricted
             }
         );
-        // Unconfigured bot (no guild): moderation still refuses, rest ignore.
         let unconfigured = InteractionRouter::new(RouterGates {
             configured_guild: None,
             ..all_on()
@@ -1975,17 +1880,14 @@ mod tests {
             actor_permissions: Some(0),
             custom_row: row,
         };
-        // Enabled row, everyone (no perm gate on dynamic commands).
         assert_eq!(
             r.route_slash(&custom(Some(true))),
             SlashOutcome::Handled {
                 handler: HandlerId::AutomationCustom
             }
         );
-        // Disabled/missing rows now get the uniform stale-interaction reply.
         assert_eq!(r.route_slash(&custom(Some(false))), SlashOutcome::Unknown);
         assert_eq!(r.route_slash(&custom(None)), SlashOutcome::Unknown);
-        // Builtin names shadow custom rows (publish merge does the same).
         let shadow = SlashContext {
             name: "rank",
             custom_row: Some(true),
@@ -1997,7 +1899,6 @@ mod tests {
                 handler: HandlerId::Rank
             }
         );
-        // Feature off: existing row gets the explicit refusal.
         let off = InteractionRouter::new(RouterGates {
             automations: false,
             ..all_on()
@@ -2055,8 +1956,6 @@ mod tests {
         }];
         let set = r.publish_set(&custom).expect("full set assembles");
         let names: Vec<_> = set.iter().map(|c| c.name.as_str()).collect();
-        // 7 core + 1 scorecard + 14 automation + 12 announcements + 9 moderation
-        // + 4 reads + 1 custom = 48, in publish order, guild-only throughout.
         assert_eq!(set.len(), 48);
         assert_eq!(
             &names[..8],
@@ -2196,8 +2095,6 @@ mod tests {
 
         let on = published(voice_on());
         let on_names: Vec<_> = on.iter().map(|c| c.name.as_str()).collect();
-        // 47 builtins keep their order; the 23 voice names that survive
-        // first-wins follow in voice order. `kick` is already moderation's.
         assert_eq!(on.len(), 70);
         assert_eq!(on_names[..47], off_names[..]);
         let expected: Vec<_> = VOICE_NAMES
@@ -2224,9 +2121,6 @@ mod tests {
         assert!(kicks[0].options.iter().any(|o| o.name == "target"));
         assert!(!kicks[0].options.iter().any(|o| o.name == "member"));
 
-        // Moderation off merges nothing ahead of it, so the voice vote-kick
-        // shape publishes (runtime dispatch still routes a tracked-room target
-        // to the voice sink before the moderation refusal).
         let no_moderation = published(RouterGates {
             moderation: false,
             ..voice_on()
@@ -2241,9 +2135,6 @@ mod tests {
 
     #[test]
     fn templateassistant_stays_unpublished_until_its_slice_lands() {
-        // No handler yet, so no publish in any gate state; the slice
-        // re-activates by publishing again (dispatch keeps shadowing the
-        // squatted name, and the reservation keeps custom rows out).
         for (voice, assistant) in [(false, false), (false, true), (true, false), (true, true)] {
             let set = published(RouterGates {
                 voice,
@@ -2255,8 +2146,6 @@ mod tests {
                 "voice={voice} assistant={assistant}"
             );
         }
-        // Both gates on is the full voice set without the assistant: 47
-        // builtins plus the 23 surviving voice names.
         let both = published(RouterGates {
             voice_assistant: true,
             ..voice_on()
@@ -2269,8 +2158,6 @@ mod tests {
         let on = InteractionRouter::new(voice_on());
         let off = router();
         for name in VOICE_NAMES.iter().filter(|name| **name != "kick") {
-            // The sink owns the whole interaction, so the router stays silent
-            // in the configured guild, other guilds and DMs alike.
             for (guild, perms) in [(Some(GUILD), Some(u64::MAX)), (Some(1), None), (None, None)] {
                 assert_eq!(
                     on.route_slash(&ctx(name, guild, perms)),
@@ -2278,24 +2165,18 @@ mod tests {
                     "/{name} must yield while TWO_VOICE is on"
                 );
             }
-            // Gate off: nothing is published, so the stale-interaction reply
-            // is the unchanged behaviour.
             assert_eq!(
                 off.route_slash(&ctx(name, Some(GUILD), Some(u64::MAX))),
                 SlashOutcome::Unknown,
                 "/{name} is unchanged with the gate off"
             );
         }
-        // `/kick` stays moderation's; the claim check lives in the runtime.
         assert_eq!(
             on.route_slash(&ctx("kick", Some(GUILD), Some(u64::MAX))),
             SlashOutcome::Handled {
                 handler: HandlerId::Moderation(ModerationAction::Kick)
             }
         );
-        // `/templateassistant` has no handler yet and stays unpublished:
-        // the unknown-command reply in every gate state, never silence
-        // and never a stored custom row.
         for (voice, voice_assistant) in [(false, false), (false, true), (true, false), (true, true)]
         {
             let router = InteractionRouter::new(RouterGates {
@@ -2323,8 +2204,6 @@ mod tests {
             ..ctx("ping", Some(GUILD), Some(0))
         };
 
-        // Gate on: the voice `/ping` publishes, the custom row is withheld and
-        // dispatch yields to the sink instead of running the custom handler.
         let on = InteractionRouter::new(voice_on());
         let set = on
             .publish_set(std::slice::from_ref(&row))
@@ -2334,7 +2213,6 @@ mod tests {
         assert_ne!(pings[0].description, "shadow");
         assert_eq!(on.route_slash(&custom_ctx()), SlashOutcome::Ignore);
 
-        // Gate off: the name is free, so the custom row publishes and runs.
         let off = router();
         let set = off
             .publish_set(std::slice::from_ref(&row))
@@ -2363,8 +2241,6 @@ mod tests {
                 description: "Stored custom row".to_owned(),
                 enabled: true,
             };
-            // The squatted name never publishes, so the stored row stays out
-            // in every gate state.
             let definitions = router.publish_set(&[row]).unwrap();
             assert!(
                 !definitions
@@ -2372,7 +2248,6 @@ mod tests {
                     .any(|def| def.name == "templateassistant"),
                 "voice={voice} voice_assistant={voice_assistant}"
             );
-            // ... and dispatch never runs it either.
             let context = SlashContext {
                 custom_row: Some(true),
                 ..ctx("templateassistant", Some(GUILD), Some(0))

@@ -174,7 +174,6 @@ pub fn plan_placement(request: PlacementRequest<'_>) -> Result<usize, PlacementE
     if !request.grouped && !request.group_room_ids.is_empty() {
         return Err(PlacementError::UnexpectedGroupRooms);
     }
-    // Display order is the rank of each input index in (position, id) order.
     let mut sorted: Vec<usize> = (0..order.len()).collect();
     sorted.sort_by_key(|&index| (order[index].position, order[index].id));
     let mut rank = vec![0usize; order.len()];

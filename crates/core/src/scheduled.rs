@@ -175,14 +175,12 @@ fn split_invite_host(text: &str) -> String {
 /// ASCII, so every match starts and ends on a character boundary.
 fn find_invite_host(text: &str) -> Option<(usize, usize, usize)> {
     const HOSTS: [(&[u8], usize, usize); 3] = [
-        (b"discordapp.com/invite", 21, 11), // `discordapp.` prefix length
-        (b"discord.com/invite", 18, 8),     // `discord.` prefix length
-        (b"discord.gg", 10, 8),             // `discord.` prefix length
+        (b"discordapp.com/invite", 21, 11),
+        (b"discord.com/invite", 18, 8),
+        (b"discord.gg", 10, 8),
     ];
     let bytes = text.as_bytes();
     bytes.iter().enumerate().find_map(|(pos, _)| {
-        // Mid-char byte positions can never start an all-ASCII match;
-        // skip them so `split_at` below only sees char boundaries.
         if !text.is_char_boundary(pos) {
             return None;
         }
@@ -223,10 +221,6 @@ pub fn validate_schedule(input: &ScheduleInput<'_>) -> Result<ValidatedSchedule,
             return Err(ScheduleError::EveryMinutesOutOfRange(every_minutes));
         }
     }
-    // Defuse mass mentions and invite pills before storage; benign bodies
-    // pass through byte-identical. A neutralization that grows the text past
-    // the ceiling refuses instead of handing storage a body the wire would
-    // reject, and a neutralization with no sendable text left refuses too.
     let neutralized = neutralize_scheduled_body(body);
     if crate::message_safety::text_len(&neutralized) > MAX_BODY_CHARS {
         return Err(ScheduleError::BodyTooLong);
@@ -575,9 +569,6 @@ pub fn schedule_list_pages(lines: &[String]) -> Vec<String> {
     if lines.is_empty() {
         return vec!["Nothing scheduled.".to_owned()];
     }
-    // Converge on the page count: the indicator length depends on the total,
-    // and the total depends on the indicator length. At most 25 rows, so this
-    // settles in one or two passes.
     let mut total_guess: usize = 1;
     loop {
         let overhead = if total_guess <= 1 {
@@ -678,10 +669,6 @@ pub fn schedule_list_pages_global(lines: &[String], page_offset: i64) -> Vec<Str
     if lines.is_empty() {
         return vec!["Nothing scheduled.".to_owned()];
     }
-    // Converge like `schedule_list_pages`, but the footer width is driven by
-    // the largest global number (`offset + total`), not the local one. At
-    // most 25 rows plus an overflow line, so this settles in one or two
-    // passes like the plain pack.
     let mut total_guess: usize = 1;
     loop {
         let overhead = if total_guess <= 1 {
@@ -860,7 +847,6 @@ mod tests {
         assert!(validate_schedule(&input("x", Some(525_600), None)).is_ok());
         assert!(validate_schedule(&input("x", None, Some(60))).is_ok());
         assert!(validate_schedule(&input("x", None, Some(525_600))).is_ok());
-        // Store interval ceiling: a year in minutes is 31.5M s, inside it.
         let v = validate_schedule(&input("x", None, Some(525_600))).expect("valid");
         assert!(v
             .interval_seconds
@@ -924,7 +910,6 @@ mod tests {
 
     #[test]
     fn neutralize_splits_every_invite_host_and_stays_idempotent() {
-        // Same three hosts as the automod invite policy; casing preserved.
         for (hostile, broken) in [
             ("join discord.gg/abc", "join discord.\u{200b}gg/abc"),
             ("see DISCORD.GG/abc", "see DISCORD.\u{200b}GG/abc"),
@@ -946,7 +931,6 @@ mod tests {
                 "replay must be idempotent: {hostile:?}"
             );
         }
-        // Benign bodies pass through byte-identical.
         for benign in [
             "hello world",
             "game night bring snacks",
@@ -955,7 +939,6 @@ mod tests {
         ] {
             assert_eq!(neutralize_scheduled_body(benign), benign);
         }
-        // Multibyte text around a host never panics and still defuses.
         let mixed = format!("{}discord.gg/abc{}", "界".repeat(10), "😀".repeat(5));
         let safe = neutralize_scheduled_body(&mixed);
         assert!(safe.contains("discord.\u{200b}gg"));
@@ -964,8 +947,6 @@ mod tests {
 
     #[test]
     fn neutralize_growth_can_be_truncated_back_to_the_ceiling() {
-        // A legacy row at the old pre-neutralize limit grows by one unit per
-        // mass mention; the ticker's truncate-then-post keeps it sendable.
         let body = format!("{} @everyone", "x".repeat(1990));
         assert_eq!(crate::message_safety::text_len(&body), MAX_BODY_CHARS);
         let neutralized = neutralize_scheduled_body(&body);

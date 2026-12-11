@@ -85,7 +85,6 @@ pub enum SettingClass {
 /// `cold` and `env_only` carry the legacy citation; `hot` is the residual
 /// class (a key is hot when nothing reads it at boot).
 pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
-    // --- secrets ---
     ("DISCORD_BOT_TOKEN", SettingClass::EnvOnly),
     ("DISCORD_TOKEN", SettingClass::EnvOnly),
     ("TWO_MODERATION_AUDIT_SECRET", SettingClass::EnvOnly),
@@ -94,12 +93,10 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
     ("DISCORD_STAGING_BOT_TOKEN", SettingClass::EnvOnly),
     ("TWO_BACKUP_S3_ACCESS_KEY_ID", SettingClass::EnvOnly),
     ("TWO_BACKUP_S3_SECRET_ACCESS_KEY", SettingClass::EnvOnly),
-    // Backup destination: a web-settable bucket turns backups into exfil.
     ("TWO_BACKUP_S3_BUCKET", SettingClass::EnvOnly),
     ("TWO_BACKUP_S3_ENDPOINT", SettingClass::EnvOnly),
     ("TWO_BACKUP_S3_PREFIX", SettingClass::EnvOnly),
     ("TWO_BACKUP_S3_REGION", SettingClass::EnvOnly),
-    // --- boot: read before the store exists, or used to find it ---
     ("CREDENTIALS_DIRECTORY", SettingClass::EnvOnly),
     ("TWO_DB_POOL_MAX", SettingClass::EnvOnly),
     ("DISCORD_GUILD_ID", SettingClass::EnvOnly),
@@ -109,7 +106,6 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
         "TWO_STAGING_RESTART_SYNTHETIC_ACTORS",
         SettingClass::EnvOnly,
     ),
-    // --- network binds + the Discord API host ---
     ("TWO_HEALTH_BIND_HOST", SettingClass::EnvOnly),
     ("TWO_HEALTH_PORT", SettingClass::EnvOnly),
     ("TWO_REDIRECT_BIND_HOST", SettingClass::EnvOnly),
@@ -122,14 +118,9 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
     ("GAME_NIGHT_WEBHOOK_ENABLED", SettingClass::EnvOnly),
     ("GAME_NIGHT_WEBHOOK_SECRET", SettingClass::EnvOnly),
     ("GAME_NIGHT_WEBHOOK_URL", SettingClass::EnvOnly),
-    // --- template-assistant endpoint (V12): an OpenAI-compatible base URL
-    // --- plus model name and bound credential. Env-only like DISCORD_API_BASE:
-    // --- a web form must never redirect the assistant or supply its secret. ---
     ("TWO_ASSISTANT_API_KEY", SettingClass::EnvOnly),
     ("TWO_ASSISTANT_ENDPOINT", SettingClass::EnvOnly),
     ("TWO_ASSISTANT_MODEL", SettingClass::EnvOnly),
-    // --- capability gates: the TWO_INTERNAL_* namespace (prefix-covered too,
-    // --- so the census stays complete and the drift test can see them) ---
     ("TWO_INTERNAL_ACTIONS", SettingClass::EnvOnly),
     ("TWO_INTERNAL_ALLOW_ADD_MEMBER", SettingClass::EnvOnly),
     ("TWO_INTERNAL_ALLOW_AUTOMATIONS", SettingClass::EnvOnly),
@@ -144,7 +135,6 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
     ("TWO_INTERNAL_ALLOW_SETTINGS", SettingClass::EnvOnly),
     ("TWO_INTERNAL_ALLOW_VOICE_MOVE", SettingClass::EnvOnly),
     ("TWO_INTERNAL_ALLOW_VOICE_SNAPSHOT", SettingClass::EnvOnly),
-    // Combined `IP:port` socket; the split HOST/PORT pair below is legacy.
     ("TWO_INTERNAL_BIND", SettingClass::EnvOnly),
     ("TWO_INTERNAL_BIND_HOST", SettingClass::EnvOnly),
     ("TWO_INTERNAL_CALLERS", SettingClass::EnvOnly),
@@ -152,9 +142,6 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
     ("TWO_INTERNAL_CONTAINER", SettingClass::EnvOnly),
     ("TWO_INTERNAL_PORT", SettingClass::EnvOnly),
     ("TWO_INTERNAL_ROLE_KEYS", SettingClass::EnvOnly),
-    // --- private EventSub receiver (TOG-23387): enable/bind plus the Twitch
-    // --- signing secret. Env-only like the internal-actions receiver above:
-    // --- a web form must never enable the ingress or see the secret. ---
     ("TWO_EVENTSUB", SettingClass::EnvOnly),
     (
         "TWO_EVENTSUB_ANNOUNCEMENTS_CHANNEL_ID",
@@ -165,19 +152,14 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
     ("TWO_EVENTSUB_INVITE_URL", SettingClass::EnvOnly),
     ("TWO_EVENT_SOCIAL_WEBHOOK_SECRET", SettingClass::EnvOnly),
     ("TWO_EVENT_SOCIAL_WEBHOOK_URL", SettingClass::EnvOnly),
-    // --- required event-voice category (host decision D4): no default, the
-    // --- tick re-reads env and fails closed while unset. Never stored. ---
     ("TWO_EVENT_VOICE_CATEGORY_ID", SettingClass::EnvOnly),
     ("TWO_TWITCH_BROADCASTERS", SettingClass::EnvOnly),
     ("TWO_TWITCH_CALLBACK_URL", SettingClass::EnvOnly),
     ("TWO_TWITCH_CLIENT_ID", SettingClass::EnvOnly),
     ("TWO_TWITCH_CLIENT_SECRET", SettingClass::EnvOnly),
     ("TWO_TWITCH_WEBHOOK_SECRET", SettingClass::EnvOnly),
-    // --- capability gates outside the namespace (TOG-3183 finding) ---
     ("TWO_MODERATION", SettingClass::EnvOnly),
     ("TWO_ONBOARDING_MODE", SettingClass::EnvOnly),
-    // --- staging-only rota collection/notice (DROPped as runtime, but the
-    // --- refusal stays: never dashboard-settable) ---
     ("TWO_ONBOARDING_ROTA_MEASUREMENT", SettingClass::EnvOnly),
     ("TWO_ONBOARDING_ROTA_NOTICE", SettingClass::EnvOnly),
     ("TWO_ONBOARDING_ROTA_PSEUDONYM_KEY", SettingClass::EnvOnly),
@@ -186,19 +168,13 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
         SettingClass::EnvOnly,
     ),
     ("TWO_ONBOARDING_ROTA_READER_IDS", SettingClass::EnvOnly),
-    // --- verb reach bounds: who moderation may not touch, who anti-nuke
-    // --- ignores ---
     ("TWO_MODERATION_PROTECTED_ROLE_IDS", SettingClass::EnvOnly),
     ("TWO_OWEN_USER_ID", SettingClass::EnvOnly),
     ("TWO_ANTI_NUKE_PROTECTED_USER_IDS", SettingClass::EnvOnly),
     ("TWO_ANTI_NUKE_TRUSTED_USER_IDS", SettingClass::EnvOnly),
-    // A filesystem path chosen by a web form is a write primitive.
     ("TWO_ANTI_NUKE_SNAPSHOT_PATH", SettingClass::EnvOnly),
-    // Test-only reach boundary: which bot accounts the voice runtime treats as
-    // human occupants. A dashboard must never widen it.
     ("TWO_TEMP_VOICE_SYNTHETIC_HUMAN_IDS", SettingClass::EnvOnly),
     ("TWO_LFG_PILOT_CHANNEL_ID", SettingClass::EnvOnly),
-    // --- cold: read once at boot ---
     ("TWO_AUTOMOD", SettingClass::Cold),
     ("TWO_ANNOUNCEMENTS", SettingClass::Hot),
     ("TWO_AUTOMATIONS", SettingClass::Cold),
@@ -220,7 +196,6 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
     ("TWO_SELF_ROLE_PANELS", SettingClass::Hot),
     ("TWO_TICKET_COOLDOWN_SECONDS", SettingClass::Hot),
     ("LOG_LEVEL", SettingClass::Cold),
-    // --- hot: channel/role ids, thresholds, lists, dry-runs ---
     ("DISCORD_ANCHOR_WELCOME_CHANNEL_ID", SettingClass::Hot),
     ("DISCORD_AUDIT_LOG_CHANNEL_ID", SettingClass::Hot),
     ("DISCORD_GOODBYE_CHANNEL_IDS", SettingClass::Hot),
@@ -265,9 +240,6 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
     ("TWO_COMMUNITY_STAGING_GUILD_IDS", SettingClass::Hot),
     ("TWO_COMMUNITY_TEST_ACTOR_IDS", SettingClass::Hot),
     ("TWO_COMMUNITY_WELCOME_CHANNEL_IDS", SettingClass::Hot),
-    // Community jobs go-live: the scorecard gates, the presence probe and the
-    // inactivity horizon reload per tick from the live snapshot (consumers in
-    // `bot::community_jobs` read them store-first with boot fallback).
     ("TWO_COMMUNITY_SCORECARD", SettingClass::Hot),
     ("TWO_COMMUNITY_RECOMMENDATIONS", SettingClass::Hot),
     ("TWO_COMMUNITY_CORRECTION_CYCLES", SettingClass::Hot),
@@ -381,7 +353,6 @@ pub fn is_live_key(key: &str) -> bool {
 }
 
 fn is_ops_key(key: &str) -> bool {
-    // An expiring overlay cannot participate in the catalogue's DB drain lock.
     is_live_key(key) && key != "TWO_SELF_ROLE_PANELS"
 }
 
@@ -439,12 +410,6 @@ pub fn to_env_string(value: &Value) -> Option<String> {
             Some(n.to_string())
         }
         Value::String(s) => Some(s.clone()),
-        // Id lists are comma-separated in the environment and stay that way,
-        // so the dashboard can store a real array without every reader
-        // learning a second shape. Unrenderable elements become "".
-        // Arrays holding objects (e.g. stored automod sanctions) would not
-        // survive comma-joining, so they render as compact JSON, a shape the
-        // typed readers already accept.
         Value::Array(items) => {
             if items
                 .iter()
@@ -584,8 +549,6 @@ impl SettingsCache {
             .collect();
         self.revision = snapshot.revision;
         self.row_count = snapshot.rows.len();
-        // `self.ops` deliberately preserved: the override layer has its own
-        // epoch lifecycle and survives guild rebuilds.
     }
 
     /// Transactional revision of the snapshot (`0` before the first load).
@@ -639,7 +602,6 @@ impl SettingsCache {
                 out.insert(key.clone(), rendered);
             }
         }
-        // Global /ops overrides win over the guild row, verbatim strings.
         for (key, value) in &self.ops {
             if !is_ops_key(key) {
                 continue;
@@ -667,8 +629,6 @@ impl SettingsCache {
         let from_rows = self.row_count;
         let rows = &snapshot.rows;
 
-        // `new` borrows `rows`; deletions read `self.entries` directly, so no
-        // intermediate borrowed-key map is needed.
         let mut new: HashMap<(String, String), &Value> = HashMap::with_capacity(rows.len());
         for row in rows {
             new.insert((row.guild_id.clone(), row.key.clone()), &row.value);
@@ -765,9 +725,6 @@ impl RefreshReport {
                 });
             }
             Some(SettingClass::Hot) | Some(SettingClass::Cold) => {
-                // Hot-but-unwired keys are stored and snapshotted like cold:
-                // the dashboard must render them as "next restart" until their
-                // consumer is converted to read live (legacy HOT_WIRED note).
                 self.cold.push(KeyChange {
                     guild_id,
                     key,
@@ -781,7 +738,6 @@ impl RefreshReport {
                 } else {
                     IgnoreReason::Unknown
                 };
-                // Prefix-refused keys are declared env-only, never unknown.
                 self.ignored.push(IgnoredChange {
                     guild_id,
                     key,
@@ -876,8 +832,6 @@ impl LiveSettingsWriter {
             }
             Some(record) if record.epoch > self.ops_epoch => self.apply_fresh_record(record, now),
             Some(record) if record.epoch == self.ops_epoch => {
-                // An expired overlay needs its payload restored, not just
-                // a heartbeat. The watermark survives the expiry.
                 if self.ops_fresh_at.is_none() {
                     return self.apply_fresh_record(record, now);
                 }
@@ -887,8 +841,6 @@ impl LiveSettingsWriter {
                 }
             }
             maybe_record => {
-                // Older epoch or fetch/parse failure: last good stays live
-                // while staleness grows toward MAX_OPS_STALENESS.
                 let stale_epoch = maybe_record.map(|record| record.epoch);
                 if self.ops_expired(now) {
                     self.cache.ops = HashMap::new();
@@ -1081,10 +1033,6 @@ pub fn validate_write(
     value: Option<Value>,
     actor: &str,
 ) -> Result<ValidatedWrite, WriteRefusal> {
-    // Prefix first, catalogue second (legacy `isEnvOnlyKey` order): a gate
-    // added inside the TWO_INTERNAL_* namespace is env-only even before
-    // anyone classifies it. Only a non-prefixed, uncatalogued name is
-    // "unknown" rather than declared env-only.
     if ENV_ONLY_KEY_PREFIXES.iter().any(|p| key.starts_with(p)) {
         return Err(WriteRefusal::EnvOnly(EnvOnlyKeyError {
             key: key.to_owned(),
@@ -1102,10 +1050,6 @@ pub fn validate_write(
     if value.as_ref().is_some_and(contains_json_nul) {
         return Err(WriteRefusal::NullCharacter);
     }
-    // Render exactly as snapshots do, then use the runtime's syntax parsers.
-    // Stored JSON null is ignored by rendering, not an explicit deletion.
-    // Optional emptiness is valid here; mode-specific requiredness stays in
-    // the runtime, even for currently unwired destination keys.
     if let Some(value) = value.as_ref() {
         let valid = match key {
             "DISCORD_ANCHOR_WELCOME_CHANNEL_ID"
@@ -1131,9 +1075,6 @@ pub fn validate_write(
     {
         return Err(WriteRefusal::InvalidGateValue(key.to_owned()));
     }
-    // The ticket cooldown renders exactly what the boot reader parses, so a
-    // stored value that does not parse as u64 would never apply live: refuse
-    // it with the key named rather than storing an inert row.
     if key == "TWO_TICKET_COOLDOWN_SECONDS"
         && value
             .as_ref()
@@ -1142,9 +1083,6 @@ pub fn validate_write(
     {
         return Err(WriteRefusal::InvalidCooldownValue(key.to_owned()));
     }
-    // The panel catalogue renders as compact JSON, the shape the strict boot
-    // parser accepts, so run that same parser here: a stored catalogue the
-    // loader refuses would silently fall back to boot on every read.
     if key == "TWO_SELF_ROLE_PANELS"
         && value
             .as_ref()
@@ -1153,9 +1091,6 @@ pub fn validate_write(
     {
         return Err(WriteRefusal::InvalidPanelsValue(key.to_owned()));
     }
-    // Correction cycles and inactivity days validate through their real
-    // readers: a stored value the tick cannot parse is refused before any
-    // SQL, so the live boot-fallback only ever fires on direct-SQL rows.
     if key == "TWO_COMMUNITY_CORRECTION_CYCLES"
         && value
             .as_ref()
@@ -1192,11 +1127,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // The catalogue tripwire (legacy `test/unit.settingscatalog.test.ts` in
-    // spirit): every key pinned to its class in both directions. A key added
-    // to the implementation but missing here fails the count; a key removed
-    // from the implementation but present here fails the lookup; a reclassified
-    // key fails the equality. Duplication is the point.
     const EXPECTED_HOT: &[&str] = &[
         "DISCORD_ANCHOR_WELCOME_CHANNEL_ID",
         "DISCORD_AUDIT_LOG_CHANNEL_ID",
@@ -1400,8 +1330,6 @@ mod tests {
         assert!(is_env_only_key("TWO_INTERNAL_ALLOW_ANYTHING"));
         assert!(is_declared_env_only("TWO_INTERNAL_ALLOW_ANYTHING"));
         assert!(!is_storable_key("TWO_INTERNAL_ALLOW_ANYTHING"));
-        // A lookalike without the exact prefix shape is still refused, but as
-        // unknown rather than declared.
         assert!(is_env_only_key("TWO_INTERNALISED_GREETING"));
         assert!(!is_declared_env_only("TWO_INTERNALISED_GREETING"));
     }
@@ -1454,9 +1382,6 @@ mod tests {
 
     #[test]
     fn object_arrays_render_as_json_for_typed_readers() {
-        // A dashboard-stored sanctions ladder is a real array of objects; the
-        // live snapshot must hand readers the JSON shape, not comma-joined
-        // objects no parser accepts.
         let rendered = to_env_string(&json!([
             {"violations": 1, "action": "delete", "timeout_seconds": null},
             {"violations": 2, "action": "warn", "timeout_seconds": null},
@@ -1464,7 +1389,6 @@ mod tests {
         .expect("renders");
         assert!(rendered.starts_with('['), "{rendered}");
         assert!(rendered.contains("\"violations\""), "{rendered}");
-        // Scalar arrays keep the comma-separated env shape.
         assert_eq!(to_env_string(&json!(["1", "2"])).as_deref(), Some("1,2"));
     }
 
@@ -1529,8 +1453,6 @@ mod tests {
                 row("g1", "TWO_RAID_WINDOW_SECONDS", json!(9), 4),
             ],
         ));
-        // Sequence value 2 commits after 4. The transactional revision moves
-        // even though max(row.version) and count remain (4, 2).
         let loaded = snapshot(
             2,
             vec![
@@ -1571,8 +1493,6 @@ mod tests {
             .collect();
         assert!(reasons.contains(&("TWO_MODERATION", IgnoreReason::EnvOnly)));
         assert!(reasons.contains(&("TWO_TOTALLY_MADE_UP", IgnoreReason::Unknown)));
-        // Cold keys stay in the snapshot (restart applies them); env-only and
-        // unknown keys never do, through either read API.
         assert_eq!(cache.get("g1", "TWO_AUTOMATIONS"), Some(&json!("1")));
         assert_eq!(cache.get("g1", "TWO_MODERATION"), None);
         assert_eq!(cache.get("g1", "TWO_TOTALLY_MADE_UP"), None);
@@ -1613,17 +1533,14 @@ mod tests {
 
     #[test]
     fn write_validation_refuses_before_any_sql() {
-        // Env-only refused.
         assert!(matches!(
             validate_write("g1", "TWO_MODERATION", Some(json!("1")), "admin"),
             Err(WriteRefusal::EnvOnly(_))
         ));
-        // Unknown refused.
         assert!(matches!(
             validate_write("g1", "TWO_NEW_GATE", Some(json!("1")), "admin"),
             Err(WriteRefusal::Unknown(_))
         ));
-        // Prefix-refused even though uncatalogued.
         assert!(matches!(
             validate_write(
                 "g1",
@@ -1633,12 +1550,10 @@ mod tests {
             ),
             Err(WriteRefusal::EnvOnly(_))
         ));
-        // Unattributed refused — even for a hot key.
         assert_eq!(
             validate_write("g1", "TWO_RAID_JOIN_THRESHOLD", Some(json!(3)), ""),
             Err(WriteRefusal::MissingActor)
         );
-        // Hot and cold validate; delete validates too.
         let hot = validate_write("g1", "TWO_RAID_JOIN_THRESHOLD", Some(json!(3)), "admin")
             .expect("hot validates");
         assert_eq!(hot.class, SettingClass::Hot);
@@ -1685,8 +1600,6 @@ mod tests {
     #[test]
     fn live_channel_never_publishes_restart_required_or_ignored_keys() {
         let (mut writer, live) = live_channel();
-        // Automod lists/thresholds and the feed interval ride the live
-        // snapshot (TOG-19027); only cold, env-only and unknown stay out.
         let live_keys = [
             "TWO_FEED_POLL_SECONDS",
             "TWO_AUTOMOD_BAD_WORDS",
@@ -1727,14 +1640,13 @@ mod tests {
                 assert_eq!(live.snapshot().get("g1", key), None, "{key}");
                 assert!(!live.env_snapshot(Some("g1")).contains_key(key), "{key}");
             }
-            // Poll marks still cover all stored rows, not just live entries.
             assert!(!writer.needs_refresh(revision, 7));
         }
         let report = writer.publish(&snapshot(
             3,
             vec![row("g1", "TWO_RAID_JOIN_THRESHOLD", json!(2), 2)],
         ));
-        assert_eq!(report.cold.len(), 1); // Deletion also requires restart.
+        assert_eq!(report.cold.len(), 1);
         assert_eq!(live.snapshot().size(), 1);
         assert!(live
             .env_snapshot(Some("g1"))
@@ -1822,7 +1734,6 @@ mod ops_tests {
             Some(&ops_record(1, &[(KEY, "9"), (LIST_KEY, "11,22")])),
             Instant::now(),
         );
-        // List values stay verbatim strings, never JSON-mangled.
         assert_eq!(live.get(GUILD, LIST_KEY), Some(json!("11,22")));
         assert_eq!(
             live.env_snapshot(Some(GUILD))
@@ -1875,8 +1786,6 @@ mod ops_tests {
             assert!(!outcome.republished());
             assert_eq!(live.get(GUILD, KEY), Some(json!(5)));
         }
-        // Still unarmed: a later real epoch applies, and failures cannot
-        // expire a layer that was never stored.
         let outcome = writer.apply_ops(
             None,
             Instant::now() + MAX_OPS_STALENESS + Duration::from_secs(1),
@@ -1916,11 +1825,9 @@ mod ops_tests {
             Some(&ops_record(1, &[(KEY, "9")])),
             applied_at + Duration::from_secs(200),
         );
-        // 400 s after the apply but only 200 s after the heartbeat: kept.
         let outcome = writer.apply_ops(None, applied_at + Duration::from_secs(400));
         assert_eq!(outcome, OpsApplyOutcome::FetchFailedKeptGood);
         assert_eq!(live.get(GUILD, KEY), Some(json!("9")));
-        // A backwards clock fails safe instead of expiring or panicking.
         let outcome = writer.apply_ops(None, applied_at + Duration::from_secs(50));
         assert_eq!(outcome, OpsApplyOutcome::FetchFailedKeptGood);
         let outcome = writer.apply_ops(None, applied_at + Duration::from_secs(501));
