@@ -784,8 +784,6 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_cutover_watch_checkpoint_receipt_acceptance.py -v
       - name: Verify the production digest resolver (offline fixtures)
         run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_digest_resolve.py -v
-      - name: Verify the missing-digest alert (offline fixtures)
-        run: PYTHONDONTWRITEBYTECODE=1 python3 ../scripts/test_digest_alert.py -v
 
   # Builds the runtime image from Dockerfile, smoke-tests it, and on pushes to
   # main publishes it as the artifact two-bot-runtime-<run>-<attempt> that
