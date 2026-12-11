@@ -15,6 +15,7 @@ from build_identity import (
     count_deployments_for_date,
     deploy_id_sort_key,
     format_deploy_id,
+    is_build_id_shape,
     is_deploy_id_shape,
     parse_deploy_id,
 )
@@ -78,6 +79,12 @@ class FormatTests(unittest.TestCase):
                 self.assertFalse(is_deploy_id_shape(value))
                 with self.assertRaises(ValueError):
                     parse_deploy_id(value)
+
+    def test_build_ids_are_bounded_before_reaching_output(self):
+        self.assertTrue(is_build_id_shape("1" * 20 + "-" + "1" * 20))
+        for value in ("1" * 21 + "-1", "1-" + "1" * 21, "1" * 70, "1-1-1", "1-", "-1", "a-1", None):
+            with self.subTest(value=value):
+                self.assertFalse(is_build_id_shape(value))
 
     def test_leap_day_counts_only_on_leap_years(self):
         self.assertTrue(is_deploy_id_shape(f"2024.02.29.1+{SHA7}"))
