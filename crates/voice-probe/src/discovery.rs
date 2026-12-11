@@ -244,14 +244,12 @@ mod tests {
     fn response_rejects_bad_address() {
         let mut packet = encode_response(12, "192.0.2.1:8080".parse().unwrap());
 
-        // Non-IP text in the address field.
         packet[8..8 + 9].copy_from_slice(b"not-an-ip");
         assert!(matches!(
             decode_response(&packet, 12),
             Err(DiscoveryError::BadAddress)
         ));
 
-        // No NUL terminator anywhere in the 64-byte field.
         let packet = encode_response(12, "192.0.2.1:8080".parse().unwrap());
         let mut packet = packet;
         for byte in packet.iter_mut().skip(8).take(64) {
@@ -262,7 +260,6 @@ mod tests {
             Err(DiscoveryError::BadAddress)
         ));
 
-        // Empty address.
         let mut packet = encode_response(12, "192.0.2.1:8080".parse().unwrap());
         packet[8] = 0;
         assert!(matches!(
@@ -270,7 +267,6 @@ mod tests {
             Err(DiscoveryError::BadAddress)
         ));
 
-        // Non-UTF8 bytes before the terminator.
         let mut packet = encode_response(12, "192.0.2.1:8080".parse().unwrap());
         packet[8] = 0xFF;
         packet[9] = 0;
