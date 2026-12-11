@@ -1573,7 +1573,20 @@ impl CommandRuntime {
     pub(crate) async fn publish_registry(&self, application_id: Option<u64>) {
         if self.publish_registry_checked(application_id).await.is_err() {
             warn!("command registry sync failed; details withheld");
+            return;
         }
+        self.sync_start_card().await;
+    }
+
+    /// Best-effort start-card sync from the confirmed publication snapshot.
+    pub(crate) async fn sync_start_card(&self) {
+        crate::start_card::after_publish(
+            &self.executor,
+            self.guild_id,
+            self.application_id.load(Ordering::Relaxed),
+            self.published_commands().as_deref(),
+        )
+        .await;
     }
 
     /// [`Self::publish_registry`] with the outcome returned. `Ok(())` covers a

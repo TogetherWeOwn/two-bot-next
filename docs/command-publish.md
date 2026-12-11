@@ -254,6 +254,23 @@ default permission gate is distinct from bitfield `"0"` (administrator-only).
 Guild user/role permission overrides are
 outside this command-definition comparison.
 
+## Generated quick-start card
+
+After a confirmed boot publication the bot can keep one quick-start card in the
+channel named by `TWO_START_CARD_CHANNEL_ID`. The card is rendered from the
+confirmed publication snapshot (the same one `/help` reads): published, bot-owned
+commands with no default permission gate, plus the optional `/game-price`.
+Custom rows and gated commands never appear (a legacy custom row kept under a
+builtin name such as `myroom` is the one exception). It is at most 8 lines; overflow collapses into a "+N more" line.
+
+The first publish posts the card (nonce `sc:<channel>`). Later publishes find it
+by author and first line in the newest 500 messages (so the channel should be
+read-only for members), edit it only when the text changed (at most one edit
+per publish) and do nothing when it is identical. Unset or invalid channel keeps
+the card off. The card uses the Announcements fence, so it runs on the staging
+identity only until live announcements are cleared. A failure is logged without
+detail and never fails the publish. Code: `crates/bot/src/start_card.rs`.
+
 ## Verification
 
 Pure table tests exercise option and choice order, permission bitfields,
