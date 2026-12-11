@@ -79,6 +79,30 @@ class DeployProduction(unittest.TestCase):
         self.assertEqual(jobs["migrate_plan"]["environment"], {"name": "production-migrate-plan"})
         self.assertEqual(jobs["migrate_apply"]["environment"], {"name": "production-migrate-apply"})
 
+    def test_a_rerun_of_an_older_push_refuses_before_anything_runs(self):
+        first = self.deploy["steps"][0]
+        self.assertEqual(first.get("if"), "github.run_attempt != '1'")
+        self.assertIn('if [ "$head" != "$SHA" ]', first["run"])
+        self.assertIn("exit 1", first["run"])
+
+    def test_deploys_never_restore_caches_from_pull_request_checks(self):
+        for name, job in self.workflow["jobs"].items():
+            for step in job["steps"]:
+                uses = step.get("uses", "")
+                self.assertFalse(uses.startswith("actions/cache"), name)
+                if uses.startswith("actions/setup-node@"):
+                    self.assertIs(step["with"].get("package-manager-cache"), False, name)
+
+    def test_a_github_outage_while_recording_never_fails_a_healthy_deploy(self):
+        for name in ("Record the production deployment", "Publish deploy commit status"):
+            step = next(s for s in self.deploy["steps"] if s.get("name") == name)
+            self.assertIs(step.get("continue-on-error"), True, name)
+
+    def test_rollback_restarts_production_only_when_the_deploy_changed_it(self):
+        steps = self.workflow["jobs"]["rollback"]["steps"]
+        restore = next(s for s in steps if s.get("name", "").startswith("Roll back to the pre-deploy"))
+        self.assertEqual(restore["if"], "steps.changed.outputs.changed == 'true'")
+
 
 class Previews(unittest.TestCase):
     def test_preview_deploys_only_labeled_same_repository_prs_one_at_a_time(self):
