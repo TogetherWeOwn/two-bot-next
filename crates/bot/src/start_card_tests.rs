@@ -75,6 +75,14 @@ fn card_stays_within_eight_lines_and_one_message() {
     assert_eq!(big.lines().count(), MAX_LINES, "{big}");
     assert!(big.encode_utf16().count() <= 2000);
     assert!(big.contains("more: type `/` to browse"));
+    let visible = big.matches("`/command-number-").count();
+    let more: usize = big
+        .split("+")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect("more count");
+    assert_eq!(visible + more, many.len(), "{big}");
     let empty = render_names(&[]);
     assert_eq!(empty.lines().count(), 2);
 }

@@ -74,9 +74,10 @@ fn render_names(names: &[&str]) -> String {
         shown += 1;
     }
     if shown < names.len() {
-        let more = format!("+{} more: type `/` to browse", names.len() - shown);
         if let Some(last) = lines.last_mut() {
-            *last = more;
+            // The replaced line's commands are hidden too, so count them.
+            let hidden = last.matches("`/").count();
+            *last = format!("+{} more: type `/` to browse", names.len() - shown + hidden);
         }
     }
     let mut card = vec![HEAD.to_owned()];

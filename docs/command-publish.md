@@ -263,7 +263,8 @@ commands with no default permission gate. Custom rows and gated commands never
 appear. It is at most 8 lines; overflow collapses into a "+N more" line.
 
 The first publish posts the card (nonce `sc:<channel>`). Later publishes find it
-by author and first line, edit it only when the text changed (at most one edit
+by author and first line in the newest 500 messages (so the channel should be
+read-only for members), edit it only when the text changed (at most one edit
 per publish) and do nothing when it is identical. Unset or invalid channel keeps
 the card off. The card uses the Announcements fence, so it runs on the staging
 identity only until live announcements are cleared. A failure is logged without
